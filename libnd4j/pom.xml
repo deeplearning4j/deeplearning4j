@@ -620,6 +620,7 @@
                 <libnd4j.native.compile.skip>true</libnd4j.native.compile.skip>
                 <libnd4j.cuda.compile.skip>false</libnd4j.cuda.compile.skip>
                 <libnd4j.chip>cuda</libnd4j.chip>
+                <libnd4j.classifier>${libnd4j.platform}-cuda-${cuda.version}</libnd4j.classifier>
                 <libnd4j.outputPath>${project.basedir}/blasbuild/cuda</libnd4j.outputPath>
                 <!-- assembly-cuda.xml attaches this chip's archive (libnd4j.primary.assembly.skip above). -->
                 <libnd4j.primary.assembly.skip>true</libnd4j.primary.assembly.skip>
