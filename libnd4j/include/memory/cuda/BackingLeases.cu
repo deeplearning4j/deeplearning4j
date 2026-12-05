@@ -20,6 +20,7 @@
 //
 #include <graph/DspDiagnostics.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/cuda/CudaStreamCompat.h>
 #include <memory/cuda/BackingLeases.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <system/common.h>
@@ -168,7 +169,7 @@ cudaError_t captureStatus(cudaStream_t stream, cudaStreamCaptureStatus* status) 
 cudaError_t streamDevice(cudaStream_t stream, int* device) {
   auto result = cudaGetDevice(device);
   if (result != cudaSuccess || isSpecialStream(stream)) return result;
-  return cudaStreamGetDevice(stream, device);
+  return sd::cudaStreamGetDeviceCompat(stream, device);
 }
 
 StreamKey keyFor(cudaStream_t stream, int device) {

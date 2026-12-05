@@ -22,6 +22,7 @@
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
 #include <array/DataTypeUtils.h>
+#include <helpers/cuda/CudaStreamCompat.h>
 #include <climits>
 #include <limits>
 #include <mutex>
@@ -252,7 +253,7 @@ struct CopyDeviceScope {
 SD_INLINE int streamDevice(cudaStream_t stream, int contextDevice, const char* caller) {
   if (stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy) return contextDevice;
   int device = -1;
-  auto err = cudaStreamGetDevice(stream, &device);
+  auto err = sd::cudaStreamGetDeviceCompat(stream, &device);
   if (err != cudaSuccess) throwCudaStatus(caller, err);
   return device;
 }
@@ -1852,7 +1853,7 @@ int queryStreamDevice(cudaStream_t stream) {
   if (stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy) {
     return cudaGetDevice(&device) == cudaSuccess ? device : -1;
   }
-  if (const cudaError_t sgdErr = cudaStreamGetDevice(stream, &device); sgdErr != cudaSuccess) {
+  if (const cudaError_t sgdErr = sd::cudaStreamGetDeviceCompat(stream, &device); sgdErr != cudaSuccess) {
     DSP_DIAG(STREAM_SYNC, "queryStreamDevice: cudaStreamGetDevice failed err=%d (%s)",
              (int)sgdErr, cudaGetErrorString(sgdErr));
     cudaGetLastError();

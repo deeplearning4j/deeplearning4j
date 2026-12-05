@@ -82,6 +82,7 @@
 #include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>
 #include <memory/MemoryCounter.h>
+#include <helpers/cuda/CudaStreamCompat.h>
 #include <helpers/cuda/ThreadCudaHandleRetirement.h>
 #include <helpers/AttentionWorkspace.h>
 #include <ops/declarable/helpers/kv_scatter.h>
@@ -549,7 +550,7 @@ bool streamCapturing(cudaStream_t stream) {
 int streamDeviceOf(cudaStream_t stream, int current) {
   if (stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy) return current;
   int device = -1;
-  const cudaError_t devErr = cudaStreamGetDevice(stream, &device);
+  const cudaError_t devErr = sd::cudaStreamGetDeviceCompat(stream, &device);
   if (devErr != cudaSuccess) {
     DebugHelper::clearExpectedCudaError(devErr, "streamDeviceOf: cudaStreamGetDevice failed");
     return -1;

@@ -24,6 +24,7 @@
 #include <memory/cuda/CudaMemoryPool.h>
 #include <memory/cuda/DeviceAllocationFailureCounters.h>
 #include <memory/DspFaultCounters.h>
+#include <helpers/cuda/CudaStreamCompat.h>
 #include <helpers/cuda/ThreadCudaHandleRetirement.h>
 #include <memory/DeviceFailoverPolicy.h>
 #include <array/DataBuffer.h>
@@ -1168,7 +1169,7 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   // fall back to the per-thread stream only for a genuinely foreign stream.
   if (allocStream != cudaStreamPerThread) {
     int resolvedDev = -1;
-    const cudaError_t resolvedDevErr = cudaStreamGetDevice(allocStream, &resolvedDev);
+    const cudaError_t resolvedDevErr = sd::cudaStreamGetDeviceCompat(allocStream, &resolvedDev);
     if (resolvedDevErr != cudaSuccess) {
       DebugHelper::clearExpectedCudaError(resolvedDevErr, "allocate: cudaStreamGetDevice failed");
       resolvedDev = -1;
@@ -2023,7 +2024,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   // per-thread only for a genuinely foreign stream.
   if (freeStream != cudaStreamPerThread) {
     int resolvedDev = -1;
-    const cudaError_t freeResolvedDevErr = cudaStreamGetDevice(freeStream, &resolvedDev);
+    const cudaError_t freeResolvedDevErr = sd::cudaStreamGetDeviceCompat(freeStream, &resolvedDev);
     if (freeResolvedDevErr != cudaSuccess) {
       DebugHelper::clearExpectedCudaErrorNoexcept(freeResolvedDevErr,
           "CudaMemoryPool::free: cudaStreamGetDevice failed");

@@ -28,6 +28,7 @@
 #include <vector>
 #include <helpers/PointersManager.h>
 #include <helpers/StringUtils.h>
+#include <helpers/cuda/CudaStreamCompat.h>
 #include <helpers/logger.h>
 #include <memory/Workspace.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -65,7 +66,7 @@ SD_INLINE int uploadStreamDevice(cudaStream_t stream, const std::string& caller)
   if (err != cudaSuccess) throwCudaError(caller, "cudaGetDevice", err);
   if (stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy) return current;
   int device = -1;
-  err = cudaStreamGetDevice(stream, &device);
+  err = sd::cudaStreamGetDeviceCompat(stream, &device);
   if (err != cudaSuccess) throwCudaError(caller, "cudaStreamGetDevice", err);
   return device;
 }
