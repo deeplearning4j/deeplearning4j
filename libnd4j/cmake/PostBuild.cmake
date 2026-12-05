@@ -142,7 +142,11 @@ else()
 endif()
 
 if(DEFINED OPENBLAS_PATH)
-    string(REPLACE "@OPENBLAS_PATH@" "${OPENBLAS_PATH}" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
+    # Normalize Windows backslashes so config.h and JavaCPP-generated bindings
+    # never receive raw backslash sequences (e.g. \a, \o, \w) as escape characters.
+    string(REPLACE "\\" "/" _sd_openblas_path "${OPENBLAS_PATH}")
+    string(REPLACE "@OPENBLAS_PATH@" "${_sd_openblas_path}" CONFIG_H_CONTENT "${CONFIG_H_CONTENT}")
+    unset(_sd_openblas_path)
 else()
     # A backend without OpenBLAS (Vulkan) has no path. config.h.in #defines it, so the
     # #cmakedefine pattern never matched and the placeholder reached config.h and the bindings.

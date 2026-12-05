@@ -357,6 +357,10 @@ endfunction()
 
 
 function(setup_blas)
+    if(DEFINED OPENBLAS_PATH)
+        string(REPLACE "\\" "/" OPENBLAS_PATH "${OPENBLAS_PATH}")
+        set(OPENBLAS_PATH "${OPENBLAS_PATH}" PARENT_SCOPE)
+    endif()
     if(SD_CUDA)
         return()
     endif()
