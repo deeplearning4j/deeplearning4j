@@ -46,9 +46,9 @@ env:
 
 jobs:
   metal-smoke:
-    runs-on: macos-14   # Apple Silicon (M-series) — mandatory for Metal/MLX
+    runs-on: macos-15   # Apple Silicon (M-series) — mandatory for Metal/MLX
     timeout-minutes: 90
-    name: metal-smoke (macos-14 Apple Silicon)
+    name: metal-smoke (macos-15 Apple Silicon)
 
     steps:
       - uses: actions/checkout@v7

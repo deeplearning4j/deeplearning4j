@@ -92,28 +92,28 @@ jobs:
             classifier: macosx-arm64
             javacpp_platform: macosx-arm64
             javacpp_extension: ''
-            runner: macos-14
+            runner: macos-15
             os: macos
 
           - platform: macosx-arm64-compile
             classifier: macosx-arm64-compile
             javacpp_platform: macosx-arm64
             javacpp_extension: '-compile'
-            runner: macos-14
+            runner: macos-15
             os: macos
 
           - platform: macosx-arm64-mps
             classifier: macosx-arm64-mps
             javacpp_platform: macosx-arm64
             javacpp_extension: '-mps'
-            runner: macos-14
+            runner: macos-15
             os: macos
 
           - platform: macosx-arm64-mps-compile
             classifier: macosx-arm64-mps-compile
             javacpp_platform: macosx-arm64
             javacpp_extension: '-mps-compile'
-            runner: macos-14
+            runner: macos-15
             os: macos
 
     runs-on: ${{ github.event.inputs.runsOn || matrix.runner }}

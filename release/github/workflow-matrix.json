@@ -12,7 +12,7 @@
     "windows-x86_64-cuda-12-6": {"group": "host", "runner": "windows-2022"},
     "windows-x86_64-cuda-12-9": {"group": "host", "runner": "windows-2022"},
     "windows-x86_64-cuda-13-1": {"group": "host", "runner": "windows-2022"},
-    "macos-14-arm64-cpu": {"group": "host", "runner": "macos-14"},
+    "macos-14-arm64-cpu": {"group": "host", "runner": "macos-15"},
     "android-arm64": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04"},
     "android-arm64-vulkan": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04"},
     "android-x86_64": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04"},

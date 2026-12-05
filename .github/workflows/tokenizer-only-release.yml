@@ -45,7 +45,7 @@ jobs:
           - {classifier: linux-x86_64, runner: ubuntu-22.04, os: linux}
           - {classifier: linux-arm64, runner: ubuntu-24.04-arm, os: linux}
           - {classifier: windows-x86_64, runner: windows-2022, os: windows}
-          - {classifier: macosx-arm64, runner: macos-14, os: macosx}
+          - {classifier: macosx-arm64, runner: macos-15, os: macosx}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:

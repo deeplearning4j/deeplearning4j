@@ -112,7 +112,7 @@ jobs:
           case "$PLATFORM" in
             linux-x86_64)   RUNNER="ubuntu-22.04";     OS="linux"   ;;
             linux-arm64)    RUNNER="ubuntu-22.04-arm";  OS="linux"   ;;
-            macosx-arm64)   RUNNER="macos-14";          OS="macos"   ;;
+            macosx-arm64)   RUNNER="macos-15";          OS="macos"   ;;
             macosx-x86_64)  RUNNER="macos-13";          OS="macos"   ;;
             windows-x86_64) RUNNER="windows-2022";      OS="windows" ;;
             android-*)      RUNNER="ubuntu-22.04";      OS="linux"   ;;

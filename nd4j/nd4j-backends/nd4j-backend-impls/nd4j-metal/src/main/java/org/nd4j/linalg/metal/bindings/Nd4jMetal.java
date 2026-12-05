@@ -57,42 +57,44 @@ public static final String OPENBLAS_PATH = "/home/agibsonccc/.javacpp/cache/open
 
 // Type system configuration - populated by CMake TypeValidation system
 public static final int SD_SELECTIVE_TYPES = 0;
-public static final int HAS_BOOL = 1;
-public static final int HAS_FLOAT = 1;
-public static final int HAS_FLOAT32 = 1;
-public static final int HAS_DOUBLE = 1;
-public static final int HAS_FLOAT64 = 1;
-public static final int HAS_FLOAT16 = 1;
-public static final int HAS_HALF = 1;
-public static final int HAS_BFLOAT16 = 1;
 public static final int HAS_BFLOAT = 1;
+public static final int HAS_BFLOAT16 = 1;
+public static final int HAS_BOOL = 1;
+public static final int HAS_DOUBLE = 1;
+public static final int HAS_FLOAT = 1;
+public static final int HAS_FLOAT16 = 1;
+public static final int HAS_FLOAT32 = 1;
+public static final int HAS_FLOAT64 = 1;
 public static final int HAS_FLOAT8 = 1;
+public static final int HAS_HALF = 1;
 public static final int HAS_HALF2 = 1;
-public static final int HAS_INT8 = 1;
-public static final int HAS_INT8_T = 1;
+public static final int HAS_INT = 1;
 public static final int HAS_INT16 = 1;
 public static final int HAS_INT16_T = 1;
 public static final int HAS_INT32 = 1;
 public static final int HAS_INT32_T = 1;
-public static final int HAS_INT = 1;
 public static final int HAS_INT64 = 1;
 public static final int HAS_INT64_T = 1;
+public static final int HAS_INT8 = 1;
+public static final int HAS_INT8_T = 1;
 public static final int HAS_LONG = 1;
-public static final int HAS_UINT8 = 1;
-public static final int HAS_UINT8_T = 1;
+public static final int HAS_QINT16 = 1;
+public static final int HAS_QINT8 = 1;
+public static final int HAS_STD_STRING = 1;
+public static final int HAS_STD_U16STRING = 1;
+public static final int HAS_STD_U32STRING = 1;
 public static final int HAS_UINT16 = 1;
 public static final int HAS_UINT16_T = 1;
 public static final int HAS_UINT32 = 1;
 public static final int HAS_UINT32_T = 1;
 public static final int HAS_UINT64 = 1;
 public static final int HAS_UINT64_T = 1;
+public static final int HAS_UINT8 = 1;
+public static final int HAS_UINT8_T = 1;
 public static final int HAS_UNSIGNEDLONG = 1;
-public static final int HAS_UTF8 = 1;
-public static final int HAS_STD_STRING = 1;
 public static final int HAS_UTF16 = 1;
-public static final int HAS_STD_U16STRING = 1;
 public static final int HAS_UTF32 = 1;
-public static final int HAS_STD_U32STRING = 1;
+public static final int HAS_UTF8 = 1;
 
 
 // #endif
@@ -179,10 +181,13 @@ public static final int
 // #define LIBND4J_CORE_CONFIG_H
 
 // #include <array/DataType.h>
+// #include <execution/Engine.h>
 // #include <system/common.h>
 
 // #include <atomic>
+// #include <mutex>
 // #include <string>
+// #include <vector>
 
 /**
  * Core runtime configuration: verbose/debug mode, threading, memory limits,
@@ -228,6 +233,93 @@ public static final int
   public native void setUseMPS(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseAccelerate();
   public native void setUseAccelerate(@Cast("bool") boolean v);
+
+  // --- Per-helper-engine runtime selection (ADR-0163) ---
+  // Keyed by the same samediff::Engine identity every PlatformHelper carries
+  // (hand-written PLATFORM_IMPL/PLATFORM_CHECK, or a vendor's DelegatedOp
+  // table bridged into the ordinary OpRegistrator registry by
+  // DerivedDelegationHelper), not by op name. This is the single admission
+  // gate every eager dispatch path consults before invoking a helper
+  // (KernelDispatchHelper::helperEngineEnabled, which
+  // DeclarableOp::execute -> KernelDispatchHelper::dispatchWithAutoTune and
+  // every legacy-family/MultiPlatformDispatcher caller already route
+  // through). _allowHelpers above remains the coarser global gate; both must
+  // allow a given engine for its helper to run.
+  //
+  // Disabling an engine here means every op that would have used a helper on
+  // that engine instead runs its own native implementation -- that native
+  // body IS the op's own implementation, not a fallback.
+  
+  
+  // Comma-separated canonical engine names currently disabled (diagnostics,
+  // Java-side introspection). Empty string when nothing is disabled.
+  public native @StdString BytePointer disabledHelperEngines();
+  // Replaces the entire disabled-engine set from a comma-separated list of
+  // engine/vendor names (see execution/EngineNames.h for accepted spellings).
+  // An empty or whitespace-only string clears every disable. Throws,
+  // enumerating every helper engine actually compiled into this artifact,
+  // when any name does not resolve to one of them -- never silently ignored.
+  public native void setDisabledHelperEngines(@StdString BytePointer commaSeparatedNames);
+  public native void setDisabledHelperEngines(@StdString String commaSeparatedNames);
+
+  // Runtime override of the build-time SD_HELPER_PRIORITY engine order
+  // (KernelDispatchHelper::helperEngines). Named engines take priority in the
+  // order given; every other engine this artifact admits keeps its original
+  // relative order, appended after. Empty means "no override" (pure
+  // build-time default order).
+  public native @Cast("bool") boolean hasHelperEnginePriority();
+  
+  public native @StdString BytePointer helperEnginePriority();
+  // Throws under the same compiled-in-helper validation as
+  // setDisabledHelperEngines. An empty string is equivalent to
+  // clearHelperEnginePriority().
+  public native void setHelperEnginePriority(@StdString BytePointer commaSeparatedNames);
+  public native void setHelperEnginePriority(@StdString String commaSeparatedNames);
+  public native void clearHelperEnginePriority();
+
+  // Comma-separated canonical names of every helper engine actually compiled
+  // into this artifact (this artifact's own native engine, plus every vendor
+  // library HAVE_* compiled in) -- the same list setDisabledHelperEngines /
+  // setHelperEnginePriority validate against and report on rejection.
+  public native @StdString BytePointer compiledInHelperEngines();
+
+  // --- Per-op routing policy (ADR-0167) ---
+  // Extends ADR-0163 above with per-(op, dtype, device) exclusivity instead
+  // of a per-engine/per-backend global switch. State lives in
+  // sd::config::RoutingPolicy (system/config/RoutingPolicy.h, a separate leaf
+  // header/singleton, never a CoreConfig member) so this header needs no new
+  // include; every method below is a one-line forward. Grammar, validation
+  // and fail-closed semantics are documented on RoutingPolicy::setText().
+  public native @StdString BytePointer opHelperPriority();
+  public native void setOpHelperPriority(@StdString BytePointer rules);
+  public native void setOpHelperPriority(@StdString String rules);
+  public native void clearOpHelperPriority();
+
+  public native @StdString BytePointer dspOpBackendPriority();
+  public native void setDspOpBackendPriority(@StdString BytePointer rules);
+  public native void setDspOpBackendPriority(@StdString String rules);
+  public native void clearDspOpBackendPriority();
+
+  // Comma-separated GraphBackend::name() of every DSP graph backend compiled into this artifact
+  // (e.g. "OpenVINO,OneDNN Graph,Triton CPU") -- the exact set nd4j.dsp.opBackendPriority rules are
+  // validated against at set time and reported against on rejection. "Compiled in" is not
+  // "available for a plan": a rule naming a compiled-in backend the plan's execution mode does not
+  // resolve fails closed at plan admission, naming that reason.
+  public native @StdString BytePointer compiledInGraphBackends();
+
+  public native @StdString BytePointer dspOpLaneRoute();
+  public native void setDspOpLaneRoute(@StdString BytePointer rules);
+  public native void setDspOpLaneRoute(@StdString String rules);
+  public native void clearDspOpLaneRoute();
+
+  // --- KernelSpec emission-probe cache (EmissionProbe.h) ---
+  // How many admission-probe verdicts (row, lane, device, dtypes, ranks, args) the process keeps in its LRU. The
+  // default is EmissionProbe.h's kMaxProbeCacheEntries. 0 keeps none: every admission re-runs the lane's dry-run
+  // emission, which is how a test forces a probe miss between two stages of one dispatch. A lower value trims the
+  // cache at its next store. Never negative.
+  public static native int defaultKernelSpecProbeCacheCapacity();
+  public native int kernelSpecProbeCacheCapacity();
+  public native void setKernelSpecProbeCacheCapacity(int _capacity);
 
   // --- Threading ---
   public native int maxThreads();
@@ -606,11 +698,6 @@ public static final int
   // --- Compilation scope ---
   public native @Cast("bool") boolean compileAll();
   public native void setCompileAll(@Cast("bool") boolean v);
-  public native @StdString BytePointer excludeOps();
-  public native void setExcludeOps(@StdString BytePointer v);
-  public native void setExcludeOps(@StdString String v);
-  public native @Cast("bool") boolean isExcludedOp(@StdString BytePointer opName);
-  public native @Cast("bool") boolean isExcludedOp(@StdString String opName);
   public native @StdString BytePointer includeTypes();
   public native void setIncludeTypes(@StdString BytePointer v);
   public native void setIncludeTypes(@StdString String v);
@@ -699,7 +786,7 @@ public static final int
 
 /**
  * DSP (DynamicShapePlan) configuration: batch-zero, batched GEMM,
- * cast elimination, matmul segmentation, FP16 compute, cuBLAS settings,
+ * cast elimination, frozen-constant folding, matmul segmentation, FP16 compute, cuBLAS settings,
  * symbolic shapes, frozen-shape transitions, capture pool, and OOM retry.
  */
 @Namespace("sd::config") @NoOffset public static class DspConfig extends Pointer {
@@ -738,20 +825,27 @@ public static final int
   // --- Optimization flags ---
   public native @Cast("bool") boolean castElimination();
   public native void setCastElimination(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean frozenConstantFolding();
+  public native void setFrozenConstantFolding(@Cast("bool") boolean v);
   public native @Cast("bool") boolean matmulSegmentation();
   public native void setMatmulSegmentation(@Cast("bool") boolean v);
+  // fp16Compute and cublasTf32Enabled are numerics permissions that admission reads live
+  // (RowDispatch.cpp contractReadingPermitted); a change is reported to the ADR-0168 DispatchEpoch.
   public native @Cast("bool") boolean fp16Compute();
   public native void setFp16Compute(@Cast("bool") boolean v);
   public native @Cast("bool") boolean cublasTf32Enabled();
   public native void setCublasTf32Enabled(@Cast("bool") boolean v);
+  // mlxTf32Enabled is read when the MLX lane first obtains a stream, and MLX keeps the value it was given for the rest of
+  // the process: the lane refuses a change made after that point instead of running with a value MLX no longer reads.
+  // It decides no admission, so it is not a DispatchEpoch input.
+  public native @Cast("bool") boolean mlxTf32Enabled();
+  public native void setMlxTf32Enabled(@Cast("bool") boolean v);
   public native @Cast("bool") boolean cublasCaptureWorkspace();
   public native void setCublasCaptureWorkspace(@Cast("bool") boolean v);
   public native @Cast("bool") boolean castSinkMatmul();
   public native void setCastSinkMatmul(@Cast("bool") boolean v);
   public native @Cast("bool") boolean gapTensorCores();
   public native void setGapTensorCores(@Cast("bool") boolean v);
-  public native @Cast("bool") boolean cublasLtGapEnabled();
-  public native void setCublasLtGapEnabled(@Cast("bool") boolean v);
 
   // --- Gap capture tuning ---
   public native int maxCapturableGapSlots();
@@ -785,6 +879,8 @@ public static final int
   public native void setCapturePoolEnabled(@Cast("bool") boolean v);
   public native long capturePoolMaxBytes();
   public native void setCapturePoolMaxBytes(long v);
+  public native long kernelArtifactCacheMaxBytes();
+  public native void setKernelArtifactCacheMaxBytes(long v);
   public native int captureHostWorkspaceMb();
   public native void setCaptureHostWorkspaceMb(int mb);
   public native int captureWorkspaceMb();
@@ -1119,6 +1215,191 @@ public static final int
 // #endif  // LIBND4J_PRINT_CONFIG_H
 
 
+// Parsed from system/config/PjrtConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_PJRT_CONFIG_H
+// #define LIBND4J_PJRT_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <mutex>
+// #include <string>
+
+/**
+ * PJRT plugin selection for the StableHLO (TPU) artifact (ADR 0072, "PJRT CPU oracle").
+ *
+ * The TPU artifact never links a PJRT plugin: PjrtClientManager dlopens one at runtime and the plugin's
+ * client is the execution target. Two targets exist:
+ *
+ *   - the TPU target (no option set): the plugin is discovered from PJRT_PLUGIN_LIBRARY_PATH,
+ *     TPU_LIBRARY_PATH, ... and libtpu.so, and the client must report a TPU platform;
+ *   - the PJRT CPU oracle target (cpuPlugin() non-empty): exactly that plugin is loaded -- no other
+ *     plugin is probed, nothing falls back to libtpu -- and its client must report the "cpu" platform.
+ *     The same lowered StableHLO module is compiled and executed by the CPU client, with the TPU
+ *     capability profile (kernelspec::applyStableHloCapabilities) deciding admission exactly as on a
+ *     TPU. The oracle is an execution target of the one StableHLO lane, never a lane of its own.
+ *
+ * This class stays free of PJRT API dependencies: it holds the path only. Resolution, loading and the
+ * honest availability verdict belong to graph::PjrtClientManager, which reads the value once, when it
+ * first initializes. Set the option before the first call that touches the device (Java applies
+ * nd4j.environment.pjrtCpuPlugin at TPU backend init, before native device initialization).
+ */
+@Namespace("sd::config") @NoOffset public static class PjrtConfig extends Pointer {
+    static { Loader.load(); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public PjrtConfig(Pointer p) { super(p); }
+    /** Native array allocator. Access with {@link Pointer#position(long)}. */
+    public PjrtConfig(long size) { super((Pointer)null); allocateArray(size); }
+    private native void allocateArray(long size);
+    @Override public PjrtConfig position(long position) {
+        return (PjrtConfig)super.position(position);
+    }
+    @Override public PjrtConfig getPointer(long i) {
+        return new PjrtConfig((Pointer)this).offsetAddress(i);
+    }
+
+  public PjrtConfig() { super((Pointer)null); allocate(); }
+  private native void allocate();
+
+  /** The configured PJRT CPU plugin path; empty when the oracle target is not selected. */
+  public native @StdString BytePointer cpuPlugin();
+
+  /**
+   * Select (non-empty) or deselect (empty) the PJRT CPU oracle target. Surrounding ASCII whitespace
+   * is dropped, so a path captured from a shell command line selects the file, not a name that
+   * does not exist.
+   */
+  public native void setCpuPlugin(@StdString BytePointer path);
+  public native void setCpuPlugin(@StdString String path);
+
+  /**
+   * Initialize from the ND4J_PJRT_CPU_PLUGIN environment variable. An unset or empty variable leaves
+   * the value as it is, so a value applied programmatically before this runs is kept.
+   */
+  public native void initFromEnvironment();
+
+  /**
+   * Which PJRT target this process is on, or why it has none: the verdict PjrtClientManager reached on its
+   * last initialization attempt, in the words PjrtClientManager::describeTarget uses ("PJRT CPU oracle
+   * (plugin '...', platform 'cpu', 1 device(s), TPU capability profile)", "TPU (platform 'tpu', 4
+   * device(s))", or the loader / PJRT diagnostic that made the target unavailable). Empty until the PJRT
+   * runtime has been initialized once. Observability for Java diagnostics and tests, like the Vulkan cache
+   * counters: the manager is the only writer, so a consumer reads exactly what the availability
+   * predicates decided.
+   */
+  public native @StdString BytePointer targetStatus();
+  public native void setTargetStatus(@StdString BytePointer status);
+  public native void setTargetStatus(@StdString String status);
+}
+
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_PJRT_CONFIG_H
+
+
+// Parsed from system/config/DeviceProfileConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_DEVICE_PROFILE_CONFIG_H
+// #define LIBND4J_DEVICE_PROFILE_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <string>
+
+/**
+ * The device-profile override (ADR-0189, graph/kernelspec/DeviceProfileOverride.h): the capabilities removed from
+ * the device every lane sees, so a lane that legalizes a device limit in its lowering (the soft binary64, the
+ * 64-bit word pairs, the packed 8- and 16-bit storage, the FP8 widen / narrow) runs that legalization on a device
+ * that has the capability natively and the result is compared with native on the same machine.
+ *
+ * This class holds NO state: the override is one process-wide value owned by graph/kernelspec, because the registry
+ * every lane reads its device from lives there. The class is the Environment-facing surface (env.deviceProfile()),
+ * so C++ and Java callers reach it the way they reach every other option, and the environment variable
+ * ND4J_DEVICE_PROFILE_OVERRIDE is read the way every other one is.
+ *
+ * Spec grammar ("vulkan=-FP64,-INT64;levelzero=-FP64", "*=-FP8", "vulkan=vulkan:mali"), validation and what each
+ * removal does to a profile: DeviceProfileOverride.h. An override can only REMOVE capabilities; one that would add a
+ * capability a device lacks, an unknown engine, capability or profile name, or a malformed spec is rejected with an
+ * exception and the previous override stays in force.
+ */
+@Namespace("sd::config") public static class DeviceProfileConfig extends Pointer {
+    static { Loader.load(); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public DeviceProfileConfig(Pointer p) { super(p); }
+    /** Native array allocator. Access with {@link Pointer#position(long)}. */
+    public DeviceProfileConfig(long size) { super((Pointer)null); allocateArray(size); }
+    private native void allocateArray(long size);
+    @Override public DeviceProfileConfig position(long position) {
+        return (DeviceProfileConfig)super.position(position);
+    }
+    @Override public DeviceProfileConfig getPointer(long i) {
+        return new DeviceProfileConfig((Pointer)this).offsetAddress(i);
+    }
+
+  public DeviceProfileConfig() { super((Pointer)null); allocate(); }
+  private native void allocate();
+
+  /** The override in force as normalized text (engines sorted, items in capability order); empty when none. */
+  public native @StdString BytePointer overrideSpec();
+
+  /**
+   * Replaces the override with {@code spec} (empty removes it) and returns the PREVIOUS normalized spec, what a caller
+   * passes back to restore it. Throws when the spec is rejected; the previous override then stays in force.
+   */
+  public native @StdString BytePointer setOverrideSpec(@StdString BytePointer spec);
+  public native @StdString String setOverrideSpec(@StdString String spec);
+
+  /**
+   * Applies the ND4J_DEVICE_PROFILE_OVERRIDE environment variable, and always reports the (possibly empty) value so
+   * the dispatch epoch starts from "no override" rather than "never reported". Throws on a rejected value: a process
+   * whose environment names an override that cannot hold must not run as if it had been applied. Only capability
+   * removals can be checked this early (no backend has registered a device yet); a canonical profile or a '+CAP'
+   * assertion is rejected here with that reason, and is set from the API after the backend initialized.
+   */
+  public native void initFromEnvironment();
+}
+
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_DEVICE_PROFILE_CONFIG_H
+
+
 // Parsed from system/Environment.h
 
 /* ******************************************************************************
@@ -1160,6 +1441,8 @@ public static final int
 // #include <system/config/LifecycleConfig.h>
 // #include <system/config/MemoryConfig.h>
 // #include <system/config/PrintConfig.h>
+// #include <system/config/PjrtConfig.h>
+// #include <system/config/DeviceProfileConfig.h>
 
 // #include <config.h>
 
@@ -1174,6 +1457,8 @@ public static final int
  *   - memory()    : memory pool thresholds, failover headroom
  *   - lifecycle() : NDArray/DataBuffer lifecycle tracking
  *   - print()     : NDArray print options (NumPy-style)
+ *   - pjrt()      : PJRT plugin selection (TPU artifact: the PJRT CPU oracle plugin path)
+ *   - deviceProfile() : the device-profile override (capabilities removed from the device every lane sees, ADR-0189)
  *
  * New code should use subsystem accessors: env.triton().buildThreads()
  * Legacy flat accessors (env.tritonBuildThreads()) are preserved for backward
@@ -1198,6 +1483,8 @@ public static final int
   public native @ByRef MemoryConfig memory();
   public native @ByRef LifecycleConfig lifecycle();
   public native @ByRef PrintConfig print();
+  public native @ByRef PjrtConfig pjrt();
+  public native @ByRef DeviceProfileConfig deviceProfile();
 
   // ===== Legacy forwarding methods (backward compat — all delegate to subsystems) =====
   // These exist so that all 93+ files that call env.isVerbose(), env.tritonBuildThreads(),
@@ -1258,12 +1545,24 @@ public static final int
   public native @Cast("int64_t") long maxDeviceMemory();
   public native int cpuSoftLimitPercent();
   public native void setCpuSoftLimitPercent(int v);
+  public native int kernelSpecProbeCacheCapacity();
+  public native void setKernelSpecProbeCacheCapacity(int v);
   public native @Cast("bool") boolean isUseONEDNN();
   public native void setUseONEDNN(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseAccelerate();
   public native void setUseAccelerate(@Cast("bool") boolean v);
+  // --- Per-helper-engine runtime selection (ADR-0163); see CoreConfig for the
+  // full contract. Comma-separated names use execution/EngineNames.h spellings. ---
+  public native @StdString BytePointer disabledHelperEngines();
+  public native void setDisabledHelperEngines(@StdString BytePointer v);
+  public native void setDisabledHelperEngines(@StdString String v);
+  public native @StdString BytePointer helperEnginePriority();
+  public native void setHelperEnginePriority(@StdString BytePointer v);
+  public native void setHelperEnginePriority(@StdString String v);
+  public native void clearHelperEnginePriority();
+  public native @StdString BytePointer compiledInHelperEngines();
   public native @Cast("sd::DataType") int defaultFloatDataType();
   public native void setDefaultFloatDataType(@Cast("sd::DataType") int dtype);
   public native @Cast("bool") boolean precisionBoostAllowed();
@@ -1438,11 +1737,6 @@ public static final int
   public native void setTritonGraphDotVerbose(@Cast("bool") boolean v);
   public native @Cast("bool") boolean tritonCompileAll();
   public native void setTritonCompileAll(@Cast("bool") boolean v);
-  public native @StdString BytePointer tritonExcludeOps();
-  public native void setTritonExcludeOps(@StdString BytePointer v);
-  public native void setTritonExcludeOps(@StdString String v);
-  public native @Cast("bool") boolean isTritonExcludedOp(@StdString BytePointer opName);
-  public native @Cast("bool") boolean isTritonExcludedOp(@StdString String opName);
   public native @StdString BytePointer tritonIncludeTypes();
   public native void setTritonIncludeTypes(@StdString BytePointer v);
   public native void setTritonIncludeTypes(@StdString String v);
@@ -1500,6 +1794,8 @@ public static final int
   public native void setDspTrimInterval(int v);
   public native @Cast("bool") boolean dspCastElimination();
   public native void setDspCastElimination(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean dspFrozenConstantFolding();
+  public native void setDspFrozenConstantFolding(@Cast("bool") boolean v);
   public native @Cast("bool") boolean dspMatmulSegmentation();
   public native void setDspMatmulSegmentation(@Cast("bool") boolean v);
   public native @Cast("bool") boolean dspFp16Compute();
@@ -1530,6 +1826,8 @@ public static final int
   public native void setDspCapturePoolEnabled(@Cast("bool") boolean v);
   public native long dspCapturePoolMaxBytes();
   public native void setDspCapturePoolMaxBytes(long v);
+  public native long dspKernelArtifactCacheMaxBytes();
+  public native void setDspKernelArtifactCacheMaxBytes(long v);
   public native int dspCaptureOomMaxRetries();
   public native void setDspCaptureOomMaxRetries(int v);
   public native int dspCaptureOomRetryInterval();
@@ -1737,7 +2035,13 @@ public static final int
   public DataBuffer() { super((Pointer)null); allocate(); }
   private native void allocate();
 
-  public native @ByRef @Name("operator =") DataBuffer put(@Const @ByRef DataBuffer other);
+  // Assignment is deleted. Assigning into a live DataBuffer released its storage through
+  // deleteBuffers(), which leaves `closed` set, so the storage installed afterwards was never
+  // freed; assigning into a constant buffer skipped that release and copied the source's length
+  // into the old, possibly shorter allocation. Nothing assigns DataBuffers: they are held and
+  // moved by pointer. Construct a new buffer (copy/move constructor) instead.
+  
+  
 
   public native @Cast("sd::DataType") int getDataType();
   public native void setDataType(@Cast("sd::DataType") int dataType);
@@ -2897,6 +3201,17 @@ public native @Cast("sd::LongType") long getOpTraitMask(@Cast("char*") BytePoint
 public native @Cast("bool") boolean opShapeDependsOnInputValues(@Cast("char*") String opName, int numInputs, int numIArgs);
 public native @Cast("bool") boolean opShapeDependsOnInputValues(@Cast("char*") BytePointer opName, int numInputs, int numIArgs);
 
+/**
+ * Whether input {@code inputIndex} of this invocation is a shape-value control input whose
+ * values shape caches key on (OpDescriptor::isShapeValueControlInput, the predicate
+ * DSP plans use). Bit i of {@code bArgMask} is B-argument i (numBArgs <= 64); {@code dtype}
+ * is the sd::DataType value; an unknown op gets the small-integral answer.
+ */
+public native @Cast("bool") boolean opInputIsShapeValueControl(@Cast("char*") String opName, int inputIndex, int numInputs, int numIArgs,
+                                              @Cast("sd::LongType") long bArgMask, int numBArgs, int dtype, @Cast("sd::LongType") long length);
+public native @Cast("bool") boolean opInputIsShapeValueControl(@Cast("char*") BytePointer opName, int inputIndex, int numInputs, int numIArgs,
+                                              @Cast("sd::LongType") long bArgMask, int numBArgs, int dtype, @Cast("sd::LongType") long length);
+
 public native org.nd4j.nativeblas.OpaqueRandomGenerator createRandomGenerator(@Cast("sd::LongType") long rootSeed, @Cast("sd::LongType") long nodeSeed);
 
 public native org.nd4j.nativeblas.OpaqueContext createGraphContext(int nodeId);
@@ -3004,6 +3319,18 @@ public native void inspectArray(@Cast("sd::Pointer*") PointerPointer extraPointe
                                 @Cast("sd::LongType*") LongBuffer specialShapeInfo, @Cast("sd::Pointer") Pointer debugInfo);
 public native void inspectArray(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::Pointer") Pointer buffer, @Cast("sd::LongType*") long[] shapeInfo, @Cast("sd::Pointer") Pointer specialBuffer,
                                 @Cast("sd::LongType*") long[] specialShapeInfo, @Cast("sd::Pointer") Pointer debugInfo);
+
+/**
+ * ArrayOptions flag self-check: pure bit arithmetic over host shape words, no registry and no device. On a plain
+ * [3, 4] FLOAT32 shape, every flag ArrayOptions.hXX's ARRAY_ALL_FLAGS lists is set, read, unset and read again, with
+ * the raw 64-bit extra word checked beside each reader (one "ARRAY_OPTIONS_FLAG <name> bit=<n> ok|FAIL <why>" line
+ * each); hasCopyOffset/toggleCopyOffset run for inputs 0..10 ("ARRAY_OPTIONS_COPY_OFFSET input=<i> bit=<n> ...");
+ * the plain shape must read neither padded nor elided, and flagAsPaddedBuffer must set ARRAY_HAS_PADDED_BUFFER
+ * ("ARRAY_OPTIONS_PLAIN ..." / "ARRAY_OPTIONS_PADDED ..."). Ends with "ARRAY_OPTIONS_SELF_CHECK passed=<n> failed=<n>";
+ * a throw is one "ARRAY_OPTIONS_SELF_CHECK_ERROR <what>" line before it. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+public native @Cast("char*") String arrayOptionsFlagSelfCheckReport();
 
 
 
@@ -3295,6 +3622,16 @@ public native void munmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers
 public native @Cast("sd::LongType*") LongPointer mmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") String fileName, @Cast("sd::LongType") long length);
 public native @Cast("sd::LongType*") LongBuffer mmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") BytePointer fileName, @Cast("sd::LongType") long length);
 public native @Cast("sd::Status") int execCustomOp2(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash, org.nd4j.nativeblas.OpaqueContext opContext);
+/**
+ * Runs the legacy op (legacyOpType, opNum) on opContext through DeclarableOp::execute, with the same
+ * execution body execCustomOp2 runs (ADR-0203 §7). legacyOpType is a LEGACY_* family code
+ * (graph/LegacyOpTypeCodes.h); the op is the plan's legacy wrapper for the tuple (graph::newLegacySlotOp).
+ * opContext carries the plan's legacy-slot argument layout: inputs, output, iArgs (dimensions), tArgs (the
+ * op's extra arguments as exact doubles) and bArgs. rng is the caller's generator for a random op, bound
+ * only when the wrapper consumes random state; it may be null otherwise.
+ */
+public native @Cast("sd::Status") int execLegacyOp(@Cast("sd::Pointer*") PointerPointer extraPointers, int legacyOpType, int opNum,
+                                      org.nd4j.nativeblas.OpaqueContext opContext, org.nd4j.nativeblas.OpaqueRandomGenerator rng);
 public native @Cast("sd::LongType") long getVariablesSetSize(org.nd4j.nativeblas.OpaqueVariablesSet set);
 public native @Cast("sd::Status") int getVariablesSetStatus(org.nd4j.nativeblas.OpaqueVariablesSet set);
 public native @Cast("const sd::LongType*") LongPointer getVariableShape(org.nd4j.nativeblas.OpaqueVariable variable);
@@ -3590,6 +3927,15 @@ public native @Cast("char*") String dtmCopyArray(@ByVal org.nd4j.nativeblas.Opaq
  *  20 DeviceManager::initialize(): [0]
  *  21 disableP2P(device, otherDevice): [1] the runtime error it left, as for 14
  *  22 getP2PBandwidth(device, otherDevice): [0], the GB/s the last benchmarkBandwidth of that pair recorded
+ *  23 poolCaptureHold (CUDA only; test hook): idOrBytes is the action (0 to 11), {@code device} the device. 0 begins an own
+ *     hold: a private stream gets a pool free, then a plain ThreadLocal capture of it is opened and left open on this
+ *     thread. 1 ends it: [0] 1 when the capture survived, [1] the cudaStreamEndCapture code, [2] and [3] the pool bytes
+ *     in use before the hold and after the owner's reclaim, [5] the claim depth the release left. 2 abandons an open
+ *     hold. 3 publishes a private stream that carries a pool free; 4 claims it and opens a capture of it ([1] 1 when
+ *     the gate was blocking); 5 reports [1] published stream tracked, [2] claimed streams, [3] pool host syncs in
+ *     flight, [4] claimed-stream skips, [5] capture-query skips, [6] gate blocking, [7] pool bytes in use, [8] refused
+ *     re-entrant claims; 6 destroys it; 7 holds it at a host function until 8 opens it; 9 holds this thread's
+ *     launch stream on {@code device} at a host function until 10 opens it; 11 reports [0] 1 while that gate is blocking
  */
 public native @Cast("char*") String dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
                                      DoublePointer result);
@@ -3948,6 +4294,36 @@ public native @Cast("bool") boolean isOpExecutionLoggingEnabled();
  * @return C-string containing the log file path (caller must NOT free this)
  */
 public native @Cast("char*") String getOpExecutionLogPath();
+
+/**
+ * The Vulkan SPIR-V disk-cache ABI version string (every cache .meta's
+ * "cacheAbi" field, graph/vulkan/VulkanSpirvDiskCache.h's abiVersion()).
+ * Read-only native identity, not a settable configuration option: Java-side
+ * contract tests (SdxVulkanCacheAbiContractTest) assert against THIS accessor
+ * instead of regex-scraping the literal out of VulkanSpirvDiskCache.cpp's
+ * source text.
+ *
+ * @return the ABI string on a Vulkan-enabled build; an empty string on a
+ *         backend with no Vulkan SPIR-V disk cache (CPU, CUDA, ...).
+ */
+public native @Cast("char*") String vulkanSpirvDiskCacheAbi();
+
+/**
+ * Size report of every persistent native disk cache this artifact owns
+ * (graph/DiskCacheInventory.h): per tier its directories, entries, bytes and
+ * stale bytes, stale bytes by reason, and the {@code topOps} largest ops (all when
+ * negative). Tab-separated DISK_CACHE_TIER / DISK_CACHE_STALE / DISK_CACHE_OP
+ * lines. The returned string is valid until the calling thread's next call.
+ */
+public native @Cast("char*") String nativeDiskCacheReport(int topOps);
+
+/**
+ * Purge native disk-cache entries: {@code tier} is a tier name or "all", {@code scope} is
+ * "all", "stale" or "op" (entries recording exactly {@code opName}). Returns the
+ * bytes removed, or -1 for an unknown tier/scope or an "op" scope without op.
+ */
+public native @Cast("sd::LongType") long purgeNativeDiskCache(@Cast("char*") String tier, @Cast("char*") String scope, @Cast("char*") String opName);
+public native @Cast("sd::LongType") long purgeNativeDiskCache(@Cast("char*") BytePointer tier, @Cast("char*") BytePointer scope, @Cast("char*") BytePointer opName);
 
 /**
  * Get the current operation execution log contents as a string.
@@ -4896,6 +5272,42 @@ public native int executeDynamicShapePlan(
 @Override public native int executeSteadyStatePlan(@Cast("sd::Pointer") Pointer planHandle, org.nd4j.nativeblas.OpaqueContext opContext, @Cast("sd::Pointer") Pointer stream);
 
 /**
+ * Bind the current Java invocation's custom-op integer arguments to a compiled
+ * native plan's checkout state, between invocations only. This is the single
+ * generic producer for live-argument updates across all backends (CPU, CUDA,
+ * Vulkan) — every backend's NativeOps_dsp implementation forwards directly to
+ * NativeDynamicShapePlan::updateRuntimeIArgs with no backend-specific logic.
+ *
+ * The packet is an atomic, CSR-style batch: slotIndices holds {@code count} strictly
+ * increasing native slot ordinals; offsets holds {@code count + 1} entries delimiting
+ * each slot's run of values inside {@code values} (offsets[0] == 0, offsets[count]
+ * == valueCount). ALL changed slots are validated — including that the source
+ * class / immutable argument schema is unchanged — before any slot or Context
+ * is mutated; a single invalid slot rejects the whole packet with no partial
+ * commit. {@code invocation} supplies current external metadata only; it is never
+ * retained past the call.
+ *
+ * @param planHandle   Handle from compileDynamicShapePlan()
+ * @param invocation   The current invocation's OpaqueContext (fast-path inputs
+ *                     used for shape metadata only)
+ * @param count        Number of slots being updated
+ * @param slotIndices  {@code count} sorted native slot ordinals
+ * @param offsets      {@code count + 1} CSR offsets into {@code values}
+ * @param valueCount   Total number of IArg values across all updated slots
+ * @param values       {@code valueCount} live IArg values, concatenated per slot
+ * @return 0 on success, non-zero with lastError set on failure
+ */
+public native int updatePlanRuntimeIArgs(@Cast("sd::Pointer") Pointer planHandle, org.nd4j.nativeblas.OpaqueContext invocation, int count,
+                                         @Const IntPointer slotIndices, @Const IntPointer offsets, int valueCount,
+                                         @Cast("const sd::LongType*") LongPointer values);
+public native int updatePlanRuntimeIArgs(@Cast("sd::Pointer") Pointer planHandle, org.nd4j.nativeblas.OpaqueContext invocation, int count,
+                                         @Const IntBuffer slotIndices, @Const IntBuffer offsets, int valueCount,
+                                         @Cast("const sd::LongType*") LongBuffer values);
+public native int updatePlanRuntimeIArgs(@Cast("sd::Pointer") Pointer planHandle, org.nd4j.nativeblas.OpaqueContext invocation, int count,
+                                         @Const int[] slotIndices, @Const int[] offsets, int valueCount,
+                                         @Cast("const sd::LongType*") long[] values);
+
+/**
  * Free a compiled native plan.
  *
  * @param planHandle  Handle from compileDynamicShapePlan()
@@ -4913,7 +5325,8 @@ public native @Cast("sd::Pointer") Pointer createNativePlanCache();
  * While a borrower (an executor or execution binding) still holds a lease the cache is kept:
  * its unleased plans are deleted and the leased ones once their last lease is released.
  *
- * @return 1 when the cache was destroyed (or the handle was null), 0 when a lease kept it
+ * @return 1 when the cache was destroyed (or the handle was null), 0 when a lease kept it,
+ *         -1 when the teardown failed: the cache is kept and the error context says why
  */
 public native int freeNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
 
@@ -4952,6 +5365,18 @@ public native @Cast("sd::LongType") long getDirectAllocationFailureCount(int dev
  * all devices.
  */
 public native @Cast("sd::LongType") long getCublasWorkspaceAllocationFailureCount(int deviceId);
+
+/**
+ * Process-lifetime count of DSP faults of {@code kind} (0 = plan teardown, 1 = seal window, 2 = capture claim; see memory/DspFaultCounters.h). A fault is an
+ * invariant violation the DSP failed closed on. Always on: independent of DSP diagnostics and of any later successful execute. A negative kind sums all.
+ * Backends without a producer return 0.
+ */
+public native @Cast("sd::LongType") long getDspFaultCount(int kind);
+
+/**
+ * Reason literal of the most recent fault of {@code kind} (never null; empty when none or the kind is out of range). Static storage: valid for the process lifetime.
+ */
+public native @Cast("char*") String getDspLastFaultReason(int kind);
 
 /**
  * Get-or-build a NativeDynamicShapePlan keyed by (outputSet, placeholder shape-info, mode).
@@ -5402,6 +5827,17 @@ public native void setPlanRuntimeArtifactDirectory(@Cast("sd::Pointer") Pointer 
                                                    @Cast("char*") BytePointer directory);
 
 /**
+ * Offline bundle generation: publish every backend artifact the plan builds or
+ * loads into {@code directory}, in the layout setPlanRuntimeArtifactDirectory reads
+ * back. Null or empty exports nothing. The path is copied by the plan. Set it
+ * before the plan's first execute, like the other policy setters.
+ */
+public native void setPlanArtifactOutputDirectory(@Cast("sd::Pointer") Pointer planHandle,
+                                                  @Cast("char*") String directory);
+public native void setPlanArtifactOutputDirectory(@Cast("sd::Pointer") Pointer planHandle,
+                                                  @Cast("char*") BytePointer directory);
+
+/**
  * Set the graph execution mode for DSP execution.
  * Controls which backend is used for segment execution.
  * @param planHandle  Handle from compileDynamicShapePlan()
@@ -5419,6 +5855,15 @@ public native void setPlanGraphExecutionMode(@Cast("sd::Pointer") Pointer planHa
  * @param enabled     true to enable trace, false to disable
  */
 public native void setPlanTraceEnabled(@Cast("sd::Pointer") Pointer planHandle, @Cast("bool") boolean enabled);
+
+/**
+ * Mark the plan's slot devices as pinned by the caller. A pinned placement is
+ * never moved by the capacity check: one its devices cannot hold fails as out
+ * of memory before anything is allocated.
+ * @param planHandle  Handle from compileDynamicShapePlan()
+ * @param pinned      true when the caller placed the slots explicitly
+ */
+public native void setPlanExplicitPlacement(@Cast("sd::Pointer") Pointer planHandle, @Cast("bool") boolean pinned);
 
 /**
  * Set maximum sizes for specific output slots (KV cache pre-allocation).
@@ -5976,6 +6421,24 @@ public native @Cast("sd::LongType") long getVulkanSpirvCompileCount();
 public native void resetVulkanPipelineCompileCount();
 
 /**
+ * Test hook (the slot-keyed emission witness, EmissionEvidence.h): retire every Vulkan pipeline whose recorder label
+ * -- "rowdispatch:<kernel>:<stage>" or "rowdispatchrange:<start>-<end>:<stage>" -- is {@code pipelineKeyPrefix} or extends
+ * it at a ':' boundary, from all three tiers of every live pipeline cache: live pipelines, retained evicted SPIR-V and
+ * Tier-1 disk entries. Returns how many distinct pipelines were retired (0 when the prefix matches nothing). A null or
+ * empty prefix throws (invalidateTritonCache() retires every pipeline). Backends without a Vulkan pipeline cache
+ * throw: there is nothing to retire, and a silent 0 would read as "matched nothing".
+ */
+public native int invalidateVulkanPipelinesNamed(@Cast("char*") String pipelineKeyPrefix);
+public native int invalidateVulkanPipelinesNamed(@Cast("char*") BytePointer pipelineKeyPrefix);
+
+/**
+ * Test hook, every backend: forget every dispatch's per-stage emitted-primitive slots (EmissionEvidence.h), so a stage
+ * reused from a cache tier afterwards publishes its typed UNWITNESSED line instead of a record this process emitted
+ * earlier. Compile-time observation state only; never part of an artifact or cache identity.
+ */
+public native void forgetEmittedWitnesses();
+
+/**
  * Bytes of compiled device modules currently resident on ND4J device
  * {@code deviceId} — the quantity the backend-neutral module-residency budget
  * (Environment triton().moduleResidencyBudgetBytes) and its LRU eviction
@@ -6117,10 +6580,11 @@ public native @Cast("char*") String dspDiagGetJsonReport();
 public native void dspDiagFlushJson();
 
 /**
- * KernelSpec catalog cross-check (ADR-0116): every registered expression spec's
- * name and aliases against the shared OpCategoryTable. Registers the builtin
- * specs first. Returns the issue count, or -1 if registration or the check
- * threw (kernelSpecCatalogReport carries the message).
+ * KernelSpec catalog cross-check (ADR-0116, ADR-0141): every op-table row's
+ * contract, every canonical row against its op-local descriptor, and every
+ * fused binding against the native interpreter. Registers the builtin rows
+ * first. Returns the issue count, or -1 if registration or the check threw
+ * (kernelSpecCatalogReport carries the message).
  */
 public native int kernelSpecCatalogIssueCount();
 
@@ -6128,8 +6592,862 @@ public native int kernelSpecCatalogIssueCount();
  * The formatted KernelSpec catalog cross-check report, re-run on each call (see
  * kernelSpecCatalogIssueCount). The pointer is thread-local and valid until the
  * calling thread's next call.
+ *
+ * Cost: unlike kernelSpecCatalogIssueCount (catalog init, which stops before
+ * these sections), the report runs the coverage sweep and the reference lane,
+ * which executes every row sample on the active backend. The first report after
+ * a lowering-ABI change therefore compiles every kernel cold: about 1 h on
+ * Vulkan (INC-8d84b4f4deb4). Sample it with jstack/gdb before calling it hung,
+ * and do not kill it, because kernels already stored survive. A reader of one
+ * section uses that section's entry point (kernelSpecDeviceTypeLegalizationReport,
+ * kernelSpecCatalogInventoryReport, kernelSpecRowSweepReport, ...).
  */
 public native @Cast("char*") String kernelSpecCatalogReport();
+/** Same report, exporting the complete native-identity coverage matrix as JSON.
+ * The caller owns the path; export failures appear as COVERAGE_ERROR. */
+public native @Cast("char*") String kernelSpecCatalogReport(@Cast("char*") String exportPath);
+public native @Cast("char*") BytePointer kernelSpecCatalogReport(@Cast("char*") BytePointer exportPath);
+
+/**
+ * The registration half of kernelSpecCatalogIssueCount
+ * (crossCheckKernelSpecCatalogRegistration, KernelSpecConsistency.h):
+ * everything decided by what is registered -- each row's contract, each
+ * canonical row against its op descriptor, fused bindings, primitive
+ * policies, RowGraph data and dispatch, delegation registration defects, lane
+ * traits and checkable-lane sealing. It runs no lane emission and no
+ * (lane, row, dtype) sweep, so its cost does not grow with lanes x rows x
+ * dtypes: the check to run before a test batch. Registers the builtin rows
+ * first. Returns the issue count, or -1 if registration or the check threw
+ * (kernelSpecCatalogRegistrationReport carries the message).
+ */
+public native int kernelSpecCatalogRegistrationIssueCount();
+
+/**
+ * The formatted report of kernelSpecCatalogRegistrationIssueCount's issues,
+ * re-run on each call. The pointer is thread-local and valid until the calling
+ * thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCatalogRegistrationReport();
+
+/**
+ * The device-type legalization section of kernelSpecCatalogReport alone
+ * (DeviceTypeLegalization.h's formatDeviceTypeLegalizationReport): the
+ * DEVICE_TYPE_LEGALIZATION policy rows and totals, the
+ * DEVICE_TYPE_LEGALIZATION_SELF_CHECK verdict and its timing row, the
+ * DEVICE_PROFILE_OVERRIDE line and the DEVICE_PARITY_CORPUS lines, the same
+ * text the full report carries. It runs no coverage sweep and no reference
+ * lane, so a reader of this section does not pay for executing every row
+ * sample on the device. It prepares what the full report has prepared by that
+ * section: the builtin rows registered and every cataloged graph backend
+ * constructed (so the live device profiles they register only when built are
+ * walked), under the census probe scope. On failure the text
+ * is one "DEVICE_TYPE_LEGALIZATION_ERROR core <what>" line. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecDeviceTypeLegalizationReport();
+
+/**
+ * ADR-0202 Decision 2: one section of kernelSpecCatalogReport alone, byte-identical
+ * to that section's text in the full report and rendered by the same section table.
+ * {@code section} is one of consistency, coverage, reference, library_semantics,
+ * checkable_expr, delegation_projection, selector_overlap, dtype_sweep_gap,
+ * delegation_vocab, route_verdict_fallback, publish_order, program_conditions,
+ * device_type_legalization. Every section
+ * first performs what the full report has performed before it: the builtin rows,
+ * the registration cross-check (checkable-lane metadata included), the export lanes,
+ * the cataloged backends' device profiles and, on TPU, the StableHLO lane tables.
+ * delegation_vocab and route_verdict_fallback read process-accumulated state, so
+ * they run the full cross-check and every preceding section first (their text
+ * dropped): they cost what the full report costs. A failure of the section itself
+ * is its own error line, as in the full report; an unknown section, or a failure
+ * outside the section, is one "KERNELSPEC_CATALOG_SECTION_ERROR <section> <what>"
+ * line. The pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCatalogSectionReport(@Cast("char*") String section);
+public native @Cast("char*") BytePointer kernelSpecCatalogSectionReport(@Cast("char*") BytePointer section);
+
+/**
+ * The operand-dtype census (graph/kernelspec/OperandTypeSample.h): for every
+ * row, input position and dtype native admits there that the catalog's dtype
+ * sweep never binds there, what each registered lane does with that call --
+ * OPERAND_DTYPE_DECLINE lines and one OPERAND_DTYPE_CENSUS_TOTAL line. Each
+ * lane cell is a dry-run emission, which is why this is its own entry point
+ * and not a section of kernelSpecCatalogReport. Computed once per coverage
+ * fingerprint. The pointer is thread-local and valid until the calling
+ * thread's next call.
+ */
+public native @Cast("char*") String kernelSpecOperandDtypeCensusReport();
+
+/**
+ * The catalog inventory alone (formatKernelSpecCatalogInventory,
+ * KernelSpecConsistency.h): the lines kernelSpecCatalogReport renders after
+ * its issue list -- CONTRACT_ROW and the other registry index lines,
+ * ENGINE_FMA_POLICY, CONTRACT_ROW_ULP, COVERAGE_DELEGATION_* and the exprOp /
+ * promote tables -- followed by the coverage report's lane-table lines
+ * (formatKernelLaneTableReport, KernelLaneCoverage.h: COVERAGE_TABLE_LANES,
+ * COVERAGE_LANE_PROFILES, COVERAGE_LANE_NATIVE_REGIONS, COVERAGE_LANE_KIND,
+ * COVERAGE_TENSOR_OP), which name the registered lanes and what their tables
+ * declare. It runs no cross-check and no (lane, row, dtype) sweep and
+ * is rendered on each call, so reading one row's declared facts costs
+ * milliseconds; kernelSpecCatalogReport re-runs the whole catalog check for
+ * the same lines. Registers the builtin rows and every lazily registered lane
+ * first. On failure the text is one "CATALOG_INVENTORY_ERROR <what>" line.
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCatalogInventoryReport();
+
+/**
+ * The row sweep for the named rows only. {@code rows} is a comma-separated list of
+ * registered row names. The text is kernelSpecCatalogInventoryReport's
+ * inventory, the "COVERAGE <engine> <row> <dtype> <verdict> ..." lines of
+ * those rows on every registered lane (the same cells, cache and line renderer
+ * as kernelSpecCatalogReport), and the COVERAGE_BUILD* section. Rows that are
+ * not named are never put through a lane, so the cost is that of the named
+ * rows' cells. Beside them (ADR-0202), byte-identical to the full report's lines
+ * for the named rows: their COVERAGE_EXPECTED / COVERAGE_BASE_NOT_A_CELL lines,
+ * each cell's COVERAGE_PROFILE and COVERAGE_CELL_MAPPING lines, and the
+ * COVERAGE_NATIVE and COVERAGE_NATIVE_LANE lines of every native identity whose
+ * row is named. It carries no catalog issue list and none of the report's other
+ * sections. An empty list, an unregistered name or an alias is an error, not
+ * an empty selection: the text is then one "ROW_SWEEP_ERROR <what>" line.
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecRowSweepReport(@Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecRowSweepReport(@Cast("char*") BytePointer rows);
+
+/**
+ * The eager-delegation census of every row alone (formatDelegationCensusReport,
+ * KernelLaneCoverage.h): the COVERAGE_DELEGATION_EAGER, _EAGER_ROUTES,
+ * _EAGER_DTYPE, _EAGER_DTYPE_DECLINE, _SAMPLE_UNRESOLVED_UNSERVED and _DECLINE
+ * lines kernelSpecCatalogReport renders, with no (lane, row, dtype) cell swept
+ * and no catalog check, rendered on each call. A caller that asks which vendor
+ * rows are DERIVED or HAND_WRITTEN, or why a vendor declined, reads this
+ * instead of the full report. On failure the text is one
+ * "DELEGATION_CENSUS_ERROR <what>" line. The pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecDelegationCensusReport();
+
+/**
+ * The reference-lane cells (graph/reference/ReferenceLaneHarness.h) of the
+ * named rows only: the REFERENCE_CELL / REFERENCE_CELL_DETAIL /
+ * REFERENCE_GRAPH / REFERENCE_TOTALS lines kernelSpecCatalogReport carries
+ * for every row, for these rows alone, rendered on each call. Rows that are
+ * not named are never sampled or run. Each cell executes the row's native op
+ * beside the reference interpreters, which is why this is its own entry point
+ * and no section of kernelSpecRowSweepReport (a dry run). {@code rows} is a
+ * comma-separated list of registered row names. An empty list, an
+ * unregistered name or an alias is an error: the text is then one
+ * "REFERENCE_ERROR <what>" line. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecReferenceLaneRowsReport(@Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecReferenceLaneRowsReport(@Cast("char*") BytePointer rows);
+
+/**
+ * The vendor-helper value sweep (graph/reference/DelegationValueSweep.h):
+ * every platform helper registered for the named rows, on every helper engine
+ * compiled into this library, run against the row's own native kernel on the
+ * same inputs and compared element by element. {@code rows} is a comma-separated
+ * list of registered row names; an empty list sweeps every row that has a
+ * helper. The cases are the registrations themselves: each helper at every
+ * dtype native admits, every reference sample shape, the optional bias, three
+ * value classes, and one input at a time retyped. The text is the
+ * DELEGATION_VALUE / DELEGATION_VALUE_ROW / DELEGATION_VALUE_TOTALS lines and
+ * one DELEGATION_VALUE_SWEEP summary line documented in that header. Unlike
+ * the catalog and registration reports this executes vendor primitives, which
+ * is why it is its own entry point and no section of either. It replaces the
+ * process's disabled-helper-engine set while it runs and restores it, so it
+ * must not run beside other work in the same process. An unregistered name or
+ * a failure is one "DELEGATION_VALUE_ERROR <what>" line. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecDelegationValueSweepReport(@Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecDelegationValueSweepReport(@Cast("char*") BytePointer rows);
+
+/**
+ * The CONTRACT_EPILOGUE/1 producer (graph/reference/DelegationValueSweep.h's
+ * formatDelegationEpilogueProbeReport): xw_plus_b's region with the registered
+ * activation row {@code activationRow}'s own body applied to its stored result, run
+ * as an unregistered row through {@code device}'s derived xw_plus_b delegation
+ * (DeviceProfile::engine, e.g. "oneDNN") at storage type {@code dtype} (the DataType
+ * enum value) over the edge grid, beside native (xw_plus_b, then the
+ * activation's op). No registered row produces such a call. The text is one
+ * EPILOGUE_PROBE_RUN line and one EPILOGUE_PROBE_VALUE <index> <x> <native>
+ * <vendor> line per element (float32 bits, hex), or one
+ * EPILOGUE_PROBE_NOT_COMPUTED line (the device registers no such mapping at
+ * that storage type), or one EPILOGUE_PROBE_ERROR <stage> <what> line. It
+ * executes a vendor primitive: its own entry point, never part of a catalog
+ * report. The pointer is thread-local and valid until the calling thread's
+ * next call.
+ */
+public native @Cast("char*") String kernelSpecDelegationEpilogueProbeReport(@Cast("char*") String device, @Cast("char*") String activationRow,
+                                                                  int dtype);
+public native @Cast("char*") BytePointer kernelSpecDelegationEpilogueProbeReport(@Cast("char*") BytePointer device, @Cast("char*") BytePointer activationRow,
+                                                                  int dtype);
+
+/**
+ * ADR-0160: the Level Zero device profile this process would admit with,
+ * re-measured on each call via real zeInit/zeDriverGet/zeDeviceGet
+ * enumeration plus graph::levelZeroDeviceProfile -- never a guessed or
+ * empty profile. Starts with one of three stable leading tokens a caller
+ * can branch on without parsing the rest:
+ *   "levelzero=absent ..."             HAVE_LEVELZERO not compiled into this build
+ *   "levelzero=compiled device=absent ..."    compiled in, but zeInit/
+ *                                              zeDriverGet/zeDeviceGet found
+ *                                              no driver or device
+ *   "levelzero=compiled device=declined ..."  a real device was found but
+ *                                              levelZeroDeviceProfile
+ *                                              declined it (unmet canonical
+ *                                              claim, or no canonical
+ *                                              profile exists for it yet)
+ *   "levelzero=compiled device=admitted ..."  a real device was found and
+ *                                              admitted; deviceId/
+ *                                              acceleratorName/fp16/fp64/
+ *                                              subgroupSize/maxWorkgroupSize
+ *                                              follow as key=value fields
+ * Platform-agnostic (legacy/impl/NativeOps_dsp_shared.cpp): identical on
+ * every backend. The pointer is thread-local and valid until the calling
+ * thread's next call, same contract as kernelSpecCatalogReport().
+ */
+public native @Cast("char*") String levelZeroDeviceProfileReport();
+
+/**
+ * Every row of this artifact's graph-backend catalog (graphBackendCatalogEntries, GraphBackendNames.h) with whether
+ * its backend is available on this host: one "GRAPH_BACKEND\t<GraphBackend::name()>\t<1|0>" line per row, in
+ * catalog order, the flag being GraphBackend::isAvailable(). A name is "compiled into this artifact"; the flag says
+ * whether a plan on this host can execute through it (a compiled-in backend whose runtime or device is absent reports
+ * 0). Constructs each catalog backend (its availability self-check). On failure the text is one
+ * "GRAPH_BACKEND_REPORT_ERROR <what>" line. Platform-agnostic (legacy/impl/NativeOps_dsp_shared.cpp). The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String graphBackendAvailabilityReport();
+
+/**
+ * ADR-0141 Phase 2 (EmissionProbe.h): one issue per engine in
+ * registeredLaneTables() (RowDispatch.h) that declares no probeEmission --
+ * a static, registration-time fact, independent of which admitSlot calls
+ * happened to run earlier in this process. checkableLaneTables() (ACL/
+ * NNAPI's SDK-free metadata projections) is excluded entirely: a
+ * checkable-only lane's emission is never instantiated on any host, so
+ * asking it to implement a dry-run of that emission is a category error,
+ * not a coverage gap. As of this writing every registered lane implements
+ * probeEmission except ACL on an ARM-Compute-enabled build (see
+ * KernelSpecConsistency.cpp's crossCheckProbeCoverage for why this one
+ * needs a new LaneTableTraits capability field rather than a trivial fix).
+ * This count is also folded directly into kernelSpecCatalogIssueCount()'s
+ * own blocking count (crossCheckKernelSpecCatalog(), the platform-tests
+ * preflight for every batch) -- this accessor remains for the standalone,
+ * same-data everyRegisteredLaneProbesEmission test. Returns the issue
+ * count, or -1 if the check itself threw (kernelSpecProbeCoverageReport
+ * carries the message).
+ */
+public native int kernelSpecProbeCoverageIssueCount();
+
+/**
+ * The formatted probe-coverage report, re-run on each call (see
+ * kernelSpecProbeCoverageIssueCount). The pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecProbeCoverageReport();
+
+/**
+ * The plan-level self-check of the KernelSpec programs
+ * (graph/kernelspec/ProgramPrimitives.h formatProgramPlanSelfCheckReport). Lines:
+ *   PROGRAM_DISTINCT identical=<0|1> computeCastConst=<0|1> positionCarrierConst=<0|1> bothPolicies=<0|1>
+ *   PROGRAM_DISTINCT_ISSUES count=<n>
+ *   PERMUTATION_STAGE_SPACES shape=[<extents>] rows=<n> power=<p> stages=<n> perPosition=<n> phases=<stage list>
+ *   PERMUTATION_STAGE_SPACES_ISSUES count=<n>
+ *   PERMUTATION_SLICES rows=<n> power=<p> extent=<rounds|unbounded> source=<provider or stage> slices=<n>
+ *                      longest=<rounds> fits=<0|1> permutation=<0|1> composed=<0|1>
+ *   PERMUTATION_ROW_LIMIT limit=<n> largestPower=<p> largestBuilds=<0|1> beyondThrows=<0|1> message="<text>"
+ *   PERMUTATION_SLICES_ISSUES count=<n>
+ * The first pair states that two programs differing only in a node's computeCastConst or positionCarrierConst
+ * are different programs. A PERMUTATION_STAGE_SPACES line presents each stage of the streamed random_shuffle program
+ * over an output of that shape as a streamed lane presents it and counts the stages whose values are held one per
+ * position in the space the stage declares them in (perPosition equals stages when the check holds; a stage that
+ * fails it is a tile of the output's shape beside its position index on a lane that holds shapes as tensors). The
+ * PERMUTATION_SLICES lines cut the random_shuffle program of more rows than a trace extent holds for the extent
+ * MLX's provider declares, for the unbounded extent and for the streamed stage, run the slices over host memory with
+ * the merge state round-tripped between them, and compare the result element by element with the one-stage
+ * permutation native runs (fits: no slice has more rounds than the extent; composed: the two permutations are
+ * equal). PERMUTATION_ROW_LIMIT states that the largest supported row count builds a plan and one row more throws
+ * naming the limit. Every {@code *_ISSUES count=} is 0 when the check holds. Computed on each call; the pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecProgramPlanSelfCheckReport();
+
+/**
+ * The island-precision self-check of the OpenVINO backend
+ * (graph/cpu/OpenVinoGraphBackend.h islandPrecisionSelfCheckReport). An island is compiled under one inference
+ * precision decided over all of its dispatches; the check builds islands from the dispatches the OpenVINO lane
+ * admits for the catalog's rows and judges the precision the island build picks for each. Lines:
+ *   ISLAND_PRECISION_SELF_CHECK openvino=compiled nativeBf16=<0|1> devices=<n> bf16Dispatches=<n>
+ *                               f32Companion=<row or none>
+ *   ISLAND_PRECISION <OK|FAIL> shape=<shape> members=<n> devices=<ids> rows=<names or *> compute=<types>
+ *                    precision=<bf16|f32> allowed=<sets> member=<0|1> mostSpecialised=<0|1>
+ *   ISLAND_PRECISION_SHAPE shape=<shape> cases=<n> failures=<n>
+ *   ISLAND_PRECISION_ISSUES count=<n>
+ * The shapes are empty (no central dispatch), f32-alone (one FLOAT32-compute dispatch), bf16-alone (each
+ * BFLOAT16-compute dispatch by itself), bf16-then-f32 and f32-then-bf16 (each BFLOAT16-compute dispatch ahead of and
+ * behind the FLOAT32 one) and bf16-all (every BFLOAT16-compute dispatch together). {@code allowed} lists, per distinct
+ * dispatch, the precisions islandPrecisionsOf allows it ("bf16,f32" or "f32"); {@code member} is 1 when the chosen
+ * precision is in every dispatch's set, {@code mostSpecialised} is 1 when it is bf16 whenever every set holds bf16 and f32
+ * otherwise, and the line is FAIL unless both are 1. nativeBf16 is whether this host's ISA computes BFLOAT16, the
+ * fact that puts bf16 into a BFLOAT16-compute dispatch's set. ISLAND_PRECISION_ISSUES count= is the number of FAIL
+ * lines. A build without the OpenVINO backend returns the one line
+ *   openvino=absent reason=HAVE_OPENVINO not compiled into this build
+ * and a failure of the check itself returns one ISLAND_PRECISION_SELF_CHECK_ERROR line. Computed on each call; the
+ * pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String openVinoIslandPrecisionSelfCheckReport();
+
+/**
+ * W3 (ADR-0141): the per-lane, per-PRIMITIVE declaration catalog
+ * (graph/reference/KernelPrimitiveConformance.h). For every lane actually
+ * registered in this build (RowDispatch.h registerLaneTables -- a lane whose
+ * backend was not compiled into this artifact never appears, which this
+ * report treats as that lane's own NOT_RUN), walks every ExprOp/TensorOp/
+ * DataType the lane's tables declare and reports whether it is translated,
+ * composed or declined. Declaration/legality only, never a correctness
+ * claim -- see kernelSpecPrimitiveConformanceReport for bit-exact checks.
+ * Cached after the first call. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecPrimitiveDeclarationReport();
+
+/**
+ * kernelSpecPrimitiveDeclarationReport() under a build budget and a row
+ * filter. budgetMs > 0: the native build throws once it has run longer than
+ * budgetMs, naming the section, row and cell it was in, so a caller's limit
+ * stops the work instead of waiting it out (0 = unbounded). rows:
+ * comma-separated registered row names narrowing the PRIMITIVE_CLOSURE /
+ * row-fact rows (null or empty = every row; an unregistered name throws). A
+ * filtered report starts with a REPORT_ROWS_FILTER line and is never cached;
+ * an unfiltered one is the cached report. The pointer is thread-local and
+ * valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecPrimitiveDeclarationReport(@Cast("sd::LongType") long budgetMs, @Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecPrimitiveDeclarationReport(@Cast("sd::LongType") long budgetMs, @Cast("char*") BytePointer rows);
+
+/**
+ * W3 (ADR-0141): the fast, bit-exact per-PRIMITIVE conformance report
+ * (graph/reference/KernelPrimitiveConformance.h). Runs a small, curated,
+ * named set of primitive probes -- one minimal existing KernelSpec row per
+ * ExprOp/TensorOp/contraction-policy primitive this suite targets -- each
+ * through evaluateOnReferenceLane (RefWholeLane vs RefStreamedLane, required
+ * to bit-agree with each other) and diffed against the row's own native
+ * execution. No SameDiff graph, no DynamicShapePlan; runs in milliseconds.
+ * Cached after the first call. The pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecPrimitiveConformanceReport();
+
+/**
+ * kernelSpecPrimitiveConformanceReport() under a build budget (as
+ * kernelSpecPrimitiveDeclarationReport(budgetMs, rows)); the same cached
+ * report. The pointer is thread-local and valid until the calling thread's
+ * next call.
+ */
+public native @Cast("char*") String kernelSpecPrimitiveConformanceReport(@Cast("sd::LongType") long budgetMs);
+
+/**
+ * PRIMITIVE_TRANSIENT_PROBE conformance report
+ * (graph/reference/KernelPrimitiveLaneProbe.h). Unlike
+ * kernelSpecPrimitiveConformanceReport above (a curated, named set of
+ * existing catalog rows, reference-lane-only), this builds one isolating,
+ * unregistered KernelSpec per (ExprOp, dtype) -- every primitive the lane's
+ * own dtypeDomain declares, independent of whether any catalog row happens
+ * to reach it -- and runs it through that lane's REAL production execution
+ * path (GraphBackend compileSegment/executeSegment, or Vulkan's
+ * executeResolvedRow), diffed against the reference oracle. Cached after the
+ * first call. The pointer is thread-local and valid until the calling
+ * thread's next call.
+ */
+public native @Cast("char*") String kernelSpecPrimitiveLaneProbe(@Cast("char*") String engine, @Cast("char*") String family,
+                                                       @Cast("char*") String primitive, @Cast("char*") String dtypeLabel);
+public native @Cast("char*") BytePointer kernelSpecPrimitiveLaneProbe(@Cast("char*") BytePointer engine, @Cast("char*") BytePointer family,
+                                                       @Cast("char*") BytePointer primitive, @Cast("char*") BytePointer dtypeLabel);
+
+/**
+ * Every lane engine name kernelSpecPrimitiveLaneProbe can be asked about in
+ * this build (RowDispatch.h registeredLaneTables(), newline-joined, in
+ * registration order). Cached after the first call. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecPrimitiveProbeEngines();
+
+/**
+ * Native-vs-catalog REDUCTION accumulator divergence report
+ * (graph/kernelspec/NativeTypePolicy.h). Admission itself is not reported
+ * here: a row's admitted dtype mask is always kernelCoverageNativeDtypeMask()
+ * by construction (.kompile/memory/dtype_single_source_design.md), so it can
+ * no longer drift from native. One
+ * "ACC_POLICY <row> <dtype> NATIVE_ACC <type> CATALOG_ACC <type>" or
+ * "ACC_POLICY <row> [<dtype>] UNDERIVABLE <reason>"
+ * line per (REDUCTION row, dtype) pair the row's own registered signature
+ * resolves unambiguously. Cached after the first call. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecDtypePolicyReport();
+
+/**
+ * Structured, machine-readable KernelSpec op contract: one JSON document
+ * covering every registered row's name/aliases/identity/category and every
+ * KernelTypeSignature variant (per-input dtype sets, sameInputTypes, output
+ * dtype set, outputRule, compute, independentOutputType, bodyDescribes,
+ * predicate/index input positions), plus its scalar/iArg/literal-int
+ * parameters -- built from one walk of KernelSpecRegistry::all(), never a
+ * second hand-maintained table. Unlike kernelSpecCatalogReport (a diagnostic
+ * audit string a human or a regex-based test reads), this is meant to be
+ * parsed programmatically by a translation backend (nd4j-api's
+ * org.nd4j.linalg.api.ops.contract.KernelSpecContract) that needs to query
+ * expected dtypes/arity/attributes for an op instead of re-deriving them.
+ * Each dtype is reported as both its DataTypeUtils::asInt() ordinal (the
+ * authoritative DataType.fromInt()-compatible code) and its
+ * DataTypeUtils::asString() name (debug/display only -- it does not spell
+ * every DataType Java enum constant, e.g. FLOAT32 reports as "FLOAT").
+ * Registers the builtin rows first. Cached after the first call. The
+ * pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecContractReport();
+
+/**
+ * Resolves the output DataType ordinal (DataTypeUtils::asInt() convention)
+ * that {@code opNameOrAlias}'s own signatures would allocate for a call whose
+ * concrete, per-position input dtypes are {@code inputDtypeCodes[0..numInputs)}
+ * (same convention) -- the same row output-rule / op-descriptor
+ * admitOutputDataType/isSameMode/isInherit logic
+ * KernelLaneCoverage.h's kernelCoverageProbeOutputType already uses for
+ * every lane's typed admission probe, generalized to the real per-position
+ * inputs instead of one swept representative dtype. Genuinely differing
+ * input dtypes are joined via the ADR-0166 DataTypeUtils::resultType
+ * promotion join, never narrowed to inputDtypeCodes[0] and never an enum
+ * ordinal max. Exposed read-only for the one case kernelSpecContractReport's
+ * own per-signature outputRule/output fields cannot resolve unassisted on
+ * their own: an ANY_IN_MASK signature whose output set both has more than
+ * one member and does not contain the (possibly-joined) input dtype (e.g.
+ * reduce_mean's float-promotion rule, or a mixed-dtype signature's promoted
+ * output). Every other outputRule/output shape resolves directly from
+ * kernelSpecContractReport's JSON without calling this. Returns -1 when
+ * opNameOrAlias does not resolve to a registered row, or when
+ * inputDtypeCodes is null or numInputs <= 0.
+ */
+public native int kernelSpecResolveOutputTypeCode(@Cast("char*") String opNameOrAlias, @Const IntPointer inputDtypeCodes,
+                                                   int numInputs);
+public native int kernelSpecResolveOutputTypeCode(@Cast("char*") BytePointer opNameOrAlias, @Const IntBuffer inputDtypeCodes,
+                                                   int numInputs);
+public native int kernelSpecResolveOutputTypeCode(@Cast("char*") String opNameOrAlias, @Const int[] inputDtypeCodes,
+                                                   int numInputs);
+public native int kernelSpecResolveOutputTypeCode(@Cast("char*") BytePointer opNameOrAlias, @Const IntPointer inputDtypeCodes,
+                                                   int numInputs);
+public native int kernelSpecResolveOutputTypeCode(@Cast("char*") String opNameOrAlias, @Const IntBuffer inputDtypeCodes,
+                                                   int numInputs);
+public native int kernelSpecResolveOutputTypeCode(@Cast("char*") BytePointer opNameOrAlias, @Const int[] inputDtypeCodes,
+                                                   int numInputs);
+
+/**
+ * Structured JSON sibling of kernelSpecCatalogReport()'s own
+ * "COVERAGE <engine> <row> <dtypeShortName> <verdict> [<cause>] [<detail>]"
+ * lines (KernelLaneCoverage.cpp's formatKernelLaneCoverageReport) -- one
+ * flat {"coverage":[{"engine":"..","row":"..","dtype":{"code":..,
+ * "name":".."},"targetDtype":{"code":..,"name":".."}|null,"key":"..",
+ * "verdict":"..","cause":"..","detail":".."}, ...]} document,
+ * ({@code dtype} the swept cell dtype; {@code targetDtype} the type output 0 is written
+ * at for a row whose output type is a call argument -- cast, bitcast,
+ * ggml_dequantize -- and null for every other row; {@code key} the cell's token,
+ * "F32" or "F32>I64", as the COVERAGE line spells it)
+ * so a caller (org.nd4j.linalg.api.ops.contract.KernelSpecContract's
+ * coverage()/admits()) gets a Jackson-parseable per-(engine, row, dtype)
+ * admission cell instead of regex-scraping the text report itself.
+ * Re-renders the SAME admission predicate kernelSpecCatalogReport's
+ * COVERAGE section already computed (one parse of its own text; never a
+ * second admission predicate). {@code verdict} is one of
+ * CENTRAL_TYPED_ADMISSION/SUPPLY/DECLINE/NATIVE_DEFERRED/
+ * DEVICE_BUILD_UNVERIFIED; {@code cause} is "" for CENTRAL_TYPED_ADMISSION and
+ * otherwise the single stable cause token classifyLaneCoverageCause
+ * assigns; {@code detail} is the free-form explanation populated for DECLINE/
+ * NATIVE_DEFERRED/DEVICE_BUILD_UNVERIFIED only. Built fresh on every call;
+ * the underlying per-cell admission probes are memoized process-wide
+ * (cachedEngineLaneCoverage's own cache) regardless of which report
+ * triggers them first, so repeat calls after the first are cheap. The
+ * pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCoverageCensusReport();
+
+/**
+ * kernelSpecCoverageCensusReport()'s document for the rows named in {@code rows}
+ * only (comma-separated registered row names; whitespace is ignored): the
+ * admission of every other row is not run, so a caller that asks about one
+ * (engine, row, dtype) cell pays for that row's cells and not for the sweep.
+ * The cells are the same cached cells every other coverage entry reads. After
+ * "coverage", an "alternatives" array holds, in the same cell form, the cell of
+ * every swept alternative of the named rows (collectKernelLaneAlternativeCoverageCells:
+ * alternative extent sets, ADR-0194, and each RowGraph of a row that declares
+ * several, ADR-0141), its "row" the census row token "<row>\<selector>". No
+ * row named, a name that is not a registered row, or an alias, answers
+ * {"coverage":[],"error":"<what>"}. The pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecRowCoverageCensusReport(@Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecRowCoverageCensusReport(@Cast("char*") BytePointer rows);
+
+/**
+ * ADR-0202 Decision 2: kernelSpecCoverageCensusReport()'s document for the
+ * registered lanes named in {@code engines} and the registered rows named in {@code rows}
+ * (comma-separated; whitespace ignored; empty or null names every lane / every
+ * row). Lanes and rows not named are never asked. The cells are the same cached
+ * cells of the same per-cell admission every coverage entry reads, and the cache
+ * fingerprint stays the full registry's, so a scoped call never evicts the full
+ * census. A row selection also carries the "alternatives" array of
+ * kernelSpecRowCoverageCensusReport. A name that is not a registered lane or row,
+ * or an alias, answers {"coverage":[],"error":"<what>"}. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecLaneCoverageCensusReport(@Cast("char*") String engines, @Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecLaneCoverageCensusReport(@Cast("char*") BytePointer engines, @Cast("char*") BytePointer rows);
+
+/**
+ * ADR-0202 Decision 6: the key the coverage sweep files its cells under in this
+ * process's current state, after the coverage section's own preparation: the
+ * registered row count, every registered lane with its coverage profiles'
+ * capability contracts, and the dispatch-epoch fingerprint (routing rules,
+ * numerics permissions, helper switches, Triton compile scope), one per line,
+ * then one "inputs=" line with each dispatch input's value hash. A coverage
+ * section or census rendered now answers for exactly this text, and equal texts
+ * in two processes key identical cells (the hashes are of values). No cell is
+ * asked. A failure is one "KERNELSPEC_COVERAGE_FINGERPRINT_ERROR <what>" line.
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCoverageFingerprint();
+
+/**
+ * ADR-0202 Decision 2: kernelSpecCatalogReport()'s COVERAGE_LANE_TOTALS,
+ * COVERAGE_RUNTIME_AGREEMENT and COVERAGE_RUNTIME_DISAGREEMENT lines of the
+ * registered lanes named in {@code engines} (comma-separated; empty or null: every
+ * registered lane), byte-identical to the full report's. Only the identity cells
+ * of those lanes are walked, through the same cell cache, tally and renderer; no
+ * other coverage section, reference lane or catalog section runs. An unknown lane
+ * or a failure is one "COVERAGE_RUNTIME_AGREEMENT_ERROR <what>" line. The pointer
+ * is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecRuntimeAgreementReport(@Cast("char*") String engines);
+public native @Cast("char*") BytePointer kernelSpecRuntimeAgreementReport(@Cast("char*") BytePointer engines);
+
+/**
+ * ADR-0202: kernelSpecCatalogReport()'s COVERAGE_OBSERVED lines alone, one per
+ * central lane evidence record, rendered by the same renderer and with no sweep:
+ * the production evidence this process recorded (the census probe scope keeps
+ * every report probe out of that store, so the lines equal the full report's).
+ * A failure is one "COVERAGE_OBSERVED_ERROR <what>" line. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecObservedCoverageReport();
+
+/**
+ * ADR-0141 (2026-11-27): which RowGraph the dispatcher selects for one call of
+ * opNameOrAlias's row (KernelLaneCoverage.h's selectedRowGraphOfCall). The call
+ * is passed as flat arrays:
+ * - per input: its type code, its rank (inputRanks) and dims (concatenated in
+ *   inputShapes), and its value count (inputValueCounts: -1 for runtime data,
+ *   else that many values concatenated in inputValues, e.g. norm's axes tensor);
+ * - the call's tArgs and iArgs;
+ * - one type code per output it types (-1 leaves an output at native's type).
+ * Answers one of:
+ *   "GRAPH <token>"   the census row token whose cell is the lane verdict on the
+ *                     call: "<row>\<selector>", or the row's own name for a
+ *                     row that declares one RowGraph
+ *   "NATIVE <reason>" native refuses the call, or every graph declines it:
+ *                     native runs it on every lane
+ *   "-1 <reason>"     the call cannot be decided (no registered row, no
+ *                     RowGraph, or a call its sample builder cannot reproduce)
+ * The pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecSelectedRowGraph(@Cast("char*") String opNameOrAlias, @Const IntPointer inputTypeCodes,
+                                                     @Cast("const sd::LongType*") LongPointer inputShapes, @Const IntPointer inputRanks,
+                                                     @Cast("const sd::LongType*") LongPointer inputValues, @Const IntPointer inputValueCounts,
+                                                     int numInputs, @Const DoublePointer tArgs, int numTArgs,
+                                                     @Cast("const sd::LongType*") LongPointer iArgs, int numIArgs,
+                                                     @Const IntPointer outputTypeCodes, int numOutputs);
+public native @Cast("char*") BytePointer kernelSpecSelectedRowGraph(@Cast("char*") BytePointer opNameOrAlias, @Const IntBuffer inputTypeCodes,
+                                                     @Cast("const sd::LongType*") LongBuffer inputShapes, @Const IntBuffer inputRanks,
+                                                     @Cast("const sd::LongType*") LongBuffer inputValues, @Const IntBuffer inputValueCounts,
+                                                     int numInputs, @Const DoubleBuffer tArgs, int numTArgs,
+                                                     @Cast("const sd::LongType*") LongBuffer iArgs, int numIArgs,
+                                                     @Const IntBuffer outputTypeCodes, int numOutputs);
+public native @Cast("char*") String kernelSpecSelectedRowGraph(@Cast("char*") String opNameOrAlias, @Const int[] inputTypeCodes,
+                                                     @Cast("const sd::LongType*") long[] inputShapes, @Const int[] inputRanks,
+                                                     @Cast("const sd::LongType*") long[] inputValues, @Const int[] inputValueCounts,
+                                                     int numInputs, @Const double[] tArgs, int numTArgs,
+                                                     @Cast("const sd::LongType*") long[] iArgs, int numIArgs,
+                                                     @Const int[] outputTypeCodes, int numOutputs);
+public native @Cast("char*") BytePointer kernelSpecSelectedRowGraph(@Cast("char*") BytePointer opNameOrAlias, @Const IntPointer inputTypeCodes,
+                                                     @Cast("const sd::LongType*") LongPointer inputShapes, @Const IntPointer inputRanks,
+                                                     @Cast("const sd::LongType*") LongPointer inputValues, @Const IntPointer inputValueCounts,
+                                                     int numInputs, @Const DoublePointer tArgs, int numTArgs,
+                                                     @Cast("const sd::LongType*") LongPointer iArgs, int numIArgs,
+                                                     @Const IntPointer outputTypeCodes, int numOutputs);
+public native @Cast("char*") String kernelSpecSelectedRowGraph(@Cast("char*") String opNameOrAlias, @Const IntBuffer inputTypeCodes,
+                                                     @Cast("const sd::LongType*") LongBuffer inputShapes, @Const IntBuffer inputRanks,
+                                                     @Cast("const sd::LongType*") LongBuffer inputValues, @Const IntBuffer inputValueCounts,
+                                                     int numInputs, @Const DoubleBuffer tArgs, int numTArgs,
+                                                     @Cast("const sd::LongType*") LongBuffer iArgs, int numIArgs,
+                                                     @Const IntBuffer outputTypeCodes, int numOutputs);
+public native @Cast("char*") BytePointer kernelSpecSelectedRowGraph(@Cast("char*") BytePointer opNameOrAlias, @Const int[] inputTypeCodes,
+                                                     @Cast("const sd::LongType*") long[] inputShapes, @Const int[] inputRanks,
+                                                     @Cast("const sd::LongType*") long[] inputValues, @Const int[] inputValueCounts,
+                                                     int numInputs, @Const double[] tArgs, int numTArgs,
+                                                     @Cast("const sd::LongType*") long[] iArgs, int numIArgs,
+                                                     @Const int[] outputTypeCodes, int numOutputs);
+
+/**
+ * The census's own cell for one call of opNameOrAlias's row on lane {@code engine} (KernelLaneCoverage.h's
+ * laneCoverageOfCall): the verdict the census would book for that very call -- its per-role operand types, call form
+ * and extents -- through the walk every census cell takes, never the row's representative sample's. The call is passed
+ * as kernelSpecSelectedRowGraph's flat arrays. Answers one of:
+ *   "CELL <verdict> <cause|-> <reason>"  the cell (verdict as laneCoverageVerdictName spells it)
+ *   "NATIVE <reason>"                    native refuses the call: native runs it on no lane
+ *   "-1 <reason>"                        the call cannot be described as itself, or {@code engine} is no registered lane
+ * Nothing is cached or reported. The pointer is thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecLaneCallCoverage(@Cast("char*") String engine, @Cast("char*") String opNameOrAlias,
+                                                     @Const IntPointer inputTypeCodes, @Cast("const sd::LongType*") LongPointer inputShapes,
+                                                     @Const IntPointer inputRanks, @Cast("const sd::LongType*") LongPointer inputValues,
+                                                     @Const IntPointer inputValueCounts, int numInputs, @Const DoublePointer tArgs,
+                                                     int numTArgs, @Cast("const sd::LongType*") LongPointer iArgs, int numIArgs,
+                                                     @Const IntPointer outputTypeCodes, int numOutputs);
+public native @Cast("char*") BytePointer kernelSpecLaneCallCoverage(@Cast("char*") BytePointer engine, @Cast("char*") BytePointer opNameOrAlias,
+                                                     @Const IntBuffer inputTypeCodes, @Cast("const sd::LongType*") LongBuffer inputShapes,
+                                                     @Const IntBuffer inputRanks, @Cast("const sd::LongType*") LongBuffer inputValues,
+                                                     @Const IntBuffer inputValueCounts, int numInputs, @Const DoubleBuffer tArgs,
+                                                     int numTArgs, @Cast("const sd::LongType*") LongBuffer iArgs, int numIArgs,
+                                                     @Const IntBuffer outputTypeCodes, int numOutputs);
+public native @Cast("char*") String kernelSpecLaneCallCoverage(@Cast("char*") String engine, @Cast("char*") String opNameOrAlias,
+                                                     @Const int[] inputTypeCodes, @Cast("const sd::LongType*") long[] inputShapes,
+                                                     @Const int[] inputRanks, @Cast("const sd::LongType*") long[] inputValues,
+                                                     @Const int[] inputValueCounts, int numInputs, @Const double[] tArgs,
+                                                     int numTArgs, @Cast("const sd::LongType*") long[] iArgs, int numIArgs,
+                                                     @Const int[] outputTypeCodes, int numOutputs);
+public native @Cast("char*") BytePointer kernelSpecLaneCallCoverage(@Cast("char*") BytePointer engine, @Cast("char*") BytePointer opNameOrAlias,
+                                                     @Const IntPointer inputTypeCodes, @Cast("const sd::LongType*") LongPointer inputShapes,
+                                                     @Const IntPointer inputRanks, @Cast("const sd::LongType*") LongPointer inputValues,
+                                                     @Const IntPointer inputValueCounts, int numInputs, @Const DoublePointer tArgs,
+                                                     int numTArgs, @Cast("const sd::LongType*") LongPointer iArgs, int numIArgs,
+                                                     @Const IntPointer outputTypeCodes, int numOutputs);
+public native @Cast("char*") String kernelSpecLaneCallCoverage(@Cast("char*") String engine, @Cast("char*") String opNameOrAlias,
+                                                     @Const IntBuffer inputTypeCodes, @Cast("const sd::LongType*") LongBuffer inputShapes,
+                                                     @Const IntBuffer inputRanks, @Cast("const sd::LongType*") LongBuffer inputValues,
+                                                     @Const IntBuffer inputValueCounts, int numInputs, @Const DoubleBuffer tArgs,
+                                                     int numTArgs, @Cast("const sd::LongType*") LongBuffer iArgs, int numIArgs,
+                                                     @Const IntBuffer outputTypeCodes, int numOutputs);
+public native @Cast("char*") BytePointer kernelSpecLaneCallCoverage(@Cast("char*") BytePointer engine, @Cast("char*") BytePointer opNameOrAlias,
+                                                     @Const int[] inputTypeCodes, @Cast("const sd::LongType*") long[] inputShapes,
+                                                     @Const int[] inputRanks, @Cast("const sd::LongType*") long[] inputValues,
+                                                     @Const int[] inputValueCounts, int numInputs, @Const double[] tArgs,
+                                                     int numTArgs, @Cast("const sd::LongType*") long[] iArgs, int numIArgs,
+                                                     @Const int[] outputTypeCodes, int numOutputs);
+
+/**
+ * ADR-0184: the KernelSpec row registry (graph/reference/KernelSpecRowRegistry.h, full line grammar there). Per row:
+ * its form (BODY = a composition over ExprOps, RECIPE = an op-shaped RowProgramKind a C++ recipe builds, NONE = no
+ * central program and why), its kinds, region key and the ExprOps/TensorOps its program asks; one KSROW_LANE line per
+ * lowering lane of this build (the admission census cells kernelSpecRowCoverageCensusReport renders) and
+ * NOT_IN_ARTIFACT for the lanes another build compiles; and one KSROW_VENDOR line per vendor helper registered for the
+ * row (the vendor function its registration resolved, and the dtypes it admits now). {@code rows} is a comma-separated
+ * list of registered row names (whitespace ignored); empty or null selects every row. An alias or an unregistered
+ * name answers one "KSREGISTRY_ERROR <what>" line. Computed on each call; the pointer is thread-local and valid until
+ * the calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecRowRegistryReport(@Cast("char*") String rows);
+public native @Cast("char*") BytePointer kernelSpecRowRegistryReport(@Cast("char*") BytePointer rows);
+
+/**
+ * ADR-0184: the vendor op list of every delegation backend of this build
+ * (graph/kernelspec/DelegationVendorOpList.h, full line grammar there). One
+ * DELEGATION_BACKEND ... DELEGATION_BACKEND_END block per backend: each
+ * registered graph lane of LaneKind::DELEGATION (oneDNN Graph, OpenVINO, ACL,
+ * NNAPI) and each eager vendor that registered a mapping table (oneDNN, ACL,
+ * cuDNN, MIOpen, Accelerate, ...). A block lists the vendor ops the backend
+ * implements (DELEGATION_VENDOR_OP: the vendor op or API entry, the central
+ * token or region it covers, the route and the dtypes), the tokens whose
+ * table names no vendor op (DELEGATION_VENDOR_OP_UNNAMED), what the vendor
+ * lacks (DELEGATION_REJECT), what a native kernel supplies
+ * (DELEGATION_SUPPLY) and the tokens a lane composes (DELEGATION_COMPOSED).
+ * The report ends with one DELEGATION_OPLIST_END line. It reads registration
+ * data only and admits, probes and dispatches nothing. An error answers one
+ * "DELEGATION_OPLIST_ERROR <what>" line. Computed on each call; the pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String delegationVendorOpListReport();
+
+/**
+ * ADR-0141 Phase 2: evaluates {@code hash}'s KernelSpec row on the backend-free
+ * reference lane (graph/reference/ReferenceLaneHarness.h) over {@code context}'s
+ * own bound inputs/iArgs/tArgs/bArgs/dArgs and output NDArrays -- the SAME
+ * graph::Context shape execCustomOp2 executes and the SAME central eager
+ * entry (graph/kernelspec/EagerDispatch.h: describeEager/dispatchEager, the
+ * one every eager platform helper uses) every caller answers to, never a
+ * second op list or decode. On success, writes the reference lane's computed
+ * bits directly into each of {@code context}'s already-shaped/dtype'd output
+ * NDArrays (RefWholeLane and RefStreamedLane must bit-exact agree with each
+ * other first) and returns "". Otherwise {@code context}'s outputs are left
+ * unwritten and the return is one of: "REJECTED:<reason>" (the descriptor
+ * hash does not resolve to a registered op), "NO_PROGRAM" (the row has no
+ * central program -- a native-only row), "REFERENCE_DECLINES:<reason>", "CONTRACT_VIOLATION:<what>",
+ * "LANE_THREW:<what>", "MODE_DIVERGENCE" (the two reference lanes disagree
+ * with each other), or "REFERENCE_ERROR:<what>" (registration or dispatch
+ * itself threw). platform-tests' KernelSpecLaneRowParityTest uses this as
+ * its EMIT/CENTRAL_TYPED_ADMISSION oracle in place of the native helper;
+ * SUPPLY rows keep the native helper as their oracle. Never registered as a
+ * production or coverage lane (same guarantee as kernelSpecCatalogReport's
+ * REFERENCE_CELL section). The returned pointer is thread-local and valid
+ * until the calling thread's next call.
+ */
+public native @Cast("char*") String evaluateOpOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                    org.nd4j.nativeblas.OpaqueContext context);
+
+/**
+ * ADR-0141 leaf envelope: how far the declared tolerances of {@code hash}'s
+ * approximate leaves (EXP, SIN, COS, ERF, ERFC) can move output {@code outputIndex}
+ * of the row on the reference lane (graph/reference/LeafEnvelope.h). The row's
+ * own expression graph is replayed on the reference interpreter once per
+ * integer lattice displacement of those leaves; {@code envelope} receives, per output
+ * element in C order, the largest distance any replay reaches from the
+ * undisplaced result. {@code context} is bound exactly as for evaluateOpOnReferenceLane
+ * (inputs, arguments and already-shaped output NDArrays) and {@code length} must equal
+ * the output's element count. {@code laneEngine} names the registered lane under test
+ * (only the leaves that lane composes are displaced); nullptr is the DELEGATE
+ * reading, where every declared leaf counts.
+ *
+ * A RowGraph row held to its composite error envelope (a graph with a node
+ * that is not linear that contracts, or whose row declares no other bound:
+ * ReferenceLaneHarness.h rowUsesCompositeEnvelope) is answered with its
+ * composite error envelope instead: per element, a radius propagated node by
+ * node through the row's own graph around native's walk of it, which output
+ * {@code outputIndex} of {@code context} then holds. It never declines; a node it cannot
+ * bound returns "COMPOSITE_ENVELOPE_REJECTS:<node and reason>", a failure to
+ * surface, never a decline.
+ *
+ * Returns "" on success: {@code envelope} is written and {@code context}'s outputs hold the
+ * undisplaced reference result. Otherwise {@code envelope} is left unwritten and the
+ * return is "ENVELOPE_DECLINES:<reason>" (the envelope does not apply to this
+ * call: no declared leaf, a row that is not a pointwise map, a leaf feeding a
+ * decision, a displacement grid beyond the budget, a reference evaluation that
+ * is not repeatable), the reference lane's own verdict for the evaluation
+ * ("NO_PROGRAM", "REFERENCE_DECLINES:<reason>", "CONTRACT_VIOLATION:<what>",
+ * "LANE_THREW:<what>", "MODE_DIVERGENCE"), "REJECTED:<reason>" (the hash
+ * resolves to no registered op, or {@code context} is null) or "REFERENCE_ERROR:<what>"
+ * (registration or evaluation threw, or the arguments violate the contract).
+ * The returned pointer is thread-local and valid until the calling thread's
+ * next call.
+ */
+public native @Cast("char*") String evaluateOpLeafEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                org.nd4j.nativeblas.OpaqueContext context, @Cast("char*") String laneEngine,
+                                                                int outputIndex, DoublePointer envelope,
+                                                                @Cast("sd::LongType") long length);
+public native @Cast("char*") BytePointer evaluateOpLeafEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                org.nd4j.nativeblas.OpaqueContext context, @Cast("char*") BytePointer laneEngine,
+                                                                int outputIndex, DoubleBuffer envelope,
+                                                                @Cast("sd::LongType") long length);
+public native @Cast("char*") String evaluateOpLeafEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                org.nd4j.nativeblas.OpaqueContext context, @Cast("char*") String laneEngine,
+                                                                int outputIndex, double[] envelope,
+                                                                @Cast("sd::LongType") long length);
+public native @Cast("char*") BytePointer evaluateOpLeafEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                org.nd4j.nativeblas.OpaqueContext context, @Cast("char*") BytePointer laneEngine,
+                                                                int outputIndex, DoublePointer envelope,
+                                                                @Cast("sd::LongType") long length);
+public native @Cast("char*") String evaluateOpLeafEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                org.nd4j.nativeblas.OpaqueContext context, @Cast("char*") String laneEngine,
+                                                                int outputIndex, DoubleBuffer envelope,
+                                                                @Cast("sd::LongType") long length);
+public native @Cast("char*") BytePointer evaluateOpLeafEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                org.nd4j.nativeblas.OpaqueContext context, @Cast("char*") BytePointer laneEngine,
+                                                                int outputIndex, double[] envelope,
+                                                                @Cast("sd::LongType") long length);
+
+/**
+ * ADR-0203 section 9 ladder precision envelope of output {@code outputIndex} of
+ * {@code hash}'s call (graph/reference/ReferenceLaneHarness.h
+ * precisionEnvelopeOfEagerCall): per element in C order, {@code centre} and {@code radius}
+ * such that the exact real value of the row's program over the call's operands,
+ * and native's own reading of it in the call's types, both lie within the
+ * radius of the centre. A RowGraph row is walked through its composite error
+ * envelope with the EXACT evaluator; a row whose program is a MAP over its
+ * expression body is walked per element with each node's rounding in the MAP's
+ * compute type and the store's in the output storage. {@code *centreIsNativeWalk}
+ * receives 1 when the centre is native's RowGraph walk (the radius bounds a
+ * faithful evaluation's distance from that walk) and 0 for the body walk (the
+ * radius bounds |native - exact| directly). A radius with its sign bit set
+ * marks an ADR-0141 case-(3) element. {@code context} is bound exactly as for
+ * evaluateOpOnReferenceLane (inputs, arguments and already-shaped outputs) and
+ * {@code length} must equal the output's element count; nothing is written to the
+ * outputs. Read by NativeDeclarableDtypeSweepTest's ladder only.
+ *
+ * Returns "" on success. Otherwise {@code centre} and {@code radius} are left unwritten and
+ * the return is "PRECISION_ENVELOPE_DECLINES:<why>" (a row with no body and no
+ * RowGraph, a node with no rule, a perturbed value reaching an undetermined
+ * decision, ...: the ladder keeps its own comparison), "CONTRACT_VIOLATION:<what>",
+ * "REJECTED:<reason>" (the hash resolves to no registered op, or {@code context} is
+ * null) or "REFERENCE_ERROR:<what>" (registration or evaluation threw, or the
+ * arguments violate the contract). The returned pointer is thread-local and
+ * valid until the calling thread's next call.
+ */
+public native @Cast("char*") String evaluateOpPrecisionEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                     org.nd4j.nativeblas.OpaqueContext context, int outputIndex,
+                                                                     DoublePointer centre, DoublePointer radius,
+                                                                     IntPointer centreIsNativeWalk, @Cast("sd::LongType") long length);
+public native @Cast("char*") BytePointer evaluateOpPrecisionEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                     org.nd4j.nativeblas.OpaqueContext context, int outputIndex,
+                                                                     DoubleBuffer centre, DoubleBuffer radius,
+                                                                     IntBuffer centreIsNativeWalk, @Cast("sd::LongType") long length);
+public native @Cast("char*") String evaluateOpPrecisionEnvelopeOnReferenceLane(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash,
+                                                                     org.nd4j.nativeblas.OpaqueContext context, int outputIndex,
+                                                                     double[] centre, double[] radius,
+                                                                     int[] centreIsNativeWalk, @Cast("sd::LongType") long length);
+
+/**
+ * ADR-0151 section 3: enable or disable the native op-coverage execution ledger.
+ * Off by default and costs one relaxed atomic load when off. A JUnit extension
+ * enables this once recording is configured (ND4J_COVERAGE_DIR / nd4j.coverage.dir)
+ * and drains it per test via opCoverageLedgerDrainJson().
+ */
+public native void opCoverageLedgerSetEnabled(@Cast("bool") boolean enabled);
+
+/** Whether the op-coverage execution ledger is currently recording. */
+public native @Cast("bool") boolean opCoverageLedgerIsEnabled();
+
+/**
+ * Drains the accumulated op-coverage execution ledger (every native op and
+ * compiled-lane segment execution recorded since the last drain) as a
+ * dl4j.op-coverage.ledger {@code cells} JSON array, and clears it. The pointer is
+ * thread-local and valid until the calling thread's next call.
+ */
+public native @Cast("char*") String opCoverageLedgerDrainJson();
+
+/**
+ * Records one legacy-op execution reached directly through the NativeOps
+ * exec* JNI entry points (Java legacy Op/ScalarOp/BroadcastOp/ReduceOp/
+ * IndexAccumulation/Variance/RandomOp dispatch), never through
+ * DeclarableOp::execute() -- that path is recorded automatically and must
+ * not be double-counted here. {@code familyCode} is a sd::graph::LegacyOpTypeCode
+ * value the Java-side caller resolves from Op.Type; {@code dtypeValue} is the
+ * sd::DataType ordinal (DataType#toInt() on the Java side). No-op when the
+ * ledger is disabled, or when (familyCode, opNum) names no census identity.
+ */
+public native void opCoverageLedgerRecordLegacy(int familyCode, int opNum, int dtypeValue, @Cast("bool") boolean failed,
+                                                 @Cast("char*") String failureMessage);
+public native void opCoverageLedgerRecordLegacy(int familyCode, int opNum, int dtypeValue, @Cast("bool") boolean failed,
+                                                 @Cast("char*") BytePointer failureMessage);
+
+/**
+ * Round-trips every registered graph backend's own display name back through
+ * the ledger's lane-name resolver. Empty when every registered backend
+ * resolves to the lane it registered under; otherwise one description per
+ * mismatch, newline-joined. Used by OpCoverageLedgerTest to assert the
+ * lane-name mapping is total over this artifact's registered backends.
+ */
+public native @Cast("char*") String opCoverageLedgerLaneAudit();
 
 /**
  * Clear all diagnostic state (ring buffer, stats, snapshots).
@@ -6188,12 +7506,13 @@ public native @Cast("bool") boolean getDspFreezeMergeSegments();
 public native @Cast("bool") boolean getDspFreezeRecompile();
 
 // =============================================================================
-// autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF)
+// autoregressive_decode speculative multi-row commit (default ON; ADR 0122)
 // =============================================================================
 
 /**
  * Process-wide sd::Environment setting (dsp().mtpMultiRowCommit()) consumed by every
- * autoregressive_decode call. Initial value: SD_MTP_MULTI_ROW_COMMIT (on iff it starts with '1').
+ * autoregressive_decode call. Default ON; initial value from SD_MTP_MULTI_ROW_COMMIT, where
+ * "0" / "false" / "OFF" / "no" is the explicit single-row (scalar-plan) commit switch.
  */
 public native void setMtpMultiRowCommit(@Cast("bool") boolean enable);
 public native @Cast("bool") boolean getMtpMultiRowCommit();
@@ -6263,6 +7582,14 @@ public native int copyPlanStagingToBuffer(@Cast("sd::Pointer") Pointer planHandl
  * have deleted that array or its storage since the execute.
  */
 public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanSlotOutputArray(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+
+/**
+ * What getPlanSlotOutputArray returns for a slot, and why: 0 = the slot is empty,
+ * 1 = it is readable, 2 = it holds a value that is withheld (a caller's input array
+ * or a plan view over a caller's input), -1 = invalid handle or slot. Lets a reader
+ * tell a populated slot that borrows caller storage from an empty one.
+ */
+public native int getPlanSlotOutputDisposition(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
 
 /**
  * Bytes of the arrays the plan itself allocated (slot intermediates, staging,
