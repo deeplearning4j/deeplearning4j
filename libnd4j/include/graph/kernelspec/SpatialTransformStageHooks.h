@@ -907,7 +907,6 @@ void emitSpatialTransform(Lane& lane, const KernelLane<Lane>& tables, const RowD
   using Value = typename Lane::Value;
   const SpatialTransformerContract& c = d.spatialTransformer;
   const std::vector<LongType>& outputShape = d.slot.outputs.at(0).shape;
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   const ExprGraph graph = spatialTransformGraphOf(c);
@@ -920,7 +919,7 @@ void emitSpatialTransform(Lane& lane, const KernelLane<Lane>& tables, const RowD
   bindLaneTypes(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);

@@ -48,6 +48,7 @@
 #include <type_traits>
 #include <utility>
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
 namespace sd {
@@ -56,7 +57,7 @@ namespace sd {
 // Runtime-dispatched AVX2+F16C helpers for FP16 and mixed FP16/FP32 GEMM/GEMV.
 // nd4jcpu compiles with -march=x86-64 (SSE2 only), so every AVX2/F16C loop lives
 // in a standalone target-attributed function (no C++ lambdas inside) guarded by
-// __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c").
+// __builtin_cpu_supports("avx2") && cpuSupportsF16c().
 static inline __attribute__((always_inline, target("avx2"))) float mmulHsumAvx2_(__m256 v) {
   __m128 lo = _mm256_castps256_ps128(v);
   __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -1122,7 +1123,7 @@ static void serialGemm(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty, dou
                 (std::is_same<Y, float>::value || std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value) &&
                 (std::is_same<Z, float>::value || std::is_same<Z, float16>::value || std::is_same<Z, bfloat16>::value)) {
     static const bool hasAvx2F16cFma =
-        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+        __builtin_cpu_supports("avx2") && cpuSupportsF16c() && __builtin_cpu_supports("fma");
     const int xr = shape::rank(xs);
     const int yr = shape::rank(ys);
     const int zr = shape::rank(zs);
@@ -1357,7 +1358,7 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   if constexpr (std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
                 std::is_same<T3, float16>::value) {
-    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     if (hasAvx2F16c && aRowMajor && (cRowMajor || cColMajor) && (bRowMajor || bColMajor) &&
         M > 0 && N > 0 && K >= 0) {
       const auto* aU16 = reinterpret_cast<const uint16_t*>(A);
@@ -1654,7 +1655,7 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
   if (layout.depthMajor()) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     if constexpr (std::is_same<W, float16>::value && std::is_same<AccT, float>::value) {
-      static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+      static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
       if (hasAvx2F16c && layout.depthStride == 1 && layout.rows > 0 && layout.depth >= 0) {
         std::vector<float> xF32(static_cast<size_t>(layout.depth));
         for (sd::LongType k = 0; k < layout.depth; ++k) {
@@ -1697,7 +1698,7 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
   const sd::LongType blocks = (layout.rows + kBlockRows - 1) / kBlockRows;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   if constexpr (std::is_same<W, float16>::value && std::is_same<AccT, float>::value) {
-    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     if (hasAvx2F16c && layout.rowStride == 1 && layout.rows > 0 && layout.depth >= 0) {
       std::vector<float> xF32(static_cast<size_t>(layout.depth));
       for (sd::LongType k = 0; k < layout.depth; ++k) {
@@ -1816,7 +1817,7 @@ static NDArray* mmulMxMImpl( NDArray* A,  NDArray* B, NDArray* C, const double a
   // synchronization, SMT contention, and GEMM matrix packing overhead on memory-bound decode.
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool hasAvx2F16cFmaSmallM =
-      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+      __builtin_cpu_supports("avx2") && cpuSupportsF16c() && __builtin_cpu_supports("fma");
   if (aType == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
       M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
       A->buffer() != C->buffer() && B->buffer() != C->buffer() && hasAvx2F16cFmaSmallM) {
@@ -2197,7 +2198,7 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   if constexpr (std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
                 std::is_same<T3, float16>::value) {
-    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     if (hasAvx2F16c && is3D && aRowMajor && cRowMajor && (bRowMajor || bColMajor) && allBatchContiguous &&
         M > 0 && N > 0 && K >= 0) {
       const sd::LongType batchSize = vA->sizeAt(0);
@@ -2387,7 +2388,7 @@ NDArray* MmulHelper::mmulNxN( NDArray* A,  NDArray* B, NDArray* C, const double 
   // skips std::vector<LongType> cExpectedShape and evalDimsToExclude heap allocations.
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool hasAvx2F16cFmaNxN =
-      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+      __builtin_cpu_supports("avx2") && cpuSupportsF16c() && __builtin_cpu_supports("fma");
   if (C != nullptr && aRank == 3 && bRank == 2 && C->rankOf() == 3 &&
       A->sizeAt(0) == 1 && C->sizeAt(0) == 1 && A->sizeAt(1) >= 1 && A->sizeAt(1) <= 4 &&
       A->dataType() == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&

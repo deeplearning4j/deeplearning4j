@@ -203,7 +203,8 @@ elseif(PLATFORM STREQUAL "darwin")
     )
 elseif(PLATFORM STREQUAL "windows")
     # Windows-specific settings: Rust static libs need Windows system libraries
-    target_link_libraries(${WRAPPER_LIB_NAME} PRIVATE ws2_32 userenv bcrypt ntdll)
+    # (synchronization provides WaitOnAddress/WakeByAddressSingle/WakeByAddressAll for std::sys::sync::futex)
+    target_link_libraries(${WRAPPER_LIB_NAME} PRIVATE ws2_32 userenv bcrypt ntdll synchronization)
     set_target_properties(${WRAPPER_LIB_NAME} PROPERTIES
         WINDOWS_EXPORT_ALL_SYMBOLS TRUE
     )
