@@ -2387,6 +2387,20 @@ case "$OS" in
             # Another note on this particular gcc: ensure the path is setup in msys2 with /c/msys64/mingw64/bin
             # prefixed. If the one in USR is used, errors like error: 'RTLD_LAZY' was not declared in this scope
             # may show up
+            # Prefer the explicit MSYS2 MinGW64 installation exported by the worker bootstrap.
+            # Under Git Bash, /mingw64/bin maps to Git-for-Windows's bundled mingw64 (not C:\msys64\mingw64\bin),
+            # which shadows MSYS2 runtime DLLs and leaves Visual Studio's cmake/ninja ahead of MSYS2 on PATH,
+            # breaking MinGW64 CMake compiler ABI detection (as.exe -v exits 1, leaving CMAKE_SIZEOF_VOID_P empty).
+            if [ -n "${DL4J_MINGW_BIN:-}" ] && command -v cygpath >/dev/null 2>&1; then
+                _mingw_bin="$(cygpath -u "${DL4J_MINGW_BIN}")"
+                if [ -d "${_mingw_bin}" ]; then
+                    _mingw_root="$(cd "${_mingw_bin}/../.." && pwd)"
+                    export PATH="${_mingw_bin}:${_mingw_root}/usr/bin:${PATH}"
+                fi
+            else
+                # Make sure we are using 64-bit MinGW-w64
+                export PATH=/mingw64/bin/:/mingw64/lib:$PATH
+            fi
             # LLVM/MLIR builds launch many native TableGen generators.  MSYS Makefiles
             # invokes those binaries through the MSYS shell and can return 127 when
             # the MinGW runtime is outside the shell's loader view.  Prefer Ninja
@@ -2417,8 +2431,6 @@ case "$OS" in
             export LIBPATH="$VCINSTALLDIR\\LIB\\amd64;$WindowsSdkDir\\References\\CommonConfiguration\\Neutral"
             export PATH="$PATH:$VCINSTALLDIR\\BIN\\amd64:$WindowsSdkDir\\bin\\x64:$WindowsSdkDir\\bin\\x86"
         fi
-        # Make sure we are using 64-bit MinGW-w64
-        export PATH=/mingw64/bin/:/mingw64/lib:$PATH
         # export GENERATOR="MSYS Makefiles"
         ;;
 esac
