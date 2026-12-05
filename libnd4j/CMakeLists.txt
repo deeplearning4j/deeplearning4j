@@ -156,6 +156,12 @@ else()
     project(libnd4j LANGUAGES C CXX)
 endif()
 
+if(NOT CMAKE_C_ABI_COMPILED AND EXISTS "${CMAKE_BINARY_DIR}/CMakeFiles/CMakeConfigureLog.yaml")
+    file(READ "${CMAKE_BINARY_DIR}/CMakeFiles/CMakeConfigureLog.yaml" _sd_abi_log LIMIT 8192)
+    message(WARNING "C compiler ABI detection failed (CMAKE_SIZEOF_VOID_P='${CMAKE_SIZEOF_VOID_P}'). CMakeConfigureLog.yaml:\n${_sd_abi_log}")
+    unset(_sd_abi_log)
+endif()
+
 if(WIN32 AND SD_CUDA)
     # CMake defaults CUDA_RUNTIME_LIBRARY to Static when the compiler does not
     # advertise a preference. The Windows CUDA static runtime pulls cudart_static

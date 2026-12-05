@@ -18,6 +18,7 @@
 #ifndef LIBND4J_ENV_HELPER_H
 #define LIBND4J_ENV_HELPER_H
 
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <stdexcept>
