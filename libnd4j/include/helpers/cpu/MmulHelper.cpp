@@ -809,6 +809,7 @@ static MmulCpuTopology_ mmulDetectCpuTopology_() {
   return info;
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 // Pure-register single-pass AVX2+FMA GEMV for M=1 FP32 row-major B ([K, N]) over NVECS*8 columns (NVECS in 1..12).
 // Holds all NVECS accumulators in YMM registers (max 12/16 YMM regs -> zero spills), so every decode projection
 // per-thread slice (e.g. 24 cols for k/v, 40/72 cols for q/o/down, 96 cols for gate/up/lm_head) runs in a single K-pass.
@@ -829,15 +830,14 @@ static __attribute__((target("avx2,fma"))) void mmulF32RowMajorM1Tile_(
 #endif
     for (int v = 0; v < NVECS; ++v) acc[v] = _mm256_setzero_ps();
   }
-  const bool doPrefetch = ((kEnd - kBegin) >= 16) && (ykS * 4 >= 2048);
+  const sd::LongType kLen = kEnd - kBegin;
+  const sd::LongType pfDist = (kLen >= 16) ? (ykS >= 4096 ? 4 : (ykS >= 512 && ykS < 1024 && kLen <= 768 ? 12 : 0)) : 0;
+  const int pfStep = (ykS >= 4096) ? 128 : 64;
   const float* yr = bBase + kBegin * ykS + n0;
   for (sd::LongType k = kBegin; k < kEnd; ++k) {
-    if (doPrefetch && k + 3 < kEnd) {
-      const char* pf = reinterpret_cast<const char*>(yr + 3 * ykS);
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 4
-#endif
-      for (int off = 0; off < NVECS * 32; off += 128) {
+    if (pfDist > 0 && k + pfDist < kEnd) {
+      const char* pf = reinterpret_cast<const char*>(yr + pfDist * ykS);
+      for (int off = 0; off < NVECS * 32; off += pfStep) {
         _mm_prefetch(pf + off, _MM_HINT_T0);
       }
     }
@@ -897,10 +897,11 @@ static void mmulF32RowMajorM1RangeK_(
 static void mmulF32RowMajorM1Avx2_(
     const float* aRow, const float* bBase, float* cRow,
     sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ykS) {
-  // For wide row-major matrices (e.g. LM head ykS=49280 or FFN ykS=1536), block K into 64-row
-  // strips (fitting Zen 3's 64-entry L1 DTLB) over 1024-float (4 KB page) column blocks so each
+  // For very wide row-major matrices (e.g. LM head ykS=49280), block K into 64-row strips
+  // (fitting Zen 3's 64-entry L1 DTLB) over 1024-float (4 KB page) column blocks so each
   // touched page is streamed completely while keeping exact ascending k=0..K-1 FMA order (0 ULP).
-  if (ykS >= 1024 && (n1 - n0) > 96 && K > 64) {
+  // Moderate widths (e.g. FFN ykS=1536) stream faster in a single K pass with zero cRow reloads.
+  if (ykS >= 4096 && (n1 - n0) > 256 && K > 64) {
     constexpr sd::LongType kColBlock = 1024;
     constexpr sd::LongType kRowBlock = 64;
     for (sd::LongType c0 = n0; c0 < n1; c0 += kColBlock) {
@@ -1086,6 +1087,7 @@ static __attribute__((target("avx2,fma"))) void mmulF32KContigM1Avx2_(
     cRow[n] = sum;
   }
 }
+#endif
 
 static sd::LongType mmulChooseThreads_(sd::LongType M, sd::LongType totalMacs, sd::LongType totalTasks) {
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());

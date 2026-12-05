@@ -2455,7 +2455,7 @@ elif [ "$DEVICE_ONLY_ACCELERATOR" == "true" ]; then
   OPENBLAS_PATH=""
   MKL_PATH=""
 else
-  if [ -v OPENBLAS_PATH ]; then
+  if [ -n "${OPENBLAS_PATH+x}" ]; then
     echo "OPENBLAS_PATH is set."
   else
     OPENBLAS_PATH=""
@@ -2584,7 +2584,7 @@ if [ "$DEVICE_ONLY_ACCELERATOR" == "true" ]; then
   BLAS_CMAKE=""
 else
 MKL_MULTI_THREADED_CMAKE="-DMKL_MULTI_THREADED=TRUE"
-if [ -v MKL_PATH ]; then
+if [ -n "${MKL_PATH+x}" ]; then
   echo "MKL_PATH is set: $MKL_PATH"
 else
   MKL_PATH=""
@@ -3081,6 +3081,7 @@ if [ "$TRITON" == "ON" ] && [ "$CHIP" == "cpu" ]; then
         HELPER="${HELPER},mlir"
         print_colored "green" "✓ Auto-adding mlir to helper (Triton CPU requires FindMLIR host-detection macros SD_MLIR_HAS_HOST_TARGETPARSER/SD_MLIR_HAS_HOST_SUPPORT)"
     fi
+    MLIR="ON"
 fi
 
 # Apple Silicon is a unified-memory APU — there is no discrete CPU/GPU to opt

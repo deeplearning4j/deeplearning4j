@@ -3739,8 +3739,8 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
   // front redzone filled with a magic pattern; verifyRedzones() checks it before
   // delete[] and after every execute, so the clobbering exec is identified and the
   // stomp is caught regardless of which (possibly uninstrumented) writer did it.
-  constexpr size_t DSP_REDZONE_BYTES = 64;
-  constexpr uint8_t DSP_REDZONE_BYTE = 0xA5;
+  static constexpr size_t DSP_REDZONE_BYTES = 64;
+  static constexpr uint8_t DSP_REDZONE_BYTE = 0xA5;
   auto allocWithRedzone = [](size_t bytes) -> uint8_t* {
     uint8_t* raw = new uint8_t[bytes + 2 * DSP_REDZONE_BYTES];
     std::memset(raw, DSP_REDZONE_BYTE, DSP_REDZONE_BYTES);

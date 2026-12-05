@@ -196,7 +196,7 @@ runs:
           --release-version "${INPUT_RELEASE_VERSION}"
           --snapshot-version "${INPUT_SNAPSHOT_VERSION}"
           --build-threads "${INPUT_BUILD_THREADS}"
-          --maven-flags "${INPUT_MAVEN_FLAGS}"
+          --maven-flags="${INPUT_MAVEN_FLAGS}"
           --libnd4j-url "${INPUT_LIBND4J_URL}"
           --run-id "github-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           --commit "${INPUT_SOURCE_COMMIT}"

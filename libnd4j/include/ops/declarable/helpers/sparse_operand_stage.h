@@ -48,8 +48,8 @@ namespace helpers {
 
 // The index type of one call: INT32 when every index array is INT32, otherwise INT64. No index array is narrowed, and
 // INT64 holds every index any admitted integer type can carry.
-inline DataType sparseIndexType(const std::vector<const NDArray*>& indices) {
-  for (const NDArray* index : indices) {
+inline DataType sparseIndexType(const std::vector<NDArray*>& indices) {
+  for (NDArray* index : indices) {
     if (index != nullptr && index->dataType() != DataType::INT32) return DataType::INT64;
   }
   return DataType::INT32;
@@ -68,13 +68,13 @@ inline DataType sparseIndexType(const std::vector<const NDArray*>& indices) {
 class SparseOperandStage {
  public:
   SparseOperandStage(const std::vector<NDArray*>& values, const std::vector<NDArray*>& gradients,
-                     const std::vector<const NDArray*>& indices, LaunchContext* context)
+                     const std::vector<NDArray*>& indices, LaunchContext* context)
       : _context(context),
         _values(valueInputJoinType(typesOf(values, gradients)), context),
         _indices(sparseIndexType(indices), context) {}
 
   // A call that computes in a stated value type (an accumulator type wider than every operand's).
-  SparseOperandStage(DataType valueType, const std::vector<const NDArray*>& indices, LaunchContext* context)
+  SparseOperandStage(DataType valueType, const std::vector<NDArray*>& indices, LaunchContext* context)
       : _context(context), _values(valueType, context), _indices(sparseIndexType(indices), context) {}
 
   ~SparseOperandStage() {
