@@ -54,21 +54,10 @@
     </plugins>
   </build>
 
-  <dependencyManagement>
-    <dependencies>
-      <dependency>
-        <groupId>org.bytedeco</groupId>
-        <artifactId>onnxruntime-platform</artifactId>
-        <version>1.24.1-1.5.13</version>
-      </dependency>
-    </dependencies>
-  </dependencyManagement>
-
-
   <dependencies>
     <dependency>
       <groupId>org.bytedeco</groupId>
-      <artifactId>onnx-platform</artifactId>
+      <artifactId>onnx</artifactId>
       <version>${onnx.javacpp.version}</version>
     </dependency>
 
@@ -98,6 +87,33 @@
       <artifactId>nd4j-api</artifactId>
     </dependency>
   </dependencies>
+
+  <profiles>
+    <profile>
+      <id>local-native-test-deps</id>
+      <activation>
+        <file>
+          <exists>${basedir}/src</exists>
+        </file>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>org.bytedeco</groupId>
+          <artifactId>javacpp</artifactId>
+          <version>${javacpp.version}</version>
+          <classifier>${javacpp.platform}</classifier>
+          <scope>test</scope>
+        </dependency>
+        <dependency>
+          <groupId>org.bytedeco</groupId>
+          <artifactId>onnx</artifactId>
+          <version>${onnx.javacpp.version}</version>
+          <classifier>${javacpp.platform}</classifier>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+  </profiles>
 
 
 </project>

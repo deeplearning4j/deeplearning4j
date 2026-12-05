@@ -448,34 +448,19 @@
 
         <!-- profile only enabled for compat which does not have a matching classifier for dependencies-->
         <profile>
-            <id>compat-profile</id>
+            <id>local-javacpp-native</id>
             <activation>
-                <property>
-                    <name>javacpp.platform.extension</name>
-                    <!-- Using the maven build extension (see ./mvn/extensions.xml) use regex to check for any value that isn't empty-->
-                    <value>/.+/</value>
-                </property>
+                <file>
+                    <exists>${basedir}/../nd4j-presets-common/pom.xml</exists>
+                </file>
             </activation>
             <dependencies>
                 <dependency>
                     <groupId>org.bytedeco</groupId>
                     <artifactId>javacpp</artifactId>
                     <version>${javacpp.version}</version>
-                </dependency>
-            </dependencies>
-        </profile>
-        <profile>
-            <id>default-javacpp</id>
-            <activation>
-                <property>
-                    <name>!javacpp.platform.extension</name>
-                </property>
-            </activation>
-            <dependencies>
-                <dependency>
-                    <groupId>org.bytedeco</groupId>
-                    <artifactId>javacpp</artifactId>
-                    <classifier>${dependency.platform}</classifier>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
                 </dependency>
             </dependencies>
         </profile>

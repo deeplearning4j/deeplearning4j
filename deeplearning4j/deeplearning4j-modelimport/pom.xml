@@ -81,7 +81,7 @@
         </dependency>
         <dependency>
             <groupId>org.bytedeco</groupId>
-            <artifactId>hdf5-platform</artifactId>
+            <artifactId>hdf5</artifactId>
             <version>${hdf5.version}-1.5.10</version>
         </dependency>
 
@@ -138,5 +138,32 @@
             <artifactId>lombok</artifactId>
         </dependency>
     </dependencies>
+
+    <profiles>
+        <profile>
+            <id>local-native-test-deps</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/src</exists>
+                </file>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>hdf5</artifactId>
+                    <version>${hdf5.version}-1.5.10</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 
 </project>

@@ -70,12 +70,6 @@
             <artifactId>javacpp</artifactId>
             <version>${javacpp.version}</version>
         </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>javacpp</artifactId>
-            <version>${javacpp.version}</version>
-            <classifier>${dependency.platform}</classifier>
-        </dependency>
 
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
@@ -276,7 +270,7 @@
                                 <groupId>org.bytedeco</groupId>
                                 <artifactId>cuda</artifactId>
                                 <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                                <classifier>${dependency.platform}</classifier>
+                                <classifier>${javacpp.platform}</classifier>
                             </dependency>
                         </dependencies>
                         <configuration>
@@ -382,7 +376,7 @@
                                 <groupId>org.bytedeco</groupId>
                                 <artifactId>cuda</artifactId>
                                 <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                                <classifier>${dependency.platform}</classifier>
+                                <classifier>${javacpp.platform}</classifier>
                             </dependency>
                         </dependencies>
                         <configuration>
@@ -555,6 +549,30 @@
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+        <profile>
+            <id>local-javacpp-native</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/../nd4j-presets-common/pom.xml</exists>
+                </file>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda</artifactId>
+                    <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
+                </dependency>
+            </dependencies>
         </profile>
     </profiles>
 </project>

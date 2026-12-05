@@ -410,7 +410,7 @@
                                 <groupId>org.bytedeco</groupId>
                                 <artifactId>openblas</artifactId>
                                 <version>${openblas.version}-${javacpp-presets.version}</version>
-                                <classifier>${dependency.platform}</classifier>
+                                <classifier>${javacpp.platform}</classifier>
                                 <optional>true</optional>
                             </dependency>
                         </dependencies>
@@ -566,7 +566,7 @@
                                 <groupId>org.bytedeco</groupId>
                                 <artifactId>openblas</artifactId>
                                 <version>${openblas.version}-${javacpp-presets.version}</version>
-                                <classifier>${dependency.platform}</classifier>
+                                <classifier>${javacpp.platform}</classifier>
                                 <optional>true</optional>
                             </dependency>
                         </dependencies>
@@ -768,19 +768,24 @@
             </build>
         </profile>
 
+        <!-- Local reactor-only build/link native dependencies. Marked optional and gated on
+             the sibling nd4j-presets-common POM so published consumer POMs never emit dynamic
+             ${javacpp.platform} classifiers on Maven 3.10+/4/Gradle, while all local DL4J builds
+             (base and every -Djavacpp.platform.extension variant) keep full native link resources. -->
         <profile>
-            <id>compat-profile</id>
+            <id>local-javacpp-native</id>
             <activation>
-                <property>
-                    <name>javacpp.platform.extension</name>
-                    <value>/.+/</value>
-                </property>
+                <file>
+                    <exists>${basedir}/../nd4j-presets-common/pom.xml</exists>
+                </file>
             </activation>
             <dependencies>
                 <dependency>
                     <groupId>org.bytedeco</groupId>
                     <artifactId>javacpp</artifactId>
                     <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
                 </dependency>
                 <dependency>
                     <groupId>org.bytedeco</groupId>
@@ -792,35 +797,7 @@
                     <groupId>org.bytedeco</groupId>
                     <artifactId>openblas</artifactId>
                     <version>${openblas.version}-${javacpp-presets.version}</version>
-                    <classifier>linux-x86_64</classifier>
-                    <optional>true</optional>
-                </dependency>
-            </dependencies>
-        </profile>
-        <profile>
-            <id>default-javacpp</id>
-            <activation>
-                <property>
-                    <name>!javacpp.platform.extension</name>
-                </property>
-            </activation>
-            <dependencies>
-                <dependency>
-                    <groupId>org.bytedeco</groupId>
-                    <artifactId>javacpp</artifactId>
-                    <classifier>${dependency.platform}</classifier>
-                </dependency>
-                <dependency>
-                    <groupId>org.bytedeco</groupId>
-                    <artifactId>openblas</artifactId>
-                    <version>${openblas.version}-${javacpp-presets.version}</version>
-                    <optional>true</optional>
-                </dependency>
-                <dependency>
-                    <groupId>org.bytedeco</groupId>
-                    <artifactId>openblas</artifactId>
-                    <version>${openblas.version}-${javacpp-presets.version}</version>
-                    <classifier>${dependency.platform}</classifier>
+                    <classifier>${javacpp.platform}</classifier>
                     <optional>true</optional>
                 </dependency>
             </dependencies>
@@ -1050,6 +1027,9 @@
         <profile>
             <id>mkl</id>
             <activation>
+                <file>
+                    <exists>${basedir}/../nd4j-presets-common/pom.xml</exists>
+                </file>
                 <property>
                     <name>libnd4j.blas</name>
                     <value>mkl</value>
@@ -1061,20 +1041,23 @@
                     <groupId>org.bytedeco</groupId>
                     <artifactId>mkl</artifactId>
                     <version>${mkl.version}-${javacpp-presets.version}</version>
+                    <optional>true</optional>
                 </dependency>
                 <!-- MKL platform-specific libraries -->
                 <dependency>
                     <groupId>org.bytedeco</groupId>
                     <artifactId>mkl</artifactId>
                     <version>${mkl.version}-${javacpp-presets.version}</version>
-                    <classifier>${dependency.platform}</classifier>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
                 </dependency>
                 <!-- MKL redist - contains headers and additional libraries -->
                 <dependency>
                     <groupId>org.bytedeco</groupId>
                     <artifactId>mkl</artifactId>
                     <version>${mkl.version}-${javacpp-presets.version}</version>
-                    <classifier>${dependency.platform}-redist</classifier>
+                    <classifier>${javacpp.platform}-redist</classifier>
+                    <optional>true</optional>
                 </dependency>
             </dependencies>
             <build>

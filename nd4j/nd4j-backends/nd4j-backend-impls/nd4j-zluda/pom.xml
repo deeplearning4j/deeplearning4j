@@ -193,7 +193,7 @@
                     <groupId>org.bytedeco</groupId>
                     <artifactId>javacpp</artifactId>
                     <version>${javacpp.version}</version>
-                    <classifier>${dependency.platform}</classifier>
+                    <classifier>${javacpp.platform}</classifier>
                     <scope>provided</scope>
                     <optional>true</optional>
                 </dependency>
@@ -422,7 +422,7 @@
                                 <groupId>org.bytedeco</groupId>
                                 <artifactId>cuda</artifactId>
                                 <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                                <classifier>${dependency.platform}</classifier>
+                                <classifier>${javacpp.platform}</classifier>
                             </dependency>
                         </dependencies>
                         <configuration>

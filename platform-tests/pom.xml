@@ -433,6 +433,75 @@
             <version>${dl4j.version}</version>
             <classifier>${platform.classifier}</classifier>
         </dependency>
+        <!-- Explicit single-platform Bytedeco native classifiers for platform-tests
+             (backend/preset and library POMs intentionally omit dynamic transitive
+             ${dependency.platform} / *-platform native pulls for Maven 3.10+/4/Gradle compatibility). -->
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>javacpp</artifactId>
+            <version>${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>openblas</artifactId>
+            <version>${openblas.version}-${javacpp-presets.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>onnx</artifactId>
+            <version>${onnx.javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>onnxruntime</artifactId>
+            <version>1.24.1-${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>opencv</artifactId>
+            <version>${opencv.version}-${javacpp-presets.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>hdf5</artifactId>
+            <version>${hdf5.version}-1.5.10</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>tensorflow</artifactId>
+            <version>${tensorflow.javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>tensorflow-lite</artifactId>
+            <version>2.20.0-${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>tvm</artifactId>
+            <version>0.18.0-1.5.11</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>cpython</artifactId>
+            <version>${cpython-platform.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>numpy</artifactId>
+            <version>${numpy.javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
             <artifactId>nd4j-tensorflow-lite</artifactId>
@@ -724,6 +793,39 @@
 
     </dependencies>
     <profiles>
+        <profile>
+            <id>cuda-native-dep</id>
+            <activation>
+                <property>
+                    <name>!backend.artifactId</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda</artifactId>
+                    <version>${cuda.version}-9.10-1.5.12</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>cuda-native-dep-explicit</id>
+            <activation>
+                <property>
+                    <name>backend.artifactId</name>
+                    <value>nd4j-cuda-12.9</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>cuda</artifactId>
+                    <version>${cuda.version}-9.10-1.5.12</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
         <profile>
             <id>cpu-dep</id>
             <activation>

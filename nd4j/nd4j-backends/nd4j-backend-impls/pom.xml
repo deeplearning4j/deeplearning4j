@@ -75,12 +75,6 @@
                 <artifactId>javacpp</artifactId>
                 <version>${javacpp.version}</version>
             </dependency>
-            <dependency>
-                <groupId>org.bytedeco</groupId>
-                <artifactId>javacpp</artifactId>
-                <version>${javacpp.version}</version>
-                <classifier>${dependency.platform}</classifier>
-            </dependency>
         </dependencies>
     </dependencyManagement>
 
@@ -341,11 +335,15 @@
                 <module>nd4j-cuda-platform</module>
             </modules>
         </profile>
+        <!-- Local reactor-only profile: do NOT name this javacpp-platform-default
+             (which collides with the root pom's !javacpp.platform default) and do NOT
+             activate for external repository consumers (Maven 3.10+/4 sandboxes remote
+             POM interpolation/activation). -->
         <profile>
-            <id>javacpp-platform-default</id>
+            <id>nd4j-backend-impls-local-platform</id>
             <activation>
                 <file>
-                    <exists>${user.dir}</exists>
+                    <exists>${basedir}/../nd4j-presets-common/pom.xml</exists>
                 </file>
             </activation>
             <properties>

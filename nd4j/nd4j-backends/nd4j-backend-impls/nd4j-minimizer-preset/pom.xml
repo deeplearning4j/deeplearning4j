@@ -26,24 +26,9 @@
             <version>${project.version}</version>
         </dependency>
         <dependency>
-            <groupId>${dependency.groupId}</groupId>
-            <artifactId>${dependency.artifactId}</artifactId>
-            <version>${dependency.version}</version>
-            <type>${dependency.packaging}</type>
-            <classifier>${dependency.classifier}</classifier>
-        </dependency>
-        <dependency>
             <groupId>org.bytedeco</groupId>
             <artifactId>javacpp</artifactId>
             <version>${javacpp.version}</version>
-
-        </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>javacpp</artifactId>
-            <classifier>${dependency.platform}</classifier>
-            <version>${javacpp.version}</version>
-
         </dependency>
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>

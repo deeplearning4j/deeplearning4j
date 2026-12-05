@@ -68,12 +68,6 @@
 
         <dependency>
             <groupId>org.bytedeco</groupId>
-            <artifactId>tensorflow-lite-platform</artifactId>
-            <version>${tensorflow-lite.javacpp.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.bytedeco</groupId>
             <artifactId>tensorflow-lite</artifactId>
             <version>${tensorflow-lite.javacpp.version}</version>
         </dependency>
@@ -89,5 +83,32 @@
 
 
     </dependencies>
+
+    <profiles>
+        <profile>
+            <id>local-native-test-deps</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/src</exists>
+                </file>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tensorflow-lite</artifactId>
+                    <version>${tensorflow-lite.javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 
 </project>

@@ -164,7 +164,7 @@
                         <groupId>org.bytedeco</groupId>
                         <artifactId>cuda</artifactId>
                         <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                        <classifier>${dependency.platform}</classifier>
+                        <classifier>${javacpp.platform}</classifier>
                     </dependency>
                 </dependencies>
                 <configuration>

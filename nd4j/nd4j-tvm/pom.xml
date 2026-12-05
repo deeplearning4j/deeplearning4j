@@ -57,18 +57,6 @@
 
         <dependency>
             <groupId>org.bytedeco</groupId>
-            <artifactId>mkl-platform-redist</artifactId>
-            <version>${mkl.version}-${javacpp-presets.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>tvm-platform</artifactId>
-            <version>${tvm.javacpp.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.bytedeco</groupId>
             <artifactId>tvm</artifactId>
             <version>${tvm.javacpp.version}</version>
         </dependency>
@@ -84,5 +72,32 @@
 
 
     </dependencies>
+
+    <profiles>
+        <profile>
+            <id>local-native-test-deps</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/src</exists>
+                </file>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tvm</artifactId>
+                    <version>${tvm.javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 
 </project>

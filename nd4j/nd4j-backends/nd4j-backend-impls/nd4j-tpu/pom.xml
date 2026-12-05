@@ -54,19 +54,8 @@
         </dependency>
         <dependency>
             <groupId>org.bytedeco</groupId>
-            <artifactId>javacpp</artifactId>
-            <classifier>${dependency.platform}</classifier>
-        </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
             <artifactId>openblas</artifactId>
             <version>${openblas.version}-${javacpp-presets.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>openblas</artifactId>
-            <version>${openblas.version}-${javacpp-presets.version}</version>
-            <classifier>${dependency.platform}</classifier>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
@@ -198,7 +187,7 @@
                     </linkPaths>
                     <buildResources>
                         <buildResource>/${javacpp.platform.library.path}/</buildResource>
-                        <buildResource>/org/bytedeco/openblas/${dependency.platform}/</buildResource>
+                        <buildResource>/org/bytedeco/openblas/${javacpp.platform}/</buildResource>
                         <buildResource>/lib/</buildResource>
                         <buildResource>/</buildResource>
                         <buildResource>${libnd4j.outputPath}</buildResource>
@@ -206,8 +195,8 @@
                     <linkResources>
                         <linkResource>/${javacpp.platform.library.path}/</linkResource>
                         <linkResource>/${javacpp.platform.library.path}/lib/</linkResource>
-                        <linkResource>/org/bytedeco/openblas/${dependency.platform}/</linkResource>
-                        <linkResource>/org/bytedeco/openblas/${dependency.platform}/lib/</linkResource>
+                        <linkResource>/org/bytedeco/openblas/${javacpp.platform}/</linkResource>
+                        <linkResource>/org/bytedeco/openblas/${javacpp.platform}/lib/</linkResource>
                     </linkResources>
                     <compilerOptions>
                         <compilerOption>${javacpp.compiler.options}</compilerOption>
@@ -253,4 +242,31 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>local-javacpp-native</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/../nd4j-presets-common/pom.xml</exists>
+                </file>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp</artifactId>
+                    <version>${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>openblas</artifactId>
+                    <version>${openblas.version}-${javacpp-presets.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <optional>true</optional>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 </project>

@@ -58,11 +58,6 @@ The preset class is compilable on all platforms; generated bindings require macO
             <groupId>org.bytedeco</groupId>
             <artifactId>javacpp</artifactId>
         </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>javacpp</artifactId>
-            <classifier>${dependency.platform}</classifier>
-        </dependency>
 
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
