@@ -726,8 +726,20 @@ function(setup_zluda_amd)
                 "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/platform/miopen/miopenBridge.cpp")
             set(_ZLUDA_MIOPEN_INCLUDE_DIRS "${ROCM_INCLUDE_DIR}" "${MIOPEN_INCLUDE_DIR}")
             list(REMOVE_DUPLICATES _ZLUDA_MIOPEN_INCLUDE_DIRS)
+            set(_ZLUDA_MIOPEN_BRIDGE_DEFS "__HIP_PLATFORM_AMD__=1")
+            if(EXISTS "${MIOPEN_INCLUDE_DIR}/miopen/miopen.h")
+                file(READ "${MIOPEN_INCLUDE_DIR}/miopen/miopen.h" _sd_miopen_header)
+                if(_sd_miopen_header MATCHES "MIOPEN_CONVOLUTION_ATTRIB_MATH_TYPE" AND
+                   _sd_miopen_header MATCHES "miopenMathPedantic")
+                    list(APPEND _ZLUDA_MIOPEN_BRIDGE_DEFS "SD_MIOPEN_HAS_MATH_TYPE=1")
+                endif()
+                if(_sd_miopen_header MATCHES "miopenExecuteFusionPlan_v2")
+                    list(APPEND _ZLUDA_MIOPEN_BRIDGE_DEFS "SD_MIOPEN_HAS_EXECUTE_FUSION_PLAN_V2=1")
+                endif()
+                unset(_sd_miopen_header)
+            endif()
             set_source_files_properties("${_ZLUDA_MIOPEN_BRIDGE_SOURCE}" PROPERTIES
-                COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__=1"
+                COMPILE_DEFINITIONS "${_ZLUDA_MIOPEN_BRIDGE_DEFS}"
                 INCLUDE_DIRECTORIES "${_ZLUDA_MIOPEN_INCLUDE_DIRS}"
                 SKIP_UNITY_BUILD_INCLUSION ON)
         endif()

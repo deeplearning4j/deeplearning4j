@@ -700,10 +700,12 @@ struct NdTensorDescriptor {
 // numerics, and stay at the library default.
 miopenStatus_t setConvolutionNumerics(miopenConvolutionDescriptor_t descriptor) {
   auto status = miopenSetConvolutionAttribute(descriptor, MIOPEN_CONVOLUTION_ATTRIB_DETERMINISTIC, 1);
+#if defined(SD_MIOPEN_HAS_MATH_TYPE)
   if (status == miopenStatusSuccess) {
     status = miopenSetConvolutionAttribute(descriptor, MIOPEN_CONVOLUTION_ATTRIB_MATH_TYPE,
                                            static_cast<int>(miopenMathPedantic));
   }
+#endif
   if (status == miopenStatusSuccess) {
     status = miopenSetConvolutionAttribute(descriptor, MIOPEN_CONVOLUTION_ATTRIB_FP16_ALT_IMPL, 0);
   }
@@ -1725,8 +1727,13 @@ int batchNormForwardInferenceFusedActivation(int deviceId, void* stream, const T
                                              activationGamma);
   }
   if (argsStatus == miopenStatusSuccess) {
+#if defined(SD_MIOPEN_HAS_EXECUTE_FUSION_PLAN_V2)
     argsStatus = miopenExecuteFusionPlan_v2(context->handle, cached->plan, dataDescriptor.value, input,
                                             dataDescriptor.value, output, args, nullptr, 0);
+#else
+    argsStatus = miopenExecuteFusionPlan(context->handle, cached->plan, dataDescriptor.value, input,
+                                         dataDescriptor.value, output, args);
+#endif
   }
   if (args != nullptr) miopenDestroyOperatorArgs(args);
   if (argsStatus != miopenStatusSuccess) {
@@ -2193,8 +2200,13 @@ int convolutionForwardNdFusedActivation(int deviceId, void* stream, const Tensor
     argsStatus = miopenSetOpArgsActivForward(args, cached->activOp, &alpha, &beta, activationAlpha,
                                              activationBeta, activationGamma);
   if (argsStatus == miopenStatusSuccess) {
+#if defined(SD_MIOPEN_HAS_EXECUTE_FUSION_PLAN_V2)
     argsStatus = miopenExecuteFusionPlan_v2(context->handle, cached->plan, inputDescriptor.value, input,
                                             outputDescriptor.value, output, args, nullptr, 0);
+#else
+    argsStatus = miopenExecuteFusionPlan(context->handle, cached->plan, inputDescriptor.value, input,
+                                         outputDescriptor.value, output, args);
+#endif
   }
   if (args != nullptr) miopenDestroyOperatorArgs(args);
   if (argsStatus != miopenStatusSuccess) {
