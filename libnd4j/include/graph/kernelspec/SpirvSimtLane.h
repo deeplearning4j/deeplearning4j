@@ -563,7 +563,7 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     const mlir::Value memref = argument(inputs_, input, "loadTensor input");
     const SlotOperand& operand = inputOperands_.at(static_cast<size_t>(input));
     const mlir::Value address = stridedElementOffset(*this, operand, input, coords);
-    const mlir::Value loaded = builder().create<mlir::memref::LoadOp>(loc(), memref, mlir::ValueRange{address});
+    const mlir::Value loaded = builder().template create<mlir::memref::LoadOp>(loc(), memref, mlir::ValueRange{address});
     return Value{loaded, 1, 1, 1, false};
   }
 
@@ -596,7 +596,7 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     const auto memref = argument(outputs_, output, "readable output");
     const auto& operand = outputOperands_.at(static_cast<size_t>(output));
     const auto address = stridedElementOffset(*this, operand, static_cast<int>(inputs_.size()) + output, coords);
-    return Value{builder().create<mlir::memref::LoadOp>(loc(), memref, mlir::ValueRange{address}), 1, 1, 1, false};
+    return Value{builder().template create<mlir::memref::LoadOp>(loc(), memref, mlir::ValueRange{address}), 1, 1, 1, false};
   }
 
   void storeArgument(mlir::Value memref, const SlotOperand& operand, int ordinal,
@@ -642,25 +642,25 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
         (!value.reg.getType().isIndex() && !llvm::isa<mlir::IntegerType>(value.reg.getType())))
       THROW_EXCEPTION("Vulkan index bridge requires an integral value");
     if (value.reg.getType().isIndex()) return value.reg;
-    return builder().create<mlir::arith::IndexCastOp>(loc(), builder().getIndexType(), value.reg);
+    return builder().template create<mlir::arith::IndexCastOp>(loc(), builder().getIndexType(), value.reg);
   }
 
   // (i) Index arithmetic. Coordinate programs compute in signed index values.
   Index row() { return ctx_.row; }
   Index constant(LongType v) { return spirvIdxConst(builder(), loc(), v); }
-  Index add(Index a, Index b) { return builder().create<mlir::arith::AddIOp>(loc(), a, b); }
-  Index subtract(Index a, Index b) { return builder().create<mlir::arith::SubIOp>(loc(), a, b); }
-  Index multiply(Index a, Index b) { return builder().create<mlir::arith::MulIOp>(loc(), a, b); }
-  Index divide(Index a, Index b) { return builder().create<mlir::arith::DivSIOp>(loc(), a, b); }
-  Index remainder(Index a, Index b) { return builder().create<mlir::arith::RemSIOp>(loc(), a, b); }
+  Index add(Index a, Index b) { return builder().template create<mlir::arith::AddIOp>(loc(), a, b); }
+  Index subtract(Index a, Index b) { return builder().template create<mlir::arith::SubIOp>(loc(), a, b); }
+  Index multiply(Index a, Index b) { return builder().template create<mlir::arith::MulIOp>(loc(), a, b); }
+  Index divide(Index a, Index b) { return builder().template create<mlir::arith::DivSIOp>(loc(), a, b); }
+  Index remainder(Index a, Index b) { return builder().template create<mlir::arith::RemSIOp>(loc(), a, b); }
   // 1 when a < b, else 0, as an index (zero-extended, never -1) -- so
   // kernelspec::coordinatesInside's lane.multiply(inside, lane.less(...))
   // chain (RowDispatch.h section 5a) type-checks against lane.constant(1)'s
   // index type, the same contract CpuKernelExprLane::less keeps. Selected, not
   // arith.index_castui: the SPIR-V conversion has no legal i1 -> index cast.
   Index less(Index a, Index b) {
-    const mlir::Value below = builder().create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::slt, a, b);
-    return builder().create<mlir::arith::SelectOp>(loc(), below, constant(1), constant(0));
+    const mlir::Value below = builder().template create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::slt, a, b);
+    return builder().template create<mlir::arith::SelectOp>(loc(), below, constant(1), constant(0));
   }
   // arith.select's first operand must be genuine i1 ("bool-like" to the
   // verifier) regardless of how `condition` is represented -- and
@@ -675,14 +675,14 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
   Index select(Index condition, Index a, Index b) {
     mlir::Value predicate = condition;
     if (!condition.getType().isInteger(1))
-      predicate = builder().create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::ne, condition, constant(0));
-    return builder().create<mlir::arith::SelectOp>(loc(), predicate, a, b);
+      predicate = builder().template create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::ne, condition, constant(0));
+    return builder().template create<mlir::arith::SelectOp>(loc(), predicate, a, b);
   }
   // 1 when a <= b, else 0, as an index -- less()'s own sibling, identical
   // "select, never index_castui" reasoning (no legal SPIR-V i1 -> index cast).
   Index lessEqual(Index a, Index b) {
-    const mlir::Value atMost = builder().create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::sle, a, b);
-    return builder().create<mlir::arith::SelectOp>(loc(), atMost, constant(1), constant(0));
+    const mlir::Value atMost = builder().template create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::sle, a, b);
+    return builder().template create<mlir::arith::SelectOp>(loc(), atMost, constant(1), constant(0));
   }
   // AND/OR of two predicates, routinely less()/lessEqual()'s own INDEX-typed
   // 0/1 results: normalize each operand to genuine i1 the same "!= 0 unless
@@ -691,18 +691,18 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
   Index logicalAnd(Index a, Index b) {
     auto asBool = [&](Index v) -> mlir::Value {
       if (v.getType().isInteger(1)) return v;
-      return builder().create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::ne, v, constant(0));
+      return builder().template create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::ne, v, constant(0));
     };
-    const mlir::Value anded = builder().create<mlir::arith::AndIOp>(loc(), asBool(a), asBool(b));
-    return builder().create<mlir::arith::SelectOp>(loc(), anded, constant(1), constant(0));
+    const mlir::Value anded = builder().template create<mlir::arith::AndIOp>(loc(), asBool(a), asBool(b));
+    return builder().template create<mlir::arith::SelectOp>(loc(), anded, constant(1), constant(0));
   }
   Index logicalOr(Index a, Index b) {
     auto asBool = [&](Index v) -> mlir::Value {
       if (v.getType().isInteger(1)) return v;
-      return builder().create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::ne, v, constant(0));
+      return builder().template create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::ne, v, constant(0));
     };
-    const mlir::Value ored = builder().create<mlir::arith::OrIOp>(loc(), asBool(a), asBool(b));
-    return builder().create<mlir::arith::SelectOp>(loc(), ored, constant(1), constant(0));
+    const mlir::Value ored = builder().template create<mlir::arith::OrIOp>(loc(), asBool(a), asBool(b));
+    return builder().template create<mlir::arith::SelectOp>(loc(), ored, constant(1), constant(0));
   }
   // The row program's masked-score sentinel (OnlineSoftmaxTemplates.h
   // softmaxMaskedScore): the same compute-or-storage float type and
@@ -713,7 +713,7 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     mlir::FloatType type = inner.compute ? inner.compute : inner.storage;
     if (!type)
       THROW_EXCEPTION("Vulkan SIMT lane: negativeInfinity with neither a compute nor a storage float type bound");
-    return builder().create<mlir::arith::ConstantOp>(
+    return builder().template create<mlir::arith::ConstantOp>(
         loc(), builder().getFloatAttr(type, -std::numeric_limits<double>::infinity()));
   }
 
@@ -771,7 +771,7 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
   // (k) The stage's bound scratch, by its place in stage.scratch.
   Value loadScratch(int scratch, Index element) {
     const mlir::Value memref = argument(scratchArgs_, scratch, "loadScratch scratch");
-    return Value{builder().create<mlir::memref::LoadOp>(loc(), memref, mlir::ValueRange{element}), 1, 1, 1, false};
+    return Value{builder().template create<mlir::memref::LoadOp>(loc(), memref, mlir::ValueRange{element}), 1, 1, 1, false};
   }
   void storeScratch(int scratch, Index element, const Value& value) {
     const mlir::Value memref = argument(scratchArgs_, scratch, "storeScratch scratch");
@@ -958,11 +958,11 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
       THROW_EXCEPTION("Vulkan SIMT lane: FILL with neither a compute nor a storage float type bound");
       return {};
     }
-    return builder().create<mlir::arith::ConstantOp>(loc(), builder().getFloatAttr(type, literal.value));
+    return builder().template create<mlir::arith::ConstantOp>(loc(), builder().getFloatAttr(type, literal.value));
   }
   // PRECEDES's leaf: position a < b, both i64 position registers, signed.
   Reg precedesReg(Reg a, Reg b) const {
-    return builder().create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::slt, a, b);
+    return builder().template create<mlir::arith::CmpIOp>(loc(), mlir::arith::CmpIPredicate::slt, a, b);
   }
 
  private:

@@ -227,10 +227,10 @@ SD_HOST_DEVICE ExactPair<Value> composeLogarithmDoubleDouble(Lane& m, const LogR
   const auto base = twoSum(m, m.mul(t.k, m.c(kLn2HiF64)), t.f);
   const auto lessHalfSquare = twoSum(m, base.first, m.neg(hfsqHi));
   const auto sum = twoSum(m, lessHalfSquare.first, product);
-  const Value small = m.add(m.add(m.add(base.second, lessHalfSquare.second), sum.second),
-                            m.add(m.add(productError, m.add(m.mul(sLo, q.first), m.mul(sHi, qLo))),
-                                  m.sub(m.mul(t.k, m.c(kLn2LoF64)), hfsqLo)));
-  return twoSum(m, sum.first, small);
+  const Value smallTerms = m.add(m.add(m.add(base.second, lessHalfSquare.second), sum.second),
+                                 m.add(m.add(productError, m.add(m.mul(sLo, q.first), m.mul(sHi, qLo))),
+                                       m.sub(m.mul(t.k, m.c(kLn2LoF64)), hfsqLo)));
+  return twoSum(m, sum.first, smallTerms);
 }
 
 // x with its low 12 mantissa bits cleared (binary32): a 12-significant-bit head whose product with another such head

@@ -466,7 +466,9 @@ function(setup_blas)
             "${OPENBLAS_PATH}/libopenblas.so"
             "${OPENBLAS_PATH}/libopenblas.so.0"
             "${OPENBLAS_PATH}/lib/libopenblas.dylib"
+            "${OPENBLAS_PATH}/lib/libopenblas.0.dylib"
             "${OPENBLAS_PATH}/libopenblas.dylib"
+            "${OPENBLAS_PATH}/libopenblas.0.dylib"
             "${OPENBLAS_PATH}/lib/libopenblas.a"
             "${OPENBLAS_PATH}/libopenblas.a")
         if(EXISTS "${lib_candidate}" AND NOT OPENBLAS_LIB_FOUND)
