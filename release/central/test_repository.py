@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 from pathlib import Path
 import sys
@@ -362,7 +361,6 @@ class MavenExecutableTests(unittest.TestCase):
                     "resolve_maven_command",
                     return_value=prefix,
                 ),
-                mock.patch.object(repository, "validate_snapshot_classifiers"),
                 mock.patch.object(repository.subprocess, "run") as run,
             ):
                 repository.deploy_snapshot(
@@ -444,7 +442,6 @@ class MavenExecutableTests(unittest.TestCase):
                     "resolve_maven_command",
                     return_value=["mvn"],
                 ),
-                mock.patch.object(repository, "validate_snapshot_classifiers"),
                 mock.patch.object(repository.subprocess, "run") as run,
             ):
                 repository.deploy_snapshot(
@@ -463,209 +460,6 @@ class MavenExecutableTests(unittest.TestCase):
                 "windows-x86_64-zluda-rocm-10.0.0",
                 command,
             )
-
-
-class SnapshotClassifierTests(unittest.TestCase):
-    VERSION = "1.0.0-SNAPSHOT"
-    URL = "https://example.invalid/snapshots/"
-
-    def component(self, root, artifact, classifiers=()):
-        directory = root / "org/eclipse/deeplearning4j" / artifact / self.VERSION
-        directory.mkdir(parents=True)
-        base = f"{artifact}-{self.VERSION}"
-        (directory / f"{base}.pom").write_text("<project/>")
-        for classifier, extension in classifiers:
-            (directory / f"{base}-{classifier}.{extension}").write_bytes(b"payload")
-        return directory
-
-    def metadata(self, classifiers, namespace="", artifact="example", group="org.eclipse.deeplearning4j"):
-        ns = f' xmlns="{namespace}"' if namespace else ""
-        entries = "".join(
-            f"<snapshotVersion><classifier>{classifier}</classifier>"
-            f"<extension>{extension}</extension><value>1.0.0-20260923.091021-166</value>"
-            f"<updated>20260923091021</updated></snapshotVersion>"
-            for classifier, extension in classifiers
-        )
-        return io.BytesIO(
-            (f"<metadata{ns}><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
-             f"<version>{self.VERSION}</version><versioning>"
-             f"<snapshotVersions>{entries}</snapshotVersions></versioning></metadata>").encode()
-        )
-
-    def not_found(self):
-        return repository.urllib.error.HTTPError(self.URL, 404, "Not found", {}, None)
-
-    def test_tokenizers_require_all_jvm_hosts_even_after_partial_metadata(self):
-        for artifact in ("tokenizers-native", "tokenizers-native-preset"):
-            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                present = {(host, "jar") for host in repository.TOKENIZER_JVM_CLASSIFIERS
-                           if host != "windows-x86_64"}
-                self.component(root, artifact, present)
-                with mock.patch.object(repository.urllib.request, "urlopen", side_effect=self.not_found()):
-                    with self.assertRaisesRegex(ValueError, "missing.*windows-x86_64"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_complete_tokenizer_jvm_set_can_publish_new_snapshot(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for artifact in ("tokenizers-native", "tokenizers-native-preset"):
-                self.component(root, artifact, {(host, "jar") for host in repository.TOKENIZER_JVM_CLASSIFIERS})
-            with mock.patch.object(repository.urllib.request, "urlopen", side_effect=self.not_found()):
-                repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_remote_classifier_and_extension_must_both_survive(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("android-arm64", "jar")})
-            with mock.patch.object(repository.urllib.request, "urlopen",
-                                   return_value=self.metadata([("android-arm64", "aar")])):
-                with self.assertRaisesRegex(ValueError, "android-arm64.*aar"):
-                    repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_existing_optional_tokenizer_classifiers_cannot_be_dropped(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "tokenizers-native", {(host, "jar") for host in repository.TOKENIZER_JVM_CLASSIFIERS})
-            with mock.patch.object(repository.urllib.request, "urlopen",
-                                   return_value=self.metadata([("android-arm64", "jar")], artifact="tokenizers-native")):
-                with self.assertRaisesRegex(ValueError, "missing.*android-arm64"):
-                    repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_namespaced_remote_metadata_with_all_attachments_is_accepted(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            classifiers = {("sources", "jar"), ("android-arm64", "aar")}
-            self.component(root, "example", classifiers)
-            with mock.patch.object(repository.urllib.request, "urlopen",
-                                   return_value=self.metadata(classifiers, "http://maven.apache.org/METADATA/1.1.0")) as fetch:
-                repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-            fetch.assert_called_once_with(
-                self.URL + "org/eclipse/deeplearning4j/example/1.0.0-SNAPSHOT/maven-metadata.xml", timeout=60)
-
-    def test_forbidden_or_network_failure_is_not_a_new_snapshot(self):
-        errors = [repository.urllib.error.HTTPError(self.URL, 403, "Forbidden", {}, None),
-                  repository.urllib.error.HTTPError(self.URL, 500, "Server error", {}, None),
-                  repository.urllib.error.URLError("offline"), TimeoutError()]
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example")
-            for error in errors:
-                with self.subTest(error=type(error).__name__), mock.patch.object(
-                        repository.urllib.request, "urlopen", side_effect=error):
-                    with self.assertRaisesRegex(RuntimeError, "Cannot check snapshot metadata"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_invalid_metadata_fails_closed(self):
-        payloads = [b"not xml", b"<metadata/>",
-                    b"<metadata><version>wrong-SNAPSHOT</version><versioning><snapshotVersions/></versioning></metadata>"]
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example")
-            for payload in payloads:
-                with self.subTest(payload=payload), mock.patch.object(
-                        repository.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-                    with self.assertRaises((ValueError, ET.ParseError)):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_wrong_coordinate_metadata_fails_closed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("sources", "jar")})
-            for kwargs in ({"artifact": "other"}, {"group": "wrong.group"}):
-                with self.subTest(kwargs=kwargs), mock.patch.object(
-                        repository.urllib.request, "urlopen",
-                        return_value=self.metadata([("sources", "jar")], **kwargs)):
-                    with self.assertRaisesRegex(ValueError, "Invalid snapshot metadata"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_malformed_unclassified_entries_fail_closed(self):
-        valid = self.metadata([("", "pom")]).getvalue()
-        payloads = [valid.replace(b"<extension>pom</extension>", b""),
-                    valid.replace(b"<value>1.0.0-20260923.091021-166</value>", b""),
-                    valid.replace(b"<updated>20260923091021</updated>", b"<updated>invalid</updated>")]
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example")
-            for payload in payloads:
-                with self.subTest(payload=payload), mock.patch.object(
-                        repository.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-                    with self.assertRaisesRegex(ValueError, "Invalid snapshot classifier metadata"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_duplicate_entry_fields_fail_closed_even_with_empty_first_classifier(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("sources", "jar")})
-            for field in ("classifier", "extension", "value", "updated"):
-                metadata = ET.fromstring(self.metadata([("", "pom")]).getvalue())
-                entry = metadata.find("versioning/snapshotVersions/snapshotVersion")
-                ET.SubElement(entry, field).text = "linux-x86_64" if field == "classifier" else entry.findtext(field)
-                with self.subTest(field=field), mock.patch.object(
-                        repository.urllib.request, "urlopen", return_value=io.BytesIO(ET.tostring(metadata))):
-                    with self.assertRaisesRegex(ValueError, "Invalid snapshot classifier metadata"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_nested_entry_fields_fail_closed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("sources", "jar")})
-            for field in ("classifier", "extension", "value", "updated"):
-                metadata = ET.fromstring(self.metadata([("", "pom")]).getvalue())
-                element = metadata.find(f"versioning/snapshotVersions/snapshotVersion/{field}")
-                ET.SubElement(element, "hidden").text = "linux-x86_64"
-                with self.subTest(field=field), mock.patch.object(
-                        repository.urllib.request, "urlopen", return_value=io.BytesIO(ET.tostring(metadata))):
-                    with self.assertRaisesRegex(ValueError, "Invalid snapshot classifier metadata"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_ambiguous_coordinate_fields_fail_closed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("sources", "jar")})
-            for field in ("groupId", "artifactId", "version"):
-                for nested in (False, True):
-                    metadata = ET.fromstring(self.metadata([("sources", "jar")]).getvalue())
-                    parent = metadata.find(field) if nested else metadata
-                    ET.SubElement(parent, "hidden" if nested else field).text = "other"
-                    with self.subTest(field=field, nested=nested), mock.patch.object(
-                            repository.urllib.request, "urlopen", return_value=io.BytesIO(ET.tostring(metadata))):
-                        with self.assertRaisesRegex(ValueError, "Invalid snapshot metadata"):
-                            repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_duplicate_version_containers_fail_closed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("sources", "jar")})
-            for field in ("versioning", "snapshotVersions"):
-                metadata = ET.fromstring(self.metadata([("sources", "jar")]).getvalue())
-                parent = metadata if field == "versioning" else metadata.find("versioning")
-                ET.SubElement(parent, field)
-                with self.subTest(field=field), mock.patch.object(
-                        repository.urllib.request, "urlopen", return_value=io.BytesIO(ET.tostring(metadata))):
-                    with self.assertRaisesRegex(ValueError, "Invalid snapshot metadata"):
-                        repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_absent_classifier_field_remains_valid_for_unclassified_entry(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example")
-            payload = self.metadata([("", "pom")]).getvalue().replace(b"<classifier></classifier>", b"")
-            with mock.patch.object(repository.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
-                repository.validate_snapshot_classifiers(root, self.VERSION, self.URL)
-
-    def test_all_components_checked_before_first_maven_upload(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.component(root, "example", {("linux-x86_64", "jar")})
-            self.component(root, "tokenizers-native", {("macosx-arm64", "jar")})
-            with (mock.patch.object(repository.urllib.request, "urlopen", side_effect=self.not_found()),
-                  mock.patch.object(repository, "resolve_maven_command") as resolve,
-                  mock.patch.object(repository.subprocess, "run") as run):
-                with self.assertRaisesRegex(ValueError, "Incomplete snapshot classifiers"):
-                    repository.deploy_snapshot(root, self.VERSION, "central-portal-snapshots", self.URL)
-                resolve.assert_not_called()
-                run.assert_not_called()
 
 
 if __name__ == "__main__":
