@@ -151,6 +151,11 @@ class WorkflowMatrixTests(unittest.TestCase):
                 self.assertNotIn("concurrency:", preparation)
                 self.assertNotIn("CENTRAL_SONATYPE_TOKEN_PASSWORD", preparation)
                 self.assertIn("needs.publish.outputs.publish == 'true'", deployment)
+                if name == "_release-worker.yml":
+                    self.assertIn(
+                        "if: ${{ always() && needs.matrix.result == 'success' && needs.publish.result == 'success' && needs.publish.outputs.publish == 'true' }}",
+                        deployment,
+                    )
                 self.assertIn("group: ossrh-upload-${{ needs.publish.outputs['publication-mode'] == 'snapshot' && 'snapshots' || inputs.stagingRepositoryId }}", deployment)
                 self.assertIn("name: verified-maven-handoff", preparation)
                 self.assertIn("name: verified-maven-handoff", deployment)

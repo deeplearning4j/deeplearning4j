@@ -560,7 +560,7 @@ jobs:
 
   deploy:
     needs: [matrix, publish]
-    if: needs.publish.outputs.publish == 'true'
+    if: ${{ always() && needs.matrix.result == 'success' && needs.publish.result == 'success' && needs.publish.outputs.publish == 'true' }}
     concurrency:
       group: ossrh-upload-${{ needs.publish.outputs['publication-mode'] == 'snapshot' && 'snapshots' || inputs.stagingRepositoryId }}
       cancel-in-progress: false
