@@ -1412,12 +1412,29 @@ function(build_cuda_compiler_flags CUDA_ARCH_FLAGS)
                         set(SPLIT_THREADS 2)
                     endif()
                 endif()
-                set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --split-compile ${SPLIT_THREADS}")
+                if(SCCACHE_PROGRAM)
+                    # sccache's nvcc argument parser does not register --split-compile;
+                    # passing a separate numeric token ("--split-compile 1") causes sccache
+                    # to treat the number as a second input file and reject every .cu TU with
+                    # CannotCache("multiple input files"). Omit when <= 1 (nvcc default) and
+                    # use single-token "=" form when > 1.
+                    if(SPLIT_THREADS GREATER 1)
+                        set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --split-compile=${SPLIT_THREADS}")
+                    endif()
+                else()
+                    set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --split-compile ${SPLIT_THREADS}")
+                endif()
 
                 if(SD_CUDA_DEVICE_LTO)
                     set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} -dlto")
                     if(CUDA_VERSION_MAJOR GREATER_EQUAL 12)
-                        set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --split-compile-extended ${SPLIT_THREADS}")
+                        if(SCCACHE_PROGRAM)
+                            if(SPLIT_THREADS GREATER 1)
+                                set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --split-compile-extended=${SPLIT_THREADS}")
+                            endif()
+                        else()
+                            set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --split-compile-extended ${SPLIT_THREADS}")
+                        endif()
                     endif()
                 endif()
             endif()
