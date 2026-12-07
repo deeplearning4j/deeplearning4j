@@ -28,8 +28,10 @@
 #include <system/Environment.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 #if NOT_EXCLUDED(OP_Where) || NOT_EXCLUDED(OP_where_np) || NOT_EXCLUDED(OP_select)
 #include <ops/declarable/helpers/where.h>
@@ -51,18 +53,18 @@ inline bool whereDenseC_(const sd::LongType* shapeInfo) {
          (shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c');
 }
 
-template <typename Fn>
-void whereRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
+static void whereRunSpinOrParallelImpl_(LongType workItems, size_t totalBytes,
+                                        void (*fn)(void*, LongType, LongType), void* ctx) {
   if (workItems <= 0) return;
   if (workItems <= 1 || totalBytes <= 65536) {
-    fn(0, workItems);
+    fn(ctx, 0, workItems);
     return;
   }
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
   const int physMax = std::min(16, envMax);
-  using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
-    FnT* fn;
+    void (*fn)(void*, LongType, LongType);
+    void* ctx;
     LongType total;
     int workers;
   };
@@ -72,7 +74,7 @@ void whereRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
     const LongType rem = c->total % c->workers;
     const LongType st = taskId * base + (taskId < rem ? taskId : rem);
     const LongType en = st + base + (taskId < rem ? 1 : 0);
-    if (st < en) (*c->fn)(st, en);
+    if (st < en) c->fn(c->ctx, st, en);
   };
   if (totalBytes <= 1048576) {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
@@ -80,8 +82,8 @@ void whereRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
         {workItems, static_cast<LongType>(cap),
          std::max<LongType>(2, static_cast<LongType>(totalBytes / 32768))}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, workItems, workers};
-      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
     }
   } else {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
@@ -89,12 +91,54 @@ void whereRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
         {workItems, static_cast<LongType>(cap),
          std::max<LongType>(2, static_cast<LongType>(totalBytes / 65536))}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, workItems, workers};
-      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
     }
   }
-  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  auto func = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
   samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+
+template <typename Fn>
+inline void whereRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  auto thunk = [](void* raw, LongType s, LongType e) { (*static_cast<FnT*>(raw))(s, e); };
+  whereRunSpinOrParallelImpl_(workItems, totalBytes, thunk, &fn);
+}
+
+template <typename C>
+static void copyConditionToMask_(NDArray& condition, uint8_t* dst) {
+  const auto* cond = condition.bufferAsT<C>();
+  const LongType len = condition.lengthOf();
+  const C zero = static_cast<C>(0);
+  const LongType* shapeInfo = condition.shapeInfo();
+  if (whereDenseC_(shapeInfo)) {
+    whereRunSpinOrParallel_(len, static_cast<size_t>(len) * (sizeof(C) + 1), [=](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i) dst[i] = cond[i] != zero ? uint8_t(1) : uint8_t(0);
+    });
+  } else {
+    const LongType rank = shape::rank(shapeInfo);
+    const LongType* shp = shape::shapeOf(shapeInfo);
+    const LongType* str = shape::stride(shapeInfo);
+    whereRunSpinOrParallel_(len, static_cast<size_t>(len) * (sizeof(C) + 1) * 4, [=](LongType start, LongType stop) {
+      LongType coords[SD_MAX_RANK];
+      for (LongType i = start; i < stop; ++i) {
+        LongType off;
+        INDEX2COORDS(i, rank, shp, coords);
+        COORDS2INDEX(rank, str, coords, off);
+        dst[i] = cond[off] != zero ? uint8_t(1) : uint8_t(0);
+      }
+    });
+  }
+}
+
+static const uint8_t* resolveConditionMask_(NDArray& condition, std::vector<uint8_t>& storage) {
+  if (condition.dataType() == DataType::BOOL && whereDenseC_(condition.shapeInfo())) {
+    return reinterpret_cast<const uint8_t*>(condition.bufferAsT<bool>());
+  }
+  storage.resize(static_cast<size_t>(condition.lengthOf()));
+  BUILD_SINGLE_SELECTOR(condition.dataType(), copyConditionToMask_, (condition, storage.data()), SD_COMMON_TYPES);
+  return storage.data();
 }
 
 }  // namespace
@@ -117,47 +161,30 @@ static bool evaluateConditionValue(NDArray& condition, LongType index) {
 // Single input where: row r of the [numTrue, rank] output holds the coordinates of the r-th true
 // element in C (row-major) logical order, numpy.nonzero's order and the CUDA prefix-sum order.
 // Every operand is read and written through its own shape and strides.
-template <typename C, typename Z>
-static void whereCoordinatesTyped(NDArray& condition, NDArray& output) {
-  const auto cond = condition.bufferAsT<C>();
+template <typename Z>
+static void whereCoordinatesTyped(const uint8_t* cond, NDArray& condition, NDArray& output) {
   auto z = output.bufferAsT<Z>();
   const LongType rank = condition.rankOf();
   const LongType* condShape = shape::shapeOf(condition.shapeInfo());
-  const LongType* condStride = shape::stride(condition.shapeInfo());
   const LongType* zStride = shape::stride(output.shapeInfo());
   const LongType rows = output.sizeAt(0);
   const LongType length = condition.lengthOf();
-  const C zero = static_cast<C>(0);
-  const bool condDenseC = whereDenseC_(condition.shapeInfo());
   const LongType zStr0 = zStride[0];
   const LongType zStr1 = zStride[1];
   LongType row = 0;
 
-  if (condDenseC) {
-    LongType coords[SD_MAX_RANK];
-    for (LongType linearIndex = 0; linearIndex < length; ++linearIndex) {
-      if (cond[linearIndex] == zero) continue;
-      if (row >= rows) THROW_EXCEPTION("where: the condition has more true elements than the output has rows");
-      INDEX2COORDS(linearIndex, rank, condShape, coords);
-      Z* zRow = z + row * zStr0;
-      if (zStr1 == 1) {
-        for (LongType f = 0; f < rank; ++f) zRow[f] = static_cast<Z>(coords[f]);
-      } else {
-        for (LongType f = 0; f < rank; ++f) zRow[f * zStr1] = static_cast<Z>(coords[f]);
-      }
-      ++row;
+  LongType coords[SD_MAX_RANK];
+  for (LongType linearIndex = 0; linearIndex < length; ++linearIndex) {
+    if (!cond[linearIndex]) continue;
+    if (row >= rows) THROW_EXCEPTION("where: the condition has more true elements than the output has rows");
+    INDEX2COORDS(linearIndex, rank, condShape, coords);
+    Z* zRow = z + row * zStr0;
+    if (zStr1 == 1) {
+      for (LongType f = 0; f < rank; ++f) zRow[f] = static_cast<Z>(coords[f]);
+    } else {
+      for (LongType f = 0; f < rank; ++f) zRow[f * zStr1] = static_cast<Z>(coords[f]);
     }
-  } else {
-    LongType coords[SD_MAX_RANK];
-    for (LongType linearIndex = 0; linearIndex < length; ++linearIndex) {
-      LongType offset;
-      INDEX2COORDS(linearIndex, rank, condShape, coords);
-      COORDS2INDEX(rank, condStride, coords, offset);
-      if (cond[offset] == zero) continue;
-      if (row >= rows) THROW_EXCEPTION("where: the condition has more true elements than the output has rows");
-      for (LongType f = 0; f < rank; ++f) z[row * zStr0 + f * zStr1] = static_cast<Z>(coords[f]);
-      ++row;
-    }
+    ++row;
   }
   if (row != rows) THROW_EXCEPTION("where: the condition has fewer true elements than the output has rows");
 }
@@ -169,8 +196,9 @@ void _where(sd::LaunchContext *context, NDArray &condition, NDArray &output, mem
     THROW_EXCEPTION("where: the single-input output must be [numTrue, conditionRank]");
 
   NDArray::preparePrimaryUse({&output}, {&condition});
-  BUILD_DOUBLE_SELECTOR(condition.dataType(), output.dataType(), whereCoordinatesTyped, (condition, output),
-                        SD_COMMON_TYPES, SD_NUMERIC_TYPES);
+  std::vector<uint8_t> condStorage;
+  const uint8_t* condMask = resolveConditionMask_(condition, condStorage);
+  BUILD_SINGLE_SELECTOR(output.dataType(), whereCoordinatesTyped, (condMask, condition, output), SD_NUMERIC_TYPES);
   NDArray::registerPrimaryUse({&output}, {&condition});
 }
 
@@ -179,10 +207,9 @@ void _where(sd::LaunchContext *context, NDArray &condition, NDArray &output, mem
 // (the op validates that each one broadcasts into z). x, y and z share one dtype X, the CUDA
 // kernel's contract. Each element is located through its own operand's shape and strides, so
 // views of any layout are exact.
-template <typename C, typename X>
-static void whereElementWiseTyped(NDArray& condition, NDArray& x, NDArray& y, NDArray& output,
+template <typename X>
+static void whereElementWiseTyped(const uint8_t* cond, NDArray& condition, NDArray& x, NDArray& y, NDArray& output,
                                   bool selectSlices) {
-  const auto cond = condition.bufferAsT<C>();
   const auto xBuf = x.bufferAsT<X>();
   const auto yBuf = y.bufferAsT<X>();
   auto zBuf = output.bufferAsT<X>();
@@ -194,33 +221,30 @@ static void whereElementWiseTyped(NDArray& condition, NDArray& x, NDArray& y, ND
   const LongType zLen = shape::length(zShapeInfo);
   if (zLen == 0) return;
 
-  const size_t totalBytes = static_cast<size_t>(zLen) * (sizeof(X) * 3 + sizeof(C));
+  const size_t totalBytes = static_cast<size_t>(zLen) * (sizeof(X) * 3 + 1);
   const bool sameShapes = shape::equalsSoft(condShapeInfo, xShapeInfo) && shape::equalsSoft(xShapeInfo, yShapeInfo) &&
                           shape::equalsSoft(xShapeInfo, zShapeInfo);
-  const bool allDenseC = whereDenseC_(condShapeInfo) && whereDenseC_(xShapeInfo) &&
-                         whereDenseC_(yShapeInfo) && whereDenseC_(zShapeInfo);
+  const bool xyzDenseC = whereDenseC_(xShapeInfo) && whereDenseC_(yShapeInfo) && whereDenseC_(zShapeInfo);
 
-  // Fast path 1: same-shape dense C-order elementwise select.
-  if (!selectSlices && sameShapes && allDenseC) {
+  // Fast path 1: same-shape dense C-order elementwise select (cond mask is already dense C-order).
+  if (!selectSlices && sameShapes && xyzDenseC) {
     whereRunSpinOrParallel_(zLen, totalBytes, [=](LongType start, LongType stop) {
-      const C zero = static_cast<C>(0);
       for (LongType i = start; i < stop; ++i) {
-        zBuf[i] = cond[i] != zero ? xBuf[i] : yBuf[i];
+        zBuf[i] = cond[i] ? xBuf[i] : yBuf[i];
       }
     });
     return;
   }
 
   // Fast path 2: slice-select along axis 0 on dense C-order operands.
-  if (selectSlices && allDenseC) {
+  if (selectSlices && xyzDenseC) {
     const LongType zRank = shape::rank(zShapeInfo);
     const LongType numSlices = zRank == 0 ? 1 : shape::sizeAt(zShapeInfo, 0);
     const LongType sliceLen = numSlices > 0 ? (zLen / numSlices) : 0;
     const size_t sliceBytes = static_cast<size_t>(sliceLen) * sizeof(X);
     whereRunSpinOrParallel_(numSlices, totalBytes, [=](LongType start, LongType stop) {
-      const C zero = static_cast<C>(0);
       for (LongType s = start; s < stop; ++s) {
-        const X* src = (cond[s] != zero ? xBuf : yBuf) + s * sliceLen;
+        const X* src = (cond[s] ? xBuf : yBuf) + s * sliceLen;
         std::memcpy(zBuf + s * sliceLen, src, sliceBytes);
       }
     });
@@ -235,43 +259,37 @@ static void whereElementWiseTyped(NDArray& condition, NDArray& x, NDArray& y, ND
   const LongType* xShape = shape::shapeOf(xShapeInfo);
   const LongType* yShape = shape::shapeOf(yShapeInfo);
   const LongType* zShape = shape::shapeOf(zShapeInfo);
-  const LongType* condStride = shape::stride(condShapeInfo);
   const LongType* xStride = shape::stride(xShapeInfo);
   const LongType* yStride = shape::stride(yShapeInfo);
   const LongType* zStride = shape::stride(zShapeInfo);
 
   whereRunSpinOrParallel_(zLen, totalBytes, [=](LongType start, LongType stop) {
-    const C zero = static_cast<C>(0);
     for (LongType i = start; i < stop; ++i) {
       LongType zCoords[SD_MAX_RANK];
       LongType zOffset, condOffset, xOffset, yOffset;
       INDEX2COORDS(i, zRank, zShape, zCoords);
       COORDS2INDEX(zRank, zStride, zCoords, zOffset);
       if (selectSlices) {
-        LongType condCoords[SD_MAX_RANK];
-        const LongType slice = zRank == 0 ? 0 : zCoords[0];
-        INDEX2COORDS(slice, condRank, condShape, condCoords);
-        COORDS2INDEX(condRank, condStride, condCoords, condOffset);
+        condOffset = zRank == 0 ? 0 : zCoords[0];
         COORDS2INDEX(xRank, xStride, zCoords, xOffset);
         COORDS2INDEX(yRank, yStride, zCoords, yOffset);
       } else if (sameShapes) {
-        COORDS2INDEX(condRank, condStride, zCoords, condOffset);
+        condOffset = i;
         COORDS2INDEX(xRank, xStride, zCoords, xOffset);
         COORDS2INDEX(yRank, yStride, zCoords, yOffset);
       } else {
         // Operand dim k is output dim k + (zRank - rank); a size-1 dim always reads coordinate 0.
-        LongType condCoords[SD_MAX_RANK];
+        condOffset = 0;
+        for (LongType k = 0; k < condRank; ++k)
+          condOffset = condOffset * condShape[k] + (condShape[k] == 1 ? 0 : zCoords[k + zRank - condRank]);
         LongType xCoords[SD_MAX_RANK];
         LongType yCoords[SD_MAX_RANK];
-        for (LongType k = 0; k < condRank; ++k)
-          condCoords[k] = condShape[k] == 1 ? 0 : zCoords[k + zRank - condRank];
         for (LongType k = 0; k < xRank; ++k) xCoords[k] = xShape[k] == 1 ? 0 : zCoords[k + zRank - xRank];
         for (LongType k = 0; k < yRank; ++k) yCoords[k] = yShape[k] == 1 ? 0 : zCoords[k + zRank - yRank];
-        COORDS2INDEX(condRank, condStride, condCoords, condOffset);
         COORDS2INDEX(xRank, xStride, xCoords, xOffset);
         COORDS2INDEX(yRank, yStride, yCoords, yOffset);
       }
-      zBuf[zOffset] = cond[condOffset] != zero ? xBuf[xOffset] : yBuf[yOffset];
+      zBuf[zOffset] = cond[condOffset] ? xBuf[xOffset] : yBuf[yOffset];
     }
   });
 }
@@ -281,9 +299,10 @@ void _whereElementWise(LaunchContext* context, NDArray& condition, NDArray& x, N
   if (output.isEmpty() || output.lengthOf() == 0) return;
 
   NDArray::preparePrimaryUse({&output}, {&condition, &x, &y});
-  BUILD_DOUBLE_SELECTOR(condition.dataType(), x.dataType(), whereElementWiseTyped,
-                        (condition, x, y, output, selectSlices),
-                        SD_COMMON_TYPES, SD_COMMON_TYPES);
+  std::vector<uint8_t> condStorage;
+  const uint8_t* condMask = resolveConditionMask_(condition, condStorage);
+  BUILD_SINGLE_SELECTOR(x.dataType(), whereElementWiseTyped,
+                        (condMask, condition, x, y, output, selectSlices), SD_COMMON_TYPES);
   NDArray::registerPrimaryUse({&output}, {&condition, &x, &y});
 }
 
@@ -469,15 +488,48 @@ static void whereNpSelectTyped(NDArray& condition, NDArray& x, NDArray& y, NDArr
     }
   }
 }
-BUILD_DOUBLE_TEMPLATE(void whereNpSelectTyped,
-                      (NDArray& condition, NDArray& x, NDArray& y, NDArray& output,
-                       bool rowMask, bool scalarY), SD_COMMON_TYPES, SD_COMMON_TYPES);
+template <typename X, typename Y>
+static void whereCastYStatic_(NDArray& src, void* dstRaw) {
+  const auto* yb = src.bufferAsT<Y>();
+  auto* dst = static_cast<X*>(dstRaw);
+  const LongType len = src.lengthOf();
+  if (whereDenseC_(src.shapeInfo())) {
+    for (LongType i = 0; i < len; ++i) dst[i] = static_cast<X>(yb[i]);
+  } else {
+    const LongType rank = src.rankOf();
+    const LongType* shp = src.shapeOf();
+    const LongType* str = src.stridesOf();
+    LongType coords[SD_MAX_RANK];
+    for (LongType i = 0; i < len; ++i) {
+      LongType off;
+      INDEX2COORDS(i, rank, shp, coords);
+      COORDS2INDEX(rank, str, coords, off);
+      dst[i] = static_cast<X>(yb[off]);
+    }
+  }
+}
+
+template <typename X>
+static void whereNpSelectSameType_(NDArray& condition, NDArray& x, NDArray& y, NDArray& output,
+                                   bool rowMask, bool scalarY) {
+  whereNpSelectTyped<X, X>(condition, x, y, output, rowMask, scalarY);
+}
 
 static void whereNpSelect(NDArray& condition, NDArray& x, NDArray& y, NDArray& output, bool rowMask) {
   if (output.isEmpty()) return;
   NDArray::preparePrimaryUse({&output}, {&condition, &x, &y});
-  BUILD_DOUBLE_SELECTOR(x.dataType(), y.dataType(), whereNpSelectTyped,
-                        (condition, x, y, output, rowMask, y.isScalar()), SD_COMMON_TYPES, SD_COMMON_TYPES);
+  const bool scalarY = y.isScalar();
+  if (y.isEmpty() || y.dataType() == x.dataType()) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), whereNpSelectSameType_,
+                          (condition, x, y, output, rowMask, scalarY), SD_COMMON_TYPES);
+  } else {
+    std::vector<LongType> yShape(y.shapeOf(), y.shapeOf() + y.rankOf());
+    NDArray typedY('c', yShape, x.dataType(), x.getContext());
+    BUILD_DOUBLE_SELECTOR(x.dataType(), y.dataType(), whereCastYStatic_, (y, typedY.buffer()),
+                          SD_COMMON_TYPES, SD_COMMON_TYPES);
+    BUILD_SINGLE_SELECTOR(x.dataType(), whereNpSelectSameType_,
+                          (condition, x, typedY, output, rowMask, scalarY), SD_COMMON_TYPES);
+  }
   NDArray::registerPrimaryUse({&output}, {&condition, &x, &y});
 }
 
