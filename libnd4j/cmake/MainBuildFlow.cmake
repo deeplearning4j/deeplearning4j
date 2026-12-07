@@ -1203,6 +1203,10 @@ function(configure_cpu_linking main_target_name)
     # SD_BUILD_WITH_JAVA=OFF and must not inherit a NOTFOUND desktop JVM path.
     target_link_libraries(${main_target_name} PUBLIC
             ${OPENBLAS_LIBRARIES} ${BLAS_LIBRARIES} flatbuffers_interface ${CMAKE_DL_LIBS})
+    # GCC < 9 (e.g. AlmaLinux 8 compat GCC 8) keeps C++17 <filesystem> in libstdc++fs.a.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.0 AND NOT ANDROID)
+        target_link_libraries(${main_target_name} PRIVATE stdc++fs)
+    endif()
     if(SD_JNI_ENABLED AND JVM_LIBRARY)
         target_link_libraries(${main_target_name} PUBLIC ${JVM_LIBRARY})
     endif()
