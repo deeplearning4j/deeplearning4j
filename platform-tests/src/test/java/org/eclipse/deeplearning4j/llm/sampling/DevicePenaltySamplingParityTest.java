@@ -197,23 +197,35 @@ public class DevicePenaltySamplingParityTest extends BaseNd4jTestWithBackends {
                 try (INDArray floats = Nd4j.createFromArray(raw.clone());
                      INDArray row = floats.castTo(type);
                      INDArray history = deviceHistory(HISTORY)) {
-                    // The reference penalizes the stored (dtype-rounded) logits in float and stores
-                    // the clamped result back in the logits dtype, as tokenSampleStorePenalized does.
-                    final float[] stored = row.toFloatVector();
-                    final float[] expected;
-                    try (INDArray penalizedFloats = Nd4j.createFromArray(hostPenalized(stored, counts, c, type));
-                         INDArray rounded = penalizedFloats.castTo(type)) {
-                        expected = rounded.toFloatVector();
-                    }
                     // Device history (the decode-loop form) and the int[] convenience form.
                     INDArray viaDevice = SamplerUtils.applyTokenPenalties(row, history, c.rep, c.freq, c.pres);
                     INDArray viaInts = SamplerUtils.applyTokenPenalties(row, HISTORY, c.rep, c.freq, c.pres);
                     try {
-                        assertArrayEquals(expected, viaDevice.toFloatVector(), 0.0f,
-                                type + " " + c + ": device-history penalties vs host reference");
-                        assertArrayEquals(expected, viaInts.toFloatVector(), 0.0f,
-                                type + " " + c + ": int[] penalties vs host reference");
-                        assertArrayEquals(stored, row.toFloatVector(), 0.0f, type + " " + c + ": input row modified");
+                        if (type == DataType.DOUBLE) {
+                            // Native CPU & CUDA applyLogitPenalties_ compute DOUBLE logits in double (SamplerAcc<double>).
+                            final double[] storedDouble = row.toDoubleVector();
+                            final double[] expectedDouble = storedDouble.clone();
+                            TokenSampleReference.applyPenalties(expectedDouble, counts, c.rep, c.freq, c.pres);
+                            assertArrayEquals(expectedDouble, viaDevice.toDoubleVector(), 0.0,
+                                    type + " " + c + ": device-history penalties vs host reference");
+                            assertArrayEquals(expectedDouble, viaInts.toDoubleVector(), 0.0,
+                                    type + " " + c + ": int[] penalties vs host reference");
+                            assertArrayEquals(storedDouble, row.toDoubleVector(), 0.0, type + " " + c + ": input row modified");
+                        } else {
+                            // The reference penalizes the stored (dtype-rounded) logits in float and stores
+                            // the clamped result back in the logits dtype, as tokenSampleStorePenalized does.
+                            final float[] stored = row.toFloatVector();
+                            final float[] expected;
+                            try (INDArray penalizedFloats = Nd4j.createFromArray(hostPenalized(stored, counts, c, type));
+                                 INDArray rounded = penalizedFloats.castTo(type)) {
+                                expected = rounded.toFloatVector();
+                            }
+                            assertArrayEquals(expected, viaDevice.toFloatVector(), 0.0f,
+                                    type + " " + c + ": device-history penalties vs host reference");
+                            assertArrayEquals(expected, viaInts.toFloatVector(), 0.0f,
+                                    type + " " + c + ": int[] penalties vs host reference");
+                            assertArrayEquals(stored, row.toFloatVector(), 0.0f, type + " " + c + ": input row modified");
+                        }
                     } finally {
                         if (viaDevice != row) viaDevice.close();
                         if (viaInts != row) viaInts.close();

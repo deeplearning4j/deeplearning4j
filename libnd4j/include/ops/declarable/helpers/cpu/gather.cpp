@@ -24,9 +24,64 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/gather.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <system/Environment.h>
+#include <algorithm>
 #include <cstring>
 
 #include <numeric>
+
+namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace {
+
+template <typename Fn>
+static void gatherRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 1 || totalBytes <= 65536) {
+    if (workItems > 0) fn(0, workItems);
+    return;
+  }
+  const sd::LongType envMax =
+      std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int workers = static_cast<int>(
+        std::min<sd::LongType>({workItems, physMax, 8, std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int workers = static_cast<int>(
+        std::min<sd::LongType>({workItems, physMax, std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+
+}  // namespace
 
 // Helper to check if TAD is contiguous for memcpy optimization
 static bool isTadContiguous(const sd::LongType* tadShapeInfo) {
@@ -80,12 +135,7 @@ static bool gatherPackedCFastPath_(sd::NDArray* input, sd::NDArray* output, sd::
         }
       }
     };
-    if (numIndices <= 1 || totalOutBytes <= 65536) {
-      copyRange(0, numIndices);
-    } else {
-      auto func = PRAGMA_THREADS_FOR { copyRange(start, stop); };
-      samediff::Threads::parallel_tad(func, 0, numIndices);
-    }
+    gatherRunSpinOrParallel_(numIndices, totalOutBytes, copyRange);
     return true;
   }
 
@@ -106,7 +156,7 @@ static bool gatherPackedCFastPath_(sd::NDArray* input, sd::NDArray* output, sd::
       }
     }
   } else if (outerSize >= 8 || outerSize >= numIndices) {
-    auto func = PRAGMA_THREADS_FOR {
+    gatherRunSpinOrParallel_(outerSize, totalOutBytes, [&](sd::LongType start, sd::LongType stop) {
       for (sd::LongType o = start; o < stop; ++o) {
         const int8_t* inSlice = inBytes + static_cast<size_t>(o) * inOuterStride;
         int8_t* outSlice = outBytes + static_cast<size_t>(o) * outOuterStride;
@@ -120,11 +170,10 @@ static bool gatherPackedCFastPath_(sd::NDArray* input, sd::NDArray* output, sd::
           }
         }
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, outerSize);
+    });
   } else {
     const sd::LongType totalSlices = outerSize * numIndices;
-    auto func = PRAGMA_THREADS_FOR {
+    gatherRunSpinOrParallel_(totalSlices, totalOutBytes, [&](sd::LongType start, sd::LongType stop) {
       for (sd::LongType flat = start; flat < stop; ++flat) {
         const sd::LongType o = flat / numIndices;
         const sd::LongType j = flat % numIndices;
@@ -137,8 +186,7 @@ static bool gatherPackedCFastPath_(sd::NDArray* input, sd::NDArray* output, sd::
           std::memset(dst, 0, innerBytes);
         }
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, totalSlices);
+    });
   }
   return true;
 }

@@ -92,6 +92,7 @@ public class CudaMemoryManager extends BasicMemoryManager {
 
         if (kind == MemoryKind.HOST) {
             val ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            ops.clearLastError();
             val ptr = ops.mallocHost(bytes, 0);
 
             if (ptr == null || ptr.address() == 0L) {
@@ -117,8 +118,17 @@ public class CudaMemoryManager extends BasicMemoryManager {
             if (initialize) {
                 // Zeroed on this thread's execution stream (memsetSync is stream-ordered, no host wait), so the
                 // memory's consumers on that stream see the zeros in order.
-                int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetSync(ptr, 0, bytes, 0, null);
-                checkMemset(ret, bytes + " bytes of new DEVICE memory");
+                try {
+                    int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetSync(ptr, 0, bytes, 0, null);
+                    checkMemset(ret, bytes + " bytes of new DEVICE memory");
+                } catch (RuntimeException | Error failure) {
+                    try {
+                        release(ptr, MemoryKind.DEVICE);
+                    } catch (RuntimeException | Error ignored) {
+                        // Best-effort cleanup so the original memset failure propagates
+                    }
+                    throw failure;
+                }
             }
 
             return ptr;
@@ -136,13 +146,20 @@ public class CudaMemoryManager extends BasicMemoryManager {
      * @return pointer if successful, null if allocation failed
      */
     private Pointer tryAllocateDevice(long bytes, int deviceId) {
-        val ptr = NativeOpsHolder.getInstance().getDeviceNativeOps().mallocDevice(bytes, deviceId, 0);
+        NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        ops.clearLastError();
+        val ptr = ops.mallocDevice(bytes, deviceId, 0);
         log.trace("Attempting allocation of {} bytes for device_{}", bytes, deviceId);
 
-        val ec = NativeOpsHolder.getInstance().getDeviceNativeOps().lastErrorCode();
+        val ec = ops.lastErrorCode();
         if (ec != 0) {
             // Clear the error state: the native error reference and the CUDA runtime's last error
-            NativeOpsHolder.getInstance().getDeviceNativeOps().clearLastError();
+            ops.clearLastError();
+            if (ptr != null && ptr.address() != 0L) {
+                ops.freeDevice(ptr, deviceId);
+                ptr.setNull();
+                ops.clearLastError();
+            }
             return null;
         }
 

@@ -23,6 +23,7 @@
 #include <ops/declarable/helpers/attention_distillation_loss.h>
 #include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 #include <algorithm>
 #include <stdexcept>
@@ -31,8 +32,58 @@
 #include <system/openmp_pragmas.h>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runAttnDistillRows_(sd::LongType rows, sd::LongType rowWork, Fn&& fn) {
+  if (rows <= 0) return;
+  if (rows == 1 || rows * rowWork <= 4096) {
+    fn(0, rows);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const sd::LongType minRowChunk = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, rowWork));
+  const sd::LongType byChunk = std::max<sd::LongType>(1, (rows + minRowChunk - 1) / minRowChunk);
+  const int workers = static_cast<int>(std::min<sd::LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, rows);
+    return;
+  }
+  struct Ctx {
+    sd::LongType rows;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{rows, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const sd::LongType s = (static_cast<sd::LongType>(tid) * c->rows) / c->workers;
+    const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->rows) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (sd::LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 // Contract (shared with cuda/attention_distillation_loss.cu): the student map is [batch, sHeads, rows, cols] and
 // the teacher map [batch, tHeads, rows, cols] with tHeads >= sHeads. Student head h belongs to the group of
@@ -70,36 +121,63 @@ static void headAveragedMse_(NDArray* studentAttn, NDArray* teacherAttn, double*
     // Teacher heads per student head
     const sd::LongType ratio = tHeads / sHeads;
 
+    const X* sBuf = studentAttn->bufferAsT<X>();
+    const sd::LongType sS0 = studentAttn->strideAt(0), sS1 = studentAttn->strideAt(1),
+                       sS2 = studentAttn->strideAt(2), sS3 = studentAttn->strideAt(3);
+    const Y* tBuf = teacherAttn->bufferAsT<Y>();
+    const sd::LongType tS0 = teacherAttn->strideAt(0), tS1 = teacherAttn->strideAt(1),
+                       tS2 = teacherAttn->strideAt(2), tS3 = teacherAttn->strideAt(3);
+    const bool unitCols = (sS3 == 1 && tS3 == 1);
+
     // One sum per row, each written by whichever thread computes that row.
     const sd::LongType rows = batch * sHeads * seqLen;
     std::vector<AccT> rowLoss(static_cast<size_t>(rows), static_cast<AccT>(0));
-    auto rowSums = PRAGMA_THREADS_FOR {
-    for (auto row = start; row < stop; row += increment) {
-        const sd::LongType i = row % seqLen;
-        const sd::LongType sh = (row / seqLen) % sHeads;
-        const sd::LongType b = row / (seqLen * sHeads);
-        const sd::LongType startHead = sh * ratio;
-        const sd::LongType endHead = std::min(startHead + ratio, tHeads);
-        // A row's squared differences add up on their own before joining the total, so no running sum of a
-        // whole map accumulates the rounding of every term.
-        AccT sum = static_cast<AccT>(0);
-        for (sd::LongType j = 0; j < cols; j++) {
-            const AccT sVal = static_cast<AccT>(studentAttn->e<X>(b, sh, i, j));
-
-            // Average corresponding teacher heads
-            AccT tAvg = static_cast<AccT>(0);
-            for (sd::LongType th = startHead; th < endHead; th++) {
-                tAvg += static_cast<AccT>(teacherAttn->e<Y>(b, th, i, j));
+    AccT* rowLossBuf = rowLoss.data();
+    runAttnDistillRows_(rows, cols * ratio, [&](sd::LongType r0, sd::LongType r1) {
+        for (sd::LongType row = r0; row < r1; ++row) {
+            const sd::LongType i = row % seqLen;
+            const sd::LongType sh = (row / seqLen) % sHeads;
+            const sd::LongType b = row / (seqLen * sHeads);
+            const sd::LongType startHead = sh * ratio;
+            const sd::LongType endHead = std::min(startHead + ratio, tHeads);
+            const sd::LongType numHeads = endHead - startHead;
+            const X* sRow = sBuf + b * sS0 + sh * sS1 + i * sS2;
+            const Y* tBase = tBuf + b * tS0 + startHead * tS1 + i * tS2;
+            AccT sum = static_cast<AccT>(0);
+            if (numHeads == 1 && unitCols) {
+                for (sd::LongType j = 0; j < cols; ++j) {
+                    const AccT diff = static_cast<AccT>(sRow[j]) - static_cast<AccT>(tBase[j]);
+                    sum += diff * diff;
+                }
+            } else if (unitCols) {
+                const AccT denom = static_cast<AccT>(numHeads);
+                for (sd::LongType j = 0; j < cols; ++j) {
+                    const AccT sVal = static_cast<AccT>(sRow[j]);
+                    AccT tAvg = static_cast<AccT>(0);
+                    for (sd::LongType h = 0; h < numHeads; ++h) {
+                        tAvg += static_cast<AccT>(tBase[h * tS1 + j]);
+                    }
+                    tAvg /= denom;
+                    const AccT diff = sVal - tAvg;
+                    sum += diff * diff;
+                }
+            } else {
+                const AccT denom = static_cast<AccT>(numHeads);
+                for (sd::LongType j = 0; j < cols; ++j) {
+                    const AccT sVal = static_cast<AccT>(sRow[j * sS3]);
+                    AccT tAvg = static_cast<AccT>(0);
+                    const Y* tCol = tBase + j * tS3;
+                    for (sd::LongType h = 0; h < numHeads; ++h) {
+                        tAvg += static_cast<AccT>(tCol[h * tS1]);
+                    }
+                    tAvg /= denom;
+                    const AccT diff = sVal - tAvg;
+                    sum += diff * diff;
+                }
             }
-            tAvg /= static_cast<AccT>(endHead - startHead);
-
-            const AccT diff = sVal - tAvg;
-            sum += diff * diff;
+            rowLossBuf[row] = sum;
         }
-        rowLoss[static_cast<size_t>(row)] = sum;
-    }
-    };
-    if (rows > 0) samediff::Threads::parallel_for(rowSums, 0, rows);
+    });
 
     // The row sums in row order, serially: the same additions in the same order for every thread count.
     AccT totalLoss = static_cast<AccT>(0);
@@ -141,39 +219,73 @@ static void headAveragedGradients_(NDArray* studentAttn, NDArray* teacherAttn, N
                                  static_cast<double>(seqLen) * static_cast<double>(cols);
     const AccT scale = static_cast<AccT>(2.0 / totalElements);
 
-    auto studentHeads = PRAGMA_THREADS_FOR_2D {
-    for (sd::LongType b = start_x; b < stop_x; b++) {
-        for (sd::LongType sh = start_y; sh < stop_y; sh++) {
+    const X* sBuf = studentAttn->bufferAsT<X>();
+    const sd::LongType sS0 = studentAttn->strideAt(0), sS1 = studentAttn->strideAt(1),
+                       sS2 = studentAttn->strideAt(2), sS3 = studentAttn->strideAt(3);
+    const Y* tBuf = teacherAttn->bufferAsT<Y>();
+    const sd::LongType tS0 = teacherAttn->strideAt(0), tS1 = teacherAttn->strideAt(1),
+                       tS2 = teacherAttn->strideAt(2), tS3 = teacherAttn->strideAt(3);
+
+    const bool dsSameDt = (dLdStudent->dataType() == studentAttn->dataType());
+    const bool dtSameDt = (dLdTeacher->dataType() == teacherAttn->dataType());
+    X* dsBuf = dsSameDt ? dLdStudent->bufferAsT<X>() : nullptr;
+    Y* dtBuf = dtSameDt ? dLdTeacher->bufferAsT<Y>() : nullptr;
+    const sd::LongType dsS0 = dLdStudent->strideAt(0), dsS1 = dLdStudent->strideAt(1),
+                       dsS2 = dLdStudent->strideAt(2), dsS3 = dLdStudent->strideAt(3);
+    const sd::LongType dtS0 = dLdTeacher->strideAt(0), dtS1 = dLdTeacher->strideAt(1),
+                       dtS2 = dLdTeacher->strideAt(2), dtS3 = dLdTeacher->strideAt(3);
+
+    const sd::LongType rows = batch * sHeads * seqLen;
+    runAttnDistillRows_(rows, cols * ratio * 2, [&](sd::LongType r0, sd::LongType r1) {
+        for (sd::LongType row = r0; row < r1; ++row) {
+            const sd::LongType i = row % seqLen;
+            const sd::LongType sh = (row / seqLen) % sHeads;
+            const sd::LongType b = row / (seqLen * sHeads);
             const sd::LongType startHead = sh * ratio;
             const sd::LongType endHead = std::min(startHead + ratio, tHeads);
             const sd::LongType numHeads = endHead - startHead;
+            const AccT denom = static_cast<AccT>(numHeads);
 
-            for (sd::LongType i = 0; i < seqLen; i++) {
-                for (sd::LongType j = 0; j < cols; j++) {
-                    const AccT sVal = static_cast<AccT>(studentAttn->e<X>(b, sh, i, j));
+            const X* sRow = sBuf + b * sS0 + sh * sS1 + i * sS2;
+            const Y* tBase = tBuf + b * tS0 + startHead * tS1 + i * tS2;
+            X* dsRow = dsSameDt ? (dsBuf + b * dsS0 + sh * dsS1 + i * dsS2) : nullptr;
+            Y* dtBase = dtSameDt ? (dtBuf + b * dtS0 + startHead * dtS1 + i * dtS2) : nullptr;
 
-                    AccT tAvg = static_cast<AccT>(0);
-                    for (sd::LongType th = startHead; th < endHead; th++) {
-                        tAvg += static_cast<AccT>(teacherAttn->e<Y>(b, th, i, j));
-                    }
-                    tAvg /= static_cast<AccT>(numHeads);
+            for (sd::LongType j = 0; j < cols; ++j) {
+                const AccT sVal = static_cast<AccT>(sRow[j * sS3]);
 
-                    const AccT diff = (sVal - tAvg) * scale;
+                AccT tAvg = static_cast<AccT>(0);
+                const Y* tCol = tBase + j * tS3;
+                for (sd::LongType h = 0; h < numHeads; ++h) {
+                    tAvg += static_cast<AccT>(tCol[h * tS1]);
+                }
+                tAvg /= denom;
 
-                    // dL/dStudent
+                const AccT diff = (sVal - tAvg) * scale;
+
+                // dL/dStudent
+                if (dsSameDt) {
+                    dsRow[j * dsS3] = static_cast<X>(static_cast<double>(diff));
+                } else {
                     dLdStudent->p(b, sh, i, j, static_cast<double>(diff));
+                }
 
-                    // dL/dTeacher: spread gradient to averaged heads
-                    const AccT teacherGrad = -diff / static_cast<AccT>(numHeads);
-                    for (sd::LongType th = startHead; th < endHead; th++) {
+                // dL/dTeacher: spread gradient to averaged heads
+                const AccT teacherGrad = -diff / denom;
+                if (dtSameDt) {
+                    const Y tgVal = static_cast<Y>(static_cast<double>(teacherGrad));
+                    Y* dtCol = dtBase + j * dtS3;
+                    for (sd::LongType h = 0; h < numHeads; ++h) {
+                        dtCol[h * dtS1] = tgVal;
+                    }
+                } else {
+                    for (sd::LongType th = startHead; th < endHead; ++th) {
                         dLdTeacher->p(b, th, i, j, static_cast<double>(teacherGrad));
                     }
                 }
             }
         }
-    }
-    };
-    samediff::Threads::parallel_for(studentHeads, 0, batch, 1, 0, sHeads, 1);
+    });
 }
 
 void attentionDistillationLossBp(NDArray* studentAttn, NDArray* teacherAttn,

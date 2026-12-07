@@ -21,18 +21,70 @@
 //
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
+
+namespace {
+template <typename Fn>
+static void up3dRunSpinOrParallel_(LongType totalSlices, LongType totalElems, Fn&& fn) {
+  if (totalSlices <= 0) return;
+  if (totalSlices <= 1 || totalElems <= 8192) {
+    fn(0, totalSlices);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalSlices, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalSlices, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalSlices, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalSlices, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalSlices, 1, std::min<LongType>(totalSlices, physMax));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void upsampling3d_(NDArray& input, NDArray& output, const LongType factorD, const LongType factorH,
                           const LongType factorW, const bool isNCDHW) {
-  // input  has shape [bS, iC, iD, iH, iW] (NCDHW) or [bS, iD, iH, iW, iC] (NDHWC)
-  // output has shape [bS, iC, factorD*iD, factorH*iH, factorW*iW ] (NCDHW) or [bS, factorD*iD, factorH*iH, factorW*iW,
-  // iC] (NDHWC)
-
   const T* x = input.bufferAsT<T>();
   T* z = output.bufferAsT<T>();
 
@@ -41,9 +93,11 @@ static void upsampling3d_(NDArray& input, NDArray& output, const LongType factor
 
   const sd::LongType bS = input.sizeAt(0);
   const sd::LongType iC = input.sizeAt(dimIC);
+  const sd::LongType iW = input.sizeAt(dimID + 2);
   const sd::LongType oD = output.sizeAt(dimID);
   const sd::LongType oH = output.sizeAt(dimID + 1);
   const sd::LongType oW = output.sizeAt(dimID + 2);
+  if (bS <= 0 || iC <= 0 || oD <= 0 || oH <= 0 || oW <= 0) return;
 
   const sd::LongType xStride0 = input.stridesOf()[0];
   const sd::LongType xStride1 = input.stridesOf()[dimIC];
@@ -57,29 +111,42 @@ static void upsampling3d_(NDArray& input, NDArray& output, const LongType factor
   const sd::LongType zStride3 = output.stridesOf()[dimID + 1];
   const sd::LongType zStride4 = output.stridesOf()[dimID + 2];
 
-  // loop through output array
-  auto func = PRAGMA_THREADS_FOR_3D {
-    sd::LongType xCoord2, xCoord3, xCoord4;
+  const LongType coD = iC * oD;
+  const LongType totalSlices = bS * coD;
+  const LongType totalElems = totalSlices * oH * oW;
+  const bool denseW = (zStride4 == 1 && xStride4 == 1 && factorW > 0 && oW == iW * factorW);
 
-    for (sd::LongType b = start_x; b < stop_x; b += inc_x) {
-      for (sd::LongType c = start_y; c < stop_y; c += inc_y) {
-        for (sd::LongType d = start_z; d < stop_z; d += inc_z) {
-          for (sd::LongType h = 0; h < oH; ++h) {
-            for (sd::LongType w = 0; w < oW; ++w) {
-              xCoord2 = d / factorD;
-              xCoord3 = h / factorH;
-              xCoord4 = w / factorW;
+  up3dRunSpinOrParallel_(totalSlices, totalElems, [=](LongType start, LongType stop) {
+    for (LongType slice = start; slice < stop; ++slice) {
+      const LongType b = slice / coD;
+      const LongType rem = slice % coD;
+      const LongType c = rem / oD;
+      const LongType d = rem % oD;
+      const LongType xCoord2 = d / factorD;
 
-              z[b * zStride0 + c * zStride1 + d * zStride2 + h * zStride3 + w * zStride4] =
-                  x[b * xStride0 + c * xStride1 + xCoord2 * xStride2 + xCoord3 * xStride3 + xCoord4 * xStride4];
+      const T* xPlane = x + b * xStride0 + c * xStride1 + xCoord2 * xStride2;
+      T* zPlane = z + b * zStride0 + c * zStride1 + d * zStride2;
+
+      for (LongType h = 0; h < oH; ++h) {
+        const LongType xCoord3 = h / factorH;
+        const T* xRow = xPlane + xCoord3 * xStride3;
+        T* zRow = zPlane + h * zStride3;
+        if (denseW) {
+          if (factorW == 1) {
+            std::memcpy(zRow, xRow, static_cast<size_t>(oW) * sizeof(T));
+          } else {
+            for (LongType iw = 0; iw < iW; ++iw) {
+              std::fill_n(zRow + iw * factorW, factorW, xRow[iw]);
             }
+          }
+        } else {
+          for (LongType w = 0; w < oW; ++w) {
+            zRow[w * zStride4] = xRow[(w / factorW) * xStride4];
           }
         }
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1, 0, oD, 1);
+  });
 }
 
 void ConvolutionUtils::upsampling3d(sd::graph::Context& block, NDArray& input, NDArray& output, const LongType factorD,

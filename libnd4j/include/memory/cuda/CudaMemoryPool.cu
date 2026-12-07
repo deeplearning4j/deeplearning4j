@@ -906,7 +906,9 @@ void CudaMemoryPool::initializePeerAccess() {
     }
   }
 
-  cudaSetDevice(prevDev);
+  if (prevDev >= 0) {
+    cudaSetDevice(prevDev);
+  }
 }
 
 CudaMemoryPool::~CudaMemoryPool() {
@@ -988,6 +990,29 @@ bool CudaMemoryPool::initializeForDevice(int deviceId) {
   cudaError_t err = cudaDeviceGetDefaultMemPool(&pools_[deviceId], deviceId);
   if (err == cudaSuccess) {
     err = cudaMemPoolSetAttribute(pools_[deviceId], cudaMemPoolAttrReleaseThreshold, &threshold);
+  }
+  if (err == cudaSuccess) {
+    // cudaDeviceEnablePeerAccess only covers legacy cudaMalloc allocations.
+    // Stream-ordered pool allocations (cudaMallocAsync) require explicit
+    // cudaMemPoolSetAccess for every peer device whose kernels may read/write
+    // peer-failover buffers allocated from this pool.
+    int devCount = 0;
+    if (cudaGetDeviceCount(&devCount) == cudaSuccess) {
+      for (int peer = 0; peer < devCount && peer < MAX_DEVICES; peer++) {
+        if (peer == deviceId || !peerAccessEnabled_[peer][deviceId]) continue;
+        cudaMemAccessDesc accessDesc{};
+        accessDesc.location.type = cudaMemLocationTypeDevice;
+        accessDesc.location.id = peer;
+        accessDesc.flags = cudaMemAccessFlagsProtReadWrite;
+        cudaError_t accessErr = cudaMemPoolSetAccess(pools_[deviceId], &accessDesc, 1);
+        if (accessErr != cudaSuccess) {
+          DebugHelper::clearExpectedCudaError(accessErr, "initializeForDevice: cudaMemPoolSetAccess failed");
+          peerAccessEnabled_[peer][deviceId] = false;
+          sd_debug("CudaMemoryPool: cudaMemPoolSetAccess failed for peer %d -> pool device %d: %s\n",
+                   peer, deviceId, cudaGetErrorString(accessErr));
+        }
+      }
+    }
   }
 #endif
   if (err != cudaSuccess) {
@@ -1578,7 +1603,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
               size, size / (1024.0*1024.0));
   }
 
-  if (prevDev != currentDeviceId) {
+  if (prevDev >= 0 && prevDev != currentDeviceId) {
     cudaSetDevice(prevDev);
   }
 
@@ -1662,14 +1687,20 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   std::vector<FailoverCandidate> candidates = collectFailoverCandidates(
       deviceCount, MAX_DEVICES, currentDeviceId, size,
       [this](int d) { return isDeviceExcludedFromFailover(d); },
-      [this, currentDeviceId](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
+      [this, currentDeviceId, size](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
         isPeer = peerAccessEnabled_[currentDeviceId][d];
-        // A peer candidate receives a charged allocation in its own memory, so it is
-        // held to its own cap. (A non-peer candidate's allocation is host-resident.)
-        const LongType charge = tl_failoverCappedCharge;
-        if (isPeer && charge > 0 && !MemoryCounter::getInstance().validateDevice(d, charge)) {
-          DSP_DIAG(MEMORY, "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=device-cap charge=%lld",
-                   d, static_cast<long long>(charge));
+        // Honor a configured per-device MemoryCounter cap on EVERY candidate device
+        // (peer and non-peer alike). When a test or operator caps multiple GPUs via
+        // Environment::setDeviceLimit, an exhausted candidate must be skipped so
+        // failover deterministically advances to another uncapped GPU or Step 3
+        // (pinned host / OOM) without requiring manual device-exclusion workarounds.
+        // Uncapped devices (deviceLimit(d) == 0) are unaffected.
+        const LongType charge = tl_failoverCappedCharge > 0 ? tl_failoverCappedCharge
+                                                             : static_cast<LongType>(size);
+        auto& counter = MemoryCounter::getInstance();
+        if (counter.deviceLimit(d) > 0 && !counter.validateDevice(d, charge)) {
+          DSP_DIAG(MEMORY, "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=device-cap charge=%lld peer=%d",
+                   d, static_cast<long long>(charge), static_cast<int>(isPeer));
           return false;
         }
         cudaError_t setDeviceErr = cudaSetDevice(d);
@@ -1702,7 +1733,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
         // Admission (10% margin + failover floor) is admitFailoverCandidate().
         return true;
       });
-  cudaSetDevice(prevDev);
+  if (prevDev >= 0) cudaSetDevice(prevDev);
 
   // Sort: peer devices first (faster access), then by free memory descending
   sortFailoverCandidates(candidates);
@@ -1727,7 +1758,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       allowAllocation = memoryPressureCallback_(event);
       if (!allowAllocation) {
         sd_debug("CudaMemoryPool::allocateFailover: Callback rejected allocation on device %d\n", currentDeviceId);
-        cudaSetDevice(prevDev);
+        if (prevDev >= 0) cudaSetDevice(prevDev);
         return nullptr;
       }
     }
@@ -1745,25 +1776,36 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
     }
 
     if (isPeer) {
-      // Peer device: allocate from the async pool. cudaMallocAsync uses device d's
-      // default memory pool even when our wrapper pool isn't explicitly initialized
-      // for d, so no raw cudaMalloc fallback is needed. If it fails, fall through to
-      // the next device.
-      void* ptr = nullptr;
-      cudaError_t err = streamOrderedMalloc(&ptr, size, nullptr);
-      if (err == cudaSuccess && ptr != nullptr) {
-        sd_debug("CudaMemoryPool::allocateFailover: Succeeded via pool on peer device %d for %zu bytes\n", d, size);
-        if (actualDeviceId) *actualDeviceId = d;
-        logFailoverChosenPeerDevice(kWho, failoverReason, currentDeviceId, d, size, candidate.freeMem);
-        recordDiagnosticPoolAllocation(ptr, size, d, "allocate-failover-peer");
-        cudaSetDevice(prevDev);
-        return ptr;
+      // Peer device: ensure device d's default pool is initialized and has
+      // cudaMemPoolSetAccess granted for currentDeviceId before issuing
+      // streamOrderedMalloc. Without cudaMemPoolSetAccess, kernels on
+      // currentDeviceId hit error 700 when accessing cudaMallocAsync pointers
+      // allocated on peer device d.
+      if (supported_ && !poolInitialized_[d]) {
+        initializeForDevice(d);
       }
-      DSP_DIAG(MEMORY,
-               "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=peer-device error=%d message=%s bytes=%zu",
-               d, (int)err, cudaGetErrorString(err), size);
-      DebugHelper::clearExpectedCudaError(err, "allocateFailover: streamOrderedMalloc (peer) failed");
-    } else {
+      if (peerAccessEnabled_[currentDeviceId][d]) {
+        void* ptr = nullptr;
+        cudaError_t err = streamOrderedMalloc(&ptr, size, cudaStreamPerThread);
+        if (err == cudaSuccess && ptr != nullptr) {
+          sd_debug("CudaMemoryPool::allocateFailover: Succeeded via pool on peer device %d for %zu bytes\n", d, size);
+          if (actualDeviceId) *actualDeviceId = d;
+          logFailoverChosenPeerDevice(kWho, failoverReason, currentDeviceId, d, size, candidate.freeMem);
+          recordDiagnosticPoolAllocation(ptr, size, d, "allocate-failover-peer");
+          if (prevDev >= 0) cudaSetDevice(prevDev);
+          return ptr;
+        }
+        DSP_DIAG(MEMORY,
+                 "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=peer-device error=%d message=%s bytes=%zu",
+                 d, (int)err, cudaGetErrorString(err), size);
+        DebugHelper::clearExpectedCudaError(err, "allocateFailover: streamOrderedMalloc (peer) failed");
+      } else {
+        // Pool P2P access was unavailable for this pair; fall through to
+        // host-resident managed allocation below so this device is still usable.
+        isPeer = false;
+      }
+    }
+    if (!isPeer) {
       // Non-peer device: use cudaMallocManaged for transparent UVA access.
       // Without P2P/NVLink, currentDeviceId's kernels cannot read device d's
       // memory directly, and migrating pages INTO currentDeviceId cannot work
@@ -1784,14 +1826,13 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
         // access never takes a fault-and-migrate path.
         cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, currentDeviceId);
         cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, d);
-        // Populate host residency ordered on the CONSUMER stream. A
-        // default-stream prefetch gives the consuming kernels (DSP/LC exec
-        // stream) no ordering against population — the kernel races the
-        // residency setup. Enqueue-order on the consumer stream is sufficient
-        // (consumers on that stream run strictly after it); NO host sync here
-        // (WS-N mandate). Only an ENQUEUE failure is checked — a bad stream /
-        // bad range surfaces synchronously from the async call itself.
-        cudaError_t prefetchErr = cudaMemPrefetchAsync(ptr, size, cudaCpuDeviceId, consumerStream);
+        // Populate host residency ordered on the CONSUMER stream. Switch back to
+        // currentDeviceId first because consumerStream belongs to currentDeviceId
+        // (and cudaStreamPerThread resolves against the thread's CURRENT device).
+        cudaError_t consumerDevErr = cudaSetDevice(currentDeviceId);
+        cudaError_t prefetchErr = consumerDevErr == cudaSuccess
+                                      ? cudaMemPrefetchAsync(ptr, size, cudaCpuDeviceId, consumerStream)
+                                      : consumerDevErr;
         if (prefetchErr != cudaSuccess) {
           DebugHelper::clearExpectedCudaError(prefetchErr, "allocateFailover: cudaMemPrefetchAsync failed");
           sd_printf("CudaMemoryPool::allocateFailover: prefetch enqueue failed on managed "
@@ -1807,7 +1848,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
         if (actualDeviceId) *actualDeviceId = currentDeviceId;
         logFailoverChosenHostResident(kWho, failoverReason, "managed-host-resident", currentDeviceId, d,
                                       currentDeviceId, size, candidate.freeMem);
-        cudaSetDevice(prevDev);
+        if (prevDev >= 0) cudaSetDevice(prevDev);
         return ptr;
       }
       DSP_DIAG(MEMORY,
@@ -1816,7 +1857,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       DebugHelper::clearExpectedCudaError(err, "allocateFailover: cudaMallocManaged failed");
     }
   }
-  cudaSetDevice(prevDev);
+  if (prevDev >= 0) cudaSetDevice(prevDev);
 
   // Step 3: Fall back to pinned host memory
   // WARNING: Pinned host memory is accessible from GPU via UVA but at PCIe bandwidth.
@@ -1935,41 +1976,31 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   // Two checks: (1) exact match for base pointers, (2) range check for interior
   // pointers (views/sub-allocations into a pinned host block). Interior pointers
   // cannot be freed individually — only the base allocation can be cudaFreeHost'd.
+  bool matchedHostAlloc = false;
+  size_t matchedHostSize = 0;
   try {
     std::lock_guard<std::mutex> lock(fallbackAllocMutex_);
     auto hostIt = hostAllocations_.find(ptr);
     if (hostIt != hostAllocations_.end()) {
-      size_t freedSize = hostIt->second;
+      matchedHostAlloc = true;
+      matchedHostSize = hostIt->second;
       hostAllocations_.erase(hostIt);
-      pinnedHostBytesUsed_.fetch_sub(freedSize);
-
-      if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isVerbose()) {
-        sd_printf("CudaMemoryPool::free: Freed pinned host memory %p (%zu bytes)\n", ptr, freedSize);
-      }
-
-      // cudaFreeHost is synchronous and stream-oblivious — same in-flight-consumer
-      // hazard as the direct-allocation cudaFree: a pinned-host failover
-      // buffer read by a still-running kernel must not be unmapped under it.
-      // NO host sync (WS-N mandate): event-deferred, reaped when the consumer
-      // stream's work at free time has provably completed.
-      deferDirectFree(ptr, freedSize, /*deviceId=*/-1, /*isHostAlloc=*/true,
-                      resolveNullStream(resolveCaptureStream(stream)));
-      return;
-    }
-
-    // Range check: if ptr is an interior pointer into any pinned host block,
-    // skip the free. This happens when NDArray views (subarray, reshape) create
-    // DataBuffers that point into the middle of a pinned host allocation.
-    // cudaFreeAsync on such pointers returns "invalid argument" and the memory
-    // leaks. By detecting them here, we avoid the failed cudaFreeAsync entirely.
-    char* p = static_cast<char*>(ptr);
-    for (const auto& entry : hostAllocations_) {
-      char* base = static_cast<char*>(entry.first);
-      size_t sz = entry.second;
-      if (p > base && p < base + sz) {
-        // Interior pointer — no-op. The base allocation will be freed when
-        // the parent DataBuffer is destroyed.
-        return;
+      pinnedHostBytesUsed_.fetch_sub(matchedHostSize);
+    } else {
+      // Range check: if ptr is an interior pointer into any pinned host block,
+      // skip the free. This happens when NDArray views (subarray, reshape) create
+      // DataBuffers that point into the middle of a pinned host allocation.
+      // cudaFreeAsync on such pointers returns "invalid argument" and the memory
+      // leaks. By detecting them here, we avoid the failed cudaFreeAsync entirely.
+      char* p = static_cast<char*>(ptr);
+      for (const auto& entry : hostAllocations_) {
+        char* base = static_cast<char*>(entry.first);
+        size_t sz = entry.second;
+        if (p > base && p < base + sz) {
+          // Interior pointer — no-op. The base allocation will be freed when
+          // the parent DataBuffer is destroyed.
+          return;
+        }
       }
     }
   } catch (...) {
@@ -1981,6 +2012,47 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
     // to the GPU free path below, which handles non-pinned pointers correctly.
     sd_printf("CudaMemoryPool::free: WARNING - Exception accessing hostAllocations_ for ptr=%p. "
               "Treating as GPU memory (NOT calling cudaFreeHost).\n", ptr);
+  }
+  if (matchedHostAlloc) {
+    if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isVerbose()) {
+      sd_printf("CudaMemoryPool::free: Freed pinned host memory %p (%zu bytes)\n", ptr, matchedHostSize);
+    }
+
+    // Switch to the consumer's device BEFORE resolving the stream and creating
+    // the ordering event. Otherwise a GC/finalizer thread on device 0 freeing a
+    // device-1 pinned failover buffer creates an event on device 0 and fails to
+    // record it on device 1's stream (cudaErrorInvalidResourceHandle), falling
+    // back to immediate cudaFreeHost while device-1 kernels are still reading it.
+    int hostSavedDev = -1;
+    cudaError_t hostCtxErr = cudaGetDevice(&hostSavedDev);
+    if (hostCtxErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(hostCtxErr, "CudaMemoryPool::free(host): context destroyed");
+      return;
+    }
+    const bool hostNeedRestore = (deviceId >= 0 && hostSavedDev != deviceId);
+    if (hostNeedRestore) {
+      cudaError_t hostSetErr = cudaSetDevice(deviceId);
+      if (hostSetErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(hostSetErr, "CudaMemoryPool::free(host): cudaSetDevice failed");
+        immediateDirectFree(ptr, matchedHostSize, /*deviceId=*/-1, /*isHostAlloc=*/true);
+        return;
+      }
+    }
+    cudaStream_t hostOrderStream = resolveNullStream(resolveCaptureStream(stream));
+#if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
+    if (deviceId >= 0 && hostOrderStream != nullptr && hostOrderStream != cudaStreamPerThread) {
+      int streamDev = -1;
+      const cudaError_t streamDevErr = sd::cudaStreamGetDeviceCompat(hostOrderStream, &streamDev);
+      if (streamDevErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(streamDevErr, "CudaMemoryPool::free(host): cudaStreamGetDevice failed");
+        streamDev = -1;
+      }
+      if (streamDev != deviceId) hostOrderStream = cudaStreamPerThread;
+    }
+#endif
+    deferDirectFree(ptr, matchedHostSize, deviceId, /*isHostAlloc=*/true, hostOrderStream);
+    if (hostNeedRestore) cudaSetDevice(hostSavedDev);
+    return;
   }
 
   // Check if CUDA context is still alive before calling any CUDA APIs.
@@ -2164,6 +2236,36 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
       return;
     }
     cudaError_t err = streamOrderedFree(ptr, freeStream);
+#if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
+    // Slow error recovery for cross-device / peer-failover frees where the caller
+    // passed the requested deviceId rather than the pointer's physical device.
+    // Querying cudaPointerGetAttributes only on error keeps the fast path free
+    // of extra driver calls.
+    if (err != cudaSuccess) {
+      cudaPointerAttributes attrs{};
+      const cudaError_t attrErr = cudaPointerGetAttributes(&attrs, ptr);
+      if (attrErr == cudaSuccess && attrs.type == cudaMemoryTypeDevice &&
+          attrs.device >= 0 && attrs.device < MAX_DEVICES && attrs.device != deviceId) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(err, "CudaMemoryPool::free: cross-device retry");
+        if (cudaSetDevice(attrs.device) == cudaSuccess) {
+          cudaError_t retryErr = streamOrderedFree(ptr, cudaStreamPerThread);
+          if (retryErr == cudaSuccess) {
+            eraseDiagnosticPoolAllocation(ptr);
+            thread_local DirtyOwnerGuard tl_dirtyOwnerGuard{dirtyFreeStreams_, dirtyStreamsMutex_, MAX_DEVICES};
+            (void)tl_dirtyOwnerGuard;
+            trackDirtyStream(dirtyFreeStreams_[attrs.device], dirtyStreamsMutex_[attrs.device],
+                             cudaStreamPerThread, allocationThreadGeneration);
+            cudaSetDevice(savedDev);
+            return;
+          }
+          err = retryErr;
+        }
+        cudaSetDevice(needDeviceRestore ? savedDev : deviceId);
+      } else if (attrErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(attrErr, "CudaMemoryPool::free: cudaPointerGetAttributes failed");
+      }
+    }
+#endif
     if (err == cudaSuccess) {
       eraseDiagnosticPoolAllocation(ptr);
 #if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)

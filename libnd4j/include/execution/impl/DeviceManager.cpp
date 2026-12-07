@@ -29,6 +29,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 namespace sd {
 namespace modelparallel {
@@ -99,8 +100,9 @@ void DeviceManager::shutdown() {
     // Release all device groups
     _deviceGroups.clear();
 
-    // Clear P2P connections
+    // Clear P2P connections and memory reservations
     _p2pConnections.clear();
+    _reservedMemory.clear();
 
     // Clear device info
     _devices.clear();
@@ -205,6 +207,7 @@ DeviceInfo DeviceManager::getDeviceInfo(int globalIndex) const {
 }
 
 DeviceInfo DeviceManager::getDeviceInfo(DeviceType type, int localIndex) const {
+    std::lock_guard<std::mutex> lock(_mutex);
     int globalIndex = findGlobalIndex(type, localIndex);
     if (globalIndex >= 0) {
         return _devices[globalIndex];
@@ -213,6 +216,7 @@ DeviceInfo DeviceManager::getDeviceInfo(DeviceType type, int localIndex) const {
 }
 
 bool DeviceManager::isDeviceAvailable(DeviceType type, int localIndex) const {
+    std::lock_guard<std::mutex> lock(_mutex);
     int globalIndex = findGlobalIndex(type, localIndex);
     if (globalIndex >= 0) {
         return _devices[globalIndex].available;
@@ -256,10 +260,17 @@ ParallelCapabilities DeviceManager::getParallelCapabilities() const {
 
     ParallelCapabilities caps;
 
-    int cudaCount = getCudaGpuCount();
+    // Read _devicesByType directly while holding non-recursive _mutex (calling
+    // getCudaGpuCount()/getCpuCount() here would re-lock _mutex and deadlock).
+    auto countOf = [this](DeviceType type) -> int {
+        auto it = _devicesByType.find(type);
+        return it != _devicesByType.end() ? static_cast<int>(it->second.size()) : 0;
+    };
+    const int cudaCount = countOf(DeviceType::CUDA_GPU);
+    const int cpuCount = countOf(DeviceType::CPU);
 
     caps.supportsTensorParallel = cudaCount > 1;
-    caps.supportsPipelineParallel = cudaCount > 1 || getCpuCount() > 0;
+    caps.supportsPipelineParallel = cudaCount > 1 || cpuCount > 0;
     caps.supportsDataParallel = cudaCount > 1;
     caps.supportsP2P = !_p2pConnections.empty();
     caps.supportsAsyncTransfer = cudaCount > 0;
@@ -328,7 +339,12 @@ std::vector<P2PConnection> DeviceManager::getAllP2PConnections() const {
 // CPU implementation in execution/cpu/DeviceManager.cpp
 
 void DeviceManager::enableAllP2P() {
-    for (const auto& conn : _p2pConnections) {
+    std::vector<P2PConnection> connections;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        connections = _p2pConnections;
+    }
+    for (const auto& conn : connections) {
         enableP2P(conn.sourceDevice, conn.targetDevice);
     }
 }
@@ -337,6 +353,7 @@ DeviceAllocation DeviceManager::allocateDevices(const ModelParallelConfig& confi
     std::lock_guard<std::mutex> lock(_mutex);
 
     DeviceAllocation result;
+    std::unordered_set<int> requestedIndices;
 
     for (const auto& spec : config.devices) {
         int globalIdx = findGlobalIndex(spec.type, spec.deviceIndex);
@@ -347,9 +364,9 @@ DeviceAllocation DeviceManager::allocateDevices(const ModelParallelConfig& confi
             return result;
         }
 
-        if (_devices[globalIdx].inUse) {
+        if (_devices[globalIdx].inUse || !requestedIndices.insert(globalIdx).second) {
             result.success = false;
-            result.errorMessage = "Device already in use: " + _devices[globalIdx].name;
+            result.errorMessage = "Device already in use or duplicated in request: " + _devices[globalIdx].name;
             return result;
         }
 
@@ -625,12 +642,16 @@ DeviceInfo DeviceManager::getBestGpu() const {
 }
 
 void DeviceManager::setCurrentDevice(int globalIndex) {
-    if (globalIndex < 0 || globalIndex >= static_cast<int>(_devices.size())) {
-        return;
+    DeviceInfo deviceCopy;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (globalIndex < 0 || globalIndex >= static_cast<int>(_devices.size())) {
+            return;
+        }
+        deviceCopy = _devices[globalIndex];
     }
 
-    const auto& device = _devices[globalIndex];
-    setCurrentDeviceCuda(device);
+    setCurrentDeviceCuda(deviceCopy);
     currentDeviceRef() = globalIndex;
 }
 
@@ -664,6 +685,7 @@ DeviceType DeviceManager::engineToDeviceType(samediff::Engine engine) {
 }
 
 int DeviceManager::getGlobalIndex(samediff::Engine engine, int localIndex) const {
+    std::lock_guard<std::mutex> lock(_mutex);
     DeviceType type = engineToDeviceType(engine);
     return findGlobalIndex(type, localIndex);
 }

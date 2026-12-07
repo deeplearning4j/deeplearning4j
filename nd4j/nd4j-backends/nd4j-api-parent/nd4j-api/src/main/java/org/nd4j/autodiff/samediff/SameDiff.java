@@ -70,14 +70,18 @@ import org.nd4j.graph.ExecutionMode;
 import org.nd4j.imports.converters.DifferentialFunctionClassHolder;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.*;
 import org.nd4j.linalg.api.ops.custom.Invoke;
+import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.ops.executioner.KernelManager;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.*;
 import org.nd4j.linalg.api.ops.impl.layers.ExternalErrorsFunction;
 import org.nd4j.linalg.api.ops.impl.shape.tensorops.TensorArray;
@@ -100,6 +104,7 @@ import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.framework.device.DevicePinPolicy;
 import org.nd4j.linalg.framework.device.DevicePinning;
+import org.nd4j.linalg.framework.device.DevicePinningManager;
 import org.nd4j.linalg.learning.GradientUpdater;
 import org.nd4j.linalg.learning.regularization.Regularization;
 import org.nd4j.nativeblas.NativeOps;
@@ -1371,6 +1376,54 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @param varName Variable name to get the array for
      * @return Array, or null if none exists
      */
+    /**
+     * Return all currently resident copies of {@code varName} without triggering
+     * {@code DeviceLocalNDArray} lazy cross-device replication.
+     */
+    public List<INDArray> peekAllArrsForVarName(@NonNull String varName) {
+        if (!variables.containsKey(varName)) {
+            return Collections.emptyList();
+        }
+        SDVariable v = variables.get(varName).getVariable();
+        switch (v.getVariableType()) {
+            case VARIABLE:
+                return variablesArrays.peekAllCopies(varName);
+            case CONSTANT:
+                if (!constantArrays.hasArray(varName)) {
+                    return Collections.emptyList();
+                }
+                return constantArrays.peekAllCopies(varName);
+            default:
+                INDArray arr = getArrForVarName(varName);
+                return arr == null ? Collections.emptyList() : Collections.singletonList(arr);
+        }
+    }
+
+    /**
+     * Return a resident array for {@code varName} without triggering {@code DeviceLocalNDArray}
+     * lazy cross-device replication. Prefers an already-resident copy on the calling thread's
+     * device if one exists; otherwise returns an existing copy on its owning device.
+     */
+    public INDArray peekArrForVarName(@NonNull String varName) {
+        List<INDArray> copies = peekAllArrsForVarName(varName);
+        if (copies.isEmpty()) {
+            return null;
+        }
+        if (copies.size() == 1) {
+            return copies.get(0);
+        }
+        int currentDev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        for (INDArray copy : copies) {
+            if (copy != null && !copy.wasClosed()) {
+                Integer copyDev = Nd4j.getAffinityManager().getDeviceForArray(copy);
+                if (copyDev != null && copyDev == currentDev) {
+                    return copy;
+                }
+            }
+        }
+        return copies.get(0);
+    }
+
     public INDArray getArrForVarName(@NonNull String varName) {
         //note sometimes when we clone a variable to create it we may call this method.
         //there fore just returning null is easier here
@@ -1453,10 +1506,13 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 // If the exact same INDArray instance is already stored for a different variable,
                 // dup it to prevent shared-buffer aliasing. Shared buffers corrupt numerical
                 // gradient checks: perturbing one variable inadvertently perturbs the other.
+                outerAliasCheck:
                 for (String s : variablesArrays.arrayNames()) {
-                    if (variablesArrays.getArray(s) == arr) {
-                        arr = arr.dup();
-                        break;
+                    for (INDArray existing : variablesArrays.peekAllCopies(s)) {
+                        if (existing == arr) {
+                            arr = arr.dup();
+                            break outerAliasCheck;
+                        }
                     }
                 }
                 variablesArrays.setArray(variable.name(), arr);
@@ -2084,6 +2140,43 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * @return The cloned SameDiff instance
      */
     public SameDiff dup() {
+        // Fast zero-disk-I/O in-memory clone for standard graphs (no sub-functions, sequences, or updater state):
+        // uses SameDiffSerializer's metadata FlatBuffer round-trip in RAM (preserving all properties, outputs,
+        // control deps, multi-output op wiring, and gradient links without /tmp disk I/O or 2GB FB payload limits),
+        // then duplicates weight/variable arrays directly in memory.
+        if ((sameDiffFunctionInstances == null || sameDiffFunctionInstances.isEmpty())
+                && sequences.isEmpty()
+                && (updaterMap == null || updaterMap.isEmpty())) {
+            try {
+                SameDiff copy = SameDiffSerializer.dupInMemory(this);
+                if (!this.placeholderOverrides.isEmpty()) {
+                    for (String po : this.placeholderOverrides) {
+                        if (copy.hasVariable(po)) {
+                            copy.placeholderOverrides.add(po);
+                        }
+                    }
+                }
+                if (this.eagerMode) {
+                    copy.eagerMode = true;
+                    try (MemoryWorkspace ws = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
+                        for (String eagerName : this.eagerArrays.arrayNames()) {
+                            INDArray ea = this.eagerArrays.getArray(eagerName);
+                            if (ea != null) {
+                                copy.eagerArrays.setArray(eagerName, ea.dup(ea.ordering()));
+                            }
+                        }
+                    }
+                }
+                copyDspExecutionPolicyTo(copy);
+                // Propagate the inference factory so clones respect workspace mode set on the original.
+                copy.bindInferenceFactory(this.getInferenceFactory());
+                return copy;
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to clone SameDiff in memory", e);
+            }
+        }
+
+        // Fallback for graphs with sub-functions, sequences, or updater state:
         // Use SDNB serializer which shards large arrays to avoid the FlatBuffers 2GB limit.
         // Raw asFlatBuffers() embeds all weight arrays inline into a single ByteBuffer,
         // which exceeds Integer.MAX_VALUE for models with >2GB of parameters (e.g. LLMs in FP32).
@@ -4626,17 +4719,40 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             // Views must be compacted because they share the larger backing buffer,
             // which causes StackOverflowError during gradient computation (recursive
             // shape info buffer creation on views).
-            INDArray compactCopy = Nd4j.createUninitialized(arr.dataType(), arr.shape(), arr.ordering());
-            compactCopy.assign(arr);
-            arr = compactCopy;
+            // Preserve CPU spillover locality when compacting a CPU-resident weight view.
+            boolean preserveCpuLocality = arr.data() != null && arr.data().isHybrid()
+                    && arr.data().asHybrid().getOwnerDevice() != null
+                    && arr.data().asHybrid().getOwnerDevice().getDeviceType() == DeviceType.CPU
+                    && DeviceAwareOpExecutioner.isCpuExecutionAvailable();
+            OpaqueDataBuffer.CpuSpilloverScope cpuScope = preserveCpuLocality
+                    ? OpaqueDataBuffer.enterCpuSpilloverAllocationScope()
+                    : null;
+            try {
+                INDArray compactCopy = Nd4j.createUninitialized(arr.dataType(), arr.shape(), arr.ordering());
+                compactCopy.assign(arr);
+                if (preserveCpuLocality && compactCopy.data() != null && compactCopy.data().isHybrid()) {
+                    compactCopy.data().asHybrid().markValidOn(DeviceDescriptor.cpu());
+                    if (compactCopy.data().asHybrid().getPinnedDevice() == null) {
+                        compactCopy.data().asHybrid().setOwnerDevice(DeviceDescriptor.cpu());
+                    }
+                }
+                arr = compactCopy;
+            } finally {
+                if (cpuScope != null) {
+                    cpuScope.close();
+                }
+            }
             duped = true;
         }
 
         if (!duped) {
+            outerVarAliasCheck:
             for (String s : variablesArrays.arrayNames()) {
-                if (variablesArrays.getArray(s) == arr) {    //Check for exact same object, to avoid array reuse (can result in unexpected behaviour)
-                    arr = arr.dup();
-                    break;
+                for (INDArray existing : variablesArrays.peekAllCopies(s)) {
+                    if (existing == arr) {    //Check for exact same object, to avoid array reuse (can result in unexpected behaviour)
+                        arr = arr.dup();
+                        break outerVarAliasCheck;
+                    }
                 }
             }
         }
@@ -6739,8 +6855,24 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
     }
 
     // =========================================================================
-    // Device Pinning API
+    // Device Pinning API (scoped per SameDiff instance so models never collide)
     // =========================================================================
+
+    private volatile transient DevicePinningManager variablePinnings = new DevicePinningManager();
+
+    private DevicePinningManager variablePinnings() {
+        DevicePinningManager mgr = variablePinnings;
+        if (mgr == null) {
+            synchronized (this) {
+                mgr = variablePinnings;
+                if (mgr == null) {
+                    mgr = new DevicePinningManager();
+                    variablePinnings = mgr;
+                }
+            }
+        }
+        return mgr;
+    }
 
     /**
      * Pin a variable to a specific device ID.
@@ -6753,7 +6885,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public SameDiff pinVariable(String variableName, int deviceId) {
         if (variableName != null && !variableName.isEmpty()) {
-            Nd4j.framework.device().pinning().pin(variableName, deviceId);
+            variablePinnings().pin(variableName, deviceId);
         }
         return this;
     }
@@ -6767,7 +6899,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public SameDiff pinVariable(String variableName, DevicePinPolicy policy) {
         if (variableName != null && !variableName.isEmpty()) {
-            Nd4j.framework.device().pinning().pin(variableName, policy);
+            variablePinnings().pin(variableName, policy);
         }
         return this;
     }
@@ -6800,7 +6932,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public SameDiff unpinVariable(String variableName) {
         if (variableName != null && !variableName.isEmpty()) {
-            Nd4j.framework.device().pinning().unpin(variableName);
+            variablePinnings().unpin(variableName);
         }
         return this;
     }
@@ -6815,7 +6947,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         if (variableName == null || variableName.isEmpty()) {
             return null;
         }
-        return Nd4j.framework.device().pinning().getPinning(variableName);
+        return variablePinnings().getPinning(variableName);
     }
 
     /**
@@ -6832,12 +6964,12 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
     }
 
     /**
-     * Clear all variable pinnings.
+     * Clear all variable pinnings for this SameDiff instance.
      *
      * @return this SameDiff instance for chaining
      */
     public SameDiff clearAllVariablePinnings() {
-        Nd4j.framework.device().pinning().clear();
+        variablePinnings().clear();
         return this;
     }
 

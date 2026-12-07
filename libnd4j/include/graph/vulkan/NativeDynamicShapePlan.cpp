@@ -64,6 +64,9 @@
 namespace sd {
 namespace graph {
 
+void vulkanPinGraphBakedAddress(void* ptr, int deviceId);
+void vulkanUnpinGraphBakedAddress(void* ptr);
+
 namespace {
 
 Status vulkanPlanFailure(const std::string& detail, Status status = Status::KERNEL_FAILURE) {
@@ -1660,13 +1663,28 @@ void NativeDynamicShapePlan::platformCleanupSegmentForRebuild(
   invalidateFrozenDeviceScan(this);
   VulkanTeardownWaitScope teardownScope;
   resetSegmentReplay(segment);
+  // Release pool-level pins for plan-owned intermediates in this invalidated
+  // segment while retaining externally-owned pins until plan teardown (same
+  // contract as CUDA platformCleanupSegmentForRebuild).
+  if (!graphPinnedAddrs_.empty()) {
+    std::vector<GraphPinnedAddr> remaining;
+    remaining.reserve(graphPinnedAddrs_.size());
+    for (const auto& pa : graphPinnedAddrs_) {
+      if (pa.segStartSlot == segment.def.startSlot && !pa.externalOwned) {
+        vulkanUnpinGraphBakedAddress(pa.ptr);
+      } else {
+        remaining.push_back(pa);
+      }
+    }
+    graphPinnedAddrs_ = std::move(remaining);
+  }
 }
 
 void NativeDynamicShapePlan::platformFreePlanResources() {
   invalidateFrozenDeviceScan(this);
   VulkanTeardownWaitScope teardownScope;
   for (auto& segment : segments_) resetSegmentReplay(segment);
-  graphPinnedAddrs_.clear();
+  platformFlushGraphBakedPins(nullptr);
   if (steadyStateExecCtx_ != nullptr) {
     delete static_cast<PlanExecutionContext*>(steadyStateExecCtx_);
     steadyStateExecCtx_ = nullptr;
@@ -2231,19 +2249,31 @@ void NativeDynamicShapePlan::platformLogSlotOutput(
 
 int NativeDynamicShapePlan::copyStagingToBuffer(
     int extIdx, sd::DataBuffer* destination) {
-  if (placeholderStagingBuffers_ == nullptr || extIdx < 0 ||
-      extIdx >= numExternalInputs_) {
+  if (extIdx < 0 || extIdx >= numExternalInputs_) {
     return -1;
   }
-  NDArray* staging = placeholderStagingBuffers_[extIdx];
+  const int currentDev = VulkanDeviceManager::currentDeviceId();
+  NDArray** stagingTable = nullptr;
+  if (currentDev == 0) {
+    stagingTable = placeholderStagingBuffers_;
+  } else {
+    auto it = deviceStagingBuffers_.find(currentDev);
+    if (it != deviceStagingBuffers_.end() &&
+        static_cast<int>(it->second.size()) > extIdx) {
+      stagingTable = it->second.data();
+    }
+  }
+  if (stagingTable == nullptr) {
+    return -1;
+  }
+  NDArray* staging = stagingTable[extIdx];
   if (staging == nullptr || staging->dataBuffer() == nullptr ||
       staging->dataBuffer()->isClosed()) {
     return -2;
   }
   if (destination == nullptr || destination->special() == nullptr) return -3;
 
-  auto* stream = VulkanExecutionStream::currentOrDefault(
-      VulkanDeviceManager::currentDeviceId());
+  auto* stream = VulkanExecutionStream::currentOrDefault(currentDev);
   const size_t bytes = static_cast<size_t>(
       std::min(staging->dataBuffer()->getLenInBytes(),
                destination->getLenInBytes()));
@@ -2263,14 +2293,14 @@ void NativeDynamicShapePlan::platformPinGraphBakedAddress(
     THROW_EXCEPTION(
         "Vulkan graph attempted to pin an invalid device allocation");
   }
+  vulkanPinGraphBakedAddress(ptr, deviceId);
 }
 
 void NativeDynamicShapePlan::platformFlushGraphBakedPins(void* /*stream*/) {
-  // platformPinGraphBakedAddress takes no pool-level pin on Vulkan (it only
-  // validates the allocation), so there is nothing to release in stream order
-  // and nothing to wait for: the recorded addresses' allocations are retired
-  // stream-ordered by their own DataBuffer frees. A host wait here sat on the
-  // plan-free path (releaseGpuIntermediates) for no host read.
+  if (graphPinnedAddrs_.empty()) return;
+  for (const auto& pa : graphPinnedAddrs_) {
+    vulkanUnpinGraphBakedAddress(pa.ptr);
+  }
   graphPinnedAddrs_.clear();
 }
 

@@ -56,6 +56,9 @@
 #include <graph/dispatch/RuntimeStateStaging.h>
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/dispatch/SegmentEmissionIdentity.h>
+#include <graph/gpu/JitArtifactDiskCache.h>
+#include <mlir/runtime/MLIREngine.h>
+#include <triton_lowering_abi.h>
 #include <system/Environment.h>
 
 #include <triton/Dialect/Triton/IR/Dialect.h>
@@ -77,6 +80,10 @@
 
 namespace sd {
 namespace graph {
+
+bool lookupOutputAxis1Slice(int outputSlotIdx, sd::LongType& outSliceRow);
+TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::string& entryPoint,
+                                              std::vector<char>* outObjBytes);
 
 namespace {
 
@@ -190,6 +197,11 @@ struct TritonCpuCacheLru {
 TritonCpuCacheLru& tritonCpuCacheLru() {
   static auto* state = new TritonCpuCacheLru();
   return *state;
+}
+
+std::atomic<uint64_t>& tritonCpuRangeTemplateEpoch() {
+  static auto* epoch = new std::atomic<uint64_t>(0);
+  return *epoch;
 }
 
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
@@ -366,6 +378,11 @@ GraphBackendPlanningPolicy TritonCpuGraphBackend::planningPolicy(const GraphBack
   // this invocation's host scratch. The plain executeSegment overload
   // declines such a segment.
   policy.supportsDataDependentExtents = true;
+  // planCompileSegment cuts every candidate range at a rangeStorageHazard on
+  // the live slot storage and runs each declined slot as its own ordered range,
+  // matching TritonGraphBackend and VulkanGraphBackend so warmup buffer coloring
+  // can reuse dead storage across layers instead of collapsing the segment into one unit.
+  policy.partitionsRangesByLiveStorage = true;
   return policy;
 }
 
@@ -570,8 +587,11 @@ bool TritonCpuGraphBackend::compileSegment(const GraphBackendRequest& request, G
     return false;
   };
 
+  const bool profCompile = DSP_DIAG_ENABLED(TIMING);
+  const auto tCompile0 = profCompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const SegmentCacheKey key =
       makeCacheKey(seg, shapeKey, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  const auto tCompileKey = profCompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   // The segment's own artifacts for this shape key; another key's are
   // replaced, never consulted.
@@ -621,6 +641,13 @@ bool TritonCpuGraphBackend::compileSegment(const GraphBackendRequest& request, G
   }
   seg.compilationAudit = program->audit;
   seg.def.shapeKeyState.markCompiled(shapeKey);
+  if (profCompile) {
+    const auto tCompileEnd = std::chrono::steady_clock::now();
+    const double keyMs = std::chrono::duration<double, std::milli>(tCompileKey - tCompile0).count();
+    const double totalMs = std::chrono::duration<double, std::milli>(tCompileEnd - tCompile0).count();
+    DSP_DIAG(TIMING, "triton_cpu_compile_seg seg=[%d-%d] key_ms=%.2f total_ms=%.2f",
+             seg.def.startSlot, seg.def.endSlot, keyMs, totalMs);
+  }
   return true;
 }
 
@@ -686,7 +713,163 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
 
   // -- Step 1: one central dispatch and admission per slot (shared with the
   // CUDA/HIP/Level-Zero Triton backend; TritonSegmentPlanner.h). --
-  TritonDispatchAdmission admission;
+  const bool profileObtain = DSP_DIAG_ENABLED(TIMING);
+  const auto tObtain0 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  // Reuse thread-local admission vector storage across segment compiles (e.g. prefill -> decode)
+  // to avoid repeated ~30 MB mmap/munmap + page-fault storms for RowDispatch arrays; always cleared
+  // on exit and falls back to stack storage if ever entered recursively.
+  thread_local TritonDispatchAdmission tlAdmission;
+  thread_local bool tlAdmissionInUse = false;
+  TritonDispatchAdmission localAdmission;
+  const bool borrowedTlAdmission = !tlAdmissionInUse;
+  if (borrowedTlAdmission) tlAdmissionInUse = true;
+  TritonDispatchAdmission& admission = borrowedTlAdmission ? tlAdmission : localAdmission;
+  struct AdmissionReleaseGuard {
+    TritonDispatchAdmission* target = nullptr;
+    bool* inUse = nullptr;
+    static void resetRowDispatchToDefault_(kernelspec::RowDispatch& d) {
+      if (d.row == nullptr && d.kind == kernelspec::RowProgramKind::NATIVE &&
+          d.declinedFamily == kernelspec::RowProgramKind::NATIVE && d.nativeReason.empty() &&
+          d.slot.inputs.empty() && d.slot.outputs.empty() && d.slot.opName.empty() && d.slot.rejection.empty() &&
+          d.slot.iArgs.empty() && d.slot.tArgs.empty() && d.slot.bArgs.empty() && d.slot.dArgs.empty() &&
+          d.slot.sArgs.empty() && !d.slot.fusedChain.isFusedChainHead && d.slot.fusedChain.fusedChainLength == 0 &&
+          !d.slot.fusedChain.isFusedChainTail && d.ctc.reason.empty()) {
+        return;
+      }
+      const kernelspec::RowProgramKind origKind = d.kind;
+      const bool fastKind =
+          origKind == kernelspec::RowProgramKind::CAST || origKind == kernelspec::RowProgramKind::MAP ||
+          origKind == kernelspec::RowProgramKind::REDUCE || origKind == kernelspec::RowProgramKind::NORM ||
+          origKind == kernelspec::RowProgramKind::LAYOUT || origKind == kernelspec::RowProgramKind::ROTATION ||
+          origKind == kernelspec::RowProgramKind::ATTENTION || origKind == kernelspec::RowProgramKind::KV_CACHE_UPDATE ||
+          origKind == kernelspec::RowProgramKind::KV_SCATTER ||
+          origKind == kernelspec::RowProgramKind::KV_SCATTER_DYNAMIC || origKind == kernelspec::RowProgramKind::FILL ||
+          origKind == kernelspec::RowProgramKind::SCALAR_FILL ||
+          origKind == kernelspec::RowProgramKind::ARITHMETIC_SEQUENCE ||
+          origKind == kernelspec::RowProgramKind::SHAPE_METADATA ||
+          origKind == kernelspec::RowProgramKind::POSITION_BIAS ||
+          (origKind == kernelspec::RowProgramKind::MATMUL && !d.matmul.arguments.operandLists);
+      // d.ctc.reason.empty() proves markUndescribed() never ran on this slot (it was populated via
+      // copyActiveRowDispatch_ into a pristine RowDispatch), so resetting only the header + active
+      // contract restores exact default-constructed state without touching ~50 unused contracts (~20 KB).
+      const bool fastReset =
+          d.ctc.reason.empty() && d.hasProgram() && d.declinedFamily == kernelspec::RowProgramKind::NATIVE &&
+          d.matmulParts.empty() && d.matmulCombines.empty() && d.matmulLoops.empty() &&
+          d.partMoreResultSinks.empty() && d.partInputRoles.empty() &&
+          d.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE && fastKind;
+      if (!fastReset) {
+        d = kernelspec::RowDispatch{};
+        return;
+      }
+      d.slot = kernelspec::SlotDescriptor{};
+      d.row = nullptr;
+      d.kind = kernelspec::RowProgramKind::NATIVE;
+      d.movementOverride = nullptr;
+      d.programSpec = nullptr;
+      d.shiftedReads.clear();
+      d.nativeReason.clear();
+      d.declinedFamily = kernelspec::RowProgramKind::NATIVE;
+      d.compute = DataType::UNKNOWN;
+      d.storage = DataType::UNKNOWN;
+      d.scalars.clear();
+      d.integralScalars.clear();
+      d.integralScalarSources.clear();
+      d.runtimeState.clear();
+      d.runtimeStateContents.clear();
+      d.kernelStatus = kernelspec::SlotOperand{};
+      d.kernelStatusCode = 0;
+      d.shapeTableIArgs.clear();
+      d.mapReadsShapeTableExtents = false;
+      d.randomDrawCount = 0;
+      d.randomStateSource = kernelspec::RowDispatch::RandomStateSource::NONE;
+      d.randomSeedArgument = kernelspec::RandomSeedArgument{};
+      d.randomStreamSource = kernelspec::RandomStreamSource{};
+      d.randomSeedValue = 0;
+      d.partOutputScratch = -1;
+      d.partArgumentBase = 0;
+      switch (origKind) {
+        case kernelspec::RowProgramKind::CAST:
+          d.castPairs.clear();
+          d.layout = kernelspec::LayoutContract{};
+          break;
+        case kernelspec::RowProgramKind::MAP:
+          d.map = kernelspec::KernelExprMapPlan{};
+          break;
+        case kernelspec::RowProgramKind::REDUCE:
+          d.reduce = kernelspec::ReduceContract{};
+          d.reduceOutputs.clear();
+          d.reduceProgram = kernelspec::ReduceProgram{};
+          break;
+        case kernelspec::RowProgramKind::NORM:
+          d.norm = kernelspec::NormContract{};
+          d.normProgram = kernelspec::NormProgram{};
+          break;
+        case kernelspec::RowProgramKind::LAYOUT:
+          d.layout = kernelspec::LayoutContract{};
+          break;
+        case kernelspec::RowProgramKind::ROTATION:
+          d.rotation = kernelspec::RotationContract{};
+          break;
+        case kernelspec::RowProgramKind::ATTENTION:
+          d.attention = kernelspec::AttentionContract{};
+          break;
+        case kernelspec::RowProgramKind::KV_CACHE_UPDATE:
+          d.kvCacheUpdate = kernelspec::KvCacheUpdateProgram{};
+          break;
+        case kernelspec::RowProgramKind::KV_SCATTER:
+          d.kvScatter = kernelspec::KvScatterProgram{};
+          break;
+        case kernelspec::RowProgramKind::KV_SCATTER_DYNAMIC:
+          d.kvScatterDynamic = kernelspec::KvScatterDynamicProgram{};
+          break;
+        case kernelspec::RowProgramKind::FILL:
+          d.fill = kernelspec::FillContract{};
+          break;
+        case kernelspec::RowProgramKind::SCALAR_FILL:
+          d.scalarFill = kernelspec::ScalarFillContract{};
+          break;
+        case kernelspec::RowProgramKind::ARITHMETIC_SEQUENCE:
+          d.arithmeticSequence = kernelspec::ArithmeticSequenceContract{};
+          break;
+        case kernelspec::RowProgramKind::SHAPE_METADATA:
+          d.shapeMetadata = kernelspec::ShapeMetadataContract{};
+          break;
+        case kernelspec::RowProgramKind::POSITION_BIAS:
+          d.positionBias = kernelspec::PositionBiasContract{};
+          break;
+        case kernelspec::RowProgramKind::MATMUL:
+          d.matmul = kernelspec::MatmulContract{};
+          d.matmulProgram = kernelspec::MatmulProgram{};
+          d.matmulStrides = kernelspec::MatmulLayout{};
+          d.matmulMatrix = kernelspec::MatmulMatrixLayout{};
+          d.matmulContraction = kernelspec::MatmulContractionLayout{};
+          d.matmulAddressing = kernelspec::MatmulAddressing{};
+          d.matmulScratchElements.clear();
+          d.matmulScratchTypes.clear();
+          d.matmulSequence.clear();
+          break;
+        default:
+          d = kernelspec::RowDispatch{};
+          break;
+      }
+    }
+    ~AdmissionReleaseGuard() {
+      if (target != nullptr) {
+        target->rejections.clear();
+        if (target->dispatches.capacity() > 4096) {
+          target->dispatches.clear();
+          target->dispatches.shrink_to_fit();
+        } else {
+          // Keep pre-constructed RowDispatch slots alive across segment compiles (e.g. prefill ->
+          // decode -> MTP) and selectively reset only touched slots back to pristine default state.
+          for (kernelspec::RowDispatch& d : target->dispatches) {
+            resetRowDispatchToDefault_(d);
+          }
+        }
+      }
+      if (inUse != nullptr) *inUse = false;
+    }
+  } admissionGuard{borrowedTlAdmission ? &tlAdmission : nullptr, borrowedTlAdmission ? &tlAdmissionInUse : nullptr};
   bool admittedFailure = false;
   const std::string dispatchFailure =
       dispatchAndAdmitSlots(device, request, slots, first, last, totalSlots, compileSlots, totalOutputSlots,
@@ -695,6 +878,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     witnessSharedLookup(false, unknownProgram);
     return failSegment(dispatchFailure, admittedFailure);
   }
+  const auto tObtain1 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // The shared lookup above missed: its program is the admitted slots'.
   if (kernelspec::artifactCacheWitnessEnabled())
     witnessSharedLookup(false, kernelspec::admittedArtifactLookupProgram(first, last, admission.dispatches,
@@ -716,9 +900,291 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
   std::vector<TritonPlannedStep> steps =
       planCompileSegment(slots, first, last, totalSlots, requestedOutputSlotIndices, numRequestedOutputs,
                         externalInputs, numExternalInputs, compileSlots, totalOutputSlots, admission, limits, target);
+  const auto tObtain2 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  int64_t emitUsTotal = 0;
+  int64_t jitCompileUsTotal = 0;
+  int compiledStepCount = 0;
+  int templateHitCount = 0;
+
+  // Process-wide structural template cache (cleared on invalidateCache via epoch):
+  // transformer layers repeat identical single- or multi-op Triton ranges (including
+  // SHAPE_TABLE-only non-contiguous/broadcast ranges, e.g. 59 residual adds, 30 SwiGLU muls,
+  // 12 9-op GELU chains, 24 Qwen layers) differing only in operand slot IDs.
+  // Alpha-renaming operand IDs to canonical dense ordinals lets repeated ranges across layers
+  // and segments reuse compiled kernels, gridX, scratch layout, rangeTableKernel, and
+  // launchOrder directly without re-building MLIR modules or re-printing/hashing TTIR strings.
+  const bool allowRangeTemplateCache =
+      env.tritonDumpDir().empty() &&
+      !(DSP_DIAG_ENABLED(JIT) && DspDiagnostics::getInstance().getLevel() == DSP_LEVEL_FULL);
+  struct RangeTemplateEntry {
+    std::vector<CompiledStage> stages;  // TENSOR slotIndex = canonical ID; SCRATCH scratchIndex = relative
+    std::vector<size_t> scratchBytes;
+    std::vector<size_t> launchOrder;
+  };
+  static std::mutex rangeTemplateCacheMtx;
+  static uint64_t rangeTemplateCacheEpoch = 0;
+  static auto* rangeTemplateCachePtr = new std::unordered_map<std::string, std::shared_ptr<const RangeTemplateEntry>>();
+  constexpr size_t kMaxRangeTemplates = 4096;
+  if (allowRangeTemplateCache) {
+    const uint64_t curEpoch = tritonCpuRangeTemplateEpoch().load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lock(rangeTemplateCacheMtx);
+    if (rangeTemplateCacheEpoch != curEpoch) {
+      rangeTemplateCachePtr->clear();
+      rangeTemplateCacheEpoch = curEpoch;
+    }
+  }
+  const std::string cachedDeviceProfileKey = device.profileKey();
+  auto buildRangeTemplateKey = [&](const TritonCompileRange& range,
+                                   std::vector<LongType>& canonToReal,
+                                   std::string& keyOut) -> bool {
+    if (!allowRangeTemplateCache || range.members.empty()) return false;
+    canonToReal.clear();
+    keyOut.clear();
+    keyOut.reserve(256 * range.members.size());
+
+    auto appendBytes = [&](const void* ptr, size_t n) {
+      keyOut.append(static_cast<const char*>(ptr), n);
+    };
+    auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+    auto appendDouble = [&](double v) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      appendPod(bits);
+    };
+    auto appendStr = [&](const std::string& str) {
+      const size_t n = str.size();
+      appendPod(n);
+      if (n > 0) keyOut.append(str.data(), n);
+    };
+    auto internId = [&](LongType id) -> int {
+      const size_t n = canonToReal.size();
+      for (size_t i = 0; i < n; ++i) {
+        if (canonToReal[i] == id) return static_cast<int>(i);
+      }
+      canonToReal.push_back(id);
+      return static_cast<int>(n);
+    };
+    auto appendOperand = [&](const kernelspec::SlotOperand& op) -> bool {
+      if (op.id == kernelspec::SlotOperand::kUnwiredOperand) return false;
+      const int cid = internId(op.id);
+      appendPod(cid);
+      appendPod(op.role);
+      appendPod(op.inputRole);
+      appendPod(op.type);
+      appendPod(op.liveType);
+      appendPod(op.order);
+      appendPod(op.quantFormat);
+      appendPod(op.flaggedEmpty);
+      const size_t nShape = op.shape.size();
+      appendPod(nShape);
+      if (nShape > 0) appendBytes(op.shape.data(), nShape * sizeof(LongType));
+      const size_t nStrides = op.strides.size();
+      appendPod(nStrides);
+      if (nStrides > 0) appendBytes(op.strides.data(), nStrides * sizeof(LongType));
+      appendPod(op.valuesKnown);
+      appendPod(op.valuesKeyed);
+      appendPod(op.valuesPending);
+      const size_t nVals = op.values.size();
+      appendPod(nVals);
+      for (double v : op.values) appendDouble(v);
+      appendPod(op.keyedRangeKnown);
+      if (op.keyedRangeKnown) {
+        appendDouble(op.keyedMin);
+        appendDouble(op.keyedMax);
+      }
+      return true;
+    };
+
+    appendPod(key.dispatchFingerprint);
+    appendStr(cachedDeviceProfileKey);
+    const size_t numMembers = range.members.size();
+    appendPod(numMembers);
+    for (const kernelspec::RowDispatch& m : range.members) {
+      if (m.randomDrawCount != 0 ||
+          m.movementOverride != nullptr ||
+          (m.programSpec != nullptr && m.programSpec != m.row) ||
+          m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE)
+        return false;
+      for (size_t rs = 0; rs < m.runtimeState.size(); ++rs) {
+        if (kernelspec::runtimeStateContent(m, rs) != kernelspec::RuntimeStateContent::SHAPE_TABLE)
+          return false;
+      }
+      const kernelspec::SlotDescriptor& sl = m.slot;
+      // Only fused_elementwise_chain dispatches consume sl.fusedChain during emission
+      // (RowDispatchSelect.cpp). Ordinary ops tagged by FusionPass as chain heads/tails
+      // (e.g. add_scalar/sqrt/add/softplus) ignore sl.fusedChain completely in Triton.
+      if (sl.opName == "fused_elementwise_chain") return false;
+      if (sl.flags.ltEpilogueType != 0 || sl.flags.ltEpilogueMember != 0 || sl.flags.priorOutputInputs != 0)
+        return false;
+      const uint8_t hasRow = m.row != nullptr ? 1u : 0u;
+      const uint8_t hasProgSpec = m.programSpec != nullptr ? 1u : 0u;
+      appendPod(hasRow);
+      appendPod(hasProgSpec);
+      if (m.row != nullptr) {
+        appendStr(m.row->name);
+        appendPod(m.row->descriptorHash);
+        appendPod(m.row->legacyFamily);
+        appendPod(m.row->legacyOpNum);
+      }
+      const size_t nShifted = m.shiftedReads.size();
+      appendPod(nShifted);
+      for (const auto& sr : m.shiftedReads) {
+        appendPod(sr.first);
+        appendPod(sr.second);
+      }
+      appendPod(m.kind);
+      appendPod(m.compute);
+      const size_t nRs = m.runtimeState.size();
+      appendPod(nRs);
+      for (const kernelspec::SlotOperand& st : m.runtimeState) {
+        appendPod(st.type);
+        const size_t nStShape = st.shape.size();
+        appendPod(nStShape);
+        if (nStShape > 0) appendBytes(st.shape.data(), nStShape * sizeof(LongType));
+        const size_t nStStrides = st.strides.size();
+        appendPod(nStStrides);
+        if (nStStrides > 0) appendBytes(st.strides.data(), nStStrides * sizeof(LongType));
+      }
+      appendPod(m.mapReadsShapeTableExtents);
+      const size_t nStIArgs = m.shapeTableIArgs.size();
+      appendPod(nStIArgs);
+      if (nStIArgs > 0) appendBytes(m.shapeTableIArgs.data(), nStIArgs * sizeof(int));
+      const size_t nIntSrc = m.integralScalarSources.size();
+      appendPod(nIntSrc);
+      for (const auto& src : m.integralScalarSources) {
+        appendPod(src.op);
+        appendPod(src.ordinal);
+        appendPod(src.selector);
+        appendPod(src.hasDefault);
+        appendPod(src.defaultValue);
+        appendPod(src.valueOnly);
+        appendPod(src.part);
+      }
+      appendPod(sl.opHash);
+      appendPod(sl.legacyFamily);
+      appendPod(sl.legacyOpNum);
+      appendPod(sl.opTraits);
+      appendStr(sl.opName);
+      appendPod(sl.flags.isCustomOp);
+      appendPod(sl.flags.inPlaceFused);
+      appendPod(sl.flags.inPlaceFusedInputIdx);
+      appendPod(sl.flags.structuralIArgCount);
+      const size_t nOpt = sl.optionalOutputs.size();
+      appendPod(nOpt);
+      if (nOpt > 0) appendBytes(sl.optionalOutputs.data(), nOpt);
+      const size_t nSame = sl.sameInputViews.size();
+      appendPod(nSame);
+      for (const auto& p : sl.sameInputViews) {
+        appendPod(p.first);
+        appendPod(p.second);
+      }
+      const size_t nI = sl.iArgs.size();
+      appendPod(nI);
+      if (nI > 0) appendBytes(sl.iArgs.data(), nI * sizeof(LongType));
+      const size_t nT = sl.tArgs.size();
+      appendPod(nT);
+      for (double tv : sl.tArgs) appendDouble(tv);
+      const size_t nB = sl.bArgs.size();
+      appendPod(nB);
+      if (nB > 0) appendBytes(sl.bArgs.data(), nB);
+      const size_t nD = sl.dArgs.size();
+      appendPod(nD);
+      if (nD > 0) appendBytes(sl.dArgs.data(), nD * sizeof(DataType));
+      const size_t nS = sl.sArgs.size();
+      appendPod(nS);
+      for (const std::string& sv : sl.sArgs) appendStr(sv);
+
+      const size_t nIn = sl.inputs.size();
+      appendPod(nIn);
+      for (const kernelspec::SlotOperand& inOp : sl.inputs)
+        if (!appendOperand(inOp)) return false;
+      const size_t nOut = sl.outputs.size();
+      appendPod(nOut);
+      for (const kernelspec::SlotOperand& outOp : sl.outputs)
+        if (!appendOperand(outOp)) return false;
+    }
+
+    std::vector<int> visCanon;
+    visCanon.reserve(range.visibleOutputs.size());
+    for (LongType vid : range.visibleOutputs) {
+      int cid = -1;
+      for (size_t i = 0; i < canonToReal.size(); ++i) {
+        if (canonToReal[i] == vid) {
+          cid = static_cast<int>(i);
+          break;
+        }
+      }
+      if (cid < 0) return false;
+      visCanon.push_back(cid);
+    }
+    std::sort(visCanon.begin(), visCanon.end());
+    const size_t nVis = visCanon.size();
+    appendPod(nVis);
+    if (nVis > 0) appendBytes(visCanon.data(), nVis * sizeof(int));
+    return true;
+  };
+
+  struct MissStat {
+    int count = 0;
+    int ineligible = 0;
+    int64_t jitUs = 0;
+  };
+  std::unordered_map<std::string, MissStat> missStats;
+  int ineligibleCount = 0;
+  int mapFailCount = 0;
 
   CompiledSegment compiledSeg;
+  compiledSeg.schedule.reserve(steps.size());
+  compiledSeg.stages.reserve(steps.size());
+  // Deduplicate evidence members by the exact key recordCentralLaneEvidence stores
+  // (spec, compute, op identity, input/output live dtypes): avoids reserving/retaining
+  // ~30 MB of redundant 20 KB RowDispatch copies across repeated transformer layers
+  // and cuts global-mutex evidence lookups on COMPILED/EXECUTED/CACHE_REUSED by ~50x.
+  compiledSeg.evidenceMembers.reserve(32);
+  std::unordered_set<std::string> seenEvidenceKeys;
+  seenEvidenceKeys.reserve(64);
+  std::string evidenceKeyBuf;
+  evidenceKeyBuf.reserve(64);
+  auto appendEvidenceMemberUnique = [&](kernelspec::RowDispatch&& member) {
+    const kernelspec::KernelSpec* spec = member.programSpec != nullptr ? member.programSpec : member.row;
+    if (!member.hasProgram() || spec == nullptr) return;
+    evidenceKeyBuf.clear();
+    auto pushPod = [&](const auto& v) {
+      evidenceKeyBuf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    const uintptr_t specAddr = reinterpret_cast<uintptr_t>(spec);
+    pushPod(specAddr);
+    pushPod(member.compute);
+    const bool legacySlot =
+        member.slot.legacyFamily != graph::LEGACY_NOT_SET && member.slot.legacyOpNum >= 0;
+    pushPod(legacySlot);
+    if (legacySlot) {
+      pushPod(member.slot.legacyFamily);
+      pushPod(member.slot.legacyOpNum);
+    } else {
+      pushPod(member.slot.opHash);
+    }
+    const uint32_t nIn = static_cast<uint32_t>(member.slot.inputs.size());
+    const uint32_t nOut = static_cast<uint32_t>(member.slot.outputs.size());
+    pushPod(nIn);
+    for (const auto& inp : member.slot.inputs) {
+      const DataType liveDt = kernelspec::operandLiveType(inp);
+      pushPod(liveDt);
+    }
+    pushPod(nOut);
+    for (const auto& outp : member.slot.outputs) {
+      const DataType liveDt = kernelspec::operandLiveType(outp);
+      pushPod(liveDt);
+    }
+    if (seenEvidenceKeys.insert(evidenceKeyBuf).second) {
+      compiledSeg.evidenceMembers.push_back(std::move(member));
+    }
+  };
   std::vector<CompilationAuditEntry> audit;
+  audit.reserve(static_cast<size_t>(std::max(0, last - first + 1)));
+  std::vector<LongType> canonToReal;
+  canonToReal.reserve(32);
+  std::string templateKey;
   for (TritonPlannedStep& step : steps) {
     if (step.native) {
       ScheduleStep nativeStep;
@@ -726,7 +1192,8 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       nativeStep.first = step.first;
       nativeStep.last = step.last;
       compiledSeg.schedule.push_back(nativeStep);
-      audit.insert(audit.end(), step.nativeAudit.begin(), step.nativeAudit.end());
+      audit.insert(audit.end(), std::make_move_iterator(step.nativeAudit.begin()),
+                   std::make_move_iterator(step.nativeAudit.end()));
       DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] run natively", step.first, step.last);
       continue;
     }
@@ -734,81 +1201,417 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     TritonCompileRange& range = step.range;
     const int s = range.first;
     const int end = range.last;
-    const std::string kernelPrefix =
-        "triton_cpu_seg" + std::to_string(seg.def.startSlot) + "_" + std::to_string(s) + "_" + std::to_string(end);
-
-    TritonStagedDispatch staged;
-    std::string emitFailure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kernelPrefix, staged);
-    if (!emitFailure.empty()) {
-      for (auto& stage : staged.stages) releaseTritonIRModule(stage);
-      return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
-                             "]: Triton admitted but emission failed: " + emitFailure,
-                         true);
-    }
-
-    // Host scratch sizes from the stage plan's logical descriptors
-    // (KernelScratch{elements,type}). The bytes themselves are allocated per
-    // invocation in executeSegment, never owned by this shared artifact.
-    std::vector<size_t> scratchBytes(staged.scratch.size());
-    for (size_t i = 0; i < staged.scratch.size(); ++i) {
-      scratchBytes[i] =
-          static_cast<size_t>(staged.scratch[i].elements) * DataTypeUtils::sizeOfElement(staged.scratch[i].type);
-    }
-    // A range's SCRATCH arguments index its own scratch; the segment's scratch
-    // is every range's in order, so offset by what earlier ranges contributed
-    // (TritonSegmentPlanner.h's rebaseScratchAndBindRuntimeState: scratchBase).
     const int scratchBase = static_cast<int>(compiledSeg.scratchBytes.size());
 
-    bool rangeOk = true;
+    const bool templateEligible = buildRangeTemplateKey(range, canonToReal, templateKey);
+    std::vector<size_t> scratchBytes;
     std::vector<CompiledStage> compiledStages;
-    for (auto& stage : staged.stages) {
-      if (!stage.valid) {
-        rangeOk = false;
-        DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' emission invalid: %s", s, end,
-                 stage.kernelName.c_str(), stage.failureReason.c_str());
-        break;
-      }
-      auto* moduleOp = static_cast<mlir::ModuleOp*>(stage.mlirModule);
-      TritonCpuKernel kernel = TritonCpuTarget::compile(*moduleOp, stage.kernelName);
-      if (!kernel.isValid()) {
-        rangeOk = false;
-        DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' JIT compile failed", s, end,
-                 stage.kernelName.c_str());
-        break;
-      }
-      CompiledStage compiled;
-      compiled.kernel = kernel;
-      compiled.args = stage.args;
-      compiled.gridX = stage.gridX;
-      std::vector<int> stateMembers;
-      bool hasRangeTable = false;
-      const std::string stateFailure =
-          rebaseScratchAndBindRuntimeState(range.members, scratchBase, scratchBytes.size(), compiled.args, stateMembers,
-                                           &staged.rangeKernel, &hasRangeTable);
-      if (!stateFailure.empty()) {
-        rangeOk = false;
-        DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' argument binding failed: %s", s, end,
-                 stage.kernelName.c_str(), stateFailure.c_str());
-        break;
-      }
-      if (!stateMembers.empty()) {
-        compiled.runtimeStateMembers.resize(range.members.size());
-        for (int member : stateMembers)
-          compiled.runtimeStateMembers[static_cast<size_t>(member)] = range.members[static_cast<size_t>(member)];
-      }
-      if (hasRangeTable) {
-        compiled.rangeTableMembers = range.members;
-        compiled.rangeTableMemberSlots = range.memberSlots;
-        compiled.rangeTableKernel = staged.rangeKernel;
-      }
-      compiledStages.push_back(std::move(compiled));
-    }
-    for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+    std::vector<size_t> launchOrder;
+    TritonStagedDispatch staged;
+    bool hitTemplate = false;
 
-    if (!rangeOk) {
-      return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
-                             "]: Triton admitted but compilation failed",
-                         true);
+    if (templateEligible) {
+      std::shared_ptr<const RangeTemplateEntry> cachedPtr;
+      {
+        std::lock_guard<std::mutex> lock(rangeTemplateCacheMtx);
+        auto tmplIt = rangeTemplateCachePtr->find(templateKey);
+        if (tmplIt != rangeTemplateCachePtr->end()) {
+          cachedPtr = tmplIt->second;
+          hitTemplate = true;
+        }
+      }
+      if (!hitTemplate) {
+        static const std::string kTmplDiskCompilerVersion =
+            sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt1";
+        static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
+        JitArtifactRequest tmplReq;
+        tmplReq.engine = "triton-cpu";
+        tmplReq.compilerVersion = kTmplDiskCompilerVersion;
+        tmplReq.targetArch = kTmplDiskTargetArch;
+        tmplReq.options = {"kind=range_template_v1", "opt=2"};
+        tmplReq.source = &templateKey;
+        std::vector<char> tmplBlob;
+        const auto tDisk0 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (JitArtifactDiskCache::load(tmplReq, tmplBlob) && tmplBlob.size() >= 16) {
+          size_t off = 0;
+          auto readBytes = [&](void* dst, size_t n) -> bool {
+            if (n > tmplBlob.size() - off) return false;
+            if (n > 0) std::memcpy(dst, tmplBlob.data() + off, n);
+            off += n;
+            return true;
+          };
+          auto readPod = [&](auto& v) -> bool { return readBytes(&v, sizeof(v)); };
+          uint32_t magic = 0;
+          uint32_t ver = 0;
+          uint32_t nScratch = 0;
+          uint32_t nOrder = 0;
+          uint32_t nStages = 0;
+          bool ok = readPod(magic) && readPod(ver) && magic == 0x54524354u && ver == 1u &&
+                    readPod(nScratch) && readPod(nOrder) && readPod(nStages) &&
+                    nScratch <= 1024u && nOrder <= 1024u && nStages > 0u && nStages <= 256u;
+          auto loadedTmpl = std::make_shared<RangeTemplateEntry>();
+          if (ok) {
+            loadedTmpl->scratchBytes.resize(nScratch);
+            for (uint32_t i = 0; ok && i < nScratch; ++i) {
+              uint64_t sb = 0;
+              ok = readPod(sb);
+              loadedTmpl->scratchBytes[i] = static_cast<size_t>(sb);
+            }
+            loadedTmpl->launchOrder.resize(nOrder);
+            for (uint32_t i = 0; ok && i < nOrder; ++i) {
+              uint32_t lo = 0;
+              ok = readPod(lo) && lo < nStages;
+              loadedTmpl->launchOrder[i] = static_cast<size_t>(lo);
+            }
+            loadedTmpl->stages.reserve(nStages);
+            for (uint32_t si = 0; ok && si < nStages; ++si) {
+              CompiledStage cs;
+              uint32_t gx = 1;
+              uint32_t nArgs = 0;
+              ok = readPod(gx) && readPod(nArgs) && nArgs <= 1024u;
+              cs.gridX = gx;
+              if (ok) cs.args.resize(nArgs);
+              for (uint32_t ai = 0; ok && ai < nArgs; ++ai) {
+                TritonKernelArg& a = cs.args[ai];
+                uint8_t kind = 0, isOut = 0, rngTbl = 0, shKnown = 0;
+                int32_t slotIdx = 0, randIdx = -1, rtMem = -1, rtIdx = -1, scIdx = -1, dt = 0, ldt = 0, align = 1;
+                uint32_t nSh = 0, nSt = 0;
+                ok = readPod(kind) && readPod(slotIdx) && readPod(isOut) && readPod(randIdx) &&
+                     readPod(rtMem) && readPod(rtIdx) && readPod(rngTbl) && readPod(scIdx) &&
+                     readPod(dt) && readPod(ldt) && readPod(shKnown) && readPod(align) &&
+                     readPod(nSh) && readPod(nSt) && nSh <= 32u && nSt <= 32u;
+                if (!ok) break;
+                a.kind = static_cast<TritonKernelArg::Kind>(kind);
+                a.slotIndex = slotIdx;
+                a.isOutput = (isOut != 0);
+                a.randomSlotIndex = randIdx;
+                a.runtimeMember = rtMem;
+                a.runtimeStateIndex = rtIdx;
+                a.rangeShapeTable = (rngTbl != 0);
+                a.scratchIndex = scIdx;
+                a.dtype = static_cast<DataType>(dt);
+                a.liveType = static_cast<DataType>(ldt);
+                a.shapeKnown = (shKnown != 0);
+                a.requiredAlignment = align;
+                if (a.isTensor() && (a.slotIndex < 0 || static_cast<size_t>(a.slotIndex) >= canonToReal.size())) {
+                  ok = false;
+                  break;
+                }
+                if (a.isScratch() && (a.scratchIndex < 0 || static_cast<size_t>(a.scratchIndex) >= nScratch)) {
+                  ok = false;
+                  break;
+                }
+                a.shape.resize(nSh);
+                a.strides.resize(nSt);
+                if (nSh > 0) ok = readBytes(a.shape.data(), nSh * sizeof(LongType));
+                if (ok && nSt > 0) ok = readBytes(a.strides.data(), nSt * sizeof(LongType));
+              }
+              uint32_t objLen = 0;
+              ok = ok && readPod(objLen) && objLen > 0u && objLen <= tmplBlob.size() - off;
+              if (ok) {
+                std::vector<char> objBytes(objLen);
+                ok = readBytes(objBytes.data(), objLen);
+                if (ok) {
+                  std::shared_ptr<void> owner;
+                  void* fn = nullptr;
+                  if (sd::mlir_runtime::loadCpuObjectIntoJit(objBytes, "__triton_cpu_cached_entry__", owner, fn)) {
+                    cs.kernel = TritonCpuKernel(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(fn));
+                    loadedTmpl->stages.push_back(std::move(cs));
+                  } else {
+                    ok = false;
+                  }
+                }
+              }
+            }
+          }
+          if (ok && off == tmplBlob.size()) {
+            if (profileObtain) {
+              jitCompileUsTotal += std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - tDisk0)
+                                       .count();
+            }
+            cachedPtr = loadedTmpl;
+            hitTemplate = true;
+            std::lock_guard<std::mutex> lock(rangeTemplateCacheMtx);
+            if (rangeTemplateCachePtr->size() < kMaxRangeTemplates) {
+              rangeTemplateCachePtr->emplace(templateKey, std::move(loadedTmpl));
+            }
+          } else {
+            JitArtifactDiskCache::evict(tmplReq);
+          }
+        }
+      }
+      if (hitTemplate) {
+        scratchBytes = cachedPtr->scratchBytes;
+        launchOrder = cachedPtr->launchOrder;
+        compiledStages.reserve(cachedPtr->stages.size());
+        for (const CompiledStage& srcStage : cachedPtr->stages) {
+          CompiledStage inst = srcStage;
+          bool stageHasRangeTable = false;
+          for (TritonKernelArg& arg : inst.args) {
+            if (arg.isTensor()) {
+              arg.slotIndex = static_cast<int>(canonToReal[static_cast<size_t>(arg.slotIndex)]);
+            } else if (arg.isScratch()) {
+              arg.scratchIndex += scratchBase;
+            } else if (arg.isRuntimeState() && arg.rangeShapeTable) {
+              stageHasRangeTable = true;
+            }
+          }
+          if (stageHasRangeTable) {
+            inst.rangeTableMembers = range.members;
+            inst.rangeTableMemberSlots = range.memberSlots;
+          }
+          compiledStages.push_back(std::move(inst));
+        }
+        ++compiledStepCount;
+        ++templateHitCount;
+      }
+    }
+
+    if (!hitTemplate) {
+      const std::string kernelPrefix =
+          "triton_cpu_seg" + std::to_string(seg.def.startSlot) + "_" + std::to_string(s) + "_" + std::to_string(end);
+
+      const auto tEmit0 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      std::string emitFailure =
+          emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kernelPrefix, staged);
+      if (profileObtain) {
+        emitUsTotal += std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - tEmit0)
+                           .count();
+        ++compiledStepCount;
+      }
+      if (!emitFailure.empty()) {
+        for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+        return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
+                               "]: Triton admitted but emission failed: " + emitFailure,
+                           true);
+      }
+
+      // Host scratch sizes from the stage plan's logical descriptors
+      // (KernelScratch{elements,type}). The bytes themselves are allocated per
+      // invocation in executeSegment, never owned by this shared artifact.
+      scratchBytes.resize(staged.scratch.size());
+      for (size_t i = 0; i < staged.scratch.size(); ++i) {
+        scratchBytes[i] =
+            static_cast<size_t>(staged.scratch[i].elements) * DataTypeUtils::sizeOfElement(staged.scratch[i].type);
+      }
+      // A range's SCRATCH arguments index its own scratch; the segment's scratch
+      // is every range's in order, so offset by what earlier ranges contributed
+      // (TritonSegmentPlanner.h's rebaseScratchAndBindRuntimeState: scratchBase).
+
+      bool rangeOk = true;
+      bool canCacheTemplate = templateEligible;
+      bool canDiskCacheTemplate = templateEligible;
+      std::vector<std::vector<char>> stageObjBytesList;
+      if (canDiskCacheTemplate) stageObjBytesList.reserve(staged.stages.size());
+      for (auto& stage : staged.stages) {
+        if (!stage.valid) {
+          rangeOk = false;
+          DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' emission invalid: %s", s, end,
+                   stage.kernelName.c_str(), stage.failureReason.c_str());
+          break;
+        }
+        auto* moduleOp = static_cast<mlir::ModuleOp*>(stage.mlirModule);
+        const auto tJit0 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        std::vector<char> stageObjBytes;
+        TritonCpuKernel kernel =
+            compileTritonCpuKernelWithObj(*moduleOp, stage.kernelName, canDiskCacheTemplate ? &stageObjBytes : nullptr);
+        if (profileObtain) {
+          const int64_t dtUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - tJit0)
+                                   .count();
+          jitCompileUsTotal += dtUs;
+          auto& st = missStats[slots[s].ident.opName];
+          st.count++;
+          if (!templateEligible) st.ineligible++;
+          st.jitUs += dtUs;
+        }
+        if (!kernel.isValid()) {
+          rangeOk = false;
+          DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' JIT compile failed", s, end,
+                   stage.kernelName.c_str());
+          break;
+        }
+        if (canDiskCacheTemplate) {
+          if (stageObjBytes.empty()) {
+            canDiskCacheTemplate = false;
+          } else {
+            stageObjBytesList.push_back(std::move(stageObjBytes));
+          }
+        }
+        CompiledStage compiled;
+        compiled.kernel = kernel;
+        compiled.args = stage.args;
+        compiled.gridX = stage.gridX;
+        std::vector<int> stateMembers;
+        bool hasRangeTable = false;
+        const std::string stateFailure =
+            rebaseScratchAndBindRuntimeState(range.members, scratchBase, scratchBytes.size(), compiled.args,
+                                             stateMembers, &staged.rangeKernel, &hasRangeTable);
+        if (!stateFailure.empty()) {
+          rangeOk = false;
+          DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] stage '%s' argument binding failed: %s", s, end,
+                   stage.kernelName.c_str(), stateFailure.c_str());
+          break;
+        }
+        if (!stateMembers.empty()) {
+          canCacheTemplate = false;
+          canDiskCacheTemplate = false;
+          compiled.runtimeStateMembers.resize(range.members.size());
+          for (int member : stateMembers)
+            compiled.runtimeStateMembers[static_cast<size_t>(member)] = range.members[static_cast<size_t>(member)];
+        }
+        if (hasRangeTable) {
+          canDiskCacheTemplate = false;
+          compiled.rangeTableMembers = range.members;
+          compiled.rangeTableMemberSlots = range.memberSlots;
+          compiled.rangeTableKernel = staged.rangeKernel;
+        }
+        compiledStages.push_back(std::move(compiled));
+      }
+      for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+
+      if (!rangeOk) {
+        return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
+                               "]: Triton admitted but compilation failed",
+                           true);
+      }
+      launchOrder = staged.launchOrder;
+      if (canCacheTemplate && !launchOrder.empty()) {
+        auto tmpl = std::make_shared<RangeTemplateEntry>();
+        tmpl->scratchBytes = scratchBytes;
+        tmpl->launchOrder = launchOrder;
+        tmpl->stages.reserve(compiledStages.size());
+        bool mapOk = true;
+        for (const CompiledStage& cs : compiledStages) {
+          CompiledStage ts = cs;
+          bool stageHasRangeTable = false;
+          for (TritonKernelArg& arg : ts.args) {
+            if (arg.isTensor()) {
+              int cid = -1;
+              const LongType targetId = static_cast<LongType>(arg.slotIndex);
+              for (size_t i = 0; i < canonToReal.size(); ++i) {
+                if (canonToReal[i] == targetId) {
+                  cid = static_cast<int>(i);
+                  break;
+                }
+              }
+              if (cid < 0) {
+                mapOk = false;
+                break;
+              }
+              arg.slotIndex = cid;
+            } else if (arg.isScratch()) {
+              arg.scratchIndex -= scratchBase;
+            } else if (arg.isRuntimeState()) {
+              if (arg.rangeShapeTable) {
+                stageHasRangeTable = true;
+              } else {
+                mapOk = false;
+                break;
+              }
+            }
+          }
+          if (!mapOk) break;
+          if (stageHasRangeTable) {
+            ts.rangeTableMembers.clear();
+            ts.rangeTableMemberSlots.clear();
+          }
+          tmpl->stages.push_back(std::move(ts));
+        }
+        if (mapOk) {
+          if (canDiskCacheTemplate && stageObjBytesList.size() == tmpl->stages.size()) {
+            std::vector<char> tmplBlob;
+            tmplBlob.reserve(4096);
+            auto writeBytes = [&](const void* src, size_t n) {
+              if (n == 0) return;
+              const auto* p = static_cast<const char*>(src);
+              tmplBlob.insert(tmplBlob.end(), p, p + n);
+            };
+            auto writePod = [&](const auto& v) { writeBytes(&v, sizeof(v)); };
+            const uint32_t magic = 0x54524354u;
+            const uint32_t ver = 1u;
+            const uint32_t nScratch = static_cast<uint32_t>(tmpl->scratchBytes.size());
+            const uint32_t nOrder = static_cast<uint32_t>(tmpl->launchOrder.size());
+            const uint32_t nStages = static_cast<uint32_t>(tmpl->stages.size());
+            writePod(magic);
+            writePod(ver);
+            writePod(nScratch);
+            writePod(nOrder);
+            writePod(nStages);
+            for (size_t sb : tmpl->scratchBytes) {
+              const uint64_t sb64 = static_cast<uint64_t>(sb);
+              writePod(sb64);
+            }
+            for (size_t lo : tmpl->launchOrder) {
+              const uint32_t lo32 = static_cast<uint32_t>(lo);
+              writePod(lo32);
+            }
+            for (size_t si = 0; si < tmpl->stages.size(); ++si) {
+              const CompiledStage& ts = tmpl->stages[si];
+              const uint32_t gx = ts.gridX;
+              const uint32_t nArgs = static_cast<uint32_t>(ts.args.size());
+              writePod(gx);
+              writePod(nArgs);
+              for (const TritonKernelArg& a : ts.args) {
+                const uint8_t kind = static_cast<uint8_t>(a.kind);
+                const int32_t slotIdx = a.slotIndex;
+                const uint8_t isOut = a.isOutput ? 1u : 0u;
+                const int32_t randIdx = a.randomSlotIndex;
+                const int32_t rtMem = a.runtimeMember;
+                const int32_t rtIdx = a.runtimeStateIndex;
+                const uint8_t rngTbl = a.rangeShapeTable ? 1u : 0u;
+                const int32_t scIdx = a.scratchIndex;
+                const int32_t dt = static_cast<int32_t>(a.dtype);
+                const int32_t ldt = static_cast<int32_t>(a.liveType);
+                const uint8_t shKnown = a.shapeKnown ? 1u : 0u;
+                const int32_t align = a.requiredAlignment;
+                const uint32_t nSh = static_cast<uint32_t>(a.shape.size());
+                const uint32_t nSt = static_cast<uint32_t>(a.strides.size());
+                writePod(kind);
+                writePod(slotIdx);
+                writePod(isOut);
+                writePod(randIdx);
+                writePod(rtMem);
+                writePod(rtIdx);
+                writePod(rngTbl);
+                writePod(scIdx);
+                writePod(dt);
+                writePod(ldt);
+                writePod(shKnown);
+                writePod(align);
+                writePod(nSh);
+                writePod(nSt);
+                if (nSh > 0) writeBytes(a.shape.data(), nSh * sizeof(LongType));
+                if (nSt > 0) writeBytes(a.strides.data(), nSt * sizeof(LongType));
+              }
+              const auto& obj = stageObjBytesList[si];
+              const uint32_t objLen = static_cast<uint32_t>(obj.size());
+              writePod(objLen);
+              writeBytes(obj.data(), obj.size());
+            }
+            static const std::string kTmplDiskCompilerVersion =
+                sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt1";
+            static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
+            JitArtifactRequest tmplReq;
+            tmplReq.engine = "triton-cpu";
+            tmplReq.compilerVersion = kTmplDiskCompilerVersion;
+            tmplReq.targetArch = kTmplDiskTargetArch;
+            tmplReq.options = {"kind=range_template_v1", "opt=2"};
+            tmplReq.source = &templateKey;
+            JitArtifactDiskCache::store(tmplReq, tmplBlob);
+          }
+          std::lock_guard<std::mutex> lock(rangeTemplateCacheMtx);
+          if (rangeTemplateCachePtr->size() < kMaxRangeTemplates) {
+            rangeTemplateCachePtr->emplace(std::move(templateKey), std::move(tmpl));
+          }
+        } else if (profileObtain) {
+          ++mapFailCount;
+        }
+      } else if (profileObtain && !templateEligible) {
+        ++ineligibleCount;
+      }
     }
 
     for (int n = s; n <= end; ++n) {
@@ -823,19 +1626,22 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     compiledStep.first = s;
     compiledStep.last = end;
     compiledStep.stageBegin = compiledSeg.stages.size();
-    // The stages in staged.launchOrder (kernelspec::stageLaunchOrder): a stage a loop repeats runs once per
+    // The stages in launchOrder (kernelspec::stageLaunchOrder): a stage a loop repeats runs once per
     // round, every entry the stage's one JIT-compiled kernel over the same arguments.
-    if (staged.launchOrder.empty() && !compiledStages.empty())
+    if (launchOrder.empty() && !compiledStages.empty())
       return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) + "]: no stage launch order", true);
-    for (size_t k : staged.launchOrder) {
-      if (k >= compiledStages.size())
-        return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) + "]: the launch order names stage " +
-                               std::to_string(k) + " of " + std::to_string(compiledStages.size()),
-                           true);
-      compiledSeg.stages.push_back(compiledStages[k]);
+    if (launchOrder.size() == 1 && compiledStages.size() == 1 && launchOrder[0] == 0) {
+      compiledSeg.stages.push_back(std::move(compiledStages[0]));
+    } else {
+      for (size_t k : launchOrder) {
+        if (k >= compiledStages.size())
+          return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) + "]: the launch order names stage " +
+                                 std::to_string(k) + " of " + std::to_string(compiledStages.size()),
+                             true);
+        compiledSeg.stages.push_back(compiledStages[k]);
+      }
     }
     compiledStep.stageEnd = compiledSeg.stages.size();
-    compiledSeg.evidenceMembers.insert(compiledSeg.evidenceMembers.end(), range.members.begin(), range.members.end());
     // A compaction dispatch publishes its kept count in the stage scratch
     // (kernelspec::compactionTotalScratch: the final prefix buffer, the element
     // at the condition length). planDispatchRange chains only a MAP, REDUCE or
@@ -843,7 +1649,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     // single-member range and this step's one slot owns the count. The index is
     // the segment-wide scratch index (this range's scratch starts at
     // scratchBase) and the offset is in bytes of that buffer's element type.
-    if (range.members.size() == 1 &&
+    if (!hitTemplate && range.members.size() == 1 &&
         range.members.front().compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
       const kernelspec::CompactionTotalScratch total =
           kernelspec::compactionTotalScratch(range.members.front().compaction);
@@ -854,9 +1660,42 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
             DataTypeUtils::sizeOfElement(staged.scratch[static_cast<size_t>(total.buffer)].type);
       }
     }
+    for (auto& m : range.members) {
+      appendEvidenceMemberUnique(std::move(m));
+    }
     compiledSeg.schedule.push_back(compiledStep);
     compiledSeg.scratchBytes.insert(compiledSeg.scratchBytes.end(), scratchBytes.begin(), scratchBytes.end());
-    DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] compiled (%zu stage(s))", s, end, staged.stages.size());
+    DSP_DIAG(COMPILE, "TritonCpuGraphBackend: slots [%d-%d] compiled (%zu stage(s), templateHit=%d)", s, end,
+             compiledStages.size(), hitTemplate ? 1 : 0);
+  }
+
+  if (profileObtain) {
+    const auto tObtainEnd = std::chrono::steady_clock::now();
+    const double totalMs = std::chrono::duration<double, std::milli>(tObtainEnd - tObtain0).count();
+    const double dispatchMs = std::chrono::duration<double, std::milli>(tObtain1 - tObtain0).count();
+    const double planMs = std::chrono::duration<double, std::milli>(tObtain2 - tObtain1).count();
+    DSP_DIAG(TIMING,
+             "triton_cpu_obtain_profile seg=[%d-%d] ops=%d steps=%zu compiledSteps=%d templateHits=%d "
+             "ineligible=%d mapFail=%d total_ms=%.2f "
+             "dispatch_ms=%.2f plan_ms=%.2f emit_ms=%.2f jit_ms=%.2f",
+             first, last, last - first + 1, steps.size(), compiledStepCount, templateHitCount,
+             ineligibleCount, mapFailCount, totalMs, dispatchMs,
+             planMs, static_cast<double>(emitUsTotal) / 1000.0, static_cast<double>(jitCompileUsTotal) / 1000.0);
+    if (!missStats.empty()) {
+      std::vector<std::pair<std::string, MissStat>> sorted(missStats.begin(), missStats.end());
+      std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        return a.second.jitUs > b.second.jitUs;
+      });
+      std::string summary;
+      for (size_t i = 0; i < sorted.size() && i < 8; ++i) {
+        if (i > 0) summary += " ";
+        summary += sorted[i].first + "=" + std::to_string(sorted[i].second.count) +
+                   "(inel=" + std::to_string(sorted[i].second.ineligible) + "," +
+                   std::to_string(static_cast<int>(sorted[i].second.jitUs / 1000)) + "." +
+                   std::to_string(static_cast<int>((sorted[i].second.jitUs % 1000) / 100)) + "ms)";
+      }
+      DSP_DIAG(TIMING, "triton_cpu_obtain_misses seg=[%d-%d] %s", first, last, summary.c_str());
+    }
   }
 
   compiledSeg.key = key;
@@ -1090,7 +1929,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
            name == "mish" || name == "elu" || name == "selu";
   };
 
-  auto launchStage = [&](const CompiledStage& stage, bool computeHeavy) -> Status {
+  auto launchStage = [&](const CompiledStage& stage, bool computeHeavy, bool isMatmul) -> Status {
     int64_t stackTable[32];
     std::vector<int64_t> heapTable;
     int64_t* tablePtr = stackTable;
@@ -1125,20 +1964,40 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
         if (arg.rangeShapeTable) {
           if (stage.rangeTableMembers.empty() || stage.rangeTableMemberSlots.size() != stage.rangeTableMembers.size())
             return failSegment("stage argument " + std::to_string(i) + " has no bound range SHAPE_TABLE");
-          std::vector<std::vector<LongType>> memberIArgs;
-          memberIArgs.reserve(stage.rangeTableMemberSlots.size());
-          for (size_t m = 0; m < stage.rangeTableMemberSlots.size(); ++m) {
-            const NativeSlot& memberSlot = slots[stage.rangeTableMemberSlots[m]];
-            const auto liveIArgs = memberSlot.args.runtimeIArgs();
-            if (!stage.rangeTableMembers[m].runtimeState.empty()) {
-              const std::string rejected =
-                  kernelspec::runtimeStateBindingRejection(stage.rangeTableMembers[m], liveIArgs);
-              if (!rejected.empty()) return failSegment("stage argument " + std::to_string(i) + ": " + rejected);
+          bool needsLiveIArgs = stage.rangeTableKernel.shapeTableLayout.arguments() > 0;
+          if (!needsLiveIArgs) {
+            for (const auto& member : stage.rangeTableMembers) {
+              if (member.kind == kernelspec::RowProgramKind::TOKEN_SAMPLER ||
+                  member.kind == kernelspec::RowProgramKind::TOKEN_FILTER) {
+                needsLiveIArgs = true;
+                break;
+              }
             }
-            memberIArgs.push_back(liveIArgs);
           }
-          rangeShapeTableBytesStorage =
-              kernelspec::rangeShapeTableBytes(stage.rangeTableMembers, stage.rangeTableKernel, memberIArgs);
+          if (!needsLiveIArgs && stage.rangeTableMemberSlots.size() == 1) {
+            static const std::vector<std::vector<LongType>> kSingleEmptyIArgs(1);
+            rangeShapeTableBytesStorage =
+                kernelspec::rangeShapeTableBytes(stage.rangeTableMembers, stage.rangeTableKernel, kSingleEmptyIArgs);
+          } else if (!needsLiveIArgs) {
+            std::vector<std::vector<LongType>> emptyIArgs(stage.rangeTableMemberSlots.size());
+            rangeShapeTableBytesStorage =
+                kernelspec::rangeShapeTableBytes(stage.rangeTableMembers, stage.rangeTableKernel, emptyIArgs);
+          } else {
+            std::vector<std::vector<LongType>> memberIArgs;
+            memberIArgs.reserve(stage.rangeTableMemberSlots.size());
+            for (size_t m = 0; m < stage.rangeTableMemberSlots.size(); ++m) {
+              const NativeSlot& memberSlot = slots[stage.rangeTableMemberSlots[m]];
+              const auto liveIArgs = memberSlot.args.runtimeIArgs();
+              if (!stage.rangeTableMembers[m].runtimeState.empty()) {
+                const std::string rejected =
+                    kernelspec::runtimeStateBindingRejection(stage.rangeTableMembers[m], liveIArgs);
+                if (!rejected.empty()) return failSegment("stage argument " + std::to_string(i) + ": " + rejected);
+              }
+              memberIArgs.push_back(liveIArgs);
+            }
+            rangeShapeTableBytesStorage =
+                kernelspec::rangeShapeTableBytes(stage.rangeTableMembers, stage.rangeTableKernel, memberIArgs);
+          }
           if (rangeShapeTableBytesStorage.empty())
             return failSegment("stage argument " + std::to_string(i) + " staged empty range SHAPE_TABLE bytes");
           tablePtr[i] = reinterpret_cast<int64_t>(rangeShapeTableBytesStorage.data());
@@ -1172,7 +2031,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
         return failSegment("stage argument " + std::to_string(i) + " (slot " + std::to_string(arg.slotIndex) +
                            ") resolved to a null array");
       }
-      if (!arg.isOutput && arg.shapeKnown &&
+      if (!arg.isOutput && arg.shapeKnown && !narrowedOutputs.empty() &&
           std::find(narrowedOutputs.begin(), narrowedOutputs.end(), arg.slotIndex) != narrowedOutputs.end() &&
           arr->lengthOf() != arg.elementCount()) {
         return failSegment("stage argument " + std::to_string(i) + " (slot " + std::to_string(arg.slotIndex) +
@@ -1184,11 +2043,16 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       tablePtr[i] = reinterpret_cast<int64_t>(arr->buffer());
       if (arg.elementCount() > elementCount) elementCount = arg.elementCount();
     }
-    if (computeHeavy && stage.kernel.isValid() && stage.gridX >= 2 && elementCount >= 1024) {
-      // Transcendental stages (swish_mul, sigmoid, softplus, GELU) are compute-bound rather than
-      // memory-bandwidth-bound. Coarse-grid direct CPU kernels (gridX <= 16) already pack >= 1024
-      // elements per pid (1 pid per thread); fine-grid Triton kernels (gridX > 16, 64 elems/pid)
-      // batch 4 pids per thread. Scale >= 8192 elements across up to 16 physical cores (both CCDs).
+    const bool useParallelTad =
+        stage.kernel.isValid() && stage.gridX >= 2 &&
+        ((computeHeavy || !isMatmul) && elementCount >= 65536);
+    if (useParallelTad) {
+      // Large Vision/Prefill transcendental and elementwise stages (>= 65536 elems) run right
+      // after multi-ms OpenMP oneDNN GEMMs when the decode spin pool is parked and OpenMP workers
+      // are spinning. Dispatching them on samediff::Threads::parallel_tad avoids waking pinned
+      // decode spin workers into OpenMP core contention, while decode/MTP matmuls and medium
+      // decode/MTP elementwise chains (< 65536 elems, e.g. Qwen3.5 10K-18K swish_mul/sigmoid/div)
+      // stay on CpuKernelLauncher's already-warm decode spin pool (zero ThreadPool wake contention).
       const sd::LongType envMax = std::max<sd::LongType>(1, Environment::getInstance().maxMasterThreads());
       const sd::LongType maxThreads =
           (elementCount >= 8192) ? std::min<sd::LongType>(16, envMax) : std::min<sd::LongType>(8, envMax);
@@ -1305,7 +2169,19 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 
   for (const ScheduleStep& step : compiledSeg->schedule) {
     const auto t0 = recordProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (step.native) {
+    bool sliceRoutedNative = false;
+    if (!step.native && step.first == step.last && nativeExecutor_ != nullptr) {
+      const NativeSlot& s0 = slots[step.first];
+      if (s0.ident.opName == "matmul" && s0.wiring.numOutputs == 1 &&
+          s0.wiring.outputSlotIndices != nullptr) {
+        sd::LongType sliceRow = -1;
+        if (s0.wiring.outputSlotIndices[0] >= 0 &&
+            lookupOutputAxis1Slice(s0.wiring.outputSlotIndices[0], sliceRow)) {
+          sliceRoutedNative = true;
+        }
+      }
+    }
+    if (step.native || sliceRoutedNative) {
       if (recordProfile) {
         for (int s = step.first; s <= step.last; ++s) {
           const auto ts0 = std::chrono::steady_clock::now();
@@ -1348,14 +2224,18 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       continue;
     }
     bool stepComputeHeavy = false;
+    bool stepHasMatmul = false;
     for (int s = step.first; s <= step.last; ++s) {
-      if (isComputeHeavyOp(slots[s].ident.opName)) {
+      const std::string& opName = slots[s].ident.opName;
+      if (isComputeHeavyOp(opName)) {
         stepComputeHeavy = true;
-        break;
+      }
+      if (opName == "matmul" || opName == "xw_plus_b" || opName == "ggml_qmatmul" || opName == "batchmatmul") {
+        stepHasMatmul = true;
       }
     }
     for (size_t stageIndex = step.stageBegin; stageIndex < step.stageEnd; ++stageIndex) {
-      const Status stageStatus = launchStage(compiledSeg->stages[stageIndex], stepComputeHeavy);
+      const Status stageStatus = launchStage(compiledSeg->stages[stageIndex], stepComputeHeavy, stepHasMatmul);
       if (stageStatus != Status::OK) return stageStatus;
     }
     if (recordProfile) {
@@ -1428,6 +2308,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 // Stops sharing compiled programs with segments that compile from now on.
 // Segments that already compiled keep the programs they own.
 void TritonCpuGraphBackend::invalidateCache() {
+  tritonCpuRangeTemplateEpoch().fetch_add(1, std::memory_order_acq_rel);
   std::unordered_map<SegmentCacheKey, std::shared_ptr<const CompiledSegment>, SegmentCacheKeyHash> drained;
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);

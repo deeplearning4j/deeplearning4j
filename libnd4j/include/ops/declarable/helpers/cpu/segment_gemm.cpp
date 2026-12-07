@@ -35,16 +35,63 @@
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/segment_gemm.h>
 #include <ops/ops.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 #include <system/selective_rendering.h>
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 #if NOT_EXCLUDED(OP_segment_gemm)
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void sgRunSpinOrParallel_(LongType totalTokens, LongType workOps, Fn&& fn) {
+    if (totalTokens <= 1 || workOps <= 16384) {
+        if (totalTokens > 0) fn(0, totalTokens);
+        return;
+    }
+    const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType totalTokens;
+        int numTasks;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->totalTokens / c->numTasks;
+        const LongType rem = c->totalTokens % c->numTasks;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (workOps <= 262144) {
+        const int numTasks = static_cast<int>(std::min<LongType>({totalTokens, physMax, 8}));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, totalTokens, numTasks};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    } else {
+        const int numTasks = static_cast<int>(std::min<LongType>(totalTokens, physMax));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, totalTokens, numTasks};
+            if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_tad(work, 0, totalTokens, 1, std::min<LongType>(totalTokens, physMax));
+}
+}  // namespace
 
 // The token rows [lo, hi) that the segment {offset, size} holds: empty (lo == hi) when the segment is empty or lies
 // outside [0, totalTokens). No bound is computed by an addition that can overflow, whatever offset and size are.
@@ -107,10 +154,10 @@ static void segmentGemmCpu_(LaunchContext* context,
 
     // output[t, :] = input[t, :] @ weights[owner[t], :, :], or zeros for a token no segment holds. Every row is
     // written by exactly one iteration, so tokens are independent.
-    auto rows = PRAGMA_THREADS_FOR {
+    sgRunSpinOrParallel_(totalTokens, totalTokens * inDim * outDim, [&](LongType start, LongType stop) {
         std::vector<AccT> acc(static_cast<size_t>(outDim));
 
-        for (auto t = start; t < stop; t += increment) {
+        for (LongType t = start; t < stop; ++t) {
             T* outRow = outPtr + t * outStrideRow;
             const LongType e = owner[static_cast<size_t>(t)];
 
@@ -133,8 +180,7 @@ static void segmentGemmCpu_(LaunchContext* context,
 
             for (LongType j = 0; j < outDim; j++) outRow[j * outStrideCol] = static_cast<T>(acc[static_cast<size_t>(j)]);
         }
-    };
-    samediff::Threads::parallel_tad(rows, 0, totalTokens);
+    });
 }
 
 void segmentGemm(LaunchContext* context,

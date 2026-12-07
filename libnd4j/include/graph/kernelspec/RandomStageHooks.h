@@ -219,7 +219,8 @@ LaneTypes randomFamilyRegionTypes(const RowDispatch& dispatch, const KernelStage
 
 // The family's own index / predicate arithmetic, as shared graphs.
 enum class RandomFamilyGraph : uint8_t {
-  COUNTER_WORDS,  // INT64 counter -> its low and high 32-bit words (two outputs)
+  COUNTER_WORDS,      // INT64 counter -> its low and high 32-bit words (two outputs)
+  OWN_POSITION_WORDS, // output flat C-order position -> its low and high UINT32 POSITION_WORDs (two outputs)
   ADD,
   SUBTRACT,
   MULTIPLY,
@@ -533,7 +534,9 @@ class Walk {
   // absolute index.
   Value fixedPosition(LongType at) {
     bind(plan_.index, plan_.index);
-    return fill(static_cast<double>(at));
+    token(TensorOp::FILL);
+    if (admitting()) return Value{};
+    return emitter_.fill({}, static_cast<double>(at));
   }
   // The OFFSET's central admission (kernel_templates::admitOffset) in the
   // index type bound for it, so Emitter::offset's span check is unreachable.
@@ -660,14 +663,40 @@ class Walk {
         });
   }
 
+  // The counter, node and root words of a draw at the output's own flat C-order position
+  // (ExprOp::POSITION_WORD 0 and 1 in UINT32), avoiding 64-bit OFFSET and COUNTER_WORDS past 2^31 elements.
+  std::vector<Value> drawInputsAtOwnPosition() {
+    bind(DataType::UINT32, DataType::UINT32);
+    const std::vector<Value> words = mapAll(randomFamilyGraph(RandomFamilyGraph::OWN_POSITION_WORDS), {});
+    return std::vector<Value>{words.at(0), words.at(1), state_[2], state_[3], state_[0], state_[1]};
+  }
+  Value drawAtOwnPosition(const RandomRelativeDrawProgram& program) {
+    return emitRandomRelativeDraw(
+        program, drawInputsAtOwnPosition(),
+        [this](const ExprGraph& graph, DataType compute, DataType storage, const std::vector<Value>& inputs) {
+          bind(compute, storage);
+          return mapAll(graph, inputs);
+        },
+        [this](const Value& value, DataType from, DataType to) { return convert(value, from, to); });
+  }
+  std::vector<Value> drawWordsAtOwnPosition(const RandomRelativeDrawProgram& program) {
+    return emitRandomDrawWords(
+        program, drawInputsAtOwnPosition(),
+        [this](const ExprGraph& graph, DataType compute, DataType storage, const std::vector<Value>& inputs) {
+          bind(compute, storage);
+          return mapAll(graph, inputs);
+        });
+  }
+
   // ── BERNOULLI_WORDS ──
   // randomBernoulliWordsProgram's integer trial on the DOUBLE draw's two words; its 0 / 1 converts to
   // plan.compute (FLOAT32) and the store converts it once into the storage. No DOUBLE arithmetic runs.
   Value bernoulliWordsProgram() {
     const RandomBernoulliWordsProgram& program = plan_.bernoulliWords;
     loadState();
-    const Value at = position();
-    const std::vector<Value> words = drawWords(at, drawProgram(DataType::DOUBLE, false));
+    const std::vector<Value> words = plan_.index == DataType::INT64
+                                         ? drawWordsAtOwnPosition(drawProgram(DataType::DOUBLE, false))
+                                         : drawWords(position(), drawProgram(DataType::DOUBLE, false));
     const std::vector<Value> threshold = bernoulliThreshold(program);
     bind(DataType::UINT32, DataType::UINT32);
     const Value trial =
@@ -700,12 +729,18 @@ class Walk {
   // ── MAP ──
   Value mapProgram() {
     if (plan_.draws) loadState();
-    const Value at = position();
+    bool needsPosition = plan_.index != DataType::INT64;
+    if (!needsPosition) {
+      for (const RandomGenerationMapInput& input : plan_.map.inputs)
+        if (input.source == RandomGenerationMapInput::Source::TENSOR && !input.scalar) needsPosition = true;
+    }
+    const Value at = needsPosition ? position() : Value{};
     std::vector<Value> inputs;
     for (const RandomGenerationMapInput& input : plan_.map.inputs) {
       switch (input.source) {
         case RandomGenerationMapInput::Source::DRAW:
-          inputs.push_back(draw(at, drawProgram(plan_.compute, false)));
+          inputs.push_back(plan_.index == DataType::INT64 ? drawAtOwnPosition(drawProgram(plan_.compute, false))
+                                                          : draw(at, drawProgram(plan_.compute, false)));
           break;
         case RandomGenerationMapInput::Source::ARGUMENT:
           bind(plan_.compute, plan_.drawStorage);
@@ -750,8 +785,9 @@ class Walk {
   Value wideIntegerProgram() {
     const WideIntegerRandomUniformProgram& program = plan_.wideInteger;
     loadState();
-    const Value at = position();
-    const std::vector<Value> draw = drawWords(at, drawProgram(DataType::DOUBLE, false));
+    const std::vector<Value> draw = plan_.index == DataType::INT64
+                                        ? drawWordsAtOwnPosition(drawProgram(DataType::DOUBLE, false))
+                                        : drawWords(position(), drawProgram(DataType::DOUBLE, false));
     const std::vector<Value> low = boundWords(plan_.low);
     const std::vector<Value> high = boundWords(plan_.high);
     bind(DataType::UINT32, DataType::UINT32);
@@ -766,8 +802,9 @@ class Walk {
   Value integerProgram() {
     if (plan_.wideInteger.storage != DataType::UNKNOWN) return wideIntegerProgram();
     loadState();
-    const Value at = position();
-    const Value unit = draw(at, drawProgram(plan_.integer.compute, false));
+    const Value unit = plan_.index == DataType::INT64
+                           ? drawAtOwnPosition(drawProgram(plan_.integer.compute, false))
+                           : draw(position(), drawProgram(plan_.integer.compute, false));
     const Value low = bound(plan_.low);
     const Value high = bound(plan_.high);
     const Value value = emitIntegerRandomUniform(

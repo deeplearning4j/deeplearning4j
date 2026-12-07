@@ -36,13 +36,188 @@
 #include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <ops/op_types.h>
 
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
+
+namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void fusedLlmRunSpinOrParallel_(LongType workItems, LongType totalElems, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalElems <= 4096) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+}  // namespace
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool ropeHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static bool ropeHasAvx2F16c_() {
+  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  return supported;
+}
+
+// 8-wide AVX2 non-FMA Standard RoPE rotation:
+// first = x*c - mate*s, second = x*s + mate*c with each product rounded before the sum
+// (0-ULP bit-identical to ropeRotatePair<float> / RotationContract.h noContraction).
+static __attribute__((target("avx2"))) void ropeRotateStandardAvx2F32_(
+    const float* x0, const float* x1, const float* cosRow, const float* sinRow,
+    float* z0, float* z1, LongType halfRotate) {
+  LongType i = 0;
+  for (; i + 8 <= halfRotate; i += 8) {
+    const __m256 vx0 = _mm256_loadu_ps(x0 + i);
+    const __m256 vx1 = _mm256_loadu_ps(x1 + i);
+    const __m256 vc = _mm256_loadu_ps(cosRow + i);
+    const __m256 vs = _mm256_loadu_ps(sinRow + i);
+    const __m256 first = _mm256_sub_ps(_mm256_mul_ps(vx0, vc), _mm256_mul_ps(vx1, vs));
+    const __m256 second = _mm256_add_ps(_mm256_mul_ps(vx0, vs), _mm256_mul_ps(vx1, vc));
+    _mm256_storeu_ps(z0 + i, first);
+    _mm256_storeu_ps(z1 + i, second);
+  }
+  for (; i < halfRotate; ++i) {
+    float first, second;
+    ropeRotatePair<float>(x0[i], x1[i], cosRow[i], sinRow[i], first, second);
+    z0[i] = first;
+    z1[i] = second;
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void ropeRotateStandardAvx2F16_(
+    const uint16_t* x0, const uint16_t* x1, const float* cosRow, const float* sinRow,
+    uint16_t* z0, uint16_t* z1, LongType halfRotate) {
+  const __m128i vCanonNan16 = _mm_set1_epi16(static_cast<short>(0x7fff));
+  LongType i = 0;
+  for (; i + 8 <= halfRotate; i += 8) {
+    const __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x0 + i)));
+    const __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x1 + i)));
+    const __m256 vc = _mm256_loadu_ps(cosRow + i);
+    const __m256 vs = _mm256_loadu_ps(sinRow + i);
+    const __m256 first = _mm256_sub_ps(_mm256_mul_ps(vx0, vc), _mm256_mul_ps(vx1, vs));
+    const __m256 second = _mm256_add_ps(_mm256_mul_ps(vx0, vs), _mm256_mul_ps(vx1, vc));
+    __m128i fH = _mm256_cvtps_ph(first, _MM_FROUND_TO_NEAREST_INT);
+    const __m256 fNan = _mm256_cmp_ps(first, first, _CMP_UNORD_Q);
+    if (__builtin_expect(_mm256_movemask_ps(fNan) != 0, 0)) {
+      const __m256i n32 = _mm256_castps_si256(fNan);
+      const __m128i n16 = _mm_packs_epi32(_mm256_castsi256_si128(n32), _mm256_extracti128_si256(n32, 1));
+      fH = _mm_blendv_epi8(fH, vCanonNan16, n16);
+    }
+    __m128i sH = _mm256_cvtps_ph(second, _MM_FROUND_TO_NEAREST_INT);
+    const __m256 sNan = _mm256_cmp_ps(second, second, _CMP_UNORD_Q);
+    if (__builtin_expect(_mm256_movemask_ps(sNan) != 0, 0)) {
+      const __m256i n32 = _mm256_castps_si256(sNan);
+      const __m128i n16 = _mm_packs_epi32(_mm256_castsi256_si128(n32), _mm256_extracti128_si256(n32, 1));
+      sH = _mm_blendv_epi8(sH, vCanonNan16, n16);
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(z0 + i), fH);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(z1 + i), sH);
+  }
+  for (; i < halfRotate; ++i) {
+    float16 a0, a1;
+    a0.data.x = x0[i];
+    a1.data.x = x1[i];
+    float first, second;
+    ropeRotatePair<float>(static_cast<float>(a0), static_cast<float>(a1), cosRow[i], sinRow[i], first, second);
+    z0[i] = static_cast<float16>(first).data.x;
+    z1[i] = static_cast<float16>(second).data.x;
+  }
+}
+
+static __attribute__((target("avx2"))) void ropeRotateStandardAvx2BF16_(
+    const uint16_t* x0, const uint16_t* x1, const float* cosRow, const float* sinRow,
+    uint16_t* z0, uint16_t* z1, LongType halfRotate) {
+  const __m256i vOne = _mm256_set1_epi32(1);
+  const __m256i vBias = _mm256_set1_epi32(0x7fff);
+  const __m256i vCanonNan = _mm256_set1_epi32(0x7FC0);
+  LongType i = 0;
+  for (; i + 8 <= halfRotate; i += 8) {
+    const __m256 vx0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x0 + i))), 16));
+    const __m256 vx1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x1 + i))), 16));
+    const __m256 vc = _mm256_loadu_ps(cosRow + i);
+    const __m256 vs = _mm256_loadu_ps(sinRow + i);
+    const __m256 first = _mm256_sub_ps(_mm256_mul_ps(vx0, vc), _mm256_mul_ps(vx1, vs));
+    const __m256 second = _mm256_add_ps(_mm256_mul_ps(vx0, vs), _mm256_mul_ps(vx1, vc));
+    const __m256i fu = _mm256_castps_si256(first);
+    const __m256i fNan = _mm256_castps_si256(_mm256_cmp_ps(first, first, _CMP_UNORD_Q));
+    const __m256i fRnd = _mm256_srli_epi32(_mm256_add_epi32(fu, _mm256_add_epi32(vBias, _mm256_and_si256(_mm256_srli_epi32(fu, 16), vOne))), 16);
+    const __m256i fBf = _mm256_blendv_epi8(fRnd, vCanonNan, fNan);
+    const __m128i f16 = _mm_packus_epi32(_mm256_castsi256_si128(fBf), _mm256_extracti128_si256(fBf, 1));
+    const __m256i su = _mm256_castps_si256(second);
+    const __m256i sNan = _mm256_castps_si256(_mm256_cmp_ps(second, second, _CMP_UNORD_Q));
+    const __m256i sRnd = _mm256_srli_epi32(_mm256_add_epi32(su, _mm256_add_epi32(vBias, _mm256_and_si256(_mm256_srli_epi32(su, 16), vOne))), 16);
+    const __m256i sBf = _mm256_blendv_epi8(sRnd, vCanonNan, sNan);
+    const __m128i s16 = _mm_packus_epi32(_mm256_castsi256_si128(sBf), _mm256_extracti128_si256(sBf, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(z0 + i), f16);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(z1 + i), s16);
+  }
+  for (; i < halfRotate; ++i) {
+    const bfloat16 a0 = bfloat16::fromBits(x0[i]);
+    const bfloat16 a1 = bfloat16::fromBits(x1[i]);
+    float first, second;
+    ropeRotatePair<float>(static_cast<float>(a0), static_cast<float>(a1), cosRow[i], sinRow[i], first, second);
+    z0[i] = static_cast<bfloat16>(first)._data;
+    z1[i] = static_cast<bfloat16>(second)._data;
+  }
+}
+#endif
 
 // Operands of the loops below. Loops that walk their operands as dense row-major arrays of one type (the layer norm, the
 // GELU, the bias + dropout + residual, the RMS norm + SwiGLU rows; row r of a layer norm at r * rowLen) take a copy of
@@ -82,16 +257,15 @@ static void fusedGELU_(NDArray* input, NDArray* output) {
   const T* xBuf = input->bufferAsT<T>();
   T*       zBuf = output->bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  fusedLlmRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
     PRAGMA_OMP_SIMD
-    for (auto i = start; i < stop; i++) {
+    for (LongType i = start; i < stop; ++i) {
       const Acc x   = static_cast<Acc>(xBuf[i]);
       const Acc sig = static_cast<Acc>(1) /
                       (static_cast<Acc>(1) + sd::math::sd_exp<Acc, Acc>(-static_cast<Acc>(sd::math::kernel::kFastGeluScale) * x));
       zBuf[i] = static_cast<T>(x * sig);
     }
-  };
-  samediff::Threads::parallel_for(func, 0, len);
+  });
 }
 
 void fusedGELU(NDArray* originalInput, NDArray* originalOutput, LaunchContext* context) {
@@ -129,14 +303,13 @@ static void siluDerivative_(NDArray* input, NDArray* output) {
   const T* xBuf = input->bufferAsT<T>();
   T*       zBuf = output->bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  fusedLlmRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
     PRAGMA_OMP_SIMD
-    for (auto i = start; i < stop; i++) {
+    for (LongType i = start; i < stop; ++i) {
       // s + x / (2 + e^x + e^-x) (activation_gradients.h): rounded to T once
       zBuf[i] = static_cast<T>(activation_gradient::siluDerivative<Acc>(static_cast<Acc>(xBuf[i])));
     }
-  };
-  samediff::Threads::parallel_for(func, 0, len);
+  });
 }
 
 void siluDerivative(NDArray* originalInput, NDArray* originalOutput, LaunchContext* context) {
@@ -170,15 +343,14 @@ static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn
   const T* doBuf = gradOut->bufferAsT<T>();
   T*       diBuf = gradIn->bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  fusedLlmRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
     PRAGMA_OMP_SIMD
-    for (auto i = start; i < stop; i++) {
+    for (LongType i = start; i < stop; ++i) {
       // d/dx[x * sigmoid(1.702*x)] = s + y / (2 + e^y + e^-y), y = 1.702 * x (activation_gradients.h): rounded to T once
       diBuf[i] = static_cast<T>(
           activation_gradient::fastGelu<Acc>(static_cast<Acc>(xBuf[i]), static_cast<Acc>(doBuf[i])));
     }
-  };
-  samediff::Threads::parallel_for(func, 0, len);
+  });
 }
 
 void fusedGELUBackward(NDArray* originalInput, NDArray* originalGradOut, NDArray* originalGradIn,
@@ -267,9 +439,10 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
   }
 
   // Pre-compute inverse-frequency table: invFreq[i] = freqScale / freqBase^(2i/rotateDims)
-  // Thread-local 1-entry cache avoids recomputing powf() 60x/token across identical transformer layers.
+  // Thread-local 1-entry cache avoids recomputing powf() and sinf()/cosf() 60x across identical
+  // transformer layers for both decode (seqLen=1..8) and prefill (seqLen up to 65536).
   constexpr LongType kStackInvFreqCap = 256;
-  constexpr LongType kMaxCachedRopeSeq = 8;
+  constexpr LongType kMaxCachedRopeSeq = 65536;
   struct RopeFloatCache {
     bool invValid = false;
     float invFreqBase = 0.0f;
@@ -283,8 +456,9 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
     LongType trigRotateDims = 0;
     LongType trigPosOffset = 0;
     LongType trigSeqLen = 0;
-    float cosTable[kMaxCachedRopeSeq][kStackInvFreqCap];
-    float sinTable[kMaxCachedRopeSeq][kStackInvFreqCap];
+    LongType trigHalfRotate = 0;
+    std::vector<float> cosTable;
+    std::vector<float> sinTable;
   };
   static thread_local RopeFloatCache tlRopeCache;
 
@@ -311,26 +485,51 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
   }
   const bool useCachedFloatTrig =
       (input->dataType() != DataType::DOUBLE && seqLen >= 1 && seqLen <= kMaxCachedRopeSeq &&
-       halfRotate <= kStackInvFreqCap);
+       halfRotate > 0 && halfRotate <= kStackInvFreqCap);
   if (useCachedFloatTrig &&
       (!tlRopeCache.trigValid || tlRopeCache.trigFreqBase != freqBaseF ||
        tlRopeCache.trigFreqScale != freqScaleF || tlRopeCache.trigRotateDims != rotateDims ||
-       tlRopeCache.trigPosOffset != positionOffset || tlRopeCache.trigSeqLen != seqLen)) {
-    for (LongType s = 0; s < seqLen; ++s) {
-      const float posF = static_cast<float>(positionOffset + s);
-      for (LongType i = 0; i < halfRotate; ++i) {
-        const float theta = posF * tlRopeCache.invFreq[i];
-        tlRopeCache.cosTable[s][i] = sd::math::sd_cos<float, float>(theta);
-        tlRopeCache.sinTable[s][i] = sd::math::sd_sin<float, float>(theta);
+       tlRopeCache.trigPosOffset != positionOffset || tlRopeCache.trigSeqLen != seqLen ||
+       tlRopeCache.trigHalfRotate != halfRotate)) {
+    const size_t totalTrig = static_cast<size_t>(seqLen) * static_cast<size_t>(halfRotate);
+    if (tlRopeCache.cosTable.size() < totalTrig) tlRopeCache.cosTable.resize(totalTrig);
+    if (tlRopeCache.sinTable.size() < totalTrig) tlRopeCache.sinTable.resize(totalTrig);
+    float* cosOut = tlRopeCache.cosTable.data();
+    float* sinOut = tlRopeCache.sinTable.data();
+    const float* invF = tlRopeCache.invFreq;
+    auto fillTrig = [&](LongType sStart, LongType sStop) {
+      for (LongType s = sStart; s < sStop; ++s) {
+        const float posF = static_cast<float>(positionOffset + s);
+        float* cRow = cosOut + s * halfRotate;
+        float* sRow = sinOut + s * halfRotate;
+        for (LongType i = 0; i < halfRotate; ++i) {
+          const float theta = posF * invF[i];
+          cRow[i] = sd::math::sd_cos<float, float>(theta);
+          sRow[i] = sd::math::sd_sin<float, float>(theta);
+        }
       }
+    };
+    if (seqLen <= 8 || static_cast<LongType>(totalTrig) < 4096) {
+      fillTrig(0, seqLen);
+    } else {
+      const LongType physThreads = std::min<LongType>(
+          16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      auto trigFunc = PRAGMA_THREADS_FOR { fillTrig(start, stop); };
+      samediff::Threads::parallel_tad(trigFunc, 0, seqLen, 1, physThreads);
     }
     tlRopeCache.trigFreqBase = freqBaseF;
     tlRopeCache.trigFreqScale = freqScaleF;
     tlRopeCache.trigRotateDims = rotateDims;
     tlRopeCache.trigPosOffset = positionOffset;
     tlRopeCache.trigSeqLen = seqLen;
+    tlRopeCache.trigHalfRotate = halfRotate;
     tlRopeCache.trigValid = true;
   }
+  // Capture caller-thread table pointers before any parallel_tad dispatch so worker
+  // threads never dereference their own uninitialized thread_local RopeFloatCache.
+  const float* cachedCosBase = useCachedFloatTrig ? tlRopeCache.cosTable.data() : nullptr;
+  const float* cachedSinBase = useCachedFloatTrig ? tlRopeCache.sinTable.data() : nullptr;
+
   // DOUBLE dispatch below recomputes the same table in double precision from the double freqBase/freqScale
   // (the op's T-args), so a DOUBLE rotation never sees a float-rounded frequency; FLOAT32/HALF/BFLOAT16 read
   // the float table above, their accumulator's precision.
@@ -376,12 +575,12 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
     }
 
     auto runRoPERange = [&](LongType start, LongType stop) {
+      if (start >= stop) return;
+      LongType h = start % numHeads;
+      LongType tmp = start / numHeads;
+      LongType s = tmp % seqLen;
+      LongType b = tmp / seqLen;
       for (auto idx = start; idx < stop; ++idx) {
-        const LongType h   = idx % numHeads;
-        const LongType tmp = idx / numHeads;
-        const LongType s   = tmp % seqLen;
-        const LongType b   = tmp / seqLen;
-
         const Acc posF = static_cast<Acc>(static_cast<LongType>(positionOffset) + s);
 
         const T* xPtr = xBuf + b * xS[0] + s * xS[1] + h * xS[2];
@@ -390,9 +589,9 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
         const Acc* cosRow = nullptr;
         const Acc* sinRow = nullptr;
         if constexpr (std::is_same_v<Acc, float>) {
-          if (useCachedFloatTrig) {
-            cosRow = tlRopeCache.cosTable[s];
-            sinRow = tlRopeCache.sinTable[s];
+          if (cachedCosBase != nullptr) {
+            cosRow = cachedCosBase + s * halfRotate;
+            sinRow = cachedSinBase + s * halfRotate;
           }
         } else if (useDoublePrecomputedTrig) {
           cosRow = cosStack;
@@ -415,31 +614,120 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
             zPtr[i * zS[3]] = xPtr[i * xS[3]];
           }
         } else {  // Standard (LLaMA / GPT-J)
-          PRAGMA_OMP_SIMD
-          for (LongType i = 0; i < halfRotate; ++i) {
-            const Acc cosT = cosRow != nullptr ? cosRow[i] : sd::math::sd_cos<Acc, Acc>(posF * freqTable[i]);
-            const Acc sinT = sinRow != nullptr ? sinRow[i] : sd::math::sd_sin<Acc, Acc>(posF * freqTable[i]);
-            Acc first, second;
-            ropeRotatePair<Acc>(static_cast<Acc>(xPtr[i * xS[3]]), static_cast<Acc>(xPtr[(i + halfRotate) * xS[3]]),
-                                cosT, sinT, first, second);
-            zPtr[i                * zS[3]] = static_cast<T>(first);
-            zPtr[(i + halfRotate) * zS[3]] = static_cast<T>(second);
+          bool handledAvx2 = false;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (cosRow != nullptr && xS[3] == 1 && zS[3] == 1 && halfRotate >= 8) {
+            if constexpr (std::is_same_v<T, float>) {
+              if (ropeHasAvx2_()) {
+                ropeRotateStandardAvx2F32_(xPtr, xPtr + halfRotate, cosRow, sinRow, zPtr, zPtr + halfRotate, halfRotate);
+                if (rotateDims < headDim) {
+                  std::memcpy(zPtr + rotateDims, xPtr + rotateDims,
+                              static_cast<size_t>(headDim - rotateDims) * sizeof(float));
+                }
+                handledAvx2 = true;
+              }
+            } else if constexpr (std::is_same_v<T, float16>) {
+              if (ropeHasAvx2F16c_()) {
+                const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
+                auto* zU = reinterpret_cast<uint16_t*>(zPtr);
+                ropeRotateStandardAvx2F16_(xU, xU + halfRotate, cosRow, sinRow, zU, zU + halfRotate, halfRotate);
+                if (rotateDims < headDim) {
+                  std::memcpy(zPtr + rotateDims, xPtr + rotateDims,
+                              static_cast<size_t>(headDim - rotateDims) * sizeof(float16));
+                }
+                handledAvx2 = true;
+              }
+            } else if constexpr (std::is_same_v<T, bfloat16>) {
+              if (ropeHasAvx2_()) {
+                const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
+                auto* zU = reinterpret_cast<uint16_t*>(zPtr);
+                ropeRotateStandardAvx2BF16_(xU, xU + halfRotate, cosRow, sinRow, zU, zU + halfRotate, halfRotate);
+                if (rotateDims < headDim) {
+                  std::memcpy(zPtr + rotateDims, xPtr + rotateDims,
+                              static_cast<size_t>(headDim - rotateDims) * sizeof(bfloat16));
+                }
+                handledAvx2 = true;
+              }
+            }
           }
-          // Copy unrotated tail
-          for (LongType i = rotateDims; i < headDim; ++i) {
-            zPtr[i * zS[3]] = xPtr[i * xS[3]];
+#endif
+          if (!handledAvx2) {
+            PRAGMA_OMP_SIMD
+            for (LongType i = 0; i < halfRotate; ++i) {
+              const Acc cosT = cosRow != nullptr ? cosRow[i] : sd::math::sd_cos<Acc, Acc>(posF * freqTable[i]);
+              const Acc sinT = sinRow != nullptr ? sinRow[i] : sd::math::sd_sin<Acc, Acc>(posF * freqTable[i]);
+              Acc first, second;
+              ropeRotatePair<Acc>(static_cast<Acc>(xPtr[i * xS[3]]), static_cast<Acc>(xPtr[(i + halfRotate) * xS[3]]),
+                                  cosT, sinT, first, second);
+              zPtr[i                * zS[3]] = static_cast<T>(first);
+              zPtr[(i + halfRotate) * zS[3]] = static_cast<T>(second);
+            }
+            // Copy unrotated tail
+            for (LongType i = rotateDims; i < headDim; ++i) {
+              zPtr[i * zS[3]] = xPtr[i * xS[3]];
+            }
+          }
+        }
+        if (++h == numHeads) {
+          h = 0;
+          if (++s == seqLen) {
+            s = 0;
+            ++b;
           }
         }
       }
     };
 
-    if (outerSize <= 1 || outerSize * headDim <= 16384) {
+    if (outerSize <= 1 || outerSize * headDim < 2048) {
       runRoPERange(0, outerSize);
-    } else {
-      auto func = PRAGMA_THREADS_FOR {
-        runRoPERange(start, stop);
+    } else if (outerSize * headDim <= 65536) {
+      const int numTasks = static_cast<int>(std::min<LongType>(8, outerSize));
+      struct SpinCtx {
+        decltype(runRoPERange)* fn;
+        LongType outerSize;
+        int numTasks;
+      } ctx{&runRoPERange, outerSize, numTasks};
+      auto spinFn = +[](int taskId, void* raw) {
+        auto* c = static_cast<SpinCtx*>(raw);
+        const LongType r0 = (static_cast<LongType>(taskId) * c->outerSize) / c->numTasks;
+        const LongType r1 = (static_cast<LongType>(taskId + 1) * c->outerSize) / c->numTasks;
+        if (r0 < r1) (*c->fn)(r0, r1);
       };
-      samediff::Threads::parallel_for(func, 0, outerSize);
+      if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+        if (outerSize * headDim <= 16384) {
+          runRoPERange(0, outerSize);
+        } else {
+          const LongType physThreads = std::min<LongType>(
+              16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+          auto func = PRAGMA_THREADS_FOR { runRoPERange(start, stop); };
+          samediff::Threads::parallel_tad(func, 0, outerSize, 1, std::min<LongType>(physThreads, outerSize));
+        }
+      }
+    } else {
+      const LongType physThreads = std::min<LongType>(
+          16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      const int nW = static_cast<int>(std::min<LongType>(physThreads, outerSize));
+      bool ranSpin = false;
+      if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+        struct RopeWideCtx {
+          decltype(&runRoPERange) fn;
+          LongType outerSize;
+          int workers;
+        } wctx{&runRoPERange, outerSize, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+          auto* c = static_cast<RopeWideCtx*>(raw);
+          const LongType r0 = (static_cast<LongType>(taskId) * c->outerSize) / c->workers;
+          const LongType r1 = (static_cast<LongType>(taskId + 1) * c->outerSize) / c->workers;
+          if (r0 < r1) (*c->fn)(r0, r1);
+        };
+        ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &wctx);
+      }
+      if (!ranSpin) {
+        auto func = PRAGMA_THREADS_FOR {
+          runRoPERange(start, stop);
+        };
+        samediff::Threads::parallel_tad(func, 0, outerSize, 1, physThreads);
+      }
     }
   };
 
@@ -477,7 +765,7 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
         }
       }
     };
-    samediff::Threads::parallel_for(func, 0, outerSizeFb);
+    samediff::Threads::parallel_tad(func, 0, outerSizeFb);
   }
 
   delete[] invFreqHeap;
@@ -599,7 +887,7 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* originalGradIn, int positionOf
         }
       }
     };
-    samediff::Threads::parallel_for(func, 0, outerSize);
+    samediff::Threads::parallel_tad(func, 0, outerSize);
   };
 
   if (dtype == DataType::FLOAT32) {
@@ -786,12 +1074,12 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
     }
 
     auto runCachedRange = [&](LongType start, LongType stop) {
+      if (start >= stop) return;
+      LongType h = start % numHeads;
+      LongType tmp = start / numHeads;
+      LongType s = tmp % seqLen;
+      LongType b = tmp / seqLen;
       for (auto idx = start; idx < stop; ++idx) {
-        const LongType h   = idx % numHeads;
-        const LongType tmp = idx / numHeads;
-        const LongType s   = tmp % seqLen;
-        const LongType b   = tmp / seqLen;
-
         // Offset into the cos and sin tables using each one's real strides (handles non-contiguous slices).
         const Acc* cPtr = cosBase + b * cBatchStride + s * cSeqStride;
         const Acc* sPtr = sinBase + b * sBatchStride + s * sSeqStride;
@@ -810,23 +1098,100 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
             zPtr[(2 * i + 1) * zS[3]] = static_cast<T>(second);
           }
         } else {  // Standard (LLaMA / GPT-J)
-          for (LongType i = 0; i < halfDim; ++i) {
-            const Acc cosT = cPtr[i * cHalfDimStride];
-            const Acc sinT = sPtr[i * sHalfDimStride];
-            Acc first, second;
-            ropeRotatePair<Acc>(static_cast<Acc>(xPtr[i * xS[3]]), static_cast<Acc>(xPtr[(i + halfDim) * xS[3]]),
-                                cosT, sinT, first, second);
-            zPtr[i           * zS[3]] = static_cast<T>(first);
-            zPtr[(i + halfDim) * zS[3]] = static_cast<T>(second);
+          bool handledAvx2 = false;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (xS[3] == 1 && zS[3] == 1 && cHalfDimStride == 1 && sHalfDimStride == 1 && halfDim >= 8) {
+            if constexpr (std::is_same_v<T, float>) {
+              if (ropeHasAvx2_()) {
+                ropeRotateStandardAvx2F32_(xPtr, xPtr + halfDim, cPtr, sPtr, zPtr, zPtr + halfDim, halfDim);
+                handledAvx2 = true;
+              }
+            } else if constexpr (std::is_same_v<T, float16>) {
+              if (ropeHasAvx2F16c_()) {
+                const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
+                auto* zU = reinterpret_cast<uint16_t*>(zPtr);
+                ropeRotateStandardAvx2F16_(xU, xU + halfDim, cPtr, sPtr, zU, zU + halfDim, halfDim);
+                handledAvx2 = true;
+              }
+            } else if constexpr (std::is_same_v<T, bfloat16>) {
+              if (ropeHasAvx2_()) {
+                const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
+                auto* zU = reinterpret_cast<uint16_t*>(zPtr);
+                ropeRotateStandardAvx2BF16_(xU, xU + halfDim, cPtr, sPtr, zU, zU + halfDim, halfDim);
+                handledAvx2 = true;
+              }
+            }
+          }
+#endif
+          if (!handledAvx2) {
+            for (LongType i = 0; i < halfDim; ++i) {
+              const Acc cosT = cPtr[i * cHalfDimStride];
+              const Acc sinT = sPtr[i * sHalfDimStride];
+              Acc first, second;
+              ropeRotatePair<Acc>(static_cast<Acc>(xPtr[i * xS[3]]), static_cast<Acc>(xPtr[(i + halfDim) * xS[3]]),
+                                  cosT, sinT, first, second);
+              zPtr[i           * zS[3]] = static_cast<T>(first);
+              zPtr[(i + halfDim) * zS[3]] = static_cast<T>(second);
+            }
+          }
+        }
+        if (++h == numHeads) {
+          h = 0;
+          if (++s == seqLen) {
+            s = 0;
+            ++b;
           }
         }
       }
     };
-    if (outerSize <= 1 || outerSize * headDim <= 16384) {
+    if (outerSize <= 1 || outerSize * headDim < 2048) {
       runCachedRange(0, outerSize);
+    } else if (outerSize * headDim <= 65536) {
+      const int numTasks = static_cast<int>(std::min<LongType>(8, outerSize));
+      struct SpinCtx {
+        decltype(runCachedRange)* fn;
+        LongType outerSize;
+        int numTasks;
+      } ctx{&runCachedRange, outerSize, numTasks};
+      auto spinFn = +[](int taskId, void* raw) {
+        auto* c = static_cast<SpinCtx*>(raw);
+        const LongType r0 = (static_cast<LongType>(taskId) * c->outerSize) / c->numTasks;
+        const LongType r1 = (static_cast<LongType>(taskId + 1) * c->outerSize) / c->numTasks;
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+        if (outerSize * headDim <= 16384) {
+          runCachedRange(0, outerSize);
+        } else {
+          const LongType physThreads = std::min<LongType>(
+              16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+          auto func = PRAGMA_THREADS_FOR { runCachedRange(start, stop); };
+          samediff::Threads::parallel_tad(func, 0, outerSize, 1, std::min<LongType>(physThreads, outerSize));
+        }
+      }
     } else {
-      auto func = PRAGMA_THREADS_FOR { runCachedRange(start, stop); };
-      samediff::Threads::parallel_for(func, 0, outerSize);
+      const LongType physThreads = std::min<LongType>(
+          16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      const int nW = static_cast<int>(std::min<LongType>(physThreads, outerSize));
+      bool ranSpin = false;
+      if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+        struct RopeCachedWideCtx {
+          decltype(&runCachedRange) fn;
+          LongType outerSize;
+          int workers;
+        } wctx{&runCachedRange, outerSize, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+          auto* c = static_cast<RopeCachedWideCtx*>(raw);
+          const LongType r0 = (static_cast<LongType>(taskId) * c->outerSize) / c->workers;
+          const LongType r1 = (static_cast<LongType>(taskId + 1) * c->outerSize) / c->workers;
+          if (r0 < r1) (*c->fn)(r0, r1);
+        };
+        ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &wctx);
+      }
+      if (!ranSpin) {
+        auto func = PRAGMA_THREADS_FOR { runCachedRange(start, stop); };
+        samediff::Threads::parallel_tad(func, 0, outerSize, 1, physThreads);
+      }
     }
   };
 
@@ -922,10 +1287,45 @@ static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* re
   const double keepProb = 1.0 - dropoutProb;
   const Acc scale = static_cast<Acc>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
 
-  auto func = PRAGMA_THREADS_FOR {
+  if (dense && biasStride == 1 && features > 0) {
+    const LongType numRows = length / features;
+    if (!dropout) {
+      fusedLlmRunSpinOrParallel_(numRows, length, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
+          const LongType base = row * features;
+          const T* xRow = x + base;
+          const T* rRow = r + base;
+          T* zRow = z + base;
+          PRAGMA_OMP_SIMD
+          for (LongType f = 0; f < features; ++f) {
+            const Acc value = static_cast<Acc>(xRow[f]) + static_cast<Acc>(b[f]);
+            zRow[f] = static_cast<T>(value + static_cast<Acc>(rRow[f]));
+          }
+        }
+      });
+    } else {
+      fusedLlmRunSpinOrParallel_(numRows, length, [=](LongType start, LongType stop) {
+        graph::RandomGenerator rng = baseRng;
+        for (LongType row = start; row < stop; ++row) {
+          const LongType base = row * features;
+          const T* xRow = x + base;
+          const T* rRow = r + base;
+          T* zRow = z + base;
+          for (LongType f = 0; f < features; ++f) {
+            Acc value = static_cast<Acc>(xRow[f]) + static_cast<Acc>(b[f]);
+            value = dropoutKeep(rng, base + f, keepProb) ? value * scale : static_cast<Acc>(0);
+            zRow[f] = static_cast<T>(value + static_cast<Acc>(rRow[f]));
+          }
+        }
+      });
+    }
+    return;
+  }
+
+  fusedLlmRunSpinOrParallel_(length, length, [=](LongType start, LongType stop) {
     graph::RandomGenerator rng = baseRng;
     LongType coords[SD_MAX_RANK];
-    for (auto linear = start; linear < stop; linear++) {
+    for (LongType linear = start; linear < stop; ++linear) {
       LongType xOffset = linear, rOffset = linear, zOffset = linear;
       if (!dense) {
         INDEX2COORDS(linear, rank, shapeOf, coords);
@@ -933,17 +1333,11 @@ static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* re
         COORDS2INDEX(rank, rStrides, coords, rOffset);
         COORDS2INDEX(rank, zStrides, coords, zOffset);
       }
-      // every operand is read before the store: the output may alias an input
       Acc value = static_cast<Acc>(x[xOffset]) + static_cast<Acc>(b[(linear % features) * biasStride]);
-      // dropoutKeep/DROPOUT_ROOT_SEED is the dropout family contract (helpers/dropout.h): the mask matches the
-      // dropout op's own mask bit-for-bit on every backend and does not depend on the thread count, unlike a
-      // thread-seeded std::mt19937_64 draw would.
       if (dropout) value = dropoutKeep(rng, linear, keepProb) ? value * scale : static_cast<Acc>(0);
       z[zOffset] = static_cast<T>(value + static_cast<Acc>(r[rOffset]));
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void fusedBiasDropoutResidual(NDArray* originalInput, NDArray* originalBias, NDArray* originalResidual,
@@ -1006,16 +1400,15 @@ static void biasAdd_(NDArray* output, NDArray* bias) {
   T*       oBuf = output->bufferAsT<T>();
   const T* bBuf = bias->bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto row = start; row < stop; row++) {
+  fusedLlmRunSpinOrParallel_(totalRows, totalRows * outDim, [=](LongType start, LongType stop) {
+    for (LongType row = start; row < stop; ++row) {
       T* oRow = oBuf + row * outDim;
       PRAGMA_OMP_SIMD
-      for (LongType i = 0; i < outDim; i++) {
+      for (LongType i = 0; i < outDim; ++i) {
         oRow[i] = static_cast<T>(static_cast<Acc>(oRow[i]) + static_cast<Acc>(bBuf[i]));
       }
     }
-  };
-  samediff::Threads::parallel_tad(func, 0, totalRows);
+  });
 }
 
 void fusedAttentionProjection(NDArray* originalAttentionOutput, NDArray* Wo, NDArray* originalBias,

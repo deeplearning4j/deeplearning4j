@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
 import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.api.device.StubDeviceDescriptor;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.executioner.TransferMetrics;
 import org.nd4j.linalg.factory.BackendRegistry;
@@ -947,7 +948,12 @@ public class HybridDataBufferTest extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @DisplayName("Test manual routing policy configuration")
     public void testManualRoutingPolicyConfiguration(Nd4jBackend backend) {
-        DeviceDescriptor gpuDevice = DeviceDescriptor.cuda(0);
+        // Use a StubDeviceDescriptor for synthetic topology tests so MOST_FREE queries
+        // the stub's memory authority on any backend (CUDA, Vulkan, or CPU).
+        DeviceDescriptor gpuDevice = StubDeviceDescriptor.builder(DeviceType.CUDA_GPU, 0)
+                .totalMemory(8L * 1024 * 1024 * 1024)
+                .availableMemory(8L * 1024 * 1024 * 1024)
+                .build();
         DeviceDescriptor cpuDevice = DeviceDescriptor.cpu();
 
         memoryManager.clearDevices();

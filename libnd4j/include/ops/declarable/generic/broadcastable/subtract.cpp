@@ -52,10 +52,10 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
 
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
-    // Ultra-fast path for contiguous same-shape arrays
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
+    // Ultra-fast path for packed row-major same-shape arrays
+    const bool xContiguous = shape::isDenseRowMajor(x->shapeInfo());
+    const bool yContiguous = shape::isDenseRowMajor(y->shapeInfo());
+    const bool zContiguous = shape::isDenseRowMajor(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedSubtractContiguous(*x, *y, *z);

@@ -174,7 +174,8 @@ public class GruOneDnnLayerParityTest extends BaseNd4jTestWithBackends {
                         }
                     }
 
-                    assertEquals("Triton GPU", DspPlanAssertions.getSegmentCompiledBackend(sd, 0),
+                    String expectedTritonBackend = Nd4j.backends().isCudaAvailable() ? "Triton GPU" : "Triton CPU";
+                    assertEquals(expectedTritonBackend, DspPlanAssertions.getSegmentCompiledBackend(sd, 0),
                             info + ": gru row must compile through Triton, not silently decline to native"
                                     + " (ADR-0141)");
                 }

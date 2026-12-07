@@ -21,29 +21,88 @@
 // @author raver119@gmail.com
 //
 #include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/s_t_b.h>
+#include <system/Environment.h>
+
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_space_to_batch)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool stbDenseC_(const sd::LongType* shapeInfo) {
+  return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(shapeInfo)) &&
+         (shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c');
+}
+
+template <typename Fn>
+void stbRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalBytes <= 65536) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void batchToSpace_(NDArray& input, NDArray& output, const sd::LongType cropBottom,
                           const sd::LongType cropTop, const sd::LongType cropLeft, const sd::LongType cropRight) {
-  // input [bS, H * blockSize, W * blockSize, iC]
-  // output [bS, H * blockSize - cropBottom - cropTop, W * blockSize - cropLeft - cropRight, iC]
-
-  // if (cropTop = cropBottom = cropRight = cropLeft = 0) shapes are the same
-  // else:
-  // oH -> [cropBottom, iH - cropTop]
-  // oW -> [cropLeft,   iH - cropRight]
-  // xLen > zLen
+  const sd::LongType zLen = output.lengthOf();
+  if (zLen == 0) return;
 
   const T* x = input.bufferAsT<T>();
   T* z = output.bufferAsT<T>();
-
-  const int rank = 4;
 
   const sd::LongType* xShapeInfo = input.shapeInfo();
   const sd::LongType* zShapeInfo = output.shapeInfo();
@@ -52,25 +111,49 @@ static void batchToSpace_(NDArray& input, NDArray& output, const sd::LongType cr
   const sd::LongType iH = xShapeInfo[2];
   const sd::LongType iW = xShapeInfo[3];
   const sd::LongType iC = xShapeInfo[4];
+  const sd::LongType oH = iH - cropTop - cropBottom;
+  const sd::LongType oW = iW - cropRight - cropLeft;
+  const size_t totalBytes = static_cast<size_t>(zLen) * sizeof(T) * 2;
 
-  // loop through output array
-  auto func = PRAGMA_THREADS_FOR_3D {
-    for (auto b = start_x; b < stop_x; b += inc_x) {
-      for (auto h = start_y; h < stop_y; h += inc_y) {
-        for (auto w = start_z; w < stop_z; w += inc_z) {
-          for (sd::LongType c = 0; c < iC; ++c) {
-            const sd::LongType xOffset = b * xShapeInfo[5] + h * xShapeInfo[6] + w * xShapeInfo[7] + c * xShapeInfo[8];
-            const sd::LongType zOffset = b * zShapeInfo[5] + (h - cropBottom) * zShapeInfo[6] +
-                                         (w - cropLeft) * zShapeInfo[7] + c * zShapeInfo[8];
+  if (oH <= 0 || oW <= 0) return;
 
-            z[zOffset] = x[xOffset];
-          }
+  if (stbDenseC_(xShapeInfo) && stbDenseC_(zShapeInfo)) {
+    const sd::LongType xStr0 = xShapeInfo[5], xStr1 = xShapeInfo[6], xStr2 = xShapeInfo[7];
+    const sd::LongType zStr0 = zShapeInfo[5], zStr1 = zShapeInfo[6];
+    const size_t rowBytes = static_cast<size_t>(oW * iC) * sizeof(T);
+    const sd::LongType totalRows = bS * oH;
+    stbRunSpinOrParallel_(totalRows, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType bh = start; bh < stop; ++bh) {
+        const sd::LongType b = bh / oH;
+        const sd::LongType oh = bh % oH;
+        const T* srcRow = x + b * xStr0 + (oh + cropBottom) * xStr1 + cropLeft * xStr2;
+        T* dstRow = z + b * zStr0 + oh * zStr1;
+        std::memcpy(dstRow, srcRow, rowBytes);
+      }
+    });
+    return;
+  }
+
+  const sd::LongType xStr0 = xShapeInfo[5], xStr1 = xShapeInfo[6], xStr2 = xShapeInfo[7], xStr3 = xShapeInfo[8];
+  const sd::LongType zStr0 = zShapeInfo[5], zStr1 = zShapeInfo[6], zStr2 = zShapeInfo[7], zStr3 = zShapeInfo[8];
+  const sd::LongType totalRows = bS * oH;
+  stbRunSpinOrParallel_(totalRows, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType bh = start; bh < stop; ++bh) {
+      const sd::LongType b = bh / oH;
+      const sd::LongType oh = bh % oH;
+      const sd::LongType h = oh + cropBottom;
+      const sd::LongType xBase = b * xStr0 + h * xStr1;
+      const sd::LongType zBase = b * zStr0 + oh * zStr1;
+      for (sd::LongType ow = 0; ow < oW; ++ow) {
+        const sd::LongType w = ow + cropLeft;
+        const sd::LongType xW = xBase + w * xStr2;
+        const sd::LongType zW = zBase + ow * zStr2;
+        for (sd::LongType c = 0; c < iC; ++c) {
+          z[zW + c * zStr3] = x[xW + c * xStr3];
         }
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bS, 1, cropBottom, iH - cropTop, 1, cropLeft, iW - cropRight, 1);
+  });
 }
 
 BUILD_SINGLE_TEMPLATE( void batchToSpace_,
@@ -106,43 +189,66 @@ void batchToSpace(sd::LaunchContext* context, NDArray input, NDArray& output, co
 template <typename T>
 static void batchToSpaceND_(NDArray* input, NDArray* crop, NDArray* output,
                             const LongType numOfSpatialDims) {
-  // input [bS, H * blockShape[0], W * blockShape[1], iC]
-  // output [bS, H * blockShape[0] - cropBottom - cropTop, W * blockShape[1] - cropLeft - cropRight, iC]
-
-  // if (cropTop = cropBottom = cropRight = cropLeft = 0) shapes are the same
-  // else:
-  // oH -> [cropBottom, iH - cropTop]
-  // oW -> [cropLeft,   iH - cropRight]
-  // xLen >= zLen
+  const sd::LongType zLen = output->lengthOf();
+  if (zLen == 0) return;
 
   const T* x = input->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
 
   const sd::LongType rank = input->rankOf();
-  const sd::LongType zLen = output->lengthOf();
+  const sd::LongType* xShapeInfo = input->shapeInfo();
+  const sd::LongType* zShapeInfo = output->shapeInfo();
+  const sd::LongType* zShape = shape::shapeOf(zShapeInfo);
+  const sd::LongType* xStride = shape::stride(xShapeInfo);
+  const sd::LongType* zStride = shape::stride(zShapeInfo);
 
-  // loop through input array
-  auto func = PRAGMA_THREADS_FOR {
+  // Hoist crop metadata ONCE outside the parallel loop (previously called crop->e<>() per element!).
+  sd::LongType cropLeft[SD_MAX_RANK] = {};
+  for (sd::LongType j = 1; j <= numOfSpatialDims; ++j) {
+    cropLeft[j] = crop->e<sd::LongType>(j - 1, 0);
+  }
+  const size_t totalBytes = static_cast<size_t>(zLen) * sizeof(T) * 2;
+
+  // Dense C-order row-wise memcpy fast path over the trailing contiguous block after spatial dims
+  // (or over the last dimension when numOfSpatialDims == rank - 1).
+  if (rank >= 2 && stbDenseC_(xShapeInfo) && stbDenseC_(zShapeInfo)) {
+    const int outerRank = static_cast<int>(numOfSpatialDims + 1 < rank ? numOfSpatialDims + 1 : rank - 1);
+    sd::LongType innerLen = 1;
+    for (int d = outerRank; d < rank; ++d) innerLen *= zShape[d];
+    const sd::LongType numBlocks = zLen / innerLen;
+    const size_t blockBytes = static_cast<size_t>(innerLen) * sizeof(T);
+    const sd::LongType lastCrop = (outerRank == rank - 1 && numOfSpatialDims >= rank - 1) ? cropLeft[rank - 1] : 0;
+    const sd::LongType lastCropOffset = lastCrop * xStride[rank - 1];
+
+    stbRunSpinOrParallel_(numBlocks, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      sd::LongType coords[SD_MAX_RANK];
+      for (sd::LongType blk = start; blk < stop; ++blk) {
+        INDEX2COORDS(blk, outerRank, zShape, coords);
+        for (int j = 1; j <= numOfSpatialDims && j < outerRank; ++j) {
+          coords[j] += cropLeft[j];
+        }
+        sd::LongType xBase = 0;
+        COORDS2INDEX(outerRank, xStride, coords, xBase);
+        std::memcpy(z + blk * innerLen, x + xBase + lastCropOffset, blockBytes);
+      }
+    });
+    return;
+  }
+
+  stbRunSpinOrParallel_(zLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
     sd::LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
-
-    for (auto i = start; i < stop; i++) {
-      INDEX2COORDS(i, rank, shape::shapeOf(output->shapeInfo()), zCoords);
-
-      memcpy(xCoords, zCoords, rank * sizeof(sd::LongType));
-
-      // evaluate spatial coordinates for x
-      for (sd::LongType j = 1; j <= numOfSpatialDims; ++j)
-        xCoords[j] += crop->e<sd::LongType>(j - 1, 0);  // add crop left
-
+    for (sd::LongType i = start; i < stop; i++) {
+      INDEX2COORDS(i, rank, zShape, zCoords);
+      std::memcpy(xCoords, zCoords, static_cast<size_t>(rank) * sizeof(sd::LongType));
+      for (sd::LongType j = 1; j <= numOfSpatialDims; ++j) {
+        xCoords[j] += cropLeft[j];
+      }
       sd::LongType zOffset, xOffset;
-      COORDS2INDEX(rank, shape::stride(output->shapeInfo()), zCoords, zOffset);
-      COORDS2INDEX(rank, shape::stride(input->shapeInfo()), xCoords, xOffset);
-
+      COORDS2INDEX(rank, zStride, zCoords, zOffset);
+      COORDS2INDEX(rank, xStride, xCoords, xOffset);
       z[zOffset] = x[xOffset];
     }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, zLen);
+  });
 }
 
 BUILD_SINGLE_TEMPLATE( void batchToSpaceND_,
@@ -207,19 +313,11 @@ void batchToSpaceND(sd::LaunchContext* context, NDArray& input, NDArray& blockSh
 template <typename T>
 static void spaceToBatch_(NDArray& input, NDArray& output, const sd::LongType padBottom,
                           const sd::LongType padTop, const sd::LongType padLeft, const sd::LongType padRight) {
-  // input [bS, H * blockSize - padBottom - padTop, W * blockSize - padLeft - padRight, iC]
-  // output [bS, H * blockSize, W * blockSize, iC]
-
-  // if (padTop = padBottom = padRight = padLeft = 0) shapes are the same
-  // else:
-  // iH -> [padBottom, oH - padTop]
-  // iW -> [padLeft,   oW - padRight]
-  // zLen > xLen
+  const sd::LongType zLen = output.lengthOf();
+  if (zLen == 0) return;
 
   const T* x = input.bufferAsT<T>();
   T* z = output.bufferAsT<T>();
-
-  const int rank = 4;
 
   const sd::LongType* xShapeInfo = input.shapeInfo();
   const sd::LongType* zShapeInfo = output.shapeInfo();
@@ -228,28 +326,60 @@ static void spaceToBatch_(NDArray& input, NDArray& output, const sd::LongType pa
   const sd::LongType oH = zShapeInfo[2];
   const sd::LongType oW = zShapeInfo[3];
   const sd::LongType iC = zShapeInfo[4];
+  const size_t totalBytes = static_cast<size_t>(zLen) * sizeof(T) * 2;
+  const T zero = static_cast<T>(0);
 
-  // loop through output array
-  auto func = PRAGMA_THREADS_FOR_2D {
-    for (auto b = start_x; b < stop_x; b += inc_x) {
-      for (auto h = start_y; h < stop_y; h += inc_y) {
-        for (sd::LongType w = 0; w < oW; ++w) {
-          for (sd::LongType c = 0; c < iC; ++c) {
-            const sd::LongType zOffset = b * zShapeInfo[5] + h * zShapeInfo[6] + w * zShapeInfo[7] + c * zShapeInfo[8];
+  if (stbDenseC_(xShapeInfo) && stbDenseC_(zShapeInfo)) {
+    const sd::LongType xStr0 = xShapeInfo[5], xStr1 = xShapeInfo[6];
+    const sd::LongType zStr0 = zShapeInfo[5], zStr1 = zShapeInfo[6];
+    const sd::LongType hEnd = oH - padTop;
+    const sd::LongType wStart = std::max<sd::LongType>(0, padLeft);
+    const sd::LongType wEnd = std::min<sd::LongType>(oW, oW - padRight);
+    const sd::LongType midCols = wEnd > wStart ? (wEnd - wStart) : 0;
+    const size_t midBytes = static_cast<size_t>(midCols * iC) * sizeof(T);
+    const sd::LongType totalRows = bS * oH;
 
-            if (h >= padBottom && h < oH - padTop && w >= padLeft && w < oW - padRight) {
-              const sd::LongType xOffset = b * xShapeInfo[5] + (h - padBottom) * xShapeInfo[6] +
-                                           (w - padLeft) * xShapeInfo[7] + c * xShapeInfo[8];
-              z[zOffset] = x[xOffset];
-            } else
-              z[zOffset] = 0.f;
-          }
+    stbRunSpinOrParallel_(totalRows, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType bh = start; bh < stop; ++bh) {
+        const sd::LongType b = bh / oH;
+        const sd::LongType h = bh % oH;
+        T* zRow = z + b * zStr0 + h * zStr1;
+        if (h < padBottom || h >= hEnd || midCols <= 0) {
+          std::fill_n(zRow, oW * iC, zero);
+        } else {
+          if (wStart > 0) std::fill_n(zRow, wStart * iC, zero);
+          const T* xRow = x + b * xStr0 + (h - padBottom) * xStr1 + (wStart - padLeft) * iC;
+          std::memcpy(zRow + wStart * iC, xRow, midBytes);
+          if (wEnd < oW) std::fill_n(zRow + wEnd * iC, (oW - wEnd) * iC, zero);
+        }
+      }
+    });
+    return;
+  }
+
+  const sd::LongType xStr0 = xShapeInfo[5], xStr1 = xShapeInfo[6], xStr2 = xShapeInfo[7], xStr3 = xShapeInfo[8];
+  const sd::LongType zStr0 = zShapeInfo[5], zStr1 = zShapeInfo[6], zStr2 = zShapeInfo[7], zStr3 = zShapeInfo[8];
+  const sd::LongType hEnd = oH - padTop;
+  const sd::LongType wEnd = oW - padRight;
+  const sd::LongType totalRows = bS * oH;
+  stbRunSpinOrParallel_(totalRows, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType bh = start; bh < stop; ++bh) {
+      const sd::LongType b = bh / oH;
+      const sd::LongType h = bh % oH;
+      const bool inH = (h >= padBottom && h < hEnd);
+      const sd::LongType zBase = b * zStr0 + h * zStr1;
+      const sd::LongType xBase = inH ? (b * xStr0 + (h - padBottom) * xStr1) : 0;
+      for (sd::LongType w = 0; w < oW; ++w) {
+        const sd::LongType zW = zBase + w * zStr2;
+        if (inH && w >= padLeft && w < wEnd) {
+          const sd::LongType xW = xBase + (w - padLeft) * xStr2;
+          for (sd::LongType c = 0; c < iC; ++c) z[zW + c * zStr3] = x[xW + c * xStr3];
+        } else {
+          for (sd::LongType c = 0; c < iC; ++c) z[zW + c * zStr3] = zero;
         }
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bS, 1, 0, oH, 1);
+  });
 }
 
 BUILD_SINGLE_TEMPLATE( void spaceToBatch_,
@@ -287,58 +417,127 @@ void spaceToBatch(sd::LaunchContext* context, NDArray& input, NDArray& output, c
 template <typename T>
 static void spaceToBatchND_(NDArray& input, NDArray& padding, NDArray& output,
                             const LongType numOfSpatialDims) {
-  // 4D example
-  // input [bS, H * blockShape[0] - padBottom - padTop, W * blockShape[1] - padLeft - padRight, iC]
-  // output [bS, H * blockShape[0], W * blockShape[1], iC]
-
-  // if (padTop = padBottom = padRight = padLeft = 0) shapes are the same
-  // else:
-  // iH -> [padBottom, oH - padTop]
-  // iW -> [padLeft,   oW - padRight]
-  // zLen > xLen
+  const sd::LongType zLen = output.lengthOf();
+  if (zLen == 0) return;
 
   const T* x = input.bufferAsT<T>();
   T* z = output.bufferAsT<T>();
 
   const int rank = input.rankOf();
-  const sd::LongType zLen = output.lengthOf();
+  const sd::LongType* xShapeInfo = input.shapeInfo();
+  const sd::LongType* zShapeInfo = output.shapeInfo();
+  const sd::LongType* zShape = shape::shapeOf(zShapeInfo);
+  const sd::LongType* xStride = shape::stride(xShapeInfo);
+  const sd::LongType* zStride = shape::stride(zShapeInfo);
 
-  // loop through output array
-  auto func = PRAGMA_THREADS_FOR {
+  // Hoist padding metadata ONCE outside the parallel loop (previously called padding.e<>() per element!).
+  sd::LongType padLeft[SD_MAX_RANK] = {};
+  sd::LongType padEnd[SD_MAX_RANK] = {};
+  for (sd::LongType j = 1; j <= numOfSpatialDims; ++j) {
+    padLeft[j] = padding.e<sd::LongType>(j - 1, 0);
+    padEnd[j] = zShape[j] - padding.e<sd::LongType>(j - 1, 1);
+  }
+  const size_t totalBytes = static_cast<size_t>(zLen) * sizeof(T) * 2;
+  const T zero = static_cast<T>(0);
+
+  // Dense C-order block fast path over trailing contiguous non-spatial dims (or last dim).
+  if (rank >= 2 && stbDenseC_(xShapeInfo) && stbDenseC_(zShapeInfo)) {
+    const int outerRank = static_cast<int>(numOfSpatialDims + 1 < rank ? numOfSpatialDims + 1 : rank - 1);
+    sd::LongType innerLen = 1;
+    for (int d = outerRank; d < rank; ++d) innerLen *= zShape[d];
+    const sd::LongType numBlocks = zLen / innerLen;
+
+    if (numOfSpatialDims + 1 < rank) {
+      // Every spatial axis is inside outerRank; the entire innerLen tail is either copied or zero-filled.
+      const size_t blockBytes = static_cast<size_t>(innerLen) * sizeof(T);
+      stbRunSpinOrParallel_(numBlocks, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        sd::LongType coords[SD_MAX_RANK];
+        for (sd::LongType blk = start; blk < stop; ++blk) {
+          INDEX2COORDS(blk, outerRank, zShape, coords);
+          bool within = true;
+          for (int j = 1; j <= numOfSpatialDims; ++j) {
+            if (coords[j] < padLeft[j] || coords[j] >= padEnd[j]) {
+              within = false;
+              break;
+            }
+            coords[j] -= padLeft[j];
+          }
+          T* dst = z + blk * innerLen;
+          if (within) {
+            sd::LongType xBase = 0;
+            COORDS2INDEX(outerRank, xStride, coords, xBase);
+            std::memcpy(dst, x + xBase, blockBytes);
+          } else {
+            std::fill_n(dst, innerLen, zero);
+          }
+        }
+      });
+      return;
+    } else {
+      // numOfSpatialDims == rank - 1: last axis is also spatial, split each row into [leftZero, midCopy, rightZero].
+      const sd::LongType lastDim = rank - 1;
+      const sd::LongType lastLeft = padLeft[lastDim];
+      const sd::LongType lastEnd = padEnd[lastDim];
+      const sd::LongType midStart = std::max<sd::LongType>(0, lastLeft);
+      const sd::LongType midEnd = std::min<sd::LongType>(innerLen, lastEnd);
+      const sd::LongType midLen = midEnd > midStart ? (midEnd - midStart) : 0;
+      const size_t midBytes = static_cast<size_t>(midLen) * sizeof(T);
+      const sd::LongType xMidOff = (midStart - lastLeft);
+
+      stbRunSpinOrParallel_(numBlocks, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        sd::LongType coords[SD_MAX_RANK];
+        for (sd::LongType blk = start; blk < stop; ++blk) {
+          INDEX2COORDS(blk, outerRank, zShape, coords);
+          bool within = (midLen > 0);
+          for (int j = 1; j < outerRank && within; ++j) {
+            if (coords[j] < padLeft[j] || coords[j] >= padEnd[j]) {
+              within = false;
+              break;
+            }
+            coords[j] -= padLeft[j];
+          }
+          T* dst = z + blk * innerLen;
+          if (!within) {
+            std::fill_n(dst, innerLen, zero);
+          } else {
+            sd::LongType xBase = 0;
+            COORDS2INDEX(outerRank, xStride, coords, xBase);
+            if (midStart > 0) std::fill_n(dst, midStart, zero);
+            std::memcpy(dst + midStart, x + xBase + xMidOff, midBytes);
+            if (midEnd < innerLen) std::fill_n(dst + midEnd, innerLen - midEnd, zero);
+          }
+        }
+      });
+      return;
+    }
+  }
+
+  stbRunSpinOrParallel_(zLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
     sd::LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
-
     for (sd::LongType i = start; i < stop; i++) {
-      INDEX2COORDS(i, rank, shape::shapeOf(output.shapeInfo()), zCoords);
-
+      INDEX2COORDS(i, rank, zShape, zCoords);
       sd::LongType zOffset;
-      COORDS2INDEX(rank, shape::stride(output.shapeInfo()), zCoords, zOffset);
-
-      memcpy(xCoords, zCoords, rank * sizeof(LongType));
+      COORDS2INDEX(rank, zStride, zCoords, zOffset);
+      std::memcpy(xCoords, zCoords, static_cast<size_t>(rank) * sizeof(LongType));
 
       bool within = true;
-
       for (sd::LongType j = 1; j <= numOfSpatialDims; ++j) {
-        const auto padLeft = padding.e<sd::LongType>(j - 1, 0);
-        const auto padRight = padding.e<sd::LongType>(j - 1, 1);
-
-        within &= zCoords[j] >= padLeft && zCoords[j] < output.sizeAt(j) - padRight;
-
-        if (!within) break;
-
-        xCoords[j] = zCoords[j] - padLeft;  // get coordinates for x
+        if (zCoords[j] < padLeft[j] || zCoords[j] >= padEnd[j]) {
+          within = false;
+          break;
+        }
+        xCoords[j] = zCoords[j] - padLeft[j];
       }
 
       if (within) {
         sd::LongType xOffset;
-        COORDS2INDEX(rank, shape::stride(input.shapeInfo()), xCoords, xOffset);
+        COORDS2INDEX(rank, xStride, xCoords, xOffset);
         z[zOffset] = x[xOffset];
       } else {
-        z[zOffset] = 0.f;
+        z[zOffset] = zero;
       }
     }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, zLen);
+  });
 }
 
 BUILD_SINGLE_TEMPLATE( void spaceToBatchND_,

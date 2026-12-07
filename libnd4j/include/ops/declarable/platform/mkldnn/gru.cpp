@@ -94,6 +94,21 @@ static kernelspec::DenseRecurrenceGateLayout oneDnnGruGateLayout(bool linearBefo
                                                    : kernelspec::DenseRecurrenceBiasLayout::FOLDED};
 }
 
+static bool oneDnnGruIsDenseC_(NDArray* arr) {
+  if (arr == nullptr) return false;
+  const LongType* si = arr->shapeInfo();
+  if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+  const int r = shape::rank(si);
+  const LongType* shp = shape::shapeOf(si);
+  const LongType* str = shape::stride(si);
+  LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
 static void gruLayerMKLDNN(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b, NDArray* bRc,
                            NDArray* h, bool linearBeforeReset, LongType seqLen, LongType batchSize,
                            LongType inputSize, LongType hiddenSize) {
@@ -110,6 +125,19 @@ static void gruLayerMKLDNN(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, ND
   const int numWeightGates = 3;  // weights are always 3-gated; only the bias differs for LBR.
   const kernelspec::DenseRecurrenceGateLayout gateLayout = oneDnnGruGateLayout(linearBeforeReset);
   const int numBiasGates = gateLayout.biasBlocks();  // 4 for lbr_gru, 3 for vanilla gru
+
+  // oneDNN tnc/ldnc format tags address dense C-order buffers; materialize any permuted/strided/F-order views
+  // (e.g. ONNX layout=1 batch-major permute views) before binding raw pointers.
+  NDArray* xOwned = oneDnnGruIsDenseC_(x) ? nullptr : x->dup('c');
+  NDArray* hIOwned = oneDnnGruIsDenseC_(hI) ? nullptr : hI->dup('c');
+  const bool hAliased = (h->dataBuffer() == x->dataBuffer() || h->dataBuffer() == hI->dataBuffer());
+  std::vector<LongType> hShape = {seqLen, batchSize, hiddenSize};
+  NDArray* hOwned = (oneDnnGruIsDenseC_(h) && !hAliased)
+                        ? nullptr
+                        : new NDArray('c', hShape, h->dataType(), h->getContext());
+  NDArray* xDense = xOwned != nullptr ? xOwned : x;
+  NDArray* hIDense = hIOwned != nullptr ? hIOwned : hI;
+  NDArray* hDense = hOwned != nullptr ? hOwned : h;
 
   NDArray* wxPermuted = kernelspec::packDenseRecurrenceWeights(Wx, gateLayout);
   NDArray* whPermuted = kernelspec::packDenseRecurrenceWeights(Wh, gateLayout);
@@ -146,9 +174,9 @@ static void gruLayerMKLDNN(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, ND
   dnnl::stream& stream = onednnUtils::threadStream();
 
   std::unordered_map<int, dnnl::memory> args;
-  dnnl::memory srcLayerMem(srcLayerMd, engine, x->buffer());
+  dnnl::memory srcLayerMem(srcLayerMd, engine, xDense->buffer());
   args[DNNL_ARG_SRC_LAYER] = srcLayerMem;
-  dnnl::memory srcIterMem(srcIterMd, engine, hI->buffer());
+  dnnl::memory srcIterMem(srcIterMd, engine, hIDense->buffer());
   args[DNNL_ARG_SRC_ITER] = srcIterMem;
   dnnl::memory weightLayerMem(weightLayerMd, engine, wxPermuted->buffer());
   args[DNNL_ARG_WEIGHTS_LAYER] = weightLayerMem;
@@ -156,7 +184,7 @@ static void gruLayerMKLDNN(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, ND
   args[DNNL_ARG_WEIGHTS_ITER] = weightIterMem;
   dnnl::memory biasMem(biasMd, engine, biasPermuted->buffer());
   args[DNNL_ARG_BIAS] = biasMem;
-  dnnl::memory dstLayerMem(dstLayerMd, engine, h->buffer());
+  dnnl::memory dstLayerMem(dstLayerMd, engine, hDense->buffer());
   args[DNNL_ARG_DST_LAYER] = dstLayerMem;
   dnnl::memory dstIterMem(dstIterMd, engine, dstIterScratch->buffer());
   args[DNNL_ARG_DST_ITER] = dstIterMem;
@@ -177,6 +205,12 @@ static void gruLayerMKLDNN(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, ND
 
   stream.wait();
 
+  if (hOwned != nullptr) {
+    h->assign(hOwned);
+    delete hOwned;
+  }
+  delete xOwned;
+  delete hIOwned;
   delete wxPermuted;
   delete whPermuted;
   delete biasPermuted;

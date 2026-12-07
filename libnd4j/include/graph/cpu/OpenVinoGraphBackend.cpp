@@ -52,6 +52,7 @@
 #include <array/ArrayOptions.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -91,6 +92,11 @@
 #endif
 
 namespace sd {
+namespace kernelspec {
+void beginBuildSegmentsShapeMemo(const graph::NativeSlot* slots);
+void endBuildSegmentsShapeMemo();
+}  // namespace kernelspec
+
 namespace graph {
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
@@ -312,6 +318,15 @@ static void ovStageInput(NDArray* array, const std::vector<int>& order, ov::Tens
 
 static void ovUnstageOutput(ov::Tensor& staged, DataType stagedType, NDArray* array,
                             const std::vector<int>& order) {
+  if (stagedType == array->dataType() && order.empty() && array->buffer() != nullptr &&
+      !array->isEmpty() && shape::isDenseRowMajor(array->shapeInfo())) {
+    const size_t expectedBytes = static_cast<size_t>(array->lengthOf()) * DataTypeUtils::sizeOf(stagedType);
+    if (expectedBytes > 0 && staged.get_byte_size() == expectedBytes) {
+      std::memcpy(array->buffer(), staged.data(), expectedBytes);
+      array->tickWriteHost();
+      return;
+    }
+  }
   std::vector<LongType> shape(static_cast<size_t>(array->rankOf()));
   for (int k = 0; k < array->rankOf(); ++k) {
     shape[k] = array->sizeAt(order.empty() ? k : order[k]);
@@ -532,6 +547,213 @@ static bool ovIslandBindsStorageView(const std::vector<kernelspec::RowDispatch>&
       if (ovViewOperandBinds(operand, live, &model)) return true;
   }
   return false;
+}
+
+// Static per-compiled-model port metadata cached once per OvArtifact identity so
+// steady-state runIsland() avoids repeated CompiledModel::input()/output() port
+// queries, PartialShape->Shape element-count recomputation, and O(dispatches)
+// storage-view scans on models that have no storage-view operands.
+struct OvArtifactPortMeta {
+  std::vector<ov::Output<const ov::Node>> inputPorts;
+  std::vector<ov::Output<const ov::Node>> outputPorts;
+  std::vector<ov::element::Type> inputTypes;
+  std::vector<ov::element::Type> outputTypes;
+  std::vector<uint8_t> outputShapeIsStatic;
+  std::vector<ov::Shape> outputStaticShapes;
+  std::vector<size_t> outputStaticElements;
+  bool allOutputsStatic = false;
+  size_t totalStaticOutputBytes = 0;
+  bool hasStorageViewOperand = false;
+};
+
+struct OvBoundPortRecord {
+  const void* buf = nullptr;
+  ov::element::Type type;
+  ov::Shape shape;
+  size_t byteSize = 0;
+};
+
+struct OvBoundRequestState {
+  std::string artifactIdentity;
+  int startSlot = -1;
+  int endSlot = -1;
+  std::vector<OvBoundPortRecord> inputs;
+  std::vector<OvBoundPortRecord> outputs;
+};
+
+static std::mutex& ovPortMetaCacheMutex() {
+  static std::mutex mtx;
+  return mtx;
+}
+
+struct OvArtifactBuildMeta {
+  std::vector<int> outputAliasesInputIdx;
+  std::vector<int> outputSharesResultIdx;
+  // Relative slot offset (slot - startSlot) -> register-pressure cut count.
+  std::vector<std::pair<int, int>> relativeRegisterPressureCuts;
+};
+
+static std::unordered_map<std::string, std::shared_ptr<const OvArtifactBuildMeta>>& ovBuildMetaCacheMap() {
+  static std::unordered_map<std::string, std::shared_ptr<const OvArtifactBuildMeta>> map;
+  return map;
+}
+
+static std::shared_ptr<const OvArtifactBuildMeta> findOvArtifactBuildMeta(const std::string& artifactIdentity) {
+  if (artifactIdentity.empty()) return nullptr;
+  std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
+  auto& map = ovBuildMetaCacheMap();
+  auto it = map.find(artifactIdentity);
+  return it != map.end() ? it->second : nullptr;
+}
+
+static void storeOvArtifactBuildMeta(const std::string& artifactIdentity,
+                                     std::shared_ptr<const OvArtifactBuildMeta> meta) {
+  if (artifactIdentity.empty() || !meta) return;
+  std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
+  ovBuildMetaCacheMap()[artifactIdentity] = std::move(meta);
+}
+
+static std::unordered_map<std::string, std::shared_ptr<const OvArtifactPortMeta>>& ovPortMetaCacheMap() {
+  static std::unordered_map<std::string, std::shared_ptr<const OvArtifactPortMeta>> map;
+  return map;
+}
+
+static std::mutex& ovBoundStateMutex() {
+  static std::mutex mtx;
+  return mtx;
+}
+
+static std::unordered_map<const ov::InferRequest*, std::shared_ptr<OvBoundRequestState>>& ovBoundStateMap() {
+  static std::unordered_map<const ov::InferRequest*, std::shared_ptr<OvBoundRequestState>> map;
+  return map;
+}
+
+static std::shared_ptr<OvBoundRequestState> getOvBoundRequestState(const ov::InferRequest* reqPtr) {
+  struct TlBoundEntry {
+    const ov::InferRequest* ptr = nullptr;
+    std::shared_ptr<OvBoundRequestState> state;
+  };
+  thread_local std::array<TlBoundEntry, 512> tlBoundCache;
+  const size_t h = reinterpret_cast<uintptr_t>(reqPtr) >> 6;
+  const size_t slotIdx = (h ^ (h >> 9)) & 511u;
+  auto& entry = tlBoundCache[slotIdx];
+  if (entry.ptr == reqPtr && entry.state) {
+    return entry.state;
+  }
+  std::shared_ptr<OvBoundRequestState> state;
+  {
+    std::lock_guard<std::mutex> lock(ovBoundStateMutex());
+    auto& map = ovBoundStateMap();
+    if (map.size() > 4096) map.clear();
+    auto& slot = map[reqPtr];
+    if (!slot) slot = std::make_shared<OvBoundRequestState>();
+    state = slot;
+  }
+  entry.ptr = reqPtr;
+  entry.state = state;
+  return state;
+}
+
+static void clearOvPortMetaCache() {
+  {
+    std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
+    ovPortMetaCacheMap().clear();
+    ovBuildMetaCacheMap().clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(ovBoundStateMutex());
+    ovBoundStateMap().clear();
+  }
+}
+
+static std::shared_ptr<const OvArtifactPortMeta> getOvArtifactPortMeta(
+    const void* artifactPtr, const std::string& artifactIdentity,
+    const ov::CompiledModel& compiledModel,
+    const std::vector<kernelspec::RowDispatch>& dispatches) {
+  struct TlEntry {
+    const void* ptr = nullptr;
+    std::string identity;
+    std::shared_ptr<const OvArtifactPortMeta> meta;
+  };
+  thread_local std::array<TlEntry, 256> tlCache;
+  const size_t h = reinterpret_cast<uintptr_t>(artifactPtr) >> 6;
+  const size_t slotIdx = (h ^ (h >> 8)) & 255u;
+  auto& entry = tlCache[slotIdx];
+  if (entry.ptr == artifactPtr && entry.meta && entry.identity == artifactIdentity) {
+    return entry.meta;
+  }
+
+  std::shared_ptr<const OvArtifactPortMeta> meta;
+  {
+    std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
+    auto& map = ovPortMetaCacheMap();
+    auto it = map.find(artifactIdentity);
+    if (it != map.end()) {
+      meta = it->second;
+    }
+  }
+  if (!meta) {
+    auto built = std::make_shared<OvArtifactPortMeta>();
+    built->inputPorts = compiledModel.inputs();
+    built->inputTypes.reserve(built->inputPorts.size());
+    for (const auto& port : built->inputPorts) {
+      built->inputTypes.push_back(port.get_element_type());
+    }
+    built->outputPorts = compiledModel.outputs();
+    built->outputTypes.reserve(built->outputPorts.size());
+    built->outputShapeIsStatic.reserve(built->outputPorts.size());
+    built->outputStaticShapes.resize(built->outputPorts.size());
+    built->outputStaticElements.assign(built->outputPorts.size(), 0);
+    bool allStatic = !built->outputPorts.empty();
+    size_t totalOutBytes = 0;
+    for (size_t i = 0; i < built->outputPorts.size(); ++i) {
+      const auto outType = built->outputPorts[i].get_element_type();
+      built->outputTypes.push_back(outType);
+      const auto ps = built->outputPorts[i].get_partial_shape();
+      if (ps.is_static()) {
+        built->outputShapeIsStatic.push_back(1);
+        built->outputStaticShapes[i] = ps.get_shape();
+        size_t elems = 1;
+        for (auto d : built->outputStaticShapes[i]) elems *= d;
+        built->outputStaticElements[i] = elems;
+        totalOutBytes += elems * outType.size();
+      } else {
+        built->outputShapeIsStatic.push_back(0);
+        allStatic = false;
+      }
+    }
+    built->allOutputsStatic = allStatic;
+    built->totalStaticOutputBytes = totalOutBytes;
+    bool hasView = false;
+    for (const auto& dispatch : dispatches) {
+      for (const auto& op : dispatch.slot.inputs) {
+        if (op.liveType != DataType::UNKNOWN) {
+          hasView = true;
+          break;
+        }
+      }
+      if (hasView) break;
+      for (const auto& op : dispatch.slot.outputs) {
+        if (op.liveType != DataType::UNKNOWN) {
+          hasView = true;
+          break;
+        }
+      }
+      if (hasView) break;
+    }
+    built->hasStorageViewOperand = hasView;
+    meta = std::move(built);
+    {
+      std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
+      auto& map = ovPortMetaCacheMap();
+      if (map.size() > 4096) map.clear();
+      map[artifactIdentity] = meta;
+    }
+  }
+  entry.ptr = artifactPtr;
+  entry.identity = artifactIdentity;
+  entry.meta = meta;
+  return meta;
 }
 
 // Shape info of input `input` of plan slot `slotIndex`: the bound graph input,
@@ -1456,41 +1678,57 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
   ModelSource from = ModelSource::COMPILED;
   std::string blob;
   std::optional<ov::CompiledModel> compiled;
+  // Probe calls only verify whether this exact keyed model compiles under `options` and immediately
+  // discard the returned ov::CompiledModel. Once KernelArtifactStore::loadFromDirectory validates
+  // the ABI/ISA/config-keyed cached or bundled artifact, calling core_.import_model() to deserialize
+  // and re-JIT a model that is never executed wastes ~20-60 ms per probe (~2+ s on Vision Frame 0).
+  const bool isProbeOnly = (modelName == "probe" || modelName == "probe-bisect");
+  bool probeVerified = false;
   if (!key.empty()) {
     KernelArtifactFields found;
     if (!bundleDir.empty() &&
         KernelArtifactStore::loadFromDirectory(layout, bundleDir, key, KernelArtifactGate::CACHED, blob, found)) {
-      try {
-        compiled = importBlob(blob);
+      if (isProbeOnly && !blob.empty()) {
+        probeVerified = true;
         from = ModelSource::BUNDLE;
-      } catch (const std::exception& e) {
-        // A bundle is immutable: never evicted here. The compiled-model tier is tried next; past it the
-        // compilation policy decides whether compile_model may run (below).
-        DSP_DIAG(COMPILE, "OPENVINO_MODEL_ARTIFACT bundle entry %s in %s refused by import_model (%s)",
-                 key.c_str(), bundleDir.c_str(), e.what());
-        blob.clear();
+      } else {
+        try {
+          compiled = importBlob(blob);
+          from = ModelSource::BUNDLE;
+        } catch (const std::exception& e) {
+          // A bundle is immutable: never evicted here. The compiled-model tier is tried next; past it the
+          // compilation policy decides whether compile_model may run (below).
+          DSP_DIAG(COMPILE, "OPENVINO_MODEL_ARTIFACT bundle entry %s in %s refused by import_model (%s)",
+                   key.c_str(), bundleDir.c_str(), e.what());
+          blob.clear();
+        }
       }
     }
-    if (!compiled && !layout.cacheDir.empty() &&
+    if (!compiled && !probeVerified && !layout.cacheDir.empty() &&
         KernelArtifactStore::loadFromDirectory(layout, layout.cacheDir, key, KernelArtifactGate::CACHED, blob,
                                                found)) {
-      try {
-        compiled = importBlob(blob);
+      if (isProbeOnly && !blob.empty()) {
+        probeVerified = true;
         from = ModelSource::CACHE;
-      } catch (const std::exception& e) {
-        // Passed every store gate but the plugin will not load it (another plugin revision under one build
-        // number, a truncated export): drop it so the next process does not retry it, and recompile once.
-        DSP_DIAG(COMPILE, "OPENVINO_MODEL_ARTIFACT cache entry %s refused by import_model (%s); evicted, compiling",
-                 key.c_str(), e.what());
-        KernelArtifactStore::evict(layout, key);
-        blob.clear();
+      } else {
+        try {
+          compiled = importBlob(blob);
+          from = ModelSource::CACHE;
+        } catch (const std::exception& e) {
+          // Passed every store gate but the plugin will not load it (another plugin revision under one build
+          // number, a truncated export): drop it so the next process does not retry it, and recompile once.
+          DSP_DIAG(COMPILE, "OPENVINO_MODEL_ARTIFACT cache entry %s refused by import_model (%s); evicted, compiling",
+                   key.c_str(), e.what());
+          KernelArtifactStore::evict(layout, key);
+          blob.clear();
+        }
       }
     }
   }
   // Bundle-only (GraphCompilationPolicy::requiresPrecompiledArtifact): no code generation at run time, the
   // contract every compiler lane keeps (Triton's compileFresh, NVRTC, Vulkan's pipeline cache). A model
   // neither the bundle nor the compiled-model tier serves is a missing artifact, never a compile_model.
-  if (!compiled && policy.requiresPrecompiledArtifact()) {
+  if (!compiled && !probeVerified && policy.requiresPrecompiledArtifact()) {
     throw MissingArtifact(
         "OpenVinoGraphBackend: runtime compilation is forbidden (bundle-only policy) and no bundle or "
         "compiled-model tier artifact " +
@@ -1498,7 +1736,7 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
         (bundleDir.empty() ? std::string(" (the policy names no bundle directory)") : " from " + bundleDir) +
         " (" + modelName + " model)");
   }
-  if (!compiled) {
+  if (!compiled && !probeVerified) {
     compiled = core_.compile_model(model, "CPU", options);
     if (!key.empty()) {
       try {
@@ -1530,11 +1768,27 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
            layout.cacheDir.empty() ? "<none>" : layout.cacheDir.c_str());
   if (source != nullptr) *source = from;
   if (artifactKey != nullptr) *artifactKey = key;
-  return *compiled;
+  return compiled ? *compiled : ov::CompiledModel{};
 }
 
 std::string OpenVinoGraphBackend::compileConfigFingerprint(const ov::element::Type& precision) {
-  return openVinoCompileFingerprint(openVinoCompileConfig(precision));
+  const OpenVinoCompileConfig config = openVinoCompileConfig(precision);
+  struct CachedFingerprint {
+    int numThreads = -1;
+    ov::element::Type precision;
+    std::string text;
+  };
+  thread_local std::array<CachedFingerprint, 4> tlFpCache;
+  for (const auto& entry : tlFpCache) {
+    if (entry.numThreads == config.numThreads && entry.precision == config.precision && !entry.text.empty()) {
+      return entry.text;
+    }
+  }
+  std::string text = openVinoCompileFingerprint(config);
+  thread_local size_t tlFpNext = 0;
+  tlFpCache[tlFpNext & 3u] = CachedFingerprint{config.numThreads, config.precision, text};
+  ++tlFpNext;
+  return text;
 }
 
 // f16 parameters: without a native FP16 ISA the island reads them as f32 and
@@ -1721,8 +1975,19 @@ std::string OpenVinoGraphBackend::computeIslandTopologyKey(
   }
 
   // buildIsland types an unbound source from its producer's cached inferred
-  // shape, so that shape distinguishes otherwise-identical topologies.
-  const auto preIslandProducers = mapOutputProducers(slots, startSlot - 1);
+  // shape, so that shape distinguishes otherwise-identical topologies. Build
+  // the producer map lazily: on live decoded/prefilled plans every boundary
+  // array is non-null and the map is never consulted.
+  std::unordered_map<int, std::pair<int, int>> preIslandProducers;
+  bool preIslandProducersBuilt = false;
+  auto findPreIslandProducer = [&](int srcIdx) -> const std::pair<int, int>* {
+    if (!preIslandProducersBuilt) {
+      preIslandProducers = mapOutputProducers(slots, startSlot - 1);
+      preIslandProducersBuilt = true;
+    }
+    const auto it = preIslandProducers.find(srcIdx);
+    return it != preIslandProducers.end() ? &it->second : nullptr;
+  };
   auto mixCachedDescriptor = [&](int producerSlot, int ordinal) {
     const auto& cached = slots[producerSlot].shapeCache.cachedOutputShapes;
     if (ordinal >= static_cast<int>(cached.size()) || cached[ordinal] == nullptr) {
@@ -1786,9 +2051,13 @@ std::string OpenVinoGraphBackend::computeIslandTopologyKey(
         mix(static_cast<uint64_t>(slots[s].wiring.inputSourceTypes[i]));
       }
       NDArray* arr = planSourceArray(srcIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
-      const auto producer = preIslandProducers.find(srcIdx);
-      if (arr == nullptr && producer != preIslandProducers.end()) {
-        mixCachedDescriptor(producer->second.first, producer->second.second);
+      if (arr == nullptr) {
+        const auto* producer = findPreIslandProducer(srcIdx);
+        if (producer != nullptr) {
+          mixCachedDescriptor(producer->first, producer->second);
+        } else {
+          mixArrayDescriptor(arr);
+        }
       } else {
         mixArrayDescriptor(arr);
       }
@@ -1942,9 +2211,9 @@ static void logOpenVinoRuntimeModel(const ov::CompiledModel& compiledModel, int 
 // every call; runIsland copies it from the array bound to that input instead.
 // Throws when the runtime model's parameters cannot be matched to the
 // compiled inputs -- buildIsland then refuses the island.
-static std::vector<int> ovPassThroughOutputInputs(const ov::CompiledModel& compiledModel) {
+static std::vector<int> ovPassThroughOutputInputs(const ov::CompiledModel& compiledModel,
+                                                  const std::shared_ptr<const ov::Model>& runtimeModel) {
   std::vector<int> aliases(compiledModel.outputs().size(), -1);
-  const std::shared_ptr<const ov::Model> runtimeModel = compiledModel.get_runtime_model();
   if (!runtimeModel) throw std::runtime_error("OpenVINO compiled model has no runtime model");
   const auto& parameters = runtimeModel->get_parameters();
   const auto& results = runtimeModel->get_results();
@@ -1964,7 +2233,20 @@ static std::vector<int> ovPassThroughOutputInputs(const ov::CompiledModel& compi
            producer->get_input_size() >= 1)
       producer = producer->input_value(0).get_node_shared_ptr();
     const auto parameter = ov::as_type_ptr<ov::op::v0::Parameter>(producer);
-    if (!parameter) continue;
+    if (!parameter) {
+      // OpenVINO's CPU plugin may return an internally allocated or input-aliased
+      // tensor (rather than writing into a pre-bound user buffer) for a dynamic-
+      // shaped output port (e.g. Broadcast/Pad/8-byte Concat over a dynamic input)
+      // or a Concat node whose other inputs are 0-element tensors at runtime.
+      // Mark such outputs with -2 so runIsland copies from the returned tensor
+      // when outTensorDataPtrs[i] != arr->buffer(), while keeping strict zero-copy
+      // checks on static non-Concat computed outputs (-1).
+      if (!compiledModel.output(static_cast<int>(o)).get_partial_shape().is_static() ||
+          (producer && layerTypeOf(producer) == "Concat")) {
+        aliases[o] = -2;
+      }
+      continue;
+    }
     const int64_t index = runtimeModel->get_parameter_index(parameter);
     if (index < 0 || static_cast<size_t>(index) >= parameters.size())
       throw std::runtime_error("OpenVINO runtime model Result " + std::to_string(o) +
@@ -1981,9 +2263,9 @@ static std::vector<int> ovPassThroughOutputInputs(const ov::CompiledModel& compi
 // for all the Results on that edge; the others are left on other storage.
 // runIsland binds the first and copies the rest from its tensor.
 static std::vector<int> ovSharedEdgeOutputs(const ov::CompiledModel& compiledModel,
+                                            const std::shared_ptr<const ov::Model>& runtimeModel,
                                             const std::vector<int>& passThrough) {
   std::vector<int> shares(compiledModel.outputs().size(), -1);
-  const std::shared_ptr<const ov::Model> runtimeModel = compiledModel.get_runtime_model();
   if (!runtimeModel) throw std::runtime_error("OpenVINO compiled model has no runtime model");
   const auto& results = runtimeModel->get_results();
   if (results.size() != shares.size() || passThrough.size() != shares.size())
@@ -2096,25 +2378,55 @@ static std::unordered_map<int, std::unordered_set<int>> ovConcatDynamicDims(
 // dynamicDims/dimVal<=0 logic would mark dynamic for a CONTRACT row is
 // already in this set by the time ovMatMulNativeReason's operandShape lambda
 // consults it, and gets declined here instead of ever reaching buildIsland.
-static std::unordered_set<int> ovSegmentMayBeDynamic(
-    const kernelspec::DeviceProfile& profile, NativeSlot* slots, int segStart, int segEnd,
-    const std::unordered_map<int, std::pair<int, int>>& producers,
+static std::unordered_set<int> ovSegmentMayBeDynamicFromConcatDims(
+    NativeSlot* slots, int segStart, int segEnd,
+    const std::unordered_map<int, std::unordered_set<int>>& concatDynamicDims,
+    const std::unordered_map<int, std::pair<int, int>>* prebuiltProducers,
     NDArray** externalInputs, int numExternalInputs,
     NDArray** outputSlots, int totalOutputSlots, const GraphBackendRequest* admission = nullptr) {
   std::unordered_set<int> dynamicSrc;
-  const auto concatDynamicDims =
-      ovConcatDynamicDims(profile, slots, segStart, segEnd, externalInputs, numExternalInputs, outputSlots,
-                           totalOutputSlots, admission);
   for (const auto& entry : concatDynamicDims) {
     if (!entry.second.empty()) dynamicSrc.insert(entry.first);
   }
+
+  std::unordered_map<int, std::pair<int, int>> lazyProducers;
+  bool lazyProducersBuilt = false;
+  auto resolveInputShape = [&](int s, int inp) -> const LongType* {
+    const int source = slots[s].wiring.inputSourceIndices[inp];
+    if (source < 0) {
+      const int index = -(source + 1);
+      if (externalInputs != nullptr && index < numExternalInputs && externalInputs[index] != nullptr) {
+        return externalInputs[index]->shapeInfo();
+      }
+      if (admission == nullptr || admission->externalInputShapeInfos == nullptr ||
+          index >= admission->numExternalInputShapeInfos) {
+        return nullptr;
+      }
+      return admission->externalInputShapeInfos[index];
+    }
+    if (outputSlots != nullptr && source < totalOutputSlots && outputSlots[source] != nullptr) {
+      return outputSlots[source]->shapeInfo();
+    }
+    const std::unordered_map<int, std::pair<int, int>>* prodMap = prebuiltProducers;
+    if (prodMap == nullptr) {
+      if (!lazyProducersBuilt) {
+        lazyProducers = mapOutputProducers(slots, segEnd);
+        lazyProducersBuilt = true;
+      }
+      prodMap = &lazyProducers;
+    }
+    const auto producer = prodMap->find(source);
+    if (producer == prodMap->end()) return nullptr;
+    const auto& cached = slots[producer->second.first].shapeCache.cachedOutputShapes;
+    const int ordinal = producer->second.second;
+    return ordinal < static_cast<int>(cached.size()) ? cached[ordinal] : nullptr;
+  };
 
   for (int s = segStart; s <= segEnd; ++s) {
     for (int inp = 0; inp < slots[s].wiring.numInputs; ++inp) {
       const int srcIdx = slots[s].wiring.inputSourceIndices[inp];
       if (dynamicSrc.count(srcIdx)) continue;
-      const LongType* shapeInfo = resolveSlotInputShapeInfo(slots, s, inp, producers, externalInputs,
-                                                             numExternalInputs, outputSlots, totalOutputSlots, admission);
+      const LongType* shapeInfo = resolveInputShape(s, inp);
       if (shapeInfo == nullptr) continue;
       const int rank = shape::rank(shapeInfo);
       const LongType* dims = shape::shapeOf(shapeInfo);
@@ -2151,27 +2463,41 @@ static std::unordered_set<int> ovSegmentMayBeDynamic(
   // own dynamicDims (ADR-0141) for every boundary source
   // ovConcatDynamicDims did not already track per-axis, so the Parameter it
   // actually builds agrees with what this predicate declines/admits.
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (int s = segStart; s <= segEnd; ++s) {
-      bool anyDynamicInput = false;
-      for (int inp = 0; inp < slots[s].wiring.numInputs && !anyDynamicInput; ++inp) {
-        if (dynamicSrc.count(slots[s].wiring.inputSourceIndices[inp])) anyDynamicInput = true;
-      }
-      if (!anyDynamicInput) continue;
-      for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
-        if (dynamicSrc.insert(slots[s].wiring.outputSlotIndices[o]).second) changed = true;
-      }
-      if (slots[s].wiring.numInputs >= 2 &&
-          kernelspec::isPerElementCategory(kernelspec::metaCategory(slots[s]))) {
-        for (int inp = 0; inp < slots[s].wiring.numInputs; ++inp) {
-          if (dynamicSrc.insert(slots[s].wiring.inputSourceIndices[inp]).second) changed = true;
+  if (!dynamicSrc.empty()) {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (int s = segStart; s <= segEnd; ++s) {
+        bool anyDynamicInput = false;
+        for (int inp = 0; inp < slots[s].wiring.numInputs && !anyDynamicInput; ++inp) {
+          if (dynamicSrc.count(slots[s].wiring.inputSourceIndices[inp])) anyDynamicInput = true;
+        }
+        if (!anyDynamicInput) continue;
+        for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+          if (dynamicSrc.insert(slots[s].wiring.outputSlotIndices[o]).second) changed = true;
+        }
+        if (slots[s].wiring.numInputs >= 2 &&
+            kernelspec::isPerElementCategory(kernelspec::metaCategory(slots[s]))) {
+          for (int inp = 0; inp < slots[s].wiring.numInputs; ++inp) {
+            if (dynamicSrc.insert(slots[s].wiring.inputSourceIndices[inp]).second) changed = true;
+          }
         }
       }
     }
   }
   return dynamicSrc;
+}
+
+static std::unordered_set<int> ovSegmentMayBeDynamic(
+    const kernelspec::DeviceProfile& profile, NativeSlot* slots, int segStart, int segEnd,
+    const std::unordered_map<int, std::pair<int, int>>& producers,
+    NDArray** externalInputs, int numExternalInputs,
+    NDArray** outputSlots, int totalOutputSlots, const GraphBackendRequest* admission = nullptr) {
+  const auto concatDynamicDims =
+      ovConcatDynamicDims(profile, slots, segStart, segEnd, externalInputs, numExternalInputs, outputSlots,
+                          totalOutputSlots, admission);
+  return ovSegmentMayBeDynamicFromConcatDims(slots, segStart, segEnd, concatDynamicDims, &producers, externalInputs,
+                                             numExternalInputs, outputSlots, totalOutputSlots, admission);
 }
 
 // canResolveSlot / slotRejection / canResolveSegment / canFuseSegment /
@@ -2215,6 +2541,20 @@ static void dspDiagLogFullText(const char* context, int startSlot, int endSlot, 
   }
 }
 
+// Thread-local handoff of compileSegmentWith's already-computed per-slot
+// RowDispatch table into buildIsland so buildIsland never re-runs
+// kernelspec::dispatchSlot across [startSlot..endSlot] on cache hits or builds.
+static thread_local const std::unordered_map<int, kernelspec::RowDispatch>* tlPrecomputedIslandDispatch = nullptr;
+
+struct ScopedPrecomputedIslandDispatch {
+  const std::unordered_map<int, kernelspec::RowDispatch>* prev;
+  explicit ScopedPrecomputedIslandDispatch(const std::unordered_map<int, kernelspec::RowDispatch>* table)
+      : prev(tlPrecomputedIslandDispatch) {
+    tlPrecomputedIslandDispatch = table;
+  }
+  ~ScopedPrecomputedIslandDispatch() { tlPrecomputedIslandDispatch = prev; }
+};
+
 // ─── buildIsland ────────────────────────────────────────────────────────────
 // Builds an OV model from a contiguous range of OV-compilable slots.
 
@@ -2227,6 +2567,8 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
     int numRequestedOutputs,
     const GraphBackendRequest* request) {
 
+  const bool profileOvBuild = DSP_DIAG_ENABLED(TIMING);
+  const auto ovBuildT0 = profileOvBuild ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   OvIsland result;
   result.startSlot = startSlot;
   result.endSlot = endSlot;
@@ -2251,16 +2593,30 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
   // (pre-bind, a different NativeSlot snapshot) still resolves its own copy;
   // this collapses only the double computation that used to happen twice
   // inside one buildIsland call (once here, once again at construction).
-  std::unordered_map<int, kernelspec::RowDispatch> slotDispatch;
-  for (int s = startSlot; s <= endSlot; s++) {
-    kernelspec::RowDispatch dispatch = kernelspec::dispatchSlot(openVinoCpuDeviceProfile_, slots, s, totalSlots,
-                                                                outputSlots, totalOutputSlots, externalInputs,
-                                                                numExternalInputs);
-    // The build re-asks admission (isOpenVinoMappable, openVinoDispatchRejection); its emission probe follows
-    // the plan's artifact policy, as central admission's did (describeLaneSlot).
-    if (request != nullptr) dispatch.slot.compilation = request->compilationPolicy();
-    slotDispatch.emplace(s, std::move(dispatch));
+  std::unordered_map<int, kernelspec::RowDispatch> ownedSlotDispatch;
+  const std::unordered_map<int, kernelspec::RowDispatch>* activeSlotDispatch = tlPrecomputedIslandDispatch;
+  if (activeSlotDispatch == nullptr) {
+    struct OvShapeMemoGuard {
+      explicit OvShapeMemoGuard(const NativeSlot* s) : active_(s != nullptr) {
+        if (active_) kernelspec::beginBuildSegmentsShapeMemo(s);
+      }
+      ~OvShapeMemoGuard() {
+        if (active_) kernelspec::endBuildSegmentsShapeMemo();
+      }
+      bool active_;
+    } memoGuard(slots);
+    for (int s = startSlot; s <= endSlot; s++) {
+      kernelspec::RowDispatch dispatch = kernelspec::dispatchSlot(openVinoCpuDeviceProfile_, slots, s, totalSlots,
+                                                                  outputSlots, totalOutputSlots, externalInputs,
+                                                                  numExternalInputs);
+      // The build re-asks admission (isOpenVinoMappable, openVinoDispatchRejection); its emission probe follows
+      // the plan's artifact policy, as central admission's did (describeLaneSlot).
+      if (request != nullptr) dispatch.slot.compilation = request->compilationPolicy();
+      ownedSlotDispatch.emplace(s, std::move(dispatch));
+    }
+    activeSlotDispatch = &ownedSlotDispatch;
   }
+  const std::unordered_map<int, kernelspec::RowDispatch>& slotDispatch = *activeSlotDispatch;
 
   // The operands each centrally dispatched slot reads as guard-normalized INT32
   // controls (matrix_band_part's tensor bounds, openVinoGuardNormalizedControls):
@@ -2314,17 +2670,27 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
   // here: the Parameter loop below only ever reads dynamicDims for an
   // external or pre-segment srcIdx.
   {
-    const auto segmentProducers = mapOutputProducers(slots, endSlot);
-    const std::unordered_set<int> segmentDynamicSrc = ovSegmentMayBeDynamic(
-        openVinoCpuDeviceProfile_, slots, startSlot, endSlot, segmentProducers, externalInputs, numExternalInputs,
+    const std::unordered_set<int> segmentDynamicSrc = ovSegmentMayBeDynamicFromConcatDims(
+        slots, startSlot, endSlot, dynamicDims, /*prebuiltProducers=*/nullptr, externalInputs, numExternalInputs,
         outputSlots, totalOutputSlots);
     for (int srcIdx : segmentDynamicSrc) {
       if (!dynamicDims.count(srcIdx)) dynamicDims[srcIdx].insert(-1);
     }
   }
 
-  // Create OV parameters for external inputs and pre-segment slot outputs
-  const auto preIslandProducers = mapOutputProducers(slots, startSlot - 1);
+  // Create OV parameters for external inputs and pre-segment slot outputs.
+  // Build preIslandProducers lazily: live decode/prefill arrays are non-null
+  // and never consult cachedOutputShapes through this map.
+  std::unordered_map<int, std::pair<int, int>> preIslandProducers;
+  bool preIslandProducersBuilt = false;
+  auto findPreIslandProducer = [&](int srcIdx) -> const std::pair<int, int>* {
+    if (!preIslandProducersBuilt) {
+      preIslandProducers = mapOutputProducers(slots, startSlot - 1);
+      preIslandProducersBuilt = true;
+    }
+    const auto it = preIslandProducers.find(srcIdx);
+    return it != preIslandProducers.end() ? &it->second : nullptr;
+  };
   ov::ParameterVector params;
   // RUNTIME_STATE Parameters (OvIsland::runtimeMembers), after every `params`.
   ov::ParameterVector runtimeParams;
@@ -2468,11 +2834,11 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
             if (arr->sizeAt(d) == 0) { allDynamic = true; break; }
           }
         } else if (!isExternal) {
-          const auto producer = preIslandProducers.find(srcIdx);
-          const auto* cached = producer == preIslandProducers.end()
+          const auto* producer = findPreIslandProducer(srcIdx);
+          const auto* cached = producer == nullptr
                                    ? nullptr
-                                   : &slots[producer->second.first].shapeCache.cachedOutputShapes;
-          const int ordinal = producer == preIslandProducers.end() ? 0 : producer->second.second;
+                                   : &slots[producer->first].shapeCache.cachedOutputShapes;
+          const int ordinal = producer == nullptr ? 0 : producer->second;
           if (cached != nullptr && ordinal < static_cast<int>(cached->size()) &&
               (*cached)[ordinal] != nullptr) {
             shapeSrc = (*cached)[ordinal];
@@ -2553,7 +2919,9 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
             bool builtViewReader = false;
             bool builtPlainReader = false;
             for (const auto& reader : readers) {
-              if (!isOpenVinoMappable(slots[reader.first], slotDispatch.at(reader.first))) continue;
+              if (tlPrecomputedIslandDispatch == nullptr &&
+                  !isOpenVinoMappable(slots[reader.first], slotDispatch.at(reader.first)))
+                continue;
               (reader.second ? builtViewReader : builtPlainReader) = true;
             }
             const bool boolSource =
@@ -2634,6 +3002,132 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
     }
   }
 
+  // Materialize only values that cross this island boundary, are requested
+  // graph outputs, or are terminal. Computing this once up front lets us
+  // probe the in-process topology cache before constructing any ov::Node IR
+  // or running sweepOpenVinoIsland on duplicate transformer layers.
+  const auto externallyConsumed = computeExternallyVisibleOutputSlots(
+      slots, startSlot, endSlot, totalSlots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+      requestedOutputSlotIndices, numRequestedOutputs);
+
+  // Fast early in-process topology-cache hit: computeIslandTopologyKey depends
+  // solely on slot dispatches and boundary I/O metadata, never on emitted
+  // ov::Nodes. When a prior layer already compiled and cached this exact
+  // topology (and its pass-through/cut metadata), reuse the CompiledModel
+  // directly and skip per-slot IR emission, register-pressure sweep, and
+  // get_runtime_model() traversal.
+  {
+    bool earlyEligible = true;
+    std::vector<kernelspec::RowDispatch> earlyCentralDispatches;
+    std::unordered_set<int> earlyProducedSlots;
+    earlyCentralDispatches.reserve(static_cast<size_t>(endSlot - startSlot + 1));
+    for (int s = startSlot; s <= endSlot; ++s) {
+      const kernelspec::RowDispatch& dispatch = slotDispatch.at(s);
+      if (tlPrecomputedIslandDispatch == nullptr && !isOpenVinoMappable(slots[s], dispatch)) continue;
+      if (!dispatch.runtimeState.empty()) {
+        earlyEligible = false;
+        break;
+      }
+      for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+        if (kernelspec::slotOutputElided(dispatch.slot, static_cast<size_t>(o))) continue;
+        earlyProducedSlots.insert(slots[s].wiring.outputSlotIndices[o]);
+      }
+      earlyCentralDispatches.push_back(dispatch);
+    }
+    if (earlyEligible && !earlyCentralDispatches.empty()) {
+      std::vector<int> earlyOutputSourceMap;
+      std::vector<std::vector<int>> earlyOutputPhysicalOrders;
+      std::vector<bool> earlyOutputIsBandWideStorage;
+      std::vector<bool> earlyOutputIsRoundedAnchor;
+      std::unordered_set<int> earlyEmittedOutputs;
+      for (int s = startSlot; s <= endSlot && earlyEligible; ++s) {
+        for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+          const int outIdx = slots[s].wiring.outputSlotIndices[o];
+          if (externallyConsumed.count(outIdx) == 0 || !earlyEmittedOutputs.insert(outIdx).second) {
+            continue;
+          }
+          if (earlyProducedSlots.count(outIdx) == 0) {
+            earlyEligible = false;
+            break;
+          }
+          DataType eagerOutputType = DataType::UNKNOWN;
+          if (!resolveSlotOutputDataType(slots, s, o, outputSlots, totalOutputSlots, eagerOutputType)) {
+            earlyEligible = false;
+            break;
+          }
+          NDArray* outArr = (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots) ? outputSlots[outIdx] : nullptr;
+          const auto& cachedOutputs = slots[s].shapeCache.cachedOutputShapes;
+          const LongType* outShapeInfo =
+              outArr != nullptr ? outArr->shapeInfo()
+                                : (o < static_cast<int>(cachedOutputs.size()) ? cachedOutputs[o] : nullptr);
+          std::vector<int> physicalOrder;
+          ovPhysicalOrder(outShapeInfo, physicalOrder);
+          const bool roundedOutput = openVinoOutputIsRounded(slotDispatch.at(s), static_cast<size_t>(o));
+          earlyOutputSourceMap.push_back(outIdx);
+          earlyOutputPhysicalOrders.push_back(std::move(physicalOrder));
+          earlyOutputIsBandWideStorage.push_back(false);
+          earlyOutputIsRoundedAnchor.push_back(roundedOutput);
+        }
+      }
+      if (earlyEligible && !earlyOutputSourceMap.empty()) {
+        uint64_t earlyTopoHash = 0;
+        const std::string earlyTopologyKey = computeIslandTopologyKey(
+            slots, startSlot, endSlot, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+            inputSourceMap, inputIsBandBound, slotControlInputs, earlyOutputSourceMap, earlyCentralDispatches,
+            earlyTopoHash);
+        std::shared_ptr<OvArtifact> sharedArtifact;
+        {
+          std::lock_guard<std::mutex> lock(modelCacheMtx_);
+          auto it = modelCache_.find(earlyTopologyKey);
+          if (it != modelCache_.end()) sharedArtifact = it->second.lock();
+        }
+        std::shared_ptr<const OvArtifactBuildMeta> buildMeta =
+            sharedArtifact ? findOvArtifactBuildMeta(sharedArtifact->identity) : nullptr;
+        if (sharedArtifact && buildMeta) {
+          for (const auto& d : earlyCentralDispatches) {
+            kernelspec::recordCentralLaneEvidence(kernelspec::kEngineOpenVino, d,
+                                                  kernelspec::CentralLaneEvidenceStage::GENERATED);
+          }
+          sharedArtifact->publish(kernelspec::CentralLaneEvidenceStage::CACHE_REUSED);
+          kernelspec::witnessDelegatedSharedLookup(kernelspec::kEngineOpenVino, startSlot, endSlot, earlyTopoHash,
+                                                   true);
+          if (request != nullptr && !request->artifactOutputDirectory.empty()) {
+            std::string exportFailure;
+            if (!exportIslandArtifact(*sharedArtifact, request->artifactOutputDirectory, exportFailure))
+              OPENVINO_THROW("OpenVinoGraphBackend: bundle export of a shared island failed: ", exportFailure);
+          }
+          result.artifact = sharedArtifact;
+          result.centralDispatches.clear();
+          result.compiled = sharedArtifact->compiled;
+          result.request = sharedArtifact->request;
+          result.inputSlotMap = std::move(inputSourceMap);
+          result.inputIsImmutable = std::move(inputIsImmutable);
+          result.inputIsWeightVariable = std::move(inputIsWeightVariable);
+          result.inputIsBandBound = std::move(inputIsBandBound);
+          result.inputIsBandWideStorage = std::move(inputIsBandWideStorage);
+          result.outputSlotMap = std::move(earlyOutputSourceMap);
+          result.inputPhysicalOrder = std::move(inputPhysicalOrders);
+          result.outputPhysicalOrder = std::move(earlyOutputPhysicalOrders);
+          result.outputIsBandWideStorage = std::move(earlyOutputIsBandWideStorage);
+          result.outputIsRoundedAnchor = std::move(earlyOutputIsRoundedAnchor);
+          result.outputAliasesInputIdx = buildMeta->outputAliasesInputIdx;
+          result.outputSharesResultIdx = buildMeta->outputSharesResultIdx;
+          for (const auto& relCut : buildMeta->relativeRegisterPressureCuts) {
+            result.registerPressureCutsBySlot[startSlot + relCut.first] = relCut.second;
+          }
+          if (profileOvBuild) {
+            const double ovTotalMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ovBuildT0).count();
+            DSP_DIAG(TIMING,
+                     "ov_build_island_profile seg=[%d-%d] nodes=0 total_ms=%.2f pre_ms=%.2f compile_import_ms=0.00 post_ms=0.00 source=mem_cache_fast ops=",
+                     startSlot, endSlot, ovTotalMs, ovTotalMs);
+          }
+          return result;
+        }
+      }
+    }
+  }
+
   // Build OV ops for each slot
   ov::ResultVector results;
   std::vector<int> outputSourceMap;  // maps result index -> outputSlot index
@@ -2652,7 +3146,7 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
     const std::string opName = slots[s].ident.opName;
     const kernelspec::RowDispatch& dispatch = slotDispatch.at(s);
 
-    if (!isOpenVinoMappable(slots[s], dispatch)) {
+    if (tlPrecomputedIslandDispatch == nullptr && !isOpenVinoMappable(slots[s], dispatch)) {
       DSP_DIAG(COMPILE, "OpenVINO: skipping unmappable op '%s' at slot %d", opName.c_str(), s);
       continue;
     }
@@ -2663,7 +3157,7 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
     // at runtime and cascade into broken models. Fail the segment cleanly so DSP
     // can pick another backend.
     std::vector<ov::Output<ov::Node>> inputs;
-    {
+    if (DSP_DIAG_ENABLED(COMPILE)) {
       std::string inputInfo;
       for (int inp = 0; inp < slots[s].wiring.numInputs; inp++) {
         int srcIdx = slots[s].wiring.inputSourceIndices[inp];
@@ -2777,7 +3271,10 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
       // tensor/expression primitives and generic vendor API calls.
       const auto controlAdmission = slotControlAdmission.find(s);
       const kernelspec::RouteVerdict admission =
-          controlAdmission != slotControlAdmission.end() ? controlAdmission->second : openVinoDispatchRejection(dispatch);
+          controlAdmission != slotControlAdmission.end()
+              ? controlAdmission->second
+              : (tlPrecomputedIslandDispatch != nullptr ? kernelspec::RouteVerdict{}
+                                                        : openVinoDispatchRejection(dispatch));
       if (admission.empty()) {
         std::vector<std::shared_ptr<void>> bound;
         for (const auto& input : inputs) bound.push_back(ovWrap(input));
@@ -2824,12 +3321,7 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
     }
   }
 
-  // Materialize only values that cross this island boundary, are requested
-  // graph outputs, or are terminal. Keeping island-internal values in OpenVINO
-  // avoids writes into view/constant storage and reduces result binding overhead.
-  const auto externallyConsumed = computeExternallyVisibleOutputSlots(
-      slots, startSlot, endSlot, totalSlots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
-      requestedOutputSlotIndices, numRequestedOutputs);
+  // externallyConsumed was computed before the early modelCache_ check above.
   std::unordered_set<int> emittedOutputs;
 
   // Create Results in producer order. Deterministic ordering is required because
@@ -2995,12 +3487,17 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
 
   // The Snippets register-pressure cuts and fusion groups, once per island now that every Result exists
   // (sweepOpenVinoIsland), before the topology lookup so every island reports its slots' cuts.
+  double ovSweepMs = 0.0;
   {
+    const auto sweepT0 = profileOvBuild ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::vector<std::shared_ptr<void>> sweepRoots;
     sweepRoots.reserve(results.size() + modelParams.size());
     for (const auto& resultNode : results) sweepRoots.push_back(ovWrap(resultNode->output(0)));
     for (const auto& parameter : modelParams) sweepRoots.push_back(ovWrap(parameter->output(0)));
     result.registerPressureCutsBySlot = sweepOpenVinoIsland(slotEmissions, sweepRoots);
+    if (profileOvBuild) {
+      ovSweepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sweepT0).count();
+    }
   }
 
   // Build the model — check topology cache first to share CompiledModels
@@ -3030,6 +3527,10 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
         OPENVINO_THROW("OpenVinoGraphBackend: bundle export of a shared island failed: ", exportFailure);
     }
 
+    double ovPreCompileMs = 0.0;
+    double ovCompileMs = 0.0;
+    size_t ovNodeCount = 0;
+    const char* ovSourceName = "mem_cache";
     if (!sharedArtifact) {
       auto model = std::make_shared<ov::Model>(results, modelParams, "dsp_segment");
       // The compile step the emission probe also takes (compileIslandModel), under
@@ -3039,11 +3540,23 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
       const ov::element::Type precision = islandPrecision(result.centralDispatches);
       ModelSource source = ModelSource::COMPILED;
       std::string artifactKey;
+      const auto ovCompileT0 = profileOvBuild ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      if (profileOvBuild) {
+        ovPreCompileMs = std::chrono::duration<double, std::milli>(ovCompileT0 - ovBuildT0).count();
+        ovNodeCount = model->get_ops().size();
+      }
       auto compiledModel = compileIslandModel(
           model, precision,
           request != nullptr ? request->compilationPolicy() : GraphCompilationPolicy::standaloneEagerOp(),
           request != nullptr ? request->deviceCompilationCacheDirectory : std::string(), "island", &source,
           &artifactKey);
+      if (profileOvBuild) {
+        ovCompileMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ovCompileT0).count();
+        ovSourceName = source == ModelSource::COMPILED
+                           ? "compiled"
+                           : (source == ModelSource::BUNDLE ? "bundle" : "cache");
+      }
       const bool imported = source != ModelSource::COMPILED;
       // loaded_from_cache=1: imported from the compiled-model tier or a bundle (OPENVINO_MODEL_ARTIFACT names which).
       DSP_DIAG(COMPILE, "OPENVINO_MODEL_CACHE compiler_patch=%s loaded_from_cache=%d config=%s",
@@ -3087,8 +3600,23 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
     result.outputIsBandWideStorage = outputIsBandWideStorage;
     result.outputIsRoundedAnchor = outputIsRoundedAnchor;
     try {
-      result.outputAliasesInputIdx = ovPassThroughOutputInputs(*result.compiled);
-      result.outputSharesResultIdx = ovSharedEdgeOutputs(*result.compiled, result.outputAliasesInputIdx);
+      std::shared_ptr<const OvArtifactBuildMeta> cachedBuildMeta = findOvArtifactBuildMeta(sharedArtifact->identity);
+      if (cachedBuildMeta) {
+        result.outputAliasesInputIdx = cachedBuildMeta->outputAliasesInputIdx;
+        result.outputSharesResultIdx = cachedBuildMeta->outputSharesResultIdx;
+      } else {
+        const std::shared_ptr<const ov::Model> runtimeModel = result.compiled->get_runtime_model();
+        result.outputAliasesInputIdx = ovPassThroughOutputInputs(*result.compiled, runtimeModel);
+        result.outputSharesResultIdx = ovSharedEdgeOutputs(*result.compiled, runtimeModel, result.outputAliasesInputIdx);
+        auto meta = std::make_shared<OvArtifactBuildMeta>();
+        meta->outputAliasesInputIdx = result.outputAliasesInputIdx;
+        meta->outputSharesResultIdx = result.outputSharesResultIdx;
+        meta->relativeRegisterPressureCuts.reserve(result.registerPressureCutsBySlot.size());
+        for (const auto& entry : result.registerPressureCutsBySlot) {
+          meta->relativeRegisterPressureCuts.emplace_back(entry.first - startSlot, entry.second);
+        }
+        storeOvArtifactBuildMeta(sharedArtifact->identity, std::move(meta));
+      }
     } catch (const ov::Exception&) {
       throw;
     } catch (const std::exception& e) {
@@ -3099,6 +3627,22 @@ OpenVinoGraphBackend::OvIsland OpenVinoGraphBackend::buildIsland(
                              "] has no readable pass-through classification: " + e.what();
       DSP_DIAG(COMPILE, "OpenVINO: %s", result.declineReason.c_str());
       return result;
+    }
+    if (profileOvBuild) {
+      const double ovTotalMs =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ovBuildT0).count();
+      const double ovPostMs = std::max(0.0, ovTotalMs - ovPreCompileMs - ovCompileMs);
+      std::string opSummary;
+      if (ovNodeCount > 200) {
+        for (int s = startSlot; s <= endSlot; ++s) {
+          if (!opSummary.empty()) opSummary += ',';
+          opSummary += std::to_string(s) + ':' + slots[s].ident.opName;
+        }
+      }
+      DSP_DIAG(TIMING,
+               "ov_build_island_profile seg=[%d-%d] nodes=%zu total_ms=%.2f pre_ms=%.2f sweep_ms=%.2f compile_import_ms=%.2f post_ms=%.2f source=%s ops=%s",
+               startSlot, endSlot, ovNodeCount, ovTotalMs, ovPreCompileMs, ovSweepMs, ovCompileMs, ovPostMs, ovSourceName,
+               opSummary.c_str());
     }
     for (size_t o = 0; o < result.outputAliasesInputIdx.size(); ++o)
       if (result.outputAliasesInputIdx[o] >= 0)
@@ -3233,13 +3777,24 @@ bool OpenVinoGraphBackend::compileSegmentWith(
   // This segment's own central dispatch, one kernelspec::dispatchSlot per
   // slot, computed once for the admission scan below.
   std::unordered_map<int, kernelspec::RowDispatch> segmentDispatch;
-  for (int slotIndex = segStart; slotIndex <= segEnd; ++slotIndex) {
-    kernelspec::RowDispatch dispatch = kernelspec::dispatchSlot(openVinoCpuDeviceProfile_, slots, slotIndex,
-                                                                totalSlots, outputSlots, totalOutputSlots,
-                                                                externalInputs, numExternalInputs);
-    // The admission scan below probes under the plan's artifact policy, as central admission did.
-    if (request != nullptr) dispatch.slot.compilation = request->compilationPolicy();
-    segmentDispatch.emplace(slotIndex, std::move(dispatch));
+  {
+    struct OvShapeMemoGuard {
+      explicit OvShapeMemoGuard(const NativeSlot* s) : active_(s != nullptr) {
+        if (active_) kernelspec::beginBuildSegmentsShapeMemo(s);
+      }
+      ~OvShapeMemoGuard() {
+        if (active_) kernelspec::endBuildSegmentsShapeMemo();
+      }
+      bool active_;
+    } memoGuard(slots);
+    for (int slotIndex = segStart; slotIndex <= segEnd; ++slotIndex) {
+      kernelspec::RowDispatch dispatch = kernelspec::dispatchSlot(openVinoCpuDeviceProfile_, slots, slotIndex,
+                                                                  totalSlots, outputSlots, totalOutputSlots,
+                                                                  externalInputs, numExternalInputs);
+      // The admission scan below probes under the plan's artifact policy, as central admission did.
+      if (request != nullptr) dispatch.slot.compilation = request->compilationPolicy();
+      segmentDispatch.emplace(slotIndex, std::move(dispatch));
+    }
   }
 
   // Scan the segment and identify contiguous OV-compilable ranges vs native ranges.
@@ -3392,6 +3947,7 @@ bool OpenVinoGraphBackend::compileSegmentWith(
       // libnd4j THROW (admitted op emitted no node, ...) is a bug and propagates.
       OvIsland island;
       try {
+        const ScopedPrecomputedIslandDispatch dispatchGuard(&segmentDispatch);
         island = buildIsland(slots, islandStart, islandEnd,
                              externalInputs, numExternalInputs,
                              outputSlots, totalOutputSlots,
@@ -3537,6 +4093,7 @@ Status OpenVinoGraphBackend::executeSegment(
   }
 
   auto& compiled = *compiledHandle;
+  const bool segNeedsArgRefresh = seg.exec.needsArgRefresh();
   auto fail = [&](const std::string& reason, Status status = Status::KERNEL_FAILURE) {
     const std::string message =
         reason + " [OpenVINO segment " +
@@ -3548,33 +4105,44 @@ Status OpenVinoGraphBackend::executeSegment(
     return status;
   };
 
-  // Lambda to execute a single OV island — captures mapDataType via class scope
-  // Identify pre-segment output slots produced by frozenConstantSlot() ops
-  // (e.g. permuted FP16 model weights like Qwen3.5's lm_head & 90 weight permutes).
-  // Their buffers never change while sealed as frozen constants, so OpenVINO can
-  // reuse cached FP16->FP32 promoted tensors across decode tokens instead of
-  // reconverting ~2 GB/token.
+  // Lazy pre-segment frozen constant output table: populated only if an island
+  // input actually enters the promoted/staged/wide-storage branch (e.g. FP16
+  // model weights). FP32 zero-copy decode avoids scanning [0..seg.def.endSlot]
+  // on every segment.
   std::vector<uint8_t> frozenPreSegOutputs;
-  if (slots != nullptr && seg.def.endSlot >= 0) {
-    for (int s = 0; s <= seg.def.endSlot; ++s) {
-      if (!slots[s].frozenConstantSlot()) continue;
-      for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
-        const int outIdx = slots[s].wiring.outputSlotIndices[o];
-        if (outIdx >= 0) {
-          if (static_cast<size_t>(outIdx) >= frozenPreSegOutputs.size()) {
-            frozenPreSegOutputs.resize(static_cast<size_t>(outIdx) + 1, 0);
+  bool frozenPreSegBuilt = false;
+  auto isFrozenPreSegOutput = [&](int srcIdx) -> bool {
+    if (srcIdx < 0) return false;
+    if (!frozenPreSegBuilt) {
+      frozenPreSegBuilt = true;
+      if (slots != nullptr && seg.def.endSlot >= 0) {
+        frozenPreSegOutputs.reserve(static_cast<size_t>(seg.def.endSlot) + 1);
+        for (int s = 0; s <= seg.def.endSlot; ++s) {
+          if (!slots[s].frozenConstantSlot()) continue;
+          for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+            const int outIdx = slots[s].wiring.outputSlotIndices[o];
+            if (outIdx >= 0) {
+              if (static_cast<size_t>(outIdx) >= frozenPreSegOutputs.size()) {
+                frozenPreSegOutputs.resize(static_cast<size_t>(outIdx) + 1, 0);
+              }
+              frozenPreSegOutputs[static_cast<size_t>(outIdx)] = 1;
+            }
           }
-          frozenPreSegOutputs[static_cast<size_t>(outIdx)] = 1;
         }
       }
     }
-  }
+    return static_cast<size_t>(srcIdx) < frozenPreSegOutputs.size() &&
+           frozenPreSegOutputs[static_cast<size_t>(srcIdx)] != 0;
+  };
 
   const bool profileTiming = DSP_DIAG_ENABLED(TIMING) && seg.exec.executionCount == 4 &&
                              !compiled.executionSchedule.empty();
   double profTotalInferMs = 0.0;
   double profTotalIslandMs = 0.0;
   double profTotalNativeMs = 0.0;
+  double profTotalInBindMs = 0.0;
+  double profTotalOutBindMs = 0.0;
+  double profTotalPostMs = 0.0;
   int profStageHits = 0;
   int profStageMisses = 0;
   struct OvIslandTiming {
@@ -3615,8 +4183,75 @@ Status OpenVinoGraphBackend::executeSegment(
     auto ovDtype = [](DataType dt) { return mapDataType(dt); };
     std::unique_lock<std::mutex> inferLock;
     if (island.artifact) inferLock = std::unique_lock<std::mutex>(island.artifact->inferMtx);
-    auto& request = *island.request;
     auto& compiledModel = *island.compiled;
+    const std::shared_ptr<const OvArtifactPortMeta> portMeta =
+        island.artifact != nullptr
+            ? getOvArtifactPortMeta(island.artifact.get(), island.artifact->identity, compiledModel,
+                                    island.artifact->dispatches)
+            : nullptr;
+    const bool islandHasStorageView =
+        portMeta != nullptr ? portMeta->hasStorageViewOperand : (island.artifact != nullptr);
+
+    // When multiple decode-sized static islands share one topology-reused
+    // OvArtifact (e.g. 30 identical transformer layers), give each island its
+    // own InferRequest lazily on first execution. The CompiledModel's Graph
+    // stays shared; set_tensor() below immediately replaces & frees any
+    // default init_tensor() allocations so steady-state overhead is ~KB while
+    // allowing each layer to keep its zero-copy external pointers bound across
+    // decode steps without 90x per-token set_tensor() churn.
+    if (island.artifact != nullptr && island.request == island.artifact->request &&
+        island.request.use_count() > 2 && portMeta != nullptr && portMeta->allOutputsStatic &&
+        portMeta->totalStaticOutputBytes <= (4ULL * 1024ULL * 1024ULL) &&
+        island.runtimeMembers.empty()) {
+      try {
+        island.request = std::make_shared<ov::InferRequest>(compiledModel.create_infer_request());
+      } catch (const std::exception&) {
+        // Keep shared request on any unexpected allocation error.
+      }
+    }
+    auto& request = *island.request;
+    const std::shared_ptr<OvBoundRequestState> boundState =
+        (island.artifact != nullptr && portMeta != nullptr)
+            ? getOvBoundRequestState(island.request.get())
+            : nullptr;
+    const bool allowReuseBoundPorts =
+        boundState != nullptr && !segNeedsArgRefresh && !DSP_DIAG_ENABLED(VERIFY) &&
+        island.runtimeMembers.empty() && portMeta->allOutputsStatic;
+    if (boundState != nullptr) {
+      const bool identityMatches =
+          boundState->artifactIdentity == island.artifact->identity &&
+          boundState->startSlot == island.startSlot &&
+          boundState->endSlot == island.endSlot &&
+          boundState->inputs.size() == island.inputSlotMap.size() &&
+          boundState->outputs.size() == island.outputSlotMap.size();
+      if (!identityMatches || !allowReuseBoundPorts) {
+        boundState->artifactIdentity = island.artifact->identity;
+        boundState->startSlot = island.startSlot;
+        boundState->endSlot = island.endSlot;
+        boundState->inputs.assign(island.inputSlotMap.size(), OvBoundPortRecord{});
+        boundState->outputs.assign(island.outputSlotMap.size(), OvBoundPortRecord{});
+      }
+    }
+    auto setInputPort = [&](size_t idx, const ov::Tensor& t) {
+      if (portMeta != nullptr && idx < portMeta->inputPorts.size()) {
+        request.set_tensor(portMeta->inputPorts[idx], t);
+      } else {
+        request.set_input_tensor(static_cast<int>(idx), t);
+      }
+    };
+    auto setOutputPort = [&](size_t idx, const ov::Tensor& t) {
+      if (portMeta != nullptr && idx < portMeta->outputPorts.size()) {
+        request.set_tensor(portMeta->outputPorts[idx], t);
+      } else {
+        request.set_output_tensor(static_cast<int>(idx), t);
+      }
+    };
+    auto getOutputPort = [&](size_t idx) -> ov::Tensor {
+      if (portMeta != nullptr && idx < portMeta->outputPorts.size()) {
+        return request.get_tensor(portMeta->outputPorts[idx]);
+      }
+      return request.get_output_tensor(static_cast<int>(idx));
+    };
 
     // Initialize caches on first execution
     if (!island.promotionInitialized) {
@@ -3687,15 +4322,34 @@ Status OpenVinoGraphBackend::executeSegment(
     // called -- for both first execution and replay, since OpenVINO has no
     // capture/replay lane of its own that could skip that call. A
     // backend-local re-check here would only duplicate it.
-    // Set input tensors (zero-copy from NDArray host buffers)
-    for (size_t i = 0; i < island.inputSlotMap.size(); i++) {
+    // Set input tensors (zero-copy from NDArray host buffers).
+    // Record bound input byte spans on the stack so the output overlap scan
+    // avoids O(numOutputs * numInputs) request.get_input_tensor() plugin calls.
+    struct BoundInputSpan {
+      const uint8_t* begin = nullptr;
+      const uint8_t* end = nullptr;
+    };
+    constexpr size_t kStackInputs = 64;
+    BoundInputSpan stackBoundInputs[kStackInputs];
+    std::vector<BoundInputSpan> heapBoundInputs;
+    const size_t numIslandInputs = island.inputSlotMap.size();
+    BoundInputSpan* boundInputs = stackBoundInputs;
+    if (numIslandInputs > kStackInputs) {
+      heapBoundInputs.resize(numIslandInputs);
+      boundInputs = heapBoundInputs.data();
+    }
+    const auto tInBind0 = profileTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    for (size_t i = 0; i < numIslandInputs; i++) {
       int srcIdx = island.inputSlotMap[i];
       NDArray* arr = planSourceArray(srcIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
       if (!arr) {
         DSP_DIAG(EXECUTE, "OpenVINO: missing input array for source %d", srcIdx);
         return Status::BAD_INPUT;
       }
-      auto modelInputType = compiledModel.input(static_cast<int>(i)).get_element_type();
+      const auto modelInputType =
+          (portMeta != nullptr && i < portMeta->inputTypes.size())
+              ? portMeta->inputTypes[i]
+              : compiledModel.input(static_cast<int>(i)).get_element_type();
       if (i < island.inputIsBandBound.size() && island.inputIsBandBound[i]) {
         // The plan checked the row's runtime guard on this value before this call
         // (bandBoundGuardCandidateSlots): negative -- a whole side kept, carried
@@ -3728,7 +4382,10 @@ Status OpenVinoGraphBackend::executeSegment(
         // one scalar int32 and is negligible next to the inference itself.
         ov::Tensor freshBound(ov::element::i32, ov::Shape{});
         std::memcpy(freshBound.data(), &bound, sizeof(bound));
-        request.set_input_tensor(static_cast<int>(i), freshBound);
+        const auto* fb = static_cast<const uint8_t*>(freshBound.data());
+        boundInputs[i] = {fb, fb + freshBound.get_byte_size()};
+        if (boundState != nullptr) boundState->inputs[i].buf = nullptr;
+        setInputPort(i, freshBound);
         DSP_DIAG(EXECUTE, "OpenVINO: island [%d-%d] band bound input[%zu] source=%d raw=%lld fed=%d",
                  island.startSlot, island.endSlot, i, srcIdx, static_cast<long long>(raw), bound);
         continue;
@@ -3740,7 +4397,7 @@ Status OpenVinoGraphBackend::executeSegment(
       // the bytes bind as they are: no promotion, no numeric staging.
       // Check the view binding before calling ovDtype so view-only types such
       // as FLOAT8 / FLOAT8_E5M2 never fail mapDataType.
-      const bool viewInput = island.artifact != nullptr &&
+      const bool viewInput = islandHasStorageView && island.artifact != nullptr &&
                              ovIslandBindsStorageView(island.artifact->dispatches, arr->dataType(), modelInputType);
       const auto arrType = viewInput ? modelInputType : ovDtype(arr->dataType());
       // oneDNN has no f64/i64/u64 memory descriptor; buildIsland disguised
@@ -3768,8 +4425,11 @@ Status OpenVinoGraphBackend::executeSegment(
           auto& shape = island.cachedInputShapes[i];
           ovPhysicalShape(arr, physicalOrder, shape);
           if (bandWideStorageInput) shape.push_back(2);
-          request.set_input_tensor(static_cast<int>(i),
-              ov::Tensor(modelInputType, shape, dummyBuf));
+          ov::Tensor emptyTensor(modelInputType, shape, dummyBuf);
+          const auto* eb = static_cast<const uint8_t*>(emptyTensor.data());
+          boundInputs[i] = {eb, eb + emptyTensor.get_byte_size()};
+          if (boundState != nullptr) boundState->inputs[i].buf = nullptr;
+          setInputPort(i, emptyTensor);
           continue;
         }
         DSP_DIAG(EXECUTE, "OpenVINO: input array for source %d has NULL buffer (len=%lld)",
@@ -3788,24 +4448,38 @@ Status OpenVinoGraphBackend::executeSegment(
         auto& cached = island.cachedPromotedInputs[i];
         ov::Shape wideShape = shape;
         wideShape.push_back(2);
-        const bool isFrozenPreSegOutput =
-            srcIdx >= 0 && static_cast<size_t>(srcIdx) < frozenPreSegOutputs.size() &&
-            frozenPreSegOutputs[static_cast<size_t>(srcIdx)] != 0;
         const bool isConstantInput =
-            isFrozenPreSegOutput ||
+            isFrozenPreSegOutput(srcIdx) ||
             (i < island.inputIsImmutable.size() && island.inputIsImmutable[i]) ||
             (i < island.inputIsWeightVariable.size() && island.inputIsWeightVariable[i] &&
              isCurrentPlanImmutableWeightExternal(srcIdx));
         if (isConstantInput && cached.lastSourceBuffer == arr->buffer() &&
             cached.tensor && cached.tensor.get_shape() == wideShape) {
-          request.set_input_tensor(static_cast<int>(i), cached.tensor);
+          const auto* cb = static_cast<const uint8_t*>(cached.tensor.data());
+          const size_t cBytes = cached.tensor.get_byte_size();
+          boundInputs[i] = {cb, cb + cBytes};
+          if (boundState != nullptr && allowReuseBoundPorts &&
+              boundState->inputs[i].buf == cb &&
+              boundState->inputs[i].type == modelInputType &&
+              boundState->inputs[i].shape == wideShape) {
+            // Already bound on this InferRequest
+          } else {
+            setInputPort(i, cached.tensor);
+            if (boundState != nullptr) {
+              boundState->inputs[i] = {cb, modelInputType, wideShape, cBytes};
+            }
+          }
         } else {
           if (!cached.tensor || cached.tensor.get_shape() != wideShape) {
             cached.tensor = ov::Tensor(modelInputType, wideShape);
           }
           ovStageBandWideStorageInput(arr, physicalOrder, cached.tensor);
           cached.lastSourceBuffer = arr->buffer();
-          request.set_input_tensor(static_cast<int>(i), cached.tensor);
+          const auto* cb = static_cast<const uint8_t*>(cached.tensor.data());
+          const size_t cBytes = cached.tensor.get_byte_size();
+          boundInputs[i] = {cb, cb + cBytes};
+          if (boundState != nullptr) boundState->inputs[i].buf = nullptr;
+          setInputPort(i, cached.tensor);
         }
         continue;
       }
@@ -3823,18 +4497,28 @@ Status OpenVinoGraphBackend::executeSegment(
         // NativeDynamicShapePlan::markExternalInputVariable). Internal output
         // slots (srcIdx >= 0), placeholders, and training/mutated variables
         // re-convert on every call.
-        const bool isFrozenPreSegOutput =
-            srcIdx >= 0 && static_cast<size_t>(srcIdx) < frozenPreSegOutputs.size() &&
-            frozenPreSegOutputs[static_cast<size_t>(srcIdx)] != 0;
         const bool isConstantInput =
-            isFrozenPreSegOutput ||
+            isFrozenPreSegOutput(srcIdx) ||
             (i < island.inputIsImmutable.size() && island.inputIsImmutable[i]) ||
             (i < island.inputIsWeightVariable.size() && island.inputIsWeightVariable[i] &&
              isCurrentPlanImmutableWeightExternal(srcIdx));
         if (isConstantInput && cached.lastSourceBuffer == arr->buffer() &&
             cached.tensor && cached.tensor.get_shape() == shape) {
           if (profileTiming) ++profStageHits;
-          request.set_input_tensor(static_cast<int>(i), cached.tensor);
+          const auto* cb = static_cast<const uint8_t*>(cached.tensor.data());
+          const size_t cBytes = cached.tensor.get_byte_size();
+          boundInputs[i] = {cb, cb + cBytes};
+          if (boundState != nullptr && allowReuseBoundPorts &&
+              boundState->inputs[i].buf == cb &&
+              boundState->inputs[i].type == modelInputType &&
+              boundState->inputs[i].shape == shape) {
+            // Already bound on this InferRequest
+          } else {
+            setInputPort(i, cached.tensor);
+            if (boundState != nullptr) {
+              boundState->inputs[i] = {cb, modelInputType, shape, cBytes};
+            }
+          }
         } else {
           if (profileTiming) ++profStageMisses;
           // Allocate or reuse the promoted tensor. A dynamic parameter can
@@ -3885,14 +4569,37 @@ Status OpenVinoGraphBackend::executeSegment(
             }
           }
           cached.lastSourceBuffer = arr->buffer();
-          request.set_input_tensor(static_cast<int>(i), cached.tensor);
+          const auto* cb = static_cast<const uint8_t*>(cached.tensor.data());
+          const size_t cBytes = cached.tensor.get_byte_size();
+          boundInputs[i] = {cb, cb + cBytes};
+          if (boundState != nullptr) boundState->inputs[i].buf = nullptr;
+          setInputPort(i, cached.tensor);
         }
       } else {
         // Zero-copy over the live buffer; a storage view binds it under the
         // view's element type (same width, same bytes).
-        request.set_input_tensor(static_cast<int>(i),
-            ov::Tensor(viewInput ? modelInputType : arrType, shape, arr->buffer()));
+        const auto bindType = viewInput ? modelInputType : arrType;
+        const void* liveBuf = arr->buffer();
+        if (boundState != nullptr && allowReuseBoundPorts &&
+            boundState->inputs[i].buf == liveBuf &&
+            boundState->inputs[i].type == bindType &&
+            boundState->inputs[i].shape == shape) {
+          const auto* lb = static_cast<const uint8_t*>(liveBuf);
+          boundInputs[i] = {lb, lb + boundState->inputs[i].byteSize};
+        } else {
+          ov::Tensor liveTensor(bindType, shape, arr->buffer());
+          const auto* lb = static_cast<const uint8_t*>(liveTensor.data());
+          const size_t lBytes = liveTensor.get_byte_size();
+          boundInputs[i] = {lb, lb + lBytes};
+          setInputPort(i, liveTensor);
+          if (boundState != nullptr) {
+            boundState->inputs[i] = {liveBuf, bindType, shape, lBytes};
+          }
+        }
       }
+    }
+    if (profileTiming) {
+      profTotalInBindMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tInBind0).count();
     }
 
     // Set output tensors: zero-copy — wrap the NDArray host buffer directly in
@@ -3915,50 +4622,58 @@ Status OpenVinoGraphBackend::executeSegment(
     // trait the producer's own addTraits() set (OP_TRAIT_DYNAMIC_OUTPUT_SIZE). No
     // OvIsland-level producer map exists, so this is a direct slot-wiring scan,
     // bounded to this island's slot range, done once rather than per-loop.
-    std::vector<bool> isDynamicExtentOutput(island.outputSlotMap.size(), false);
+    const auto tOutBind0 = profileTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t numIslandOutputs = island.outputSlotMap.size();
+    constexpr size_t kStackOutputs = 32;
+    uint8_t stackIsDynamicExtent[kStackOutputs] = {};
+    int stackDynProdSlot[kStackOutputs];
+    int stackDynProdOutIdx[kStackOutputs];
+    uint8_t stackOverlapStaged[kStackOutputs] = {};
+    uint8_t stackOverlapsCaller[kStackOutputs] = {};
+    uint8_t stackProducerIsPlanView[kStackOutputs] = {};
+    const void* stackOutDataPtrs[kStackOutputs] = {};
+
+    std::vector<uint8_t> heapIsDynamicExtent;
+    std::vector<int> heapDynProdSlot;
+    std::vector<int> heapDynProdOutIdx;
+    std::vector<uint8_t> heapOverlapStaged;
+    std::vector<uint8_t> heapOverlapsCaller;
+    std::vector<uint8_t> heapProducerIsPlanView;
+    std::vector<const void*> heapOutDataPtrs;
+
+    uint8_t* isDynamicExtentOutput = stackIsDynamicExtent;
+    int* dynamicExtentProducerSlot = stackDynProdSlot;
+    int* dynamicExtentProducerOutputIndex = stackDynProdOutIdx;
+    uint8_t* overlapStagedOutput = stackOverlapStaged;
+    uint8_t* overlapsCallerOwnedInput = stackOverlapsCaller;
+    uint8_t* producerIsPlanView = stackProducerIsPlanView;
+    const void** outTensorDataPtrs = stackOutDataPtrs;
+
+    if (numIslandOutputs > kStackOutputs) {
+      heapIsDynamicExtent.assign(numIslandOutputs, 0);
+      heapDynProdSlot.assign(numIslandOutputs, -1);
+      heapDynProdOutIdx.assign(numIslandOutputs, -1);
+      heapOverlapStaged.assign(numIslandOutputs, 0);
+      heapOverlapsCaller.assign(numIslandOutputs, 0);
+      heapProducerIsPlanView.assign(numIslandOutputs, 0);
+      heapOutDataPtrs.assign(numIslandOutputs, nullptr);
+      isDynamicExtentOutput = heapIsDynamicExtent.data();
+      dynamicExtentProducerSlot = heapDynProdSlot.data();
+      dynamicExtentProducerOutputIndex = heapDynProdOutIdx.data();
+      overlapStagedOutput = heapOverlapStaged.data();
+      overlapsCallerOwnedInput = heapOverlapsCaller.data();
+      producerIsPlanView = heapProducerIsPlanView.data();
+      outTensorDataPtrs = heapOutDataPtrs.data();
+    } else {
+      for (size_t k = 0; k < numIslandOutputs; ++k) {
+        stackDynProdSlot[k] = -1;
+        stackDynProdOutIdx[k] = -1;
+      }
+    }
     const auto sharesEarlierResult = [&island](size_t output) {
       return output < island.outputSharesResultIdx.size() && island.outputSharesResultIdx[output] >= 0;
     };
-    // Parallel to isDynamicExtentOutput: the producer slot and this output's
-    // index within that producer's own output list, so the post-infer loop
-    // below can resolve the SAME kernelspec::CoordinateCompactionContract
-    // (kind + rank) the compiled dispatcher used, instead of assuming every
-    // data-dependent output is where_np's coordinate form.
-    std::vector<int> dynamicExtentProducerSlot(island.outputSlotMap.size(), -1);
-    std::vector<int> dynamicExtentProducerOutputIndex(island.outputSlotMap.size(), -1);
-    // OpenVINO assumes user input and output tensors never share memory: the
-    // plugin may place an internal edge in a Result's memory and overwrite a
-    // Parameter it has not read yet. An output whose array overlaps a bound
-    // input (an in-place slot whose source entered the island as a
-    // Parameter) is therefore staged and copied into its array after infer().
-    std::vector<bool> overlapStagedOutput(island.outputSlotMap.size(), false);
-    // A subset of the above: island.inputSlotMap[j] < 0 means input j is
-    // sourced directly from externalInputs[] (a SOURCE_CONSTANT/VARIABLE/
-    // PLACEHOLDER array the caller owns), not from outputSlots[] (another
-    // slot's own, plan-managed output within this same plan). The DSP's own
-    // in-place fusion contract (isInPlaceFused/inPlaceFusedInputIdx,
-    // NativePlanCompiler.cpp and FusionPass.cpp) already excludes
-    // externally-sourced inputs from role-matched output aliasing -- a
-    // deliberate choice, since the plan cannot know whether the caller still
-    // needs that buffer's original contents after this call. An output
-    // landing on that exact memory is therefore never a sanctioned in-place
-    // slot; silently copying the result there (as plain staging below does
-    // for a legitimate internal-slot overlap) would overwrite memory outside
-    // this plan's ownership. Tracked separately so the copy-back loop can
-    // refuse that specific case instead of performing it.
-    std::vector<bool> overlapsCallerOwnedInput(island.outputSlotMap.size(), false);
-    // The producer slot is a plan view producer (reshape / expand_dims /
-    // permute over its input): the plan re-mints that slot's output as a view
-    // over this call's input before the segment runs, so the array already
-    // holds the result in the input's own storage -- the zero-compute node
-    // every other backend skips (slotRecordsDeviceWork). An identity is the
-    // same statement: the plan publishes its input wrapper as its output
-    // (NativeSlot::aliasesInput), so that array is the caller's by the plan's
-    // own doing and already holds the value. Measured on a lone identity of a
-    // placeholder under AUTO: "OpenVINO output aliases an externally-sourced
-    // input's buffer ... refusing to overwrite caller-owned memory".
-    std::vector<bool> producerIsPlanView(island.outputSlotMap.size(), false);
-    for (size_t i = 0; i < island.outputSlotMap.size(); i++) {
+    for (size_t i = 0; i < numIslandOutputs; i++) {
       const int outIdx = island.outputSlotMap[i];
       int producerSlot = -1;
       int producerOutputIndex = -1;
@@ -3994,16 +4709,18 @@ Status OpenVinoGraphBackend::executeSegment(
                       growReason);
         }
       }
-      isDynamicExtentOutput[i] = producerDataDependent && !producerHostShaped;
-      producerIsPlanView[i] = producerSlot >= 0 && (slots[producerSlot].slotPhase.isViewProducer ||
-                                                    slots[producerSlot].isIdentityOp());
+      isDynamicExtentOutput[i] = (producerDataDependent && !producerHostShaped) ? 1 : 0;
+      producerIsPlanView[i] = (producerSlot >= 0 && (slots[producerSlot].slotPhase.isViewProducer ||
+                                                     slots[producerSlot].isIdentityOp()))
+                                  ? 1
+                                  : 0;
       if (isDynamicExtentOutput[i]) {
         dynamicExtentProducerSlot[i] = producerSlot;
         dynamicExtentProducerOutputIndex[i] = producerOutputIndex;
       }
     }
 
-    for (size_t i = 0; i < island.outputSlotMap.size(); i++) {
+    for (size_t i = 0; i < numIslandOutputs; i++) {
       int outIdx = island.outputSlotMap[i];
       if (outIdx < 0 || outIdx >= totalOutputSlots || !outputSlots[outIdx]) {
         DSP_DIAG(EXECUTE, "OpenVINO: missing output slot %d", outIdx);
@@ -4025,13 +4742,16 @@ Status OpenVinoGraphBackend::executeSegment(
                     std::to_string(outIdx));
       }
 
-      auto modelOutType = compiledModel.output(static_cast<int>(i)).get_element_type();
+      const auto modelOutType =
+          (portMeta != nullptr && i < portMeta->outputTypes.size())
+              ? portMeta->outputTypes[i]
+              : compiledModel.output(static_cast<int>(i)).get_element_type();
       // A storage-view operand wrote this Result as its same-width signed
       // integer; the array keeps its own dtype and its buffer is bound under
       // the view's element type (ovIslandBindsStorageView). Never converted.
       // Check the view binding before calling ovDtype so view-only types such
       // as FLOAT8 / FLOAT8_E5M2 never fail mapDataType.
-      const bool viewOutput = island.artifact != nullptr &&
+      const bool viewOutput = islandHasStorageView && island.artifact != nullptr &&
                               ovIslandBindsStorageView(island.artifact->dispatches, arr->dataType(), modelOutType);
       const auto arrType = viewOutput ? modelOutType : ovDtype(arr->dataType());
       // oneDNN has no f64/i64/u64 memory descriptor; this Result stayed the
@@ -4060,6 +4780,7 @@ Status OpenVinoGraphBackend::executeSegment(
         // extent; the post-inference loop below reports that shape back through
         // dynamicOutputResizer_ and copies the data into the (possibly newly
         // resized) NDArray.
+        if (boundState != nullptr) boundState->outputs[i].buf = nullptr;
         continue;
       }
 
@@ -4067,7 +4788,9 @@ Status OpenVinoGraphBackend::executeSegment(
       const bool stagedLayout = !ovMatchesPhysicalOrder(arr, physicalOrder);
 
       auto& shape = island.cachedOutputShapes[i];
-      auto modelOutputShape = compiledModel.output(static_cast<int>(i)).get_partial_shape();
+      const bool hasCachedStaticShape =
+          portMeta != nullptr && i < portMeta->outputShapeIsStatic.size() &&
+          portMeta->outputShapeIsStatic[i] != 0;
       if (bandWideStorageOutput) {
         // The model shape here already carries the trailing lane-pair
         // extent (2x the array's true element count); the generic
@@ -4076,54 +4799,59 @@ Status OpenVinoGraphBackend::executeSegment(
         // physical shape instead.
         ovPhysicalShape(arr, physicalOrder, shape);
         shape.push_back(2);
-      } else {
-      // An empty output has no DataBuffer: a null host buffer is legal for it
-      // (outputIsEmpty above), and the post-inference loop skips it for the same
-      // reason. Its shape is the array's own zero-extent physical shape, and no
-      // buffer capacity exists to check it against. A position-program row whose
-      // output is empty binds a typed empty Result (OpenVinoKernelExprLane.cpp
-      // bindEmptyOutputs), so an empty output does reach this point.
-      if (modelOutputShape.is_static() && !outputIsEmpty) {
-        auto modelShape = modelOutputShape.get_shape();
-        // Compute total elements the model shape requires
-        size_t modelElements = 1;
-        for (auto d : modelShape) modelElements *= d;
-        size_t arrElements = static_cast<size_t>(arr->lengthOf());
-        // Also check against actual buffer capacity for views
-        size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
-        size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
-        size_t arrOffset = static_cast<size_t>(arr->offset());
-        size_t bufCapacityElements = elemSize > 0 ? (bufBytes / elemSize) - arrOffset : 0;
+      } else if (hasCachedStaticShape && !outputIsEmpty) {
+        const size_t modelElements = portMeta->outputStaticElements[i];
+        const size_t arrElements = static_cast<size_t>(arr->lengthOf());
+        const size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
+        const size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
+        const size_t arrOffset = static_cast<size_t>(arr->offset());
+        const size_t bufCapacityElements = elemSize > 0 ? (bufBytes / elemSize) - arrOffset : 0;
         if (modelElements <= arrElements && modelElements <= bufCapacityElements) {
-          shape = modelShape;
+          shape = portMeta->outputStaticShapes[i];
         } else {
-          // Model shape exceeds buffer — use NDArray shape to prevent overrun
           DSP_DIAG(EXECUTE, "OpenVINO: output slot %d model shape exceeds buffer "
                    "(modelElems=%zu arrElems=%zu bufCapElems=%zu) — using NDArray shape",
                    outIdx, modelElements, arrElements, bufCapacityElements);
           ovPhysicalShape(arr, physicalOrder, shape);
         }
-      } else {
+      } else if (portMeta != nullptr && i < portMeta->outputShapeIsStatic.size()) {
         ovPhysicalShape(arr, physicalOrder, shape);
-      }
+      } else {
+        auto modelOutputShape = compiledModel.output(static_cast<int>(i)).get_partial_shape();
+        if (modelOutputShape.is_static() && !outputIsEmpty) {
+          auto modelShape = modelOutputShape.get_shape();
+          size_t modelElements = 1;
+          for (auto d : modelShape) modelElements *= d;
+          size_t arrElements = static_cast<size_t>(arr->lengthOf());
+          size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
+          size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
+          size_t arrOffset = static_cast<size_t>(arr->offset());
+          size_t bufCapacityElements = elemSize > 0 ? (bufBytes / elemSize) - arrOffset : 0;
+          if (modelElements <= arrElements && modelElements <= bufCapacityElements) {
+            shape = modelShape;
+          } else {
+            DSP_DIAG(EXECUTE, "OpenVINO: output slot %d model shape exceeds buffer "
+                     "(modelElems=%zu arrElems=%zu bufCapElems=%zu) — using NDArray shape",
+                     outIdx, modelElements, arrElements, bufCapacityElements);
+            ovPhysicalShape(arr, physicalOrder, shape);
+          }
+        } else {
+          ovPhysicalShape(arr, physicalOrder, shape);
+        }
       }
 
       if (!stagedLayout && !bandWideStorageOutput && arr->buffer() != nullptr && !outputIsEmpty) {
         const auto* outBegin = static_cast<const uint8_t*>(arr->buffer());
         const auto* outEnd = outBegin + static_cast<size_t>(arr->lengthOf()) * DataTypeUtils::sizeOf(arr->dataType());
-        // Scan every bound input (no early exit): a later input in this loop
-        // may be the one sourced externally even once an earlier, plan-internal
-        // input has already set overlapStagedOutput[i], and both bits matter
-        // below -- overlapStagedOutput[i] decides whether to stage at all,
-        // overlapsCallerOwnedInput[i] decides whether the eventual copy-back
-        // is a sanctioned internal reuse or a caller-memory violation.
-        for (size_t j = 0; j < island.inputSlotMap.size(); j++) {
-          const auto bound = request.get_input_tensor(static_cast<int>(j));
-          const auto* inBegin = static_cast<const uint8_t*>(bound.data());
-          const bool overlaps = outBegin < inBegin + bound.get_byte_size() && inBegin < outEnd;
+        // Scan every bound input (no early exit) using the byte spans recorded
+        // during input binding — avoids O(numOutputs * numInputs)
+        // request.get_input_tensor() plugin calls.
+        for (size_t j = 0; j < numIslandInputs; j++) {
+          const auto& span = boundInputs[j];
+          const bool overlaps = outBegin < span.end && span.begin < outEnd;
           if (!overlaps) continue;
-          overlapStagedOutput[i] = true;
-          if (island.inputSlotMap[j] < 0) overlapsCallerOwnedInput[i] = true;
+          overlapStagedOutput[i] = 1;
+          if (island.inputSlotMap[j] < 0) overlapsCallerOwnedInput[i] = 1;
         }
       }
 
@@ -4134,11 +4862,17 @@ Status OpenVinoGraphBackend::executeSegment(
       // stale bytes) and the caller's input buffer was overwritten before the
       // copy-out finished. The copy-out serves this output from the bound input
       // array, so the plugin is never given a tensor for this port.
-      if (i < island.outputAliasesInputIdx.size() && island.outputAliasesInputIdx[i] >= 0) continue;
+      if (i < island.outputAliasesInputIdx.size() && island.outputAliasesInputIdx[i] >= 0) {
+        if (boundState != nullptr) boundState->outputs[i].buf = nullptr;
+        continue;
+      }
       // A second Result on an already-bound edge (ovSharedEdgeOutputs): the
       // plugin honours one user tensor per edge, so this port gets none and
       // the copy-out fills it from the first Result's tensor.
-      if (sharesEarlierResult(i)) continue;
+      if (sharesEarlierResult(i)) {
+        if (boundState != nullptr) boundState->outputs[i].buf = nullptr;
+        continue;
+      }
 
       try {
         if (stagedLayout || bandWideStorageOutput || overlapStagedOutput[i] || roundedAnchor) {
@@ -4147,7 +4881,8 @@ Status OpenVinoGraphBackend::executeSegment(
               staged.get_shape() != shape) {
             staged = ov::Tensor(modelOutType, shape);
           }
-          request.set_output_tensor(static_cast<int>(i), staged);
+          if (boundState != nullptr) boundState->outputs[i].buf = nullptr;
+          setOutputPort(i, staged);
         } else {
           void* outBuf = arr->buffer();
           if (outBuf == nullptr && outputIsEmpty) {
@@ -4158,19 +4893,39 @@ Status OpenVinoGraphBackend::executeSegment(
             static int8_t dummyOutBuf[8] = {0};
             outBuf = dummyOutBuf;
           }
-          request.set_output_tensor(static_cast<int>(i),
-              ov::Tensor(viewOutput ? modelOutType : arrType, shape, outBuf));
+          const auto bindOutType = viewOutput ? modelOutType : arrType;
+          if (!outputIsEmpty && boundState != nullptr && allowReuseBoundPorts &&
+              boundState->outputs[i].buf == outBuf &&
+              boundState->outputs[i].type == bindOutType &&
+              boundState->outputs[i].shape == shape) {
+            // Already bound zero-copy on this InferRequest
+          } else {
+            ov::Tensor outTensor(bindOutType, shape, outBuf);
+            setOutputPort(i, outTensor);
+            if (boundState != nullptr) {
+              if (!outputIsEmpty) {
+                boundState->outputs[i] = {outBuf, bindOutType, shape, outTensor.get_byte_size()};
+              } else {
+                boundState->outputs[i].buf = nullptr;
+              }
+            }
+          }
         }
       } catch (const std::exception& e) {
+        if (boundState != nullptr) boundState->outputs[i].buf = nullptr;
+        const std::string shapeText = compiledModel.output(static_cast<int>(i)).get_partial_shape().to_string();
         DSP_DIAG(EXECUTE, "OpenVINO: set_output_tensor[%zu] FAILED for slot %d: %s "
                  "(modelShape=%s arrLen=%lld)",
                  i, outIdx, e.what(),
-                 modelOutputShape.to_string().c_str(),
+                 shapeText.c_str(),
                  (long long)arr->lengthOf());
         return fail("OpenVINO set_output_tensor failed for output " +
                     std::to_string(i) + ", slot=" +
                     std::to_string(outIdx) + ": " + e.what());
       }
+    }
+    if (profileTiming) {
+      profTotalOutBindMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tOutBind0).count();
     }
 
     // RUNTIME_STATE operands: this call's central runtimeStateBytes, staged
@@ -4327,11 +5082,13 @@ Status OpenVinoGraphBackend::executeSegment(
     // from the PartialShape used at set_output_tensor time. Validate that the actual
     // shape reported by each output tensor after infer() fits within the bound NDArray
     // buffer. This catches overruns BEFORE corrupted data can propagate.
-    for (size_t i = 0; i < island.outputSlotMap.size(); i++) {
-      auto outTensor = request.get_output_tensor(static_cast<int>(i));
-      auto actualShape = outTensor.get_shape();
+    const auto tPost0 = profileTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    for (size_t i = 0; i < numIslandOutputs; i++) {
+      auto outTensor = getOutputPort(i);
+      const auto& actualShape = outTensor.get_shape();
       size_t actualElements = 1;
       for (auto d : actualShape) actualElements *= d;
+      outTensorDataPtrs[i] = (!isDynamicExtentOutput[i] && actualElements > 0) ? outTensor.data() : nullptr;
       int outIdx = island.outputSlotMap[i];
       NDArray* arr = outputSlots[outIdx];
 
@@ -4532,7 +5289,15 @@ Status OpenVinoGraphBackend::executeSegment(
           // unchanged, never through assign()'s numeric conversion.
           ovCopyStorageBits(source, arr);
         } else if (source != arr) {
-          if (source->isSameShape(arr)) {
+          if (source->dataType() == arr->dataType() && source->buffer() != nullptr && arr->buffer() != nullptr &&
+              !source->isEmpty() && shape::isDenseRowMajor(source->shapeInfo()) &&
+              shape::isDenseRowMajor(arr->shapeInfo())) {
+            const size_t copyBytes = static_cast<size_t>(arr->lengthOf()) * DataTypeUtils::sizeOf(arr->dataType());
+            if (copyBytes > 0 && source->buffer() != arr->buffer()) {
+              std::memmove(arr->buffer(), source->buffer(), copyBytes);
+            }
+            arr->tickWriteHost();
+          } else if (source->isSameShape(arr)) {
             arr->assign(source);
           } else {
             std::vector<LongType>* owned = arr->getShapeAsVector();
@@ -4581,20 +5346,20 @@ Status OpenVinoGraphBackend::executeSegment(
         ovUnstageOutput(outTensor, arr->dataType(), arr, island.outputPhysicalOrder[i]);
       } else if (!arr->isEmpty() && arr->lengthOf() != 0 && arr->buffer() != nullptr) {
         // Zero-copy: set_output_tensor(arr->buffer()) above bound this output
-        // to the caller's array. The plugin gives a Result other storage only
-        // when the compiled runtime model makes it a pass-through of an input,
-        // which ovPassThroughOutputInputs classified at build time and the
-        // branch above already served from the bound input. Other storage
-        // here means that classification missed a plugin decision, so the
-        // array never received this call's value: fail closed.
-        auto outTensor = request.get_output_tensor(static_cast<int>(i));
-        if (outTensor.data() != arr->buffer()) {
-          DSP_DIAG(EXECUTE, "OpenVINO: island [%d-%d] output[%zu] slot %d: the plugin gave the Result other "
-                   "storage than the bound array, and the compiled model classified it as no pass-through",
-                   island.startSlot, island.endSlot, i, island.outputSlotMap[i]);
-          return fail("OpenVINO output " + std::to_string(i) + " (slot " + std::to_string(island.outputSlotMap[i]) +
-                      ") was not written through its zero-copy binding, and the compiled model classified it as no "
-                      "pass-through");
+        // to the caller's array. Reuse outTensorDataPtrs[i] captured during
+        // post-inference validation to avoid a duplicate request.get_output_tensor() call.
+        if (outTensorDataPtrs[i] != arr->buffer()) {
+          if (i < island.outputAliasesInputIdx.size() && island.outputAliasesInputIdx[i] == -2) {
+            auto outTensor = request.get_output_tensor(static_cast<int>(i));
+            ovUnstageOutput(outTensor, arr->dataType(), arr, island.outputPhysicalOrder[i]);
+          } else {
+            DSP_DIAG(EXECUTE, "OpenVINO: island [%d-%d] output[%zu] slot %d: the plugin gave the Result other "
+                     "storage than the bound array, and the compiled model classified it as no pass-through",
+                     island.startSlot, island.endSlot, i, island.outputSlotMap[i]);
+            return fail("OpenVINO output " + std::to_string(i) + " (slot " + std::to_string(island.outputSlotMap[i]) +
+                        ") was not written through its zero-copy binding, and the compiled model classified it as no "
+                        "pass-through");
+          }
         }
       }
     }
@@ -4602,7 +5367,7 @@ Status OpenVinoGraphBackend::executeSegment(
     if (DSP_DIAG_ENABLED(VERIFY)) logCallerInputHashes("after the outputs are copied out", callerInputsAtEntry);
 
     // Mark output arrays as host-authoritative
-    for (size_t i = 0; i < island.outputSlotMap.size(); i++) {
+    for (size_t i = 0; i < numIslandOutputs; i++) {
       int outIdx = island.outputSlotMap[i];
       if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots[outIdx]) {
         outputSlots[outIdx]->tickWriteHost();
@@ -4610,6 +5375,9 @@ Status OpenVinoGraphBackend::executeSegment(
     }
     runtimeStaging.commit();
     if (island.artifact) island.artifact->publish(kernelspec::CentralLaneEvidenceStage::EXECUTED);
+    if (profileTiming) {
+      profTotalPostMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPost0).count();
+    }
     return Status::OK;
   };
 
@@ -4658,14 +5426,14 @@ Status OpenVinoGraphBackend::executeSegment(
 
     if (profileTiming) {
       const double totalMs = profTotalIslandMs + profTotalNativeMs;
-      if (totalMs >= 0.5 || compiled.executionSchedule.size() >= 10) {
+      if (totalMs >= 0.5 || seg.def.startSlot <= 46 || compiled.executionSchedule.size() >= 10) {
         const double stageMs = profTotalIslandMs - profTotalInferMs;
         DSP_DIAG(TIMING,
                  "ov_seg_profile SUMMARY seg=[%d-%d] islands=%zu nativeRanges=%zu total_ms=%.3f infer_ms=%.3f "
-                 "stage_ms=%.3f native_ms=%.3f stageHits=%d stageMisses=%d frozenPreSeg=%zu",
+                 "stage_ms=%.3f (in_ms=%.3f out_ms=%.3f post_ms=%.3f) native_ms=%.3f stageHits=%d stageMisses=%d frozenPreSeg=%zu",
                  seg.def.startSlot, seg.def.endSlot, compiled.ovIslands.size(), compiled.nativeRanges.size(),
-                 totalMs, profTotalInferMs, stageMs, profTotalNativeMs, profStageHits, profStageMisses,
-                 frozenPreSegOutputs.size());
+                 totalMs, profTotalInferMs, stageMs, profTotalInBindMs, profTotalOutBindMs, profTotalPostMs,
+                 profTotalNativeMs, profStageHits, profStageMisses, frozenPreSegOutputs.size());
         std::sort(profIslands.begin(), profIslands.end(),
                   [](const OvIslandTiming& a, const OvIslandTiming& b) { return a.totalMs > b.totalMs; });
         const size_t topN = std::min<size_t>(profIslands.size(), 10);
@@ -4679,6 +5447,9 @@ Status OpenVinoGraphBackend::executeSegment(
       }
     }
 
+    if (segNeedsArgRefresh) {
+      seg.exec.markArgsCurrent();
+    }
     return Status::OK;
 
   } catch (const std::exception& e) {
@@ -4700,6 +5471,7 @@ void OpenVinoGraphBackend::invalidateCache() {
     std::lock_guard<std::mutex> lock(modelCacheMtx_);
     modelCache_.clear();
   }
+  clearOvPortMetaCache();
 }
 
 // ─── getLastCompilationAudit ────────────────────────────────────────────────

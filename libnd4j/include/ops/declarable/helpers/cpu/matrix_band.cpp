@@ -23,10 +23,76 @@
 #include <execution/Threads.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/matrix_band.h>
+#include <system/Environment.h>
+
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_matrix_band_part)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool matrixBandDenseC_(const sd::LongType* shapeInfo) {
+  return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(shapeInfo)) &&
+         (shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c');
+}
+
+template <typename Fn>
+void matrixBandRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalBytes <= 65536) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap),
+         std::max<LongType>(2, static_cast<LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap),
+         std::max<LongType>(2, static_cast<LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+
+}  // namespace
 
 // Every element is read and written through its own operand's strides, so
 // views, F-order and in-place (input == output) all take the same path. The
@@ -44,13 +110,43 @@ static void matrixBandPart_(NDArray* input, NDArray* output, LongType lowerBand,
 
   const int rank = input->rankOf();
   const auto shape = input->shapeOf();
+  const LongType columns = shape[rank - 1];
+  const size_t totalBytes = static_cast<size_t>(length) * sizeof(T) * 2;
+
+  // Dense C-order fast path: zero-fill outside band and memcpy kept band span per row.
+  if (rank >= 2 && matrixBandDenseC_(input->shapeInfo()) && matrixBandDenseC_(output->shapeInfo())) {
+    const LongType rows = shape[rank - 2];
+    const LongType numRows = length / columns;
+    const bool inPlace = (x == z);
+    const T zero = static_cast<T>(0);
+
+    matrixBandRunSpinOrParallel_(numRows, totalBytes, [=](LongType start, LongType stop) {
+      for (LongType rIdx = start; rIdx < stop; ++rIdx) {
+        const LongType row = rIdx % rows;
+        LongType cStart = lowerBand >= 0 ? std::max<LongType>(0, row - lowerBand) : 0;
+        LongType cEnd = upperBand >= 0 ? std::min<LongType>(columns, row + upperBand + 1) : columns;
+        if (cStart > columns) cStart = columns;
+        if (cEnd < 0) cEnd = 0;
+        if (cStart > cEnd) cStart = cEnd;
+
+        T* zRow = z + rIdx * columns;
+        if (cStart > 0) std::fill_n(zRow, cStart, zero);
+        if (!inPlace && cEnd > cStart) {
+          const T* xRow = x + rIdx * columns;
+          std::memcpy(zRow + cStart, xRow + cStart, static_cast<size_t>(cEnd - cStart) * sizeof(T));
+        }
+        if (cEnd < columns) std::fill_n(zRow + cEnd, columns - cEnd, zero);
+      }
+    });
+    return;
+  }
+
   const auto xStrides = input->stridesOf();
   const auto zStrides = output->stridesOf();
-  const LongType columns = shape[rank - 1];
   const LongType xColumnStride = xStrides[rank - 1];
   const LongType zColumnStride = zStrides[rank - 1];
 
-  auto func = PRAGMA_THREADS_FOR {
+  matrixBandRunSpinOrParallel_(length, totalBytes, [=](LongType start, LongType stop) {
     LongType coords[SD_MAX_RANK] = {};
     LongType linear = start;
     while (linear < stop) {
@@ -72,9 +168,7 @@ static void matrixBandPart_(NDArray* input, NDArray* output, LongType lowerBand,
       }
       linear += lastColumn - firstColumn;
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void matrixBandPart(LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand,

@@ -31,6 +31,59 @@
 #include <cstring>
 
 #include <legacy/NativeOpExecutioner.h>
+#include <system/Environment.h>
+
+#include <algorithm>
+
+namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace {
+
+template <typename Fn>
+static void stackRunSpinOrParallel_(sd::LongType numTasksWork, size_t totalBytes, Fn&& fn) {
+  if (numTasksWork <= 1 || totalBytes <= 65536) {
+    if (numTasksWork > 0) fn(0, numTasksWork);
+    return;
+  }
+  const sd::LongType envMax =
+      std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  struct SpinCtx {
+    Fn* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int workers = static_cast<int>(std::min<sd::LongType>({numTasksWork, physMax, 8, std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, numTasksWork, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int workers = static_cast<int>(std::min<sd::LongType>({numTasksWork, physMax, std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, numTasksWork, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(func, 0, numTasksWork, 1, std::min<sd::LongType>(numTasksWork, physMax));
+}
+
+}  // namespace
 
 // Helper to check if array has contiguous (packed) memory layout
 static bool isContiguousLayout(const sd::LongType* shapeInfo) {
@@ -138,7 +191,7 @@ static void stack_(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
     const int zRank = output.rankOf();
     const LongType* zShape = shape::shapeOf(output.shapeInfo());
     const LongType* zStride = shape::stride(output.shapeInfo());
-    auto func = PRAGMA_THREADS_FOR {
+    stackRunSpinOrParallel_(numOfSubArrs, static_cast<size_t>(numOfSubArrs) * sizeof(T), [&](LongType start, LongType stop) {
       LongType zCoords[SD_MAX_RANK];
       LongType zOffset;
       for (auto i = start; i < stop; i++) {
@@ -154,9 +207,116 @@ static void stack_(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
             nullptr /*input specialBuffer*/, nullptr /*input special*/, outBuff + zOffset, elementShapes[i],
             nullptr /*output specialBuffer*/, nullptr /*output special*/, nullptr, false /*allowParallelism*/);
       }
-    };
-    samediff::Threads::parallel_for(func, 0, numOfSubArrs);
+    });
   } else if (!output.isEmpty()) {
+    // Fast path: all inputs and output are dense C-order with matching dtype.
+    // Handles every stack axis (including dim == rank - 1 such as RoPE pair stacking) without
+    // ConstantTadHelper lookup, heap allocation, or per-element execTransformAny Assign.
+    const int outRank = output.rankOf();
+    auto isDenseC = [](const sd::LongType* si) -> bool {
+      return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(si)) &&
+             (shape::rank(si) <= 1 || shape::order(si) == 'c');
+    };
+    if (dim >= 0 && dim < outRank && isDenseC(storageOut.shapeInfo()) && output.sizeAt(dim) == numOfSubArrs) {
+      const sd::LongType* outShape = shape::shapeOf(output.shapeInfo());
+      sd::LongType outer = 1;
+      for (int d = 0; d < dim; ++d) outer *= outShape[d];
+      sd::LongType inner = 1;
+      for (int d = dim + 1; d < outRank; ++d) inner *= outShape[d];
+      const sd::LongType expectedInLen = outer * inner;
+
+      bool allDenseC = true;
+      for (int i = 0; i < numOfSubArrs; ++i) {
+        if (inArrs[i]->isEmpty() || inArrs[i]->dataType() != outputType || storageIn[i] == nullptr ||
+            storageIn[i]->buffer() == storageOut.buffer() || storageIn[i]->lengthOf() != expectedInLen ||
+            !isDenseC(storageIn[i]->shapeInfo())) {
+          allDenseC = false;
+          break;
+        }
+      }
+
+      if (allDenseC) {
+        const T* stackPtrs[32];
+        std::vector<const T*> heapPtrs;
+        const T** inPtrs = stackPtrs;
+        if (numOfSubArrs > 32) {
+          heapPtrs.resize(static_cast<size_t>(numOfSubArrs));
+          inPtrs = heapPtrs.data();
+        }
+        for (int i = 0; i < numOfSubArrs; ++i) inPtrs[i] = storageIn[i]->bufferAsT<T>();
+
+        T* outPtr = storageOut.bufferAsT<T>();
+        const size_t totalBytes = static_cast<size_t>(output.lengthOf()) * sizeof(T);
+
+        if (outer == 1) {
+          const size_t sliceBytes = static_cast<size_t>(inner) * sizeof(T);
+          stackRunSpinOrParallel_(numOfSubArrs, totalBytes, [&](LongType start, LongType stop) {
+            for (LongType i = start; i < stop; ++i) {
+              std::memcpy(outPtr + i * inner, inPtrs[i], sliceBytes);
+            }
+          });
+          return;
+        }
+        if (inner == 1) {
+          if (numOfSubArrs == 2) {
+            const T* p0 = inPtrs[0];
+            const T* p1 = inPtrs[1];
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                outPtr[2 * o] = p0[o];
+                outPtr[2 * o + 1] = p1[o];
+              }
+            });
+          } else if (numOfSubArrs == 3) {
+            const T* p0 = inPtrs[0];
+            const T* p1 = inPtrs[1];
+            const T* p2 = inPtrs[2];
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                outPtr[3 * o] = p0[o];
+                outPtr[3 * o + 1] = p1[o];
+                outPtr[3 * o + 2] = p2[o];
+              }
+            });
+          } else if (numOfSubArrs == 4) {
+            const T* p0 = inPtrs[0];
+            const T* p1 = inPtrs[1];
+            const T* p2 = inPtrs[2];
+            const T* p3 = inPtrs[3];
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                outPtr[4 * o] = p0[o];
+                outPtr[4 * o + 1] = p1[o];
+                outPtr[4 * o + 2] = p2[o];
+                outPtr[4 * o + 3] = p3[o];
+              }
+            });
+          } else {
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                T* dst = outPtr + o * numOfSubArrs;
+                for (int i = 0; i < numOfSubArrs; ++i) dst[i] = inPtrs[i][o];
+              }
+            });
+          }
+          return;
+        }
+
+        const size_t chunkBytes = static_cast<size_t>(inner) * sizeof(T);
+        const sd::LongType rowStride = static_cast<sd::LongType>(numOfSubArrs) * inner;
+        stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+          for (LongType o = start; o < stop; ++o) {
+            T* dstBase = outPtr + o * rowStride;
+            const sd::LongType srcOff = o * inner;
+            for (int i = 0; i < numOfSubArrs; ++i) {
+              std::memcpy(dstBase + i * inner, inPtrs[i] + srcOff, chunkBytes);
+            }
+          }
+        });
+        return;
+      }
+    }
+
     std::vector<sd::LongType> dimVec = {dim};
     auto vec = ShapeUtils::evalDimsToExclude(output.rankOf(), 1, dimVec.data());
     auto zTadPack = ConstantTadHelper::getInstance().tadForDimensions(output.shapeInfo(), vec);
@@ -178,7 +338,7 @@ static void stack_(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
     // TransformAny Assign over the storage TAD, which maps logical coordinates through each side's own strides. A
     // converting input is always that Assign, into the output-dtype TAD. Decided per input: inputs may differ in
     // layout and dtype.
-    auto func = PRAGMA_THREADS_FOR {
+    stackRunSpinOrParallel_(numOfSubArrs, static_cast<size_t>(numOfSubArrs) * bytesToCopy, [&](LongType start, LongType stop) {
       for (auto i = start; i < stop; i++) {
         void* zBuff = outBuffer + tadOffsets[i] * sizeof(T);
         if (inArrs[i]->dataType() != outputType) {
@@ -198,8 +358,7 @@ static void stack_(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
             nullptr /*input specialBuffer*/, nullptr /*input special*/, zBuff, storageTadShapeInfo,
             nullptr /*output specialBuffer*/, nullptr /*output special*/, nullptr, false /*allowParallelism*/);
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, numOfSubArrs);
+    });
   }
 }
 
@@ -244,14 +403,137 @@ BUILD_SINGLE_TEMPLATE( void stack_,
 template <typename T>
 static void unstack_(LaunchContext* context, NDArray& input, const std::vector<NDArray*>& outArrs, const int dim) {
   const int numOfSubArrs = outArrs.size();
+  if (numOfSubArrs == 0 || input.isEmpty()) return;
+
+  auto isDenseC = [](const sd::LongType* si) -> bool {
+    return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(si)) &&
+           (shape::rank(si) <= 1 || shape::order(si) == 'c');
+  };
 
   if (outArrs[0]->rankOf() == 0) {
-    auto func = PRAGMA_THREADS_FOR {
+    if (isDenseC(input.shapeInfo())) {
+      const T* inBuff = input.bufferAsT<T>();
+      bool allSameType = true;
+      for (int i = 0; i < numOfSubArrs; ++i) {
+        if (outArrs[i]->dataType() != input.dataType()) {
+          allSameType = false;
+          break;
+        }
+      }
+      if (allSameType) {
+        stackRunSpinOrParallel_(numOfSubArrs, static_cast<size_t>(numOfSubArrs) * sizeof(T), [&](LongType start, LongType stop) {
+          for (LongType i = start; i < stop; ++i) outArrs[i]->bufferAsT<T>()[0] = inBuff[i];
+        });
+        return;
+      }
+    }
+    stackRunSpinOrParallel_(numOfSubArrs, static_cast<size_t>(numOfSubArrs) * sizeof(T), [&](LongType start, LongType stop) {
       for (auto i = start; i < stop; i++) outArrs[i]->p<T>(0, input.t<T>(i));
-    };
-
-    samediff::Threads::parallel_for(func, 0, numOfSubArrs);
+    });
   } else {
+    // Fast path: input and all outputs are dense C-order with matching dtype.
+    const int inRank = input.rankOf();
+    if (dim >= 0 && dim < inRank && isDenseC(input.shapeInfo()) && input.sizeAt(dim) == numOfSubArrs) {
+      const sd::LongType* inShape = shape::shapeOf(input.shapeInfo());
+      sd::LongType outer = 1;
+      for (int d = 0; d < dim; ++d) outer *= inShape[d];
+      sd::LongType inner = 1;
+      for (int d = dim + 1; d < inRank; ++d) inner *= inShape[d];
+      const sd::LongType expectedOutLen = outer * inner;
+      const DataType inputType = input.dataType();
+
+      bool allDenseC = true;
+      for (int i = 0; i < numOfSubArrs; ++i) {
+        if (outArrs[i]->isEmpty() || outArrs[i]->dataType() != inputType ||
+            outArrs[i]->buffer() == input.buffer() || outArrs[i]->lengthOf() != expectedOutLen ||
+            !isDenseC(outArrs[i]->shapeInfo())) {
+          allDenseC = false;
+          break;
+        }
+      }
+
+      if (allDenseC) {
+        T* stackPtrs[32];
+        std::vector<T*> heapPtrs;
+        T** outPtrs = stackPtrs;
+        if (numOfSubArrs > 32) {
+          heapPtrs.resize(static_cast<size_t>(numOfSubArrs));
+          outPtrs = heapPtrs.data();
+        }
+        for (int i = 0; i < numOfSubArrs; ++i) outPtrs[i] = outArrs[i]->bufferAsT<T>();
+
+        const T* inPtr = input.bufferAsT<T>();
+        const size_t totalBytes = static_cast<size_t>(input.lengthOf()) * sizeof(T);
+
+        if (outer == 1) {
+          const size_t sliceBytes = static_cast<size_t>(inner) * sizeof(T);
+          stackRunSpinOrParallel_(numOfSubArrs, totalBytes, [&](LongType start, LongType stop) {
+            for (LongType i = start; i < stop; ++i) {
+              std::memcpy(outPtrs[i], inPtr + i * inner, sliceBytes);
+            }
+          });
+          return;
+        }
+        if (inner == 1) {
+          if (numOfSubArrs == 2) {
+            T* p0 = outPtrs[0];
+            T* p1 = outPtrs[1];
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                p0[o] = inPtr[2 * o];
+                p1[o] = inPtr[2 * o + 1];
+              }
+            });
+          } else if (numOfSubArrs == 3) {
+            T* p0 = outPtrs[0];
+            T* p1 = outPtrs[1];
+            T* p2 = outPtrs[2];
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                p0[o] = inPtr[3 * o];
+                p1[o] = inPtr[3 * o + 1];
+                p2[o] = inPtr[3 * o + 2];
+              }
+            });
+          } else if (numOfSubArrs == 4) {
+            T* p0 = outPtrs[0];
+            T* p1 = outPtrs[1];
+            T* p2 = outPtrs[2];
+            T* p3 = outPtrs[3];
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                p0[o] = inPtr[4 * o];
+                p1[o] = inPtr[4 * o + 1];
+                p2[o] = inPtr[4 * o + 2];
+                p3[o] = inPtr[4 * o + 3];
+              }
+            });
+          } else {
+            stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+              for (LongType o = start; o < stop; ++o) {
+                const T* src = inPtr + o * numOfSubArrs;
+                for (int i = 0; i < numOfSubArrs; ++i) outPtrs[i][o] = src[i];
+              }
+            });
+          }
+          return;
+        }
+
+        const size_t chunkBytes = static_cast<size_t>(inner) * sizeof(T);
+        const sd::LongType rowStride = static_cast<sd::LongType>(numOfSubArrs) * inner;
+        stackRunSpinOrParallel_(outer, totalBytes, [&](LongType start, LongType stop) {
+          for (LongType o = start; o < stop; ++o) {
+            const T* srcBase = inPtr + o * rowStride;
+            const sd::LongType dstOff = o * inner;
+            for (int i = 0; i < numOfSubArrs; ++i) {
+              std::memcpy(outPtrs[i] + dstOff, srcBase + i * inner, chunkBytes);
+            }
+          }
+        });
+        return;
+      }
+    }
+
     std::vector<sd::LongType> dimVec = {dim};
     auto vec = ShapeUtils::evalDimsToExclude(input.rankOf(), 1,dimVec.data());
     auto xTadPack = ConstantTadHelper::getInstance().tadForDimensions(
@@ -265,7 +547,7 @@ static void unstack_(LaunchContext* context, NDArray& input, const std::vector<N
     // memcpy only into an output that holds its elements in the TAD's own memory order (sameDenseLayout); every other
     // one is written by TransformAny Assign, which maps logical coordinates through each side's own strides. Decided
     // per output: outputs may differ in layout.
-    auto func = PRAGMA_THREADS_FOR {
+    stackRunSpinOrParallel_(numOfSubArrs, static_cast<size_t>(numOfSubArrs) * bytesToCopy, [&](LongType start, LongType stop) {
       for (auto i = start; i < stop; i++) {
         auto xBuff = input.bufferWithOffset(xTadPack->primaryOffsets()[i]);
         if (sameDenseLayout(xTadShapeInfo, outArrs[i]->shapeInfo())) {
@@ -277,8 +559,7 @@ static void unstack_(LaunchContext* context, NDArray& input, const std::vector<N
             nullptr /*input special*/, outArrs[i]->buffer(), outArrs[i]->shapeInfo(), nullptr /*output specialBuffer*/,
             nullptr /*output special*/, nullptr, false /*allowParallelism*/);
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, numOfSubArrs);
+    });
   }
 }
 

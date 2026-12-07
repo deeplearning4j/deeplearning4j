@@ -59,33 +59,43 @@ class CpuSoftmaxBackendContractTest {
         return storageType == DataType.DOUBLE ? value : (double) (float) value;
     }
 
-    /** Independent row arithmetic: DOUBLE accumulates in double, all other probed storage in float. */
+    /**
+     * Independent row arithmetic matching RowSoftmaxTemplates.h / OnlineSoftmaxTemplates.h
+     * (softmaxWeightRule): DOUBLE accumulates in double, all other probed storage in float.
+     */
     private static double[] reference(float[] x, boolean log, DataType dtype) {
-        double seed = dtype == DataType.DOUBLE ? -Double.MAX_VALUE : -Float.MAX_VALUE;
-        double max = seed;
+        double max = Double.NEGATIVE_INFINITY;
         for (double v : x) {
-            if (log || Double.isFinite(v)) max = max > v ? max : v;
+            double candidate = (!log && Double.isNaN(v)) ? Double.NEGATIVE_INFINITY : v;
+            max = max > candidate ? max : candidate;
         }
-        if (!log && max == seed) max = 0;
-        double sum = 0;
-        double[] result = new double[x.length];
+        if (log && max == Double.NEGATIVE_INFINITY) max = 0.0;
+        double sum = 0.0;
+        double[] weights = new double[x.length];
         for (int i = 0; i < x.length; i++) {
             double v = x[i];
-            if (!log && !Double.isFinite(v))
-                v = computeRound((v > 0 || Double.isNaN(v) ? 88 : -88) + max, dtype);
-            double delta = computeRound(v - max, dtype);
-            if (delta > 88) delta = 88;
-            if (delta < -88) delta = -88;
-            result[i] = computeRound(Math.exp(delta), dtype);
-            sum = computeRound(sum + result[i], dtype);
+            double shift = computeRound(v - max, dtype);
+            boolean vanishes = (v == Double.NEGATIVE_INFINITY) || (shift < -88.0);
+            double w;
+            if (vanishes) w = 0.0;
+            else if (v == max) w = 1.0;
+            else w = computeRound(Math.exp(shift), dtype);
+            weights[i] = w;
+            sum = computeRound(sum + w, dtype);
         }
+        double floor = (double) 1e-6f;
+        if (sum < floor) sum = floor; // NaN < floor is false, so NaN stays NaN
+        double[] result = new double[x.length];
         if (log) {
             double logSum = computeRound(Math.log(sum), dtype);
-            for (int i = 0; i < x.length; i++)
-                result[i] = computeRound(computeRound(x[i] - max, dtype) - logSum, dtype);
+            for (int i = 0; i < x.length; i++) {
+                double v = x[i];
+                result[i] = (v == max)
+                        ? computeRound(0.0 - logSum, dtype)
+                        : computeRound(computeRound(v - max, dtype) - logSum, dtype);
+            }
         } else {
-            sum = sum > 1e-6f ? sum : 1e-6f;
-            for (int i = 0; i < x.length; i++) result[i] = computeRound(result[i] / sum, dtype);
+            for (int i = 0; i < x.length; i++) result[i] = computeRound(weights[i] / sum, dtype);
         }
         return result;
     }
@@ -200,13 +210,10 @@ class CpuSoftmaxBackendContractTest {
             exec(x, z, 1, log);
             // These small FLOAT rows are below MLIR's threshold; a helper hit is oneDNN.
             // Other storage types run too, whether this host's oneDNN ISA admits them or not.
-            // log_softmax has no oneDNN forward: softmax_log's eltwise_log approximation
-            // misses the row contract's f32 accuracy.
-            // oneDNN runs every softmax operand, including one holding a non-finite element: the vendor row always
-            // runs, and its accuracy on such operands is held to the declared bound, not by declining the call.
+            // onednnOps.cpp registers both Softmax and LogSoftmax on oneDNN (with row fixup
+            // to boundedRow for non-finite or below-edge rows).
             if (dtype == DataType.FLOAT)
-                assertHelperUse(ops, log ? "log_softmax" : "softmax",
-                        log ? null : HelperEngineTiming.ONEDNN);
+                assertHelperUse(ops, log ? "log_softmax" : "softmax", HelperEngineTiming.ONEDNN);
             check(reference(row, log, dtype), z, "helpers-enabled " + dtype + " " + kind);
             exec(x, x, 1, log);
             check(reference(row, log, dtype), x, "helpers-enabled inplace " + dtype + " " + kind);
@@ -236,8 +243,8 @@ class CpuSoftmaxBackendContractTest {
                 // oneDNN cannot admit DOUBLE; helper use proves the live MLIR vector lowering.
                 assertHelperUse(ops, log ? "log_softmax" : "softmax", HelperEngineTiming.MLIR);
                 assertEquals(log ? 0.0 : 1.0, z.getDouble(0), 0.0);
-                assertEquals(log ? -1.e40 : Math.exp(-88), z.getDouble(1),
-                        log ? 0.0 : Math.exp(-88) * 1.e-12);
+                // Under softmaxWeightRule (OnlineSoftmaxTemplates.h), shift -1e40 < -88 yields exact 0.0.
+                assertEquals(log ? -1.e40 : 0.0, z.getDouble(1), 0.0);
             }
         } finally {
             ops.setOpTimingEnabled(0, 0);
@@ -277,8 +284,10 @@ class CpuSoftmaxBackendContractTest {
                     Nd4j.exec(op);
                 } else Nd4j.exec(new SoftmaxBp(logits, dy, out, forward, 1));
                 assertEquals(before, forward, "Backward must not overwrite its provided forward result");
+                // onednnOps.cpp registers SoftmaxBackward on oneDNN; log_softmax_bp runs native on small FLOAT rows.
                 if (helpers && dtype == DataType.FLOAT)
-                    assertHelperUse(ops, log ? "log_softmax_bp" : "softmax_bp", HelperEngineTiming.ONEDNN);
+                    assertHelperUse(ops, log ? "log_softmax_bp" : "softmax_bp",
+                            log ? null : HelperEngineTiming.ONEDNN);
             }
             assertTrue(nativeOut.equalsWithEps(helperOut, dtype == DataType.BFLOAT16 ? 0.008 :
                     dtype == DataType.HALF ? 0.001 : 1e-6), "Backward helper/native parity " + dtype + " log=" + log);

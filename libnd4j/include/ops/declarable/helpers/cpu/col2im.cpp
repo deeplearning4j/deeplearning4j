@@ -24,11 +24,66 @@
 #include <math/WrappingArithmetic.h>
 #include <ops/declarable/helpers/col2im.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_col2im)
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void col2imRunSpinOrParallel_(LongType totalRows, LongType totalWork, Fn&& fn) {
+  if (totalRows <= 0) return;
+  if (totalRows <= 1 || totalWork <= 8192) {
+    fn(0, totalRows);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalWork <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+}  // namespace
 
 // [bS, iC, kH, kW, oH, oW] is de-convoluted to [bS, iC, iH, iW]. Every image element is written: it is the sum, in
 // AggregateType<T>, of the column entries im2col reads from it (0 when no window covers it), so the result does not
@@ -67,18 +122,74 @@ static void col2im_(sd::LaunchContext& context, NDArray* input, NDArray* output,
   const LongType kW = colShape[3];
   const LongType oH = colShape[4];
   const LongType oW = colShape[5];
+  if (bS <= 0 || iC <= 0 || iH <= 0 || iW <= 0) {
+    NDArray::registerPrimaryUse({output}, {input});
+    return;
+  }
+
+  const LongType colS0 = colStride[0];
+  const LongType colS1 = colStride[1];
+  const LongType colS2 = colStride[2];
+  const LongType colS3 = colStride[3];
+  const LongType colS4 = colStride[4];
+  const LongType colS5 = colStride[5];
+  const LongType imS0 = imStride[0];
+  const LongType imS1 = imStride[1];
+  const LongType imS2 = imStride[2];
+  const LongType imS3 = imStride[3];
+
   // extent of a dilated window
   const LongType ekH = dH * (kH - 1) + 1;
   const LongType ekW = dW * (kW - 1) + 1;
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto plane = start; plane < stop; plane += increment) {
-      const LongType b = plane / iC;
-      const LongType c = plane % iC;
-      const T* colPlane = colBuff + b * colStride[0] + c * colStride[1];
-      T* imPlane = imBuff + b * imStride[0] + c * imStride[1];
-      for (LongType h = 0; h < iH; ++h) {
-        // windows colH that cover padded row h + pH: colH * sH <= h + pH < colH * sH + ekH
+  const LongType planeRows = iC * iH;
+  const LongType totalRows = bS * planeRows;
+  const LongType totalWork = totalRows * iW * std::max<LongType>(1, kH * kW);
+
+  if (dH == 1 && dW == 1) {
+    const LongType colHStep = colS4 - sH * colS2;
+    const LongType colWStep = colS5 - sW * colS3;
+    col2imRunSpinOrParallel_(totalRows, totalWork, [=](LongType start, LongType stop) {
+      for (LongType row = start; row < stop; ++row) {
+        const LongType b = row / planeRows;
+        const LongType rem = row % planeRows;
+        const LongType c = rem / iH;
+        const LongType h = rem % iH;
+        const T* colPlane = colBuff + b * colS0 + c * colS1;
+        T* imRow = imBuff + b * imS0 + c * imS1 + h * imS2;
+
+        const LongType imH = h + pH;
+        const LongType colHstart = imH < ekH ? 0 : (imH - ekH) / sH + 1;
+        const LongType colHend = sd::math::sd_min<LongType>(imH / sH + 1, oH);
+        const T* colHBase = colPlane + (imH - colHstart * sH) * colS2 + colHstart * colS4;
+
+        for (LongType w = 0; w < iW; ++w) {
+          const LongType imW = w + pW;
+          const LongType colWstart = imW < ekW ? 0 : (imW - ekW) / sW + 1;
+          const LongType colWend = sd::math::sd_min<LongType>(imW / sW + 1, oW);
+          const LongType colWInitOff = (imW - colWstart * sW) * colS3 + colWstart * colS5;
+          AccT sum = static_cast<AccT>(0);
+          const T* colRow = colHBase;
+          for (LongType colH = colHstart; colH < colHend; ++colH, colRow += colHStep) {
+            const T* colPtr = colRow + colWInitOff;
+            for (LongType colW = colWstart; colW < colWend; ++colW, colPtr += colWStep) {
+              sum += static_cast<AccT>(*colPtr);
+            }
+          }
+          imRow[w * imS3] = static_cast<T>(sum);
+        }
+      }
+    });
+  } else {
+    col2imRunSpinOrParallel_(totalRows, totalWork, [=](LongType start, LongType stop) {
+      for (LongType row = start; row < stop; ++row) {
+        const LongType b = row / planeRows;
+        const LongType rem = row % planeRows;
+        const LongType c = rem / iH;
+        const LongType h = rem % iH;
+        const T* colPlane = colBuff + b * colS0 + c * colS1;
+        T* imRow = imBuff + b * imS0 + c * imS1 + h * imS2;
+
         const LongType imH = h + pH;
         const LongType colHstart = imH < ekH ? 0 : (imH - ekH) / sH + 1;
         const LongType colHend = sd::math::sd_min<LongType>(imH / sH + 1, oH);
@@ -90,20 +201,18 @@ static void col2im_(sd::LaunchContext& context, NDArray* input, NDArray* output,
           for (LongType colH = colHstart; colH < colHend; ++colH) {
             const LongType kRowOffset = imH - colH * sH;
             if (kRowOffset % dH != 0) continue;
-            const T* colRow = colPlane + (kRowOffset / dH) * colStride[2] + colH * colStride[4];
+            const T* colRow = colPlane + (kRowOffset / dH) * colS2 + colH * colS4;
             for (LongType colW = colWstart; colW < colWend; ++colW) {
               const LongType kColOffset = imW - colW * sW;
               if (kColOffset % dW != 0) continue;
-              sum += static_cast<AccT>(colRow[(kColOffset / dW) * colStride[3] + colW * colStride[5]]);
+              sum += static_cast<AccT>(colRow[(kColOffset / dW) * colS3 + colW * colS5]);
             }
           }
-          imPlane[h * imStride[2] + w * imStride[3]] = static_cast<T>(sum);
+          imRow[w * imS3] = static_cast<T>(sum);
         }
       }
-    }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bS * iC);
+    });
+  }
 
   NDArray::registerPrimaryUse({output}, {input});
 }

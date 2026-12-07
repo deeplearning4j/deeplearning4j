@@ -57,6 +57,9 @@
 #include <vector>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
@@ -160,6 +163,25 @@ static void refillWindowCausalMaskCpu(void* vMask, LongType wMax, LongType maxKv
         }
     }
 }
+
+#if !defined(SD_VULKAN)
+template <typename T>
+static void refillRepairMaskCpu(void* vMask, LongType wMax, LongType rowLen,
+                                LongType predictorBase) {
+    const float maskFill = (sizeof(T) == 2) ? -65504.0f : -1e9f;
+    auto* mask = reinterpret_cast<T*>(vMask);
+    const T zeroT = static_cast<T>(0.0f);
+    const T fillT = static_cast<T>(maskFill);
+    for (LongType row = 0; row < wMax; ++row) {
+        T* dst = mask + row * rowLen;
+        const LongType prefixEnd = std::min(rowLen, std::max<LongType>(0, predictorBase));
+        for (LongType col = 0; col < prefixEnd; ++col) dst[col] = zeroT;
+        for (LongType col = prefixEnd; col < rowLen; ++col) dst[col] = fillT;
+        const LongType selfCol = predictorBase + row;
+        if (selfCol >= 0 && selfCol < rowLen) dst[selfCol] = zeroT;
+    }
+}
+#endif
 
 template <typename T>
 static void fillWindowGridMaskHost(void* vMask, LongType wMax, LongType rowLen,
@@ -1185,6 +1207,114 @@ void autoregressiveDecode(
         mtpPlan_cpu->markExternalInputVariable(config->mtpKvInputExtIndices[1]);
     }
 
+#if !defined(SD_VULKAN)
+    std::vector<NDArray*> mtpRepairExtInputsVec_cpu;
+    std::vector<NDArray*> mtpRepairPlanOutputsVec_cpu;
+    NDArray** mtpRepairExtInputs_cpu = nullptr;
+    NDArray** mtpRepairPlanOutputs_cpu = nullptr;
+    const bool mtpRepairReady_cpu = config->mtpRepairPlanHandle != nullptr
+        && config->mtpRepairExtInputContext != nullptr;
+    if (mtpRepairReady_cpu) {
+        auto* repairContext = reinterpret_cast<graph::Context*>(config->mtpRepairExtInputContext);
+        REQUIRE_TRUE(config->mtpRepairNumPlanExternalInputs > 0
+                         && config->mtpRepairNumPlanOutputs > 0,
+                     0, "autoregressive_decode: invalid MTP CPU repair plan dimensions");
+        mtpRepairExtInputsVec_cpu.resize(config->mtpRepairNumPlanExternalInputs);
+        for (int i = 0; i < config->mtpRepairNumPlanExternalInputs; i++) {
+            mtpRepairExtInputsVec_cpu[i] = repairContext->array(i);
+        }
+        auto setRepairInput_cpu = [&](int idx, NDArray* array) {
+            if (idx >= 0 && idx < static_cast<int>(mtpRepairExtInputsVec_cpu.size()))
+                mtpRepairExtInputsVec_cpu[idx] = array;
+        };
+        setRepairInput_cpu(config->mtpRepairInputIdsExtIdx, config->mtpInputIds);
+        setRepairInput_cpu(config->mtpRepairTargetHiddenExtIdx, config->mtpTargetHidden);
+        setRepairInput_cpu(config->mtpRepairCausalMaskExtIdx, config->mtpCausalMask);
+        setRepairInput_cpu(config->mtpRepairPositionOffsetExtIdx, config->mtpPositionOffset);
+        setRepairInput_cpu(config->mtpRepairCachePositionExtIdx, config->mtpCachePosition);
+        setRepairInput_cpu(config->mtpRepairKvInputExtIndices[0], config->mtpKvBuffers[0]);
+        setRepairInput_cpu(config->mtpRepairKvInputExtIndices[1], config->mtpKvBuffers[1]);
+        mtpRepairExtInputs_cpu = mtpRepairExtInputsVec_cpu.data();
+        mtpRepairPlanOutputsVec_cpu.resize(config->mtpRepairNumPlanOutputs, nullptr);
+        mtpRepairPlanOutputs_cpu = mtpRepairPlanOutputsVec_cpu.data();
+        auto markRepairPlaceholder_cpu = [&](int idx) {
+            if (idx >= 0) config->mtpRepairPlanHandle->markExternalInputPlaceholder(idx);
+        };
+        markRepairPlaceholder_cpu(config->mtpRepairInputIdsExtIdx);
+        markRepairPlaceholder_cpu(config->mtpRepairTargetHiddenExtIdx);
+        markRepairPlaceholder_cpu(config->mtpRepairCausalMaskExtIdx);
+        markRepairPlaceholder_cpu(config->mtpRepairPositionOffsetExtIdx);
+        markRepairPlaceholder_cpu(config->mtpRepairCachePositionExtIdx);
+        if (config->mtpRepairKvInputExtIndices[0] >= 0)
+            config->mtpRepairPlanHandle->markExternalInputVariable(config->mtpRepairKvInputExtIndices[0]);
+        if (config->mtpRepairKvInputExtIndices[1] >= 0)
+            config->mtpRepairPlanHandle->markExternalInputVariable(config->mtpRepairKvInputExtIndices[1]);
+    }
+
+    std::vector<NDArray*> mtpRepairBatchExtInputsVec_cpu;
+    std::vector<NDArray*> mtpRepairBatchPlanOutputsVec_cpu;
+    NDArray** mtpRepairBatchExtInputs_cpu = nullptr;
+    NDArray** mtpRepairBatchPlanOutputs_cpu = nullptr;
+    const bool mtpRepairBatchReady_cpu = config->mtpRepairBatchPlanHandle != nullptr
+        && config->mtpRepairBatchExtInputContext != nullptr
+        && config->mtpRepairBatchWidth > 0;
+    if (mtpRepairBatchReady_cpu) {
+        auto* batchRepairContext = reinterpret_cast<graph::Context*>(config->mtpRepairBatchExtInputContext);
+        REQUIRE_TRUE(config->mtpRepairBatchNumPlanExternalInputs > 0
+                         && config->mtpRepairBatchNumPlanOutputs > 0,
+                     0, "autoregressive_decode: invalid batched MTP CPU repair plan dimensions");
+        REQUIRE_TRUE(config->mtpRepairBatchInputIds != nullptr
+                         && config->mtpRepairBatchTargetHidden != nullptr
+                         && config->mtpRepairBatchCausalMask != nullptr
+                         && config->mtpRepairBatchPositionOffset != nullptr
+                         && config->mtpRepairBatchCachePosition != nullptr
+                         && config->mtpRepairBatchInputIds->rankOf() == 2
+                         && config->mtpRepairBatchInputIds->sizeAt(0) == 1
+                         && config->mtpRepairBatchInputIds->sizeAt(1) == config->mtpRepairBatchWidth
+                         && config->mtpRepairBatchTargetHidden->rankOf() == 3
+                         && config->mtpRepairBatchTargetHidden->sizeAt(0) == 1
+                         && config->mtpRepairBatchTargetHidden->sizeAt(1) == config->mtpRepairBatchWidth
+                         && config->mtpRepairBatchCausalMask->rankOf() == 4
+                         && config->mtpRepairBatchCausalMask->sizeAt(0) == 1
+                         && config->mtpRepairBatchCausalMask->sizeAt(1) == 1
+                         && config->mtpRepairBatchCausalMask->sizeAt(2) == config->mtpRepairBatchWidth
+                         && config->mtpRepairBatchCausalMask->sizeAt(3) > 0
+                         && config->mtpRepairBatchPositionOffset->lengthOf() == 1
+                         && config->mtpRepairBatchCachePosition->lengthOf() == 1,
+                     0, "autoregressive_decode: batched MTP CPU repair inputs violate fixed-width B=1 contract");
+        mtpRepairBatchExtInputsVec_cpu.resize(config->mtpRepairBatchNumPlanExternalInputs);
+        for (int i = 0; i < config->mtpRepairBatchNumPlanExternalInputs; i++) {
+            mtpRepairBatchExtInputsVec_cpu[i] = batchRepairContext->array(i);
+        }
+        auto setBatchRepairInput_cpu = [&](int idx, NDArray* array) {
+            if (idx >= 0 && idx < static_cast<int>(mtpRepairBatchExtInputsVec_cpu.size()))
+                mtpRepairBatchExtInputsVec_cpu[idx] = array;
+        };
+        setBatchRepairInput_cpu(config->mtpRepairBatchInputIdsExtIdx, config->mtpRepairBatchInputIds);
+        setBatchRepairInput_cpu(config->mtpRepairBatchTargetHiddenExtIdx, config->mtpRepairBatchTargetHidden);
+        setBatchRepairInput_cpu(config->mtpRepairBatchCausalMaskExtIdx, config->mtpRepairBatchCausalMask);
+        setBatchRepairInput_cpu(config->mtpRepairBatchPositionOffsetExtIdx, config->mtpRepairBatchPositionOffset);
+        setBatchRepairInput_cpu(config->mtpRepairBatchCachePositionExtIdx, config->mtpRepairBatchCachePosition);
+        setBatchRepairInput_cpu(config->mtpRepairBatchKvInputExtIndices[0], config->mtpKvBuffers[0]);
+        setBatchRepairInput_cpu(config->mtpRepairBatchKvInputExtIndices[1], config->mtpKvBuffers[1]);
+        mtpRepairBatchExtInputs_cpu = mtpRepairBatchExtInputsVec_cpu.data();
+        mtpRepairBatchPlanOutputsVec_cpu.resize(config->mtpRepairBatchNumPlanOutputs, nullptr);
+        mtpRepairBatchPlanOutputs_cpu = mtpRepairBatchPlanOutputsVec_cpu.data();
+        auto markBatchRepairPlaceholder_cpu = [&](int idx) {
+            if (idx >= 0) config->mtpRepairBatchPlanHandle->markExternalInputPlaceholder(idx);
+        };
+        markBatchRepairPlaceholder_cpu(config->mtpRepairBatchInputIdsExtIdx);
+        markBatchRepairPlaceholder_cpu(config->mtpRepairBatchTargetHiddenExtIdx);
+        markBatchRepairPlaceholder_cpu(config->mtpRepairBatchCausalMaskExtIdx);
+        markBatchRepairPlaceholder_cpu(config->mtpRepairBatchPositionOffsetExtIdx);
+        markBatchRepairPlaceholder_cpu(config->mtpRepairBatchCachePositionExtIdx);
+        if (config->mtpRepairBatchKvInputExtIndices[0] >= 0)
+            config->mtpRepairBatchPlanHandle->markExternalInputVariable(config->mtpRepairBatchKvInputExtIndices[0]);
+        if (config->mtpRepairBatchKvInputExtIndices[1] >= 0)
+            config->mtpRepairBatchPlanHandle->markExternalInputVariable(config->mtpRepairBatchKvInputExtIndices[1]);
+    }
+#endif
+
     // The predictor's logits of its latest forward: the distribution a sampled MTP draft is drawn from.
     NDArray* lastMtpLogits_cpu = nullptr;
 
@@ -1361,11 +1491,191 @@ void autoregressiveDecode(
             config->mtpTargetHidden->assign(mtpHiddenOut);
         }
 #else
-        config->mtpTargetHidden->assign(mtpHiddenOut);
+        if (config->mtpTargetHidden->dataType() == mtpHiddenOut->dataType() &&
+            config->mtpTargetHidden->lengthOf() == mtpHiddenOut->lengthOf() &&
+            config->mtpTargetHidden->ordering() == 'c' &&
+            mtpHiddenOut->ordering() == 'c' &&
+            shape::strideDescendingCAscendingF(config->mtpTargetHidden->shapeInfo()) &&
+            shape::strideDescendingCAscendingF(mtpHiddenOut->shapeInfo())) {
+            const size_t hiddenBytes = static_cast<size_t>(mtpHiddenOut->lengthOf()) *
+                                       static_cast<size_t>(mtpHiddenOut->sizeOfT());
+            std::memcpy(config->mtpTargetHidden->buffer(), mtpHiddenOut->buffer(), hiddenBytes);
+        } else {
+            config->mtpTargetHidden->assign(mtpHiddenOut);
+        }
 #endif
         lastMtpLogits_cpu = mtpLogits;
         return draft;
     };
+
+#if !defined(SD_VULKAN)
+    auto executeMtpRepairCpu = [&](LongType tokenId, LongType targetTokenPosition, bool isMaintenance = false) {
+        REQUIRE_TRUE(mtpRepairReady_cpu, 0,
+                     "autoregressive_decode: MTP CPU KV-only repair plan is unavailable");
+        const LongType predictorRow = targetTokenPosition - 1;
+        REQUIRE_TRUE(targetTokenPosition >= 1 && predictorRow >= 0, 0,
+                     "autoregressive_decode: invalid CPU KV-only repair target position %lld",
+                     (long long)targetTokenPosition);
+        REQUIRE_TRUE(config->mtpKvBuffers[0] != nullptr && config->mtpKvBuffers[1] != nullptr
+                         && config->mtpKvBuffers[0]->rankOf() == 4
+                         && config->mtpKvBuffers[1]->rankOf() == 4
+                         && predictorRow < config->mtpKvBuffers[0]->sizeAt(1)
+                         && predictorRow < config->mtpKvBuffers[1]->sizeAt(1),
+                     0, "autoregressive_decode: MTP CPU KV-only repair row %lld outside cache capacity",
+                     (long long)predictorRow);
+        config->mtpInputIds->p(0, tokenId);
+        config->mtpPositionOffset->p(0, predictorRow);
+        config->mtpCachePosition->p(0, predictorRow);
+        if (config->mtpRepairCausalMaskExtIdx >= 0) {
+            REQUIRE_TRUE(predictorRow < mtpMaskLen_cpu, 0,
+                         "autoregressive_decode: MTP CPU KV-only repair row %lld outside mask capacity %lld",
+                         (long long)predictorRow, (long long)mtpMaskLen_cpu);
+            NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
+            BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
+                                  (config->mtpCausalMask->buffer(), predictorRow, mtpMaskLen_cpu),
+                                  SD_FLOAT_TYPES);
+            NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+        }
+        const auto repairSettledBefore = decode::SettledSteps::before(config->mtpRepairPlanHandle);
+        config->mtpRepairPlanHandle->bindRandomGenerator(planRandomGenerator);
+        Status repairStatus = config->mtpRepairPlanHandle->execute(
+            mtpRepairExtInputs_cpu, config->mtpRepairNumPlanExternalInputs,
+            mtpRepairPlanOutputs_cpu, config->mtpRepairNumPlanOutputs,
+            nullptr);
+        settledSteps.after(config->mtpRepairPlanHandle, repairSettledBefore);
+        std::string repairFailureDetail;
+        if (repairStatus != Status::OK) repairFailureDetail = nestedPlanFailureDetail();
+        REQUIRE_TRUE(repairStatus == Status::OK, 0,
+                     "%s [autoregressive_decode CPU KV-only repair plan row=%lld, status=%s (%d)]",
+                     repairFailureDetail.c_str(), (long long)predictorRow,
+                     graph::dsp::dspStatusName(repairStatus), static_cast<int>(repairStatus));
+        REQUIRE_TRUE(config->mtpRepairKeyOutputIdx >= 0
+                         && config->mtpRepairKeyOutputIdx < config->mtpRepairNumPlanOutputs
+                         && config->mtpRepairValueOutputIdx >= 0
+                         && config->mtpRepairValueOutputIdx < config->mtpRepairNumPlanOutputs,
+                     0, "autoregressive_decode: CPU KV-only repair output indices are invalid");
+        NDArray* key = mtpRepairPlanOutputs_cpu[config->mtpRepairKeyOutputIdx];
+        NDArray* value = mtpRepairPlanOutputs_cpu[config->mtpRepairValueOutputIdx];
+        REQUIRE_TRUE(key != nullptr && value != nullptr && key->rankOf() == 4 && value->rankOf() == 4,
+                     0, "autoregressive_decode: CPU KV-only repair outputs are invalid");
+        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[0], key, &predictorRow, context);
+        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[1], value, &predictorRow, context);
+        if (isMaintenance) {
+            p0.predictorMaintenanceForwards++;
+        } else {
+            p0.predictorRepairForwards++;
+        }
+    };
+
+    auto executeMtpRepairBatchCpu = [&](const LongType* tokens, int activeRows, LongType predictorBase) {
+        REQUIRE_TRUE(mtpRepairBatchReady_cpu, 0,
+                     "autoregressive_decode: batched MTP CPU KV-only repair plan is unavailable");
+        REQUIRE_TRUE(activeRows >= 1 && activeRows <= config->mtpRepairBatchWidth, 0,
+                     "autoregressive_decode: invalid CPU active batched repair rows %d/%d",
+                     activeRows, config->mtpRepairBatchWidth);
+        REQUIRE_TRUE(predictorBase >= 0, 0,
+                     "autoregressive_decode: invalid CPU batched repair predictor base %lld",
+                     (long long)predictorBase);
+        NDArray* ids = config->mtpRepairBatchInputIds;
+        NDArray* hidden = config->mtpRepairBatchTargetHidden;
+        NDArray* mask = config->mtpRepairBatchCausalMask;
+        NDArray* position = config->mtpRepairBatchPositionOffset;
+        NDArray* cachePosition = config->mtpRepairBatchCachePosition;
+        REQUIRE_TRUE(config->targetHiddenOutputIdx >= 0
+                         && config->targetHiddenOutputIdx < numPlanOutputs,
+                     0, "autoregressive_decode: batched CPU repair target hidden output index is invalid");
+        NDArray* targetHiddenRows = planOutputs[config->targetHiddenOutputIdx];
+        REQUIRE_TRUE(targetHiddenRows != nullptr && targetHiddenRows->rankOf() == 3
+                         && targetHiddenRows->sizeAt(0) == 1
+                         && targetHiddenRows->sizeAt(1) >= activeRows
+                         && targetHiddenRows->sizeAt(2) == hidden->sizeAt(2)
+                         && targetHiddenRows->dataType() == hidden->dataType()
+                         && targetHiddenRows->ordering() == 'c'
+                         && shape::strideDescendingCAscendingF(targetHiddenRows->shapeInfo()),
+                     0, "autoregressive_decode: batched CPU repair target hidden rows are not contiguous [1,W,H]");
+        REQUIRE_TRUE(ids->ordering() == 'c' && shape::strideDescendingCAscendingF(ids->shapeInfo())
+                         && hidden->ordering() == 'c' && shape::strideDescendingCAscendingF(hidden->shapeInfo()),
+                     0, "autoregressive_decode: batched CPU repair inputs must use contiguous C layout");
+        const LongType maskLen = mask->sizeAt(3);
+        REQUIRE_TRUE(predictorBase + activeRows <= maskLen, 0,
+                     "autoregressive_decode: batched CPU repair active prefix exceeds mask capacity");
+        REQUIRE_TRUE(config->mtpKvBuffers[0] != nullptr && config->mtpKvBuffers[1] != nullptr
+                         && config->mtpKvBuffers[0]->rankOf() == 4
+                         && config->mtpKvBuffers[1]->rankOf() == 4
+                         && config->mtpKvBuffers[0]->sizeAt(0) == 1
+                         && config->mtpKvBuffers[1]->sizeAt(0) == 1
+                         && config->mtpKvBuffers[0]->sizeAt(2) == config->mtpKvBuffers[1]->sizeAt(2)
+                         && config->mtpKvBuffers[0]->sizeAt(3) == config->mtpKvBuffers[1]->sizeAt(3)
+                         && config->mtpKvBuffers[0]->dataType() == config->mtpKvBuffers[1]->dataType(),
+                     0, "autoregressive_decode: batched CPU repair KV caches must be matching BSHD arrays");
+
+        if (ids->dataType() == DataType::INT64) {
+            auto* idsBuf = ids->bufferAsT<LongType>();
+            for (int r = 0; r < activeRows; ++r) idsBuf[r] = tokens[r];
+        } else {
+            for (int r = 0; r < activeRows; ++r) ids->p(r, tokens[r]);
+        }
+        const size_t hiddenRowBytes = static_cast<size_t>(hidden->sizeAt(2)) * static_cast<size_t>(hidden->sizeOfT());
+        std::memcpy(hidden->buffer(), targetHiddenRows->buffer(), static_cast<size_t>(activeRows) * hiddenRowBytes);
+        position->p(0, predictorBase);
+        cachePosition->p(0, predictorBase);
+        if (config->mtpRepairBatchCausalMaskExtIdx >= 0) {
+            NDArray::preparePrimaryUse({mask}, {}, true);
+            BUILD_SINGLE_SELECTOR(mask->dataType(), refillRepairMaskCpu,
+                                  (mask->buffer(), static_cast<LongType>(config->mtpRepairBatchWidth),
+                                   maskLen, predictorBase),
+                                  SD_FLOAT_TYPES);
+            NDArray::registerPrimaryUse({mask}, {});
+        }
+
+        const auto repairSettledBefore = decode::SettledSteps::before(config->mtpRepairBatchPlanHandle);
+        config->mtpRepairBatchPlanHandle->bindRandomGenerator(planRandomGenerator);
+        Status repairStatus = config->mtpRepairBatchPlanHandle->execute(
+            mtpRepairBatchExtInputs_cpu, config->mtpRepairBatchNumPlanExternalInputs,
+            mtpRepairBatchPlanOutputs_cpu, config->mtpRepairBatchNumPlanOutputs,
+            nullptr);
+        settledSteps.after(config->mtpRepairBatchPlanHandle, repairSettledBefore);
+        std::string repairFailureDetail;
+        if (repairStatus != Status::OK) repairFailureDetail = nestedPlanFailureDetail();
+        REQUIRE_TRUE(repairStatus == Status::OK, 0,
+                     "%s [autoregressive_decode batched CPU KV-only repair plan base=%lld, status=%s (%d)]",
+                     repairFailureDetail.c_str(), (long long)predictorBase,
+                     graph::dsp::dspStatusName(repairStatus), static_cast<int>(repairStatus));
+        REQUIRE_TRUE(config->mtpRepairBatchKeyOutputIdx >= 0
+                         && config->mtpRepairBatchKeyOutputIdx < config->mtpRepairBatchNumPlanOutputs
+                         && config->mtpRepairBatchValueOutputIdx >= 0
+                         && config->mtpRepairBatchValueOutputIdx < config->mtpRepairBatchNumPlanOutputs,
+                     0, "autoregressive_decode: batched CPU repair output indices are invalid");
+        NDArray* key = mtpRepairBatchPlanOutputs_cpu[config->mtpRepairBatchKeyOutputIdx];
+        NDArray* value = mtpRepairBatchPlanOutputs_cpu[config->mtpRepairBatchValueOutputIdx];
+        const auto repairScatterTypeSupported = [](DataType dtype) {
+            return dtype == DataType::HALF || dtype == DataType::BFLOAT16
+                || dtype == DataType::FLOAT32 || dtype == DataType::DOUBLE;
+        };
+        REQUIRE_TRUE(key != nullptr && value != nullptr && key->rankOf() == 4 && value->rankOf() == 4
+                         && key->sizeAt(0) == 1 && value->sizeAt(0) == 1
+                         && key->sizeAt(1) >= activeRows && value->sizeAt(1) >= activeRows
+                         && key->sizeAt(2) == config->mtpKvBuffers[0]->sizeAt(2)
+                         && value->sizeAt(2) == config->mtpKvBuffers[1]->sizeAt(2)
+                         && key->sizeAt(3) == config->mtpKvBuffers[0]->sizeAt(3)
+                         && value->sizeAt(3) == config->mtpKvBuffers[1]->sizeAt(3)
+                         && repairScatterTypeSupported(key->dataType())
+                         && repairScatterTypeSupported(value->dataType())
+                         && repairScatterTypeSupported(config->mtpKvBuffers[0]->dataType())
+                         && repairScatterTypeSupported(config->mtpKvBuffers[1]->dataType())
+                         && predictorBase + activeRows <= config->mtpKvBuffers[0]->sizeAt(1)
+                         && predictorBase + activeRows <= config->mtpKvBuffers[1]->sizeAt(1),
+                     0, "autoregressive_decode: batched CPU repair outputs/caches violate BSHD capacity contract");
+        std::vector<LongType> prefix{0, 1, 0, activeRows, 0, key->sizeAt(2), 0, key->sizeAt(3)};
+        NDArray* keyPrefix = (*key)(prefix, true);
+        NDArray* valuePrefix = (*value)(prefix, true);
+        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[0], keyPrefix, &predictorBase, context);
+        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[1], valuePrefix, &predictorBase, context);
+        delete keyPrefix;
+        delete valuePrefix;
+        p0.predictorRepairForwards++;
+    };
+#endif
 
     // Draft model: one scalar forward of the draft decoder consuming the committed or drafted token `tokenId` at
     // TARGET position `position`; returns the draft's logits for the token that follows. The plan writes the KV row
@@ -1434,8 +1744,8 @@ void autoregressiveDecode(
         REQUIRE_TRUE(row >= 0 && row < targetHiddenRows->sizeAt(1), 0,
                      "autoregressive_decode: MTP carry row %d outside target hidden sequence %lld",
                      row, (long long)targetHiddenRows->sizeAt(1));
-#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
         const LongType rowElems = targetHiddenRows->sizeAt(2);
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
         if (config->mtpTargetHidden->dataType() == targetHiddenRows->dataType() &&
             config->mtpTargetHidden->lengthOf() == rowElems &&
             config->mtpTargetHidden->ordering() == 'c' &&
@@ -1448,6 +1758,20 @@ void autoregressiveDecode(
                 *targetHiddenRows->dataBuffer(), rowBytes,
                 config->mtpTargetHidden->offset(),
                 targetHiddenRows->offset() + static_cast<LongType>(row) * rowElems);
+            return;
+        }
+#else
+        if (config->mtpTargetHidden->dataType() == targetHiddenRows->dataType() &&
+            config->mtpTargetHidden->lengthOf() == rowElems &&
+            config->mtpTargetHidden->ordering() == 'c' &&
+            targetHiddenRows->ordering() == 'c' &&
+            shape::strideDescendingCAscendingF(config->mtpTargetHidden->shapeInfo()) &&
+            shape::strideDescendingCAscendingF(targetHiddenRows->shapeInfo())) {
+            const size_t rowBytes = static_cast<size_t>(rowElems) *
+                                    static_cast<size_t>(targetHiddenRows->sizeOfT());
+            std::memcpy(config->mtpTargetHidden->buffer(),
+                        static_cast<const uint8_t*>(targetHiddenRows->buffer()) + static_cast<size_t>(row) * rowBytes,
+                        rowBytes);
             return;
         }
 #endif
@@ -1666,9 +1990,19 @@ void autoregressiveDecode(
             if (maxPropose_cpu == 0) {
                 // Keep the predictor cache aligned even when only one target token
                 // fits in the remaining output/KV envelope.
+#if !defined(SD_VULKAN)
+                if (mtpRepairReady_cpu) {
+                    executeMtpRepairCpu(mtpToken, currentPosition, /*isMaintenance=*/true);
+                } else {
+                    p0MaintenanceActive = true;
+                    (void)executeMtpCpu(mtpToken, currentPosition, /*computeDraft=*/false);
+                    p0MaintenanceActive = false;
+                }
+#else
                 p0MaintenanceActive = true;
                 (void)executeMtpCpu(mtpToken, currentPosition, /*computeDraft=*/false);
                 p0MaintenanceActive = false;
+#endif
             } else {
                 for (int p = 0; p < maxPropose_cpu; p++) {
                     LongType draft = executeMtpCpu(mtpToken, currentPosition + p,
@@ -2253,21 +2587,39 @@ void autoregressiveDecode(
                         const sd::LongType nT = std::min<sd::LongType>(
                             8, std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::env_maxMasterThreads())));
                         const size_t nLarge = largeSrcs.size();
-                        samediff::Threads::parallel_tad(
-                            [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
-                                for (sd::LongType tid = start; tid < stop; tid += inc) {
-                                    for (size_t k = 0; k < nLarge; ++k) {
-                                        const size_t total = largeBytes[k];
-                                        const size_t chunk = ((total + static_cast<size_t>(nT) - 1) / static_cast<size_t>(nT) + 63u) & ~static_cast<size_t>(63u);
-                                        const size_t off0 = std::min<size_t>(static_cast<size_t>(tid) * chunk, total);
-                                        const size_t off1 = std::min<size_t>(off0 + chunk, total);
-                                        if (off0 < off1) {
-                                            streamCopyNonTemporalAvx2_(largeDsts[k] + off0, largeSrcs[k] + off0, off1 - off0);
-                                        }
-                                    }
+                        struct NtCopyCtx_ {
+                            const uint8_t* const* srcs;
+                            uint8_t* const* dsts;
+                            const size_t* bytes;
+                            size_t count;
+                            size_t nT;
+                        };
+                        NtCopyCtx_ copyCtx{largeSrcs.data(), largeDsts.data(), largeBytes.data(), nLarge,
+                                           static_cast<size_t>(nT)};
+                        auto copyWorker = +[](int taskId, void* raw) {
+                            const auto* c = static_cast<const NtCopyCtx_*>(raw);
+                            const size_t tid = static_cast<size_t>(taskId);
+                            for (size_t k = 0; k < c->count; ++k) {
+                                const size_t total = c->bytes[k];
+                                const size_t chunk = ((total + c->nT - 1) / c->nT + 63u) & ~static_cast<size_t>(63u);
+                                const size_t off0 = std::min<size_t>(tid * chunk, total);
+                                const size_t off1 = std::min<size_t>(off0 + chunk, total);
+                                if (off0 < off1) {
+                                    streamCopyNonTemporalAvx2_(c->dsts[k] + off0, c->srcs[k] + off0, off1 - off0);
                                 }
-                            },
-                            0, nT, 1, nT);
+                            }
+                        };
+                        if (nT <= 1) {
+                            copyWorker(0, &copyCtx);
+                        } else if (!sd::detail::tryRunCpuDecodeSpinTasks(static_cast<int>(nT), copyWorker, &copyCtx)) {
+                            samediff::Threads::parallel_tad(
+                                [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
+                                    for (sd::LongType tid = start; tid < stop; tid += inc) {
+                                        copyWorker(static_cast<int>(tid), &copyCtx);
+                                    }
+                                },
+                                0, nT, 1, nT);
+                        }
                         for (size_t li = 0; li < numSelectLayers; li++) {
                             NDArray* src = selectPrefixSrc_cpu[li];
                             NDArray* dst = selectStateDst_cpu[li];
@@ -2495,26 +2847,43 @@ void autoregressiveDecode(
                     8, std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::env_maxMasterThreads())));
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
                 if (allHostFastStream && totalCopyBytes >= 131072 && decodeCpuHasAvx2F16c_()) {
-                    // Balanced byte-level partitioning across all pairs with non-temporal stores:
-                    // eliminates uneven pair count (e.g. 18 pairs across 8 threads = 1.5x tail) and
-                    // avoids RFO read-for-ownership DRAM reads on cold 1 MB state buffers.
+                    // Balanced byte-level partitioning across all pairs with non-temporal stores on
+                    // the shared cross-CCD decode spin pool (zero ThreadPool wake between decode tokens).
                     const sd::LongType nT = gdnCopyThreads;
-                    samediff::Threads::parallel_tad(
-                        [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
-                            for (sd::LongType tid = start; tid < stop; tid += inc) {
-                                for (int s = 0; s < numPairs; ++s) {
-                                    if (srcPtrs[s] == nullptr || pairBytes[s] == 0) continue;
-                                    const size_t total = pairBytes[s];
-                                    const size_t chunk = ((total + static_cast<size_t>(nT) - 1) / static_cast<size_t>(nT) + 63u) & ~static_cast<size_t>(63u);
-                                    const size_t off0 = std::min<size_t>(static_cast<size_t>(tid) * chunk, total);
-                                    const size_t off1 = std::min<size_t>(off0 + chunk, total);
-                                    if (off0 < off1) {
-                                        streamCopyNonTemporalAvx2_(dstPtrs[s] + off0, srcPtrs[s] + off0, off1 - off0);
-                                    }
-                                }
+                    struct GdnCopyCtx_ {
+                        const uint8_t* const* srcs;
+                        uint8_t* const* dsts;
+                        const size_t* bytes;
+                        int count;
+                        size_t nT;
+                    };
+                    GdnCopyCtx_ copyCtx{srcPtrs.data(), dstPtrs.data(), pairBytes.data(), numPairs,
+                                        static_cast<size_t>(nT)};
+                    auto copyWorker = +[](int taskId, void* raw) {
+                        const auto* c = static_cast<const GdnCopyCtx_*>(raw);
+                        const size_t tid = static_cast<size_t>(taskId);
+                        for (int s = 0; s < c->count; ++s) {
+                            if (c->srcs[s] == nullptr || c->bytes[s] == 0) continue;
+                            const size_t total = c->bytes[s];
+                            const size_t chunk = ((total + c->nT - 1) / c->nT + 63u) & ~static_cast<size_t>(63u);
+                            const size_t off0 = std::min<size_t>(tid * chunk, total);
+                            const size_t off1 = std::min<size_t>(off0 + chunk, total);
+                            if (off0 < off1) {
+                                streamCopyNonTemporalAvx2_(c->dsts[s] + off0, c->srcs[s] + off0, off1 - off0);
                             }
-                        },
-                        0, nT, 1, nT);
+                        }
+                    };
+                    if (nT <= 1) {
+                        copyWorker(0, &copyCtx);
+                    } else if (!sd::detail::tryRunCpuDecodeSpinTasks(static_cast<int>(nT), copyWorker, &copyCtx)) {
+                        samediff::Threads::parallel_tad(
+                            [&](sd::LongType /*threadId*/, sd::LongType start, sd::LongType stop, sd::LongType inc) {
+                                for (sd::LongType tid = start; tid < stop; tid += inc) {
+                                    copyWorker(static_cast<int>(tid), &copyCtx);
+                                }
+                            },
+                            0, nT, 1, nT);
+                    }
                     for (int s = 0; s < numPairs; ++s) {
                         if (srcPtrs[s] != nullptr) extInputs[config->gdnStateExtIndices[s]]->tickWriteHost();
                     }
@@ -2911,6 +3280,43 @@ void autoregressiveDecode(
                 // and the correction/bonus for the final committed row. On a
                 // truncated commit (specConsumed_cpu forced to 1) this loop runs
                 // zero times - the stale draft-conditioned rows are masked below.
+#if !defined(SD_VULKAN)
+                const int repairRows_cpu = specConsumed_cpu - 1;
+                if (repairRows_cpu > 0) {
+                    if (repairRows_cpu == 1 && mtpRepairReady_cpu) {
+                        const LongType repairPosition = currentPosition + 1;
+                        setMtpTargetCarryCpu(planOutputs[config->targetHiddenOutputIdx], 0);
+                        executeMtpRepairCpu(specRowArgmax_cpu[0], repairPosition);
+                        DSP_DIAG(KV_CACHE,
+                                 "MTP_PREFIX_REPAIR step=%d targetPos=%lld predictorRow=%lld committedRow=0 "
+                                 "carryRow=%d - KV-only scalar forward",
+                                 step, (long long)repairPosition, (long long)(repairPosition - 1), carryRow_cpu);
+                    } else if (mtpRepairBatchReady_cpu && repairRows_cpu <= config->mtpRepairBatchWidth) {
+                        executeMtpRepairBatchCpu(specRowArgmax_cpu, repairRows_cpu, currentPosition);
+                        DSP_DIAG(KV_CACHE,
+                                 "MTP_PREFIX_REPAIR_BATCH step=%d predictorBase=%lld activeRows=%d "
+                                 "carryRow=%d - one fixed-width K/V-only forward",
+                                 step, (long long)currentPosition, repairRows_cpu, carryRow_cpu);
+                    } else {
+                        p0RepairActive = true;
+                        for (int j = 0; j < repairRows_cpu; j++) {
+                            LongType repairPosition = currentPosition + 1 + j;
+                            setMtpTargetCarryCpu(
+                                planOutputs[config->targetHiddenOutputIdx], j);
+                            if (mtpRepairReady_cpu) {
+                                executeMtpRepairCpu(specRowArgmax_cpu[j], repairPosition);
+                            } else {
+                                (void)executeMtpCpu(specRowArgmax_cpu[j], repairPosition, /*computeDraft=*/false);
+                            }
+                            DSP_DIAG(KV_CACHE,
+                                     "MTP_PREFIX_REPAIR step=%d position=%lld committedRow=%d "
+                                     "carryRow=%d — rewriting predictor KV row with target hidden",
+                                     step, (long long)repairPosition, j, carryRow_cpu);
+                        }
+                        p0RepairActive = false;
+                    }
+                }
+#else
                 p0RepairActive = true;
                 for (int j = 0; j + 1 < specConsumed_cpu; j++) {
                     LongType repairPosition = currentPosition + 1 + j;
@@ -2923,6 +3329,7 @@ void autoregressiveDecode(
                              step, (long long)repairPosition, j, carryRow_cpu);
                 }
                 p0RepairActive = false;
+#endif
 
                 // Remask the entire future predictor tail. Adaptive K may shrink,
                 // so rows left unmasked by a wider prior proposal must not remain
@@ -3220,6 +3627,25 @@ void autoregressiveDecode(
             //    only. With K>0 zero-proposal the predictor already executed
             //    the current row; only its carry needs replacing.
             if (!useMtp_cpu && currentPosition >= 1) {
+#if !defined(SD_VULKAN)
+                if (mtpRepairReady_cpu) {
+                    executeMtpRepairCpu(config->mtpInputIds->e<LongType>(0), currentPosition,
+                                        /*isMaintenance=*/true);
+                } else {
+                    config->mtpPositionOffset->p(0, currentPosition - 1);
+                    config->mtpCachePosition->p(0, currentPosition - 1);
+                    NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
+                    BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
+                                          (config->mtpCausalMask->buffer(), currentPosition - 1,
+                                           mtpMaskLen_cpu),
+                                          SD_FLOAT_TYPES);
+                    NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+                    p0MaintenanceActive = true;
+                    (void)executeMtpCpu(config->mtpInputIds->e<LongType>(0), currentPosition,
+                                        /*computeDraft=*/false);
+                    p0MaintenanceActive = false;
+                }
+#else
                 config->mtpPositionOffset->p(0, currentPosition - 1);
                 config->mtpCachePosition->p(0, currentPosition - 1);
                 NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
@@ -3232,6 +3658,7 @@ void autoregressiveDecode(
                 (void)executeMtpCpu(config->mtpInputIds->e<LongType>(0), currentPosition,
                                     /*computeDraft=*/false);
                 p0MaintenanceActive = false;
+#endif
             }
             // 2. Authoritative publication: target-conditioned carry + newly
             //    emitted pending token at row currentPosition.

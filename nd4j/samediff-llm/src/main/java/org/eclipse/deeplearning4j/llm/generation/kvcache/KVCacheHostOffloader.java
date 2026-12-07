@@ -22,15 +22,28 @@ package org.eclipse.deeplearning4j.llm.generation.kvcache;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.Pointer;
+import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.HybridDataBuffer;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
+import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Host-side offloader for evicted KV cache blocks with pinned memory and LRU eviction.
@@ -107,18 +120,26 @@ public class KVCacheHostOffloader implements AutoCloseable {
      */
     private final LinkedHashMap<Integer, KVBlockPair> hostBlocks;
 
-    /** Pool of pre-allocated pinned host buffers for reuse. */
+    /** Pool of pre-allocated host-only CPU-owned buffers for reuse. */
     private final Deque<INDArray> freeKeyBuffers;
     private final Deque<INDArray> freeValueBuffers;
+
+    /** Monotonic host block key generator so physical GPU block reuse never collides. */
+    private final AtomicInteger nextHostKey = new AtomicInteger(1_000_000);
+
+    /** Single-thread daemon executor for async eviction and prefetch transfers. */
+    private static final AtomicInteger ASYNC_THREAD_SEQ = new AtomicInteger(1);
+    private final ExecutorService transferExecutor;
 
     /** Total number of blocks currently in host memory. */
     @Getter
     private int hostBlockCount;
 
     // Statistics
-    private long evictionCount;
-    private long restorationCount;
-    private long hostEvictionCount;
+    @Getter private long evictionCount;
+    @Getter private long restorationCount;
+    @Getter private long hostEvictionCount;
+    @Getter private long asyncPrefetchCount;
     private long evictionTimeMs;
     private long restorationTimeMs;
 
@@ -177,8 +198,16 @@ public class KVCacheHostOffloader implements AutoCloseable {
 
         this.freeKeyBuffers = new ArrayDeque<>(preallocate);
         this.freeValueBuffers = new ArrayDeque<>(preallocate);
+        this.transferExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "kv-host-offload-" + ASYNC_THREAD_SEQ.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        });
 
-        // Pre-allocate pinned host buffers
+        // Pre-allocate host-only CPU-owned buffers (0 bytes GPU VRAM on CUDA/Vulkan)
         for (int i = 0; i < preallocate; i++) {
             freeKeyBuffers.push(allocateHostBuffer());
             freeValueBuffers.push(allocateHostBuffer());
@@ -189,6 +218,14 @@ public class KVCacheHostOffloader implements AutoCloseable {
     }
 
     /**
+     * Allocate a unique monotonic key for storing an evicted block independently of its
+     * physical GPU block ID (which is immediately freed and reused by other sequences).
+     */
+    public int allocateHostKey() {
+        return nextHostKey.getAndIncrement();
+    }
+
+    /**
      * Create with default settings.
      */
     public KVCacheHostOffloader(int blockSize, int numKvHeads, int headDim, DataType dataType) {
@@ -196,39 +233,39 @@ public class KVCacheHostOffloader implements AutoCloseable {
     }
 
     /**
-     * Evict a KV cache block from GPU to host memory.
+     * Evict a KV cache block from GPU to host-only CPU memory.
      *
-     * <p>Copies the key and value tensors for the given block from GPU to pinned host
-     * buffers. The caller is responsible for freeing the GPU block after this call.</p>
+     * <p>Copies the key and value tensors for the given block from GPU to host-only CPU-owned
+     * buffers without allocating GPU VRAM for the host copies or mutating the GPU block pool's
+     * device-freshness state. The caller is responsible for freeing the GPU block after this call.</p>
      *
      * <p>If the host pool is full, the least-recently-used host block is discarded
      * to make room.</p>
      *
-     * @param blockId   the physical block ID being evicted
+     * @param blockId   the key under which to store the evicted block in host memory
      * @param gpuKey    GPU key tensor for this block, shape [blockSize, numKvHeads, headDim]
      * @param gpuValue  GPU value tensor for this block, same shape
      */
-    public void evictBlock(int blockId, INDArray gpuKey, INDArray gpuValue) {
+    public synchronized void evictBlock(int blockId, INDArray gpuKey, INDArray gpuValue) {
         long startMs = System.currentTimeMillis();
 
-        // Evict LRU host block if at capacity
-        if (hostBlockCount >= maxHostBlocks) {
+        // Evict LRU host block if at capacity (only if inserting a new key)
+        if (!hostBlocks.containsKey(blockId) && hostBlockCount >= maxHostBlocks) {
             evictLruHostBlock();
         }
 
-        // Get or allocate host buffers
+        // Get or allocate host-only CPU-owned buffers
         INDArray hostKey = getOrAllocateKeyBuffer();
         INDArray hostValue = getOrAllocateValueBuffer();
 
-        // Copy GPU -> Host (this is synchronous; for true async, use CUDA streams)
-        hostKey.assign(gpuKey);
-        hostValue.assign(gpuValue);
+        // Copy GPU -> Host-only buffer without launching a GPU op on hostKey/hostValue
+        copyGpuSliceToHostBuffer(gpuKey, hostKey);
+        copyGpuSliceToHostBuffer(gpuValue, hostValue);
 
         // Store in LRU map
         KVBlockPair pair = new KVBlockPair(hostKey, hostValue, blockId);
         KVBlockPair existing = hostBlocks.put(blockId, pair);
         if (existing != null) {
-            // Block was already in host -- recycle the old buffers
             returnKeyBuffer(existing.getKey());
             returnValueBuffer(existing.getValue());
         } else {
@@ -242,16 +279,23 @@ public class KVCacheHostOffloader implements AutoCloseable {
     }
 
     /**
-     * Restore a KV cache block from host memory back to GPU.
+     * Asynchronously evict a KV cache block to host-only CPU memory.
+     */
+    public CompletableFuture<Void> evictBlockAsync(int blockId, INDArray gpuKey, INDArray gpuValue) {
+        int activeDevice = resolveCurrentDevice();
+        return CompletableFuture.runAsync(() -> {
+            bindThreadDevice(activeDevice);
+            evictBlock(blockId, gpuKey, gpuValue);
+        }, transferExecutor);
+    }
+
+    /**
+     * Restore a KV cache block from host memory.
      *
-     * <p>Returns the host-side key and value tensors for the given block. The caller
-     * should copy these into the GPU block pool and then call {@link #releaseBlock(int)}
-     * to return the host buffers to the pool.</p>
-     *
-     * @param blockId the physical block ID to restore
+     * @param blockId the key to restore
      * @return the host-side key-value pair, or null if the block is not in host memory
      */
-    public KVBlockPair restoreBlock(int blockId) {
+    public synchronized KVBlockPair restoreBlock(int blockId) {
         long startMs = System.currentTimeMillis();
 
         KVBlockPair pair = hostBlocks.get(blockId);
@@ -268,13 +312,53 @@ public class KVCacheHostOffloader implements AutoCloseable {
     }
 
     /**
+     * Copy a host-resident KV block directly into target GPU block pool slices without
+     * migrating the host-only buffer onto GPU VRAM or disturbing other blocks in the pool.
+     *
+     * @param blockId         the host block key
+     * @param dstGpuKeySlice  target GPU key block slice [blockSize, numKvHeads, headDim]
+     * @param dstGpuValSlice  target GPU value block slice [blockSize, numKvHeads, headDim]
+     * @return true if the block existed and was copied, false otherwise
+     */
+    public synchronized boolean copyBlockToGpu(int blockId, INDArray dstGpuKeySlice, INDArray dstGpuValSlice) {
+        KVBlockPair pair = restoreBlock(blockId);
+        if (pair == null) {
+            return false;
+        }
+        copyHostBufferToGpuSlice(pair.getKey(), dstGpuKeySlice);
+        copyHostBufferToGpuSlice(pair.getValue(), dstGpuValSlice);
+        return true;
+    }
+
+    /**
+     * Asynchronously prefetch / touch a host-resident block on the background transfer thread
+     * so its pages are hot in CPU cache before {@link #copyBlockToGpu(int, INDArray, INDArray)}.
+     */
+    public CompletableFuture<KVBlockPair> prefetchBlockAsync(int blockId) {
+        return CompletableFuture.supplyAsync(() -> {
+            KVBlockPair pair;
+            synchronized (this) {
+                pair = hostBlocks.get(blockId);
+                if (pair != null) {
+                    asyncPrefetchCount++;
+                }
+            }
+            if (pair != null) {
+                ensureHostFresh(pair.getKey());
+                ensureHostFresh(pair.getValue());
+            }
+            return pair;
+        }, transferExecutor);
+    }
+
+    /**
      * Release a block from host memory after it has been restored to GPU.
      *
      * <p>Returns the host buffers to the free pool for reuse.</p>
      *
-     * @param blockId the physical block ID to release from host
+     * @param blockId the key to release from host
      */
-    public void releaseBlock(int blockId) {
+    public synchronized void releaseBlock(int blockId) {
         KVBlockPair pair = hostBlocks.remove(blockId);
         if (pair != null) {
             returnKeyBuffer(pair.getKey());
@@ -287,28 +371,29 @@ public class KVCacheHostOffloader implements AutoCloseable {
     /**
      * Check whether a block is currently stored in host memory.
      *
-     * @param blockId the physical block ID
+     * @param blockId the block key
      * @return true if the block is in host memory
      */
-    public boolean hasBlock(int blockId) {
+    public synchronized boolean hasBlock(int blockId) {
         return hostBlocks.containsKey(blockId);
     }
 
     /**
      * Get performance statistics.
      */
-    public String getStats() {
+    public synchronized String getStats() {
         double avgEvictMs = evictionCount > 0 ? (double) evictionTimeMs / evictionCount : 0;
         double avgRestoreMs = restorationCount > 0 ? (double) restorationTimeMs / restorationCount : 0;
         return String.format(
-                "KVCacheHostOffloader[hosted=%d/%d, evictions=%d(avg=%.1fms), restorations=%d(avg=%.1fms), hostEvictions=%d, freeBuffers=%d]",
+                "KVCacheHostOffloader[hosted=%d/%d, evictions=%d(avg=%.1fms), restorations=%d(avg=%.1fms), asyncPrefetches=%d, hostEvictions=%d, freeBuffers=%d]",
                 hostBlockCount, maxHostBlocks, evictionCount, avgEvictMs,
-                restorationCount, avgRestoreMs, hostEvictionCount,
+                restorationCount, avgRestoreMs, asyncPrefetchCount, hostEvictionCount,
                 freeKeyBuffers.size());
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        transferExecutor.shutdownNow();
         // Close all hosted blocks
         for (KVBlockPair pair : hostBlocks.values()) {
             pair.close();
@@ -350,12 +435,172 @@ public class KVCacheHostOffloader implements AutoCloseable {
     }
 
     /**
-     * Allocate a pinned host buffer for one block's key or value data.
+     * Allocate a host-only CPU-owned buffer for one block's key or value data.
+     * On CUDA and Vulkan backends, allocates zero bytes of GPU VRAM and sets ownerDevice = CPU.
      */
     private INDArray allocateHostBuffer() {
-        // In production, this would use cudaMallocHost for truly pinned memory.
-        // With ND4J, Nd4j.createUninitialized on the host is the closest equivalent.
-        return Nd4j.zeros(dataType, blockSize, numKvHeads, headDim);
+        try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces();
+             OpaqueDataBuffer.CpuSpilloverScope spill = OpaqueDataBuffer.enterCpuSpilloverAllocationScope()) {
+            INDArray buf = Nd4j.createUninitialized(dataType, blockSize, numKvHeads, headDim);
+            markHostOnlyCpu(buf);
+            return buf;
+        }
+    }
+
+    private void copyGpuSliceToHostBuffer(INDArray gpuSlice, INDArray hostBuf) {
+        long totalBytes = hostBuf.length() * (long) dataType.width();
+        if (totalBytes <= 0L) {
+            return;
+        }
+        if (!isAcceleratorPrimaryBackend()) {
+            INDArray src = gpuSlice;
+            boolean closeSrc = false;
+            if (!(src.ordering() == 'c' && Shape.strideDescendingCAscendingF(src))) {
+                src = gpuSlice.dup('c');
+                closeSrc = true;
+            }
+            try {
+                Pointer srcBase = src.data().opaqueBuffer().primaryBuffer();
+                long srcByteOffset = src.offset() * (long) dataType.width();
+                Pointer srcPtr = srcByteOffset == 0L ? srcBase : new Pointer(srcBase) {
+                    {
+                        this.address = srcBase.address() + srcByteOffset;
+                    }
+                };
+                Pointer dstHost = hostBuf.data().opaqueBuffer().primaryBuffer();
+                Pointer.memcpy(dstHost, srcPtr, totalBytes);
+                markHostOnlyCpu(hostBuf);
+                return;
+            } finally {
+                if (closeSrc && !src.wasClosed()) {
+                    src.close();
+                }
+            }
+        }
+
+        // Accelerator backend (CUDA / Vulkan): isolate the single block via a 1-block bounce copy
+        // so we never mutate the shared keyBlockPool/valueBlockPool sync flags or migrate hostBuf to GPU.
+        INDArray singleBlockBounce;
+        try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+            singleBlockBounce = gpuSlice.dup('c');
+        }
+        try {
+            DataBuffer bounceBuf = singleBlockBounce.data();
+            if (bounceBuf.isHybrid()) {
+                bounceBuf.asHybrid().ensureAvailableOn(DeviceDescriptor.cpu());
+            } else {
+                bounceBuf.opaqueBuffer().syncToPrimary();
+            }
+            Pointer srcHost = bounceBuf.opaqueBuffer().primaryBuffer();
+            Pointer dstHost = hostBuf.data().opaqueBuffer().primaryBuffer();
+            Pointer.memcpy(dstHost, srcHost, totalBytes);
+            markHostOnlyCpu(hostBuf);
+        } finally {
+            if (singleBlockBounce != null && !singleBlockBounce.wasClosed()) {
+                singleBlockBounce.close();
+            }
+        }
+    }
+
+    private void copyHostBufferToGpuSlice(INDArray hostBuf, INDArray dstGpuSlice) {
+        long totalBytes = hostBuf.length() * (long) dataType.width();
+        if (totalBytes <= 0L) {
+            return;
+        }
+        if (!isAcceleratorPrimaryBackend()) {
+            if (dstGpuSlice.ordering() == 'c' && Shape.strideDescendingCAscendingF(dstGpuSlice)) {
+                Pointer dstBase = dstGpuSlice.data().opaqueBuffer().primaryBuffer();
+                long dstByteOffset = dstGpuSlice.offset() * (long) dataType.width();
+                Pointer dstPtr = dstByteOffset == 0L ? dstBase : new Pointer(dstBase) {
+                    {
+                        this.address = dstBase.address() + dstByteOffset;
+                    }
+                };
+                Pointer srcHost = hostBuf.data().opaqueBuffer().primaryBuffer();
+                Pointer.memcpy(dstPtr, srcHost, totalBytes);
+                return;
+            }
+            dstGpuSlice.assign(hostBuf);
+            return;
+        }
+
+        // Accelerator backend (CUDA / Vulkan): upload hostBuf into a temporary 1-block GPU staging
+        // tensor and scatter on-device into dstGpuSlice, leaving hostBuf 100% CPU-owned (0 VRAM)
+        // and leaving all other active blocks in keyBlockPool/valueBlockPool untouched on GPU.
+        INDArray gpuStaging;
+        try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+            gpuStaging = Nd4j.createUninitialized(dataType, blockSize, numKvHeads, headDim);
+        }
+        try {
+            Pointer srcHost = hostBuf.data().opaqueBuffer().primaryBuffer();
+            DataBuffer stgBuf = gpuStaging.data();
+            OpaqueDataBuffer stgOpaque = stgBuf.opaqueBuffer();
+            Pointer dstHost = stgOpaque.primaryBuffer();
+            if (dstHost == null || dstHost.isNull()) {
+                stgOpaque.syncToPrimary();
+                dstHost = stgOpaque.primaryBuffer();
+            }
+            Pointer.memcpy(dstHost, srcHost, totalBytes);
+            stgOpaque.backendOwner().nativeOps().dbTickHostWrite(stgOpaque);
+            Nd4j.getAffinityManager().tagLocation(gpuStaging, AffinityManager.Location.HOST);
+            stgOpaque.syncToSpecial();
+            dstGpuSlice.assign(gpuStaging);
+        } finally {
+            if (gpuStaging != null && !gpuStaging.wasClosed()) {
+                gpuStaging.close();
+            }
+        }
+    }
+
+    private static void markHostOnlyCpu(INDArray arr) {
+        if (arr == null || arr.isEmpty() || arr.data() == null) {
+            return;
+        }
+        OpaqueDataBuffer opaque = arr.data().opaqueBuffer();
+        if (opaque != null && !opaque.isNull()) {
+            opaque.backendOwner().nativeOps().dbTickHostWrite(opaque);
+        }
+        if (arr.data().isHybrid()) {
+            HybridDataBuffer hybrid = arr.data().asHybrid();
+            hybrid.markValidOn(DeviceDescriptor.cpu());
+            hybrid.setOwnerDevice(DeviceDescriptor.cpu());
+        }
+    }
+
+    private static void ensureHostFresh(INDArray hostArr) {
+        if (hostArr != null && !hostArr.wasClosed() && hostArr.data() != null && hostArr.data().isHybrid()) {
+            hostArr.data().asHybrid().ensureAvailableOn(DeviceDescriptor.cpu());
+        }
+    }
+
+    private static boolean isAcceleratorPrimaryBackend() {
+        try {
+            if (Nd4j.getAffinityManager().getNumberOfDevices() <= 0) {
+                return false;
+            }
+            DeviceDescriptor dev = Nd4j.getAffinityManager().getDeviceDescriptor(0);
+            return dev != null && dev.getDeviceType().isAccelerator();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static int resolveCurrentDevice() {
+        try {
+            Integer dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+            return dev != null ? dev : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static void bindThreadDevice(int deviceId) {
+        try {
+            if (deviceId >= 0 && isAcceleratorPrimaryBackend()) {
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(deviceId);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private INDArray getOrAllocateKeyBuffer() {

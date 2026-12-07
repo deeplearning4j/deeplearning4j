@@ -36,12 +36,58 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/abs_max_fold.h>
 #include <ops/declarable/helpers/per_token_quant.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <type_traits>
 
 #if NOT_EXCLUDED(OP_fp8_quantize) || NOT_EXCLUDED(OP_fp8_dequantize)
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+template <typename Fn>
+static void ptqRunSpinOrParallel_(LongType numTokens, LongType hiddenDim, Fn&& runRange) {
+    if (numTokens <= 0) return;
+    const LongType workElems = numTokens * hiddenDim;
+    if (numTokens == 1 || workElems < 16384) {
+        runRange(0, numTokens);
+        return;
+    }
+    const LongType physMax = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const bool useWide = workElems > 131072;
+    const int nW = static_cast<int>(std::min<LongType>(
+        numTokens, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                           : std::min<LongType>(8, physMax)));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, numTokens, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, numTokens, 1, std::min<LongType>(numTokens, physMax));
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // Operand layout and contract
@@ -121,8 +167,8 @@ static void perTokenQuantFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* sc
     int8_t* q = quantized->bufferAsT<int8_t>();
     float* s = scales->bufferAsT<float>();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; row += increment) {
+    ptqRunSpinOrParallel_(numTokens, hiddenDim, [&](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const T* xRow = x + row * xStrides.row;
             int8_t* qRow = q + row * qStrides.row;
 
@@ -141,8 +187,7 @@ static void perTokenQuantFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* sc
                 qRow[i * qStrides.column] = quantizeFp8(static_cast<float>(xRow[i * xStrides.column]), scale, fp8Format);
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -164,8 +209,8 @@ static void perTokenGroupQuantCpu_(NDArray* input, NDArray* quantized, NDArray* 
     int8_t* q = quantized->bufferAsT<int8_t>();
     float* s = scales->bufferAsT<float>();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; row += increment) {
+    ptqRunSpinOrParallel_(numTokens, hiddenDim, [&](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const T* xRow = x + row * xStrides.row;
             int8_t* qRow = q + row * qStrides.row;
             float* sRow = s + row * sStrides.row;
@@ -195,8 +240,7 @@ static void perTokenGroupQuantCpu_(NDArray* input, NDArray* quantized, NDArray* 
                 }
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
+    });
 }
 
 #endif  // NOT_EXCLUDED(OP_fp8_quantize)
@@ -219,8 +263,8 @@ static void perTokenDequantFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray*
     const float* s = scales->bufferAsT<float>();
     T* z = output->bufferAsT<T>();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; row += increment) {
+    ptqRunSpinOrParallel_(numTokens, hiddenDim, [&](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const int8_t* qRow = q + row * qStrides.row;
             T* zRow = z + row * zStrides.row;
             const float scale = s[row * scaleStride];
@@ -229,8 +273,7 @@ static void perTokenDequantFp8Cpu_(NDArray* quantized, NDArray* scales, NDArray*
                 zRow[i * zStrides.column] = static_cast<T>(dequantizeFp8<float>(qRow[i * qStrides.column], scale, fp8Format));
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
+    });
 }
 
 #endif  // NOT_EXCLUDED(OP_fp8_dequantize)

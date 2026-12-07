@@ -37,8 +37,43 @@
 
 #if NOT_EXCLUDED(OP_batched_gemm)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void bgemmRunSpinOrParallel_(LongType numItems, LongType workOps, Fn&& runRange) {
+  if (numItems <= 0) return;
+  if (numItems == 1 || workOps < 2048) {
+    runRange(0, numItems);
+    return;
+  }
+  const int maxW = (workOps >= 65536) ? 16 : 8;
+  const int nW = static_cast<int>(std::min<LongType>(numItems, maxW));
+  if (nW >= 2) {
+    struct Ctx {
+      LongType n;
+      int nw;
+      Fn* fn;
+    } ctx{numItems, nW, &runRange};
+    auto spinFn = [](int tid, void* raw) {
+      auto* c = static_cast<Ctx*>(raw);
+      const LongType s = (c->n * tid) / c->nw;
+      const LongType e = (c->n * (tid + 1)) / c->nw;
+      if (s < e) (*c->fn)(s, e);
+    };
+    const bool ran = (maxW > 8) ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+    if (ran) return;
+  }
+  auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+  samediff::Threads::parallel_for(func, 0, numItems, 1);
+}
+}  // namespace
 
 
 void bgemm(NDArray *a,  NDArray *b,  NDArray *c,   NDArray *alphas,   NDArray *betas,
@@ -145,37 +180,141 @@ template <typename T, typename AccT, typename ScaleT>
 static void bgemmScaledLoop_(std::vector<NDArray *> &pA, std::vector<NDArray *> &pB, std::vector<NDArray *> &pC,
                              const std::vector<double> &alphaValues, const std::vector<double> &betaValues,
                              int transA, int transB, int M, int N, int K, int lda, int ldb, int ldc, int batchSize) {
-  CBLAS_TRANSPOSE tA = (CBLAS_TRANSPOSE)transA;
-  CBLAS_TRANSPOSE tB = (CBLAS_TRANSPOSE)transB;
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto p = start; p < stop; p++) {
-      auto A = reinterpret_cast<T *>(pA.at(p)->buffer());
-      auto B = reinterpret_cast<T *>(pB.at(p)->buffer());
-      auto C = reinterpret_cast<T *>(pC.at(p)->buffer());
+  if (batchSize <= 0 || M <= 0 || N <= 0) return;
+  const CBLAS_TRANSPOSE tA = (CBLAS_TRANSPOSE)transA;
+  const CBLAS_TRANSPOSE tB = (CBLAS_TRANSPOSE)transB;
+  const LongType totalCols = static_cast<LongType>(batchSize) * static_cast<LongType>(N);
+  const LongType workOps = totalCols * static_cast<LongType>(M) * std::max<LongType>(1, K);
+
+  bgemmRunSpinOrParallel_(totalCols, workOps, [&](LongType startCol, LongType endCol) {
+    for (LongType colIdx = startCol; colIdx < endCol; ++colIdx) {
+      const int p = static_cast<int>(colIdx / N);
+      const int n = static_cast<int>(colIdx % N);
+      const T *A = reinterpret_cast<const T *>(pA.at(p)->buffer());
+      const T *B = reinterpret_cast<const T *>(pB.at(p)->buffer());
+      T *cCol = reinterpret_cast<T *>(pC.at(p)->buffer()) + static_cast<LongType>(n) * ldc;
       // every scalar was read as double, exact for each float dtype; ScaleT is never narrower than the dtype
       const ScaleT alpha = static_cast<ScaleT>(alphaValues[p]);
       const ScaleT beta = static_cast<ScaleT>(betaValues[p]);
-      for (int m = 0; m < M; m++) {
-        for (int n = 0; n < N; n++) {
-          ScaleT value = static_cast<ScaleT>(0);
-          if (alpha != static_cast<ScaleT>(0)) {
-            AccT acc = static_cast<AccT>(0);
-            // Ascending-k scalar accumulation matches MmulHelper::usualGemm and the reference MatmulContract.
-            for (int k = 0; k < K; k++) {
-              acc += static_cast<AccT>(A[tA == CblasNoTrans ? (m + k * lda) : (m * lda + k)]) *
-                     static_cast<AccT>(B[tB == CblasNoTrans ? (k + n * ldb) : (k * ldb + n)]);
-            }
-            value = alpha * static_cast<ScaleT>(acc);
+      const bool hasAlpha = (alpha != static_cast<ScaleT>(0));
+      const bool hasBeta = (beta != static_cast<ScaleT>(0));
+
+      if (!hasAlpha) {
+        if (!hasBeta) {
+          for (int m = 0; m < M; ++m) cCol[m] = narrowAtStore<T, ScaleT>(static_cast<ScaleT>(0));
+        } else {
+          for (int m = 0; m < M; ++m) {
+            const ScaleT value = beta * static_cast<ScaleT>(static_cast<AccT>(cCol[m]));
+            cCol[m] = narrowAtStore<T, ScaleT>(value);
           }
-          if (beta != static_cast<ScaleT>(0))
-            value += beta * static_cast<ScaleT>(static_cast<AccT>(C[m + n * ldc]));
-          C[m + n * ldc] = narrowAtStore<T, ScaleT>(value);
+        }
+        continue;
+      }
+
+      if (tA == CblasNoTrans) {
+        // Column-major A[m + k * lda] and C[m + n * ldc] are both unit-stride along m.
+        // Process 8 contiguous rows at a time in exact ascending-k order (0-ULP bit-identical
+        // to the scalar k=0..K-1 loop) so each B[k, n] load is reused across 8 rows.
+        int m = 0;
+        for (; m + 8 <= M; m += 8) {
+          AccT acc0 = static_cast<AccT>(0);
+          AccT acc1 = static_cast<AccT>(0);
+          AccT acc2 = static_cast<AccT>(0);
+          AccT acc3 = static_cast<AccT>(0);
+          AccT acc4 = static_cast<AccT>(0);
+          AccT acc5 = static_cast<AccT>(0);
+          AccT acc6 = static_cast<AccT>(0);
+          AccT acc7 = static_cast<AccT>(0);
+          if (tB == CblasNoTrans) {
+            const T *bCol = B + static_cast<LongType>(n) * ldb;
+            for (int k = 0; k < K; ++k) {
+              const AccT bkn = static_cast<AccT>(bCol[k]);
+              const T *aCol = A + static_cast<LongType>(k) * lda + m;
+              acc0 += static_cast<AccT>(aCol[0]) * bkn;
+              acc1 += static_cast<AccT>(aCol[1]) * bkn;
+              acc2 += static_cast<AccT>(aCol[2]) * bkn;
+              acc3 += static_cast<AccT>(aCol[3]) * bkn;
+              acc4 += static_cast<AccT>(aCol[4]) * bkn;
+              acc5 += static_cast<AccT>(aCol[5]) * bkn;
+              acc6 += static_cast<AccT>(aCol[6]) * bkn;
+              acc7 += static_cast<AccT>(aCol[7]) * bkn;
+            }
+          } else {
+            const T *bRow = B + n;
+            for (int k = 0; k < K; ++k) {
+              const AccT bkn = static_cast<AccT>(bRow[static_cast<LongType>(k) * ldb]);
+              const T *aCol = A + static_cast<LongType>(k) * lda + m;
+              acc0 += static_cast<AccT>(aCol[0]) * bkn;
+              acc1 += static_cast<AccT>(aCol[1]) * bkn;
+              acc2 += static_cast<AccT>(aCol[2]) * bkn;
+              acc3 += static_cast<AccT>(aCol[3]) * bkn;
+              acc4 += static_cast<AccT>(aCol[4]) * bkn;
+              acc5 += static_cast<AccT>(aCol[5]) * bkn;
+              acc6 += static_cast<AccT>(aCol[6]) * bkn;
+              acc7 += static_cast<AccT>(aCol[7]) * bkn;
+            }
+          }
+          const AccT accs[8] = {acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7};
+          if (hasBeta) {
+            for (int r = 0; r < 8; ++r) {
+              const ScaleT value = alpha * static_cast<ScaleT>(accs[r]) +
+                                   beta * static_cast<ScaleT>(static_cast<AccT>(cCol[m + r]));
+              cCol[m + r] = narrowAtStore<T, ScaleT>(value);
+            }
+          } else {
+            for (int r = 0; r < 8; ++r) {
+              cCol[m + r] = narrowAtStore<T, ScaleT>(alpha * static_cast<ScaleT>(accs[r]));
+            }
+          }
+        }
+        for (; m < M; ++m) {
+          AccT acc = static_cast<AccT>(0);
+          if (tB == CblasNoTrans) {
+            const T *bCol = B + static_cast<LongType>(n) * ldb;
+            for (int k = 0; k < K; ++k) {
+              acc += static_cast<AccT>(A[m + static_cast<LongType>(k) * lda]) * static_cast<AccT>(bCol[k]);
+            }
+          } else {
+            const T *bRow = B + n;
+            for (int k = 0; k < K; ++k) {
+              acc += static_cast<AccT>(A[m + static_cast<LongType>(k) * lda]) *
+                     static_cast<AccT>(bRow[static_cast<LongType>(k) * ldb]);
+            }
+          }
+          ScaleT value = alpha * static_cast<ScaleT>(acc);
+          if (hasBeta) value += beta * static_cast<ScaleT>(static_cast<AccT>(cCol[m]));
+          cCol[m] = narrowAtStore<T, ScaleT>(value);
+        }
+      } else {
+        // tA == CblasTrans: A[m * lda + k] is unit-stride along k.
+        if (tB == CblasNoTrans) {
+          const T *bCol = B + static_cast<LongType>(n) * ldb;
+          for (int m = 0; m < M; ++m) {
+            const T *aRow = A + static_cast<LongType>(m) * lda;
+            AccT acc = static_cast<AccT>(0);
+            for (int k = 0; k < K; ++k) {
+              acc += static_cast<AccT>(aRow[k]) * static_cast<AccT>(bCol[k]);
+            }
+            ScaleT value = alpha * static_cast<ScaleT>(acc);
+            if (hasBeta) value += beta * static_cast<ScaleT>(static_cast<AccT>(cCol[m]));
+            cCol[m] = narrowAtStore<T, ScaleT>(value);
+          }
+        } else {
+          const T *bRow = B + n;
+          for (int m = 0; m < M; ++m) {
+            const T *aRow = A + static_cast<LongType>(m) * lda;
+            AccT acc = static_cast<AccT>(0);
+            for (int k = 0; k < K; ++k) {
+              acc += static_cast<AccT>(aRow[k]) * static_cast<AccT>(bRow[static_cast<LongType>(k) * ldb]);
+            }
+            ScaleT value = alpha * static_cast<ScaleT>(acc);
+            if (hasBeta) value += beta * static_cast<ScaleT>(static_cast<AccT>(cCol[m]));
+            cCol[m] = narrowAtStore<T, ScaleT>(value);
+          }
         }
       }
     }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, batchSize);
+  });
 }
 
 template <typename T>

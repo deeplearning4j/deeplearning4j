@@ -174,38 +174,59 @@ void Workspace::expandTo(LongType primaryBytes, LongType secondaryBytes) {
 }
 
 void Workspace::freeSpills() {
+  std::vector<void*> deviceSpills;
+  std::vector<void*> hostSpills;
+  {
+    std::lock_guard<std::mutex> spillsLock(_mutexSpills);
+    deviceSpills.swap(_spills);
+    hostSpills.swap(_spillsSecondary);
+  }
   _spillsSize = 0;
   _spillsSizeSecondary = 0;
 
   // _spills owns every Vulkan DEVICE allocation, including allocations that
   // fit the conceptual workspace capacity. They cannot be represented as
   // subranges of one opaque DEVICE_LOCAL token.
-  if (!_spills.empty()) {
+  bool lostOwnership = false;
+  if (!deviceSpills.empty()) {
     auto& pool = graph::VulkanMemoryPool::getInstance();
-    for (void* ptr : _spills) {
+    for (void* ptr : deviceSpills) {
       if (!pool.free(ptr)) {
-        THROW_EXCEPTION("Vulkan Workspace lost ownership of a DEVICE allocation");
+        if (!pool.releaseInvalidated(ptr)) {
+          lostOwnership = true;
+        }
       }
     }
-    _spills.clear();
   }
 
-  for (void* ptr : _spillsSecondary) std::free(ptr);
-  _spillsSecondary.clear();
+  for (void* ptr : hostSpills) std::free(ptr);
+
+  if (lostOwnership) {
+    THROW_EXCEPTION("Vulkan Workspace lost ownership of a DEVICE allocation");
+  }
 }
 
 Workspace::~Workspace() {
   if (_allocatedHost && !_externalized) std::free(_ptrHost);
 
-  // Destructors must not throw. Pool shutdown may already have reclaimed an
-  // allocation, so best-effort stream-ordered release is appropriate here.
-  if (!_spills.empty()) {
-    auto& pool = graph::VulkanMemoryPool::getInstance();
-    for (void* ptr : _spills) pool.free(ptr);
-    _spills.clear();
+  // Destructors must not throw. Pool shutdown or suspendRelease may already have
+  // reclaimed or tombstoned an allocation, so release live or invalidated tokens.
+  std::vector<void*> deviceSpills;
+  std::vector<void*> hostSpills;
+  {
+    std::lock_guard<std::mutex> spillsLock(_mutexSpills);
+    deviceSpills.swap(_spills);
+    hostSpills.swap(_spillsSecondary);
   }
-  for (void* ptr : _spillsSecondary) std::free(ptr);
-  _spillsSecondary.clear();
+  if (!deviceSpills.empty()) {
+    auto& pool = graph::VulkanMemoryPool::getInstance();
+    for (void* ptr : deviceSpills) {
+      if (!pool.free(ptr)) {
+        pool.releaseInvalidated(ptr);
+      }
+    }
+  }
+  for (void* ptr : hostSpills) std::free(ptr);
 }
 
 LongType Workspace::getUsedSize() { return getCurrentOffset(); }

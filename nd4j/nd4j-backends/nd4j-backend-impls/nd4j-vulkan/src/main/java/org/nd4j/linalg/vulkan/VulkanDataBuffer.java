@@ -40,6 +40,7 @@ import java.nio.DoubleBuffer;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
+import java.nio.MappedByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 
@@ -118,8 +119,14 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         this.length = length;
         this.underlyingLength = length;
         this.allocationMode = AllocationMode.MIXED_DATA_TYPES;
-        this.ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(
-                length, dataType, primary, special, VulkanRuntime.getInstance());
+        MappedByteBuffer mmapBacking = special == null ? OpaqueDataBuffer.currentMmapHostBacking() : null;
+        if (mmapBacking != null) {
+            this.ptrDataBuffer = OpaqueDataBuffer.mmapHostDataBuffer(
+                    mmapBacking, primary, length, dataType, false, VulkanRuntime.getInstance());
+        } else {
+            this.ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(
+                    length, dataType, primary, special, VulkanRuntime.getInstance());
+        }
         updateDeallocator();
         if (suppliedIndexer != null) {
             this.pointer = primary;
@@ -130,13 +137,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         nativeOps.dbTickHostWrite(ptrDataBuffer);
         // Mirrors BaseCudaDataBuffer's contract: ownerDevice always identifies the
         // owning GPU device, regardless of which side (host/device) was written
-        // most recently. Host/device freshness is tracked separately via the
-        // native dbTickHostWrite/dbTickDeviceWrite/dbIsPrimaryActual/dbIsSpecialActual
-        // state, not via ownerDevice. Reporting a CPU owner here (the previous
-        // special == null branch) made getArrayDevice()/DeviceAwareOpExecutioner
-        // routing treat every host-written Vulkan buffer as CPU-owned and send it
-        // to the CPU backend executioner instead of the Vulkan one.
-        this.ownerDevice = vulkanDevice(targetDevice());
+        // most recently — EXCEPT for explicit host-only mmap spillover buffers which
+        // allocate zero Vulkan VRAM and belong to CPU until lazily migrated.
+        this.ownerDevice = mmapBacking != null ? DeviceDescriptor.cpu() : vulkanDevice(targetDevice());
     }
 
     public VulkanDataBuffer(ByteBuffer source, DataType dataType, long length) {
@@ -212,18 +215,28 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         }
 
         bindPrimaryPointer();
-        if (initialize && physicalLength > 0) {
-            Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
-            hostWritten();
-            ptrDataBuffer.syncToSpecial();
-        } else if (physicalLength > 0) {
-            // Nothing has written either view of a buffer that was only allocated, so the host
-            // view is as current as the device view. Left unrecorded, the first host write
-            // (put, setData, indexer) synchronizes the host view first: a blocking
-            // device-to-host copy of memory that holds no value.
-            nativeOps.dbTickHostRead(ptrDataBuffer);
+        boolean hostOnlySpillover = ptrDataBuffer.allocationDevice() != null
+                && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU;
+        if (hostOnlySpillover) {
+            if (initialize && physicalLength > 0) {
+                Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
+                hostWritten();
+            }
+            ownerDevice = DeviceDescriptor.cpu();
+        } else {
+            if (initialize && physicalLength > 0) {
+                Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
+                hostWritten();
+                ptrDataBuffer.syncToSpecial();
+            } else if (physicalLength > 0) {
+                // Nothing has written either view of a buffer that was only allocated, so the host
+                // view is as current as the device view. Left unrecorded, the first host write
+                // (put, setData, indexer) synchronizes the host view first: a blocking
+                // device-to-host copy of memory that holds no value.
+                nativeOps.dbTickHostRead(ptrDataBuffer);
+            }
+            ownerDevice = vulkanDevice(targetDevice());
         }
-        ownerDevice = vulkanDevice(targetDevice());
     }
 
     private static void requireSupportedType(DataType dataType) {
@@ -872,8 +885,20 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public DeviceDescriptor getOwnerDevice() {
-        if (ownerDevice == null) {
-            ownerDevice = vulkanDevice(targetDevice());
+        if (ownerDevice == null && ptrDataBuffer != null
+                && ptrDataBuffer.allocationDevice() != null
+                && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU) {
+            ownerDevice = DeviceDescriptor.cpu();
+            return ownerDevice;
+        }
+        int nativeDev = targetDevice();
+        // Reconcile cached Java descriptor against native ptrDataBuffer.deviceId() so native
+        // migrations (e.g. DSP STATE_HOME) never leave getOwnerDevice() reporting a stale GPU.
+        if (ownerDevice == null
+                || (ownerDevice.getDeviceType() == DeviceType.VULKAN_GPU
+                        && nativeDev >= 0
+                        && ownerDevice.getDeviceIndex() != nativeDev)) {
+            ownerDevice = vulkanDevice(nativeDev);
         }
         return ownerDevice;
     }
@@ -894,6 +919,7 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         validatePlacement(device);
         ensureAvailableOn(device);
         pinnedDevice = device;
+        ownerDevice = device;
     }
 
     @Override

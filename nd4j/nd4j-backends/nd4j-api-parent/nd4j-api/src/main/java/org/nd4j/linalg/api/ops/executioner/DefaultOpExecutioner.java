@@ -58,6 +58,7 @@ import org.nd4j.linalg.profiler.data.array.event.NDArrayMetaData;
 import org.nd4j.linalg.profiler.data.array.eventlog.DefaultNd4jEventLog;
 import org.nd4j.linalg.profiler.data.array.eventlog.Nd4jEventLog;
 import org.nd4j.nativeblas.NativeBufferOwner;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.OpTraitCache;
 import org.nd4j.nativeblas.OpaqueContext;
 import org.nd4j.nativeblas.OpaqueNDArray;
@@ -1361,21 +1362,26 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         val hash = op.opHash();
         val result = new ArrayList<DataBuffer>();
 
+        OpaqueContext nativeContext = opContext != null ? opContext.contextPointer() : null;
+        NativeOps ops = (nativeContext != null && !nativeContext.isNull())
+                ? nativeContext.backendOwner().nativeOps()
+                : Nd4j.getNativeOps();
+
         OpaqueShapeList ptrptr;
-        Nd4j.getNativeOps().clearLastError();
-        ptrptr = Nd4j.getNativeOps().calculateOutputShapes2(null, hash, opContext.contextPointer());
+        ops.clearLastError();
+        ptrptr = ops.calculateOutputShapes2(null, hash, nativeContext);
 
         // Free the ShapeList container on every exit, including a failed shape function (a non-null list can
         // accompany a native error) and a failure while reading the shapes back.
         // The shape pointers themselves are from ConstantShapeHelper (permanent cache)
         // and are NOT freed by deleteShapeList (_autoremovable is false).
         try {
-            if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+            if (ops.lastErrorCode() != 0) {
                 StringBuilder errorMessage = new StringBuilder();
                 DifferentialFunction differentialFunction = (DifferentialFunction) op;
                 errorMessage.append("Native execution exec failed: ");
                 errorMessage.append(differentialFunction.debugInfo());
-                errorMessage.append(Nd4j.getNativeOps().lastErrorMessage());
+                errorMessage.append(ops.lastErrorMessage());
                 throw new RuntimeException(errorMessage.toString());
             }
             if (ptrptr == null) {
@@ -1393,7 +1399,7 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
                     for (int i = 0; i < opContext.numInputArguments(); i++) {
                         INDArray arr = opContext.getInputArray(i);
                         if (arr != null) {
-                            errorMessage.append("\n  [").append(i).append("]: shape=").append(java.util.Arrays.toString(arr.shape()))
+                            errorMessage.append("\n  [").append(i).append("]: shape=").append(Arrays.toString(arr.shape()))
                                         .append(", dtype=").append(arr.dataType());
                         } else {
                             errorMessage.append("\n  [").append(i).append("]: null");
@@ -1402,18 +1408,18 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
                 }
                 errorMessage.append("\nNum iArgs: ").append(op.numIArguments());
                 if (op.numIArguments() > 0) {
-                    errorMessage.append("\niArgs: ").append(java.util.Arrays.toString(op.iArgs()));
+                    errorMessage.append("\niArgs: ").append(Arrays.toString(op.iArgs()));
                 }
                 errorMessage.append("\nNum tArgs: ").append(op.numTArguments());
-                errorMessage.append("\nLast error message: ").append(Nd4j.getNativeOps().lastErrorMessage());
+                errorMessage.append("\nLast error message: ").append(ops.lastErrorMessage());
                 throw new RuntimeException(errorMessage.toString());
             }
 
-            for (int e = 0; e < Nd4j.getNativeOps().getShapeListSize(ptrptr); e++)
-                result.add(getShapeFromPointer(op,opContext,new PagedPointer(Nd4j.getNativeOps().getShape(ptrptr, e)).asLongPointer()));
+            for (int e = 0; e < ops.getShapeListSize(ptrptr); e++)
+                result.add(getShapeFromPointer(op, opContext, new PagedPointer(ops.getShape(ptrptr, e)).asLongPointer()));
         } finally {
             if (ptrptr != null) {
-                Nd4j.getNativeOps().deleteShapeList(ptrptr);
+                ops.deleteShapeList(ptrptr);
             }
         }
 

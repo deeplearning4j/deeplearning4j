@@ -40,6 +40,11 @@
 #endif
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
@@ -182,8 +187,57 @@ static SD_INLINE __m256 gdrAvx2PairwiseDot(const __m256* sTile, const float* vec
     return active == 0 ? _mm256_setzero_ps() : partials[0];
 }
 
-// Zero-transpose 8-column AVX2 tiled fast path for float32 gated_delta_rule[_with_prefix].
-// Keeps each [D_k, 8] state tile (4 KB for D_k=128) in L1 cache across all L <= 8 timesteps,
+__attribute__((target("avx2")))
+static SD_INLINE void gdrAvx2PairwiseDot2(const __m256* sTileA, const __m256* sTileB,
+                                          const float* vec, LongType D_k,
+                                          __m256& outA, __m256& outB) {
+    alignas(32) __m256 partialsA[(GDR_MAX_HEAD_DIM + 1) / 2];
+    alignas(32) __m256 partialsB[(GDR_MAX_HEAD_DIM + 1) / 2];
+    const int pairs0 = static_cast<int>(D_k / 2);
+    for (int i = 0; i < pairs0; ++i) {
+        const __m256 v0 = _mm256_set1_ps(vec[i * 2]);
+        const __m256 v1 = _mm256_set1_ps(vec[i * 2 + 1]);
+        __m256 p0a = _mm256_mul_ps(sTileA[i * 2], v0);
+        __m256 p1a = _mm256_mul_ps(sTileA[i * 2 + 1], v1);
+        __m256 p0b = _mm256_mul_ps(sTileB[i * 2], v0);
+        __m256 p1b = _mm256_mul_ps(sTileB[i * 2 + 1], v1);
+        asm("" : "+x"(p0a), "+x"(p1a), "+x"(p0b), "+x"(p1b));
+        __m256 sa = _mm256_add_ps(p0a, p1a);
+        __m256 sb = _mm256_add_ps(p0b, p1b);
+        asm("" : "+x"(sa), "+x"(sb));
+        partialsA[i] = sa;
+        partialsB[i] = sb;
+    }
+    if ((D_k & 1) != 0) {
+        const __m256 vL = _mm256_set1_ps(vec[D_k - 1]);
+        __m256 pa = _mm256_mul_ps(sTileA[D_k - 1], vL);
+        __m256 pb = _mm256_mul_ps(sTileB[D_k - 1], vL);
+        asm("" : "+x"(pa), "+x"(pb));
+        partialsA[pairs0] = pa;
+        partialsB[pairs0] = pb;
+    }
+    int active = pairs0 + static_cast<int>(D_k & 1);
+    while (active > 1) {
+        const int pairs = active / 2;
+        for (int i = 0; i < pairs; ++i) {
+            __m256 sa = _mm256_add_ps(partialsA[i * 2], partialsA[i * 2 + 1]);
+            __m256 sb = _mm256_add_ps(partialsB[i * 2], partialsB[i * 2 + 1]);
+            asm("" : "+x"(sa), "+x"(sb));
+            partialsA[i] = sa;
+            partialsB[i] = sb;
+        }
+        if ((active & 1) != 0) {
+            partialsA[pairs] = partialsA[active - 1];
+            partialsB[pairs] = partialsB[active - 1];
+        }
+        active = pairs + (active & 1);
+    }
+    outA = active == 0 ? _mm256_setzero_ps() : partialsA[0];
+    outB = active == 0 ? _mm256_setzero_ps() : partialsB[0];
+}
+
+// Zero-transpose 16-column AVX2 tiled fast path for float32 gated_delta_rule[_with_prefix].
+// Keeps each [D_k, 16] state tile (8 KB for D_k=128) in L1 cache across all L >= 1 timesteps,
 // reads stateIn once contiguously and writes prefixOut/stateOut once contiguously with zero
 // [D_k, D_v] <-> [D_v, D_k] transposes and 0-ULP bit-identical pairwise-tree IEEE-754 math.
 __attribute__((target("avx2")))
@@ -203,10 +257,29 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                                      LongType sS0, LongType sS1, LongType sS2,
                                      LongType siS0, LongType siS1, LongType siS2,
                                      LongType pS0, LongType pS1, LongType pS2, LongType pS3) {
-    alignas(32) float kLocal[GDR_TILED_MAX_L][GDR_MAX_HEAD_DIM];
-    alignas(32) float qLocal[GDR_TILED_MAX_L][GDR_MAX_HEAD_DIM];
-    float expGateArr[GDR_TILED_MAX_L];
-    float betaArr[GDR_TILED_MAX_L];
+    alignas(32) float kLocalStack[GDR_TILED_MAX_L * GDR_MAX_HEAD_DIM];
+    alignas(32) float qLocalStack[GDR_TILED_MAX_L * GDR_MAX_HEAD_DIM];
+    float expGateStack[GDR_TILED_MAX_L];
+    float betaStack[GDR_TILED_MAX_L];
+    thread_local std::vector<float> tlKLocal;
+    thread_local std::vector<float> tlQLocal;
+    thread_local std::vector<float> tlExpGate;
+    thread_local std::vector<float> tlBeta;
+    float* kLocalBase = kLocalStack;
+    float* qLocalBase = qLocalStack;
+    float* expGateArr = expGateStack;
+    float* betaArr = betaStack;
+    if (L > GDR_TILED_MAX_L) {
+        const size_t needLDk = static_cast<size_t>(L) * static_cast<size_t>(D_k);
+        if (tlKLocal.size() < needLDk) tlKLocal.resize(needLDk);
+        if (tlQLocal.size() < needLDk) tlQLocal.resize(needLDk);
+        if (tlExpGate.size() < static_cast<size_t>(L)) tlExpGate.resize(static_cast<size_t>(L));
+        if (tlBeta.size() < static_cast<size_t>(L)) tlBeta.resize(static_cast<size_t>(L));
+        kLocalBase = tlKLocal.data();
+        qLocalBase = tlQLocal.data();
+        expGateArr = tlExpGate.data();
+        betaArr = tlBeta.data();
+    }
     alignas(32) __m256 sTile[GDR_MAX_HEAD_DIM];
     alignas(32) __m256 partials[(GDR_MAX_HEAD_DIM + 1) / 2];
     alignas(32) __m256 sTileB[GDR_MAX_HEAD_DIM];
@@ -223,10 +296,20 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                 expGateArr[t] = reproducible::exp<float>(gateBuf[b * gS0 + t * gS1 + h * gS2]);
                 betaArr[t] = betaBuf[b * bS0 + t * bS1 + h * bS2];
                 const LongType kBase = b * kS0 + t * kS1 + hq * kS2;
-                for (LongType dk = 0; dk < D_k; ++dk) kLocal[t][dk] = kBuf[kBase + dk * kS3];
+                float* kDst = kLocalBase + t * D_k;
+                if (kS3 == 1) {
+                    std::memcpy(kDst, kBuf + kBase, static_cast<size_t>(D_k) * sizeof(float));
+                } else {
+                    for (LongType dk = 0; dk < D_k; ++dk) kDst[dk] = kBuf[kBase + dk * kS3];
+                }
             }
             const LongType qBase = b * qS0 + t * qS1 + hq * qS2;
-            for (LongType dk = 0; dk < D_k; ++dk) qLocal[t][dk] = qBuf[qBase + dk * qS3];
+            float* qDst = qLocalBase + t * D_k;
+            if (qS3 == 1) {
+                std::memcpy(qDst, qBuf + qBase, static_cast<size_t>(D_k) * sizeof(float));
+            } else {
+                for (LongType dk = 0; dk < D_k; ++dk) qDst[dk] = qBuf[qBase + dk * qS3];
+            }
         }
 
         const LongType inHeadBase = b * siS0 + h * siS1;
@@ -238,8 +321,8 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
             // Single-step decode fast path: stream 16 floats (64B = 1 full cache line) per dk row
             // directly from sInBuf -> L1D -> stateOutBuf with zero sTile stack copy and 0-ULP
             // identical pairwise-tree IEEE-754 math (in-place safe: Pass 1 reads all dk before Pass 2 writes).
-            const float* kPtr = kLocal[0];
-            const float* qPtr = qLocal[0];
+            const float* kPtr = kLocalBase;
+            const float* qPtr = qLocalBase;
             const __m256 vExp = _mm256_set1_ps(expGateArr[0]);
             const __m256 vBeta = _mm256_set1_ps(betaArr[0]);
             const float* vRow = vBuf + b * vS0 + h * vS2;
@@ -412,6 +495,351 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                 _mm256_storeu_ps(oRow + dv, active == 0 ? _mm256_setzero_ps() : partials[0]);
                 _mm256_storeu_ps(oRow + dv + 8, active == 0 ? _mm256_setzero_ps() : partials1[0]);
             }
+        } else if (L > 1 && effectiveLen > 1 &&
+                   D_k >= 2 && D_k <= 128 && (D_k & (D_k - 1)) == 0 &&
+                   D_v >= 16 && D_v <= 128 && (D_v & 15) == 0) {
+            // L2-resident linear-streaming fast path for multi-step decode / MTP verification
+            // (e.g. Qwen3.5 M=5 D_k=128 D_v=128 -> 64 KiB head state = 1/8 of Zen 3's 512 KiB L2):
+            // reads stateIn ONCE linearly, keeps the head state hot in L2 across t = 0..L-1,
+            // writes each prefixBuf[t][h] and stateOutBuf[h] as a SINGLE 100%-contiguous 64 KiB
+            // non-temporal stream (eliminating 8x strided-512B WC passes & TLB/DRAM row thrashing),
+            // and uses an exact bottom-up power-of-2 pairwise carry tree (4 KiB L1D) for 0-ULP
+            // bit-identical IEEE-754 parenthesization to gdrAvx2PairwiseDot2.
+            alignas(64) thread_local float tlSCur[128 * 128];
+            alignas(32) float tree[8][128];
+            alignas(32) float accRow[128];
+            alignas(32) float predTree[8][128];
+            alignas(32) float predAccRow[128];
+            alignas(32) float bdRow[128];
+
+            int topLvl = 0;
+            for (int p = pairs0; p > 1; p >>= 1) ++topLvl;
+            const float* sInHead = (sInBuf != nullptr) ? (sInBuf + inHeadBase) : nullptr;
+            bool havePredNext = false;
+
+            for (LongType t = 0; t < L; ++t) {
+                const bool updateState = (t < effectiveLen);
+                const bool writePrefix = (prefixBuf != nullptr && t < prefixW && t + 1 < effectiveLen);
+                const bool isLastStep = (t == L - 1);
+                float* pHead = writePrefix ? (prefixBuf + t * pS0 + b * pS1 + h * pS2) : nullptr;
+                const bool streamPrefix = writePrefix &&
+                                          ((reinterpret_cast<uintptr_t>(pHead) & 31u) == 0) &&
+                                          ((pS3 & 7) == 0);
+                if (streamPrefix) usedStreamStore = true;
+                float* sOutHead = isLastStep ? (stateOutBuf + outHeadBase) : nullptr;
+                const bool streamStateOut = isLastStep && (stateOutBuf != sInBuf) &&
+                                            ((reinterpret_cast<uintptr_t>(sOutHead) & 31u) == 0) &&
+                                            ((sS2 & 7) == 0);
+                if (streamStateOut) usedStreamStore = true;
+                const float* qPtr = qLocalBase + t * D_k;
+                float* oRow = outBuf + b * oS0 + t * oS1 + h * oS2;
+
+                if (updateState) {
+                    const float* kPtr = kLocalBase + t * D_k;
+                    const bool readFromInit = (t == 0 && sInHead != nullptr);
+                    const bool readFromZero = (t == 0 && sInHead == nullptr);
+                    const float* srcBase = readFromInit ? sInHead : tlSCur;
+                    const LongType srcStride = readFromInit ? siS2 : D_v;
+                    const float* vRow = vBuf + b * vS0 + t * vS1 + h * vS2;
+                    const __m256 vExp = _mm256_set1_ps(expGateArr[t]);
+                    const __m256 vBeta = _mm256_set1_ps(betaArr[t]);
+
+                    if (readFromZero) {
+                        // Initial state is identically zero: pred = 0.0f for every v (preserve IEEE-754
+                        // vExp * 0.0f so non-finite gate/expGate matches exact reference).
+                        const __m256 vZero = _mm256_setzero_ps();
+                        for (LongType c = 0; c < D_v; c += 16) {
+                            __m256 decA = _mm256_mul_ps(vExp, vZero);
+                            __m256 decB = _mm256_mul_ps(vExp, vZero);
+                            asm("" : "+x"(decA), "+x"(decB));
+                            __m256 delA = _mm256_sub_ps(_mm256_loadu_ps(vRow + c), decA);
+                            __m256 delB = _mm256_sub_ps(_mm256_loadu_ps(vRow + c + 8), decB);
+                            asm("" : "+x"(delA), "+x"(delB));
+                            __m256 bdA = _mm256_mul_ps(vBeta, delA);
+                            __m256 bdB = _mm256_mul_ps(vBeta, delB);
+                            asm("" : "+x"(bdA), "+x"(bdB));
+                            _mm256_store_ps(bdRow + c, bdA);
+                            _mm256_store_ps(bdRow + c + 8, bdB);
+                        }
+                    } else {
+                        const float* predRow = nullptr;
+                        if (havePredNext) {
+                            // Fused from step t-1 Pass 2: pred_t = S_{t-1}^T k_t is already in predTree[topLvl],
+                            // eliminating a full 64 KiB L2 Pass-1 read + pairwise tree reduction for every t >= 1.
+                            predRow = predTree[topLvl];
+                        } else {
+                            // Pass 1 (t == 0 only): linear read of sInHead -> exact bottom-up pairwise pred = S^T k.
+                            for (int i = 0; i < pairs0; ++i) {
+                                const LongType dk0 = static_cast<LongType>(i * 2);
+                                const LongType dk1 = dk0 + 1;
+                                const __m256 vk0 = _mm256_set1_ps(kPtr[dk0]);
+                                const __m256 vk1 = _mm256_set1_ps(kPtr[dk1]);
+                                const float* r0 = srcBase + dk0 * srcStride;
+                                const float* r1 = srcBase + dk1 * srcStride;
+                                float* dst = ((i & 1) == 0) ? tree[0] : accRow;
+                                for (LongType c = 0; c < D_v; c += 16) {
+                                    __m256 p0a = _mm256_mul_ps(_mm256_loadu_ps(r0 + c), vk0);
+                                    __m256 p1a = _mm256_mul_ps(_mm256_loadu_ps(r1 + c), vk1);
+                                    __m256 p0b = _mm256_mul_ps(_mm256_loadu_ps(r0 + c + 8), vk0);
+                                    __m256 p1b = _mm256_mul_ps(_mm256_loadu_ps(r1 + c + 8), vk1);
+                                    asm("" : "+x"(p0a), "+x"(p1a), "+x"(p0b), "+x"(p1b));
+                                    __m256 sa = _mm256_add_ps(p0a, p1a);
+                                    __m256 sb = _mm256_add_ps(p0b, p1b);
+                                    asm("" : "+x"(sa), "+x"(sb));
+                                    _mm256_store_ps(dst + c, sa);
+                                    _mm256_store_ps(dst + c + 8, sb);
+                                }
+                                if ((i & 1) != 0) {
+                                    int lvl = 0;
+                                    for (int m = i; (m & 1) != 0; m >>= 1, ++lvl) {
+                                        const float* leftRow = tree[lvl];
+                                        float* mergeDst = ((m >> 1) & 1) != 0 ? accRow : tree[lvl + 1];
+                                        for (LongType c = 0; c < D_v; c += 16) {
+                                            __m256 sa = _mm256_add_ps(_mm256_load_ps(leftRow + c), _mm256_load_ps(accRow + c));
+                                            __m256 sb = _mm256_add_ps(_mm256_load_ps(leftRow + c + 8), _mm256_load_ps(accRow + c + 8));
+                                            asm("" : "+x"(sa), "+x"(sb));
+                                            _mm256_store_ps(mergeDst + c, sa);
+                                            _mm256_store_ps(mergeDst + c + 8, sb);
+                                        }
+                                    }
+                                }
+                            }
+                            predRow = tree[topLvl];
+                        }
+                        for (LongType c = 0; c < D_v; c += 16) {
+                            __m256 decA = _mm256_mul_ps(vExp, _mm256_load_ps(predRow + c));
+                            __m256 decB = _mm256_mul_ps(vExp, _mm256_load_ps(predRow + c + 8));
+                            asm("" : "+x"(decA), "+x"(decB));
+                            __m256 delA = _mm256_sub_ps(_mm256_loadu_ps(vRow + c), decA);
+                            __m256 delB = _mm256_sub_ps(_mm256_loadu_ps(vRow + c + 8), decB);
+                            asm("" : "+x"(delA), "+x"(delB));
+                            __m256 bdA = _mm256_mul_ps(vBeta, delA);
+                            __m256 bdB = _mm256_mul_ps(vBeta, delB);
+                            asm("" : "+x"(bdA), "+x"(bdB));
+                            _mm256_store_ps(bdRow + c, bdA);
+                            _mm256_store_ps(bdRow + c + 8, bdB);
+                        }
+                    }
+
+                    // Pass 2: fused linear state update + full 64B contiguous NT streaming to prefixOut/stateOut
+                    // + pairwise out_t = S_t^T q_t + fused lookahead pred_{t+1} = S_t^T k_{t+1} while S_t is in YMMs.
+                    // Because L > 1, isLastStep (t == L - 1) and writePrefix (t + 1 < effectiveLen <= L) are mutually exclusive.
+                    const bool needNextPred = (t + 1 < effectiveLen);
+                    const float* kNextPtr = needNextPred ? (kLocalBase + (t + 1) * D_k) : nullptr;
+                    const __m256 vZero = _mm256_setzero_ps();
+                    for (int i = 0; i < pairs0; ++i) {
+                        const LongType dk0 = static_cast<LongType>(i * 2);
+                        const LongType dk1 = dk0 + 1;
+                        const __m256 vk0 = _mm256_set1_ps(kPtr[dk0]);
+                        const __m256 vk1 = _mm256_set1_ps(kPtr[dk1]);
+                        const __m256 vq0 = _mm256_set1_ps(qPtr[dk0]);
+                        const __m256 vq1 = _mm256_set1_ps(qPtr[dk1]);
+                        const __m256 vkN0 = needNextPred ? _mm256_set1_ps(kNextPtr[dk0]) : vZero;
+                        const __m256 vkN1 = needNextPred ? _mm256_set1_ps(kNextPtr[dk1]) : vZero;
+                        const float* s0 = readFromZero ? nullptr : (srcBase + dk0 * srcStride);
+                        const float* s1 = readFromZero ? nullptr : (srcBase + dk1 * srcStride);
+                        float* cur0 = tlSCur + dk0 * D_v;
+                        float* cur1 = tlSCur + dk1 * D_v;
+                        float* p0 = writePrefix ? (pHead + dk0 * pS3) : nullptr;
+                        float* p1 = writePrefix ? (pHead + dk1 * pS3) : nullptr;
+                        float* w0 = isLastStep ? (sOutHead + dk0 * sS2) : nullptr;
+                        float* w1 = isLastStep ? (sOutHead + dk1 * sS2) : nullptr;
+
+                        float* outDst = ((i & 1) == 0) ? tree[0] : accRow;
+                        float* predDst = ((i & 1) == 0) ? predTree[0] : predAccRow;
+
+                        for (LongType c = 0; c < D_v; c += 16) {
+                            const __m256 bdA = _mm256_load_ps(bdRow + c);
+                            const __m256 bdB = _mm256_load_ps(bdRow + c + 8);
+
+                            // Row dk0: full 64B cache-line update + store/stream
+                            const __m256 x0a = readFromZero ? vZero : _mm256_loadu_ps(s0 + c);
+                            const __m256 x0b = readFromZero ? vZero : _mm256_loadu_ps(s0 + c + 8);
+                            __m256 d0a = _mm256_mul_ps(vExp, x0a);
+                            __m256 u0a = _mm256_mul_ps(bdA, vk0);
+                            __m256 d0b = _mm256_mul_ps(vExp, x0b);
+                            __m256 u0b = _mm256_mul_ps(bdB, vk0);
+                            asm("" : "+x"(d0a), "+x"(u0a), "+x"(d0b), "+x"(u0b));
+                            __m256 ns0a = _mm256_add_ps(d0a, u0a);
+                            __m256 ns0b = _mm256_add_ps(d0b, u0b);
+                            asm("" : "+x"(ns0a), "+x"(ns0b));
+                            if (!isLastStep) {
+                                _mm256_store_ps(cur0 + c, ns0a);
+                                _mm256_store_ps(cur0 + c + 8, ns0b);
+                                if (streamPrefix) {
+                                    _mm256_stream_ps(p0 + c, ns0a);
+                                    _mm256_stream_ps(p0 + c + 8, ns0b);
+                                } else if (writePrefix) {
+                                    _mm256_storeu_ps(p0 + c, ns0a);
+                                    _mm256_storeu_ps(p0 + c + 8, ns0b);
+                                }
+                            } else if (streamStateOut) {
+                                _mm256_stream_ps(w0 + c, ns0a);
+                                _mm256_stream_ps(w0 + c + 8, ns0b);
+                            } else {
+                                _mm256_storeu_ps(w0 + c, ns0a);
+                                _mm256_storeu_ps(w0 + c + 8, ns0b);
+                            }
+                            __m256 qp0a = _mm256_mul_ps(ns0a, vq0);
+                            __m256 qp0b = _mm256_mul_ps(ns0b, vq0);
+                            asm("" : "+x"(qp0a), "+x"(qp0b));
+                            __m256 kp0a = vZero;
+                            __m256 kp0b = vZero;
+                            if (needNextPred) {
+                                kp0a = _mm256_mul_ps(ns0a, vkN0);
+                                kp0b = _mm256_mul_ps(ns0b, vkN0);
+                                asm("" : "+x"(kp0a), "+x"(kp0b));
+                            }
+
+                            // Row dk1: full 64B cache-line update + store/stream + register pair merge
+                            const __m256 x1a = readFromZero ? vZero : _mm256_loadu_ps(s1 + c);
+                            const __m256 x1b = readFromZero ? vZero : _mm256_loadu_ps(s1 + c + 8);
+                            __m256 d1a = _mm256_mul_ps(vExp, x1a);
+                            __m256 u1a = _mm256_mul_ps(bdA, vk1);
+                            __m256 d1b = _mm256_mul_ps(vExp, x1b);
+                            __m256 u1b = _mm256_mul_ps(bdB, vk1);
+                            asm("" : "+x"(d1a), "+x"(u1a), "+x"(d1b), "+x"(u1b));
+                            __m256 ns1a = _mm256_add_ps(d1a, u1a);
+                            __m256 ns1b = _mm256_add_ps(d1b, u1b);
+                            asm("" : "+x"(ns1a), "+x"(ns1b));
+                            if (!isLastStep) {
+                                _mm256_store_ps(cur1 + c, ns1a);
+                                _mm256_store_ps(cur1 + c + 8, ns1b);
+                                if (streamPrefix) {
+                                    _mm256_stream_ps(p1 + c, ns1a);
+                                    _mm256_stream_ps(p1 + c + 8, ns1b);
+                                } else if (writePrefix) {
+                                    _mm256_storeu_ps(p1 + c, ns1a);
+                                    _mm256_storeu_ps(p1 + c + 8, ns1b);
+                                }
+                            } else if (streamStateOut) {
+                                _mm256_stream_ps(w1 + c, ns1a);
+                                _mm256_stream_ps(w1 + c + 8, ns1b);
+                            } else {
+                                _mm256_storeu_ps(w1 + c, ns1a);
+                                _mm256_storeu_ps(w1 + c + 8, ns1b);
+                            }
+                            __m256 qp1a = _mm256_mul_ps(ns1a, vq1);
+                            __m256 qp1b = _mm256_mul_ps(ns1b, vq1);
+                            asm("" : "+x"(qp1a), "+x"(qp1b));
+                            __m256 qsa = _mm256_add_ps(qp0a, qp1a);
+                            __m256 qsb = _mm256_add_ps(qp0b, qp1b);
+                            asm("" : "+x"(qsa), "+x"(qsb));
+                            _mm256_store_ps(outDst + c, qsa);
+                            _mm256_store_ps(outDst + c + 8, qsb);
+
+                            if (needNextPred) {
+                                __m256 kp1a = _mm256_mul_ps(ns1a, vkN1);
+                                __m256 kp1b = _mm256_mul_ps(ns1b, vkN1);
+                                asm("" : "+x"(kp1a), "+x"(kp1b));
+                                __m256 ksa = _mm256_add_ps(kp0a, kp1a);
+                                __m256 ksb = _mm256_add_ps(kp0b, kp1b);
+                                asm("" : "+x"(ksa), "+x"(ksb));
+                                _mm256_store_ps(predDst + c, ksa);
+                                _mm256_store_ps(predDst + c + 8, ksb);
+                            }
+                        }
+
+                        if ((i & 1) != 0) {
+                            int lvl = 0;
+                            for (int m = i; (m & 1) != 0; m >>= 1, ++lvl) {
+                                const float* leftRow = tree[lvl];
+                                float* mergeOutDst = ((m >> 1) & 1) != 0 ? accRow : tree[lvl + 1];
+                                if (needNextPred) {
+                                    const float* predLeft = predTree[lvl];
+                                    float* mergePredDst = ((m >> 1) & 1) != 0 ? predAccRow : predTree[lvl + 1];
+                                    for (LongType c = 0; c < D_v; c += 16) {
+                                        __m256 sa = _mm256_add_ps(_mm256_load_ps(leftRow + c), _mm256_load_ps(accRow + c));
+                                        __m256 sb = _mm256_add_ps(_mm256_load_ps(leftRow + c + 8), _mm256_load_ps(accRow + c + 8));
+                                        __m256 pa = _mm256_add_ps(_mm256_load_ps(predLeft + c), _mm256_load_ps(predAccRow + c));
+                                        __m256 pb = _mm256_add_ps(_mm256_load_ps(predLeft + c + 8), _mm256_load_ps(predAccRow + c + 8));
+                                        asm("" : "+x"(sa), "+x"(sb), "+x"(pa), "+x"(pb));
+                                        _mm256_store_ps(mergeOutDst + c, sa);
+                                        _mm256_store_ps(mergeOutDst + c + 8, sb);
+                                        _mm256_store_ps(mergePredDst + c, pa);
+                                        _mm256_store_ps(mergePredDst + c + 8, pb);
+                                    }
+                                } else {
+                                    for (LongType c = 0; c < D_v; c += 16) {
+                                        __m256 sa = _mm256_add_ps(_mm256_load_ps(leftRow + c), _mm256_load_ps(accRow + c));
+                                        __m256 sb = _mm256_add_ps(_mm256_load_ps(leftRow + c + 8), _mm256_load_ps(accRow + c + 8));
+                                        asm("" : "+x"(sa), "+x"(sb));
+                                        _mm256_store_ps(mergeOutDst + c, sa);
+                                        _mm256_store_ps(mergeOutDst + c + 8, sb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    havePredNext = needNextPred;
+                    const float* outRes = tree[topLvl];
+                    for (LongType c = 0; c < D_v; c += 16) {
+                        _mm256_storeu_ps(oRow + c, _mm256_load_ps(outRes + c));
+                        _mm256_storeu_ps(oRow + c + 8, _mm256_load_ps(outRes + c + 8));
+                    }
+                } else {
+                    // Padded timestep (t >= effectiveLen): read-only S^T q + optional final stateOut flush.
+                    for (int i = 0; i < pairs0; ++i) {
+                        const LongType dk0 = static_cast<LongType>(i * 2);
+                        const LongType dk1 = dk0 + 1;
+                        const __m256 vq0 = _mm256_set1_ps(qPtr[dk0]);
+                        const __m256 vq1 = _mm256_set1_ps(qPtr[dk1]);
+                        const float* r0 = tlSCur + dk0 * D_v;
+                        const float* r1 = tlSCur + dk1 * D_v;
+                        float* dst = ((i & 1) == 0) ? tree[0] : accRow;
+                        for (LongType c = 0; c < D_v; c += 16) {
+                            __m256 p0a = _mm256_mul_ps(_mm256_load_ps(r0 + c), vq0);
+                            __m256 p1a = _mm256_mul_ps(_mm256_load_ps(r1 + c), vq1);
+                            __m256 p0b = _mm256_mul_ps(_mm256_load_ps(r0 + c + 8), vq0);
+                            __m256 p1b = _mm256_mul_ps(_mm256_load_ps(r1 + c + 8), vq1);
+                            asm("" : "+x"(p0a), "+x"(p1a), "+x"(p0b), "+x"(p1b));
+                            __m256 sa = _mm256_add_ps(p0a, p1a);
+                            __m256 sb = _mm256_add_ps(p0b, p1b);
+                            asm("" : "+x"(sa), "+x"(sb));
+                            _mm256_store_ps(dst + c, sa);
+                            _mm256_store_ps(dst + c + 8, sb);
+                        }
+                        if ((i & 1) != 0) {
+                            int lvl = 0;
+                            for (int m = i; (m & 1) != 0; m >>= 1, ++lvl) {
+                                const float* leftRow = tree[lvl];
+                                for (LongType c = 0; c < D_v; c += 16) {
+                                    __m256 sa = _mm256_add_ps(_mm256_load_ps(leftRow + c), _mm256_load_ps(accRow + c));
+                                    __m256 sb = _mm256_add_ps(_mm256_load_ps(leftRow + c + 8), _mm256_load_ps(accRow + c + 8));
+                                    asm("" : "+x"(sa), "+x"(sb));
+                                    _mm256_store_ps(accRow + c, sa);
+                                    _mm256_store_ps(accRow + c + 8, sb);
+                                }
+                            }
+                            std::memcpy(tree[lvl], accRow, static_cast<size_t>(D_v) * sizeof(float));
+                        }
+                    }
+                    const float* outRes = tree[topLvl];
+                    for (LongType c = 0; c < D_v; c += 16) {
+                        _mm256_storeu_ps(oRow + c, _mm256_load_ps(outRes + c));
+                        _mm256_storeu_ps(oRow + c + 8, _mm256_load_ps(outRes + c + 8));
+                    }
+                    if (isLastStep) {
+                        if (streamStateOut) {
+                            for (LongType dk = 0; dk < D_k; ++dk) {
+                                const float* r = tlSCur + dk * D_v;
+                                float* w = sOutHead + dk * sS2;
+                                for (LongType c = 0; c < D_v; c += 16) {
+                                    _mm256_stream_ps(w + c, _mm256_load_ps(r + c));
+                                    _mm256_stream_ps(w + c + 8, _mm256_load_ps(r + c + 8));
+                                }
+                            }
+                        } else {
+                            for (LongType dk = 0; dk < D_k; ++dk) {
+                                std::memcpy(sOutHead + dk * sS2, tlSCur + dk * D_v,
+                                            static_cast<size_t>(D_v) * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+            dv = D_v;
         }
         // Multi-step decode / MTP verification (L > 1): stream 16 floats (64B = 1 full cache line)
         // per dk row so L1D loads, stateOut writes, and non-temporal prefixBuf writes (_mm256_stream_ps)
@@ -445,12 +873,12 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                                             ((reinterpret_cast<uintptr_t>(sOutCol) & 31u) == 0) &&
                                             ((sS2 & 7) == 0);
                 if (streamStateOut) usedStreamStore = true;
-                const float* qPtr = qLocal[t];
+                const float* qPtr = qLocalBase + t * D_k;
 
                 if (updateState) {
-                    const float* kPtr = kLocal[t];
-                    const __m256 predA = gdrAvx2PairwiseDot(sTile, kPtr, D_k);
-                    const __m256 predB = gdrAvx2PairwiseDot(sTileB, kPtr, D_k);
+                    const float* kPtr = kLocalBase + t * D_k;
+                    __m256 predA, predB;
+                    gdrAvx2PairwiseDot2(sTile, sTileB, kPtr, D_k, predA, predB);
                     const float* vRow = vBuf + b * vS0 + t * vS1 + h * vS2 + dv;
                     const __m256 vValA = _mm256_loadu_ps(vRow);
                     const __m256 vValB = _mm256_loadu_ps(vRow + 8);
@@ -598,8 +1026,10 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                     _mm256_storeu_ps(oPtr + 8, active == 0 ? _mm256_setzero_ps() : partialsB[0]);
                 } else {
                     float* oPtr = outBuf + b * oS0 + t * oS1 + h * oS2 + dv;
-                    _mm256_storeu_ps(oPtr, gdrAvx2PairwiseDot(sTile, qPtr, D_k));
-                    _mm256_storeu_ps(oPtr + 8, gdrAvx2PairwiseDot(sTileB, qPtr, D_k));
+                    __m256 oA, oB;
+                    gdrAvx2PairwiseDot2(sTile, sTileB, qPtr, D_k, oA, oB);
+                    _mm256_storeu_ps(oPtr, oA);
+                    _mm256_storeu_ps(oPtr + 8, oB);
                     if (isLastStep) {
                         if (streamStateOut) {
                             for (LongType dk = 0; dk < D_k; ++dk) {
@@ -634,10 +1064,10 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                 const bool isLastStep = (t == L - 1);
                 float* pBase = writePrefix ? (prefixBuf + t * pS0 + b * pS1 + h * pS2 + dv) : nullptr;
                 float* sOutCol = isLastStep ? (stateOutBuf + outHeadBase + dv) : nullptr;
-                const float* qPtr = qLocal[t];
+                const float* qPtr = qLocalBase + t * D_k;
 
                 if (updateState) {
-                    const float* kPtr = kLocal[t];
+                    const float* kPtr = kLocalBase + t * D_k;
                     const __m256 pred = gdrAvx2PairwiseDot(sTile, kPtr, D_k);
                     const __m256 vVal = _mm256_loadu_ps(vBuf + b * vS0 + t * vS1 + h * vS2 + dv);
                     const __m256 vExp = _mm256_set1_ps(expGateArr[t]);
@@ -731,12 +1161,13 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
             }
             for (LongType t = 0; t < L; ++t) {
                 if (t < effectiveLen) {
-                    const float pred = gatedDeltaReproducibleDot<float>(sCol, kLocal[t], static_cast<int>(D_k));
+                    const float* kPtr = kLocalBase + t * D_k;
+                    const float pred = gatedDeltaReproducibleDot<float>(sCol, kPtr, static_cast<int>(D_k));
                     const float vVal = vBuf[b * vS0 + t * vS1 + h * vS2 + dv];
                     const float betaDelta = gdrMul<float>(betaArr[t], gdrSub<float>(vVal, gdrMul<float>(expGateArr[t], pred)));
                     for (LongType dk = 0; dk < D_k; ++dk) {
                         sCol[dk] = gdrAdd<float>(gdrMul<float>(expGateArr[t], sCol[dk]),
-                                                 gdrMul<float>(betaDelta, kLocal[t][dk]));
+                                                 gdrMul<float>(betaDelta, kPtr[dk]));
                     }
                     if (prefixBuf != nullptr && t < prefixW && t + 1 < effectiveLen) {
                         float* pBase = prefixBuf + t * pS0 + b * pS1 + h * pS2 + dv;
@@ -744,7 +1175,7 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                     }
                 }
                 outBuf[b * oS0 + t * oS1 + h * oS2 + dv] =
-                    gatedDeltaReproducibleDot<float>(sCol, qLocal[t], static_cast<int>(D_k));
+                    gatedDeltaReproducibleDot<float>(sCol, qLocalBase + t * D_k, static_cast<int>(D_k));
             }
             for (LongType dk = 0; dk < D_k; ++dk) {
                 stateOutBuf[outHeadBase + dk * sS2 + dv] = sCol[dk];
@@ -771,6 +1202,62 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
                                      LongType sS0, LongType sS1, LongType sS2,
                                      LongType siS0, LongType siS1, LongType siS2,
                                      LongType pS0, LongType pS1, LongType pS2, LongType pS3) {
+    const LongType totalHeads = B * H;
+    const LongType maxThreads = static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads());
+    if (L <= 64 && totalHeads >= 2 && maxThreads >= 2) {
+        struct GdrSpinCtx {
+            LongType B, L, H, qkGroup, D_k, D_v, effectiveLen;
+            const float* qBuf;
+            const float* kBuf;
+            const float* vBuf;
+            const float* betaBuf;
+            const float* gateBuf;
+            const float* sInBuf;
+            float* outBuf;
+            float* stateOutBuf;
+            float* prefixBuf;
+            LongType prefixW;
+            LongType qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3, vS0, vS1, vS2;
+            LongType bS0, bS1, bS2, gS0, gS1, gS2, oS0, oS1, oS2;
+            LongType sS0, sS1, sS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3;
+            LongType totalHeads;
+            int numTasks;
+        };
+        // L <= 8 (decode L=1, MTP L=5): memory-bound, keep on 8-core cross-CCD decode spin pool.
+        // L > 8 (prefill L=19/64): compute-bound, scale across up to 16 physical cores (1 head/core for H=16).
+        const LongType coreCap = (L <= 8) ? 8 : 16;
+        const int numTasks = static_cast<int>(std::min<LongType>(std::min<LongType>(coreCap, maxThreads), totalHeads));
+        GdrSpinCtx ctx{B, L, H, qkGroup, D_k, D_v, effectiveLen,
+                       qBuf, kBuf, vBuf, betaBuf, gateBuf, sInBuf, outBuf, stateOutBuf,
+                       prefixBuf, prefixW,
+                       qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3, vS0, vS1, vS2,
+                       bS0, bS1, bS2, gS0, gS1, gS2, oS0, oS1, oS2,
+                       sS0, sS1, sS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3,
+                       totalHeads, numTasks};
+        auto spinFn = +[](int taskId, void* raw) {
+            const auto* c = static_cast<const GdrSpinCtx*>(raw);
+            const LongType base = c->totalHeads / c->numTasks;
+            const LongType rem = c->totalHeads % c->numTasks;
+            const LongType h0 = taskId * base + (taskId < rem ? taskId : rem);
+            const LongType h1 = h0 + base + (taskId < rem ? 1 : 0);
+            if (h0 < h1) {
+                gatedDeltaRuleAvx2Range_(h0, h1, c->B, c->L, c->H, c->qkGroup, c->D_k, c->D_v, c->effectiveLen,
+                                         c->qBuf, c->kBuf, c->vBuf, c->betaBuf, c->gateBuf, c->sInBuf,
+                                         c->outBuf, c->stateOutBuf, c->prefixBuf, c->prefixW,
+                                         c->qS0, c->qS1, c->qS2, c->qS3, c->kS0, c->kS1, c->kS2, c->kS3,
+                                         c->vS0, c->vS1, c->vS2, c->bS0, c->bS1, c->bS2, c->gS0, c->gS1, c->gS2,
+                                         c->oS0, c->oS1, c->oS2, c->sS0, c->sS1, c->sS2,
+                                         c->siS0, c->siS1, c->siS2, c->pS0, c->pS1, c->pS2, c->pS3);
+            }
+        };
+        const bool ranSpin = (L <= 8 || numTasks <= 8)
+                                 ? sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)
+                                 : (numTasks <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                    sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx));
+        if (ranSpin) {
+            return;
+        }
+    }
     auto func = PRAGMA_THREADS_FOR {
         gatedDeltaRuleAvx2Range_(start, stop, B, L, H, qkGroup, D_k, D_v, effectiveLen,
                                  qBuf, kBuf, vBuf, betaBuf, gateBuf, sInBuf, outBuf, stateOutBuf,
@@ -780,11 +1267,27 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
                                  oS0, oS1, oS2, sS0, sS1, sS2, siS0, siS1, siS2,
                                  pS0, pS1, pS2, pS3);
     };
-    const LongType maxThreads = static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads());
     const LongType targetThreads = (L == 1 && B * H * D_k * D_v <= 524288)
-        ? std::min<LongType>(std::min<LongType>(8, maxThreads), B * H)
-        : std::min<LongType>(maxThreads, B * H);
-    samediff::Threads::parallel_tad(func, 0, B * H, 1, std::max<LongType>(1, targetThreads));
+        ? std::min<LongType>(std::min<LongType>(8, maxThreads), totalHeads)
+        : std::min<LongType>(maxThreads, totalHeads);
+    const int nW = static_cast<int>(std::max<LongType>(1, targetThreads));
+    if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+        struct GdrWideCtx {
+            decltype(&func) fn;
+            LongType totalHeads;
+            int workers;
+        } wctx{&func, totalHeads, nW};
+        auto wideFn = +[](int tid, void* raw) {
+            auto* c = static_cast<GdrWideCtx*>(raw);
+            const LongType h0 = (static_cast<LongType>(tid) * c->totalHeads) / c->workers;
+            const LongType h1 = (static_cast<LongType>(tid + 1) * c->totalHeads) / c->workers;
+            if (h0 < h1) (*c->fn)(static_cast<uint64_t>(tid), h0, h1, 1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx)) {
+            return;
+        }
+    }
+    samediff::Threads::parallel_tad(func, 0, totalHeads, 1, std::max<LongType>(1, targetThreads));
 }
 #endif
 
@@ -838,7 +1341,7 @@ static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDAr
         static const bool hasAvx2 = __builtin_cpu_supports("avx2");
         const bool prefixOk =
             effectiveLen <= 1 || prefixBuf == nullptr || prefixOut->strideAt(4) == 1;
-        if (hasAvx2 && L >= 1 && L <= GDR_TILED_MAX_L && D_k <= GDR_MAX_HEAD_DIM &&
+        if (hasAvx2 && L >= 1 && D_k <= GDR_MAX_HEAD_DIM &&
             vS3 == 1 && oS3 == 1 && sS3 == 1 && (sInBuf == nullptr || siS3 == 1) && prefixOk) {
             const LongType pS0 = prefixBuf != nullptr ? prefixOut->strideAt(0) : 0;
             const LongType pS1 = prefixBuf != nullptr ? prefixOut->strideAt(1) : 0;

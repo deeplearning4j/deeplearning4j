@@ -286,6 +286,7 @@ public final class LegacyOpExecution {
             if (status != 0) {
                 throw new ND4JIllegalStateException(describe(op, legacyOpType) + " failed with status " + status);
             }
+            context.syncBridgedOutputsAfterExec();
         } finally {
             if (pooled) {
                 try {

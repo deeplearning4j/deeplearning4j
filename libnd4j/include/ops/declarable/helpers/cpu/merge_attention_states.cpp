@@ -27,13 +27,61 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/merge_attention_states.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void masRunSpinOrParallel_(LongType totalPositions, LongType totalElems, Fn&& fn) {
+    if (totalPositions <= 1 || totalElems <= 4096) {
+        if (totalPositions > 0) fn(0, totalPositions);
+        return;
+    }
+    const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType totalPositions;
+        int numTasks;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->totalPositions / c->numTasks;
+        const LongType rem = c->totalPositions % c->numTasks;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (totalElems <= 65536) {
+        const int numTasks = static_cast<int>(std::min<LongType>({totalPositions, physMax, 8}));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, totalPositions, numTasks};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    } else {
+        const int numTasks = static_cast<int>(std::min<LongType>(totalPositions, physMax));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, totalPositions, numTasks};
+            if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_tad(work, 0, totalPositions, 1, std::min<LongType>(totalPositions, physMax));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////////
 // Two-chunk merge (CPU)
@@ -66,8 +114,8 @@ static void mergeAttentionStatesCpu_(NDArray* attnA, NDArray* lseA,
     T* outPtr = output->bufferAsT<T>();
     L* lseOutPtr = (lseOutput != nullptr) ? lseOutput->bufferAsT<L>() : nullptr;
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto pos = start; pos < stop; ++pos) {
+    masRunSpinOrParallel_(totalPositions, totalPositions * headDim, [&](LongType start, LongType stop) {
+        for (LongType pos = start; pos < stop; ++pos) {
             AccT lA = static_cast<AccT>(lseAPtr[pos]);
             AccT lB = static_cast<AccT>(lseBPtr[pos]);
 
@@ -93,8 +141,7 @@ static void mergeAttentionStatesCpu_(NDArray* attnA, NDArray* lseA,
                 lseOutPtr[pos] = static_cast<L>(m + sd::math::sd_log<AccT, AccT>(wSum));
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, totalPositions);
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////

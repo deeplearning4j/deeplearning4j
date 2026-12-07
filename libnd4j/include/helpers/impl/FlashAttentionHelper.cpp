@@ -46,6 +46,7 @@
 #include <array/NDArrayFactory.h>
 #include <execution/Threads.h>
 #include <system/Environment.h>
+#include <system/env_functions.h>
 #include <system/type_boilerplate.h>
 #include <math/templatemath.h>
 #include <ops/op_types.h>
@@ -61,12 +62,71 @@
 #include <algorithm>
 #include <limits>
 #if defined(__x86_64__) || defined(_M_X64)
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
 
 namespace sd {
 
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+
+static thread_local uint64_t tl_flashAttnReadOnlyBiasEpoch = 0;
+static std::atomic<uint64_t> g_flashAttnReadOnlyBiasEpochGen{1};
+
+uint64_t beginFlashAttnReadOnlyBiasEpoch() {
+  const uint64_t prev = tl_flashAttnReadOnlyBiasEpoch;
+  tl_flashAttnReadOnlyBiasEpoch = g_flashAttnReadOnlyBiasEpochGen.fetch_add(1, std::memory_order_relaxed);
+  return prev;
+}
+
+void endFlashAttnReadOnlyBiasEpoch(uint64_t prev) {
+  tl_flashAttnReadOnlyBiasEpoch = prev;
+}
+}  // namespace detail
+
 namespace {
+
+template <typename Fn>
+static void faRunSpinOrParallelTad_(LongType workItems, LongType totalElems, Fn&& fn) {
+  if (workItems <= 1 || totalElems <= 4096) {
+    if (workItems > 0) fn(0, workItems);
+    return;
+  }
+  const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = tid * base + (tid < rem ? tid : rem);
+    const LongType en = st + base + (tid < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 65536) {
+    const int workers = static_cast<int>(std::min<LongType>({workItems, physMax, 8, std::max<LongType>(2, totalElems / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int workers = static_cast<int>(std::min<LongType>({workItems, physMax, std::max<LongType>(2, totalElems / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(func, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
 
 // Use the framework's storage-to-accumulator policy instead of a backend-local type list.
 template <typename T>
@@ -113,7 +173,7 @@ constexpr int kDotLanes = 8;
 static bool flashCpuHasAvx2F16c_() {
   static const bool supported = []() {
     __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    return __builtin_cpu_supports("avx2") && cpuSupportsF16c();
   }();
   return supported;
 }
@@ -493,6 +553,460 @@ static __attribute__((target("avx2,f16c"))) void flashAttnPvRangeAvx2Lowp_(
   }
 }
 
+// GQA-grouped 0-ULP bit-exact AVX2 (no FMA) score pass: loads each K row once and dots against
+// all G query heads in the KV group (G in {2, 3, 4}), preserving exact ascending d=0,8,... order
+// and exact laneDot horizontal reduction order.
+template <int G, typename B, bool HasBias>
+static __attribute__((target("avx2,f16c"))) void flashAttnGqaScoreRangeAvx2F32_(
+    const float* const qa[G], const float* kBase, LongType kStride, LongType headDim,
+    LongType tBegin, LongType tEnd, float scaleAcc, const B* const biasRows[G], LongType biasS3,
+    float* const w[G], float maxLogit[G]) {
+  const HostSoftmaxLane<float> softmax{};
+  const __m256 vZero = _mm256_setzero_ps();
+  if (headDim == 64) {
+    bool sharedContigBias = false;
+    if constexpr (HasBias && std::is_same<B, float>::value) {
+      sharedContigBias = (biasS3 == 1);
+      for (int g = 1; g < G && sharedContigBias; ++g) {
+        if (biasRows[g] != biasRows[0]) sharedContigBias = false;
+      }
+    }
+    const float* sharedBiasPtr = nullptr;
+    if constexpr (HasBias && std::is_same<B, float>::value) {
+      sharedBiasPtr = biasRows[0];
+    }
+    for (LongType t = tBegin; t < tEnd; ++t) {
+      if (t + 6 < tEnd) {
+        const char* pf = reinterpret_cast<const char*>(kBase + (t + 6) * kStride);
+        _mm_prefetch(pf + 0, _MM_HINT_T0);
+        _mm_prefetch(pf + 64, _MM_HINT_T0);
+        _mm_prefetch(pf + 128, _MM_HINT_T0);
+        _mm_prefetch(pf + 192, _MM_HINT_T0);
+      }
+      const float* k = kBase + t * kStride;
+      __m256 vPart[G];
+      {
+        const __m256 vk0 = _mm256_loadu_ps(k + 0);
+        for (int g = 0; g < G; ++g) {
+          vPart[g] = _mm256_add_ps(vZero, _mm256_mul_ps(_mm256_loadu_ps(qa[g] + 0), vk0));
+        }
+      }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 7
+#endif
+      for (int d = 8; d < 64; d += 8) {
+        const __m256 vk = _mm256_loadu_ps(k + d);
+        for (int g = 0; g < G; ++g) {
+          vPart[g] = _mm256_add_ps(vPart[g], _mm256_mul_ps(_mm256_loadu_ps(qa[g] + d), vk));
+        }
+      }
+      float sharedBv = 0.0f;
+      if constexpr (HasBias && std::is_same<B, float>::value) {
+        if (sharedContigBias) sharedBv = sharedBiasPtr[t];
+      }
+      for (int g = 0; g < G; ++g) {
+        const __m128 lo = _mm256_castps256_ps128(vPart[g]);
+        const __m128 hi = _mm256_extractf128_ps(vPart[g], 1);
+        const __m128 s4 = _mm_add_ps(lo, hi);
+        const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+        float logit = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2))) * scaleAcc;
+        if constexpr (HasBias) {
+          if constexpr (std::is_same<B, float>::value) {
+            logit += sharedContigBias ? sharedBv : biasRows[g][t * biasS3];
+          } else {
+            logit += loadBiasAsF32Avx2_(biasRows[g], t * biasS3);
+          }
+        }
+        w[g][t] = logit;
+        maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
+      }
+    }
+    return;
+  }
+  const LongType full = headDim - (headDim % 8);
+  const LongType rowBytes = headDim * 4;
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 6 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(kBase + (t + 6) * kStride);
+      for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const float* k = kBase + t * kStride;
+    __m256 vPart[G];
+    for (int g = 0; g < G; ++g) vPart[g] = vZero;
+    for (LongType d = 0; d < full; d += 8) {
+      const __m256 vk = _mm256_loadu_ps(k + d);
+      for (int g = 0; g < G; ++g) {
+        vPart[g] = _mm256_add_ps(vPart[g], _mm256_mul_ps(_mm256_loadu_ps(qa[g] + d), vk));
+      }
+    }
+    for (int g = 0; g < G; ++g) {
+      float dot;
+      if (full == headDim) {
+        const __m128 lo = _mm256_castps256_ps128(vPart[g]);
+        const __m128 hi = _mm256_extractf128_ps(vPart[g], 1);
+        const __m128 s4 = _mm_add_ps(lo, hi);
+        const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+        dot = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+      } else {
+        float part[8];
+        _mm256_storeu_ps(part, vPart[g]);
+        for (LongType d = full; d < headDim; ++d) {
+          part[d - full] += qa[g][d] * k[d];
+        }
+        dot = ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+      }
+      float logit = dot * scaleAcc;
+      if constexpr (HasBias) {
+        logit += loadBiasAsF32Avx2_(biasRows[g], t * biasS3);
+      }
+      w[g][t] = logit;
+      maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
+    }
+  }
+}
+
+template <int G, bool IsBf16, typename B, bool HasBias>
+static __attribute__((target("avx2,f16c"))) void flashAttnGqaScoreRangeAvx2Lowp_(
+    const float* const qa[G], const uint16_t* kBase, LongType kStride, LongType headDim,
+    LongType tBegin, LongType tEnd, float scaleAcc, const B* const biasRows[G], LongType biasS3,
+    float* const w[G], float maxLogit[G]) {
+  const HostSoftmaxLane<float> softmax{};
+  const __m256 vZero = _mm256_setzero_ps();
+  const LongType full = headDim - (headDim % 8);
+  const LongType rowBytes = headDim * 2;
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 6 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(kBase + (t + 6) * kStride);
+      for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+        _mm_prefetch(pf + off, _MM_HINT_T0);
+      }
+    }
+    const uint16_t* k = kBase + t * kStride;
+    __m256 vPart[G];
+    for (int g = 0; g < G; ++g) vPart[g] = vZero;
+    for (LongType d = 0; d < full; d += 8) {
+      const __m128i kr = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k + d));
+      const __m256 vk = IsBf16
+          ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(kr), 16))
+          : _mm256_cvtph_ps(kr);
+      for (int g = 0; g < G; ++g) {
+        vPart[g] = _mm256_add_ps(vPart[g], _mm256_mul_ps(_mm256_loadu_ps(qa[g] + d), vk));
+      }
+    }
+    for (int g = 0; g < G; ++g) {
+      float dot;
+      if (full == headDim) {
+        const __m128 lo = _mm256_castps256_ps128(vPart[g]);
+        const __m128 hi = _mm256_extractf128_ps(vPart[g], 1);
+        const __m128 s4 = _mm_add_ps(lo, hi);
+        const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+        dot = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+      } else {
+        float part[8];
+        _mm256_storeu_ps(part, vPart[g]);
+        for (LongType d = full; d < headDim; ++d) {
+          float kv;
+          if constexpr (IsBf16) {
+            uint32_t bits = static_cast<uint32_t>(k[d]) << 16;
+            std::memcpy(&kv, &bits, sizeof(kv));
+          } else {
+            kv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(k[d]))));
+          }
+          part[d - full] += qa[g][d] * kv;
+        }
+        dot = ((part[0] + part[4]) + (part[1] + part[5])) + ((part[2] + part[6]) + (part[3] + part[7]));
+      }
+      float logit = dot * scaleAcc;
+      if constexpr (HasBias) {
+        logit += loadBiasAsF32Avx2_(biasRows[g], t * biasS3);
+      }
+      w[g][t] = logit;
+      maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
+    }
+  }
+}
+
+// GQA-grouped 0-ULP bit-exact AVX2 (no FMA) PV pass: blocks timesteps into L1d-resident chunks
+// and holds G * kVecs YMM accumulators in registers (<= 12 YMMs, zero spills), streaming each V
+// cache row once for all G query heads in exact ascending t order.
+template <int G>
+static __attribute__((target("avx2,f16c"))) void flashAttnGqaPvRangeAvx2F32_(
+    float* const acc[G], const float* const w[G], const float* vBase, LongType vStride,
+    LongType valueDim, LongType tBegin, LongType tEnd) {
+  constexpr int kVecs = (G <= 3) ? 4 : 2;
+  constexpr LongType kStrip = kVecs * 8;
+  const LongType tBlock = (valueDim > 128) ? 32 : 64;
+  const LongType rowBytes = valueDim * 4;
+  for (LongType t0 = tBegin; t0 < tEnd; t0 += tBlock) {
+    const LongType t1 = (t0 + tBlock < tEnd) ? (t0 + tBlock) : tEnd;
+    LongType d = 0;
+    for (; d + kStrip <= valueDim; d += kStrip) {
+      __m256 a[G][kVecs];
+      for (int g = 0; g < G; ++g) {
+        for (int v = 0; v < kVecs; ++v) a[g][v] = _mm256_loadu_ps(acc[g] + d + v * 8);
+      }
+      for (LongType t = t0; t < t1; ++t) {
+        if (d == 0 && t + 6 < t1) {
+          const char* pf = reinterpret_cast<const char*>(vBase + (t + 6) * vStride);
+          for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+            _mm_prefetch(pf + off, _MM_HINT_T0);
+          }
+        }
+        const float* vp = vBase + t * vStride + d;
+        __m256 vv[kVecs];
+        for (int v = 0; v < kVecs; ++v) vv[v] = _mm256_loadu_ps(vp + v * 8);
+        for (int g = 0; g < G; ++g) {
+          const __m256 vw = _mm256_set1_ps(w[g][t]);
+          for (int v = 0; v < kVecs; ++v) {
+            a[g][v] = _mm256_add_ps(a[g][v], _mm256_mul_ps(vw, vv[v]));
+          }
+        }
+      }
+      for (int g = 0; g < G; ++g) {
+        for (int v = 0; v < kVecs; ++v) _mm256_storeu_ps(acc[g] + d + v * 8, a[g][v]);
+      }
+    }
+    for (; d + 8 <= valueDim; d += 8) {
+      __m256 a[G];
+      for (int g = 0; g < G; ++g) a[g] = _mm256_loadu_ps(acc[g] + d);
+      for (LongType t = t0; t < t1; ++t) {
+        const __m256 vv = _mm256_loadu_ps(vBase + t * vStride + d);
+        for (int g = 0; g < G; ++g) {
+          a[g] = _mm256_add_ps(a[g], _mm256_mul_ps(_mm256_set1_ps(w[g][t]), vv));
+        }
+      }
+      for (int g = 0; g < G; ++g) _mm256_storeu_ps(acc[g] + d, a[g]);
+    }
+    if (d < valueDim) {
+      for (LongType t = t0; t < t1; ++t) {
+        const float* vp = vBase + t * vStride;
+        for (int g = 0; g < G; ++g) {
+          const float wt = w[g][t];
+          for (LongType dr = d; dr < valueDim; ++dr) {
+            acc[g][dr] += wt * vp[dr];
+          }
+        }
+      }
+    }
+  }
+}
+
+static __attribute__((target("avx2,fma"))) inline float flashAttnHsum256FmaF32_(__m256 v) {
+  const __m128 lo = _mm256_castps256_ps128(v);
+  const __m128 hi = _mm256_extractf128_ps(v, 1);
+  const __m128 s4 = _mm_add_ps(lo, hi);
+  const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+  return _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+}
+
+// Fast FMA GQA headDim==64 score pass for long-context Split-KV FlashDecoding (maxKV >= 256):
+// loads each K[t] row once and accumulates 2 independent FMA chains per query head.
+template <int G, typename B, bool HasBias>
+static __attribute__((target("avx2,fma,f16c"))) void flashAttnGqaScore64FmaF32_(
+    const float* const qa[G], const float* kBase, LongType kStride,
+    LongType tBegin, LongType tEnd, float scaleAcc, const B* const biasRows[G], LongType biasS3,
+    float* const w[G], float maxLogit[G]) {
+  const HostSoftmaxLane<float> softmax{};
+  bool sharedContigBias = false;
+  if constexpr (HasBias && std::is_same<B, float>::value) {
+    sharedContigBias = (biasS3 == 1);
+    for (int g = 1; g < G && sharedContigBias; ++g) {
+      if (biasRows[g] != biasRows[0]) sharedContigBias = false;
+    }
+  }
+  const float* sharedBiasPtr = nullptr;
+  if constexpr (HasBias && std::is_same<B, float>::value) {
+    sharedBiasPtr = biasRows[0];
+  }
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    if (t + 6 < tEnd) {
+      const char* pf = reinterpret_cast<const char*>(kBase + (t + 6) * kStride);
+      _mm_prefetch(pf + 0, _MM_HINT_T0);
+      _mm_prefetch(pf + 64, _MM_HINT_T0);
+      _mm_prefetch(pf + 128, _MM_HINT_T0);
+      _mm_prefetch(pf + 192, _MM_HINT_T0);
+    }
+    const float* k = kBase + t * kStride;
+    const __m256 k0 = _mm256_loadu_ps(k + 0);
+    const __m256 k1 = _mm256_loadu_ps(k + 8);
+    const __m256 k2 = _mm256_loadu_ps(k + 16);
+    const __m256 k3 = _mm256_loadu_ps(k + 24);
+    const __m256 k4 = _mm256_loadu_ps(k + 32);
+    const __m256 k5 = _mm256_loadu_ps(k + 40);
+    const __m256 k6 = _mm256_loadu_ps(k + 48);
+    const __m256 k7 = _mm256_loadu_ps(k + 56);
+    float sharedBv = 0.0f;
+    if constexpr (HasBias && std::is_same<B, float>::value) {
+      if (sharedContigBias) sharedBv = sharedBiasPtr[t];
+    }
+    for (int g = 0; g < G; ++g) {
+      const float* qg = qa[g];
+      __m256 a = _mm256_mul_ps(_mm256_loadu_ps(qg + 0), k0);
+      __m256 b = _mm256_mul_ps(_mm256_loadu_ps(qg + 32), k4);
+      a = _mm256_fmadd_ps(_mm256_loadu_ps(qg + 8), k1, a);
+      b = _mm256_fmadd_ps(_mm256_loadu_ps(qg + 40), k5, b);
+      a = _mm256_fmadd_ps(_mm256_loadu_ps(qg + 16), k2, a);
+      b = _mm256_fmadd_ps(_mm256_loadu_ps(qg + 48), k6, b);
+      a = _mm256_fmadd_ps(_mm256_loadu_ps(qg + 24), k3, a);
+      b = _mm256_fmadd_ps(_mm256_loadu_ps(qg + 56), k7, b);
+      float logit = flashAttnHsum256FmaF32_(_mm256_add_ps(a, b)) * scaleAcc;
+      if constexpr (HasBias) {
+        if constexpr (std::is_same<B, float>::value) {
+          logit += sharedContigBias ? sharedBv : biasRows[g][t * biasS3];
+        } else {
+          logit += loadBiasAsF32Avx2_(biasRows[g], t * biasS3);
+        }
+      }
+      w[g][t] = logit;
+      maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
+    }
+  }
+}
+
+// Fast FMA GQA PV pass for long-context Split-KV FlashDecoding (maxKV >= 256):
+// uses _mm256_fmadd_ps (half instruction count and latency vs separate mul+add).
+template <int G>
+static __attribute__((target("avx2,fma,f16c"))) void flashAttnGqaPvFmaF32_(
+    float* const acc[G], const float* const w[G], const float* vBase, LongType vStride,
+    LongType valueDim, LongType tBegin, LongType tEnd) {
+  constexpr int kVecs = (G <= 3) ? 4 : 2;
+  constexpr LongType kStrip = kVecs * 8;
+  const LongType tBlock = (valueDim > 128) ? 32 : 64;
+  const LongType rowBytes = valueDim * 4;
+  for (LongType t0 = tBegin; t0 < tEnd; t0 += tBlock) {
+    const LongType t1 = (t0 + tBlock < tEnd) ? (t0 + tBlock) : tEnd;
+    LongType d = 0;
+    for (; d + kStrip <= valueDim; d += kStrip) {
+      __m256 a[G][kVecs];
+      for (int g = 0; g < G; ++g) {
+        for (int v = 0; v < kVecs; ++v) a[g][v] = _mm256_loadu_ps(acc[g] + d + v * 8);
+      }
+      for (LongType t = t0; t < t1; ++t) {
+        if (d == 0 && t + 6 < t1) {
+          const char* pf = reinterpret_cast<const char*>(vBase + (t + 6) * vStride);
+          for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+            _mm_prefetch(pf + off, _MM_HINT_T0);
+          }
+        }
+        const float* vp = vBase + t * vStride + d;
+        __m256 vw[G];
+        for (int g = 0; g < G; ++g) vw[g] = _mm256_set1_ps(w[g][t]);
+        // Load one V vector at a time and broadcast vw[0..G-1] once: keeps peak register pressure
+        // at G*kVecs + G + 1 <= 16 YMMs (12+3+1=16 for G=3, kVecs=4) with zero YMM spills.
+        for (int v = 0; v < kVecs; ++v) {
+          const __m256 vv = _mm256_loadu_ps(vp + v * 8);
+          for (int g = 0; g < G; ++g) {
+            a[g][v] = _mm256_fmadd_ps(vw[g], vv, a[g][v]);
+          }
+        }
+      }
+      for (int g = 0; g < G; ++g) {
+        for (int v = 0; v < kVecs; ++v) _mm256_storeu_ps(acc[g] + d + v * 8, a[g][v]);
+      }
+    }
+    for (; d + 8 <= valueDim; d += 8) {
+      __m256 a[G];
+      for (int g = 0; g < G; ++g) a[g] = _mm256_loadu_ps(acc[g] + d);
+      for (LongType t = t0; t < t1; ++t) {
+        const __m256 vv = _mm256_loadu_ps(vBase + t * vStride + d);
+        for (int g = 0; g < G; ++g) {
+          a[g] = _mm256_fmadd_ps(_mm256_set1_ps(w[g][t]), vv, a[g]);
+        }
+      }
+      for (int g = 0; g < G; ++g) _mm256_storeu_ps(acc[g] + d, a[g]);
+    }
+    if (d < valueDim) {
+      for (LongType t = t0; t < t1; ++t) {
+        const float* vp = vBase + t * vStride;
+        for (int g = 0; g < G; ++g) {
+          const float wt = w[g][t];
+          for (LongType dr = d; dr < valueDim; ++dr) {
+            acc[g][dr] += wt * vp[dr];
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int G, bool IsBf16>
+static __attribute__((target("avx2,f16c"))) void flashAttnGqaPvRangeAvx2Lowp_(
+    float* const acc[G], const float* const w[G], const uint16_t* vBase, LongType vStride,
+    LongType valueDim, LongType tBegin, LongType tEnd) {
+  constexpr int kVecs = (G <= 3) ? 4 : 2;
+  constexpr LongType kStrip = kVecs * 8;
+  const LongType tBlock = (valueDim > 128) ? 32 : 64;
+  const LongType rowBytes = valueDim * 2;
+  for (LongType t0 = tBegin; t0 < tEnd; t0 += tBlock) {
+    const LongType t1 = (t0 + tBlock < tEnd) ? (t0 + tBlock) : tEnd;
+    LongType d = 0;
+    for (; d + kStrip <= valueDim; d += kStrip) {
+      __m256 a[G][kVecs];
+      for (int g = 0; g < G; ++g) {
+        for (int v = 0; v < kVecs; ++v) a[g][v] = _mm256_loadu_ps(acc[g] + d + v * 8);
+      }
+      for (LongType t = t0; t < t1; ++t) {
+        if (d == 0 && t + 6 < t1) {
+          const char* pf = reinterpret_cast<const char*>(vBase + (t + 6) * vStride);
+          for (LongType off = 0; off < rowBytes && off < 512; off += 64) {
+            _mm_prefetch(pf + off, _MM_HINT_T0);
+          }
+        }
+        const uint16_t* vp = vBase + t * vStride + d;
+        __m256 vv[kVecs];
+        for (int v = 0; v < kVecs; ++v) {
+          const __m128i vr = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vp + v * 8));
+          vv[v] = IsBf16
+              ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(vr), 16))
+              : _mm256_cvtph_ps(vr);
+        }
+        for (int g = 0; g < G; ++g) {
+          const __m256 vw = _mm256_set1_ps(w[g][t]);
+          for (int v = 0; v < kVecs; ++v) {
+            a[g][v] = _mm256_add_ps(a[g][v], _mm256_mul_ps(vw, vv[v]));
+          }
+        }
+      }
+      for (int g = 0; g < G; ++g) {
+        for (int v = 0; v < kVecs; ++v) _mm256_storeu_ps(acc[g] + d + v * 8, a[g][v]);
+      }
+    }
+    for (; d + 8 <= valueDim; d += 8) {
+      __m256 a[G];
+      for (int g = 0; g < G; ++g) a[g] = _mm256_loadu_ps(acc[g] + d);
+      for (LongType t = t0; t < t1; ++t) {
+        const __m128i vr = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vBase + t * vStride + d));
+        const __m256 vv = IsBf16
+            ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(vr), 16))
+            : _mm256_cvtph_ps(vr);
+        for (int g = 0; g < G; ++g) {
+          a[g] = _mm256_add_ps(a[g], _mm256_mul_ps(_mm256_set1_ps(w[g][t]), vv));
+        }
+      }
+      for (int g = 0; g < G; ++g) _mm256_storeu_ps(acc[g] + d, a[g]);
+    }
+    if (d < valueDim) {
+      for (LongType t = t0; t < t1; ++t) {
+        const uint16_t* vp = vBase + t * vStride;
+        for (LongType dr = d; dr < valueDim; ++dr) {
+          float vv;
+          if constexpr (IsBf16) {
+            uint32_t bits = static_cast<uint32_t>(vp[dr]) << 16;
+            std::memcpy(&vv, &bits, sizeof(vv));
+          } else {
+            vv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(vp[dr]))));
+          }
+          for (int g = 0; g < G; ++g) {
+            acc[g][dr] += w[g][t] * vv;
+          }
+        }
+      }
+    }
+  }
+}
+
 static __attribute__((target("avx2,f16c"))) void cvtF16ToF32Avx2_(float* dst, const uint16_t* src, LongType n) {
   const LongType full = n - (n % 8);
   for (LongType d = 0; d < full; d += 8) {
@@ -536,15 +1050,35 @@ static __attribute__((target("avx2"))) float flashAttnRowMaxAvx2F32_(
     const float* x, LongType minKV, LongType maxKV, float initMax) {
   if (minKV >= maxKV) return initMax;
   const HostSoftmaxLane<float> softmax{};
-  __m256 vMax = _mm256_set1_ps(initMax);
-  __m256 vUnord = _mm256_setzero_ps();
+  __m256 vMax0 = _mm256_set1_ps(initMax);
+  __m256 vMax1 = vMax0;
+  __m256 vMax2 = vMax0;
+  __m256 vMax3 = vMax0;
+  __m256 vUnord0 = _mm256_setzero_ps();
+  __m256 vUnord1 = vUnord0;
   LongType t = minKV;
+  for (; t + 32 <= maxKV; t += 32) {
+    const __m256 x0 = _mm256_loadu_ps(x + t);
+    const __m256 x1 = _mm256_loadu_ps(x + t + 8);
+    const __m256 x2 = _mm256_loadu_ps(x + t + 16);
+    const __m256 x3 = _mm256_loadu_ps(x + t + 24);
+    vUnord0 = _mm256_or_ps(vUnord0, _mm256_or_ps(_mm256_cmp_ps(x0, x0, _CMP_UNORD_Q),
+                                                 _mm256_cmp_ps(x1, x1, _CMP_UNORD_Q)));
+    vUnord1 = _mm256_or_ps(vUnord1, _mm256_or_ps(_mm256_cmp_ps(x2, x2, _CMP_UNORD_Q),
+                                                 _mm256_cmp_ps(x3, x3, _CMP_UNORD_Q)));
+    vMax0 = _mm256_max_ps(vMax0, x0);
+    vMax1 = _mm256_max_ps(vMax1, x1);
+    vMax2 = _mm256_max_ps(vMax2, x2);
+    vMax3 = _mm256_max_ps(vMax3, x3);
+  }
+  __m256 vMax = _mm256_max_ps(_mm256_max_ps(vMax0, vMax1), _mm256_max_ps(vMax2, vMax3));
+  __m256 vUnord = _mm256_or_ps(vUnord0, vUnord1);
   for (; t + 8 <= maxKV; t += 8) {
     const __m256 vx = _mm256_loadu_ps(x + t);
     vUnord = _mm256_or_ps(vUnord, _mm256_cmp_ps(vx, vx, _CMP_UNORD_Q));
     vMax = _mm256_max_ps(vMax, vx);
   }
-  if (_mm256_movemask_ps(vUnord) != 0) {
+  if (__builtin_expect(_mm256_movemask_ps(vUnord) != 0, 0)) {
     float rowMax = initMax;
     for (LongType j = minKV; j < maxKV; ++j) {
       rowMax = kernelspec::softmaxRowMax(softmax, rowMax, x[j]);
@@ -562,28 +1096,13 @@ static __attribute__((target("avx2"))) float flashAttnRowMaxAvx2F32_(
   return rowMax;
 }
 
-// 8-wide AVX2 binary32 exp(x) implementing the EXACT non-FMA operation sequence of ADR-0196
-// sd::math::kernel::composeExpF32 (exhaustively verified 0-ULP bit-identical to sd_expf_raw across
-// all 2^32 binary32 inputs). Compiled under -ffp-contract=off with no FMA intrinsics.
-static SD_INLINE __attribute__((target("avx2"))) __m256 flashAttnExp8F32Avx2_(__m256 x) {
-  const __m256i xb = _mm256_castps_si256(x);
-  const __m256i signMask = _mm256_set1_epi32(static_cast<int32_t>(0x80000000u));
-  const __m256i absMask = _mm256_set1_epi32(0x7fffffff);
-  const __m256i infBits = _mm256_set1_epi32(0x7f800000);
-  const __m256i absBits = _mm256_and_si256(xb, absMask);
-  const __m256i signBits = _mm256_and_si256(xb, signMask);
-  const __m256i absBias = _mm256_xor_si256(absBits, signMask);
-  const __m256i isNan = _mm256_cmpgt_epi32(absBias, _mm256_xor_si256(infBits, signMask));
-  const __m256i isNeg = _mm256_cmpeq_epi32(signBits, signMask);
-  const __m256i isPos = _mm256_cmpeq_epi32(signBits, _mm256_setzero_si256());
-  const __m256i isOverflow = _mm256_and_si256(
-      isPos, _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x42b17217u ^ 0x80000000u))));
-  const __m256i isUnderflow = _mm256_and_si256(
-      isNeg, _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x42cff1b4u ^ 0x80000000u))));
-  const __m256i isSpecial = _mm256_or_si256(isNan, _mm256_or_si256(isOverflow, isUnderflow));
-  const __m256 xc = _mm256_blendv_ps(x, _mm256_setzero_ps(), _mm256_castsi256_ps(isSpecial));
-
-  const __m256 z = _mm256_mul_ps(xc, _mm256_set1_ps(static_cast<float>(1.44269504088896340736)));
+// 8-wide AVX2 binary32 exp(x) for inputs ALREADY guaranteed finite and strictly within
+// [-88.0f, 0.0f] (e.g. softmax shifted logits after clamping shift < -kSoftmaxExpDomain to 0.0f).
+// Implements the exact non-FMA operation sequence of ADR-0196 composeExpF32 (0-ULP bit-identical
+// across [-88.0f, 0.0f], including subnormals via split s1*s2 and exact 1.0f at x == 0.0f),
+// eliminating 17 dead special-case (NaN/overflow/underflow) vector instructions per 8 elements.
+static SD_INLINE __attribute__((target("avx2"))) __m256 flashAttnExp8InRangeF32Avx2_(__m256 x) {
+  const __m256 z = _mm256_mul_ps(x, _mm256_set1_ps(static_cast<float>(1.44269504088896340736)));
   const __m256 magic = _mm256_set1_ps(12582912.0f);
   const __m256 u = _mm256_add_ps(z, magic);
   const __m256i ki = _mm256_sub_epi32(_mm256_castps_si256(u), _mm256_set1_epi32(0x4b400000));
@@ -593,7 +1112,7 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 flashAttnExp8F32Avx2_(__
   const __m256 ln2_1 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3805fc00));
   const __m256 ln2_2 = _mm256_set1_ps(static_cast<float>(1.820635998504146182e-9));
   const __m256 r = _mm256_sub_ps(
-      _mm256_sub_ps(_mm256_sub_ps(xc, _mm256_mul_ps(kf, ln2_0)), _mm256_mul_ps(kf, ln2_1)),
+      _mm256_sub_ps(_mm256_sub_ps(x, _mm256_mul_ps(kf, ln2_0)), _mm256_mul_ps(kf, ln2_1)),
       _mm256_mul_ps(kf, ln2_2));
 
   const __m256 r2 = _mm256_mul_ps(r, r);
@@ -610,12 +1129,7 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 flashAttnExp8F32Avx2_(__
   const __m256i bias127 = _mm256_set1_epi32(127);
   const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k1, bias127), 23));
   const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k2, bias127), 23));
-  __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
-
-  res = _mm256_blendv_ps(res, _mm256_setzero_ps(), _mm256_castsi256_ps(isUnderflow));
-  res = _mm256_blendv_ps(res, _mm256_castsi256_ps(infBits), _mm256_castsi256_ps(isOverflow));
-  res = _mm256_blendv_ps(res, x, _mm256_castsi256_ps(isNan));
-  return res;
+  return _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
 }
 
 // 0-ULP bit-exact 8-wide AVX2 softmax weight evaluation over w[minKV..maxKV) matching
@@ -637,7 +1151,6 @@ static __attribute__((target("avx2"))) float flashAttnSoftmaxWeightsAvx2F32_(
   const __m256 vMax = _mm256_set1_ps(maxLogit);
   const __m256 vNeg88 = _mm256_set1_ps(-static_cast<float>(kernelspec::kSoftmaxExpDomain));
   const __m256 vZero = _mm256_setzero_ps();
-  const __m256 vOne = _mm256_set1_ps(1.0f);
   float sumExp = 0.0f;
   LongType t = minKV;
 
@@ -657,8 +1170,10 @@ static __attribute__((target("avx2"))) float flashAttnSoftmaxWeightsAvx2F32_(
       _mm256_storeu_ps(w + t, vZero);
       continue;
     }
-    const __m256 e = flashAttnExp8F32Avx2_(_mm256_blendv_ps(sh, vZero, van));
-    const __m256 r = _mm256_blendv_ps(_mm256_blendv_ps(e, vOne, _mm256_cmp_ps(s, vMax, _CMP_EQ_OQ)), vZero, van);
+    // Every lane of _mm256_andnot_ps(van, sh) is finite and in [-88.0f, 0.0f], and
+    // flashAttnExp8InRangeF32Avx2_(0.0f) returns bit-exact 1.0f (0x3f800000).
+    const __m256 e = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van, sh));
+    const __m256 r = _mm256_andnot_ps(van, e);
     _mm256_storeu_ps(w + t, r);
     const __m128 r0 = _mm256_castps256_ps128(r);
     const __m128 r1 = _mm256_extractf128_ps(r, 1);
@@ -680,12 +1195,189 @@ static __attribute__((target("avx2"))) float flashAttnSoftmaxWeightsAvx2F32_(
   return sumExp;
 }
 
+// Fast SIMD-accumulated 8-wide AVX2 softmax weight evaluation for long rows (>= 128 elems):
+// computes identical bit-exact flashAttnExp8InRangeF32Avx2_ weights per element, but accumulates
+// sumExp in an 8-wide YMM vector instead of 8 serial scalar addss chains (~3x faster on
+// Vision 1024, Prefill 3072, and Decode 1200 rows).
+static __attribute__((target("avx2"))) float flashAttnSoftmaxWeightsFastAvx2F32_(
+    float* w, LongType minKV, LongType maxKV, float maxLogit) {
+  if (minKV >= maxKV) return 0.0f;
+  const HostSoftmaxLane<float> softmax{};
+  if (!std::isfinite(maxLogit)) {
+    float sumExp = 0.0f;
+    for (LongType t = minKV; t < maxKV; ++t) {
+      const float e = kernelspec::softmaxWeight(softmax, w[t], maxLogit);
+      w[t] = e;
+      sumExp += e;
+    }
+    return sumExp;
+  }
+
+  const __m256 vMax = _mm256_set1_ps(maxLogit);
+  const __m256 vNeg88 = _mm256_set1_ps(-static_cast<float>(kernelspec::kSoftmaxExpDomain));
+  const __m256 vZero = _mm256_setzero_ps();
+  __m256 vSum = _mm256_setzero_ps();
+  __m256 vSum1 = _mm256_setzero_ps();
+  float scalarSum = 0.0f;
+  LongType t = minKV;
+
+  // 4x-unrolled 32-wide loop: interleaves 4 independent 8-wide exp polynomials to hide Zen 3's
+  // 6-cycle vmulps+vaddps Horner chain latency across both 256-bit FP pipes (Vision 1024, Prefill 3072).
+  for (; t + 32 <= maxKV; t += 32) {
+    const __m256 s0 = _mm256_loadu_ps(w + t);
+    const __m256 s1 = _mm256_loadu_ps(w + t + 8);
+    const __m256 s2 = _mm256_loadu_ps(w + t + 16);
+    const __m256 s3 = _mm256_loadu_ps(w + t + 24);
+    const __m256 bad01 = _mm256_or_ps(_mm256_cmp_ps(s0, vMax, _CMP_NLE_UQ), _mm256_cmp_ps(s1, vMax, _CMP_NLE_UQ));
+    const __m256 bad23 = _mm256_or_ps(_mm256_cmp_ps(s2, vMax, _CMP_NLE_UQ), _mm256_cmp_ps(s3, vMax, _CMP_NLE_UQ));
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_or_ps(bad01, bad23)) != 0, 0)) {
+      for (LongType k = t; k < t + 32; ++k) {
+        const float e = kernelspec::softmaxWeight(softmax, w[k], maxLogit);
+        w[k] = e;
+        scalarSum += e;
+      }
+      continue;
+    }
+    const __m256 sh0 = _mm256_sub_ps(s0, vMax);
+    const __m256 sh1 = _mm256_sub_ps(s1, vMax);
+    const __m256 sh2 = _mm256_sub_ps(s2, vMax);
+    const __m256 sh3 = _mm256_sub_ps(s3, vMax);
+    const __m256 van0 = _mm256_cmp_ps(sh0, vNeg88, _CMP_LT_OQ);
+    const __m256 van1 = _mm256_cmp_ps(sh1, vNeg88, _CMP_LT_OQ);
+    const __m256 van2 = _mm256_cmp_ps(sh2, vNeg88, _CMP_LT_OQ);
+    const __m256 van3 = _mm256_cmp_ps(sh3, vNeg88, _CMP_LT_OQ);
+    const int vm0 = _mm256_movemask_ps(van0);
+    const int vm1 = _mm256_movemask_ps(van1);
+    const int vm2 = _mm256_movemask_ps(van2);
+    const int vm3 = _mm256_movemask_ps(van3);
+    if ((vm0 & vm1 & vm2 & vm3) == 0xFF) {
+      _mm256_storeu_ps(w + t, vZero);
+      _mm256_storeu_ps(w + t + 8, vZero);
+      _mm256_storeu_ps(w + t + 16, vZero);
+      _mm256_storeu_ps(w + t + 24, vZero);
+      continue;
+    }
+    __m256 r0 = vZero;
+    __m256 r1 = vZero;
+    __m256 r2 = vZero;
+    __m256 r3 = vZero;
+    if (vm0 != 0xFF && vm1 != 0xFF && vm2 != 0xFF && vm3 != 0xFF) {
+      const __m256 e0 = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van0, sh0));
+      const __m256 e1 = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van1, sh1));
+      const __m256 e2 = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van2, sh2));
+      const __m256 e3 = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van3, sh3));
+      r0 = _mm256_andnot_ps(van0, e0);
+      r1 = _mm256_andnot_ps(van1, e1);
+      r2 = _mm256_andnot_ps(van2, e2);
+      r3 = _mm256_andnot_ps(van3, e3);
+    } else {
+      if (vm0 != 0xFF) r0 = _mm256_andnot_ps(van0, flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van0, sh0)));
+      if (vm1 != 0xFF) r1 = _mm256_andnot_ps(van1, flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van1, sh1)));
+      if (vm2 != 0xFF) r2 = _mm256_andnot_ps(van2, flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van2, sh2)));
+      if (vm3 != 0xFF) r3 = _mm256_andnot_ps(van3, flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van3, sh3)));
+    }
+    _mm256_storeu_ps(w + t, r0);
+    _mm256_storeu_ps(w + t + 8, r1);
+    _mm256_storeu_ps(w + t + 16, r2);
+    _mm256_storeu_ps(w + t + 24, r3);
+    vSum = _mm256_add_ps(_mm256_add_ps(vSum, r0), r1);
+    vSum1 = _mm256_add_ps(_mm256_add_ps(vSum1, r2), r3);
+  }
+  vSum = _mm256_add_ps(vSum, vSum1);
+
+  // 2x-unrolled 16-wide tail:
+  for (; t + 16 <= maxKV; t += 16) {
+    const __m256 s0 = _mm256_loadu_ps(w + t);
+    const __m256 s1 = _mm256_loadu_ps(w + t + 8);
+    const __m256 bad0 = _mm256_cmp_ps(s0, vMax, _CMP_NLE_UQ);
+    const __m256 bad1 = _mm256_cmp_ps(s1, vMax, _CMP_NLE_UQ);
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_or_ps(bad0, bad1)) != 0, 0)) {
+      for (LongType k = t; k < t + 16; ++k) {
+        const float e = kernelspec::softmaxWeight(softmax, w[k], maxLogit);
+        w[k] = e;
+        scalarSum += e;
+      }
+      continue;
+    }
+    const __m256 sh0 = _mm256_sub_ps(s0, vMax);
+    const __m256 sh1 = _mm256_sub_ps(s1, vMax);
+    const __m256 van0 = _mm256_cmp_ps(sh0, vNeg88, _CMP_LT_OQ);
+    const __m256 van1 = _mm256_cmp_ps(sh1, vNeg88, _CMP_LT_OQ);
+    const int vanMask0 = _mm256_movemask_ps(van0);
+    const int vanMask1 = _mm256_movemask_ps(van1);
+    if (vanMask0 == 0xFF && vanMask1 == 0xFF) {
+      _mm256_storeu_ps(w + t, vZero);
+      _mm256_storeu_ps(w + t + 8, vZero);
+      continue;
+    }
+    __m256 r0 = vZero;
+    __m256 r1 = vZero;
+    if (vanMask0 != 0xFF && vanMask1 != 0xFF) {
+      const __m256 e0 = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van0, sh0));
+      const __m256 e1 = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van1, sh1));
+      r0 = _mm256_andnot_ps(van0, e0);
+      r1 = _mm256_andnot_ps(van1, e1);
+    } else if (vanMask0 != 0xFF) {
+      r0 = _mm256_andnot_ps(van0, flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van0, sh0)));
+    } else {
+      r1 = _mm256_andnot_ps(van1, flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van1, sh1)));
+    }
+    _mm256_storeu_ps(w + t, r0);
+    _mm256_storeu_ps(w + t + 8, r1);
+    vSum = _mm256_add_ps(_mm256_add_ps(vSum, r0), r1);
+  }
+
+  for (; t + 8 <= maxKV; t += 8) {
+    const __m256 s = _mm256_loadu_ps(w + t);
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(s, vMax, _CMP_NLE_UQ)) != 0, 0)) {
+      for (LongType k = t; k < t + 8; ++k) {
+        const float e = kernelspec::softmaxWeight(softmax, w[k], maxLogit);
+        w[k] = e;
+        scalarSum += e;
+      }
+      continue;
+    }
+    const __m256 sh = _mm256_sub_ps(s, vMax);
+    const __m256 van = _mm256_cmp_ps(sh, vNeg88, _CMP_LT_OQ);
+    if (_mm256_movemask_ps(van) == 0xFF) {
+      _mm256_storeu_ps(w + t, vZero);
+      continue;
+    }
+    const __m256 e = flashAttnExp8InRangeF32Avx2_(_mm256_andnot_ps(van, sh));
+    const __m256 r = _mm256_andnot_ps(van, e);
+    _mm256_storeu_ps(w + t, r);
+    vSum = _mm256_add_ps(vSum, r);
+  }
+
+  const __m128 lo = _mm256_castps256_ps128(vSum);
+  const __m128 hi = _mm256_extractf128_ps(vSum, 1);
+  const __m128 s4 = _mm_add_ps(lo, hi);
+  const __m128 s2 = _mm_add_ps(s4, _mm_movehdup_ps(s4));
+  float sumExp = scalarSum + _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)));
+
+  for (; t < maxKV; ++t) {
+    const float e = kernelspec::softmaxWeight(softmax, w[t], maxLogit);
+    w[t] = e;
+    sumExp += e;
+  }
+  return sumExp;
+}
+
 static inline float flashAttnSoftmaxWeightsAvx2DispatchF32_(float* w, LongType minKV, LongType maxKV, float maxLogit) {
+  if (maxKV - minKV >= 128 && sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff()) {
+    return flashAttnSoftmaxWeightsFastAvx2F32_(w, minKV, maxKV, maxLogit);
+  }
   return flashAttnSoftmaxWeightsAvx2F32_(w, minKV, maxKV, maxLogit);
 }
 
 static __attribute__((target("avx2"))) void addRowF32Avx2_(float* dst, const float* src, LongType n) {
   LongType j = 0;
+  for (; j + 32 <= n; j += 32) {
+    _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_loadu_ps(src + j)));
+    _mm256_storeu_ps(dst + j + 8, _mm256_add_ps(_mm256_loadu_ps(dst + j + 8), _mm256_loadu_ps(src + j + 8)));
+    _mm256_storeu_ps(dst + j + 16, _mm256_add_ps(_mm256_loadu_ps(dst + j + 16), _mm256_loadu_ps(src + j + 16)));
+    _mm256_storeu_ps(dst + j + 24, _mm256_add_ps(_mm256_loadu_ps(dst + j + 24), _mm256_loadu_ps(src + j + 24)));
+  }
   for (; j + 8 <= n; j += 8) {
     _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_loadu_ps(src + j)));
   }
@@ -697,12 +1389,174 @@ static __attribute__((target("avx2"))) void addRowF32Avx2_(float* dst, const flo
 static __attribute__((target("avx2"))) void addScalarRowF32Avx2_(float* dst, float s, LongType n) {
   const __m256 vs = _mm256_set1_ps(s);
   LongType j = 0;
+  for (; j + 32 <= n; j += 32) {
+    _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), vs));
+    _mm256_storeu_ps(dst + j + 8, _mm256_add_ps(_mm256_loadu_ps(dst + j + 8), vs));
+    _mm256_storeu_ps(dst + j + 16, _mm256_add_ps(_mm256_loadu_ps(dst + j + 16), vs));
+    _mm256_storeu_ps(dst + j + 24, _mm256_add_ps(_mm256_loadu_ps(dst + j + 24), vs));
+  }
   for (; j + 8 <= n; j += 8) {
     _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), vs));
   }
   for (; j < n; ++j) {
     dst[j] += s;
   }
+}
+
+// 0-ULP bit-exact fused bias-add + row-max over dst[0..n) += src[0..n).
+// Falls back to exact scalar softmaxRowMax ordering only if any sum is NaN.
+static __attribute__((target("avx2"))) float addRowAndMaxF32Avx2_(
+    float* dst, const float* src, LongType n, float initMax) {
+  if (n <= 0) return initMax;
+  const HostSoftmaxLane<float> softmax{};
+  __m256 vMax0 = _mm256_set1_ps(initMax);
+  __m256 vMax1 = vMax0;
+  __m256 vMax2 = vMax0;
+  __m256 vMax3 = vMax0;
+  __m256 vUnord0 = _mm256_setzero_ps();
+  __m256 vUnord1 = vUnord0;
+  LongType j = 0;
+  for (; j + 32 <= n; j += 32) {
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_loadu_ps(src + j));
+    const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(dst + j + 8), _mm256_loadu_ps(src + j + 8));
+    const __m256 s2 = _mm256_add_ps(_mm256_loadu_ps(dst + j + 16), _mm256_loadu_ps(src + j + 16));
+    const __m256 s3 = _mm256_add_ps(_mm256_loadu_ps(dst + j + 24), _mm256_loadu_ps(src + j + 24));
+    _mm256_storeu_ps(dst + j, s0);
+    _mm256_storeu_ps(dst + j + 8, s1);
+    _mm256_storeu_ps(dst + j + 16, s2);
+    _mm256_storeu_ps(dst + j + 24, s3);
+    vUnord0 = _mm256_or_ps(vUnord0, _mm256_or_ps(_mm256_cmp_ps(s0, s0, _CMP_UNORD_Q),
+                                                 _mm256_cmp_ps(s1, s1, _CMP_UNORD_Q)));
+    vUnord1 = _mm256_or_ps(vUnord1, _mm256_or_ps(_mm256_cmp_ps(s2, s2, _CMP_UNORD_Q),
+                                                 _mm256_cmp_ps(s3, s3, _CMP_UNORD_Q)));
+    vMax0 = _mm256_max_ps(vMax0, s0);
+    vMax1 = _mm256_max_ps(vMax1, s1);
+    vMax2 = _mm256_max_ps(vMax2, s2);
+    vMax3 = _mm256_max_ps(vMax3, s3);
+  }
+  __m256 vMax = _mm256_max_ps(_mm256_max_ps(vMax0, vMax1), _mm256_max_ps(vMax2, vMax3));
+  __m256 vUnord = _mm256_or_ps(vUnord0, vUnord1);
+  for (; j + 8 <= n; j += 8) {
+    const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_loadu_ps(src + j));
+    _mm256_storeu_ps(dst + j, sum);
+    vUnord = _mm256_or_ps(vUnord, _mm256_cmp_ps(sum, sum, _CMP_UNORD_Q));
+    vMax = _mm256_max_ps(vMax, sum);
+  }
+  for (LongType k = j; k < n; ++k) {
+    dst[k] += src[k];
+  }
+  if (__builtin_expect(_mm256_movemask_ps(vUnord) != 0, 0)) {
+    float rowMax = initMax;
+    for (LongType k = 0; k < n; ++k) {
+      rowMax = kernelspec::softmaxRowMax(softmax, rowMax, dst[k]);
+    }
+    return rowMax;
+  }
+  const __m128 lo = _mm256_castps256_ps128(vMax);
+  const __m128 hi = _mm256_extractf128_ps(vMax, 1);
+  __m128 m4 = _mm_max_ps(lo, hi);
+  m4 = _mm_max_ps(m4, _mm_movehdup_ps(m4));
+  float rowMax = _mm_cvtss_f32(_mm_max_ss(m4, _mm_movehl_ps(m4, m4)));
+  for (; j < n; ++j) {
+    rowMax = kernelspec::softmaxRowMax(softmax, rowMax, dst[j]);
+  }
+  return rowMax;
+}
+
+// True iff every element in p[0..n) is finite and |p[i]| <= maxAbs.
+static __attribute__((target("avx2"))) bool checkAbsLeAvx2F32_(const float* p, LongType n, float maxAbs) {
+  const __m256 vSign = _mm256_set1_ps(-0.0f);
+  const __m256 vLim = _mm256_set1_ps(maxAbs);
+  LongType i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256 m0 = _mm256_cmp_ps(_mm256_andnot_ps(vSign, _mm256_loadu_ps(p + i)), vLim, _CMP_LE_OQ);
+    const __m256 m1 = _mm256_cmp_ps(_mm256_andnot_ps(vSign, _mm256_loadu_ps(p + i + 8)), vLim, _CMP_LE_OQ);
+    const __m256 m2 = _mm256_cmp_ps(_mm256_andnot_ps(vSign, _mm256_loadu_ps(p + i + 16)), vLim, _CMP_LE_OQ);
+    const __m256 m3 = _mm256_cmp_ps(_mm256_andnot_ps(vSign, _mm256_loadu_ps(p + i + 24)), vLim, _CMP_LE_OQ);
+    const __m256 allOk = _mm256_and_ps(_mm256_and_ps(m0, m1), _mm256_and_ps(m2, m3));
+    if (_mm256_movemask_ps(allOk) != 0xFF) return false;
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 a = _mm256_andnot_ps(vSign, _mm256_loadu_ps(p + i));
+    if (_mm256_movemask_ps(_mm256_cmp_ps(a, vLim, _CMP_LE_OQ)) != 0xFF) return false;
+  }
+  for (; i < n; ++i) {
+    const float v = std::fabs(p[i]);
+    if (!(v <= maxAbs)) return false;
+  }
+  return true;
+}
+
+// True iff every element in p[0..n) is IEEE-754 finite (neither Inf nor NaN).
+static __attribute__((target("avx2"))) bool checkFiniteAvx2F32_(const float* p, LongType n) {
+  const __m256i vExpMask = _mm256_set1_epi32(0x7f800000);
+  LongType i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256i n0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i)), vExpMask), vExpMask);
+    const __m256i n1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 8)), vExpMask), vExpMask);
+    const __m256i n2 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 16)), vExpMask), vExpMask);
+    const __m256i n3 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 24)), vExpMask), vExpMask);
+    const __m256i anyBad = _mm256_or_si256(_mm256_or_si256(n0, n1), _mm256_or_si256(n2, n3));
+    if (!_mm256_testz_si256(anyBad, anyBad)) return false;
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256i bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+    const __m256i nonFin = _mm256_cmpeq_epi32(_mm256_and_si256(bits, vExpMask), vExpMask);
+    if (!_mm256_testz_si256(nonFin, nonFin)) return false;
+  }
+  for (; i < n; ++i) {
+    if (!std::isfinite(p[i])) return false;
+  }
+  return true;
+}
+
+// Returns true iff every ptr[i] for i in [0, n) satisfies ptr[i] <= thresh (ordered, so NaN returns false).
+// Strictly forward sequential loads maximize Zen 3 L1/L2 hardware stream prefetching on large bias matrices.
+static __attribute__((target("avx2"))) bool checkAllLeThresholdAvx2F32_(
+    const float* ptr, LongType n, float thresh) {
+  const __m256 vThresh = _mm256_set1_ps(thresh);
+  LongType i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256 m0 = _mm256_cmp_ps(_mm256_loadu_ps(ptr + i), vThresh, _CMP_LE_OQ);
+    const __m256 m1 = _mm256_cmp_ps(_mm256_loadu_ps(ptr + i + 8), vThresh, _CMP_LE_OQ);
+    const __m256 m2 = _mm256_cmp_ps(_mm256_loadu_ps(ptr + i + 16), vThresh, _CMP_LE_OQ);
+    const __m256 m3 = _mm256_cmp_ps(_mm256_loadu_ps(ptr + i + 24), vThresh, _CMP_LE_OQ);
+    const __m256 allMask = _mm256_and_ps(_mm256_and_ps(m0, m1), _mm256_and_ps(m2, m3));
+    if (_mm256_movemask_ps(allMask) != 0xFF) return false;
+  }
+  for (; i + 8 <= n; i += 8) {
+    if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(ptr + i), vThresh, _CMP_LE_OQ)) != 0xFF) return false;
+  }
+  for (; i < n; ++i) {
+    if (!(ptr[i] <= thresh)) return false;
+  }
+  return true;
+}
+
+// Returns the smallest end in [rMin, rMax] such that every biasRow[j] for j in [end, rMax)
+// satisfies biasRow[j] <= -5e8f (ordered, so NaN stops the scan immediately).
+static __attribute__((target("avx2"))) LongType trimBiasTailAvx2F32_(
+    const float* biasRow, LongType rMin, LongType rMax) {
+  const __m256 vThresh = _mm256_set1_ps(-5.0e8f);
+  LongType j = rMax;
+  while (j - 32 >= rMin) {
+    const __m256 m0 = _mm256_cmp_ps(_mm256_loadu_ps(biasRow + j - 8), vThresh, _CMP_LE_OQ);
+    const __m256 m1 = _mm256_cmp_ps(_mm256_loadu_ps(biasRow + j - 16), vThresh, _CMP_LE_OQ);
+    const __m256 m2 = _mm256_cmp_ps(_mm256_loadu_ps(biasRow + j - 24), vThresh, _CMP_LE_OQ);
+    const __m256 m3 = _mm256_cmp_ps(_mm256_loadu_ps(biasRow + j - 32), vThresh, _CMP_LE_OQ);
+    const __m256 allMask = _mm256_and_ps(_mm256_and_ps(m0, m1), _mm256_and_ps(m2, m3));
+    if (_mm256_movemask_ps(allMask) != 0xFF) break;
+    j -= 32;
+  }
+  while (j - 8 >= rMin) {
+    const __m256 vb = _mm256_loadu_ps(biasRow + j - 8);
+    if (_mm256_movemask_ps(_mm256_cmp_ps(vb, vThresh, _CMP_LE_OQ)) != 0xFF) break;
+    j -= 8;
+  }
+  while (j > rMin && biasRow[j - 1] <= -5.0e8f) {
+    --j;
+  }
+  return j;
 }
 #endif
 
@@ -916,17 +1770,298 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   std::frexp(static_cast<AccT>(seqLenKV), &numeratorExponent);
   const AccT numeratorScale = std::ldexp(static_cast<AccT>(1), -numeratorExponent);
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  // GQA-grouped single-pass KV cache streaming for seqQ == 1 decode:
+  // Parallelizes over (batch, kvHead) so each K/V cache row is streamed ONCE for all
+  // headsPerKvHead in {2, 3, 4} query heads instead of G times independently, and keeps
+  // SmolDocling (3 KV heads) and Qwen3.5 (2 KV heads) strictly on CCD-0 (zero cross-CCD wake).
+  if constexpr (std::is_same<AccT, float>::value &&
+                (std::is_same<T, float>::value || std::is_same<T, float16>::value ||
+                 std::is_same<T, bfloat16>::value)) {
+    if (seqQ == 1 && headsPerKvHead >= 2 && headsPerKvHead <= 4 &&
+        kS3 == 1 && vS3 == 1 && flashCpuHasAvx2F16c_() &&
+        (biasBuf == nullptr || std::is_same<B, float>::value || std::is_same<B, float16>::value ||
+         std::is_same<B, bfloat16>::value)) {
+      const LongType queryPosition = cacheWindow.queryPosition(0);
+      const LongType boundKV = isCausal
+          ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV)
+          : writtenKV;
+      const LongType maxKV = boundKV > 0 ? boundKV : 0;
+      const LongType minKV = (isCausal && windowSize > 0)
+          ? sd::math::sd_max<LongType>(static_cast<LongType>(0), queryPosition - windowSize + 1)
+          : static_cast<LongType>(0);
+      const LongType winBegin =
+          validCurrentWindow ? sd::math::sd_max<LongType>(minKV, sd::math::sd_min<LongType>(maxKV, currentStart))
+                             : maxKV;
+      const LongType winEnd =
+          validCurrentWindow
+              ? sd::math::sd_max<LongType>(winBegin, sd::math::sd_min<LongType>(maxKV, currentStart + currentSeq))
+              : maxKV;
+
+      auto dispatchGqa = [&](auto gTag) {
+        constexpr int G = decltype(gTag)::value;
+        const LongType totalGroups = batch * numKvHeads;
+        auto gqaFunc = PRAGMA_THREADS_FOR {
+          constexpr LongType kStackWeights = 4096;
+          float weightsStack[G * kStackWeights];
+          float accStack[G * 256];
+          float qRowStack[G * 256];
+          std::vector<float> weightsHeap;
+          std::vector<float> accHeap;
+          std::vector<float> qRowHeap;
+          float* wBase = weightsStack;
+          if (maxKV > kStackWeights) {
+            weightsHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(maxKV));
+            wBase = weightsHeap.data();
+          }
+          float* aBase = accStack;
+          if (valueDim > 256) {
+            accHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(valueDim));
+            aBase = accHeap.data();
+          }
+          float* qBase = qRowStack;
+          if (headDim > 256) {
+            qRowHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(headDim));
+            qBase = qRowHeap.data();
+          }
+          const LongType wStride = maxKV > kStackWeights ? maxKV : kStackWeights;
+          const LongType aStride = valueDim > 256 ? valueDim : 256;
+          const LongType qStride = headDim > 256 ? headDim : 256;
+          float* wPtrs[G];
+          float* aPtrs[G];
+          float* qaPtrs[G];
+          for (int g = 0; g < G; ++g) {
+            wPtrs[g] = wBase + static_cast<LongType>(g) * wStride;
+            aPtrs[g] = aBase + static_cast<LongType>(g) * aStride;
+            qaPtrs[g] = qBase + static_cast<LongType>(g) * qStride;
+          }
+
+          for (auto grp = start; grp < stop; grp += increment) {
+            const LongType b = grp / numKvHeads;
+            const LongType kvHead = grp % numKvHeads;
+            const LongType h0 = kvHead * G;
+            const B* biasRows[G];
+            float maxLogit[G];
+            for (int g = 0; g < G; ++g) {
+              const LongType h = h0 + g;
+              const T* q = qBuf + b * qS0 + h * qS2;
+              if (qS3 == 1) {
+                if constexpr (std::is_same<T, float>::value) {
+                  std::memcpy(qaPtrs[g], q, static_cast<size_t>(headDim) * sizeof(float));
+                } else if constexpr (std::is_same<T, float16>::value) {
+                  cvtF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
+                } else {
+                  cvtBF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
+                }
+              } else {
+                for (LongType d = 0; d < headDim; ++d) qaPtrs[g][d] = static_cast<float>(q[d * qS3]);
+              }
+              biasRows[g] = biasBuf != nullptr ? (biasBuf + b * biasS0 + h * biasS1) : nullptr;
+              maxLogit[g] = masked;
+            }
+            const float* qaConst[G];
+            for (int g = 0; g < G; ++g) qaConst[g] = qaPtrs[g];
+            const T* kHeadBase = kBuf + b * kS0 + kvHead * kS2;
+            const T* curKHeadBase = validCurrentWindow ? (curKBuf + b * cK0 + kvHead * cK2) : nullptr;
+
+            auto runScore = [&](const T* base, LongType stride, LongType tBegin, LongType tEnd,
+                                const B* const bRows[G], float* const wOut[G]) {
+              if (biasBuf != nullptr) {
+                if constexpr (std::is_same<T, float>::value) {
+                  flashAttnGqaScoreRangeAvx2F32_<G, B, true>(qaConst, base, stride, headDim, tBegin, tEnd,
+                                                             scaleAcc, bRows, biasS3, wOut, maxLogit);
+                } else {
+                  flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, true>(
+                      qaConst, reinterpret_cast<const uint16_t*>(base), stride, headDim, tBegin, tEnd,
+                      scaleAcc, bRows, biasS3, wOut, maxLogit);
+                }
+              } else {
+                if constexpr (std::is_same<T, float>::value) {
+                  flashAttnGqaScoreRangeAvx2F32_<G, B, false>(qaConst, base, stride, headDim, tBegin, tEnd,
+                                                              scaleAcc, bRows, 0, wOut, maxLogit);
+                } else {
+                  flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, false>(
+                      qaConst, reinterpret_cast<const uint16_t*>(base), stride, headDim, tBegin, tEnd,
+                      scaleAcc, bRows, 0, wOut, maxLogit);
+                }
+              }
+            };
+
+            if (minKV < winBegin) {
+              runScore(kHeadBase, kS1, minKV, winBegin, biasRows, wPtrs);
+            }
+            if (winBegin < winEnd) {
+              if (cK3 == 1) {
+                const B* winBiasRows[G];
+                float* wWin[G];
+                for (int g = 0; g < G; ++g) {
+                  winBiasRows[g] = biasRows[g] != nullptr ? (biasRows[g] + winBegin * biasS3) : nullptr;
+                  wWin[g] = wPtrs[g] + winBegin;
+                }
+                runScore(curKHeadBase + (winBegin - currentStart) * cK1, cK1, 0, winEnd - winBegin,
+                         winBiasRows, wWin);
+              } else {
+                for (LongType t = winBegin; t < winEnd; ++t) {
+                  const T* k = curKHeadBase + (t - currentStart) * cK1;
+                  for (int g = 0; g < G; ++g) {
+                    float logit = laneDot<float, T>(qaPtrs[g], k, cK3, headDim) * scaleAcc;
+                    if (biasRows[g] != nullptr) logit += static_cast<float>(biasRows[g][t * biasS3]);
+                    wPtrs[g][t] = logit;
+                    maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
+                  }
+                }
+              }
+            }
+            if (winEnd < maxKV) {
+              runScore(kHeadBase, kS1, winEnd, maxKV, biasRows, wPtrs);
+            }
+
+            if (logitsBuf != nullptr) {
+              for (int g = 0; g < G; ++g) {
+                T* logitsRow = logitsBuf + b * logitsS0 + (h0 + g) * logitsS1;
+                for (LongType t = 0; t < minKV; ++t) logitsRow[t * logitsS3] = static_cast<T>(masked);
+                for (LongType t = minKV; t < maxKV; ++t) logitsRow[t * logitsS3] = static_cast<T>(wPtrs[g][t]);
+                for (LongType t = maxKV; t < seqLenKV; ++t) logitsRow[t * logitsS3] = static_cast<T>(masked);
+              }
+            }
+
+            float invSum[G];
+            for (int g = 0; g < G; ++g) {
+              const float sumExp = flashAttnSoftmaxWeightsAvx2DispatchF32_(wPtrs[g], minKV, maxKV, maxLogit[g]);
+              invSum[g] = kernelspec::softmaxInverseMass(softmax, sumExp);
+              if (scoresBuf != nullptr) {
+                T* scoresRow = scoresBuf + b * scoreS0 + (h0 + g) * scoreS1;
+                const float invS = invSum[g];
+                for (LongType t = 0; t < minKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(0);
+                for (LongType t = minKV; t < maxKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(wPtrs[g][t] * invS);
+                for (LongType t = maxKV; t < seqLenKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(0);
+              }
+              std::memset(aPtrs[g], 0, static_cast<size_t>(valueDim) * sizeof(float));
+            }
+
+            const float* wConst[G];
+            for (int g = 0; g < G; ++g) wConst[g] = wPtrs[g];
+            const T* vHeadBase = vBuf + b * vS0 + kvHead * vS2;
+            const T* curVHeadBase = validCurrentWindow ? (curVBuf + b * cV0 + kvHead * cV2) : nullptr;
+
+            auto runPv = [&](const float* const wIn[G], const T* base, LongType stride,
+                             LongType tBegin, LongType tEnd) {
+              if constexpr (std::is_same<T, float>::value) {
+                flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wIn, base, stride, valueDim, tBegin, tEnd);
+              } else {
+                flashAttnGqaPvRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value>(
+                    aPtrs, wIn, reinterpret_cast<const uint16_t*>(base), stride, valueDim, tBegin, tEnd);
+              }
+            };
+
+            if (minKV < winBegin) {
+              runPv(wConst, vHeadBase, vS1, minKV, winBegin);
+            }
+            if (winBegin < winEnd) {
+              if (cV3 == 1) {
+                const float* wWin[G];
+                for (int g = 0; g < G; ++g) wWin[g] = wPtrs[g] + winBegin;
+                runPv(wWin, curVHeadBase + (winBegin - currentStart) * cV1, cV1, 0, winEnd - winBegin);
+              } else {
+                for (LongType t = winBegin; t < winEnd; ++t) {
+                  const T* vp = curVHeadBase + (t - currentStart) * cV1;
+                  for (int g = 0; g < G; ++g) {
+                    axpyRow<float, T>(aPtrs[g], wPtrs[g][t], vp, cV3, valueDim);
+                  }
+                }
+              }
+            }
+            if (winEnd < maxKV) {
+              runPv(wConst, vHeadBase, vS1, winEnd, maxKV);
+            }
+
+            for (int g = 0; g < G; ++g) {
+              float* ag = aPtrs[g];
+              const float invS = invSum[g];
+              for (LongType d = 0; d < valueDim; ++d) {
+                if (std::isfinite(ag[d])) {
+                  ag[d] *= invS;
+                  continue;
+                }
+                float scaled = 0.0f;
+                for (LongType t = minKV; t < maxKV; ++t) {
+                  const LongType currentIndex = t - currentStart;
+                  const bool useCurrent =
+                      validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+                  const T* v = useCurrent ? curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2
+                                          : vBuf + b * vS0 + t * vS1 + kvHead * vS2;
+                  scaled += (wPtrs[g][t] * numeratorScale) * static_cast<float>(v[d * (useCurrent ? cV3 : vS3)]);
+                }
+                ag[d] = scaled * std::ldexp(invS, numeratorExponent);
+              }
+              T* out = outBuf + b * oS0 + (h0 + g) * oS2;
+              if (oS3 == 1) {
+                if constexpr (std::is_same<T, float>::value) {
+                  std::memcpy(out, ag, static_cast<size_t>(valueDim) * sizeof(float));
+                } else if constexpr (std::is_same<T, float16>::value) {
+                  cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), ag, valueDim);
+                } else {
+                  PRAGMA_OMP_SIMD
+                  for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(ag[d]);
+                }
+              } else {
+                for (LongType d = 0; d < valueDim; ++d) out[d * oS3] = static_cast<T>(ag[d]);
+              }
+            }
+          }
+        };
+        if (totalGroups <= 1) {
+          gqaFunc(0, 0, totalGroups, 1);
+        } else {
+          const int workers = static_cast<int>(std::min<LongType>(totalGroups, 8));
+          struct GqaCtx {
+            decltype(&gqaFunc) fn;
+            LongType total;
+            int workers;
+          } gctx{&gqaFunc, totalGroups, workers};
+          auto runGroupTask = +[](int taskId, void* raw) {
+            const auto* c = static_cast<const GqaCtx*>(raw);
+            const LongType base = c->total / c->workers;
+            const LongType rem = c->total % c->workers;
+            const LongType r0 = taskId * base + (taskId < rem ? taskId : rem);
+            const LongType r1 = r0 + base + (taskId < rem ? 1 : 0);
+            if (r0 < r1) (*c->fn)(static_cast<uint64_t>(taskId), static_cast<int64_t>(r0), static_cast<int64_t>(r1), 1);
+          };
+          if (!detail::tryRunCpuDecodeSpinTasks(workers, runGroupTask, &gctx)) {
+            const LongType physMax = std::min<LongType>(
+                16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+            samediff::Threads::parallel_tad(gqaFunc, 0, totalGroups, 1, std::min<LongType>(totalGroups, physMax));
+          }
+        }
+      };
+
+      if (headsPerKvHead == 2) {
+        dispatchGqa(std::integral_constant<int, 2>{});
+      } else if (headsPerKvHead == 3) {
+        dispatchGqa(std::integral_constant<int, 3>{});
+      } else {
+        dispatchGqa(std::integral_constant<int, 4>{});
+      }
+      output->tickWriteHost();
+      if (attentionScores != nullptr && !attentionScores->isEmpty()) attentionScores->tickWriteHost();
+      if (attentionLogits != nullptr && !attentionLogits->isEmpty()) attentionLogits->tickWriteHost();
+      return;
+    }
+  }
+#endif
+
   // One (batch, query row, head) per iteration; every row writes disjoint output/score/logit rows.
   auto func = PRAGMA_THREADS_FOR {
-    AccT weightsStack[2048];
+    constexpr LongType kScalarStackWeights = 4096;
+    AccT weightsStack[kScalarStackWeights];
     AccT accStack[256];
     AccT qRowStack[256];
     std::vector<AccT> weightsHeap;
     std::vector<AccT> accHeap;
     std::vector<AccT> qRowHeap;
     AccT* w = weightsStack;
-    if (seqLenKV > 2048) {
-      weightsHeap.resize(static_cast<size_t>(seqLenKV));
+    if (writtenKV > kScalarStackWeights) {
+      weightsHeap.resize(static_cast<size_t>(writtenKV));
       w = weightsHeap.data();
     }
     AccT* a = accStack;
@@ -1005,7 +2140,7 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
                     (std::is_same<T, float>::value || std::is_same<T, float16>::value ||
                      std::is_same<T, bfloat16>::value)) {
         const bool canFastScore =
-            flashCpuHasAvx2F16c_() && kS3 == 1 && logitsRow == nullptr &&
+            flashCpuHasAvx2F16c_() && kS3 == 1 &&
             (biasRow == nullptr || std::is_same<B, float>::value || std::is_same<B, float16>::value ||
              std::is_same<B, bfloat16>::value);
         if (canFastScore) {
@@ -1051,6 +2186,9 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
           }
           if (winEnd < maxKV) {
             maxLogit = runScoreRange(kHeadBase, kS1, winEnd, maxKV, biasRow, w, maxLogit);
+          }
+          if (logitsRow != nullptr) {
+            for (LongType t = minKV; t < maxKV; ++t) logitsRow[t * logitsS3] = static_cast<T>(w[t]);
           }
         } else {
           for (LongType t = minKV; t < winBegin; ++t) {
@@ -1304,7 +2442,32 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   if (totalRows <= 1) {
     func(0, 0, totalRows, 1);
   } else {
-    samediff::Threads::parallel_tad(func, 0, totalRows);
+    bool ranSpin = false;
+    const LongType maxThreads = static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads());
+    if (seqQ <= 8 && totalRows <= 64 && maxThreads >= 2) {
+      const int numTasks = static_cast<int>(std::min<LongType>(std::min<LongType>(8, maxThreads), totalRows));
+      struct RowSpinCtx {
+        decltype(&func) fn;
+        LongType totalRows;
+        int numTasks;
+      };
+      RowSpinCtx rctx{&func, totalRows, numTasks};
+      auto runRowTask = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const RowSpinCtx*>(raw);
+        const LongType base = c->totalRows / c->numTasks;
+        const LongType rem = c->totalRows % c->numTasks;
+        const LongType r0 = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType r1 = r0 + base + (taskId < rem ? 1 : 0);
+        if (r0 < r1) {
+          (*c->fn)(static_cast<uint64_t>(taskId), static_cast<int64_t>(r0), static_cast<int64_t>(r1), 1);
+        }
+      };
+      ranSpin = detail::tryRunCpuDecodeSpinTasks(numTasks, runRowTask, &rctx);
+    }
+    if (!ranSpin) {
+      faRunSpinOrParallelTad_(totalRows, totalRows * std::max<LongType>(1, writtenKV) * std::max<LongType>(1, headDim),
+                              [&](LongType r0, LongType r1) { func(0, static_cast<int64_t>(r0), static_cast<int64_t>(r1), 1); });
+    }
   }
 
   output->tickWriteHost();
@@ -1469,7 +2632,9 @@ static void cpuMaskedRowSoftmax_(NDArray* work, NDArray* logitsOut, bool isCausa
       }
     }
   };
-  samediff::Threads::parallel_tad(func, 0, rows);
+  faRunSpinOrParallelTad_(rows, rows * seqKV, [&](LongType start, LongType stop) {
+    func(0, start, stop, 1);
+  });
   work->tickWriteHost();
   if (logitsOut != nullptr) logitsOut->tickWriteHost();
   if (weights != nullptr && weights != work) weights->tickWriteHost();
@@ -1520,8 +2685,7 @@ static bool cpuPermute0213Dense_(NDArray* src, NDArray* dst) {
   if (totalBytes <= 65536 || totalOuter <= 1) {
     copyRange(0, totalOuter);
   } else {
-    auto func = PRAGMA_THREADS_FOR { copyRange(start, stop); };
-    samediff::Threads::parallel_tad(func, 0, totalOuter);
+    faRunSpinOrParallelTad_(totalOuter, static_cast<LongType>(totalBytes / 4), copyRange);
   }
   return true;
 }
@@ -1608,8 +2772,7 @@ static bool cpuAddBroadcastBias4dF32_(NDArray* work, NDArray* bias) {
   if (totalRows * K <= 16384 || totalRows <= 1) {
     addRows(0, totalRows);
   } else {
-    auto func = PRAGMA_THREADS_FOR { addRows(start, stop); };
-    samediff::Threads::parallel_tad(func, 0, totalRows);
+    faRunSpinOrParallelTad_(totalRows, totalRows * K, addRows);
   }
   NDArray::registerPrimaryUse({work}, {work, bias});
   return true;
@@ -1626,8 +2789,26 @@ static __attribute__((target("avx2"))) bool flashAttnScaleStoreCheckFiniteAvx2F3
   const __m256 vInv = _mm256_set1_ps(inv);
   const __m256 vAbsMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
   const __m256 vMaxFin = _mm256_set1_ps(std::numeric_limits<float>::max());
-  __m256 allFin = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+  __m256 allFin0 = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+  __m256 allFin1 = allFin0;
   LongType c = 0;
+  for (; c + 32 <= len; c += 32) {
+    const __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(src + c), vInv);
+    const __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(src + c + 8), vInv);
+    const __m256 v2 = _mm256_mul_ps(_mm256_loadu_ps(src + c + 16), vInv);
+    const __m256 v3 = _mm256_mul_ps(_mm256_loadu_ps(src + c + 24), vInv);
+    _mm256_storeu_ps(dst + c, v0);
+    _mm256_storeu_ps(dst + c + 8, v1);
+    _mm256_storeu_ps(dst + c + 16, v2);
+    _mm256_storeu_ps(dst + c + 24, v3);
+    const __m256 f0 = _mm256_cmp_ps(_mm256_and_ps(v0, vAbsMask), vMaxFin, _CMP_LE_OQ);
+    const __m256 f1 = _mm256_cmp_ps(_mm256_and_ps(v1, vAbsMask), vMaxFin, _CMP_LE_OQ);
+    const __m256 f2 = _mm256_cmp_ps(_mm256_and_ps(v2, vAbsMask), vMaxFin, _CMP_LE_OQ);
+    const __m256 f3 = _mm256_cmp_ps(_mm256_and_ps(v3, vAbsMask), vMaxFin, _CMP_LE_OQ);
+    allFin0 = _mm256_and_ps(allFin0, _mm256_and_ps(f0, f1));
+    allFin1 = _mm256_and_ps(allFin1, _mm256_and_ps(f2, f3));
+  }
+  __m256 allFin = _mm256_and_ps(allFin0, allFin1);
   for (; c + 8 <= len; c += 8) {
     const __m256 val = _mm256_mul_ps(_mm256_loadu_ps(src + c), vInv);
     _mm256_storeu_ps(dst + c, val);
@@ -1648,16 +2829,73 @@ static __attribute__((target("avx2"))) bool flashAttnScaleStoreCheckFiniteAvx2F3
 static bool cpuTiledFlashAttention4dF32_(NDArray* query, NDArray* key, NDArray* value, NDArray* output,
                                          LongType batch, LongType numHeads, LongType numKvHeads,
                                          LongType seqLenQ, LongType seqLenKV, LongType headDim, LongType valueDim,
-                                         float scale, bool isCausal, int windowSize) {
+                                         float scale, bool isCausal, int windowSize,
+                                         NDArray* bias = nullptr,
+                                         NDArray* currentKeyWindow = nullptr,
+                                         NDArray* currentValueWindow = nullptr,
+                                         const void* currentKvPosition = nullptr) {
 #if defined(HAVE_ONEDNN) && HAVE_ONEDNN && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-  if (BlasHelper::getInstance().delegationOff() || !flashCpuHasAvx2F16c_()) return false;
-  if (batch * numHeads < 4 || seqLenQ < 256 || seqLenKV < 256 || headDim <= 0 || valueDim <= 0) return false;
+  if (!sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff() || !flashCpuHasAvx2F16c_()) return false;
+  if (!std::isfinite(scale) || headDim <= 0 || valueDim <= 0 || seqLenQ <= 0 || seqLenKV <= 0) return false;
+
+  const bool hasWindowArgs =
+      (currentKeyWindow != nullptr && currentValueWindow != nullptr && currentKvPosition != nullptr);
+  const LongType currentSeq = hasWindowArgs ? currentKeyWindow->sizeAt(1) : 0;
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(
+      hasWindowArgs ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
+      currentSeq, seqLenKV, seqLenQ);
+  if (cacheWindow.positionOutOfRange || cacheWindow.writtenKV <= 0) return false;
+  const LongType writtenKV = cacheWindow.writtenKV;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  const LongType currentStart = cacheWindow.start;
+
+  if (seqLenQ < 16 || writtenKV < 32) return false;
+  if (bias != nullptr && !bias->isEmpty() && bias->dataType() != DataType::FLOAT32) return false;
+
   const LongType qS0 = query->strideAt(0), qS1 = query->strideAt(1), qS2 = query->strideAt(2), qS3 = query->strideAt(3);
   const LongType kS0 = key->strideAt(0), kS1 = key->strideAt(1), kS2 = key->strideAt(2), kS3 = key->strideAt(3);
   const LongType vS0 = value->strideAt(0), vS1 = value->strideAt(1), vS2 = value->strideAt(2), vS3 = value->strideAt(3);
   const LongType oS0 = output->strideAt(0), oS1 = output->strideAt(1), oS2 = output->strideAt(2), oS3 = output->strideAt(3);
-  if (qS3 != 1 || kS3 != 1 || vS3 != 1 || oS3 != 1) return false;
-  if (qS1 < headDim || kS1 < headDim || vS1 < valueDim) return false;
+  if (qS3 != 1 || oS3 != 1 || qS1 < headDim) return false;
+
+  const bool readsPastKV = (!validCurrentWindow || currentStart > 0 || currentStart + currentSeq < writtenKV);
+  if (readsPastKV) {
+    if (kS3 != 1 || vS3 != 1 || kS1 < headDim || vS1 < valueDim) return false;
+  }
+  LongType cK0 = 0, cK1 = 0, cK2 = 0, cK3 = 0;
+  LongType cV0 = 0, cV1 = 0, cV2 = 0, cV3 = 0;
+  if (validCurrentWindow) {
+    cK0 = currentKeyWindow->strideAt(0);
+    cK1 = currentKeyWindow->strideAt(1);
+    cK2 = currentKeyWindow->strideAt(2);
+    cK3 = currentKeyWindow->strideAt(3);
+    cV0 = currentValueWindow->strideAt(0);
+    cV1 = currentValueWindow->strideAt(1);
+    cV2 = currentValueWindow->strideAt(2);
+    cV3 = currentValueWindow->strideAt(3);
+    if (cK3 != 1 || cV3 != 1 || cK1 < headDim || cV1 < valueDim) return false;
+  }
+
+  LongType biasS0 = 0, biasS1 = 0, biasS2 = 0, biasS3 = 0;
+  const bool hasBias = (bias != nullptr && !bias->isEmpty());
+  if (hasBias) {
+    const int biasRank = bias->rankOf();
+    if (biasRank == 4) {
+      biasS0 = bias->sizeAt(0) > 1 ? bias->strideAt(0) : 0;
+      biasS1 = bias->sizeAt(1) > 1 ? bias->strideAt(1) : 0;
+      biasS2 = bias->sizeAt(2) > 1 ? bias->strideAt(2) : 0;
+      biasS3 = bias->sizeAt(3) > 1 ? bias->strideAt(3) : 0;
+    } else if (biasRank == 3) {
+      biasS0 = bias->sizeAt(0) > 1 ? bias->strideAt(0) : 0;
+      biasS2 = bias->sizeAt(1) > 1 ? bias->strideAt(1) : 0;
+      biasS3 = bias->sizeAt(2) > 1 ? bias->strideAt(2) : 0;
+    } else if (biasRank == 2) {
+      biasS2 = bias->sizeAt(0) > 1 ? bias->strideAt(0) : 0;
+      biasS3 = bias->sizeAt(1) > 1 ? bias->strideAt(1) : 0;
+    } else if (biasRank == 1) {
+      biasS3 = bias->lengthOf() > 1 ? bias->strideAt(0) : 0;
+    }
+  }
 
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
   class SingleThreadDnnlPool final : public dnnl::threadpool_interop::threadpool_iface {
@@ -1689,33 +2927,555 @@ static bool cpuTiledFlashAttention4dF32_(NDArray* query, NDArray* key, NDArray* 
   };
 #endif
 
-  NDArray::preparePrimaryUse({output}, {query, key, value});
+  std::vector<NDArray*> readInputs;
+  readInputs.reserve(6);
+  readInputs.push_back(query);
+  if (readsPastKV) {
+    readInputs.push_back(key);
+    readInputs.push_back(value);
+  }
+  if (validCurrentWindow) {
+    readInputs.push_back(currentKeyWindow);
+    readInputs.push_back(currentValueWindow);
+  }
+  if (hasBias) {
+    readInputs.push_back(bias);
+  }
+  NDArray::preparePrimaryUse({output}, readInputs);
   const float* qBuf = query->bufferAsT<float>();
-  const float* kBuf = key->bufferAsT<float>();
-  const float* vBuf = value->bufferAsT<float>();
+  const float* kBuf = readsPastKV ? key->bufferAsT<float>() : nullptr;
+  const float* vBuf = readsPastKV ? value->bufferAsT<float>() : nullptr;
+  const float* curKBuf = validCurrentWindow ? currentKeyWindow->bufferAsT<float>() : nullptr;
+  const float* curVBuf = validCurrentWindow ? currentValueWindow->bufferAsT<float>() : nullptr;
+  const float* biasBuf = hasBias ? bias->bufferAsT<float>() : nullptr;
   float* outBuf = output->bufferAsT<float>();
-  if (qBuf == nullptr || kBuf == nullptr || vBuf == nullptr || outBuf == nullptr) return false;
+  if (qBuf == nullptr || outBuf == nullptr) return false;
+  if (readsPastKV && (kBuf == nullptr || vBuf == nullptr)) return false;
+  if (validCurrentWindow && (curKBuf == nullptr || curVBuf == nullptr)) return false;
+  if (hasBias && biasBuf == nullptr) return false;
 
   const LongType headsPerKvHead = numHeads / numKvHeads;
-  const LongType causalOffset = seqLenKV > seqLenQ ? seqLenKV - seqLenQ : 0;
   const LongType maxThreads = static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads());
   const LongType physThreads = maxThreads > 16 ? 16 : std::max<LongType>(1, maxThreads);
   const LongType totalHeads = batch * numHeads;
-  const LongType Br = (totalHeads * ((seqLenQ + 127) / 128) >= physThreads) ? 128 : 64;
-  const LongType numQTiles = (seqLenQ + Br - 1) / Br;
-  const LongType totalTiles = totalHeads * numQTiles;
+  LongType Br = 64;
+  if (writtenKV > 1536) {
+    Br = 32;
+  } else if (writtenKV <= 512 && totalHeads * ((seqLenQ + 127) / 128) >= physThreads) {
+    Br = 128;
+  } else if (totalHeads * ((seqLenQ + 63) / 64) < physThreads && seqLenQ >= 32) {
+    Br = 32;
+  }
+  LongType numQTiles = (seqLenQ + Br - 1) / Br;
+  LongType totalTiles = totalHeads * numQTiles;
   const HostSoftmaxLane<float> softmax{};
   const float masked = kernelspec::softmaxMaskedScore(softmax);
 
-  const LongType numThreads = std::min<LongType>(physThreads, totalTiles);
+  LongType numThreads = std::min<LongType>(physThreads, totalTiles);
+  const LongType totalKvHeads = batch * numKvHeads;
+
+  // Pre-pack strided BSHD K/V (or split past+window K/V) once per (b, kvH) into contiguous
+  // [writtenKV, headDim] / [writtenKV, valueDim] buffers when reused across >= 4 Q-tiles/heads.
+  // Eliminates 3x-12x row-stride cache/TLB waste in every tile's QK^T and PV sgemm1T calls and
+  // keeps each head's packed K/V (256-300 KB) L2-friendly while preserving 0-ULP bit identity.
+  const LongType totalPackedKElems = totalKvHeads * writtenKV * headDim;
+  const LongType totalPackedVElems = totalKvHeads * writtenKV * valueDim;
+  const bool kvStridedOrSplit =
+      (validCurrentWindow && readsPastKV) ||
+      (validCurrentWindow && !readsPastKV && (cK1 > headDim || cV1 > valueDim)) ||
+      (!validCurrentWindow && readsPastKV && (kS1 > headDim || vS1 > valueDim));
+  const bool usePackedKV = kvStridedOrSplit &&
+      (numQTiles * headsPerKvHead >= 4) &&
+      (totalPackedKElems + totalPackedVElems) > 0 &&
+      (totalPackedKElems + totalPackedVElems) <= (8LL * 1024LL * 1024LL);
+  thread_local std::vector<float> tlPackedK;
+  thread_local std::vector<float> tlPackedV;
+  float* packedKBase = nullptr;
+  float* packedVBase = nullptr;
+  const LongType packedKHeadStride = writtenKV * headDim;
+  const LongType packedVHeadStride = writtenKV * valueDim;
+  // Exact 0-ULP trailing masked-column trim for additive bias masks (e.g. padded causal prefill masks
+  // filled with -1e9f or -inf): when |Q|, |K| <= 256 (so |Q*K^T*scale| <= 1e7), V is finite, and every
+  // row in a tile has at least one finite unmasked witness bias >= -1e6f, any trailing column with
+  // bias <= -5e8f is mathematically guaranteed to have (score + bias) - rowMax <= -4.79e8 < -88.72,
+  // producing bit-exact 0.0f softmax weight and 0.0f PV contribution.
+  const bool canTrimBias = hasBias && biasS3 == 1 && writtenKV >= 128 &&
+      (static_cast<double>(headDim) * 65536.0 * std::abs(static_cast<double>(scale)) <= 1.0e7);
+  std::vector<uint8_t> kvSafeForBiasTrim;
+  if (canTrimBias) {
+    kvSafeForBiasTrim.assign(static_cast<size_t>(totalKvHeads), 1);
+  }
+
+  auto rowBounds = [&](LongType queryPos, LongType& minKV, LongType& maxKV) {
+    minKV = 0;
+    maxKV = writtenKV;
+    if (isCausal) {
+      maxKV = queryPos + 1 < writtenKV ? (queryPos + 1 > 0 ? queryPos + 1 : 0) : writtenKV;
+      if (windowSize > 0) {
+        const LongType lo = queryPos - windowSize + 1;
+        minKV = lo > 0 ? (lo < maxKV ? lo : maxKV) : 0;
+      }
+    } else if (windowSize > 0) {
+      const LongType lo = queryPos - windowSize + 1;
+      const LongType hi = queryPos + windowSize;
+      minKV = lo > 0 ? (lo < writtenKV ? lo : writtenKV) : 0;
+      maxKV = hi > minKV ? (hi < writtenKV ? hi : writtenKV) : minKV;
+    }
+  };
+
+  auto runTiledWideSpinOrTad = [&](LongType totalItems, LongType nThreads, auto& itemFn) {
+    if (nThreads <= 1 || totalItems <= 1) {
+      for (LongType i = 0; i < totalItems; ++i) itemFn(i);
+      return;
+    }
+    const int nW = static_cast<int>(std::min<LongType>(nThreads, totalItems));
+    if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+      struct ItemSpinCtx {
+        decltype(&itemFn) fn;
+        LongType total;
+        int workers;
+      } sctx{&itemFn, totalItems, nW};
+      auto spinTask = +[](int tid, void* raw) {
+        auto* c = static_cast<ItemSpinCtx*>(raw);
+        const LongType i0 = (static_cast<LongType>(tid) * c->total) / c->workers;
+        const LongType i1 = (static_cast<LongType>(tid + 1) * c->total) / c->workers;
+        for (LongType i = i0; i < i1; ++i) (*c->fn)(i);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx)) return;
+    }
+    auto tadFunc = PRAGMA_THREADS_FOR {
+      for (auto i = start; i < stop; i += increment) itemFn(i);
+    };
+    samediff::Threads::parallel_tad(tadFunc, 0, totalItems, 1, nThreads);
+  };
+
+  // When additive bias is shared across all heads (biasS1 == 0, e.g. [B, 1, Q, KV] causal prefill
+  // masks), precompute each (b, qt) tile's 0-ULP active KV end BEFORE packing K/V so packTask can
+  // avoid copying the trimmed padding tail [maxSharedActiveKV, writtenKV) unless validation fails.
+  const bool useSharedBiasTileTrim = canTrimBias && biasS1 == 0 && numHeads > 1;
+  std::vector<LongType> sharedTileBiasMax;
+  LongType maxSharedActiveKV = writtenKV;
+  if (useSharedBiasTileTrim) {
+    const LongType totalSharedTiles = batch * numQTiles;
+    struct SharedBiasTrimCacheKey_ {
+      uint64_t epoch = 0;
+      const void* dataBuffer = nullptr;
+      uint64_t contentGen = 0;
+      LongType writeTick = 0;
+      const float* biasBuf = nullptr;
+      LongType batch = 0;
+      LongType seqLenQ = 0;
+      LongType writtenKV = 0;
+      LongType Br = 0;
+      int windowSize = 0;
+      LongType queryOffset = 0;
+      LongType biasS0 = 0;
+      LongType biasS2 = 0;
+      bool isCausal = false;
+      bool operator==(const SharedBiasTrimCacheKey_& o) const {
+        return epoch == o.epoch && dataBuffer == o.dataBuffer && contentGen == o.contentGen &&
+               writeTick == o.writeTick && biasBuf == o.biasBuf && batch == o.batch &&
+               seqLenQ == o.seqLenQ && writtenKV == o.writtenKV && Br == o.Br &&
+               windowSize == o.windowSize && queryOffset == o.queryOffset &&
+               biasS0 == o.biasS0 && biasS2 == o.biasS2 && isCausal == o.isCausal;
+      }
+    };
+    struct SharedBiasTrimCacheEntry_ {
+      SharedBiasTrimCacheKey_ key;
+      std::vector<LongType> tileMax;
+      LongType maxActiveKV = 0;
+    };
+    static thread_local SharedBiasTrimCacheEntry_ tl_sharedBiasTrimCache[2];
+    static thread_local uint32_t tl_sharedBiasTrimNextSlot = 0;
+    const uint64_t execEpoch = sd::detail::tl_flashAttnReadOnlyBiasEpoch;
+    const bool canUseBiasTrimCache = (execEpoch != 0 && bias != nullptr && bias->dataBuffer() != nullptr);
+    SharedBiasTrimCacheKey_ cacheKey;
+    bool biasTrimCacheHit = false;
+    if (canUseBiasTrimCache) {
+      cacheKey.epoch = execEpoch;
+      cacheKey.dataBuffer = bias->dataBuffer();
+      cacheKey.contentGen = bias->dataBuffer()->contentGeneration();
+      cacheKey.writeTick = bias->dataBuffer()->lastWriteTick();
+      cacheKey.biasBuf = biasBuf;
+      cacheKey.batch = batch;
+      cacheKey.seqLenQ = seqLenQ;
+      cacheKey.writtenKV = writtenKV;
+      cacheKey.Br = Br;
+      cacheKey.windowSize = windowSize;
+      cacheKey.queryOffset = cacheWindow.queryOffset;
+      cacheKey.biasS0 = biasS0;
+      cacheKey.biasS2 = biasS2;
+      cacheKey.isCausal = isCausal;
+      for (int c = 0; c < 2; ++c) {
+        if (tl_sharedBiasTrimCache[c].key == cacheKey &&
+            tl_sharedBiasTrimCache[c].tileMax.size() == static_cast<size_t>(totalSharedTiles)) {
+          sharedTileBiasMax = tl_sharedBiasTrimCache[c].tileMax;
+          maxSharedActiveKV = tl_sharedBiasTrimCache[c].maxActiveKV;
+          biasTrimCacheHit = true;
+          break;
+        }
+      }
+    }
+    if (!biasTrimCacheHit) {
+    sharedTileBiasMax.assign(static_cast<size_t>(totalSharedTiles), writtenKV);
+    auto computeSharedTile = [&](LongType st) {
+      const LongType b = st / numQTiles;
+      const LongType qt = st % numQTiles;
+      const LongType qStart = qt * Br;
+      const LongType qRows = std::min<LongType>(Br, seqLenQ - qStart);
+      LongType tMin = writtenKV;
+      LongType tMax = 0;
+      for (LongType r = 0; r < qRows; ++r) {
+        LongType rMin = 0, rMax = 0;
+        rowBounds(cacheWindow.queryPosition(qStart + r), rMin, rMax);
+        if (rMin < rMax) {
+          if (rMin < tMin) tMin = rMin;
+          if (rMax > tMax) tMax = rMax;
+        }
+      }
+      if (tMin >= tMax) {
+        sharedTileBiasMax[static_cast<size_t>(st)] = tMax;
+        return;
+      }
+      LongType activeMax = tMin;
+      // Establish tile's active tail from the last row first (for causal masks, row qRows-1 has the
+      // widest active span), then sweep rows [0, qRows-1) strictly FORWARD in memory using forward
+      // AVX2 ordered-LE checks so 99%+ of the bias matrix streams linearly with hardware prefetching.
+      auto processBiasRow = [&](LongType r, bool preferForwardCheck) -> bool {
+        LongType rMin = 0, rMax = 0;
+        rowBounds(cacheWindow.queryPosition(qStart + r), rMin, rMax);
+        if (rMin < tMin) rMin = tMin;
+        if (rMax > tMax) rMax = tMax;
+        if (rMin >= rMax) return true;
+        const float* biasRow = biasBuf + b * biasS0 + (qStart + r) * biasS2;
+        const LongType scanFloor = (activeMax > rMin) ? activeMax : rMin;
+        LongType rTrimEnd = scanFloor;
+        bool witnessKnown = false;
+        if (scanFloor < rMax) {
+          if (preferForwardCheck) {
+            if (checkAllLeThresholdAvx2F32_(biasRow + scanFloor, rMax - scanFloor, -5.0e8f)) {
+              rTrimEnd = scanFloor;
+            } else {
+              rTrimEnd = trimBiasTailAvx2F32_(biasRow, scanFloor, rMax);
+            }
+          } else if (rMax - scanFloor >= 64 && scanFloor == rMin &&
+                     biasRow[rMax - 1] <= -5.0e8f && biasRow[rMin + 1] <= -5.0e8f &&
+                     std::isfinite(biasRow[rMin]) && biasRow[rMin] >= -1.0e6f &&
+                     checkAllLeThresholdAvx2F32_(biasRow + rMin + 1, rMax - (rMin + 1), -5.0e8f)) {
+            rTrimEnd = rMin + 1;
+            witnessKnown = true;
+          } else {
+            rTrimEnd = trimBiasTailAvx2F32_(biasRow, scanFloor, rMax);
+          }
+        }
+        if (rTrimEnd < rMax) {
+          bool hasWitness = witnessKnown;
+          if (!hasWitness) {
+            for (LongType w = rMin; w < rTrimEnd; ++w) {
+              const float bv = biasRow[w];
+              if (std::isfinite(bv) && bv >= -1.0e6f) {
+                hasWitness = true;
+                break;
+              }
+            }
+          }
+          if (!hasWitness) {
+            activeMax = tMax;
+            return false;
+          }
+          if (rTrimEnd > activeMax) activeMax = rTrimEnd;
+        } else {
+          if (rMax > activeMax) activeMax = rMax;
+          if (activeMax >= tMax) return false;
+        }
+        return true;
+      };
+      if (processBiasRow(qRows - 1, false)) {
+        for (LongType r = 0; r < qRows - 1; ++r) {
+          if (!processBiasRow(r, true)) break;
+        }
+      }
+      sharedTileBiasMax[static_cast<size_t>(st)] = (activeMax > tMin && activeMax < tMax) ? activeMax : tMax;
+    };
+    if (totalSharedTiles > 1) {
+      runTiledWideSpinOrTad(totalSharedTiles, std::min<LongType>(physThreads, totalSharedTiles), computeSharedTile);
+    } else {
+      for (LongType st = 0; st < totalSharedTiles; ++st) computeSharedTile(st);
+    }
+    maxSharedActiveKV = 0;
+    for (LongType v : sharedTileBiasMax) {
+      if (v > maxSharedActiveKV) maxSharedActiveKV = v;
+    }
+    if (canUseBiasTrimCache) {
+      auto& slot = tl_sharedBiasTrimCache[tl_sharedBiasTrimNextSlot & 1u];
+      ++tl_sharedBiasTrimNextSlot;
+      slot.key = cacheKey;
+      slot.tileMax = sharedTileBiasMax;
+      slot.maxActiveKV = maxSharedActiveKV;
+    }
+    }
+    if (Br == 32 && seqLenQ >= 64) {
+      const LongType mergedNumQTiles = (seqLenQ + 63) / 64;
+      if (maxSharedActiveKV <= 1536 && totalHeads * mergedNumQTiles >= physThreads) {
+        std::vector<LongType> mergedBiasMax(static_cast<size_t>(batch * mergedNumQTiles), writtenKV);
+        for (LongType bIdx = 0; bIdx < batch; ++bIdx) {
+          for (LongType mq = 0; mq < mergedNumQTiles; ++mq) {
+            const LongType q0 = 2 * mq;
+            const LongType q1 = q0 + 1;
+            LongType mVal = sharedTileBiasMax[static_cast<size_t>(bIdx * numQTiles + q0)];
+            if (q1 < numQTiles) {
+              const LongType v1 = sharedTileBiasMax[static_cast<size_t>(bIdx * numQTiles + q1)];
+              if (v1 > mVal) mVal = v1;
+            }
+            mergedBiasMax[static_cast<size_t>(bIdx * mergedNumQTiles + mq)] = mVal;
+          }
+        }
+        Br = 64;
+        numQTiles = mergedNumQTiles;
+        totalTiles = totalHeads * numQTiles;
+        numThreads = std::min<LongType>(physThreads, totalTiles);
+        sharedTileBiasMax = std::move(mergedBiasMax);
+      }
+    }
+  }
+
+  if (usePackedKV) {
+    if (tlPackedK.size() < static_cast<size_t>(totalPackedKElems)) {
+      tlPackedK.resize(static_cast<size_t>(totalPackedKElems));
+    }
+    if (tlPackedV.size() < static_cast<size_t>(totalPackedVElems)) {
+      tlPackedV.resize(static_cast<size_t>(totalPackedVElems));
+    }
+    packedKBase = tlPackedK.data();
+    packedVBase = tlPackedV.data();
+    const LongType fullWinBegin = validCurrentWindow
+        ? std::max<LongType>(static_cast<LongType>(0), std::min<LongType>(writtenKV, currentStart))
+        : writtenKV;
+    const LongType fullWinEnd = validCurrentWindow
+        ? std::max<LongType>(fullWinBegin, std::min<LongType>(writtenKV, currentStart + currentSeq))
+        : writtenKV;
+    const LongType packCopyEnd =
+        (useSharedBiasTileTrim && maxSharedActiveKV > 0 && maxSharedActiveKV < writtenKV) ? maxSharedActiveKV : writtenKV;
+    const LongType rowChunk = (totalKvHeads >= physThreads) ? writtenKV : 256;
+    const LongType chunksPerHead = (writtenKV + rowChunk - 1) / rowChunk;
+    const LongType totalPackTasks = totalKvHeads * chunksPerHead;
+    // Per-task safety flags so packTask validates K/V bounds while each 256-row chunk is hot in
+    // L1d across all physical cores, avoiding copying the trimmed [packCopyEnd, writtenKV) tail
+    // into packedK/packedV unless validation fails on a non-finite/large-magnitude edge case.
+    std::vector<uint8_t> packChunkOk;
+    if (canTrimBias) {
+      packChunkOk.assign(static_cast<size_t>(totalPackTasks), 1);
+    }
+    auto packTask = [&](LongType taskIdx) {
+      const LongType kvIdx = taskIdx / chunksPerHead;
+      const LongType chunkIdx = taskIdx % chunksPerHead;
+      const LongType tBegin = chunkIdx * rowChunk;
+      const LongType tEnd = std::min<LongType>(writtenKV, tBegin + rowChunk);
+      const LongType copyEnd = std::min<LongType>(tEnd, packCopyEnd);
+      const LongType b = kvIdx / numKvHeads;
+      const LongType kvH = kvIdx % numKvHeads;
+      const float* kBase = readsPastKV ? (kBuf + b * kS0 + kvH * kS2) : nullptr;
+      const float* vBase = readsPastKV ? (vBuf + b * vS0 + kvH * vS2) : nullptr;
+      const float* ckBase = validCurrentWindow ? (curKBuf + b * cK0 + kvH * cK2) : nullptr;
+      const float* cvBase = validCurrentWindow ? (curVBuf + b * cV0 + kvH * cV2) : nullptr;
+      float* kDst = packedKBase + kvIdx * packedKHeadStride;
+      float* vDst = packedVBase + kvIdx * packedVHeadStride;
+      const size_t kRowBytes = static_cast<size_t>(headDim) * sizeof(float);
+      const size_t vRowBytes = static_cast<size_t>(valueDim) * sizeof(float);
+      if (tBegin < copyEnd) {
+        const LongType w0 = std::max<LongType>(tBegin, std::min<LongType>(copyEnd, fullWinBegin));
+        const LongType w1 = std::max<LongType>(w0, std::min<LongType>(copyEnd, fullWinEnd));
+        for (LongType t = tBegin; t < w0; ++t) {
+          std::memcpy(kDst + t * headDim, kBase + t * kS1, kRowBytes);
+          std::memcpy(vDst + t * valueDim, vBase + t * vS1, vRowBytes);
+        }
+        for (LongType t = w0; t < w1; ++t) {
+          std::memcpy(kDst + t * headDim, ckBase + (t - currentStart) * cK1, kRowBytes);
+          std::memcpy(vDst + t * valueDim, cvBase + (t - currentStart) * cV1, vRowBytes);
+        }
+        for (LongType t = w1; t < copyEnd; ++t) {
+          std::memcpy(kDst + t * headDim, kBase + t * kS1, kRowBytes);
+          std::memcpy(vDst + t * valueDim, vBase + t * vS1, vRowBytes);
+        }
+      }
+      if (canTrimBias) {
+        bool ok = true;
+        if (tBegin < copyEnd) {
+          const LongType rows = copyEnd - tBegin;
+          ok = checkAbsLeAvx2F32_(kDst + tBegin * headDim, rows * headDim, 256.0f) &&
+               checkFiniteAvx2F32_(vDst + tBegin * valueDim, rows * valueDim);
+        }
+        if (ok && copyEnd < tEnd) {
+          const LongType tailBegin = std::max<LongType>(tBegin, copyEnd);
+          const LongType tw0 = std::max<LongType>(tailBegin, std::min<LongType>(tEnd, fullWinBegin));
+          const LongType tw1 = std::max<LongType>(tw0, std::min<LongType>(tEnd, fullWinEnd));
+          auto checkTailSeg = [&](const float* kp, LongType ks, const float* vp, LongType vs, LongType count) {
+            if (ks == headDim && vs == valueDim) {
+              if (!checkAbsLeAvx2F32_(kp, count * headDim, 256.0f) ||
+                  !checkFiniteAvx2F32_(vp, count * valueDim)) {
+                ok = false;
+              }
+              return;
+            }
+            for (LongType t = 0; t < count; ++t) {
+              if (!checkAbsLeAvx2F32_(kp + t * ks, headDim, 256.0f) ||
+                  !checkFiniteAvx2F32_(vp + t * vs, valueDim)) {
+                ok = false;
+                return;
+              }
+            }
+          };
+          if (ok && tailBegin < tw0) checkTailSeg(kBase + tailBegin * kS1, kS1, vBase + tailBegin * vS1, vS1, tw0 - tailBegin);
+          if (ok && tw0 < tw1) {
+            checkTailSeg(ckBase + (tw0 - currentStart) * cK1, cK1, cvBase + (tw0 - currentStart) * cV1, cV1, tw1 - tw0);
+          }
+          if (ok && tw1 < tEnd) checkTailSeg(kBase + tw1 * kS1, kS1, vBase + tw1 * vS1, vS1, tEnd - tw1);
+        }
+        packChunkOk[static_cast<size_t>(taskIdx)] = ok ? 1 : 0;
+      }
+    };
+    if (totalPackTasks > 1 && (totalPackedKElems + totalPackedVElems) >= 32768) {
+      runTiledWideSpinOrTad(totalPackTasks, std::min<LongType>(physThreads, totalPackTasks), packTask);
+    } else {
+      for (LongType ti = 0; ti < totalPackTasks; ++ti) packTask(ti);
+    }
+    if (canTrimBias) {
+      for (LongType kvIdx = 0; kvIdx < totalKvHeads; ++kvIdx) {
+        uint8_t ok = 1;
+        for (LongType c = 0; c < chunksPerHead; ++c) {
+          if (packChunkOk[static_cast<size_t>(kvIdx * chunksPerHead + c)] == 0) {
+            ok = 0;
+            break;
+          }
+        }
+        kvSafeForBiasTrim[static_cast<size_t>(kvIdx)] = ok;
+        // Cold fallback: if a head failed trim validation, materialize the skipped [packCopyEnd, writtenKV) tail.
+        if (ok == 0 && packCopyEnd < writtenKV) {
+          const LongType b = kvIdx / numKvHeads;
+          const LongType kvH = kvIdx % numKvHeads;
+          const float* kBase = readsPastKV ? (kBuf + b * kS0 + kvH * kS2) : nullptr;
+          const float* vBase = readsPastKV ? (vBuf + b * vS0 + kvH * vS2) : nullptr;
+          const float* ckBase = validCurrentWindow ? (curKBuf + b * cK0 + kvH * cK2) : nullptr;
+          const float* cvBase = validCurrentWindow ? (curVBuf + b * cV0 + kvH * cV2) : nullptr;
+          float* kDst = packedKBase + kvIdx * packedKHeadStride;
+          float* vDst = packedVBase + kvIdx * packedVHeadStride;
+          const size_t kRowBytes = static_cast<size_t>(headDim) * sizeof(float);
+          const size_t vRowBytes = static_cast<size_t>(valueDim) * sizeof(float);
+          const LongType tw0 = std::max<LongType>(packCopyEnd, std::min<LongType>(writtenKV, fullWinBegin));
+          const LongType tw1 = std::max<LongType>(tw0, std::min<LongType>(writtenKV, fullWinEnd));
+          for (LongType t = packCopyEnd; t < tw0; ++t) {
+            std::memcpy(kDst + t * headDim, kBase + t * kS1, kRowBytes);
+            std::memcpy(vDst + t * valueDim, vBase + t * vS1, vRowBytes);
+          }
+          for (LongType t = tw0; t < tw1; ++t) {
+            std::memcpy(kDst + t * headDim, ckBase + (t - currentStart) * cK1, kRowBytes);
+            std::memcpy(vDst + t * valueDim, cvBase + (t - currentStart) * cV1, vRowBytes);
+          }
+          for (LongType t = tw1; t < writtenKV; ++t) {
+            std::memcpy(kDst + t * headDim, kBase + t * kS1, kRowBytes);
+            std::memcpy(vDst + t * valueDim, vBase + t * vS1, vRowBytes);
+          }
+        }
+      }
+    }
+  }
+
+  if (canTrimBias && !usePackedKV) {
+    kvSafeForBiasTrim.assign(static_cast<size_t>(totalKvHeads), 0);
+    const LongType fullWinBegin = validCurrentWindow
+        ? std::max<LongType>(static_cast<LongType>(0), std::min<LongType>(writtenKV, currentStart))
+        : writtenKV;
+    const LongType fullWinEnd = validCurrentWindow
+        ? std::max<LongType>(fullWinBegin, std::min<LongType>(writtenKV, currentStart + currentSeq))
+        : writtenKV;
+    const LongType checkChunksPerHead = (totalKvHeads < physThreads && writtenKV >= 512)
+        ? std::min<LongType>(writtenKV / 256, std::max<LongType>(1, (physThreads + totalKvHeads - 1) / totalKvHeads))
+        : 1;
+    const LongType totalCheckTasks = totalKvHeads * checkChunksPerHead;
+    std::vector<uint8_t> checkChunkOk(static_cast<size_t>(totalCheckTasks), 0);
+    auto checkKvChunk = [&](LongType taskIdx) {
+      const LongType kvIdx = taskIdx / checkChunksPerHead;
+      const LongType chunkIdx = taskIdx % checkChunksPerHead;
+      const LongType tBegin = (writtenKV * chunkIdx) / checkChunksPerHead;
+      const LongType tEnd = (writtenKV * (chunkIdx + 1)) / checkChunksPerHead;
+      const LongType b = kvIdx / numKvHeads;
+      const LongType kvH = kvIdx % numKvHeads;
+      const float* kBase = readsPastKV ? (kBuf + b * kS0 + kvH * kS2) : nullptr;
+      const float* vBase = readsPastKV ? (vBuf + b * vS0 + kvH * vS2) : nullptr;
+      const float* ckBase = validCurrentWindow ? (curKBuf + b * cK0 + kvH * cK2) : nullptr;
+      const float* cvBase = validCurrentWindow ? (curVBuf + b * cV0 + kvH * cV2) : nullptr;
+      bool ok = true;
+      auto checkSeg = [&](const float* kp, LongType ks, const float* vp, LongType vs, LongType count) {
+        if (ks == headDim && vs == valueDim) {
+          if (!checkAbsLeAvx2F32_(kp, count * headDim, 256.0f) ||
+              !checkFiniteAvx2F32_(vp, count * valueDim)) {
+            ok = false;
+          }
+          return;
+        }
+        for (LongType t = 0; t < count; ++t) {
+          if (!checkAbsLeAvx2F32_(kp + t * ks, headDim, 256.0f) ||
+              !checkFiniteAvx2F32_(vp + t * vs, valueDim)) {
+            ok = false;
+            return;
+          }
+        }
+      };
+      const LongType tw0 = std::max<LongType>(tBegin, std::min<LongType>(tEnd, fullWinBegin));
+      const LongType tw1 = std::max<LongType>(tw0, std::min<LongType>(tEnd, fullWinEnd));
+      if (ok && tBegin < tw0) checkSeg(kBase + tBegin * kS1, kS1, vBase + tBegin * vS1, vS1, tw0 - tBegin);
+      if (ok && tw0 < tw1) {
+        checkSeg(ckBase + (tw0 - currentStart) * cK1, cK1,
+                 cvBase + (tw0 - currentStart) * cV1, cV1, tw1 - tw0);
+      }
+      if (ok && tw1 < tEnd) {
+        checkSeg(kBase + tw1 * kS1, kS1, vBase + tw1 * vS1, vS1, tEnd - tw1);
+      }
+      checkChunkOk[static_cast<size_t>(taskIdx)] = ok ? 1 : 0;
+    };
+    if (totalCheckTasks > 1 && totalKvHeads * writtenKV * (headDim + valueDim) >= 65536) {
+      runTiledWideSpinOrTad(totalCheckTasks, std::min<LongType>(physThreads, totalCheckTasks), checkKvChunk);
+    } else {
+      for (LongType ti = 0; ti < totalCheckTasks; ++ti) checkKvChunk(ti);
+    }
+    for (LongType kvIdx = 0; kvIdx < totalKvHeads; ++kvIdx) {
+      uint8_t ok = 1;
+      for (LongType c = 0; c < checkChunksPerHead; ++c) {
+        if (checkChunkOk[static_cast<size_t>(kvIdx * checkChunksPerHead + c)] == 0) {
+          ok = 0;
+          break;
+        }
+      }
+      kvSafeForBiasTrim[static_cast<size_t>(kvIdx)] = ok;
+    }
+  }
+
+  // Longest-Processing-Time-First (LPT) tile ordering when shared bias trim reveals uneven
+  // per-Q-tile KV extents (e.g. padded causal prefill where real rows have quadratic work and
+  // padded tail rows hit the O(1) single-key shortcut). Combined with dynamic work-stealing below,
+  // this eliminates static-partition stragglers where a few cores get all heavy tiles while others
+  // finish empty padded tiles immediately. Every (bh, qt) tile executes bit-identically (0 ULP).
+  std::vector<LongType> sharedTileOrder;
+  if (useSharedBiasTileTrim && numThreads > 1) {
+    const LongType totalSharedTiles = batch * numQTiles;
+    sharedTileOrder.resize(static_cast<size_t>(totalSharedTiles));
+    for (LongType st = 0; st < totalSharedTiles; ++st) sharedTileOrder[static_cast<size_t>(st)] = st;
+    std::sort(sharedTileOrder.begin(), sharedTileOrder.end(), [&](LongType a, LongType bIdx) {
+      const LongType wa = sharedTileBiasMax[static_cast<size_t>(a)];
+      const LongType wb = sharedTileBiasMax[static_cast<size_t>(bIdx)];
+      return (wa != wb) ? (wa > wb) : (a < bIdx);
+    });
+  }
 
   std::atomic<bool> failed{false};
+  std::atomic<LongType> nextWorkTile{0};
+  const bool useDynamicSteal = (numThreads > 1);
   auto func = PRAGMA_THREADS_FOR {
     thread_local std::vector<float> tlScores;
     thread_local std::vector<float> tlOut;
     thread_local std::vector<float> tlScaledOut;
     thread_local std::vector<float> tlInv;
-    const size_t needScoresLen = static_cast<size_t>(Br) * static_cast<size_t>(seqLenKV);
+    const size_t needScoresLen = static_cast<size_t>(Br) * static_cast<size_t>(writtenKV + 16);
     const size_t needOutLen = static_cast<size_t>(Br) * static_cast<size_t>(valueDim);
     if (tlScores.size() < needScoresLen) tlScores.resize(needScoresLen);
     if (tlOut.size() < needOutLen) tlOut.resize(needOutLen);
@@ -1724,50 +3484,288 @@ static bool cpuTiledFlashAttention4dF32_(NDArray* query, NDArray* key, NDArray* 
     float* outTile = tlOut.data();
     float* invSums = tlInv.data();
 
-    for (auto tile = start; tile < stop; tile += increment) {
+    LongType staticTile = start;
+    for (;;) {
+      LongType tile = 0;
+      if (useDynamicSteal) {
+        tile = nextWorkTile.fetch_add(1, std::memory_order_relaxed);
+        if (tile >= totalTiles) break;
+      } else {
+        if (staticTile >= stop) break;
+        tile = staticTile;
+        staticTile += increment;
+      }
       if (failed.load(std::memory_order_relaxed)) return;
-      const LongType bh = tile / numQTiles;
-      const LongType qt = tile % numQTiles;
+      LongType bh = 0;
+      LongType qt = 0;
+      if (!sharedTileOrder.empty()) {
+        const LongType stPos = tile / numHeads;
+        const LongType hIdx = tile % numHeads;
+        const LongType st = sharedTileOrder[static_cast<size_t>(stPos)];
+        const LongType bIdx = st / numQTiles;
+        qt = st % numQTiles;
+        bh = bIdx * numHeads + hIdx;
+      } else if (isCausal) {
+        // Schedule heaviest causal Q-tiles first (LPT) across heads for optimal dynamic work-stealing.
+        const LongType qtRaw = tile / totalHeads;
+        bh = tile % totalHeads;
+        qt = numQTiles - 1 - qtRaw;
+      } else if (headsPerKvHead > 1) {
+        // Group GQA query heads sharing one (b, kvH, qt) consecutively for K/V cache reuse.
+        const LongType g = tile % headsPerKvHead;
+        const LongType kvTile = tile / headsPerKvHead;
+        const LongType bKv = kvTile / numQTiles;
+        const LongType qtRaw = kvTile % numQTiles;
+        qt = hasBias ? (numQTiles - 1 - qtRaw) : qtRaw;
+        bh = bKv * headsPerKvHead + g;
+      } else {
+        bh = tile / numQTiles;
+        const LongType qtRaw = tile % numQTiles;
+        qt = hasBias ? (numQTiles - 1 - qtRaw) : qtRaw;
+      }
       const LongType b = bh / numHeads;
       const LongType h = bh % numHeads;
       const LongType kvH = h / headsPerKvHead;
       const LongType qStart = qt * Br;
       const LongType qRows = std::min<LongType>(Br, seqLenQ - qStart);
 
-      const float* qPtr = qBuf + b * qS0 + qStart * qS1 + h * qS2;
-      const float* kPtr = kBuf + b * kS0 + kvH * kS2;
-      const float* vPtr = vBuf + b * vS0 + kvH * vS2;
+      LongType tileMinKV = writtenKV;
+      LongType tileMaxKV = 0;
+      for (LongType r = 0; r < qRows; ++r) {
+        LongType rMin = 0, rMax = 0;
+        rowBounds(cacheWindow.queryPosition(qStart + r), rMin, rMax);
+        if (rMin < rMax) {
+          if (rMin < tileMinKV) tileMinKV = rMin;
+          if (rMax > tileMaxKV) tileMaxKV = rMax;
+        }
+      }
+      if (tileMinKV >= tileMaxKV) {
+        for (LongType r = 0; r < qRows; ++r) {
+          float* dstRow = outBuf + b * oS0 + (qStart + r) * oS1 + h * oS2;
+          std::memset(dstRow, 0, static_cast<size_t>(valueDim) * sizeof(float));
+        }
+        continue;
+      }
 
-      if (!sgemm1T('N', 'T', qRows, seqLenKV, headDim, scale, qPtr, qS1, kPtr, kS1, 0.0f, scoresTile, seqLenKV)) {
-        failed.store(true, std::memory_order_relaxed);
-        return;
+      const float* qPtr = qBuf + b * qS0 + qStart * qS1 + h * qS2;
+      bool tileProvenFiniteTrim = false;
+      if (canTrimBias && kvSafeForBiasTrim[static_cast<size_t>(b * numKvHeads + kvH)] != 0) {
+        bool qSafe = true;
+        for (LongType r = 0; r < qRows; ++r) {
+          if (!checkAbsLeAvx2F32_(qPtr + r * qS1, headDim, 256.0f)) {
+            qSafe = false;
+            break;
+          }
+        }
+        if (qSafe) {
+          tileProvenFiniteTrim = true;
+          if (useSharedBiasTileTrim) {
+            const LongType sharedMax = sharedTileBiasMax[static_cast<size_t>(b * numQTiles + qt)];
+            if (sharedMax > tileMinKV && sharedMax < tileMaxKV) {
+              tileMaxKV = sharedMax;
+            }
+          } else {
+            LongType biasActiveMax = tileMinKV;
+            for (LongType r = 0; r < qRows; ++r) {
+              LongType rMin = 0, rMax = 0;
+              rowBounds(cacheWindow.queryPosition(qStart + r), rMin, rMax);
+              if (rMin < tileMinKV) rMin = tileMinKV;
+              if (rMax > tileMaxKV) rMax = tileMaxKV;
+              if (rMin >= rMax) continue;
+              const float* biasRow = biasBuf + b * biasS0 + h * biasS1 + (qStart + r) * biasS2;
+              const LongType rTrimEnd = trimBiasTailAvx2F32_(biasRow, rMin, rMax);
+              if (rTrimEnd < rMax) {
+                // Require at least one finite witness >= -1e6f in [rMin, rTrimEnd) so an all-masked
+                // finite row (e.g. all -1e9f) never trims away its valid uniform softmax weights.
+                bool hasWitness = false;
+                for (LongType w = rMin; w < rTrimEnd; ++w) {
+                  const float bv = biasRow[w];
+                  if (std::isfinite(bv) && bv >= -1.0e6f) {
+                    hasWitness = true;
+                    break;
+                  }
+                }
+                if (!hasWitness) {
+                  biasActiveMax = tileMaxKV;
+                  break;
+                }
+                if (rTrimEnd > biasActiveMax) biasActiveMax = rTrimEnd;
+              } else {
+                if (rMax > biasActiveMax) biasActiveMax = rMax;
+                if (biasActiveMax >= tileMaxKV) break;
+              }
+            }
+            if (biasActiveMax > tileMinKV && biasActiveMax < tileMaxKV) {
+              tileMaxKV = biasActiveMax;
+            }
+          }
+        }
+      }
+
+      const LongType tileKV = tileMaxKV - tileMinKV;
+      // 0-ULP bit-exact single-key shortcut (e.g. padded prefill query rows whose causal mask leaves
+      // only key 0 unmasked): when |Q|,|K| <= 256, V is finite, and bias[r, tileMinKV] is finite,
+      // logit is finite -> softmax([logit]) = [1.0f] -> out[r] = V[tileMinKV] bit-for-bit (incl. -0.0f).
+      if (tileKV == 1 && tileProvenFiniteTrim) {
+        const LongType kvIdx = b * numKvHeads + kvH;
+        const float* vKeyRow = nullptr;
+        if (usePackedKV) {
+          vKeyRow = packedVBase + kvIdx * packedVHeadStride + tileMinKV * valueDim;
+        } else if (validCurrentWindow && tileMinKV >= currentStart && tileMinKV < currentStart + currentSeq) {
+          vKeyRow = curVBuf + b * cV0 + (tileMinKV - currentStart) * cV1 + kvH * cV2;
+        } else {
+          vKeyRow = vBuf + b * vS0 + tileMinKV * vS1 + kvH * vS2;
+        }
+        bool singleKeyValid = true;
+        for (LongType r = 0; r < qRows; ++r) {
+          LongType rMin = 0, rMax = 0;
+          rowBounds(cacheWindow.queryPosition(qStart + r), rMin, rMax);
+          if (rMin < tileMinKV) rMin = tileMinKV;
+          if (rMax > tileMaxKV) rMax = tileMaxKV;
+          if (rMin < rMax) {
+            const float bv = biasBuf[b * biasS0 + h * biasS1 + (qStart + r) * biasS2 + tileMinKV];
+            if (!std::isfinite(bv)) {
+              singleKeyValid = false;
+              break;
+            }
+          }
+        }
+        if (singleKeyValid) {
+          const size_t vRowBytes = static_cast<size_t>(valueDim) * sizeof(float);
+          for (LongType r = 0; r < qRows; ++r) {
+            LongType rMin = 0, rMax = 0;
+            rowBounds(cacheWindow.queryPosition(qStart + r), rMin, rMax);
+            if (rMin < tileMinKV) rMin = tileMinKV;
+            if (rMax > tileMaxKV) rMax = tileMaxKV;
+            float* dstRow = outBuf + b * oS0 + (qStart + r) * oS1 + h * oS2;
+            if (rMin < rMax) {
+              std::memcpy(dstRow, vKeyRow, vRowBytes);
+            } else {
+              std::memset(dstRow, 0, vRowBytes);
+            }
+          }
+          continue;
+        }
+      }
+      const LongType scoreLd = ((tileKV & 15) == 0 && tileKV >= 256) ? (tileKV + 16) : tileKV;
+      const LongType winBegin = validCurrentWindow
+          ? std::max<LongType>(tileMinKV, std::min<LongType>(tileMaxKV, currentStart))
+          : tileMaxKV;
+      const LongType winEnd = validCurrentWindow
+          ? std::max<LongType>(winBegin, std::min<LongType>(tileMaxKV, currentStart + currentSeq))
+          : tileMaxKV;
+
+      const LongType kvIdx = b * numKvHeads + kvH;
+      const float* kHeadBase = usePackedKV ? (packedKBase + kvIdx * packedKHeadStride)
+                                           : (readsPastKV ? (kBuf + b * kS0 + kvH * kS2) : nullptr);
+      const float* vHeadBase = usePackedKV ? (packedVBase + kvIdx * packedVHeadStride)
+                                           : (readsPastKV ? (vBuf + b * vS0 + kvH * vS2) : nullptr);
+      const float* curKHeadBase = (!usePackedKV && validCurrentWindow) ? (curKBuf + b * cK0 + kvH * cK2) : nullptr;
+      const float* curVHeadBase = (!usePackedKV && validCurrentWindow) ? (curVBuf + b * cV0 + kvH * cV2) : nullptr;
+      const LongType effKS1 = usePackedKV ? headDim : kS1;
+      const LongType effVS1 = usePackedKV ? valueDim : vS1;
+
+      if (usePackedKV) {
+        if (!sgemm1T('N', 'T', qRows, tileKV, headDim, scale, qPtr, qS1,
+                     kHeadBase + tileMinKV * effKS1, effKS1, 0.0f, scoresTile, scoreLd)) {
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      } else {
+        if (tileMinKV < winBegin) {
+          const LongType segLen = winBegin - tileMinKV;
+          if (!sgemm1T('N', 'T', qRows, segLen, headDim, scale, qPtr, qS1,
+                       kHeadBase + tileMinKV * effKS1, effKS1, 0.0f, scoresTile, scoreLd)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if (winBegin < winEnd) {
+          const LongType segLen = winEnd - winBegin;
+          if (!sgemm1T('N', 'T', qRows, segLen, headDim, scale, qPtr, qS1,
+                       curKHeadBase + (winBegin - currentStart) * cK1, cK1, 0.0f,
+                       scoresTile + (winBegin - tileMinKV), scoreLd)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if (winEnd < tileMaxKV) {
+          const LongType segLen = tileMaxKV - winEnd;
+          if (!sgemm1T('N', 'T', qRows, segLen, headDim, scale, qPtr, qS1,
+                       kHeadBase + winEnd * effKS1, effKS1, 0.0f,
+                       scoresTile + (winEnd - tileMinKV), scoreLd)) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
       }
 
       for (LongType r = 0; r < qRows; ++r) {
-        const LongType queryPos = (qStart + r) + causalOffset;
-        float* row = scoresTile + r * seqLenKV;
-        LongType minKV = 0;
-        LongType maxKV = seqLenKV;
-        if (isCausal) {
-          maxKV = queryPos + 1 < seqLenKV ? (queryPos + 1 > 0 ? queryPos + 1 : 0) : seqLenKV;
-          if (windowSize > 0) {
-            const LongType lo = queryPos - windowSize + 1;
-            minKV = lo > 0 ? (lo < maxKV ? lo : maxKV) : 0;
+        LongType minKV = 0, maxKV = 0;
+        rowBounds(cacheWindow.queryPosition(qStart + r), minKV, maxKV);
+        const LongType lo = minKV > tileMinKV ? (minKV < tileMaxKV ? minKV - tileMinKV : tileKV) : 0;
+        const LongType hi = maxKV > tileMinKV ? (maxKV < tileMaxKV ? maxKV - tileMinKV : tileKV) : 0;
+        float* row = scoresTile + r * scoreLd;
+        float rowMax = masked;
+        if (hasBias && lo < hi) {
+          const float* biasRow = biasBuf + b * biasS0 + h * biasS1 + (qStart + r) * biasS2;
+          const LongType nCols = hi - lo;
+          if (biasS3 == 1) {
+            rowMax = addRowAndMaxF32Avx2_(row + lo, biasRow + (tileMinKV + lo), nCols, masked);
+          } else {
+            if (biasS3 == 0) {
+              addScalarRowF32Avx2_(row + lo, *biasRow, nCols);
+            } else {
+              for (LongType j = lo; j < hi; ++j) {
+                row[j] += biasRow[(tileMinKV + j) * biasS3];
+              }
+            }
+            rowMax = flashAttnRowMaxAvx2F32_(row, lo, hi, masked);
           }
-        } else if (windowSize > 0) {
-          const LongType lo = queryPos - windowSize + 1;
-          const LongType hi = queryPos + windowSize;
-          minKV = lo > 0 ? (lo < seqLenKV ? lo : seqLenKV) : 0;
-          maxKV = hi > minKV ? (hi < seqLenKV ? hi : seqLenKV) : minKV;
+        } else {
+          rowMax = flashAttnRowMaxAvx2F32_(row, lo, hi, masked);
         }
-        const float rowMax = flashAttnRowMaxAvx2F32_(row, minKV, maxKV, masked);
-        if (minKV > 0) std::memset(row, 0, static_cast<size_t>(minKV) * sizeof(float));
-        const float sum = flashAttnSoftmaxWeightsAvx2DispatchF32_(row, minKV, maxKV, rowMax);
-        if (maxKV < seqLenKV) std::memset(row + maxKV, 0, static_cast<size_t>(seqLenKV - maxKV) * sizeof(float));
+        if (lo > 0) std::memset(row, 0, static_cast<size_t>(lo) * sizeof(float));
+        const float sum = flashAttnSoftmaxWeightsAvx2DispatchF32_(row, lo, hi, rowMax);
+        if (hi < tileKV) std::memset(row + hi, 0, static_cast<size_t>(tileKV - hi) * sizeof(float));
         invSums[r] = kernelspec::softmaxInverseMass(softmax, sum);
       }
 
-      if (!sgemm1T('N', 'N', qRows, valueDim, seqLenKV, 1.0f, scoresTile, seqLenKV, vPtr, vS1, 0.0f, outTile, valueDim)) {
+      auto runPvSegments = [&](float* dstOut) -> bool {
+        if (usePackedKV) {
+          return sgemm1T('N', 'N', qRows, valueDim, tileKV, 1.0f, scoresTile, scoreLd,
+                         vHeadBase + tileMinKV * effVS1, effVS1, 0.0f, dstOut, valueDim);
+        }
+        float beta = 0.0f;
+        if (tileMinKV < winBegin) {
+          const LongType segLen = winBegin - tileMinKV;
+          if (!sgemm1T('N', 'N', qRows, valueDim, segLen, 1.0f, scoresTile, scoreLd,
+                       vHeadBase + tileMinKV * effVS1, effVS1, beta, dstOut, valueDim)) {
+            return false;
+          }
+          beta = 1.0f;
+        }
+        if (winBegin < winEnd) {
+          const LongType segLen = winEnd - winBegin;
+          if (!sgemm1T('N', 'N', qRows, valueDim, segLen, 1.0f,
+                       scoresTile + (winBegin - tileMinKV), scoreLd,
+                       curVHeadBase + (winBegin - currentStart) * cV1, cV1, beta, dstOut, valueDim)) {
+            return false;
+          }
+          beta = 1.0f;
+        }
+        if (winEnd < tileMaxKV) {
+          const LongType segLen = tileMaxKV - winEnd;
+          if (!sgemm1T('N', 'N', qRows, valueDim, segLen, 1.0f,
+                       scoresTile + (winEnd - tileMinKV), scoreLd,
+                       vHeadBase + winEnd * effVS1, effVS1, beta, dstOut, valueDim)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      if (!runPvSegments(outTile)) {
         failed.store(true, std::memory_order_relaxed);
         return;
       }
@@ -1782,13 +3780,15 @@ static bool cpuTiledFlashAttention4dF32_(NDArray* query, NDArray* key, NDArray* 
       }
       if (__builtin_expect(tileNonFinite, 0)) {
         int numeratorExponent = 0;
-        std::frexp(static_cast<float>(seqLenKV), &numeratorExponent);
+        std::frexp(static_cast<float>(writtenKV), &numeratorExponent);
         const float downScale = std::ldexp(1.0f, -numeratorExponent);
-        const size_t totalScoreElems = static_cast<size_t>(qRows) * static_cast<size_t>(seqLenKV);
-        for (size_t i = 0; i < totalScoreElems; ++i) scoresTile[i] *= downScale;
+        for (LongType r = 0; r < qRows; ++r) {
+          float* row = scoresTile + r * scoreLd;
+          for (LongType j = 0; j < tileKV; ++j) row[j] *= downScale;
+        }
         if (tlScaledOut.size() < needOutLen) tlScaledOut.resize(needOutLen);
         float* scaledOut = tlScaledOut.data();
-        if (!sgemm1T('N', 'N', qRows, valueDim, seqLenKV, 1.0f, scoresTile, seqLenKV, vPtr, vS1, 0.0f, scaledOut, valueDim)) {
+        if (!runPvSegments(scaledOut)) {
           failed.store(true, std::memory_order_relaxed);
           return;
         }
@@ -1803,12 +3803,32 @@ static bool cpuTiledFlashAttention4dF32_(NDArray* query, NDArray* key, NDArray* 
       }
     }
   };
-  samediff::Threads::parallel_tad(func, 0, totalTiles, 1, numThreads);
-  NDArray::registerPrimaryUse({output}, {query, key, value});
+  if (numThreads <= 1) {
+    func(0, 0, totalTiles, 1);
+  } else {
+    const int nW = static_cast<int>(numThreads);
+    bool ranSpin = false;
+    if (nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+      struct TileSpinCtx {
+        decltype(&func) fn;
+      } sctx{&func};
+      auto spinTask = +[](int tid, void* raw) {
+        auto* c = static_cast<TileSpinCtx*>(raw);
+        (*c->fn)(static_cast<uint64_t>(tid), 0, 0, 1);
+      };
+      ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx);
+    }
+    if (!ranSpin) {
+      samediff::Threads::parallel_tad(func, 0, numThreads, 1, numThreads);
+    }
+  }
+  NDArray::registerPrimaryUse({output}, readInputs);
+  output->tickWriteHost();
   return !failed.load(std::memory_order_relaxed);
 #else
   (void)query; (void)key; (void)value; (void)output; (void)batch; (void)numHeads; (void)numKvHeads;
   (void)seqLenQ; (void)seqLenKV; (void)headDim; (void)valueDim; (void)scale; (void)isCausal; (void)windowSize;
+  (void)bias; (void)currentKeyWindow; (void)currentValueWindow; (void)currentKvPosition;
   return false;
 #endif
 }
@@ -1876,8 +3896,7 @@ static void cpuAttentionFromLogits_(NDArray* work, NDArray* values, NDArray*& re
     if (outLength <= 16384 || numRows <= 1) {
       scaleAndCheck(0, numRows);
     } else {
-      auto func = PRAGMA_THREADS_FOR { scaleAndCheck(start, stop); };
-      samediff::Threads::parallel_tad(func, 0, numRows);
+      faRunSpinOrParallelTad_(numRows, outLength, scaleAndCheck);
     }
   }
   NDArray::registerPrimaryUse({result}, {result, inverseSums});
@@ -1932,26 +3951,24 @@ static void cpuMaskExclusionBias_(NDArray* buffer) {
   // leave a fully excluded HALF/BFLOAT16 row a softmax over finite logits, unlike FLOAT32/DOUBLE.
   const T excluded = -DataTypeUtils::infinityOrMax<T>();
   if (shape::strideDescendingCAscendingF(buffer->shapeInfo())) {
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto linear = start; linear < stop; linear += increment) {
+    faRunSpinOrParallelTad_(length, length, [&](LongType start, LongType stop) {
+      for (LongType linear = start; linear < stop; ++linear) {
         x[linear] = x[linear] != kept ? kept : excluded;
       }
-    };
-    samediff::Threads::parallel_for(func, 0, length);
+    });
   } else {
     const int rank = buffer->rankOf();
     const LongType* shapeOf = buffer->shapeOf();
     const LongType* strides = buffer->stridesOf();
-    auto func = PRAGMA_THREADS_FOR {
+    faRunSpinOrParallelTad_(length, length, [&](LongType start, LongType stop) {
       LongType coords[SD_MAX_RANK];
-      for (auto linear = start; linear < stop; linear += increment) {
+      for (LongType linear = start; linear < stop; ++linear) {
         LongType offset;
         INDEX2COORDS(linear, rank, shapeOf, coords);
         COORDS2INDEX(rank, strides, coords, offset);
         x[offset] = x[offset] != kept ? kept : excluded;
       }
-    };
-    samediff::Threads::parallel_for(func, 0, length);
+    });
   }
   buffer->tickWriteHost();
 }
@@ -2082,7 +4099,9 @@ static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDAr
       for (LongType d = 0; d < headDim; ++d) out[d * oS3] = static_cast<T>(a[d]);
     }
   };
-  samediff::Threads::parallel_tad(func, 0, batch * seqQ * numHeads);
+  const LongType totalWeightRows = batch * seqQ * numHeads;
+  faRunSpinOrParallelTad_(totalWeightRows, totalWeightRows * std::max<LongType>(1, writtenKV) * std::max<LongType>(1, headDim),
+                          [&](LongType r0, LongType r1) { func(0, static_cast<int64_t>(r0), static_cast<int64_t>(r1), 1); });
   output->tickWriteHost();
 }
 
@@ -3070,7 +5089,16 @@ void FlashAttentionHelper::forward4D(
                            config.currentKvPosition, config.windowSize);
       }
     } else {
-      runHostRows(query, k, v, out, bias, scores, logits, curK, curV, config.currentKvPosition);
+      const bool tiledHandled =
+          sd::graph::dspIsHostBuild() && scores == nullptr && logits == nullptr &&
+          qType == DataType::FLOAT32 &&
+          cpuTiledFlashAttention4dF32_(query, k, v, out,
+                                       batch, numHeads, numKvHeads, seqLenQ, seqLenKV, headDim, valueDim,
+                                       static_cast<float>(scale), config.isCausal, config.windowSize,
+                                       bias, curK, curV, config.currentKvPosition);
+      if (!tiledHandled) {
+        runHostRows(query, k, v, out, bias, scores, logits, curK, curV, config.currentKvPosition);
+      }
     }
     writeBack(output, out);
     if (needScores) writeBack(attentionScores, scores);
@@ -3317,14 +5345,32 @@ void FlashAttentionHelper::forward4D(
   }
 
   // Fast zero-permute L2-tiled oneDNN FlashAttention path for large host FP32 multi-head attention
-  // (e.g. ViT / SigLIP): consumes BSHD query/key/value directly via BLAS lda/ldb/ldv without
-  // allocating or copying qPerm/kPerm/vPerm workspace buffers, keeps the score tile L2-resident
-  // per physical core, and avoids materializing the full 48+ MB [B*H, seqQ, seqKV] matrix.
-  if (sd::graph::dspIsHostBuild() && !needScores && !needLogits && normBias == nullptr &&
+  // (e.g. ViT / SigLIP / LLM prefill): consumes BSHD query/key/value directly via BLAS lda/ldb/ldv
+  // without allocating or copying qPerm/kPerm/vPerm workspace buffers, keeps the score tile
+  // L2-resident per physical core, and avoids materializing the full [B*H, seqQ, seqKV] matrix.
+  if (sd::graph::dspIsHostBuild() && !needScores && !needLogits &&
       qType == DataType::FLOAT32 && directKernelTypes && validGqaLayout &&
+      (normBias == nullptr || directBiasReadable) &&
       cpuTiledFlashAttention4dF32_(query, key, value, output,
                                    batch, numHeads, numKvHeads, seqLenQ, seqLenKV, headDim, valueDim,
-                                   static_cast<float>(scale), config.isCausal, config.windowSize)) {
+                                   static_cast<float>(scale), config.isCausal, config.windowSize,
+                                   normBias != nullptr ? directBiasInKernelType() : nullptr)) {
+    if (softmaxLse != nullptr) softmaxLse->nullify();
+    return;
+  }
+
+  // Host CPU direct row kernel (cpuDecode4D_) for HALF/BFLOAT16 (which have no fast CPU FP16/BF16
+  // BLAS GEMM in the workspace fallback) and short-sequence FLOAT32 calls below the tiled SGEMM
+  // threshold: executes directly on BSHD with AVX2+F16C, zero permute/tile workspace allocations,
+  // and exact float32 online-softmax accumulation matching the in-place KV window path.
+  if (sd::graph::dspIsHostBuild() && !needScores && !needLogits &&
+      directKernelTypes && validGqaLayout &&
+      (normBias == nullptr || directBiasReadable) &&
+      (qType == DataType::HALF || qType == DataType::BFLOAT16 ||
+       (qType == DataType::FLOAT32 && (seqLenQ < 16 || seqLenKV < 32)))) {
+    runHostRows(query, key, value, output,
+                normBias != nullptr ? directBiasInKernelType() : nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr);
     if (softmaxLse != nullptr) softmaxLse->nullify();
     return;
   }
@@ -4124,5 +6170,569 @@ void FlashAttentionHelper::forwardBatched(NDArray* query, NDArray* key, NDArray*
                                            LaunchContext* context) {
   forward(query, key, value, output, config, softmaxLse, nullptr, nullptr, context);
 }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace {
+
+template <typename T, typename B, int G>
+static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* value,
+                                      NDArray* pastKey, NDArray* pastValue,
+                                      NDArray* output, NDArray* attnBias,
+                                      LongType pos, LongType numKvHeads,
+                                      LongType headDim, LongType valueDim,
+                                      double scale) {
+  const LongType batch = query->sizeAt(0);
+  const LongType seqLenKV = pastKey->sizeAt(2);
+  const LongType maxKV = pos + 1;
+
+  const T* qBuf = query->bufferAsT<T>();
+  const T* kCurBuf = key->bufferAsT<T>();
+  const T* vCurBuf = value->bufferAsT<T>();
+  T* kPastBuf = pastKey->bufferAsT<T>();
+  T* vPastBuf = pastValue->bufferAsT<T>();
+  T* outBuf = output->bufferAsT<T>();
+
+  const LongType qS0 = batch > 1 ? query->strideAt(0) : 0;
+  const LongType kCS0 = batch > 1 ? key->strideAt(0) : 0;
+  const LongType vCS0 = batch > 1 ? value->strideAt(0) : 0;
+  const LongType oS0 = batch > 1 ? output->strideAt(0) : 0;
+
+  // pastKey / pastValue are BHSD: [batch, numKvHeads, maxSeqLen, dim]
+  const LongType kP0 = pastKey->strideAt(0);
+  const LongType kP1 = pastKey->strideAt(1);
+  const LongType kP2 = pastKey->strideAt(2);
+  const LongType vP0 = pastValue->strideAt(0);
+  const LongType vP1 = pastValue->strideAt(1);
+  const LongType vP2 = pastValue->strideAt(2);
+
+  // Direct in-place KV write into persistent BHSD cache at `pos` (exact bit copy, same dtype T).
+  for (LongType b = 0; b < batch; ++b) {
+    for (LongType kv = 0; kv < numKvHeads; ++kv) {
+      std::memcpy(kPastBuf + b * kP0 + kv * kP1 + pos * kP2,
+                  kCurBuf + b * kCS0 + kv * headDim,
+                  static_cast<size_t>(headDim) * sizeof(T));
+      std::memcpy(vPastBuf + b * vP0 + kv * vP1 + pos * vP2,
+                  vCurBuf + b * vCS0 + kv * valueDim,
+                  static_cast<size_t>(valueDim) * sizeof(T));
+    }
+  }
+  pastKey->tickWriteHost();
+  pastValue->tickWriteHost();
+
+  const B* biasBuf = (attnBias != nullptr && !attnBias->isEmpty()) ? attnBias->bufferAsT<B>() : nullptr;
+  const LongType biasS0 = (biasBuf != nullptr && attnBias->sizeAt(0) > 1) ? attnBias->strideAt(0) : 0;
+  const LongType biasS1 = (biasBuf != nullptr && attnBias->sizeAt(1) > 1) ? attnBias->strideAt(1) : 0;
+  const LongType biasS3 = (biasBuf != nullptr && attnBias->sizeAt(3) > 1) ? attnBias->strideAt(3) : 0;
+
+  const HostSoftmaxLane<float> softmax{};
+  const float masked = kernelspec::softmaxMaskedScore(softmax);
+  const float scaleAcc = static_cast<float>(scale);
+  int numeratorExponent = 0;
+  std::frexp(static_cast<float>(seqLenKV), &numeratorExponent);
+  const float numeratorScale = std::ldexp(1.0f, -numeratorExponent);
+
+  const LongType totalGroups = batch * numKvHeads;
+  auto gqaFunc = PRAGMA_THREADS_FOR {
+    constexpr LongType kStackWeights = 4096;
+    float weightsStack[G * kStackWeights];
+    float accStack[G * 256];
+    float qRowStack[G * 256];
+    std::vector<float> weightsHeap;
+    std::vector<float> accHeap;
+    std::vector<float> qRowHeap;
+    float* wBase = weightsStack;
+    if (maxKV > kStackWeights) {
+      weightsHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(maxKV));
+      wBase = weightsHeap.data();
+    }
+    float* aBase = accStack;
+    if (valueDim > 256) {
+      accHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(valueDim));
+      aBase = accHeap.data();
+    }
+    float* qBase = qRowStack;
+    if (headDim > 256) {
+      qRowHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(headDim));
+      qBase = qRowHeap.data();
+    }
+    const LongType wStride = maxKV > kStackWeights ? maxKV : kStackWeights;
+    const LongType aStride = valueDim > 256 ? valueDim : 256;
+    const LongType qStride = headDim > 256 ? headDim : 256;
+    float* wPtrs[G];
+    float* aPtrs[G];
+    float* qaPtrs[G];
+    const float* qaConst[G];
+    const float* wConst[G];
+    for (int g = 0; g < G; ++g) {
+      wPtrs[g] = wBase + static_cast<LongType>(g) * wStride;
+      wConst[g] = wPtrs[g];
+      aPtrs[g] = aBase + static_cast<LongType>(g) * aStride;
+      qaPtrs[g] = qBase + static_cast<LongType>(g) * qStride;
+      qaConst[g] = qaPtrs[g];
+    }
+
+    for (auto grp = start; grp < stop; grp += increment) {
+      const LongType b = grp / numKvHeads;
+      const LongType kvHead = grp % numKvHeads;
+      const LongType h0 = kvHead * G;
+      const B* biasRows[G];
+      float maxLogit[G];
+      for (int g = 0; g < G; ++g) {
+        const LongType h = h0 + g;
+        const T* q = qBuf + b * qS0 + h * headDim;
+        if constexpr (std::is_same<T, float>::value) {
+          std::memcpy(qaPtrs[g], q, static_cast<size_t>(headDim) * sizeof(float));
+        } else if constexpr (std::is_same<T, float16>::value) {
+          cvtF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
+        } else {
+          cvtBF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
+        }
+        biasRows[g] = biasBuf != nullptr ? (biasBuf + b * biasS0 + h * biasS1) : nullptr;
+        maxLogit[g] = masked;
+      }
+
+      const T* kHeadBase = kPastBuf + b * kP0 + kvHead * kP1;
+      if (biasBuf != nullptr) {
+        if constexpr (std::is_same<T, float>::value) {
+          flashAttnGqaScoreRangeAvx2F32_<G, B, true>(qaConst, kHeadBase, kP2, headDim, 0, maxKV,
+                                                     scaleAcc, biasRows, biasS3, wPtrs, maxLogit);
+        } else {
+          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, true>(
+              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), kP2, headDim, 0, maxKV,
+              scaleAcc, biasRows, biasS3, wPtrs, maxLogit);
+        }
+      } else {
+        if constexpr (std::is_same<T, float>::value) {
+          flashAttnGqaScoreRangeAvx2F32_<G, B, false>(qaConst, kHeadBase, kP2, headDim, 0, maxKV,
+                                                      scaleAcc, biasRows, 0, wPtrs, maxLogit);
+        } else {
+          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, false>(
+              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), kP2, headDim, 0, maxKV,
+              scaleAcc, biasRows, 0, wPtrs, maxLogit);
+        }
+      }
+
+      float invSum[G];
+      for (int g = 0; g < G; ++g) {
+        const float sumExp = flashAttnSoftmaxWeightsAvx2DispatchF32_(wPtrs[g], 0, maxKV, maxLogit[g]);
+        invSum[g] = kernelspec::softmaxInverseMass(softmax, sumExp);
+        std::memset(aPtrs[g], 0, static_cast<size_t>(valueDim) * sizeof(float));
+      }
+
+      const T* vHeadBase = vPastBuf + b * vP0 + kvHead * vP1;
+      if constexpr (std::is_same<T, float>::value) {
+        flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wConst, vHeadBase, vP2, valueDim, 0, maxKV);
+      } else {
+        flashAttnGqaPvRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value>(
+            aPtrs, wConst, reinterpret_cast<const uint16_t*>(vHeadBase), vP2, valueDim, 0, maxKV);
+      }
+
+      for (int g = 0; g < G; ++g) {
+        float* ag = aPtrs[g];
+        const float invS = invSum[g];
+        for (LongType d = 0; d < valueDim; ++d) {
+          if (std::isfinite(ag[d])) {
+            ag[d] *= invS;
+            continue;
+          }
+          float scaled = 0.0f;
+          for (LongType t = 0; t < maxKV; ++t) {
+            const T* v = vHeadBase + t * vP2;
+            scaled += (wPtrs[g][t] * numeratorScale) * static_cast<float>(v[d]);
+          }
+          ag[d] = scaled * std::ldexp(invS, numeratorExponent);
+        }
+        T* out = outBuf + b * oS0 + (h0 + g) * valueDim;
+        if constexpr (std::is_same<T, float>::value) {
+          std::memcpy(out, ag, static_cast<size_t>(valueDim) * sizeof(float));
+        } else if constexpr (std::is_same<T, float16>::value) {
+          cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), ag, valueDim);
+        } else {
+          PRAGMA_OMP_SIMD
+          for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(ag[d]);
+        }
+      }
+    }
+  };
+
+  // 1-barrier multi-way Split-KV FlashDecoding on the shared cross-CCD spin pool:
+  // splits each KV head across up to 5 contiguous [t0, t0+len) chunks (up to 16 tasks total)
+  // so 3 KV heads run across 12-15 physical cores spanning both CCDs with L2-resident K/V chunks,
+  // zero duplicate K/V DRAM reads, and a <0.5us post-barrier log-sum-exp merge.
+  const LongType maxPoolTasks = std::min<LongType>(16, std::max<LongType>(1, sd::Environment::getInstance().maxMasterThreads()));
+  const LongType numSplits = (totalGroups >= 1 && totalGroups <= 8 && maxKV >= 256)
+      ? std::min<LongType>(5, std::min<LongType>(maxPoolTasks / totalGroups, maxKV / 128))
+      : 1;
+  if (sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff() &&
+      numSplits >= 2 && totalGroups * numSplits <= 16 &&
+      maxKV <= 8192 && headDim <= 256 && valueDim <= 256) {
+    struct alignas(64) SplitOut {
+      float maxLogit[G];
+      float sumExp[G];
+      float acc[G][256];
+    };
+    SplitOut splitOut[16];
+    const LongType chunkLen = ((maxKV + numSplits - 1) / numSplits + 7) & ~static_cast<LongType>(7);
+    struct SplitCtx {
+      const T* qBuf;
+      const T* kPastBuf;
+      const T* vPastBuf;
+      const B* biasBuf;
+      LongType numKvHeads, headDim, valueDim, maxKV, numSplits, chunkLen;
+      LongType qS0, kP0, kP1, kP2, vP0, vP1, vP2, biasS0, biasS1, biasS3;
+      float scaleAcc, masked;
+      SplitOut* splitOut;
+    };
+    SplitCtx sctx{qBuf, kPastBuf, vPastBuf, biasBuf,
+                  numKvHeads, headDim, valueDim, maxKV, numSplits, chunkLen,
+                  qS0, kP0, kP1, kP2, vP0, vP1, vP2, biasS0, biasS1, biasS3,
+                  scaleAcc, masked, splitOut};
+    auto runSplitTask = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const SplitCtx*>(raw);
+      const LongType grp = static_cast<LongType>(taskId) / c->numSplits;
+      const LongType sp = static_cast<LongType>(taskId) % c->numSplits;
+      const LongType b = grp / c->numKvHeads;
+      const LongType kvHead = grp % c->numKvHeads;
+      const LongType h0 = kvHead * G;
+      const LongType t0 = std::min<LongType>(c->maxKV, sp * c->chunkLen);
+      const LongType t1 = (sp + 1 == c->numSplits) ? c->maxKV : std::min<LongType>(c->maxKV, t0 + c->chunkLen);
+      const LongType len = t1 - t0;
+      SplitOut& so = c->splitOut[taskId];
+      if (len <= 0) {
+        for (int g = 0; g < G; ++g) {
+          so.maxLogit[g] = c->masked;
+          so.sumExp[g] = 0.0f;
+          std::memset(so.acc[g], 0, static_cast<size_t>(c->valueDim) * sizeof(float));
+        }
+        return;
+      }
+
+      // Non-aliasing compact stride (avoids 16 KB L1d set-aliasing between wPtrs[0..G-1]).
+      // Keep the common decode chunk (len <= 1024, e.g. SmolDocling chunkLen=240) in an L1d-sized
+      // stack frame instead of probing 49.5 KB of stack per worker task.
+      const LongType wStride = ((len + 15) & ~static_cast<LongType>(15)) + 16;
+      constexpr LongType kSplitStackCap = 1056;
+      float wStack[G * kSplitStackCap];
+      std::vector<float> wHeap;
+      float* wBase = wStack;
+      if (wStride > kSplitStackCap) {
+        wHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(wStride));
+        wBase = wHeap.data();
+      }
+      float qStack[G * 256];
+      float* wPtrs[G];
+      const float* wConst[G];
+      float* qaPtrs[G];
+      const float* qaConst[G];
+      const B* biasRows[G];
+      float maxLogit[G];
+      float* aPtrs[G];
+      for (int g = 0; g < G; ++g) {
+        wPtrs[g] = wBase + static_cast<LongType>(g) * wStride;
+        wConst[g] = wPtrs[g];
+        qaPtrs[g] = qStack + static_cast<LongType>(g) * 256;
+        qaConst[g] = qaPtrs[g];
+        aPtrs[g] = so.acc[g];
+        const LongType h = h0 + g;
+        const T* q = c->qBuf + b * c->qS0 + h * c->headDim;
+        if constexpr (std::is_same<T, float>::value) {
+          std::memcpy(qaPtrs[g], q, static_cast<size_t>(c->headDim) * sizeof(float));
+        } else if constexpr (std::is_same<T, float16>::value) {
+          cvtF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), c->headDim);
+        } else {
+          cvtBF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), c->headDim);
+        }
+        biasRows[g] = (c->biasBuf != nullptr)
+                          ? (c->biasBuf + b * c->biasS0 + h * c->biasS1 + t0 * c->biasS3)
+                          : nullptr;
+        maxLogit[g] = c->masked;
+      }
+
+      static const bool hasFma = __builtin_cpu_supports("fma");
+      const T* kHeadBase = c->kPastBuf + b * c->kP0 + kvHead * c->kP1 + t0 * c->kP2;
+      if (c->biasBuf != nullptr) {
+        if constexpr (std::is_same<T, float>::value) {
+          if (hasFma && c->headDim == 64) {
+            flashAttnGqaScore64FmaF32_<G, B, true>(qaConst, kHeadBase, c->kP2, 0, len,
+                                                   c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
+          } else {
+            flashAttnGqaScoreRangeAvx2F32_<G, B, true>(qaConst, kHeadBase, c->kP2, c->headDim, 0, len,
+                                                       c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
+          }
+        } else {
+          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, true>(
+              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), c->kP2, c->headDim, 0, len,
+              c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
+        }
+      } else {
+        if constexpr (std::is_same<T, float>::value) {
+          if (hasFma && c->headDim == 64) {
+            flashAttnGqaScore64FmaF32_<G, B, false>(qaConst, kHeadBase, c->kP2, 0, len,
+                                                    c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
+          } else {
+            flashAttnGqaScoreRangeAvx2F32_<G, B, false>(qaConst, kHeadBase, c->kP2, c->headDim, 0, len,
+                                                        c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
+          }
+        } else {
+          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, false>(
+              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), c->kP2, c->headDim, 0, len,
+              c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
+        }
+      }
+
+      for (int g = 0; g < G; ++g) {
+        so.maxLogit[g] = maxLogit[g];
+        so.sumExp[g] = flashAttnSoftmaxWeightsAvx2DispatchF32_(wPtrs[g], 0, len, maxLogit[g]);
+        std::memset(aPtrs[g], 0, static_cast<size_t>(c->valueDim) * sizeof(float));
+      }
+
+      const T* vHeadBase = c->vPastBuf + b * c->vP0 + kvHead * c->vP1 + t0 * c->vP2;
+      if constexpr (std::is_same<T, float>::value) {
+        if (hasFma) {
+          flashAttnGqaPvFmaF32_<G>(aPtrs, wConst, vHeadBase, c->vP2, c->valueDim, 0, len);
+        } else {
+          flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wConst, vHeadBase, c->vP2, c->valueDim, 0, len);
+        }
+      } else {
+        flashAttnGqaPvRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value>(
+            aPtrs, wConst, reinterpret_cast<const uint16_t*>(vHeadBase), c->vP2, c->valueDim, 0, len);
+      }
+    };
+    if (detail::tryRunCpuDecodeSpinTasks(static_cast<int>(totalGroups * numSplits), runSplitTask, &sctx)) {
+      float merged[256];
+      float weights[5];
+      for (LongType grp = 0; grp < totalGroups; ++grp) {
+        const SplitOut* gSplits = splitOut + grp * numSplits;
+        bool groupFinite = true;
+        for (LongType sp = 0; sp < numSplits && groupFinite; ++sp) {
+          for (int g = 0; g < G; ++g) {
+            if (!std::isfinite(gSplits[sp].sumExp[g])) {
+              groupFinite = false;
+              break;
+            }
+          }
+        }
+        if (!groupFinite) {
+          gqaFunc(0, grp, grp + 1, 1);
+          continue;
+        }
+        const LongType b = grp / numKvHeads;
+        const LongType kvHead = grp % numKvHeads;
+        const LongType h0 = kvHead * G;
+        for (int g = 0; g < G; ++g) {
+          float m = gSplits[0].maxLogit[g];
+          for (LongType sp = 1; sp < numSplits; ++sp) {
+            if (gSplits[sp].maxLogit[g] > m) m = gSplits[sp].maxLogit[g];
+          }
+          float totalSum = 0.0f;
+          for (LongType sp = 0; sp < numSplits; ++sp) {
+            const float a = (gSplits[sp].sumExp[g] > 0.0f) ? std::exp(gSplits[sp].maxLogit[g] - m) : 0.0f;
+            weights[sp] = a;
+            totalSum += gSplits[sp].sumExp[g] * a;
+          }
+          const float invS = kernelspec::softmaxInverseMass(softmax, totalSum);
+          bool headFinite = std::isfinite(invS);
+          for (LongType sp = 0; sp < numSplits && headFinite; ++sp) {
+            weights[sp] *= invS;
+            if (!std::isfinite(weights[sp])) headFinite = false;
+          }
+          if (headFinite) {
+            for (LongType d = 0; d < valueDim; ++d) {
+              float v = gSplits[0].acc[g][d] * weights[0];
+              for (LongType sp = 1; sp < numSplits; ++sp) {
+                v += gSplits[sp].acc[g][d] * weights[sp];
+              }
+              if (!std::isfinite(v)) {
+                headFinite = false;
+                break;
+              }
+              merged[d] = v;
+            }
+          }
+          if (!headFinite) {
+            gqaFunc(0, grp, grp + 1, 1);
+            break;
+          }
+          T* out = outBuf + b * oS0 + (h0 + g) * valueDim;
+          if constexpr (std::is_same<T, float>::value) {
+            std::memcpy(out, merged, static_cast<size_t>(valueDim) * sizeof(float));
+          } else if constexpr (std::is_same<T, float16>::value) {
+            cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), merged, valueDim);
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(merged[d]);
+          }
+        }
+      }
+      output->tickWriteHost();
+      return;
+    }
+  }
+
+  if (totalGroups <= 1) {
+    gqaFunc(0, 0, totalGroups, 1);
+  } else {
+    const int workers = static_cast<int>(std::min<LongType>(totalGroups, 8));
+    struct GqaCtx2 {
+      decltype(&gqaFunc) fn;
+      LongType total;
+      int workers;
+    } gctx{&gqaFunc, totalGroups, workers};
+    auto runGroupTask = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const GqaCtx2*>(raw);
+      const LongType base = c->total / c->workers;
+      const LongType rem = c->total % c->workers;
+      const LongType r0 = taskId * base + (taskId < rem ? taskId : rem);
+      const LongType r1 = r0 + base + (taskId < rem ? 1 : 0);
+      if (r0 < r1) (*c->fn)(static_cast<uint64_t>(taskId), static_cast<int64_t>(r0), static_cast<int64_t>(r1), 1);
+    };
+    if (!detail::tryRunCpuDecodeSpinTasks(workers, runGroupTask, &gctx)) {
+      const LongType physMax = std::min<LongType>(
+          16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      samediff::Threads::parallel_tad(gqaFunc, 0, totalGroups, 1, std::min<LongType>(totalGroups, physMax));
+    }
+  }
+  output->tickWriteHost();
+}
+
+template <typename T, typename B>
+static void cpuOnnxMhaInPlaceGqaDispatchG_(NDArray* query, NDArray* key, NDArray* value,
+                                           NDArray* pastKey, NDArray* pastValue,
+                                           NDArray* output, NDArray* attnBias,
+                                           LongType pos, LongType numKvHeads,
+                                           LongType headsPerKvHead, LongType headDim,
+                                           LongType valueDim, double scale) {
+  if (headsPerKvHead == 2) {
+    cpuOnnxMhaInPlaceGqaImpl_<T, B, 2>(query, key, value, pastKey, pastValue, output, attnBias,
+                                       pos, numKvHeads, headDim, valueDim, scale);
+  } else if (headsPerKvHead == 3) {
+    cpuOnnxMhaInPlaceGqaImpl_<T, B, 3>(query, key, value, pastKey, pastValue, output, attnBias,
+                                       pos, numKvHeads, headDim, valueDim, scale);
+  } else {
+    cpuOnnxMhaInPlaceGqaImpl_<T, B, 4>(query, key, value, pastKey, pastValue, output, attnBias,
+                                       pos, numKvHeads, headDim, valueDim, scale);
+  }
+}
+
+template <typename T>
+static void cpuOnnxMhaInPlaceGqaDispatchB_(NDArray* query, NDArray* key, NDArray* value,
+                                           NDArray* pastKey, NDArray* pastValue,
+                                           NDArray* output, NDArray* attnBias,
+                                           LongType pos, LongType numKvHeads,
+                                           LongType headsPerKvHead, LongType headDim,
+                                           LongType valueDim, double scale) {
+  const DataType bType = (attnBias != nullptr && !attnBias->isEmpty()) ? attnBias->dataType() : DataType::FLOAT32;
+  if (bType == DataType::FLOAT32) {
+    cpuOnnxMhaInPlaceGqaDispatchG_<T, float>(query, key, value, pastKey, pastValue, output, attnBias,
+                                             pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+  } else if (bType == DataType::HALF) {
+    cpuOnnxMhaInPlaceGqaDispatchG_<T, float16>(query, key, value, pastKey, pastValue, output, attnBias,
+                                               pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+  } else {
+    cpuOnnxMhaInPlaceGqaDispatchG_<T, bfloat16>(query, key, value, pastKey, pastValue, output, attnBias,
+                                                pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+  }
+}
+
+}  // namespace
+
+namespace detail {
+bool tryCpuOnnxMhaInPlaceDecode(NDArray* query, NDArray* key, NDArray* value,
+                                NDArray* pastKey, NDArray* pastValue,
+                                NDArray* output, NDArray* attnBias,
+                                const void* cachePosPtr,
+                                LongType numHeads, LongType numKvHeads,
+                                LongType headDim, LongType valueDim,
+                                double scale) {
+  if (!flashCpuHasAvx2F16c_()) return false;
+  if (query == nullptr || key == nullptr || value == nullptr ||
+      pastKey == nullptr || pastValue == nullptr || output == nullptr || cachePosPtr == nullptr) {
+    return false;
+  }
+  const DataType qType = query->dataType();
+  if (qType != DataType::FLOAT32 && qType != DataType::HALF && qType != DataType::BFLOAT16) return false;
+  if (key->dataType() != qType || value->dataType() != qType ||
+      pastKey->dataType() != qType || pastValue->dataType() != qType || output->dataType() != qType) {
+    return false;
+  }
+  if (query->rankOf() != 3 || key->rankOf() != 3 || value->rankOf() != 3 || output->rankOf() != 3 ||
+      pastKey->rankOf() != 4 || pastValue->rankOf() != 4) {
+    return false;
+  }
+  const LongType batch = query->sizeAt(0);
+  const LongType seqLenKV = pastKey->sizeAt(2);
+  if (batch < 1 || query->sizeAt(1) != 1 || key->sizeAt(1) != 1 || value->sizeAt(1) != 1 || output->sizeAt(1) != 1) {
+    return false;
+  }
+  if (key->sizeAt(0) != batch || value->sizeAt(0) != batch || output->sizeAt(0) != batch ||
+      pastKey->sizeAt(0) != batch || pastValue->sizeAt(0) != batch) {
+    return false;
+  }
+  if (pastKey->sizeAt(1) != numKvHeads || pastValue->sizeAt(1) != numKvHeads ||
+      pastValue->sizeAt(2) != seqLenKV || pastKey->sizeAt(3) != headDim || pastValue->sizeAt(3) != valueDim) {
+    return false;
+  }
+  if (query->sizeAt(2) != numHeads * headDim || key->sizeAt(2) != numKvHeads * headDim ||
+      value->sizeAt(2) != numKvHeads * valueDim || output->sizeAt(2) != numHeads * valueDim) {
+    return false;
+  }
+  if (numKvHeads <= 0 || numHeads <= 0 || (numHeads % numKvHeads) != 0) return false;
+  const LongType headsPerKvHead = numHeads / numKvHeads;
+  if (headsPerKvHead < 2 || headsPerKvHead > 4) return false;
+  if ((query->sizeAt(2) > 1 && query->strideAt(2) != 1) ||
+      (key->sizeAt(2) > 1 && key->strideAt(2) != 1) ||
+      (value->sizeAt(2) > 1 && value->strideAt(2) != 1) ||
+      (output->sizeAt(2) > 1 && output->strideAt(2) != 1) ||
+      (headDim > 1 && pastKey->strideAt(3) != 1) ||
+      (valueDim > 1 && pastValue->strideAt(3) != 1)) {
+    return false;
+  }
+  if (query->buffer() == nullptr || key->buffer() == nullptr || value->buffer() == nullptr ||
+      pastKey->buffer() == nullptr || pastValue->buffer() == nullptr || output->buffer() == nullptr) {
+    return false;
+  }
+  if (query->buffer() == output->buffer() || key->buffer() == pastKey->buffer() ||
+      value->buffer() == pastValue->buffer() || pastKey->buffer() == output->buffer() ||
+      pastValue->buffer() == output->buffer()) {
+    return false;
+  }
+  const LongType pos = *reinterpret_cast<const LongType*>(cachePosPtr);
+  if (pos < 0 || pos >= seqLenKV) return false;
+  const LongType maxKV = pos + 1;
+  if (attnBias != nullptr && !attnBias->isEmpty()) {
+    const DataType bType = attnBias->dataType();
+    if (bType != DataType::FLOAT32 && bType != DataType::HALF && bType != DataType::BFLOAT16) return false;
+    if (attnBias->rankOf() != 4) return false;
+    if ((attnBias->sizeAt(0) != 1 && attnBias->sizeAt(0) != batch) ||
+        (attnBias->sizeAt(1) != 1 && attnBias->sizeAt(1) != numHeads) ||
+        attnBias->sizeAt(2) != 1 ||
+        (attnBias->sizeAt(3) != 1 && attnBias->sizeAt(3) < maxKV)) {
+      return false;
+    }
+    if (attnBias->buffer() == nullptr) return false;
+  }
+
+  if (qType == DataType::FLOAT32) {
+    cpuOnnxMhaInPlaceGqaDispatchB_<float>(query, key, value, pastKey, pastValue, output, attnBias,
+                                          pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+  } else if (qType == DataType::HALF) {
+    cpuOnnxMhaInPlaceGqaDispatchB_<float16>(query, key, value, pastKey, pastValue, output, attnBias,
+                                            pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+  } else {
+    cpuOnnxMhaInPlaceGqaDispatchB_<bfloat16>(query, key, value, pastKey, pastValue, output, attnBias,
+                                             pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+  }
+  return true;
+}
+}  // namespace detail
+#else
+namespace detail {
+bool tryCpuOnnxMhaInPlaceDecode(NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, NDArray*,
+                                const void*, LongType, LongType, LongType, LongType, double) {
+  return false;
+}
+}  // namespace detail
+#endif
 
 }  // namespace sd

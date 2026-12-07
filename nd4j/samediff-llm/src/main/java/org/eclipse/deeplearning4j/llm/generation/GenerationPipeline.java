@@ -39,6 +39,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.config.ExecutionResult;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
@@ -70,6 +71,7 @@ import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.autodiff.samediff.execution.PlanPhase;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.bytedeco.javacpp.FloatPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.LongPointer;
 import org.nd4j.nativeblas.NativeOpsHolder;
@@ -6352,26 +6354,31 @@ public class GenerationPipeline implements AutoCloseable {
         int Q = paddedLen;
         int K = (int) maxKvLen;
         float maskVal = (dtype == DataType.HALF || dtype == DataType.FLOAT16) ? -65504.0f : -1e9f;
-        float[] data = new float[Q * K];
-
-        for (int q = 0; q < Q; q++) {
-            int rowOffset = q * K;
-            if (q < actualLen) {
-                // Real token row: causal mask (attend to 0..q, mask q+1..K-1)
-                for (int k = q + 1; k < K; k++) {
-                    data[rowOffset + k] = maskVal;
+        // Write directly into off-heap storage via a single L1d-resident row buffer to avoid
+        // allocating a Q*K float[] on the JVM heap (e.g. 56.6 MB for 3072x4608) + JNI copy.
+        INDArray mask = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, 1, paddedLen, maxKvLen}, 'c');
+        if (Q > 0 && K > 0) {
+            FloatPointer fp = new FloatPointer(mask.data().addressPointer());
+            float[] row = new float[K];
+            Arrays.fill(row, maskVal);
+            int limitReal = Math.min(actualLen, Q);
+            for (int q = 0; q < limitReal; q++) {
+                if (q < K) {
+                    row[q] = 0.0f;
                 }
-            } else {
-                // Padding outputs are discarded, but their softmax must remain numerically defined.
-                // Leave key 0 unmasked and mask every other key. Real rows above still mask all
-                // padding keys, so this cannot feed padding content back into a real-token output.
-                for (int k = 1; k < K; k++) {
-                    data[rowOffset + k] = maskVal;
+                fp.position((long) q * K).put(row, 0, K);
+            }
+            if (limitReal < Q) {
+                row[0] = 0.0f;
+                if (K > 1) {
+                    Arrays.fill(row, 1, K, maskVal);
+                }
+                for (int q = limitReal; q < Q; q++) {
+                    fp.position((long) q * K).put(row, 0, K);
                 }
             }
+            Nd4j.getAffinityManager().tagLocation(mask, AffinityManager.Location.HOST);
         }
-
-        INDArray mask = Nd4j.create(data, new long[]{1, 1, paddedLen, maxKvLen}, 'c');
         if (dtype != DataType.FLOAT) {
             INDArray cast = mask.castTo(dtype);
             mask.close();
@@ -8372,7 +8379,7 @@ public class GenerationPipeline implements AutoCloseable {
                 planOwnedOnnxKv, hiddenSize,
                 reusableInputs, dspActive,
                 encoderOutputs, encoderAttentionMask,
-                actualPrefillLen);
+                actualPrefillLen, planOwnedOnnxKv);
         if (planOwnedOnnxKv) {
             replaceWithOnnxMhaFixedPrefillMasks(
                     freshPrefillInputMap, prefillSeqLen, actualPrefillLen, maxKvLen);
@@ -8461,8 +8468,23 @@ public class GenerationPipeline implements AutoCloseable {
         }
 
         putRecurrentCommitFlag(prefillInputMap);
-        Map<String, INDArray> prefillOutputs = decoder.output(
-                prefillInputMap, allOutputNames.toArray(new String[0]));
+        String mergedUcbName = ioConfig.getUseCacheBranchName();
+        boolean isMergedIfDecoder = mergedUcbName != null && decoder.hasVariable(mergedUcbName);
+        String prefillLogitsName = ioConfig.getLogitsOutputName();
+        DynamicShapePlanExecutor prefillDspExec = null;
+        if (!isMergedIfDecoder && actualPrefillLen >= 1 && prefillLogitsName != null) {
+            prefillDspExec = decoder.getOrCreateSession().getOrCreateDynamicShapePlanExecutor();
+            prefillDspExec.setOutputAxis1SliceIndex(prefillLogitsName, actualPrefillLen - 1);
+        }
+        Map<String, INDArray> prefillOutputs;
+        try {
+            prefillOutputs = decoder.output(
+                    prefillInputMap, allOutputNames.toArray(new String[0]));
+        } finally {
+            if (prefillDspExec != null) {
+                prefillDspExec.clearOutputAxis1SliceIndices();
+            }
+        }
 
         // ── Merged-If decoders (use_cache_branch): dynamic-KV decode ────────────
         // The static-pad KV scheme below is semantically INCOMPATIBLE with these
@@ -8471,8 +8493,7 @@ public class GenerationPipeline implements AutoCloseable {
         // slice → garbage/crash). These graphs also run on the interpreted session
         // (If frames — no native plan), so static replay buys nothing. Decode with
         // TRUE-LENGTH pasts: feed each step's presents back verbatim.
-        String mergedUcbName = ioConfig.getUseCacheBranchName();
-        if (mergedUcbName != null && decoder.hasVariable(mergedUcbName)) {
+        if (isMergedIfDecoder) {
             Random mergedRng = sampling.getSeed() != null ? new Random(sampling.getSeed()) : new Random();
             try {
                 return dynamicMergedIfDecodeLoop(prefillOutputs, kvNames, mergedUcbName,
@@ -9423,13 +9444,15 @@ public class GenerationPipeline implements AutoCloseable {
         if (buffer == null) {
             buffer = Nd4j.zeros(placeholder.dataType(), expected);
             buffer.setCloseable(false);
-        } else if (buffer.dataType() != placeholder.dataType()
-                || !Arrays.equals(buffer.shape(), expected)) {
-            throw new IllegalStateException("Frozen ONNX MHA KV buffer changed dtype/shape for "
-                    + inputName + ": retained=" + buffer.dataType() + Arrays.toString(buffer.shape())
-                    + ", expected=" + placeholder.dataType() + Arrays.toString(expected));
+        } else {
+            if (buffer.dataType() != placeholder.dataType()
+                    || !Arrays.equals(buffer.shape(), expected)) {
+                throw new IllegalStateException("Frozen ONNX MHA KV buffer changed dtype/shape for "
+                        + inputName + ": retained=" + buffer.dataType() + Arrays.toString(buffer.shape())
+                        + ", expected=" + placeholder.dataType() + Arrays.toString(expected));
+            }
+            buffer.assign(0);
         }
-        buffer.assign(0);
         return buffer;
     }
 

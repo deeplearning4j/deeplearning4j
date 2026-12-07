@@ -97,7 +97,10 @@ import org.nd4j.linalg.api.rng.distribution.factory.DefaultDistributionFactory;
 import org.nd4j.linalg.api.rng.distribution.factory.DistributionFactory;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.api.ops.executioner.CpuBackendLoader;
+import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.linalg.cache.BasicConstantHandler;
 import org.nd4j.linalg.cache.ConstantHandler;
 import org.nd4j.linalg.compression.BasicNDArrayCompressor;
@@ -6416,16 +6419,18 @@ public class Nd4j {
             log.info("  Primary: {} (priority {})", primaryBackend.getClass().getSimpleName(), primaryBackend.getPriority());
 
             // Create the device-aware wrapper around the primary executioner
-            org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner deviceAwareExec =
-                new org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner(OP_EXECUTIONER_INSTANCE);
+            DeviceAwareOpExecutioner deviceAwareExec =
+                new DeviceAwareOpExecutioner(OP_EXECUTIONER_INSTANCE);
 
             int registeredCount = 0;
 
             // Load each secondary backend
             for (Nd4jBackend backend : secondaryBackends) {
                 try {
-                    org.nd4j.linalg.api.ops.executioner.OpExecutioner secondaryExec = loadExecutionerFromBackend(backend);
                     DeviceType deviceType = getDeviceTypeForBackend(backend);
+                    OpExecutioner secondaryExec = (deviceType == DeviceType.CPU && CpuBackendLoader.isCpuBackendAvailable())
+                            ? CpuBackendLoader.loadCpuExecutioner()
+                            : loadExecutionerFromBackend(backend);
 
                     if (secondaryExec != null && deviceType != null) {
                         deviceAwareExec.registerBackendExecutioner(deviceType, secondaryExec);
@@ -6591,13 +6596,19 @@ public class Nd4j {
                         } catch (Throwable e) {
                             log.debug("NativeOps initialization warning: {}", e.getMessage());
                         }
+                        DeviceType secondaryType = getDeviceTypeForBackend(backend);
+                        if (secondaryType != null) {
+                            MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(secondaryType, nativeOps);
+                        }
 
                         // Try constructor with NativeOps and isSecondary flag
                         try {
-                            java.lang.reflect.Constructor<?> ctor = execClass.getConstructor(
-                                org.nd4j.nativeblas.NativeOps.class, boolean.class);
-                            return (org.nd4j.linalg.api.ops.executioner.OpExecutioner)
-                                ctor.newInstance(nativeOps, true);
+                            Constructor<?> ctor = execClass.getConstructor(NativeOps.class, boolean.class);
+                            OpExecutioner exec = (OpExecutioner) ctor.newInstance(nativeOps, true);
+                            if (secondaryType == DeviceType.CPU) {
+                                CpuBackendLoader.registerLoadedCpuExecutioner(exec, nativeOps);
+                            }
+                            return exec;
                         } catch (NoSuchMethodException e) {
                             // Fall through to default constructor
                         }

@@ -3578,7 +3578,9 @@ inline std::string PtxExprLane::beginKernel(const DispatchKernel& kernel, const 
   shapeTable = kernelspec::KernelShapeTable<Index>{};
   kernelspec::KernelShapeTable<Index> table = kernelspec::readKernelShapeTable(*this, kernel);
   shapeTable = std::move(table);
-  module->rowBound = stage.rowExtents.empty() ? std::to_string(stage.rows) : kernelspec::stageRowCount(*this, stage);
+  module->rowBound = stage.rowExtents.empty()
+                         ? std::to_string(stage.rows)
+                         : ptxIndexOperand(*this, kernelspec::stageRowCount(*this, stage));
   // Everything emitted so far is uniform across rows and is read by the row loop's own bound check, which endKernel
   // writes ahead of the body: it runs once, in the prologue, not inside the loop.
   module->prologue << module->body.str();

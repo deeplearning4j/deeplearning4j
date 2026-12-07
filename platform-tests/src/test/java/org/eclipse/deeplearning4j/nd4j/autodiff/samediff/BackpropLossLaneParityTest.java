@@ -1468,16 +1468,17 @@ class BackpropLossLaneParityTest {
 
     /**
      * Plain Java loop of helpers/prefix.h's cumprodBpScan recurrence (shared by no
-     * production code path): per line, in scan order (low->high when !reverse, high->low
-     * when reverse), S[start] = g'[start], S[k] = g'[k] + x[next] * S[next], where g'[k]
-     * is g[k] when !exclusive else g[next] (0 when k has no next in scan order). This
-     * oracle is independent of the native helper AND of every compiled lane.
+     * production code path): per line, walking scan order backward (high->low when
+     * !reverse, low->high when reverse — matching helpers/cpu/prefix.cpp and
+     * helpers/cuda/prefix.cu), S[start] = g'[start], S[k] = g'[k] + x[next] * S[next],
+     * where g'[k] is g[k] when !exclusive else g[next] (0 when k has no next in scan
+     * order). This oracle is independent of the native helper AND of every compiled lane.
      */
     private static double[] cumprodBpScanOracle(double[] x, double[] g, boolean exclusive, boolean reverse) {
         int n = x.length;
         double[] s = new double[n];
-        int first = reverse ? n - 1 : 0;
-        int step = reverse ? -1 : 1;
+        int first = reverse ? 0 : n - 1;
+        int step = reverse ? 1 : -1;
         double sNext = 0.0;
         for (int e = first; e >= 0 && e < n; e += step) {
             int next = e - step;

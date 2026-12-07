@@ -33,6 +33,24 @@ using namespace simdOps;
 namespace functions {
 namespace scalar {
 
+namespace {
+inline bool scalarIntIsDenseC_(const sd::LongType *shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' ||
+      !shape::strideDescendingCAscendingF(const_cast<sd::LongType *>(shapeInfo))) {
+    return false;
+  }
+  const int rank = shape::rank(shapeInfo);
+  const sd::LongType *shp = shape::shapeOf(shapeInfo);
+  const sd::LongType *str = shape::stride(shapeInfo);
+  sd::LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+}  // namespace
+
 template <typename X>
 void ScalarIntTransform<X>::transform(const int opNum, const void *x, sd::LongType xEws, void *z, sd::LongType zEws,
                                       const void *scalar, void *extraParams, const sd::LongType n, const sd::LongType start,
@@ -57,6 +75,14 @@ void ScalarIntTransform<X>::transform(const void *vx, const sd::LongType *xShape
   auto z = reinterpret_cast<X *>(vz);
   auto scalar = reinterpret_cast<const X *>(vscalar)[0];
   auto extraParams = reinterpret_cast<X *>(vextraParams);
+
+  if (scalarIntIsDenseC_(xShapeInfo) && scalarIntIsDenseC_(zShapeInfo)) {
+    PRAGMA_OMP_SIMD
+    for (sd::LongType i = start; i < stop; ++i) {
+      z[i] = OpType::op(x[i], scalar, extraParams);
+    }
+    return;
+  }
 
   // Cache shape-related values
   sd::LongType xRank = shape::rank(xShapeInfo);

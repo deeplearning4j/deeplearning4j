@@ -22,13 +22,62 @@
 #include <array/DataTypeUtils.h>
 #include <array/NDArrayFactory.h>
 #include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/betaInc.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_betainc)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+static inline bool biIsDenseC_(NDArray& arr) {
+  return !arr.isEmpty() && arr.ordering() == 'c' &&
+         shape::strideDescendingCAscendingF(const_cast<LongType*>(arr.shapeInfo()));
+}
+
+template <typename Fn>
+static void biRunSpinOrParallel_(LongType len, Fn&& fn) {
+  if (len <= 0) return;
+  if (len <= 512) {
+    fn(0, len);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx { FnT* fn; LongType total; int workers; };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  const int cap = len <= 16384 ? std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
+                               : std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+  const int workers = static_cast<int>(std::min<LongType>({len, static_cast<LongType>(cap), std::max<LongType>(2, len / 512)}));
+  if (workers > 1) {
+    SpinCtx ctx{&fn, len, workers};
+    if (len <= 16384 ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                     : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx))
+      return;
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, len, 1, std::min<LongType>(len, physMax));
+}
+}  // namespace
 
 ///////////////////////////////////////////////////////////////////
 // modified Lentz’s algorithm for continued fractions,
@@ -103,15 +152,30 @@ static T betaIncCore(T a, T b, T x) {
 template <typename T>
 static void betaIncForArray(sd::LaunchContext* context, NDArray& a, NDArray& b, NDArray& x,
                             NDArray& output) {
-  int xLen = x.lengthOf();
+  const LongType xLen = x.lengthOf();
+  if (biIsDenseC_(a) && biIsDenseC_(b) && biIsDenseC_(x) && biIsDenseC_(output) &&
+      a.dataType() == b.dataType() && a.dataType() == x.dataType() && a.dataType() == output.dataType()) {
+    const T* aBuf = a.bufferAsT<T>();
+    const T* bBuf = b.bufferAsT<T>();
+    const T* xBuf = x.bufferAsT<T>();
+    T* oBuf = output.bufferAsT<T>();
+    biRunSpinOrParallel_(xLen, [=](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i) {
+        oBuf[i] = static_cast<T>(betaIncCore<double>(static_cast<double>(aBuf[i]),
+                                                     static_cast<double>(bBuf[i]),
+                                                     static_cast<double>(xBuf[i])));
+      }
+    });
+    return;
+  }
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++)
-      output.r<T>(i) = static_cast<T>(betaIncCore<double>(static_cast<double>(a.t<T>(i)), static_cast<double>(b.t<T>(i)),
+  biRunSpinOrParallel_(xLen, [&](LongType start, LongType stop) {
+    for (LongType i = start; i < stop; ++i) {
+      output.r<T>(i) = static_cast<T>(betaIncCore<double>(static_cast<double>(a.t<T>(i)),
+                                                          static_cast<double>(b.t<T>(i)),
                                                           static_cast<double>(x.t<T>(i))));
-  };
-
-  samediff::Threads::parallel_for(func, 0, xLen);
+    }
+  });
 }
 
 ///////////////////////////////////////////////////////////////////

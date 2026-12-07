@@ -388,7 +388,12 @@ MatmulProgram matmulProgramOf(const KernelSpec& row, int numInputs) {
 }
 
 MatmulProgram matmulSlotProgram(const KernelSpec& row, const SlotDescriptor& slot) {
-  if (row.matmulArgs.fixedGemm) return matmulGemmProgram(1.0, 0.0);
+  if (row.matmulArgs.fixedGemm) {
+    const bool hasBias = row.matmulArgs.biasInput >= 0 &&
+                         static_cast<int>(slot.inputs.size()) > row.matmulArgs.biasInput &&
+                         !(row.name == "row_parallel_linear" && !slot.iArgs.empty() && slot.iArgs[0] > 1);
+    return hasBias ? matmulProgramOf(row) : matmulGemmProgram(1.0, 0.0);
+  }
   if (row.matmulArgs.axesFromIArgs || row.matmulArgs.operandLists || row.matmulArgs.biasInput >= 0)
     return matmulProgramOf(row, static_cast<int>(slot.inputs.size()));
   if (row.matmulExpansion == MatmulExpansion::GEMM) {
@@ -450,8 +455,8 @@ bool matmulGemmFlags(const KernelSpec* row, const LongType* iArgs, int numIArgs,
   // prologue, row dims, an einsum equation) carry a GEMM expansion, but none of their iArgs or tArgs is a
   // GEMM flag: describeMatmulContract decodes them in their own branches above its GEMM case.
   const MatmulArgSpec& spec = row->matmulArgs;
-  if (spec.axesFromIArgs || spec.operandLists || spec.biasInput >= 0 || spec.packedWeightFormatIArg >= 0 ||
-      spec.rmsNormContractions || spec.leftRowDims > 0 || row->einsumContraction)
+  if (spec.axesFromIArgs || spec.operandLists || (spec.biasInput >= 0 && !spec.fixedGemm) ||
+      spec.packedWeightFormatIArg >= 0 || spec.rmsNormContractions || spec.leftRowDims > 0 || row->einsumContraction)
     return false;
   // Native mmul(A, B, C, 1, 0) reads no argument: whatever the call carries, the flags are the defaults.
   if (spec.fixedGemm) return true;
@@ -465,7 +470,14 @@ bool matmulGemmFlags(const KernelSpec* row, const LongType* iArgs, int numIArgs,
 }
 
 bool matmulGemmFlags(const SlotDescriptor& slot, MatmulGemmFlags& flags) {
-  return matmulGemmFlags(slotRow(slot), slot.iArgs.data(), static_cast<int>(slot.iArgs.size()), slot.tArgs.data(),
+  const KernelSpec* row = slotRow(slot);
+  if (row != nullptr && row->matmulArgs.fixedGemm && row->matmulArgs.biasInput >= 0 &&
+      static_cast<int>(slot.inputs.size()) > row->matmulArgs.biasInput &&
+      !(row->name == "row_parallel_linear" && !slot.iArgs.empty() && slot.iArgs[0] > 1)) {
+    flags = MatmulGemmFlags();
+    return false;
+  }
+  return matmulGemmFlags(row, slot.iArgs.data(), static_cast<int>(slot.iArgs.size()), slot.tArgs.data(),
                          static_cast<int>(slot.tArgs.size()), flags);
 }
 
@@ -580,7 +592,11 @@ MatmulContract describeMatmulContract(const SlotDescriptor& slot, const std::vec
       }
       c.operandInputs = {c.leftInputs[0], c.rightInputs[0]};
     } else {
-      const bool absentBias = c.biasInput >= 0 && c.arguments.optionalBias && n == c.biasInput;
+      // row_parallel_linear (llm_ops.cpp) adds its third bias input only when tpSize <= 1
+      // (iArg 0 absent or <= 1); when tpSize > 1, Java adds bias after AllReduce.
+      const bool rowParallelSkipBias =
+          row.name == "row_parallel_linear" && c.biasInput >= 0 && n > c.biasInput && !iArgs.empty() && iArgs[0] > 1;
+      const bool absentBias = c.biasInput >= 0 && c.arguments.optionalBias && (n == c.biasInput || rowParallelSkipBias);
       if ((n != (c.biasInput >= 0 ? 3 : 2) && !absentBias) || numOutputs != 1)
         return reject("contraction operand count disagrees with the row convention");
       if (absentBias) c.biasInput = -1;
@@ -597,7 +613,7 @@ MatmulContract describeMatmulContract(const SlotDescriptor& slot, const std::vec
         c.reverseLeftAxes = bArg(0);
         c.reverseRightAxes = bArg(1);
         c.reverseOutputAxes = bArg(2);
-      } else if (c.arguments.leftRowDims == 0) {
+      } else if (c.arguments.leftRowDims == 0 && !c.arguments.fixedGemm) {
         const MatmulBiasTransposes transposes = matmulBiasTransposes(iArgs);
         c.transposeA = transposes.transposeA;
         c.transposeB = transposes.transposeB;
@@ -1012,7 +1028,7 @@ MatmulMatrixLayout describeMatmulMatrixLayout(const MatmulContract& contract,
     layout.left = {dims(0, rows), dims(rows, leftRank)};
     layout.right = {{0}, {1}};
     layout.output = {dims(0, rows), {rows}};
-  } else if (bias) {
+  } else if (bias && !contract.arguments.fixedGemm) {
     // xw_plus_b.cpp: x and z as [prod(leading), last] (z reshaped to x's
     // leading product), then each transpose flag; w is a matrix.
     if (leftRank < 2) return reject("xw_plus_b's x has rank below 2");

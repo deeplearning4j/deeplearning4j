@@ -90,7 +90,9 @@ void DeviceManager::discoverCudaDevices() {
     }
 
     // Restore the device that was active before enumeration
-    cudaSetDevice(savedDevice);
+    if (savedDevice >= 0) {
+        cudaSetDevice(savedDevice);
+    }
 }
 
 void DeviceManager::initializeP2PConnections() {
@@ -197,15 +199,37 @@ void DeviceManager::disableP2P(int device1, int device2) {
 void DeviceManager::updateMemoryStats(int globalIndex) {
     if (auto* device = findDevice(globalIndex)) {
         if (device->type == DeviceType::CUDA_GPU) {
-            size_t freeMem, totalMem;
-            cudaSetDevice(device->deviceIndex);
-            cudaMemGetInfo(&freeMem, &totalMem);
-            device->freeMemory = freeMem;
-            device->totalMemory = totalMem;
+            int savedDevice = -1;
+            const cudaError_t getDevErr = cudaGetDevice(&savedDevice);
+            const bool needRestore = (getDevErr == cudaSuccess && savedDevice != device->deviceIndex);
+            if (getDevErr != cudaSuccess) {
+                sd::DebugHelper::clearExpectedCudaError(getDevErr, "DeviceManager::updateMemoryStats: cudaGetDevice failed");
+            }
 
-            auto it = _reservedMemory.find(globalIndex);
-            size_t reserved = (it != _reservedMemory.end()) ? it->second : 0;
-            device->availableMemory = (freeMem > reserved) ? (freeMem - reserved) : 0;
+            cudaError_t setErr = needRestore ? cudaSetDevice(device->deviceIndex) : cudaSuccess;
+            if (setErr == cudaSuccess) {
+                size_t freeMem = 0, totalMem = 0;
+                cudaError_t infoErr = cudaMemGetInfo(&freeMem, &totalMem);
+                if (infoErr == cudaSuccess) {
+                    device->freeMemory = freeMem;
+                    device->totalMemory = totalMem;
+
+                    auto it = _reservedMemory.find(globalIndex);
+                    size_t reserved = (it != _reservedMemory.end()) ? it->second : 0;
+                    device->availableMemory = (freeMem > reserved) ? (freeMem - reserved) : 0;
+                } else {
+                    sd::DebugHelper::clearExpectedCudaError(infoErr, "DeviceManager::updateMemoryStats: cudaMemGetInfo failed");
+                }
+            } else {
+                sd::DebugHelper::clearExpectedCudaError(setErr, "DeviceManager::updateMemoryStats: cudaSetDevice failed");
+            }
+
+            if (needRestore) {
+                cudaError_t restoreErr = cudaSetDevice(savedDevice);
+                if (restoreErr != cudaSuccess) {
+                    sd::DebugHelper::clearExpectedCudaError(restoreErr, "DeviceManager::updateMemoryStats: cudaSetDevice restore failed");
+                }
+            }
         }
     }
 }

@@ -30,7 +30,23 @@ using namespace simdOps;
 namespace functions {
 namespace pairwise_transforms {
 
-
+namespace {
+inline bool pwIntIsDenseC_(const sd::LongType *shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' ||
+      !shape::strideDescendingCAscendingF(const_cast<sd::LongType *>(shapeInfo))) {
+    return false;
+  }
+  const int rank = shape::rank(shapeInfo);
+  const sd::LongType *shp = shape::shapeOf(shapeInfo);
+  const sd::LongType *str = shape::stride(shapeInfo);
+  sd::LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+}  // namespace
 
 template <typename X>
 void PairWiseIntTransform<X>::exec(const int opNum, const void *x, const sd::LongType *xShapeInfo, const void *y,
@@ -53,6 +69,56 @@ void PairWiseIntTransform<X>::exec(const void *vx, const sd::LongType *xShapeInf
   auto z = reinterpret_cast<X *>(vz);
   auto extraParams = reinterpret_cast<X *>(vextraParams);
 
+  const bool denseX = pwIntIsDenseC_(xShapeInfo);
+  const bool denseZ = pwIntIsDenseC_(zShapeInfo);
+
+  if (shape::isScalar(yShapeInfo)) {
+    const X y0 = y[0];
+    if (denseX && denseZ) {
+      PRAGMA_OMP_SIMD
+      for (uint64_t i = start; i < stop; ++i) {
+        z[i] = OpType::op(x[i], y0, extraParams);
+      }
+      return;
+    }
+    sd::LongType xRank = shape::rank(xShapeInfo);
+    sd::LongType zRank = shape::rank(zShapeInfo);
+    sd::LongType *xShape = shape::shapeOf(xShapeInfo);
+    sd::LongType *zShape = shape::shapeOf(zShapeInfo);
+    sd::LongType *xStride = shape::stride(xShapeInfo);
+    sd::LongType *zStride = shape::stride(zShapeInfo);
+    if (shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo)) {
+      PRAGMA_OMP_SIMD
+      for (auto i = start; i < stop; i++) {
+        sd::LongType coords[SD_MAX_RANK];
+        INDEX2COORDS(i, xRank, xShape, coords);
+        sd::LongType offset;
+        COORDS2INDEX(xRank, xStride, coords, offset);
+        z[offset] = OpType::op(x[offset], y0, extraParams);
+      };
+    } else {
+      PRAGMA_OMP_SIMD
+      for (auto i = start; i < stop; i++) {
+        sd::LongType coords[SD_MAX_RANK];
+        INDEX2COORDS(i, xRank, xShape, coords);
+        sd::LongType xOffset, zOffset;
+        COORDS2INDEX(xRank, xStride, coords, xOffset);
+        INDEX2COORDS(i, zRank, zShape, coords);
+        COORDS2INDEX(zRank, zStride, coords, zOffset);
+        z[zOffset] = OpType::op(x[xOffset], y0, extraParams);
+      };
+    }
+    return;
+  }
+
+  if (denseX && denseZ && pwIntIsDenseC_(yShapeInfo)) {
+    PRAGMA_OMP_SIMD
+    for (uint64_t i = start; i < stop; ++i) {
+      z[i] = OpType::op(x[i], y[i], extraParams);
+    }
+    return;
+  }
+
   // Cache shape-related values
   sd::LongType xRank = shape::rank(xShapeInfo);
   sd::LongType yRank = shape::rank(yShapeInfo);
@@ -63,35 +129,6 @@ void PairWiseIntTransform<X>::exec(const void *vx, const sd::LongType *xShapeInf
   sd::LongType *xStride = shape::stride(xShapeInfo);
   sd::LongType *yStride = shape::stride(yShapeInfo);
   sd::LongType *zStride = shape::stride(zShapeInfo);
-
-  auto n = shape::length(xShapeInfo);
-
-  if (shape::isScalar(yShapeInfo)) {
-    if (shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo)) {
-      PRAGMA_OMP_SIMD
-      for (auto i = start; i < stop; i++) {
-        sd::LongType coords[SD_MAX_RANK];
-        INDEX2COORDS(i, xRank, xShape, coords);
-        sd::LongType offset;
-        COORDS2INDEX(xRank, xStride, coords, offset);
-        z[offset] = OpType::op(x[offset], y[0], extraParams);
-      };
-    } else {
-      PRAGMA_OMP_SIMD
-      for (auto i = start; i < stop; i++) {
-        sd::LongType coords[SD_MAX_RANK];
-        INDEX2COORDS(i, xRank, xShape, coords);
-        sd::LongType xOffset, zOffset;
-        COORDS2INDEX(xRank, xStride, coords, xOffset);
-        COORDS2INDEX(zRank, zStride, coords, zOffset);
-        z[zOffset] = OpType::op(x[xOffset], y[0], extraParams);
-      };
-    }
-    return;
-  }
-
-  const sd::LoopKind::Kind kindOfLoop = sd::LoopKind::deduceKindOfLoopXYZ(xShapeInfo, yShapeInfo, zShapeInfo);
-  const bool sameShapesXY = shape::shapeEquals(xShapeInfo, yShapeInfo);
 
     if (shape::haveSameShapeAndStrides(xShapeInfo, yShapeInfo) &&
         shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo)) {

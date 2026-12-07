@@ -62,6 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * End-to-end losslessness and engagement oracle for Qwen3.5's bundled NextN
@@ -182,8 +183,12 @@ public class TestQwen35MtpDecode {
 
     @Test
     public void testPreparedPredictorMatchesCapturedReference() throws Exception {
-        PreparedReference reference = new PreparedReference(System.getProperty("mtp.reference.gguf"),
-                System.getProperty("qwen.mtp.snapshotPrefix"));
+        String referenceGguf = System.getProperty("mtp.reference.gguf");
+        String snapshotPrefix = System.getProperty("qwen.mtp.snapshotPrefix");
+        assumeTrue(referenceGguf != null && !referenceGguf.isBlank()
+                        && snapshotPrefix != null && !snapshotPrefix.isBlank(),
+                "Requires external -Dmtp.reference.gguf and -Dqwen.mtp.snapshotPrefix snapshot capture files");
+        PreparedReference reference = new PreparedReference(referenceGguf, snapshotPrefix);
         var configBuilder = GenerationPipelineConfig.builder()
                 .decoder(model).tokenizer(tokenizer)
                 .samplingConfig(SamplingConfig.speculative().toBuilder().minNewTokens(24).build())

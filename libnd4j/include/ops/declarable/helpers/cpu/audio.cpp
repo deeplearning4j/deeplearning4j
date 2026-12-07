@@ -23,7 +23,9 @@
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/audio.h>
 #include <math/templatemath.h>
+#include <system/Environment.h>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <vector>
 
@@ -32,8 +34,49 @@
 #endif
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void audioRunSpinOrParallel_(LongType numItems, LongType workOps, Fn&& runRange) {
+    if (numItems <= 0) return;
+    const int maxMaster = std::max(1, static_cast<int>(sd::Environment::getInstance().maxMasterThreads()));
+    if (numItems <= 1 || workOps < 8192 || maxMaster <= 1) {
+        runRange(0, numItems);
+        return;
+    }
+    const bool useWide = (workOps >= 65536);
+    const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : 8;
+    const int nW = static_cast<int>(std::min<LongType>(
+        numItems, std::min<LongType>(maxMaster, std::min<int>(useWide ? 16 : 8, std::max(1, poolMax)))));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, numItems, nW};
+        auto spinFn = +[](int tid, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(tid) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(tid + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, numItems);
+}
+}  // namespace
 
 // Convert frequency in Hz to mel scale
 static double hzToMel(double hz) {
@@ -158,8 +201,10 @@ static void melSpectrogram_(LaunchContext* context, NDArray* input,
     auto inputPtr = input->bufferAsT<T>();
     auto outputPtr = output->bufferAsT<T>();
 
-    // Build mel filterbank
-    std::vector<T> melFb(numMelBins * numFreqBins, 0);
+    // Build mel filterbank + sparse non-zero bin bounds [kStart, kEnd) per mel filter (0-ULP identical)
+    std::vector<T> melFb(static_cast<size_t>(numMelBins) * static_cast<size_t>(numFreqBins), static_cast<T>(0));
+    std::vector<int> melKStart(static_cast<size_t>(numMelBins), numFreqBins);
+    std::vector<int> melKEnd(static_cast<size_t>(numMelBins), 0);
     {
         double lowerMel = hzToMel(lowerEdgeHz);
         double upperMel = hzToMel(upperEdgeHz);
@@ -172,60 +217,100 @@ static void melSpectrogram_(LaunchContext* context, NDArray* input,
 
         for (int m = 0; m < numMelBins; m++) {
             double fLeft = binPoints[m], fCenter = binPoints[m + 1], fRight = binPoints[m + 2];
+            int ks = numFreqBins, ke = 0;
             for (int k = 0; k < numFreqBins; k++) {
                 double freq = static_cast<double>(k);
+                T w = static_cast<T>(0);
                 if (freq >= fLeft && freq <= fCenter && fCenter > fLeft)
-                    melFb[m * numFreqBins + k] = static_cast<T>((freq - fLeft) / (fCenter - fLeft));
+                    w = static_cast<T>((freq - fLeft) / (fCenter - fLeft));
                 else if (freq > fCenter && freq <= fRight && fRight > fCenter)
-                    melFb[m * numFreqBins + k] = static_cast<T>((fRight - freq) / (fRight - fCenter));
+                    w = static_cast<T>((fRight - freq) / (fRight - fCenter));
+                if (w != static_cast<T>(0)) {
+                    melFb[static_cast<size_t>(m) * static_cast<size_t>(numFreqBins) + static_cast<size_t>(k)] = w;
+                    if (k < ks) ks = k;
+                    ke = k + 1;
+                }
             }
+            melKStart[static_cast<size_t>(m)] = ks;
+            melKEnd[static_cast<size_t>(m)] = ke;
         }
     }
 
     // Hann window
-    std::vector<T> window(fftSize);
+    std::vector<T> window(static_cast<size_t>(fftSize));
     for (int i = 0; i < fftSize; i++)
-        window[i] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / fftSize)));
+        window[static_cast<size_t>(i)] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / fftSize)));
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        std::vector<T> frame(fftSize);
-        std::vector<T> powerSpec(numFreqBins);
-
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                sd::LongType frameStart = f * hopLength;
-
-                // Extract windowed frame
-                for (int i = 0; i < fftSize; i++) {
-                    T val = inputPtr[b * numSamples + frameStart + i];
-                    frame[i] = val * window[i];
-                }
-
-                // Compute power spectrum via DFT
-                for (int k = 0; k < numFreqBins; k++) {
-                    T sumReal = 0, sumImag = 0;
-                    for (int n = 0; n < fftSize; n++) {
-                        T angle = static_cast<T>(-2.0 * M_PI * k * n / fftSize);
-                        sumReal += frame[n] * sd::math::sd_cos<T, T>(angle);
-                        sumImag += frame[n] * sd::math::sd_sin<T, T>(angle);
-                    }
-                    T mag = sd::math::sd_sqrt<T, T>(sumReal * sumReal + sumImag * sumImag);
-                    powerSpec[k] = (power == 2.0) ? mag * mag : static_cast<T>(sd::math::sd_pow<T,T,T>(mag, static_cast<T>(power)));
-                }
-
-                // Apply mel filterbank
-                for (int m = 0; m < numMelBins; m++) {
-                    T sum = 0;
-                    for (int k = 0; k < numFreqBins; k++) {
-                        sum += melFb[m * numFreqBins + k] * powerSpec[k];
-                    }
-                    outputPtr[b * numMelBins * numFrames + m * numFrames + f] = sum;
-                }
+    // Precompute DFT cosine & sine tables once outside the frame loop (exact same angle/trig ops)
+    std::vector<T> cosTable(static_cast<size_t>(numFreqBins) * static_cast<size_t>(fftSize));
+    std::vector<T> sinTable(static_cast<size_t>(numFreqBins) * static_cast<size_t>(fftSize));
+    audioRunSpinOrParallel_(static_cast<LongType>(numFreqBins),
+                            static_cast<LongType>(numFreqBins) * static_cast<LongType>(fftSize) * 8,
+                            [&](LongType k0, LongType k1) {
+        for (LongType k = k0; k < k1; ++k) {
+            T* cRow = cosTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+            T* sRow = sinTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+            for (int n = 0; n < fftSize; ++n) {
+                T angle = static_cast<T>(-2.0 * M_PI * static_cast<double>(k) * n / fftSize);
+                cRow[n] = sd::math::sd_cos<T, T>(angle);
+                sRow[n] = sd::math::sd_sin<T, T>(angle);
             }
         }
-    };
+    });
 
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    const LongType totalBF = static_cast<LongType>(batchSize) * static_cast<LongType>(numFrames);
+    const bool isPow2 = (power == 2.0);
+    const T powerT = static_cast<T>(power);
+    audioRunSpinOrParallel_(totalBF,
+                            totalBF * static_cast<LongType>(numFreqBins) * static_cast<LongType>(fftSize),
+                            [&](LongType bf0, LongType bf1) {
+        std::vector<T> frame(static_cast<size_t>(fftSize));
+        std::vector<T> powerSpec(static_cast<size_t>(numFreqBins));
+
+        for (LongType bf = bf0; bf < bf1; ++bf) {
+            const LongType b = bf / numFrames;
+            const LongType f = bf - b * numFrames;
+            const sd::LongType frameStart = f * hopLength;
+            const T* inFrame = inputPtr + b * numSamples + frameStart;
+
+            PRAGMA_OMP_SIMD
+            for (int i = 0; i < fftSize; ++i) {
+                frame[static_cast<size_t>(i)] = inFrame[i] * window[static_cast<size_t>(i)];
+            }
+
+            const T* fPtr = frame.data();
+            for (int k = 0; k < numFreqBins; ++k) {
+                const T* cRow = cosTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+                const T* sRow = sinTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+                T sumReal = static_cast<T>(0);
+                T sumImag = static_cast<T>(0);
+                for (int n = 0; n < fftSize; ++n) {
+                    const T fn = fPtr[n];
+                    sumReal += fn * cRow[n];
+                    sumImag += fn * sRow[n];
+                }
+                if (isPow2) {
+                    T mag = sd::math::sd_sqrt<T, T>(sumReal * sumReal + sumImag * sumImag);
+                    powerSpec[static_cast<size_t>(k)] = mag * mag;
+                } else {
+                    T mag = sd::math::sd_sqrt<T, T>(sumReal * sumReal + sumImag * sumImag);
+                    powerSpec[static_cast<size_t>(k)] = static_cast<T>(sd::math::sd_pow<T, T, T>(mag, powerT));
+                }
+            }
+
+            T* outBase = outputPtr + b * numMelBins * numFrames + f;
+            for (int m = 0; m < numMelBins; ++m) {
+                const int ks = melKStart[static_cast<size_t>(m)];
+                const int ke = melKEnd[static_cast<size_t>(m)];
+                const T* fbRow = melFb.data() + static_cast<size_t>(m) * static_cast<size_t>(numFreqBins);
+                T sum = static_cast<T>(0);
+                for (int k = ks; k < ke; ++k) {
+                    sum += fbRow[k] * powerSpec[static_cast<size_t>(k)];
+                }
+                outBase[static_cast<LongType>(m) * numFrames] = sum;
+            }
+        }
+    });
 }
 
 void melSpectrogram(LaunchContext* context, NDArray* input,
@@ -257,8 +342,10 @@ static void mfcc_(LaunchContext* context, NDArray* input,
     auto inputPtr = input->bufferAsT<T>();
     auto outputPtr = output->bufferAsT<T>();
 
-    // Build mel filterbank
-    std::vector<T> melFb(numMelBins * numFreqBins, 0);
+    // Build mel filterbank + sparse non-zero bin bounds
+    std::vector<T> melFb(static_cast<size_t>(numMelBins) * static_cast<size_t>(numFreqBins), static_cast<T>(0));
+    std::vector<int> melKStart(static_cast<size_t>(numMelBins), numFreqBins);
+    std::vector<int> melKEnd(static_cast<size_t>(numMelBins), 0);
     {
         double lowerMel = hzToMel(lowerEdgeHz);
         double upperMel = hzToMel(upperEdgeHz);
@@ -271,69 +358,109 @@ static void mfcc_(LaunchContext* context, NDArray* input,
 
         for (int m = 0; m < numMelBins; m++) {
             double fLeft = binPoints[m], fCenter = binPoints[m + 1], fRight = binPoints[m + 2];
+            int ks = numFreqBins, ke = 0;
             for (int k = 0; k < numFreqBins; k++) {
                 double freq = static_cast<double>(k);
+                T w = static_cast<T>(0);
                 if (freq >= fLeft && freq <= fCenter && fCenter > fLeft)
-                    melFb[m * numFreqBins + k] = static_cast<T>((freq - fLeft) / (fCenter - fLeft));
+                    w = static_cast<T>((freq - fLeft) / (fCenter - fLeft));
                 else if (freq > fCenter && freq <= fRight && fRight > fCenter)
-                    melFb[m * numFreqBins + k] = static_cast<T>((fRight - freq) / (fRight - fCenter));
+                    w = static_cast<T>((fRight - freq) / (fRight - fCenter));
+                if (w != static_cast<T>(0)) {
+                    melFb[static_cast<size_t>(m) * static_cast<size_t>(numFreqBins) + static_cast<size_t>(k)] = w;
+                    if (k < ks) ks = k;
+                    ke = k + 1;
+                }
             }
+            melKStart[static_cast<size_t>(m)] = ks;
+            melKEnd[static_cast<size_t>(m)] = ke;
         }
     }
 
     // Hann window
-    std::vector<T> window(fftSize);
+    std::vector<T> window(static_cast<size_t>(fftSize));
     for (int i = 0; i < fftSize; i++)
-        window[i] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / fftSize)));
+        window[static_cast<size_t>(i)] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / fftSize)));
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        std::vector<T> frame(fftSize);
-        std::vector<T> powerSpec(numFreqBins);
-        std::vector<T> melEnergies(numMelBins);
-
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                sd::LongType frameStart = f * hopLength;
-
-                // Extract windowed frame
-                for (int i = 0; i < fftSize; i++) {
-                    T val = inputPtr[b * numSamples + frameStart + i];
-                    frame[i] = val * window[i];
-                }
-
-                // Compute power spectrum
-                for (int k = 0; k < numFreqBins; k++) {
-                    T sumReal = 0, sumImag = 0;
-                    for (int n = 0; n < fftSize; n++) {
-                        T angle = static_cast<T>(-2.0 * M_PI * k * n / fftSize);
-                        sumReal += frame[n] * sd::math::sd_cos<T, T>(angle);
-                        sumImag += frame[n] * sd::math::sd_sin<T, T>(angle);
-                    }
-                    powerSpec[k] = sumReal * sumReal + sumImag * sumImag;
-                }
-
-                // Apply mel filterbank + log
-                for (int m = 0; m < numMelBins; m++) {
-                    T sum = 0;
-                    for (int k = 0; k < numFreqBins; k++) {
-                        sum += melFb[m * numFreqBins + k] * powerSpec[k];
-                    }
-                    melEnergies[m] = sd::math::sd_log<T, T>(sd::math::sd_max<T>(sum, static_cast<T>(1e-10)));
-                }
-
-                // DCT-II to get MFCCs
-                for (int c = 0; c < numMfcc; c++) {
-                    T sum = 0;
-                    for (int m = 0; m < numMelBins; m++) {
-                        sum += melEnergies[m] * std::cos(M_PI * c * (m + 0.5) / numMelBins);
-                    }
-                    outputPtr[b * numMfcc * numFrames + c * numFrames + f] = sum;
-                }
+    // Precompute DFT trig tables & DCT-II cosine table once
+    std::vector<T> cosTable(static_cast<size_t>(numFreqBins) * static_cast<size_t>(fftSize));
+    std::vector<T> sinTable(static_cast<size_t>(numFreqBins) * static_cast<size_t>(fftSize));
+    audioRunSpinOrParallel_(static_cast<LongType>(numFreqBins),
+                            static_cast<LongType>(numFreqBins) * static_cast<LongType>(fftSize) * 8,
+                            [&](LongType k0, LongType k1) {
+        for (LongType k = k0; k < k1; ++k) {
+            T* cRow = cosTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+            T* sRow = sinTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+            for (int n = 0; n < fftSize; ++n) {
+                T angle = static_cast<T>(-2.0 * M_PI * static_cast<double>(k) * n / fftSize);
+                cRow[n] = sd::math::sd_cos<T, T>(angle);
+                sRow[n] = sd::math::sd_sin<T, T>(angle);
             }
         }
-    };
+    });
+    std::vector<double> dctCos(static_cast<size_t>(numMfcc) * static_cast<size_t>(numMelBins));
+    for (int c = 0; c < numMfcc; ++c) {
+        for (int m = 0; m < numMelBins; ++m) {
+            dctCos[static_cast<size_t>(c) * static_cast<size_t>(numMelBins) + static_cast<size_t>(m)] =
+                std::cos(M_PI * c * (m + 0.5) / numMelBins);
+        }
+    }
 
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    const LongType totalBF = static_cast<LongType>(batchSize) * static_cast<LongType>(numFrames);
+    audioRunSpinOrParallel_(totalBF,
+                            totalBF * static_cast<LongType>(numFreqBins) * static_cast<LongType>(fftSize),
+                            [&](LongType bf0, LongType bf1) {
+        std::vector<T> frame(static_cast<size_t>(fftSize));
+        std::vector<T> powerSpec(static_cast<size_t>(numFreqBins));
+        std::vector<T> melEnergies(static_cast<size_t>(numMelBins));
+
+        for (LongType bf = bf0; bf < bf1; ++bf) {
+            const LongType b = bf / numFrames;
+            const LongType f = bf - b * numFrames;
+            const sd::LongType frameStart = f * hopLength;
+            const T* inFrame = inputPtr + b * numSamples + frameStart;
+
+            PRAGMA_OMP_SIMD
+            for (int i = 0; i < fftSize; ++i) {
+                frame[static_cast<size_t>(i)] = inFrame[i] * window[static_cast<size_t>(i)];
+            }
+
+            const T* fPtr = frame.data();
+            for (int k = 0; k < numFreqBins; ++k) {
+                const T* cRow = cosTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+                const T* sRow = sinTable.data() + static_cast<size_t>(k) * static_cast<size_t>(fftSize);
+                T sumReal = static_cast<T>(0);
+                T sumImag = static_cast<T>(0);
+                for (int n = 0; n < fftSize; ++n) {
+                    const T fn = fPtr[n];
+                    sumReal += fn * cRow[n];
+                    sumImag += fn * sRow[n];
+                }
+                powerSpec[static_cast<size_t>(k)] = sumReal * sumReal + sumImag * sumImag;
+            }
+
+            for (int m = 0; m < numMelBins; ++m) {
+                const int ks = melKStart[static_cast<size_t>(m)];
+                const int ke = melKEnd[static_cast<size_t>(m)];
+                const T* fbRow = melFb.data() + static_cast<size_t>(m) * static_cast<size_t>(numFreqBins);
+                T sum = static_cast<T>(0);
+                for (int k = ks; k < ke; ++k) {
+                    sum += fbRow[k] * powerSpec[static_cast<size_t>(k)];
+                }
+                melEnergies[static_cast<size_t>(m)] = sd::math::sd_log<T, T>(sd::math::sd_max<T>(sum, static_cast<T>(1e-10)));
+            }
+
+            T* outBase = outputPtr + b * numMfcc * numFrames + f;
+            for (int c = 0; c < numMfcc; ++c) {
+                const double* dRow = dctCos.data() + static_cast<size_t>(c) * static_cast<size_t>(numMelBins);
+                T sum = static_cast<T>(0);
+                for (int m = 0; m < numMelBins; ++m) {
+                    sum += melEnergies[static_cast<size_t>(m)] * dRow[m];
+                }
+                outBase[static_cast<LongType>(c) * numFrames] = sum;
+            }
+        }
+    });
 }
 
 void mfcc(LaunchContext* context, NDArray* input,
@@ -362,67 +489,120 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
     auto magPtr = magnitudeSpectrogram->bufferAsT<T>();
     auto outputPtr = output->bufferAsT<T>();
 
-    // Hann window
-    std::vector<T> window(fftSize);
-    for (int i = 0; i < fftSize; i++)
-        window[i] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / fftSize)));
+    // Hann window + precomputed windowSum (invariant across iterations) + DFT/IDFT trig tables
+    std::vector<T> window(static_cast<size_t>(fftSize));
+    std::vector<T> windowSq(static_cast<size_t>(fftSize));
+    for (int i = 0; i < fftSize; i++) {
+        window[static_cast<size_t>(i)] = static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / fftSize)));
+        windowSq[static_cast<size_t>(i)] = window[static_cast<size_t>(i)] * window[static_cast<size_t>(i)];
+    }
 
+    std::vector<T> windowSum(static_cast<size_t>(numSamples), static_cast<T>(0));
+    for (sd::LongType f = 0; f < numFrames; ++f) {
+        const sd::LongType frameStart = f * hopLength;
+        for (int n = 0; n < fftSize; ++n) {
+            windowSum[static_cast<size_t>(frameStart + n)] += windowSq[static_cast<size_t>(n)];
+        }
+    }
+
+    // Precompute IDFT [fftSize, numFreqBins] and DFT [numFreqBins, fftSize] trig tables once
+    std::vector<double> invCos(static_cast<size_t>(fftSize) * static_cast<size_t>(numFreqBins));
+    std::vector<double> invSin(static_cast<size_t>(fftSize) * static_cast<size_t>(numFreqBins));
+    std::vector<double> fwdCos(static_cast<size_t>(numFreqBins) * static_cast<size_t>(fftSize));
+    std::vector<double> fwdSin(static_cast<size_t>(numFreqBins) * static_cast<size_t>(fftSize));
+    for (int n = 0; n < fftSize; ++n) {
+        for (int k = 0; k < numFreqBins; ++k) {
+            const double anglePos = static_cast<double>(static_cast<T>(2.0 * M_PI * k * n / fftSize));
+            invCos[static_cast<size_t>(n) * static_cast<size_t>(numFreqBins) + static_cast<size_t>(k)] = std::cos(anglePos);
+            invSin[static_cast<size_t>(n) * static_cast<size_t>(numFreqBins) + static_cast<size_t>(k)] = std::sin(anglePos);
+            const double angleNeg = static_cast<double>(static_cast<T>(-2.0 * M_PI * k * n / fftSize));
+            fwdCos[static_cast<size_t>(k) * static_cast<size_t>(fftSize) + static_cast<size_t>(n)] = std::cos(angleNeg);
+            fwdSin[static_cast<size_t>(k) * static_cast<size_t>(fftSize) + static_cast<size_t>(n)] = std::sin(angleNeg);
+        }
+    }
+
+    const T invFft = static_cast<T>(1) / static_cast<T>(fftSize);
     for (sd::LongType b = 0; b < batchSize; b++) {
-        // Initialize with random phase (use magnitude as initial estimate)
-        std::vector<T> phase(numFreqBins * numFrames, 0);
-        std::vector<T> signal(numSamples, 0);
-        std::vector<T> windowSum(numSamples, 0);
+        std::vector<T> phase(static_cast<size_t>(numFreqBins * numFrames), static_cast<T>(0));
+        std::vector<T> signal(static_cast<size_t>(numSamples), static_cast<T>(0));
+        std::vector<T> frameRecon(static_cast<size_t>(numFrames * fftSize));
 
         for (int iter = 0; iter < numIterations; iter++) {
-            // ISTFT: reconstruct signal from magnitude + estimated phase
-            std::fill(signal.begin(), signal.end(), static_cast<T>(0));
-            std::fill(windowSum.begin(), windowSum.end(), static_cast<T>(0));
-
-            for (sd::LongType f = 0; f < numFrames; f++) {
-                sd::LongType frameStart = f * hopLength;
-
-                // Inverse DFT for this frame
-                for (int n = 0; n < fftSize; n++) {
-                    T sum = 0;
-                    for (int k = 0; k < numFreqBins; k++) {
-                        T mag = magPtr[b * numFreqBins * numFrames + k * numFrames + f];
-                        T ph = phase[k * numFrames + f];
-                        T angle = static_cast<T>(2.0 * M_PI * k * n / fftSize);
-                        sum += mag * std::cos(angle + ph);
+            // ISTFT per frame in parallel, then deterministic overlap-add into signal
+            audioRunSpinOrParallel_(numFrames,
+                                    numFrames * static_cast<LongType>(fftSize) * static_cast<LongType>(numFreqBins),
+                                    [&](LongType f0, LongType f1) {
+                std::vector<double> re(static_cast<size_t>(numFreqBins));
+                std::vector<double> im(static_cast<size_t>(numFreqBins));
+                for (LongType f = f0; f < f1; ++f) {
+                    for (int k = 0; k < numFreqBins; ++k) {
+                        const double mag = static_cast<double>(magPtr[b * numFreqBins * numFrames + k * numFrames + f]);
+                        const double ph = static_cast<double>(phase[static_cast<size_t>(k * numFrames + f)]);
+                        re[static_cast<size_t>(k)] = mag * std::cos(ph);
+                        im[static_cast<size_t>(k)] = mag * std::sin(ph);
                     }
-                    signal[frameStart + n] += window[n] * sum / fftSize;
-                    windowSum[frameStart + n] += window[n] * window[n];
+                    T* outF = frameRecon.data() + static_cast<size_t>(f * fftSize);
+                    for (int n = 0; n < fftSize; ++n) {
+                        const double* cRow = invCos.data() + static_cast<size_t>(n * numFreqBins);
+                        const double* sRow = invSin.data() + static_cast<size_t>(n * numFreqBins);
+                        double sum = 0.0;
+                        PRAGMA_OMP_SIMD
+                        for (int k = 0; k < numFreqBins; ++k) {
+                            sum += re[static_cast<size_t>(k)] * cRow[k] - im[static_cast<size_t>(k)] * sRow[k];
+                        }
+                        outF[n] = window[static_cast<size_t>(n)] * static_cast<T>(sum) * invFft;
+                    }
+                }
+            });
+
+            std::fill(signal.begin(), signal.end(), static_cast<T>(0));
+            for (sd::LongType f = 0; f < numFrames; ++f) {
+                const sd::LongType frameStart = f * hopLength;
+                const T* srcF = frameRecon.data() + static_cast<size_t>(f * fftSize);
+                PRAGMA_OMP_SIMD
+                for (int n = 0; n < fftSize; ++n) {
+                    signal[static_cast<size_t>(frameStart + n)] += srcF[n];
                 }
             }
 
             // Normalize by window sum
             for (sd::LongType i = 0; i < numSamples; i++) {
-                if (windowSum[i] > static_cast<T>(1e-8))
-                    signal[i] /= windowSum[i];
+                if (windowSum[static_cast<size_t>(i)] > static_cast<T>(1e-8))
+                    signal[static_cast<size_t>(i)] /= windowSum[static_cast<size_t>(i)];
             }
 
-            // STFT: compute phase from current signal estimate
+            // STFT: compute phase from current signal estimate in parallel across frames
             if (iter < numIterations - 1) {
-                for (sd::LongType f = 0; f < numFrames; f++) {
-                    sd::LongType frameStart = f * hopLength;
-                    for (int k = 0; k < numFreqBins; k++) {
-                        T sumReal = 0, sumImag = 0;
-                        for (int n = 0; n < fftSize; n++) {
-                            T val = signal[frameStart + n] * window[n];
-                            T angle = static_cast<T>(-2.0 * M_PI * k * n / fftSize);
-                            sumReal += val * std::cos(angle);
-                            sumImag += val * std::sin(angle);
+                audioRunSpinOrParallel_(numFrames,
+                                        numFrames * static_cast<LongType>(numFreqBins) * static_cast<LongType>(fftSize),
+                                        [&](LongType f0, LongType f1) {
+                    std::vector<double> wFrame(static_cast<size_t>(fftSize));
+                    for (LongType f = f0; f < f1; ++f) {
+                        const sd::LongType frameStart = f * hopLength;
+                        for (int n = 0; n < fftSize; ++n) {
+                            wFrame[static_cast<size_t>(n)] =
+                                static_cast<double>(signal[static_cast<size_t>(frameStart + n)] * window[static_cast<size_t>(n)]);
                         }
-                        phase[k * numFrames + f] = std::atan2(sumImag, sumReal);
+                        for (int k = 0; k < numFreqBins; ++k) {
+                            const double* cRow = fwdCos.data() + static_cast<size_t>(k * fftSize);
+                            const double* sRow = fwdSin.data() + static_cast<size_t>(k * fftSize);
+                            double sumReal = 0.0, sumImag = 0.0;
+                            PRAGMA_OMP_SIMD
+                            for (int n = 0; n < fftSize; ++n) {
+                                const double v = wFrame[static_cast<size_t>(n)];
+                                sumReal += v * cRow[n];
+                                sumImag += v * sRow[n];
+                            }
+                            phase[static_cast<size_t>(k * numFrames + f)] =
+                                static_cast<T>(std::atan2(sumImag, sumReal));
+                        }
                     }
-                }
+                });
             }
         }
 
         // Copy to output
-        for (sd::LongType i = 0; i < numSamples; i++) {
-            outputPtr[b * numSamples + i] = signal[i];
-        }
+        std::memcpy(outputPtr + b * numSamples, signal.data(), static_cast<size_t>(numSamples) * sizeof(T));
     }
 }
 
@@ -444,32 +624,50 @@ static void spectralCentroid_(LaunchContext* context, NDArray* input,
     const auto batchSize = input->sizeAt(0);
     const auto numFreqBins = input->sizeAt(1);
     const auto numFrames = input->sizeAt(2);
+    if (batchSize <= 0 || numFrames <= 0) return;
     const T freqScale = static_cast<T>(sampleRate) / static_cast<T>(fftSize);
+    std::vector<T> freqs(static_cast<size_t>(numFreqBins));
+    for (sd::LongType k = 0; k < numFreqBins; k++) {
+        freqs[static_cast<size_t>(k)] = static_cast<T>(k) * freqScale;
+    }
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
+    constexpr sd::LongType kFrameTile = 32;
+    const sd::LongType tilesPerBatch = (numFrames + kFrameTile - 1) / kFrameTile;
+    const sd::LongType totalTiles = batchSize * tilesPerBatch;
+    const sd::LongType workOps = batchSize * numFrames * std::max<sd::LongType>(1, numFreqBins) * 2;
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                T weightedSum = 0;
-                T magnitudeSum = 0;
-
-                for (sd::LongType k = 0; k < numFreqBins; k++) {
-                    T mag = inputPtr[b * numFreqBins * numFrames + k * numFrames + f];
-                    T freq = static_cast<T>(k) * freqScale;
-                    weightedSum += freq * mag;
-                    magnitudeSum += mag;
+    audioRunSpinOrParallel_(totalTiles, workOps, [&](sd::LongType startTile, sd::LongType endTile) {
+        T weighted[kFrameTile];
+        T magSum[kFrameTile];
+        for (sd::LongType tileIdx = startTile; tileIdx < endTile; tileIdx++) {
+            const sd::LongType b = tileIdx / tilesPerBatch;
+            const sd::LongType f0 = (tileIdx % tilesPerBatch) * kFrameTile;
+            const sd::LongType len = std::min<sd::LongType>(kFrameTile, numFrames - f0);
+            for (sd::LongType t = 0; t < len; t++) {
+                weighted[t] = static_cast<T>(0);
+                magSum[t] = static_cast<T>(0);
+            }
+            const T* batchIn = inputPtr + b * numFreqBins * numFrames + f0;
+            // Unit-stride across frame tile in exact ascending-k order (0-ULP bit-identical).
+            for (sd::LongType k = 0; k < numFreqBins; k++) {
+                const T freq = freqs[static_cast<size_t>(k)];
+                const T* row = batchIn + k * numFrames;
+                for (sd::LongType t = 0; t < len; t++) {
+                    const T mag = row[t];
+                    weighted[t] += freq * mag;
+                    magSum[t] += mag;
                 }
-
+            }
+            T* outRow = outputPtr + b * numFrames + f0;
+            for (sd::LongType t = 0; t < len; t++) {
                 // the guard is compared at double: T(1e-10) is not representable in every float storage type
-                outputPtr[b * numFrames + f] = (static_cast<double>(magnitudeSum) > 1e-10)
-                    ? weightedSum / magnitudeSum : static_cast<T>(0);
+                outRow[t] = (static_cast<double>(magSum[t]) > 1e-10)
+                    ? weighted[t] / magSum[t] : static_cast<T>(0);
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    });
 }
 
 void spectralCentroid(LaunchContext* context, NDArray* input,
@@ -490,36 +688,63 @@ static void spectralRolloff_(LaunchContext* context, NDArray* input,
     const auto batchSize = input->sizeAt(0);
     const auto numFreqBins = input->sizeAt(1);
     const auto numFrames = input->sizeAt(2);
+    if (batchSize <= 0 || numFrames <= 0) return;
     const T freqScale = static_cast<T>(sampleRate) / static_cast<T>(fftSize);
     const T threshold = static_cast<T>(rolloffPercent);
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
+    constexpr sd::LongType kFrameTile = 32;
+    const sd::LongType tilesPerBatch = (numFrames + kFrameTile - 1) / kFrameTile;
+    const sd::LongType totalTiles = batchSize * tilesPerBatch;
+    const sd::LongType workOps = batchSize * numFrames * std::max<sd::LongType>(1, numFreqBins) * 2;
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                T totalEnergy = 0;
-                for (sd::LongType k = 0; k < numFreqBins; k++) {
-                    totalEnergy += inputPtr[b * numFreqBins * numFrames + k * numFrames + f];
+    audioRunSpinOrParallel_(totalTiles, workOps, [&](sd::LongType startTile, sd::LongType endTile) {
+        T totalEnergy[kFrameTile];
+        T targetEnergy[kFrameTile];
+        T cumEnergy[kFrameTile];
+        T rolloffFreq[kFrameTile];
+        uint8_t done[kFrameTile];
+        for (sd::LongType tileIdx = startTile; tileIdx < endTile; tileIdx++) {
+            const sd::LongType b = tileIdx / tilesPerBatch;
+            const sd::LongType f0 = (tileIdx % tilesPerBatch) * kFrameTile;
+            const sd::LongType len = std::min<sd::LongType>(kFrameTile, numFrames - f0);
+            for (sd::LongType t = 0; t < len; t++) {
+                totalEnergy[t] = static_cast<T>(0);
+                cumEnergy[t] = static_cast<T>(0);
+                rolloffFreq[t] = static_cast<T>(0);
+                done[t] = 0;
+            }
+            const T* batchIn = inputPtr + b * numFreqBins * numFrames + f0;
+            for (sd::LongType k = 0; k < numFreqBins; k++) {
+                const T* row = batchIn + k * numFrames;
+                for (sd::LongType t = 0; t < len; t++) {
+                    totalEnergy[t] += row[t];
                 }
-
-                T cumulativeEnergy = 0;
-                T rolloffFreq = 0;
-                for (sd::LongType k = 0; k < numFreqBins; k++) {
-                    cumulativeEnergy += inputPtr[b * numFreqBins * numFrames + k * numFrames + f];
-                    if (cumulativeEnergy >= threshold * totalEnergy) {
-                        rolloffFreq = static_cast<T>(k) * freqScale;
-                        break;
+            }
+            for (sd::LongType t = 0; t < len; t++) {
+                targetEnergy[t] = threshold * totalEnergy[t];
+            }
+            sd::LongType remaining = len;
+            for (sd::LongType k = 0; k < numFreqBins && remaining > 0; k++) {
+                const T* row = batchIn + k * numFrames;
+                const T freq = static_cast<T>(k) * freqScale;
+                for (sd::LongType t = 0; t < len; t++) {
+                    if (done[t]) continue;
+                    cumEnergy[t] += row[t];
+                    if (cumEnergy[t] >= targetEnergy[t]) {
+                        rolloffFreq[t] = freq;
+                        done[t] = 1;
+                        remaining--;
                     }
                 }
-
-                outputPtr[b * numFrames + f] = rolloffFreq;
+            }
+            T* outRow = outputPtr + b * numFrames + f0;
+            for (sd::LongType t = 0; t < len; t++) {
+                outRow[t] = rolloffFreq[t];
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    });
 }
 
 void spectralRolloff(LaunchContext* context, NDArray* input,
@@ -540,12 +765,13 @@ static void chromaFeatures_(LaunchContext* context, NDArray* input,
     const auto batchSize = input->sizeAt(0);
     const auto numFreqBins = input->sizeAt(1);
     const auto numFrames = input->sizeAt(2);
+    if (batchSize <= 0 || numFrames <= 0 || numChroma <= 0) return;
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
 
     // Precompute frequency-to-chroma mapping
-    std::vector<int> chromaMap(numFreqBins);
+    std::vector<int> chromaMap(static_cast<size_t>(numFreqBins));
     for (int k = 0; k < numFreqBins; k++) {
         double freqHz = static_cast<double>(k) * sampleRate / fftSize;
         if (freqHz > 0) {
@@ -556,31 +782,37 @@ static void chromaFeatures_(LaunchContext* context, NDArray* input,
             int chromaBin = sd::sd_cast<double, int>(
                 std::fmod(semitone + 100.0 * numChroma, static_cast<double>(numChroma)));
             if (chromaBin < 0) chromaBin += numChroma;
-            chromaMap[k] = chromaBin % numChroma;
+            chromaMap[static_cast<size_t>(k)] = chromaBin % numChroma;
         } else {
-            chromaMap[k] = 0;
+            chromaMap[static_cast<size_t>(k)] = 0;
         }
     }
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                // Zero output
-                for (int c = 0; c < numChroma; c++) {
-                    outputPtr[b * numChroma * numFrames + c * numFrames + f] = 0;
-                }
+    constexpr sd::LongType kFrameTile = 64;
+    const sd::LongType tilesPerBatch = (numFrames + kFrameTile - 1) / kFrameTile;
+    const sd::LongType totalTiles = batchSize * tilesPerBatch;
+    const sd::LongType workOps = batchSize * numFrames * std::max<sd::LongType>(1, numFreqBins);
 
-                // Accumulate magnitudes into chroma bins
-                for (sd::LongType k = 1; k < numFreqBins; k++) {
-                    T mag = inputPtr[b * numFreqBins * numFrames + k * numFrames + f];
-                    int c = chromaMap[k];
-                    outputPtr[b * numChroma * numFrames + c * numFrames + f] += mag;
+    audioRunSpinOrParallel_(totalTiles, workOps, [&](sd::LongType startTile, sd::LongType endTile) {
+        for (sd::LongType tileIdx = startTile; tileIdx < endTile; tileIdx++) {
+            const sd::LongType b = tileIdx / tilesPerBatch;
+            const sd::LongType f0 = (tileIdx % tilesPerBatch) * kFrameTile;
+            const sd::LongType len = std::min<sd::LongType>(kFrameTile, numFrames - f0);
+            T* batchOut = outputPtr + b * numChroma * numFrames + f0;
+            const T* batchIn = inputPtr + b * numFreqBins * numFrames + f0;
+            for (int c = 0; c < numChroma; c++) {
+                std::fill_n(batchOut + static_cast<sd::LongType>(c) * numFrames, len, static_cast<T>(0));
+            }
+            // Accumulate magnitudes contiguously across frame tile in exact ascending-k order (0-ULP bit-identical).
+            for (sd::LongType k = 1; k < numFreqBins; k++) {
+                const T* inRow = batchIn + k * numFrames;
+                T* outRow = batchOut + static_cast<sd::LongType>(chromaMap[static_cast<size_t>(k)]) * numFrames;
+                for (sd::LongType t = 0; t < len; t++) {
+                    outRow[t] += inRow[t];
                 }
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    });
 }
 
 void chromaFeatures(LaunchContext* context, NDArray* input,
@@ -603,30 +835,32 @@ static void zeroCrossingRate_(LaunchContext* context, NDArray* input,
     const auto batchSize = hasBatch ? input->sizeAt(0) : 1;
     const auto numSamples = hasBatch ? input->sizeAt(1) : input->sizeAt(0);
     const auto numFrames = (numSamples - frameLength) / hopLength + 1;
+    if (batchSize <= 0 || numFrames <= 0) return;
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
+    const T denom = static_cast<T>(frameLength - 1);
+    const sd::LongType totalBF = batchSize * numFrames;
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                sd::LongType frameStart = f * hopLength;
-                int crossings = 0;
-
-                for (int i = 1; i < frameLength; i++) {
-                    T curr = inputPtr[b * numSamples + frameStart + i];
-                    T prev = inputPtr[b * numSamples + frameStart + i - 1];
-                    if ((curr >= 0 && prev < 0) || (curr < 0 && prev >= 0)) {
-                        crossings++;
-                    }
+    audioRunSpinOrParallel_(totalBF, totalBF * std::max<sd::LongType>(1, frameLength),
+                            [&](sd::LongType startBF, sd::LongType endBF) {
+        for (sd::LongType idx = startBF; idx < endBF; idx++) {
+            const sd::LongType b = idx / numFrames;
+            const sd::LongType f = idx % numFrames;
+            const T* frame = inputPtr + b * numSamples + f * hopLength;
+            int crossings = 0;
+            T prev = frame[0];
+            for (int i = 1; i < frameLength; i++) {
+                const T curr = frame[i];
+                if ((curr >= static_cast<T>(0) && prev < static_cast<T>(0)) ||
+                    (curr < static_cast<T>(0) && prev >= static_cast<T>(0))) {
+                    crossings++;
                 }
-
-                outputPtr[b * numFrames + f] = static_cast<T>(crossings) / static_cast<T>(frameLength - 1);
+                prev = curr;
             }
+            outputPtr[idx] = static_cast<T>(crossings) / denom;
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    });
 }
 
 void zeroCrossingRate(LaunchContext* context, NDArray* input,
@@ -644,26 +878,26 @@ template <typename T>
 static void preEmphasis_(LaunchContext* context, NDArray* input,
                           double coefficient, NDArray* output) {
     const auto length = input->lengthOf();
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
     const T coeff = static_cast<T>(coefficient);
 
     // the last axis is the sample axis; every leading axis is batch (rank 1: one signal, rank 3 and up: flattened)
     const auto inputRank = input->rankOf();
     const auto numSamples = input->sizeAt(inputRank - 1);
     const auto batchSize = numSamples > 0 ? length / numSamples : 0;
+    if (batchSize <= 0) return;
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; b++) {
-            outputPtr[b * numSamples] = inputPtr[b * numSamples];
+    audioRunSpinOrParallel_(batchSize, length * 2, [&](sd::LongType startB, sd::LongType endB) {
+        for (sd::LongType b = startB; b < endB; b++) {
+            const T* inRow = inputPtr + b * numSamples;
+            T* outRow = outputPtr + b * numSamples;
+            outRow[0] = inRow[0];
             for (sd::LongType i = 1; i < numSamples; i++) {
-                outputPtr[b * numSamples + i] = inputPtr[b * numSamples + i] -
-                    coeff * inputPtr[b * numSamples + i - 1];
+                outRow[i] = inRow[i] - coeff * inRow[i - 1];
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1);
+    });
 }
 
 void preEmphasis(LaunchContext* context, NDArray* input,
@@ -684,40 +918,41 @@ static void audioNormalize_(LaunchContext* context, NDArray* input,
     const auto inputRank = input->rankOf();
     const auto numSamples = input->sizeAt(inputRank - 1);
     const auto batchSize = numSamples > 0 ? input->lengthOf() / numSamples : 0;
+    if (batchSize <= 0) return;
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
     const T target = static_cast<T>(targetLevel);
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; b++) {
+    audioRunSpinOrParallel_(batchSize, input->lengthOf() * 2, [&](sd::LongType startB, sd::LongType endB) {
+        for (sd::LongType b = startB; b < endB; b++) {
+            const T* inRow = inputPtr + b * numSamples;
+            T* outRow = outputPtr + b * numSamples;
             T currentLevel;
 
             if (useRms) {
                 T sumSq = 0;
                 for (sd::LongType i = 0; i < numSamples; i++) {
-                    T val = inputPtr[b * numSamples + i];
+                    const T val = inRow[i];
                     sumSq += val * val;
                 }
                 currentLevel = sd::math::sd_sqrt<T, T>(sumSq / static_cast<T>(numSamples));
             } else {
                 currentLevel = 0;
                 for (sd::LongType i = 0; i < numSamples; i++) {
-                    T absVal = std::abs(inputPtr[b * numSamples + i]);
+                    const T absVal = std::abs(inRow[i]);
                     if (absVal > currentLevel) currentLevel = absVal;
                 }
             }
 
             // the guard is compared at double: T(1e-10) is not representable in every float storage type
-            T scale = (static_cast<double>(currentLevel) > 1e-10) ? target / currentLevel : static_cast<T>(0);
+            const T scale = (static_cast<double>(currentLevel) > 1e-10) ? target / currentLevel : static_cast<T>(0);
 
             for (sd::LongType i = 0; i < numSamples; i++) {
-                outputPtr[b * numSamples + i] = inputPtr[b * numSamples + i] * scale;
+                outRow[i] = inRow[i] * scale;
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1);
+    });
 }
 
 void audioNormalize(LaunchContext* context, NDArray* input,
@@ -734,9 +969,40 @@ void audioNormalize(LaunchContext* context, NDArray* input,
 template <typename T>
 static void aWeighting_(LaunchContext* context, NDArray* frequencies,
                          NDArray* output) {
-    auto freqPtr = frequencies->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* freqPtr = frequencies->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
     const auto length = frequencies->lengthOf();
+    if (length <= 0) return;
+
+    constexpr double kC1 = 12194.0 * 12194.0;
+    constexpr double kC2 = 20.6 * 20.6;
+    constexpr double kC3 = 107.7 * 107.7;
+    constexpr double kC4 = 737.9 * 737.9;
+
+    auto evalAWeight = [](T raw) -> T {
+        const double f = static_cast<double>(raw);
+        const double f2 = f * f;
+        // A-weighting formula (IEC 61672)
+        const double num = kC1 * f2 * f2;
+        const double den = (f2 + kC2) *
+                           sd::math::sd_sqrt<double, double>((f2 + kC3) * (f2 + kC4)) *
+                           (f2 + kC1);
+        const double ra = (den > 1e-30) ? num / den : 0.0;
+        // Convert to dB, with A-weighting reference offset
+        const double aWeight = (ra > 1e-30) ? 20.0 * sd::math::sd_log10_raw(ra) + 2.0 : -100.0;
+        return static_cast<T>(aWeight);
+    };
+
+    const bool denseC = audioIsDenseC(frequencies) && audioIsDenseC(output);
+    if (denseC) {
+        audioRunSpinOrParallel_(length, length * 16, [&](sd::LongType start, sd::LongType stop) {
+            for (sd::LongType i = start; i < stop; i++) {
+                outputPtr[i] = evalAWeight(freqPtr[i]);
+            }
+        });
+        return;
+    }
+
     // Logical index -> each operand's own coordinates and strides: a frequencies view (or an
     // F-order output) is read and written where it lives, not as a dense C buffer.
     const auto xRank = frequencies->rankOf();
@@ -746,8 +1012,8 @@ static void aWeighting_(LaunchContext* context, NDArray* frequencies,
     const auto xStrides = frequencies->stridesOf();
     const auto zStrides = output->stridesOf();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
+    audioRunSpinOrParallel_(length, length * 20, [&](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; i++) {
             sd::LongType xCoords[SD_MAX_RANK] = {};
             sd::LongType zCoords[SD_MAX_RANK] = {};
             sd::LongType xOffset = 0;
@@ -756,25 +1022,9 @@ static void aWeighting_(LaunchContext* context, NDArray* frequencies,
             COORDS2INDEX(xRank, xStrides, xCoords, xOffset);
             INDEX2COORDS(i, zRank, zShape, zCoords);
             COORDS2INDEX(zRank, zStrides, zCoords, zOffset);
-
-            double f = static_cast<double>(freqPtr[xOffset]);
-            double f2 = f * f;
-
-            // A-weighting formula (IEC 61672)
-            double num = 12194.0 * 12194.0 * f2 * f2;
-            double den = (f2 + 20.6 * 20.6) *
-                         sd::math::sd_sqrt<double, double>((f2 + 107.7 * 107.7) * (f2 + 737.9 * 737.9)) *
-                         (f2 + 12194.0 * 12194.0);
-
-            double ra = (den > 1e-30) ? num / den : 0.0;
-            // Convert to dB, with A-weighting reference offset
-            double aWeight = (ra > 1e-30) ? 20.0 * sd::math::sd_log10_raw(ra) + 2.0 : -100.0;
-
-            outputPtr[zOffset] = static_cast<T>(aWeight);
+            outputPtr[zOffset] = evalAWeight(freqPtr[xOffset]);
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, length, 1);
+    });
 }
 
 void aWeighting(LaunchContext* context, NDArray* frequencies,
@@ -803,47 +1053,55 @@ static void pitchDetection_(LaunchContext* context, NDArray* input,
     const int minLag = static_cast<int>(minLagD < lagLimit ? minLagD : lagLimit);
     const int maxLag = static_cast<int>(maxLagD < lagLimit ? maxLagD : lagLimit);
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
+    if (batchSize <= 0 || numFrames <= 0) return;
+    const sd::LongType totalBF = batchSize * numFrames;
+    const int lagEnd = std::min(maxLag, frameLength - 1);
+    const sd::LongType lagCount = (lagEnd >= minLag) ? static_cast<sd::LongType>(lagEnd - minLag + 1) : 0;
+    const sd::LongType workOps = totalBF * std::max<sd::LongType>(1, lagCount * frameLength);
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                sd::LongType frameStart = f * hopLength;
+    audioRunSpinOrParallel_(totalBF, workOps, [&](sd::LongType startBF, sd::LongType endBF) {
+        std::vector<T> sq(static_cast<size_t>(std::max(0, frameLength)));
+        for (sd::LongType idx = startBF; idx < endBF; idx++) {
+            const sd::LongType b = idx / numFrames;
+            const sd::LongType f = idx % numFrames;
+            const T* frame = inputPtr + b * numSamples + f * hopLength;
+            for (int n = 0; n < frameLength; n++) {
+                sq[static_cast<size_t>(n)] = frame[n] * frame[n];
+            }
 
-                // Autocorrelation-based pitch detection
-                T maxCorr = 0;
-                int bestLag = 0;
-
-                for (int lag = minLag; lag <= maxLag && lag < frameLength; lag++) {
-                    T corr = 0;
-                    T normA = 0, normB = 0;
-                    for (int n = 0; n < frameLength - lag; n++) {
-                        T a = inputPtr[b * numSamples + frameStart + n];
-                        T b_val = inputPtr[b * numSamples + frameStart + n + lag];
-                        corr += a * b_val;
-                        normA += a * a;
-                        normB += b_val * b_val;
-                    }
-
-                    T norm = sd::math::sd_sqrt<T, T>(normA * normB);
-                    // the guard is compared at double: T(1e-10) is not representable in every float storage type
-                    T normalizedCorr = (static_cast<double>(norm) > 1e-10) ? corr / norm : static_cast<T>(0);
-
-                    if (normalizedCorr > maxCorr) {
-                        maxCorr = normalizedCorr;
-                        bestLag = lag;
-                    }
+            // Autocorrelation-based pitch detection (exact ascending-n summation in T)
+            T maxCorr = static_cast<T>(0);
+            int bestLag = 0;
+            for (int lag = minLag; lag <= lagEnd; lag++) {
+                const int len = frameLength - lag;
+                const T* frameLag = frame + lag;
+                const T* sqLag = sq.data() + lag;
+                T corr = static_cast<T>(0);
+                T normA = static_cast<T>(0);
+                T normB = static_cast<T>(0);
+                for (int n = 0; n < len; n++) {
+                    corr += frame[n] * frameLag[n];
+                    normA += sq[static_cast<size_t>(n)];
+                    normB += sqLag[n];
                 }
 
-                // Convert lag to frequency
-                outputPtr[b * numFrames + f] = (bestLag > 0 && maxCorr > static_cast<T>(0.2))
-                    ? static_cast<T>(sampleRate) / static_cast<T>(bestLag) : static_cast<T>(0);
-            }
-        }
-    };
+                const T norm = sd::math::sd_sqrt<T, T>(normA * normB);
+                // the guard is compared at double: T(1e-10) is not representable in every float storage type
+                const T normalizedCorr = (static_cast<double>(norm) > 1e-10) ? corr / norm : static_cast<T>(0);
 
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+                if (normalizedCorr > maxCorr) {
+                    maxCorr = normalizedCorr;
+                    bestLag = lag;
+                }
+            }
+
+            // Convert lag to frequency
+            outputPtr[idx] = (bestLag > 0 && maxCorr > static_cast<T>(0.2))
+                ? static_cast<T>(sampleRate) / static_cast<T>(bestLag) : static_cast<T>(0);
+        }
+    });
 }
 
 void pitchDetection(LaunchContext* context, NDArray* input,
@@ -867,50 +1125,62 @@ static void audioResample_(LaunchContext* context, NDArray* input,
     const auto batchSize = hasBatch ? input->sizeAt(0) : 1;
     const auto origSamples = hasBatch ? input->sizeAt(1) : input->sizeAt(0);
     const auto targetSamples = hasBatch ? output->sizeAt(1) : output->sizeAt(0);
+    if (batchSize <= 0 || targetSamples <= 0) return;
 
-    auto inputPtr = input->bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* inputPtr = input->bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
 
     const double ratio = static_cast<double>(origSampleRate) / static_cast<double>(targetSampleRate);
-    const int sincRadius = 8;  // Lanczos kernel half-width
+    constexpr int sincRadius = 8;  // Lanczos kernel half-width
+    constexpr int kMaxTaps = 2 * sincRadius;
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto i = start_y; i < stop_y; i++) {
-                double srcPos = i * ratio;
-                int srcCenter = static_cast<int>(srcPos);
+    // Parallelize across targetSamples so Lanczos trig weights are computed once per output
+    // sample and reused across every channel b in [0, batchSize) (0-ULP bit-identical).
+    audioRunSpinOrParallel_(targetSamples, targetSamples * batchSize * kMaxTaps * 4,
+                            [&](sd::LongType startI, sd::LongType endI) {
+        T weights[kMaxTaps];
+        for (sd::LongType i = startI; i < endI; i++) {
+            const double srcPos = static_cast<double>(i) * ratio;
+            const int srcCenter = static_cast<int>(srcPos);
+            const int jStart = std::max(0, srcCenter - sincRadius + 1);
+            const int jEnd = std::min(static_cast<int>(origSamples) - 1, srcCenter + sincRadius);
+            const int tapCount = (jEnd >= jStart) ? (jEnd - jStart + 1) : 0;
 
-                T sum = 0;
-                T weightSum = 0;
-
-                for (int j = srcCenter - sincRadius + 1; j <= srcCenter + sincRadius; j++) {
-                    if (j >= 0 && j < origSamples) {
-                        double x = srcPos - j;
-                        // Lanczos kernel: sinc(x) * sinc(x/a)
-                        double weight;
-                        if (std::abs(x) < 1e-10) {
-                            weight = 1.0;
-                        } else if (std::abs(x) < sincRadius) {
-                            double pix = M_PI * x;
-                            double pixOverA = M_PI * x / sincRadius;
-                            weight = (std::sin(pix) / pix) * (std::sin(pixOverA) / pixOverA);
-                        } else {
-                            weight = 0.0;
-                        }
-
-                        sum += inputPtr[b * origSamples + j] * static_cast<T>(weight);
-                        weightSum += static_cast<T>(weight);
-                    }
+            T weightSum = static_cast<T>(0);
+            for (int t = 0; t < tapCount; t++) {
+                const int j = jStart + t;
+                const double x = srcPos - j;
+                double weight;
+                if (std::abs(x) < 1e-10) {
+                    weight = 1.0;
+                } else if (std::abs(x) < sincRadius) {
+                    const double pix = M_PI * x;
+                    const double pixOverA = M_PI * x / sincRadius;
+                    weight = (std::sin(pix) / pix) * (std::sin(pixOverA) / pixOverA);
+                } else {
+                    weight = 0.0;
                 }
+                const T wT = static_cast<T>(weight);
+                weights[t] = wT;
+                weightSum += wT;
+            }
 
-                // the guard is compared at double: T(1e-10) is not representable in every float storage type
-                outputPtr[b * targetSamples + i] = (static_cast<double>(weightSum) > 1e-10)
-                    ? sum / weightSum : static_cast<T>(0);
+            // the guard is compared at double: T(1e-10) is not representable in every float storage type
+            const bool validWeight = (static_cast<double>(weightSum) > 1e-10);
+            for (sd::LongType b = 0; b < batchSize; b++) {
+                if (!validWeight) {
+                    outputPtr[b * targetSamples + i] = static_cast<T>(0);
+                    continue;
+                }
+                const T* srcRow = inputPtr + b * origSamples + jStart;
+                T sum = static_cast<T>(0);
+                for (int t = 0; t < tapCount; t++) {
+                    sum += srcRow[t] * weights[t];
+                }
+                outputPtr[b * targetSamples + i] = sum / weightSum;
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, targetSamples, 1);
+    });
 }
 
 void audioResample(LaunchContext* context, NDArray* input,
@@ -955,54 +1225,50 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
     melSpectrogram_<T>(context, input, sampleRate, fftSize, hopLength, numMelBins,
                        lowerEdgeHz, upperEdgeHz, 2.0, &tempMel);
 
-    auto tempPtr = tempMel.bufferAsT<T>();
-    auto outputPtr = output->bufferAsT<T>();
+    const T* tempPtr = tempMel.bufferAsT<T>();
+    T* outputPtr = output->bufferAsT<T>();
+    const sd::LongType totalElements = static_cast<sd::LongType>(numMelBins) * static_cast<sd::LongType>(targetFrames);
+    const sd::LongType framesToCopy = std::min(rawNumFrames, static_cast<sd::LongType>(targetFrames));
+    const T floorVal = static_cast<T>(1e-10);
+    const T eight = static_cast<T>(8.0);
+    const T four = static_cast<T>(4.0);
 
     // For each batch: pad/trim to targetFrames, then apply Whisper log normalization
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; b++) {
-            T* srcBatch = tempPtr + b * numMelBins * rawNumFrames;
-            T* dstBatch = outputPtr + b * numMelBins * targetFrames;
-
-            // Copy mel data to output, padding with zeros or trimming
-            sd::LongType framesToCopy = std::min(rawNumFrames, static_cast<sd::LongType>(targetFrames));
+    audioRunSpinOrParallel_(batchSize, batchSize * totalElements * 8, [&](sd::LongType startB, sd::LongType endB) {
+        for (sd::LongType b = startB; b < endB; b++) {
+            const T* srcBatch = tempPtr + b * numMelBins * rawNumFrames;
+            T* dstBatch = outputPtr + b * totalElements;
 
             for (int m = 0; m < numMelBins; m++) {
-                // Copy existing frames
-                for (sd::LongType f = 0; f < framesToCopy; f++) {
-                    dstBatch[m * targetFrames + f] = srcBatch[m * rawNumFrames + f];
+                const T* srcRow = srcBatch + static_cast<sd::LongType>(m) * rawNumFrames;
+                T* dstRow = dstBatch + static_cast<sd::LongType>(m) * targetFrames;
+                if (framesToCopy > 0) {
+                    std::memcpy(dstRow, srcRow, static_cast<size_t>(framesToCopy) * sizeof(T));
                 }
-                // Zero-pad remaining frames
-                for (sd::LongType f = framesToCopy; f < targetFrames; f++) {
-                    dstBatch[m * targetFrames + f] = static_cast<T>(0);
+                if (framesToCopy < targetFrames) {
+                    std::fill_n(dstRow + framesToCopy, targetFrames - framesToCopy, static_cast<T>(0));
                 }
             }
 
-            // Step 1: log10(max(mel, 1e-10))
-            sd::LongType totalElements = numMelBins * targetFrames;
+            // Step 1: log10(max(mel, 1e-10)) + track globalMax
             T globalMax = static_cast<T>(-1e30);
             for (sd::LongType i = 0; i < totalElements; i++) {
                 T val = dstBatch[i];
-                val = val > static_cast<T>(1e-10) ? val : static_cast<T>(1e-10);
+                val = val > floorVal ? val : floorVal;
                 val = static_cast<T>(sd::math::sd_log10_raw(static_cast<double>(val)));
                 dstBatch[i] = val;
                 if (val > globalMax) globalMax = val;
             }
 
-            // Step 2: clamp to globalMax - 8.0
-            T clampMin = globalMax - static_cast<T>(8.0);
+            // Steps 2 & 3 fused: clamp to globalMax - 8.0, then (log_spec + 4.0) / 4.0 (0-ULP bit-identical)
+            const T clampMin = globalMax - eight;
             for (sd::LongType i = 0; i < totalElements; i++) {
-                if (dstBatch[i] < clampMin) dstBatch[i] = clampMin;
-            }
-
-            // Step 3: (log_spec + 4.0) / 4.0
-            for (sd::LongType i = 0; i < totalElements; i++) {
-                dstBatch[i] = (dstBatch[i] + static_cast<T>(4.0)) / static_cast<T>(4.0);
+                T v = dstBatch[i];
+                if (v < clampMin) v = clampMin;
+                dstBatch[i] = (v + four) / four;
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1);
+    });
 }
 
 void whisperMelSpectrogram(LaunchContext* context, NDArray* input,

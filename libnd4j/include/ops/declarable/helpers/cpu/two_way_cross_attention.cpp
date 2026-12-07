@@ -23,14 +23,116 @@
 #include <graph/kernelspec/OnlineSoftmaxTemplates.h>
 #include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <helpers/MmulHelper.h>
+#include <helpers/shape.h>
 #include <math/templatemath.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
 #include <system/openmp_pragmas.h>
+
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
+#include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool twcaDenseC_(NDArray& arr) {
+    return shape::strideDescendingCAscendingF(arr.shapeInfo()) &&
+           (arr.rankOf() <= 1 || arr.ordering() == 'c');
+}
+
+template <typename Fn>
+void twcaRunSpinOrParallel_(sd::LongType workItems, sd::LongType totalElems, Fn&& fn) {
+    if (workItems <= 0) return;
+    if (workItems <= 1 || totalElems <= 2048) {
+        fn(0, workItems);
+        return;
+    }
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        sd::LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const sd::LongType base = c->total / c->workers;
+        const sd::LongType rem = c->total % c->workers;
+        const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (totalElems <= 65536) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<sd::LongType>(
+            {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalElems / 2048)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<sd::LongType>(
+            {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalElems / 8192)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_tad(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+
+template <typename T>
+static void scaleMatrixDense_(NDArray& matrix, double scale) {
+    const sd::LongType len = matrix.lengthOf();
+    T* buf = matrix.bufferAsT<T>();
+    twcaRunSpinOrParallel_(len, len, [=](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
+            buf[i] = static_cast<T>(static_cast<double>(buf[i]) * scale);
+        }
+    });
+}
+
+template <typename T>
+static void softmaxBackwardDense_(NDArray& attnWeights, NDArray& dLdAttnWeights, NDArray& dLdLogits) {
+    const sd::LongType rows = attnWeights.sizeAt(0);
+    const sd::LongType cols = attnWeights.sizeAt(1);
+    const T* wBuf = attnWeights.bufferAsT<T>();
+    const T* dwBuf = dLdAttnWeights.bufferAsT<T>();
+    T* zBuf = dLdLogits.bufferAsT<T>();
+
+    twcaRunSpinOrParallel_(rows, rows * cols, [=](sd::LongType start, sd::LongType stop) {
+        const kernelspec::ScalarSoftmaxLane<double> lane{};
+        for (sd::LongType r = start; r < stop; ++r) {
+            const T* wRow = wBuf + r * cols;
+            const T* dwRow = dwBuf + r * cols;
+            T* zRow = zBuf + r * cols;
+            double dot = 0.0;
+            for (sd::LongType c = 0; c < cols; ++c) {
+                dot += static_cast<double>(dwRow[c]) * static_cast<double>(wRow[c]);
+            }
+            for (sd::LongType c = 0; c < cols; ++c) {
+                zRow[c] = static_cast<T>(kernelspec::softmaxGradient(
+                    lane, static_cast<double>(wRow[c]), static_cast<double>(dwRow[c]), dot));
+            }
+        }
+    });
+}
+
+}  // namespace
 
 // The softmax op's row (kernelspec/RowSoftmaxTemplates.h, the CUDA helper's too) over every row of a 2D matrix, in
 // place, in AggregateType<T>.
@@ -40,29 +142,50 @@ static void applySoftmax2D_(NDArray& matrix) {
     T* m = matrix.bufferAsT<T>();
     const sd::LongType rows = matrix.sizeAt(0);
     const sd::LongType cols = matrix.sizeAt(1);
+    if (rows <= 0 || cols <= 0) return;
     const sd::LongType rowStride = shape::stride(matrix.shapeInfo())[0];
     const sd::LongType colStride = shape::stride(matrix.shapeInfo())[1];
 
-    auto softmaxRows = PRAGMA_THREADS_FOR {
-    for (auto r = start; r < stop; r++) {
+    twcaRunSpinOrParallel_(rows, rows * cols, [=](sd::LongType start, sd::LongType stop) {
         const kernelspec::ScalarRowSoftmaxLane<AccT> lane{};
-        T* row = m + r * rowStride;
-        AccT folded = lane.negativeInfinity();
-        for (sd::LongType c = 0; c < cols; c++)
-            folded = kernelspec::rowSoftmaxMaxCombine(
-                lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<AccT>(row[c * colStride])));
-        const AccT rowMax = kernelspec::rowSoftmaxMax(lane, folded);
-        AccT sum = static_cast<AccT>(0);
-        for (sd::LongType c = 0; c < cols; c++)
-            sum += kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(row[c * colStride]), rowMax);
-        sum = kernelspec::rowSoftmaxSumFloor(lane, sum);
-        // Each logit is read before it is overwritten by its own probability.
-        for (sd::LongType c = 0; c < cols; c++)
-            row[c * colStride] = static_cast<T>(kernelspec::rowSoftmaxProbability(
-                lane, kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(row[c * colStride]), rowMax), sum));
-    }
-    };
-    samediff::Threads::parallel_tad(softmaxRows, 0, rows);
+        std::vector<AccT> expBuf(static_cast<size_t>(cols));
+        AccT* exps = expBuf.data();
+        for (sd::LongType r = start; r < stop; ++r) {
+            T* row = m + r * rowStride;
+            AccT folded = lane.negativeInfinity();
+            if (colStride == 1) {
+                for (sd::LongType c = 0; c < cols; ++c)
+                    folded = kernelspec::rowSoftmaxMaxCombine(
+                        lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<AccT>(row[c])));
+                const AccT rowMax = kernelspec::rowSoftmaxMax(lane, folded);
+                AccT sum = static_cast<AccT>(0);
+                for (sd::LongType c = 0; c < cols; ++c) {
+                    const AccT e = kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(row[c]), rowMax);
+                    exps[c] = e;
+                    sum += e;
+                }
+                sum = kernelspec::rowSoftmaxSumFloor(lane, sum);
+                for (sd::LongType c = 0; c < cols; ++c) {
+                    row[c] = static_cast<T>(kernelspec::rowSoftmaxProbability(lane, exps[c], sum));
+                }
+            } else {
+                for (sd::LongType c = 0; c < cols; ++c)
+                    folded = kernelspec::rowSoftmaxMaxCombine(
+                        lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<AccT>(row[c * colStride])));
+                const AccT rowMax = kernelspec::rowSoftmaxMax(lane, folded);
+                AccT sum = static_cast<AccT>(0);
+                for (sd::LongType c = 0; c < cols; ++c) {
+                    const AccT e = kernelspec::rowSoftmaxExponential(lane, static_cast<AccT>(row[c * colStride]), rowMax);
+                    exps[c] = e;
+                    sum += e;
+                }
+                sum = kernelspec::rowSoftmaxSumFloor(lane, sum);
+                for (sd::LongType c = 0; c < cols; ++c) {
+                    row[c * colStride] = static_cast<T>(kernelspec::rowSoftmaxProbability(lane, exps[c], sum));
+                }
+            }
+        }
+    });
 }
 
 static void applySoftmax2D(NDArray& matrix) {
@@ -71,35 +194,47 @@ static void applySoftmax2D(NDArray& matrix) {
 
 // Helper: scale all elements of matrix by a scalar value
 static void scaleMatrix(NDArray& matrix, double scale) {
-    auto len = matrix.lengthOf();
-    auto scaleElements = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
+    const auto len = matrix.lengthOf();
+    if (len == 0) return;
+    if (twcaDenseC_(matrix) && DataTypeUtils::isR(matrix.dataType())) {
+        BUILD_SINGLE_SELECTOR(matrix.dataType(), scaleMatrixDense_, (matrix, scale), SD_FLOAT_TYPES);
+        return;
+    }
+    twcaRunSpinOrParallel_(len, len, [&](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
             matrix.p(i, matrix.e<double>(i) * scale);
         }
-    };
-    samediff::Threads::parallel_for(scaleElements, 0, len);
+    });
 }
 
 // Helper: compute dL/dLogits given dL/dOutput, values, and attention weights (softmax output)
 static void softmaxBackward(NDArray& attnWeights, NDArray& dLdAttnWeights, NDArray& dLdLogits) {
-    auto rows = attnWeights.sizeAt(0);
-    auto cols = attnWeights.sizeAt(1);
-
-    auto gradientRows = PRAGMA_THREADS_FOR {
-    for (auto r = start; r < stop; r++) {
-        double dot = 0.0;
-        for (sd::LongType c = 0; c < cols; c++) {
-            dot += dLdAttnWeights.e<double>(r, c) * attnWeights.e<double>(r, c);
-        }
-        const kernelspec::ScalarSoftmaxLane<double> lane{};
-        for (sd::LongType c = 0; c < cols; c++) {
-            double w = attnWeights.e<double>(r, c);
-            double dw = dLdAttnWeights.e<double>(r, c);
-            dLdLogits.p(r, c, kernelspec::softmaxGradient(lane, w, dw, dot));
-        }
+    const auto rows = attnWeights.sizeAt(0);
+    const auto cols = attnWeights.sizeAt(1);
+    if (rows <= 0 || cols <= 0) return;
+    if (attnWeights.dataType() == dLdAttnWeights.dataType() &&
+        attnWeights.dataType() == dLdLogits.dataType() &&
+        DataTypeUtils::isR(attnWeights.dataType()) &&
+        twcaDenseC_(attnWeights) && twcaDenseC_(dLdAttnWeights) && twcaDenseC_(dLdLogits)) {
+        BUILD_SINGLE_SELECTOR(attnWeights.dataType(), softmaxBackwardDense_,
+                              (attnWeights, dLdAttnWeights, dLdLogits), SD_FLOAT_TYPES);
+        return;
     }
-    };
-    samediff::Threads::parallel_tad(gradientRows, 0, rows);
+
+    twcaRunSpinOrParallel_(rows, rows * cols, [&](sd::LongType start, sd::LongType stop) {
+        const kernelspec::ScalarSoftmaxLane<double> lane{};
+        for (sd::LongType r = start; r < stop; ++r) {
+            double dot = 0.0;
+            for (sd::LongType c = 0; c < cols; ++c) {
+                dot += dLdAttnWeights.e<double>(r, c) * attnWeights.e<double>(r, c);
+            }
+            for (sd::LongType c = 0; c < cols; ++c) {
+                double w = attnWeights.e<double>(r, c);
+                double dw = dLdAttnWeights.e<double>(r, c);
+                dLdLogits.p(r, c, kernelspec::softmaxGradient(lane, w, dw, dot));
+            }
+        }
+    });
 }
 
 // Process one batch slice for forward pass:
@@ -191,13 +326,10 @@ static void twoWayCrossAttentionBpSingle(
         sd::LongType tqLen = tokenQuery->sizeAt(0);
         sd::LongType ikLen = imageKey->sizeAt(0);
         std::vector<sd::LongType> logitsShape = {tqLen, ikLen};
-        NDArray logits1('c', logitsShape, tokenQuery->dataType());
-        MmulHelper::mmul(tokenQuery, imageKT, &logits1);
+        NDArray attnWeights1('c', logitsShape, tokenQuery->dataType());
+        MmulHelper::mmul(tokenQuery, imageKT, &attnWeights1);
         delete imageKT;
-        scaleMatrix(logits1, scale);
-
-        NDArray attnWeights1(logits1.shapeInfo(), false, context, true);
-        attnWeights1.assign(&logits1);
+        scaleMatrix(attnWeights1, scale);
         applySoftmax2D(attnWeights1);
 
         // dL/dAttnWeights1 = gradTokenOut @ imageV^T
@@ -222,11 +354,8 @@ static void twoWayCrossAttentionBpSingle(
 
         // dL/dImageKey += dLdLogits1^T @ tokenQuery
         NDArray* dLdLogits1T = dLdLogits1.transpose();
-        std::vector<sd::LongType> ikShape = {imageKey->sizeAt(0), imageKey->sizeAt(1)};
-        NDArray dLdImageKeyContrib('c', ikShape, imageKey->dataType());
-        MmulHelper::mmul(dLdLogits1T, tokenQuery, &dLdImageKeyContrib);
+        MmulHelper::mmul(dLdLogits1T, tokenQuery, dLdImageKey);
         delete dLdLogits1T;
-        dLdImageKey->assign(&dLdImageKeyContrib);
     }
 
     // ---- Direction 2 backward: imageOut = softmax(imageQ @ tokenK^T * scale) @ tokenV ----
@@ -235,13 +364,10 @@ static void twoWayCrossAttentionBpSingle(
         sd::LongType iqLen = imageQuery->sizeAt(0);
         sd::LongType tkLen = tokenKey->sizeAt(0);
         std::vector<sd::LongType> logitsShape = {iqLen, tkLen};
-        NDArray logits2('c', logitsShape, imageQuery->dataType());
-        MmulHelper::mmul(imageQuery, tokenKT, &logits2);
+        NDArray attnWeights2('c', logitsShape, imageQuery->dataType());
+        MmulHelper::mmul(imageQuery, tokenKT, &attnWeights2);
         delete tokenKT;
-        scaleMatrix(logits2, scale);
-
-        NDArray attnWeights2(logits2.shapeInfo(), false, context, true);
-        attnWeights2.assign(&logits2);
+        scaleMatrix(attnWeights2, scale);
         applySoftmax2D(attnWeights2);
 
         // dL/dAttnWeights2 = gradImageOut @ tokenV^T
@@ -266,11 +392,8 @@ static void twoWayCrossAttentionBpSingle(
 
         // dL/dTokenKey += dLdLogits2^T @ imageQuery
         NDArray* dLdLogits2T = dLdLogits2.transpose();
-        std::vector<sd::LongType> tkShape = {tokenKey->sizeAt(0), tokenKey->sizeAt(1)};
-        NDArray dLdTokenKeyContrib('c', tkShape, tokenKey->dataType());
-        MmulHelper::mmul(dLdLogits2T, imageQuery, &dLdTokenKeyContrib);
+        MmulHelper::mmul(dLdLogits2T, imageQuery, dLdTokenKey);
         delete dLdLogits2T;
-        dLdTokenKey->assign(&dLdTokenKeyContrib);
     }
 }
 

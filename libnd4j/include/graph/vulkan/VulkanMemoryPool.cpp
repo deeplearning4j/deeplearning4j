@@ -58,6 +58,51 @@ thread_local LongType tl_cappedAllocationCharge = -1;
 
 namespace {
 
+struct VulkanGraphBakedPinEntry {
+  int refCount = 0;
+  int deviceId = -1;
+  bool freeRequested = false;
+  uint64_t deferredTimeline = 0;
+  uint64_t deferredGeneration = 0;
+};
+
+std::mutex g_vulkanGraphBakedPinMtx;
+std::unordered_map<void*, VulkanGraphBakedPinEntry> g_vulkanGraphBakedPins;
+
+bool isVulkanGraphBakedPinned(void* ptr) {
+  if (ptr == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_vulkanGraphBakedPinMtx);
+  auto it = g_vulkanGraphBakedPins.find(ptr);
+  return it != g_vulkanGraphBakedPins.end() && it->second.refCount > 0;
+}
+
+bool deferVulkanGraphBakedFreeIfPinned(void* ptr, uint64_t timelineValue,
+                                       uint64_t generation) {
+  if (ptr == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_vulkanGraphBakedPinMtx);
+  auto it = g_vulkanGraphBakedPins.find(ptr);
+  if (it == g_vulkanGraphBakedPins.end() || it->second.refCount <= 0) {
+    return false;
+  }
+  it->second.freeRequested = true;
+  if (timelineValue != 0) {
+    it->second.deferredTimeline = timelineValue;
+  }
+  if (generation != 0) {
+    it->second.deferredGeneration = generation;
+  }
+  DSP_DIAG(MEMORY,
+           "VULKAN_GRAPH_PIN defer-free ptr=%p dev=%d refCount=%d gen=%llu",
+           ptr, it->second.deviceId, it->second.refCount,
+           static_cast<unsigned long long>(it->second.deferredGeneration));
+  return true;
+}
+
+void clearVulkanGraphBakedPins() {
+  std::lock_guard<std::mutex> lock(g_vulkanGraphBakedPinMtx);
+  g_vulkanGraphBakedPins.clear();
+}
+
 // The charge of the allocate() call in progress on this thread, held across
 // every placement attempt of that call.
 thread_local LongType tl_activeCappedCharge = -1;
@@ -277,6 +322,7 @@ void VulkanMemoryPool::shutdown() {
     }
 
     std::lock_guard<std::mutex> devicesLock(devicesMtx_);
+    clearVulkanGraphBakedPins();
     for (void* ptr : livePointers) {
       doReclaim(ptr, false);
     }
@@ -375,6 +421,7 @@ void VulkanMemoryPool::releaseExactRange(uintptr_t key, VkDeviceSize reservedByt
 
 uint64_t VulkanMemoryPool::suspendRelease() {
   std::lock_guard<std::mutex> devicesLock(devicesMtx_);
+  clearVulkanGraphBakedPins();
 
   // 1. Frees already ordered by their owners: the caller drained every queue,
   //    so every retire-list stamp has passed.
@@ -1350,6 +1397,35 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
     }
   }
 
+  // ─── Per-device cap (MemoryCounter device limit) ────────────────────────
+  // Checked BEFORE the soft per-process budget (matching CudaMemoryPool): the
+  // configured per-device cap is a hard cap against the bytes the caller will
+  // charge to MemoryCounter. A request that would push this device's charged
+  // buffers past it goes through the failover policy (other devices, then host
+  // memory); when nothing can take it the request fails as out of memory instead
+  // of falling through to local device memory.
+  const LongType cappedCharge = tl_activeCappedCharge;
+  if (cappedCharge > 0 &&
+      !sd::memory::MemoryCounter::getInstance().validateDevice(deviceId, cappedCharge)) {
+    auto& counter = sd::memory::MemoryCounter::getInstance();
+    const long long capBytes = static_cast<long long>(counter.deviceLimit(deviceId));
+    const long long chargedBytes = static_cast<long long>(counter.allocatedDevice(deviceId));
+    DSP_DIAG(MEMORY, "DEVICE_CAP_EXCEEDED: dev=%d charged=%lld + charge=%lld > cap=%lld — failover",
+             deviceId, chargedBytes, static_cast<long long>(cappedCharge), capBytes);
+    tl_lastAllocationError =
+        "VulkanMemoryPool::allocate: DEVICE_CAP_EXCEEDED device=" + std::to_string(deviceId) +
+        " charged=" + std::to_string(chargedBytes) + " requested=" +
+        std::to_string(static_cast<long long>(cappedCharge)) + " cap=" +
+        std::to_string(capBytes);
+    void* routed = allocateFailover(deviceId, bytes, alignment,
+                                    /*skipSameDeviceRetry=*/true);
+    if (routed == nullptr) {
+      if (!routedReport.empty()) tl_lastAllocationError = routedReport + "; " + tl_lastAllocationError;
+      tl_lastAllocationOutOfMemory = true;
+    }
+    return routed;
+  }
+
   // ─── Per-process device budget (Environment::maxDeviceMemory) ───────────
   // CudaMemoryPool's contract: when a bound is set (>0) and serving the
   // request locally would push this device's pool-used bytes past it, route
@@ -1383,34 +1459,6 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
       DSP_DIAG(MEMORY, "DEVICE_BUDGET_EXCEEDED: failover found no home — attempting local (device %d)",
                deviceId);
     }
-  }
-
-  // ─── Per-device cap (MemoryCounter device limit) ────────────────────────
-  // The configured cap is checked BEFORE allocating, against the bytes the caller
-  // will charge to MemoryCounter (allocations that are never charged are not
-  // capped). A request that would push this device's charged buffers past it goes
-  // through the failover policy (other devices, then host memory); when nothing
-  // can take it the request fails as out of memory instead of allocating past the cap.
-  const LongType cappedCharge = tl_activeCappedCharge;
-  if (cappedCharge > 0 &&
-      !sd::memory::MemoryCounter::getInstance().validateDevice(deviceId, cappedCharge)) {
-    auto& counter = sd::memory::MemoryCounter::getInstance();
-    const long long capBytes = static_cast<long long>(counter.deviceLimit(deviceId));
-    const long long chargedBytes = static_cast<long long>(counter.allocatedDevice(deviceId));
-    DSP_DIAG(MEMORY, "DEVICE_CAP_EXCEEDED: dev=%d charged=%lld + charge=%lld > cap=%lld — failover",
-             deviceId, chargedBytes, static_cast<long long>(cappedCharge), capBytes);
-    tl_lastAllocationError =
-        "VulkanMemoryPool::allocate: DEVICE_CAP_EXCEEDED device=" + std::to_string(deviceId) +
-        " charged=" + std::to_string(chargedBytes) + " requested=" +
-        std::to_string(static_cast<long long>(cappedCharge)) + " cap=" +
-        std::to_string(capBytes);
-    void* routed = allocateFailover(deviceId, bytes, alignment,
-                                    /*skipSameDeviceRetry=*/true);
-    if (routed == nullptr) {
-      if (!routedReport.empty()) tl_lastAllocationError = routedReport + "; " + tl_lastAllocationError;
-      tl_lastAllocationOutOfMemory = true;
-    }
-    return routed;
   }
 
   bool outOfMemory = false;
@@ -1971,8 +2019,17 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
       sd::memory::collectFailoverCandidates(
           deviceCount, deviceCount, deviceId, size,
           [this](int d) { return isDeviceExcludedFromFailover(d); },
-          [this](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
+          [this, size](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
             isPeer = false;
+            // Honor a configured per-device MemoryCounter cap on failover candidates
+            // (matching CudaMemoryPool). Uncapped devices (deviceLimit(d) == 0) pass.
+            const LongType charge = tl_activeCappedCharge > 0 ? tl_activeCappedCharge
+                                                               : static_cast<LongType>(size);
+            auto& counter = sd::memory::MemoryCounter::getInstance();
+            if (counter.deviceLimit(d) > 0 && !counter.validateDevice(d, charge)) {
+              sd::memory::logFailoverCandidateSkip(d, "device-cap");
+              return false;
+            }
             // Trim before measuring: cached unused blocks count as used.
             trim(d);
             uint64_t freeBytes = 0;
@@ -2172,6 +2229,10 @@ bool VulkanMemoryPool::free(void* ptr, uint64_t timelineValue) {
   }
   if (!found) return false;
 
+  if (deferVulkanGraphBakedFreeIfPinned(ptr, timelineValue, rec.generation)) {
+    return true;
+  }
+
   // No caller-supplied epoch: retire against actual queue completion, like
   // cudaFreeAsync. A host-signalled bookkeeping epoch is not proof that a
   // shader has stopped using this allocation.
@@ -2218,6 +2279,7 @@ void VulkanMemoryPool::sweep(int deviceId, uint64_t completedTimeline) {
 
 void VulkanMemoryPool::freeImmediate(void* ptr) {
   if (!ptr) return;
+  if (deferVulkanGraphBakedFreeIfPinned(ptr, 0, 0)) return;
   // Hold devicesMtx_ for the duration: doReclaim() requires it,
   // and retire-list removal also needs it.
   std::lock_guard<std::mutex> dlk(devicesMtx_);
@@ -2239,6 +2301,7 @@ bool VulkanMemoryPool::freeImmediateIfGeneration(void* ptr, uint64_t generation)
     freeImmediate(ptr);
     return true;
   }
+  if (deferVulkanGraphBakedFreeIfPinned(ptr, 0, generation)) return true;
   std::lock_guard<std::mutex> dlk(devicesMtx_);
   if (!doReclaim(ptr, true, generation)) return false;
   // Drop a retire entry queued for this same identity, never another one's.
@@ -2257,6 +2320,7 @@ bool VulkanMemoryPool::freeImmediateIfGeneration(void* ptr, uint64_t generation)
 
 bool VulkanMemoryPool::recycleSpanInQueueOrder(void* ptr, uint64_t generation) {
   if (ptr == nullptr || generation == 0) return false;
+  if (isVulkanGraphBakedPinned(ptr)) return false;
   // Same lock order as doReclaim(): devicesMtx_ serializes block free lists
   // (allocation holds it too), registryMtx_ the record.
   std::lock_guard<std::mutex> dlk(devicesMtx_);
@@ -3118,6 +3182,76 @@ int VulkanMemoryPool::getRetireListPendingCount(int deviceId) const {
   const DeviceState& state = *deviceStates_[static_cast<size_t>(deviceId)];
   std::lock_guard<std::mutex> slk(state.mtx);
   return static_cast<int>(state.retireList.size());
+}
+
+void vulkanPinGraphBakedAddress(void* ptr, int deviceId) {
+  if (ptr == nullptr) return;
+  void* key = ptr;
+  VulkanAllocRecord rec;
+  VkDeviceSize byteOffset = 0;
+  if (VulkanMemoryPool::getInstance().resolveRecord(ptr, rec, byteOffset) &&
+      byteOffset != 0) {
+    key = static_cast<uint8_t*>(ptr) - byteOffset;
+  }
+  std::lock_guard<std::mutex> lock(g_vulkanGraphBakedPinMtx);
+  auto& entry = g_vulkanGraphBakedPins[key];
+  entry.refCount++;
+  entry.deviceId = deviceId;
+  DSP_DIAG(MEMORY, "VULKAN_GRAPH_PIN pin ptr=%p key=%p dev=%d refCount=%d",
+           ptr, key, deviceId, entry.refCount);
+}
+
+void vulkanUnpinGraphBakedAddress(void* ptr) {
+  if (ptr == nullptr) return;
+  void* resolvedKey = ptr;
+  VulkanAllocRecord rec;
+  VkDeviceSize byteOffset = 0;
+  if (VulkanMemoryPool::getInstance().resolveRecord(ptr, rec, byteOffset) &&
+      byteOffset != 0) {
+    resolvedKey = static_cast<uint8_t*>(ptr) - byteOffset;
+  }
+  void* key = ptr;
+  bool shouldFree = false;
+  uint64_t deferredTimeline = 0;
+  uint64_t deferredGeneration = 0;
+  int deviceId = -1;
+  int remainingRefCount = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_vulkanGraphBakedPinMtx);
+    auto it = g_vulkanGraphBakedPins.find(key);
+    if (it == g_vulkanGraphBakedPins.end() && resolvedKey != key) {
+      key = resolvedKey;
+      it = g_vulkanGraphBakedPins.find(key);
+    }
+    if (it == g_vulkanGraphBakedPins.end()) {
+      return;
+    }
+    deviceId = it->second.deviceId;
+    remainingRefCount = it->second.refCount - 1;
+    if (remainingRefCount <= 0) {
+      shouldFree = it->second.freeRequested;
+      deferredTimeline = it->second.deferredTimeline;
+      deferredGeneration = it->second.deferredGeneration;
+      g_vulkanGraphBakedPins.erase(it);
+    } else {
+      it->second.refCount = remainingRefCount;
+    }
+  }
+  DSP_DIAG(MEMORY,
+           "VULKAN_GRAPH_PIN unpin ptr=%p key=%p dev=%d remainingRefCount=%d release=%d",
+           ptr, key, deviceId, remainingRefCount, shouldFree ? 1 : 0);
+  if (shouldFree) {
+    auto& pool = VulkanMemoryPool::getInstance();
+    // Stream-ordered retirement (zero host waits); fall back to immediate
+    // reclaim only if no stream is available (e.g., late teardown).
+    if (!pool.free(key, deferredTimeline)) {
+      if (deferredGeneration != 0) {
+        pool.freeImmediateIfGeneration(key, deferredGeneration);
+      } else {
+        pool.freeImmediate(key);
+      }
+    }
+  }
 }
 
 }  // namespace graph

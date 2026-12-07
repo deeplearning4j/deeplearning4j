@@ -21,6 +21,7 @@
 #include <execution/LaunchContext.h>
 #include <execution/OpIdentityKey.h>
 #include <graph/WrittenInputOverlap.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
 #include <graph/kernelspec/RoutingIdentityKeys.h>
 #include <ops/declarable/DeclarableOp.h>
 #include <ops/declarable/HelperAdmissionScope.h>
@@ -492,6 +493,59 @@ std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp*
     return {false, Status::BAD_INPUT};
   }
 
+  auto& registrator = OpRegistrator::getInstance();
+  LongType hash = op->getOpHash();
+
+#if !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+  // Fast native dispatch for unforced, unrouted CPU FP32 plain M=1 decode matmul:
+  // matmul has no written inputs (writtenInputOverlapRefusal is a no-op) and OneDnnMatmulPrimitive
+  // delegates FP32 plain M=1 straight to MmulHelper::matmul's 0-ULP AVX2+FMA short-spin pool.
+  if (!KernelSelectionEnvironment::hasForcedEngine() &&
+      !KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) &&
+      context.engine() == samediff::ENGINE_ANY &&
+      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::EAGER_HELPER) &&
+      !sd::kernelspec::anyEpilogueOffered() && context.isFastPath()) {
+    static const LongType kMatmulOpHash = [&]() -> LongType {
+      auto* m = registrator.getOperation("matmul");
+      return m != nullptr ? m->getOpHash() : 0;
+    }();
+    if (kMatmulOpHash != 0 && hash == kMatmulOpHash) {
+      const auto& fIn = context.fastpath_in();
+      const auto& fOut = context.fastpath_out();
+      if (fIn.size() == 2 && fOut.size() == 1 && fIn[0] != nullptr && fIn[1] != nullptr && fOut[0] != nullptr) {
+        const auto* iArgs = context.getIArguments();
+        const auto* tArgs = context.getTArguments();
+        const auto* dArgs = context.getDArguments();
+        const bool defaultI = (iArgs == nullptr || iArgs->empty()) ||
+                              ((iArgs->size() <= 0 || (*iArgs)[0] == 0) &&
+                               (iArgs->size() <= 2 || (*iArgs)[2] == 0) &&
+                               (iArgs->size() <= 3 || (*iArgs)[3] == 0));
+        const bool defaultT = (tArgs == nullptr || tArgs->empty()) ||
+                              ((tArgs->size() <= 0 || (*tArgs)[0] == 1.0) &&
+                               (tArgs->size() <= 1 || (*tArgs)[1] == 0.0));
+        if (defaultI && defaultT && (dArgs == nullptr || dArgs->empty())) {
+          NDArray* x = fIn[0];
+          NDArray* y = fIn[1];
+          NDArray* z = fOut[0];
+          if (x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 &&
+              z->dataType() == DataType::FLOAT32 && x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
+            const int xRank = x->rankOf();
+            const int yRank = y->rankOf();
+            const int zRank = z->rankOf();
+            const bool m1Rank3 = (xRank == 3 && yRank == 2 && zRank == 3 &&
+                                  x->sizeAt(0) == 1 && x->sizeAt(1) == 1 && z->sizeAt(0) == 1 && z->sizeAt(1) == 1);
+            const bool m1Rank2 = (xRank == 2 && yRank == 2 && zRank == 2 &&
+                                  x->sizeAt(0) == 1 && z->sizeAt(0) == 1);
+            if (m1Rank3 || m1Rank2) {
+              return {false, Status::OK};
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
+
   // ADR-0141: a written input that shares bytes with an output (or another written input) without being the same view
   // is refused by every helper before any device work (graph/WrittenInputOverlap.h); native decides the call
   // (gated_delta_rule's native helper THROWs its own "partially overlaps" error). A forced helper or a disabled native
@@ -511,9 +565,6 @@ std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp*
       return {false, Status::OK};
     }
   }
-
-  auto& registrator = OpRegistrator::getInstance();
-  LongType hash = op->getOpHash();
 
   // Debug: Log helper dispatch attempts
   sd_debug("KernelDispatch: op=%s hash=%lld\n", op->getOpName()->c_str(), hash);

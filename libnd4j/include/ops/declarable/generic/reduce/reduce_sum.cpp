@@ -28,7 +28,6 @@
 namespace sd {
 namespace ops {
 
-
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(reduce_sum, -1, 1, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);

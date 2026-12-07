@@ -23,10 +23,61 @@
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/max_fold_seed.h>
 #include <ops/declarable/helpers/max_pooling.h>
+#include <system/Environment.h>
+#include <algorithm>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+inline void maxPoolArgmaxRunSpinOrParallel_(LongType totalRows, LongType totalOps, Fn&& fn) {
+  if (totalRows <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (totalRows <= 1 || physMax <= 1 || totalOps < 16384) {
+    fn(0, totalRows);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalOps < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+}  // namespace
 
 template <typename T, typename Y>
 static void maxPoolingFunctor_(sd::graph::Context& block, NDArray* input, NDArray* values,
@@ -37,8 +88,8 @@ static void maxPoolingFunctor_(sd::graph::Context& block, NDArray* input, NDArra
   LongType sY = params[2];
   LongType sX = params[3];
 
-  sd::LongType  pY = params[4];
-  sd::LongType  pX = params[5];
+  sd::LongType pY = params[4];
+  sd::LongType pX = params[5];
 
   LongType dY = params[6];
   LongType dX = params[7];
@@ -60,8 +111,6 @@ static void maxPoolingFunctor_(sd::graph::Context& block, NDArray* input, NDArra
                                     params[7]);
 
   if (nullptr == indices) {
-    // 0,1 - kernel Height/Width; 2,3 - stride Height/Width; 4,5 - pad Height/Width; 6,7 - dilation Height/Width; 8 -
-    // poolingMode; 9 - divisor;
     ConvolutionUtils::pooling2d(block, *input, *values, kY, kX, sY, sX, pY, pX, dY, dX, PoolingType::MAX_POOL, 1);
     return;
   }
@@ -84,60 +133,60 @@ static void maxPoolingFunctor_(sd::graph::Context& block, NDArray* input, NDArra
 
   const LongType kYEff = kY + (kY - 1) * (dY - 1);
   const LongType kXEff = kX + (kX - 1) * (dX - 1);
-
-  // NHWC-logical flat size of one example, per the TensorFlow MaxPoolWithArgmax index contract: H*W*C regardless of
-  // this op's own NCHW/NHWC storage layout (the generic op permutes to this NCHW view before calling in).
   const LongType perImageSize = inY * inX * inD;
 
-  auto func = PRAGMA_THREADS_FOR_2D {
-    for (auto b = start_x; b < stop_x; b += inc_x) {
-      for (auto c = start_y; c < stop_y; c += inc_y) {
-        const T* pIn = in + b * iStride0 + c * iStride1;
+  const LongType coY = inD * oY;
+  const LongType totalRows = bSize * coY;
+  if (totalRows <= 0 || oX <= 0) return;
+  const LongType totalOps = totalRows * oX * std::max<LongType>(1, kY * kX);
 
-        for (LongType oh = 0; oh < oY; oh++) {
-          for (LongType ow = 0; ow < oX; ow++) {
-            LongType hstart = oh * sY - pY;
-            LongType wstart = ow * sX - pX;
-            LongType hend = hstart + kYEff;
-            LongType wend = wstart + kXEff;
+  maxPoolArgmaxRunSpinOrParallel_(totalRows, totalOps, [=](LongType start, LongType stop) {
+    for (LongType row = start; row < stop; ++row) {
+      const LongType b = row / coY;
+      const LongType rem = row % coY;
+      const LongType c = rem / oY;
+      const LongType oh = rem % oY;
 
-            if (hstart < 0) hstart += dY * ((-hstart + dY - 1) / dY);
-            if (wstart < 0) wstart += dX * ((-wstart + dX - 1) / dX);
-            if (hend > inY) hend -= dY * ((hend - inY + dY - 1) / dY);
-            if (wend > inX) wend -= dX * ((wend - inX + dX - 1) / dX);
+      const T* pIn = in + b * iStride0 + c * iStride1;
+      T* pOut = out + b * vStride0 + c * vStride1 + oh * vStride2;
+      Y* pIdx = idx + b * xStride0 + c * xStride1 + oh * xStride2;
+      const LongType batchIdxBase = includeBatchInIndex ? (b * perImageSize + c) : c;
 
-            // ADR 0181 rule 5 / ADR 0182 (WindowMaxFold): ascending (kh, kw) taps, the first in-range tap seeds the
-            // fold, the first NaN wins with its own bits, a tie keeps the first tap. A window with no in-range tap
-            // pools to +0 (rule 1); its index stays at the clamped window start.
-            WindowMaxFold<T> fold;
-            LongType maxH = hstart;
-            LongType maxW = wstart;
-            LongType tap = 0;
-            for (LongType kh = hstart; kh < hend; kh += dY) {
-              for (LongType kw = wstart; kw < wend; kw += dX) {
-                const LongType prior = fold.index;
-                fold.offer(pIn[kh * iStride2 + kw * iStride3], tap);
-                if (fold.index != prior) {
-                  maxH = kh;
-                  maxW = kw;
-                }
-                tap++;
-              }
+      LongType hstart = oh * sY - pY;
+      LongType hend = hstart + kYEff;
+      if (hstart < 0) hstart += dY * ((-hstart + dY - 1) / dY);
+      if (hend > inY) hend -= dY * ((hend - inY + dY - 1) / dY);
+
+      for (LongType ow = 0; ow < oX; ++ow) {
+        LongType wstart = ow * sX - pX;
+        LongType wend = wstart + kXEff;
+        if (wstart < 0) wstart += dX * ((-wstart + dX - 1) / dX);
+        if (wend > inX) wend -= dX * ((wend - inX + dX - 1) / dX);
+
+        WindowMaxFold<T> fold;
+        LongType maxH = hstart;
+        LongType maxW = wstart;
+        LongType tap = 0;
+        for (LongType kh = hstart; kh < hend; kh += dY) {
+          const T* pInRow = pIn + kh * iStride2;
+          for (LongType kw = wstart; kw < wend; kw += dX) {
+            const LongType prior = fold.index;
+            fold.offer(pInRow[kw * iStride3], tap);
+            if (fold.index != prior) {
+              maxH = kh;
+              maxW = kw;
             }
-            const T maxVal = fold.empty() ? static_cast<T>(0) : fold.value;
-
-            LongType flatIndex = (maxH * inX + maxW) * inD + c;
-            if (includeBatchInIndex) flatIndex += b * perImageSize;
-
-            out[b * vStride0 + c * vStride1 + oh * vStride2 + ow * vStride3] = maxVal;
-            idx[b * xStride0 + c * xStride1 + oh * xStride2 + ow * xStride3] = static_cast<Y>(flatIndex);
+            ++tap;
           }
         }
+        const T maxVal = fold.empty() ? static_cast<T>(0) : fold.value;
+        const LongType flatIndex = (maxH * inX + maxW) * inD + batchIdxBase;
+
+        pOut[ow * vStride3] = maxVal;
+        pIdx[ow * xStride3] = static_cast<Y>(flatIndex);
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bSize, 1, 0, inD, 1);
+  });
 }
 
 void maxPoolingFunctor(sd::LaunchContext* context, sd::graph::Context& block, NDArray* input, NDArray* values,

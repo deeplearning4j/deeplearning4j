@@ -23,12 +23,64 @@
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/dynamic.h>
 #include <ops/declarable/helpers/fp8_storage_views.h>
+#include <system/Environment.h>
 
 #include <algorithm>
+#include <cstring>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runDynamicRange_(LongType n, LongType itemElems, Fn&& fn) {
+  if (n <= 0) return;
+  if (n == 1 || n * itemElems <= 8192) {
+    fn(0, n);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const LongType minChunk = std::max<LongType>(1, 8192 / std::max<LongType>(1, itemElems));
+  const LongType byChunk = std::max<LongType>(1, (n + minChunk - 1) / minChunk);
+  const int workers = static_cast<int>(std::min<LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, n);
+    return;
+  }
+  struct Ctx {
+    LongType n;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{n, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const LongType s = (static_cast<LongType>(tid) * c->n) / c->workers;
+    const LongType e = (static_cast<LongType>(tid + 1) * c->n) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // An index array selects, for every one of its elements, a slice of the data: the data has the shape of the indices
@@ -47,6 +99,28 @@ static void partitionPositions(NDArray* indices, LongType numPartitions, std::ve
   partitions.assign(length, -1);
   positions.assign(length, -1);
   std::vector<LongType> counters(numPartitions, 0);
+  if (shape::isDenseRowMajor(indices->shapeInfo())) {
+    if (indices->dataType() == DataType::INT32) {
+      const auto* idx = indices->bufferAsT<int32_t>();
+      for (LongType e = 0; e < length; ++e) {
+        const LongType partition = static_cast<LongType>(idx[e]);
+        if (partition < 0 || partition >= numPartitions) continue;
+        partitions[e] = partition;
+        positions[e] = counters[partition]++;
+      }
+      return;
+    }
+    if (indices->dataType() == DataType::INT64) {
+      const auto* idx = indices->bufferAsT<LongType>();
+      for (LongType e = 0; e < length; ++e) {
+        const LongType partition = idx[e];
+        if (partition < 0 || partition >= numPartitions) continue;
+        partitions[e] = partition;
+        positions[e] = counters[partition]++;
+      }
+      return;
+    }
+  }
   for (LongType e = 0; e < length; e++) {
     const LongType partition = indices->e<LongType>(e);
     if (partition < 0 || partition >= numPartitions) continue;
@@ -72,31 +146,56 @@ static void _dynamicPartitionFunctor(NDArray* input, NDArray* indices, std::vect
   // A null output is a partition this pass does not write (dynamicPartitionFunctor moves one output dtype per pass);
   // its slices still count in every position.
   std::vector<NDArray*> written;
-  for (NDArray* output : outputList)
-    if (output != nullptr) written.push_back(output);
+  bool allDenseC = shape::isDenseRowMajor(input->shapeInfo());
+  for (NDArray* output : outputList) {
+    if (output != nullptr) {
+      written.push_back(output);
+      if (output->lengthOf() > 0 && !shape::isDenseRowMajor(output->shapeInfo())) allDenseC = false;
+    }
+  }
   NDArray::preparePrimaryUse(written, {indices, input});
 
   const T* x = input->bufferAsT<T>();
+  std::vector<T*> z(numPartitions, nullptr);
+  for (LongType p = 0; p < numPartitions; p++) {
+    NDArray* output = outputList[p];
+    if (output != nullptr && output->lengthOf() > 0) z[p] = output->bufferAsT<T>();
+  }
+
+  if (allDenseC) {
+    const size_t sliceBytes = static_cast<size_t>(sliceLength) * sizeof(T);
+    const LongType* partPtr = partitions.data();
+    const LongType* posPtr = positions.data();
+    T* const* zPtr = z.data();
+    runDynamicRange_(length, sliceLength, [&](LongType e0, LongType e1) {
+      for (LongType e = e0; e < e1; ++e) {
+        const LongType partition = partPtr[e];
+        if (partition < 0 || zPtr[partition] == nullptr) continue;
+        std::memcpy(zPtr[partition] + posPtr[e] * sliceLength, x + e * sliceLength, sliceBytes);
+      }
+    });
+    NDArray::registerPrimaryUse(written, {indices, input});
+    return;
+  }
+
   const LongType xRank = input->rankOf();
   const LongType* xShape = input->shapeOf();
   const LongType* xStrides = input->stridesOf();
 
-  std::vector<T*> z(numPartitions, nullptr);
   std::vector<LongType> zRanks(numPartitions, 0);
   std::vector<const LongType*> zShapes(numPartitions, nullptr);
   std::vector<const LongType*> zStrides(numPartitions, nullptr);
   for (LongType p = 0; p < numPartitions; p++) {
     NDArray* output = outputList[p];
     if (output == nullptr) continue;
-    z[p] = output->lengthOf() > 0 ? output->bufferAsT<T>() : nullptr;
     zRanks[p] = output->rankOf();
     zShapes[p] = output->shapeOf();
     zStrides[p] = output->stridesOf();
   }
 
-  auto func = PRAGMA_THREADS_FOR {
+  runDynamicRange_(total, 1, [&](LongType start, LongType stop) {
     LongType coords[SD_MAX_RANK] = {};
-    for (auto t = start; t < stop; t++) {
+    for (LongType t = start; t < stop; t++) {
       const LongType e = t / sliceLength;
       const LongType partition = partitions[e];
       if (partition < 0 || z[partition] == nullptr) continue;
@@ -114,8 +213,7 @@ static void _dynamicPartitionFunctor(NDArray* input, NDArray* indices, std::vect
 
       z[partition][zOffset] = x[xOffset];
     }
-  };
-  samediff::Threads::parallel_for(func, 0, total);
+  });
 
   NDArray::registerPrimaryUse(written, {indices, input});
 }
@@ -165,23 +263,48 @@ static Status _dynamicStitchFunctor(std::vector<NDArray*> const& inputs, std::ve
   NDArray::preparePrimaryUse({output}, readArrays);
 
   std::vector<const T*> x(numOfData);
+  bool allDenseC = shape::isDenseRowMajor(output->shapeInfo());
+  for (LongType e = 0; e < numOfData; e++) {
+    x[e] = inputs[e]->lengthOf() > 0 ? inputs[e]->bufferAsT<T>() : nullptr;
+    if (inputs[e]->lengthOf() > 0 && !shape::isDenseRowMajor(inputs[e]->shapeInfo())) allDenseC = false;
+  }
+  T* z = output->bufferAsT<T>();
+
+  if (allDenseC) {
+    const size_t sliceBytes = static_cast<size_t>(sliceLength) * sizeof(T);
+    const LongType* winInPtr = winnerInput.data();
+    const LongType* winSlPtr = winnerSlice.data();
+    const T* const* xPtr = x.data();
+    runDynamicRange_(numRows, sliceLength, [&](LongType r0, LongType r1) {
+      for (LongType row = r0; row < r1; ++row) {
+        const LongType e = winInPtr[row];
+        T* dst = z + row * sliceLength;
+        if (e < 0) {
+          std::fill_n(dst, sliceLength, static_cast<T>(0));
+        } else {
+          std::memcpy(dst, xPtr[e] + winSlPtr[row] * sliceLength, sliceBytes);
+        }
+      }
+    });
+    NDArray::registerPrimaryUse({output}, readArrays);
+    return Status::OK;
+  }
+
   std::vector<LongType> xRanks(numOfData);
   std::vector<const LongType*> xShapes(numOfData);
   std::vector<const LongType*> xStrides(numOfData);
   for (LongType e = 0; e < numOfData; e++) {
-    x[e] = inputs[e]->lengthOf() > 0 ? inputs[e]->bufferAsT<T>() : nullptr;
     xRanks[e] = inputs[e]->rankOf();
     xShapes[e] = inputs[e]->shapeOf();
     xStrides[e] = inputs[e]->stridesOf();
   }
-  T* z = output->bufferAsT<T>();
   const LongType zRank = output->rankOf();
   const LongType* zShape = output->shapeOf();
   const LongType* zStrides = output->stridesOf();
 
-  auto func = PRAGMA_THREADS_FOR {
+  runDynamicRange_(output->lengthOf(), 1, [&](LongType start, LongType stop) {
     LongType coords[SD_MAX_RANK] = {};
-    for (auto t = start; t < stop; t++) {
+    for (LongType t = start; t < stop; t++) {
       const LongType row = t / sliceLength;
       const LongType e = winnerInput[row];
 
@@ -201,8 +324,7 @@ static Status _dynamicStitchFunctor(std::vector<NDArray*> const& inputs, std::ve
 
       z[zOffset] = x[e][xOffset];
     }
-  };
-  samediff::Threads::parallel_for(func, 0, output->lengthOf());
+  });
 
   NDArray::registerPrimaryUse({output}, readArrays);
   return Status::OK;
@@ -233,25 +355,51 @@ static void _dynamicPartitionFunctorBP(NDArray* input, NDArray* indices,
   NDArray::preparePrimaryUse(outputList, readArrays);
 
   T* gi = gradInput->bufferAsT<T>();
+  std::vector<const T*> go(numPartitions);
+  bool allDenseC = shape::isDenseRowMajor(gradInput->shapeInfo());
+  for (LongType p = 0; p < numPartitions; p++) {
+    NDArray* gradient = inputGradientList[p];
+    go[p] = gradient->lengthOf() > 0 ? gradient->bufferAsT<T>() : nullptr;
+    if (gradient->lengthOf() > 0 && !shape::isDenseRowMajor(gradient->shapeInfo())) allDenseC = false;
+  }
+
+  if (allDenseC) {
+    const size_t sliceBytes = static_cast<size_t>(sliceLength) * sizeof(T);
+    const LongType* partPtr = partitions.data();
+    const LongType* posPtr = positions.data();
+    const T* const* goPtr = go.data();
+    runDynamicRange_(length, sliceLength, [&](LongType e0, LongType e1) {
+      for (LongType e = e0; e < e1; ++e) {
+        const LongType partition = partPtr[e];
+        T* dst = gi + e * sliceLength;
+        if (partition < 0) {
+          std::fill_n(dst, sliceLength, static_cast<T>(0));
+        } else {
+          std::memcpy(dst, goPtr[partition] + posPtr[e] * sliceLength, sliceBytes);
+        }
+      }
+    });
+    NDArray::registerPrimaryUse(outputList, readArrays);
+    return;
+  }
+
   const LongType giRank = gradInput->rankOf();
   const LongType* giShape = gradInput->shapeOf();
   const LongType* giStrides = gradInput->stridesOf();
 
-  std::vector<const T*> go(numPartitions);
   std::vector<LongType> goRanks(numPartitions);
   std::vector<const LongType*> goShapes(numPartitions);
   std::vector<const LongType*> goStrides(numPartitions);
   for (LongType p = 0; p < numPartitions; p++) {
     NDArray* gradient = inputGradientList[p];
-    go[p] = gradient->lengthOf() > 0 ? gradient->bufferAsT<T>() : nullptr;
     goRanks[p] = gradient->rankOf();
     goShapes[p] = gradient->shapeOf();
     goStrides[p] = gradient->stridesOf();
   }
 
-  auto func = PRAGMA_THREADS_FOR {
+  runDynamicRange_(total, 1, [&](LongType start, LongType stop) {
     LongType coords[SD_MAX_RANK] = {};
-    for (auto t = start; t < stop; t++) {
+    for (LongType t = start; t < stop; t++) {
       const LongType e = t / sliceLength;
       const LongType partition = partitions[e];
 
@@ -273,8 +421,7 @@ static void _dynamicPartitionFunctorBP(NDArray* input, NDArray* indices,
 
       gi[giOffset] = go[partition][goOffset];
     }
-  };
-  samediff::Threads::parallel_for(func, 0, total);
+  });
 
   NDArray::registerPrimaryUse(outputList, readArrays);
 }

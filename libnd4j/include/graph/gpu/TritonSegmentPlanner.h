@@ -128,7 +128,8 @@ std::vector<LongType> rangeVisibleOutputs(const NativeSlot* slots, int first, in
 // compared in); the span/overlap math is otherwise target-neutral.
 std::string rangeStorageHazard(const kernelspec::DispatchRangePlan& plan, NDArray** externalInputs,
                                int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
-                               TritonPlanningTarget& target);
+                               TritonPlanningTarget& target,
+                               const std::vector<kernelspec::RowDispatch>* members = nullptr);
 
 // ─── Step 1: central dispatch + admission per slot ─────────────────────────
 

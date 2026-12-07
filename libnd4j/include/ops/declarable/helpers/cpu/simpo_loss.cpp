@@ -23,20 +23,85 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <helpers/shape.h>
 #include <math/templatemath.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
+#include <algorithm>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+inline bool simpoIsDenseC_(const LongType* shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) return false;
+  const int rank = shape::rank(shapeInfo);
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+inline void simpoRunSpinOrParallel_(LongType length, Fn&& fn) {
+  if (length <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (length < 4096 || physMax <= 1) {
+    fn(0, length);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (length < 65536) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {length, static_cast<LongType>(cap), std::max<LongType>(2, length / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {length, static_cast<LongType>(cap), std::max<LongType>(2, length / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, length, 1, std::min<LongType>(length, physMax));
+}
+}  // namespace
 
 // The contract is stated once in helpers/simpo_loss.h (shared with cuda/simpo_loss.cu).
 template <typename X, typename Y, typename G>
 static void simpoLossBp_(NDArray* chosenLP, NDArray* rejectedLP, NDArray* gradOut, NDArray* dChosenLP,
                          NDArray* dRejectedLP, double beta, double gamma) {
   using AccT = kernelspec::DoubleOrFloat32AccT<X, Y, G>;
+  const LongType len = chosenLP->lengthOf();
   const AccT b = static_cast<AccT>(static_cast<X>(beta));
   const AccT gm = static_cast<AccT>(static_cast<X>(gamma));
-  const AccT n = static_cast<AccT>(static_cast<X>(static_cast<double>(chosenLP->lengthOf())));
+  const AccT n = static_cast<AccT>(static_cast<X>(static_cast<double>(len)));
   const AccT one = static_cast<AccT>(1);
   const AccT zero = static_cast<AccT>(0);
   // Element 0 of the upstream gradient (bufferAsT is already at the view's base).
@@ -46,6 +111,27 @@ static void simpoLossBp_(NDArray* chosenLP, NDArray* rejectedLP, NDArray* gradOu
   const Y* r = rejectedLP->bufferAsT<Y>();
   X* dc = dChosenLP->bufferAsT<X>();
   Y* dr = dRejectedLP->bufferAsT<Y>();
+
+  if (simpoIsDenseC_(chosenLP->shapeInfo()) && simpoIsDenseC_(rejectedLP->shapeInfo()) &&
+      simpoIsDenseC_(dChosenLP->shapeInfo()) && simpoIsDenseC_(dRejectedLP->shapeInfo())) {
+    simpoRunSpinOrParallel_(len, [=](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i) {
+        const AccT diff = b * ((static_cast<AccT>(c[i]) - static_cast<AccT>(r[i])) - gm);
+        AccT sigmNeg;
+        if (diff >= zero) {
+          const AccT eNeg = math::sd_exp<AccT, AccT>(-diff);
+          sigmNeg = eNeg / (one + eNeg);
+        } else {
+          sigmNeg = one / (one + math::sd_exp<AccT, AccT>(diff));
+        }
+        const AccT dChosen = scale * sigmNeg;
+        dc[i] = static_cast<X>(dChosen);
+        dr[i] = static_cast<Y>(-dChosen);
+      }
+    });
+    return;
+  }
+
   const auto cRank = chosenLP->rankOf(), rRank = rejectedLP->rankOf();
   const auto dcRank = dChosenLP->rankOf(), drRank = dRejectedLP->rankOf();
   const auto cShape = chosenLP->shapeOf(), rShape = rejectedLP->shapeOf();
@@ -53,9 +139,9 @@ static void simpoLossBp_(NDArray* chosenLP, NDArray* rejectedLP, NDArray* gradOu
   const auto cStrides = chosenLP->stridesOf(), rStrides = rejectedLP->stridesOf();
   const auto dcStrides = dChosenLP->stridesOf(), drStrides = dRejectedLP->stridesOf();
 
-  auto gradients = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; ++i) {
-      LongType coords[SD_MAX_RANK];
+  simpoRunSpinOrParallel_(len, [=](LongType start, LongType stop) {
+    LongType coords[SD_MAX_RANK];
+    for (LongType i = start; i < stop; ++i) {
       LongType cOffset = 0, rOffset = 0, dcOffset = 0, drOffset = 0;
       INDEX2COORDS(i, cRank, cShape, coords);
       COORDS2INDEX(cRank, cStrides, coords, cOffset);
@@ -78,8 +164,7 @@ static void simpoLossBp_(NDArray* chosenLP, NDArray* rejectedLP, NDArray* gradOu
       dc[dcOffset] = static_cast<X>(dChosen);
       dr[drOffset] = static_cast<Y>(-dChosen);
     }
-  };
-  samediff::Threads::parallel_for(gradients, 0, chosenLP->lengthOf());
+  });
 }
 
 void simpoLossBp(NDArray* chosenLP, NDArray* rejectedLP, NDArray* gradOut, NDArray* dChosenLP, NDArray* dRejectedLP,

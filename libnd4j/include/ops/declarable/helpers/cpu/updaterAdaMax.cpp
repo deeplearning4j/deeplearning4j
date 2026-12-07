@@ -21,21 +21,75 @@
 //
 // @author Oleh Semeniv (oleg.semeniv@gmail.com)
 //
+#include <algorithm>
 #include <execution/Threads.h>
 #include <math/MaterializedArithmetic.h>
 #include <math/platformmath.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/updatersHelpers.h>
+#include <system/Environment.h>
 #if NOT_EXCLUDED(OP_adamax_updater)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runAdaMaxUpdaterRange_(sd::LongType n, Fn&& fn) {
+  if (n <= 0) return;
+  if (n <= 4096) {
+    fn(0, n);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const sd::LongType byChunk = std::max<sd::LongType>(1, (n + 8191) / 8192);
+  const int workers = static_cast<int>(std::min<sd::LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, n);
+    return;
+  }
+  struct Ctx {
+    sd::LongType n;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{n, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const sd::LongType s = (static_cast<sd::LongType>(tid) * c->n) / c->workers;
+    const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->n) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (sd::LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void adaMaxUpdater_(NDArray& gradient, NDArray& initStateU, NDArray& initStateM,
                            NDArray& update, NDArray& stateU, NDArray& stateM, const double dLr, const double dBeta1,
                            const double dBeta2, const double dEpsilon, const int nIteration) {
+  const sd::LongType len = gradient.lengthOf();
+  if (len <= 0) return;
+
   // Cache shape information
   const auto gradientShapeInfo = gradient.shapeInfo();
   const auto updateShapeInfo = update.shapeInfo();
@@ -80,7 +134,24 @@ static void adaMaxUpdater_(NDArray& gradient, NDArray& initStateU, NDArray& init
   bool bXInMSame = shape::haveSameShapeAndStrides(gradientShapeInfo, initStateMShapeInfo);
   bool bXStMSame = shape::haveSameShapeAndStrides(gradientShapeInfo, stateMShapeInfo);
 
-  auto func = PRAGMA_THREADS_FOR {
+  const bool allSame = bXZsame && bXInVSame && bXStVSame && bXInMSame && bXStMSame;
+  const bool isDense = allSame && (shape::isDenseRowMajor(gradientShapeInfo) ||
+                                   shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(gradientShapeInfo)));
+  if (isDense) {
+    runAdaMaxUpdaterRange_(len, [&](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType i = start; i < stop; ++i) {
+        const T g = grad[i];
+        const T m = sd::math::sd_add_materialized(beta1 * initM[i], g * (1 - beta1));
+        const T u = sd::math::sd_max((beta2 * initU[i]), sd::math::sd_abs<T, T>(g)) + 1e-32;
+        stM[i] = m;
+        stU[i] = u;
+        up[i] = m * epsilonT / u;
+      }
+    });
+    return;
+  }
+
+  runAdaMaxUpdaterRange_(len, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
     for (sd::LongType i = start; i < stop; i++) {
       INDEX2COORDS(i, gradRank, gradShape, coords);
@@ -131,9 +202,7 @@ static void adaMaxUpdater_(NDArray& gradient, NDArray& initStateU, NDArray& init
 
       up[zOffset] = stM[stMOffset] * epsilonT / stU[stUOffset];
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, gradient.lengthOf(), 1);
+  });
   return;
 }
 

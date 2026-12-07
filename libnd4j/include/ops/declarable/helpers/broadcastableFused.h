@@ -39,6 +39,11 @@ SD_LIB_HIDDEN void fusedDivideContiguous(NDArray& x, NDArray& y, NDArray& z);
 SD_LIB_HIDDEN void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z);
 SD_LIB_HIDDEN void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z);
 
+// Trailing-1 row-scalar broadcast (L2-norm / RMSNorm / softmax pattern): x[..., N, D] op y[..., N, 1] -> z[..., N, D]
+SD_LIB_HIDDEN void fusedAddRowBroadcast(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN void fusedMultiplyRowBroadcast(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN void fusedDivideRowBroadcast(NDArray& x, NDArray& y, NDArray& z);
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

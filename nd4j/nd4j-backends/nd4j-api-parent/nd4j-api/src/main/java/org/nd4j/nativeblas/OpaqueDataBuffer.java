@@ -22,18 +22,22 @@ package org.nd4j.nativeblas;
 
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueDataBufferDeallocator;
 import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.nio.MappedByteBuffer;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -51,8 +55,63 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Slf4j
 public class OpaqueDataBuffer extends Pointer {
     private static final int MAX_TRIES = 5;
+    private static final ThreadLocal<Integer> CPU_SPILLOVER_ALLOCATION_DEPTH = ThreadLocal.withInitial(() -> 0);
+    private static final ThreadLocal<MappedByteBuffer> MMAP_HOST_BACKING = new ThreadLocal<>();
     private String allocationTrace = null;
     public static AtomicBoolean currentlyExecuting = new AtomicBoolean(false);
+
+    /**
+     * Scope that binds a {@link MappedByteBuffer} on the current thread so pointer-backed
+     * DataBuffer constructors create zero-copy, zero-VRAM, CPU-owned mmap buffers while
+     * strongly retaining the mapping until the buffer closes or is collected.
+     */
+    public interface MmapHostScope extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    public static MmapHostScope enterMmapHostScope(@NonNull MappedByteBuffer mapping) {
+        MappedByteBuffer previous = MMAP_HOST_BACKING.get();
+        MMAP_HOST_BACKING.set(mapping);
+        return () -> {
+            if (previous == null) {
+                MMAP_HOST_BACKING.remove();
+            } else {
+                MMAP_HOST_BACKING.set(previous);
+            }
+        };
+    }
+
+    public static MappedByteBuffer currentMmapHostBacking() {
+        return MMAP_HOST_BACKING.get();
+    }
+
+    /**
+     * Scope that routes non-constant buffer allocations on the current thread to host-only
+     * CPU-owned buffers without touching GPU VRAM (used while executing ops spilled to the
+     * secondary CPU backend).
+     */
+    public interface CpuSpilloverScope extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    public static CpuSpilloverScope enterCpuSpilloverAllocationScope() {
+        int prev = CPU_SPILLOVER_ALLOCATION_DEPTH.get();
+        CPU_SPILLOVER_ALLOCATION_DEPTH.set(prev + 1);
+        return () -> {
+            int cur = CPU_SPILLOVER_ALLOCATION_DEPTH.get();
+            if (cur <= 1) {
+                CPU_SPILLOVER_ALLOCATION_DEPTH.remove();
+            } else {
+                CPU_SPILLOVER_ALLOCATION_DEPTH.set(cur - 1);
+            }
+        };
+    }
+
+    public static boolean isCpuSpilloverAllocationActive() {
+        return CPU_SPILLOVER_ALLOCATION_DEPTH.get() > 0;
+    }
 
     // Track the deallocator and exact backend owner for this instance.
     private OpaqueDataBufferDeallocator deallocator;
@@ -224,6 +283,17 @@ public class OpaqueDataBuffer extends Pointer {
      * @throws RuntimeException if registration fails (buffer must be cleaned up by caller)
      */
     private static void registerWithDeallocatorService(OpaqueDataBuffer buffer, boolean isConstant, long allocationBytes) {
+        registerWithDeallocatorService(buffer, isConstant, allocationBytes, null);
+    }
+
+    private static void registerWithDeallocatorService(OpaqueDataBuffer buffer, boolean isConstant,
+                                                       long allocationBytes, Pointer ownedHostPointer) {
+        registerWithDeallocatorService(buffer, isConstant, allocationBytes, ownedHostPointer, null);
+    }
+
+    private static void registerWithDeallocatorService(OpaqueDataBuffer buffer, boolean isConstant,
+                                                       long allocationBytes, Pointer ownedHostPointer,
+                                                       Object retainedHostBacking) {
         try {
             NativeBufferOwner owner = buffer.requireBackendOwner();
             DeallocatorService service = owner.deallocatorService();
@@ -234,7 +304,8 @@ public class OpaqueDataBuffer extends Pointer {
                     : owner.currentDevice();
 
             OpaqueDataBufferDeallocator deallocator = new OpaqueDataBufferDeallocator(
-                    buffer, uniqueId, targetDevice, allocationBytes, owner, allocationDevice);
+                    buffer, uniqueId, targetDevice, allocationBytes, owner, allocationDevice,
+                    ownedHostPointer, retainedHostBacking);
 
             if (isConstant) {
                 deallocator.setConstant(true);
@@ -385,6 +456,9 @@ public class OpaqueDataBuffer extends Pointer {
      */
     public static OpaqueDataBuffer allocateDataBuffer(long numElements, @NonNull DataType dataType, boolean allocateBoth) {
         NativeBufferOwner owner = primaryBackendOwner();
+        if (shouldAllocateHostOnlySpillover(allocationBytes(numElements, dataType), false, DeviceMemoryManager.getInstance())) {
+            return allocateHostOnlyDataBuffer(numElements, dataType, false, owner);
+        }
         NativeOps ops = owner.nativeOps();
         OpaqueDataBuffer buffer = null;
         int ec = 0;
@@ -421,14 +495,19 @@ public class OpaqueDataBuffer extends Pointer {
         try {
             for (int t = 0; t < MAX_TRIES; t++) {
                 try {
+                    long pinnedBefore = bytes > 0 ? safePinnedHostUsed(ops) : -1L;
+
                     // try to allocate data buffer
                     buffer = ops.allocateDataBuffer(numElements, dataType.toInt(), allocateBoth);
 
                     // Check if allocation succeeded
                     if(buffer != null && !buffer.isNull()) {
-                        DeviceDescriptor ownedDevice = selectedDevice != null
-                                ? selectedDevice
-                                : resolveAllocationDevice(owner, buffer);
+                        boolean landedInPinnedHost = pinnedBefore >= 0L && safePinnedHostUsed(ops) > pinnedBefore;
+                        DeviceDescriptor ownedDevice = landedInPinnedHost && shouldRouteHostSpilloverToCpu()
+                                ? DeviceDescriptor.cpu()
+                                : (selectedDevice != null
+                                        ? selectedDevice
+                                        : resolveAllocationDevice(owner, buffer));
                         buffer.attachOwner(owner, ownedDevice);
                         buffer.retainReference();
 
@@ -484,6 +563,11 @@ public class OpaqueDataBuffer extends Pointer {
                                 memoryManager.switchDevice(failoverTarget.getDeviceIndex(), "OpaqueDataBuffer", "oom-failover");
                                 selectedDevice = failoverTarget;
                                 failedOver = true;
+                            } else if (failoverTarget != null && failoverTarget.getDeviceType() == DeviceType.CPU
+                                    && DeviceAwareOpExecutioner.isCpuExecutionAvailable()
+                                    && safePinnedHostLimit(ops) <= 0L) {
+                                log.debug("All GPUs full for {} bytes — spilling allocation to CPU host-only buffer", bytes);
+                                return allocateHostOnlyDataBuffer(numElements, dataType, false, owner);
                             }
                         }
                     } else {
@@ -520,6 +604,9 @@ public class OpaqueDataBuffer extends Pointer {
      */
     public static OpaqueDataBuffer allocateDataBuffer(long numElements, @NonNull DataType dataType, boolean allocateBoth, boolean isConstant) {
         NativeBufferOwner owner = primaryBackendOwner();
+        if (shouldAllocateHostOnlySpillover(allocationBytes(numElements, dataType), isConstant, DeviceMemoryManager.getInstance())) {
+            return allocateHostOnlyDataBuffer(numElements, dataType, isConstant, owner);
+        }
         NativeOps ops = owner.nativeOps();
         OpaqueDataBuffer buffer = null;
         int ec = 0;
@@ -553,14 +640,19 @@ public class OpaqueDataBuffer extends Pointer {
         try {
             for (int t = 0; t < MAX_TRIES; t++) {
                 try {
+                    long pinnedBefore = !isConstant && bytes > 0 ? safePinnedHostUsed(ops) : -1L;
+
                     // try to allocate data buffer
                     buffer = ops.allocateDataBuffer(numElements, dataType.toInt(), allocateBoth);
 
                     // Check if allocation succeeded
                     if(buffer != null && !buffer.isNull()) {
-                        DeviceDescriptor ownedDevice = selectedDevice != null
-                                ? selectedDevice
-                                : resolveAllocationDevice(owner, buffer);
+                        boolean landedInPinnedHost = pinnedBefore >= 0L && safePinnedHostUsed(ops) > pinnedBefore;
+                        DeviceDescriptor ownedDevice = landedInPinnedHost && shouldRouteHostSpilloverToCpu()
+                                ? DeviceDescriptor.cpu()
+                                : (selectedDevice != null
+                                        ? selectedDevice
+                                        : resolveAllocationDevice(owner, buffer));
                         buffer.attachOwner(owner, ownedDevice);
                         buffer.retainReference();
 
@@ -616,6 +708,12 @@ public class OpaqueDataBuffer extends Pointer {
                                 memoryManager.switchDevice(failoverTarget.getDeviceIndex(), "OpaqueDataBuffer", "oom-failover");
                                 selectedDevice = failoverTarget;
                                 failedOver = true;
+                            } else if (!isConstant && failoverTarget != null
+                                    && failoverTarget.getDeviceType() == DeviceType.CPU
+                                    && DeviceAwareOpExecutioner.isCpuExecutionAvailable()
+                                    && safePinnedHostLimit(ops) <= 0L) {
+                                log.debug("All GPUs full for {} bytes — spilling allocation to CPU host-only buffer", bytes);
+                                return allocateHostOnlyDataBuffer(numElements, dataType, false, owner);
                             }
                         }
                     } else {
@@ -652,16 +750,26 @@ public class OpaqueDataBuffer extends Pointer {
     private static OpaqueDataBuffer allocateOwnedDataBuffer(long numElements, DataType dataType,
                                                             boolean allocateBoth, boolean isConstant,
                                                             NativeBufferOwner owner) {
+        long bytes = allocationBytes(numElements, dataType);
+        DeviceMemoryManager memoryManager = DeviceMemoryManager.getInstance();
+        if (shouldAllocateHostOnlySpillover(bytes, isConstant, memoryManager)) {
+            return allocateHostOnlyDataBuffer(numElements, dataType, isConstant, owner);
+        }
         owner.currentDevice();
         NativeOps ops = owner.nativeOps();
-        long bytes = allocationBytes(numElements, dataType);
         String errorMessage = null;
+        boolean failedOver = false;
 
         for (int attempt = 0; attempt < MAX_TRIES; attempt++) {
+            long pinnedBefore = !isConstant && bytes > 0 ? safePinnedHostUsed(ops) : -1L;
             OpaqueDataBuffer buffer =
                     ops.allocateDataBuffer(numElements, dataType.toInt(), allocateBoth);
             if (buffer != null && !buffer.isNull()) {
-                buffer.attachOwner(owner, resolveAllocationDevice(owner, buffer));
+                boolean landedInPinnedHost = pinnedBefore >= 0L && safePinnedHostUsed(ops) > pinnedBefore;
+                DeviceDescriptor allocDev = landedInPinnedHost && shouldRouteHostSpilloverToCpu()
+                        ? DeviceDescriptor.cpu()
+                        : resolveAllocationDevice(owner, buffer);
+                buffer.attachOwner(owner, allocDev);
                 buffer.retainReference();
                 try {
                     registerWithDeallocatorService(
@@ -685,6 +793,17 @@ public class OpaqueDataBuffer extends Pointer {
             }
             errorMessage = ops.lastErrorMessage();
             gcIfHeapPressured();
+            if (!failedOver && !isConstant) {
+                int failedDevice = owner.currentDevice();
+                DeviceDescriptor failoverTarget = memoryManager.selectFailoverDevice(bytes, failedDevice);
+                if (failoverTarget != null && failoverTarget.getDeviceType() == DeviceType.CPU
+                        && DeviceAwareOpExecutioner.isCpuExecutionAvailable()
+                        && safePinnedHostLimit(ops) <= 0L) {
+                    log.debug("All accelerator devices full for {} bytes — spilling owned allocation to CPU host-only buffer", bytes);
+                    return allocateHostOnlyDataBuffer(numElements, dataType, false, owner);
+                }
+                failedOver = true;
+            }
             try {
                 Thread.sleep(50);
             } catch (InterruptedException interrupted) {
@@ -695,6 +814,192 @@ public class OpaqueDataBuffer extends Pointer {
 
         throw new RuntimeException("Allocation failed: [" + errorMessage + "] for amount of memory "
                 + bytes + " bytes");
+    }
+
+    /**
+     * Allocates a host-only primary-backend {@link OpaqueDataBuffer} backed by native host memory
+     * ({@code mallocHost}) wrapped via {@code dbCreateExternalDataBuffer(..., hostPtr, null)} with
+     * {@code allocationDevice = DeviceDescriptor.cpu()}.
+     *
+     * <p>Zero GPU VRAM is allocated. If a GPU op later needs this buffer, {@code syncToSpecial()}
+     * lazily stages it on the GPU; if a CPU spillover op consumes it, host pointers are bridged
+     * directly with zero copy.</p>
+     */
+    public static OpaqueDataBuffer allocateHostOnlyDataBuffer(long numElements, @NonNull DataType dataType,
+                                                              boolean isConstant, @NonNull NativeBufferOwner owner) {
+        NativeOps ops = owner.nativeOps();
+        long bytes = allocationBytes(numElements, dataType);
+        Pointer hostPtr = null;
+        if (bytes > 0) {
+            hostPtr = ops.mallocHost(bytes, 0);
+            if (hostPtr == null || hostPtr.isNull()) {
+                throw new RuntimeException("Host-only CPU spillover allocation failed for " + bytes + " bytes");
+            }
+        }
+
+        OpaqueDataBuffer buffer = null;
+        boolean registered = false;
+        boolean recordedAllocation = false;
+        DeviceDescriptor cpuDevice = DeviceDescriptor.cpu();
+        try {
+            buffer = ops.dbCreateExternalDataBuffer(numElements, dataType.toInt(), hostPtr, null);
+            if (buffer == null || buffer.isNull()) {
+                throw new RuntimeException("dbCreateExternalDataBuffer failed for host-only spillover buffer of "
+                        + bytes + " bytes: " + ops.lastErrorMessage());
+            }
+            buffer.attachOwner(owner, cpuDevice);
+            buffer.retainReference();
+            if (!isConstant && bytes > 0) {
+                owner.recordAllocation(cpuDevice, bytes);
+                recordedAllocation = true;
+            }
+            registerWithDeallocatorService(buffer, isConstant, isConstant ? 0L : bytes, hostPtr);
+            registered = true;
+            if (ops.isFuncTrace()) {
+                buffer.captureTrace();
+            }
+            return buffer;
+        } catch (RuntimeException e) {
+            if (registered && buffer != null && !buffer.isNull()) {
+                // Buffer and owned host pointer are already tracked by DeallocatorService:
+                // release through closeBuffer() so claimRelease() and releaseOwnedHostMemory()
+                // run at most once and GC can never double-free them.
+                try {
+                    buffer.closeBuffer();
+                } catch (Throwable ignored) {
+                }
+            } else {
+                if (recordedAllocation) {
+                    try {
+                        owner.recordDeallocation(cpuDevice, bytes);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (buffer != null && !buffer.isNull()) {
+                    try {
+                        ops.dbClose(buffer);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (hostPtr != null && !hostPtr.isNull()) {
+                    try {
+                        ops.freeHost(hostPtr);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    public static OpaqueDataBuffer mmapHostDataBuffer(@NonNull MappedByteBuffer mapping, Pointer mappedPointer,
+                                                      long numElements, @NonNull DataType dataType,
+                                                      boolean isConstant) {
+        return mmapHostDataBuffer(mapping, mappedPointer, numElements, dataType, isConstant, primaryBackendOwner());
+    }
+
+    /**
+     * Wraps an OS memory-mapped file region ({@link MappedByteBuffer}) as a zero-copy, zero-VRAM,
+     * CPU-owned {@link OpaqueDataBuffer}.
+     *
+     * <p>Zero GPU memory is allocated. The {@link MappedByteBuffer} is strongly retained by
+     * {@link OpaqueDataBufferDeallocator} until this buffer is explicitly closed or garbage-collected
+     * (so the OS mapping is never unmapped while native code references it), and {@code freeHost}
+     * is never invoked on the mapped address.</p>
+     */
+    public static OpaqueDataBuffer mmapHostDataBuffer(@NonNull MappedByteBuffer mapping, Pointer mappedPointer,
+                                                      long numElements, @NonNull DataType dataType,
+                                                      boolean isConstant, @NonNull NativeBufferOwner owner) {
+        NativeOps ops = owner.nativeOps();
+        long bytes = allocationBytes(numElements, dataType);
+        if (bytes > mapping.capacity()) {
+            throw new IllegalArgumentException("MappedByteBuffer capacity (" + mapping.capacity()
+                    + " bytes) is smaller than required " + bytes + " bytes for "
+                    + numElements + " elements of " + dataType);
+        }
+        Pointer primaryPtr = mappedPointer != null && !mappedPointer.isNull()
+                ? mappedPointer
+                : new BytePointer(mapping);
+        if (bytes > 0 && (primaryPtr == null || primaryPtr.isNull())) {
+            throw new IllegalStateException("Failed to obtain native address for MappedByteBuffer");
+        }
+
+        OpaqueDataBuffer buffer = null;
+        boolean registered = false;
+        boolean recordedAllocation = false;
+        DeviceDescriptor cpuDevice = DeviceDescriptor.cpu();
+        try {
+            buffer = isConstant
+                    ? ops.dbCreateConstantExternalDataBuffer(numElements, dataType.toInt(), primaryPtr, null)
+                    : ops.dbCreateExternalDataBuffer(numElements, dataType.toInt(), primaryPtr, null);
+            if (buffer == null || buffer.isNull()) {
+                throw new RuntimeException("dbCreateExternalDataBuffer failed for mmap host buffer of "
+                        + bytes + " bytes: " + ops.lastErrorMessage());
+            }
+            buffer.attachOwner(owner, cpuDevice);
+            buffer.retainReference();
+            ops.dbTickHostWrite(buffer);
+            if (!isConstant && bytes > 0) {
+                owner.recordAllocation(cpuDevice, bytes);
+                recordedAllocation = true;
+            }
+            registerWithDeallocatorService(buffer, isConstant, isConstant ? 0L : bytes, null, mapping);
+            registered = true;
+            if (ops.isFuncTrace()) {
+                buffer.captureTrace();
+            }
+            return buffer;
+        } catch (RuntimeException e) {
+            if (registered && buffer != null && !buffer.isNull()) {
+                try {
+                    buffer.closeBuffer();
+                } catch (Throwable ignored) {
+                }
+            } else {
+                if (recordedAllocation) {
+                    try {
+                        owner.recordDeallocation(cpuDevice, bytes);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (buffer != null && !buffer.isNull()) {
+                    try {
+                        ops.dbClose(buffer);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    private static boolean shouldAllocateHostOnlySpillover(long bytes, boolean isConstant,
+                                                           DeviceMemoryManager memoryManager) {
+        return !isConstant && isCpuSpilloverAllocationActive();
+    }
+
+    private static boolean shouldRouteHostSpilloverToCpu() {
+        if (!DeviceAwareOpExecutioner.isCpuExecutionAvailable()) {
+            return false;
+        }
+        DeviceRoutingConfiguration routing = DeviceRoutingConfiguration.current();
+        return routing != null && routing.isAutoFallbackEnabled();
+    }
+
+    private static long safePinnedHostUsed(NativeOps ops) {
+        try {
+            return ops.getPinnedHostBytesUsed();
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    private static long safePinnedHostLimit(NativeOps ops) {
+        try {
+            return ops.getPinnedHostBytesLimit();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
     }
 
     /**
@@ -964,6 +1269,9 @@ public class OpaqueDataBuffer extends Pointer {
                     nativeOps().dbFreeBuffersOnly(this);
                 } else {
                     nativeOps().dbClose(this);
+                    if (deallocator != null) {
+                        deallocator.releaseOwnedHostMemory();
+                    }
                 }
                 dbCloseSuccess.incrementAndGet();
                 this.setNull();

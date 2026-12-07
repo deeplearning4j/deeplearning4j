@@ -35,7 +35,15 @@ const LongType* planSourceShapeInfo(const graph::NativeSlot* slots, int totalSlo
   }
   NDArray* arr = srcIdx < totalOutputSlots && outputSlots ? outputSlots[srcIdx] : nullptr;
   if (arr && arr->hasValidShapeInfo()) return arr->shapeInfo();
+  // O(1) direct hint: single-output slots commonly map outputSlotIndices[0] == s.
+  if (srcIdx < totalSlots && slots != nullptr) {
+    const auto& cached = slots[srcIdx].shapeCache.cachedOutputShapes;
+    for (int o = 0; o < slots[srcIdx].wiring.numOutputs && o < static_cast<int>(cached.size()); o++) {
+      if (slots[srcIdx].wiring.outputSlotIndices[o] == srcIdx && cached[o]) return cached[o];
+    }
+  }
   for (int s = 0; s < totalSlots; s++) {
+    if (s == srcIdx) continue;
     const auto& cached = slots[s].shapeCache.cachedOutputShapes;
     for (int o = 0; o < slots[s].wiring.numOutputs && o < static_cast<int>(cached.size()); o++) {
       if (slots[s].wiring.outputSlotIndices[o] == srcIdx && cached[o]) return cached[o];
@@ -55,7 +63,15 @@ const LongType* planSourceShapeInfo(const graph::NativeSlot* slots, int totalSlo
     if (extIdx < 0 || extIdx >= numExternalInputShapeInfos || externalInputShapeInfos == nullptr) return nullptr;
     return externalInputShapeInfos[extIdx];
   }
+  // O(1) direct hint before linear scan.
+  if (srcIdx < totalSlots && slots != nullptr) {
+    const auto& cached = slots[srcIdx].shapeCache.cachedOutputShapes;
+    for (int o = 0; o < slots[srcIdx].wiring.numOutputs && o < static_cast<int>(cached.size()); o++) {
+      if (slots[srcIdx].wiring.outputSlotIndices[o] == srcIdx && cached[o]) return cached[o];
+    }
+  }
   for (int s = 0; s < totalSlots; s++) {
+    if (s == srcIdx) continue;
     const auto& cached = slots[s].shapeCache.cachedOutputShapes;
     for (int o = 0; o < slots[s].wiring.numOutputs && o < static_cast<int>(cached.size()); o++) {
       if (slots[s].wiring.outputSlotIndices[o] == srcIdx && cached[o]) return cached[o];

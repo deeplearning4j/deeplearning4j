@@ -20,6 +20,9 @@
 // @author Adam Gibson
 //
 
+#include <execution/AffinityManager.h>
+#include <execution/DataTransferManager.h>
+#include <execution/LaunchContext.h>
 #include <execution/TensorPartition.h>
 #include <helpers/ShapeUtils.h>
 #include <array/NDArrayFactory.h>
@@ -30,6 +33,65 @@
 
 namespace sd {
 namespace modelparallel {
+
+namespace {
+
+// RAII guard that binds the calling thread to `requestedDevice` when it refers
+// to a valid physical device on this backend, restoring the original device on
+// scope exit (even when an exception is thrown).
+class PartitionDeviceScope {
+ public:
+  explicit PartitionDeviceScope(int requestedDevice)
+      : _previousDevice(AffinityManager::currentDeviceId()), _switched(false) {
+    const int numDevices = AffinityManager::numberOfDevices();
+    if (requestedDevice >= 0 && requestedDevice < numDevices && requestedDevice != _previousDevice) {
+      AffinityManager::setCurrentDevice(requestedDevice);
+      _switched = true;
+    }
+  }
+
+  ~PartitionDeviceScope() {
+    if (_switched) {
+      try {
+        AffinityManager::setCurrentDevice(_previousDevice);
+      } catch (...) {
+      }
+    }
+  }
+
+  PartitionDeviceScope(const PartitionDeviceScope&) = delete;
+  PartitionDeviceScope& operator=(const PartitionDeviceScope&) = delete;
+
+ private:
+  int _previousDevice;
+  bool _switched;
+};
+
+int arrayDeviceId(const NDArray* array) {
+  if (array == nullptr) return -1;
+  auto* buffer = const_cast<NDArray*>(array)->dataBuffer();
+  return buffer != nullptr ? buffer->deviceId() : -1;
+}
+
+class ScopedNDArray {
+ public:
+  ScopedNDArray() = default;
+  explicit ScopedNDArray(NDArray* ptr) : _ptr(ptr) {}
+  ~ScopedNDArray() { delete _ptr; }
+  void reset(NDArray* ptr) {
+    delete _ptr;
+    _ptr = ptr;
+  }
+  NDArray* get() const { return _ptr; }
+  explicit operator bool() const { return _ptr != nullptr; }
+  ScopedNDArray(const ScopedNDArray&) = delete;
+  ScopedNDArray& operator=(const ScopedNDArray&) = delete;
+
+ private:
+  NDArray* _ptr = nullptr;
+};
+
+}  // namespace
 
 TensorPartitioner& TensorPartitioner::getInstance() {
     static TensorPartitioner* instance = nullptr;
@@ -262,8 +324,14 @@ GatherResult TensorPartitioner::gather(
     }
     outputShape[dimension] = totalDimSize;
 
-    // Allocate output tensor
-    result.result = std::shared_ptr<NDArray>(new NDArray('c', outputShape, partitions[0]->dataType()));
+    // Allocate output tensor on targetDevice (when valid for this backend)
+    {
+        PartitionDeviceScope scope(targetDevice);
+        result.result = std::shared_ptr<NDArray>(
+            new NDArray('c', outputShape, partitions[0]->dataType(), LaunchContext::defaultContext()));
+    }
+
+    const int dstDevice = arrayDeviceId(result.result.get());
 
     // Copy from each partition
     LongType offset = 0;
@@ -284,9 +352,38 @@ GatherResult TensorPartitioner::gather(
             }
         }
 
-        NDArray* view = (*result.result)(indices);
-        view->assign(partition);
-        delete view;
+        const int srcDevice = arrayDeviceId(partition);
+        if (srcDevice >= 0 && dstDevice >= 0 && srcDevice != dstDevice) {
+            // Stage partition to dstDevice via DataTransferManager so non-peer
+            // GPUs never launch a cross-device assign kernel on a remote pointer.
+            std::vector<LongType> partShape(partition->rankOf());
+            for (int d = 0; d < partition->rankOf(); ++d) partShape[d] = partition->sizeAt(d);
+            ScopedNDArray denseSrc;
+            const NDArray* copySrc = partition;
+            if (partition->ordering() != 'c' || partition->isView()) {
+                PartitionDeviceScope srcScope(srcDevice);
+                denseSrc.reset(new NDArray(partition->dup('c')));
+                copySrc = denseSrc.get();
+            }
+            PartitionDeviceScope dstScope(dstDevice);
+            NDArray localCopy('c', partShape, partition->dataType(), LaunchContext::defaultContext());
+            auto xfer = DataTransferManager::getInstance().p2pCopy(copySrc, &localCopy, srcDevice, dstDevice);
+            if (!xfer.success) {
+                result.success = false;
+                result.errorMessage = "Failed to transfer partition " + std::to_string(i) +
+                                      " from device " + std::to_string(srcDevice) +
+                                      " to device " + std::to_string(dstDevice) + ": " + xfer.errorMessage;
+                return result;
+            }
+            NDArray* view = (*result.result)(indices);
+            view->assign(&localCopy);
+            delete view;
+        } else {
+            PartitionDeviceScope dstScope(dstDevice);
+            NDArray* view = (*result.result)(indices);
+            view->assign(partition);
+            delete view;
+        }
 
         offset += partSize;
     }
@@ -328,13 +425,54 @@ GatherResult TensorPartitioner::reduce(
         return result;
     }
 
-    // Create output with same shape as first partition
-    result.result = std::shared_ptr<NDArray>(new NDArray(partitions[0]->shapeInfo(), false, LaunchContext::defaultContext(), true));
-    result.result->assign(partitions[0]);
+    // Create output on targetDevice with same shape as first partition
+    std::vector<LongType> partShape(partitions[0]->rankOf());
+    for (int d = 0; d < partitions[0]->rankOf(); ++d) partShape[d] = partitions[0]->sizeAt(d);
+    {
+        PartitionDeviceScope scope(targetDevice);
+        result.result = std::shared_ptr<NDArray>(
+            new NDArray(partitions[0]->ordering(), partShape, partitions[0]->dataType(), LaunchContext::defaultContext()));
+    }
 
-    // Sum all partitions
+    const int dstDevice = arrayDeviceId(result.result.get());
+    auto stageOrUse = [&](NDArray* partition, ScopedNDArray& staged, size_t idx) -> bool {
+        const int srcDevice = arrayDeviceId(partition);
+        if (srcDevice >= 0 && dstDevice >= 0 && srcDevice != dstDevice) {
+            ScopedNDArray denseSrc;
+            NDArray* copySrc = partition;
+            if (partition->isView()) {
+                PartitionDeviceScope srcScope(srcDevice);
+                denseSrc.reset(new NDArray(partition->dup(partition->ordering())));
+                copySrc = denseSrc.get();
+            }
+            PartitionDeviceScope dstScope(dstDevice);
+            staged.reset(new NDArray(
+                copySrc->ordering(), partShape, partition->dataType(), LaunchContext::defaultContext()));
+            auto xfer = DataTransferManager::getInstance().p2pCopy(copySrc, staged.get(), srcDevice, dstDevice);
+            if (!xfer.success) {
+                result.success = false;
+                result.errorMessage = "Failed to transfer partition " + std::to_string(idx) +
+                                      " for reduce from device " + std::to_string(srcDevice) +
+                                      " to device " + std::to_string(dstDevice) + ": " + xfer.errorMessage;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    {
+        ScopedNDArray staged0;
+        if (!stageOrUse(partitions[0], staged0, 0)) return result;
+        PartitionDeviceScope dstScope(dstDevice);
+        result.result->assign(staged0 ? staged0.get() : partitions[0]);
+    }
+
+    // Sum all partitions on targetDevice
     for (size_t i = 1; i < partitions.size(); ++i) {
-        *result.result += *partitions[i];
+        ScopedNDArray staged;
+        if (!stageOrUse(partitions[i], staged, i)) return result;
+        PartitionDeviceScope dstScope(dstDevice);
+        *result.result += *(staged ? staged.get() : partitions[i]);
     }
 
     result.success = true;
@@ -522,8 +660,9 @@ std::shared_ptr<NDArray> TensorPartitioner::createPartitionArray(
     const PartitionDescriptor& desc,
     int deviceIndex
 ) {
+    PartitionDeviceScope scope(deviceIndex);
     std::vector<LongType> shape = desc.partitionShape;
-    return std::shared_ptr<NDArray>(new NDArray('c', shape, desc.dataType));
+    return std::shared_ptr<NDArray>(new NDArray('c', shape, desc.dataType, LaunchContext::defaultContext()));
 }
 
 void TensorPartitioner::copyToPartition(
@@ -545,6 +684,29 @@ void TensorPartitioner::copyToPartition(
     }
 
     auto sourceNonConst = const_cast<NDArray*>(source);
+    const int srcDevice = arrayDeviceId(source);
+    const int dstDevice = arrayDeviceId(partition);
+    if (srcDevice >= 0 && dstDevice >= 0 && srcDevice != dstDevice) {
+        // Materialize the strided slice on source's own device, then transfer
+        // to partition's device via DataTransferManager (peer or host-staged).
+        ScopedNDArray denseSlice;
+        {
+            PartitionDeviceScope srcScope(srcDevice);
+            NDArray* view = (*sourceNonConst)(indices);
+            denseSlice.reset(new NDArray(view->dup('c')));
+            delete view;
+        }
+        auto xfer = DataTransferManager::getInstance().p2pCopy(denseSlice.get(), partition, srcDevice, dstDevice);
+        if (!xfer.success) {
+            std::string msg = "TensorPartitioner::copyToPartition: transfer from device " +
+                              std::to_string(srcDevice) + " to device " + std::to_string(dstDevice) +
+                              " failed: " + xfer.errorMessage;
+            THROW_EXCEPTION(msg.c_str());
+        }
+        return;
+    }
+
+    PartitionDeviceScope dstScope(dstDevice);
     NDArray* view = (*sourceNonConst)(indices);
     partition->assign(view);
     delete view;

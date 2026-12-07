@@ -36,6 +36,11 @@
 #endif
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
@@ -528,12 +533,13 @@ static void causalConv1dAvx2F16cRange_(LongType blkStart, LongType blkStop, Long
                         }
                     }
                     continue;
-                } else if (L > 1 && L <= 8 && effectiveLen >= 1 && effectiveLen <= L && K == 4 &&
-                           activation == 1 && sInBuf != nullptr &&
-                           wChanStride == 4 && wDimStride == 1 && siS1 == 3 && siS2 == 1 &&
+                } else if (L > 1 && effectiveLen >= 1 && effectiveLen <= L && K == 4 &&
+                           activation == 1 &&
+                           wChanStride == 4 && wDimStride == 1 &&
+                           (sInBuf == nullptr || (siS1 == 3 && siS2 == 1)) &&
                            soS1 == 3 && soS2 == 1 && (prefixBase == nullptr || (pS2 == 3 && pS3 == 1)) &&
                            blk + 1 < blkStop && d0 + 16 <= D && ((blk + 1) / numBlocksPerBatch) == b) {
-                    // 16-channel AVX2+F16C sliding-window fast path for multi-step decode (MTP K=4 & Greedy M=5):
+                    // 16-channel AVX2+F16C sliding-window fast path for all L > 1 (prefill, MTP K=4, Greedy M=5):
                     // loads weights & stateIn once, converts each x[t] once, runs paired convFastExpAvx2Pair_,
                     // and packs sOut/prefix states with 6x16B vector stores (0-ULP bit-exact).
                     const auto* wU16A = reinterpret_cast<const uint16_t*>(wBuf) + d0 * 4;
@@ -541,10 +547,19 @@ static void causalConv1dAvx2F16cRange_(LongType blkStart, LongType blkStop, Long
                     convLoadWeights8x4RevF16c_(wU16A, vwA0, vwA1, vwA2, vwA3);
                     convLoadWeights8x4RevF16c_(wU16A + 32, vwB0, vwB1, vwB2, vwB3);
 
-                    const auto* sInU16 = reinterpret_cast<const uint16_t*>(sInBuf + b * siS0);
                     __m128i rA0, rA1, rA2, rB0, rB1, rB2;
-                    convLoadState8x3U16_(sInU16 + d0 * 3, rA0, rA1, rA2);
-                    convLoadState8x3U16_(sInU16 + (d0 + 8) * 3, rB0, rB1, rB2);
+                    if (sInBuf != nullptr) {
+                        const auto* sInU16 = reinterpret_cast<const uint16_t*>(sInBuf + b * siS0);
+                        convLoadState8x3U16_(sInU16 + d0 * 3, rA0, rA1, rA2);
+                        convLoadState8x3U16_(sInU16 + (d0 + 8) * 3, rB0, rB1, rB2);
+                    } else {
+                        rA0 = _mm_setzero_si128();
+                        rA1 = _mm_setzero_si128();
+                        rA2 = _mm_setzero_si128();
+                        rB0 = _mm_setzero_si128();
+                        rB1 = _mm_setzero_si128();
+                        rB2 = _mm_setzero_si128();
+                    }
                     __m256 hA0 = _mm256_cvtph_ps(rA0);
                     __m256 hA1 = _mm256_cvtph_ps(rA1);
                     __m256 hA2 = _mm256_cvtph_ps(rA2);
@@ -1060,6 +1075,71 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
                             std::is_same<S, float16>::value;
     const bool useF16c = anyF16 && hasF16c;
 
+    const LongType maxThreads = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+
+    // Decode / MTP / short prefill (L <= 64): dispatch via the shared spin pool
+    // (~0.5us atomic wake vs ~30us ThreadPool CV wake). Keeps L <= 8 decode/MTP inside the
+    // 8-core decode tier while letting L > 8 prefill scale across up to 16 physical cores.
+    if (L <= 64 && totalElems >= 2048 && totalBlocks >= 8 && maxThreads >= 2) {
+        const LongType coreCap = (L <= 8) ? 8 : 16;
+        const LongType desiredSpin = std::max<LongType>(2, totalElems / 1024);
+        const int numTasks = static_cast<int>(
+            std::min<LongType>(std::min<LongType>(desiredSpin, std::min<LongType>(coreCap, maxThreads)), totalBlocks));
+        struct Conv1dSpinCtx {
+            LongType totalBlocks, numBlocksPerBatch, L, D, K, effectiveLen;
+            const X* xBuf;
+            const W* wBuf;
+            const X* bBuf;
+            const S* sInBuf;
+            X* outBuf;
+            S* sOutBuf;
+            S* prefixBase;
+            LongType prefixW;
+            int activation;
+            LongType xS0, xS1, wChanStride, wDimStride, oS0, oS1;
+            LongType soS0, soS1, soS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3;
+            bool useF16c;
+            int numTasks;
+        };
+        Conv1dSpinCtx ctx{totalBlocks, numBlocksPerBatch, L, D, K, effectiveLen,
+                          xBuf, wBuf, bBuf, sInBuf, outBuf, sOutBuf, prefixBase, prefixW, activation,
+                          xS0, xS1, wChanStride, wDimStride, oS0, oS1,
+                          soS0, soS1, soS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3,
+                          useF16c, numTasks};
+        auto spinFn = +[](int taskId, void* raw) {
+            const auto* c = static_cast<const Conv1dSpinCtx*>(raw);
+            const LongType base = c->totalBlocks / c->numTasks;
+            const LongType rem = c->totalBlocks % c->numTasks;
+            const LongType b0 = taskId * base + (taskId < rem ? taskId : rem);
+            const LongType b1 = b0 + base + (taskId < rem ? 1 : 0);
+            if (b0 < b1) {
+                if (c->useF16c) {
+                    causalConv1dAvx2F16cRange_<X, W, S>(b0, b1, c->numBlocksPerBatch, c->L, c->D, c->K, c->effectiveLen,
+                                                        c->xBuf, c->wBuf, c->bBuf, c->sInBuf, c->outBuf, c->sOutBuf,
+                                                        c->prefixBase, c->prefixW, c->activation,
+                                                        c->xS0, c->xS1, c->wChanStride, c->wDimStride, c->oS0, c->oS1,
+                                                        c->soS0, c->soS1, c->soS2, c->siS0, c->siS1, c->siS2,
+                                                        c->pS0, c->pS1, c->pS2, c->pS3);
+                } else {
+                    causalConv1dAvx2Range_<X, W, S>(b0, b1, c->numBlocksPerBatch, c->L, c->D, c->K, c->effectiveLen,
+                                                    c->xBuf, c->wBuf, c->bBuf, c->sInBuf, c->outBuf, c->sOutBuf,
+                                                    c->prefixBase, c->prefixW, c->activation,
+                                                    c->xS0, c->xS1, c->wChanStride, c->wDimStride, c->oS0, c->oS1,
+                                                    c->soS0, c->soS1, c->soS2, c->siS0, c->siS1, c->siS2,
+                                                    c->pS0, c->pS1, c->pS2, c->pS3);
+                }
+            }
+        };
+        const bool ranSpin = (L <= 8 || numTasks <= 8)
+                                 ? sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)
+                                 : (numTasks <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                    sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx));
+        if (ranSpin) {
+            return;
+        }
+    }
+
     if (totalElems <= 8192 || totalBlocks <= 1) {
         if (useF16c) {
             causalConv1dAvx2F16cRange_<X, W, S>(0, totalBlocks, numBlocksPerBatch, L, D, K, effectiveLen,
@@ -1074,8 +1154,6 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
         }
     } else {
         const LongType desiredThreads = std::max<LongType>(1, totalElems / 8192);
-        const LongType maxThreads = std::min<LongType>(
-            8, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
         const LongType numThreads = std::min<LongType>(std::min<LongType>(desiredThreads, maxThreads), totalBlocks);
         auto func = PRAGMA_THREADS_FOR {
             if (useF16c) {
@@ -1090,7 +1168,25 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
                                                 soS0, soS1, soS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3);
             }
         };
-        samediff::Threads::parallel_tad(func, 0, totalBlocks, 1, numThreads);
+        const int nW = static_cast<int>(numThreads);
+        bool ranSpin = false;
+        if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+            struct ConvWideCtx {
+                decltype(&func) fn;
+                LongType totalBlocks;
+                int workers;
+            } wctx{&func, totalBlocks, nW};
+            auto wideFn = +[](int tid, void* raw) {
+                auto* c = static_cast<ConvWideCtx*>(raw);
+                const LongType b0 = (static_cast<LongType>(tid) * c->totalBlocks) / c->workers;
+                const LongType b1 = (static_cast<LongType>(tid + 1) * c->totalBlocks) / c->workers;
+                if (b0 < b1) (*c->fn)(static_cast<uint64_t>(tid), b0, b1, 1);
+            };
+            ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx);
+        }
+        if (!ranSpin) {
+            samediff::Threads::parallel_tad(func, 0, totalBlocks, 1, numThreads);
+        }
     }
 }
 #endif

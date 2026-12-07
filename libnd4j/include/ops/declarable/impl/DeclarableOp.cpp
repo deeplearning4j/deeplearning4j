@@ -1355,6 +1355,16 @@ class Fp8LegalizationGuard {
     restore();
   }
 
+  static bool anyFp8(const std::vector<NDArray*>& in, const std::vector<NDArray*>& out) {
+#if defined(HAS_FLOAT8) && defined(HAS_UINT8)
+    return holdsFp8(in) || holdsFp8(out);
+#else
+    (void)in;
+    (void)out;
+    return false;
+#endif
+  }
+
   ~Fp8LegalizationGuard() { restore(); }
 
   Fp8LegalizationGuard(const Fp8LegalizationGuard&) = delete;
@@ -1658,13 +1668,17 @@ class ValueInputDtypeGuard {
     const std::vector<bool>& bArgs = *block->getBArguments();
     const int numInputs = static_cast<int>(fpIn.size());
     const bool inplaceCall = fpOut.empty() && block->isInplace();
-    // Asked on the arrays as wired, before any VALUE input below is replaced by its converted copy.
-    _written = opWrittenInputs(op, block, fpIn);
+    bool writtenComputed = false;
     for (int i = 0; i < numInputs; i++) {
       if (!descriptor->isValueInput(i, bArgs)) continue;
       if (inplaceCall && i == 0 && fp8Guard != nullptr && fp8Guard->stagesInplaceInput0()) continue;
       NDArray* original = fpIn[i];
       if (original == nullptr || original->dataType() == computeType) continue;
+      if (!writtenComputed) {
+        // Asked on the arrays as wired, before any VALUE input below is replaced by its converted copy.
+        _written = opWrittenInputs(op, block, fpIn);
+        writtenComputed = true;
+      }
       NDArray* converted = original->cast(computeType);
       block->setInputArray(i, converted, false);
       _inputs.push_back({i, original, converted, true});
@@ -1984,7 +1998,8 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   // ValueInputDtypeGuard owns non-FP8 outputs narrower than valueInputComputeType; zero nested staging).
   OpDescriptor* valueInputDescriptor = this->getOpDescriptor();
   DataType minFp8ValueCompute = DataType::UNKNOWN;
-  if (valueInputDescriptor != nullptr && valueInputDescriptor->hasValueInputs() && !block->fastpath_in().empty()) {
+  if (valueInputDescriptor != nullptr && valueInputDescriptor->hasValueInputs() && !block->fastpath_in().empty() &&
+      Fp8LegalizationGuard::anyFp8(block->fastpath_in(), block->fastpath_out())) {
     const auto& fpIn = block->fastpath_in();
     minFp8ValueCompute = fp8ValueInputJoin(
         *valueInputDescriptor, fpIn.size(),
@@ -2009,13 +2024,33 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       !block->fastpath_in().empty() && (!block->fastpath_out().empty() || block->isInplace())) {
     NDArray* valueInputOut0 = this->getZ(*block, 0);
     if (valueInputOut0 != nullptr) {
-      // Widen-only ADR-0166 join of output 0 and floating VALUE inputs (OpDescriptor::valueInputComputeType).
-      std::vector<DataType> valueInputTypes;
-      valueInputTypes.reserve(block->fastpath_in().size());
-      for (NDArray* input : block->fastpath_in())
-        valueInputTypes.push_back(input != nullptr ? input->dataType() : DataType::UNKNOWN);
-      valueInputComputeType = valueInputDescriptor->valueInputComputeType(valueInputOut0->dataType(), valueInputTypes,
-                                                                          *block->getBArguments());
+      const DataType outType = valueInputOut0->dataType();
+      const auto& fpIn = block->fastpath_in();
+      bool allFloatInputsMatchOut =
+          (outType != DataType::FLOAT8 && outType != DataType::FLOAT8_E5M2);
+      if (allFloatInputsMatchOut) {
+        for (NDArray* input : fpIn) {
+          if (input == nullptr) continue;
+          const DataType t = input->dataType();
+          if (DataTypeUtils::isR(t) && t != outType) {
+            allFloatInputsMatchOut = false;
+            break;
+          }
+        }
+      }
+      if (allFloatInputsMatchOut) {
+        // Every floating input already has outType (non-FP8), so OpDescriptor::valueInputComputeType
+        // mathematically returns outType without allocating a temporary dtype vector.
+        valueInputComputeType = outType;
+      } else {
+        // Widen-only ADR-0166 join of output 0 and floating VALUE inputs (OpDescriptor::valueInputComputeType).
+        std::vector<DataType> valueInputTypes;
+        valueInputTypes.reserve(fpIn.size());
+        for (NDArray* input : fpIn)
+          valueInputTypes.push_back(input != nullptr ? input->dataType() : DataType::UNKNOWN);
+        valueInputComputeType = valueInputDescriptor->valueInputComputeType(outType, valueInputTypes,
+                                                                            *block->getBArguments());
+      }
     }
   }
 

@@ -9,11 +9,13 @@
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
 
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <unordered_set>
 
 namespace sd {
 namespace modelparallel {
@@ -84,7 +86,14 @@ void DeviceManager::refresh() {
 void DeviceManager::shutdown() {
   if (!_initialized.exchange(false, std::memory_order_acq_rel)) return;
 
+  // Tear down in strict reverse dependency order: release resident caches,
+  // events, and streams while devices are live; release/tombstone all pool
+  // VkBuffer/VkDeviceMemory objects (re-initializable via suspendRelease)
+  // BEFORE destroying logical VkDevice contexts and the VkInstance.
+  graph::VulkanDeviceContext::releaseResidentCaches();
+  graph::VulkanExecutionEvent::destroyAll();
   graph::VulkanExecutionStream::destroyAll();
+  graph::VulkanMemoryPool::getInstance().suspendRelease();
   graph::VulkanDeviceContext::destroyAll();
 
   std::lock_guard<std::mutex> lock(_mutex);
@@ -251,21 +260,20 @@ ParallelCapabilities DeviceManager::getParallelCapabilities() const {
   std::lock_guard<std::mutex> lock(_mutex);
   ParallelCapabilities capabilities;
   const int count = static_cast<int>(_devices.size());
-  const size_t requiredP2PConnections =
-      count > 1 ? static_cast<size_t>(count * (count - 1) / 2) : 0;
-  const bool fullyConnectedP2P =
-      count > 1 && _p2pConnections.size() == requiredP2PConnections;
 
   // The Vulkan collective ABI currently implements only world-size-one
   // operations. Keep every physical device visible, but do not advertise
   // multi-rank tensor/data parallel execution until real collectives exist.
+  // Pipeline parallelism works across ALL valid Vulkan device pairs: direct
+  // opaque-FD P2P is a performance optimization (reported via supportsP2P),
+  // while non-peer pairs transfer via host staging (copyDeviceToDeviceThroughHost).
   capabilities.supportsTensorParallel = false;
-  capabilities.supportsPipelineParallel = fullyConnectedP2P;
+  capabilities.supportsPipelineParallel = count > 1;
   capabilities.supportsDataParallel = false;
   capabilities.supportsP2P = !_p2pConnections.empty();
   capabilities.supportsAsyncTransfer = count > 0;
   capabilities.maxTensorParallelSize = 1;
-  capabilities.maxPipelineStages = fullyConnectedP2P ? count : 1;
+  capabilities.maxPipelineStages = count > 0 ? count : 1;
   capabilities.maxDataParallelSize = 1;
 
   bool mixedPrecision = count > 0;
@@ -280,7 +288,7 @@ ParallelCapabilities DeviceManager::getParallelCapabilities() const {
   }
   capabilities.supportsMixedPrecision = mixedPrecision;
   capabilities.supportsQuantization = quantization;
-  if (capabilities.supportsP2P) {
+  if (count > 1 || capabilities.supportsP2P) {
     capabilities.supportedCommPatterns.push_back(
         CommunicationPattern::POINT_TO_POINT);
   }
@@ -374,6 +382,7 @@ DeviceAllocation DeviceManager::allocateDevices(
     const ModelParallelConfig& config) {
   std::lock_guard<std::mutex> lock(_mutex);
   DeviceAllocation result;
+  std::unordered_set<int> requestedIndices;
   for (const auto& spec : config.devices) {
     const int index = findGlobalIndex(spec.type, spec.deviceIndex);
     if (index < 0) {
@@ -381,8 +390,8 @@ DeviceAllocation DeviceManager::allocateDevices(
                             " index " + std::to_string(spec.deviceIndex);
       return result;
     }
-    if (_devices[index].inUse) {
-      result.errorMessage = "Device already in use: " + _devices[index].name;
+    if (_devices[index].inUse || !requestedIndices.insert(index).second) {
+      result.errorMessage = "Device already in use or duplicated in request: " + _devices[index].name;
       return result;
     }
     result.allocatedDevices.push_back(_devices[index]);
@@ -704,10 +713,16 @@ void DeviceManager::synchronizeAll() {
 }
 
 void DeviceManager::synchronize(int globalIndex) {
-  std::lock_guard<std::mutex> lock(_mutex);
-  const auto* device = findDevice(globalIndex);
-  if (device != nullptr) {
-    graph::VulkanExecutionStream::synchronizeDevice(device->deviceIndex);
+  int deviceIndex = -1;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto* device = findDevice(globalIndex);
+    if (device != nullptr) {
+      deviceIndex = device->deviceIndex;
+    }
+  }
+  if (deviceIndex >= 0) {
+    graph::VulkanExecutionStream::synchronizeDevice(deviceIndex);
   }
 }
 

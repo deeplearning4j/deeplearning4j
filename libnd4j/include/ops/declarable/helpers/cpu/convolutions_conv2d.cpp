@@ -133,37 +133,72 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
 
   // Prepare weights as [kH*kW*iC, oC] with rows in C-order of (kH, kW, iC)
   // to match the im2col column ordering.
-  // Strategy: permute weights to [kH, kW, iC, oC], dup to C-contiguous,
-  // then C-order reshape to [kH*kW*iC, oC].
+  // When wFormat == 0 ([kH, kW, iC, oC]) and weights is already dense C-order,
+  // reshape directly with zero copy (bit-exact with dup('c')).
   NDArray *weightsKWIO = nullptr;
+  NDArray *reshapedW = nullptr;
   std::vector<sd::LongType> wShape = {kH * kW * iC, oC};
+  auto isDenseC = [](NDArray* arr) -> bool {
+    const LongType* si = arr->shapeInfo();
+    if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+    const int r = shape::rank(si);
+    const LongType* shp = shape::shapeOf(si);
+    const LongType* str = shape::stride(si);
+    LongType expected = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      if (shp[d] > 1 && str[d] != expected) return false;
+      expected *= shp[d];
+    }
+    return true;
+  };
   if (wFormat == 0) {
     // [kH, kW, iC, oC] - already target layout, no permutation needed
-    weightsKWIO = weights->dup('c');
+    if (isDenseC(weights)) {
+      reshapedW = weights->reshape('c', wShape, false);
+    } else {
+      weightsKWIO = weights->dup('c');
+      reshapedW = weightsKWIO->reshape('c', wShape, false);
+    }
   } else if (wFormat == 1) {
     // [oC, iC, kH, kW] -> [kH, kW, iC, oC]
     std::vector<sd::LongType> wPerm = {2, 3, 1, 0};
     NDArray *wp = weights->permute(wPerm, false, false);
     weightsKWIO = wp->dup('c');
     delete wp;
+    reshapedW = weightsKWIO->reshape('c', wShape, false);
   } else {
     // [oC, kH, kW, iC] -> [kH, kW, iC, oC]
     std::vector<sd::LongType> wPerm = {1, 2, 3, 0};
     NDArray *wp = weights->permute(wPerm, false, false);
     weightsKWIO = wp->dup('c');
     delete wp;
+    reshapedW = weightsKWIO->reshape('c', wShape, false);
   }
-  NDArray *reshapedW = weightsKWIO->reshape('c', wShape, false);
 
   // Matmul: [bS*oH*oW, kH*kW*iC] x [kH*kW*iC, oC] -> [bS*oH*oW, oC]
   std::vector<sd::LongType> mmulResultShape = {bS * oH * oW, oC};
+  const DataType computeType = helpers::convolutionComputeType(output->dataType(), {input, weights, bias});
+  const bool canWriteDirectNhwc = !isNCHW && output->dataType() == computeType && isDenseC(output) &&
+                                  output->dataBuffer() != input->dataBuffer() &&
+                                  output->dataBuffer() != weights->dataBuffer() &&
+                                  (bias == nullptr || output->dataBuffer() != bias->dataBuffer());
+  if (canWriteDirectNhwc) {
+    NDArray *out2d = output->reshape('c', mmulResultShape, false);
+    MmulHelper::matmul(colReshaped, reshapedW, out2d, false, false, 1.0, 0.0);
+    delete out2d;
+    delete colReshaped;
+    delete reshapedW;
+    delete weightsKWIO;
+    helpers::addConvolutionBias(block, *output, bias, false);
+    if (inputNchw != nullptr) delete inputNchw;
+    return;
+  }
+
   // The GEMM result is the compute target (convolution_compute_target.h): the output's type joined with the data, the
   // weights and the bias. The bias is added to it below, at its own precision, and the assign into output is the one
   // rounding. When nothing is wider than the output this is the output's type and the result is bit-identical to
   // adding the bias in the output.
-  NDArray mmulResult('c', mmulResultShape,
-                     helpers::convolutionComputeType(output->dataType(), {input, weights, bias}),
-                     output->getContext());
+  NDArray mmulResult('c', mmulResultShape, computeType, output->getContext());
   MmulHelper::matmul(colReshaped, reshapedW, &mmulResult, false, false, 1.0, 0.0);
 
   // Clean up matmul intermediates

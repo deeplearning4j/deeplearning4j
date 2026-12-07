@@ -24,6 +24,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.common.config.ND4JClassLoading;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.InitializationController;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
 
 import java.lang.reflect.Constructor;
@@ -115,6 +116,15 @@ public class CpuBackendLoader {
             }
 
             try {
+                // Reuse an already-registered CPU NativeOps instance from MultiBackendNativeOpsHolder
+                // so secondary CPU execution shares a single native authority and owner.
+                NativeOps existing = MultiBackendNativeOpsHolder.getInstance().getCpuOps();
+                if (existing != null) {
+                    cpuNativeOps = existing;
+                    log.info("Adopted existing CPU NativeOps from MultiBackendNativeOpsHolder");
+                    return existing;
+                }
+
                 Class<?> nativeOpsClass = ND4JClassLoading.loadClassByName(CPU_NATIVE_OPS_CLASS);
                 if (nativeOpsClass == null) {
                     log.warn("Could not load CPU NativeOps class: {}", CPU_NATIVE_OPS_CLASS);
@@ -127,6 +137,7 @@ public class CpuBackendLoader {
                 NativeOps candidate =
                         (NativeOps) nativeOpsClass.getDeclaredConstructor().newInstance();
                 candidate.initializeDevicesAndFunctions();
+                MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(DeviceType.CPU, candidate);
                 cpuNativeOps = candidate;
                 log.info("CPU NativeOps initialized successfully for secondary backend");
                 return candidate;
@@ -193,6 +204,29 @@ public class CpuBackendLoader {
      */
     public static boolean isCpuExecutionerLoaded() {
         return cpuExecutioner != null;
+    }
+
+    /**
+     * Register a CPU executioner and its backing NativeOps that were already loaded by another
+     * initialization path (e.g. {@code Nd4j.initializeMultiBackendIfAvailable()}), so the loader
+     * and {@link MultiBackendNativeOpsHolder} share one authoritative secondary CPU instance.
+     */
+    public static void registerLoadedCpuExecutioner(OpExecutioner executioner, NativeOps ops) {
+        if (executioner == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (ops != null) {
+                MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(DeviceType.CPU, ops);
+                if (cpuNativeOps == null) {
+                    cpuNativeOps = ops;
+                }
+            }
+            if (cpuExecutioner == null) {
+                cpuExecutioner = executioner;
+            }
+            cpuAvailable = true;
+        }
     }
 
     /**

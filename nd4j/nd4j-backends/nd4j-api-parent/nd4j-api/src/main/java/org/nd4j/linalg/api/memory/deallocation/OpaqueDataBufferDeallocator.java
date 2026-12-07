@@ -71,6 +71,31 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
     public OpaqueDataBufferDeallocator(OpaqueDataBuffer buffer, long uniqueId, int targetDevice,
                                        long allocationBytes, NativeBufferOwner owner,
                                        DeviceDescriptor allocationDevice) {
+        this(buffer, uniqueId, targetDevice, allocationBytes, owner, allocationDevice, null);
+    }
+
+    /**
+     * Creates a deallocator with an optional owned host pointer (for host-only CPU spillover
+     * buffers wrapped via {@code dbCreateExternalDataBuffer}) that must be freed via
+     * {@code owner.nativeOps().freeHost(ownedHostPointer)} exactly once when the buffer closes.
+     */
+    public OpaqueDataBufferDeallocator(OpaqueDataBuffer buffer, long uniqueId, int targetDevice,
+                                       long allocationBytes, NativeBufferOwner owner,
+                                       DeviceDescriptor allocationDevice,
+                                       Pointer ownedHostPointer) {
+        this(buffer, uniqueId, targetDevice, allocationBytes, owner, allocationDevice, ownedHostPointer, null);
+    }
+
+    /**
+     * Creates a deallocator with an optional owned host pointer (freed via {@code freeHost})
+     * and/or an optional Java backing object (such as a {@link java.nio.MappedByteBuffer})
+     * that must remain strongly reachable until the native buffer is closed or collected.
+     */
+    public OpaqueDataBufferDeallocator(OpaqueDataBuffer buffer, long uniqueId, int targetDevice,
+                                       long allocationBytes, NativeBufferOwner owner,
+                                       DeviceDescriptor allocationDevice,
+                                       Pointer ownedHostPointer,
+                                       Object retainedHostBacking) {
         if (buffer == null) {
             throw new IllegalArgumentException("OpaqueDataBuffer cannot be null");
         }
@@ -80,7 +105,15 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
         this.uniqueId = uniqueId;
         this.targetDevice = targetDevice;
         this.innerDeallocator = new BufferDeallocator(
-                buffer, uniqueId, allocationBytes, owner, allocationDevice);
+                buffer, uniqueId, allocationBytes, owner, allocationDevice, ownedHostPointer, retainedHostBacking);
+    }
+
+    /**
+     * Releases any Java-owned host memory backing a host-only spillover buffer.
+     * Guarded by an AtomicBoolean so it executes at most once across explicit close and GC.
+     */
+    public void releaseOwnedHostMemory() {
+        innerDeallocator.releaseOwnedHostMemory();
     }
 
     private static NativeBufferOwner requireOwner(OpaqueDataBuffer buffer) {
@@ -178,6 +211,9 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
         private final NativeBufferOwner owner;
         private final DeviceDescriptor allocationDevice;
         private final DeallocatorService service;
+        private final Pointer ownedHostPointer;
+        private volatile Object retainedHostBacking;
+        private final AtomicBoolean hostMemoryFreed = new AtomicBoolean(false);
         private final AtomicBoolean deallocated = new AtomicBoolean(false);
         // Shared with the public buffer, whose own fields are not initialized when JavaCPP
         // creates it for a pointer returned from native code
@@ -185,13 +221,29 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
         private volatile boolean constant = false;
 
         BufferDeallocator(OpaqueDataBuffer buffer, long uniqueId, long allocationBytes,
-                          NativeBufferOwner owner, DeviceDescriptor allocationDevice) {
+                          NativeBufferOwner owner, DeviceDescriptor allocationDevice,
+                          Pointer ownedHostPointer, Object retainedHostBacking) {
             this.buffer = new DetachedCleanupBuffer(buffer, owner, allocationDevice);
             this.uniqueId = uniqueId;
             this.allocationBytes = allocationBytes;
             this.owner = owner;
             this.allocationDevice = allocationDevice;
             this.service = owner.deallocatorService();
+            this.ownedHostPointer = ownedHostPointer;
+            this.retainedHostBacking = retainedHostBacking;
+        }
+
+        void releaseOwnedHostMemory() {
+            if (hostMemoryFreed.compareAndSet(false, true)) {
+                retainedHostBacking = null;
+                if (ownedHostPointer != null && !ownedHostPointer.isNull()) {
+                    try {
+                        owner.nativeOps().freeHost(ownedHostPointer);
+                    } catch (Throwable t) {
+                        log.warn("Error freeing owned host spillover pointer for buffer {}: {}", uniqueId, t.getMessage());
+                    }
+                }
+            }
         }
 
         @Override
@@ -272,6 +324,7 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
                     owner.nativeOps().dbFreeBuffersOnly(buffer);
                 } else {
                     owner.nativeOps().deleteDataBuffer(buffer);
+                    releaseOwnedHostMemory();
                 }
 
                 if (allocationBytes > 0 && allocationDevice != null) {

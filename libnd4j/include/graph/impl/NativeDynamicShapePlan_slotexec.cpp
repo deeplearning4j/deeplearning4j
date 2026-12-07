@@ -42,6 +42,7 @@
 #include <ops/declarable/OpDescriptor.h>
 #include <system/op_boilerplate.h>
 #include <system/Environment.h>
+#include <legacy/NativeOps.h>
 #include <system/common.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
 #include <helpers/ConstantShapeHelper.h>
@@ -69,6 +70,197 @@ namespace graph {
 // Re-entrancy guard preventing mutual recursion between executeSlot's
 // VALUE_SHAPE_CACHE_FAST dispatch and executeSlotGapFast's fallback to executeSlot.
 static thread_local bool tl_inGapFastFallback = false;
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+bool isCpuSbsReusePoolActive();
+NDArray* takeFromCpuSbsReusePool(const LongType* wantShape, DataType dt, bool zeroMemory);
+void cpuZeroSingleOutputArray(NDArray* arr);
+
+namespace {
+bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
+  if (opName == "onnx_multi_head_attention") return outputIdx == 0;
+  if (opName == "causal_conv1d_with_prefix") return outputIdx == 0 || outputIdx == 1;
+  return opName == "matmul" || opName == "xw_plus_b" || opName == "add" || opName == "subtract" ||
+         opName == "multiply" || opName == "divide" || opName == "realdiv" || opName == "swish_mul" ||
+         opName == "skip_rms_norm" || opName == "rms_norm" || opName == "fused_layer_norm" ||
+         opName == "layer_norm" || opName == "fused_rope" || opName == "softmax" || opName == "gelu" ||
+         opName == "gelu_precise" || opName == "silu" || opName == "sigmoid" || opName == "tanh" ||
+         opName == "relu" || opName == "cast" || opName == "concat" || opName == "gather" ||
+         opName == "permute" || opName == "transpose" || opName == "stack" || opName == "slice" ||
+         opName == "strided_slice" || opName == "tile" || opName == "broadcast_to" || opName == "conv2d" ||
+         opName == "dot_product_attention_v2" || opName == "causal_conv1d" ||
+         opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
+         opName == "reshape" || opName == "reduce_sum" || opName == "add_scalar" ||
+         opName == "mul_scalar" || opName == "sqrt" || opName == "softplus" || opName == "size_at";
+}
+}  // namespace
+#endif
+
+// ── Per-invocation terminal outputAxis1SliceIndex fast path ─────────────────
+// When Java's DynamicShapePlanExecutor has outputAxis1SliceIndices set (e.g.
+// prefill lm_head where only row `actualPrefillLen - 1` of [1, paddedSeqLen, vocab]
+// is read back), NativeOps_dsp pushes the tagged (outputSlotIdx, sliceRow) pairs
+// onto this thread-local stack for the duration of plan->execute().
+// A terminal matmul slot with zero internal consumers computes ONLY that single
+// row via zero-copy [1, 1, K] -> [1, 1, N] views into the existing buffers —
+// bit-exact on row `sliceRow`, zero wasted rows, zero extra page faults.
+namespace {
+constexpr LongType kOutputAxis1SliceMagic = 0x534C494345415831LL;
+constexpr int kMaxOutputAxis1SlicesPerFrame = 8;
+constexpr int kMaxOutputAxis1SliceDepth = 8;
+
+struct OutputAxis1SliceFrame {
+  int count = 0;
+  int outputSlots[kMaxOutputAxis1SlicesPerFrame] = {};
+  LongType sliceRows[kMaxOutputAxis1SlicesPerFrame] = {};
+};
+
+thread_local OutputAxis1SliceFrame tl_outputAxis1SliceStack[kMaxOutputAxis1SliceDepth];
+thread_local int tl_outputAxis1SliceDepth = 0;
+}  // namespace
+
+void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count) {
+  if (tl_outputAxis1SliceDepth >= kMaxOutputAxis1SliceDepth) {
+    ++tl_outputAxis1SliceDepth;
+    return;
+  }
+  OutputAxis1SliceFrame& frame = tl_outputAxis1SliceStack[tl_outputAxis1SliceDepth++];
+  frame.count = 0;
+  if (iArgs == nullptr || count < 2 || iArgs[0] != kOutputAxis1SliceMagic) {
+    return;
+  }
+  const LongType numPairs = iArgs[1];
+  if (numPairs <= 0 || static_cast<size_t>(2 + numPairs * 2) > count) {
+    return;
+  }
+  const int limit = static_cast<int>(std::min<LongType>(numPairs, kMaxOutputAxis1SlicesPerFrame));
+  for (int i = 0; i < limit; ++i) {
+    const LongType slotIdx = iArgs[2 + i * 2];
+    const LongType sliceRow = iArgs[2 + i * 2 + 1];
+    if (slotIdx >= 0 && sliceRow >= 0) {
+      frame.outputSlots[frame.count] = static_cast<int>(slotIdx);
+      frame.sliceRows[frame.count] = sliceRow;
+      ++frame.count;
+    }
+  }
+}
+
+void popOutputAxis1Slices() {
+  if (tl_outputAxis1SliceDepth > 0) {
+    --tl_outputAxis1SliceDepth;
+  }
+}
+
+bool lookupOutputAxis1Slice(int outputSlotIdx, sd::LongType& outSliceRow) {
+  if (tl_outputAxis1SliceDepth <= 0 || tl_outputAxis1SliceDepth > kMaxOutputAxis1SliceDepth) {
+    return false;
+  }
+  const OutputAxis1SliceFrame& frame = tl_outputAxis1SliceStack[tl_outputAxis1SliceDepth - 1];
+  for (int i = 0; i < frame.count; ++i) {
+    if (frame.outputSlots[i] == outputSlotIdx) {
+      outSliceRow = frame.sliceRows[i];
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename ExecFn>
+static bool tryExecuteOutputAxis1SlicedMatmul_(const NativeSlot* slots, int numSlots, int stepIdx,
+                                               const NativeSlot& slot, Context& ctx, Status& outStatus,
+                                               ExecFn&& execFn) {
+  if (tl_outputAxis1SliceDepth <= 0 || tl_outputAxis1SliceDepth > kMaxOutputAxis1SliceDepth ||
+      tl_outputAxis1SliceStack[tl_outputAxis1SliceDepth - 1].count == 0) {
+    return false;
+  }
+  // Never bake a dynamic per-invocation row index into a captured CUDA graph.
+  if (tl_graphExecutionActive) return false;
+  if (slot.ident.opName != "matmul" || slot.wiring.numOutputs != 1 ||
+      slot.wiring.outputSlotIndices == nullptr || slot.flags.ltEpilogueType > 0) {
+    return false;
+  }
+  const int outSi = slot.wiring.outputSlotIndices[0];
+  LongType rawSliceRow = -1;
+  if (outSi < 0 || !lookupOutputAxis1Slice(outSi, rawSliceRow)) {
+    return false;
+  }
+  // Terminal check: no internal slot may read any row of this output slot.
+  for (int s = 0; s < numSlots; ++s) {
+    const int nIn = slots[s].wiring.numInputs;
+    const int* inSrc = slots[s].wiring.inputSourceIndices;
+    if (inSrc == nullptr) continue;
+    for (int i = 0; i < nIn; ++i) {
+      if (inSrc[i] == outSi) return false;
+    }
+  }
+  if (!ctx.isFastPath() || ctx.fastpath_in().size() != 2 || ctx.fastpath_out().empty()) {
+    return false;
+  }
+  NDArray* A = ctx.fastpath_in()[0];
+  NDArray* B = ctx.fastpath_in()[1];
+  NDArray* C = ctx.fastpath_out()[0];
+  if (A == nullptr || B == nullptr || C == nullptr || A->isEmpty() || B->isEmpty() || C->isEmpty()) {
+    return false;
+  }
+  if (A->dataBuffer() == nullptr || C->dataBuffer() == nullptr ||
+      A->dataBuffer() == C->dataBuffer() || B->dataBuffer() == C->dataBuffer()) {
+    return false;
+  }
+  const auto* iArgs = ctx.getIArguments();
+  const LongType transA = (iArgs != nullptr && iArgs->size() > 0) ? (*iArgs)[0] : 0;
+  const LongType transZ = (iArgs != nullptr && iArgs->size() > 2) ? (*iArgs)[2] : 0;
+  if (transA != 0 || transZ != 0) return false;
+  const auto* tArgs = ctx.getTArguments();
+  const double beta = (tArgs != nullptr && tArgs->size() > 1) ? (*tArgs)[1] : 0.0;
+  if (beta != 0.0) return false;
+
+  if (A->rankOf() != 3 || C->rankOf() != 3 ||
+      !(B->rankOf() == 2 || (B->rankOf() == 3 && B->sizeAt(0) == 1))) {
+    return false;
+  }
+  const LongType M = A->sizeAt(1);
+  const LongType K = A->sizeAt(2);
+  const LongType N = C->sizeAt(2);
+  if (A->sizeAt(0) != 1 || C->sizeAt(0) != 1 || C->sizeAt(1) != M || M <= 1 || K <= 0 || N <= 0) {
+    return false;
+  }
+  if (A->ordering() != 'c' || C->ordering() != 'c' ||
+      A->strideAt(2) != 1 || A->strideAt(1) != K ||
+      C->strideAt(2) != 1 || C->strideAt(1) != N) {
+    return false;
+  }
+
+  const LongType sliceRow = std::max<LongType>(0, std::min<LongType>(rawSliceRow, M - 1));
+  LongType aRowDims[3] = {1, 1, K};
+  LongType cRowDims[3] = {1, 1, N};
+  LongType* aRowShape = ConstantShapeHelper::getInstance().createShapeInfo(A->dataType(), 'c', 3, aRowDims);
+  LongType* cRowShape = ConstantShapeHelper::getInstance().createShapeInfo(C->dataType(), 'c', 3, cRowDims);
+  if (aRowShape == nullptr || cRowShape == nullptr) return false;
+
+  NDArray aRow(A->dataBuffer(), aRowShape, A->getContext(), A->offset() + sliceRow * K, false);
+  NDArray cRow(C->dataBuffer(), cRowShape, C->getContext(), C->offset() + sliceRow * N, false);
+
+  struct FastpathSwapGuard {
+    Context& c;
+    NDArray* origA;
+    NDArray* origC;
+    FastpathSwapGuard(Context& ctxRef, NDArray* newA, NDArray* newC)
+        : c(ctxRef), origA(ctxRef.fastpath_in()[0]), origC(ctxRef.fastpath_out()[0]) {
+      c.fastpath_in()[0] = newA;
+      c.fastpath_out()[0] = newC;
+    }
+    ~FastpathSwapGuard() {
+      c.fastpath_in()[0] = origA;
+      c.fastpath_out()[0] = origC;
+    }
+  } swapGuard(ctx, &aRow, &cRow);
+
+  DSP_DIAG(EXECUTE,
+           "OUTPUT_AXIS1_SLICE_MATMUL: slot=%d outSi=%d row=%lld/%lld shape=[1,1,%lld]->[1,1,%lld]",
+           stepIdx, outSi, (long long)sliceRow, (long long)M, (long long)K, (long long)N);
+  outStatus = execFn(ctx);
+  return true;
+}
 
 // ── Deferred activation completion (EpiloguePlanRecord::activationPending) ──
 // FusionPass.cpp's resolveProducerEpilogue defers an activation member whose
@@ -3379,7 +3571,10 @@ Status NativeDynamicShapePlan::executeSlot(
           epilogueOffer.open(producer, offered, ffBias, ffEpilogueOutput, this, executeCount_, ffResidual);
         }
         prezeroThisSlot();
-        ffStatus = platformExecuteSlot(slot, ffCtx);
+        if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ffCtx, ffStatus,
+                                                [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+          ffStatus = platformExecuteSlot(slot, ffCtx);
+        }
       }
 
       // Post-execute corruption scan: check this slot's outputs AFTER op runs.
@@ -3603,7 +3798,21 @@ Status NativeDynamicShapePlan::executeSlot(
     // device used by an earlier segment. Check provenance during warmup/
     // first-decode, when a segment device transition is expected; later
     // executions keep the hot path free of per-slot cudaGetDevice calls.
+    // During first-pass warmup (executeCount_ == 0), a payload-less metadata-only shape-prepass
+    // placeholder for a warmup-color-eligible slot must miss cache so step 3 allocates/reuses
+    // shared color storage via colorMap_.reuseWarmup / recordWarmup instead of materializing an
+    // uncolored dedicated buffer inside CPU's platformValidateReusableSlotBuffer (matching CUDA
+    // and Vulkan, whose platformValidateReusableSlotBuffer already returns false on null payload).
     bool platformInvalid = false;
+    if (!invalid && executeCount_ == 0 &&
+        (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()) &&
+        !tl_graphExecutionActive && !dspGetReplayActive() &&
+        slotIdx >= 0 && slotIdx < totalOutputSlots_ && colorMap_.warmupEligible(slotIdx) &&
+        db != nullptr && !cached->isEmpty() && db->primary() == nullptr && db->special() == nullptr &&
+        planOwnedArrays_.count(cached) > 0 && !cached->isView() && cached->offset() == 0) {
+      invalid = true;
+      platformInvalid = true;
+    }
     if (!invalid && executeCount_ <= 1 &&
         !platformValidateReusableSlotBuffer(cached)) {
       invalid = true;
@@ -4014,9 +4223,32 @@ Status NativeDynamicShapePlan::executeSlot(
                  hasDynamicUpstream ? 1 : 0);
       }
     }
+    const bool ctorNullifyFused = sd::graph::dspHasDeviceMemory();
     if (output == nullptr) {
-      // Published through writeOutputSlot so the plan owns (and later frees) it.
-      output = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext());
+      const bool firstPassColorFused = executeCount_ == 0 &&
+          (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()) &&
+          !tl_graphExecutionActive && !dspGetReplayActive() &&
+          colorMap_.warmupEligible(lastOutputSlotIdx);
+      const int allocDeviceFused = firstPassColorFused ? dspGetCurrentDevice() : -1;
+      void* allocStreamFused = firstPassColorFused ? dspGetExecutionStream() : nullptr;
+      if (firstPassColorFused && allocStreamFused == nullptr) allocStreamFused = dspStreamPtrToValue(stream);
+      if (firstPassColorFused) {
+        for (int ci = 0; ci < chainLength; ++ci) {
+          if (secondaryInputs[ci] == nullptr) continue;
+          const int src = slot.fusedChain.fusedChainSecondaryInputSources[ci];
+          colorMap_.noteWarmupRead(src, secondaryInputs[ci], allocDeviceFused, allocStreamFused);
+        }
+        output = colorMap_.reuseWarmup(lastOutputSlotIdx, stepIdx, outputShapeInfo,
+                                       allocDeviceFused, allocStreamFused,
+                                       warmupAncestors(stepIdx), outputSlots_);
+      }
+      if (output == nullptr) {
+        // Published through writeOutputSlot so the plan owns (and later frees) it.
+        output = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext(), ctorNullifyFused);
+        if (firstPassColorFused) {
+          colorMap_.recordWarmup(lastOutputSlotIdx, output, allocDeviceFused, allocStreamFused);
+        }
+      }
       writeOutputSlot(lastOutputSlotIdx, output, "fused-chain-output-alloc");
     }
 
@@ -4093,7 +4325,7 @@ Status NativeDynamicShapePlan::executeSlot(
         }
         if (memberOut == nullptr) {
           // Allocate a separate array for this intermediate slot
-          memberOut = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext());
+          memberOut = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext(), ctorNullifyFused);
           writeOutputSlot(chainOutputSlotIdx, memberOut, "fused-chain-member-alloc");
         }
         // Shape-only prepass can install an existing wrapper without device
@@ -4661,7 +4893,10 @@ Status NativeDynamicShapePlan::executeSlot(
       }
       prezeroThisSlot();
       try {
-        status = platformExecuteSlot(slot, ctx);
+        if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
+                                                [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+          status = platformExecuteSlot(slot, ctx);
+        }
       } catch (const std::exception& e) {
         // POLICY (device-shift react, frozen-context path): input sync failed
         // because the consumer's device is full and the input lives elsewhere.
@@ -6050,18 +6285,29 @@ Status NativeDynamicShapePlan::executeSlot(
   // (kernelspec::attentionAuxOutputsElided, AttentionContract.h), so the
   // op-name list and the mask/cache rank thresholds can never drift between
   // admission time and this runtime recheck.
+  bool elisionInputsBuilt = false;
   std::vector<LongType> inputLengths;
   std::vector<int> inputRanks;
-  for (NDArray* array : inputs) {
-    inputLengths.push_back(array != nullptr && !array->isEmpty() ? array->lengthOf() : 0);
-    inputRanks.push_back(array != nullptr ? array->rankOf() : 0);
-  }
-  // The ADR-0141 authority itself (kernelspec::planOutputElided): the mask AND the operand
-  // shapes. Every compiled boundary and lane reads the same function.
-  const kernelspec::KernelSpec* elisionRow = kernelspec::metaOpRow(slot);
-  auto isOptionalOutput = [&slot, elisionRow, &inputLengths, &inputRanks](int outputIndex) {
-    return kernelspec::planOutputElided(slot.wiring.optionalOutputMask, slot.wiring.numOutputs, outputIndex,
-                                        elisionRow, inputLengths, inputRanks);
+  const kernelspec::KernelSpec* elisionRow = nullptr;
+  auto isOptionalOutput = [&](int outputIndex) -> bool {
+    const bool overflow = outputIndex > 0 && outputIndex >= slot.wiring.numOutputs;
+    if (!overflow) {
+      if (slot.wiring.optionalOutputMask == nullptr || outputIndex < 0 ||
+          outputIndex >= slot.wiring.numOutputs || slot.wiring.optionalOutputMask[outputIndex] == 0) {
+        return false;
+      }
+    }
+    if (!elisionInputsBuilt) {
+      inputLengths.reserve(inputs.size());
+      inputRanks.reserve(inputs.size());
+      for (NDArray* array : inputs) {
+        inputLengths.push_back(array != nullptr && !array->isEmpty() ? array->lengthOf() : 0);
+        inputRanks.push_back(array != nullptr ? array->rankOf() : 0);
+      }
+      elisionRow = kernelspec::metaOpRow(slot);
+      elisionInputsBuilt = true;
+    }
+    return kernelspec::attentionAuxOutputsElided(elisionRow, inputLengths, inputRanks);
   };
   auto makeOptionalOutputPlaceholder = [&](int outputIndex) -> NDArray* {
     const LongType* expectedShape = outputShapes[outputIndex];
@@ -6077,6 +6323,22 @@ Status NativeDynamicShapePlan::executeSlot(
               ArrayOptions::dataType(expectedShape)) {
         return existing;
       }
+    } else if (outputSlot < 0) {
+      const int cacheIdx = stepIdx * MAX_OUTPUTS_PER_SLOT + outputIndex;
+      if (cacheIdx >= 0 && cacheIdx < untrackedOutputCacheSize_) {
+        NDArray* cached = untrackedOutputCache_[cacheIdx];
+        if (cached != nullptr && cached->hasValidShapeInfo() &&
+            kernelspec::elidedOutputPlaceholder(cached) &&
+            shape::equalsSoft(cached->shapeInfo(), expectedShape) &&
+            ArrayOptions::dataType(cached->shapeInfo()) ==
+                ArrayOptions::dataType(expectedShape)) {
+          return cached;
+        }
+        if (cached != nullptr) {
+          deferredSlotDeletes_.push_back(cached);
+          untrackedOutputCache_[cacheIdx] = nullptr;
+        }
+      }
     }
     // Keep the logical output shape and dtype visible to DeclarableOp while
     // marking the array empty (kernelspec::makeElidedOutputPlaceholder, the one
@@ -6088,6 +6350,11 @@ Status NativeDynamicShapePlan::executeSlot(
       outputSlots_[outputSlot] = placeholder;
       DSP_DIAG_SLOT_WRITE(outputSlot, slot.ident.opName.c_str(), 0, stream,
                           "optional-output-placeholder");
+    } else if (outputSlot < 0) {
+      const int cacheIdx = stepIdx * MAX_OUTPUTS_PER_SLOT + outputIndex;
+      if (cacheIdx >= 0 && cacheIdx < untrackedOutputCacheSize_) {
+        untrackedOutputCache_[cacheIdx] = placeholder;
+      }
     }
     return placeholder;
   };
@@ -6477,10 +6744,14 @@ Status NativeDynamicShapePlan::executeSlot(
   }
 
   // ── Step 3: Allocate outputs (skip if in-place or view already set them) ──
+  // Track which outputs were freshly allocated on CPU from zeroed non-workspace storage (calloc /
+  // anonymous mmap) so Step 4 can skip redundant page-faulting prezero per output.
+  uint64_t freshZeroedCpuMask = 0;
   if (!outputsReady)
   for (int i = 0; i < numActualOutputs; i++) {
     if (isOptionalOutput(i)) {
       outputs[i] = makeOptionalOutputPlaceholder(i);
+      if (i < 64) freshZeroedCpuMask |= (1ULL << i);
       continue;
     }
     // Guard: outputSlotIndices only has numWiredOutputs entries.
@@ -6713,6 +6984,7 @@ Status NativeDynamicShapePlan::executeSlot(
                               : 0,
                           stream, "empty-output-alloc");
       outputSlots_[slotIdx] = emptyOut;
+      if (i < 64) freshZeroedCpuMask |= (1ULL << i);
       continue;
     }
 
@@ -6735,16 +7007,21 @@ Status NativeDynamicShapePlan::executeSlot(
                   slotIdx, shape[0], rank>1?shape[1]:0, rank>2?shape[2]:0, rank>3?shape[3]:0,
                   requiredBytes, maxBytes);
 
+        const bool ctorNullify = sd::graph::dspHasDeviceMemory();
         NDArray* maxOut = nullptr;
         try {
           if (rank == 0) {
-            maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
+            maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true, LaunchContext::defaultContext(), ctorNullify);
           } else if (!slot.isViewCapableOp()) {
-            std::vector<LongType> contigShape(rank);
-            for (int d = 0; d < rank; d++) contigShape[d] = shape[d];
-            maxOut = new NDArray(order, contigShape, dt);
+            if (!ctorNullify) {
+              maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, false, LaunchContext::defaultContext(), false);
+            } else {
+              std::vector<LongType> contigShape(rank);
+              for (int d = 0; d < rank; d++) contigShape[d] = shape[d];
+              maxOut = new NDArray(order, contigShape, dt);
+            }
           } else {
-            maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
+            maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true, LaunchContext::defaultContext(), ctorNullify);
           }
           auto* maxDb = maxOut != nullptr ? maxOut->dataBuffer() : nullptr;
           if (maxDb != nullptr && maxBytes > maxDb->getLenInBytes()) {
@@ -6755,7 +7032,7 @@ Status NativeDynamicShapePlan::executeSlot(
           DSP_DIAG_SLOT(MEMORY, stepIdx, "max-allocation FAILED at slot %d (%s): %s",
                     stepIdx, slot.ident.opName.c_str(), e.what());
           // Fallback to original shape — use shapeInfo-preserving constructor
-          maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
+          maxOut = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true, LaunchContext::defaultContext(), ctorNullify);
         }
 
         outputs[i] = maxOut;
@@ -6786,7 +7063,11 @@ Status NativeDynamicShapePlan::executeSlot(
     NDArray* out = nullptr;
     const bool firstPassColor = executeCount_ == 0 &&
         (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()) &&
-        !tl_graphExecutionActive && !dspGetReplayActive() && colorMap_.warmupEligible(slotIdx);
+        !tl_graphExecutionActive && !dspGetReplayActive() && colorMap_.warmupEligible(slotIdx)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+        && !isCpuSbsReusePoolActive()
+#endif
+        ;
     const int allocationDevice = firstPassColor ? dspGetCurrentDevice() : -1;
     void* allocationStream = firstPassColor ? dspGetExecutionStream() : nullptr;
     if (firstPassColor && allocationStream == nullptr) allocationStream = dspStreamPtrToValue(stream);
@@ -6799,6 +7080,20 @@ Status NativeDynamicShapePlan::executeSlot(
       // info so strides match the physical layout (legacy COPY_SHAPE ops can
       // inherit non-contiguous strides from permuted inputs, which would be
       // wrong on a fresh buffer). View ops keep original strides/offsets.
+      // On CPU, DataBuffer::allocatePrimary() already returns zeroed storage, so passing
+      // nullify=false avoids a redundant single-threaded memset + eager page faults.
+      const bool ctorNullify = sd::graph::dspHasDeviceMemory();
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+      if (out == nullptr && !firstPassColor && !DataTypeUtils::isS(dt) &&
+          !shape::isEmpty(const_cast<LongType*>(shapeInfo))) {
+        const LongType* wantShape = denseOutputShapeInfo(shapeInfo);
+        if (wantShape != nullptr && ArrayOptions::dataType(wantShape) == dt) {
+          const bool needZero = ctorNullify || !isKnownFullOverwriteCpuOp(slot.ident.opName, i);
+          out = takeFromCpuSbsReusePool(wantShape, dt, needZero);
+        }
+      }
+#endif
+      const bool wasReusedOutput = (out != nullptr);
       if (out != nullptr) {
         // Existing color storage is ordered after its previous last consumer.
       } else if (rank == 0) {
@@ -6806,16 +7101,24 @@ Status NativeDynamicShapePlan::executeSlot(
         // cached shape info (dtype, ews, order from calculateOutputShape) is kept.
         // The empty-vector NDArray constructor creates a fresh scalar shape via
         // scalarDescriptor which may not match the cached shapeInfo exactly.
-        out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
+        out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true, LaunchContext::defaultContext(), ctorNullify);
       } else if (!slot.isViewCapableOp()) {
-        std::vector<LongType> contigShape(rank);
-        for (int d = 0; d < rank; d++) contigShape[d] = shapeInfo[d + 1];
-        out = new NDArray(order, contigShape, dt);
+        if (!ctorNullify) {
+          out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, false, LaunchContext::defaultContext(), false);
+        } else {
+          std::vector<LongType> contigShape(rank);
+          for (int d = 0; d < rank; d++) contigShape[d] = shapeInfo[d + 1];
+          out = new NDArray(order, contigShape, dt);
+        }
       } else {
         // Use the shapeInfo-preserving constructor to match the standard path
         // (prepareOutputs: new NDArray(out, true, ...)). This preserves the
         // exact strides, ordering, and EWS from calculateOutputShape.
-        out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true);
+        out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true, LaunchContext::defaultContext(), ctorNullify);
+      }
+      if (!wasReusedOutput && !ctorNullify && out != nullptr && !out->isView() && !out->isS() &&
+          !out->isAttached() && out->dataBuffer() != nullptr) {
+        if (i < 64) freshZeroedCpuMask |= (1ULL << i);
       }
     } catch (const std::exception& e) {
       // The owning device's MemoryCounter rejected the allocation (device full —
@@ -6830,21 +7133,53 @@ Status NativeDynamicShapePlan::executeSlot(
         const int numDevs = dspGetDeviceCount();
         const int ownerDevice = dspGetCurrentDevice();
         int altDevice = -1;
-        // Pick the alternate device with the most free MemoryCounter budget;
+        // Pick the alternate device with the most free capacity (honoring both
+        // MemoryCounter deviceLimit and physical free+pool memory for uncapped devices);
         // require enough headroom for this output plus working room.
+        const size_t elemCount = rank > 0 ? static_cast<size_t>(shape::length(shapeInfo)) : 1u;
+        const size_t needBytes = elemCount * static_cast<size_t>(DataTypeUtils::sizeOf(dt)) * 2u;
+        const LongType deviceBudget = Environment::getInstance().maxDeviceMemory();
+        const bool enforceBudget = deviceBudget > 0 && ::isMemoryPoolEnabled();
         size_t bestFree = 0;
         for (int d = 0; d < numDevs; d++) {
           if (d == ownerDevice) continue;
           auto& counter = memory::MemoryCounter::getInstance();
           const LongType dLimit = counter.deviceLimit(d);
           const LongType dUsed = counter.allocatedDevice(d);
-          const size_t dFree = dLimit > 0 && dUsed < dLimit
-              ? static_cast<size_t>(dLimit - dUsed) : 0;
-          if (dFree > bestFree) { bestFree = dFree; altDevice = d; }
+          const LongType physTotal = ::getDeviceTotalMemory(d);
+          LongType poolUsed = 0;
+          LongType poolReserved = 0;
+          size_t physAvail = 0;
+          if (physTotal > 0) {
+            const LongType physFree = ::getDeviceFreeMemory(d);
+            try {
+              ::getMemoryPoolStats(d, &poolUsed, &poolReserved);
+            } catch (...) {
+              poolUsed = 0;
+              poolReserved = 0;
+            }
+            const size_t reusable = poolReserved > poolUsed ? static_cast<size_t>(poolReserved - poolUsed) : 0;
+            physAvail = (physFree > 0 ? static_cast<size_t>(physFree) : 0) + reusable;
+          }
+          size_t dFree = (dLimit > 0)
+              ? (dUsed < dLimit ? static_cast<size_t>(dLimit - dUsed) : 0)
+              : (physTotal > 0 ? physAvail : 0);
+          if (physTotal > 0 && dFree > physAvail) {
+            dFree = physAvail;
+          }
+          if (enforceBudget) {
+            const size_t budgetRem = deviceBudget > poolUsed ? static_cast<size_t>(deviceBudget - poolUsed) : 0;
+            if (dFree > budgetRem) dFree = budgetRem;
+          }
+          const size_t headroom = (dLimit > 0)
+              ? std::min<size_t>(64u << 20, static_cast<size_t>(dLimit / 8))
+              : (64u << 20);
+          if (dFree > needBytes + headroom && dFree > bestFree) {
+            bestFree = dFree;
+            altDevice = d;
+          }
         }
-        const size_t needBytes = static_cast<size_t>(rank > 0 ? shapeInfo[0] : 1) *
-                                 static_cast<size_t>(DataTypeUtils::sizeOf(dt)) * 2;
-        if (altDevice >= 0 && bestFree > needBytes + (64u << 20)) {
+        if (altDevice >= 0) {
           DSP_DIAG_SLOT(MEMORY, stepIdx,
                     "CAPACITY_SHIFT: slot %d (%s) output[%d] relocating to device %d "
                     "(owner device %d full — execution continues on alternate device; "
@@ -7128,7 +7463,38 @@ Status NativeDynamicShapePlan::executeSlot(
       }
     }
   }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+  if (!outputsReady && !sd::graph::dspHasDeviceMemory() && slot.needsPrezero() &&
+      (freshZeroedCpuMask != 0 || slot.ident.opName == "causal_conv1d_with_prefix")) {
+    // Per-output CPU prezero: skip redundant page-faulting memset for outputs freshly allocated
+    // from zero-initialized OS memory (calloc / anonymous mmap) and for outputs known to be 100%
+    // overwritten by the op (e.g. causal_conv1d_with_prefix output[0] and stateOut[1]), while
+    // still zeroing any reused partial-write output (e.g. reused prefixOut[2]).
+    bool didMark = false;
+    for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+      int outIdx = slot.wiring.outputSlotIndices[o];
+      if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
+      if (slot.slotPhase.isViewProducer) continue;
+      NDArray* arr = outputSlots_[outIdx];
+      if (arr == nullptr || arr->isView() || arr->dataBuffer() == nullptr) continue;
+      const bool isFreshZeroed = (o < 64) && ((freshZeroedCpuMask & (1ULL << o)) != 0);
+      const bool isFullOverwriteOut =
+          (slot.ident.opName == "causal_conv1d_with_prefix" && (o == 0 || o == 1));
+      if (isFreshZeroed || isFullOverwriteOut) {
+        arr->tickWriteHost();
+        didMark = true;
+      } else {
+        cpuZeroSingleOutputArray(arr);
+        didMark = true;
+      }
+    }
+    if (didMark) slot.bumpGeneration();
+  } else {
+    prezeroThisSlot();
+  }
+#else
   prezeroThisSlot();
+#endif
 
   // ── Capture probe: immediately before op->execute() ──────────────────────
   {
@@ -7161,7 +7527,10 @@ Status NativeDynamicShapePlan::executeSlot(
   }
 
   try {
-    status = platformExecuteSlot(slot, ctx);
+    if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
+                                            [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+      status = platformExecuteSlot(slot, ctx);
+    }
     // Debug diagnostics inspect immediate launch errors without changing GPU
     // scheduling. Deferred faults belong to the existing completion/readback
     // boundary, not a diagnostic-only wait after every slot on both streams.
@@ -7775,7 +8144,11 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
   // made a frozen plan's output differ from its own warmup calls. Helper
   // selection is a hash-set lookup for a native-only op
   // (KernelDispatchHelper::dispatchWithAutoTune).
-  Status result = platformExecuteSlot(slot, ctx);
+  Status result = Status::OK;
+  if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, slotIdx, slot, ctx, result,
+                                          [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+    result = platformExecuteSlot(slot, ctx);
+  }
 
   if (result != Status::OK) {
     if (DSP_DIAG_ENABLED(EXECUTE)) {

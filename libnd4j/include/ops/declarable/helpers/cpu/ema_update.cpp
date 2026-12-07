@@ -24,11 +24,75 @@
 #include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <helpers/shape.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
+#include <algorithm>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+inline bool emaIsDenseC_(const LongType* shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) return false;
+  const int rank = shape::rank(shapeInfo);
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+inline void emaRunSpinOrParallel_(LongType length, Fn&& fn) {
+  if (length <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (length < 16384 || physMax <= 1) {
+    fn(0, length);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (length < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {length, static_cast<LongType>(cap), std::max<LongType>(2, length / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {length, static_cast<LongType>(cap), std::max<LongType>(2, length / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, length, 1, std::min<LongType>(length, physMax));
+}
+}  // namespace
 
 // Contract (shared with cuda/ema_update.cu and cuda/ema_update_bp.cu, stated by the KernelSpec rows
 // ema_update / ema_update_bp under KernelComputeType::PROMOTED):
@@ -48,6 +112,17 @@ static void emaUpdate_(NDArray* model, NDArray* shadow, NDArray* output, double 
   const X* m = model->bufferAsT<X>();
   const Y* s = shadow->bufferAsT<Y>();
   X* z = output->bufferAsT<X>();
+  const LongType len = output->lengthOf();
+
+  if (emaIsDenseC_(model->shapeInfo()) && emaIsDenseC_(shadow->shapeInfo()) && emaIsDenseC_(output->shapeInfo())) {
+    emaRunSpinOrParallel_(len, [=](LongType start, LongType stop) {
+      PRAGMA_OMP_SIMD
+      for (LongType i = start; i < stop; ++i) {
+        z[i] = static_cast<X>(d * static_cast<AccT>(s[i]) + oneMinusD * static_cast<AccT>(m[i]));
+      }
+    });
+    return;
+  }
 
   const auto mRank = model->rankOf();
   const auto sRank = shadow->rankOf();
@@ -59,9 +134,9 @@ static void emaUpdate_(NDArray* model, NDArray* shadow, NDArray* output, double 
   const auto sStrides = shadow->stridesOf();
   const auto zStrides = output->stridesOf();
 
-  auto blend = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; ++i) {
-      LongType coords[SD_MAX_RANK];
+  emaRunSpinOrParallel_(len, [=](LongType start, LongType stop) {
+    LongType coords[SD_MAX_RANK];
+    for (LongType i = start; i < stop; ++i) {
       LongType mOffset = 0, sOffset = 0, zOffset = 0;
       INDEX2COORDS(i, mRank, mShape, coords);
       COORDS2INDEX(mRank, mStrides, coords, mOffset);
@@ -71,8 +146,7 @@ static void emaUpdate_(NDArray* model, NDArray* shadow, NDArray* output, double 
       COORDS2INDEX(zRank, zStrides, coords, zOffset);
       z[zOffset] = static_cast<X>(d * static_cast<AccT>(s[sOffset]) + oneMinusD * static_cast<AccT>(m[mOffset]));
     }
-  };
-  samediff::Threads::parallel_for(blend, 0, output->lengthOf());
+  });
 }
 
 void emaUpdate(NDArray* model, NDArray* shadow, NDArray* output, double decay, LaunchContext* context) {
@@ -98,6 +172,18 @@ static void emaScaledGradIn_(NDArray* grad, NDArray* out, double decay, bool one
 
   const G* g = grad->bufferAsT<G>();
   Z* z = out->bufferAsT<Z>();
+  const LongType len = out->lengthOf();
+
+  if (emaIsDenseC_(grad->shapeInfo()) && emaIsDenseC_(out->shapeInfo())) {
+    emaRunSpinOrParallel_(len, [=](LongType start, LongType stop) {
+      PRAGMA_OMP_SIMD
+      for (LongType i = start; i < stop; ++i) {
+        z[i] = static_cast<Z>(f * static_cast<AccT>(g[i]));
+      }
+    });
+    return;
+  }
+
   const auto gRank = grad->rankOf();
   const auto zRank = out->rankOf();
   const auto gShape = grad->shapeOf();
@@ -105,9 +191,9 @@ static void emaScaledGradIn_(NDArray* grad, NDArray* out, double decay, bool one
   const auto gStrides = grad->stridesOf();
   const auto zStrides = out->stridesOf();
 
-  auto scale = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; ++i) {
-      LongType coords[SD_MAX_RANK];
+  emaRunSpinOrParallel_(len, [=](LongType start, LongType stop) {
+    LongType coords[SD_MAX_RANK];
+    for (LongType i = start; i < stop; ++i) {
       LongType gOffset = 0, zOffset = 0;
       INDEX2COORDS(i, gRank, gShape, coords);
       COORDS2INDEX(gRank, gStrides, coords, gOffset);
@@ -115,8 +201,7 @@ static void emaScaledGradIn_(NDArray* grad, NDArray* out, double decay, bool one
       COORDS2INDEX(zRank, zStrides, coords, zOffset);
       z[zOffset] = static_cast<Z>(f * static_cast<AccT>(g[gOffset]));
     }
-  };
-  samediff::Threads::parallel_for(scale, 0, out->lengthOf());
+  });
 }
 
 // R = the value storage the decay rounds to (the model's type); the accumulator is fixed by the caller.

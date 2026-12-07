@@ -70,15 +70,34 @@ static void conv2dBP_(sd::graph::Context& block, NDArray* input, NDArray* weight
     gradIPermuted = gradI;
   }
 
+  auto isDenseC = [](NDArray* arr) -> bool {
+    const LongType* si = arr->shapeInfo();
+    if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+    const int r = shape::rank(si);
+    const LongType* shp = shape::shapeOf(si);
+    const LongType* str = shape::stride(si);
+    LongType expected = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      if (shp[d] > 1 && str[d] != expected) return false;
+      expected *= shp[d];
+    }
+    return true;
+  };
+
   // Prepare gradO as 2D: permute gradOPermuted [bS, oC, oH, oW] -> [oC, bS, oH, oW],
   // then dup contiguous and reshape to [oC, bS*oH*oW].
-  // This ensures the bS*oH*oW dimension decomposes as (bS, oH, oW) in C-order.
-  std::vector<sd::LongType> gradOPerm = {1, 0, 2, 3};
-  NDArray* gradOPermuted2 = gradOPermuted->permute(gradOPerm, false, false);
-  NDArray* gradO2d = gradOPermuted2->dup('c');
-  delete gradOPermuted2;
+  // When bS == 1 and gradOPermuted is already dense C-order [1, oC, oH, oW], reshape directly with zero copy.
   std::vector<sd::LongType> gradO2dShape = {oC, bS * oH * oW};
-  gradO2d->reshapei('c', gradO2dShape);
+  NDArray* gradO2d = nullptr;
+  if (bS == 1 && isDenseC(gradOPermuted)) {
+    gradO2d = gradOPermuted->reshape('c', gradO2dShape, false);
+  } else {
+    std::vector<sd::LongType> gradOPerm = {1, 0, 2, 3};
+    NDArray* gradOPermuted2 = gradOPermuted->permute(gradOPerm, false, false);
+    gradO2d = gradOPermuted2->dup('c');
+    delete gradOPermuted2;
+    gradO2d->reshapei('c', gradO2dShape);
+  }
 
   // For SAME/CAUSAL padding modes, recalculate the actual padding used in the forward pass.
   // The config stores pH/pW=0 for SAME mode; we must recompute from the input/output sizes
@@ -122,12 +141,17 @@ static void conv2dBP_(sd::graph::Context& block, NDArray* input, NDArray* weight
   // Permute columns to [iC, kH, kW, bS, oH, oW], dup contiguous, reshape to [iC*kH*kW, bS*oH*oW]
   // Then matmul: [iC*kH*kW, bS*oH*oW] * [bS*oH*oW, oC] = [iC*kH*kW, oC]
   if (gradW) {
-    std::vector<sd::LongType> colPerm = {1, 2, 3, 0, 4, 5};
-    NDArray* colPermuted = columns->permute(colPerm, false, false);
-    NDArray* colContig = colPermuted->dup('c');
-    delete colPermuted;
     std::vector<sd::LongType> col2dShape = {iC * kH * kW, bS * oH * oW};
-    colContig->reshapei('c', col2dShape);
+    NDArray* colContig = nullptr;
+    if (bS == 1 && isDenseC(columns)) {
+      colContig = columns->reshape('c', col2dShape, false);
+    } else {
+      std::vector<sd::LongType> colPerm = {1, 2, 3, 0, 4, 5};
+      NDArray* colPermuted = columns->permute(colPerm, false, false);
+      colContig = colPermuted->dup('c');
+      delete colPermuted;
+      colContig->reshapei('c', col2dShape);
+    }
 
     // gradO2d^T = [bS*oH*oW, oC]
     std::vector<sd::LongType> gradW2dShape = {iC * kH * kW, oC};

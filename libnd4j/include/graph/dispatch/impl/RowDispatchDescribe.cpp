@@ -34,6 +34,8 @@
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/dispatch/RuntimeOracleLive.h>
 #include <graph/dispatch/SlotBinding.h>
+#include <graph/kernelspec/IArgVariants.h>
+#include <graph/kernelspec/KernelSpecFusedMembers.h>
 #include <graph/kernelspec/OperandTypeSample.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/dispatch/RowDispatchSlot.h>
@@ -71,6 +73,8 @@
 
 namespace sd {
 namespace kernelspec {
+
+bool isConstantSourceAdmitted(const graph::NativeSlot* slots, int slotIdx, int inputIdx);
 
 namespace {
 
@@ -111,6 +115,98 @@ SlotOperand operandOfShapeInfo(const LongType* info) {
 // entries therefore require shape inference, not a capability decline. This
 // description owns only metadata wrappers; it neither runs kernels nor changes
 // plan caches, array ownership, or the execution lifecycle.
+struct BuildSegmentsShapeMemo {
+  const graph::NativeSlot* slots = nullptr;
+  int totalSlots = 0;
+  int depth = 0;
+  // Direct O(1) output-slot -> (producerStep, outputOrdinal) index table built once per
+  // (slots, totalSlots) during buildSegments().
+  bool producerIndexBuilt = false;
+  std::vector<std::pair<int, int>> producerByOutSlot;
+  std::unordered_map<int, std::pair<int, int>> producerByOutSlotOverflow;
+  // Resolved shape cache keyed on exact shape-source pointers/counts for this buildSegments() call.
+  // Caches both positive (ConstantShapeHelper / shapeCache / live array) and negative (nullptr)
+  // resolutions so provisional builds with missing external shapes never re-walk O(N^2) ancestors.
+  NDArray** outputs = nullptr;
+  int numOutputs = 0;
+  NDArray** externalInputs = nullptr;
+  int numExternalInputs = 0;
+  const LongType* const* externalShapes = nullptr;
+  int numExternalShapes = 0;
+  std::unordered_map<int, const LongType*> resolvedShapes;
+
+  void clearAll() {
+    slots = nullptr;
+    totalSlots = 0;
+    producerIndexBuilt = false;
+    producerByOutSlot.clear();
+    producerByOutSlotOverflow.clear();
+    outputs = nullptr;
+    numOutputs = 0;
+    externalInputs = nullptr;
+    numExternalInputs = 0;
+    externalShapes = nullptr;
+    numExternalShapes = 0;
+    resolvedShapes.clear();
+  }
+
+  void ensureFor(const graph::NativeSlot* s, int nSlots, NDArray** out, int nOut, NDArray** extIn, int nExtIn,
+                 const LongType* const* extSh, int nExtSh) {
+    if (!producerIndexBuilt || totalSlots != nSlots) {
+      totalSlots = nSlots;
+      producerByOutSlot.clear();
+      producerByOutSlotOverflow.clear();
+      int maxDense = 0;
+      const int denseCap = std::max(nSlots * 4, 65536);
+      for (int step = 0; step < nSlots; ++step) {
+        const auto& w = s[step].wiring;
+        if (w.outputSlotIndices == nullptr) continue;
+        for (int o = 0; o < w.numOutputs; ++o) {
+          const int outIdx = w.outputSlotIndices[o];
+          if (outIdx >= 0 && outIdx < denseCap && outIdx >= maxDense) maxDense = outIdx + 1;
+        }
+      }
+      producerByOutSlot.assign(static_cast<size_t>(maxDense), {-1, -1});
+      for (int step = 0; step < nSlots; ++step) {
+        const auto& w = s[step].wiring;
+        if (w.outputSlotIndices == nullptr) continue;
+        for (int o = 0; o < w.numOutputs; ++o) {
+          const int outIdx = w.outputSlotIndices[o];
+          if (outIdx < 0) continue;
+          if (outIdx < maxDense) {
+            if (producerByOutSlot[static_cast<size_t>(outIdx)].first < 0)
+              producerByOutSlot[static_cast<size_t>(outIdx)] = {step, o};
+          } else {
+            producerByOutSlotOverflow.emplace(outIdx, std::make_pair(step, o));
+          }
+        }
+      }
+      producerIndexBuilt = true;
+      resolvedShapes.clear();
+    }
+    if (outputs != out || numOutputs != nOut || externalInputs != extIn || numExternalInputs != nExtIn ||
+        externalShapes != extSh || numExternalShapes != nExtSh) {
+      outputs = out;
+      numOutputs = nOut;
+      externalInputs = extIn;
+      numExternalInputs = nExtIn;
+      externalShapes = extSh;
+      numExternalShapes = nExtSh;
+      resolvedShapes.clear();
+    }
+  }
+
+  std::pair<int, int> findProducer(int outSlot) const {
+    if (outSlot < 0) return {-1, -1};
+    if (static_cast<size_t>(outSlot) < producerByOutSlot.size())
+      return producerByOutSlot[static_cast<size_t>(outSlot)];
+    auto it = producerByOutSlotOverflow.find(outSlot);
+    return it != producerByOutSlotOverflow.end() ? it->second : std::make_pair(-1, -1);
+  }
+};
+
+thread_local BuildSegmentsShapeMemo gBuildSegmentsShapeMemo;
+
 class PlanShapeDescription {
  public:
   PlanShapeDescription(const graph::NativeSlot* slots, int totalSlots, NDArray** outputs, int numOutputs,
@@ -118,27 +214,124 @@ class PlanShapeDescription {
                        int numExternalShapes)
       : slots_(slots), totalSlots_(totalSlots), outputs_(outputs), numOutputs_(numOutputs),
         externalInputs_(externalInputs), numExternalInputs_(numExternalInputs), externalShapes_(externalShapes),
-        numExternalShapes_(numExternalShapes), visited_(static_cast<size_t>(totalSlots), 0) {}
+        numExternalShapes_(numExternalShapes),
+        useMemo_(gBuildSegmentsShapeMemo.depth > 0 && gBuildSegmentsShapeMemo.slots == slots && slots != nullptr &&
+                 totalSlots > 0) {
+    if (useMemo_) {
+      gBuildSegmentsShapeMemo.ensureFor(slots, totalSlots, outputs, numOutputs, externalInputs, numExternalInputs,
+                                        externalShapes, numExternalShapes);
+    }
+  }
 
   ~PlanShapeDescription() {
     for (NDArray* input : ownedInputs_) delete input;
   }
 
   const LongType* resolve(int source) {
-    auto known = shapes_.find(source);
-    if (known != shapes_.end()) return known->second;
-    const LongType* info = planSourceShapeInfo(slots_, totalSlots_, source, outputs_, numOutputs_, externalInputs_,
-                                              numExternalInputs_);
-    if (info == nullptr && externalShapes_ != nullptr)
-      info = planSourceShapeInfo(slots_, totalSlots_, source, externalShapes_, numExternalShapes_);
-    if (info != nullptr) return shapes_[source] = info;
-    if (source < 0) return nullptr;
+    if (useMemo_) {
+      auto mIt = gBuildSegmentsShapeMemo.resolvedShapes.find(source);
+      if (mIt != gBuildSegmentsShapeMemo.resolvedShapes.end()) return mIt->second;
+    } else {
+      auto known = shapes_.find(source);
+      if (known != shapes_.end()) return known->second;
+    }
 
-    const int producer = graph::dsp::findProducingStepForOutputSlot(slots_, totalSlots_, source);
-    if (producer < 0 || visited_[producer] != 0) return nullptr;
-    visited_[producer] = 1;
+    auto storeResolved = [&](int key, const LongType* val) {
+      if (useMemo_) {
+        gBuildSegmentsShapeMemo.resolvedShapes[key] = val;
+      } else {
+        shapes_[key] = val;
+      }
+    };
+
+    if (source < 0) {
+      const int extIdx = -(source + 1);
+      const LongType* info = nullptr;
+      if (extIdx >= 0 && extIdx < numExternalInputs_ && externalInputs_ != nullptr) {
+        NDArray* arr = externalInputs_[extIdx];
+        if (arr != nullptr && arr->hasValidShapeInfo()) info = arr->shapeInfo();
+      }
+      if (info == nullptr && extIdx >= 0 && extIdx < numExternalShapes_ && externalShapes_ != nullptr) {
+        info = externalShapes_[extIdx];
+      }
+      storeResolved(source, info);
+      return info;
+    }
+
+    if (source < numOutputs_ && outputs_ != nullptr) {
+      NDArray* arr = outputs_[source];
+      if (arr != nullptr && arr->hasValidShapeInfo()) {
+        const LongType* info = arr->shapeInfo();
+        storeResolved(source, info);
+        return info;
+      }
+    }
+
+    int producer = -1;
+    int producerOutOrd = -1;
+    if (useMemo_) {
+      const auto p = gBuildSegmentsShapeMemo.findProducer(source);
+      producer = p.first;
+      producerOutOrd = p.second;
+    } else if (slots_ != nullptr) {
+      if (source < totalSlots_) {
+        const auto& w = slots_[source].wiring;
+        if (w.outputSlotIndices != nullptr) {
+          for (int o = 0; o < w.numOutputs; ++o) {
+            if (w.outputSlotIndices[o] == source) {
+              producer = source;
+              producerOutOrd = o;
+              break;
+            }
+          }
+        }
+      }
+      if (producer < 0) {
+        for (int s = 0; s < totalSlots_; ++s) {
+          if (s == source) continue;
+          const auto& w = slots_[s].wiring;
+          if (w.outputSlotIndices == nullptr) continue;
+          for (int o = 0; o < w.numOutputs; ++o) {
+            if (w.outputSlotIndices[o] == source) {
+              producer = s;
+              producerOutOrd = o;
+              break;
+            }
+          }
+          if (producer >= 0) break;
+        }
+      }
+    }
+
+    if (producer < 0) {
+      storeResolved(source, nullptr);
+      return nullptr;
+    }
+
     const graph::NativeSlot& slot = slots_[producer];
-    if (slot.wiring.outputSlotIndices == nullptr) return nullptr;
+    if (producerOutOrd >= 0 && static_cast<size_t>(producerOutOrd) < slot.shapeCache.cachedOutputShapes.size() &&
+        slot.shapeCache.cachedOutputShapes[static_cast<size_t>(producerOutOrd)] != nullptr) {
+      const LongType* info = slot.shapeCache.cachedOutputShapes[static_cast<size_t>(producerOutOrd)];
+      storeResolved(source, info);
+      return info;
+    }
+
+    if (visited_.empty()) visited_.assign(static_cast<size_t>(totalSlots_), 0);
+    if (visited_[producer] != 0) return nullptr;
+    visited_[producer] = 1;
+    if (slot.wiring.outputSlotIndices == nullptr) {
+      visited_[producer] = 2;
+      storeResolved(source, nullptr);
+      return nullptr;
+    }
+
+    auto recordFailure = [&]() -> const LongType* {
+      visited_[producer] = 2;
+      for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+        storeResolved(slot.wiring.outputSlotIndices[o], nullptr);
+      }
+      return nullptr;
+    };
 
     auto publish = [&](const LongType* shapeInfo, int output) {
       auto& helper = ConstantShapeHelper::getInstance();
@@ -146,25 +339,39 @@ class PlanShapeDescription {
       const LongType* cached = output == 0 && slot.isViewCapableOp()
                                   ? helper.bufferForShapeInfoWithView(raw)->primary()
                                   : helper.createFromExisting(denseOutputShapeInfo(raw));
-      shapes_[slot.wiring.outputSlotIndices[output]] = cached;
+      storeResolved(slot.wiring.outputSlotIndices[output], cached);
     };
     if (slot.shapeCache.staticOutputShapeInfos.size() >= static_cast<size_t>(slot.wiring.numOutputs)) {
       for (int o = 0; o < slot.wiring.numOutputs; ++o) {
         const auto& declared = slot.shapeCache.staticOutputShapeInfos[o];
-        if (declared.empty()) return nullptr;
+        if (declared.empty()) return recordFailure();
         publish(declared.data(), o);
       }
     } else {
       // Value-dependent extents need real controls from the plan's shape pass.
       // Never invent payloads for them or read a previous execution's arrays.
-      if (slot.ident.op == nullptr || slot.hasValueDependentShape()) return nullptr;
-      if (slot.wiring.numInputs > 0 && slot.wiring.inputSourceIndices == nullptr) return nullptr;
+      if (slot.ident.op == nullptr || slot.hasValueDependentShape()) return recordFailure();
+      if (slot.wiring.numInputs > 0 && slot.wiring.inputSourceIndices == nullptr) return recordFailure();
+      // Resolve all input shapes BEFORE constructing Context or NDArray wrappers so
+      // missing-shape slots during provisional buildSegments fail in O(1) with zero allocs.
+      const int nIn = slot.wiring.numInputs;
+      const LongType* stackResolved[16];
+      std::vector<const LongType*> heapResolved;
+      const LongType** resolvedPtrs = stackResolved;
+      if (nIn > 16) {
+        heapResolved.resize(static_cast<size_t>(nIn));
+        resolvedPtrs = heapResolved.data();
+      }
+      for (int i = 0; i < nIn; ++i) {
+        const LongType* inputInfo = resolve(slot.wiring.inputSourceIndices[i]);
+        if (inputInfo == nullptr) return recordFailure();
+        resolvedPtrs[i] = inputInfo;
+      }
       Context ctx(producer);
       ShapeList inputShapes;
-      for (int i = 0; i < slot.wiring.numInputs; ++i) {
-        const LongType* inputInfo = resolve(slot.wiring.inputSourceIndices[i]);
-        if (inputInfo == nullptr) return nullptr;
-        NDArray* input = new NDArray(nullptr, const_cast<LongType*>(inputInfo), LaunchContext::defaultContext(), false, 0);
+      for (int i = 0; i < nIn; ++i) {
+        NDArray* input =
+            new NDArray(nullptr, const_cast<LongType*>(resolvedPtrs[i]), LaunchContext::defaultContext(), false, 0);
         ownedInputs_.push_back(input);
         ctx.setInputArray(i, input);
         inputShapes.push_back(input->shapeInfo());
@@ -174,16 +381,20 @@ class PlanShapeDescription {
         ShapeList* value;
         ~InferredShapes() { delete value; }
       } inferred{slot.ident.op->calculateOutputShape(&inputShapes, ctx)};
-      if (inferred.value == nullptr || inferred.value->size() < slot.wiring.numOutputs) return nullptr;
+      if (inferred.value == nullptr || inferred.value->size() < slot.wiring.numOutputs) return recordFailure();
       for (int o = 0; o < slot.wiring.numOutputs; ++o) {
-        if (inferred.value->at(o) == nullptr) return nullptr;
+        if (inferred.value->at(o) == nullptr) return recordFailure();
         publish(inferred.value->at(o), o);
       }
       DSP_DIAG(SHAPE, "DESCRIBE_SHAPE_INFER: slot=%d op=%s outputs=%d", producer, slot.ident.opName.c_str(),
                slot.wiring.numOutputs);
     }
     visited_[producer] = 2;
-    known = shapes_.find(source);
+    if (useMemo_) {
+      auto mIt = gBuildSegmentsShapeMemo.resolvedShapes.find(source);
+      return mIt == gBuildSegmentsShapeMemo.resolvedShapes.end() ? nullptr : mIt->second;
+    }
+    auto known = shapes_.find(source);
     return known == shapes_.end() ? nullptr : known->second;
   }
 
@@ -196,6 +407,7 @@ class PlanShapeDescription {
   int numExternalInputs_;
   const LongType* const* externalShapes_;
   int numExternalShapes_;
+  bool useMemo_ = false;
   std::vector<uint8_t> visited_;
   std::unordered_map<int, const LongType*> shapes_;
   std::vector<NDArray*> ownedInputs_;
@@ -357,6 +569,18 @@ void readKeyedRange(NDArray* array, SlotOperand& operand) {
     operand.keyedRangeKnown = true;
     return;
   }
+  if (operand.valuesKnown && static_cast<LongType>(operand.values.size()) == length) {
+    double lowest = operand.values[0];
+    double highest = lowest;
+    for (size_t i = 1; i < operand.values.size(); ++i) {
+      if (operand.values[i] < lowest) lowest = operand.values[i];
+      if (operand.values[i] > highest) highest = operand.values[i];
+    }
+    operand.keyedMin = lowest;
+    operand.keyedMax = highest;
+    operand.keyedRangeKnown = true;
+    return;
+  }
   if (length > kMaxDescribedValues || !hostCurrentValues(array)) return;
   std::vector<double> values;
   hostElementsAsDouble(array, values);
@@ -478,23 +702,33 @@ bool deviceGatherIndexAdmitted(const DeviceProfile& device, const graph::NativeS
 // record when an op of the plan produces it (CachePositionSlot.h): a lane
 // binding device memory claims it (describeAttentionFamily); a host-memory
 // lane cannot, so it declines and native's op body checks the position.
-std::string inPlanCheckOperandRejection(const DeviceProfile& device, const graph::NativeSlot* slots, int slotIdx) {
+std::string inPlanCheckOperandRejection(const DeviceProfile& device, const graph::NativeSlot* slots, int slotIdx,
+                                        const KernelSpec* row) {
   const graph::NativeSlot& slot = slots[slotIdx];
-  const std::string op = slot.ident.opName.empty() ? std::string("the op") : slot.ident.opName;
-  const IndexCheckGuard indexGuard = describeIndexCheckGuard(slot);
-  if (indexGuard.guardCase == IndexCheckGuardCase::DEVICE_PRODUCED &&
-      !deviceGatherIndexAdmitted(device, slot, indexGuard))
-    return "ADR-0145 case (iii): " + op + " index operand is produced in-plan; no host check is possible";
-  const CachePositionGuard cachePosition = describeCachePositionGuard(slot);
-  if (cachePosition.op != CachePositionOp::NONE && cachePosition.guardCase == IndexCheckGuardCase::DEVICE_PRODUCED &&
-      !dispatchRecordsKernelStatus(device))
-    return "ADR-0145 case (iii): " + op +
-           " cache position is produced in-plan; no host check is possible and this lane claims no kernel status record";
-  if (metaLayoutExpansion(metaOpRow(slot)) == LayoutExpansion::BAND_MASK && slot.wiring.numInputs == 3 &&
+  if (row != nullptr && row->category == KernelCategory::DATA_MOVEMENT &&
+      row->sourceCoordKind == SourceCoordKind::INDIRECT) {
+    const IndexCheckGuard indexGuard = describeIndexCheckGuard(slot);
+    if (indexGuard.guardCase == IndexCheckGuardCase::DEVICE_PRODUCED &&
+        !deviceGatherIndexAdmitted(device, slot, indexGuard)) {
+      const std::string op = slot.ident.opName.empty() ? std::string("the op") : slot.ident.opName;
+      return "ADR-0145 case (iii): " + op + " index operand is produced in-plan; no host check is possible";
+    }
+  }
+  if (row == nullptr || row->category == KernelCategory::FUSED_ATTENTION) {
+    const CachePositionGuard cachePosition = describeCachePositionGuard(slot);
+    if (cachePosition.op != CachePositionOp::NONE && cachePosition.guardCase == IndexCheckGuardCase::DEVICE_PRODUCED &&
+        !dispatchRecordsKernelStatus(device)) {
+      const std::string op = slot.ident.opName.empty() ? std::string("the op") : slot.ident.opName;
+      return "ADR-0145 case (iii): " + op +
+             " cache position is produced in-plan; no host check is possible and this lane claims no kernel status record";
+    }
+  }
+  if (metaLayoutExpansion(row) == LayoutExpansion::BAND_MASK && slot.wiring.numInputs == 3 &&
       slot.wiring.inputSourceTypes != nullptr) {
     for (int i = 1; i < 3; ++i) {
       if (slot.wiring.inputSourceTypes[i] != graph::SOURCE_OP_OUTPUT) continue;
-      if (constantSourceAdmissionReason(slots, slotIdx, i).empty()) continue;
+      if (isConstantSourceAdmitted(slots, slotIdx, i)) continue;
+      const std::string op = slot.ident.opName.empty() ? std::string("the op") : slot.ident.opName;
       return "ADR-0145 case (iii): " + op + " band bound operand is produced in-plan; no host check is possible";
     }
   }
@@ -514,14 +748,17 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     return d;
   }
   const graph::NativeSlot& slot = slots[slotIdx];
+  const KernelSpec* row = metaOpRow(slot);
   copySlotIdentity(slot, d);
-  d.rejection = inPlanCheckOperandRejection(device, slots, slotIdx);
+  d.rejection = inPlanCheckOperandRejection(device, slots, slotIdx, row);
   if (!d.rejection.empty()) return d;
   PlanShapeDescription shapes(slots, totalSlots, outputSlots, totalOutputSlots, externalInputs, numExternalInputs,
                               externalInputShapeInfos, numExternalInputShapeInfos);
   // Each input's resolved shape, in wiring order: a host-shaped extent below
   // sizes its output from these for every input it reads no values from.
   std::vector<const LongType*> inputShapeInfos;
+  inputShapeInfos.reserve(static_cast<size_t>(slot.wiring.numInputs));
+  d.inputs.reserve(static_cast<size_t>(slot.wiring.numInputs));
   for (int i = 0; i < slot.wiring.numInputs; ++i) {
     const int src = slot.wiring.inputSourceIndices != nullptr ? slot.wiring.inputSourceIndices[i] : 0;
     const LongType* info = shapes.resolve(src);
@@ -535,7 +772,7 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     operand.inputRole = declaredInputRole(slot, i, slot.wiring.numInputs);
     // A constant source's values are fixed for the artifact, as are declared
     // shape controls after the shape pre-pass. Read only host-current arrays.
-    const bool constantSource = constantSourceAdmissionReason(slots, slotIdx, i).empty();
+    const bool constantSource = isConstantSourceAdmitted(slots, slotIdx, i);
     // A declared shape-value operand is drained and keyed by the shape pre-pass,
     // including when its producer is an in-plan computation rather than a constant.
     const bool shapeValue = slot.hasValueDependentShape() &&
@@ -609,7 +846,7 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
   }
   if (slot.wiring.optionalOutputMask != nullptr)
     d.optionalOutputs.assign(slot.wiring.optionalOutputMask, slot.wiring.optionalOutputMask + slot.wiring.numOutputs);
-  if (const KernelSpec* row = metaOpRow(slot); row != nullptr && row->tadSlotMoves) {
+  if (row != nullptr && row->tadSlotMoves) {
     std::vector<NDArray*> arrays;
     for (int i = 0; i < slot.wiring.numInputs; ++i) {
       const int src = slot.wiring.inputSourceIndices != nullptr ? slot.wiring.inputSourceIndices[i] : 0;
@@ -619,8 +856,31 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     }
     describeSameInputViews(d, arrays);
   }
-  applyDeclaredQuantFormats(metaOpRow(slot), d);
+  applyDeclaredQuantFormats(row, d);
   return d;
+}
+
+void beginBuildSegmentsShapeMemo(const graph::NativeSlot* slots) {
+  if (gBuildSegmentsShapeMemo.depth == 0 || gBuildSegmentsShapeMemo.slots != slots) {
+    gBuildSegmentsShapeMemo.clearAll();
+    gBuildSegmentsShapeMemo.slots = slots;
+  }
+  ++gBuildSegmentsShapeMemo.depth;
+}
+
+void endBuildSegmentsShapeMemo() {
+  if (gBuildSegmentsShapeMemo.depth > 0) {
+    --gBuildSegmentsShapeMemo.depth;
+    if (gBuildSegmentsShapeMemo.depth == 0) {
+      gBuildSegmentsShapeMemo.clearAll();
+    }
+  }
+}
+
+void clearBuildSegmentsShapeMemoResolved() {
+  if (gBuildSegmentsShapeMemo.depth > 0) {
+    gBuildSegmentsShapeMemo.resolvedShapes.clear();
+  }
 }
 
 // describeBoundSlot over the outputs' shapeInfos: `outputInfoOf(k)` is output k's shapeInfo, or nullptr for an
@@ -1866,12 +2126,62 @@ RowDispatch dispatchSlot(const DeviceProfile& device, const graph::NativeSlot* s
 }
 
 namespace {
+bool exprGraphHasIArgParam(const ExprGraph& graph) {
+  for (const ExprNode& node : graph.nodes()) {
+    if (node.op == ExprOp::ARG_PARAM && exprArgSource(node) == ExprArgSource::IARG) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Conservative structural pre-check: returns false ONLY when compilationIArgRule(dispatchSlot(...))
+// is mathematically guaranteed to return an empty CompilationIArgRule for every call of `row`.
+// Covers all four sources of non-empty rules (RowDispatchRuntimeState.cpp):
+//   1. TOKEN_SAMPLER / TOKEN_FILTER (seedIArg, generatedOffsetIArg)
+//   2. SCATTER_INDEX row-shaped segment programs (shapeTableIArgs)
+//   3. sliceWindowScatter or ExprOp::ARG_PARAM(IARG) in body/argumentBody/variants/composite/variadicFold (valueIArgs)
+//   4. scalarBoundCompareInputs (BOUND_WORDS -> boundTArgs)
+bool rowMayHaveNonEmptyCompilationRule(const KernelSpec* row) {
+  if (row == nullptr) return false;
+  thread_local std::unordered_map<const KernelSpec*, bool> cache;
+  auto it = cache.find(row);
+  if (it != cache.end()) return it->second;
+  bool mayHave = false;
+  if (row->tokenSamplerExpansion != TokenSamplerExpansion::NONE ||
+      row->sliceWindowScatter ||
+      !row->scalarBoundCompareInputs.empty() ||
+      row->composite != nullptr ||
+      !row->compositeAlternatives.empty() ||
+      row->variadicFold ||
+      isFusedElementwiseChainRow(row) ||
+      iArgVariantsDeclared(row)) {
+    mayHave = true;
+  } else if (row->category == KernelCategory::DATA_MOVEMENT &&
+             row->sourceCoordKind == SourceCoordKind::INDIRECT &&
+             row->indexMovement.direction == IndexDirection::SCATTER) {
+    mayHave = true;
+  } else if ((row->hasBody && exprGraphHasIArgParam(row->body)) ||
+             (!row->argumentBody.empty() && exprGraphHasIArgParam(row->argumentBody))) {
+    mayHave = true;
+  }
+  cache.emplace(row, mayHave);
+  return mayHave;
+}
+
 // The slot's held compilation rule (graph::SlotPhase::compilationIArgRule), derived once from its own dispatch.
 const CompilationIArgRule& slotCompilationRule(graph::NativeSlot* slots, int slotIdx, int totalSlots,
                                                NDArray** outputSlots, int totalOutputSlots, NDArray** externalInputs,
                                                int numExternalInputs) {
   graph::SlotPhase& phase = slots[slotIdx].slotPhase;
   if (!phase.compilationIArgRuleValid) {
+    const graph::NativeSlot& slot = slots[slotIdx];
+    const KernelSpec* row = metaOpRow(slot);
+    if (!slot.fusedChain.isFusedChainHead && !rowMayHaveNonEmptyCompilationRule(row)) {
+      phase.compilationIArgRule = CompilationIArgRule{};
+      phase.compilationIArgRuleValid = true;
+      return phase.compilationIArgRule;
+    }
     // The profile NativeDynamicShapePlan::updateRuntimeIArgs describes the slot under for the same rule.
     const SlotDescriptor described = describeSlot(DeviceProfile{}, slots, slotIdx, totalSlots, outputSlots,
                                                   totalOutputSlots, externalInputs, numExternalInputs);
@@ -1887,9 +2197,10 @@ const CompilationIArgRule& slotCompilationRule(graph::NativeSlot* slots, int slo
 std::vector<LongType> slotCompilationIArgs(graph::NativeSlot* slots, int slotIdx, int totalSlots,
                                            NDArray** outputSlots, int totalOutputSlots, NDArray** externalInputs,
                                            int numExternalInputs) {
+  std::vector<LongType> iArgs = slots[slotIdx].args.runtimeIArgs();
+  if (iArgs.empty()) return iArgs;
   const CompilationIArgRule& rule = slotCompilationRule(slots, slotIdx, totalSlots, outputSlots, totalOutputSlots,
                                                         externalInputs, numExternalInputs);
-  std::vector<LongType> iArgs = slots[slotIdx].args.runtimeIArgs();
   rule.apply(iArgs);
   return iArgs;
 }
@@ -1897,9 +2208,10 @@ std::vector<LongType> slotCompilationIArgs(graph::NativeSlot* slots, int slotIdx
 std::vector<double> slotCompilationTArgs(graph::NativeSlot* slots, int slotIdx, int totalSlots,
                                          NDArray** outputSlots, int totalOutputSlots, NDArray** externalInputs,
                                          int numExternalInputs) {
+  std::vector<double> tArgs = slots[slotIdx].args.runtimeTArgs();
+  if (tArgs.empty()) return tArgs;
   const CompilationIArgRule& rule = slotCompilationRule(slots, slotIdx, totalSlots, outputSlots, totalOutputSlots,
                                                         externalInputs, numExternalInputs);
-  std::vector<double> tArgs = slots[slotIdx].args.runtimeTArgs();
   rule.applyTArgs(tArgs);
   return tArgs;
 }

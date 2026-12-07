@@ -472,11 +472,24 @@ class DelegationArtifactCache {
   template <typename Build>
   Artifact& getOrBuild(const ResolvedProgramCall& call, const std::string& suffix, Build&& build) {
     State& state = threadState()[this];
+    if (suffix.empty()) {
+      auto found = state.entries.find(call.fingerprint);
+      if (found != state.entries.end()) {
+        if (found->second.second != state.order.begin()) {
+          state.order.splice(state.order.begin(), state.order, found->second.second);
+        }
+        return found->second.first;
+      }
+    }
     const std::string key = suffix.empty() ? call.fingerprint : call.fingerprint + '\n' + suffix;
-    auto found = state.entries.find(key);
-    if (found != state.entries.end()) {
-      state.order.splice(state.order.begin(), state.order, found->second.second);
-      return found->second.first;
+    if (!suffix.empty()) {
+      auto found = state.entries.find(key);
+      if (found != state.entries.end()) {
+        if (found->second.second != state.order.begin()) {
+          state.order.splice(state.order.begin(), state.order, found->second.second);
+        }
+        return found->second.first;
+      }
     }
     if (state.entries.size() >= _capacity && !state.order.empty()) {
       state.entries.erase(state.order.back());

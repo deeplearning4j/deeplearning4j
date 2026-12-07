@@ -23,43 +23,73 @@
 #include <execution/Threads.h>
 #include <math/templatemath.h>
 #include <ops/ops.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <vector>
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-// exp(val - rowMax), the softmax weight of a logit of storage type T. A logit at the dtype's mask sentinel (-inf for
-// float/double, the finite -65504 for half, -max for bfloat16: the value every sampler filter stage stores into a masked
-// column, tokenSampleIsSentinel) under a maximum that is not itself masked weighs exactly 0: sd_exp clamps its argument
-// to [-88, 88] and would give it exp(-88) (the CUDA helper's renormWeight is the same rule). A NaN is not at the sentinel
-// and propagates through the softmax (ADR-0182).
+template <typename Fn>
+static void tkrRunSpinOrParallel_(LongType batch, LongType vocabSize, Fn&& runRange) {
+    if (batch <= 0) return;
+    const LongType workElems = batch * vocabSize;
+    if (batch == 1 || workElems < 16384) {
+        runRange(0, batch);
+        return;
+    }
+    const LongType physMax = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const bool useWide = workElems > 131072;
+    const int nW = static_cast<int>(std::min<LongType>(
+        batch, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                       : std::min<LongType>(8, physMax)));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, batch, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, batch, 1, std::min<LongType>(batch, physMax));
+}
+
 template <typename T, typename AccT>
 static inline AccT renormWeight(AccT val, AccT rowMax) {
     if (tokenSampleIsSentinel<T, AccT>(val) && !tokenSampleIsSentinel<T, AccT>(rowMax)) return static_cast<AccT>(0);
     return sd::math::sd_exp<AccT, AccT>(val - rowMax);
 }
 
-// The softmax maximum of one logits row, and whether the row has a candidate at all: a column above the dtype's mask
-// sentinel. A NaN column is above it (it is no sentinel and propagates through the softmax, ADR-0182), so only a row whose
-// every column is masked has none. NaN never exceeds the maximum, which stays -inf for a row of NaNs.
-//
-// A row without a candidate has no maximum to subtract and no probability to give. The softmax used to fall out of its
-// arithmetic differently per dtype: float/double formed (-inf) - (-inf) = NaN, half/bfloat16 (finite sentinel) formed
-// 0 -> exp(0) = 1 per column, a uniform row of probabilities for tokens that were all masked. One rule for every dtype
-// (ADR-0182, "Renormalization of an all-masked row"): the row is NaN in every column, the way ADR-0182 reports a result that
-// has no candidate where there is no token id to return one through. The CUDA helper's rowProbabilities is the same rule.
 template <typename T, typename AccT>
-static inline bool renormRowMax(NDArray* logits, LongType b, LongType vocabSize, AccT* maxLogit) {
-    const bool rank1 = logits->rankOf() == 1;
+static inline bool renormRowMax(const T* row, LongType elemStride, LongType vocabSize, AccT* maxLogit) {
     AccT maxValue = -std::numeric_limits<AccT>::infinity();
     bool hasCandidate = false;
     for (LongType v = 0; v < vocabSize; v++) {
-        AccT val = static_cast<AccT>(rank1 ? logits->e<T>(v) : logits->e<T>(b, v));
+        AccT val = static_cast<AccT>(row[v * elemStride]);
         if (val > maxValue) maxValue = val;
         if (!tokenSampleIsSentinel<T, AccT>(val)) hasCandidate = true;
     }
@@ -67,220 +97,204 @@ static inline bool renormRowMax(NDArray* logits, LongType b, LongType vocabSize,
     return hasCandidate;
 }
 
-// The output row of a row without a candidate: NaN in every column, in the output's own type.
-template <typename AccT>
-static inline void renormWriteNoCandidateRow(NDArray* output, LongType b, LongType vocabSize) {
-    const AccT nan = DataTypeUtils::nanOrZero<AccT>();
-    const bool rank1 = output->rankOf() == 1;
+template <typename Z, typename AccT>
+static inline void renormWriteNoCandidateRow(Z* outRow, LongType outElemStride, LongType vocabSize) {
+    const Z nan = static_cast<Z>(DataTypeUtils::nanOrZero<AccT>());
     for (LongType v = 0; v < vocabSize; v++) {
-        if (rank1) {
-            output->p(v, nan);
-        } else {
-            output->p(b, v, nan);
-        }
+        outRow[v * outElemStride] = nan;
     }
 }
 
-template <typename T>
+template <typename T, typename Z>
 static void topKRenorm_(LaunchContext* context, NDArray* logits, NDArray* output, int k) {
-    // A row is computed in AccT (double for double logits, float for the narrower float types), the
-    // accumulator helpers/cuda/top_k_renorm.cu uses, and cast once when it is stored.
-    using AccT = typename simdOps::AggregateType<T>::type;
-    auto rank = logits->rankOf();
-    LongType batch = 1;
-    LongType vocabSize;
+    using AccT = typename std::conditional<std::is_same<T, double>::value || std::is_same<Z, double>::value,
+                                           double, float>::type;
+    const auto rank = logits->rankOf();
+    const LongType batch = (rank == 1) ? 1 : logits->sizeAt(0);
+    const LongType vocabSize = (rank == 1) ? logits->sizeAt(0) : logits->sizeAt(1);
+    if (batch <= 0 || vocabSize <= 0) return;
 
-    if (rank == 1) {
-        vocabSize = logits->sizeAt(0);
-    } else {
-        batch = logits->sizeAt(0);
-        vocabSize = logits->sizeAt(1);
-    }
+    const auto inStrides = logits->stridesOf();
+    const LongType inRowStride = (rank == 1) ? 0 : inStrides[0];
+    const LongType inElemStride = (rank == 1) ? inStrides[0] : inStrides[1];
+
+    const auto outStrides = output->stridesOf();
+    const LongType outRowStride = (rank == 1) ? 0 : outStrides[0];
+    const LongType outElemStride = (rank == 1) ? outStrides[0] : outStrides[1];
+
+    const T* logitsBuf = logits->bufferAsT<T>();
+    Z* outputBuf = output->bufferAsT<Z>();
 
     if (k <= 0 || k >= vocabSize) {
-        // No filtering needed — just softmax
-        auto softmaxRows = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; b++) {
+        tkrRunSpinOrParallel_(batch, vocabSize, [&](LongType start, LongType stop) {
+            for (LongType b = start; b < stop; b++) {
+                const T* inRow = logitsBuf + b * inRowStride;
+                Z* outRow = outputBuf + b * outRowStride;
+                AccT maxLogit;
+                if (!renormRowMax<T, AccT>(inRow, inElemStride, vocabSize, &maxLogit)) {
+                    renormWriteNoCandidateRow<Z, AccT>(outRow, outElemStride, vocabSize);
+                    continue;
+                }
+                AccT sumExp = static_cast<AccT>(0);
+                for (LongType v = 0; v < vocabSize; v++) {
+                    const AccT val = static_cast<AccT>(inRow[v * inElemStride]);
+                    sumExp += renormWeight<T, AccT>(val, maxLogit);
+                }
+                for (LongType v = 0; v < vocabSize; v++) {
+                    const AccT val = static_cast<AccT>(inRow[v * inElemStride]);
+                    outRow[v * outElemStride] = static_cast<Z>(renormWeight<T, AccT>(val, maxLogit) / sumExp);
+                }
+            }
+        });
+        return;
+    }
+
+    tkrRunSpinOrParallel_(batch, vocabSize, [&](LongType start, LongType stop) {
+        std::vector<AccT> probs(static_cast<size_t>(vocabSize));
+        std::vector<int> indices(static_cast<size_t>(vocabSize));
+        for (LongType b = start; b < stop; b++) {
+            const T* inRow = logitsBuf + b * inRowStride;
+            Z* outRow = outputBuf + b * outRowStride;
             AccT maxLogit;
-            if (!renormRowMax<T, AccT>(logits, b, vocabSize, &maxLogit)) {
-                renormWriteNoCandidateRow<AccT>(output, b, vocabSize);
+            if (!renormRowMax<T, AccT>(inRow, inElemStride, vocabSize, &maxLogit)) {
+                renormWriteNoCandidateRow<Z, AccT>(outRow, outElemStride, vocabSize);
                 continue;
             }
             AccT sumExp = static_cast<AccT>(0);
             for (LongType v = 0; v < vocabSize; v++) {
-                AccT val = static_cast<AccT>((rank == 1) ? logits->e<T>(v) : logits->e<T>(b, v));
-                AccT prob = renormWeight<T, AccT>(val, maxLogit);
-                sumExp += prob;
+                const AccT val = static_cast<AccT>(inRow[v * inElemStride]);
+                probs[v] = renormWeight<T, AccT>(val, maxLogit);
+                sumExp += probs[v];
             }
-            for (LongType v = 0; v < vocabSize; v++) {
-                AccT val = static_cast<AccT>((rank == 1) ? logits->e<T>(v) : logits->e<T>(b, v));
-                AccT prob = renormWeight<T, AccT>(val, maxLogit) / sumExp;
-                if (rank == 1) {
-                    output->p(v, prob);
-                } else {
-                    output->p(b, v, prob);
-                }
-            }
-        }
-        };
-        samediff::Threads::parallel_tad(softmaxRows, 0, batch);
-        return;
-    }
-
-    auto filteredRows = PRAGMA_THREADS_FOR {
-    for (auto b = start; b < stop; b++) {
-        // Step 1: Compute softmax probabilities
-        AccT maxLogit;
-        if (!renormRowMax<T, AccT>(logits, b, vocabSize, &maxLogit)) {
-            renormWriteNoCandidateRow<AccT>(output, b, vocabSize);
-            continue;
-        }
-        std::vector<AccT> probs(vocabSize);
-        AccT sumExp = static_cast<AccT>(0);
-        for (LongType v = 0; v < vocabSize; v++) {
-            AccT val = static_cast<AccT>((rank == 1) ? logits->e<T>(v) : logits->e<T>(b, v));
-            probs[v] = renormWeight<T, AccT>(val, maxLogit);
-            sumExp += probs[v];
-        }
-        PRAGMA_OMP_SIMD
-        for (LongType v = 0; v < vocabSize; v++) {
-            probs[v] /= sumExp;
-        }
-
-        // Step 2: Find K-th largest probability via partial sort
-        std::vector<int> indices(vocabSize);
-        std::iota(indices.begin(), indices.end(), 0);
-        std::partial_sort(indices.begin(), indices.begin() + k, indices.end(),
-                         [&](int a, int b2) { return probs[a] > probs[b2]; });
-        AccT threshold = probs[indices[k - 1]];
-
-        // Step 3: Zero probabilities below threshold, renormalize
-        AccT renormSum = static_cast<AccT>(0);
-        for (LongType v = 0; v < vocabSize; v++) {
-            if (probs[v] < threshold) {
-                probs[v] = static_cast<AccT>(0);
-            } else {
-                renormSum += probs[v];
-            }
-        }
-
-        if (renormSum > static_cast<AccT>(0)) {
             PRAGMA_OMP_SIMD
             for (LongType v = 0; v < vocabSize; v++) {
-                probs[v] /= renormSum;
+                probs[v] /= sumExp;
             }
-        }
 
-        // Step 4: Write output
-        PRAGMA_OMP_SIMD
-        for (LongType v = 0; v < vocabSize; v++) {
-            if (rank == 1) {
-                output->p(v, probs[v]);
-            } else {
-                output->p(b, v, probs[v]);
+            std::iota(indices.begin(), indices.end(), 0);
+            std::partial_sort(indices.begin(), indices.begin() + k, indices.end(),
+                             [&](int a, int b2) { return probs[a] > probs[b2]; });
+            const AccT threshold = probs[indices[k - 1]];
+
+            AccT renormSum = static_cast<AccT>(0);
+            for (LongType v = 0; v < vocabSize; v++) {
+                if (probs[v] < threshold) {
+                    probs[v] = static_cast<AccT>(0);
+                } else {
+                    renormSum += probs[v];
+                }
+            }
+
+            if (renormSum > static_cast<AccT>(0)) {
+                PRAGMA_OMP_SIMD
+                for (LongType v = 0; v < vocabSize; v++) {
+                    probs[v] /= renormSum;
+                }
+            }
+
+            for (LongType v = 0; v < vocabSize; v++) {
+                outRow[v * outElemStride] = static_cast<Z>(probs[v]);
             }
         }
-    }
-    };
-    samediff::Threads::parallel_tad(filteredRows, 0, batch);
+    });
 }
 
 void topKRenorm(LaunchContext* context, NDArray* logits, NDArray* output, int k) {
-    BUILD_SINGLE_SELECTOR(logits->dataType(), topKRenorm_, (context, logits, output, k), SD_FLOAT_TYPES);
+    NDArray::preparePrimaryUse({output}, {logits});
+    BUILD_DOUBLE_SELECTOR(logits->dataType(), output->dataType(), topKRenorm_,
+                          (context, logits, output, k), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    output->tickWriteHost();
+    NDArray::registerPrimaryUse({output}, {logits});
 }
 
-template <typename T>
+template <typename T, typename Z>
 static void topPRenorm_(LaunchContext* context, NDArray* logits, NDArray* output, double p) {
-    // Same accumulator as topKRenorm_.
-    using AccT = typename simdOps::AggregateType<T>::type;
-    auto rank = logits->rankOf();
-    LongType batch = 1;
-    LongType vocabSize;
+    using AccT = typename std::conditional<std::is_same<T, double>::value || std::is_same<Z, double>::value,
+                                           double, float>::type;
+    const auto rank = logits->rankOf();
+    const LongType batch = (rank == 1) ? 1 : logits->sizeAt(0);
+    const LongType vocabSize = (rank == 1) ? logits->sizeAt(0) : logits->sizeAt(1);
+    if (batch <= 0 || vocabSize <= 0) return;
 
-    if (rank == 1) {
-        vocabSize = logits->sizeAt(0);
-    } else {
-        batch = logits->sizeAt(0);
-        vocabSize = logits->sizeAt(1);
-    }
+    const auto inStrides = logits->stridesOf();
+    const LongType inRowStride = (rank == 1) ? 0 : inStrides[0];
+    const LongType inElemStride = (rank == 1) ? inStrides[0] : inStrides[1];
 
-    auto nucleusRows = PRAGMA_THREADS_FOR {
-    for (auto b = start; b < stop; b++) {
-        // Step 1: Compute softmax probabilities
-        AccT maxLogit;
-        if (!renormRowMax<T, AccT>(logits, b, vocabSize, &maxLogit)) {
-            renormWriteNoCandidateRow<AccT>(output, b, vocabSize);
-            continue;
-        }
-        std::vector<AccT> probs(vocabSize);
-        AccT sumExp = static_cast<AccT>(0);
-        for (LongType v = 0; v < vocabSize; v++) {
-            AccT val = static_cast<AccT>((rank == 1) ? logits->e<T>(v) : logits->e<T>(b, v));
-            probs[v] = renormWeight<T, AccT>(val, maxLogit);
-            sumExp += probs[v];
-        }
-        PRAGMA_OMP_SIMD
-        for (LongType v = 0; v < vocabSize; v++) {
-            probs[v] /= sumExp;
-        }
+    const auto outStrides = output->stridesOf();
+    const LongType outRowStride = (rank == 1) ? 0 : outStrides[0];
+    const LongType outElemStride = (rank == 1) ? outStrides[0] : outStrides[1];
 
-        // Step 2: Sort by descending probability
-        std::vector<int> indices(vocabSize);
-        std::iota(indices.begin(), indices.end(), 0);
-        std::sort(indices.begin(), indices.end(),
-                 [&](int a, int b2) { return probs[a] > probs[b2]; });
+    const T* logitsBuf = logits->bufferAsT<T>();
+    Z* outputBuf = output->bufferAsT<Z>();
 
-        // Step 3: Accumulate until cumulative probability >= p
-        AccT cumProb = static_cast<AccT>(0);
-        int cutoff = vocabSize;
-        for (int k = 0; k < vocabSize; k++) {
-            cumProb += probs[indices[k]];
-            if (cumProb >= static_cast<AccT>(p)) {
-                cutoff = k + 1;
-                break;
+    tkrRunSpinOrParallel_(batch, vocabSize, [&](LongType start, LongType stop) {
+        std::vector<AccT> probs(static_cast<size_t>(vocabSize));
+        std::vector<int> indices(static_cast<size_t>(vocabSize));
+        for (LongType b = start; b < stop; b++) {
+            const T* inRow = logitsBuf + b * inRowStride;
+            Z* outRow = outputBuf + b * outRowStride;
+            AccT maxLogit;
+            if (!renormRowMax<T, AccT>(inRow, inElemStride, vocabSize, &maxLogit)) {
+                renormWriteNoCandidateRow<Z, AccT>(outRow, outElemStride, vocabSize);
+                continue;
             }
-        }
-
-        // Step 4: Zero the probabilities below the boundary token's. Every token tied with the boundary survives
-        // (the cutoff contract of token_sample_semantics.h and of the CUDA kernel): which of several equal
-        // probabilities the unstable sort placed before the cutoff must not decide which of them is kept.
-        // cutoff >= 1 whenever the row has a token, and a row of no token has nothing to filter.
-        if (cutoff >= 1) {
-            const AccT boundary = probs[indices[cutoff - 1]];
+            AccT sumExp = static_cast<AccT>(0);
+            for (LongType v = 0; v < vocabSize; v++) {
+                const AccT val = static_cast<AccT>(inRow[v * inElemStride]);
+                probs[v] = renormWeight<T, AccT>(val, maxLogit);
+                sumExp += probs[v];
+            }
             PRAGMA_OMP_SIMD
             for (LongType v = 0; v < vocabSize; v++) {
-                if (probs[v] < boundary) probs[v] = static_cast<AccT>(0);
+                probs[v] /= sumExp;
             }
-        }
 
-        // Step 5: Renormalize
-        AccT renormSum = static_cast<AccT>(0);
-        for (LongType v = 0; v < vocabSize; v++) {
-            renormSum += probs[v];
-        }
-        if (renormSum > static_cast<AccT>(0)) {
-            PRAGMA_OMP_SIMD
+            std::iota(indices.begin(), indices.end(), 0);
+            std::sort(indices.begin(), indices.end(),
+                     [&](int a, int b2) { return probs[a] > probs[b2]; });
+
+            AccT cumProb = static_cast<AccT>(0);
+            int cutoff = static_cast<int>(vocabSize);
+            for (int k = 0; k < vocabSize; k++) {
+                cumProb += probs[indices[k]];
+                if (cumProb >= static_cast<AccT>(p)) {
+                    cutoff = k + 1;
+                    break;
+                }
+            }
+
+            if (cutoff >= 1) {
+                const AccT boundary = probs[indices[cutoff - 1]];
+                PRAGMA_OMP_SIMD
+                for (LongType v = 0; v < vocabSize; v++) {
+                    if (probs[v] < boundary) probs[v] = static_cast<AccT>(0);
+                }
+            }
+
+            AccT renormSum = static_cast<AccT>(0);
             for (LongType v = 0; v < vocabSize; v++) {
-                probs[v] /= renormSum;
+                renormSum += probs[v];
             }
-        }
+            if (renormSum > static_cast<AccT>(0)) {
+                PRAGMA_OMP_SIMD
+                for (LongType v = 0; v < vocabSize; v++) {
+                    probs[v] /= renormSum;
+                }
+            }
 
-        // Step 6: Write output
-        PRAGMA_OMP_SIMD
-        for (LongType v = 0; v < vocabSize; v++) {
-            if (rank == 1) {
-                output->p(v, probs[v]);
-            } else {
-                output->p(b, v, probs[v]);
+            for (LongType v = 0; v < vocabSize; v++) {
+                outRow[v * outElemStride] = static_cast<Z>(probs[v]);
             }
         }
-    }
-    };
-    samediff::Threads::parallel_tad(nucleusRows, 0, batch);
+    });
 }
 
 void topPRenorm(LaunchContext* context, NDArray* logits, NDArray* output, double p) {
-    BUILD_SINGLE_SELECTOR(logits->dataType(), topPRenorm_, (context, logits, output, p), SD_FLOAT_TYPES);
+    NDArray::preparePrimaryUse({output}, {logits});
+    BUILD_DOUBLE_SELECTOR(logits->dataType(), output->dataType(), topPRenorm_,
+                          (context, logits, output, p), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    output->tickWriteHost();
+    NDArray::registerPrimaryUse({output}, {logits});
 }
 
 }  // namespace helpers

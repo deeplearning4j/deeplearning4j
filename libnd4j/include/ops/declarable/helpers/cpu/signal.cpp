@@ -20,17 +20,70 @@
 // @author Adam Gibson
 //
 
+#include <algorithm>
+#include <cmath>
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/signal.h>
-#include <cmath>
+#include <system/Environment.h>
+#include <vector>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runSignalRange_(sd::LongType n, sd::LongType itemWork, Fn&& fn) {
+  if (n <= 0) return;
+  if (n == 1 || n * itemWork <= 4096) {
+    fn(0, n);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const sd::LongType minChunk = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, itemWork));
+  const sd::LongType byChunk = std::max<sd::LongType>(1, (n + minChunk - 1) / minChunk);
+  const int workers = static_cast<int>(std::min<sd::LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, n);
+    return;
+  }
+  struct Ctx {
+    sd::LongType n;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{n, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const sd::LongType s = (static_cast<sd::LongType>(tid) * c->n) / c->workers;
+    const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->n) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (sd::LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 template <typename T>
 static void dft_(LaunchContext* context, NDArray* input, int axis,
@@ -56,39 +109,74 @@ static void dft_(LaunchContext* context, NDArray* input, int axis,
     const T sign = inverse ? static_cast<T>(1.0) : static_cast<T>(-1.0);
     const T scale = inverse ? static_cast<T>(1.0 / N) : static_cast<T>(1.0);
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        for (auto outer = start_x; outer < stop_x; outer++) {
-            for (auto k = start_y; k < stop_y; k++) {
-                for (sd::LongType inner = 0; inner < innerSize; inner++) {
+    const sd::LongType totalTasks = outerSize * M;
+    const bool useTwiddle = (outerSize * innerSize > 1) && (M * N <= 262144);
+    std::vector<T> cosTab;
+    std::vector<T> sinTab;
+    if (useTwiddle) {
+        cosTab.resize(static_cast<size_t>(M * N));
+        sinTab.resize(static_cast<size_t>(M * N));
+        runSignalRange_(M, N * 8, [&](sd::LongType k0, sd::LongType k1) {
+            for (sd::LongType k = k0; k < k1; ++k) {
+                T* cRow = cosTab.data() + k * N;
+                T* sRow = sinTab.data() + k * N;
+                for (sd::LongType n = 0; n < N; ++n) {
+                    const T angle = sign * static_cast<T>(2.0 * M_PI * k * n / N);
+                    cRow[n] = std::cos(angle);
+                    sRow[n] = std::sin(angle);
+                }
+            }
+        });
+    }
+
+    const T* cosData = useTwiddle ? cosTab.data() : nullptr;
+    const T* sinData = useTwiddle ? sinTab.data() : nullptr;
+    runSignalRange_(totalTasks, innerSize * N * (useTwiddle ? 2 : 16), [&](sd::LongType t0, sd::LongType t1) {
+        for (sd::LongType t = t0; t < t1; ++t) {
+            const sd::LongType outer = t / M;
+            const sd::LongType k = t % M;
+            const sd::LongType inOuterBase = outer * N * innerSize * 2;
+            const sd::LongType outBase = (outer * M + k) * innerSize * 2;
+            if (useTwiddle) {
+                const T* cRow = cosData + k * N;
+                const T* sRow = sinData + k * N;
+                for (sd::LongType inner = 0; inner < innerSize; ++inner) {
                     T sumReal = 0;
                     T sumImag = 0;
-
-                    for (sd::LongType n = 0; n < N; n++) {
-                        // Input index: [outer, n, inner, 0/1]
-                        auto inOffset = outer * N * innerSize * 2 + n * innerSize * 2 + inner * 2;
-                        T inReal = inputPtr[inOffset];
-                        T inImag = inputPtr[inOffset + 1];
-
-                        // DFT coefficient
-                        T angle = sign * static_cast<T>(2.0 * M_PI * k * n / N);
-                        T cosVal = std::cos(angle);
-                        T sinVal = std::sin(angle);
-
-                        // Complex multiplication: (inReal + i*inImag) * (cosVal + i*sinVal)
+                    const T* inCol = inputPtr + inOuterBase + inner * 2;
+                    const sd::LongType step = innerSize * 2;
+                    for (sd::LongType n = 0; n < N; ++n) {
+                        const T inReal = inCol[n * step];
+                        const T inImag = inCol[n * step + 1];
+                        const T cosVal = cRow[n];
+                        const T sinVal = sRow[n];
                         sumReal += inReal * cosVal - inImag * sinVal;
                         sumImag += inReal * sinVal + inImag * cosVal;
                     }
-
-                    // Output index
-                    auto outOffset = outer * M * innerSize * 2 + k * innerSize * 2 + inner * 2;
-                    outputPtr[outOffset] = sumReal * scale;
-                    outputPtr[outOffset + 1] = sumImag * scale;
+                    outputPtr[outBase + inner * 2] = sumReal * scale;
+                    outputPtr[outBase + inner * 2 + 1] = sumImag * scale;
+                }
+            } else {
+                for (sd::LongType inner = 0; inner < innerSize; ++inner) {
+                    T sumReal = 0;
+                    T sumImag = 0;
+                    const T* inCol = inputPtr + inOuterBase + inner * 2;
+                    const sd::LongType step = innerSize * 2;
+                    for (sd::LongType n = 0; n < N; ++n) {
+                        const T inReal = inCol[n * step];
+                        const T inImag = inCol[n * step + 1];
+                        const T angle = sign * static_cast<T>(2.0 * M_PI * k * n / N);
+                        const T cosVal = std::cos(angle);
+                        const T sinVal = std::sin(angle);
+                        sumReal += inReal * cosVal - inImag * sinVal;
+                        sumImag += inReal * sinVal + inImag * cosVal;
+                    }
+                    outputPtr[outBase + inner * 2] = sumReal * scale;
+                    outputPtr[outBase + inner * 2 + 1] = sumImag * scale;
                 }
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, outerSize, 1, 0, M, 1);
+    });
 }
 
 void dft(LaunchContext* context, NDArray* input, int axis,
@@ -110,46 +198,76 @@ static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
     auto outputPtr = output->bufferAsT<T>();
     const T* windowPtr = window ? window->bufferAsT<T>() : nullptr;
 
-    auto func = PRAGMA_THREADS_FOR_2D {
-        std::vector<T> frame(frameLength);
-        std::vector<T> dftReal(numBins);
-        std::vector<T> dftImag(numBins);
-
-        for (auto b = start_x; b < stop_x; b++) {
-            for (auto f = start_y; f < stop_y; f++) {
-                // Extract and window the frame
-                sd::LongType frameStart = f * frameStep;
-                for (int i = 0; i < frameLength; i++) {
-                    T val = signalPtr[b * signalLength + frameStart + i];
-                    frame[i] = windowPtr ? val * windowPtr[i] : val;
+    const sd::LongType totalFrames = batchSize * numFrames;
+    const bool useTwiddle = (totalFrames > 1) && (static_cast<sd::LongType>(numBins) * frameLength <= 262144);
+    std::vector<T> cosTab;
+    std::vector<T> sinTab;
+    if (useTwiddle) {
+        cosTab.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
+        sinTab.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
+        runSignalRange_(numBins, frameLength * 8, [&](sd::LongType k0, sd::LongType k1) {
+            for (sd::LongType k = k0; k < k1; ++k) {
+                T* cRow = cosTab.data() + k * frameLength;
+                T* sRow = sinTab.data() + k * frameLength;
+                for (int n = 0; n < frameLength; ++n) {
+                    const T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
+                    cRow[n] = std::cos(angle);
+                    sRow[n] = std::sin(angle);
                 }
+            }
+        });
+    }
 
-                // Compute DFT
-                for (int k = 0; k < numBins; k++) {
+    const T* cosData = useTwiddle ? cosTab.data() : nullptr;
+    const T* sinData = useTwiddle ? sinTab.data() : nullptr;
+    runSignalRange_(totalFrames, static_cast<sd::LongType>(numBins) * frameLength * (useTwiddle ? 2 : 16),
+                    [&](sd::LongType t0, sd::LongType t1) {
+        std::vector<T> frame(static_cast<size_t>(frameLength));
+        T* frameBuf = frame.data();
+        for (sd::LongType t = t0; t < t1; ++t) {
+            const sd::LongType b = t / numFrames;
+            const sd::LongType f = t % numFrames;
+            const T* sigRow = signalPtr + b * signalLength + f * frameStep;
+            if (windowPtr != nullptr) {
+                for (int i = 0; i < frameLength; ++i) {
+                    frameBuf[i] = sigRow[i] * windowPtr[i];
+                }
+            } else {
+                for (int i = 0; i < frameLength; ++i) {
+                    frameBuf[i] = sigRow[i];
+                }
+            }
+
+            T* outFrame = outputPtr + (b * numFrames + f) * numBins * 2;
+            if (useTwiddle) {
+                for (int k = 0; k < numBins; ++k) {
+                    const T* cRow = cosData + static_cast<sd::LongType>(k) * frameLength;
+                    const T* sRow = sinData + static_cast<sd::LongType>(k) * frameLength;
                     T sumReal = 0;
                     T sumImag = 0;
-
-                    for (int n = 0; n < frameLength; n++) {
-                        T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
-                        sumReal += frame[n] * std::cos(angle);
-                        sumImag += frame[n] * std::sin(angle);
+                    for (int n = 0; n < frameLength; ++n) {
+                        const T fn = frameBuf[n];
+                        sumReal += fn * cRow[n];
+                        sumImag += fn * sRow[n];
                     }
-
-                    dftReal[k] = sumReal;
-                    dftImag[k] = sumImag;
+                    outFrame[k * 2] = sumReal;
+                    outFrame[k * 2 + 1] = sumImag;
                 }
-
-                // Store output: [batch, frame, bin, 2]
-                for (int k = 0; k < numBins; k++) {
-                    auto outOffset = b * numFrames * numBins * 2 + f * numBins * 2 + k * 2;
-                    outputPtr[outOffset] = dftReal[k];
-                    outputPtr[outOffset + 1] = dftImag[k];
+            } else {
+                for (int k = 0; k < numBins; ++k) {
+                    T sumReal = 0;
+                    T sumImag = 0;
+                    for (int n = 0; n < frameLength; ++n) {
+                        const T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
+                        sumReal += frameBuf[n] * std::cos(angle);
+                        sumImag += frameBuf[n] * std::sin(angle);
+                    }
+                    outFrame[k * 2] = sumReal;
+                    outFrame[k * 2 + 1] = sumImag;
                 }
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, numFrames, 1);
+    });
 }
 
 void stft(LaunchContext* context, NDArray* signal, int frameStep,
@@ -162,16 +280,12 @@ template <typename T>
 static void hannWindow_(LaunchContext* context, int size, bool periodic, NDArray* output) {
     auto outputPtr = output->bufferAsT<T>();
     const int denom = periodic ? size : size - 1;
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-            // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+    runSignalRange_(size, 8, [&](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
             outputPtr[i] = denom > 0 ? static_cast<T>(0.5 * (1.0 - std::cos(2.0 * M_PI * i / denom)))
                                      : static_cast<T>(1.0);
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, size, 1);
+    });
 }
 
 void hannWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
@@ -183,16 +297,12 @@ template <typename T>
 static void hammingWindow_(LaunchContext* context, int size, bool periodic, NDArray* output) {
     auto outputPtr = output->bufferAsT<T>();
     const int denom = periodic ? size : size - 1;
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-            // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+    runSignalRange_(size, 8, [&](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
             outputPtr[i] = denom > 0 ? static_cast<T>(0.54 - 0.46 * std::cos(2.0 * M_PI * i / denom))
                                      : static_cast<T>(1.0);
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, size, 1);
+    });
 }
 
 void hammingWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
@@ -204,17 +314,13 @@ template <typename T>
 static void blackmanWindow_(LaunchContext* context, int size, bool periodic, NDArray* output) {
     auto outputPtr = output->bufferAsT<T>();
     const int denom = periodic ? size : size - 1;
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-            // a symmetric window of one sample has denom 0 (0/0 = NaN): its single value is 1 (numpy/scipy/torch)
+    runSignalRange_(size, 12, [&](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
             outputPtr[i] = denom > 0 ? static_cast<T>(0.42 - 0.5 * std::cos(2.0 * M_PI * i / denom) +
                                                       0.08 * std::cos(4.0 * M_PI * i / denom))
                                      : static_cast<T>(1.0);
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, size, 1);
+    });
 }
 
 void blackmanWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {

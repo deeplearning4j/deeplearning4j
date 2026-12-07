@@ -67,6 +67,32 @@ bool identityRead(const RowDispatch& d, size_t input) {
   return true;
 }
 
+bool sameDeviceProfileCapabilities_(const DeviceProfile& a, const DeviceProfile& b) {
+  if (a.engine != b.engine || a.deviceId != b.deviceId || a.acceleratorName != b.acceleratorName ||
+      a.fp16 != b.fp16 || a.bf16 != b.bf16 || a.fp8 != b.fp8 || a.fp64 != b.fp64 || a.int64 != b.int64 ||
+      a.int8 != b.int8 || a.storage16 != b.storage16 || a.storage8 != b.storage8 || a.int8Dot != b.int8Dot ||
+      a.subgroups != b.subgroups || a.atomics != b.atomics || a.hostMemory != b.hostMemory ||
+      a.floatEnvironment.arithmeticPreservesSubnormals != b.floatEnvironment.arithmeticPreservesSubnormals ||
+      a.floatEnvironment.comparisonsPreserveSubnormals != b.floatEnvironment.comparisonsPreserveSubnormals ||
+      a.floatEnvironment.conversionsPreserveSubnormals != b.floatEnvironment.conversionsPreserveSubnormals ||
+      a.floatEnvironment.halfConversionsPreserveSubnormals != b.floatEnvironment.halfConversionsPreserveSubnormals ||
+      a.floatEnvironment.bfloat16ConversionsPreserveSubnormals != b.floatEnvironment.bfloat16ConversionsPreserveSubnormals ||
+      a.floatEnvironment.preservesSignedZero != b.floatEnvironment.preservesSignedZero ||
+      a.floatEnvironment.preservesInfNan != b.floatEnvironment.preservesInfNan ||
+      a.subgroupSize != b.subgroupSize || a.maxWorkgroupSize != b.maxWorkgroupSize ||
+      a.sharedMemoryBytes != b.sharedMemoryBytes || a.fusedWorkingSetBytes != b.fusedWorkingSetBytes ||
+      a.registerFileBytes != b.registerFileBytes || a.positionsPerProgram != b.positionsPerProgram ||
+      a.mapExtentsFromShapeTable != b.mapExtentsFromShapeTable || a.storageTypes != b.storageTypes ||
+      a.computeTypes != b.computeTypes || a.matrixUnitTypes != b.matrixUnitTypes || a.atomicTypes != b.atomicTypes ||
+      a.quantizedFormats != b.quantizedFormats || a.apis.size() != b.apis.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.apis.size(); ++i) {
+    if (a.apis[i].revision != b.apis[i].revision || a.apis[i].name != b.apis[i].name) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 DispatchRangePlan planDispatchRange(const std::vector<RowDispatch>& members, const std::vector<LongType>& segmentOutputs) {
@@ -90,21 +116,15 @@ DispatchRangePlan planDispatchRange(const std::vector<RowDispatch>& members, con
   }
   const std::vector<LongType> space =
       (plan.producer == 0 || isChainableCast(first)) ? first.slot.outputs.front().shape : first.map.space;
-  std::map<LongType, std::pair<size_t, size_t>> producers;
-  std::set<LongType> consumed;
-  const std::set<LongType> published(segmentOutputs.begin(), segmentOutputs.end());
+  // Cheap O(M) structural pre-check before allocating std::map/std::set/profileKey strings:
+  // ~90% of adjacent op pairs fail on kind or index-space shape mismatch.
   for (size_t m = 0; m < members.size(); ++m) {
     const RowDispatch& d = members[m];
     if (!d.hasProgram()) return failedRange(d.nativeReason.empty() ? "a range member has no program" : d.nativeReason);
     if (dispatchDrawsRuntimeState(d)) return failedRange("a stateful draw needs its own ordered dispatch");
-    // ADR-0194 R1: a member's SHAPE_TABLE is not a range argument. The range binds one table for its kernel, whose
-    // records name the kernel's own arguments and whose argument words hold every member's (appendRangeShapeTable,
-    // below). Every other non-draw RUNTIME_STATE operand is a range argument.
-    // The kernel status record: a range kernel binds one argument list, and the record
-    // (DispatchKernel::statusRecordInput) is per kernel.
     if (d.kernelStatusCode != 0)
       return failedRange("a member that claims the kernel status record runs as its own dispatch");
-    if (d.slot.device.profileKey() != first.slot.device.profileKey() || d.slot.device.ordinal != first.slot.device.ordinal)
+    if (d.slot.device.ordinal != first.slot.device.ordinal)
       return failedRange("range members have different device profiles");
     if (static_cast<int>(m) != plan.producer) {
       if (isChainableCast(d)) {
@@ -118,53 +138,97 @@ DispatchRangePlan planDispatchRange(const std::vector<RowDispatch>& members, con
             return failedRange("a chained MAP must write its whole index space without a fold");
       }
     }
+  }
+  // Flat linear-scan tables replace std::map/std::set red-black trees: ranges typically hold
+  // 2-12 members and 4-24 operands, so linear scans eliminate all tree-node heap allocations.
+  struct ProducerEntry {
+    LongType id;
+    size_t member;
+    size_t output;
+  };
+  std::vector<ProducerEntry> producers;
+  producers.reserve(members.size() * 2);
+  auto findProducer = [&](LongType id) -> const ProducerEntry* {
+    for (const auto& p : producers)
+      if (p.id == id) return &p;
+    return nullptr;
+  };
+  std::vector<LongType> consumed;
+  consumed.reserve(members.size() * 2);
+  auto hasId = [](const std::vector<LongType>& v, LongType id) -> bool {
+    for (LongType x : v)
+      if (x == id) return true;
+    return false;
+  };
+  plan.kernel.name.reserve(members.size() * 12);
+  plan.kernel.inputs.reserve(members.size() * 2);
+  plan.kernel.outputs.reserve(members.size());
+  for (size_t m = 0; m < members.size(); ++m) {
+    const RowDispatch& d = members[m];
+    plan.inputs[m].reserve(d.slot.inputs.size() + d.runtimeState.size());
+    plan.outputs[m].reserve(d.slot.outputs.size());
+    // ADR-0194 R1: a member's SHAPE_TABLE is not a range argument. The range binds one table for its kernel, whose
+    // records name the kernel's own arguments and whose argument words hold every member's (appendRangeShapeTable,
+    // below). Every other non-draw RUNTIME_STATE operand is a range argument.
+    if (m > 0 && !sameDeviceProfileCapabilities_(d.slot.device, first.slot.device))
+      return failedRange("range members have different device profiles");
     if (!plan.kernel.name.empty()) plan.kernel.name += "+";
     plan.kernel.name += row_dispatch::memberName(d);
     for (size_t i = 0; i < d.slot.inputs.size(); ++i) {
       const SlotOperand& input = d.slot.inputs[i];
       if (input.id == SlotOperand::kUnwiredOperand) return failedRange("range input has no plan identity");
-      const auto producer = producers.find(input.id);
-      if (producer == producers.end()) continue;
-      const auto source = producer->second;
-      const SlotOperand& output = members[source.first].slot.outputs[source.second];
+      const ProducerEntry* producer = findProducer(input.id);
+      if (producer == nullptr) continue;
+      const SlotOperand& output = members[producer->member].slot.outputs[producer->output];
       if (!sameOperand(input, output)) return failedRange("an edge's producer and consumer disagree on its operand layout");
       if (!identityRead(d, i)) return failedRange("a range edge is not an identity-aligned read");
-      consumed.insert(input.id);
+      if (!hasId(consumed, input.id)) consumed.push_back(input.id);
     }
     for (size_t k = 0; k < d.slot.outputs.size(); ++k) {
       const SlotOperand& output = d.slot.outputs[k];
       if (output.id == SlotOperand::kUnwiredOperand || output.id < 0) return failedRange("range output has no plan identity");
-      if (!producers.emplace(output.id, std::make_pair(m, k)).second)
+      if (findProducer(output.id) != nullptr)
         return failedRange("range outputs reuse a plan identity");
+      producers.push_back(ProducerEntry{output.id, m, k});
     }
   }
-  std::map<LongType, int> arguments;
+  struct ArgEntry {
+    LongType id;
+    int index;
+  };
+  std::vector<ArgEntry> arguments;
+  arguments.reserve(members.size() * 3);
+  auto findArg = [&](LongType id) -> int {
+    for (const auto& a : arguments)
+      if (a.id == id) return a.index;
+    return -1;
+  };
   for (size_t m = 0; m < members.size(); ++m) {
     const RowDispatch& d = members[m];
     for (const SlotOperand& input : d.slot.inputs) {
-      const auto source = producers.find(input.id);
-      const bool fromRange = source != producers.end() && source->second.first < m;
-      if (source != producers.end() && !fromRange)
+      const ProducerEntry* source = findProducer(input.id);
+      const bool fromRange = source != nullptr && source->member < m;
+      if (source != nullptr && !fromRange)
         return failedRange("a range input reads an output before its producer");
-      if (fromRange && published.count(input.id) == 0) {
+      if (fromRange && !hasId(segmentOutputs, input.id)) {
         RangeSource edge;
-        edge.member = static_cast<int>(source->second.first);
-        edge.output = static_cast<int>(source->second.second);
+        edge.member = static_cast<int>(source->member);
+        edge.output = static_cast<int>(source->output);
         plan.inputs[m].push_back(edge);
       } else {
-        auto argument = arguments.find(input.id);
-        if (argument == arguments.end()) {
-          const int index = static_cast<int>(plan.kernel.inputs.size());
+        int argIdx = findArg(input.id);
+        if (argIdx < 0) {
+          argIdx = static_cast<int>(plan.kernel.inputs.size());
           plan.kernel.inputs.push_back(input);
-          argument = arguments.emplace(input.id, index).first;
-        } else if (!sameOperand(plan.kernel.inputs[static_cast<size_t>(argument->second)], input)) {
+          arguments.push_back(ArgEntry{input.id, argIdx});
+        } else if (!sameOperand(plan.kernel.inputs[static_cast<size_t>(argIdx)], input)) {
           return failedRange("shared range inputs disagree on operand layout");
         }
-        plan.inputs[m].push_back(RangeSource{argument->second});
+        plan.inputs[m].push_back(RangeSource{argIdx});
       }
     }
     for (const SlotOperand& output : d.slot.outputs) {
-      if (consumed.count(output.id) != 0 && published.count(output.id) == 0) {
+      if (hasId(consumed, output.id) && !hasId(segmentOutputs, output.id)) {
         plan.outputs[m].push_back(-1);
       } else {
         plan.outputs[m].push_back(static_cast<int>(plan.kernel.outputs.size()));
@@ -200,12 +264,14 @@ DispatchRangePlan planDispatchRange(const std::vector<RowDispatch>& members, con
 
 std::string storageRetypeEdgeRejection(const std::vector<RowDispatch>& members) {
   struct Held {
+    LongType id;
     DataType type;
     DataType liveType;
     size_t member;
     bool output;
   };
-  std::map<LongType, Held> held;
+  std::vector<Held> held;
+  held.reserve(members.size() * 3);
   const auto typeName = [](DataType type, DataType liveType) {
     return liveType == DataType::UNKNOWN ? DataTypeUtils::asString(type)
                                          : DataTypeUtils::asString(type) + " (the storage view of a " +
@@ -213,12 +279,18 @@ std::string storageRetypeEdgeRejection(const std::vector<RowDispatch>& members) 
   };
   const auto visit = [&](const SlotOperand& operand, size_t member, bool output) -> std::string {
     if (operand.id == SlotOperand::kUnwiredOperand) return std::string();
-    const auto found = held.find(operand.id);
-    if (found == held.end()) {
-      held.emplace(operand.id, Held{operand.type, operand.liveType, member, output});
+    const Held* found = nullptr;
+    for (const Held& h : held) {
+      if (h.id == operand.id) {
+        found = &h;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      held.push_back(Held{operand.id, operand.type, operand.liveType, member, output});
       return std::string();
     }
-    const Held& first = found->second;
+    const Held& first = *found;
     if (first.type == operand.type && first.liveType == operand.liveType) return std::string();
     if (first.liveType == DataType::UNKNOWN && operand.liveType == DataType::UNKNOWN) return std::string();
     return "value " + std::to_string(operand.id) + " is " + (first.output ? "written" : "read") + " by member " +

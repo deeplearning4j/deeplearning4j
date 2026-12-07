@@ -23,19 +23,50 @@
 
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/apply_token_bitmask.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
 template <typename T>
+static void applyTokenBitmaskWordRange_(T* batchLogits, const uint32_t* batchMask,
+                                        LongType w0, LongType w1, LongType vocabSize, T negInf) {
+    for (LongType w = w0; w < w1; ++w) {
+        const uint32_t word = batchMask[w];
+        if (word == 0xFFFFFFFFu) continue;
+        const LongType vBase = w * 32;
+        const LongType vEnd = std::min<LongType>(vocabSize, vBase + 32);
+        if (word == 0u) {
+            for (LongType v = vBase; v < vEnd; ++v) batchLogits[v] = negInf;
+        } else {
+            uint32_t disallowed = ~word;
+            for (LongType v = vBase; v < vEnd; ++v) {
+                if (disallowed & 1u) batchLogits[v] = negInf;
+                disallowed >>= 1;
+            }
+        }
+    }
+}
+
+template <typename T>
 static void applyTokenBitmaskCpu_(NDArray* logits, NDArray* bitmask, NDArray* indices) {
     const LongType batchSize = logits->sizeAt(0);
     const LongType vocabSize = logits->sizeAt(1);
     const LongType bitmaskWords = bitmask->sizeAt(1);  // ceil(vocabSize / 32)
+    if (batchSize <= 0 || vocabSize <= 0 || bitmaskWords <= 0) return;
 
     T* logitsPtr = logits->bufferAsT<T>();
     const uint32_t* maskPtr = reinterpret_cast<const uint32_t*>(bitmask->buffer());
@@ -43,32 +74,62 @@ static void applyTokenBitmaskCpu_(NDArray* logits, NDArray* bitmask, NDArray* in
         reinterpret_cast<const int32_t*>(indices->buffer()) : nullptr;
 
     const T negInf = static_cast<T>(-std::numeric_limits<float>::infinity());
+    const LongType totalElems = batchSize * vocabSize;
+    const LongType activeWords = std::min<LongType>(bitmaskWords, (vocabSize + 31) / 32);
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; ++b) {
-            // Determine which bitmask row to use
-            LongType maskRow = b;
-            if (idxPtr != nullptr) {
-                maskRow = static_cast<LongType>(idxPtr[b]);
+    if (totalElems < 32768) {
+        for (LongType b = 0; b < batchSize; ++b) {
+            const LongType maskRow = (idxPtr != nullptr) ? static_cast<LongType>(idxPtr[b]) : b;
+            applyTokenBitmaskWordRange_(logitsPtr + b * vocabSize, maskPtr + maskRow * bitmaskWords,
+                                        0, activeWords, vocabSize, negInf);
+        }
+        return;
+    }
+
+    const LongType physMax = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const bool useWide = totalElems > 262144;
+    const LongType totalWork = (batchSize >= 4) ? batchSize : (batchSize * activeWords);
+    const int nW = static_cast<int>(std::min<LongType>(
+        totalWork, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                           : std::min<LongType>(8, physMax)));
+
+    auto runRange = [&](LongType s0, LongType s1) {
+        if (batchSize >= 4) {
+            for (LongType b = s0; b < s1; ++b) {
+                const LongType maskRow = (idxPtr != nullptr) ? static_cast<LongType>(idxPtr[b]) : b;
+                applyTokenBitmaskWordRange_(logitsPtr + b * vocabSize, maskPtr + maskRow * bitmaskWords,
+                                            0, activeWords, vocabSize, negInf);
             }
-
-            T* batchLogits = logitsPtr + b * vocabSize;
-            const uint32_t* batchMask = maskPtr + maskRow * bitmaskWords;
-
-            for (LongType v = 0; v < vocabSize; ++v) {
-                LongType wordIdx = v / 32;
-                int bitIdx = static_cast<int>(v % 32);
-
-                uint32_t word = batchMask[wordIdx];
-                bool allowed = (word >> bitIdx) & 1u;
-
-                if (!allowed) {
-                    batchLogits[v] = negInf;
-                }
+        } else {
+            for (LongType item = s0; item < s1; ++item) {
+                const LongType b = item / activeWords;
+                const LongType w = item % activeWords;
+                const LongType maskRow = (idxPtr != nullptr) ? static_cast<LongType>(idxPtr[b]) : b;
+                applyTokenBitmaskWordRange_(logitsPtr + b * vocabSize, maskPtr + maskRow * bitmaskWords,
+                                            w, w + 1, vocabSize, negInf);
             }
         }
     };
-    samediff::Threads::parallel_tad(func, 0, batchSize);
+
+    if (nW >= 2) {
+        struct SpinCtx {
+            decltype(runRange)* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, totalWork, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, totalWork, 1, std::min<LongType>(totalWork, physMax));
 }
 
 //////////////////////////////////////////////////////////////////////////////

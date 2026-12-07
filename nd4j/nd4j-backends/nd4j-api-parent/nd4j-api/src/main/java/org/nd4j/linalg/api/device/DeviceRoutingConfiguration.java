@@ -83,6 +83,8 @@ public class DeviceRoutingConfiguration {
     @Builder.Default
     private List<DeviceType> preferredDeviceTypes = Arrays.asList(
             DeviceType.CUDA_GPU,
+            DeviceType.ROCM_GPU,
+            DeviceType.VULKAN_GPU,
             DeviceType.METAL_GPU,
             DeviceType.CPU
     );

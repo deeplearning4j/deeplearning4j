@@ -30,11 +30,20 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/segment.h>
 #include <ops/declarable/helpers/segment_semantics.h>
+#include <system/Environment.h>
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 
 #if NOT_EXCLUDED(OP_segment)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
@@ -42,6 +51,50 @@ namespace segment_cpu {
 
 using namespace segment_sem;
 namespace shost = segment_sem::host;
+
+template <typename Fn>
+static void segRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalOps <= 8192) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalOps <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
 
 // The segment ids of any integer type, rank and strides as one dense sequence of signed 64 bit values.
 template <typename I>
@@ -79,10 +132,9 @@ static void sortedForward_(NDArray* input, NDArray* indices, NDArray* output) {
 
   const X* x = input->bufferAsT<X>();
   Z* z = output->bufferAsT<Z>();
-  auto func = PRAGMA_THREADS_FOR {
+  segRunSpinOrParallel_(C * K, std::max<LongType>(C * K, n * K), [&](LongType start, LongType stop) {
     shost::sortedForwardRange<Op, X, Z>(x, xm, starts.data(), ends.data(), K, z, zm, start, stop);
-  };
-  samediff::Threads::parallel_for(func, 0, C * K);
+  });
 }
 
 // any ids: rows are accumulated in row order into a [C, K] accumulator, then every segment is finished once
@@ -99,14 +151,12 @@ static void unsortedForwardInto(const X* x, const SegMat& xm, const std::vector<
     shost::countIds(ids.data(), n, C, counts.data());
   }
   // columns are split over threads, every thread visits all rows: the sum of a segment never depends on the split
-  auto scatter = PRAGMA_THREADS_FOR {
+  segRunSpinOrParallel_(K, n * K, [&](LongType start, LongType stop) {
     shost::unsortedScatterColumns<Op, X, A>(x, xm, ids.data(), n, C, K, acc.data(), start, stop);
-  };
-  samediff::Threads::parallel_for(scatter, 0, K);
-  auto finish = PRAGMA_THREADS_FOR {
+  });
+  segRunSpinOrParallel_(C * K, C * K, [&](LongType start, LongType stop) {
     shost::unsortedFinalizeRange<Op, A, Z>(acc.data(), counts.data(), K, z, zm, start, stop);
-  };
-  samediff::Threads::parallel_for(finish, 0, C * K);
+  });
 }
 
 template <typename Op, typename X, typename Z>
@@ -162,19 +212,17 @@ static Status backprop_(NDArray* input, NDArray* indices, NDArray* gradOut, NDAr
       // element only, as the forward returned that element (ADR-0182). Columns are split over threads; every thread
       // scans all rows in order, so the result never depends on the split.
       nanRows.assign(static_cast<size_t>(C * K), -1);
-      auto firstNan = PRAGMA_THREADS_FOR {
+      segRunSpinOrParallel_(K, n * K, [&](LongType start, LongType stop) {
         shost::unsortedFirstNanRows<T>(x, xm, ids.data(), n, C, K, nanRows.data(), start, stop);
-      };
-      samediff::Threads::parallel_for(firstNan, 0, K);
+      });
     }
   }
   const T* go = gradOut->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
-  auto func = PRAGMA_THREADS_FOR {
+  segRunSpinOrParallel_(n * K, n * K, [&](LongType start, LongType stop) {
     shost::backpropRange<Grad, T>(x, xm, go, gm, forward.data(), counts.data(), zeros.data(), nanRows.data(),
                                   ids.data(), C, K, z, zm, start, stop);
-  };
-  samediff::Threads::parallel_for(func, 0, n * K);
+  });
   return Status::OK;
 }
 

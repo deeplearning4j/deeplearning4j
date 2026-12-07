@@ -29,16 +29,80 @@
 #include <execution/Threads.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/gather_bp.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 #include <types/types.h>
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 
 #if NOT_EXCLUDED(OP_gather_bp)
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool gatherBpDenseC_(NDArray* arr) {
+  return shape::strideDescendingCAscendingF(arr->shapeInfo()) &&
+         (arr->rankOf() <= 1 || arr->ordering() == 'c');
+}
+
+template <typename Fn>
+void gatherBpRunSpinOrParallel_(LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalBytes <= 32768) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 524288) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap),
+         std::max<LongType>(2, static_cast<LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap),
+         std::max<LongType>(2, static_cast<LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+
+}  // namespace
 
 ////////////////////////////////////////////////////////////////////////
 // Reads every declared integer index dtype (ALL_INTS) once, in logical C order, from the
@@ -49,22 +113,35 @@ namespace helpers {
 // (helpers/cuda/gather_index_cast.cuh).
 template <typename Y>
 static void gatherBpReadIndices_(NDArray* indices, const LongType dimSize, std::vector<LongType>& out) {
+  const LongType n = static_cast<LongType>(out.size());
+  if (n == 0) return;
   const Y* y = indices->bufferAsT<Y>();
+  LongType* dst = out.data();
+  const size_t totalBytes = static_cast<size_t>(n) * (sizeof(Y) + sizeof(LongType));
+
+  if (gatherBpDenseC_(indices)) {
+    gatherBpRunSpinOrParallel_(n, totalBytes, [=](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i) {
+        const LongType v = static_cast<LongType>(y[i]);
+        dst[i] = (v < 0 || v >= dimSize) ? -1 : v;
+      }
+    });
+    return;
+  }
+
   const LongType rank = indices->rankOf();
   const LongType* yShape = shape::shapeOf(indices->shapeInfo());
   const LongType* yStride = shape::stride(indices->shapeInfo());
-  LongType* dst = out.data();
-  auto func = PRAGMA_THREADS_FOR {
+  gatherBpRunSpinOrParallel_(n, totalBytes, [=](LongType start, LongType stop) {
     LongType yCoords[SD_MAX_RANK];
-    for (auto i = start; i < stop; i++) {
+    for (LongType i = start; i < stop; ++i) {
       LongType yOffset;
       INDEX2COORDS(i, rank, yShape, yCoords);
       COORDS2INDEX(rank, yStride, yCoords, yOffset);
       const LongType v = static_cast<LongType>(y[yOffset]);
       dst[i] = (v < 0 || v >= dimSize) ? -1 : v;
     }
-  };
-  samediff::Threads::parallel_for(func, 0, static_cast<LongType>(out.size()));
+  });
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -73,6 +150,8 @@ static void gatherBpReadIndices_(NDArray* indices, const LongType dimSize, std::
 template <typename X>
 static void gatherBpImpl(NDArray* indices, const std::vector<LongType>& gatherIndices, NDArray* gradOut,
                          NDArray* dInput, LongType axis) {
+  const LongType dinLen = dInput->lengthOf();
+  if (dinLen == 0) return;
   const LongType inputRank = dInput->rankOf();
   const LongType indicesRank = indices->rankOf();
   const LongType zRank = gradOut->rankOf();  // = inputRank + indicesRank - 1
@@ -93,17 +172,68 @@ static void gatherBpImpl(NDArray* indices, const std::vector<LongType>& gatherIn
   const X* gradBuf = gradOut->bufferAsT<X>();
   X* dinBuf = dInput->bufferAsT<X>();
   const LongType* xShape = dInput->shapeOf();
+  const LongType* starts = sliceStart.data();
+  const LongType* order = positions.data();
+  const size_t totalBytes = static_cast<size_t>(dinLen + gradOut->lengthOf()) * sizeof(X);
+
+  // Dense C-order fast path: dInput is [outer, dimSize, inner] and gradOut is [outer, numIndices, inner].
+  // Each (o, d) output slice sums the contiguous [inner] slices of gradOut in exact increasing index order.
+  if (gatherBpDenseC_(dInput) && gatherBpDenseC_(gradOut)) {
+    LongType outer = 1;
+    for (LongType r = 0; r < axis; ++r) outer *= xShape[r];
+    LongType inner = 1;
+    for (LongType r = axis + 1; r < inputRank; ++r) inner *= xShape[r];
+
+    const LongType totalSlices = outer * dimSize;
+    if (inner == 1) {
+      gatherBpRunSpinOrParallel_(totalSlices, totalBytes, [=](LongType start, LongType stop) {
+        for (LongType od = start; od < stop; ++od) {
+          const LongType o = od / dimSize;
+          const LongType d = od % dimSize;
+          const X* gradOuter = gradBuf + o * numIndices;
+          X sum = static_cast<X>(0);
+          const LongType pBegin = starts[d];
+          const LongType pEnd = starts[d + 1];
+          for (LongType p = pBegin; p < pEnd; ++p) {
+            sum += gradOuter[order[p]];
+          }
+          dinBuf[od] = sum;
+        }
+      });
+    } else {
+      gatherBpRunSpinOrParallel_(totalSlices, totalBytes, [=](LongType start, LongType stop) {
+        const X zero = static_cast<X>(0);
+        for (LongType od = start; od < stop; ++od) {
+          const LongType o = od / dimSize;
+          const LongType d = od % dimSize;
+          X* dst = dinBuf + od * inner;
+          std::fill_n(dst, inner, zero);
+          const LongType pBegin = starts[d];
+          const LongType pEnd = starts[d + 1];
+          if (pBegin < pEnd) {
+            const X* gradOuter = gradBuf + o * numIndices * inner;
+            for (LongType p = pBegin; p < pEnd; ++p) {
+              const X* src = gradOuter + order[p] * inner;
+              for (LongType k = 0; k < inner; ++k) {
+                dst[k] += src[k];
+              }
+            }
+          }
+        }
+      });
+    }
+    return;
+  }
+
   const LongType* xStride = dInput->stridesOf();
   const LongType* zStride = gradOut->stridesOf();
   const LongType* yShape = indices->shapeOf();
-  const LongType* starts = sliceStart.data();
-  const LongType* order = positions.data();
 
-  auto func = PRAGMA_THREADS_FOR {
+  gatherBpRunSpinOrParallel_(dinLen, totalBytes, [=](LongType start, LongType stop) {
     LongType xCoords[SD_MAX_RANK] = {};
     LongType yCoords[SD_MAX_RANK] = {};
     LongType zCoords[SD_MAX_RANK] = {};
-    for (auto e = start; e < stop; ++e) {
+    for (LongType e = start; e < stop; ++e) {
       LongType xOffset;
       INDEX2COORDS(e, inputRank, xShape, xCoords);
       COORDS2INDEX(inputRank, xStride, xCoords, xOffset);
@@ -121,8 +251,7 @@ static void gatherBpImpl(NDArray* indices, const std::vector<LongType>& gatherIn
       }
       dinBuf[xOffset] = sum;
     }
-  };
-  samediff::Threads::parallel_for(func, 0, dInput->lengthOf());
+  });
 }
 
 ////////////////////////////////////////////////////////////////////////

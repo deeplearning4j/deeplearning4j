@@ -23,9 +23,60 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+#include <algorithm>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
+
+namespace {
+template <typename Fn>
+inline void up2dBpRunSpinOrParallel_(LongType totalRows, LongType totalOps, Fn&& fn) {
+  if (totalRows <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (totalRows <= 1 || physMax <= 1 || totalOps < 16384) {
+    fn(0, totalRows);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalOps < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z>
@@ -33,10 +84,6 @@ static void upsampling2dBP_(NDArray& gradO, NDArray& gradI, const bool isNCHW) {
   // gradO has shape [bS, iC, factorH*iH, factorW*iW ] (NCHW) or [bS, factorH*iH, factorW*iW, iC] (NHWC)
   // gradI has shape [bS, iC, iH, iW] (NCHW) or [bS, iH, iW, iC] (NHWC)
 
-  // gradO is read in its own type X and gradI written in its own Z (DECLARE_TYPES: ANY in, ALL_FLOATS out). The window
-  // sum folds in EXACT_DOUBLE_OR_FLOAT32 over both (kernelspec/AccumulatorPolicyTypes.h): AggregateType<T> for every
-  // equal float pair, the wider one for a mixed pair, DOUBLE for a 32/64-bit integer gradO -- the accumulator
-  // cuda/convolutions_upsampling2dBP.cu takes.
   using AccT = kernelspec::ExactDoubleOrFloat32AccT<X, Z>;
   const X* x = gradO.bufferAsT<X>();
   Z* z = gradI.bufferAsT<Z>();
@@ -48,6 +95,7 @@ static void upsampling2dBP_(NDArray& gradO, NDArray& gradI, const bool isNCHW) {
   const sd::LongType iC = gradI.sizeAt(dimIC);
   const sd::LongType iH = gradI.sizeAt(dimIH);
   const sd::LongType iW = gradI.sizeAt(dimIH + 1);
+  if (bS <= 0 || iC <= 0 || iH <= 0 || iW <= 0) return;
 
   const sd::LongType factorH = gradO.sizeAt(dimIH) / iH;
   const sd::LongType factorW = gradO.sizeAt(dimIH + 1) / iW;
@@ -62,28 +110,43 @@ static void upsampling2dBP_(NDArray& gradO, NDArray& gradI, const bool isNCHW) {
   const sd::LongType zStride2 = gradI.stridesOf()[dimIH];
   const sd::LongType zStride3 = gradI.stridesOf()[dimIH + 1];
 
-  // loop through output array
-  auto func = PRAGMA_THREADS_FOR_3D {
-    for (sd::LongType b = start_x; b < stop_x; b += inc_x) {
-      for (sd::LongType c = start_y; c < stop_y; c += inc_y) {
-        for (sd::LongType h = start_z; h < stop_z; h += inc_z) {
-          for (sd::LongType w = 0; w < iW; ++w) {
-            const auto zOffset = b * zStride0 + c * zStride1 + h * zStride2 + w * zStride3;
+  const LongType ciH = iC * iH;
+  const LongType totalRows = bS * ciH;
+  const LongType totalOps = totalRows * iW * std::max<LongType>(1, factorH * factorW);
 
-            // The factorH x factorW window sum accumulates in AccT and rounds to gradI's storage once, as
-            // pooling2dBP and col2im do.
-            AccT sum = static_cast<AccT>(0);
-            for (sd::LongType xh = h * factorH; xh < h * factorH + factorH; ++xh)
-              for (sd::LongType xw = w * factorW; xw < w * factorW + factorW; ++xw)
-                sum += static_cast<AccT>(x[b * xStride0 + c * xStride1 + xh * xStride2 + xw * xStride3]);
-            z[zOffset] = static_cast<Z>(sum);
+  up2dBpRunSpinOrParallel_(totalRows, totalOps, [=](LongType start, LongType stop) {
+    for (LongType row = start; row < stop; ++row) {
+      const LongType b = row / ciH;
+      const LongType rem = row % ciH;
+      const LongType c = rem / iH;
+      const LongType h = rem % iH;
+
+      const X* pXBase = x + b * xStride0 + c * xStride1 + (h * factorH) * xStride2;
+      Z* pZRow = z + b * zStride0 + c * zStride1 + h * zStride2;
+
+      if (xStride3 == 1 && zStride3 == 1) {
+        for (sd::LongType w = 0; w < iW; ++w) {
+          const X* pXWin = pXBase + (w * factorW);
+          AccT sum = static_cast<AccT>(0);
+          for (sd::LongType dh = 0; dh < factorH; ++dh) {
+            const X* pRow = pXWin + dh * xStride2;
+            for (sd::LongType dw = 0; dw < factorW; ++dw) sum += static_cast<AccT>(pRow[dw]);
           }
+          pZRow[w] = static_cast<Z>(sum);
+        }
+      } else {
+        for (sd::LongType w = 0; w < iW; ++w) {
+          const X* pXWin = pXBase + (w * factorW) * xStride3;
+          AccT sum = static_cast<AccT>(0);
+          for (sd::LongType dh = 0; dh < factorH; ++dh) {
+            const X* pRow = pXWin + dh * xStride2;
+            for (sd::LongType dw = 0; dw < factorW; ++dw) sum += static_cast<AccT>(pRow[dw * xStride3]);
+          }
+          pZRow[w * zStride3] = static_cast<Z>(sum);
         }
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1, 0, iH, 1);
+  });
 }
 
 void ConvolutionUtils::upsampling2dBP(sd::graph::Context& block, NDArray& gradO, NDArray& gradI,

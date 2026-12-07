@@ -37,6 +37,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGELUBp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GeluAndMul;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -1171,45 +1172,54 @@ public class FusedLlmOpsLayoutTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void outputsOfAnotherTypeHoldTheStagedResult(Nd4jBackend backend) {
-        for (DataType type : FLOAT_TYPES) {
-            INDArray x = rank4Layout(0, type, 740, 2, 3, 2, 16);
-            INDArray dy = rank4Layout(0, type, 741, 2, 3, 2, 16);
-            INDArray bias = random(type, 742, -1, 1, 16);
-            INDArray residual = rank4Layout(0, type, 743, 2, 3, 2, 16);
-            INDArray gelu = Nd4j.exec(new FusedGELU(x))[0];
-            INDArray geluBackward = Nd4j.exec(new FusedGELUBp(x, dy, null))[0];
-            INDArray biasSum = biasDropoutResidual(x, bias, residual, null, 0.0, 0, false);
-            INDArray rope = Nd4j.exec(ropeOp(x, 0, 3, 10000.0, 1.0, 0))[0];
-            INDArray dualRope = Nd4j.exec(dualRopeOp(x, 0, 3, 10000.0, 1000000.0))[0];
+        // Test the native staging contract (same-type vs other-type output must run the same native kernel,
+        // not mix oneDNN's approximate-transcendental same-type helper with native's mixed-type fallback).
+        Environment env = Nd4j.getEnvironment();
+        boolean oldHelpers = env.helpersAllowed();
+        env.allowHelpers(false);
+        try {
+            for (DataType type : FLOAT_TYPES) {
+                INDArray x = rank4Layout(0, type, 740, 2, 3, 2, 16);
+                INDArray dy = rank4Layout(0, type, 741, 2, 3, 2, 16);
+                INDArray bias = random(type, 742, -1, 1, 16);
+                INDArray residual = rank4Layout(0, type, 743, 2, 3, 2, 16);
+                INDArray gelu = Nd4j.exec(new FusedGELU(x))[0];
+                INDArray geluBackward = Nd4j.exec(new FusedGELUBp(x, dy, null))[0];
+                INDArray biasSum = biasDropoutResidual(x, bias, residual, null, 0.0, 0, false);
+                INDArray rope = Nd4j.exec(ropeOp(x, 0, 3, 10000.0, 1.0, 0))[0];
+                INDArray dualRope = Nd4j.exec(dualRopeOp(x, 0, 3, 10000.0, 1000000.0))[0];
 
-            // dual_rope rotates the interleaved pairs (2i, 2i + 1) by (position + s) / base^(2i / dim)
-            assertEquals(type, dualRope.dataType(), type + " dual_rope type");
-            assertClose(type + " dual_rope", rope(x, 1, 3, 10000.0, 1.0, 0, false), dualRope, rotationTolerance(type));
-            // into every second element of the last dimension of a sentinel-filled array of its own type
-            INDArray stepped = Nd4j.valueArrayOf(new long[]{2, 3, 2, 32}, SENTINEL, type);
-            Nd4j.exec(dualRopeOp(x, 0, 3, 10000.0, 1000000.0, stepped.get(NDArrayIndex.all(), NDArrayIndex.all(),
-                    NDArrayIndex.all(), NDArrayIndex.interval(0, 2, 32))));
-            assertSteppedOutput(type + " dual_rope", dualRope.dup('c').data().asDouble(), stepped, 12, 16, 0.0);
+                // dual_rope rotates the interleaved pairs (2i, 2i + 1) by (position + s) / base^(2i / dim)
+                assertEquals(type, dualRope.dataType(), type + " dual_rope type");
+                assertClose(type + " dual_rope", rope(x, 1, 3, 10000.0, 1.0, 0, false), dualRope, rotationTolerance(type));
+                // into every second element of the last dimension of a sentinel-filled array of its own type
+                INDArray stepped = Nd4j.valueArrayOf(new long[]{2, 3, 2, 32}, SENTINEL, type);
+                Nd4j.exec(dualRopeOp(x, 0, 3, 10000.0, 1000000.0, stepped.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.interval(0, 2, 32))));
+                assertSteppedOutput(type + " dual_rope", dualRope.dup('c').data().asDouble(), stepped, 12, 16, 0.0);
 
-            for (DataType other : FLOAT_TYPES) {
-                if (other == type) continue;
-                String label = type + " into " + other;
-                INDArray geluOut = Nd4j.create(other, 2, 3, 2, 16);
-                Nd4j.exec(new FusedGELU(x, geluOut));
-                assertStaged(label + " fused_gelu", gelu, geluOut);
-                INDArray geluBackwardOut = Nd4j.create(other, 2, 3, 2, 16);
-                Nd4j.exec(new FusedGELUBp(x, dy, geluBackwardOut));
-                assertStaged(label + " fused_gelu_bp", geluBackward, geluBackwardOut);
-                INDArray biasSumOut = Nd4j.create(other, 2, 3, 2, 16);
-                biasDropoutResidual(x, bias, residual, biasSumOut, 0.0, 0, false);
-                assertStaged(label + " fused_bias_dropout_residual", biasSum, biasSumOut);
-                INDArray ropeOut = Nd4j.create(other, 2, 3, 2, 16);
-                Nd4j.exec(ropeOp(x, 0, 3, 10000.0, 1.0, 0, ropeOut));
-                assertStaged(label + " fused_rope", rope, ropeOut);
-                INDArray dualRopeOut = Nd4j.create(other, 2, 3, 2, 16);
-                Nd4j.exec(dualRopeOp(x, 0, 3, 10000.0, 1000000.0, dualRopeOut));
-                assertStaged(label + " dual_rope", dualRope, dualRopeOut);
+                for (DataType other : FLOAT_TYPES) {
+                    if (other == type) continue;
+                    String label = type + " into " + other;
+                    INDArray geluOut = Nd4j.create(other, 2, 3, 2, 16);
+                    Nd4j.exec(new FusedGELU(x, geluOut));
+                    assertStaged(label + " fused_gelu", gelu, geluOut);
+                    INDArray geluBackwardOut = Nd4j.create(other, 2, 3, 2, 16);
+                    Nd4j.exec(new FusedGELUBp(x, dy, geluBackwardOut));
+                    assertStaged(label + " fused_gelu_bp", geluBackward, geluBackwardOut);
+                    INDArray biasSumOut = Nd4j.create(other, 2, 3, 2, 16);
+                    biasDropoutResidual(x, bias, residual, biasSumOut, 0.0, 0, false);
+                    assertStaged(label + " fused_bias_dropout_residual", biasSum, biasSumOut);
+                    INDArray ropeOut = Nd4j.create(other, 2, 3, 2, 16);
+                    Nd4j.exec(ropeOp(x, 0, 3, 10000.0, 1.0, 0, ropeOut));
+                    assertStaged(label + " fused_rope", rope, ropeOut);
+                    INDArray dualRopeOut = Nd4j.create(other, 2, 3, 2, 16);
+                    Nd4j.exec(dualRopeOp(x, 0, 3, 10000.0, 1000000.0, dualRopeOut));
+                    assertStaged(label + " dual_rope", dualRope, dualRopeOut);
+                }
             }
+        } finally {
+            env.allowHelpers(oldHelpers);
         }
     }
 

@@ -40,10 +40,20 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/linear_attention_decode.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
@@ -62,6 +72,8 @@ static void linearAttentionDecodeCpuImpl_(NDArray* query,
     const auto numHeads = query->sizeAt(2);
     const auto headDimK = query->sizeAt(3);
     const auto headDimV = value->sizeAt(3);
+    const LongType totalHeads = batch * numHeads;
+    if (totalHeads <= 0) return;
 
     // Input strides: [batch, 1, numHeads, headDim]; the seqLen axis has length 1 and is never offset.
     const auto qS0 = query->strideAt(0), qS2 = query->strideAt(2), qS3 = query->strideAt(3);
@@ -83,19 +95,16 @@ static void linearAttentionDecodeCpuImpl_(NDArray* query,
     const D* dBuf = decayRates->bufferAsT<D>();
 
     // Parallelize over batch * numHeads — each (b,h) pair is independent
-    auto func = PRAGMA_THREADS_FOR {
-        // One head row of q, k and v in contiguous accumulator scratch, sized to the head dims (no fixed limit) and
-        // allocated once per thread range
+    auto runRange = [&](LongType start, LongType stop) {
         std::vector<AccT> kLocal(headDimK);
         std::vector<AccT> qLocal(headDimK);
         std::vector<AccT> vLocal(headDimV);
 
-        for (auto idx = start; idx < stop; idx++) {
+        for (LongType idx = start; idx < stop; idx++) {
             const auto b = idx / numHeads;
             const auto h = idx % numHeads;
             const AccT decayScale = sd::math::sd_exp<AccT, AccT>(-static_cast<AccT>(dBuf[h * dS0]));
 
-            // Pre-load k, q and v into the scratch
             for (LongType dk = 0; dk < headDimK; dk++) {
                 kLocal[dk] = static_cast<AccT>(kBuf[b * kS0 + h * kS2 + dk * kS3]);
                 qLocal[dk] = static_cast<AccT>(qBuf[b * qS0 + h * qS2 + dk * qS3]);
@@ -104,8 +113,6 @@ static void linearAttentionDecodeCpuImpl_(NDArray* query,
                 vLocal[dv] = static_cast<AccT>(vBuf[b * vS0 + h * vS2 + dv * vS3]);
             }
 
-            // State update S[dv, dk] = decay * S[dv, dk] + v[dv] * k[dk], fused with the output row
-            // o[dv] = sum_dk q[dk] * S[dv, dk] so the dot product reads the accumulator value.
             for (LongType dv = 0; dv < headDimV; dv++) {
                 const AccT vVal = vLocal[dv];
                 S* sRow = sBuf + b * sS0 + h * sS1 + dv * sS2;
@@ -121,7 +128,30 @@ static void linearAttentionDecodeCpuImpl_(NDArray* query,
         }
     };
 
-    samediff::Threads::parallel_tad(func, 0, batch * numHeads);
+    const LongType workOps = totalHeads * headDimK * headDimV;
+    if (totalHeads == 1 || workOps < 4096) {
+        runRange(0, totalHeads);
+        return;
+    }
+    const LongType physMax = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const int nW = static_cast<int>(std::min<LongType>(totalHeads, std::min<LongType>(8, physMax)));
+    if (nW >= 2) {
+        struct SpinCtx {
+            decltype(runRange)* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, totalHeads, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        if (sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx)) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, totalHeads, 1, std::min<LongType>(totalHeads, physMax));
 }
 
 void linearAttentionDecode(LaunchContext* context,

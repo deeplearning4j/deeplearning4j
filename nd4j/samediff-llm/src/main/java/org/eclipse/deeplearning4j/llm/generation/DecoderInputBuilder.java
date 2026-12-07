@@ -30,6 +30,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -160,6 +161,25 @@ public class DecoderInputBuilder {
             boolean dspActive,
             INDArray encoderOutputs, INDArray encoderAttentionMask,
             long actualSequenceLength) {
+        return buildDecoderInputMap(ioConfig, decoderInputNames, decoder,
+                embeddings, inputIds, pastSeqLen, currentSeqLen,
+                staticKvBuffers, maxKvLen, cachePos,
+                usingStaticKv, hiddenSize, reusableInputs, dspActive,
+                encoderOutputs, encoderAttentionMask, actualSequenceLength, false);
+    }
+
+    static Map<String, INDArray> buildDecoderInputMap(
+            ModelIOConfig ioConfig,
+            List<String> decoderInputNames, SameDiff decoder,
+            INDArray embeddings, INDArray inputIds,
+            long pastSeqLen, long currentSeqLen,
+            Map<String, INDArray> staticKvBuffers, long maxKvLen, long cachePos,
+            boolean usingStaticKv, long hiddenSize,
+            Map<String, INDArray> reusableInputs,
+            boolean dspActive,
+            INDArray encoderOutputs, INDArray encoderAttentionMask,
+            long actualSequenceLength,
+            boolean skipCausalMask) {
 
         Map<String, INDArray> decoderInputMap = new HashMap<>();
         boolean canReuse = reusableInputs != null && usingStaticKv && currentSeqLen == 1;
@@ -173,8 +193,10 @@ public class DecoderInputBuilder {
                 buildAttentionMask(ioConfig, decoderInputMap, inputName, canReuse, usePadded,
                         usingStaticKv, reusableInputs, maxKvLen, currentSeqLen, cachePos, pastSeqLen);
             } else if (ioConfig.isCausalMask(inputName)) {
-                buildCausalMask(ioConfig, decoderInputMap, inputName, canReuse, usePadded,
-                        usingStaticKv, reusableInputs, maxKvLen, currentSeqLen, cachePos, pastSeqLen);
+                if (!skipCausalMask) {
+                    buildCausalMask(ioConfig, decoderInputMap, inputName, canReuse, usePadded,
+                            usingStaticKv, reusableInputs, maxKvLen, currentSeqLen, cachePos, pastSeqLen);
+                }
             } else if (ioConfig.isInputIds(inputName)) {
                 decoderInputMap.put(inputName, inputIds);
             } else if (ioConfig.isPositionIds(inputName)) {
@@ -623,8 +645,8 @@ public class DecoderInputBuilder {
         for (int q = 0; q < Q; q++) {
             int rowOffset = q * K;
             // Mask positions after the current query position AND all padding
-            for (int k = q + 1; k < K; k++) {
-                data[rowOffset + k] = maskVal;
+            if (q + 1 < K) {
+                Arrays.fill(data, rowOffset + q + 1, rowOffset + K, maskVal);
             }
         }
 

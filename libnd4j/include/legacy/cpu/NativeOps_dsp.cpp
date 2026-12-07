@@ -95,6 +95,13 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
   }
 }
 
+namespace sd {
+namespace graph {
+void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
+void popOutputAxis1Slices();
+}  // namespace graph
+}  // namespace sd
+
 // Both JNI entries share validation, output mapping and non-owning publication.
 static int executePlanContext(
     sd::Pointer planHandle,
@@ -235,6 +242,15 @@ static int executePlanContext(
     // Pass through the execution stream from Java. CUDA-backed DSP execution relies on
     // a consistent stream for Triton launches, KV scatter, and downstream consumers.
     // CPU backends ignore the pointer inside NativeDynamicShapePlan::execute().
+    struct OutputAxis1SliceScope {
+      explicit OutputAxis1SliceScope(OpaqueContext* c) {
+        auto* iArgs = c != nullptr ? c->getIArguments() : nullptr;
+        sd::graph::pushOutputAxis1Slices(iArgs != nullptr ? iArgs->data() : nullptr,
+                                         iArgs != nullptr ? iArgs->size() : 0);
+      }
+      ~OutputAxis1SliceScope() { sd::graph::popOutputAxis1Slices(); }
+    } outputAxis1SliceScope(opContext);
+
     auto status = steadyState
         ? plan->executeSteadyState(inputPtrs.data(), numInputs, outputPtrs.data(), numOutputs, stream)
         : plan->execute(inputPtrs.data(), numInputs, outputPtrs.data(), numOutputs, stream);

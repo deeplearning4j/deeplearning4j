@@ -43,6 +43,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
 
 import static org.nd4j.linalg.api.buffer.DataType.INT8;
 
@@ -572,9 +573,13 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
 
     public BaseCpuDataBuffer(Pointer pointer, Indexer indexer, long length) {
         super(pointer, indexer, length);
-        //note: data buffer is owned externally no deallocator added
-
-        ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(), this.pointer, null);
+        MappedByteBuffer mmapBacking = OpaqueDataBuffer.currentMmapHostBacking();
+        if (mmapBacking != null) {
+            ptrDataBuffer = OpaqueDataBuffer.mmapHostDataBuffer(mmapBacking, this.pointer, length, dataType(), false);
+        } else {
+            //note: data buffer is owned externally no deallocator added
+            ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(), this.pointer, null);
+        }
     }
 
 

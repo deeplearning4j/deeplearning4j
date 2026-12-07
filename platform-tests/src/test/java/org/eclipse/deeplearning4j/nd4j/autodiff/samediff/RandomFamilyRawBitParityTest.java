@@ -93,6 +93,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -4675,14 +4676,27 @@ public class RandomFamilyRawBitParityTest {
         long node = Nd4j.getRandom().nodeState();
         try (LaneUnderTest.LanePin pin = lane.pinBeforeFirstCompile(sd, context)) {
             Nd4j.getRandom().setStates(root, node);
-            sd.outputSingle(Collections.emptyMap(), out.name());
+            try (INDArray warmup = sd.outputSingle(Collections.emptyMap(), out.name())) {
+                assertNotNull(warmup, context + ": warmup output");
+            }
             DspHandle handle = sd.dsp();
             DspPlanCompilation.requireCompiled(handle, context);
             List<String> declines = lane.selectForPlan(handle, context);
             assertTrue(declines.isEmpty(), context + ": the lane declined " + declines);
+            INDArray[] previous = new INDArray[1];
             result = DspPlanCompilation.executeUntilLaneExecuted(handle,
-                    () -> Nd4j.getRandom().setStates(root, node),
-                    () -> sd.outputSingle(Collections.emptyMap(), out.name()),
+                    () -> {
+                        if (previous[0] != null) {
+                            previous[0].close();
+                            previous[0] = null;
+                        }
+                        Nd4j.getRandom().setStates(root, node);
+                    },
+                    () -> {
+                        INDArray produced = sd.outputSingle(Collections.emptyMap(), out.name());
+                        previous[0] = produced;
+                        return produced;
+                    },
                     MAX_LIFECYCLE_EXECUTIONS, context);
             assertTrue(handle.numSegments() > 0, context + ": no compiled segment");
             for (int i = 0; i < handle.numSegments(); i++) {

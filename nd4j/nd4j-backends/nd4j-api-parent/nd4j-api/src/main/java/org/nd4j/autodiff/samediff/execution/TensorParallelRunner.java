@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -81,6 +82,9 @@ public class TensorParallelRunner implements Closeable {
      * Tracks which variables have been sharded (to avoid double-sharding).
      */
     private final Map<String, INDArray> originalWeights = new HashMap<>();
+
+    /** Sharded copies created by {@link #shardWeights()} so {@link #restoreWeights()} can close them. */
+    private final Map<String, INDArray> shardedWeights = new HashMap<>();
 
     private boolean weightsSharded = false;
 
@@ -261,6 +265,7 @@ public class TensorParallelRunner implements Closeable {
 
             // Force contiguous copy (views from get() may have stale device buffers)
             INDArray contiguousShard = shard.dup();
+            shardedWeights.put(varName, contiguousShard);
             model.associateArrayWithVariable(contiguousShard, sdVar);
 
             log.debug("Sharded '{}' ({}) to shape {} on rank {}", varName, strategy,
@@ -342,41 +347,67 @@ public class TensorParallelRunner implements Closeable {
             initCommunicator();
         }
 
-        // Execute on this rank's device.
-        // If no explicit outputs are registered on the SameDiff graph, fall back to
-        // outputAll() so that the caller gets all computed variables rather than
-        // "No outputs were specified" from an empty outputs list.
-        List<String> registeredOutputs = model.outputs();
-        Map<String, INDArray> outputs;
-        if (registeredOutputs == null || registeredOutputs.isEmpty()) {
-            outputs = model.outputAll(inputs);
-        } else {
-            outputs = model.output(inputs, registeredOutputs.toArray(new String[0]));
+        // Bind the calling thread to this rank's assigned device when valid for
+        // the active backend, and restore the caller's device on exit.
+        AffinityManager affinityManager = Nd4j.getAffinityManager();
+        int numDevices = affinityManager != null ? affinityManager.getNumberOfDevices() : 1;
+        Integer originalDevice = affinityManager != null ? affinityManager.getDeviceForCurrentThread() : null;
+        int targetDevice = config.myDeviceId();
+        boolean switchedDevice = false;
+        if (config.isEnabled() && affinityManager != null && targetDevice >= 0 && targetDevice < numDevices &&
+                (originalDevice == null || originalDevice != targetDevice)) {
+            affinityManager.setDeviceForCurrentThread(targetDevice);
+            switchedDevice = true;
         }
 
-        // Apply collective communication to outputs that need it
-        if (config.isEnabled() && communicator != null && !outputCommunicationNeeds.isEmpty()) {
-            for (Map.Entry<String, ShardStrategy> entry : outputCommunicationNeeds.entrySet()) {
-                String varName = entry.getKey();
-                INDArray output = outputs.get(varName);
-                if (output == null) continue;
+        try {
+            // Execute on this rank's device.
+            // If no explicit outputs are registered on the SameDiff graph, fall back to
+            // outputAll() so that the caller gets all computed variables rather than
+            // "No outputs were specified" from an empty outputs list.
+            List<String> registeredOutputs = model.outputs();
+            Map<String, INDArray> outputs;
+            if (registeredOutputs == null || registeredOutputs.isEmpty()) {
+                outputs = model.outputAll(inputs);
+            } else {
+                outputs = model.output(inputs, registeredOutputs.toArray(new String[0]));
+            }
 
-                if (entry.getValue() == ShardStrategy.COLUMN && config.isGatherOutput()) {
-                    // AllGather along last dimension for column-parallel outputs
-                    INDArray gathered = communicator.allGatherAlongDim(output, -1);
-                    outputs.put(varName, gathered);
-                    log.debug("AllGathered output '{}' from {} to {}", varName,
-                            java.util.Arrays.toString(output.shape()),
-                            java.util.Arrays.toString(gathered.shape()));
-                } else if (entry.getValue() == ShardStrategy.ROW && config.isReduceOutput()) {
-                    // AllReduce sum for row-parallel outputs
-                    communicator.allReduceSum(output);
-                    log.debug("AllReduced output '{}'", varName);
+            // Apply collective communication to outputs that need it
+            if (config.isEnabled() && communicator != null && !outputCommunicationNeeds.isEmpty()) {
+                for (Map.Entry<String, ShardStrategy> entry : outputCommunicationNeeds.entrySet()) {
+                    String varName = entry.getKey();
+                    INDArray output = outputs.get(varName);
+                    if (output == null) continue;
+
+                    if (entry.getValue() == ShardStrategy.COLUMN && config.isGatherOutput()) {
+                        // AllGather along last dimension for column-parallel outputs
+                        INDArray gathered = communicator.allGatherAlongDim(output, -1);
+                        outputs.put(varName, gathered);
+                        log.debug("AllGathered output '{}' from {} to {}", varName,
+                                java.util.Arrays.toString(output.shape()),
+                                java.util.Arrays.toString(gathered.shape()));
+                        if (gathered != output && output.closeable() && !output.wasClosed()) {
+                            try {
+                                output.close();
+                            } catch (Exception ignored) {
+                                // Best-effort cleanup of replaced ungathered shard output
+                            }
+                        }
+                    } else if (entry.getValue() == ShardStrategy.ROW && config.isReduceOutput()) {
+                        // AllReduce sum for row-parallel outputs
+                        communicator.allReduceSum(output);
+                        log.debug("AllReduced output '{}'", varName);
+                    }
                 }
             }
-        }
 
-        return outputs;
+            return outputs;
+        } finally {
+            if (switchedDevice && originalDevice != null && originalDevice >= 0 && originalDevice < numDevices) {
+                affinityManager.setDeviceForCurrentThread(originalDevice);
+            }
+        }
     }
 
     /**
@@ -410,6 +441,18 @@ public class TensorParallelRunner implements Closeable {
                 model.associateArrayWithVariable(entry.getValue(), sdVar);
             }
         }
+        for (Map.Entry<String, INDArray> entry : shardedWeights.entrySet()) {
+            INDArray shardArr = entry.getValue();
+            INDArray origArr = originalWeights.get(entry.getKey());
+            if (shardArr != null && shardArr != origArr && shardArr.closeable() && !shardArr.wasClosed()) {
+                try {
+                    shardArr.close();
+                } catch (Exception ignored) {
+                    // Best-effort cleanup of sharded weight copy after restoring original
+                }
+            }
+        }
+        shardedWeights.clear();
         originalWeights.clear();
         weightsSharded = false;
         log.info("Restored original un-sharded weights");

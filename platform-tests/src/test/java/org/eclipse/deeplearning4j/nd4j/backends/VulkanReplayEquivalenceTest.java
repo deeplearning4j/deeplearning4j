@@ -41,10 +41,10 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.reduce.MmulBp;
 import org.nd4j.linalg.api.ops.impl.shape.Gather;
+import org.nd4j.linalg.api.ops.custom.Eig;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CumSum;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LayerNorm;
-import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDeterminant;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.GELU;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
@@ -495,17 +495,17 @@ public class VulkanReplayEquivalenceTest {
         float[] data = new float[n];
         for (int i = 0; i < n; i++) data[i] = (float) (i + 1);
 
-        // matrix_determinant has no Vulkan lowering (LU factorization needs a
-        // pivoting region the Vulkan lane does not provide), so it exercises the
+        // eig is a body-less op with no Vulkan lowering (general real
+        // eigendecomposition has no primitive program yet), so it exercises the
         // admission guard. The recorder names the rejected op and its cause
         // (VulkanSegmentRecorder::recordOp), prefixed by VulkanEagerExecutor.
         long dispatchCountBefore = readReplayDispatchCount();
         IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> Nd4j.exec(new MatrixDeterminant(
+                () -> Nd4j.exec(new Eig(
                         Nd4j.create(data, new long[]{4, 4}))));
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(
-                        "Vulkan eager execution does not support op 'matrix_determinant'"),
+                        "Vulkan eager execution does not support op 'eig'"),
                 "Unmapped Vulkan descriptors must fail at the device admission boundary: "
                         + failure.getMessage());
 
@@ -583,21 +583,21 @@ public class VulkanReplayEquivalenceTest {
     void testAbortCleanliness() {
         requireMlir();
 
-        int n = 8;
-        float[] aData = {1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f};
-        float[] bData = {0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f};
+        int n = 4;
+        float[] aData = {1f, 2f, 3f, 4f};
+        float[] bData = {0.5f, 1.5f, 2.5f, 3.5f};
 
-        // matrix_determinant has no Vulkan lowering, so the add runs and the
-        // determinant of the two 2x2 matrices is rejected at admission.
+        // eig is a body-less op with no Vulkan lowering, so the add runs and
+        // the eigendecomposition of the 2x2 matrix is rejected at admission.
         IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
             INDArray a = Nd4j.create(aData, new long[]{n});
             INDArray b = Nd4j.create(bData, new long[]{n});
             INDArray sum = a.add(b);
-            Nd4j.exec(new MatrixDeterminant(sum.reshape(2, 2, 2)));
+            Nd4j.exec(new Eig(sum.reshape(2, 2)));
         });
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(
-                        "Vulkan eager execution does not support op 'matrix_determinant'"),
+                        "Vulkan eager execution does not support op 'eig'"),
                 "Rejected capture must report the Vulkan admission failure: "
                         + failure.getMessage());
 

@@ -25,11 +25,319 @@
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
 #include <ops/declarable/helpers/fusedElementwiseChainMath.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <cstdint>
+#include <type_traits>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
 
 #if NOT_EXCLUDED(OP_fused_elementwise_chain)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void fusedChainRunSpinOrParallel_(LongType length, Fn&& fn) {
+  if (length <= 0) return;
+  if (length <= 4096) {
+    fn(0, length);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (length <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {length, static_cast<LongType>(cap), std::max<LongType>(2, length / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {length, static_cast<LongType>(cap), std::max<LongType>(2, length / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, length, 1, std::min<LongType>(length, physMax));
+}
+}  // namespace
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool fusedChainHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static bool fusedChainOpSupportedAvx2F32_(int code) {
+  switch (code) {
+    case FUSED_ADD:
+    case FUSED_SUB:
+    case FUSED_MUL:
+    case FUSED_DIV:
+    case FUSED_REVERSE_SUB:
+    case FUSED_REVERSE_DIV:
+    case FUSED_NEG:
+    case FUSED_ABS:
+    case FUSED_SQUARE:
+    case FUSED_TANH:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// 0-ULP bit-exact 8-wide AVX2 binary32 exp(x) matching ADR-0196 composeExpF32 (no FMA).
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainExp8F32Avx2_(__m256 x) {
+  const __m256i xb = _mm256_castps_si256(x);
+  const __m256i signMask = _mm256_set1_epi32(static_cast<int32_t>(0x80000000u));
+  const __m256i absMask = _mm256_set1_epi32(0x7fffffff);
+  const __m256i infBits = _mm256_set1_epi32(0x7f800000);
+  const __m256i absBits = _mm256_and_si256(xb, absMask);
+  const __m256i signBits = _mm256_and_si256(xb, signMask);
+  const __m256i absBias = _mm256_xor_si256(absBits, signMask);
+  const __m256i isNan = _mm256_cmpgt_epi32(absBias, _mm256_xor_si256(infBits, signMask));
+  const __m256i isNeg = _mm256_cmpeq_epi32(signBits, signMask);
+  const __m256i isPos = _mm256_cmpeq_epi32(signBits, _mm256_setzero_si256());
+  const __m256i isOverflow = _mm256_and_si256(
+      isPos, _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x42b17217u ^ 0x80000000u))));
+  const __m256i isUnderflow = _mm256_and_si256(
+      isNeg, _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x42cff1b4u ^ 0x80000000u))));
+  const __m256i isSpecial = _mm256_or_si256(isNan, _mm256_or_si256(isOverflow, isUnderflow));
+  const __m256 xc = _mm256_blendv_ps(x, _mm256_setzero_ps(), _mm256_castsi256_ps(isSpecial));
+
+  const __m256 z = _mm256_mul_ps(xc, _mm256_set1_ps(static_cast<float>(1.44269504088896340736)));
+  const __m256 magic = _mm256_set1_ps(12582912.0f);
+  const __m256 u = _mm256_add_ps(z, magic);
+  const __m256i ki = _mm256_sub_epi32(_mm256_castps_si256(u), _mm256_set1_epi32(0x4b400000));
+  const __m256 kf = _mm256_sub_ps(u, magic);
+
+  const __m256 ln2_0 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f317000));
+  const __m256 ln2_1 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3805fc00));
+  const __m256 ln2_2 = _mm256_set1_ps(static_cast<float>(1.820635998504146182e-9));
+  const __m256 r = _mm256_sub_ps(
+      _mm256_sub_ps(_mm256_sub_ps(xc, _mm256_mul_ps(kf, ln2_0)), _mm256_mul_ps(kf, ln2_1)),
+      _mm256_mul_ps(kf, ln2_2));
+
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 q = _mm256_set1_ps(static_cast<float>(1.0 / 5040.0));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 720.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 120.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 24.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 6.0)));
+  q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(0.5f));
+  const __m256 p = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_add_ps(r, _mm256_mul_ps(r2, q)));
+
+  const __m256i k1 = _mm256_srai_epi32(ki, 1);
+  const __m256i k2 = _mm256_sub_epi32(ki, k1);
+  const __m256i bias127 = _mm256_set1_epi32(127);
+  const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k1, bias127), 23));
+  const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k2, bias127), 23));
+  __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
+
+  res = _mm256_blendv_ps(res, _mm256_setzero_ps(), _mm256_castsi256_ps(isUnderflow));
+  res = _mm256_blendv_ps(res, _mm256_castsi256_ps(infBits), _mm256_castsi256_ps(isOverflow));
+  res = _mm256_blendv_ps(res, x, _mm256_castsi256_ps(isNan));
+  return res;
+}
+
+// 0-ULP bit-exact 8-wide AVX2 binary32 tanh(x) matching ADR-0196 composeTanhF32 (LogarithmCompositions.h:592).
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainTanh8F32Avx2_(__m256 x) {
+  const __m256i xb = _mm256_castps_si256(x);
+  const __m256i signMask = _mm256_set1_epi32(static_cast<int32_t>(0x80000000u));
+  const __m256i absMask = _mm256_set1_epi32(0x7fffffff);
+  const __m256i signBits = _mm256_and_si256(xb, signMask);
+  const __m256i absBits = _mm256_and_si256(xb, absMask);
+  const __m256 ax = _mm256_castsi256_ps(absBits);
+  const __m256i absBias = _mm256_xor_si256(absBits, signMask);
+
+  const __m256i isNan = _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x7f800000u ^ 0x80000000u)));
+  const __m256i isTiny = _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(0x39800000u ^ 0x80000000u)), absBias);
+  const __m256i isSmall = _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(0x3f200000u ^ 0x80000000u)), absBias);
+  const __m256i isLarge = _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x41102cb3u ^ 0x80000000u)));
+
+  __m256 tSmall = _mm256_setzero_ps();
+  if (!_mm256_testz_si256(isSmall, isSmall)) {
+    const __m256 axSmall = _mm256_blendv_ps(_mm256_setzero_ps(), ax, _mm256_castsi256_ps(isSmall));
+    const __m256 x2 = _mm256_mul_ps(axSmall, axSmall);
+    __m256 poly = _mm256_set1_ps(static_cast<float>(-443861162.0 / 1856156927625.0));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(6404582.0 / 10854718875.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(-929569.0 / 638512875.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(21844.0 / 6081075.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(-1382.0 / 155925.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(62.0 / 2835.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(-17.0 / 315.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(2.0 / 15.0)));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, x2), _mm256_set1_ps(static_cast<float>(-1.0 / 3.0)));
+    tSmall = _mm256_add_ps(axSmall, _mm256_mul_ps(axSmall, _mm256_mul_ps(x2, poly)));
+  }
+
+  const __m256i isMid = _mm256_and_si256(
+      _mm256_cmpgt_epi32(absBias, _mm256_set1_epi32(static_cast<int32_t>(0x3f1fffffu ^ 0x80000000u))),
+      _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(0x41102cb4u ^ 0x80000000u)), absBias));
+  __m256 tMid = _mm256_setzero_ps();
+  if (!_mm256_testz_si256(isMid, isMid)) {
+    const __m256 vNeg2 = _mm256_set1_ps(-2.0f);
+    const __m256 eArg = _mm256_blendv_ps(vNeg2, _mm256_mul_ps(vNeg2, ax), _mm256_castsi256_ps(isMid));
+    const __m256 e = fusedChainExp8F32Avx2_(eArg);
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    tMid = _mm256_sub_ps(vOne, _mm256_div_ps(_mm256_add_ps(e, e), _mm256_add_ps(vOne, e)));
+  }
+
+  __m256 mag = _mm256_blendv_ps(_mm256_blendv_ps(tMid, _mm256_set1_ps(1.0f), _mm256_castsi256_ps(isLarge)),
+                                tSmall, _mm256_castsi256_ps(isSmall));
+  mag = _mm256_blendv_ps(mag, ax, _mm256_castsi256_ps(isTiny));
+  const __m256 signedRes = _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(mag), signBits));
+  return _mm256_blendv_ps(signedRes, x, _mm256_castsi256_ps(isNan));
+}
+
+static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
+    const float* x, float* z, const int* codes, int numOps,
+    const float* const* secondary, const bool* secondaryScalar,
+    const bool* secondaryIsConst, const float* secondaryConstVal,
+    float clipLow, float clipHigh, LongType start, LongType stop) {
+  const __m256 vSignMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+  __m256 scalarVec[FUSED_CHAIN_MAX_OPS];
+  bool isScalarOp[FUSED_CHAIN_MAX_OPS];
+  for (int m = 0; m < numOps; ++m) {
+    if (secondary[m] != nullptr && secondaryScalar[m]) {
+      scalarVec[m] = _mm256_set1_ps(secondary[m][0]);
+      isScalarOp[m] = true;
+    } else if (secondaryIsConst[m]) {
+      scalarVec[m] = _mm256_set1_ps(secondaryConstVal[m]);
+      isScalarOp[m] = true;
+    } else {
+      scalarVec[m] = _mm256_setzero_ps();
+      isScalarOp[m] = false;
+    }
+  }
+
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 v0 = _mm256_loadu_ps(x + i);
+    __m256 v1 = _mm256_loadu_ps(x + i + 8);
+    for (int m = 0; m < numOps; ++m) {
+      __m256 s0, s1;
+      if (isScalarOp[m]) {
+        s0 = scalarVec[m];
+        s1 = scalarVec[m];
+      } else if (secondary[m] != nullptr) {
+        s0 = _mm256_loadu_ps(secondary[m] + i);
+        s1 = _mm256_loadu_ps(secondary[m] + i + 8);
+      } else {
+        s0 = _mm256_setzero_ps();
+        s1 = _mm256_setzero_ps();
+      }
+      switch (codes[m]) {
+        case FUSED_ADD:
+          v0 = _mm256_add_ps(v0, s0);
+          v1 = _mm256_add_ps(v1, s1);
+          break;
+        case FUSED_SUB:
+          v0 = _mm256_sub_ps(v0, s0);
+          v1 = _mm256_sub_ps(v1, s1);
+          break;
+        case FUSED_MUL:
+          v0 = _mm256_mul_ps(v0, s0);
+          v1 = _mm256_mul_ps(v1, s1);
+          break;
+        case FUSED_DIV:
+          v0 = _mm256_div_ps(v0, s0);
+          v1 = _mm256_div_ps(v1, s1);
+          break;
+        case FUSED_REVERSE_SUB:
+          v0 = _mm256_sub_ps(s0, v0);
+          v1 = _mm256_sub_ps(s1, v1);
+          break;
+        case FUSED_REVERSE_DIV:
+          v0 = _mm256_div_ps(s0, v0);
+          v1 = _mm256_div_ps(s1, v1);
+          break;
+        case FUSED_NEG:
+          v0 = _mm256_xor_ps(v0, vSignMask);
+          v1 = _mm256_xor_ps(v1, vSignMask);
+          break;
+        case FUSED_ABS:
+          v0 = _mm256_andnot_ps(vSignMask, v0);
+          v1 = _mm256_andnot_ps(vSignMask, v1);
+          break;
+        case FUSED_SQUARE:
+          v0 = _mm256_mul_ps(v0, v0);
+          v1 = _mm256_mul_ps(v1, v1);
+          break;
+        case FUSED_TANH:
+          v0 = fusedChainTanh8F32Avx2_(v0);
+          v1 = fusedChainTanh8F32Avx2_(v1);
+          break;
+        default:
+          break;
+      }
+    }
+    _mm256_storeu_ps(z + i, v0);
+    _mm256_storeu_ps(z + i + 8, v1);
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 v = _mm256_loadu_ps(x + i);
+    for (int m = 0; m < numOps; ++m) {
+      __m256 s = isScalarOp[m] ? scalarVec[m] : (secondary[m] != nullptr ? _mm256_loadu_ps(secondary[m] + i) : _mm256_setzero_ps());
+      switch (codes[m]) {
+        case FUSED_ADD:         v = _mm256_add_ps(v, s); break;
+        case FUSED_SUB:         v = _mm256_sub_ps(v, s); break;
+        case FUSED_MUL:         v = _mm256_mul_ps(v, s); break;
+        case FUSED_DIV:         v = _mm256_div_ps(v, s); break;
+        case FUSED_REVERSE_SUB: v = _mm256_sub_ps(s, v); break;
+        case FUSED_REVERSE_DIV: v = _mm256_div_ps(s, v); break;
+        case FUSED_NEG:         v = _mm256_xor_ps(v, vSignMask); break;
+        case FUSED_ABS:         v = _mm256_andnot_ps(vSignMask, v); break;
+        case FUSED_SQUARE:      v = _mm256_mul_ps(v, v); break;
+        case FUSED_TANH:        v = fusedChainTanh8F32Avx2_(v); break;
+        default: break;
+      }
+    }
+    _mm256_storeu_ps(z + i, v);
+  }
+  for (; i < stop; ++i) {
+    float value = x[i];
+    for (int m = 0; m < numOps; ++m) {
+      float operand = 0.0f;
+      if (secondary[m] != nullptr) {
+        operand = secondaryScalar[m] ? secondary[m][0] : secondary[m][i];
+      } else if (secondaryIsConst[m]) {
+        operand = secondaryConstVal[m];
+      }
+      value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+    }
+    z[i] = value;
+  }
+}
+#endif
 
 template <typename T>
 static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedElemOp* ops, int numOps,
@@ -78,27 +386,63 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
     if (!secondaryScalar[m] && !(operand->isSameShape(output) && isFusedChainDenseC(operand))) linear = false;
   }
 
-  auto func = PRAGMA_THREADS_FOR {
-    LongType coords[SD_MAX_RANK] = {};
-    for (auto i = start; i < stop; i++) {
-      LongType xOffset = i;
-      LongType zOffset = i;
-      if (!linear) {
-        INDEX2COORDS(i, rank, zShape, coords);
-        COORDS2INDEX(rank, xStrides, coords, xOffset);
-        COORDS2INDEX(rank, zStrides, coords, zOffset);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (linear && length >= 8 && fusedChainHasAvx2_()) {
+      bool allAvx2 = true;
+      for (int m = 0; m < numOps; ++m) {
+        if (!fusedChainOpSupportedAvx2F32_(codes[m])) {
+          allAvx2 = false;
+          break;
+        }
       }
+      if (allAvx2) {
+        fusedChainRunSpinOrParallel_(length, [&](LongType start, LongType stop) {
+          fusedChainLinearRangeAvx2F32_(x, z, codes, numOps, secondary, secondaryScalar,
+                                        secondaryIsConst, secondaryConstVal, clipLow, clipHigh, start, stop);
+        });
+        return;
+      }
+    }
+  }
+#endif
+
+  if (linear) {
+    fusedChainRunSpinOrParallel_(length, [&](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i) {
+        T value = x[i];
+        for (int m = 0; m < numOps; ++m) {
+          T operand = static_cast<T>(0);
+          if (secondary[m] != nullptr) {
+            operand = secondaryScalar[m] ? secondary[m][0] : secondary[m][i];
+          } else if (secondaryIsConst[m]) {
+            operand = secondaryConstVal[m];
+          }
+          value = fusedChainStep<T>(codes[m], value, operand, clipLow, clipHigh);
+        }
+        z[i] = value;
+      }
+    });
+    return;
+  }
+
+  fusedChainRunSpinOrParallel_(length, [&](LongType start, LongType stop) {
+    LongType coords[SD_MAX_RANK] = {};
+    for (LongType i = start; i < stop; ++i) {
+      INDEX2COORDS(i, rank, zShape, coords);
+      LongType xOffset = 0;
+      LongType zOffset = 0;
+      COORDS2INDEX(rank, xStrides, coords, xOffset);
+      COORDS2INDEX(rank, zStrides, coords, zOffset);
 
       T value = x[xOffset];
-      for (int m = 0; m < numOps; m++) {
+      for (int m = 0; m < numOps; ++m) {
         T operand = static_cast<T>(0);
         if (secondary[m] != nullptr) {
-          LongType sOffset = 0;
-          if (!secondaryScalar[m]) {
-            sOffset = linear ? static_cast<LongType>(i)
-                             : fusedChainBroadcastOffset(coords, rank, secondaryShape[m], secondaryStrides[m],
-                                                         secondaryRank[m]);
-          }
+          const LongType sOffset = secondaryScalar[m]
+                                       ? 0
+                                       : fusedChainBroadcastOffset(coords, rank, secondaryShape[m],
+                                                                   secondaryStrides[m], secondaryRank[m]);
           operand = secondary[m][sOffset];
         } else if (secondaryIsConst[m]) {
           operand = secondaryConstVal[m];
@@ -107,9 +451,7 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
       }
       z[zOffset] = value;
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void fusedElementwiseChain(NDArray* input, NDArray* output, const FusedElemOp* ops, int numOps,

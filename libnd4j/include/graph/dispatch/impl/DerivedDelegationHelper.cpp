@@ -392,6 +392,7 @@ struct CachedDelegationResolution {
   // false: the resolution returned before the capability check with `rejection` (the mapping or
   // an uncovered output declined); `call` is what resolveProgramMapping left in it.
   bool completed = false;
+  bool hasMaterializedInputs = false;
   std::string rejection;
   ResolvedProgramCall call;
   int priorOutputInputs = 0;
@@ -401,10 +402,28 @@ struct CachedDelegationResolution {
 
 struct DelegationResolutionCache {
   std::mutex mutex;
+  std::atomic<uint64_t> clearEpoch{1};
   std::unordered_map<std::string, CachedDelegationResolution> entries;
 };
 
-constexpr size_t kMaxCachedResolutions = 4096;
+constexpr size_t kMaxCachedResolutions = 16384;
+constexpr size_t kMaxTlsCachedResolutions = 4096;
+
+struct TlsDelegationCache {
+  uint64_t epoch = 0;
+  int borrowedDepth = 0;
+  bool scratchBusy = false;
+  std::unordered_map<std::string, CachedDelegationResolution> entries;
+  std::vector<NDArray*> scratchOutputs;
+  std::vector<NDArray*> scratchInputs;
+  std::vector<NDArray*> scratchOperands;
+  std::string scratchKey;
+};
+
+TlsDelegationCache& tlsDelegationCache() {
+  thread_local TlsDelegationCache cache;
+  return cache;
+}
 
 // Never destroyed: helpers resolve calls from threads that may outlive static destruction.
 DelegationResolutionCache& delegationResolutionCache() {
@@ -416,6 +435,7 @@ void clearDelegationResolutionCache() {
   DelegationResolutionCache& cache = delegationResolutionCache();
   std::lock_guard<std::mutex> lock(cache.mutex);
   cache.entries.clear();
+  cache.clearEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void appendKeyBytes(std::string& key, const void* bytes, size_t size) {
@@ -482,12 +502,21 @@ void appendKeyControls(std::string& key, const EagerIdentity& identity, graph::C
   const int numIArgs = iArgs != nullptr ? static_cast<int>(iArgs->size()) : 0;
   const int numBArgs = bArgs != nullptr ? static_cast<int>(bArgs->size()) : 0;
   // usesInputValuesForShape reads the bArgs as a bool array, the slot's own form (ownedArguments).
+  bool stackBits[16];
   struct OwnedBools {
     bool* bits = nullptr;
-    ~OwnedBools() { delete[] bits; }
+    bool owned = false;
+    ~OwnedBools() {
+      if (owned) delete[] bits;
+    }
   } bArgBits;
   if (numBArgs > 0) {
-    bArgBits.bits = new bool[static_cast<size_t>(numBArgs)];
+    if (numBArgs <= 16) {
+      bArgBits.bits = stackBits;
+    } else {
+      bArgBits.bits = new bool[static_cast<size_t>(numBArgs)];
+      bArgBits.owned = true;
+    }
     for (int b = 0; b < numBArgs; ++b) bArgBits.bits[b] = (*bArgs)[static_cast<size_t>(b)];
   }
   const int width = static_cast<int>(inputs.size());
@@ -508,12 +537,13 @@ void appendKeyControls(std::string& key, const EagerIdentity& identity, graph::C
 }
 
 // The admission cache key of one call (see CachedDelegationResolution).
-std::string delegationResolutionKey(const EagerIdentity& identity, int outputCount, graph::Context& block,
-                                    const DeviceProfile& device, const std::vector<ProgramApiMapping>& mappings,
-                                    const DelegationMappedExecutor& executor, const std::vector<NDArray*>& inputs,
-                                    const std::vector<NDArray*>& outputs) {
-  std::string key;
-  key.reserve(512);
+void buildDelegationResolutionKey(std::string& key, std::vector<NDArray*>& operands, const EagerIdentity& identity,
+                                  int outputCount, graph::Context& block, const DeviceProfile& device,
+                                  const std::vector<ProgramApiMapping>& mappings,
+                                  const DelegationMappedExecutor& executor, const std::vector<NDArray*>& inputs,
+                                  const std::vector<NDArray*>& outputs) {
+  key.clear();
+  if (key.capacity() < 512) key.reserve(512);
   appendKeyValue(key, static_cast<const void*>(&mappings));
   appendKeyValue(key, static_cast<const void*>(&executor));
   appendKeyValue(key, static_cast<const void*>(&device));
@@ -528,12 +558,13 @@ std::string delegationResolutionKey(const EagerIdentity& identity, int outputCou
   appendKeyBools(key, block.getBArguments());
   appendKeyVector(key, block.getDArguments());
   appendKeyStrings(key, block.getSArguments());
-  std::vector<NDArray*> operands(inputs);
+  operands.clear();
+  operands.reserve(inputs.size() + outputs.size());
+  operands.insert(operands.end(), inputs.begin(), inputs.end());
   operands.insert(operands.end(), outputs.begin(), outputs.end());
   appendKeyValue(key, static_cast<uint32_t>(inputs.size()));
   for (size_t i = 0; i < operands.size(); ++i) appendKeyOperand(key, operands, i);
   appendKeyControls(key, identity, block, inputs, outputCount);
-  return key;
 }
 
 // The resolution of one call on a miss: everything before the executor's capability check.
@@ -561,6 +592,14 @@ CachedDelegationResolution resolveUncached(const EagerIdentity& identity, graph:
   if (!resolveProgramMapping(dispatch, mappings, resolved.call, resolved.rejection)) return resolved;
   resolved.rejection = uncoveredOutput(resolved.call, invocation.outputs.size());
   resolved.completed = resolved.rejection.empty();
+  if (resolved.completed) {
+    for (int idx : resolved.call.inputs) {
+      if (idx == -1) {
+        resolved.hasMaterializedInputs = true;
+        break;
+      }
+    }
+  }
   return resolved;
 }
 
@@ -673,12 +712,37 @@ std::string resolveDelegationCall(const EagerIdentity& identity, int outputCount
                                   DelegationMappedExecutor& executor, ops::platforms::PlatformHelper& helper,
                                   ResolvedProgramCall& call, std::vector<NDArray*>& apiInputs,
                                   std::vector<NDArray*>& apiOutputs, DelegationCallScratch& scratch,
-                                  DelegationCallState& state) {
+                                  DelegationCallState& state,
+                                  const ResolvedProgramCall** outBorrowedCall = nullptr,
+                                  bool* outBorrowed = nullptr) {
   // `call` is assigned below: nothing a primitive decoded from an earlier call may reach this one.
   state.reset();
   scratch.clear();
+  if (outBorrowedCall != nullptr) *outBorrowedCall = nullptr;
+  if (outBorrowed != nullptr) *outBorrowed = false;
   if (!identity.rejection.empty()) return identity.rejection;
-  std::vector<NDArray*> outputs;
+
+  TlsDelegationCache& tls = tlsDelegationCache();
+  const bool useTlsScratch = !tls.scratchBusy;
+  struct ScratchGuard {
+    bool& flag;
+    bool active;
+    ~ScratchGuard() {
+      if (active) flag = false;
+    }
+  } scratchGuard{tls.scratchBusy, useTlsScratch};
+  if (useTlsScratch) tls.scratchBusy = true;
+
+  std::vector<NDArray*> localOutputs;
+  std::vector<NDArray*> localInputs;
+  std::vector<NDArray*> localOperands;
+  std::string localKey;
+  std::vector<NDArray*>& outputs = useTlsScratch ? tls.scratchOutputs : localOutputs;
+  std::vector<NDArray*>& inputs = useTlsScratch ? tls.scratchInputs : localInputs;
+  std::vector<NDArray*>& operands = useTlsScratch ? tls.scratchOperands : localOperands;
+  std::string& key = useTlsScratch ? tls.scratchKey : localKey;
+
+  outputs.clear();
   outputs.reserve(static_cast<size_t>(outputCount));
   for (int k = 0; k < outputCount; ++k) {
     NDArray* z = nullptr;
@@ -698,71 +762,133 @@ std::string resolveDelegationCall(const EagerIdentity& identity, int outputCount
 
   // The call's inputs as the invocation binds them: the block's, then (a matmul that reads its
   // prior output) the outputs.
-  std::vector<NDArray*> inputs = eagerContextInputs(block);
-  const std::string key =
-      delegationResolutionKey(identity, outputCount, block, device, mappings, executor, inputs, outputs);
+  inputs.clear();
+  const int width = static_cast<int>(block.width());
+  inputs.reserve(static_cast<size_t>(width));
+  for (int i = 0; i < width; ++i) inputs.push_back(block.array(i));
+
+  buildDelegationResolutionKey(key, operands, identity, outputCount, block, device, mappings, executor, inputs,
+                               outputs);
   DelegationResolutionCache& cache = delegationResolutionCache();
+  const uint64_t curEpoch = cache.clearEpoch.load(std::memory_order_acquire);
+  if (tls.epoch != curEpoch && tls.borrowedDepth == 0) {
+    tls.entries.clear();
+    tls.epoch = curEpoch;
+  }
+
   int priorOutputInputs = 0;
   int describedValues = 0;
   int declaredControls = 0;
-  bool hit = false;
-  {
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    const auto found = cache.entries.find(key);
-    if (found != cache.entries.end()) {
-      call = found->second.call;
-      if (!found->second.completed) return found->second.rejection;
-      priorOutputInputs = found->second.priorOutputInputs;
-      describedValues = found->second.describedValues;
-      declaredControls = found->second.declaredControls;
-      hit = true;
+  bool hasMaterializedInputs = false;
+  const ResolvedProgramCall* activeCall = &call;
+  bool tlsHit = false;
+
+  if (tls.epoch == curEpoch) {
+    const auto found = tls.entries.find(key);
+    if (found != tls.entries.end()) {
+      const CachedDelegationResolution& entry = found->second;
+      if (!entry.completed) {
+        if (outBorrowedCall == nullptr) call = entry.call;
+        return entry.rejection;
+      }
+      priorOutputInputs = entry.priorOutputInputs;
+      describedValues = entry.describedValues;
+      declaredControls = entry.declaredControls;
+      hasMaterializedInputs = entry.hasMaterializedInputs;
+      if (outBorrowedCall != nullptr && outBorrowed != nullptr) {
+        *outBorrowedCall = &entry.call;
+        *outBorrowed = true;
+        ++tls.borrowedDepth;
+        activeCall = &entry.call;
+      } else {
+        call = entry.call;
+        activeCall = &call;
+      }
+      tlsHit = true;
     }
   }
-  if (!hit) {
-    CachedDelegationResolution resolved = resolveUncached(identity, block, outputs, device, mappings);
+
+  if (!tlsHit) {
+    CachedDelegationResolution resolved;
+    bool globalHit = false;
     {
       std::lock_guard<std::mutex> lock(cache.mutex);
-      if (cache.entries.size() >= kMaxCachedResolutions) cache.entries.clear();
-      cache.entries.emplace(key, resolved);
+      const auto found = cache.entries.find(key);
+      if (found != cache.entries.end()) {
+        resolved = found->second;
+        globalHit = true;
+      }
     }
-    call = std::move(resolved.call);
-    if (!resolved.completed) return resolved.rejection;
+    if (!globalHit) {
+      resolved = resolveUncached(identity, block, outputs, device, mappings);
+      {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.entries.size() >= kMaxCachedResolutions) {
+          cache.entries.clear();
+          cache.clearEpoch.fetch_add(1, std::memory_order_release);
+        }
+        cache.entries.emplace(key, resolved);
+      }
+    }
+    const bool completed = resolved.completed;
     priorOutputInputs = resolved.priorOutputInputs;
     describedValues = resolved.describedValues;
     declaredControls = resolved.declaredControls;
+    hasMaterializedInputs = resolved.hasMaterializedInputs;
+
+    if (tls.epoch == curEpoch && cache.clearEpoch.load(std::memory_order_acquire) == curEpoch) {
+      if (tls.entries.size() >= kMaxTlsCachedResolutions && tls.borrowedDepth == 0) tls.entries.clear();
+      if (tls.entries.size() < kMaxTlsCachedResolutions) {
+        auto [it, inserted] = tls.entries.emplace(key, std::move(resolved));
+        const CachedDelegationResolution& entry = it->second;
+        if (!completed) {
+          if (outBorrowedCall == nullptr) call = entry.call;
+          return entry.rejection;
+        }
+        if (outBorrowedCall != nullptr && outBorrowed != nullptr) {
+          *outBorrowedCall = &entry.call;
+          *outBorrowed = true;
+          ++tls.borrowedDepth;
+          activeCall = &entry.call;
+        } else {
+          call = entry.call;
+          activeCall = &call;
+        }
+        tlsHit = true;
+      }
+    }
+    if (!tlsHit) {
+      call = std::move(resolved.call);
+      if (!completed) return resolved.rejection;
+      activeCall = &call;
+    }
   }
   if (priorOutputInputs > 0) inputs.insert(inputs.end(), outputs.begin(), outputs.end());
 
-  // Central materialization (never vendor-specific): a region may mark an API input position as
-  // "materialized_scalar_inputs" instead of naming a real invocation operand (sentinel -1) when
-  // its value exists only as a resolved literal with no backing NDArray anywhere in the graph --
-  // ElementwiseBinaryRegion.cpp's one-bound-operand BINARY_OP case (a legacy scalar op's tArg,
-  // e.g. mul_scalar) is the first user. Materializing it HERE, once, as an ordinary one-element
-  // array of the dtype the region already resolved (call.operands[i].type) and the value it
-  // already rounded ("materialized_scalar_values") means every vendor's existing
-  // SINGLE_ELEMENT-placement binary/compare registration receives an ordinary broadcast operand
-  // and needs no code of its own. `scratch` is the caller's: it must outlive the later
-  // executeMappedCall this resolution's apiInputs feeds.
   std::vector<LongType> materializedPositions;
   std::vector<double> materializedValues;
-  for (const auto& attribute : call.attributes) {
-    if (attribute.name == "materialized_scalar_inputs") materializedPositions = attribute.integers;
-    else if (attribute.name == "materialized_scalar_values") materializedValues = attribute.reals;
+  if (hasMaterializedInputs) {
+    for (const auto& attribute : activeCall->attributes) {
+      if (attribute.name == "materialized_scalar_inputs") materializedPositions = attribute.integers;
+      else if (attribute.name == "materialized_scalar_values") materializedValues = attribute.reals;
+    }
   }
 
   apiInputs.clear();
   apiOutputs.clear();
-  apiInputs.reserve(call.inputs.size());
-  apiOutputs.reserve(call.outputs.size());
+  apiInputs.reserve(activeCall->inputs.size());
+  apiOutputs.reserve(activeCall->outputs.size());
   size_t stagedArrays = 0;
-  if (call.widening.active) {
-    for (DataType type : call.widening.inputTypes) stagedArrays += type != DataType::UNKNOWN ? 1 : 0;
-    for (DataType type : call.widening.outputTypes) stagedArrays += type != DataType::UNKNOWN ? 1 : 0;
+  if (activeCall->widening.active) {
+    for (DataType type : activeCall->widening.inputTypes) stagedArrays += type != DataType::UNKNOWN ? 1 : 0;
+    for (DataType type : activeCall->widening.outputTypes) stagedArrays += type != DataType::UNKNOWN ? 1 : 0;
   }
   // Reserved once: every pointer into `arrays` (apiInputs / apiOutputs, the staging pairs) stays valid.
-  scratch.arrays.reserve(scratch.arrays.size() + materializedPositions.size() + stagedArrays);
-  for (size_t i = 0; i < call.inputs.size(); ++i) {
-    const int index = call.inputs[i];
+  if (materializedPositions.size() + stagedArrays > 0) {
+    scratch.arrays.reserve(scratch.arrays.size() + materializedPositions.size() + stagedArrays);
+  }
+  for (size_t i = 0; i < activeCall->inputs.size(); ++i) {
+    const int index = activeCall->inputs[i];
     if (index == -1) {
       const auto at =
           std::find(materializedPositions.begin(), materializedPositions.end(), static_cast<LongType>(i));
@@ -770,7 +896,7 @@ std::string resolveDelegationCall(const EagerIdentity& identity, int outputCount
           static_cast<size_t>(at - materializedPositions.begin()) >= materializedValues.size())
         return "derived delegation helper mapping names a materialized input the region never resolved a value for";
       const double value = materializedValues[static_cast<size_t>(at - materializedPositions.begin())];
-      const DataType dtype = i < call.operands.size() ? call.operands[i].type : DataType::UNKNOWN;
+      const DataType dtype = i < activeCall->operands.size() ? activeCall->operands[i].type : DataType::UNKNOWN;
       std::vector<LongType> materializedShape{1};
       // Runtime-dtype conversion from the resolved double (RuntimeScalar.h): NDArray::p<double> exists only when
       // double is in the build's datatype list.
@@ -782,18 +908,24 @@ std::string resolveDelegationCall(const EagerIdentity& identity, int outputCount
       return "derived delegation helper mapping names an input outside the call";
     apiInputs.push_back(inputs[static_cast<size_t>(index)]);
   }
-  for (int index : call.outputs) {
+  for (int index : activeCall->outputs) {
     if (index < 0 || static_cast<size_t>(index) >= outputs.size())
       return "derived delegation helper mapping names an output outside the call";
     apiOutputs.push_back(outputs[static_cast<size_t>(index)]);
   }
-  if (call.widening.active) {
-    const std::string staging = stageWidening(call, inputs, apiInputs, apiOutputs, scratch);
+  if (activeCall->widening.active) {
+    const std::string staging = stageWidening(*activeCall, inputs, apiInputs, apiOutputs, scratch);
     if (!staging.empty()) return staging;
   }
 
-  const std::string rejection = executor.capabilityRejection(call, apiInputs, apiOutputs, state);
-  if (rejection.empty()) recordDelegationResolution(describedValues, declaredControls, call, apiInputs);
+  // Release scratch lock before calling executor.capabilityRejection so nested delegated ops can reuse TLS scratch.
+  if (useTlsScratch) {
+    tls.scratchBusy = false;
+    scratchGuard.active = false;
+  }
+
+  const std::string rejection = executor.capabilityRejection(*activeCall, apiInputs, apiOutputs, state);
+  if (rejection.empty()) recordDelegationResolution(describedValues, declaredControls, *activeCall, apiInputs);
   return rejection;
 }
 
@@ -948,11 +1080,25 @@ std::string commitWidening(const ResolvedProgramCall& call, DelegationCallScratc
 // the block's arrays and at `scratch`, so the four stay together and are never moved.
 struct AdmittedCall {
   ResolvedProgramCall call;
+  const ResolvedProgramCall* callPtr = nullptr;
+  bool borrowed = false;
   std::vector<NDArray*> apiInputs;
   std::vector<NDArray*> apiOutputs;
   DelegationCallScratch scratch;
   // What the vendor primitive's capability() decoded from `call`, read again by its run().
   DelegationCallState state;
+
+  const ResolvedProgramCall& activeCall() const { return callPtr != nullptr ? *callPtr : call; }
+
+  void releaseBorrow() {
+    if (borrowed) {
+      --tlsDelegationCache().borrowedDepth;
+      borrowed = false;
+    }
+    callPtr = nullptr;
+  }
+
+  ~AdmittedCall() { releaseBorrow(); }
 };
 
 // Admitted calls this thread finished with, kept for reuse. A reused call keeps the capacity of
@@ -984,6 +1130,7 @@ AdmittedCall* acquireAdmittedCall() {
 }
 
 void releaseAdmittedCall(AdmittedCall* admitted) {
+  admitted->releaseBorrow();
   admitted->apiInputs.clear();
   admitted->apiOutputs.clear();
   admitted->scratch.clear();
@@ -1034,7 +1181,7 @@ Status invokeAdmitted(const void* helper, graph::Context& block, DelegationMappe
   if (carried != nullptr) {
     Status status = Status::KERNEL_FAILURE;
     try {
-      status = executeWithCompletions(executor, opName, carried->call, carried->apiInputs, carried->apiOutputs,
+      status = executeWithCompletions(executor, opName, carried->activeCall(), carried->apiInputs, carried->apiOutputs,
                                       carried->state, carried->scratch);
     } catch (...) {
       releaseAdmittedCall(carried);
@@ -1048,7 +1195,7 @@ Status invokeAdmitted(const void* helper, graph::Context& block, DelegationMappe
   if (!rejection.empty())
     throw std::runtime_error(std::string(kind) + " " + opName + " invoked after its admission declined: " +
                              rejection);
-  return executeWithCompletions(executor, opName, local.call, local.apiInputs, local.apiOutputs, local.state,
+  return executeWithCompletions(executor, opName, local.activeCall(), local.apiInputs, local.apiOutputs, local.state,
                                 local.scratch);
 }
 
@@ -1118,10 +1265,30 @@ void recordDelegationDecline(const DeviceProfile& device, samediff::Engine engin
   // the report's own probing, never a production decline, and the report
   // entry point holds the scope for exactly this reason.
   if (kernelSpecCensusProbeActive()) return;
-  SeenDecline& seen = seenDeclines()[{static_cast<int>(engine), op}];
+  const int eng = static_cast<int>(engine);
+  struct LastDeclineSlot {
+    int engine = -1;
+    std::string op;
+    std::string reason;
+    StoredDecline* stored = nullptr;
+    uint64_t reasonVersion = 0;
+  };
+  thread_local LastDeclineSlot tl_lastDecline;
+  if (tl_lastDecline.stored != nullptr && tl_lastDecline.engine == eng && tl_lastDecline.op == op &&
+      tl_lastDecline.reason == reason &&
+      tl_lastDecline.stored->reasonVersion.load(std::memory_order_relaxed) == tl_lastDecline.reasonVersion) {
+    tl_lastDecline.stored->count.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  SeenDecline& seen = seenDeclines()[{eng, op}];
   if (seen.stored != nullptr && seen.reason == reason &&
       seen.stored->reasonVersion.load() == seen.reasonVersion) {
     seen.stored->count.fetch_add(1);
+    tl_lastDecline.engine = eng;
+    tl_lastDecline.op = op;
+    tl_lastDecline.reason = reason;
+    tl_lastDecline.stored = seen.stored;
+    tl_lastDecline.reasonVersion = seen.reasonVersion;
     return;
   }
   // One report line per entry: a multi-line rejection is folded onto one line.
@@ -1246,7 +1413,15 @@ std::string DerivedDelegationHelper::resolve(graph::Context& block, ResolvedProg
 
 bool DerivedDelegationHelper::isUsable(graph::Context& block) {
   const std::string rejection = admitCall(this, block, [&](AdmittedCall& admitted) {
-    return resolve(block, admitted.call, admitted.apiInputs, admitted.apiOutputs, admitted.scratch, admitted.state);
+    admitted.state.reset();
+    if (!_identity.rejection.empty()) return _identity.rejection;
+    const int declared = _identity.op != nullptr ? _identity.op->getOpDescriptor()->getNumberOfOutputs() : 1;
+    std::string arityRejection;
+    const int outputCount = contractOutputArity(_identity, block, declared, arityRejection);
+    if (outputCount < 0) return arityRejection;
+    return resolveDelegationCall(_identity, outputCount, block, _device, _mappings, _executor, *this, admitted.call,
+                                 admitted.apiInputs, admitted.apiOutputs, admitted.scratch, admitted.state,
+                                 &admitted.callPtr, &admitted.borrowed);
   });
   if (!rejection.empty()) {
     recordDelegationDecline(_device, engine(), _identity.opName, rejection);
@@ -1260,8 +1435,17 @@ bool DerivedDelegationHelper::isUsable(graph::Context& block) {
 Status DerivedDelegationHelper::invokeHelper(graph::Context& block) {
   return invokeAdmitted(this, block, _executor, _identity.opName, "Derived delegation helper",
                         [&](AdmittedCall& admitted) {
-                          return resolve(block, admitted.call, admitted.apiInputs, admitted.apiOutputs,
-                                         admitted.scratch, admitted.state);
+                          admitted.state.reset();
+                          if (!_identity.rejection.empty()) return _identity.rejection;
+                          const int declared =
+                              _identity.op != nullptr ? _identity.op->getOpDescriptor()->getNumberOfOutputs() : 1;
+                          std::string arityRejection;
+                          const int outputCount = contractOutputArity(_identity, block, declared, arityRejection);
+                          if (outputCount < 0) return arityRejection;
+                          return resolveDelegationCall(_identity, outputCount, block, _device, _mappings, _executor,
+                                                       *this, admitted.call, admitted.apiInputs, admitted.apiOutputs,
+                                                       admitted.scratch, admitted.state, &admitted.callPtr,
+                                                       &admitted.borrowed);
                         });
 }
 
@@ -1352,8 +1536,9 @@ class DerivedDelegationLegacyHelper final : public ops::platforms::PlatformHelpe
 
   bool isUsable(graph::Context& block) override {
     const std::string rejection = admitCall(this, block, [&](AdmittedCall& admitted) {
-      return resolve(block, admitted.call, admitted.apiInputs, admitted.apiOutputs, admitted.scratch,
-                     admitted.state);
+      return resolveDelegationCall(_identity, /*outputCount=*/1, block, _device, _mappings, _executor, *this,
+                                   admitted.call, admitted.apiInputs, admitted.apiOutputs, admitted.scratch,
+                                   admitted.state, &admitted.callPtr, &admitted.borrowed);
     });
     if (!rejection.empty()) {
       recordDelegationDecline(_device, engine(), _identity.opName, rejection);
@@ -1367,8 +1552,10 @@ class DerivedDelegationLegacyHelper final : public ops::platforms::PlatformHelpe
   Status invokeHelper(graph::Context& block) override {
     return invokeAdmitted(this, block, _executor, _identity.opName, "Derived delegation legacy helper",
                           [&](AdmittedCall& admitted) {
-                            return resolve(block, admitted.call, admitted.apiInputs, admitted.apiOutputs,
-                                           admitted.scratch, admitted.state);
+                            return resolveDelegationCall(_identity, /*outputCount=*/1, block, _device, _mappings,
+                                                         _executor, *this, admitted.call, admitted.apiInputs,
+                                                         admitted.apiOutputs, admitted.scratch, admitted.state,
+                                                         &admitted.callPtr, &admitted.borrowed);
                           });
   }
 

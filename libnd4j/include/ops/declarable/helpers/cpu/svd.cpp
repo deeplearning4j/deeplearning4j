@@ -20,11 +20,22 @@
 // @author Yurii Shyrma (iuriish@yahoo.com), created on 03.01.2018
 //
 #include <array/NDArrayFactory.h>
+#include <execution/Threads.h>
 #include <helpers/biDiagonalUp.h>
 #include <helpers/jacobiSVD.h>
 #include <helpers/svd.h>
+#include <system/Environment.h>
+
+#include <algorithm>
+
 #if NOT_EXCLUDED(OP_svd)
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
 
@@ -63,13 +74,47 @@ static void svd_(NDArray* x, const std::vector<NDArray*>& outArrs, const bool fu
     listV = new ResultSet(v->allTensorsAlongDimension({rank - 2, rank - 1}));
   }
 
-  for (int i = 0; i < listX.size(); ++i) {
-    helpers::SVD<T> svdObj(*(listX.at(i)), switchNum, calcUV, calcUV, fullUV);
-    listS.at(i)->assign(&svdObj._s);
+  const LongType numMats = static_cast<LongType>(listX.size());
+  auto runRange = [&](LongType s0, LongType s1) {
+    for (LongType i = s0; i < s1; ++i) {
+      helpers::SVD<T> svdObj(*(listX.at(i)), switchNum, calcUV, calcUV, fullUV);
+      listS.at(i)->assign(&svdObj._s);
 
-    if (calcUV) {
-      listU->at(i)->assign(&svdObj._u);
-      listV->at(i)->assign(&svdObj._v);
+      if (calcUV) {
+        listU->at(i)->assign(&svdObj._u);
+        listV->at(i)->assign(&svdObj._v);
+      }
+    }
+  };
+
+  const int maxMaster = std::max(1, static_cast<int>(sd::Environment::getInstance().maxMasterThreads()));
+  if (numMats <= 1 || maxMaster <= 1) {
+    runRange(0, numMats);
+  } else {
+    const LongType matElems = x->sizeAt(rank - 2) * x->sizeAt(rank - 1);
+    const bool useWide = (numMats * matElems >= 1024);
+    const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : 8;
+    const int nW = static_cast<int>(std::min<LongType>(
+        numMats, std::min<LongType>(maxMaster, std::min<int>(useWide ? 16 : 8, std::max(1, poolMax)))));
+    bool ran = false;
+    if (nW >= 2) {
+      struct SpinCtx {
+        decltype(runRange)* fn;
+        LongType total;
+        int workers;
+      } ctx{&runRange, numMats, nW};
+      auto spinFn = +[](int tid, void* raw) {
+        auto* c = static_cast<SpinCtx*>(raw);
+        const LongType b0 = (static_cast<LongType>(tid) * c->total) / c->workers;
+        const LongType b1 = (static_cast<LongType>(tid + 1) * c->total) / c->workers;
+        if (b0 < b1) (*c->fn)(b0, b1);
+      };
+      ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                    : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+    }
+    if (!ran) {
+      auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+      samediff::Threads::parallel_tad(func, 0, numMats);
     }
   }
 

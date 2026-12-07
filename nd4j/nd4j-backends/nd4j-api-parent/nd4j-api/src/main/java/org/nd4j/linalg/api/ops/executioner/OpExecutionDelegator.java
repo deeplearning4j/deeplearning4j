@@ -23,6 +23,7 @@ package org.nd4j.linalg.api.ops.executioner;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.linalg.api.buffer.DataBuffer;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
@@ -30,6 +31,10 @@ import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.Op;
 import org.nd4j.linalg.api.ops.CustomOp;
+import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -203,20 +208,28 @@ public class OpExecutionDelegator {
             return overrideDevice;
         }
 
+        // A pre-allocated non-in-place output z is authoritative over input-location routing
+        // (e.g. if z was spilled to CPU or placed on a specific GPU by OpaqueDataBuffer).
+        if (z != null && z != x) {
+            DeviceDescriptor outputDevice = getArrayDevice(z);
+            if (outputDevice != null) {
+                return outputDevice;
+            }
+        }
+
+        // Active explicit CPU spillover scope routes unpinned ops directly to secondary CPU.
+        if (OpaqueDataBuffer.isCpuSpilloverAllocationActive()
+                && DeviceAwareOpExecutioner.isCpuExecutionAvailable()) {
+            return DeviceDescriptor.cpu();
+        }
+
         // Check if we should route by input location
         if (config.isRouteOpsByInputLocation()) {
             DeviceDescriptor inputDevice = determineInputDevice(x, y, z);
             if (inputDevice != null) {
-                long inputSize = getInputSize(x, y, z);
-                if (inputSize >= config.getMinSizeForDeviceRouting()) {
-                    return inputDevice;
+                if (z == null) {
+                    return applyCapacitySpillover(inputDevice, getOutputSize(op), config);
                 }
-                // Below size threshold: still run on the input's device.
-                // The threshold gates whether to *move* data for performance,
-                // not whether to respect where the data already lives.
-                // Without this, small CPU arrays get routed to GPU by the
-                // default policy, then auto-transfer fails because CPU buffers
-                // don't support cross-device transfer.
                 return inputDevice;
             }
         }
@@ -225,13 +238,15 @@ public class OpExecutionDelegator {
         if (config.getGpuPreferredOps().contains(opName)) {
             DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
             long size = getInputSize(x, y, z);
-            return mgr.selectDevice(size, DeviceMemoryManager.DeviceRoutingPolicy.PREFER_GPU);
+            return applyCapacitySpillover(
+                    mgr.selectDevice(size, DeviceMemoryManager.DeviceRoutingPolicy.PREFER_GPU),
+                    size, config);
         }
 
         // Use default routing (only reached when no inputs exist)
         DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
         long size = getOutputSize(op);
-        return mgr.selectDevice(size, config.getDefaultPolicy());
+        return applyCapacitySpillover(mgr.selectDevice(size, config.getDefaultPolicy()), size, config);
     }
 
     /**
@@ -287,24 +302,162 @@ public class OpExecutionDelegator {
             }
         }
 
-        // Route by input location
+        // Active explicit CPU spillover scope routes unpinned ops (including 0-input creation
+        // ops like Linspace/Range/Fill) directly to secondary CPU so outputs stay CPU-owned.
+        if (OpaqueDataBuffer.isCpuSpilloverAllocationActive()
+                && DeviceAwareOpExecutioner.isCpuExecutionAvailable()) {
+            return DeviceDescriptor.cpu();
+        }
+
+        // Route by input location, with capacity-driven spillover when the preferred GPU is over cap
         if (config.isRouteOpsByInputLocation() && !inputs.isEmpty()) {
             DeviceDescriptor inputDevice = determineInputDevice(inputs);
             if (inputDevice != null) {
-                long inputSize = getInputSize(inputs);
-                if (inputSize >= config.getMinSizeForDeviceRouting()) {
-                    return inputDevice;
-                }
-                // Below size threshold: still run on the input's device.
-                // See comment in the Op overload for rationale.
-                return inputDevice;
+                long estimatedOutBytes = estimateMaxInputBytes(inputs);
+                return applyCapacitySpillover(inputDevice, estimatedOutBytes, config);
             }
         }
 
-        // Use default routing
+        // Use default routing (for 0-input creation ops, estimate output size when a GPU cap is active)
         DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
-        long size = getInputSize(inputs);
-        return mgr.selectDevice(size, config.getDefaultPolicy());
+        long size = estimateMaxInputBytes(inputs);
+        if (size <= 0L && hasAnyCappedGpu(mgr)) {
+            size = estimateCreationOpOutputBytes(op);
+        }
+        return applyCapacitySpillover(mgr.selectDevice(size, config.getDefaultPolicy()), size, config);
+    }
+
+    private boolean hasAnyCappedGpu(DeviceMemoryManager mgr) {
+        if (mgr == null) {
+            return false;
+        }
+        for (DeviceDescriptor dev : mgr.getRegisteredDevices()) {
+            if (dev != null && dev.getDeviceType().isGpu() && cappedAvailableMemory(dev, mgr) >= 0L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private long estimateCreationOpOutputBytes(CustomOp op) {
+        try {
+            List<DataBuffer> outShapes = op.calculateOutputShape();
+            if (outShapes == null || outShapes.isEmpty()) {
+                return 0L;
+            }
+            long totalBytes = 0L;
+            for (DataBuffer shapeBuf : outShapes) {
+                if (shapeBuf == null || shapeBuf.length() <= 0) {
+                    continue;
+                }
+                long[] shapeInfo = shapeBuf.asLong();
+                if (shapeInfo == null || shapeInfo.length == 0) {
+                    continue;
+                }
+                long length = Shape.length(shapeInfo);
+                DataType dt = ArrayOptionsHelper.dataType(Shape.extras(shapeInfo));
+                int width = dt != null ? dt.width() : 0;
+                if (length > 0L && width > 0) {
+                    totalBytes += length * width;
+                }
+            }
+            return totalBytes;
+        } catch (Throwable t) {
+            log.debug("Could not estimate creation op '{}' output bytes for capacity spillover: {}",
+                    op.opName(), t.getMessage());
+            return 0L;
+        }
+    }
+
+    private long estimateMaxInputBytes(List<INDArray> inputs) {
+        if (inputs == null || inputs.isEmpty()) {
+            return 0L;
+        }
+        long maxBytes = 0L;
+        for (INDArray arr : inputs) {
+            if (arr != null && arr.data() != null && !arr.isEmpty()) {
+                long bytes = arr.length() * arr.data().getElementSize();
+                if (bytes > maxBytes) {
+                    maxBytes = bytes;
+                }
+            }
+        }
+        return maxBytes;
+    }
+
+    /**
+     * When {@code preferred} is a GPU with an active cap (explicit device limit, memory manager cap,
+     * or simulated memory budget) that lacks room for {@code requiredBytes}, spill execution to
+     * another GPU with room, or to {@link DeviceDescriptor#cpu()} as a 3rd/secondary device when all
+     * GPUs are full and secondary CPU execution is registered.
+     */
+    private DeviceDescriptor applyCapacitySpillover(DeviceDescriptor preferred, long requiredBytes,
+                                                    DeviceRoutingConfiguration config) {
+        if (preferred == null || !preferred.getDeviceType().isGpu()
+                || !config.isAutoFallbackEnabled() || requiredBytes <= 0L) {
+            return preferred;
+        }
+        DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
+        long preferredAvail = cappedAvailableMemory(preferred, mgr);
+        if (preferredAvail < 0L || preferredAvail >= requiredBytes) {
+            return preferred;
+        }
+
+        // First try another GPU that has sufficient headroom
+        DeviceDescriptor bestGpu = null;
+        long bestGpuAvail = -1L;
+        for (DeviceDescriptor dev : mgr.getRegisteredDevices()) {
+            if (dev == null || !dev.getDeviceType().isGpu()
+                    || dev.getDeviceId().equals(preferred.getDeviceId())) {
+                continue;
+            }
+            long avail = cappedAvailableMemory(dev, mgr);
+            long effectiveAvail = avail < 0L ? mgr.getAvailableMemory(dev) : avail;
+            if (effectiveAvail >= requiredBytes && effectiveAvail > bestGpuAvail) {
+                bestGpu = dev;
+                bestGpuAvail = effectiveAvail;
+            }
+        }
+        if (bestGpu != null) {
+            if (config.isLogRoutingDecisions()) {
+                log.info("Capacity spillover: {} has {} bytes available (< {} required) -> routing op to {}",
+                        preferred.getDeviceId(), preferredAvail, requiredBytes, bestGpu.getDeviceId());
+            }
+            return bestGpu;
+        }
+
+        // All GPUs lack capacity: spill to CPU when secondary CPU executioner is registered
+        DeviceDescriptor cpu = DeviceDescriptor.cpu();
+        if (DeviceAwareOpExecutioner.isCpuExecutionAvailable() && mgr.canAllocate(cpu, requiredBytes)) {
+            if (config.isLogRoutingDecisions()) {
+                log.info("Capacity spillover: all GPUs full for {} bytes -> spilling op to CPU", requiredBytes);
+            }
+            return cpu;
+        }
+        return preferred;
+    }
+
+    /**
+     * Returns remaining headroom for a GPU ONLY when an explicit cap or memory simulation is active,
+     * or {@code -1L} for uncapped GPUs (where native memory pools reclaim reserved blocks directly).
+     */
+    private long cappedAvailableMemory(DeviceDescriptor gpu, DeviceMemoryManager mgr) {
+        int idx = gpu.getDeviceIndex();
+        boolean simulationActive = mgr.isMemorySimulationEnabled();
+        long envLimit = idx >= 0 ? Nd4j.getEnvironment().getDeviceLimit(idx) : 0L;
+        long mgrCap = mgr.getMemoryCap(gpu);
+        if (!simulationActive && envLimit <= 0L && mgrCap <= 0L) {
+            return -1L;
+        }
+        long avail = Long.MAX_VALUE;
+        if (simulationActive || mgrCap > 0L) {
+            avail = Math.min(avail, mgr.getAvailableMemory(gpu));
+        }
+        if (envLimit > 0L) {
+            long envUsed = Nd4j.getEnvironment().getDeviceCounter(idx);
+            avail = Math.min(avail, Math.max(0L, envLimit - envUsed));
+        }
+        return avail == Long.MAX_VALUE ? -1L : avail;
     }
 
     /**

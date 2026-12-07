@@ -28,14 +28,69 @@
 #include <ops/declarable/helpers/SpatialSamplingPrimitives.h>
 #include <ops/declarable/helpers/deformable_conv.h>
 #include <ops/ops.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <system/selective_rendering.h>
+#include <type_traits>
 
 #if NOT_EXCLUDED(OP_deformable_conv2d)
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void dconvRunSpinOrParallel_(sd::LongType workItems, sd::LongType totalOps, Fn&& fn) {
+    if (workItems <= 0) return;
+    if (workItems <= 1 || totalOps <= 4096) {
+        fn(0, workItems);
+        return;
+    }
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        sd::LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const sd::LongType base = c->total / c->workers;
+        const sd::LongType rem = c->total % c->workers;
+        const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (totalOps <= 131072) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<sd::LongType>(
+            {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalOps / 4096)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<sd::LongType>(
+            {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalOps / 16384)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+}  // namespace
 
 // The interpolation weights, the interpolated sample and the per-output kernel*channel sum are computed in
 // AccT (simdOps::AggregateType<T>: FLOAT for HALF/BFLOAT16, T otherwise), exactly as the CUDA kernel does. In
@@ -70,14 +125,13 @@ static void deformableConv2d_(sd::LaunchContext* context,
     // Output dimensions
     const auto outputH = (inputH + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
     const auto outputW = (inputW + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    if (batchSize <= 0 || outChannels <= 0 || outputH <= 0 || outputW <= 0) return;
 
     // Get raw buffers
     const T* inputBuffer = input->bufferAsT<T>();
     const T* weightsBuffer = weights->bufferAsT<T>();
     const T* offsetBuffer = offset->bufferAsT<T>();
     const T* biasBuffer = bias != nullptr ? bias->bufferAsT<T>() : nullptr;
-    // The bias holds at least outChannels values (the op's REQUIRE); the bias of output channel oc is its logical
-    // C-order element oc, read through the bias's own shape and strides (a strided view included).
     const sd::LongType* biasShapeInfo = bias != nullptr ? bias->shapeInfo() : nullptr;
     const T* maskBuffer = (mask != nullptr && !mask->isEmpty()) ? mask->bufferAsT<T>() : nullptr;
     T* outputBuffer = output->bufferAsT<T>();
@@ -111,96 +165,95 @@ static void deformableConv2d_(sd::LaunchContext* context,
         maskWidthStride = mask->strideAt(3);
     }
 
-    const auto kernelSize = kH * kW;
+    const auto kernelSize = static_cast<sd::LongType>(kH) * kW;
     const auto channelsPerGroup = inChannels / groups;
     const auto channelsPerOffsetGroup = inChannels / offsetGroups;
     const auto outChannelsPerGroup = outChannels / groups;
 
-    // Initialize output to zero
-    output->nullify();
+    // Pre-read per-channel bias once (zero INDEX2COORDS/COORDS2INDEX inside parallel workers).
+    std::vector<AccT> biasVals(static_cast<size_t>(outChannels), static_cast<AccT>(0));
+    if (biasBuffer != nullptr) {
+        const sd::LongType biasRank = shape::rank(biasShapeInfo);
+        const sd::LongType* biasShape = shape::shapeOf(biasShapeInfo);
+        const sd::LongType* biasStride = shape::stride(biasShapeInfo);
+        sd::LongType biasCoords[SD_MAX_RANK];
+        for (sd::LongType oc = 0; oc < outChannels; ++oc) {
+            sd::LongType biasOffset = 0;
+            INDEX2COORDS(oc, biasRank, biasShape, biasCoords);
+            COORDS2INDEX(biasRank, biasStride, biasCoords, biasOffset);
+            biasVals[static_cast<size_t>(oc)] = static_cast<AccT>(biasBuffer[biasOffset]);
+        }
+    }
+    const AccT* biasPtr = biasVals.data();
 
-    // Parallel over batch and output channels
-    auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-        for (sd::LongType idx = start; idx < stop; idx += increment) {
-            const sd::LongType b = idx / outChannels;
-            const sd::LongType oc = idx % outChannels;
+    // Parallelize over (batch, outChannel, oh) — every output cell is written directly (no wasted nullify).
+    const sd::LongType och = outChannels * outputH;
+    const sd::LongType totalRows = batchSize * och;
+    const sd::LongType totalOps = totalRows * outputW * kernelSize * channelsPerGroup;
+
+    dconvRunSpinOrParallel_(totalRows, totalOps, [=](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType row = start; row < stop; ++row) {
+            const sd::LongType b = row / och;
+            const sd::LongType rem = row % och;
+            const sd::LongType oc = rem / outputH;
+            const sd::LongType oh = rem % outputH;
 
             const sd::LongType groupIdx = oc / outChannelsPerGroup;
-            T* outPtr = outputBuffer + b * outputBatchStride + oc * outputChannelStride;
+            const sd::LongType icStart = groupIdx * channelsPerGroup;
+            const sd::LongType icEnd = icStart + channelsPerGroup;
+            const AccT biasVal = biasPtr[oc];
 
-            // Add bias if present
-            AccT biasVal = static_cast<AccT>(0);
-            if (biasBuffer != nullptr) {
-                const sd::LongType biasRank = shape::rank(biasShapeInfo);
-                sd::LongType biasCoords[SD_MAX_RANK];
-                sd::LongType biasOffset = 0;
-                INDEX2COORDS(oc, biasRank, shape::shapeOf(biasShapeInfo), biasCoords);
-                COORDS2INDEX(biasRank, shape::stride(biasShapeInfo), biasCoords, biasOffset);
-                biasVal = static_cast<AccT>(biasBuffer[biasOffset]);
-            }
+            const T* inputB = inputBuffer + b * inputBatchStride;
+            const T* weightOc = weightsBuffer + oc * weightOutStride;
+            const T* offsetB = offsetBuffer + b * offsetBatchStride + oh * offsetHeightStride;
+            const T* maskB = maskBuffer != nullptr ? (maskBuffer + b * maskBatchStride + oh * maskHeightStride) : nullptr;
+            T* outRow = outputBuffer + b * outputBatchStride + oc * outputChannelStride + oh * outputHeightStride;
 
-            for (sd::LongType oh = 0; oh < outputH; oh++) {
-                for (sd::LongType ow = 0; ow < outputW; ow++) {
-                    AccT sum = biasVal;
+            for (sd::LongType ow = 0; ow < outputW; ++ow) {
+                AccT sum = biasVal;
+                const T* offsetAt = offsetB + ow * offsetWidthStride;
+                const T* maskAt = maskB != nullptr ? (maskB + ow * maskWidthStride) : nullptr;
 
-                    // For each kernel position
-                    for (sd::LongType kh = 0; kh < kH; kh++) {
-                        for (sd::LongType kw = 0; kw < kW; kw++) {
-                            const sd::LongType kernelIdx = kh * kW + kw;
+                for (sd::LongType kh = 0; kh < kH; ++kh) {
+                    const double baseY = static_cast<double>(oh * sH - pH + kh * dH);
+                    const T* weightKh = weightOc + kh * weightKhStride;
+                    for (sd::LongType kw = 0; kw < kW; ++kw) {
+                        const double baseX = static_cast<double>(ow * sW - pW + kw * dW);
+                        const sd::LongType kernelIdx = kh * kW + kw;
+                        const T* weightK = weightKh + kw * weightKwStride;
 
-                            // For each input channel in this group
-                            for (sd::LongType ic = groupIdx * channelsPerGroup;
-                                 ic < (groupIdx + 1) * channelsPerGroup; ic++) {
+                        // Hoist offset & mask loads per offsetGroup instead of per input channel (exact same ic order).
+                        sd::LongType ic = icStart;
+                        while (ic < icEnd) {
+                            const sd::LongType offsetGroupIdx = ic / channelsPerOffsetGroup;
+                            const sd::LongType ogEnd = std::min<sd::LongType>(icEnd, (offsetGroupIdx + 1) * channelsPerOffsetGroup);
+                            const sd::LongType offsetIdx = offsetGroupIdx * kernelSize + kernelIdx;
 
-                                const sd::LongType offsetGroupIdx = ic / channelsPerOffsetGroup;
-                                const sd::LongType offsetIdx = offsetGroupIdx * kernelSize + kernelIdx;
+                            const double sampleY = baseY + static_cast<double>(offsetAt[(2 * offsetIdx) * offsetChannelStride]);
+                            const double sampleX = baseX + static_cast<double>(offsetAt[(2 * offsetIdx + 1) * offsetChannelStride]);
+                            const AccT maskVal = maskAt != nullptr
+                                                     ? static_cast<AccT>(maskAt[offsetIdx * maskChannelStride])
+                                                     : static_cast<AccT>(1);
 
-                                // Get learned offsets
-                                const T* offsetPtr = offsetBuffer + b * offsetBatchStride;
-                                const double offsetY = static_cast<double>(offsetPtr[(2 * offsetIdx) * offsetChannelStride +
-                                                       oh * offsetHeightStride + ow * offsetWidthStride]);
-                                const double offsetX = static_cast<double>(offsetPtr[(2 * offsetIdx + 1) * offsetChannelStride +
-                                                       oh * offsetHeightStride + ow * offsetWidthStride]);
-
-                                // Calculate sampling position with offset
-                                double sampleY = static_cast<double>(oh * sH - pH + kh * dH) + offsetY;
-                                double sampleX = static_cast<double>(ow * sW - pW + kw * dW) + offsetX;
-
-                                // Bilinear interpolation
-                                const T* plane = inputBuffer + b * inputBatchStride + ic * inputChannelStride;
+                            for (; ic < ogEnd; ++ic) {
+                                const T* plane = inputB + ic * inputChannelStride;
                                 AccT value = sdDeformableBilinearSample<AccT>(
                                     sampleY, sampleX, inputH, inputW,
                                     [plane, inputHeightStride, inputWidthStride](sd::LongType py, sd::LongType px) {
                                         return static_cast<AccT>(plane[py * inputHeightStride + px * inputWidthStride]);
                                     });
-
-                                // Apply modulation mask if provided (Deformable Conv v2)
-                                if (maskBuffer != nullptr) {
-                                    const sd::LongType maskIdx = offsetGroupIdx * kernelSize + kernelIdx;
-                                    const AccT maskVal = static_cast<AccT>(maskBuffer[b * maskBatchStride +
-                                                           maskIdx * maskChannelStride +
-                                                           oh * maskHeightStride +
-                                                           ow * maskWidthStride]);
-                                    value *= maskVal;
-                                }
-
-                                // Get weight and accumulate
-                                const AccT weight = static_cast<AccT>(weightsBuffer[oc * weightOutStride +
-                                                          (ic - groupIdx * channelsPerGroup) * weightInStride +
-                                                          kh * weightKhStride +
-                                                          kw * weightKwStride]);
+                                if (maskAt != nullptr) value *= maskVal;
+                                const AccT weight = static_cast<AccT>(weightK[(ic - icStart) * weightInStride]);
                                 sum += value * weight;
                             }
                         }
                     }
-
-                    outPtr[oh * outputHeightStride + ow * outputWidthStride] = static_cast<T>(sum);
                 }
+
+                outRow[ow * outputWidthStride] = static_cast<T>(sum);
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize * outChannels, 1);
+    });
 }
 
 void deformableConv2d(sd::LaunchContext* context,

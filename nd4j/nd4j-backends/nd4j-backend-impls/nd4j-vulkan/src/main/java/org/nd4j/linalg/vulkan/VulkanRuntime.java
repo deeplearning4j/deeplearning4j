@@ -11,6 +11,7 @@
 package org.nd4j.linalg.vulkan;
 
 import org.nd4j.linalg.api.device.DeviceDescriptor;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.factory.DeviceLifecycle;
@@ -197,11 +198,19 @@ public final class VulkanRuntime implements NativeBufferOwner {
 
     @Override
     public void recordAllocation(DeviceDescriptor device, long bytes) {
+        if (device != null && device.getDeviceType() == DeviceType.CPU) {
+            DeviceMemoryManager.getInstance().recordAllocation(device, bytes);
+            return;
+        }
         memoryManager.recordBufferAllocation(requireVulkanDevice(device), bytes);
     }
 
     @Override
     public void recordDeallocation(DeviceDescriptor device, long bytes) {
+        if (device != null && device.getDeviceType() == DeviceType.CPU) {
+            DeviceMemoryManager.getInstance().recordDeallocation(device, bytes);
+            return;
+        }
         memoryManager.recordBufferDeallocation(requireVulkanDevice(device), bytes);
     }
 

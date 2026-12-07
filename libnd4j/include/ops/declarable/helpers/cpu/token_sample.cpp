@@ -27,6 +27,7 @@
 #include <array/DataTypeUtils.h>
 #include <math/templatemath.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 #include <algorithm>
 #include <cstring>
@@ -41,8 +42,52 @@
 #endif
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+template <typename Fn>
+static void tsRunSpinOrParallel_(LongType numItems, LongType workElems, Fn&& runRange) {
+  if (numItems <= 0) return;
+  if (numItems == 1 || workElems < 16384) {
+    runRange(0, numItems);
+    return;
+  }
+  const LongType physMax = std::min<LongType>(
+      16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+  const bool useWide = workElems > 131072;
+  const int maxWorkers = static_cast<int>(std::min<LongType>(
+      numItems, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                        : std::min<LongType>(8, physMax)));
+  if (maxWorkers >= 2) {
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+      FnT* fn;
+      LongType numItems;
+      int workers;
+    } ctx{&runRange, numItems, maxWorkers};
+    auto spinFn = +[](int taskId, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType s0 = (static_cast<LongType>(taskId) * c->numItems) / c->workers;
+      const LongType s1 = (static_cast<LongType>(taskId + 1) * c->numItems) / c->workers;
+      if (s0 < s1) (*c->fn)(s0, s1);
+    };
+    const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(maxWorkers, spinFn, &ctx)
+                             : sd::detail::tryRunCpuDecodeSpinTasks(maxWorkers, spinFn, &ctx);
+    if (ran) return;
+  }
+  auto func = PRAGMA_THREADS_FOR {
+    runRange(static_cast<LongType>(start), static_cast<LongType>(stop));
+  };
+  samediff::Threads::parallel_tad(func, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+}
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 static bool tokenSampleHasAvx2F16c_() {
@@ -53,48 +98,90 @@ static bool tokenSampleHasAvx2F16c_() {
   return supported;
 }
 
-// Single-pass AVX2+F16C greedy argmax over contiguous unmasked logits (0-ULP bit-identical to
-// tokenSampleMaskedRead + tokenSampleIsMasked + greedyTakeOther): ignores NaN and values <= negSentinel,
-// breaks ties by smallest index, and returns vocabSize if no unmasked candidate exists.
+template <int StorageKind>
+static __attribute__((target("avx2,f16c"))) inline __m256 load8ToF32Avx2_(const void* rowPtr, LongType offset) {
+  if constexpr (StorageKind == 0) {
+    return _mm256_loadu_ps(reinterpret_cast<const float*>(rowPtr) + offset);
+  } else if constexpr (StorageKind == 1) {
+    const __m128i raw = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(reinterpret_cast<const uint16_t*>(rowPtr) + offset));
+    return _mm256_cvtph_ps(raw);
+  } else {
+    const __m128i raw = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(reinterpret_cast<const uint16_t*>(rowPtr) + offset));
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+  }
+}
+
+// 4x-unrolled single-pass AVX2+F16C greedy argmax over contiguous unmasked logits [begin, end)
+// (0-ULP bit-identical to tokenSampleMaskedRead + tokenSampleIsMasked + greedyTakeOther): ignores NaN and
+// values <= negSentinel, breaks ties by smallest index, and returns vocabSize if no unmasked candidate exists.
 // StorageKind: 0 = FLOAT32, 1 = FLOAT16, 2 = BFLOAT16.
 template <int StorageKind>
-static __attribute__((target("avx2,f16c"))) LongType greedyArgmaxRowAvx2_(
-    const void* rowPtr, LongType vocabSize, float negSentinel) {
+static __attribute__((target("avx2,f16c"))) void greedyArgmaxRangeAvx2_(
+    const void* rowPtr, LongType begin, LongType end, LongType vocabSize, float negSentinel,
+    float& outMaxVal, LongType& outMaxIdx) {
   const __m256 vNegSentinel = _mm256_set1_ps(negSentinel);
-  __m256 vBestVal = vNegSentinel;
-  __m256i vBestIdx = _mm256_set1_epi32(std::numeric_limits<int32_t>::max());
-  __m256i vCurIdx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  const __m256i vMaxI32 = _mm256_set1_epi32(std::numeric_limits<int32_t>::max());
+  __m256 vBestVal0 = vNegSentinel, vBestVal1 = vNegSentinel, vBestVal2 = vNegSentinel, vBestVal3 = vNegSentinel;
+  __m256i vBestIdx0 = vMaxI32, vBestIdx1 = vMaxI32, vBestIdx2 = vMaxI32, vBestIdx3 = vMaxI32;
+
+  const int32_t b32 = static_cast<int32_t>(begin);
+  __m256i vCur0 = _mm256_setr_epi32(b32 + 0, b32 + 1, b32 + 2, b32 + 3, b32 + 4, b32 + 5, b32 + 6, b32 + 7);
+  __m256i vCur1 = _mm256_add_epi32(vCur0, _mm256_set1_epi32(8));
+  __m256i vCur2 = _mm256_add_epi32(vCur0, _mm256_set1_epi32(16));
+  __m256i vCur3 = _mm256_add_epi32(vCur0, _mm256_set1_epi32(24));
+  const __m256i vStep32 = _mm256_set1_epi32(32);
   const __m256i vStep8 = _mm256_set1_epi32(8);
 
-  const LongType full = vocabSize - (vocabSize % 8);
-  for (LongType v = 0; v < full; v += 8) {
-    __m256 val;
-    if constexpr (StorageKind == 0) {
-      val = _mm256_loadu_ps(reinterpret_cast<const float*>(rowPtr) + v);
-    } else if constexpr (StorageKind == 1) {
-      const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
-          reinterpret_cast<const uint16_t*>(rowPtr) + v));
-      val = _mm256_cvtph_ps(raw);
-    } else {
-      const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
-          reinterpret_cast<const uint16_t*>(rowPtr) + v));
-      val = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
-    }
-    // _CMP_GT_OQ is false for NaN and false for val <= negSentinel (since vBestVal >= negSentinel).
-    const __m256 gt = _mm256_cmp_ps(val, vBestVal, _CMP_GT_OQ);
-    vBestVal = _mm256_blendv_ps(vBestVal, val, gt);
-    vBestIdx = _mm256_blendv_epi8(vBestIdx, vCurIdx, _mm256_castps_si256(gt));
-    vCurIdx = _mm256_add_epi32(vCurIdx, vStep8);
+  LongType v = begin;
+  const LongType end32 = begin + ((end - begin) & ~static_cast<LongType>(31));
+  for (; v < end32; v += 32) {
+    const __m256 val0 = load8ToF32Avx2_<StorageKind>(rowPtr, v);
+    const __m256 val1 = load8ToF32Avx2_<StorageKind>(rowPtr, v + 8);
+    const __m256 val2 = load8ToF32Avx2_<StorageKind>(rowPtr, v + 16);
+    const __m256 val3 = load8ToF32Avx2_<StorageKind>(rowPtr, v + 24);
+    const __m256 gt0 = _mm256_cmp_ps(val0, vBestVal0, _CMP_GT_OQ);
+    const __m256 gt1 = _mm256_cmp_ps(val1, vBestVal1, _CMP_GT_OQ);
+    const __m256 gt2 = _mm256_cmp_ps(val2, vBestVal2, _CMP_GT_OQ);
+    const __m256 gt3 = _mm256_cmp_ps(val3, vBestVal3, _CMP_GT_OQ);
+    vBestVal0 = _mm256_blendv_ps(vBestVal0, val0, gt0);
+    vBestVal1 = _mm256_blendv_ps(vBestVal1, val1, gt1);
+    vBestVal2 = _mm256_blendv_ps(vBestVal2, val2, gt2);
+    vBestVal3 = _mm256_blendv_ps(vBestVal3, val3, gt3);
+    vBestIdx0 = _mm256_blendv_epi8(vBestIdx0, vCur0, _mm256_castps_si256(gt0));
+    vBestIdx1 = _mm256_blendv_epi8(vBestIdx1, vCur1, _mm256_castps_si256(gt1));
+    vBestIdx2 = _mm256_blendv_epi8(vBestIdx2, vCur2, _mm256_castps_si256(gt2));
+    vBestIdx3 = _mm256_blendv_epi8(vBestIdx3, vCur3, _mm256_castps_si256(gt3));
+    vCur0 = _mm256_add_epi32(vCur0, vStep32);
+    vCur1 = _mm256_add_epi32(vCur1, vStep32);
+    vCur2 = _mm256_add_epi32(vCur2, vStep32);
+    vCur3 = _mm256_add_epi32(vCur3, vStep32);
   }
 
-  alignas(32) float bestVals[8];
-  alignas(32) int32_t bestIdxs[8];
-  _mm256_store_ps(bestVals, vBestVal);
-  _mm256_store_si256(reinterpret_cast<__m256i*>(bestIdxs), vBestIdx);
+  const LongType end8 = begin + ((end - begin) & ~static_cast<LongType>(7));
+  for (; v < end8; v += 8) {
+    const __m256 val0 = load8ToF32Avx2_<StorageKind>(rowPtr, v);
+    const __m256 gt0 = _mm256_cmp_ps(val0, vBestVal0, _CMP_GT_OQ);
+    vBestVal0 = _mm256_blendv_ps(vBestVal0, val0, gt0);
+    vBestIdx0 = _mm256_blendv_epi8(vBestIdx0, vCur0, _mm256_castps_si256(gt0));
+    vCur0 = _mm256_add_epi32(vCur0, vStep8);
+  }
+
+  alignas(32) float bestVals[32];
+  alignas(32) int32_t bestIdxs[32];
+  _mm256_store_ps(bestVals + 0, vBestVal0);
+  _mm256_store_ps(bestVals + 8, vBestVal1);
+  _mm256_store_ps(bestVals + 16, vBestVal2);
+  _mm256_store_ps(bestVals + 24, vBestVal3);
+  _mm256_store_si256(reinterpret_cast<__m256i*>(bestIdxs + 0), vBestIdx0);
+  _mm256_store_si256(reinterpret_cast<__m256i*>(bestIdxs + 8), vBestIdx1);
+  _mm256_store_si256(reinterpret_cast<__m256i*>(bestIdxs + 16), vBestIdx2);
+  _mm256_store_si256(reinterpret_cast<__m256i*>(bestIdxs + 24), vBestIdx3);
 
   float maxVal = -std::numeric_limits<float>::infinity();
   LongType maxIdx = vocabSize;
-  for (int lane = 0; lane < 8; ++lane) {
+  for (int lane = 0; lane < 32; ++lane) {
     if (bestIdxs[lane] == std::numeric_limits<int32_t>::max()) continue;
     const LongType li = static_cast<LongType>(bestIdxs[lane]);
     if (greedyTakeOther<float>(maxVal, maxIdx, bestVals[lane], li, vocabSize)) {
@@ -103,7 +190,7 @@ static __attribute__((target("avx2,f16c"))) LongType greedyArgmaxRowAvx2_(
     }
   }
 
-  for (LongType v = full; v < vocabSize; ++v) {
+  for (; v < end; ++v) {
     float val;
     if constexpr (StorageKind == 0) {
       val = reinterpret_cast<const float*>(rowPtr)[v];
@@ -119,6 +206,15 @@ static __attribute__((target("avx2,f16c"))) LongType greedyArgmaxRowAvx2_(
       maxIdx = v;
     }
   }
+  outMaxVal = maxVal;
+  outMaxIdx = maxIdx;
+}
+
+template <int StorageKind>
+static LongType greedyArgmaxRowAvx2_(const void* rowPtr, LongType vocabSize, float negSentinel) {
+  float maxVal = -std::numeric_limits<float>::infinity();
+  LongType maxIdx = vocabSize;
+  greedyArgmaxRangeAvx2_<StorageKind>(rowPtr, 0, vocabSize, vocabSize, negSentinel, maxVal, maxIdx);
   return maxIdx;
 }
 #endif
@@ -216,9 +312,58 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
           vocabSize < static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
         constexpr int kKind = std::is_same<T, float>::value ? 0 : (std::is_same<T, float16>::value ? 1 : 2);
         const float negSentinel = -static_cast<float>(sd::DataTypeUtils::maskSentinelOrMax<T>());
-        for (LongType b = 0; b < batch; ++b) {
-          const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
-          outputBuf[b * outputElemStride] = greedyArgmaxRowAvx2_<kKind>(rowPtr, vocabSize, negSentinel);
+        if (batch * vocabSize < 32768) {
+          for (LongType b = 0; b < batch; ++b) {
+            const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
+            outputBuf[b * outputElemStride] = greedyArgmaxRowAvx2_<kKind>(rowPtr, vocabSize, negSentinel);
+          }
+        } else if (batch >= 8) {
+          tsRunSpinOrParallel_(batch, batch * vocabSize, [&](LongType b0, LongType b1) {
+            for (LongType b = b0; b < b1; ++b) {
+              const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
+              outputBuf[b * outputElemStride] = greedyArgmaxRowAvx2_<kKind>(rowPtr, vocabSize, negSentinel);
+            }
+          });
+        } else {
+          // Parallelize across (batch, chunks) on the decode spin pool so even batch==1..5
+          // (e.g. Qwen3.5 V=248,320 decode or W=5 MTP verify) saturates 8 cross-CCD cores.
+          const LongType chunks = std::min<LongType>(8, std::max<LongType>(1, vocabSize / 16384));
+          const LongType totalTasks = batch * chunks;
+          float partialValStack[64];
+          LongType partialIdxStack[64];
+          std::vector<float> partialValHeap;
+          std::vector<LongType> partialIdxHeap;
+          float* partialValPtr = partialValStack;
+          LongType* partialIdxPtr = partialIdxStack;
+          if (totalTasks > 64) {
+            partialValHeap.resize(static_cast<size_t>(totalTasks));
+            partialIdxHeap.resize(static_cast<size_t>(totalTasks));
+            partialValPtr = partialValHeap.data();
+            partialIdxPtr = partialIdxHeap.data();
+          }
+          tsRunSpinOrParallel_(totalTasks, batch * vocabSize, [&](LongType t0, LongType t1) {
+            for (LongType item = t0; item < t1; ++item) {
+              const LongType b = item / chunks;
+              const LongType c = item % chunks;
+              const LongType begin = (c * vocabSize) / chunks;
+              const LongType end = ((c + 1) * vocabSize) / chunks;
+              const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
+              greedyArgmaxRangeAvx2_<kKind>(rowPtr, begin, end, vocabSize, negSentinel,
+                                            partialValPtr[item], partialIdxPtr[item]);
+            }
+          });
+          for (LongType b = 0; b < batch; ++b) {
+            float maxVal = -std::numeric_limits<float>::infinity();
+            LongType maxIdx = vocabSize;
+            for (LongType c = 0; c < chunks; ++c) {
+              const LongType item = b * chunks + c;
+              if (greedyTakeOther<float>(maxVal, maxIdx, partialValPtr[item], partialIdxPtr[item], vocabSize)) {
+                maxVal = partialValPtr[item];
+                maxIdx = partialIdxPtr[item];
+              }
+            }
+            outputBuf[b * outputElemStride] = maxIdx;
+          }
         }
         output->tickWriteHost();
         NDArray::registerPrimaryUse({output}, {logits});
@@ -244,8 +389,8 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
     std::vector<AccT> partialVal(static_cast<size_t>(batch * chunks));
     std::vector<LongType> partialIdx(static_cast<size_t>(batch * chunks));
 
-    auto scanChunks = PRAGMA_THREADS_FOR {
-      for (auto item = start; item < stop; item += increment) {
+    tsRunSpinOrParallel_(batch * chunks, batch * vocabSize, [&](LongType start, LongType stop) {
+      for (LongType item = start; item < stop; ++item) {
         const LongType b = item / chunks;
         const LongType chunk = item % chunks;
         const LongType logitsBase = b * logitsBatchStride + logitsRowOffset;
@@ -275,8 +420,7 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
         partialVal[item] = maxVal;
         partialIdx[item] = maxIdx;
       }
-    };
-    samediff::Threads::parallel_for(scanChunks, 0, batch * chunks);
+    });
 
     for (LongType b = 0; b < batch; b++) {
       AccT maxVal = -std::numeric_limits<AccT>::infinity();
@@ -297,8 +441,8 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
     return;
   }
 
-  auto sampleRows = PRAGMA_THREADS_FOR {
-  for (auto b = start; b < stop; b++) {
+  tsRunSpinOrParallel_(batch, batch * vocabSize, [&](LongType start, LongType stop) {
+  for (LongType b = start; b < stop; b++) {
     const LongType logitsBase = b * logitsBatchStride + logitsRowOffset;
 
     {
@@ -433,8 +577,7 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
       outputBuf[b * outputElemStride] = sampled;
     }
   }
-  };
-  samediff::Threads::parallel_tad(sampleRows, 0, batch);
+  });
 
   output->tickWriteHost();
   NDArray::registerPrimaryUse({output}, {logits});
@@ -581,13 +724,12 @@ static void tokenSampleDraw_(NDArray* logits, NDArray* output, NDArray* probabil
   std::vector<LongType> tokens(rows.batch, 0);
   NDArray chosen('c', batchShape, accType, context);
   AccT* chosenProbability = chosen.bufferAsT<AccT>();
-  auto drawRows = PRAGMA_THREADS_FOR {
-    for (auto b = start; b < stop; b++) {
+  tsRunSpinOrParallel_(rows.batch, rows.batch * rows.vocabSize, [&](LongType start, LongType stop) {
+    for (LongType b = start; b < stop; b++) {
       tokenSampleDrawRow<T, AccT>(x + b * rows.rowStride + rows.rowOffset, rows.vocabSize, rows.elemStride, greedy,
                                   invTemp, topK, keepMass, draws[b], tokens[b], chosenProbability[b]);
     }
-  };
-  samediff::Threads::parallel_tad(drawRows, 0, rows.batch);
+  });
 
   for (LongType b = 0; b < rows.batch; b++) output->p(b, tokens[b]);
   if (probabilities != nullptr) probabilities->assign(&chosen);
@@ -669,19 +811,18 @@ static void applyTokenSampleMask_(NDArray* source, NDArray* target, NDArray* mas
   T* dst = target->bufferAsT<T>();
 
   if (inPlace) {
-    auto maskRows = PRAGMA_THREADS_FOR {
-      for (auto b = start; b < stop; b += increment) {
+    tsRunSpinOrParallel_(batch, batch * vocabSize, [&](LongType start, LongType stop) {
+      for (LongType b = start; b < stop; b++) {
         const LongType base = b * tBatch + (seqLen - 1) * tSeq;
         const LongType maskBase = b * layout.rowStride;
         for (LongType v = 0; v < vocabSize; v++) {
           if (!tokenSampleMaskAllows(words, maskBase, layout.wordStride, v)) dst[base + v * tElem] = sentinel;
         }
       }
-    };
-    samediff::Threads::parallel_for(maskRows, 0, batch);
+    });
   } else {
-    auto copyRows = PRAGMA_THREADS_FOR {
-      for (auto row = start; row < stop; row += increment) {
+    tsRunSpinOrParallel_(batch * seqLen, batch * seqLen * vocabSize, [&](LongType start, LongType stop) {
+      for (LongType row = start; row < stop; row++) {
         const LongType b = row / seqLen;
         const LongType s = row % seqLen;
         const LongType srcBase = b * sBatch + s * sSeq;
@@ -693,8 +834,7 @@ static void applyTokenSampleMask_(NDArray* source, NDArray* target, NDArray* mas
           dst[dstBase + v * tElem] = allowed ? src[srcBase + v * sElem] : sentinel;
         }
       }
-    };
-    samediff::Threads::parallel_for(copyRows, 0, batch * seqLen);
+    });
   }
 
   target->tickWriteHost();
@@ -986,14 +1126,13 @@ static void tokenSampleProbabilities_(NDArray* logits, NDArray* probabilities, d
   const T* logitsBuf = logits->bufferAsT<T>();
   float* probabilityBuf = probabilities->bufferAsT<float>();
   const LongType probabilityRowStride = rows.vocabSize;
-  auto sampleRows = PRAGMA_THREADS_FOR {
-    for (auto b = start; b < stop; b += increment) {
+  tsRunSpinOrParallel_(rows.batch, rows.batch * rows.vocabSize, [&](LongType start, LongType stop) {
+    for (LongType b = start; b < stop; b++) {
       tokenSampleRowProbabilities<T, AccT>(logitsBuf + b * rows.rowStride + rows.rowOffset, rows.vocabSize,
                                            rows.elemStride, greedy, temperature, topK, topP,
                                            probabilityBuf + b * probabilityRowStride);
     }
-  };
-  samediff::Threads::parallel_tad(sampleRows, 0, rows.batch);
+  });
   probabilities->tickWriteHost();
   NDArray::registerPrimaryUse({probabilities}, {logits});
   probabilities->syncToDevice();

@@ -54,17 +54,24 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   // This is the most common case in BERT (residual connections, etc.)
   if (x->isSameShape(y)) {
-    // Ultra-fast path for contiguous same-shape same-type arrays. strideDescendingCAscendingF is exact c/f
-    // density; a dense view qualifies (buffer() starts at its origin), whatever its view flag says.
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
+    // Ultra-fast path for packed row-major same-shape same-type arrays (handles size-1 normalized strides).
+    const bool xContiguous = shape::isDenseRowMajor(x->shapeInfo());
+    const bool yContiguous = shape::isDenseRowMajor(y->shapeInfo());
+    const bool zContiguous = shape::isDenseRowMajor(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedAddContiguous(*x, *y, *z);
       cleanupCasts();
       return Status::OK;
     }
+#if !defined(SD_CUDA)
+    if (zContiguous && x->rankOf() >= 2 && x->sizeAt(-1) >= 8 &&
+        x->strideAt(-1) == 1 && y->strideAt(-1) == 1 && x->isSameShape(z)) {
+      helpers::fusedAddContiguous(*x, *y, *z);
+      cleanupCasts();
+      return Status::OK;
+    }
+#endif
 
     x->applyPairwiseTransform(pairwise::Add, y, z, nullptr);
     cleanupCasts();
@@ -104,9 +111,9 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
     }
     if (compatible && (yRank == 1 || y->sizeAt(-1) == x->sizeAt(-1))) {
       // Ultra-fast fused kernel for contiguous bias add
-      const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
-      const bool yContiguous = shape::strideDescendingCAscendingF(y->shapeInfo());
-      const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
+      const bool xContiguous = shape::isDenseRowMajor(x->shapeInfo());
+      const bool yContiguous = shape::isDenseRowMajor(y->shapeInfo());
+      const bool zContiguous = shape::isDenseRowMajor(z->shapeInfo());
 
       if (xContiguous && yContiguous && zContiguous) {
         helpers::fusedAdd1DLast(*x, *y, *z);
@@ -138,6 +145,15 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
       }
     }
     if (compatible && (xRank == 1 || x->sizeAt(-1) == y->sizeAt(-1))) {
+      const bool yContiguous = shape::isDenseRowMajor(y->shapeInfo());
+      const bool xContiguous = shape::isDenseRowMajor(x->shapeInfo());
+      const bool zContiguous = shape::isDenseRowMajor(z->shapeInfo());
+      if (yContiguous && xContiguous && zContiguous) {
+        helpers::fusedAdd1DLast(*y, *x, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+
       std::vector<sd::LongType> dims = {yRank - 1};
       if (xRank > 1) {
         std::vector<sd::LongType> xShape = {xLen};
@@ -215,6 +231,42 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
       delete xReshaped;
       cleanupCasts();
       return Status::OK;
+    }
+  }
+
+  if (xRank == yRank && xRank >= 2 && shape::isDenseRowMajor(z->shapeInfo())) {
+    if (y->sizeAt(-1) == 1 && x->isSameShape(z) &&
+#if defined(SD_CUDA)
+        shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
+#else
+        (x->strideAt(-1) == 1 || x->sizeAt(-1) == 1)
+#endif
+    ) {
+      bool leadingMatch = true;
+      for (int i = 0; i < xRank - 1; ++i) {
+        if (x->sizeAt(i) != y->sizeAt(i)) { leadingMatch = false; break; }
+      }
+      if (leadingMatch) {
+        helpers::fusedAddRowBroadcast(*x, *y, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+    } else if (x->sizeAt(-1) == 1 && y->isSameShape(z) &&
+#if defined(SD_CUDA)
+               shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
+#else
+               (y->strideAt(-1) == 1 || y->sizeAt(-1) == 1)
+#endif
+    ) {
+      bool leadingMatch = true;
+      for (int i = 0; i < yRank - 1; ++i) {
+        if (y->sizeAt(i) != x->sizeAt(i)) { leadingMatch = false; break; }
+      }
+      if (leadingMatch) {
+        helpers::fusedAddRowBroadcast(*y, *x, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
     }
   }
 

@@ -66,6 +66,15 @@ struct TritonStagedDispatch {
 SD_LIB_HIDDEN std::string tritonRangeRejection(const std::vector<kernelspec::RowDispatch>& members,
                                                const std::vector<LongType>& segmentOutputs);
 
+// Fast variant for callers (TritonSegmentPlanner::planCompileSegment) where every
+// member has already passed single-member Triton admission and `plan` was already
+// produced by kernelspec::planDispatchRange(members, segmentOutputs). Performs the
+// exact same range-level checks without repeating per-member admitDispatch or
+// re-running planDispatchRange.
+SD_LIB_HIDDEN std::string tritonAdmittedRangeRejection(const std::vector<kernelspec::RowDispatch>& members,
+                                                       const std::vector<LongType>& segmentOutputs,
+                                                       const kernelspec::DispatchRangePlan& plan);
+
 // Emits every stage of `members` (one dispatch, or the chained range
 // planDispatchRange plans) through kernelspec::emitDispatchStage /
 // emitDispatchRangeStage. memberSlots[m] is member m's plan slot (the

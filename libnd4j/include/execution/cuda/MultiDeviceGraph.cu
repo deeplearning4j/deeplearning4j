@@ -92,13 +92,24 @@ bool MultiDeviceGraph::endCaptureOnDevice(int deviceId, cudaStream_t stream) {
 }
 
 bool MultiDeviceGraph::beginCaptureAll(const std::vector<cudaStream_t>& streams) {
-    if (streams.size() != _deviceIds.size()) return false;
+    std::vector<int> deviceIds;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        deviceIds = _deviceIds;
+    }
+    if (streams.size() != deviceIds.size()) return false;
 
-    for (size_t i = 0; i < _deviceIds.size(); i++) {
-        if (!beginCaptureOnDevice(_deviceIds[i], streams[i])) {
-            // Abort all captures on failure
+    for (size_t i = 0; i < deviceIds.size(); i++) {
+        if (!beginCaptureOnDevice(deviceIds[i], streams[i])) {
+            // Abort every capture already started on its owning device and reset its handle so
+            // no stream stays stuck in capture mode and no handle remains stuck in CAPTURING.
             for (size_t j = 0; j < i; j++) {
-                cudaStreamEndCapture(streams[j], nullptr);
+                endCaptureOnDevice(deviceIds[j], streams[j]);
+                std::lock_guard<std::mutex> lock(_mutex);
+                auto it = _graphs.find(deviceIds[j]);
+                if (it != _graphs.end()) {
+                    it->second = std::make_unique<CudaGraphHandle>(deviceIds[j]);
+                }
             }
             return false;
         }
@@ -107,11 +118,16 @@ bool MultiDeviceGraph::beginCaptureAll(const std::vector<cudaStream_t>& streams)
 }
 
 bool MultiDeviceGraph::endCaptureAll(const std::vector<cudaStream_t>& streams) {
-    if (streams.size() != _deviceIds.size()) return false;
+    std::vector<int> deviceIds;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        deviceIds = _deviceIds;
+    }
+    if (streams.size() != deviceIds.size()) return false;
 
     bool success = true;
-    for (size_t i = 0; i < _deviceIds.size(); i++) {
-        if (!endCaptureOnDevice(_deviceIds[i], streams[i])) {
+    for (size_t i = 0; i < deviceIds.size(); i++) {
+        if (!endCaptureOnDevice(deviceIds[i], streams[i])) {
             success = false;
         }
     }
@@ -231,6 +247,7 @@ bool MultiDeviceGraph::launchAll(const std::vector<cudaStream_t>& streams) {
 }
 
 bool MultiDeviceGraph::launchSequential(const std::vector<cudaStream_t>& streams) {
+    std::lock_guard<std::mutex> lock(_mutex);
     if (streams.size() != _deviceIds.size()) return false;
 
     for (size_t i = 0; i < _deviceIds.size(); i++) {

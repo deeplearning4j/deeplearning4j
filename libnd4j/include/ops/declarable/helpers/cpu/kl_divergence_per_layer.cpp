@@ -31,33 +31,116 @@
 #include <ops/declarable/helpers/kl_divergence_per_layer.h>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
+#include <system/Environment.h>
 #include <system/openmp_pragmas.h>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
+namespace {
+template <typename Fn>
+void runKlDivRows_(LongType numRows, LongType dim, Fn&& fn) {
+  if (numRows <= 0) return;
+  if (numRows == 1 || numRows * dim <= 4096) {
+    fn(0, numRows);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const LongType minRowChunk = std::max<LongType>(1, 4096 / std::max<LongType>(1, dim));
+  const LongType byChunk = std::max<LongType>(1, (numRows + minRowChunk - 1) / minRowChunk);
+  const int workers = static_cast<int>(std::min<LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, numRows);
+    return;
+  }
+  struct Ctx {
+    LongType numRows;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{numRows, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const LongType s = (static_cast<LongType>(tid) * c->numRows) / c->workers;
+    const LongType e = (static_cast<LongType>(tid + 1) * c->numRows) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+
+void loadRowAsDouble_(NDArray* arr, bool isDenseRowMajor, LongType offset, LongType dim, double* dst) {
+  if (isDenseRowMajor) {
+    switch (arr->dataType()) {
+      case DataType::DOUBLE: {
+        std::memcpy(dst, arr->bufferAsT<double>() + offset, static_cast<size_t>(dim) * sizeof(double));
+        return;
+      }
+      case DataType::FLOAT32: {
+        const float* p = arr->bufferAsT<float>() + offset;
+        for (LongType c = 0; c < dim; ++c) dst[c] = static_cast<double>(p[c]);
+        return;
+      }
+      case DataType::HALF: {
+        const float16* p = arr->bufferAsT<float16>() + offset;
+        for (LongType c = 0; c < dim; ++c) dst[c] = static_cast<double>(p[c]);
+        return;
+      }
+      case DataType::BFLOAT16: {
+        const bfloat16* p = arr->bufferAsT<bfloat16>() + offset;
+        for (LongType c = 0; c < dim; ++c) dst[c] = static_cast<double>(p[c]);
+        return;
+      }
+      default:
+        break;
+    }
+  }
+  for (LongType c = 0; c < dim; ++c) {
+    dst[c] = arr->e<double>(offset + c);
+  }
+}
+
 // Numerically-stable in-place log-softmax for a single row.
 // Divides by temperature before computing softmax.
-static void logSoftmaxRow(const double* src, double* dst, LongType dim, double temperature) {
-    double maxVal = src[0] / temperature;
-    for (LongType c = 1; c < dim; c++) {
-        double v = src[c] / temperature;
-        if (v > maxVal) maxVal = v;
-    }
-    double logSum = 0.0;
-    for (LongType c = 0; c < dim; c++) {
-        dst[c] = src[c] / temperature - maxVal;
-        logSum += sd::math::sd_exp<double, double>(dst[c]);
-    }
-    logSum = sd::math::sd_log<double, double>(logSum);
-    for (LongType c = 0; c < dim; c++) {
-        dst[c] -= logSum;
-    }
+void logSoftmaxRowInPlace_(double* data, LongType dim, double temperature) {
+  double maxVal = data[0] / temperature;
+  for (LongType c = 1; c < dim; ++c) {
+    const double v = data[c] / temperature;
+    if (v > maxVal) maxVal = v;
+  }
+  double logSum = 0.0;
+  for (LongType c = 0; c < dim; ++c) {
+    data[c] = data[c] / temperature - maxVal;
+    logSum += sd::math::sd_exp<double, double>(data[c]);
+  }
+  logSum = sd::math::sd_log<double, double>(logSum);
+  for (LongType c = 0; c < dim; ++c) {
+    data[c] -= logSum;
+  }
 }
+}  // namespace
 
 void klDivergencePerLayer(NDArray* referenceLogits,
                            NDArray* quantizedLogits,
@@ -71,39 +154,38 @@ void klDivergencePerLayer(NDArray* referenceLogits,
 
     if (temperature <= 0.0) temperature = 1.0;
 
+    const bool refDenseC = shape::isDenseRowMajor(referenceLogits->shapeInfo());
+    const bool quantDenseC = shape::isDenseRowMajor(quantizedLogits->shapeInfo());
+
     // One KL per row, each written by whichever thread computes that row; the rows are added up serially in row order
     // below, so the additions and their order -- and the mean -- are the same for every thread count.
     std::vector<double> rowKL(static_cast<size_t>(numRows), 0.0);
-    auto rowChunks = PRAGMA_THREADS_FOR {
-    for (auto r = start; r < stop; r += increment) {
-        LongType offset = r * dim;
+    if (numRows > 0 && dim > 0) {
+      runKlDivRows_(numRows, dim, [&](LongType r0, LongType r1) {
+        std::vector<double> logP(static_cast<size_t>(dim));
+        std::vector<double> logQ(static_cast<size_t>(dim));
+        double* pBuf = logP.data();
+        double* qBuf = logQ.data();
+        for (LongType r = r0; r < r1; ++r) {
+          const LongType offset = r * dim;
+          loadRowAsDouble_(referenceLogits, refDenseC, offset, dim, pBuf);
+          loadRowAsDouble_(quantizedLogits, quantDenseC, offset, dim, qBuf);
 
-        std::vector<double> refRow(dim);
-        std::vector<double> quantRow(dim);
-        std::vector<double> logP(dim);
-        std::vector<double> logQ(dim);
+          logSoftmaxRowInPlace_(pBuf, dim, temperature);
+          logSoftmaxRowInPlace_(qBuf, dim, temperature);
 
-        // Read row from NDArray (handles arbitrary strides)
-        for (LongType c = 0; c < dim; c++) {
-            refRow[c]   = referenceLogits->e<double>(offset + c);
-            quantRow[c] = quantizedLogits->e<double>(offset + c);
-        }
-
-        logSoftmaxRow(refRow.data(),   logP.data(), dim, temperature);
-        logSoftmaxRow(quantRow.data(), logQ.data(), dim, temperature);
-
-        // KL(P||Q) = sum_c P_c * (log P_c - log Q_c)
-        double kl = 0.0;
-        for (LongType c = 0; c < dim; c++) {
-            double p = sd::math::sd_exp<double, double>(logP[c]);
+          // KL(P||Q) = sum_c P_c * (log P_c - log Q_c)
+          double kl = 0.0;
+          for (LongType c = 0; c < dim; ++c) {
+            const double p = sd::math::sd_exp<double, double>(pBuf[c]);
             if (p > 1e-12) {
-                kl += p * (logP[c] - logQ[c]);
+              kl += p * (pBuf[c] - qBuf[c]);
             }
+          }
+          rowKL[static_cast<size_t>(r)] = kl;
         }
-        rowKL[static_cast<size_t>(r)] = kl;
+      });
     }
-    };
-    if (numRows > 0) samediff::Threads::parallel_for(rowChunks, 0, numRows);
 
     double totalKL = 0.0;
     for (LongType r = 0; r < numRows; r++) totalKL += rowKL[static_cast<size_t>(r)];

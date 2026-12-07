@@ -24,54 +24,151 @@
 #include <math/WrappingArithmetic.h>
 #include <ops/declarable/helpers/scatter.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
 #include <system/env_functions.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #if NOT_EXCLUDED(OP_scatter)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+inline bool scatterIsDenseC_(const LongType* shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) return false;
+  const int rank = shape::rank(shapeInfo);
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+inline bool scatterTailIsDenseC_(const LongType* shape, const LongType* stride, LongType rank) {
+  LongType expected = 1;
+  for (LongType d = rank - 1; d >= 0; --d) {
+    if (shape[d] > 1 && stride[d] != expected) return false;
+    expected *= shape[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+inline void scatterRunSpinOrParallel_(LongType totalTasks, LongType totalOps, Fn&& fn) {
+  if (totalTasks <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (totalTasks <= 1 || physMax <= 1 || totalOps < 16384) {
+    fn(0, totalTasks);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalOps < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalTasks, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalTasks, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+}  // namespace
 
 ///////////////////////////////////////////////////////////////////
 // x - indices, z - input/output
 template <typename T>
 sd::LongType checkIndices_(NDArray& indices, NDArray& output, const int axis) {
+  const LongType xLen = indices.lengthOf();
+  if (xLen <= 0) return 0;
+
   std::atomic<int64_t> numOfBadIndx{0};
-
   const auto x = indices.bufferAsT<T>();
-
   const auto xShapeInfo = indices.shapeInfo();
   const auto zShapeInfo = output.shapeInfo();
-
-  // Cache shape information
   const auto xRank = shape::rank(xShapeInfo);
   const auto* xShape = shape::shapeOf(xShapeInfo);
   const auto* xStride = shape::stride(xShapeInfo);
+  const auto* zShape = shape::shapeOf(zShapeInfo);
 
-  auto func = PRAGMA_THREADS_FOR {
+  if (scatterIsDenseC_(xShapeInfo)) {
+    if (axis != -1) {
+      const LongType limit = zShape[axis];
+      scatterRunSpinOrParallel_(xLen, xLen, [&](LongType start, LongType stop) {
+        int64_t localBad = 0;
+        for (LongType i = start; i < stop; ++i) {
+          const LongType currentInd = static_cast<LongType>(x[i]);
+          if (currentInd < 0 || currentInd >= limit) ++localBad;
+        }
+        if (localBad > 0) numOfBadIndx.fetch_add(localBad, std::memory_order_relaxed);
+      });
+    } else {
+      const LongType lastDim = xRank > 0 ? xShape[xRank - 1] : 1;
+      scatterRunSpinOrParallel_(xLen, xLen, [&](LongType start, LongType stop) {
+        int64_t localBad = 0;
+        for (LongType i = start; i < stop; ++i) {
+          const LongType currentInd = static_cast<LongType>(x[i]);
+          const LongType dimIdx = xRank > 0 ? (i % lastDim) : 0;
+          if (currentInd < 0 || currentInd >= zShape[dimIdx]) ++localBad;
+        }
+        if (localBad > 0) numOfBadIndx.fetch_add(localBad, std::memory_order_relaxed);
+      });
+    }
+    return numOfBadIndx.load(std::memory_order_relaxed);
+  }
+
+  scatterRunSpinOrParallel_(xLen, xLen * 4, [&](LongType start, LongType stop) {
     sd::LongType xCoords[SD_MAX_RANK];
-
-    for (auto i = start; i < stop; i++) {
+    int64_t localBad = 0;
+    for (LongType i = start; i < stop; ++i) {
       INDEX2COORDS(i, xRank, xShape, xCoords);
-
       sd::LongType xOffset;
       COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-
-      const sd::LongType currentInd = x[xOffset];
-
+      const sd::LongType currentInd = static_cast<sd::LongType>(x[xOffset]);
       if (currentInd < 0 || currentInd >= shape::sizeAt(zShapeInfo, axis == -1 ? xCoords[xRank - 1] : axis)) {
-        ++numOfBadIndx;
+        ++localBad;
       }
     }
-  };
+    if (localBad > 0) numOfBadIndx.fetch_add(localBad, std::memory_order_relaxed);
+  });
 
-  samediff::Threads::parallel_for(func, 0, indices.lengthOf());
-
-  return numOfBadIndx;
+  return numOfBadIndx.load(std::memory_order_relaxed);
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -173,130 +270,273 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
   const LongType xLen = indices.lengthOf();
   const LongType numSlices = zRank == 0 ? 1 : output.sizeAt(0);
   const LongType sliceLen = output.lengthOf() / numSlices;
+  const bool denseX = scatterIsDenseC_(xShapeInfo);
+  const bool denseY = scatterIsDenseC_(yShapeInfo);
+  const bool denseZ = scatterIsDenseC_(zShapeInfo);
+  const LongType* xShape = shape::shapeOf(xShapeInfo);
+  const LongType* xStride = shape::stride(xShapeInfo);
+  const LongType* yShape = shape::shapeOf(yShapeInfo);
+  const LongType* yStride = shape::stride(yShapeInfo);
+  const LongType* zShape = shape::shapeOf(zShapeInfo);
+  const LongType* zStride = shape::stride(zShapeInfo);
 
   bool ordered = lock;
   if (!ordered) {
-    std::vector<bool> named(numSlices, false);
-    LongType coords[SD_MAX_RANK];
-    for (LongType k = 0; k < xLen && !ordered; ++k) {
-      LongType xOffset;
-      INDEX2COORDS(k, xRank, shape::shapeOf(xShapeInfo), coords);
-      COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
-      const auto slice = static_cast<LongType>(x[xOffset]);
-      if (slice < 0 || slice >= numSlices) continue;
-      ordered = named[slice];
-      named[slice] = true;
+    std::vector<uint8_t> named(static_cast<size_t>(numSlices), 0);
+    if (denseX) {
+      for (LongType k = 0; k < xLen; ++k) {
+        const auto slice = static_cast<LongType>(x[k]);
+        if (slice < 0 || slice >= numSlices) continue;
+        if (named[slice]) {
+          ordered = true;
+          break;
+        }
+        named[slice] = 1;
+      }
+    } else {
+      LongType coords[SD_MAX_RANK];
+      for (LongType k = 0; k < xLen; ++k) {
+        LongType xOffset;
+        INDEX2COORDS(k, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStride, coords, xOffset);
+        const auto slice = static_cast<LongType>(x[xOffset]);
+        if (slice < 0 || slice >= numSlices) continue;
+        if (named[slice]) {
+          ordered = true;
+          break;
+        }
+        named[slice] = 1;
+      }
     }
   }
 
   const bool accumulate = ordered && (op == pairwise::Add || op == pairwise::Subtract);
 
   if (accumulate) {
-    // Duplicate destinations with an accumulating op: fold every valid row targeting the same slice in
-    // AccT, ascending k, and round to storage once (ADR 0128 / libnd4j-math-kernels accumulation rule).
-    // AggregateType<Y> in its wrapping arithmetic: an integer fold wraps in the unsigned twin, never as a signed overflow.
     using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
     if (numSlices > std::numeric_limits<LongType>::max() / (xLen == 0 ? 1 : xLen))
       THROW_EXCEPTION("scatter: (num slices) x (index length) exceeds the int64 key range");
 
     constexpr LongType kNoKey = std::numeric_limits<LongType>::max();
-    std::vector<LongType> keys(xLen);
-    auto resolveRows = PRAGMA_THREADS_FOR {
-      LongType coords[SD_MAX_RANK];
-      for (auto k = start; k < stop; k++) {
-        LongType xOffset;
-        INDEX2COORDS(k, xRank, shape::shapeOf(xShapeInfo), coords);
-        COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
-        const auto slice = static_cast<LongType>(x[xOffset]);
-        keys[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
-      }
-    };
-    samediff::Threads::parallel_for(resolveRows, 0, xLen);
+    std::vector<LongType> keys(static_cast<size_t>(xLen));
+    LongType* keysPtr = keys.data();
+    if (denseX) {
+      scatterRunSpinOrParallel_(xLen, xLen, [=](LongType start, LongType stop) {
+        for (LongType k = start; k < stop; ++k) {
+          const auto slice = static_cast<LongType>(x[k]);
+          keysPtr[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
+        }
+      });
+    } else {
+      scatterRunSpinOrParallel_(xLen, xLen * 4, [=](LongType start, LongType stop) {
+        LongType coords[SD_MAX_RANK];
+        for (LongType k = start; k < stop; ++k) {
+          LongType xOffset;
+          INDEX2COORDS(k, xRank, xShape, coords);
+          COORDS2INDEX(xRank, xStride, coords, xOffset);
+          const auto slice = static_cast<LongType>(x[xOffset]);
+          keysPtr[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
+        }
+      });
+    }
 
     std::sort(keys.begin(), keys.end());
     LongType numValid = xLen;
     while (numValid > 0 && keys[numValid - 1] == kNoKey) --numValid;
     if (numValid == 0) return;
     std::vector<LongType> groupStart;
+    groupStart.reserve(static_cast<size_t>(numValid) + 1);
     for (LongType p = 0; p < numValid; ++p) {
       if (p == 0 || keys[p] / xLen != keys[p - 1] / xLen) groupStart.push_back(p);
     }
     const LongType numGroups = static_cast<LongType>(groupStart.size());
     groupStart.push_back(numValid);
+    const LongType* gsPtr = groupStart.data();
 
     const bool subtract = op == pairwise::Subtract;
-    auto apply = PRAGMA_THREADS_FOR {
+    if (denseY && denseZ) {
+      const LongType totalItems = numGroups * sliceLen;
+      if (numGroups >= 16) {
+        scatterRunSpinOrParallel_(numGroups, totalItems, [=](LongType gStart, LongType gStop) {
+          for (LongType g = gStart; g < gStop; ++g) {
+            const LongType first = gsPtr[g];
+            const LongType last = gsPtr[g + 1];
+            const LongType slice = keysPtr[first] / xLen;
+            Y* zRow = z + slice * sliceLen;
+            if (last - first == 1) {
+              const Y* yRow = y + (keysPtr[first] % xLen) * sliceLen;
+              for (LongType p = 0; p < sliceLen; ++p) applyScatterUpdate<Y>(op, zRow[p], yRow[p]);
+            } else {
+              for (LongType p = 0; p < sliceLen; ++p) {
+                AccT acc = static_cast<AccT>(0);
+                for (LongType idx = first; idx < last; ++idx) {
+                  const LongType k = keysPtr[idx] % xLen;
+                  const AccT update = static_cast<AccT>(y[k * sliceLen + p]);
+                  acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
+                }
+                zRow[p] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRow[p]) + acc));
+              }
+            }
+          }
+        });
+      } else {
+        scatterRunSpinOrParallel_(totalItems, totalItems, [=](LongType start, LongType stop) {
+          for (LongType item = start; item < stop; ++item) {
+            const LongType g = item / sliceLen;
+            const LongType p = item - g * sliceLen;
+            const LongType first = gsPtr[g];
+            const LongType last = gsPtr[g + 1];
+            const LongType slice = keysPtr[first] / xLen;
+            Y& zRef = z[slice * sliceLen + p];
+            if (last - first == 1) {
+              applyScatterUpdate<Y>(op, zRef, y[(keysPtr[first] % xLen) * sliceLen + p]);
+            } else {
+              AccT acc = static_cast<AccT>(0);
+              for (LongType idx = first; idx < last; ++idx) {
+                const LongType k = keysPtr[idx] % xLen;
+                const AccT update = static_cast<AccT>(y[k * sliceLen + p]);
+                acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
+              }
+              zRef = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRef) + acc));
+            }
+          }
+        });
+      }
+      return;
+    }
+
+    const LongType totalItems = numGroups * sliceLen;
+    scatterRunSpinOrParallel_(totalItems, totalItems * 4, [=](LongType start, LongType stop) {
       LongType coords[SD_MAX_RANK];
-      for (auto item = start; item < stop; item++) {
+      for (LongType item = start; item < stop; ++item) {
         const LongType g = item / sliceLen;
         const LongType p = item - g * sliceLen;
-        const LongType first = groupStart[g];
-        const LongType last = groupStart[g + 1];
-        const LongType slice = keys[first] / xLen;
+        const LongType first = gsPtr[g];
+        const LongType last = gsPtr[g + 1];
+        const LongType slice = keysPtr[first] / xLen;
 
         LongType zOffset;
-        INDEX2COORDS(slice * sliceLen + p, zRank, shape::shapeOf(zShapeInfo), coords);
-        COORDS2INDEX(zRank, shape::stride(zShapeInfo), coords, zOffset);
+        INDEX2COORDS(slice * sliceLen + p, zRank, zShape, coords);
+        COORDS2INDEX(zRank, zStride, coords, zOffset);
 
         if (last - first == 1) {
-          // A destination named once applies directly, as without repeats (and as CUDA does).
           LongType yOffset;
-          INDEX2COORDS((keys[first] % xLen) * sliceLen + p, yRank, shape::shapeOf(yShapeInfo), coords);
-          COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
+          INDEX2COORDS((keysPtr[first] % xLen) * sliceLen + p, yRank, yShape, coords);
+          COORDS2INDEX(yRank, yStride, coords, yOffset);
           applyScatterUpdate<Y>(op, z[zOffset], y[yOffset]);
           continue;
         }
         AccT acc = static_cast<AccT>(0);
         for (LongType idx = first; idx < last; ++idx) {
-          const LongType k = keys[idx] % xLen;
+          const LongType k = keysPtr[idx] % xLen;
           LongType yOffset;
-          INDEX2COORDS(k * sliceLen + p, yRank, shape::shapeOf(yShapeInfo), coords);
-          COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
+          INDEX2COORDS(k * sliceLen + p, yRank, yShape, coords);
+          COORDS2INDEX(yRank, yStride, coords, yOffset);
           const AccT update = static_cast<AccT>(y[yOffset]);
           acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
         }
         z[zOffset] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(z[zOffset]) + acc));
       }
-    };
-    samediff::Threads::parallel_for(apply, 0, numGroups * sliceLen);
+    });
   } else if (ordered) {
-    auto func = PRAGMA_THREADS_FOR {
+    // Pre-resolve valid (k, slice) pairs once outside the parallel loop.
+    std::vector<std::pair<LongType, LongType>> validKS;
+    validKS.reserve(static_cast<size_t>(xLen));
+    if (denseX) {
+      for (LongType k = 0; k < xLen; ++k) {
+        const auto slice = static_cast<LongType>(x[k]);
+        if (slice >= 0 && slice < numSlices) validKS.emplace_back(k, slice);
+      }
+    } else {
       LongType coords[SD_MAX_RANK];
-      for (auto p = start; p < stop; p++) {
-        for (LongType k = 0; k < xLen; ++k) {
-          LongType xOffset, yOffset, zOffset;
-          INDEX2COORDS(k, xRank, shape::shapeOf(xShapeInfo), coords);
-          COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
-          const auto slice = static_cast<LongType>(x[xOffset]);
-          if (slice < 0 || slice >= numSlices) continue;
+      for (LongType k = 0; k < xLen; ++k) {
+        LongType xOffset;
+        INDEX2COORDS(k, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStride, coords, xOffset);
+        const auto slice = static_cast<LongType>(x[xOffset]);
+        if (slice >= 0 && slice < numSlices) validKS.emplace_back(k, slice);
+      }
+    }
+    if (validKS.empty()) return;
+    const auto* ksPtr = validKS.data();
+    const LongType ksLen = static_cast<LongType>(validKS.size());
 
-          INDEX2COORDS(k * sliceLen + p, yRank, shape::shapeOf(yShapeInfo), coords);
-          COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
-          INDEX2COORDS(slice * sliceLen + p, zRank, shape::shapeOf(zShapeInfo), coords);
-          COORDS2INDEX(zRank, shape::stride(zShapeInfo), coords, zOffset);
+    if (denseY && denseZ) {
+      scatterRunSpinOrParallel_(sliceLen, sliceLen * ksLen, [=](LongType start, LongType stop) {
+        for (LongType idx = 0; idx < ksLen; ++idx) {
+          const Y* yRow = y + ksPtr[idx].first * sliceLen;
+          Y* zRow = z + ksPtr[idx].second * sliceLen;
+          if (op == pairwise::CopyPws) {
+            std::memcpy(zRow + start, yRow + start, static_cast<size_t>(stop - start) * sizeof(Y));
+          } else {
+            for (LongType p = start; p < stop; ++p) applyScatterUpdate<Y>(op, zRow[p], yRow[p]);
+          }
+        }
+      });
+      return;
+    }
+
+    scatterRunSpinOrParallel_(sliceLen, sliceLen * ksLen * 4, [=](LongType start, LongType stop) {
+      LongType coords[SD_MAX_RANK];
+      for (LongType p = start; p < stop; ++p) {
+        for (LongType idx = 0; idx < ksLen; ++idx) {
+          const LongType k = ksPtr[idx].first;
+          const LongType slice = ksPtr[idx].second;
+          LongType yOffset, zOffset;
+          INDEX2COORDS(k * sliceLen + p, yRank, yShape, coords);
+          COORDS2INDEX(yRank, yStride, coords, yOffset);
+          INDEX2COORDS(slice * sliceLen + p, zRank, zShape, coords);
+          COORDS2INDEX(zRank, zStride, coords, zOffset);
           applyScatterUpdate<Y>(op, z[zOffset], y[yOffset]);
         }
       }
-    };
-    samediff::Threads::parallel_for(func, 0, sliceLen);
+    });
   } else {
-    auto func = PRAGMA_THREADS_FOR {
+    const LongType uLen = updates.lengthOf();
+    if (denseX && denseY && denseZ) {
+      if (xLen >= 16) {
+        scatterRunSpinOrParallel_(xLen, uLen, [=](LongType kStart, LongType kStop) {
+          for (LongType k = kStart; k < kStop; ++k) {
+            const auto slice = static_cast<LongType>(x[k]);
+            if (slice < 0 || slice >= numSlices) continue;
+            const Y* yRow = y + k * sliceLen;
+            Y* zRow = z + slice * sliceLen;
+            if (op == pairwise::CopyPws) {
+              std::memcpy(zRow, yRow, static_cast<size_t>(sliceLen) * sizeof(Y));
+            } else {
+              for (LongType p = 0; p < sliceLen; ++p) applyScatterUpdate<Y>(op, zRow[p], yRow[p]);
+            }
+          }
+        });
+      } else {
+        scatterRunSpinOrParallel_(uLen, uLen, [=](LongType start, LongType stop) {
+          for (LongType i = start; i < stop; ++i) {
+            const LongType k = i / sliceLen;
+            const auto slice = static_cast<LongType>(x[k]);
+            if (slice < 0 || slice >= numSlices) continue;
+            applyScatterUpdate<Y>(op, z[slice * sliceLen + (i - k * sliceLen)], y[i]);
+          }
+        });
+      }
+      return;
+    }
+
+    scatterRunSpinOrParallel_(uLen, uLen * 4, [=](LongType start, LongType stop) {
       LongType coords[SD_MAX_RANK];
-      for (auto i = start; i < stop; i++) {
+      for (LongType i = start; i < stop; ++i) {
         LongType xOffset, yOffset, zOffset;
-        INDEX2COORDS(i / sliceLen, xRank, shape::shapeOf(xShapeInfo), coords);
-        COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
+        INDEX2COORDS(i / sliceLen, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStride, coords, xOffset);
         const auto slice = static_cast<LongType>(x[xOffset]);
         if (slice < 0 || slice >= numSlices) continue;
 
-        INDEX2COORDS(i, yRank, shape::shapeOf(yShapeInfo), coords);
-        COORDS2INDEX(yRank, shape::stride(yShapeInfo), coords, yOffset);
-        INDEX2COORDS(slice * sliceLen + i % sliceLen, zRank, shape::shapeOf(zShapeInfo), coords);
-        COORDS2INDEX(zRank, shape::stride(zShapeInfo), coords, zOffset);
+        INDEX2COORDS(i, yRank, yShape, coords);
+        COORDS2INDEX(yRank, yStride, coords, yOffset);
+        INDEX2COORDS(slice * sliceLen + i % sliceLen, zRank, zShape, coords);
+        COORDS2INDEX(zRank, zStride, coords, zOffset);
         applyScatterUpdate<Y>(op, z[zOffset], y[yOffset]);
       }
-    };
-    samediff::Threads::parallel_for(func, 0, updates.lengthOf());
+    });
   }
 }
 
@@ -315,36 +555,8 @@ void scatter(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, NDA
 }
 
 ///////////////////////////////////////////////////////////////////
-// scatterND -- cross-backend deterministic contract (CPU / CUDA / Vulkan):
-//
-//   indices x: [p0..p{P-1}, D]  -> U = prod(p) index rows, row u = x[prefix(u), 0..D)
-//   updates y: [p0..p{P-1}, s0..s{R-1}] where z.shape[D..] == s (S = prod(s) slice elements)
-//   output  z: [t0..t{D-1}, s0..s{R-1}]
-//
-//   * A row with any coordinate outside [0, z.dim(j)) is SKIPPED (no write) on every backend;
-//     the op layer raises an error instead when checkIndices (B_ARG(1)) is set.
-//   * Add / Subtract (scatter_nd, scatter_nd_add, scatter_nd_sub): every valid contribution is
-//     applied, so duplicate rows ACCUMULATE, bit-identically on every backend:
-//         acc = +0 (AccT);  for each valid row u targeting t, ascending u:  acc = acc (+|-) (AccT)y[u]
-//         z[t] = (Y)((AccT)z[t] + acc)            -- ONE rounding to the storage dtype
-//     AccT = simdOps::AggregateType<Y> (float for half/bfloat16, Y otherwise). Subtract is
-//     acc - u, which is IEEE-identical to acc + (-u). Because acc starts at +0 it is never -0,
-//     so a zero seed (scatter_nd) gives exactly (Y)acc.
-//   * CopyPws (scatter_nd_update): for every target the row with the HIGHEST linear row id u
-//     (last in row-major order of the indices' leading dims) wins; untouched targets keep their
-//     prior value.
-//   * The `lock` flag carries no semantics: the result is identical with or without it.
-//
-// CPU realization: every valid row gets the unique key (target * U + u); sorting the keys groups
-// the rows by target with ascending u inside each group (the same grouping CUDA and Vulkan
-// build on the device). Work items are then (group, slice element) pairs: each folds its group
-// in row order in AccT and stores once (or, for CopyPws, copies the group's last row). Items
-// own disjoint z elements, so the parallel loop is race-free and bit-reproducible. The serial
-// fold inside one group is the only ordered chain: IEEE addition is not associative, so a
-// row-order sum cannot be split without changing its bits.
 template <typename X, typename Y>
 static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArray& output) {
-  // AggregateType<Y> in its wrapping arithmetic, as scatter_ folds.
   using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
   const X* x = indices.bufferAsT<X>();
   const Y* y = updates.bufferAsT<Y>();
@@ -355,7 +567,6 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
   const LongType* zShapeInfo = output.shapeInfo();
 
   const LongType xRank = shape::rank(xShapeInfo);
-  const LongType yRank = shape::rank(yShapeInfo);
   const LongType zRank = shape::rank(zShapeInfo);
   const LongType* xShape = shape::shapeOf(xShapeInfo);
   const LongType* xStride = shape::stride(xShapeInfo);
@@ -375,66 +586,153 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
 
   LongType targetRows = 1;
   for (LongType d = 0; d < depth; ++d) targetRows *= zShape[d];
-  // Keys (target * U + u) must stay below the int64 range.
   if (targetRows > std::numeric_limits<LongType>::max() / numRows)
     THROW_EXCEPTION("scatterND: (output target rows) x (index rows) exceeds the int64 key range");
 
-  // Pass 1: resolve every index row once (row base offsets into y and z) and give each valid
-  // row its grouping key; skipped rows get the int64 maximum, which sorts after every key.
+  const bool denseX = scatterIsDenseC_(xShapeInfo);
+  const bool denseY = scatterIsDenseC_(yShapeInfo);
+  const LongType* zSliceShape = zShape + depth;
+  const LongType* zSliceStride = zStride + depth;
+  const LongType* ySliceStride = yStride + prefixRank;
+  const bool denseSlices = scatterTailIsDenseC_(zSliceShape, zSliceStride, sliceRank) &&
+                           scatterTailIsDenseC_(zSliceShape, ySliceStride, sliceRank);
+
   constexpr LongType kNoKey = std::numeric_limits<LongType>::max();
-  std::vector<LongType> rowY(numRows);
-  std::vector<LongType> rowZ(numRows);
-  std::vector<LongType> keys(numRows);
+  std::vector<LongType> rowY(static_cast<size_t>(numRows));
+  std::vector<LongType> rowZ(static_cast<size_t>(numRows));
+  std::vector<LongType> keys(static_cast<size_t>(numRows));
+  LongType* rowYPtr = rowY.data();
+  LongType* rowZPtr = rowZ.data();
+  LongType* keysPtr = keys.data();
 
-  auto resolveRows = PRAGMA_THREADS_FOR {
-    LongType xCoords[SD_MAX_RANK];
-    for (auto u = start; u < stop; u++) {
-      INDEX2COORDS(u, prefixRank, xShape, xCoords);
-      LongType yRowOffset;
-      COORDS2INDEX(prefixRank, yStride, xCoords, yRowOffset);
-      LongType zRowOffset = 0;
-      LongType targetRow = 0;
-      bool valid = true;
-      for (LongType j = 0; j < depth; ++j) {
-        xCoords[prefixRank] = j;
-        LongType xOffset;
-        COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-        const LongType target = static_cast<LongType>(x[xOffset]);
-        if (target < 0 || target >= zShape[j]) {
-          valid = false;
-          break;
+  if (denseX && denseY) {
+    scatterRunSpinOrParallel_(numRows, numRows * std::max<LongType>(1, depth), [=](LongType start, LongType stop) {
+      for (LongType u = start; u < stop; ++u) {
+        const X* xRow = x + u * depth;
+        LongType zRowOffset = 0;
+        LongType targetRow = 0;
+        bool valid = true;
+        for (LongType j = 0; j < depth; ++j) {
+          const LongType target = static_cast<LongType>(xRow[j]);
+          if (target < 0 || target >= zShape[j]) {
+            valid = false;
+            break;
+          }
+          zRowOffset += target * zStride[j];
+          targetRow = targetRow * zShape[j] + target;
         }
-        zRowOffset += target * zStride[j];
-        targetRow = targetRow * zShape[j] + target;
+        rowYPtr[u] = u * sliceLen;
+        rowZPtr[u] = zRowOffset;
+        keysPtr[u] = valid ? targetRow * numRows + u : kNoKey;
       }
-      rowY[u] = yRowOffset;
-      rowZ[u] = zRowOffset;
-      keys[u] = valid ? targetRow * numRows + u : kNoKey;
-    }
-  };
-  samediff::Threads::parallel_for(resolveRows, 0, numRows);
+    });
+  } else {
+    scatterRunSpinOrParallel_(numRows, numRows * std::max<LongType>(1, depth) * 4, [=](LongType start, LongType stop) {
+      LongType xCoords[SD_MAX_RANK];
+      for (LongType u = start; u < stop; ++u) {
+        INDEX2COORDS(u, prefixRank, xShape, xCoords);
+        LongType yRowOffset;
+        COORDS2INDEX(prefixRank, yStride, xCoords, yRowOffset);
+        LongType zRowOffset = 0;
+        LongType targetRow = 0;
+        bool valid = true;
+        for (LongType j = 0; j < depth; ++j) {
+          xCoords[prefixRank] = j;
+          LongType xOffset;
+          COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+          const LongType target = static_cast<LongType>(x[xOffset]);
+          if (target < 0 || target >= zShape[j]) {
+            valid = false;
+            break;
+          }
+          zRowOffset += target * zStride[j];
+          targetRow = targetRow * zShape[j] + target;
+        }
+        rowYPtr[u] = yRowOffset;
+        rowZPtr[u] = zRowOffset;
+        keysPtr[u] = valid ? targetRow * numRows + u : kNoKey;
+      }
+    });
+  }
 
-  // Group rows by target, ascending u within a group (keys are unique, so the order is total).
   std::sort(keys.begin(), keys.end());
   LongType numValid = numRows;
   while (numValid > 0 && keys[numValid - 1] == kNoKey) --numValid;
   if (numValid == 0) return;
   std::vector<LongType> groupStart;
+  groupStart.reserve(static_cast<size_t>(numValid) + 1);
   for (LongType p = 0; p < numValid; ++p) {
     if (p == 0 || keys[p] / numRows != keys[p - 1] / numRows) groupStart.push_back(p);
   }
   const LongType numGroups = static_cast<LongType>(groupStart.size());
   groupStart.push_back(numValid);
+  const LongType* gsPtr = groupStart.data();
 
-  // Pass 2: one work item per (group, slice element); each owns one z element.
-  const LongType* zSliceShape = zShape + depth;
-  const LongType* zSliceStride = zStride + depth;
-  const LongType* ySliceStride = yStride + prefixRank;
   const bool subtract = op == pairwise::Subtract;
   const bool assign = op == pairwise::CopyPws;
-  auto apply = PRAGMA_THREADS_FOR {
+  const LongType totalItems = numGroups * sliceLen;
+
+  if (denseSlices) {
+    if (numGroups >= 16) {
+      scatterRunSpinOrParallel_(numGroups, totalItems, [=](LongType gStart, LongType gStop) {
+        for (LongType g = gStart; g < gStop; ++g) {
+          const LongType first = gsPtr[g];
+          const LongType last = gsPtr[g + 1];
+          Y* zRow = z + rowZPtr[keysPtr[first] % numRows];
+          if (assign) {
+            const Y* yRow = y + rowYPtr[keysPtr[last - 1] % numRows];
+            std::memcpy(zRow, yRow, static_cast<size_t>(sliceLen) * sizeof(Y));
+          } else if (last - first == 1) {
+            const Y* yRow = y + rowYPtr[keysPtr[first] % numRows];
+            if (subtract) {
+              for (LongType s = 0; s < sliceLen; ++s) {
+                const AccT acc = static_cast<AccT>(static_cast<AccT>(0) - static_cast<AccT>(yRow[s]));
+                zRow[s] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRow[s]) + acc));
+              }
+            } else {
+              for (LongType s = 0; s < sliceLen; ++s) {
+                zRow[s] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRow[s]) + static_cast<AccT>(yRow[s])));
+              }
+            }
+          } else {
+            for (LongType s = 0; s < sliceLen; ++s) {
+              AccT acc = static_cast<AccT>(0);
+              for (LongType p = first; p < last; ++p) {
+                const AccT update = static_cast<AccT>(y[rowYPtr[keysPtr[p] % numRows] + s]);
+                acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
+              }
+              zRow[s] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRow[s]) + acc));
+            }
+          }
+        }
+      });
+    } else {
+      scatterRunSpinOrParallel_(totalItems, totalItems, [=](LongType start, LongType stop) {
+        for (LongType item = start; item < stop; ++item) {
+          const LongType g = item / sliceLen;
+          const LongType s = item - g * sliceLen;
+          const LongType first = gsPtr[g];
+          const LongType last = gsPtr[g + 1];
+          Y& target = z[rowZPtr[keysPtr[first] % numRows] + s];
+          if (assign) {
+            target = y[rowYPtr[keysPtr[last - 1] % numRows] + s];
+          } else {
+            AccT acc = static_cast<AccT>(0);
+            for (LongType p = first; p < last; ++p) {
+              const AccT update = static_cast<AccT>(y[rowYPtr[keysPtr[p] % numRows] + s]);
+              acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
+            }
+            target = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(target) + acc));
+          }
+        }
+      });
+    }
+    return;
+  }
+
+  scatterRunSpinOrParallel_(totalItems, totalItems * 4, [=](LongType start, LongType stop) {
     LongType sliceCoords[SD_MAX_RANK];
-    for (auto item = start; item < stop; item++) {
+    for (LongType item = start; item < stop; ++item) {
       const LongType g = item / sliceLen;
       const LongType s = item - g * sliceLen;
       INDEX2COORDS(s, sliceRank, zSliceShape, sliceCoords);
@@ -442,23 +740,21 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
       COORDS2INDEX(sliceRank, zSliceStride, sliceCoords, zSliceOffset);
       LongType ySliceOffset;
       COORDS2INDEX(sliceRank, ySliceStride, sliceCoords, ySliceOffset);
-      const LongType first = groupStart[g];
-      const LongType last = groupStart[g + 1];
-      Y& target = z[rowZ[keys[first] % numRows] + zSliceOffset];
+      const LongType first = gsPtr[g];
+      const LongType last = gsPtr[g + 1];
+      Y& target = z[rowZPtr[keysPtr[first] % numRows] + zSliceOffset];
       if (assign) {
-        // CopyPws (validated by the caller): the group's highest row id wins.
-        target = y[rowY[keys[last - 1] % numRows] + ySliceOffset];
+        target = y[rowYPtr[keysPtr[last - 1] % numRows] + ySliceOffset];
         continue;
       }
       AccT acc = static_cast<AccT>(0);
       for (LongType p = first; p < last; ++p) {
-        const AccT update = static_cast<AccT>(y[rowY[keys[p] % numRows] + ySliceOffset]);
+        const AccT update = static_cast<AccT>(y[rowYPtr[keysPtr[p] % numRows] + ySliceOffset]);
         acc = subtract ? static_cast<AccT>(acc - update) : static_cast<AccT>(acc + update);
       }
       target = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(target) + acc));
     }
-  };
-  samediff::Threads::parallel_for(apply, 0, numGroups * sliceLen);
+  });
 }
 
 ///////////////////////////////////////////////////////////////////

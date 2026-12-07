@@ -1428,6 +1428,27 @@
 
         <!-- Profile for dual-backend testing: CPU + CUDA -->
         <profile>
+            <id>with-cpu-spillover</id>
+            <activation>
+                <activeByDefault>false</activeByDefault>
+            </activation>
+            <dependencies>
+                <!-- Secondary CPU backend (nd4j-native) alongside any primary GPU backend (CUDA/Vulkan) -->
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-native</artifactId>
+                    <version>${dl4j.version}</version>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-native</artifactId>
+                    <version>${dl4j.version}</version>
+                    <classifier>${platform.classifier}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+
+        <profile>
             <id>multi-backend-dual</id>
             <activation>
                 <activeByDefault>false</activeByDefault>

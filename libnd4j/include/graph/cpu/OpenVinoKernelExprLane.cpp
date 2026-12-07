@@ -108,6 +108,7 @@
 #include <graph/cpu/OpenVinoKernelExprLane.h>
 #include <array/DataTypeUtils.h>
 #include <graph/DspDiagnostics.h>
+#include <system/config/DispatchEpoch.h>
 #include <graph/cpu/OpenVinoGraphBackend.h>
 #include <graph/kernelspec/AttentionVendorProfile.h>
 #include <graph/kernelspec/ConversionCompositions.h>
@@ -324,6 +325,24 @@ struct OpenVinoExprLane {
   // (ADR-0134) is this lane's first MAP statement with no bound operand of its own shape to borrow
   // instead, so it needs the stage's real extent directly rather than through a live input.
   std::vector<LongType> shape;
+  // Axis-0 chunking state when emitOpenVinoKernel wraps a large (>67M-element)
+  // input-less RANDOM_GENERATION dispatch in an ov::op::v5::Loop over axis-0
+  // slices concatenated via get_concatenated_slices: each iteration computes
+  // [chunkAxis0Rows, ...] in L3-cache-sized buffers instead of materializing
+  // multi-gigabyte intermediates per unrolled Philox round.
+  std::vector<LongType> chunkFullShape;
+  LongType chunkAxis0Rows = 0;
+  LongType chunkAxis0Count = 0;
+  Value chunkAxis0Iter;
+
+  std::vector<LongType> effectiveChunkShape(const std::vector<LongType>& requested) const {
+    if (chunkAxis0Rows > 0 && requested == chunkFullShape) {
+      std::vector<LongType> chunked = requested;
+      chunked[0] = chunkAxis0Rows;
+      return chunked;
+    }
+    return requested;
+  }
   // ExprOp::REDUCE_POSITION (ReduceContract.h's matchPositionProgram): bound by KernelTemplates.h's
   // emittedPass for the duration of one REDUCE pass's own .map() call -- the pass's pre-reduction
   // shape and which of its axes are reduced (RowDispatch.cpp's admitGeometry already proves them
@@ -527,7 +546,7 @@ struct OpenVinoExprLane {
     kernelInputs = streams;
     // One stage per output: earlier stages' outputs stay (stageOutputShape).
     kernelOutputs.resize(kernel.outputs.size());
-    shape = kernelspec::stageOutputShape(kernel, stage);
+    shape = effectiveChunkShape(kernelspec::stageOutputShape(kernel, stage));
     return "";
   }
   // A stage's stream bindings end with the stage. bindStream grows `streams`
@@ -590,6 +609,24 @@ struct OpenVinoExprLane {
   int integerWidth() const { return integral ? (carriedBits != 0 ? carriedBits : 8) : 0; }
   // The kernel templates' binding (KernelTemplates.h).
   void bind(const kernelspec::ExprGraph&, std::vector<Value> values) {
+    // A large static NUMPY Broadcast of a rank-0 scalar (e.g. tokenFill / tokenBroadcast
+    // over a >2^31-element random domain) is semantically identical to the scalar itself
+    // inside an elementwise ExprGraph (every binary/ternary op uses NUMPY auto-broadcast,
+    // and Emitter::map/mapAll broadcasts every graph output back to the target shape).
+    // Unwrapping it avoids materializing multi-gigabyte scalar-broadcast intermediates
+    // and lets scalar expressions (Philox keys, uniform bounds) evaluate on 4-byte scalars.
+    for (Value& value : values) {
+      const auto broadcast = ov::as_type_ptr<ov::op::v3::Broadcast>(value.get_node_shared_ptr());
+      if (!broadcast || broadcast->get_broadcast_spec().m_type != ov::op::BroadcastType::NUMPY) continue;
+      const ov::PartialShape& outShape = value.get_partial_shape();
+      if (!outShape.is_static() || ov::shape_size(outShape.to_shape()) <= 256) continue;
+      const Value src = broadcast->input_value(0);
+      if (src.get_element_type() != value.get_element_type()) continue;
+      const ov::PartialShape& srcShape = src.get_partial_shape();
+      if (!srcShape.is_static() || srcShape.rank().get_length() != 0) continue;
+      if (ov::storage_is_exact(broadcast) != ov::storage_is_exact(src.get_node_shared_ptr())) continue;
+      value = src;
+    }
     inputTotal = static_cast<int>(values.size());
     inputs = std::move(values);
   }
@@ -938,7 +975,8 @@ bool heldAsConstant(const OvValue& value) {
     const auto found = memo.find(node);
     if (found != memo.end() && !found->second.node.expired())
       return found->second.constant ? Constness::CONSTANT : Constness::COMPUTED;
-    if (ov::is_type<ov::op::v0::Parameter>(node)) return Constness::COMPUTED;
+    if (ov::is_type<ov::op::v0::Parameter>(node) || ov::pass::constant_folding_is_disabled(node))
+      return Constness::COMPUTED;
     const bool shapeOf = ov::is_type<ov::op::v0::ShapeOf>(node) || ov::is_type<ov::op::v3::ShapeOf>(node);
     if (shapeOf && node->get_input_partial_shape(0).is_static()) {
       record(node, true);
@@ -1152,8 +1190,21 @@ OvValue boolMask(const OvValue& b) {
 }
 
 // `t` where `mask` is all ones and `f` where it is 0: f ^ ((t ^ f) & mask),
-// the Select of i32 data that never passes through f32.
-OvValue blend(const OvValue& mask, const OvValue& t, const OvValue& f) { return bitXor(f, bitAnd(bitXor(t, f), mask)); }
+// the Select of i32 data that never passes through f32. Fold constant scalar
+// all-ones / all-zeros masks (e.g. composeIntegerShift's constant in-range
+// guard) directly when the surviving branch already carries the broadcast shape.
+OvValue blend(const OvValue& mask, const OvValue& t, const OvValue& f) {
+  if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(mask.get_node_shared_ptr());
+      c && c->get_shape().empty() && c->get_element_type().is_integral_number()) {
+    const int64_t m = c->cast_vector<int64_t>()[0];
+    const ov::PartialShape& ts = t.get_partial_shape();
+    const ov::PartialShape& fs = f.get_partial_shape();
+    const bool sameShape = ts.is_static() && fs.is_static() && ts == fs;
+    if (m == -1 && (sameShape || (fs.is_static() && fs.rank().get_length() == 0))) return t;
+    if (m == 0 && (sameShape || (ts.is_static() && ts.rank().get_length() == 0))) return f;
+  }
+  return bitXor(f, bitAnd(bitXor(t, f), mask));
+}
 
 // `x` (any real element type) narrowed or widened into `target` via the
 // plugin's own Convert, into a fixed target integer type outside any lane
@@ -6175,10 +6226,18 @@ class TokenizerReplay {
   // The bodies over `order` (the island in get_ordered_ops order), tokenizing the candidates `admit` accepts; every
   // other node is a plugin node to them.
   std::vector<Body> run(const std::vector<const ov::Node*>& order, const std::function<bool(const ov::Node*)>& admit) {
+    ensureOrderCache(order);
     bodies_.clear();
     owner_.clear();
-    for (const ov::Node* node : order)
-      if (candidate(node) && admit(node)) tokenize(node);
+    if (orderCacheReady_) {
+      for (size_t i = 0; i < order.size(); ++i) {
+        const ov::Node* node = order[i];
+        if (staticCandidate_[i] && node->get_rt_info().count("SnippetsNodeType") == 0 && admit(node)) tokenize(node);
+      }
+    } else {
+      for (const ov::Node* node : order)
+        if (candidate(node) && admit(node)) tokenize(node);
+    }
     std::vector<Body> live;
     for (Body& body : bodies_)
       if (body.live) live.push_back(std::move(body));
@@ -6233,6 +6292,65 @@ class TokenizerReplay {
   size_t gprs_;
   std::vector<Body> bodies_;
   std::unordered_map<const ov::Node*, size_t> owner_;
+  std::vector<const ov::Node*> cachedOrder_;
+  std::unordered_map<const ov::Node*, int> topoIdx_;
+  std::vector<std::vector<int>> adjProducers_;
+  std::vector<uint8_t> staticCandidate_;
+  std::vector<size_t> cachedResultReaders_;
+  std::vector<uint32_t> visitStamp_;
+  std::vector<uint32_t> mergedStamp_;
+  std::vector<int> pendingIdx_;
+  uint32_t currentVisitStamp_ = 0;
+  uint32_t currentMergedStamp_ = 0;
+  bool orderCacheReady_ = false;
+  bool allEdgesForward_ = false;
+
+  void ensureOrderCache(const std::vector<const ov::Node*>& order) {
+    if (orderCacheReady_ && cachedOrder_.size() == order.size() &&
+        std::equal(cachedOrder_.begin(), cachedOrder_.end(), order.begin())) {
+      return;
+    }
+    cachedOrder_ = order;
+    const size_t n = order.size();
+    topoIdx_.clear();
+    topoIdx_.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) topoIdx_.emplace(order[i], static_cast<int>(i));
+    staticCandidate_.assign(n, 0);
+    cachedResultReaders_.assign(n, 0);
+    adjProducers_.assign(n, {});
+    visitStamp_.assign(n, 0);
+    mergedStamp_.assign(n, 0);
+    currentVisitStamp_ = 0;
+    currentMergedStamp_ = 0;
+    bool allInOrder = true;
+    bool allForward = true;
+    std::vector<const ov::Node*> producers;
+    for (size_t i = 0; i < n; ++i) {
+      const ov::Node* node = order[i];
+      if (!ov::is_type_any_of<ov::op::v0::Constant, ov::op::v0::Parameter, ov::op::v0::Result>(node) &&
+          !tokenizer_.foldsToConstant(node) && !tokenizer_.dropsConvert(node) && !tokenizer_.refuses(node)) {
+        staticCandidate_[i] = 1;
+      }
+      cachedResultReaders_[i] = computeResultReaders(node);
+      producers.clear();
+      producersOf(node, producers);
+      auto& adj = adjProducers_[i];
+      adj.reserve(producers.size());
+      for (const ov::Node* p : producers) {
+        const auto it = topoIdx_.find(p);
+        if (it == topoIdx_.end()) {
+          allInOrder = false;
+          allForward = false;
+        } else {
+          const int pIdx = it->second;
+          if (pIdx >= static_cast<int>(i)) allForward = false;
+          adj.push_back(pIdx);
+        }
+      }
+    }
+    orderCacheReady_ = true;
+    allEdgesForward_ = allInOrder && allForward;
+  }
 
   bool constant(const ov::Node* node) {
     return ov::is_type<ov::op::v0::Constant>(node) || tokenizer_.foldsToConstant(node);
@@ -6276,13 +6394,21 @@ class TokenizerReplay {
   }
 
   // get_num_result_children (tokenization_utils.cpp:62-70).
-  size_t resultReaders(const ov::Node* node) {
+  size_t computeResultReaders(const ov::Node* node) {
     const std::shared_ptr<ov::Node> self = std::const_pointer_cast<ov::Node>(node->shared_from_this());
     std::vector<const ov::Node*> readers;
     for (size_t k = 0; k < self->get_output_size(); ++k) readersOf(self->output(k), readers);
     return static_cast<size_t>(std::count_if(readers.begin(), readers.end(), [](const ov::Node* reader) {
       return ov::is_type<ov::op::v0::Result>(reader);
     }));
+  }
+
+  size_t resultReaders(const ov::Node* node) {
+    if (orderCacheReady_) {
+      const auto it = topoIdx_.find(node);
+      if (it != topoIdx_.end()) return cachedResultReaders_[static_cast<size_t>(it->second)];
+    }
+    return computeResultReaders(node);
   }
 
   // has_result_child (tokenization_utils.cpp:55-60).
@@ -6308,6 +6434,73 @@ class TokenizerReplay {
     if (mergedBodies.count(b) != 0) return false;
     if (refusedBodies.count(b) != 0) return true;
     const Body& body = bodies_[static_cast<size_t>(b)];
+    if (allEdgesForward_) {
+      if (++currentMergedStamp_ == 0) {
+        std::fill(mergedStamp_.begin(), mergedStamp_.end(), 0);
+        currentMergedStamp_ = 1;
+      }
+      const uint32_t mStamp = currentMergedStamp_;
+      int minMergedIdx = static_cast<int>(cachedOrder_.size());
+      auto markMerged = [&](const ov::Node* node) -> int {
+        const auto it = topoIdx_.find(node);
+        if (it == topoIdx_.end()) return -1;
+        const int idx = it->second;
+        mergedStamp_[static_cast<size_t>(idx)] = mStamp;
+        if (idx < minMergedIdx) minMergedIdx = idx;
+        return idx;
+      };
+      bool allMapped = true;
+      for (const ov::Node* member : merged) {
+        if (markMerged(member) < 0) { allMapped = false; break; }
+      }
+      for (const ov::Node* member : body.members) {
+        if (!allMapped || markMerged(member) < 0) { allMapped = false; break; }
+      }
+      if (allMapped) {
+        if (++currentVisitStamp_ == 0) {
+          std::fill(visitStamp_.begin(), visitStamp_.end(), 0);
+          currentVisitStamp_ = 1;
+        }
+        const uint32_t vStamp = currentVisitStamp_;
+        pendingIdx_.clear();
+        auto seedOutside = [&](const ov::Node* member) {
+          const int mIdx = topoIdx_.find(member)->second;
+          for (int pIdx : adjProducers_[static_cast<size_t>(mIdx)]) {
+            if (pIdx < minMergedIdx) continue;
+            if (mergedStamp_[static_cast<size_t>(pIdx)] != mStamp &&
+                visitStamp_[static_cast<size_t>(pIdx)] != vStamp) {
+              visitStamp_[static_cast<size_t>(pIdx)] = vStamp;
+              pendingIdx_.push_back(pIdx);
+            }
+          }
+        };
+        for (const ov::Node* member : merged) seedOutside(member);
+        for (const ov::Node* member : body.members) seedOutside(member);
+        bool cycle = false;
+        while (!pendingIdx_.empty() && !cycle) {
+          const int curIdx = pendingIdx_.back();
+          pendingIdx_.pop_back();
+          for (int pIdx : adjProducers_[static_cast<size_t>(curIdx)]) {
+            if (pIdx < minMergedIdx) continue;
+            if (mergedStamp_[static_cast<size_t>(pIdx)] == mStamp) {
+              cycle = true;
+              break;
+            }
+            if (visitStamp_[static_cast<size_t>(pIdx)] != vStamp) {
+              visitStamp_[static_cast<size_t>(pIdx)] = vStamp;
+              pendingIdx_.push_back(pIdx);
+            }
+          }
+        }
+        if (cycle) {
+          refusedBodies.insert(b);
+        } else {
+          merged.insert(body.members.begin(), body.members.end());
+          mergedBodies.insert(b);
+        }
+        return cycle;
+      }
+    }
     merged.insert(body.members.begin(), body.members.end());
     NodeSet visited;
     std::vector<const ov::Node*> pending;
@@ -6350,14 +6543,14 @@ class TokenizerReplay {
                                 const std::set<long>& mergedBodies, const std::vector<long>& stitched,
                                 const std::vector<OvValue>& external) {
     const std::set<long> absorbedSet(absorbed.begin(), absorbed.end());
-    const std::string at = "TokenizerReplay at " + node->get_friendly_name() + ": ";
+    auto at = [&]() { return "TokenizerReplay at " + node->get_friendly_name() + ": "; };
     if (absorbedSet != mergedBodies)
-      THROW_EXCEPTION((at + "the cycle walk merged " + std::to_string(mergedBodies.size()) +
+      THROW_EXCEPTION((at() + "the cycle walk merged " + std::to_string(mergedBodies.size()) +
                        " input bodies but the merge absorbed " + std::to_string(absorbedSet.size()))
                           .c_str());
     for (long t : stitched)
       if (absorbedSet.count(t) == 0)
-        THROW_EXCEPTION((at + "a stitched edge reads body " + std::to_string(t) + ", which the merge did not absorb")
+        THROW_EXCEPTION((at() + "a stitched edge reads body " + std::to_string(t) + ", which the merge did not absorb")
                             .c_str());
     NodeSet members{node};
     for (long b : absorbed) {
@@ -6366,7 +6559,7 @@ class TokenizerReplay {
     }
     for (const OvValue& value : external)
       if (members.count(value.get_node()) != 0)
-        THROW_EXCEPTION((at + "external input " + value.get_node()->get_friendly_name() + "." +
+        THROW_EXCEPTION((at() + "external input " + value.get_node()->get_friendly_name() + "." +
                          std::to_string(value.get_index()) +
                          " is produced inside the merge; the stitch and the cycle walk disagree")
                             .c_str());
@@ -7607,6 +7800,16 @@ OvValue kexprOutputCoord(OpenVinoExprLane& lane, const OvExprArgs& args) {
     // walk's coordinate that is no position is its compute.
     line = ov::op::v0::Constant::create(lineType, ov::Shape{static_cast<size_t>(extent)}, positions)->output(0);
   }
+  if (lane.chunkAxis0Rows > 0 && axis == 0 && lane.chunkAxis0Iter.get_node_shared_ptr()) {
+    const OvValue iterCast =
+        (lineType == lane.chunkAxis0Iter.get_element_type())
+            ? lane.chunkAxis0Iter
+            : std::make_shared<ov::op::v0::Convert>(lane.chunkAxis0Iter, lineType)->output(0);
+    const OvValue strideVal =
+        ov::op::v0::Constant::create(lineType, ov::Shape{}, std::vector<int64_t>{lane.chunkAxis0Rows})->output(0);
+    const OvValue base = std::make_shared<ov::op::v1::Multiply>(iterCast, strideVal)->output(0);
+    line = std::make_shared<ov::op::v1::Add>(line, base)->output(0);
+  }
   std::vector<int64_t> broadcastable(lane.shape.size(), 1);
   broadcastable[axis] = extent;
   const auto broadcastableShapeConst =
@@ -7630,7 +7833,9 @@ OvValue kexprOutputCoord(OpenVinoExprLane& lane, const OvExprArgs& args) {
 OvValue kexprOutputExtent(OpenVinoExprLane& lane, const OvExprArgs& args) {
   const int resolved = kernelspec::exprOutputCoordAxis(args.node.index, lane.shape.size());
   if (resolved < 0) THROW_EXCEPTION("OpenVinoKernelExprLane: OUTPUT_EXTENT axis out of range");
-  const LongType axisExtent = lane.shape[static_cast<size_t>(resolved)];
+  const LongType axisExtent = (lane.chunkAxis0Rows > 0 && resolved == 0 && !lane.chunkFullShape.empty())
+                                  ? lane.chunkFullShape[0]
+                                  : lane.shape[static_cast<size_t>(resolved)];
   // A position extent rests on the i32 carrier (emitOpenVinoNodePolicy; admission proves it within INT32); every other
   // is the typed literal of the compute.
   const OvValue extent =
@@ -7726,17 +7931,101 @@ OvValue kexprReduceOrdinal(OpenVinoExprLane& lane, const OvExprArgs& args) {
 // that integer through storage64OfWords (high word 0), never an 8-byte Eltwise. Past 2^31 elements the lines meet only
 // Broadcast, Reshape and Add (Add and Reshape are measured exact at that size, DspOpenVinoIntegerPrecisionTest;
 // Gather is the family that is not).
+bool broadcastIsIdentity(const OvValue& value, const std::vector<LongType>& target);
+
+// A 4-byte scalar i32 zero derived from a static non-empty <=32-bit integral island input
+// (e.g. Philox runtimeState u32[4]). Anchoring a large (>256-element) kexprPositionWord 1D
+// limb line with BitwiseOr(placed, zeroAnchor) marks the position-word subgraph non-constant
+// for OpenVINO's CPU plugin Graph::InitGraph(), preventing InitConstantGraph() from eagerly
+// executing and permanently caching every 8+ GiB constant-only intermediate (position words +
+// Round 0 mulHi) at compile_model() time without MemoryControl buffer reuse.
+OvValue nonConstantZeroAnchor(const OpenVinoExprLane& lane) {
+  for (const OvValue& stream : lane.streams) {
+    if (!stream.get_node_shared_ptr()) continue;
+    const ov::PartialShape& ps = stream.get_partial_shape();
+    if (!ps.is_static()) continue;
+    if (ov::shape_size(ps.to_shape()) == 0) continue;
+    const ov::element::Type et = stream.get_element_type();
+    if (!et.is_integral_number() || et.bitwidth() > 32) continue;
+    const auto flatShape = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{-1});
+    const OvValue flat = std::make_shared<ov::op::v1::Reshape>(stream, flatShape->output(0), false)->output(0);
+    const OvValue e0 =
+        std::make_shared<ov::op::v8::Gather>(flat, i32Constant(0), i32Constant(0))->output(0);
+    const OvValue asI32 =
+        (et == ov::element::i32) ? e0 : std::make_shared<ov::op::v0::Convert>(e0, ov::element::i32)->output(0);
+    return std::make_shared<ov::op::v13::BitwiseAnd>(asI32, i32Constant(0))->output(0);
+  }
+  return {};
+}
+
 OvValue kexprPositionWord(OpenVinoExprLane& lane, const OvExprArgs& args) {
   const int word = args.node.index;
   if (word != 0 && word != 1)
     THROW_EXCEPTION("OpenVinoKernelExprLane: POSITION_WORD selects word 0 (low) or word 1 (high)");
   const std::vector<LongType>& shape = lane.shape;
+  const bool chunked = lane.chunkAxis0Rows > 0 && lane.chunkAxis0Iter.get_node_shared_ptr() &&
+                       lane.chunkFullShape.size() == shape.size();
+  const std::vector<LongType>& fullShape = chunked ? lane.chunkFullShape : shape;
   const size_t rank = shape.size();
+  uint64_t totalElements = 1;
+  bool totalOverflow = false;
+  for (LongType dim : fullShape) {
+    if (dim <= 0) {
+      totalElements = 0;
+      totalOverflow = false;
+      break;
+    }
+    const auto d = static_cast<uint64_t>(dim);
+    if (totalElements > std::numeric_limits<uint64_t>::max() / d) {
+      totalOverflow = true;
+      break;
+    }
+    totalElements *= d;
+  }
+  const ov::element::Type element = ovCountLeafElement(lane, args.held);
+  // Every flat index in [0, totalElements) fits in 32 bits whenever totalElements <= 2^32,
+  // so word 1 (bits 32..63) is identically 0 across the entire tensor. Returning a non-folding
+  // scalar-Broadcast 0 avoids emitting 11 full-tensor limb/carry arrays just to compute zero,
+  // and OpenVinoExprLane::bind unwraps it back to a 4-byte scalar 0 for elementwise consumers.
+  if (word == 1 && !totalOverflow && totalElements <= (uint64_t{1} << 32)) {
+    OvValue wordValue = i32Constant(0);
+    if (!broadcastIsIdentity(wordValue, shape)) {
+      const std::vector<int64_t> dims(shape.begin(), shape.end());
+      const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
+      const auto whole =
+          std::make_shared<ov::op::v3::Broadcast>(wordValue, targetShapeConst->output(0), ov::op::BroadcastType::NUMPY);
+      ov::pass::disable_constant_folding(whole);
+      wordValue = whole->output(0);
+    }
+    if (element.bitwidth() == 64) return storage64OfWords(wordValue, bitAnd(wordValue, i32Constant(0)), element);
+    return wordValue;
+  }
+  const OvValue anchor = (totalOverflow || totalElements > 256) ? nonConstantZeroAnchor(lane) : OvValue{};
   std::vector<uint64_t> strides(rank, 1);
-  for (size_t i = rank; i > 1; --i) strides[i - 2] = strides[i - 1] * static_cast<uint64_t>(shape[i - 1]);
+  for (size_t i = rank; i > 1; --i) strides[i - 2] = strides[i - 1] * static_cast<uint64_t>(fullShape[i - 1]);
   const size_t limbsNeeded = word == 0 ? 2 : 4;
   std::array<OvValue, 4> sums{};
   std::array<bool, 4> summed{};
+  if (chunked && rank > 0) {
+    const uint64_t chunkStride = static_cast<uint64_t>(lane.chunkAxis0Rows) * strides[0];
+    const OvValue iterI32 =
+        (lane.chunkAxis0Iter.get_element_type() == ov::element::i32)
+            ? lane.chunkAxis0Iter
+            : std::make_shared<ov::op::v0::Convert>(lane.chunkAxis0Iter, ov::element::i32)->output(0);
+    const auto chunkCount = static_cast<size_t>(lane.chunkAxis0Count);
+    for (size_t k = 0; k < limbsNeeded; ++k) {
+      std::vector<int32_t> chunkLine(chunkCount);
+      bool nonzero = false;
+      for (size_t t = 0; t < chunkCount; ++t) {
+        chunkLine[t] = static_cast<int32_t>(((static_cast<uint64_t>(t) * chunkStride) >> (16 * k)) & 0xFFFFu);
+        nonzero = nonzero || chunkLine[t] != 0;
+      }
+      if (!nonzero) continue;
+      const auto table = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{chunkCount}, chunkLine);
+      sums[k] = std::make_shared<ov::op::v8::Gather>(table->output(0), iterI32, i32Constant(0))->output(0);
+      summed[k] = true;
+    }
+  }
   for (size_t a = 0; a < rank; ++a) {
     const auto extent = static_cast<size_t>(shape[a]);
     std::vector<int64_t> broadcastable(rank, 1);
@@ -7750,11 +8039,14 @@ OvValue kexprPositionWord(OpenVinoExprLane& lane, const OvExprArgs& args) {
       }
       if (!nonzero) continue;
       const auto constant = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{extent}, line);
-      const auto layout = ov::op::v0::Constant::create(ov::element::i64, {broadcastable.size()}, broadcastable);
-      const auto placed = std::make_shared<ov::op::v1::Reshape>(constant->output(0), layout->output(0), false);
+      const OvValue layout = i32VectorConstant(broadcastable);
+      const auto placed = std::make_shared<ov::op::v1::Reshape>(constant->output(0), layout, false);
       ov::pass::disable_constant_folding(placed);
-      sums[k] = summed[k] ? std::make_shared<ov::op::v1::Add>(sums[k], placed->output(0))->output(0)
-                          : placed->output(0);
+      OvValue placedVal = placed->output(0);
+      if (!summed[k] && anchor.get_node_shared_ptr()) {
+        placedVal = std::make_shared<ov::op::v13::BitwiseOr>(placedVal, anchor)->output(0);
+      }
+      sums[k] = summed[k] ? std::make_shared<ov::op::v1::Add>(sums[k], placedVal)->output(0) : placedVal;
       summed[k] = true;
     }
   }
@@ -7780,13 +8072,15 @@ OvValue kexprPositionWord(OpenVinoExprLane& lane, const OvExprArgs& args) {
   }
   const size_t low = 2 * static_cast<size_t>(word);
   const OvValue bits = bitOr(shiftLeft(limbs[low + 1], sixteen), limbs[low]);
-  const std::vector<int64_t> dims(shape.begin(), shape.end());
-  const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
-  const auto whole =
-      std::make_shared<ov::op::v3::Broadcast>(bits, targetShapeConst->output(0), ov::op::BroadcastType::NUMPY);
-  ov::pass::disable_constant_folding(whole);
-  const OvValue wordValue = whole->output(0);
-  const ov::element::Type element = ovCountLeafElement(lane, args.held);
+  OvValue wordValue = bits;
+  if (!broadcastIsIdentity(bits, shape)) {
+    const std::vector<int64_t> dims(shape.begin(), shape.end());
+    const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
+    const auto whole =
+        std::make_shared<ov::op::v3::Broadcast>(bits, targetShapeConst->output(0), ov::op::BroadcastType::NUMPY);
+    ov::pass::disable_constant_folding(whole);
+    wordValue = whole->output(0);
+  }
   if (element.bitwidth() == 64) return storage64OfWords(wordValue, bitAnd(wordValue, i32Constant(0)), element);
   return wordValue;
 }
@@ -8907,25 +9201,49 @@ OvValue kexprConvert(OpenVinoExprLane& lane, const OvExprArgs& args) {
   return convertTo(x, target);
 }
 
+// Forward declarations: tokenFill shares tokenBroadcast's 8-byte word-broadcast path
+// so oneDNN never receives an f64/i64/u64 Broadcast and ConvertPrecision cannot narrow
+// an unmarked f64 Constant+Broadcast to f32.
+bool crossesLoopAsWords(const ov::element::Type& type);
+OvValue loopPortWords(const OvValue& value);
+OvValue loopPortValue(const OvValue& words, const ov::element::Type& type);
+
 std::vector<OpenVinoExprLane::Value> tokenFill(OpenVinoExprLane& lane, const OvTokenArgs& args) {
+  const std::vector<LongType> targetDims = lane.effectiveChunkShape(args.shape);
   const OvValue scalar = literalValue(lane, args.resolvedLiteral());
+  if (broadcastIsIdentity(scalar, targetDims)) return tokenValue(scalar);
+  const ov::element::Type& element = scalar.get_element_type();
+  const bool asWords = crossesLoopAsWords(element);
+  const OvValue moved = asWords ? loopPortWords(scalar) : scalar;
+  OvValue targetShape;
   if (!lane.hasLiveShapeReference || !shapeMayBeStale(lane.liveShapeReference)) {
-    return tokenValue(
-        std::make_shared<ov::op::v3::Broadcast>(scalar, i32VectorConstant(args.shape), ov::op::BroadcastType::NUMPY)
-            ->output(0));
+    std::vector<LongType> dims(targetDims.begin(), targetDims.end());
+    if (asWords) dims.push_back(2);
+    targetShape = i32VectorConstant(dims);
+  } else {
+    // FILL has no operand of its own to read a live extent back from, unlike
+    // BROADCAST (tokenBroadcast) or a MAP body's other tensor tokens. When the
+    // body carries a genuinely dynamic input (lane.liveShapeReference, set in
+    // emitOpenVinoDispatch), FILL's own literal args.shape snapshot can
+    // be stale on that same axis for exactly the reason tokenBroadcast's
+    // comment below explains, so it borrows the body's reference operand
+    // instead: every input in a MAP body is aligned to the same output index
+    // space (planKernelExprMap), so that reference's live axis is the output's
+    // live axis too.
+    targetShape = liveAwareShapeTensor(lane.liveShapeReference, targetDims, lane.collapsedAxes);
+    if (asWords) {
+      const OvValue wordAxis = i32VectorConstant(std::vector<int32_t>{2});
+      targetShape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{targetShape, wordAxis}, 0)->output(0);
+    }
   }
-  // FILL has no operand of its own to read a live extent back from, unlike
-  // BROADCAST (tokenBroadcast) or a MAP body's other tensor tokens. When the
-  // body carries a genuinely dynamic input (lane.liveShapeReference, set in
-  // emitOpenVinoDispatch), FILL's own literal args.shape snapshot can
-  // be stale on that same axis for exactly the reason tokenBroadcast's
-  // comment below explains, so it borrows the body's reference operand
-  // instead: every input in a MAP body is aligned to the same output index
-  // space (planKernelExprMap), so that reference's live axis is the output's
-  // live axis too.
-  const OvValue targetShape = liveAwareShapeTensor(lane.liveShapeReference, args.shape, lane.collapsedAxes);
-  return tokenValue(
-      std::make_shared<ov::op::v3::Broadcast>(scalar, targetShape, ov::op::BroadcastType::NUMPY)->output(0));
+  const auto broadcastNode =
+      std::make_shared<ov::op::v3::Broadcast>(moved, targetShape, ov::op::BroadcastType::NUMPY);
+  if (broadcastNode->get_output_partial_shape(0).is_static() &&
+      ov::shape_size(broadcastNode->get_output_shape(0)) > 256) {
+    ov::pass::disable_constant_folding(broadcastNode);
+  }
+  const OvValue broadcast = broadcastNode->output(0);
+  return tokenValue(asWords ? loopPortValue(broadcast, element) : broadcast);
 }
 
 // The structural primitives the template expands READ / OFFSET / BELOW from
@@ -8962,7 +9280,12 @@ std::vector<OpenVinoExprLane::Value> tokenPrefix(OpenVinoExprLane&, const OvToke
 // presented through a Reshape kept out of constant folding, so the expanded
 // OFFSET's scaled sums over it never fold into one whole-space constant.
 std::vector<OpenVinoExprLane::Value> tokenIota(OpenVinoExprLane& lane, const OvTokenArgs& args) {
-  const LongType extent = args.shape.at(static_cast<size_t>(args.axes.at(0)));
+  const size_t axis = static_cast<size_t>(args.axes.at(0));
+  const bool chunkAxis0 = lane.chunkAxis0Rows > 0 && lane.chunkAxis0Iter.get_node_shared_ptr() && axis == 0 &&
+                          args.shape.size() == lane.chunkFullShape.size() && args.shape[0] == lane.chunkFullShape[0];
+  std::vector<LongType> targetShape = args.shape;
+  if (chunkAxis0) targetShape[0] = lane.chunkAxis0Rows;
+  const LongType extent = targetShape.at(axis);
   OvValue line;
   // ov::op::v4::Range only saturates above INT32_MAX; for large static extents
   // (e.g. 1.77M-element reshape/RoPE spaces), emitting v4::Range with constant
@@ -8980,7 +9303,17 @@ std::vector<OpenVinoExprLane::Value> tokenIota(OpenVinoExprLane& lane, const OvT
     for (LongType c = 0; c < extent; ++c) positions[static_cast<size_t>(c)] = c;
     line = ov::op::v0::Constant::create(lane.compute, ov::Shape{static_cast<size_t>(extent)}, positions)->output(0);
   }
-  const auto placed = std::make_shared<ov::op::v1::Reshape>(line, i32VectorConstant(args.shape), false);
+  if (chunkAxis0) {
+    const OvValue iterCast =
+        (lane.compute == lane.chunkAxis0Iter.get_element_type())
+            ? lane.chunkAxis0Iter
+            : std::make_shared<ov::op::v0::Convert>(lane.chunkAxis0Iter, lane.compute)->output(0);
+    const OvValue strideVal =
+        ov::op::v0::Constant::create(lane.compute, ov::Shape{}, std::vector<int64_t>{lane.chunkAxis0Rows})->output(0);
+    const OvValue base = std::make_shared<ov::op::v1::Multiply>(iterCast, strideVal)->output(0);
+    line = std::make_shared<ov::op::v1::Add>(line, base)->output(0);
+  }
+  const auto placed = std::make_shared<ov::op::v1::Reshape>(line, i32VectorConstant(targetShape), false);
   ov::pass::disable_constant_folding(placed);
   return tokenValue(placed->output(0));
 }
@@ -9014,8 +9347,8 @@ std::vector<OpenVinoExprLane::Value> tokenPad(OpenVinoExprLane& lane, const OvTo
                         ->output(0));
 }
 
-std::vector<OpenVinoExprLane::Value> tokenReshape(OpenVinoExprLane&, const OvTokenArgs& args) {
-  return tokenValue(reshapeTo(operand(&args.operands[0]), args.shape));
+std::vector<OpenVinoExprLane::Value> tokenReshape(OpenVinoExprLane& lane, const OvTokenArgs& args) {
+  return tokenValue(reshapeTo(operand(&args.operands[0]), lane.effectiveChunkShape(args.shape)));
 }
 
 std::vector<OpenVinoExprLane::Value> tokenHalves(OpenVinoExprLane&, const OvTokenArgs& args) {
@@ -9052,7 +9385,8 @@ OvValue loopPortValue(const OvValue& words, const ov::element::Type& type) {
   return storage64FromWords(words, type);
 }
 
-std::vector<OpenVinoExprLane::Value> tokenBroadcast(OpenVinoExprLane&, const OvTokenArgs& args) {
+std::vector<OpenVinoExprLane::Value> tokenBroadcast(OpenVinoExprLane& lane, const OvTokenArgs& args) {
+  const std::vector<LongType> targetDims = lane.effectiveChunkShape(args.shape);
   const OvValue& value = operand(&args.operands[0]);
   // A value that already has the target shape is the result: every axis
   // static and equal, or OpenVINO-dynamic, which the Broadcast below would
@@ -9068,7 +9402,7 @@ std::vector<OpenVinoExprLane::Value> tokenBroadcast(OpenVinoExprLane&, const OvT
   // type. A [1] concatenated with an empty [0] is a one-element output whose
   // FILL positions read the live extent, so its Gather result is
   // OpenVINO-dynamic and a static-shape test alone would keep the Broadcast.
-  if (broadcastIsIdentity(value, args.shape)) return tokenValue(value);
+  if (broadcastIsIdentity(value, targetDims)) return tokenValue(value);
   // A broadcast that does change the shape meets the same refusal at an
   // 8-byte integer: the census reports compile_model's "CPU plugin does not
   // support i64 | u64 for use with oneDNN" on assign's BROADCAST row, scalar
@@ -9079,11 +9413,11 @@ std::vector<OpenVinoExprLane::Value> tokenBroadcast(OpenVinoExprLane&, const OvT
   // trailing axis of extent 2 that the target shape also ends in; NUMPY
   // broadcasting aligns from the right, so every value axis keeps its place.
   const ov::element::Type& element = value.get_element_type();
-  const bool asWords = element == ov::element::i64 || element == ov::element::u64;
+  const bool asWords = crossesLoopAsWords(element);
   const OvValue moved = asWords ? loopPortWords(value) : value;
   OvValue targetShape;
   if (!shapeMayBeStale(value)) {
-    std::vector<LongType> dims(args.shape.begin(), args.shape.end());
+    std::vector<LongType> dims(targetDims.begin(), targetDims.end());
     if (asWords) dims.push_back(2);
     targetShape = i32VectorConstant(dims);
   } else {
@@ -9096,7 +9430,7 @@ std::vector<OpenVinoExprLane::Value> tokenBroadcast(OpenVinoExprLane&, const OvT
     // auto-broadcast, so read it back from `value`'s own ShapeOf instead of
     // the snapshot (liveAwareShapeTensor). Every statically known axis still
     // broadcasts from the literal snapshot, unchanged.
-    targetShape = liveAwareShapeTensor(value, args.shape);
+    targetShape = liveAwareShapeTensor(value, targetDims);
     if (asWords) {
       const OvValue wordAxis = i32VectorConstant(std::vector<int32_t>{2});
       targetShape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{targetShape, wordAxis}, 0)->output(0);
@@ -9354,6 +9688,23 @@ std::vector<OpenVinoExprLane::Value> tokenWhen(OpenVinoExprLane& lane, const OvT
 // negative-index wrap is never reached.
 std::vector<OpenVinoExprLane::Value> tokenTake(OpenVinoExprLane& lane, const OvTokenArgs& args) {
   const OvValue& input = lane.streams.at(static_cast<size_t>(args.stream));
+  // OpenVINO's CPU plugin Gather binds GATHER_INDICES to i32 (intel_cpu nodes/gather.cpp),
+  // so enforce the index-domain bound on the actually gathered source stream here (checked in
+  // both probeEmission and buildIsland) rather than rejecting unrelated >INT32_MAX outputs.
+  if (input.get_partial_shape().is_static()) {
+    const ov::Shape inputShape = input.get_shape();
+    LongType elements = 1;
+    for (size_t d : inputShape) {
+      if (d == 0) {
+        elements = 0;
+        break;
+      }
+      if (elements > kOpenVinoIndexDomainLimit / static_cast<LongType>(d))
+        THROW_EXCEPTION(openVinoIndexDomainReason("more than " + std::to_string(kOpenVinoIndexDomainLimit)).c_str());
+      elements *= static_cast<LongType>(d);
+    }
+    requireOpenVinoIndexDomain(elements);
+  }
   // A TAKE of storage bits (Emitter::takeBits, TensorTokenArgs::bitsOf): the stream is reinterpreted at the integer
   // type of its width (StorageBitcastOp) before the Gather, held StorageExact as tensorizedGather holds its DOUBLE
   // detour, so the gathered elements are the bits and no value conversion touches them.
@@ -10277,32 +10628,47 @@ std::vector<kernelspec::ProgramApiMapping> openVinoApiMappings() {
     for (DataType indexType : {DataType::INT32, DataType::INT64})
       mappings.push_back(kernelspec::topkRegionMapping("openvino.opset", "TopK", 11, type, indexType));
   }
-  // LAYOUT/1 PERMUTE/TRANSPOSE: route directly to ov::op::v1::Transpose for
-  // every 1/2/4-byte mapped OpenVINO storage type (matching openVinoStaticView
-  // above) instead of falling through to emitPosition's 1D IOTA+DIV+FMOD+Gather
-  // expansion, which materializes multiple full-size INT64 index buffers per
-  // weight transpose (~25 GB peak RAM and ~88s compile time on Qwen3.5).
-  for (int kind = 1; kind < kernelspec::kElementKindCount; ++kind) {
-    const DataType type = kernelspec::dataTypeOf(static_cast<kernelspec::ElementKind>(kind));
-    if (!kernelspec::openVinoMemoryStorageMapped(type)) continue;
-    // RowDispatchSelect::bindTypes widens narrow floating storage (HALF, BFLOAT16)
-    // to FLOAT32 for d.compute on LAYOUT rows (storageOnly() is false). Match
-    // that exact widened compute type so HALF/BFLOAT16 permutes resolve to
-    // ov::op::v1::Transpose instead of falling back to emitPosition's 1D IOTA+Gather.
+  // LAYOUT/1 PERMUTE/TRANSPOSE/CONCAT/RESHAPE: route directly to OpenVINO's
+  // native layout ops (v1::Transpose, v0::Concat, v1::Reshape) instead of
+  // falling through to emitPosition's 1D IOTA+DIV+FMOD+Gather/Select
+  // expansion, which materializes full-size index buffers and explodes multi-
+  // input concats into thousands of nodes (e.g. 32-input boolean concat ->
+  // 1,973 nodes / 64 live vector registers / 800 ms compile on SigLIP Vision).
+  auto widenLayoutCompute = [](kernelspec::ProgramApiMapping& mapping, DataType type) {
     const DataType compute =
         (type == DataType::HALF || type == DataType::BFLOAT16) ? DataType::FLOAT32 : type;
-    for (const kernelspec::LayoutExpansion expansion :
-         {kernelspec::LayoutExpansion::PERMUTE, kernelspec::LayoutExpansion::TRANSPOSE}) {
-      auto mapping = kernelspec::permuteLayoutMapping("openvino.opset", "Transpose", 1, type, expansion,
-                                                      kernelspec::ProgramRoute::DELEGATE);
-      if (compute != type) {
-        mapping.computeTypes = {compute};
-        for (auto& c : mapping.constraints) {
-          if (c.name == "compute_type") {
-            c.integers = {static_cast<LongType>(compute)};
-          }
+    if (compute != type) {
+      mapping.computeTypes = {compute};
+      for (auto& c : mapping.constraints) {
+        if (c.name == "compute_type") {
+          c.integers = {static_cast<LongType>(compute)};
         }
       }
+    }
+  };
+  for (int kind = 1; kind < kernelspec::kElementKindCount; ++kind) {
+    const DataType type = kernelspec::dataTypeOf(static_cast<kernelspec::ElementKind>(kind));
+    if (kernelspec::openVinoMemoryStorageMapped(type)) {
+      for (const kernelspec::LayoutExpansion expansion :
+           {kernelspec::LayoutExpansion::PERMUTE, kernelspec::LayoutExpansion::TRANSPOSE}) {
+        auto mapping = kernelspec::permuteLayoutMapping("openvino.opset", "Transpose", 1, type, expansion,
+                                                        kernelspec::ProgramRoute::DELEGATE);
+        widenLayoutCompute(mapping, type);
+        mappings.push_back(std::move(mapping));
+      }
+      {
+        auto mapping = kernelspec::concatLayoutMapping("openvino.opset", "Concat", 1, type,
+                                                       kernelspec::ProgramRoute::DELEGATE);
+        widenLayoutCompute(mapping, type);
+        mappings.push_back(std::move(mapping));
+      }
+    }
+    if (kernelspec::openVinoStorageMapped(type)) {
+      auto mapping = kernelspec::flatCopyLayoutMapping("openvino.opset", "Reshape", 1, type,
+                                                       kernelspec::LayoutExpansion::RESHAPE,
+                                                       kernelspec::ProgramRoute::DELEGATE);
+      mapping.constraints.push_back(kernelspec::programInts("fortran_order_flatten", {0}));
+      widenLayoutCompute(mapping, type);
       mappings.push_back(std::move(mapping));
     }
   }
@@ -10888,6 +11254,73 @@ std::vector<OvValue> openVinoPermuteLayout(const kernelspec::ResolvedProgramCall
   return {result};
 }
 
+std::vector<OvValue> openVinoConcatLayout(const kernelspec::ResolvedProgramCall& call,
+                                          const std::vector<OvValue>& operands) {
+  if (operands.empty() || operands.size() != call.operands.size() || call.results.size() != 1)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Concat has an incomplete ABI signature");
+  const auto& outDesc = call.results[0];
+  if (outDesc.quantFormat != kernelspec::QuantFormat::NONE)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Concat does not support quantized results");
+  for (size_t i = 0; i < operands.size(); ++i) {
+    const auto& inDesc = call.operands[i];
+    if (inDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+        operands[i].get_element_type() != tokenStorage(inDesc.type) ||
+        !operands[i].get_partial_shape().compatible(ov::PartialShape(ovShape(inDesc.shape))))
+      THROW_EXCEPTION("OpenVINO LAYOUT/1 Concat operand differs from its central descriptor");
+  }
+  LongType axis = -1;
+  bool foundAxis = false;
+  for (const auto& attr : call.attributes) {
+    if (attr.name == "axis" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS &&
+        attr.integers.size() == 1) {
+      axis = attr.integers[0];
+      foundAxis = true;
+      break;
+    }
+  }
+  if (!foundAxis || axis < 0 || axis >= static_cast<LongType>(outDesc.shape.size()))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Concat has a missing or out-of-range central axis");
+  ov::OutputVector ovInputs(operands.begin(), operands.end());
+  const OvValue result = std::make_shared<ov::op::v0::Concat>(ovInputs, static_cast<int64_t>(axis))->output(0);
+  if (result.get_element_type() != tokenStorage(outDesc.type) ||
+      !result.get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Concat result differs from its central descriptor");
+  return {result};
+}
+
+std::vector<OvValue> openVinoReshapeLayout(const kernelspec::ResolvedProgramCall& call,
+                                           const std::vector<OvValue>& operands) {
+  if (operands.size() != 1 || call.operands.size() != 1 || call.results.size() != 1)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Reshape has an incomplete ABI signature");
+  const auto& inDesc = call.operands[0];
+  const auto& outDesc = call.results[0];
+  if (inDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      outDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      operands[0].get_element_type() != tokenStorage(inDesc.type) ||
+      !operands[0].get_partial_shape().compatible(ov::PartialShape(ovShape(inDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Reshape operand differs from its central descriptor");
+  for (const auto& attr : call.attributes) {
+    if (attr.name == "fortran_order_flatten" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS &&
+        !attr.integers.empty() && attr.integers[0] != 0)
+      THROW_EXCEPTION("OpenVINO LAYOUT/1 Reshape does not handle Fortran-order flatten");
+  }
+  bool anyLiteralZero = false;
+  for (LongType d : outDesc.shape) {
+    if (d == 0) {
+      anyLiteralZero = true;
+      break;
+    }
+  }
+  const OvValue result =
+      anyLiteralZero
+          ? std::make_shared<ov::op::v1::Reshape>(operands[0], i32VectorConstant(outDesc.shape), false)->output(0)
+          : reshapeTo(operands[0], outDesc.shape);
+  if (result.get_element_type() != tokenStorage(outDesc.type) ||
+      !result.get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Reshape result differs from its central descriptor");
+  return {result};
+}
+
 std::vector<OpenVinoExprLane::Value> OpenVinoExprLane::emitMappedCall(
     const kernelspec::ResolvedProgramCall& call, const std::vector<Value>& operands) {
   if (call.route == kernelspec::ProgramRoute::TRANSLATE && call.api == "openvino.static_view")
@@ -10898,6 +11331,10 @@ std::vector<OpenVinoExprLane::Value> OpenVinoExprLane::emitMappedCall(
     return openVinoOrderRegion(call, operands);
   if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "Transpose")
     return openVinoPermuteLayout(call, operands);
+  if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "Concat")
+    return openVinoConcatLayout(call, operands);
+  if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "Reshape")
+    return openVinoReshapeLayout(call, operands);
   if (call.route != kernelspec::ProgramRoute::DELEGATE || call.api != "openvino.opset" ||
       call.operands.size() != operands.size())
     THROW_EXCEPTION("OpenVINO mapped call has no complete delegated API signature");
@@ -11250,37 +11687,34 @@ std::vector<kernelspec::DeviceApi> openVinoAvailableApis() {
 // ATTENTION's included (the whole-tensor composition of AttentionWholeTemplates.h, which a projected row, an in-place KV
 // cache or an aux output it cannot place declines with its reason). A vendor fusion rule (applyOpenVinoFusionRules)
 // restates a composition admitted here and adds no admission of its own, so a row is admitted exactly when its
-// composition builds.
-// Admission's half of the index-domain bound (requireOpenVinoIndexDomain): every slot operand whose element count
-// is known here. Gather sources are slot inputs, and tensorized scatters write slot-output-shaped values, so every
-// operand the index domain can address is a slot operand. An operand with an extent not known here (negative) is
-// left to the emission half, which throws before any node is built.
-kernelspec::RouteVerdict openVinoIndexDomainRejection(const kernelspec::RowDispatch& dispatch) {
-  for (const auto* operands : {&dispatch.slot.inputs, &dispatch.slot.outputs}) {
-    for (const auto& operand : *operands) {
-      bool known = true, empty = false;
-      for (const LongType extent : operand.shape) {
-        if (extent < 0) known = false;
-        if (extent == 0) empty = true;
-      }
-      if (!known || empty) continue;
-      LongType elements = 1;
-      for (const LongType extent : operand.shape) {
-        if (elements > kOpenVinoIndexDomainLimit / extent)
-          return kernelspec::RouteVerdict(openVinoIndexDomainReason("more than " + std::to_string(kOpenVinoIndexDomainLimit)));
-        elements *= extent;
-      }
-      if (elements > kOpenVinoIndexDomainLimit)
-        return kernelspec::RouteVerdict(openVinoIndexDomainReason(std::to_string(elements)));
-    }
-  }
-  return kernelspec::RouteVerdict();
-}
+// composition builds. The plugin's INT32_MAX flat-index bound (requireOpenVinoIndexDomain) is enforced by the actual
+// gather/scatter primitives (tensorizedGather, tensorizedScatterUnique, tokenTake) during both probeEmission and
+// buildIsland, so non-gathering ops with >INT32_MAX outputs (such as distribution_uniform via POSITION_WORD) admit and
+// build cleanly while gathers/scatters over >INT32_MAX sources decline identically at admission and build.
+namespace {
+bool buildProbeDispatchKey(const kernelspec::RowDispatch& d, std::string& keyOut);
+}  // namespace
 
 kernelspec::RouteVerdict openVinoDispatchRejection(const kernelspec::RowDispatch& dispatch) {
-  // The one lane-stated bound beside the central composition: the plugin's index-domain capability.
-  const kernelspec::RouteVerdict indexDomain = openVinoIndexDomainRejection(dispatch);
-  if (!indexDomain.empty()) return indexDomain;
+  if (kernelspec::probeDepth() == 0 && dispatch.slot.compilation.isDefault() && !DSP_DIAG_ENABLED(COMPILE)) {
+    thread_local std::unordered_map<std::string, kernelspec::RouteVerdict> tlAdmitCache;
+    std::string key;
+    const bool hasKey = buildProbeDispatchKey(dispatch, key);
+    if (hasKey) {
+      const auto it = tlAdmitCache.find(key);
+      if (it != tlAdmitCache.end()) {
+        ++kernelspec::emissionAdmissionCount();
+        return it->second;
+      }
+    }
+    OpenVinoExprLane lane;
+    kernelspec::RouteVerdict verdict = kernelspec::admitDispatch(lane, openVinoKernelLane(), dispatch);
+    if (hasKey) {
+      if (tlAdmitCache.size() >= 4096) tlAdmitCache.clear();
+      tlAdmitCache.emplace(std::move(key), verdict);
+    }
+    return verdict;
+  }
   OpenVinoExprLane lane;
   return kernelspec::admitDispatch(lane, openVinoKernelLane(), dispatch);
 }
@@ -11423,6 +11857,115 @@ void logOpenVinoSlotGraph(const std::vector<OvValue>& boundary, const std::vecto
   }
 }
 
+bool tryEmitChunkedRandomLoop(OpenVinoExprLane& lane, const kernelspec::KernelLane<OpenVinoExprLane>& tables,
+                              const kernelspec::RowDispatch& dispatch) {
+  if (dispatch.kind != kernelspec::RowProgramKind::RANDOM_GENERATION) return false;
+  if (!dispatch.slot.inputs.empty()) return false;
+  if (dispatch.slot.outputs.size() != 1 || kernelspec::slotOutputElided(dispatch.slot, 0)) return false;
+  if (lane.hasLiveShapeReference || lane.chunkAxis0Rows > 0) return false;
+  const std::vector<LongType>& fullShape = dispatch.slot.outputs[0].shape;
+  if (fullShape.empty() || fullShape[0] < 2) return false;
+  uint64_t totalElements = 1;
+  for (LongType dim : fullShape) {
+    if (dim <= 0) return false;
+    const auto d = static_cast<uint64_t>(dim);
+    if (totalElements > std::numeric_limits<uint64_t>::max() / d) return false;
+    totalElements *= d;
+  }
+  constexpr uint64_t kChunkThreshold = uint64_t{1} << 26;  // >67M elements (>256 MB per i32 tensor)
+  if (totalElements <= kChunkThreshold) return false;
+  const LongType fullRows = fullShape[0];
+  const uint64_t innerElements = totalElements / static_cast<uint64_t>(fullRows);
+  constexpr uint64_t kTargetChunkElements = uint64_t{1} << 20;  // ~1M elements (~21 MB working set, L3 resident: 4.66 GB RSS & faster than 33.5M)
+  const LongType maxRows =
+      std::max<LongType>(1, std::min<LongType>(fullRows - 1, static_cast<LongType>(kTargetChunkElements / innerElements)));
+  LongType chunkRows = 0;
+  for (LongType d = 1; d * d <= fullRows; ++d) {
+    if (fullRows % d != 0) continue;
+    if (d <= maxRows && d > chunkRows) chunkRows = d;
+    const LongType other = fullRows / d;
+    if (other < fullRows && other <= maxRows && other > chunkRows) chunkRows = other;
+  }
+  if (chunkRows <= 0 || chunkRows >= fullRows) return false;
+  const LongType numChunks = fullRows / chunkRows;
+  if (numChunks < 2 || numChunks > (LongType{1} << 20)) return false;
+
+  OpenVinoExprLane bodyLane;
+  bodyLane.chunkFullShape = fullShape;
+  bodyLane.chunkAxis0Rows = chunkRows;
+  bodyLane.chunkAxis0Count = numChunks;
+  const auto iteration = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{});
+  bodyLane.chunkAxis0Iter = iteration->output(0);
+  bodyLane.loopOrdinals.push_back(iteration);
+  ov::ParameterVector bodyParams{iteration};
+  std::vector<std::pair<std::shared_ptr<ov::op::v0::Parameter>, OvValue>> invariants;
+  for (const OvValue& outerStream : lane.streams) {
+    const bool words = crossesLoopAsWords(outerStream.get_element_type());
+    const OvValue held = words ? loopPortWords(outerStream) : heldTruth(outerStream);
+    const bool truth = !words && held.get_element_type() != outerStream.get_element_type();
+    const auto param = std::make_shared<ov::op::v0::Parameter>(held.get_element_type(), held.get_partial_shape());
+    if (ov::storage_is_exact(held.get_node_shared_ptr())) {
+      param->get_rt_info()[ov::StorageExact::get_type_info_static()] = ov::StorageExact{};
+    }
+    bodyParams.push_back(param);
+    invariants.emplace_back(param, held);
+    if (truth) {
+      bodyLane.streams.push_back(releasedTruth(param->output(0)));
+    } else if (words) {
+      bodyLane.streams.push_back(loopPortValue(param->output(0), outerStream.get_element_type()));
+    } else {
+      bodyLane.streams.push_back(param->output(0));
+    }
+  }
+  {
+    OvConstnessScope constness;
+    kernelspec::emitDispatch(bodyLane, tables, dispatch);
+  }
+  if (bodyLane.kernelOutputs.size() != 1 || !bodyLane.kernelOutputs[0].get_node_shared_ptr()) {
+    THROW_EXCEPTION("OpenVinoKernelExprLane: chunked RANDOM_GENERATION dispatch did not produce output 0");
+  }
+  const OvValue sliceOut = bodyLane.kernelOutputs[0];
+  const ov::element::Type outEt = sliceOut.get_element_type();
+  const bool outWords = crossesLoopAsWords(outEt);
+  const OvValue heldOut = outWords ? loopPortWords(sliceOut) : heldTruth(sliceOut);
+  const bool outTruth = !outWords && heldOut.get_element_type() != outEt;
+  const bool narrowFloat =
+      heldOut.get_element_type() == ov::element::f16 || heldOut.get_element_type() == ov::element::bf16;
+  if (narrowFloat) holdStorageOperand(heldOut);
+  std::vector<LongType> unsqueezedDims;
+  unsqueezedDims.reserve(fullShape.size() + (outWords ? 2 : 1));
+  unsqueezedDims.push_back(1);
+  unsqueezedDims.push_back(chunkRows);
+  for (size_t a = 1; a < fullShape.size(); ++a) unsqueezedDims.push_back(fullShape[a]);
+  if (outWords) unsqueezedDims.push_back(2);
+  // Use v1::Reshape with an i32 target-shape vector (never v0::Unsqueeze marked StorageExact):
+  // OpenVINO's EliminateUnsqueeze rewrites Unsqueeze to Reshape with an i64 shape constant,
+  // and StorageExact on Unsqueeze propagates onto that shape constant so ConvertPrecision
+  // leaves it as i64 and oneDNN rejects it. v1::Reshape is type-preserving and inherits
+  // heldOut's exact element type directly.
+  const OvValue unsqueezed = reshapeTo(heldOut, unsqueezedDims);
+  const auto bodyCond = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+  const auto body = std::make_shared<ov::Model>(ov::OutputVector{unsqueezed, bodyCond->output(0)}, bodyParams);
+  const auto outerCond = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+  const OvValue tripCount = i32Constant(static_cast<int32_t>(numChunks));
+  const auto loop = std::make_shared<ov::op::v5::Loop>(tripCount, outerCond->output(0));
+  loop->set_function(body);
+  loop->set_special_body_ports({0, 1});
+  for (const auto& inv : invariants) loop->set_invariant_input(inv.first, inv.second);
+  const OvValue concatenated = loop->get_concatenated_slices(unsqueezed, 0, 1, 1, -1, 0);
+  loop->validate_and_infer_types();
+  std::vector<LongType> flatTarget = fullShape;
+  if (outWords) flatTarget.push_back(2);
+  const OvValue reshaped = reshapeTo(concatenated, flatTarget);
+  const OvValue finalOut = outTruth ? releasedTruth(reshaped) : (outWords ? loopPortValue(reshaped, outEt) : reshaped);
+  lane.kernelOutputs = {finalOut};
+  DSP_DIAG(COMPILE,
+           "OpenVinoKernelExprLane: chunked RANDOM_GENERATION %s along axis 0 (%lld chunks x %lld rows -> %lld full)",
+           dispatch.slot.opName.c_str(), static_cast<long long>(numChunks), static_cast<long long>(chunkRows),
+           static_cast<long long>(fullRows));
+  return true;
+}
+
 EmittedOpenVinoSlot emitOpenVinoKernel(OpenVinoExprLane& lane, const kernelspec::KernelLane<OpenVinoExprLane>& tables,
                                        const kernelspec::RowDispatch& dispatch) {
   // A reduction's kept-shape fills hold the reduced axes at 1; only the axes
@@ -11436,7 +11979,7 @@ EmittedOpenVinoSlot emitOpenVinoKernel(OpenVinoExprLane& lane, const kernelspec:
                                lane.collapsedAxes.end());
     }
   }
-  {
+  if (!tryEmitChunkedRandomLoop(lane, tables, dispatch)) {
     OvConstnessScope constness;
     kernelspec::emitDispatch(lane, tables, dispatch);
   }
@@ -11851,6 +12394,199 @@ void storeProbeCompile(const ProbeModelKey& key, const std::string& refusal) {
   verdicts.refusals.emplace(key, std::make_pair(refusal, verdicts.order.begin()));
 }
 
+// Fast pre-emission structural memo for OpenVinoExprLane::probeEmission under
+// default compilation policy when COMPILE diagnostics are off. Avoids
+// re-emitting 100-200 ov::Nodes, sweeping, constructing ov::Model, and
+// serializing XML just to hit lookupProbeCompile for identical dispatches
+// across prefill/decode/repeated transformer layers.
+struct ProbeDispatchVerdicts {
+  std::mutex mutex;
+  std::list<std::string> order;
+  std::unordered_map<std::string, std::pair<std::string, std::list<std::string>::iterator>> verdicts;
+};
+
+ProbeDispatchVerdicts& probeDispatchVerdicts() {
+  static ProbeDispatchVerdicts cache;
+  return cache;
+}
+
+bool buildProbeDispatchKey(const kernelspec::RowDispatch& d, std::string& keyOut) {
+  const kernelspec::SlotDescriptor& sl = d.slot;
+  if (sl.opName == "fused_elementwise_chain" ||
+      d.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+    return false;
+  }
+  keyOut.clear();
+  keyOut.reserve(512);
+  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  };
+  auto appendStr = [&](const std::string& str) {
+    const size_t n = str.size();
+    appendPod(n);
+    if (n > 0) keyOut.append(str.data(), n);
+  };
+  LongType seenIds[16];
+  int numSeen = 0;
+  auto internId = [&](LongType id) -> int {
+    for (int i = 0; i < numSeen; ++i)
+      if (seenIds[i] == id) return i;
+    if (numSeen >= 16) return -1;
+    seenIds[numSeen] = id;
+    return numSeen++;
+  };
+  auto appendOperand = [&](const kernelspec::SlotOperand& op) -> bool {
+    const int cid = internId(op.id);
+    if (cid < 0) return false;
+    appendPod(cid);
+    appendPod(op.role);
+    appendPod(op.inputRole);
+    appendPod(op.type);
+    appendPod(op.liveType);
+    appendPod(op.order);
+    appendPod(op.quantFormat);
+    appendPod(op.flaggedEmpty);
+    const size_t nShape = op.shape.size();
+    appendPod(nShape);
+    if (nShape > 0) appendBytes(op.shape.data(), nShape * sizeof(LongType));
+    const size_t nStrides = op.strides.size();
+    appendPod(nStrides);
+    if (nStrides > 0) appendBytes(op.strides.data(), nStrides * sizeof(LongType));
+    appendPod(op.valuesKnown);
+    appendPod(op.valuesKeyed);
+    appendPod(op.valuesPending);
+    const size_t nVals = op.values.size();
+    appendPod(nVals);
+    for (double v : op.values) appendDouble(v);
+    appendPod(op.keyedRangeKnown);
+    if (op.keyedRangeKnown) {
+      appendDouble(op.keyedMin);
+      appendDouble(op.keyedMax);
+    }
+    return true;
+  };
+
+  const uint64_t epochFp = sd::config::DispatchEpoch::getInstance().fingerprint();
+  appendPod(epochFp);
+  const auto precisions = OpenVinoGraphBackend::islandPrecisionsOf(d);
+  const size_t nPrec = precisions.size();
+  appendPod(nPrec);
+  for (const ov::element::Type& p : precisions) {
+    appendStr(p.get_type_name());
+    appendStr(OpenVinoGraphBackend::compileConfigFingerprint(p));
+  }
+  appendPod(d.row);
+  appendPod(d.programSpec);
+  appendPod(d.kind);
+  appendPod(d.compute);
+  appendPod(d.storage);
+  appendPod(d.randomDrawCount);
+  const size_t nRs = d.runtimeState.size();
+  appendPod(nRs);
+  for (const kernelspec::SlotOperand& st : d.runtimeState) {
+    appendPod(st.role);
+    appendPod(st.type);
+    const size_t nStShape = st.shape.size();
+    appendPod(nStShape);
+    if (nStShape > 0) appendBytes(st.shape.data(), nStShape * sizeof(LongType));
+    const size_t nStStrides = st.strides.size();
+    appendPod(nStStrides);
+    if (nStStrides > 0) appendBytes(st.strides.data(), nStStrides * sizeof(LongType));
+  }
+  appendPod(d.mapReadsShapeTableExtents);
+  const size_t nStIArgs = d.shapeTableIArgs.size();
+  appendPod(nStIArgs);
+  if (nStIArgs > 0) appendBytes(d.shapeTableIArgs.data(), nStIArgs * sizeof(int));
+  const size_t nIntSrc = d.integralScalarSources.size();
+  appendPod(nIntSrc);
+  for (const auto& src : d.integralScalarSources) {
+    appendPod(src.op);
+    appendPod(src.ordinal);
+    appendPod(src.selector);
+    appendPod(src.hasDefault);
+    appendPod(src.defaultValue);
+    appendPod(src.valueOnly);
+    appendPod(src.part);
+  }
+  appendPod(sl.opHash);
+  appendPod(sl.legacyFamily);
+  appendPod(sl.legacyOpNum);
+  appendPod(sl.opTraits);
+  appendStr(sl.opName);
+  appendPod(sl.flags.isCustomOp);
+  appendPod(sl.flags.inPlaceFused);
+  appendPod(sl.flags.inPlaceFusedInputIdx);
+  appendPod(sl.flags.ltEpilogueType);
+  appendPod(sl.flags.ltEpilogueMember);
+  appendPod(sl.flags.priorOutputInputs);
+  appendPod(sl.flags.structuralIArgCount);
+  const size_t nOpt = sl.optionalOutputs.size();
+  appendPod(nOpt);
+  if (nOpt > 0) appendBytes(sl.optionalOutputs.data(), nOpt);
+  const size_t nSame = sl.sameInputViews.size();
+  appendPod(nSame);
+  for (const auto& p : sl.sameInputViews) {
+    appendPod(p.first);
+    appendPod(p.second);
+  }
+  const size_t nI = sl.iArgs.size();
+  appendPod(nI);
+  if (nI > 0) appendBytes(sl.iArgs.data(), nI * sizeof(LongType));
+  const size_t nT = sl.tArgs.size();
+  appendPod(nT);
+  for (double tv : sl.tArgs) appendDouble(tv);
+  const size_t nB = sl.bArgs.size();
+  appendPod(nB);
+  if (nB > 0) appendBytes(sl.bArgs.data(), nB);
+  const size_t nD = sl.dArgs.size();
+  appendPod(nD);
+  if (nD > 0) appendBytes(sl.dArgs.data(), nD * sizeof(DataType));
+  const size_t nS = sl.sArgs.size();
+  appendPod(nS);
+  for (const std::string& sv : sl.sArgs) appendStr(sv);
+  appendStr(sl.rejection);
+  const size_t nIn = sl.inputs.size();
+  appendPod(nIn);
+  for (const kernelspec::SlotOperand& inOp : sl.inputs)
+    if (!appendOperand(inOp)) return false;
+  const size_t nOut = sl.outputs.size();
+  appendPod(nOut);
+  for (const kernelspec::SlotOperand& outOp : sl.outputs)
+    if (!appendOperand(outOp)) return false;
+  return true;
+}
+
+bool lookupProbeDispatch(const std::string& key, std::string& rejectionOut) {
+  ProbeDispatchVerdicts& cache = probeDispatchVerdicts();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  const auto found = cache.verdicts.find(key);
+  if (found == cache.verdicts.end()) return false;
+  cache.order.splice(cache.order.begin(), cache.order, found->second.second);
+  rejectionOut = found->second.first;
+  return true;
+}
+
+void storeProbeDispatch(const std::string& key, const std::string& rejection) {
+  ProbeDispatchVerdicts& cache = probeDispatchVerdicts();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  const auto found = cache.verdicts.find(key);
+  if (found != cache.verdicts.end()) {
+    found->second.first = rejection;
+    cache.order.splice(cache.order.begin(), cache.order, found->second.second);
+    return;
+  }
+  if (cache.verdicts.size() >= kMaxProbeCompileVerdicts) {
+    cache.verdicts.erase(cache.order.back());
+    cache.order.pop_back();
+  }
+  cache.order.push_front(key);
+  cache.verdicts.emplace(key, std::make_pair(rejection, cache.order.begin()));
+}
+
 // The attributes a node's visit_attributes states, as name=value text, which
 // is what rebuilds the node outside this process. Types this visitor has no
 // overload for print "?". A Constant's values are read through cast_vector by
@@ -12006,6 +12742,46 @@ void diagRefusedProbeModel(const kernelspec::RowDispatch& dispatch, const std::s
       diagRefusedModelParts(opName + " FIRST_REFUSING_NODE #" + std::to_string(i) + " " + node->get_type_info().name +
                                 "@" + node->get_type_info().version_id,
                             refused);
+      if (const auto multi = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
+        for (size_t b = 0; b < multi->get_internal_subgraphs_size(); ++b) {
+          const auto sub = multi->get_function(static_cast<int>(b));
+          std::string subRefused;
+          try {
+            backend.compileIslandModel(sub->clone(), precision, standalone, std::string(), "probe-bisect-sub");
+          } catch (const std::exception& e) {
+            subRefused = e.what();
+          }
+          diagRefusedModelParts(
+              opName + " FIRST_REFUSING_SUBGRAPH #" + std::to_string(i) + "/" + std::to_string(b),
+              subRefused.empty() ? "body compiled standalone (refusal is on outer MultiSubGraphOp/ports)" : subRefused);
+          if (!subRefused.empty()) {
+            const auto subOps = sub->get_ordered_ops();
+            for (size_t s = 0; s < subOps.size(); ++s) {
+              const std::shared_ptr<ov::Node>& sn = subOps[s];
+              if (ov::is_type<ov::op::v0::Parameter>(sn) || ov::is_type<ov::op::v0::Constant>(sn) ||
+                  ov::is_type<ov::op::v0::Result>(sn))
+                continue;
+              std::string snRefused;
+              try {
+                ov::ResultVector sr;
+                for (size_t o = 0; o < sn->get_output_size(); ++o)
+                  sr.push_back(std::make_shared<ov::op::v0::Result>(sn->output(o)));
+                const auto sc = std::make_shared<ov::Model>(sr, sub->get_parameters());
+                backend.compileIslandModel(sc->clone(), precision, standalone, std::string(), "probe-bisect-sub");
+              } catch (const std::exception& e) {
+                snRefused = e.what();
+              }
+              if (!snRefused.empty()) {
+                diagRefusedModelParts(opName + " FIRST_REFUSING_SUBNODE #" + std::to_string(i) + "/" +
+                                          std::to_string(b) + " #" + std::to_string(s) + " " +
+                                          sn->get_type_info().name + "@" + sn->get_type_info().version_id,
+                                      snRefused);
+                break;
+              }
+            }
+          }
+        }
+      }
       return;
     }
   }
@@ -12017,6 +12793,15 @@ kernelspec::ProbeResult OpenVinoExprLane::probeEmission(const kernelspec::Kernel
                                                         const kernelspec::RowDispatch& dispatch) {
   kernelspec::ProbeResult result;
   result.available = true;
+  const bool useDispatchMemo = dispatch.slot.compilation.isDefault() && !DSP_DIAG_ENABLED(COMPILE);
+  std::string dispatchKey;
+  bool hasDispatchKey = false;
+  if (useDispatchMemo) {
+    hasDispatchKey = buildProbeDispatchKey(dispatch, dispatchKey);
+    if (hasDispatchKey && lookupProbeDispatch(dispatchKey, result.rejection)) {
+      return result;
+    }
+  }
   try {
     kernelspec::RowDispatch probe = dispatch;
     // dispatchKernelOf, not a hand-copied slot.inputs loop: it is the one
@@ -12166,6 +12951,9 @@ kernelspec::ProbeResult OpenVinoExprLane::probeEmission(const kernelspec::Kernel
         std::string("real emission threw: ") + OpenVinoGraphBackend::withoutProcessNodeCounters(e.what());
   } catch (...) {
     result.rejection = "real emission threw an unknown exception";
+  }
+  if (hasDispatchKey && result.verdict.empty()) {
+    storeProbeDispatch(dispatchKey, result.rejection);
   }
   return result;
 }

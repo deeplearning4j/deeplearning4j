@@ -51,13 +51,14 @@ class TestGGMLDequantize {
         // Create a single Q4_0 block: d=1.0 (FP16), all nibbles = 8 (zero-centered)
         ByteBuffer buf = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN);
         buf.putShort(fp32ToFp16(1.0f));  // d = 1.0
-        // 16 bytes of quants: each byte has low nibble and high nibble
+        // 16 bytes of quants: GGML Q4_0 split-half layout puts low nibbles in elements 0..15
+        // and high nibbles in elements 16..31.
         // nibble value 8 -> (8-8)*1.0 = 0.0
         // nibble value 9 -> (9-8)*1.0 = 1.0
         // nibble value 7 -> (7-8)*1.0 = -1.0
         byte[] qs = new byte[16];
-        qs[0] = (byte) ((9 << 4) | 8);   // elem 0 = 0.0, elem 1 = 1.0
-        qs[1] = (byte) ((8 << 4) | 7);   // elem 2 = -1.0, elem 3 = 0.0
+        qs[0] = (byte) ((9 << 4) | 8);   // elem 0 = 0.0, elem 16 = 1.0
+        qs[1] = (byte) ((8 << 4) | 7);   // elem 1 = -1.0, elem 17 = 0.0
         for (int i = 2; i < 16; i++) {
             qs[i] = (byte) 0x88;          // nibble 8 -> all zeros
         }
@@ -74,12 +75,13 @@ class TestGGMLDequantize {
 
         float[] values = result.toFloatVector();
         assertEquals(0.0f, values[0], 1e-5f, "elem 0 should be 0.0");
-        assertEquals(1.0f, values[1], 1e-5f, "elem 1 should be 1.0");
-        assertEquals(-1.0f, values[2], 1e-5f, "elem 2 should be -1.0");
-        assertEquals(0.0f, values[3], 1e-5f, "elem 3 should be 0.0");
+        assertEquals(-1.0f, values[1], 1e-5f, "elem 1 should be -1.0");
+        assertEquals(1.0f, values[16], 1e-5f, "elem 16 should be 1.0");
+        assertEquals(0.0f, values[17], 1e-5f, "elem 17 should be 0.0");
 
         // Rest should be zero
-        for (int i = 4; i < 32; i++) {
+        for (int i = 0; i < 32; i++) {
+            if (i == 1 || i == 16) continue;
             assertEquals(0.0f, values[i], 1e-5f, "elem " + i + " should be 0.0");
         }
 
@@ -253,10 +255,14 @@ class TestGGMLDequantize {
         assertEquals(32, result.size(1));
 
         float[] values = result.reshape(64).toFloatVector();
-        // Pattern: every even index = 0.0, every odd index = 1.0
-        for (int i = 0; i < 64; i += 2) {
-            assertEquals(0.0f, values[i], 1e-5f, "even elem " + i);
-            assertEquals(1.0f, values[i + 1], 1e-5f, "odd elem " + (i + 1));
+        // GGML Q4_0 split-half layout: per 32-element block, indices 0..15 hold low nibbles (8 -> 0.0)
+        // and indices 16..31 hold high nibbles (9 -> 1.0).
+        for (int b = 0; b < numBlocks; b++) {
+            int base = b * 32;
+            for (int i = 0; i < 16; i++) {
+                assertEquals(0.0f, values[base + i], 1e-5f, "low-half elem " + (base + i));
+                assertEquals(1.0f, values[base + 16 + i], 1e-5f, "high-half elem " + (base + 16 + i));
+            }
         }
 
         rawBytes.close();

@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.IntStream;
 
 /**
  * Utilities for working with vision encoder outputs and preprocessing frames.
@@ -96,34 +97,66 @@ public class VisionEncoderUtils {
                                             VLMImagePreprocessor preprocessor,
                                             int targetSize) {
         int numFrames = frames.size();
-        INDArray result = Nd4j.create(DataType.FLOAT, 1, numFrames, 3, targetSize, targetSize);
-
         long totalStartTime = System.currentTimeMillis();
-        for (int f = 0; f < numFrames; f++) {
-            BufferedImage frame = frames.get(f);
+        INDArray result;
 
-            INDArray frameTensor = preprocessor.preprocess(frame);  // [1, 3, H, W]
+        if (numFrames > 0
+                && preprocessor.getTargetWidth() == targetSize
+                && preprocessor.getTargetHeight() == targetSize
+                && preprocessor.getNumChannels() == 3) {
+            int frameSize = 3 * targetSize * targetSize;
+            float[] allData = new float[numFrames * frameSize];
+            if (numFrames > 1) {
+                IntStream.range(0, numFrames).parallel().forEach(f ->
+                        preprocessor.preprocessInto(frames.get(f), allData, f * frameSize));
+            } else {
+                preprocessor.preprocessInto(frames.get(0), allData, 0);
+            }
+            result = Nd4j.create(allData, new long[]{1, numFrames, 3, targetSize, targetSize}, 'c');
+            if (log.isDebugEnabled()) {
+                for (int f = 0; f < numFrames; f++) {
+                    INDArray targetSlice = result.get(
+                            NDArrayIndex.point(0),
+                            NDArrayIndex.point(f),
+                            NDArrayIndex.all(),
+                            NDArrayIndex.all(),
+                            NDArrayIndex.all()
+                    );
+                    log.debug("Preprocessed frame {}/{}: min={}, max={}, mean={}",
+                            f + 1, numFrames,
+                            targetSlice.minNumber(), targetSlice.maxNumber(), targetSlice.meanNumber());
+                }
+            }
+        } else {
+            result = Nd4j.create(DataType.FLOAT, 1, numFrames, 3, targetSize, targetSize);
+            for (int f = 0; f < numFrames; f++) {
+                BufferedImage frame = frames.get(f);
 
-            INDArray targetSlice = result.get(
-                    NDArrayIndex.point(0),
-                    NDArrayIndex.point(f),
-                    NDArrayIndex.all(),
-                    NDArrayIndex.all(),
-                    NDArrayIndex.all()
-            );
-            INDArray sourceSlice = frameTensor.get(
-                    NDArrayIndex.point(0),
-                    NDArrayIndex.all(),
-                    NDArrayIndex.all(),
-                    NDArrayIndex.all()
-            );
-            targetSlice.assign(sourceSlice);
+                INDArray frameTensor = preprocessor.preprocess(frame);  // [1, 3, H, W]
 
-            frameTensor.close();
+                INDArray targetSlice = result.get(
+                        NDArrayIndex.point(0),
+                        NDArrayIndex.point(f),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all()
+                );
+                INDArray sourceSlice = frameTensor.get(
+                        NDArrayIndex.point(0),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all()
+                );
+                targetSlice.assign(sourceSlice);
 
-            log.debug("Preprocessed frame {}/{}: min={}, max={}, mean={}",
-                    f + 1, numFrames,
-                    targetSlice.minNumber(), targetSlice.maxNumber(), targetSlice.meanNumber());
+                frameTensor.close();
+
+                if (log.isDebugEnabled()) {
+                    log.debug("Preprocessed frame {}/{}: min={}, max={}, mean={}",
+                            f + 1, numFrames,
+                            targetSlice.minNumber(), targetSlice.maxNumber(), targetSlice.meanNumber());
+                }
+            }
         }
 
         long totalTime = System.currentTimeMillis() - totalStartTime;

@@ -481,9 +481,14 @@ int handleNonPeerFailover(void*& buffer, size_t allocSize, int requestedDevice, 
   cudaPointerAttributes attrs;
   cudaError_t queryErr = cudaPointerGetAttributes(&attrs, buffer);
   if (queryErr == cudaSuccess && attrs.type == cudaMemoryTypeManaged) {
-    // Managed memory — accessible from all devices. Advise prefetch to requesting device
-    // for better first-access latency (driver will migrate pages on demand regardless).
-    cudaMemPrefetchAsync(buffer, allocSize, requestedDevice, nullptr);
+    // Managed failover memory is kept host-resident (preferred location CPU);
+    // do NOT prefetch pages back into the exhausted requestedDevice (causes OOM
+    // error 700) and never touch the legacy default stream (nullptr). Ensure
+    // requestedDevice has page-table access advised instead.
+    cudaError_t adviseErr = cudaMemAdvise(buffer, allocSize, cudaMemAdviseSetAccessedBy, requestedDevice);
+    if (adviseErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(adviseErr, "handleNonPeerFailover: cudaMemAdvise failed");
+    }
     if (sd::Environment::getInstance().isVerbose()) {
       sd_printf("%s: Non-peer failover (device %d → %d) — managed memory, accessible via UVA (no pinned replacement needed)\n",
                 caller, requestedDevice, actualDevice);

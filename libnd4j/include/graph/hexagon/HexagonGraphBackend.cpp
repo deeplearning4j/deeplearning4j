@@ -460,7 +460,7 @@ bool HexagonGraphBackend::compileSegment(
   // check refuses a range whose stored output shares storage with another output or with an
   // argument the program still reads (the check Triton, Vulkan and CPU-MLIR apply).
   const std::string hazard = rangeStorageHazard(rangePlan, externalInputs, numExternalInputs, outputSlots,
-                                                totalOutputSlots, hostStorageOrigin());
+                                                totalOutputSlots, hostStorageOrigin(), &admission.members);
   if (!hazard.empty()) {
     DSP_DIAG(COMPILE, "HexagonGraphBackend::compileSegment: [%d, %d] storage hazard: %s",
              start, end, hazard.c_str());

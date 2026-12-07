@@ -121,18 +121,26 @@ public class NonPeerDeviceFailoverTest extends BaseNd4jTestWithBackends {
         memoryManager.setSimulatedFreeMemory(1, 4L * 1024 * 1024 * 1024); // 4GB on device 1
         memoryManager.setMemorySimulationEnabled(true);
 
-        // 50MB allocation — must overflow to device 1
-        INDArray arr = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4);
+        // One allocation route: Java always allocates on the thread's current device
+        // regardless of simulated free memory; native CudaMemoryPool owns failover.
+        // Force native failover via setMaxDeviceMemory(1L) so the non-peer managed
+        // path in CudaMemoryPool::allocateFailover is exercised end-to-end.
+        Nd4j.getEnvironment().setMaxDeviceMemory(1L);
+        INDArray arr;
+        try {
+            arr = Nd4j.create(DataType.FLOAT, 50L * 1024 * 1024 / 4);
+        } finally {
+            Nd4j.getEnvironment().setMaxDeviceMemory(-1L);
+        }
         assertNotNull(arr);
 
-        long allocOnDevice1 = memoryManager.getSimulatedAllocatedMemory(1);
-        assertTrue(allocOnDevice1 > 0,
-                "50MB should overflow to non-peer device 1");
+        assertEquals(0L, memoryManager.getSimulatedAllocatedMemory(1),
+                "Java allocation route must stay on the current device and not charge simulated memory to device 1");
 
-        // Write and read through the (potentially pinned host) buffer
+        // Write and read through the native non-peer failover buffer
         arr.assign(42.0f);
         assertEquals(42.0f, arr.getFloat(0), 1e-5,
-                "Data write/read on overflowed non-peer buffer should work");
+                "Data write/read on native non-peer failover buffer should work");
 
         arr.close();
     }

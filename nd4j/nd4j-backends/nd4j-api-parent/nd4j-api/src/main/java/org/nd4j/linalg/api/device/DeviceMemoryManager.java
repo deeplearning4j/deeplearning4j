@@ -413,6 +413,16 @@ public class DeviceMemoryManager {
      * Primarily for testing purposes.
      */
     public void clearDevices() {
+        for (DeviceDescriptor device : registeredDevices.values()) {
+            if (device.getDeviceType().isGpu() && memoryCaps.containsKey(device.getDeviceId())) {
+                try {
+                    Nd4j.getEnvironment().setDeviceLimit(device.getDeviceIndex(), 0L);
+                } catch (Throwable t) {
+                    log.debug("Unable to reset native device limit for {} during clearDevices",
+                            device.getDeviceId(), t);
+                }
+            }
+        }
         registeredDevices.clear();
         allocatedMemory.clear();
         peakMemory.clear();
@@ -489,9 +499,11 @@ public class DeviceMemoryManager {
         if (memorySimulationEnabled && simId != null && simulatedFreeMemory.containsKey(simId)) {
             long simulatedAvailable = getEffectiveFreeMemory(simId, device.getAvailableMemory());
             if (cap > 0) {
-                return Math.max(0, Math.min(cap, simulatedAvailable));
+                long simAllocated = Math.max(0L, simulatedAllocatedMemory.getOrDefault(simId, 0L));
+                long capRemaining = Math.max(0L, cap - allocated - simAllocated);
+                return Math.max(0L, Math.min(capRemaining, simulatedAvailable));
             }
-            return Math.max(0, simulatedAvailable);
+            return Math.max(0L, simulatedAvailable);
         }
 
         if (cap > 0) {
@@ -878,7 +890,13 @@ public class DeviceMemoryManager {
             if (cap > 0) {
                 long tracked = allocatedMemory.getOrDefault(
                         device.getDeviceId(), new AtomicLong(0)).get();
-                long capRemaining = Math.max(0, cap - Math.max(poolUsed, tracked));
+                long nativeCounter = 0L;
+                try {
+                    nativeCounter = Math.max(0L, Nd4j.getEnvironment().getDeviceCounter(deviceIndex));
+                } catch (Exception ignored) {
+                    // Stub/mocked environments without native Environment
+                }
+                long capRemaining = Math.max(0, cap - Math.max(nativeCounter, Math.max(poolUsed, tracked)));
                 available = Math.min(available, capRemaining);
             }
         }
@@ -1047,7 +1065,7 @@ public class DeviceMemoryManager {
     public void recordDeallocation(DeviceDescriptor device, long bytes) {
         Integer simId = simulationDeviceId(device);
         if (memorySimulationEnabled && simId != null && simulatedFreeMemory.containsKey(simId)) {
-            simulatedAllocatedMemory.merge(simId, -bytes, Long::sum);
+            recordSimulatedDeallocation(simId, bytes);
             return;
         }
 
@@ -1380,6 +1398,22 @@ public class DeviceMemoryManager {
         if (memorySimulationEnabled && simulatedFreeMemory.containsKey(deviceId)) {
             simulatedAllocatedMemory.merge(deviceId, bytes, Long::sum);
             log.trace("Recorded simulated allocation of {} MB on device {}", bytes / (1024 * 1024), deviceId);
+        }
+    }
+
+    /**
+     * Record a simulated deallocation to restore simulated free memory (clamped at 0).
+     *
+     * @param deviceId the device ID
+     * @param bytes    bytes freed
+     */
+    public void recordSimulatedDeallocation(int deviceId, long bytes) {
+        if (bytes > 0 && memorySimulationEnabled && simulatedFreeMemory.containsKey(deviceId)) {
+            simulatedAllocatedMemory.compute(deviceId, (k, existing) -> {
+                long current = existing != null ? existing : 0L;
+                return Math.max(0L, current - bytes);
+            });
+            log.trace("Recorded simulated deallocation of {} MB on device {}", bytes / (1024 * 1024), deviceId);
         }
     }
 

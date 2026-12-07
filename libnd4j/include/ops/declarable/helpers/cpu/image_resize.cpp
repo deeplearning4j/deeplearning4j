@@ -39,14 +39,70 @@ limitations under the License.
 #include <execution/Threads.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/image_resize.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 
 #include "../cross.h"
 #include <system/selective_rendering.h>
 #if NOT_EXCLUDED(OP_image_resize) || NOT_EXCLUDED(OP_resize_images) || NOT_EXCLUDED(OP_resize_bilinear) || \
     NOT_EXCLUDED(OP_resize_bicubic) || NOT_EXCLUDED(OP_resize_area) || NOT_EXCLUDED(OP_resize_nearest_neighbor)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void imgResizeRunSpinOrParallel_(LongType totalTasks, LongType totalWork, Fn&& fn) {
+  if (totalTasks <= 0) return;
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  if (totalTasks <= 1 || physMax <= 1 || totalWork < 16384) {
+    fn(0, totalTasks);
+    return;
+  }
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType s = tid * base + (tid < rem ? tid : rem);
+    const LongType e = s + base + (tid < rem ? 1 : 0);
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalWork < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalTasks, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalTasks, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+}  // namespace
 
 template <class Scaler, typename C>
 static inline void computeInterpolationWeights(sd::LongType outSize, sd::LongType inSize, C scale,
@@ -54,9 +110,8 @@ static inline void computeInterpolationWeights(sd::LongType outSize, sd::LongTyp
   interpolationData[outSize].bottomIndex = 0;
   interpolationData[outSize].topIndex = 0;
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto k = start; k < stop; k++) {
-      auto i = (outSize - k - 1);
+  imgResizeRunSpinOrParallel_(outSize, outSize * 4, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType i = start; i < stop; ++i) {
       sd::LongType bottomIndex, topIndex;
       C interpolarValue;
       computeBilinearAxisTap<Scaler>(i, scale, inSize, bottomIndex, topIndex, interpolarValue);
@@ -64,8 +119,7 @@ static inline void computeInterpolationWeights(sd::LongType outSize, sd::LongTyp
       interpolationData[i].topIndex = topIndex;
       interpolationData[i].interpolarValue = interpolarValue;
     }
-  };
-  samediff::Threads::parallel_for(func, 0, outSize);
+  });
 }
 
 /**
@@ -92,6 +146,7 @@ static void resizeImage_(T const* pInputBuf, sd::LongType batchSize, sd::LongTyp
                          std::vector<BilinearInterpolationData> const& xs,
                          std::vector<BilinearInterpolationData> const& ys, Z* pOutputBuf) {
   BilinearInterpolationData const* xsPtr = xs.data();
+  BilinearInterpolationData const* ysPtr = ys.data();
 
   auto computeBilinear = [](C topLeft, C topRight, C bottomLeft, C bottomRight, C xVal,
                             C yVal) {
@@ -100,32 +155,52 @@ static void resizeImage_(T const* pInputBuf, sd::LongType batchSize, sd::LongTyp
     return imageResizeLerp<C>(top, bottom, yVal);
   };
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto batch = start; batch < stop; ++batch) {
-      auto pInput = pInputBuf + batch * inBatchStride;
-      for (sd::LongType y = 0; y < outHeight; ++y) {
-        auto pOutput = pOutputBuf + batch * outBatchStride + y * outRowStride;
-        const T* ysInputLowerPtr = pInput + ys[y].bottomIndex * inRowStride;
-        const T* ysInputUpperPtr = pInput + ys[y].topIndex * inRowStride;
-        C yVal = ys[y].interpolarValue;
+  const sd::LongType totalRows = batchSize * outHeight;
+  const sd::LongType totalWork = totalRows * outWidth * channels * 4;
+  const bool unitChan = (inChannelStride == 1 && outChannelStride == 1);
+
+  imgResizeRunSpinOrParallel_(totalRows, totalWork, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType row = start; row < stop; ++row) {
+      const sd::LongType batch = row / outHeight;
+      const sd::LongType y = row % outHeight;
+      const T* pInput = pInputBuf + batch * inBatchStride;
+      Z* pOutput = pOutputBuf + batch * outBatchStride + y * outRowStride;
+      const T* ysInputLowerPtr = pInput + ysPtr[y].bottomIndex * inRowStride;
+      const T* ysInputUpperPtr = pInput + ysPtr[y].topIndex * inRowStride;
+      const C yVal = ysPtr[y].interpolarValue;
+      if (unitChan) {
         for (sd::LongType x = 0; x < outWidth; ++x) {
-          auto xsBottom = xsPtr[x].bottomIndex;
-          auto xsTop = xsPtr[x].topIndex;
-          auto xVal = xsPtr[x].interpolarValue;
+          const sd::LongType xsBottom = xsPtr[x].bottomIndex;
+          const sd::LongType xsTop = xsPtr[x].topIndex;
+          const C xVal = xsPtr[x].interpolarValue;
+          const T* tlPtr = ysInputLowerPtr + xsBottom;
+          const T* trPtr = ysInputLowerPtr + xsTop;
+          const T* blPtr = ysInputUpperPtr + xsBottom;
+          const T* brPtr = ysInputUpperPtr + xsTop;
+          Z* dst = pOutput + x * outColumnStride;
+          for (sd::LongType c = 0; c < channels; ++c) {
+            dst[c] = computeBilinear(C(tlPtr[c]), C(trPtr[c]), C(blPtr[c]), C(brPtr[c]), xVal, yVal);
+          }
+        }
+      } else {
+        for (sd::LongType x = 0; x < outWidth; ++x) {
+          const sd::LongType xsBottom = xsPtr[x].bottomIndex;
+          const sd::LongType xsTop = xsPtr[x].topIndex;
+          const C xVal = xsPtr[x].interpolarValue;
+          Z* dst = pOutput + x * outColumnStride;
           for (sd::LongType c = 0; c < channels; ++c) {
             const sd::LongType channelOffset = c * inChannelStride;
             C topLeft(ysInputLowerPtr[xsBottom + channelOffset]);
             C topRight(ysInputLowerPtr[xsTop + channelOffset]);
             C bottomLeft(ysInputUpperPtr[xsBottom + channelOffset]);
             C bottomRight(ysInputUpperPtr[xsTop + channelOffset]);
-            pOutput[x * outColumnStride + c * outChannelStride] =
+            dst[c * outChannelStride] =
                 computeBilinear(topLeft, topRight, bottomLeft, bottomRight, xVal, yVal);
           }
         }
       }
     }
-  };
-  samediff::Threads::parallel_tad(func, 0, batchSize);
+  });
 }
 
 // Bilinear's scales, positions and weights are DOUBLE for every storage type, as its cascade is (ADR-0134).
@@ -161,16 +236,13 @@ static sd::Status resizeBilinearFunctor_(NDArray * images, int const width, int 
     computeInterpolationWeights<LegacyScaler>(outHeight, inHeight, st.heightScale, ys.data());
     computeInterpolationWeights<LegacyScaler>(outWidth, inWidth, st.widthScale, xs.data());
   }
-  int xsSize = xs.size();
+  const sd::LongType xsSize = static_cast<sd::LongType>(xs.size());
   // Scale x interpolation weights to offsets along the input's width axis, to avoid a multiplication during iteration.
   const sd::LongType inColumnStride = images->strideAt(2);
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++) {
-      xs[i].bottomIndex *= inColumnStride;
-      xs[i].topIndex *= inColumnStride;
-    }
-  };
-  samediff::Threads::parallel_for(func, 0, xsSize);
+  for (sd::LongType i = 0; i < xsSize; ++i) {
+    xs[i].bottomIndex *= inColumnStride;
+    xs[i].topIndex *= inColumnStride;
+  }
 
   resizeImage_<X, Z, C>(images->bufferAsT<X>(), batchSize, outHeight, outWidth, channels, images->strideAt(0),
                      images->strideAt(1), images->strideAt(3), output->strideAt(0), output->strideAt(1),
@@ -191,22 +263,47 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
   Z* target = output->bufferAsT<Z>();
   const auto inB = images->strideAt(0), inH = images->strideAt(1), inW = images->strideAt(2), inC = images->strideAt(3);
   const auto outB = output->strideAt(0), outH = output->strideAt(1), outW = output->strideAt(2), outC = output->strideAt(3);
-  auto func = PRAGMA_THREADS_FOR_2D {
-    for (auto b = start_x; b < stop_x; b += inc_x) {
-      for (auto y = start_y; y < stop_y; y += inc_y) {
-        sd::LongType inY = resizeNearestAxisIndex<Scaler>(y, st.heightScale, nearestMode, inHeight);
+
+  // Precompute x source offsets once (eliminates batch * outHeight * outWidth redundant coordinate computations).
+  std::vector<sd::LongType> inXOffsets(static_cast<size_t>(outWidth));
+  for (sd::LongType x = 0; x < outWidth; ++x) {
+    inXOffsets[static_cast<size_t>(x)] =
+        resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+  }
+  const sd::LongType* inXOffPtr = inXOffsets.data();
+
+  const sd::LongType totalRows = batchSize * outHeight;
+  const sd::LongType totalWork = totalRows * outWidth * channels;
+  const bool unitChan = (inC == 1 && outC == 1);
+
+  imgResizeRunSpinOrParallel_(totalRows, totalWork, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType row = start; row < stop; ++row) {
+      const sd::LongType b = row / outHeight;
+      const sd::LongType y = row % outHeight;
+      const sd::LongType inY = resizeNearestAxisIndex<Scaler>(y, st.heightScale, nearestMode, inHeight);
+      const T* srcRow = input + b * inB + inY * inH;
+      Z* dstRow = target + b * outB + y * outH;
+      if (unitChan) {
         for (sd::LongType x = 0; x < outWidth; ++x) {
-          sd::LongType inX = resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth);
-          // copy pixel over all channels
-          for (sd::LongType e = 0; e < channels; e++) {
-            target[b * outB + y * outH + x * outW + e * outC] =
-                static_cast<Z>(input[b * inB + inY * inH + inX * inW + e * inC]);
+          const T* srcPix = srcRow + inXOffPtr[x];
+          Z* dstPix = dstRow + x * outW;
+          if constexpr (std::is_same<T, Z>::value) {
+            std::memcpy(dstPix, srcPix, static_cast<size_t>(channels) * sizeof(T));
+          } else {
+            for (sd::LongType e = 0; e < channels; ++e) dstPix[e] = static_cast<Z>(srcPix[e]);
+          }
+        }
+      } else {
+        for (sd::LongType x = 0; x < outWidth; ++x) {
+          const T* srcPix = srcRow + inXOffPtr[x];
+          Z* dstPix = dstRow + x * outW;
+          for (sd::LongType e = 0; e < channels; ++e) {
+            dstPix[e * outC] = static_cast<Z>(srcPix[e * inC]);
           }
         }
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, batchSize, 1, 0, outHeight, 1);
+  });
 }
 
 template <typename T, typename Z, typename C = ResizeWorkType<Z>>
@@ -545,48 +642,50 @@ template <typename T, typename Z, typename C = ResizeWorkType<Z>>
 static void resizeArea(ImageResizerStateT<C> const& st, std::vector<CachedInterpolationT<C, LongType>> const& caches,
                        NDArray * input, NDArray* output) {
   T const* inputPtr = input->bufferAsT<T>();
-  C scale = 1.f / (st.heightScale * st.widthScale);
-  auto outputPtr = output->bufferAsT<Z>();
+  const C scale = 1.f / (st.heightScale * st.widthScale);
+  Z* outputPtr = output->bufferAsT<Z>();
   const auto cacheStride = sd::sd_cast<C, sd::LongType>(std::ceil(st.heightScale)) + 2;
-  std::vector<ScaleCache<T, C>> cache(st.batchSize * cacheStride);
+  const CachedInterpolationT<C, LongType>* cachesPtr = caches.data();
+  const sd::LongType totalRows = st.batchSize * st.outHeight;
+  const sd::LongType totalWork = totalRows * st.outWidth * st.channels * std::max<sd::LongType>(1, cacheStride);
 
-  auto batchProcess = PRAGMA_THREADS_FOR {
-    for (auto batch = start; batch < stop; batch++) {
-      for (auto y = 0; y < st.outHeight; ++y) {
-        const C inY = y * st.heightScale;
-        const C inY1 = (y + 1) * st.heightScale;
-        // The start and end height indices of all the cells that could
-        // contribute to the target cell.
-        sd::LongType yStart, yEnd;
-        resizeAreaAxisSpan(y, st.heightScale, yStart, yEnd);
+  imgResizeRunSpinOrParallel_(totalRows, totalWork, [=](sd::LongType start, sd::LongType stop) {
+    static thread_local std::vector<ScaleCache<T, C>> tlCache;
+    if (static_cast<sd::LongType>(tlCache.size()) < cacheStride) {
+      tlCache.resize(static_cast<size_t>(cacheStride));
+    }
+    ScaleCache<T, C>* yCachesPtr = tlCache.data();
 
-        ScaleCache<T, C>* yCachesPtr = cache.data() + batch * cacheStride;
-        sd::LongType yCachesSize = yEnd - yStart;
-        for (auto i = yStart, k = sd::LongType(0); i < yEnd; ++i, ++k) {
-          ScaleCache<T, C> scaleCache;
-          scaleCache.yScale = resizeAreaSpanWeight(i, st.heightScale, inY, inY1);
-          scaleCache.yPtr = inputPtr + (batch * st.bStride + bound(i, st.inHeight) * st.hStride);
-          yCachesPtr[k] = scaleCache;
+    for (sd::LongType row = start; row < stop; ++row) {
+      const sd::LongType batch = row / st.outHeight;
+      const sd::LongType y = row % st.outHeight;
+      const C inY = y * st.heightScale;
+      const C inY1 = (y + 1) * st.heightScale;
+      sd::LongType yStart, yEnd;
+      resizeAreaAxisSpan(y, st.heightScale, yStart, yEnd);
+
+      const sd::LongType yCachesSize = yEnd - yStart;
+      for (sd::LongType i = yStart, k = 0; i < yEnd; ++i, ++k) {
+        ScaleCache<T, C> scaleCache;
+        scaleCache.yScale = resizeAreaSpanWeight(i, st.heightScale, inY, inY1);
+        scaleCache.yPtr = inputPtr + (batch * st.bStride + bound(i, st.inHeight) * st.hStride);
+        yCachesPtr[k] = scaleCache;
+      }
+      Z* outRow = outputPtr + row * st.channels * st.outWidth;
+
+      if (st.channels == 3) {
+        for (sd::LongType x = 0; x < st.outWidth; ++x) {
+          computePatchSumOf3Channels<T>(scale, st, yCachesPtr, yCachesSize, cachesPtr[x], outRow);
+          outRow += st.channels;
         }
-        Z* output = outputPtr + (batch * st.outHeight + y) * st.channels * st.outWidth;
-
-        if (st.channels == 3) {
-          for (sd::LongType x = 0; x < st.outWidth; ++x) {
-            const CachedInterpolationT<C, LongType>& xCache = caches[x];
-            computePatchSumOf3Channels<T>(scale, st, yCachesPtr, yCachesSize, xCache, output);
-            output += st.channels;
-          }
-        } else {
-          for (sd::LongType x = 0; x < st.outWidth; ++x) {
-            const CachedInterpolationT<C, LongType>& xCache = caches[x];
-            computePatchSum<T>(scale, st, yCachesPtr, yCachesSize, xCache, output);
-            output += st.channels;
-          }
+      } else {
+        for (sd::LongType x = 0; x < st.outWidth; ++x) {
+          computePatchSum<T>(scale, st, yCachesPtr, yCachesSize, cachesPtr[x], outRow);
+          outRow += st.channels;
         }
       }
     }
-  };
-  samediff::Threads::parallel_tad(batchProcess, 0, st.batchSize, 1);
+  });
 }
 
 // true when the elements of the array lie as in a dense C-order array (axes of size one may have any stride): its

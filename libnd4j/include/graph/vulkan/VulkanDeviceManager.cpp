@@ -525,10 +525,13 @@ int VulkanDeviceManager::currentDeviceId() {
 }
 
 bool VulkanDeviceManager::setCurrentDevice(int deviceId) {
-  // Validate against device count only if already initialized.
-  if (initialized_) {
-    if (deviceId < 0 || deviceId >= static_cast<int>(devices_.size()))
-      return false;
+  // Validate against device count under mutex_ only if already initialized.
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (initialized_) {
+      if (deviceId < 0 || deviceId >= static_cast<int>(devices_.size()))
+        return false;
+    }
   }
   tl_currentVulkanDevice = deviceId;
   return true;

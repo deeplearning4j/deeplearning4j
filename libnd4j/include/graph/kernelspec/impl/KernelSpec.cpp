@@ -43,6 +43,7 @@
 #include <system/op_boilerplate.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -52,6 +53,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace sd {
@@ -2915,6 +2917,7 @@ std::string KernelSpec::validate() const {
 
 struct KernelSpecRegistry::Impl {
   mutable std::mutex mutex;
+  std::atomic<uint64_t> generation{1};
   std::map<std::string, KernelSpec> specs;          // primary name -> spec
   std::map<std::string, std::string> aliasToName;   // alias -> primary name
   std::map<LongType, std::string> hashToName;       // canonical or legacy-alias descriptor hash -> primary name
@@ -3626,6 +3629,7 @@ bool KernelSpecRegistry::add(const KernelSpec& spec, std::string* error) {
     state.specs.erase(resolved.name);
     throw;
   }
+  state.generation.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -3653,6 +3657,7 @@ bool KernelSpecRegistry::addDescriptorAlias(LongType descriptorHash, const std::
     }
   }
   state.hashToName.emplace(descriptorHash, specName);
+  state.generation.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -3699,6 +3704,7 @@ bool KernelSpecRegistry::addLegacyAlias(int legacyFamily, int legacyOpNum, const
       placedProgram = &state.legacyPlaced.emplace(legacyKey, std::move(placed)).first->second;
     }
     state.legacyToName.emplace(legacyKey, specName);
+    state.generation.fetch_add(1, std::memory_order_release);
   }
   // The placed copy is its own program (the target's body under the wrapper's operand placement) and keeps the
   // target's name, so it is named by its owner here, as every other program that is not a registered or transient
@@ -3746,16 +3752,62 @@ const KernelSpec* KernelSpecRegistry::find(const std::string& nameOrAlias) const
 
 const KernelSpec* KernelSpecRegistry::find(LongType descriptorHash) const {
   auto& state = impl();
-  std::lock_guard<std::mutex> lock(state.mutex);
-  return state.byKey(state.hashToName, descriptorHash);
+  struct HashLookupCache {
+    const Impl* owner = nullptr;
+    uint64_t gen = 0;
+    std::unordered_map<LongType, const KernelSpec*> map;
+  };
+  thread_local HashLookupCache cache;
+  const uint64_t curGen = state.generation.load(std::memory_order_acquire);
+  if (cache.owner == &state && cache.gen == curGen) {
+    auto it = cache.map.find(descriptorHash);
+    if (it != cache.map.end()) return it->second;
+  } else {
+    cache.owner = &state;
+    cache.gen = curGen;
+    cache.map.clear();
+  }
+  const KernelSpec* spec = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    spec = state.byKey(state.hashToName, descriptorHash);
+  }
+  if (state.generation.load(std::memory_order_acquire) == curGen) {
+    cache.map.emplace(descriptorHash, spec);
+  }
+  return spec;
 }
 
 const KernelSpec* KernelSpecRegistry::findLegacy(int legacyFamily, int legacyOpNum) const {
   if (!knownLegacyFamily(legacyFamily) || legacyOpNum < 0 ||
       !knownLegacyOpNum(legacyFamily, legacyOpNum)) return nullptr;
   auto& state = impl();
-  std::lock_guard<std::mutex> lock(state.mutex);
-  return state.legacySpec(std::make_pair(legacyFamily, legacyOpNum));
+  struct LegacyLookupCache {
+    const Impl* owner = nullptr;
+    uint64_t gen = 0;
+    std::unordered_map<uint64_t, const KernelSpec*> map;
+  };
+  thread_local LegacyLookupCache cache;
+  const uint64_t packedKey = (static_cast<uint64_t>(static_cast<uint32_t>(legacyFamily)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(legacyOpNum));
+  const uint64_t curGen = state.generation.load(std::memory_order_acquire);
+  if (cache.owner == &state && cache.gen == curGen) {
+    auto it = cache.map.find(packedKey);
+    if (it != cache.map.end()) return it->second;
+  } else {
+    cache.owner = &state;
+    cache.gen = curGen;
+    cache.map.clear();
+  }
+  const KernelSpec* spec = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    spec = state.legacySpec(std::make_pair(legacyFamily, legacyOpNum));
+  }
+  if (state.generation.load(std::memory_order_acquire) == curGen) {
+    cache.map.emplace(packedKey, spec);
+  }
+  return spec;
 }
 
 std::string KernelSpecRegistry::findLegacyRejectionReason(int legacyFamily, int legacyOpNum) const {
@@ -3861,6 +3913,7 @@ bool KernelSpecRegistry::bindFusedCode(const FusedBindingProfile& profile, std::
   bound.target = spec->name;
   bound.extraTargets = std::move(normalizedExtras);
   state.fusedByCode.emplace(bound.code, std::move(bound));
+  state.generation.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -3901,6 +3954,7 @@ bool KernelSpecRegistry::bindFusedExtraTarget(int code, const std::string& extra
     return false;
   }
   it->second.extraTargets.push_back(extraSpec->name);
+  state.generation.fetch_add(1, std::memory_order_release);
   return true;
 }
 

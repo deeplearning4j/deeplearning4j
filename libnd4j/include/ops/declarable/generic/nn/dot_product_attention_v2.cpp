@@ -41,10 +41,137 @@
 #include <ops/declarable/helpers/kv_position.h>
 #include <graph/kernelspec/NativeFloatStorage.h>
 #include <cmath>
+#include <cstring>
 #include <memory>
+#if !defined(SD_CUDA) && !defined(SD_VULKAN) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <helpers/cpu/x86_cpu_features.h>
+#include <immintrin.h>
+#endif
 
 namespace sd {
 namespace ops {
+
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace {
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static bool dpaCpuHasAvx2F16c_() {
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && cpuSupportsF16c();
+  }();
+  return supported;
+}
+
+static __attribute__((target("avx2,f16c"))) void dpaCvtF16ToF32Avx2_(float* dst, const uint16_t* src, LongType n) {
+  const LongType full = n - (n % 8);
+  for (LongType i = 0; i < full; i += 8) {
+    __m128i sh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(sh));
+  }
+  for (LongType i = full; i < n; ++i) {
+    dst[i] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src[i]))));
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void dpaCvtBF16ToF32Avx2_(float* dst, const uint16_t* src, LongType n) {
+  const LongType full = n - (n % 8);
+  for (LongType i = 0; i < full; i += 8) {
+    __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(sb), 16)));
+  }
+  for (LongType i = full; i < n; ++i) {
+    uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+    std::memcpy(dst + i, &bits, sizeof(float));
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void dpaCvtF32ToF16Avx2_(uint16_t* dst, const float* src, LongType n) {
+  const LongType full = n - (n % 8);
+  for (LongType i = 0; i < full; i += 8) {
+    __m256 sv = _mm256_loadu_ps(src + i);
+    __m128i dh = _mm256_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), dh);
+  }
+  for (LongType i = full; i < n; ++i) {
+    __m128 sv = _mm_set_ss(src[i]);
+    __m128i dh = _mm_cvtps_ph(sv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    dst[i] = static_cast<uint16_t>(_mm_cvtsi128_si32(dh));
+  }
+}
+#endif
+
+template <typename SrcT, typename DstT>
+static void castKvPrefixContig_(NDArray* src, NDArray* dst, LongType writtenKV) {
+  const LongType batch = src->sizeAt(0);
+  const LongType seqLen = src->sizeAt(1);
+  const LongType inner = src->sizeAt(2) * src->sizeAt(3);
+  const LongType rows = writtenKV < seqLen ? writtenKV : seqLen;
+  if (rows <= 0 || inner <= 0 || batch <= 0) return;
+  const SrcT* sBuf = src->bufferAsT<SrcT>();
+  DstT* dBuf = dst->bufferAsT<DstT>();
+  const LongType batchStride = seqLen * inner;
+  const LongType copyElems = rows * inner;
+  for (LongType b = 0; b < batch; ++b) {
+    const SrcT* s = sBuf + b * batchStride;
+    DstT* d = dBuf + b * batchStride;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if (dpaCpuHasAvx2F16c_()) {
+      if constexpr (std::is_same<SrcT, float16>::value && std::is_same<DstT, float>::value) {
+        dpaCvtF16ToF32Avx2_(d, reinterpret_cast<const uint16_t*>(s), copyElems);
+        continue;
+      } else if constexpr (std::is_same<SrcT, bfloat16>::value && std::is_same<DstT, float>::value) {
+        dpaCvtBF16ToF32Avx2_(d, reinterpret_cast<const uint16_t*>(s), copyElems);
+        continue;
+      } else if constexpr (std::is_same<SrcT, float>::value && std::is_same<DstT, float16>::value) {
+        dpaCvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(d), s, copyElems);
+        continue;
+      }
+    }
+#endif
+    PRAGMA_OMP_SIMD
+    for (LongType i = 0; i < copyElems; ++i) {
+      d[i] = static_cast<DstT>(s[i]);
+    }
+  }
+  dst->tickWriteHost();
+}
+
+struct TlKvCastBuffer_ {
+  NDArray* arr = nullptr;
+  ~TlKvCastBuffer_() { delete arr; }
+  NDArray* ensure(NDArray* like, DataType dtype, LaunchContext* ctx) {
+    const int rank = like->rankOf();
+    if (arr != nullptr && arr->dataType() == dtype && arr->rankOf() == rank) {
+      bool same = true;
+      for (int i = 0; i < rank; ++i) {
+        if (arr->sizeAt(i) != like->sizeAt(i)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return arr;
+    }
+    delete arr;
+    std::vector<LongType> shape(like->shapeOf(), like->shapeOf() + rank);
+    arr = new NDArray('c', shape, dtype, ctx);
+    return arr;
+  }
+};
+
+static NDArray* castInPlaceKvPrefixHost_(NDArray* src, DataType dstType, LongType writtenKV,
+                                         LaunchContext* ctx, bool isValue) {
+  static thread_local TlKvCastBuffer_ tlKeyBuf;
+  static thread_local TlKvCastBuffer_ tlValBuf;
+  NDArray* dst = (isValue ? tlValBuf : tlKeyBuf).ensure(src, dstType, ctx);
+  BUILD_DOUBLE_SELECTOR(src->dataType(), dstType, castKvPrefixContig_, (src, dst, writtenKV),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  return dst;
+}
+
+}  // namespace
+#endif
 
 CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   auto queriesOrig = INPUT_VARIABLE(0);
@@ -612,13 +739,40 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // reshapedQ cleanup must still delete the original reshape results.
   NDArray* keysPreCast = keys;
   NDArray* valuesPreCast = values;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+  const bool canPrefixHostCast =
+      useInPlaceKv && !useQuantisedKv && !hasInputMasks && !applyDropout && isRank4 &&
+      currentKeyWindow != nullptr && currentValueWindow != nullptr &&
+      kernelspec::isNativeFloatStorage(queries->dataType()) &&
+      keys->ordering() == 'c' && !keys->isView() &&
+      values->ordering() == 'c' && !values->isView();
+  const LongType hostWrittenKV =
+      canPrefixHostCast
+          ? sd::math::sd_max<LongType>(static_cast<LongType>(0),
+                                       positionHostValue + currentKeyWindow->sizeAt(1))
+          : static_cast<LongType>(0);
+#endif
   if (keys->dataType() != queries->dataType()) {
-    keysCastOwner = keys->cast(queries->dataType());
-    keys = keysCastOwner;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    if (canPrefixHostCast && kernelspec::isNativeFloatStorage(keys->dataType())) {
+      keys = castInPlaceKvPrefixHost_(keys, queries->dataType(), hostWrittenKV, block.launchContext(), false);
+    } else
+#endif
+    {
+      keysCastOwner = keys->cast(queries->dataType());
+      keys = keysCastOwner;
+    }
   }
   if (values->dataType() != queries->dataType()) {
-    valuesCastOwner = values->cast(queries->dataType());
-    values = valuesCastOwner;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    if (canPrefixHostCast && kernelspec::isNativeFloatStorage(values->dataType())) {
+      values = castInPlaceKvPrefixHost_(values, queries->dataType(), hostWrittenKV, block.launchContext(), true);
+    } else
+#endif
+    {
+      valuesCastOwner = values->cast(queries->dataType());
+      values = valuesCastOwner;
+    }
   }
 
   // One contract on every route (CPU, CUDA; the oneDNN sdpa helper matches it):

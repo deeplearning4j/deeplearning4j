@@ -26,6 +26,9 @@
 #include <ops/declarable/helpers/activations.h>
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <type_traits>
 
 // The native CPU dedicated kernel for softmax_bp (ADR-0141's CPU row-kernel
 // migration). dx = s * (dy - sum_axis(s * dy)) -- read KernelSpecOpTable.cpp's
@@ -50,8 +53,74 @@
 // softmaxBpComposite below, the unchanged, fully dtype- and broadcast-general
 // prior implementation.
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+static inline bool softmaxBpIsDenseC_(NDArray* arr) {
+  const LongType* si = arr->shapeInfo();
+  if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+  const int r = shape::rank(si);
+  const LongType* shp = shape::shapeOf(si);
+  const LongType* str = shape::stride(si);
+  LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+static void softmaxBpRunSpinOrParallel_(LongType totalRows, LongType totalWork, Fn&& fn) {
+  if (totalRows <= 0) return;
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  if (totalRows <= 1 || physMax <= 1 || totalWork < 16384) {
+    fn(0, totalRows);
+    return;
+  }
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType s = tid * base + (tid < rem ? tid : rem);
+    const LongType e = s + base + (tid < rem ? 1 : 0);
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalWork < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+}  // namespace
 
 // The exact prior native implementation (byte-identical to the NDArray
 // sequence helpers/cuda/softmax_bp.cu still runs): kept here, unchanged, as
@@ -78,6 +147,38 @@ static void softmaxBpComposite(NDArray* gradO, NDArray* softmaxedOut, NDArray* g
 template <typename T>
 static void softmaxBpRow_(NDArray* gradO, NDArray* s, NDArray* gradI, int axis) {
   using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType rowLen = gradO->sizeAt(axis);
+  if (rowLen <= 0 || gradO->lengthOf() <= 0) return;
+  const T* dy = gradO->bufferAsT<T>();
+  const T* sb = s->bufferAsT<T>();
+  T* dx = gradI->bufferAsT<T>();
+  const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::softmaxRowBlock(), rowLen);
+
+  const int normAxis = axis < 0 ? axis + gradO->rankOf() : axis;
+  if (normAxis == gradO->rankOf() - 1 && softmaxBpIsDenseC_(gradO) && softmaxBpIsDenseC_(s) && softmaxBpIsDenseC_(gradI)) {
+    const LongType count = gradO->lengthOf() / rowLen;
+    softmaxBpRunSpinOrParallel_(count, count * rowLen * 4, [=](LongType start, LongType stop) {
+      for (LongType row = start; row < stop; ++row) {
+        const T* dyRow = dy + row * rowLen;
+        const T* sRow = sb + row * rowLen;
+        T* dxRow = dx + row * rowLen;
+        const AccT r0 = rowBlockFold<AccT>(
+            rowLen, block,
+            [&](LongType j) {
+              const AccT product = static_cast<AccT>(dyRow[j]) * static_cast<AccT>(sRow[j]);
+              return static_cast<AccT>(static_cast<T>(product));
+            });
+        const T r0T = static_cast<T>(r0);
+        const AccT r0Acc = static_cast<AccT>(r0T);
+        for (LongType j = 0; j < rowLen; ++j) {
+          const T diffT = static_cast<T>(static_cast<AccT>(dyRow[j]) - r0Acc);
+          dxRow[j] = static_cast<T>(static_cast<AccT>(sRow[j]) * static_cast<AccT>(diffT));
+        }
+      }
+    });
+    return;
+  }
+
   auto gradOPack = ConstantTadHelper::getInstance().tadForDimensions(gradO->shapeInfo(), static_cast<LongType>(axis));
   auto sPack = ConstantTadHelper::getInstance().tadForDimensions(s->shapeInfo(), static_cast<LongType>(axis));
   auto gradIPack = ConstantTadHelper::getInstance().tadForDimensions(gradI->shapeInfo(), static_cast<LongType>(axis));
@@ -85,21 +186,14 @@ static void softmaxBpRow_(NDArray* gradO, NDArray* s, NDArray* gradI, int axis) 
   const auto* sOffsets = sPack->primaryOffsets();
   const auto* gradIOffsets = gradIPack->primaryOffsets();
   const LongType count = gradOPack->numberOfTads();
-  const LongType rowLen = gradO->sizeAt(axis);
   const LongType dyStride = gradO->strideAt(axis);
   const LongType sStride = s->strideAt(axis);
   const LongType dxStride = gradI->strideAt(axis);
-  const T* dy = gradO->bufferAsT<T>();
-  const T* sb = s->bufferAsT<T>();
-  T* dx = gradI->bufferAsT<T>();
-  const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::softmaxRowBlock(), rowLen);
-  auto func = PRAGMA_THREADS_FOR {
-    for (LongType row = start; row < stop; row += increment) {
+  softmaxBpRunSpinOrParallel_(count, count * rowLen * 4, [=](LongType start, LongType stop) {
+    for (LongType row = start; row < stop; ++row) {
       const T* dyRow = dy + gradOOffsets[row];
       const T* sRow = sb + sOffsets[row];
       T* dxRow = dx + gradIOffsets[row];
-      // temp_j = storageRound_T(dy_j * s_j), widened back to AccT for the
-      // SUM fold -- matches softmaxBpProgram's prologue + SUM pass exactly.
       const AccT r0 = rowBlockFold<AccT>(
           rowLen, block,
           [&](LongType j) {
@@ -107,13 +201,13 @@ static void softmaxBpRow_(NDArray* gradO, NDArray* s, NDArray* gradI, int axis) 
             return static_cast<AccT>(static_cast<T>(product));
           });
       const T r0T = static_cast<T>(r0);
+      const AccT r0Acc = static_cast<AccT>(r0T);
       for (LongType j = 0; j < rowLen; ++j) {
-        const T diffT = static_cast<T>(static_cast<AccT>(dyRow[j * dyStride]) - static_cast<AccT>(r0T));
+        const T diffT = static_cast<T>(static_cast<AccT>(dyRow[j * dyStride]) - r0Acc);
         dxRow[j * dxStride] = static_cast<T>(static_cast<AccT>(sRow[j * sStride]) * static_cast<AccT>(diffT));
       }
     }
-  };
-  samediff::Threads::parallel_tad(func, 0, count);
+  });
 }
 
 void softmaxBp(LaunchContext* context, NDArray* gradO, NDArray* softmaxedOut, NDArray* gradI, const int dimension) {

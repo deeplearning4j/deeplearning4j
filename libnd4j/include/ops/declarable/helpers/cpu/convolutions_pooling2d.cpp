@@ -23,10 +23,64 @@
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/max_fold_seed.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+#include <algorithm>
 #include <stdexcept>
 #include <type_traits>
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
+
+namespace {
+template <typename Fn>
+static void pool2dRunSpinOrParallel_(LongType totalRows, LongType totalOps, Fn&& fn) {
+  if (totalRows <= 0) return;
+  if (totalRows <= 1 || totalOps <= 8192) {
+    fn(0, totalRows);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalOps <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalRows, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalRows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -72,180 +126,138 @@ static void pooling2d_(sd::graph::Context& block, NDArray& input, NDArray& outpu
   const sd::LongType iStep3 = dW * iStride3;
   const int kProd = kH * kW;
 
+  const LongType coH = iC * oH;
+  const LongType totalRows = bS * coH;
+  const LongType totalOps = totalRows * oW * std::max<LongType>(1, static_cast<LongType>(kProd));
+  if (bS <= 0 || iC <= 0 || oH <= 0 || oW <= 0) return;
+
   if (poolingMode == 0) {  // max
-    auto func = PRAGMA_THREADS_FOR_2D {
-      sd::LongType hstart, wstart, hend, wend;
-      T* pIn;
+    pool2dRunSpinOrParallel_(totalRows, totalOps, [=](LongType start, LongType stop) {
+      for (LongType row = start; row < stop; ++row) {
+        const LongType b = row / coH;
+        const LongType rem = row % coH;
+        const LongType c = rem / oH;
+        const LongType oh = rem % oH;
 
-      for (int b = start_x; b < stop_x; b += inc_x) {
-        for (int c = start_y; c < stop_y; c += inc_y) {
-          for (int oh = 0; oh < oH; ++oh) {
-            for (int ow = 0; ow < oW; ++ow) {
-              pIn = in + b * iStride0 + c * iStride1;
+        const T* pIn = in + b * iStride0 + c * iStride1;
+        T* pOut = out + b * oStride0 + c * oStride1 + oh * oStride2;
 
-              hstart = oh * sH - pH;
-              wstart = ow * sW - pW;
-              hend = hstart + kHEff;
-              wend = wstart + kWEff;
+        sd::LongType hstart = oh * sH - pH;
+        sd::LongType hend = hstart + kHEff;
+        if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+        if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+        const sd::LongType hstartOff = hstart * iStride2;
+        const sd::LongType hendOff = hend * iStride2;
 
-              if (hstart < 0)
-                hstart += dH * ((-hstart + dH - 1) / dH);
-              if (wstart < 0)
-                wstart += dW * ((-wstart + dW - 1) / dW);
-              if (hend > iH)
-                hend -= dH * ((hend - iH + dH - 1) / dH);
-              if (wend > iW)
-                wend -= dW * ((wend - iW + dW - 1) / dW);
+        for (LongType ow = 0; ow < oW; ++ow) {
+          sd::LongType wstart = ow * sW - pW;
+          sd::LongType wend = wstart + kWEff;
+          if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+          if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
+          const sd::LongType wstartOff = wstart * iStride3;
+          const sd::LongType wendOff = wend * iStride3;
 
-              hstart *= iStride2;
-              hend *= iStride2;
-              wstart *= iStride3;
-              wend *= iStride3;
-
-              // Pooling ADR 0181 rule 5: the first tap seeds the fold, the first NaN wins, a tie keeps the first
-              // tap. An all-padding window offers no tap and pools to +0 (rule 1).
-              helpers::WindowMaxFold<T> fold;
-              sd::LongType tap = 0;
-
-              for (sd::LongType kh = hstart; kh < hend; kh += iStep2)
-                for (sd::LongType kw = wstart; kw < wend; kw += iStep3)
-                  fold.offer(pIn[kh + kw], tap++);
-              out[b * oStride0 + c * oStride1 + oh * oStride2 + ow * oStride3] =
-                  fold.empty() ? static_cast<T>(0.f) : fold.value;
-            }
-          }
+          helpers::WindowMaxFold<T> fold;
+          sd::LongType tap = 0;
+          for (sd::LongType kh = hstartOff; kh < hendOff; kh += iStep2)
+            for (sd::LongType kw = wstartOff; kw < wendOff; kw += iStep3)
+              fold.offer(pIn[kh + kw], tap++);
+          pOut[ow * oStride3] = fold.empty() ? static_cast<T>(0.f) : fold.value;
         }
       }
-    };
-
-    samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1);
-  }
-  /*************************************************************************/
-  else if (poolingMode == 1) {  // avg
-    // maxpool2d's own selector now admits BOOL (max-over-bool is a well-defined logical OR via
-    // WindowMaxFold's strict > above), but avgpool2d never declares BOOL support and AggregateType<bool>
-    // intentionally stays bool, so an averaging division has no well-defined meaning here. Reject
-    // rather than silently compute a truncated/meaningless value if this branch is ever reached.
+    });
+  } else if (poolingMode == 1) {  // avg
     if constexpr (std::is_same<T, bool>::value) {
       THROW_EXCEPTION("ConvolutionUtils::pooling2d: AVG pooling does not support BOOL input");
     } else {
-    using AccT = typename simdOps::AggregateType<T>::type;
-    auto func = PRAGMA_THREADS_FOR_2D {
-      sd::LongType hstart, wstart, hend, wend;
-      T* pIn;
+      using AccT = typename simdOps::AggregateType<T>::type;
+      pool2dRunSpinOrParallel_(totalRows, totalOps, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
+          const LongType b = row / coH;
+          const LongType rem = row % coH;
+          const LongType c = rem / oH;
+          const LongType oh = rem % oH;
 
-      for (int b = start_x; b < stop_x; b += inc_x) {
-        for (int c = start_y; c < stop_y; c += inc_y) {
-          for (int oh = 0; oh < oH; ++oh) {
-            for (int ow = 0; ow < oW; ++ow) {
-              pIn = in + b * iStride0 + c * iStride1;
+          const T* pIn = in + b * iStride0 + c * iStride1;
+          T* pOut = out + b * oStride0 + c * oStride1 + oh * oStride2;
 
-              hstart = oh * sH - pH;
-              wstart = ow * sW - pW;
-              hend = hstart + kHEff;
-              wend = wstart + kWEff;
+          sd::LongType hstart = oh * sH - pH;
+          sd::LongType hend = hstart + kHEff;
+          if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+          if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+          const sd::LongType hTaps = helpers::poolWindowTaps(hstart, hend, dH);
+          const sd::LongType hstartOff = hstart * iStride2;
+          const sd::LongType hendOff = hend * iStride2;
 
-              if (hstart < 0)
-                hstart += dH * ((-hstart + dH - 1) / dH);
-              if (wstart < 0)
-                wstart += dW * ((-wstart + dW - 1) / dW);
-              if (hend > iH)
-                hend -= dH * ((hend - iH + dH - 1) / dH);
-              if (wend > iW)
-                wend -= dW * ((wend - iW + dW - 1) / dW);
+          for (LongType ow = 0; ow < oW; ++ow) {
+            sd::LongType wstart = ow * sW - pW;
+            sd::LongType wend = wstart + kWEff;
+            if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+            if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
+            const sd::LongType wTaps = helpers::poolWindowTaps(wstart, wend, dW);
+            const sd::LongType wstartOff = wstart * iStride3;
+            const sd::LongType wendOff = wend * iStride3;
 
-              // In-range taps per dimension (ADR 0181 rule 1), taken on the clamped, unscaled bounds; 0 when the
-              // window lies in the padding.
-              const sd::LongType hTaps = helpers::poolWindowTaps(hstart, hend, dH);
-              const sd::LongType wTaps = helpers::poolWindowTaps(wstart, wend, dW);
+            AccT sum = static_cast<AccT>(0.f);
+            for (sd::LongType kh = hstartOff; kh < hendOff; kh += iStep2)
+              for (sd::LongType kw = wstartOff; kw < wendOff; kw += iStep3)
+                sum += static_cast<AccT>(pIn[kh + kw]);
 
-              hstart *= iStride2;
-              hend *= iStride2;
-              wstart *= iStride3;
-              wend *= iStride3;
-
-              // Accumulate the window sum in AccT (the central AggregateType<T>
-              // accumulator policy from op_types.h) so INT8/UINT8/INT16/UINT16
-              // storage cannot wrap before the single final cast back to T.
-              AccT sum = static_cast<AccT>(0.f);
-
-              for (sd::LongType kh = hstart; kh < hend; kh += iStep2)
-                for (sd::LongType kw = wstart; kw < wend; kw += iStep3)
-                  sum += static_cast<AccT>(pIn[kh + kw]);
-
-              if (extraParam0 == 0) {  // Exclude padding
-                // taps == 0 is the empty sum: `sum` is still its +0 seed and is never divided (rule 1).
-                const sd::LongType taps = hTaps * wTaps;  //  Accounts for dilation
-                if (taps > 0) sum /= static_cast<AccT>(taps);
-              } else if (extraParam0 == 1)     // Include padding
-                sum /= static_cast<AccT>(kProd);
-
-              out[b * oStride0 + c * oStride1 + oh * oStride2 + ow * oStride3] = static_cast<T>(sum);
+            if (extraParam0 == 0) {
+              const sd::LongType taps = hTaps * wTaps;
+              if (taps > 0) sum /= static_cast<AccT>(taps);
+            } else if (extraParam0 == 1) {
+              sum /= static_cast<AccT>(kProd);
             }
+
+            pOut[ow * oStride3] = static_cast<T>(sum);
           }
         }
-      }
-    };
-
-    samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1);
+      });
     }
-  }
-  /*************************************************************************/
-  else if (poolingMode == 2) {  // pnorm
-    // Same reasoning as the AVG branch above: pnorm pooling never declares BOOL support and
-    // has no well-defined meaning over bool (sd_pow/sd_abs assume a numeric domain), so reject
-    // rather than silently compute a meaningless value if this branch is ever reached.
+  } else if (poolingMode == 2) {  // pnorm
     if constexpr (std::is_same<T, bool>::value) {
       THROW_EXCEPTION("ConvolutionUtils::pooling2d: PNORM pooling does not support BOOL input");
     } else {
-    using AccT = typename simdOps::AggregateType<T>::type;
-    auto func = PRAGMA_THREADS_FOR_2D {
-      sd::LongType hstart, wstart, hend, wend;
-      T* pIn;
+      using AccT = typename simdOps::AggregateType<T>::type;
+      const AccT pExp = static_cast<AccT>(extraParam0);
+      const AccT invPExp = static_cast<AccT>((AccT)1.f) / pExp;
+      pool2dRunSpinOrParallel_(totalRows, totalOps, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
+          const LongType b = row / coH;
+          const LongType rem = row % coH;
+          const LongType c = rem / oH;
+          const LongType oh = rem % oH;
 
-      for (int b = start_x; b < stop_x; b += inc_x) {
-        for (int c = start_y; c < stop_y; c += inc_y) {
-          for (int oh = 0; oh < oH; ++oh) {
-            for (int ow = 0; ow < oW; ++ow) {
-              pIn = in + b * iStride0 + c * iStride1;
+          const T* pIn = in + b * iStride0 + c * iStride1;
+          T* pOut = out + b * oStride0 + c * oStride1 + oh * oStride2;
 
-              hstart = oh * sH - pH;
-              wstart = ow * sW - pW;
-              hend = hstart + kHEff;
-              wend = wstart + kWEff;
+          sd::LongType hstart = oh * sH - pH;
+          sd::LongType hend = hstart + kHEff;
+          if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
+          if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
+          const sd::LongType hstartOff = hstart * iStride2;
+          const sd::LongType hendOff = hend * iStride2;
 
-              if (hstart < 0)
-                hstart += dH * ((-hstart + dH - 1) / dH);
-              if (wstart < 0)
-                wstart += dW * ((-wstart + dW - 1) / dW);
-              if (hend > iH)
-                hend -= dH * ((hend - iH + dH - 1) / dH);
-              if (wend > iW)
-                wend -= dW * ((wend - iW + dW - 1) / dW);
+          for (LongType ow = 0; ow < oW; ++ow) {
+            sd::LongType wstart = ow * sW - pW;
+            sd::LongType wend = wstart + kWEff;
+            if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
+            if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
+            const sd::LongType wstartOff = wstart * iStride3;
+            const sd::LongType wendOff = wend * iStride3;
 
-              hstart *= iStride2;
-              hend *= iStride2;
-              wstart *= iStride3;
-              wend *= iStride3;
+            AccT sum = static_cast<AccT>(0.f);
+            for (sd::LongType kh = hstartOff; kh < hendOff; kh += iStep2)
+              for (sd::LongType kw = wstartOff; kw < wendOff; kw += iStep3)
+                sum += sd::math::sd_pow<AccT, AccT, AccT>(
+                    static_cast<AccT>(sd::math::sd_abs<T, T>(pIn[kh + kw])), pExp);
 
-              // Accumulate the power-sum in AccT so the per-tap pow() terms
-              // cannot wrap the storage width before the single final cast.
-              AccT sum = static_cast<AccT>(0.f);
-
-              for (sd::LongType kh = hstart; kh < hend; kh += iStep2)
-                for (sd::LongType kw = wstart; kw < wend; kw += iStep3)
-                  sum += sd::math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(sd::math::sd_abs<T,T>(pIn[kh + kw])), static_cast<AccT>(extraParam0));
-
-              sum = sd::math::sd_pow<AccT, AccT, AccT>(sum, static_cast<AccT>((AccT)1.f) / static_cast<AccT>(extraParam0));
-
-              out[b * oStride0 + c * oStride1 + oh * oStride2 + ow * oStride3] = static_cast<T>(sum);
-            }
+            sum = sd::math::sd_pow<AccT, AccT, AccT>(sum, invPExp);
+            pOut[ow * oStride3] = static_cast<T>(sum);
           }
         }
-      }
-    };
-
-    samediff::Threads::parallel_for(func, 0, bS, 1, 0, iC, 1);
+      });
     }
   } else {
     char errorMsg[512];

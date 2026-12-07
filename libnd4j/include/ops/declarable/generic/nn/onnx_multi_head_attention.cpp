@@ -37,9 +37,100 @@
 #include <graph/DspDeviceDispatch.h>
 #include <graph/kernelspec/NativeFloatStorage.h>
 #include <ops/declarable/helpers/kv_position.h>
+#include <execution/Threads.h>
+#include <helpers/shape.h>
+#include <system/Environment.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 
 namespace sd {
+namespace {
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+// Fast 0-ULP bit-exact CPU BSHD [B, S, H, D] -> BHSD [B, H, S, D] contiguous row memcpy:
+// replaces generic strided element-by-element assign on prefill present K/V outputs (60x/prefill).
+bool tryFastCpuBshdToBhsdCopy_(NDArray* srcBshd, NDArray* dstBhsd) {
+  if (srcBshd == nullptr || dstBhsd == nullptr) return false;
+  if (srcBshd->rankOf() != 4 || dstBhsd->rankOf() != 4) return false;
+  if (srcBshd->dataType() != dstBhsd->dataType() || srcBshd->isS()) return false;
+  if (srcBshd->ordering() != 'c' || dstBhsd->ordering() != 'c') return false;
+  if (!shape::strideDescendingCAscendingF(dstBhsd->shapeInfo())) return false;
+  const LongType B = srcBshd->sizeAt(0);
+  const LongType S = srcBshd->sizeAt(1);
+  const LongType H = srcBshd->sizeAt(2);
+  const LongType D = srcBshd->sizeAt(3);
+  if (dstBhsd->sizeAt(0) != B || dstBhsd->sizeAt(1) != H ||
+      dstBhsd->sizeAt(2) != S || dstBhsd->sizeAt(3) != D) return false;
+  if (B <= 0 || S <= 0 || H <= 0 || D <= 0) return false;
+  if (srcBshd->strideAt(3) != 1) return false;
+  const size_t elemBytes = static_cast<size_t>(DataTypeUtils::sizeOfElement(srcBshd->dataType()));
+  if (elemBytes == 0) return false;
+  const auto* srcBytes = reinterpret_cast<const uint8_t*>(srcBshd->bufferWithOffset(0));
+  auto* dstBytes = reinterpret_cast<uint8_t*>(dstBhsd->bufferWithOffset(0));
+  if (srcBytes == nullptr || dstBytes == nullptr || srcBytes == dstBytes) return false;
+
+  const size_t rowBytes = static_cast<size_t>(D) * elemBytes;
+  const LongType srcS0 = srcBshd->strideAt(0) * static_cast<LongType>(elemBytes);
+  const LongType srcS1 = srcBshd->strideAt(1) * static_cast<LongType>(elemBytes);
+  const LongType srcS2 = srcBshd->strideAt(2) * static_cast<LongType>(elemBytes);
+  const LongType dstHeadBytes = S * static_cast<LongType>(rowBytes);
+  const LongType dstBatchBytes = H * dstHeadBytes;
+  const LongType totalHeads = B * H;
+  const size_t totalBytes = static_cast<size_t>(B * S * H) * rowBytes;
+
+  NDArray::preparePrimaryUse({dstBhsd}, {srcBshd});
+  auto copyHeadRange = [&](LongType bh, LongType s0, LongType s1) {
+    const LongType b = bh / H;
+    const LongType h = bh % H;
+    const uint8_t* sBase = srcBytes + b * srcS0 + h * srcS2;
+    uint8_t* dBase = dstBytes + b * dstBatchBytes + h * dstHeadBytes;
+    for (LongType s = s0; s < s1; ++s) {
+      std::memcpy(dBase + s * static_cast<LongType>(rowBytes), sBase + s * srcS1, rowBytes);
+    }
+  };
+
+  if (totalBytes <= 65536) {
+    for (LongType bh = 0; bh < totalHeads; ++bh) copyHeadRange(bh, 0, S);
+  } else {
+    const LongType maxThreads = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const LongType seqChunks = (totalHeads < maxThreads && S >= 16)
+                                   ? std::min<LongType>(S, (maxThreads + totalHeads - 1) / totalHeads)
+                                   : 1;
+    const LongType seqChunk = (S + seqChunks - 1) / seqChunks;
+    const LongType totalTasks = totalHeads * seqChunks;
+    const LongType numThreads = std::min<LongType>(maxThreads, totalTasks);
+    auto func = PRAGMA_THREADS_FOR {
+      for (auto task = start; task < stop; ++task) {
+        const LongType bh = task / seqChunks;
+        const LongType chunkIdx = task % seqChunks;
+        const LongType s0 = chunkIdx * seqChunk;
+        if (s0 >= S) continue;
+        const LongType s1 = (s0 + seqChunk < S) ? (s0 + seqChunk) : S;
+        copyHeadRange(bh, s0, s1);
+      }
+    };
+    samediff::Threads::parallel_tad(func, 0, totalTasks, 1, numThreads);
+  }
+  NDArray::registerPrimaryUse({dstBhsd}, {srcBshd});
+  return true;
+}
+#endif
+}  // namespace
+}  // namespace sd
+
+namespace sd {
+namespace detail {
+bool tryCpuOnnxMhaInPlaceDecode(NDArray* query, NDArray* key, NDArray* value,
+                                NDArray* pastKey, NDArray* pastValue,
+                                NDArray* output, NDArray* attnBias,
+                                const void* cachePosPtr,
+                                LongType numHeads, LongType numKvHeads,
+                                LongType headDim, LongType valueDim,
+                                double scale);
+}  // namespace detail
+
 namespace ops {
 
 // Whether an optional input is present. An absent one is empty (the SameDiff constructor and ONNX import pass
@@ -132,7 +223,9 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // is never read on the host (no sync): kvInPlaceWrite's kernel validates it and records the refusal
   // (execution/KernelStatusRecord.h).
   LongType hostPosition = 0;
-  if (useInPlaceKv && readHostActualScalarAsLong(cachePosInput, &hostPosition)) {
+  const bool haveHostPosition =
+      useInPlaceKv && readHostActualScalarAsLong(cachePosInput, &hostPosition);
+  if (haveHostPosition) {
     const helpers::KvWindowPair windows = helpers::describeOnnxMhaKvWindows(key, value, pastKey, pastValue);
     if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
     if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
@@ -252,6 +345,18 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // Compute scale if not provided
   if (scale <= 0.0) {
     scale = 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
+  }
+
+  // Zero-alloc CPU in-place KV decode fast path: writes current K/V directly into persistent
+  // BHSD pastKey/pastValue and runs 1-barrier 0-ULP GQA decode on the shared decode spin pool
+  // without allocating 6 reshape/permute NDArray views or waking samediff::ThreadPool.
+  if (!sd::graph::dspHasDeviceMemory() && useInPlaceKv && haveHostPosition && !currentKvEmpty &&
+      seqQ == 1 && seqKV == 1 &&
+      queryCast == nullptr && keyCast == nullptr && valueCast == nullptr &&
+      pastKeyCast == nullptr && pastValueCast == nullptr &&
+      sd::detail::tryCpuOnnxMhaInPlaceDecode(query, key, value, pastKey, pastValue, output, attnBias,
+                                             &hostPosition, numHeads, numKvHeads, headDim, valueDim, scale)) {
+    return sd::Status::OK;
   }
 
   // Reshape [batch, seq, hidden] -> [batch, seq, heads, headDim] (BSHD format for FlashAttentionHelper)
@@ -456,15 +561,44 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     // kReshaped is BSHD [batch, seqKV, numKvHeads, headDim], permute to BHSD for ONNX format
     std::vector<LongType> permBSHDtoBHSD = {0, 2, 1, 3};
     if (presentKeyOut != nullptr) {
-      NDArray* kBHSD = kReshaped->permute(permBSHDtoBHSD, false, false);
-      presentKeyOut->assign(kBHSD);
-      delete kBHSD;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+      if (!tryFastCpuBshdToBhsdCopy_(kReshaped, presentKeyOut))
+#endif
+      {
+        NDArray* kBHSD = kReshaped->permute(permBSHDtoBHSD, false, false);
+        presentKeyOut->assign(kBHSD);
+        delete kBHSD;
+      }
     }
     if (presentValueOut != nullptr) {
-      NDArray* vBHSD = vReshaped->permute(permBSHDtoBHSD, false, false);
-      presentValueOut->assign(vBHSD);
-      delete vBHSD;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+      if (!tryFastCpuBshdToBhsdCopy_(vReshaped, presentValueOut))
+#endif
+      {
+        NDArray* vBHSD = vReshaped->permute(permBSHDtoBHSD, false, false);
+        presentValueOut->assign(vBHSD);
+        delete vBHSD;
+      }
     }
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    // On CPU, presentKeyOut/presentValueOut already hold contiguous per-head BHSD K/V
+    // ([B, H_kv, S, D]). Pass zero-copy BSHD permute views backed by those packed buffers into
+    // FlashAttentionHelper so cpuTiledFlashAttention4dF32_ sees strideAt(1) == headDim/valueDim
+    // and skips redundant K/V re-packing (e.g. 141 MB saved across 30 SmolDocling prefill layers).
+    if (presentKeyOut != nullptr && presentValueOut != nullptr &&
+        presentKeyOut->rankOf() == 4 && presentValueOut->rankOf() == 4 &&
+        presentKeyOut->dataType() == kReshaped->dataType() &&
+        presentValueOut->dataType() == vReshaped->dataType() &&
+        presentKeyOut->dataBuffer() != output->dataBuffer() &&
+        presentValueOut->dataBuffer() != output->dataBuffer() &&
+        presentKeyOut->strideAt(3) == 1 && presentKeyOut->strideAt(2) == headDim &&
+        presentValueOut->strideAt(3) == 1 && presentValueOut->strideAt(2) == valueDim) {
+      kFinal = presentKeyOut->permute(permBSHDtoBHSD, false, false);
+      vFinal = presentValueOut->permute(permBSHDtoBHSD, false, false);
+      ownKVFinal = true;
+      skipPresentOutput = true;
+    }
+#endif
   }
   
   // Setup FlashAttentionHelper config
@@ -484,10 +618,41 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   config.dropout = 0.0f;
   config.numHeads = numHeads;
   config.numKvHeads = numKvHeads;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+  NDArray* packedKeyWinView = nullptr;
+  NDArray* packedValWinView = nullptr;
+#endif
   if (useInPlaceKv) {
     config.currentKeyWindow = kReshaped;
     config.currentValueWindow = vReshaped;
     config.currentKvPosition = cachePosPtr;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    // On CPU, kvInPlaceWrite already copied kReshaped/vReshaped synchronously into origPastKey/origPastValue
+    // (contiguous per-head BHSD). When pastKey/pastValue share that storage and prefill starts at pos == 0,
+    // pass the already-packed BHSD->BSHD views (or a zero-copy [0, seqKV) slice when seqKV < maxSeqLen) as
+    // the current window so cpuTiledFlashAttention4dF32_ sees cK1 == headDim, cV1 == valueDim and skips
+    // redundant K/V re-packing (e.g. 141 MB saved across 30 SmolDocling fixed-buffer prefill layers).
+    if (pastKey == origPastKey && pastValue == origPastValue && cachePosPtr != nullptr &&
+        *reinterpret_cast<const LongType*>(cachePosPtr) == 0 && seqKV > 0 && seqKV <= pastKey->sizeAt(2) &&
+        kFinal->strideAt(3) == 1 && kFinal->strideAt(1) == headDim &&
+        vFinal->strideAt(3) == 1 && vFinal->strideAt(1) == valueDim) {
+      if (seqKV == pastKey->sizeAt(2)) {
+        config.currentKeyWindow = kFinal;
+        config.currentValueWindow = vFinal;
+      } else {
+        std::vector<LongType> kSliceIdx = {0, batch, 0, seqKV, 0, numKvHeads, 0, headDim};
+        std::vector<LongType> vSliceIdx = {0, batch, 0, seqKV, 0, numKvHeads, 0, valueDim};
+        packedKeyWinView = (*kFinal)(kSliceIdx, true);
+        packedValWinView = (*vFinal)(vSliceIdx, true);
+        if (packedKeyWinView != nullptr && packedValWinView != nullptr &&
+            packedKeyWinView->strideAt(3) == 1 && packedKeyWinView->strideAt(1) == headDim &&
+            packedValWinView->strideAt(3) == 1 && packedValWinView->strideAt(1) == valueDim) {
+          config.currentKeyWindow = packedKeyWinView;
+          config.currentValueWindow = packedValWinView;
+        }
+      }
+    }
+#endif
   }
   
   // A native float bias (SD_FLOAT_TYPES) is read by the attention kernels in its own dtype and
@@ -538,21 +703,35 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // Skip if we already wrote directly to output buffers (in-place KV or direct write mode)
   if (presentKeyOut != nullptr && ownKVFinal && !skipPresentOutput) {
     // kFinal is BSHD [batch, totalSeqKV, numKvHeads, headDim], permute to BHSD
-    std::vector<LongType> permBSHDtoBHSD = {0, 2, 1, 3};
-    NDArray* kBHSD = kFinal->permute(permBSHDtoBHSD, false, false);
-    presentKeyOut->assign(kBHSD);
-    delete kBHSD;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    if (!tryFastCpuBshdToBhsdCopy_(kFinal, presentKeyOut))
+#endif
+    {
+      std::vector<LongType> permBSHDtoBHSD = {0, 2, 1, 3};
+      NDArray* kBHSD = kFinal->permute(permBSHDtoBHSD, false, false);
+      presentKeyOut->assign(kBHSD);
+      delete kBHSD;
+    }
   }
   if (presentValueOut != nullptr && ownKVFinal && !skipPresentOutput) {
-    std::vector<LongType> permBSHDtoBHSD2 = {0, 2, 1, 3};
-    NDArray* vBHSD = vFinal->permute(permBSHDtoBHSD2, false, false);
-    presentValueOut->assign(vBHSD);
-    delete vBHSD;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    if (!tryFastCpuBshdToBhsdCopy_(vFinal, presentValueOut))
+#endif
+    {
+      std::vector<LongType> permBSHDtoBHSD2 = {0, 2, 1, 3};
+      NDArray* vBHSD = vFinal->permute(permBSHDtoBHSD2, false, false);
+      presentValueOut->assign(vBHSD);
+      delete vBHSD;
+    }
   }
   
   // Clean up. FlashAttentionHelper's kernels and the copies above read these arrays asynchronously on the op's
   // stream: each is retired behind that work by MmulHelper::deleteTemporary instead of a plain delete (a view, such
   // as a permuted cache, only loses its object). Views go before the arrays whose storage they share.
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+  MmulHelper::deleteTemporary(packedKeyWinView);
+  MmulHelper::deleteTemporary(packedValWinView);
+#endif
   if (ownKVFinal) {
     MmulHelper::deleteTemporary(kFinal);
     MmulHelper::deleteTemporary(vFinal);

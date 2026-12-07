@@ -3318,7 +3318,9 @@ void describeScatterIndex(RowDispatch& d) {
   // from the dispatch's SHAPE_TABLE, so its artifact holds no size.
   if (program.rowShaped()) {
     if (program.rowForm != SegmentRowForm::GRADIENT) d.shapeTableIArgs = {0};
-    appendRuntimeShapeTable(d);
+    std::vector<LongType> derivedCounts{kernel_templates::elementsOf(program.shape)};
+    if (program.copiesIds()) derivedCounts.push_back(kernel_templates::elementsOf(program.idsCopyShape));
+    appendRuntimeShapeTable(d, derivedCounts);
     const ScatterIndexProgram runtime = dispatchScatterIndexProgram(d);
     if (!runtime.supported()) return decline(d, runtime.reason);
   }

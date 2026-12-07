@@ -21,6 +21,7 @@
 package org.nd4j.linalg.vulkan;
 
 import org.bytedeco.javacpp.Pointer;
+import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.memory.BasicMemoryManager;
 import org.nd4j.linalg.api.memory.AllocationsTracker;
 import org.nd4j.linalg.api.memory.enums.AllocationKind;
@@ -99,10 +100,20 @@ public class VulkanMemoryManager extends BasicMemoryManager {
     }
 
     private Pointer allocateHost(long bytes, boolean initialize) {
+        nativeOps.clearLastError();
         Pointer pointer = nativeOps.mallocHost(bytes, 0);
-        if (pointer == null || pointer.address() == 0L) {
+        int errorCode = nativeOps.lastErrorCode();
+        if (errorCode != 0 || pointer == null || pointer.address() == 0L) {
+            String errorMessage = nativeOps.lastErrorMessage();
+            if (pointer != null && pointer.address() != 0L) {
+                nativeOps.clearLastError();
+                nativeOps.freeHost(pointer);
+                pointer.setNull();
+            }
+            nativeOps.clearLastError();
             throw new OutOfMemoryError(
-                    "VulkanMemoryManager: failed to allocate " + bytes + " bytes from HOST memory");
+                    "VulkanMemoryManager: failed to allocate " + bytes + " bytes from HOST memory"
+                            + (errorCode != 0 ? " with native error " + errorCode + ": " + errorMessage : ""));
         }
         if (initialize) {
             Pointer.memset(pointer, 0, bytes);
@@ -237,10 +248,15 @@ public class VulkanMemoryManager extends BasicMemoryManager {
             throw new IllegalArgumentException(
                     "Vulkan memset buffer belongs to a different backend");
         }
+        nativeOps.clearLastError();
         nativeOps.dbAllocateSpecialBuffer(opaque);
         Pointer special = opaque.specialBuffer();
         if (special == null || special.isNull()) {
-            throw new IllegalStateException("Vulkan memset target has no device allocation");
+            int allocError = nativeOps.lastErrorCode();
+            String allocMessage = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            throw new IllegalStateException("Vulkan memset target has no device allocation"
+                    + (allocError != 0 ? " (native error " + allocError + ": " + allocMessage + ")" : ""));
         }
 
         long bytes = Math.multiplyExact(buffer.length(), buffer.dataType().width());
@@ -254,6 +270,67 @@ public class VulkanMemoryManager extends BasicMemoryManager {
                     "Vulkan memset failed with native error " + errorCode + ": " + message);
         }
         buffer.markDeviceDirty();
+    }
+
+    /**
+     * Device-coherent buffer copy for Vulkan buffers (same-device or cross-device).
+     * Mirrors {@code CudaMemoryManager.memcpy}: copies device-authoritative bytes on GPU
+     * streams and updates destination ticks instead of copying raw host pointers only.
+     */
+    @Override
+    public void memcpy(DataBuffer dstBuffer, DataBuffer srcBuffer) {
+        if (dstBuffer == null || srcBuffer == null || dstBuffer == srcBuffer || srcBuffer.length() == 0) {
+            return;
+        }
+        if (!(dstBuffer instanceof VulkanDataBuffer) || !(srcBuffer instanceof VulkanDataBuffer)) {
+            super.memcpy(dstBuffer, srcBuffer);
+            return;
+        }
+        VulkanDataBuffer dst = (VulkanDataBuffer) dstBuffer;
+        VulkanDataBuffer src = (VulkanDataBuffer) srcBuffer;
+        int srcDev = src.targetDevice();
+        int dstDev = dst.targetDevice();
+        affinityManager.validateDeviceCopy(srcDev, dstDev);
+
+        // Ensure source device storage is authoritative before GPU copy
+        src.ensureAvailableOn(affinityManager.getDeviceDescriptor(srcDev));
+
+        // Ensure destination has allocated Vulkan storage on its owning device
+        OpaqueDataBuffer dstOpaque = dst.opaqueBuffer();
+        Pointer dstSpecial = dstOpaque.specialBuffer();
+        if (dstSpecial == null || dstSpecial.isNull()) {
+            int previousDev = affinityManager.getDeviceForCurrentThread();
+            try {
+                if (previousDev != dstDev) {
+                    affinityManager.setDeviceForCurrentThread(dstDev);
+                }
+                nativeOps.clearLastError();
+                nativeOps.dbAllocateSpecialBuffer(dstOpaque);
+                int allocErr = nativeOps.lastErrorCode();
+                if (allocErr != 0) {
+                    String msg = nativeOps.lastErrorMessage();
+                    nativeOps.clearLastError();
+                    throw new IllegalStateException(
+                            "VulkanMemoryManager.memcpy: failed to allocate destination buffer on device "
+                                    + dstDev + " (native error " + allocErr + ": " + msg + ")");
+                }
+            } finally {
+                if (previousDev != dstDev) {
+                    affinityManager.setDeviceForCurrentThread(previousDev);
+                }
+            }
+        }
+
+        nativeOps.clearLastError();
+        nativeOps.dbAsyncCrossDeviceCopy(dstOpaque, src.opaqueBuffer(), null);
+        int err = nativeOps.lastErrorCode();
+        if (err != 0) {
+            String msg = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            throw new IllegalStateException(
+                    "VulkanMemoryManager.memcpy: cross-device copy " + srcDev + " -> " + dstDev
+                            + " failed (native error " + err + ": " + msg + ")");
+        }
     }
 
     // -------------------------------------------------------------------------

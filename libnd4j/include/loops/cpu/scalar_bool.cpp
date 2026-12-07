@@ -34,6 +34,24 @@ using namespace simdOps;
 namespace functions {
 namespace scalar {
 
+namespace {
+inline bool scalarBoolIsDenseC_(const sd::LongType *shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' ||
+      !shape::strideDescendingCAscendingF(const_cast<sd::LongType *>(shapeInfo))) {
+    return false;
+  }
+  const int rank = shape::rank(shapeInfo);
+  const sd::LongType *shp = shape::shapeOf(shapeInfo);
+  const sd::LongType *str = shape::stride(shapeInfo);
+  sd::LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+}  // namespace
+
 template <typename X, typename Z>
 template <typename OpType>
 void ScalarBoolTransform<X, Z>::transform(const void *vx, const sd::LongType *xShapeInfo, void *vextraParams, void *vz,
@@ -52,6 +70,21 @@ void ScalarBoolTransform<X, Z>::transform(const void *vx, const sd::LongType *xS
     zTadOffsets = xTadOffsets;
   }
 
+  const sd::LongType tadLength = shape::tadLength(xShapeInfo, dimension, dimensionLength);
+
+  if (scalarBoolIsDenseC_(xTadShapeInfo) && scalarBoolIsDenseC_(zTadShapeInfo)) {
+    for (auto r = start; r < stop; ++r) {
+      auto oZ = z + zTadOffsets[r];
+      auto oX = x + xTadOffsets[r];
+      const X s = scalars[r];
+      PRAGMA_OMP_SIMD
+      for (sd::LongType f = 0; f < tadLength; ++f) {
+        oZ[f] = OpType::op(oX[f], s, extraParams);
+      }
+    }
+    return;
+  }
+
   // Cache shape-related values for TAD operations
   sd::LongType xTadRank = shape::rank(xTadShapeInfo);
   sd::LongType zTadRank = shape::rank(zTadShapeInfo);
@@ -60,23 +93,37 @@ void ScalarBoolTransform<X, Z>::transform(const void *vx, const sd::LongType *xS
   sd::LongType *xTadStride = shape::stride(xTadShapeInfo);
   sd::LongType *zTadStride = shape::stride(zTadShapeInfo);
 
-  const int tadLength = shape::tadLength(xShapeInfo, dimension, dimensionLength);
-  const int numTads = shape::length(xShapeInfo) / tadLength;
-  int num_threads = sd::math::sd_min(numTads, sd::env_maxThreads());
+  if (shape::haveSameShapeAndStrides(xTadShapeInfo, zTadShapeInfo)) {
+    for (auto r = start; r < stop; ++r) {
+      auto oZ = z + zTadOffsets[r];
+      auto oX = x + xTadOffsets[r];
+      const X s = scalars[r];
+      PRAGMA_OMP_SIMD
+      for (sd::LongType f = 0; f < tadLength; ++f) {
+        sd::LongType coords[SD_MAX_RANK];
+        sd::LongType offset;
+        INDEX2COORDS(f, xTadRank, xTadShape, coords);
+        COORDS2INDEX(xTadRank, xTadStride, coords, offset);
+        oZ[offset] = OpType::op(oX[offset], s, extraParams);
+      }
+    }
+    return;
+  }
 
   for (auto r = start; r < stop; r++) {
     auto oZ = z + zTadOffsets[r];
     auto oX = x + xTadOffsets[r];
+    const X s = scalars[r];
 
     PRAGMA_OMP_SIMD
-    for (int f = 0; f < tadLength; f++) {
+    for (sd::LongType f = 0; f < tadLength; f++) {
       sd::LongType xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
       sd::LongType xOffset, zOffset;
       INDEX2COORDS(f, xTadRank, xTadShape, xCoords);
       COORDS2INDEX(xTadRank, xTadStride, xCoords, xOffset);
       INDEX2COORDS(f, zTadRank, zTadShape, zCoords);
       COORDS2INDEX(zTadRank, zTadStride, zCoords, zOffset);
-      oZ[zOffset] = OpType::op(oX[xOffset], scalars[r], extraParams);
+      oZ[zOffset] = OpType::op(oX[xOffset], s, extraParams);
     }
   }
 }
@@ -111,6 +158,14 @@ void ScalarBoolTransform<X, Z>::transform(const void *vx, const sd::LongType *xS
   auto z = reinterpret_cast<Z *>(vz);
   auto scalar = reinterpret_cast<const X *>(vscalar)[0];
   auto extraParams = reinterpret_cast<X *>(vextraParams);
+
+  if (scalarBoolIsDenseC_(xShapeInfo) && scalarBoolIsDenseC_(zShapeInfo)) {
+    PRAGMA_OMP_SIMD
+    for (sd::LongType i = start; i < stop; ++i) {
+      z[i] = OpType::op(x[i], scalar, extraParams);
+    }
+    return;
+  }
 
   // Cache shape-related values
   sd::LongType xRank = shape::rank(xShapeInfo);

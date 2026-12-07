@@ -89,11 +89,36 @@ public class TieredKVCacheManager {
     private final LinkedHashMap<Integer, Long> hostBlockLru;
 
     /**
+     * Tracks original logical owner {@code int[]{seqIdx, logicalBlockIdx}} for blocks evicted
+     * from GPU so {@link #restoreBlock(int)} allocates a fresh physical GPU block and remaps
+     * the sequence's page table cleanly.
+     */
+    private final Map<Integer, int[]> evictedBlockOwners;
+
+    /**
+     * Create a two-tier (GPU &lt;-&gt; Host RAM) KV cache manager with default pressure threshold.
+     *
+     * @param gpuCache      the GPU-side paged KV cache
+     * @param hostOffloader the host-side offloader
+     */
+    public TieredKVCacheManager(PagedKVCache gpuCache, KVCacheHostOffloader hostOffloader) {
+        this(gpuCache, hostOffloader, null, DEFAULT_GPU_PRESSURE_THRESHOLD);
+    }
+
+    /**
+     * Create a two-tier (GPU &lt;-&gt; Host RAM) KV cache manager with custom pressure threshold.
+     */
+    public TieredKVCacheManager(PagedKVCache gpuCache, KVCacheHostOffloader hostOffloader,
+                                double gpuPressureThreshold) {
+        this(gpuCache, hostOffloader, null, gpuPressureThreshold);
+    }
+
+    /**
      * Create a tiered KV cache manager with default pressure threshold.
      *
      * @param gpuCache      the GPU-side paged KV cache
      * @param hostOffloader the host-side offloader
-     * @param diskOffloader the disk-side offloader
+     * @param diskOffloader the disk-side offloader (may be null for 2-tier GPU&lt;-&gt;Host mode)
      */
     public TieredKVCacheManager(PagedKVCache gpuCache, KVCacheHostOffloader hostOffloader,
                                  KVCacheDiskOffloader diskOffloader) {
@@ -117,6 +142,7 @@ public class TieredKVCacheManager {
 
         this.gpuBlockLru = new LinkedHashMap<>(16, 0.75f, true);
         this.hostBlockLru = new LinkedHashMap<>(16, 0.75f, true);
+        this.evictedBlockOwners = new LinkedHashMap<>();
     }
 
     /**
@@ -164,8 +190,8 @@ public class TieredKVCacheManager {
             }
         }
 
-        // Check host pressure: if host is at capacity and disk is available
-        if (hostOffloader.getHostBlockCount() >= hostOffloader.getMaxHostBlocks()) {
+        // Check host pressure: if host is at capacity and disk tier is configured
+        if (diskOffloader != null && hostOffloader.getHostBlockCount() >= hostOffloader.getMaxHostBlocks()) {
             // Evict oldest host blocks to disk
             List<Integer> hostEvictionCandidates = getHostLruBlockIds(
                     Math.max(1, hostOffloader.getMaxHostBlocks() / 20)); // Evict 5%
@@ -176,10 +202,8 @@ public class TieredKVCacheManager {
     }
 
     /**
-     * Evict a specific GPU block to host memory.
-     *
-     * <p>Copies the block's key and value data from the GPU block pool to
-     * a host-side buffer via the host offloader, then frees the GPU block.</p>
+     * Evict a specific GPU block to host-only CPU memory and release the physical GPU block
+     * back into {@link PagedKVCache}'s free pool.
      *
      * @param blockId the physical block ID to evict from GPU
      */
@@ -192,22 +216,31 @@ public class TieredKVCacheManager {
                 NDArrayIndex.point(blockId), NDArrayIndex.all(),
                 NDArrayIndex.all(), NDArrayIndex.all());
 
-        // Evict to host (copies data)
+        // Evict to host-only CPU memory (copies data without migrating host buffer to GPU)
         hostOffloader.evictBlock(blockId, gpuKey, gpuValue);
         touchHostBlock(blockId);
+
+        // Detach from owning page-table entry and return the physical GPU block to free pool
+        int[] owner = gpuCache.detachAndFreeSingleBlock(blockId);
+        if (owner != null) {
+            evictedBlockOwners.put(blockId, owner);
+        }
 
         // Remove from GPU LRU tracking
         gpuBlockLru.remove(blockId);
 
-        log.trace("Evicted block {} from GPU to host", blockId);
+        log.trace("Evicted block {} from GPU to host (owner={})", blockId, owner != null ? owner[0] : -1);
     }
 
     /**
-     * Evict a specific host block to disk storage.
+     * Evict a specific host block to disk storage (no-op if no disk tier is configured).
      *
-     * @param blockId the physical block ID to evict from host
+     * @param blockId the block key to evict from host
      */
     public void evictFromHost(int blockId) {
+        if (diskOffloader == null) {
+            return;
+        }
         KVCacheHostOffloader.KVBlockPair pair = hostOffloader.restoreBlock(blockId);
         if (pair == null) {
             log.trace("Block {} not in host memory, cannot evict to disk", blockId);
@@ -225,35 +258,46 @@ public class TieredKVCacheManager {
     }
 
     /**
-     * Restore a block from the deepest available tier back to GPU.
+     * Restore a block from the deepest available tier back to GPU, allocating a fresh physical
+     * GPU block and remapping its owning sequence's page table if it was detached on eviction.
      *
-     * <p>Searches tiers in order: host first (fast), then disk (slow).
-     * Returns a future that completes when the block data is available
-     * in host memory, ready to be copied to the GPU block pool.</p>
-     *
-     * @param blockId the physical block ID to restore
-     * @return future containing the restored KV block pair, or a failed future if not found
+     * @param blockId the evicted block key to restore
+     * @return future completing when the block has been restored to GPU
      */
     public CompletableFuture<Void> restoreBlock(int blockId) {
         // Try host first
         if (hostOffloader.hasBlock(blockId)) {
-            KVCacheHostOffloader.KVBlockPair pair = hostOffloader.restoreBlock(blockId);
-            if (pair != null) {
-                copyToGpuPool(blockId, pair.getKey(), pair.getValue());
+            int[] owner = evictedBlockOwners.remove(blockId);
+            int targetPhysBlockId = owner != null
+                    ? gpuCache.allocateAndBindBlock(owner[0], owner[1])
+                    : blockId;
+            INDArray destKey = gpuCache.getKeyBlockPool().get(
+                    NDArrayIndex.point(targetPhysBlockId), NDArrayIndex.all(),
+                    NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray destValue = gpuCache.getValueBlockPool().get(
+                    NDArrayIndex.point(targetPhysBlockId), NDArrayIndex.all(),
+                    NDArrayIndex.all(), NDArrayIndex.all());
+            if (hostOffloader.copyBlockToGpu(blockId, destKey, destValue)) {
                 hostOffloader.releaseBlock(blockId);
                 hostBlockLru.remove(blockId);
-                log.trace("Restored block {} from host to GPU", blockId);
+                touchGpuBlock(targetPhysBlockId, owner != null ? owner[0] : -1);
+                log.trace("Restored block {} from host to GPU physical block {}", blockId, targetPhysBlockId);
                 return CompletableFuture.completedFuture(null);
             }
         }
 
-        // Try disk
-        if (diskOffloader.hasBlock(blockId)) {
+        // Try disk (3-tier mode only)
+        if (diskOffloader != null && diskOffloader.hasBlock(blockId)) {
             return diskOffloader.restoreFromDisk(blockId).thenAccept(pair -> {
-                copyToGpuPool(blockId, pair.getKey(), pair.getValue());
+                int[] owner = evictedBlockOwners.remove(blockId);
+                int targetPhysBlockId = owner != null
+                        ? gpuCache.allocateAndBindBlock(owner[0], owner[1])
+                        : blockId;
+                copyToGpuPool(targetPhysBlockId, pair.getKey(), pair.getValue());
                 pair.close();
                 diskOffloader.releaseBlock(blockId);
-                log.trace("Restored block {} from disk to GPU", blockId);
+                touchGpuBlock(targetPhysBlockId, owner != null ? owner[0] : -1);
+                log.trace("Restored block {} from disk to GPU physical block {}", blockId, targetPhysBlockId);
             });
         }
 
@@ -266,11 +310,13 @@ public class TieredKVCacheManager {
      */
     public String getStats() {
         int gpuUsed = gpuCache.getNumBlocks() - gpuCache.getNumFreeBlocks();
+        int diskUsed = diskOffloader != null ? diskOffloader.getDiskBlockCount() : 0;
+        int diskMax = diskOffloader != null ? diskOffloader.getMaxDiskBlocks() : 0;
         return String.format(
                 "TieredKVCache[GPU=%d/%d, Host=%d/%d, Disk=%d/%d]",
                 gpuUsed, gpuCache.getNumBlocks(),
                 hostOffloader.getHostBlockCount(), hostOffloader.getMaxHostBlocks(),
-                diskOffloader.getDiskBlockCount(), diskOffloader.getMaxDiskBlocks());
+                diskUsed, diskMax);
     }
 
     // ========== Internal Helpers ==========

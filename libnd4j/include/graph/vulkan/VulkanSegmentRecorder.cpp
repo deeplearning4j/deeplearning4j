@@ -34,6 +34,7 @@
 #include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/EmissionEvidence.h>
 #include <graph/kernelspec/IndexMovement.h>
+#include <graph/kernelspec/IndexWidth.h>
 #include <graph/dispatch/IndexMovementSlot.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
@@ -497,6 +498,128 @@ bool dispatchReadsInputElements(const kernelspec::RowDispatch& dispatch, int inp
     if (p.fill.kind == kernelspec::LayoutFill::Kind::OPERAND && p.fill.input == input) return true;
   }
   return false;
+}
+
+bool sameRowExtents(const std::vector<kernelspec::KernelStageExtent>& a,
+                    const std::vector<kernelspec::KernelStageExtent>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].argument != b[i].argument || a[i].axis != b[i].axis) return false;
+  }
+  return true;
+}
+
+void canonicalizeRuntimeExtentOperand(kernelspec::SlotOperand& operand) {
+  const size_t rank = operand.shape.size();
+  std::vector<uint8_t> zeroStride(rank, 0);
+  if (operand.strides.size() == rank) {
+    for (size_t d = 0; d < rank; ++d) {
+      if (operand.strides[d] == 0) zeroStride[d] = 1;
+    }
+  }
+  for (size_t d = 0; d < rank; ++d) {
+    if (operand.shape[d] > 1) operand.shape[d] = 2;
+  }
+  operand.strides.assign(rank, 1);
+  if (rank > 0) {
+    if (operand.order == 'f') {
+      LongType stride = 1;
+      for (size_t d = 0; d < rank; ++d) {
+        operand.strides[d] = zeroStride[d] ? 0 : stride;
+        stride *= operand.shape[d] > 0 ? operand.shape[d] : 1;
+      }
+    } else {
+      LongType stride = 1;
+      for (size_t idx = rank; idx-- > 0;) {
+        operand.strides[idx] = zeroStride[idx] ? 0 : stride;
+        stride *= operand.shape[idx] > 0 ? operand.shape[idx] : 1;
+      }
+    }
+  }
+}
+
+// ADR-0194: when a single-slot stage reads all operand extents, strides, and its
+// own row count from a NARROW (INT32) SHAPE_TABLE, its compiled SPIR-V depends
+// only on op class, dtypes, ranks, broadcast structure, and index-width class --
+// never on concrete extent values or backing-buffer lengths (VulkanPhysicalRuntimeBuffersPass
+// lowers every 1D storage memref to OpTypeRuntimeArray). Canonicalizing the
+// carrier descriptor and memref lengths here keeps one VulkanPipelineCache /
+// SPIR-V disk-cache entry across all runtime extents while live admission,
+// guards, SHAPE_TABLE bytes, and launch grid remain exact.
+bool canonicalizeRuntimeExtentsCarrier(
+    const kernelspec::SlotDescriptor& carried,
+    const kernelspec::RowDispatch& dispatch,
+    const kernelspec::DispatchKernel& kernel,
+    const kernelspec::KernelStages& stages,
+    size_t stageIndex,
+    const kernelspec::LaneTableTraits& traits,
+    const std::vector<std::string>& types,
+    const std::vector<uint8_t>& canonicalizableArg,
+    bool allBackingNarrow,
+    kernelspec::SlotDescriptor& outSlot,
+    std::vector<std::string>& outTypes) {
+  if (!allBackingNarrow || stageIndex >= stages.stages.size()) return false;
+  const kernelspec::KernelStage& stage = stages.stages[stageIndex];
+  if (stage.rowExtents.empty() || !stage.scratch.empty()) return false;
+  if (kernel.shapeTableInput < 0 ||
+      static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size()) {
+    return false;
+  }
+  if (kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
+    return false;
+  }
+  const bool eligibleKind =
+      dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
+      (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents);
+  if (!eligibleKind) return false;
+
+  kernelspec::SlotDescriptor candidate = carried;
+  for (kernelspec::SlotOperand& input : candidate.inputs) {
+    canonicalizeRuntimeExtentOperand(input);
+    if (dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX) {
+      input.values.clear();
+      input.valuesKeyed = false;
+    } else if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+      input.values.clear();
+    }
+  }
+  for (kernelspec::SlotOperand& output : candidate.outputs) {
+    canonicalizeRuntimeExtentOperand(output);
+  }
+
+  // Self-verify that the canonicalized carrier reproduces the exact same
+  // dispatch kind, types, runtime-state ABI (including SHAPE_TABLE width/size),
+  // and stage schedule/rowExtents before substituting it into the cache key.
+  const kernelspec::RowDispatch checkDispatch = kernelspec::dispatchSlot(candidate);
+  if (!checkDispatch.hasProgram() || checkDispatch.kind != dispatch.kind ||
+      checkDispatch.compute != dispatch.compute || checkDispatch.storage != dispatch.storage ||
+      checkDispatch.runtimeState.size() != dispatch.runtimeState.size()) {
+    return false;
+  }
+  for (size_t r = 0; r < dispatch.runtimeState.size(); ++r) {
+    if (checkDispatch.runtimeState[r].type != dispatch.runtimeState[r].type ||
+        checkDispatch.runtimeState[r].shape != dispatch.runtimeState[r].shape) {
+      return false;
+    }
+  }
+  const kernelspec::KernelStages checkStages = kernelspec::dispatchStages(checkDispatch, traits);
+  if (!checkStages.ok() || checkStages.stages.size() != stages.stages.size()) return false;
+  const kernelspec::KernelStage& checkStage = checkStages.stages[stageIndex];
+  if (checkStage.lanes != stage.lanes || !checkStage.scratch.empty() ||
+      !sameRowExtents(checkStage.rowExtents, stage.rowExtents)) {
+    return false;
+  }
+
+  outTypes = types;
+  for (size_t a = 0; a < outTypes.size() && a < canonicalizableArg.size(); ++a) {
+    if (canonicalizableArg[a] == 0) continue;
+    const size_t xPos = outTypes[a].find('x');
+    if (xPos != std::string::npos) {
+      outTypes[a] = "2" + outTypes[a].substr(xPos);
+    }
+  }
+  outSlot = std::move(candidate);
+  return true;
 }
 
 }  // namespace
@@ -1092,7 +1215,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   std::vector<OperandBinding*> arguments;
   std::vector<std::string> argumentTypes;
   std::vector<uint8_t> argumentWrites;
+  std::vector<uint8_t> argumentCanonicalizable;
+  bool allBackingNarrow = true;
   arguments.reserve(kernel.inputs.size() + kernel.outputs.size());
+  argumentCanonicalizable.reserve(kernel.inputs.size() + kernel.outputs.size());
   // Parallel to `arguments`: each argument's OWN offset re-resolution tag
   // and record-time offset. Kept separate from the shared, per-DataBuffer
   // OperandBinding above (see OperandOffsetSource in the header) so two
@@ -1166,6 +1292,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       // or not, and no unread value is staged to the device.
       argumentTypes.push_back(placeholderMemrefBody(inputOperand.type, element));
       argumentWrites.push_back(0);
+      argumentCanonicalizable.push_back(0);
       OperandBinding* placeholder = placeholderBinding();
       if (placeholder == nullptr) return fail("binding unread input " + std::to_string(i) + " failed: " +
                                               lastRecordFailureReason_);
@@ -1181,6 +1308,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       // placeholder -- an empty array has no backing storage to type the
       // memref from (mlirMemrefBody answers empty for it).
       argumentTypes.push_back(placeholderMemrefBody(inputOperand.type, element));
+      argumentCanonicalizable.push_back(0);
       OperandBinding* placeholder = placeholderBinding();
       if (placeholder == nullptr) return fail("binding empty input " + std::to_string(i) + " failed: " +
                                               lastRecordFailureReason_);
@@ -1189,6 +1317,13 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       continue;
     }
     argumentTypes.push_back(mlirMemrefBody(array, element));
+    argumentCanonicalizable.push_back(1);
+    if (array->dataBuffer() != nullptr && array->sizeOfT() > 0) {
+      const sd::LongType backing = array->dataBuffer()->getLenInBytes() / array->sizeOfT();
+      if (kernelspec::stridedLayoutNeeds64BitIndex({backing}, {1}, 0)) allBackingNarrow = false;
+    } else {
+      allBackingNarrow = false;
+    }
     OperandBinding* binding = findBinding(array);
     if (binding == nullptr) {
       bindings_.emplace_back();
@@ -1264,6 +1399,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       argumentOffsetSources.push_back(OperandOffsetSource{});
       argumentTypes.push_back(mlirContiguousMemrefBody(state.shape, element));
       argumentWrites.push_back(0);
+      argumentCanonicalizable.push_back(0);
     }
   }
 
@@ -1278,6 +1414,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     argumentOffsetSources.push_back(OperandOffsetSource{});
     argumentTypes.push_back(mlirContiguousMemrefBody({static_cast<LongType>(KERNEL_STATUS_WORDS)}, element));
     argumentWrites.push_back(1);
+    argumentCanonicalizable.push_back(0);
   }
 
   for (int k = 0; k < numOut; ++k) {
@@ -1300,6 +1437,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       kernelspec::requireElidedOutputAgreement(true, array, "Vulkan segment recorder", k);
       argumentTypes.push_back(placeholderMemrefBody(outputOperand.type, element));
       argumentWrites.push_back(0);
+      argumentCanonicalizable.push_back(0);
       OperandBinding* placeholder = placeholderBinding();
       if (placeholder == nullptr) return fail("binding elided output " + std::to_string(k) + " failed: " +
                                               lastRecordFailureReason_);
@@ -1312,6 +1450,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       // the placeholder (an empty array has no backing storage to type from).
       argumentTypes.push_back(placeholderMemrefBody(outputOperand.type, element));
       argumentWrites.push_back(0);
+      argumentCanonicalizable.push_back(0);
       OperandBinding* placeholder = placeholderBinding();
       if (placeholder == nullptr) return fail("binding empty output " + std::to_string(k) + " failed: " +
                                               lastRecordFailureReason_);
@@ -1321,6 +1460,13 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
     argumentTypes.push_back(mlirMemrefBody(array, element));
     argumentWrites.push_back(1);
+    argumentCanonicalizable.push_back(1);
+    if (array->dataBuffer() != nullptr && array->sizeOfT() > 0) {
+      const sd::LongType backing = array->dataBuffer()->getLenInBytes() / array->sizeOfT();
+      if (kernelspec::stridedLayoutNeeds64BitIndex({backing}, {1}, 0)) allBackingNarrow = false;
+    } else {
+      allBackingNarrow = false;
+    }
     // The program stores inside the output's own shape. A view that does not
     // cover its DataBuffer keeps the bytes outside it, so their current value
     // must reach the device before the dispatch.
@@ -1465,7 +1611,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     operands.push_back(&stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand);
     types.push_back(offsetTableType);
     writes.push_back(0);
-    const std::string module = vulkanRowDispatchCarrier(types, carried, s);
+    kernelspec::SlotDescriptor carrierSlot;
+    std::vector<std::string> carrierTypes;
+    const bool useCanonicalCarrier = canonicalizeRuntimeExtentsCarrier(
+        carried, dispatch, kernel, stages, s, tables.traits(tables.accessor), types,
+        argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes);
+    const std::string module = useCanonicalCarrier
+        ? vulkanRowDispatchCarrier(carrierTypes, carrierSlot, s)
+        : vulkanRowDispatchCarrier(types, carried, s);
     if (module.empty()) return fail("stage " + std::to_string(s) + " has an argument with no memref type");
     VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
     VulkanCoalescedMatmulPlan coalescedPlan;

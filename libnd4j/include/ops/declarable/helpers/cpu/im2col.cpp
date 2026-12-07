@@ -21,10 +21,59 @@
 //
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/im2col.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_im2col)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void im2colRunSpinOrParallel_(LongType totalRows, LongType totalElems, Fn&& fn) {
+  if (totalRows <= 1 || totalElems <= 8192) {
+    if (totalRows > 0) fn(0, totalRows);
+    return;
+  }
+  const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType totalRows;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->totalRows / c->numTasks;
+    const LongType rem = c->totalRows % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 65536) {
+    const int numTasks = static_cast<int>(std::min<LongType>({totalRows, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(totalRows, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -71,38 +120,88 @@ static void im2col_(sd::LaunchContext& context, NDArray& input, NDArray& output,
   const sd::LongType imStride2 = imStride[2];
   const sd::LongType imStride3 = imStride[3];
 
-  auto func = PRAGMA_THREADS_FOR_2D {
-    sd::LongType imRow, imCol, colIndex, imIndex;
+  const LongType totalSlices = bS * iC * kH * kW;
+  const LongType totalElems = totalSlices * oH * oW;
+  if (totalSlices <= 0 || oH <= 0 || oW <= 0) return;
 
-    for (auto b = start_x; b < stop_x; b += inc_x) {
-      for (auto colH = start_y; colH < stop_y; colH += inc_y) {
-        for (sd::LongType colW = 0; colW < oW; ++colW) {
-          for (sd::LongType c = 0; c < iC; ++c) {
-            for (sd::LongType kRow = 0; kRow < kH; ++kRow) {
-              for (sd::LongType kCol = 0; kCol < kW; ++kCol) {
-                imRow = (-pH + kRow * dH) + colH * sH;
-                imCol = (-pW + kCol * dW) + colW * sW;
+  const LongType khkw = kH * kW;
+  const LongType cKhKw = iC * khkw;
+  const bool denseRowCopy = (sW == 1 && colStride5 == 1 && imStride3 == 1);
+  const bool denseColRow = (colStride5 == 1);
 
-                // Offsets come from in-range coordinates and each array's own strides, so they address
-                // the array's elements whatever its layout: a view's offsets may exceed its length.
-                colIndex = b * colStride0 + c * colStride1 + kRow * colStride2 + kCol * colStride3 +
-                           colH * colStride4 + colW * colStride5;
+  im2colRunSpinOrParallel_(totalSlices, totalElems, [=](LongType start, LongType stop) {
+    for (LongType slice = start; slice < stop; ++slice) {
+      const LongType b = slice / cKhKw;
+      const LongType rem0 = slice % cKhKw;
+      const LongType c = rem0 / khkw;
+      const LongType rem1 = rem0 % khkw;
+      const LongType kRow = rem1 / kW;
+      const LongType kCol = rem1 % kW;
 
-                if (imRow >= iH || imRow < 0 || imCol >= iW || imCol < 0) {
-                  colBuff[colIndex] = zeroPadVal;
-                } else {
-                  imIndex = b * imStride0 + c * imStride1 + imRow * imStride2 + imCol * imStride3;
-                  colBuff[colIndex] = static_cast<T>(imBuff[imIndex]);
-                }
+      T* colSlice = colBuff + b * colStride0 + c * colStride1 + kRow * colStride2 + kCol * colStride3;
+      const T* imPlane = imBuff + b * imStride0 + c * imStride1;
+      const LongType baseH = -pH + kRow * dH;
+      const LongType baseW = -pW + kCol * dW;
+
+      // Compute valid colW range [colWStart, colWEnd) where 0 <= baseW + colW * sW < iW
+      LongType colWStart = 0;
+      LongType colWEnd = oW;
+      if (sW > 0) {
+        colWStart = baseW >= 0 ? 0 : (-baseW + sW - 1) / sW;
+        colWEnd = (iW - 1 - baseW) < 0 ? 0 : (iW - 1 - baseW) / sW + 1;
+        if (colWStart < 0) colWStart = 0;
+        if (colWStart > oW) colWStart = oW;
+        if (colWEnd < colWStart) colWEnd = colWStart;
+        if (colWEnd > oW) colWEnd = oW;
+      }
+
+      for (LongType colH = 0; colH < oH; ++colH) {
+        T* colRow = colSlice + colH * colStride4;
+        const LongType imRow = baseH + colH * sH;
+        if (imRow < 0 || imRow >= iH) {
+          if (denseColRow) {
+            std::fill_n(colRow, oW, zeroPadVal);
+          } else {
+            for (LongType colW = 0; colW < oW; ++colW) colRow[colW * colStride5] = zeroPadVal;
+          }
+          continue;
+        }
+        const T* imRowPtr = imPlane + imRow * imStride2;
+        if (sW > 0) {
+          if (denseColRow) {
+            if (colWStart > 0) std::fill_n(colRow, colWStart, zeroPadVal);
+            const LongType validCount = colWEnd - colWStart;
+            if (validCount > 0) {
+              if (denseRowCopy) {
+                std::memcpy(colRow + colWStart, imRowPtr + (baseW + colWStart),
+                            static_cast<size_t>(validCount) * sizeof(T));
+              } else {
+                const LongType imStep = sW * imStride3;
+                const T* src = imRowPtr + (baseW + colWStart * sW) * imStride3;
+                T* dst = colRow + colWStart;
+                for (LongType j = 0; j < validCount; ++j, src += imStep) dst[j] = *src;
               }
             }
+            if (colWEnd < oW) std::fill_n(colRow + colWEnd, oW - colWEnd, zeroPadVal);
+          } else {
+            for (LongType colW = 0; colW < colWStart; ++colW) colRow[colW * colStride5] = zeroPadVal;
+            const LongType imStep = sW * imStride3;
+            const T* src = imRowPtr + (baseW + colWStart * sW) * imStride3;
+            for (LongType colW = colWStart; colW < colWEnd; ++colW, src += imStep) {
+              colRow[colW * colStride5] = *src;
+            }
+            for (LongType colW = colWEnd; colW < oW; ++colW) colRow[colW * colStride5] = zeroPadVal;
+          }
+        } else {
+          for (LongType colW = 0; colW < oW; ++colW) {
+            const LongType imCol = baseW + colW * sW;
+            colRow[colW * colStride5] =
+                (imCol < 0 || imCol >= iW) ? zeroPadVal : imRowPtr[imCol * imStride3];
           }
         }
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, bS, 1, 0, oH, 1);
+  });
 }
 
 void im2col(sd::LaunchContext& context, NDArray& im, NDArray& col, const LongType kH, const LongType kW,

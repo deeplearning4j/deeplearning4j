@@ -23,20 +23,69 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 
+namespace {
+template <typename Fn>
+static void c2vRunSpinOrParallel_(LongType totalSlices, LongType totalWork, Fn&& fn) {
+  if (totalSlices <= 0) return;
+  if (totalSlices <= 1 || totalWork <= 8192) {
+    fn(0, totalSlices);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalWork <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalSlices, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalSlices, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalSlices, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalSlices, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalSlices, 1, std::min<LongType>(totalSlices, physMax));
+}
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
-// [bS, iC, kD, kH, kW, oD, oH, oW] is de-convoluted to [bS, iC, iD, iH, iW]. Every volume element is written: it is
-// the sum, in AggregateType<T>, of the column entries vol2col reads from it (0 when no window covers it), so the
-// result depends neither on what the volume held before nor on either array's layout. The sum runs over the windows
-// in row-major order, as col2im's and the CUDA kernel's do.
 template <typename T>
 static void col2vol_(NDArray& columns, NDArray& volume, const LongType sD, const LongType sH, const LongType sW, const LongType pD,
                      const LongType pH, const LongType pW, const LongType dD, const LongType dH, const LongType dW) {
-  // AggregateType<T> in its wrapping twin (math/WrappingArithmetic.h via templatemath.h): an integer window sum
-  // wraps modulo 2^bits, never a signed overflow.
   using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<T>::type>;
 
   const T* colBuff = columns.bufferAsT<T>();
@@ -57,54 +106,111 @@ static void col2vol_(NDArray& columns, NDArray& volume, const LongType sD, const
   const LongType oD = colShape[5];
   const LongType oH = colShape[6];
   const LongType oW = colShape[7];
-  // extent of a dilated window
+  if (bS <= 0 || iC <= 0 || iD <= 0 || iH <= 0 || iW <= 0) return;
+
+  const LongType cS0 = colStride[0], cS1 = colStride[1], cS2 = colStride[2], cS3 = colStride[3],
+                 cS4 = colStride[4], cS5 = colStride[5], cS6 = colStride[6], cS7 = colStride[7];
+  const LongType vS0 = volStride[0], vS1 = volStride[1], vS2 = volStride[2], vS3 = volStride[3], vS4 = volStride[4];
+
   const LongType ekD = dD * (kD - 1) + 1;
   const LongType ekH = dH * (kH - 1) + 1;
   const LongType ekW = dW * (kW - 1) + 1;
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto plane = start; plane < stop; plane += increment) {
-      const LongType b = plane / iC;
-      const LongType c = plane % iC;
-      const T* colPlane = colBuff + b * colStride[0] + c * colStride[1];
-      T* volPlane = volBuff + b * volStride[0] + c * volStride[1];
-      for (LongType d = 0; d < iD; ++d) {
-        // windows colD that cover padded depth d + pD: colD * sD <= d + pD < colD * sD + ekD; none before the padding
+  const LongType ciD = iC * iD;
+  const LongType totalSlices = bS * ciD;
+  const LongType totalWork = totalSlices * iH * iW * std::max<LongType>(1, kD * kH * kW);
+
+  if (dD == 1 && dH == 1 && dW == 1) {
+    const LongType colDStep = cS5 - sD * cS2;
+    const LongType colHStep = cS6 - sH * cS3;
+    const LongType colWStep = cS7 - sW * cS4;
+    c2vRunSpinOrParallel_(totalSlices, totalWork, [=](LongType start, LongType stop) {
+      for (LongType slice = start; slice < stop; ++slice) {
+        const LongType b = slice / ciD;
+        const LongType rem = slice % ciD;
+        const LongType c = rem / iD;
+        const LongType d = rem % iD;
+        const T* colPlane = colBuff + b * cS0 + c * cS1;
+        T* volSlice = volBuff + b * vS0 + c * vS1 + d * vS2;
+
         const LongType volD = d + pD;
         const LongType colDstart = volD < ekD ? 0 : (volD - ekD) / sD + 1;
         const LongType colDend = volD < 0 ? 0 : sd::math::sd_min<LongType>(volD / sD + 1, oD);
+        const T* colDBase = colPlane + (volD - colDstart * sD) * cS2 + colDstart * cS5;
+
         for (LongType h = 0; h < iH; ++h) {
           const LongType volH = h + pH;
           const LongType colHstart = volH < ekH ? 0 : (volH - ekH) / sH + 1;
           const LongType colHend = volH < 0 ? 0 : sd::math::sd_min<LongType>(volH / sH + 1, oH);
+          const LongType colHInitOff = (volH - colHstart * sH) * cS3 + colHstart * cS6;
+          T* volRow = volSlice + h * vS3;
+
           for (LongType w = 0; w < iW; ++w) {
             const LongType volW = w + pW;
             const LongType colWstart = volW < ekW ? 0 : (volW - ekW) / sW + 1;
             const LongType colWend = volW < 0 ? 0 : sd::math::sd_min<LongType>(volW / sW + 1, oW);
+            const LongType colWInitOff = (volW - colWstart * sW) * cS4 + colWstart * cS7;
             AccT sum = static_cast<AccT>(0);
-            for (LongType colD = colDstart; colD < colDend; ++colD) {
-              const LongType kDepOffset = volD - colD * sD;
-              if (kDepOffset % dD != 0) continue;
-              const T* colDep = colPlane + (kDepOffset / dD) * colStride[2] + colD * colStride[5];
-              for (LongType colH = colHstart; colH < colHend; ++colH) {
-                const LongType kRowOffset = volH - colH * sH;
-                if (kRowOffset % dH != 0) continue;
-                const T* colRow = colDep + (kRowOffset / dH) * colStride[3] + colH * colStride[6];
-                for (LongType colW = colWstart; colW < colWend; ++colW) {
-                  const LongType kColOffset = volW - colW * sW;
-                  if (kColOffset % dW != 0) continue;
-                  sum += static_cast<AccT>(colRow[(kColOffset / dW) * colStride[4] + colW * colStride[7]]);
+            const T* colDep = colDBase;
+            for (LongType colD = colDstart; colD < colDend; ++colD, colDep += colDStep) {
+              const T* colRow = colDep + colHInitOff;
+              for (LongType colH = colHstart; colH < colHend; ++colH, colRow += colHStep) {
+                const T* colPtr = colRow + colWInitOff;
+                for (LongType colW = colWstart; colW < colWend; ++colW, colPtr += colWStep) {
+                  sum += static_cast<AccT>(*colPtr);
                 }
               }
             }
-            volPlane[d * volStride[2] + h * volStride[3] + w * volStride[4]] = static_cast<T>(sum);
+            volRow[w * vS4] = static_cast<T>(sum);
           }
         }
       }
-    }
-  };
+    });
+    return;
+  }
 
-  samediff::Threads::parallel_for(func, 0, bS * iC);
+  c2vRunSpinOrParallel_(totalSlices, totalWork, [=](LongType start, LongType stop) {
+    for (LongType slice = start; slice < stop; ++slice) {
+      const LongType b = slice / ciD;
+      const LongType rem = slice % ciD;
+      const LongType c = rem / iD;
+      const LongType d = rem % iD;
+      const T* colPlane = colBuff + b * cS0 + c * cS1;
+      T* volSlice = volBuff + b * vS0 + c * vS1 + d * vS2;
+
+      const LongType volD = d + pD;
+      const LongType colDstart = volD < ekD ? 0 : (volD - ekD) / sD + 1;
+      const LongType colDend = volD < 0 ? 0 : sd::math::sd_min<LongType>(volD / sD + 1, oD);
+      for (LongType h = 0; h < iH; ++h) {
+        const LongType volH = h + pH;
+        const LongType colHstart = volH < ekH ? 0 : (volH - ekH) / sH + 1;
+        const LongType colHend = volH < 0 ? 0 : sd::math::sd_min<LongType>(volH / sH + 1, oH);
+        T* volRow = volSlice + h * vS3;
+        for (LongType w = 0; w < iW; ++w) {
+          const LongType volW = w + pW;
+          const LongType colWstart = volW < ekW ? 0 : (volW - ekW) / sW + 1;
+          const LongType colWend = volW < 0 ? 0 : sd::math::sd_min<LongType>(volW / sW + 1, oW);
+          AccT sum = static_cast<AccT>(0);
+          for (LongType colD = colDstart; colD < colDend; ++colD) {
+            const LongType kDepOffset = volD - colD * sD;
+            if (kDepOffset % dD != 0) continue;
+            const T* colDep = colPlane + (kDepOffset / dD) * cS2 + colD * cS5;
+            for (LongType colH = colHstart; colH < colHend; ++colH) {
+              const LongType kRowOffset = volH - colH * sH;
+              if (kRowOffset % dH != 0) continue;
+              const T* colRow = colDep + (kRowOffset / dH) * cS3 + colH * cS6;
+              for (LongType colW = colWstart; colW < colWend; ++colW) {
+                const LongType kColOffset = volW - colW * sW;
+                if (kColOffset % dW != 0) continue;
+                sum += static_cast<AccT>(colRow[(kColOffset / dW) * cS4 + colW * cS7]);
+              }
+            }
+          }
+          volRow[w * vS4] = static_cast<T>(sum);
+        }
+      }
+    }
+  });
 }
 
 void ConvolutionUtils::col2vol(sd::graph::Context& block, NDArray& columns, NDArray& volume, const LongType sD,

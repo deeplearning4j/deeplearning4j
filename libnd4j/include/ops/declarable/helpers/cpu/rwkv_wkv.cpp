@@ -25,13 +25,61 @@
 #include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/rwkv_wkv.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void rwkvRunSpinOrParallel_(LongType totalHeads, LongType workOps, Fn&& fn) {
+    if (totalHeads <= 1 || workOps <= 4096) {
+        if (totalHeads > 0) fn(0, totalHeads);
+        return;
+    }
+    const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType totalHeads;
+        int numTasks;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->totalHeads / c->numTasks;
+        const LongType rem = c->totalHeads % c->numTasks;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (workOps <= 262144) {
+        const int numTasks = static_cast<int>(std::min<LongType>({totalHeads, physMax, 8}));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, totalHeads, numTasks};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    } else {
+        const int numTasks = static_cast<int>(std::min<LongType>(totalHeads, physMax));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, totalHeads, numTasks};
+            if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_tad(work, 0, totalHeads, 1, std::min<LongType>(totalHeads, physMax));
+}
+}  // namespace
 
 // Layout: sequence tensors [B, T, H, S] flat 'c'; tf [H, S]; state [B, H, S, S].
 //
@@ -53,12 +101,13 @@ static void rwkvWkv6_(NDArray* kA, NDArray* vA, NDArray* rA, NDArray* tfA, NDArr
     T* out = outA->bufferAsT<T>();
     T* stateOut = stateOutA->bufferAsT<T>();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto bh = start; bh < stop; bh++) {
+    const LongType totalHeads = B * H;
+    rwkvRunSpinOrParallel_(totalHeads, totalHeads * Tn * S * S, [&](LongType start, LongType stop) {
+        std::vector<AccT> ss(static_cast<size_t>(S * S));
+        std::vector<AccT> vv(static_cast<size_t>(S)), y(static_cast<size_t>(S));
+        for (LongType bh = start; bh < stop; bh++) {
             const LongType b = bh / H, h = bh % H;
-            std::vector<AccT> ss(S * S);
             for (LongType i = 0; i < S * S; i++) ss[i] = static_cast<AccT>(state0[(b * H + h) * S * S + i]);
-            std::vector<AccT> vv(S), y(S);
 
             for (LongType t = 0; t < Tn; t++) {
                 const LongType base = ((b * Tn + t) * H + h) * S;
@@ -82,8 +131,7 @@ static void rwkvWkv6_(NDArray* kA, NDArray* vA, NDArray* rA, NDArray* tfA, NDArr
             // Final state, after the whole sequence, into stateOut.
             for (LongType i = 0; i < S * S; i++) stateOut[(b * H + h) * S * S + i] = static_cast<T>(ss[i]);
         }
-    };
-    samediff::Threads::parallel_for(func, 0, B * H);
+    });
 }
 
 template <typename T>
@@ -101,12 +149,13 @@ static void rwkvWkv7_(NDArray* rA, NDArray* wA, NDArray* kA, NDArray* vA, NDArra
     T* out = outA->bufferAsT<T>();
     T* stateOut = stateOutA->bufferAsT<T>();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto bh = start; bh < stop; bh++) {
+    const LongType totalHeads = B * H;
+    rwkvRunSpinOrParallel_(totalHeads, totalHeads * Tn * S * S, [&](LongType start, LongType stop) {
+        std::vector<AccT> ss(static_cast<size_t>(S * S));
+        std::vector<AccT> vv(static_cast<size_t>(S)), sa(static_cast<size_t>(S)), y(static_cast<size_t>(S));
+        for (LongType bh = start; bh < stop; bh++) {
             const LongType b = bh / H, h = bh % H;
-            std::vector<AccT> ss(S * S);
             for (LongType i = 0; i < S * S; i++) ss[i] = static_cast<AccT>(state0[(b * H + h) * S * S + i]);
-            std::vector<AccT> vv(S), sa(S), y(S);
 
             for (LongType t = 0; t < Tn; t++) {
                 const LongType base = ((b * Tn + t) * H + h) * S;
@@ -135,8 +184,7 @@ static void rwkvWkv7_(NDArray* rA, NDArray* wA, NDArray* kA, NDArray* vA, NDArra
             // Final state, after the whole sequence, into stateOut.
             for (LongType i = 0; i < S * S; i++) stateOut[(b * H + h) * S * S + i] = static_cast<T>(ss[i]);
         }
-    };
-    samediff::Threads::parallel_for(func, 0, B * H);
+    });
 }
 
 void rwkvWkv6(LaunchContext* context, NDArray* k, NDArray* v, NDArray* r, NDArray* tf, NDArray* td,

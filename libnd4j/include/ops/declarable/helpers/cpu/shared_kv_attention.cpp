@@ -27,14 +27,68 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/attention_mask_semantics.h>
 #include <ops/declarable/helpers/shared_kv_attention.h>
+#include <system/Environment.h>
 
 #include <cmath>
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void sharedKvRunSpinOrParallel_(LongType totalTasks, LongType totalWork, Fn&& fn) {
+    if (totalTasks <= 0) return;
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    if (totalTasks <= 1 || physMax <= 1 || totalWork < 8192) {
+        fn(0, totalTasks);
+        return;
+    }
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int tid, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->total / c->workers;
+        const LongType rem = c->total % c->workers;
+        const LongType s = tid * base + (tid < rem ? tid : rem);
+        const LongType e = s + base + (tid < rem ? 1 : 0);
+        if (s < e) (*c->fn)(s, e);
+    };
+    if (totalWork < 262144) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 8192)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, totalTasks, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, totalTasks, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+}  // namespace
 
 // Accumulator type: double when T=double for precision, float otherwise. Matches the CUDA
 // shared_kv_attention.cu convention exactly so CPU and CUDA numerics track each other.
@@ -124,63 +178,66 @@ static void sharedKvAttention_(LaunchContext* context,
     const auto oSeqStride   = output->strideAt(2);
     const auto oDimStride   = output->strideAt(3);
 
-    // Parallel over batch * numHeads
-    const sd::LongType totalWork = batchSize * numHeads;
+    // Parallel over batch * numHeads * qSeqLen
+    const sd::LongType headQueries = static_cast<sd::LongType>(numHeads) * qSeqLen;
+    const sd::LongType totalQueries = batchSize * headQueries;
+    const sd::LongType totalWork = totalQueries * std::max<sd::LongType>(1, kvSeqLen) * std::max<sd::LongType>(1, headDim) * 2;
+    const bool qkUnitDim = (qDimStride == 1 && kDimStride == 1);
+    const bool vUnitDim = (vDimStride == 1);
+    const bool oUnitDim = (oDimStride == 1);
 
-    auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-        // Per-thread scratch for attention scores, accumulated in AccT.
-        std::vector<AccT> scores(kvSeqLen);
+    if (totalQueries > 0 && headDim > 0) {
+        sharedKvRunSpinOrParallel_(totalQueries, totalWork, [=](sd::LongType start, sd::LongType stop) {
+            static thread_local std::vector<AccT> tlScores;
+            static thread_local std::vector<AccT> tlAcc;
+            if (static_cast<sd::LongType>(tlScores.size()) < kvSeqLen) {
+                tlScores.resize(static_cast<size_t>(kvSeqLen));
+            }
+            if (static_cast<sd::LongType>(tlAcc.size()) < headDim) {
+                tlAcc.resize(static_cast<size_t>(headDim));
+            }
+            AccT* scores = tlScores.data();
+            AccT* acc = tlAcc.data();
 
-        for (sd::LongType idx = start; idx < stop; idx += increment) {
-            const sd::LongType b = idx / numHeads;
-            const sd::LongType h = idx % numHeads;
-            const int kvHead = h / headsPerGroup;  // GQA mapping
+            for (sd::LongType idx = start; idx < stop; ++idx) {
+                const sd::LongType b = idx / headQueries;
+                const sd::LongType rem = idx % headQueries;
+                const sd::LongType h = rem / qSeqLen;
+                const sd::LongType q = rem % qSeqLen;
+                const int kvHead = static_cast<int>(h) / headsPerGroup;  // GQA mapping
 
-            const T* queryBase = qBuf + b * qBatchStride + h * qHeadStride;
-            const T* keyBase   = kBuf + b * kBatchStride + kvHead * kHeadStride;
-            const T* valBase   = vBuf + b * vBatchStride + kvHead * vHeadStride;
-            T* outBase         = oBuf + b * oBatchStride + h * oHeadStride;
+                const T* queryVec = qBuf + b * qBatchStride + h * qHeadStride + q * qSeqStride;
+                const T* keyBase  = kBuf + b * kBatchStride + kvHead * kHeadStride;
+                const T* valBase  = vBuf + b * vBatchStride + kvHead * vHeadStride;
+                T* outputVec      = oBuf + b * oBatchStride + h * oHeadStride + q * oSeqStride;
+                const T* maskRow  = (mBuf != nullptr) ? (mBuf + b * mBatchStride + q * mSeqStride) : nullptr;
 
-            for (sd::LongType q = 0; q < qSeqLen; q++) {
-                const T* queryVec = queryBase + q * qSeqStride;
-                T* outputVec      = outBase + q * oSeqStride;
-
-                // Compute Q @ K^T scores for all kv positions
+                // Compute Q @ K^T scores for all kv positions (skip dot product when causal/window forces negInf)
                 AccT maxScore = negInf;
                 for (sd::LongType k = 0; k < kvSeqLen; k++) {
-                    const T* keyVec = keyBase + k * kSeqStride;
-
-                    // Dot product, accumulated in AccT so HALF/BFLOAT16 don't lose precision
-                    // across headDim additions.
-                    AccT dot = static_cast<AccT>(0);
-                    for (sd::LongType d = 0; d < headDim; d++) {
-                        dot += static_cast<AccT>(queryVec[d * qDimStride]) *
-                               static_cast<AccT>(keyVec[d * kDimStride]);
-                    }
-                    dot *= scaleFactor;
-
-                    // Apply causal mask: future positions get the finite masked sentinel
-                    // (never -inf -- see attentionMaskedScore<T>() above).
-                    if (causal && k > q) {
+                    AccT dot;
+                    const bool structuralMask =
+                        (causal && k > q) || (slidingWindowSize > 0 && (q - k) > slidingWindowSize);
+                    if (structuralMask) {
                         dot = negInf;
+                    } else {
+                        const T* keyVec = keyBase + k * kSeqStride;
+                        dot = static_cast<AccT>(0);
+                        if (qkUnitDim) {
+                            for (sd::LongType d = 0; d < headDim; d++) {
+                                dot += static_cast<AccT>(queryVec[d]) * static_cast<AccT>(keyVec[d]);
+                            }
+                        } else {
+                            for (sd::LongType d = 0; d < headDim; d++) {
+                                dot += static_cast<AccT>(queryVec[d * qDimStride]) *
+                                       static_cast<AccT>(keyVec[d * kDimStride]);
+                            }
+                        }
+                        dot *= scaleFactor;
                     }
 
-                    // Apply sliding window mask
-                    if (slidingWindowSize > 0 && (q - k) > slidingWindowSize) {
-                        dot = negInf;
-                    }
-
-                    // Apply external additive mask. Ordinary finite bias values (e.g. the common
-                    // -1e9 convention) are added as-is. A value isAttentionMaskMasked() calls
-                    // "masked" (below -1e30, or at/below this dtype's own attentionMaskedScore<T>()
-                    // sentinel) instead REPLACES the score with the finite sentinel rather than
-                    // adding it. Without this, a mask built in FLOAT/DOUBLE with a large negative
-                    // bias (or literal -inf) and then cast down to HALF/BFLOAT16 for a
-                    // lower-precision run would silently become -inf once added to the score,
-                    // and a row where every kv position carries that bias would hit
-                    // (-inf) - (-inf) == NaN in the softmax below.
-                    if (mBuf != nullptr) {
-                        T maskRaw = mBuf[b * mBatchStride + q * mSeqStride + k * mKvStride];
+                    if (maskRow != nullptr) {
+                        T maskRaw = maskRow[k * mKvStride];
                         if (isAttentionMaskMasked<T>(maskRaw)) {
                             dot = negInf;
                         } else {
@@ -204,19 +261,39 @@ static void sharedKvAttention_(LaunchContext* context,
                     scores[k] *= invSum;
                 }
 
-                // Weighted sum of values: output = scores @ V, accumulated in AccT.
-                for (sd::LongType d = 0; d < headDim; d++) {
-                    AccT acc = static_cast<AccT>(0);
+                // Weighted sum of values: k outer, d inner (exact ascending-k order = 0-ULP bit-exact, unit-stride V reads).
+                std::fill_n(acc, headDim, static_cast<AccT>(0));
+                if (vUnitDim) {
                     for (sd::LongType k = 0; k < kvSeqLen; k++) {
-                        acc += scores[k] * static_cast<AccT>(valBase[k * vSeqStride + d * vDimStride]);
+                        const AccT w = scores[k];
+                        const T* valRow = valBase + k * vSeqStride;
+                        PRAGMA_OMP_SIMD
+                        for (sd::LongType d = 0; d < headDim; d++) {
+                            acc[d] += w * static_cast<AccT>(valRow[d]);
+                        }
                     }
-                    outputVec[d * oDimStride] = static_cast<T>(acc);
+                } else {
+                    for (sd::LongType k = 0; k < kvSeqLen; k++) {
+                        const AccT w = scores[k];
+                        const T* valRow = valBase + k * vSeqStride;
+                        for (sd::LongType d = 0; d < headDim; d++) {
+                            acc[d] += w * static_cast<AccT>(valRow[d * vDimStride]);
+                        }
+                    }
+                }
+
+                if (oUnitDim) {
+                    for (sd::LongType d = 0; d < headDim; d++) {
+                        outputVec[d] = static_cast<T>(acc[d]);
+                    }
+                } else {
+                    for (sd::LongType d = 0; d < headDim; d++) {
+                        outputVec[d * oDimStride] = static_cast<T>(acc[d]);
+                    }
                 }
             }
-        }
-    };
-
-    samediff::Threads::parallel_for(func, 0, totalWork, 1);
+        });
+    }
 
     if (mask != nullptr) {
         NDArray::registerPrimaryUse({output}, {query, sharedKey, sharedValue, mask});

@@ -34,18 +34,71 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/segment_semantics.h>
 #include <ops/declarable/helpers/segment_softmax.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 
+#include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
 namespace segment_softmax_cpu {
 
 using namespace segment_sem;
+
+template <typename Fn>
+static void ssRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalOps <= 4096) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalOps <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
 
 template <typename I>
 static void readIds_(NDArray& indices, LongType* dst) {
@@ -82,13 +135,21 @@ static void segmentSoftmax_(LongType K, NDArray& logits, NDArray& segmentIds, ND
   const X* x = logits.bufferAsT<X>();
   X* z = out.bufferAsT<X>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  const LongType* beginPtr = begin.data();
+  const LongType* endPtr = end.data();
+
+  ssRunSpinOrParallel_(K * inner, std::max<LongType>(K * inner, N * inner) * 4, [=](LongType start, LongType stop) {
+    std::vector<A> exps;
     for (LongType p = start; p < stop; ++p) {
       const LongType s = p / inner;
       const LongType f = p - s * inner;
-      const LongType first = begin[s];
-      const LongType last = end[s];
+      const LongType first = beginPtr[s];
+      const LongType last = endPtr[s];
       if (last <= first) continue;
+      const LongType segLen = last - first;
+      if (static_cast<LongType>(exps.size()) < segLen) exps.resize(static_cast<size_t>(segLen));
+      A* expsPtr = exps.data();
+
       const LongType lc = lm.colOffset(f);
       const LongType oc = om.colOffset(f);
       const kernelspec::ScalarRowSoftmaxLane<A> lane{};
@@ -98,16 +159,17 @@ static void segmentSoftmax_(LongType K, NDArray& logits, NDArray& segmentIds, ND
             lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<A>(x[q * lm.rowStride + lc])));
       const A maxVal = kernelspec::rowSoftmaxMax(lane, folded);
       A expSum = static_cast<A>(0);
-      for (LongType q = first; q < last; ++q)
-        expSum += kernelspec::rowSoftmaxExponential(lane, static_cast<A>(x[q * lm.rowStride + lc]), maxVal);
-      expSum = kernelspec::rowSoftmaxSumFloor(lane, expSum);
       for (LongType q = first; q < last; ++q) {
         const A e = kernelspec::rowSoftmaxExponential(lane, static_cast<A>(x[q * lm.rowStride + lc]), maxVal);
-        z[q * om.rowStride + oc] = static_cast<X>(kernelspec::rowSoftmaxProbability(lane, e, expSum));
+        expsPtr[q - first] = e;
+        expSum += e;
+      }
+      expSum = kernelspec::rowSoftmaxSumFloor(lane, expSum);
+      for (LongType q = first; q < last; ++q) {
+        z[q * om.rowStride + oc] = static_cast<X>(kernelspec::rowSoftmaxProbability(lane, expsPtr[q - first], expSum));
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, K * inner);
+  });
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -131,13 +193,15 @@ static void segmentSoftmaxBp_(LongType K, NDArray& logits, NDArray& segmentIds, 
   const X* fwd = out.bufferAsT<X>();
   const X* go = gradOut.bufferAsT<X>();
   X* dl = dLogits.bufferAsT<X>();
+  const LongType* beginPtr = begin.data();
+  const LongType* endPtr = end.data();
 
-  auto func = PRAGMA_THREADS_FOR {
+  ssRunSpinOrParallel_(K * inner, std::max<LongType>(K * inner, N * inner) * 2, [=](LongType start, LongType stop) {
     for (LongType p = start; p < stop; ++p) {
       const LongType s = p / inner;
       const LongType f = p - s * inner;
-      const LongType first = begin[s];
-      const LongType last = end[s];
+      const LongType first = beginPtr[s];
+      const LongType last = endPtr[s];
       if (last <= first) continue;
       const LongType fc = fm.colOffset(f);
       const LongType gc = gm.colOffset(f);
@@ -152,8 +216,7 @@ static void segmentSoftmaxBp_(LongType K, NDArray& logits, NDArray& segmentIds, 
         dl[q * dm.rowStride + dc] = static_cast<X>(kernelspec::softmaxGradient(lane, o, g, dot));
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, K * inner);
+  });
 }
 
 }  // namespace segment_softmax_cpu

@@ -34,12 +34,25 @@
 #include <ops/declarable/helpers/widened_gradient_operands.h>
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
 #include <execution/Threads.h>
+#include <system/env_functions.h>
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+#include <dnnl.hpp>
+#include <graph/kernelspec/OneDnnNumerics.h>
+#include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
+#include <unordered_map>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 #endif
 
 namespace sd {
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+#endif
 namespace ops {
 
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
@@ -107,12 +120,148 @@ static bool xwPlusBCpuFastRowBiasF32_(NDArray* z2d, NDArray* bArr) {
   if (rows <= 1 || rows * cols <= 32768) {
     addRange(0, rows);
   } else {
-    auto func = PRAGMA_THREADS_FOR { addRange(start, stop); };
-    samediff::Threads::parallel_tad(func, 0, rows);
+    const sd::LongType envMax = std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+    const sd::LongType totalElems = rows * cols;
+    using FnT = decltype(addRange);
+    struct SpinCtx {
+      FnT* fn;
+      sd::LongType rows;
+      int numTasks;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const SpinCtx*>(raw);
+      const sd::LongType base = c->rows / c->numTasks;
+      const sd::LongType rem = c->rows % c->numTasks;
+      const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+      const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+      if (st < en) (*c->fn)(st, en);
+    };
+    bool ranSpin = false;
+    if (totalElems <= 131072) {
+      const int numTasks = static_cast<int>(std::min<sd::LongType>({rows, physMax, 8}));
+      if (numTasks > 1) {
+        SpinCtx ctx{&addRange, rows, numTasks};
+        ranSpin = sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx);
+      }
+    } else {
+      const int numTasks = static_cast<int>(std::min<sd::LongType>(rows, physMax));
+      if (numTasks > 1) {
+        SpinCtx ctx{&addRange, rows, numTasks};
+        ranSpin = sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx);
+      }
+    }
+    if (!ranSpin) {
+      auto func = PRAGMA_THREADS_FOR { addRange(start, stop); };
+      samediff::Threads::parallel_tad(func, 0, rows, 1, std::min<sd::LongType>(rows, physMax));
+    }
   }
   NDArray::registerPrimaryUse({z2d}, {z2d, bArr});
   return true;
 }
+
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+struct XwPlusBDnnlKey_ {
+  sd::LongType M, K, N;
+  sd::LongType xS0, wS0, wS1, zS0;
+  bool operator==(const XwPlusBDnnlKey_& o) const {
+    return M == o.M && K == o.K && N == o.N && xS0 == o.xS0 && wS0 == o.wS0 && wS1 == o.wS1 && zS0 == o.zS0;
+  }
+};
+
+struct XwPlusBDnnlKeyHash_ {
+  size_t operator()(const XwPlusBDnnlKey_& k) const noexcept {
+    size_t h = static_cast<size_t>(k.M);
+    h ^= static_cast<size_t>(k.K) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.N) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.xS0) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.wS0) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.wS1) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.zS0) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct XwPlusBDnnlEntry_ {
+  dnnl::memory::desc xMd, wMd, bMd, zMd;
+  dnnl::matmul primitive;
+};
+
+// Fused FP32 GEMM + row-bias via oneDNN dnnl::matmul on samediff::ThreadPool:
+// eliminates the separate full-matrix Z read/write pass and second parallel_tad barrier
+// for large 2D projections (e.g. SigLIP Vision xw_plus_b), matching OneDnnMatmulPrimitive's
+// strict arithmetic contract.
+static bool xwPlusBTryOneDnnFusedF32_(NDArray* x, NDArray* w, NDArray* b, NDArray* z) {
+  if (!sd::env_helpersAllowed()) return false;
+  if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 ||
+      b->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if (x->rankOf() != 2 || w->rankOf() != 2 || z->rankOf() != 2) return false;
+  const sd::LongType M = x->sizeAt(0);
+  const sd::LongType K = x->sizeAt(1);
+  const sd::LongType N = w->sizeAt(1);
+  if (M <= 4 || K < 8 || N < 1 || w->sizeAt(0) != K || z->sizeAt(0) != M || z->sizeAt(1) != N) return false;
+  if (M * N * K < 65536LL) return false;
+  if (x->buffer() == z->buffer() || w->buffer() == z->buffer() || b->buffer() == z->buffer()) return false;
+  if (b->lengthOf() != N) return false;
+  if (b->rankOf() == 1) {
+    if (N > 1 && b->strideAt(0) != 1) return false;
+  } else if (b->rankOf() == 2) {
+    if (b->sizeAt(0) != 1 || b->sizeAt(1) != N || (N > 1 && b->strideAt(1) != 1)) return false;
+  } else {
+    return false;
+  }
+
+  const sd::LongType xS0 = (M > 1) ? x->strideAt(0) : K;
+  const sd::LongType xS1 = (K > 1) ? x->strideAt(1) : 1;
+  const sd::LongType zS0 = (M > 1) ? z->strideAt(0) : N;
+  const sd::LongType zS1 = (N > 1) ? z->strideAt(1) : 1;
+  if (xS1 != 1 || xS0 < K || zS1 != 1 || zS0 < N) return false;
+
+  const sd::LongType wS0 = (K > 1) ? w->strideAt(0) : N;
+  const sd::LongType wS1 = (N > 1) ? w->strideAt(1) : 1;
+  const bool wRowMajor = (wS1 == 1 && wS0 >= N);
+  const bool wColMajor = (!wRowMajor && wS0 == 1 && wS1 >= K);
+  if (!wRowMajor && !wColMajor) return false;
+
+  try {
+    dnnl::engine& engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+    dnnl::stream& stream = onednnUtils::threadStream();
+    const XwPlusBDnnlKey_ key{M, K, N, xS0, wS0, wS1, zS0};
+    static thread_local std::unordered_map<XwPlusBDnnlKey_, XwPlusBDnnlEntry_, XwPlusBDnnlKeyHash_> tlCache;
+    auto it = tlCache.find(key);
+    if (it == tlCache.end()) {
+      if (tlCache.size() >= 64) tlCache.clear();
+      XwPlusBDnnlEntry_ entry;
+      entry.xMd = dnnl::memory::desc({M, K}, dnnl::memory::data_type::f32, {xS0, 1});
+      entry.wMd = dnnl::memory::desc({K, N}, dnnl::memory::data_type::f32, {wS0, wS1});
+      entry.bMd = dnnl::memory::desc({1, N}, dnnl::memory::data_type::f32, {N, 1});
+      entry.zMd = dnnl::memory::desc({M, N}, dnnl::memory::data_type::f32, {zS0, 1});
+      dnnl::matmul::primitive_desc pd(engine, entry.xMd, entry.wMd, entry.bMd, entry.zMd,
+                                      kernelspec::oneDnnStrictAttr());
+      entry.primitive = dnnl::matmul(pd);
+      it = tlCache.emplace(key, std::move(entry)).first;
+    }
+
+    NDArray::preparePrimaryUse({z}, {x, w, b});
+    auto& entry = it->second;
+    dnnl::memory xMem(entry.xMd, engine, x->buffer());
+    dnnl::memory wMem(entry.wMd, engine, w->buffer());
+    dnnl::memory bMem(entry.bMd, engine, b->buffer());
+    dnnl::memory zMem(entry.zMd, engine, z->buffer());
+    entry.primitive.execute(stream, {{DNNL_ARG_SRC, xMem},
+                                     {DNNL_ARG_WEIGHTS, wMem},
+                                     {DNNL_ARG_BIAS, bMem},
+                                     {DNNL_ARG_DST, zMem}});
+    stream.wait();
+    NDArray::registerPrimaryUse({z}, {x, w, b});
+    return true;
+  } catch (const dnnl::error&) {
+    return false;
+  }
+}
+#endif
 #endif
 
 CUSTOM_OP_IMPL(xw_plus_b, 3, 1, false, 0, 0) {
@@ -223,35 +372,42 @@ CUSTOM_OP_IMPL(xw_plus_b, 3, 1, false, 0, 0) {
                "xw_plus_b: After reshaping, output array should have rank equal 2, but got instead %i!",
                zEffective->rankOf());
 
-  // Perform matrix multiplication: z = x @ w
-  // Use ops::matmul to leverage OneDNN platform helper for acceleration.
-  // Transposes were ALREADY applied to xEffective/wEffective above (lines 84-103),
-  // so matmul must see {0, 0} — passing the original flags would double-transpose.
-  matmul mmulOp;
-  mmulOp.execute({xEffective, wEffective}, {zEffective}, {}, {0, 0}, {});
-
-  // Add bias - ALWAYS as a row vector since output is [batch, features]
-  // The bias vector has shape [features] and should broadcast across the batch dimension
-  // This is the standard behavior for ONNX Gemm: Y = X @ W + B where B broadcasts
-  bool fastBiasDone = false;
-#if !defined(SD_CUDA) && !defined(SD_VULKAN)
-  fastBiasDone = xwPlusBCpuFastRowBiasF32_(zEffective, b);
+  // Perform matrix multiplication + bias: z = x @ w + b
+  // On CPU with oneDNN, fuse row-bias directly into dnnl::matmul for large FP32 2D GEMMs.
+  bool fusedDone = false;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN) && defined(HAVE_ONEDNN) && HAVE_ONEDNN
+  fusedDone = xwPlusBTryOneDnnFusedF32_(xEffective, wEffective, b, zEffective);
 #endif
-  if (!fastBiasDone) {
-    if (b->rankOf() == 1) {
-      // A view, not a copy: the bias is only read. A copied length-1 bias went through host p(),
-      // which under DSP CUDA-graph capture baked the capture-time bias into every replay.
-      std::vector<sd::LongType> bShape2D = {1, b->lengthOf()};
-      bReshaped = b->reshape('c', bShape2D, false);
-      bEffective = bReshaped;
-    } else {
-      bEffective = b;
-    }
+  if (!fusedDone) {
+    // Use ops::matmul to leverage OneDNN platform helper for acceleration.
+    // Transposes were ALREADY applied to xEffective/wEffective above (lines 84-103),
+    // so matmul must see {0, 0} — passing the original flags would double-transpose.
+    matmul mmulOp;
+    mmulOp.execute({xEffective, wEffective}, {zEffective}, {}, {0, 0}, {});
 
-    if (zEffective->isMatrix()) {
-      zEffective->addiRowVector(bEffective);
-    } else {
-      *zEffective += *bEffective;
+    // Add bias - ALWAYS as a row vector since output is [batch, features]
+    // The bias vector has shape [features] and should broadcast across the batch dimension
+    // This is the standard behavior for ONNX Gemm: Y = X @ W + B where B broadcasts
+    bool fastBiasDone = false;
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+    fastBiasDone = xwPlusBCpuFastRowBiasF32_(zEffective, b);
+#endif
+    if (!fastBiasDone) {
+      if (b->rankOf() == 1) {
+        // A view, not a copy: the bias is only read. A copied length-1 bias went through host p(),
+        // which under DSP CUDA-graph capture baked the capture-time bias into every replay.
+        std::vector<sd::LongType> bShape2D = {1, b->lengthOf()};
+        bReshaped = b->reshape('c', bShape2D, false);
+        bEffective = bReshaped;
+      } else {
+        bEffective = b;
+      }
+
+      if (zEffective->isMatrix()) {
+        zEffective->addiRowVector(bEffective);
+      } else {
+        *zEffective += *bEffective;
+      }
     }
   }
 

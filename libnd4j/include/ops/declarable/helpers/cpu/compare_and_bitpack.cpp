@@ -21,10 +21,12 @@
 //
 // @author AbdelRauf
 //
+#include <algorithm>
 #include <execution/ThreadPool.h>
 #include <execution/Threads.h>
 #include <helpers/LoopsCoordsHelper.h>
 #include <ops/declarable/helpers/transforms.h>
+#include <system/Environment.h>
 
 #include <cmath>
 #include <memory>
@@ -34,8 +36,57 @@
 #if NOT_EXCLUDED(OP_compare_and_bitpack)
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runBitpackRange_(sd::LongType n, Fn&& fn) {
+  if (n <= 0) return;
+  if (n <= 4096) {
+    fn(0, n);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const sd::LongType byChunk = std::max<sd::LongType>(1, (n + 4095) / 4096);
+  const int workers = static_cast<int>(std::min<sd::LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, n);
+    return;
+  }
+  struct Ctx {
+    sd::LongType n;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{n, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const sd::LongType s = (static_cast<sd::LongType>(tid) * c->n) / c->workers;
+    const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->n) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (sd::LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 template <typename X>
 uint8_t pack(const X* buff, const X& threshold) {
@@ -100,20 +151,19 @@ void compareAndBitpack_(NDArray& input, NDArray& thresholdScalar, NDArray& outpu
   X threshold = thresholdScalar.e<X>(0);
   auto buff = input.bufferAsT<X>();
   uint8_t* outBuff = output.bufferAsT<uint8_t>();
+  const sd::LongType outLen = output.lengthOf();
+  if (outLen <= 0) return;
+
   // the elements of a dense C-order array are its memory in order
   if (shape::isDenseRowMajor(input.shapeInfo()) && shape::isDenseRowMajor(output.shapeInfo())) {
-    FUNC_1D func = [buff, outBuff, threshold](uint64_t thread_id, int64_t start, int64_t stop,
-                                              int64_t increment) -> void {
+    runBitpackRange_(outLen, [&](sd::LongType start, sd::LongType stop) {
       auto outBuffPart = outBuff + start;
       auto buffPart = buff + start * 8;
       auto len = stop - start;
-      // run
-      for (auto i = 0; i < len; i++) {
+      for (sd::LongType i = 0; i < len; ++i) {
         outBuffPart[i] = pack<X>(&(buffPart[8 * i]), threshold);
       }
-    };
-    samediff::Threads::parallel_for(func, 0, output.lengthOf(), 1);
-
+    });
   } else {
     auto inShapes = input.shapeOf();
     auto outShapes = output.shapeOf();
@@ -123,19 +173,16 @@ void compareAndBitpack_(NDArray& input, NDArray& thresholdScalar, NDArray& outpu
     if (rank == 1) {
       auto inLastStride = inStrides[rank - 1];
       auto outLastStride = outStrides[rank - 1];
-      FUNC_1D func = [buff, outBuff, inLastStride, outLastStride, threshold](uint64_t thread_id, int64_t start,
-                                                                             int64_t stop, int64_t increment) -> void {
+      runBitpackRange_(outLen, [&](sd::LongType start, sd::LongType stop) {
         auto buffPart = buff + start * 8 * inLastStride;
         auto outBuffPart = outBuff + start * outLastStride;
         auto len = stop - start;
-        // run
-        for (auto i = 0; i < len; i++) {
+        for (sd::LongType i = 0; i < len; ++i) {
           *outBuffPart = pack<X>(buffPart, inLastStride, threshold);
           buffPart += 8 * inLastStride;
           outBuffPart += outLastStride;
         }
-      };
-      samediff::Threads::parallel_for(func, 0, output.lengthOf(), 1);
+      });
     } else {
       // if output shape is {n1, n2, n3} then input shape is { n1. n2, n3 * 8}
       // therefore we can split input shape  {n1, n2, n3 , 8} and correct its stride
@@ -149,8 +196,7 @@ void compareAndBitpack_(NDArray& input, NDArray& thresholdScalar, NDArray& outpu
       extendedStrides[rank] = inStrides[rank - 1];
       // general case: every output byte is found from its own coordinates through the strides of both arrays, so any
       // layout (F order, a view) is packed as it is
-      FUNC_1D func = [rank, buff, outBuff, outShapes, extendedStrides, outStrides, threshold](
-                         uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) -> void {
+      runBitpackRange_(outLen, [&](sd::LongType start, sd::LongType stop) {
         sd::LongType coords[SD_MAX_RANK] = {};
         // its extended as {rank+1} so extendedStrides[rank] is valid
         auto innermostStride = extendedStrides[rank];
@@ -162,8 +208,7 @@ void compareAndBitpack_(NDArray& input, NDArray& thresholdScalar, NDArray& outpu
           COORDS2INDEX(rank, outStrides, coords, outOffset);
           outBuff[outOffset] = pack<X>(&(buff[inOffset]), innermostStride, threshold);
         }
-      };
-      samediff::Threads::parallel_for(func, 0, output.lengthOf(), 1);
+      });
     }
   }
 }

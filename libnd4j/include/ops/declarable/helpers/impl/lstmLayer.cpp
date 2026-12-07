@@ -407,13 +407,10 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
   applyActivation(zf, params[3], params[4], params[5], zfN);
   applyActivation(zg, params[6], params[7], params[8], zgN);
 
-  NDArray *zfMulCI = (*zfN) * (*cI);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
-  NDArray *ziMulZg = (*ziN) * (*zgN);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
-  NDArray *cAssign = (*zfMulCI) + (*ziMulZg);
-  c->assign(cAssign);
-  delete zfMulCI;
-  delete ziMulZg;
-  delete cAssign;
+  // Reuse zfN/ziN buffers for c = zfN * cI + ziN * zgN (eliminates 3 heap NDArray allocs/step)
+  zfN->applyPairwiseTransform(pairwise::Multiply, cI, c);  // c = f * cI (safe even if c == cI)
+  ziN->applyPairwiseTransform(pairwise::Multiply, zgN, ziN);
+  *c += *ziN;
 
   // if clipping value is non-zero then cell state is clipped by this value prior to the cell output activation
   if (params[2] != 0) c->applyScalar(scalar::LstmClip, params[2], c);
@@ -435,6 +432,15 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
 
   applyActivation(c, params[9], params[10], params[11], h);
   *h *= *zoN;  // [bS, nOut] * [bS, nOut](or[nOut])
+
+  delete zi;
+  delete zf;
+  delete zg;
+  delete zo;
+  delete ziN;
+  delete zfN;
+  delete zgN;
+  delete zoN;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -446,15 +452,15 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
   // a - i, f, g, o
 
   const sd::LongType nOut = Wx->sizeAt(-1) / 4;
-  
-  NDArray *xMulWx = mmul(*x, *Wx);  // [bs, nIn] * [nIn, 4*nOut] = [bS, 4*nOut] or [nIn] * [nIn, 4*nOut] = [4*nOut]
-  NDArray *hIMulWr = mmul(*hI, *Wr);  // [bs, nOut] * [nOut, 4*nOut] = [bS, 4*nOut] or [nOut] * [nOut, 4*nOut] = [4*nOut]
-  NDArray *zAssign = (*xMulWx) + (*hIMulWr);
-  z->assign(zAssign);
-  delete xMulWx;
-  delete hIMulWr;
-  delete zAssign;
-  
+
+  // Compute x*Wx directly into z and hI*Wr into one scratch array (eliminates 2 heap allocs + 1 assign/step).
+  std::vector<sd::LongType> zShape =
+      x->rankOf() == 1 ? std::vector<sd::LongType>{4 * nOut} : std::vector<sd::LongType>{x->sizeAt(0), 4 * nOut};
+  MmulHelper::mmul(x, Wx, z);
+  NDArray zR(z->ordering(), zShape, z->dataType(), z->getContext());
+  MmulHelper::mmul(hI, Wr, &zR);
+  *z += zR;
+
   // add biases if they are given
   if (b != nullptr) z->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), b, z, false);  // broadcast [bS, 4*nOut](or[4*nOut]) + [4*nOut] = [bS, 4*nOut]
 
@@ -491,14 +497,17 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
   applyActivation(zi, params[3], params[4], params[5], i);
   applyActivation(zf, params[3], params[4], params[5], f);
   applyActivation(zg, params[6], params[7], params[8], g);
-  
-  NDArray *fMulCI = (*f) * (*cI);  // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
-  NDArray *iMulG = (*i) * (*g);    // [bS, nOut] * [bS, nOut] = [bS, nOut](or[nOut])
-  NDArray *cAssign = (*fMulCI) + (*iMulG);
-  c->assign(cAssign);
-  delete fMulCI;
-  delete iMulG;
-  delete cAssign;
+
+  // c = f * cI + i * g without mutating i/f/g (which are outputs in `a` needed by backprop); uses h as temp if distinct.
+  f->applyPairwiseTransform(pairwise::Multiply, cI, c);
+  if (h != c && h != i && h != g) {
+    i->applyPairwiseTransform(pairwise::Multiply, g, h);
+    *c += *h;
+  } else {
+    NDArray *iMulG = (*i) * (*g);
+    *c += *iMulG;
+    delete iMulG;
+  }
 
   // if clipping value is non-zero then cell state is clipped by this value prior to the cell output activation
   if (params[2] != 0) c->applyScalar(scalar::LstmClip, params[2], c);
@@ -516,6 +525,15 @@ void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI
 
   applyActivation(c, params[9], params[10], params[11], h);
   *h *= *o;  // [bS, nOut] * [bS, nOut](or[nOut])
+
+  delete zi;
+  delete zf;
+  delete zg;
+  delete zo;
+  delete i;
+  delete f;
+  delete g;
+  delete o;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -898,6 +916,18 @@ void lstmLayerCellBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* 
     delete thirdOut;
   }
 
+  delete zi;
+  delete zf;
+  delete zg;
+  delete zo;
+  delete i;
+  delete f;
+  delete g;
+  delete o;
+  delete dLdzi;
+  delete dLdzf;
+  delete dLdzg;
+  delete dLdzo;
   delete zUlike;
   delete cUlike;
   delete dLdzoUlike;

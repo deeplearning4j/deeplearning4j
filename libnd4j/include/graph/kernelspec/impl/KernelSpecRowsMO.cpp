@@ -341,31 +341,32 @@ bool registerMORows(std::string* err) {
 
 #if NOT_EXCLUDED(OP_column_parallel_linear)
   // column_parallel_linear (llm_ops.cpp): MmulHelper::mmul(input, weightShard, output) with no
-  // transpose or scaling argument -- the plain two-operand GEMM of the quantized_matmul row, built the way
-  // categoryRow() builds it, at a rank-3 sample so the input's leading dims batch against the one weight.
-  // The bias form (a third input) is declined by the GEMM contract, not stated.
+  // transpose or scaling argument, plus an optional third bias input added to the stored product
+  // (*output += *biasShard). The two-input sample stays the plain rank-3 fixed GEMM.
   require(KernelSpecBuilder("column_parallel_linear")
               .category(KernelCategory::MATMUL)
               .traits(kernelCategoryTrait(KernelCategory::MATMUL))
               .dtypes(KDT_COMMON_TYPES)
               .inputs(2)
               .matmulExpansion(MatmulExpansion::GEMM)
-              .matmulArgs({-1, false, false, -1, false, false, 0, false, true})
+              .matmulArgs({2, false, false, -1, false, true, 0, true, true})
+              .matmulEpilogue([](ExprGraph& g) { return storageRound(g.input(0)) + storageRound(g.input(1)); })
               .sampleInputShapes({{2, 4, 8}, {8, 6}})
               .registerSpec(&rowErr));
 #endif
 
 #if NOT_EXCLUDED(OP_row_parallel_linear)
-  // row_parallel_linear (llm_ops.cpp): the same product, MmulHelper::mmul(inputShard, weightShard, output),
-  // at the same rank-3 sample; its bias is added only when tpSize <= 1 and is the third input the GEMM contract
-  // declines.
+  // row_parallel_linear (llm_ops.cpp): MmulHelper::mmul(inputShard, weightShard, output) with no
+  // transpose or scaling argument; its optional third bias input is added only when tpSize <= 1
+  // (iArg 0 omitted or <= 1), matching llm_ops.cpp.
   require(KernelSpecBuilder("row_parallel_linear")
               .category(KernelCategory::MATMUL)
               .traits(kernelCategoryTrait(KernelCategory::MATMUL))
               .dtypes(KDT_COMMON_TYPES)
               .inputs(2)
               .matmulExpansion(MatmulExpansion::GEMM)
-              .matmulArgs({-1, false, false, -1, false, false, 0, false, true})
+              .matmulArgs({2, false, false, -1, false, true, 0, true, true})
+              .matmulEpilogue([](ExprGraph& g) { return storageRound(g.input(0)) + storageRound(g.input(1)); })
               .sampleInputShapes({{2, 4, 8}, {8, 6}})
               .registerSpec(&rowErr));
 #endif

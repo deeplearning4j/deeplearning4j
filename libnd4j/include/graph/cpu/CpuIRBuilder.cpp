@@ -680,7 +680,7 @@ CpuSegmentDispatch CpuIRBuilder::prepareSegment(const kernelspec::DeviceProfile&
   // lone permute or reshape range is the view's own copy (INC-c276a78132c0).
   const std::string hazard = resolvedViewRangeStorageHazard(plan, slots, startSlot, externalInputs,
                                                             numExternalInputs, outputSlots, totalOutputSlots,
-                                                            hostStorageOrigin());
+                                                            hostStorageOrigin(), &segment.members);
   if (!hazard.empty()) {
     segment.rejection = "CPU-MLIR range storage hazard: " + hazard;
     return segment;

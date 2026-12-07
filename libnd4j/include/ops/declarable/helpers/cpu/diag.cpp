@@ -19,17 +19,68 @@
 //
 // Created by GS <sgazeos@gmail.com> on 4/6/2018.
 //
+#include <algorithm>
 #include <array/ResultSet.h>
 #include <execution/Threads.h>
 #include <helpers/StringMovement.h>
 #include <ops/declarable/helpers/diag.h>
+#include <system/Environment.h>
 
 #include <string>
 #include <vector>
 #if NOT_EXCLUDED(OP_diag) || NOT_EXCLUDED(OP_diag_part)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runDiagRange_(LongType n, Fn&& fn) {
+  if (n <= 0) return;
+  if (n <= 8192) {
+    fn(0, n);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const LongType byChunk = std::max<LongType>(1, (n + 8191) / 8192);
+  const int workers = static_cast<int>(std::min<LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, n);
+    return;
+  }
+  struct Ctx {
+    LongType n;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{n, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const LongType s = (static_cast<LongType>(tid) * c->n) / c->workers;
+    const LongType e = (static_cast<LongType>(tid + 1) * c->n) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 #if NOT_EXCLUDED(OP_diag)
 //////////////////////////////////////////////////////////////////////////
@@ -38,9 +89,21 @@ namespace helpers {
 // https://www.tensorflow.org/api_docs/python/tf/matrix_set_diag
 template <typename T>
 static void _diagFunctor(NDArray* input, NDArray* output) {
-  const int inLength = input->isScalar() ? 1 : input->lengthOf();
-
-  for (int i = 0; i < inLength; ++i) output->p<T>(i * (inLength + 1), (*input).e<T>(i));
+  const LongType inLength = input->isScalar() ? 1 : input->lengthOf();
+  if (inLength <= 0) return;
+  if (input->dataType() == output->dataType() &&
+      shape::isDenseRowMajor(input->shapeInfo()) && shape::isDenseRowMajor(output->shapeInfo())) {
+    const T* x = input->bufferAsT<T>();
+    T* z = output->bufferAsT<T>();
+    const LongType step = inLength + 1;
+    runDiagRange_(inLength, [&](LongType s, LongType e) {
+      for (LongType i = s; i < e; ++i) {
+        z[i * step] = x[i];
+      }
+    });
+    return;
+  }
+  for (LongType i = 0; i < inLength; ++i) output->p<T>(i * (inLength + 1), (*input).e<T>(i));
 }
 
 void diagFunctor(sd::LaunchContext* context, NDArray* input, NDArray* output) {
@@ -73,10 +136,22 @@ BUILD_SINGLE_TEMPLATE( void _diagFunctor, (NDArray* input, NDArray* output);, SD
 template <typename T>
 static void diagPart_(NDArray* input, NDArray* output) {
   const LongType outLen = output->lengthOf();
+  if (outLen <= 0) return;
   const T* x = input->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
   const LongType* xShapeInfo = input->shapeInfo();
   const LongType* zShapeInfo = output->shapeInfo();
+
+  if (shape::isDenseRowMajor(xShapeInfo) && shape::isDenseRowMajor(zShapeInfo)) {
+    const LongType step = outLen + 1;
+    runDiagRange_(outLen, [&](LongType s, LongType e) {
+      for (LongType j = s; j < e; ++j) {
+        z[j] = x[j * step];
+      }
+    });
+    return;
+  }
+
   const int xRank = shape::rank(xShapeInfo);
   const int zRank = shape::rank(zShapeInfo);
   const LongType* xShape = shape::shapeOf(xShapeInfo);
@@ -84,12 +159,12 @@ static void diagPart_(NDArray* input, NDArray* output) {
   const LongType* zShape = shape::shapeOf(zShapeInfo);
   const LongType* zStride = shape::stride(zShapeInfo);
 
-  auto func = PRAGMA_THREADS_FOR {
+  runDiagRange_(outLen, [&](LongType start, LongType stop) {
     LongType xCoords[SD_MAX_RANK];
     LongType zCoords[SD_MAX_RANK];
     LongType xOffset;
     LongType zOffset;
-    for (auto outIndex = start; outIndex < stop; outIndex++) {
+    for (LongType outIndex = start; outIndex < stop; ++outIndex) {
       const LongType inIndex = outIndex * (outLen + 1);
       INDEX2COORDS(outIndex, zRank, zShape, zCoords);
       COORDS2INDEX(zRank, zStride, zCoords, zOffset);
@@ -97,8 +172,7 @@ static void diagPart_(NDArray* input, NDArray* output) {
       COORDS2INDEX(xRank, xStride, xCoords, xOffset);
       z[zOffset] = x[xOffset];
     }
-  };
-  samediff::Threads::parallel_for(func, 0, outLen);
+  });
 }
 
 // A string element is variable-length storage (helpers/StringStorage.h), not a fixed-width element:

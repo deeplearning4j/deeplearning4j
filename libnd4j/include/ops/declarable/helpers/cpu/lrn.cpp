@@ -20,16 +20,68 @@
 // @author raver119@gmail.com
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
+#include <algorithm>
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/helpers/lrn.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
 
 #include <vector>
 #if NOT_EXCLUDED(OP_lrn)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runLrnRows_(sd::LongType numTads, sd::LongType rowWork, Fn&& fn) {
+  if (numTads <= 0) return;
+  if (numTads == 1 || numTads * rowWork <= 4096) {
+    fn(0, numTads);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const sd::LongType minChunk = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, rowWork));
+  const sd::LongType byChunk = std::max<sd::LongType>(1, (numTads + minChunk - 1) / minChunk);
+  const int workers = static_cast<int>(std::min<sd::LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, numTads);
+    return;
+  }
+  struct Ctx {
+    sd::LongType numTads;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{numTads, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const sd::LongType s = (static_cast<sd::LongType>(tid) * c->numTads) / c->workers;
+    const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->numTads) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (sd::LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 // every row of a TAD pack shares one shape and stride, so the in-row element offsets are computed once
 static std::vector<sd::LongType> lrnRowOffsets(const sd::LongType* tadShapeInfo, const sd::LongType tadLen) {
@@ -65,6 +117,39 @@ static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, 
   const sd::LongType tadLen = input->sizeAt(-1);
   if (tadLen < 1 || input->lengthOf() == 0) return;
 
+  const T* inBuff = reinterpret_cast<const T*>(input->buffer());
+  T* outBuff = reinterpret_cast<T*>(output->buffer());
+
+  const AccT tbias = static_cast<AccT>(bias);
+  const AccT talpha = static_cast<AccT>(alpha);
+  const AccT tbeta = static_cast<AccT>(beta);
+
+  if (shape::isDenseRowMajor(input->shapeInfo()) && shape::isDenseRowMajor(output->shapeInfo())) {
+    const sd::LongType numOfTads = input->lengthOf() / tadLen;
+    const sd::LongType rowWork = tadLen * static_cast<sd::LongType>(std::max(1, depthBefore + depthAfter + 1));
+    runLrnRows_(numOfTads, rowWork, [&](sd::LongType r0, sd::LongType r1) {
+      std::vector<AccT> squaresOf(static_cast<size_t>(tadLen));
+      AccT* sq = squaresOf.data();
+      for (sd::LongType i = r0; i < r1; ++i) {
+        const T* x = inBuff + i * tadLen;
+        T* y = outBuff + i * tadLen;
+        for (sd::LongType s = 0; s < tadLen; ++s) {
+          const AccT v = static_cast<AccT>(x[s]);
+          sq[s] = v * v;
+        }
+        for (sd::LongType j = 0; j < tadLen; ++j) {
+          const sd::LongType begin = sd::math::sd_max<sd::LongType>(0, j - depthBefore);
+          const sd::LongType end = sd::math::sd_min<sd::LongType>(j + depthAfter + 1, tadLen);
+          AccT window = static_cast<AccT>(0);
+          for (sd::LongType s = begin; s < end; ++s) window += sq[s];
+          const AccT xj = static_cast<AccT>(x[j]);
+          y[j] = static_cast<T>(xj / sd::math::sd_pow<AccT, AccT, AccT>(tbias + talpha * window, tbeta));
+        }
+      }
+    });
+    return;
+  }
+
   auto inTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), rank - 1);
   auto outTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), rank - 1);
 
@@ -75,18 +160,10 @@ static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, 
   const std::vector<sd::LongType> xOff = lrnRowOffsets(inTadPack->primaryShapeInfo(), tadLen);
   const std::vector<sd::LongType> zOff = lrnRowOffsets(outTadPack->primaryShapeInfo(), tadLen);
 
-  const T* inBuff = reinterpret_cast<const T*>(input->buffer());
-  T* outBuff = reinterpret_cast<T*>(output->buffer());
-
-  const AccT tbias = static_cast<AccT>(bias);
-  const AccT talpha = static_cast<AccT>(alpha);
-  const AccT tbeta = static_cast<AccT>(beta);
-
-  auto func = PRAGMA_THREADS_FOR {
-    // per-worker scratch, reused by every row this worker handles
+  const sd::LongType rowWork = tadLen * static_cast<sd::LongType>(std::max(1, depthBefore + depthAfter + 1));
+  runLrnRows_(numOfTads, rowWork, [&](sd::LongType r0, sd::LongType r1) {
     std::vector<AccT> squaresOf(static_cast<size_t>(tadLen));
-
-    for (auto i = start; i < stop; i++) {
+    for (sd::LongType i = r0; i < r1; ++i) {
       const T* x = inBuff + inTadOffsets[i];
       T* y = outBuff + outTadOffsets[i];
 
@@ -104,9 +181,7 @@ static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, 
         y[zOff[j]] = static_cast<T>(xj / sd::math::sd_pow<AccT, AccT, AccT>(tbias + talpha * window, tbeta));
       }
     }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, numOfTads);
+  });
 }
 
 sd::Status lrnFunctor(sd::graph::Context& block, NDArray* input, NDArray* output, int depthBefore, int depthAfter,
@@ -146,6 +221,56 @@ static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int dep
   const sd::LongType tadLen = input.sizeAt(-1);
   if (tadLen < 1 || input.lengthOf() == 0) return;
 
+  const X* inBuff = reinterpret_cast<const X*>(input.buffer());
+  const G* gradOBuff = reinterpret_cast<const G*>(gradO.buffer());
+  X* gradIBuff = reinterpret_cast<X*>(gradI.buffer());
+
+  const AccT tbias = static_cast<AccT>(bias);
+  const AccT talpha = static_cast<AccT>(alpha);
+  const AccT tbeta = static_cast<AccT>(beta);
+  const AccT twoAlphaBeta = static_cast<AccT>(2) * talpha * tbeta;
+  const sd::LongType rowWork = tadLen * static_cast<sd::LongType>(std::max(1, depthBefore + depthAfter + 1)) * 2;
+
+  if (shape::isDenseRowMajor(input.shapeInfo()) && shape::isDenseRowMajor(gradO.shapeInfo()) &&
+      shape::isDenseRowMajor(gradI.shapeInfo())) {
+    const sd::LongType numOfTads = input.lengthOf() / tadLen;
+    runLrnRows_(numOfTads, rowWork, [&](sd::LongType r0, sd::LongType r1) {
+      std::vector<AccT> scratch(static_cast<size_t>(3 * tadLen));
+      AccT* scaledG = scratch.data();
+      AccT* t = scaledG + tadLen;
+      AccT* squaresOf = t + tadLen;
+      for (sd::LongType i = r0; i < r1; ++i) {
+        const X* x = inBuff + i * tadLen;
+        const G* g = gradOBuff + i * tadLen;
+        X* z = gradIBuff + i * tadLen;
+        for (sd::LongType s = 0; s < tadLen; ++s) {
+          const AccT v = static_cast<AccT>(x[s]);
+          squaresOf[s] = v * v;
+        }
+        for (sd::LongType j = 0; j < tadLen; ++j) {
+          const sd::LongType begin = sd::math::sd_max<sd::LongType>(0, j - depthBefore);
+          const sd::LongType end = sd::math::sd_min<sd::LongType>(j + depthAfter + 1, tadLen);
+          AccT squares = static_cast<AccT>(0);
+          for (sd::LongType s = begin; s < end; ++s) squares += squaresOf[s];
+          const AccT f = tbias + talpha * squares;
+          const AccT fPow = sd::math::sd_pow<AccT, AccT, AccT>(f, -tbeta - static_cast<AccT>(1));
+          const AccT gj = static_cast<AccT>(g[j]);
+          scaledG[j] = gj * sd::math::sd_pow<AccT, AccT, AccT>(f, -tbeta);
+          t[j] = gj * (static_cast<AccT>(x[j]) * fPow);
+        }
+        for (sd::LongType j = 0; j < tadLen; ++j) {
+          const sd::LongType begin = sd::math::sd_max<sd::LongType>(0, j - depthAfter);
+          const sd::LongType end = sd::math::sd_min<sd::LongType>(j + depthBefore + 1, tadLen);
+          AccT window = static_cast<AccT>(0);
+          for (sd::LongType s = begin; s < end; ++s) window += t[s];
+          const AccT xj = static_cast<AccT>(x[j]);
+          z[j] = static_cast<X>(scaledG[j] - twoAlphaBeta * xj * window);
+        }
+      }
+    });
+    return;
+  }
+
   auto inTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(), rank - 1);
   auto gradOTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(gradO.shapeInfo(), rank - 1);
   auto gradITadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(gradI.shapeInfo(), rank - 1);
@@ -159,23 +284,14 @@ static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int dep
   const std::vector<sd::LongType> gOff = lrnRowOffsets(gradOTadPack->primaryShapeInfo(), tadLen);
   const std::vector<sd::LongType> zOff = lrnRowOffsets(gradITadPack->primaryShapeInfo(), tadLen);
 
-  const X* inBuff = reinterpret_cast<const X*>(input.buffer());
-  const G* gradOBuff = reinterpret_cast<const G*>(gradO.buffer());
-  X* gradIBuff = reinterpret_cast<X*>(gradI.buffer());
-
-  const AccT tbias = static_cast<AccT>(bias);
-  const AccT talpha = static_cast<AccT>(alpha);
-  const AccT tbeta = static_cast<AccT>(beta);
-  const AccT twoAlphaBeta = static_cast<AccT>(2) * talpha * tbeta;
-
-  auto func = PRAGMA_THREADS_FOR {
+  runLrnRows_(numOfTads, rowWork, [&](sd::LongType r0, sd::LongType r1) {
     // per-worker scratch, reused by every row this worker handles
     std::vector<AccT> scratch(static_cast<size_t>(3 * tadLen));
     AccT* scaledG = scratch.data();      // g_j * f_j^-beta
     AccT* t = scaledG + tadLen;          // g_j * x_j * f_j^(-beta-1)
     AccT* squaresOf = t + tadLen;        // x_j^2
 
-    for (auto i = start; i < stop; i++) {
+    for (sd::LongType i = r0; i < r1; ++i) {
       const X* x = inBuff + inTadOffsets[i];
       const G* g = gradOBuff + gradOTadOffsets[i];
       X* z = gradIBuff + gradITadOffsets[i];
@@ -210,9 +326,7 @@ static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int dep
         z[zOff[j]] = static_cast<X>(scaledG[j] - twoAlphaBeta * xj * window);
       }
     }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, numOfTads);
+  });
 }
 
 void lrnBP(sd::graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore,

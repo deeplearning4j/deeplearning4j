@@ -33,6 +33,17 @@
 #include <system/PointerValidation.h>
 #include <system/env_functions.h>
 #include <sstream>
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+#include <cstdlib>
+#include <cstring>
+#include <execution/Threads.h>
+#if defined(__linux__)
+#include <mutex>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <unordered_map>
+#endif
+#endif
 
 #if defined(SD_GCC_FUNCTRACE)
 #include <array/DataBufferLifecycleTracker.h>
@@ -48,6 +59,73 @@ namespace sd {
 SD_LIB_EXPORT void vulkanDataBufferTrackSpecialHolder(DataBuffer* buffer);
 SD_LIB_EXPORT void vulkanDataBufferForget(DataBuffer* buffer);
 SD_LIB_EXPORT void vulkanDataBufferTransfer(DataBuffer* from, DataBuffer* to);
+#endif
+#if defined(__linux__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace {
+struct CpuLargeMmapRegistry_ {
+  std::mutex mtx;
+  std::unordered_map<void*, size_t> sizes;
+  std::atomic<size_t> count{0};
+  size_t pageSize = 4096u;
+  CpuLargeMmapRegistry_() {
+    long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps > 0 && (ps & (ps - 1)) == 0) pageSize = static_cast<size_t>(ps);
+  }
+};
+
+CpuLargeMmapRegistry_& cpuLargeMmapRegistry_() {
+  static auto* reg = new CpuLargeMmapRegistry_();
+  return *reg;
+}
+}  // namespace
+
+// Page-aligned OS-zeroed anonymous mapping for large CPU non-workspace buffers (>= 256 KB).
+// Guarantees alignment >= 4096 (exceeding SD_DESIRED_ALIGNMENT) and kernel-provided zero pages
+// without eager memset or physical page faults on untouched/dead buffers.
+int8_t* cpuAllocateZeroedLargePrimaryBuffer(size_t dataBytes, size_t paddingBytes) {
+  auto& reg = cpuLargeMmapRegistry_();
+  const size_t rawBytes = dataBytes + paddingBytes + static_cast<size_t>(SD_ALLOC_PADDING);
+  const size_t totalBytes = (rawBytes + reg.pageSize - 1u) & ~(reg.pageSize - 1u);
+  if (totalBytes < rawBytes) return nullptr;
+  void* ptr = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ptr == MAP_FAILED || ptr == nullptr) return nullptr;
+#if defined(MADV_HUGEPAGE)
+  // Advise THP only on very large buffers (>= 32 MiB, e.g. 605 MB prefill logits, 41 MB causal masks)
+  // to slash 155k 4 KiB page faults to ~300 2 MiB faults without triggering synchronous THP defrag
+  // compaction on short-lived 3-12 MiB Vision frame buffers.
+  if (totalBytes >= (32u << 20)) {
+    ::madvise(ptr, totalBytes, MADV_HUGEPAGE);
+  }
+#endif
+  {
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    reg.sizes.emplace(ptr, totalBytes);
+    reg.count.fetch_add(1u, std::memory_order_release);
+  }
+  auto* buf = static_cast<int8_t*>(ptr);
+  CanaryConstants::fillHostCanary(buf + dataBytes);
+  return buf;
+}
+
+bool cpuReleaseLargePrimaryBufferIfMapped(void* ptr) {
+  if (ptr == nullptr) return false;
+  auto& reg = cpuLargeMmapRegistry_();
+  if ((reinterpret_cast<uintptr_t>(ptr) & (reg.pageSize - 1u)) != 0u ||
+      reg.count.load(std::memory_order_acquire) == 0u) {
+    return false;
+  }
+  size_t mappedBytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto it = reg.sizes.find(ptr);
+    if (it == reg.sizes.end()) return false;
+    mappedBytes = it->second;
+    reg.sizes.erase(it);
+    reg.count.fetch_sub(1u, std::memory_order_release);
+  }
+  ::munmap(ptr, mappedBytes);
+  return true;
+}
 #endif
 ///// IMPLEMENTATION OF COMMON METHODS /////
 
@@ -826,8 +904,39 @@ void DataBuffer::allocatePrimary() {
     // (allocateCanaryPaddedHostBuffer); ALLOCATE would zero-fill the whole padding as well.
     size_t allocSize = getLenInBytes() + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
     if (_workspace == nullptr) {
+#if defined(__linux__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+      const size_t dataBytes = static_cast<size_t>(getLenInBytes());
+      if (dataBytes >= 262144u) {
+        _primaryBuffer = cpuAllocateZeroedLargePrimaryBuffer(dataBytes, static_cast<size_t>(HOST_ALLOC_PADDING));
+      }
+      if (_primaryBuffer == nullptr) {
+        _primaryBuffer = sd::allocateCanaryPaddedHostBuffer(dataBytes, static_cast<size_t>(HOST_ALLOC_PADDING));
+      }
+#elif !defined(SD_CUDA) && !defined(SD_VULKAN) && defined(SD_ALIGNED_ALLOC)
+      const size_t dataBytes = static_cast<size_t>(getLenInBytes());
+      if (dataBytes >= 262144u) {
+        const size_t alignedBytes =
+            (allocSize + SD_ALLOC_PADDING + SD_DESIRED_ALIGNMENT - 1) & (-static_cast<size_t>(SD_DESIRED_ALIGNMENT));
+        int8_t* fastBuf = static_cast<int8_t*>(aligned_alloc(SD_DESIRED_ALIGNMENT, alignedBytes));
+        if (fastBuf != nullptr) {
+          constexpr size_t kChunk = 65536u;
+          const LongType numChunks = static_cast<LongType>((dataBytes + kChunk - 1) / kChunk);
+          auto zeroFunc = PRAGMA_THREADS_FOR {
+            const size_t byteStart = static_cast<size_t>(start) * kChunk;
+            const size_t byteStop = std::min<size_t>(dataBytes, static_cast<size_t>(stop) * kChunk);
+            if (byteStop > byteStart) std::memset(fastBuf + byteStart, 0, byteStop - byteStart);
+          };
+          samediff::Threads::parallel_tad(zeroFunc, 0, numChunks);
+          CanaryConstants::fillHostCanary(fastBuf + dataBytes);
+          _primaryBuffer = fastBuf;
+        }
+      } else {
+        _primaryBuffer = sd::allocateCanaryPaddedHostBuffer(dataBytes, static_cast<size_t>(HOST_ALLOC_PADDING));
+      }
+#else
       _primaryBuffer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(getLenInBytes()),
                                                           static_cast<size_t>(HOST_ALLOC_PADDING));
+#endif
       if (_primaryBuffer == nullptr) {
         std::string __alloc_msg = std::string("DataBuffer::allocatePrimary: host allocation of ") +
                                   std::to_string(allocSize) + " bytes failed";
@@ -920,7 +1029,15 @@ void DataBuffer::deletePrimary() {
           _primaryBuffer, array::BufferType::PRIMARY);
 #endif
       auto p = reinterpret_cast<int8_t*>(_primaryBuffer);
-      RELEASE(p, _workspace);
+      bool releasedMapped = false;
+#if defined(__linux__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+      if (_workspace == nullptr) {
+        releasedMapped = cpuReleaseLargePrimaryBufferIfMapped(_primaryBuffer);
+      }
+#endif
+      if (!releasedMapped) {
+        RELEASE(p, _workspace);
+      }
       // Always nullify pointer and clear ownership flag, regardless of isDeletePrimary
       _primaryBuffer = nullptr;
       _isOwnerPrimary = false;

@@ -33,14 +33,22 @@ bool isHost(const DeviceDescriptor& device) {
   return device.deviceType == DeviceType::CPU;
 }
 
-// Two Vulkan devices copy to each other only when they share memory; a CPU workspace copy
-// reaches every device.
+// Two Vulkan devices copy directly when they share memory, or stage through host memory
+// otherwise (VulkanExecutionStream::enqueueCopyThroughHost). A copy is refused only when
+// cross-device transfer is unavailable (invalid or lost Vulkan device context).
 bool vulkanCopyRefused(const DeviceDescriptor& source, const DeviceDescriptor& target,
                        std::string* reason) {
   return isVulkan(source) && isVulkan(target) &&
          source.deviceIndex != target.deviceIndex &&
-         !graph::VulkanExecutionStream::isCrossDeviceCopySupported(
+         !graph::VulkanExecutionStream::isCrossDeviceTransferAvailable(
              source.deviceIndex, target.deviceIndex, reason);
+}
+
+bool vulkanCopyIsDirect(const DeviceDescriptor& source, const DeviceDescriptor& target) {
+  return !isVulkan(source) || !isVulkan(target) ||
+         source.deviceIndex == target.deviceIndex ||
+         graph::VulkanExecutionStream::isCrossDeviceCopySupported(
+             source.deviceIndex, target.deviceIndex, nullptr);
 }
 
 void validateDescriptor(const DeviceDescriptor& device) {
@@ -605,12 +613,16 @@ void MultiBackendWorkspace::transferToLocked(
           : TokenRun();
   std::vector<sd::LongType> missingTokens;
   if (isVulkan(source) && isVulkan(target)) {
-    if (dstRun.sizes.size() > srcRun.sizes.size() ||
-        !std::equal(dstRun.sizes.begin(), dstRun.sizes.end(),
-                    srcRun.sizes.begin()))
+    if (dstRun.bytes > srcRun.bytes)
       THROW_EXCEPTION("Vulkan mirror allocation layout does not match source");
-    missingTokens.assign(srcRun.sizes.begin() + dstRun.sizes.size(),
-                         srcRun.sizes.end());
+    if (dstRun.sizes.size() <= srcRun.sizes.size() &&
+        std::equal(dstRun.sizes.begin(), dstRun.sizes.end(),
+                   srcRun.sizes.begin())) {
+      missingTokens.assign(srcRun.sizes.begin() + dstRun.sizes.size(),
+                           srcRun.sizes.end());
+    } else if (dstRun.bytes < srcRun.bytes) {
+      missingTokens.push_back(srcRun.bytes - dstRun.bytes);
+    }
   } else if (isVulkan(target)) {
     if (dstRun.bytes > hostBytes)
       THROW_EXCEPTION("Vulkan mirror allocation layout does not match CPU source");
@@ -661,7 +673,7 @@ void MultiBackendWorkspace::transferToLocked(
   }
   // The extended target must now hold exactly the mirrored layout.
   if (isVulkan(target) &&
-      (isVulkan(source) ? dstRun.sizes != srcRun.sizes
+      (isVulkan(source) ? dstRun.bytes != srcRun.bytes
                         : dstRun.bytes != hostBytes))
     THROW_EXCEPTION("Vulkan mirror allocation layout does not match source");
   if (targetHostOffset < targetHostBytes) {
@@ -683,25 +695,48 @@ void MultiBackendWorkspace::transferToLocked(
     std::memcpy(targetHost, src->getHostPointer(),
                 static_cast<size_t>(hostBytes));
 
-  if (isVulkan(source)) {
-    sd::LongType deviceOffset = 0;
-    auto* stream = copyStream(isVulkan(target) ? target.deviceIndex
-                                               : source.deviceIndex);
-    const int direction = isVulkan(target) ? 3 : 2;
-    for (size_t i = 0; i < srcRun.tokens.size(); ++i) {
-      void* targetPointer =
-          isVulkan(target)
-              ? dstRun.tokens[i]
-              : static_cast<void*>(targetHost + deviceOffset);
+  if (isVulkan(source) && isVulkan(target)) {
+    auto* stream = copyStream(target.deviceIndex);
+    size_t srcIdx = 0;
+    size_t dstIdx = 0;
+    sd::LongType srcOff = 0;
+    sd::LongType dstOff = 0;
+    while (srcIdx < srcRun.tokens.size() && dstIdx < dstRun.tokens.size()) {
+      const sd::LongType srcRem = srcRun.sizes[srcIdx] - srcOff;
+      const sd::LongType dstRem = dstRun.sizes[dstIdx] - dstOff;
+      const sd::LongType chunk = std::min(srcRem, dstRem);
       if (!stream->enqueueCopy(
-              targetPointer, srcRun.tokens[i],
-              static_cast<VkDeviceSize>(srcRun.sizes[i]), direction))
+              dstRun.tokens[dstIdx], srcRun.tokens[srcIdx],
+              static_cast<VkDeviceSize>(chunk), 3,
+              static_cast<VkDeviceSize>(dstOff),
+              static_cast<VkDeviceSize>(srcOff)))
+        THROW_EXCEPTION("Vulkan MultiBackendWorkspace copy submission failed");
+      srcOff = checkedAdd(srcOff, chunk,
+                          "MultiBackendWorkspace mirror offset overflow");
+      dstOff = checkedAdd(dstOff, chunk,
+                          "MultiBackendWorkspace mirror offset overflow");
+      if (srcOff == srcRun.sizes[srcIdx]) {
+        ++srcIdx;
+        srcOff = 0;
+      }
+      if (dstOff == dstRun.sizes[dstIdx]) {
+        ++dstIdx;
+        dstOff = 0;
+      }
+    }
+  } else if (isVulkan(source)) {
+    sd::LongType deviceOffset = 0;
+    auto* stream = copyStream(source.deviceIndex);
+    for (size_t i = 0; i < srcRun.tokens.size(); ++i) {
+      if (!stream->enqueueCopy(
+              static_cast<void*>(targetHost + deviceOffset), srcRun.tokens[i],
+              static_cast<VkDeviceSize>(srcRun.sizes[i]), 2))
         THROW_EXCEPTION("Vulkan MultiBackendWorkspace copy submission failed");
       deviceOffset =
           checkedAdd(deviceOffset, srcRun.sizes[i],
                      "MultiBackendWorkspace mirror offset overflow");
     }
-    if (!isVulkan(target) && !stream->synchronize())
+    if (!stream->synchronize())
       THROW_EXCEPTION("Vulkan MultiBackendWorkspace host readback failed");
   } else if (hostBytes > 0) {
     sd::LongType hostOffset = 0;
@@ -737,19 +772,26 @@ void MultiBackendWorkspace::ensureValidOn(
   DeviceDescriptor source;
   bool found = false;
   bool sourceReachable = false;
+  bool sourceDirect = false;
   sd::LongType highestVersion = std::numeric_limits<sd::LongType>::min();
   for (const auto& entry : _deviceAllocations) {
     if (entry.first == device || entry.second.workspace == nullptr ||
         entry.second.coherenceState == CoherenceState::INVALID)
       continue;
-    // The newest copy wins; between copies of the same version, one that can reach the
-    // device does. transferToLocked refuses a newest copy that cannot.
+    // The newest copy wins; between copies of the same version, prefer one that is
+    // reachable, and among reachable copies prefer a direct path (CPU or direct peer)
+    // over host-staged cross-GPU transfer.
     const bool reachable = !vulkanCopyRefused(entry.first, device, nullptr);
-    if (!found || entry.second.version > highestVersion ||
-        (entry.second.version == highestVersion && reachable && !sourceReachable)) {
+    const bool direct = reachable && vulkanCopyIsDirect(entry.first, device);
+    const bool betterAtSameVersion =
+        entry.second.version == highestVersion &&
+        ((reachable && !sourceReachable) ||
+         (reachable == sourceReachable && direct && !sourceDirect));
+    if (!found || entry.second.version > highestVersion || betterAtSameVersion) {
       source = entry.first;
       highestVersion = entry.second.version;
       sourceReachable = reachable;
+      sourceDirect = direct;
       found = true;
     }
   }

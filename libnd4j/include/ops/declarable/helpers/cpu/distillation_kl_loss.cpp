@@ -33,11 +33,104 @@
 #include <string>
 #include <vector>
 #include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <system/Environment.h>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool distKlDenseC_(NDArray* arr) {
+  return arr != nullptr && shape::strideDescendingCAscendingF(arr->shapeInfo()) &&
+         (arr->rankOf() <= 1 || arr->ordering() == 'c');
+}
+
+template <typename AccT>
+inline void distKlWriteElem_(NDArray* arr, bool denseC, DataType dt, void* buf, sd::LongType idx, AccT val) {
+  if (denseC) {
+    if (dt == DataType::FLOAT32) {
+      static_cast<float*>(buf)[idx] = static_cast<float>(val);
+      return;
+    }
+    if (dt == DataType::DOUBLE) {
+      static_cast<double*>(buf)[idx] = static_cast<double>(val);
+      return;
+    }
+    if (dt == DataType::HALF) {
+      static_cast<float16*>(buf)[idx] = static_cast<float16>(val);
+      return;
+    }
+    if (dt == DataType::BFLOAT16) {
+      static_cast<bfloat16*>(buf)[idx] = static_cast<bfloat16>(val);
+      return;
+    }
+  }
+  arr->p(idx, val);
+}
+
+inline sd::LongType distKlReadLabel_(NDArray* labels, bool denseC, DataType dt, const void* buf, sd::LongType b) {
+  if (denseC) {
+    if (dt == DataType::INT64) return static_cast<const sd::LongType*>(buf)[b];
+    if (dt == DataType::INT32) return static_cast<sd::LongType>(static_cast<const int*>(buf)[b]);
+  }
+  return labels->e<sd::LongType>(b);
+}
+
+template <typename Fn>
+void distKlRunRows_(sd::LongType batch, sd::LongType classes, Fn&& fn) {
+  if (batch <= 0) return;
+  const sd::LongType totalElems = batch * classes;
+  if (batch <= 1 || totalElems <= 1024) {
+    fn(0, batch);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 32768) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {batch, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalElems / 1024)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, batch, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {batch, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalElems / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, batch, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(func, 0, batch, 1, std::min<sd::LongType>(batch, physMax));
+}
+
+}  // namespace
 
 // Every step is kernelspec/DistillationKlTemplates.h's, in the DOUBLE_OR_FLOAT32 accumulator over the
 // student and teacher storage (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator the CUDA helper
@@ -144,13 +237,29 @@ static void distillationKLLossImpl(NDArray* studentLogits, NDArray* teacherLogit
     // never depend on how the rows are chunked across threads.
     std::vector<AccT> rowKl(static_cast<size_t>(batch), static_cast<AccT>(0));
     std::vector<AccT> rowCe(static_cast<size_t>(batch), static_cast<AccT>(0));
-    auto rowChunks = PRAGMA_THREADS_FOR {
-    std::vector<AccT> sLogits(classes), tLogits(classes);
-    for (auto b = start; b < stop; b++) {
+    const bool sDense = distKlDenseC_(studentLogits);
+    const bool tDense = distKlDenseC_(teacherLogits);
+    const X* sBuf = sDense ? studentLogits->bufferAsT<X>() : nullptr;
+    const Y* tBuf = tDense ? teacherLogits->bufferAsT<Y>() : nullptr;
+    const bool hDense = ce && distKlDenseC_(hardLabels);
+    const DataType hType = ce ? hardLabels->dataType() : DataType::INT64;
+    const void* hBuf = hDense ? hardLabels->buffer() : nullptr;
+
+    distKlRunRows_(batch, classes, [&](sd::LongType start, sd::LongType stop) {
+      std::vector<AccT> sLogits(classes), tLogits(classes);
+      for (sd::LongType b = start; b < stop; b++) {
         const sd::LongType offset = b * classes;
-        for (sd::LongType c = 0; c < classes; c++) {
-            sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
-            tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
+        if (sDense) {
+          const X* sRow = sBuf + offset;
+          for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(sRow[c]);
+        } else {
+          for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
+        }
+        if (tDense) {
+          const Y* tRow = tBuf + offset;
+          for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(tRow[c]);
+        } else {
+          for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
         }
 
         const RowDistribution<AccT> student =
@@ -158,21 +267,20 @@ static void distillationKLLossImpl(NDArray* studentLogits, NDArray* teacherLogit
         const RowDistribution<AccT> teacher =
             distributionOf(lane, tLogits.data(), classes, temperature, blocks.classes);
         rowKl[b] = blockSum<AccT>(classes, blocks.classes, [&](sd::LongType c) {
-            return kernelspec::distillationKlTerm(lane, probabilityOf(lane, tLogits[c], teacher, temperature),
-                                                  logProbabilityOf(lane, tLogits[c], teacher, temperature),
-                                                  logProbabilityOf(lane, sLogits[c], student, temperature));
+          return kernelspec::distillationKlTerm(lane, probabilityOf(lane, tLogits[c], teacher, temperature),
+                                                logProbabilityOf(lane, tLogits[c], teacher, temperature),
+                                                logProbabilityOf(lane, sLogits[c], student, temperature));
         });
 
         if (ce) {
-            const RowDistribution<AccT> hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
-            const sd::LongType label = hardLabels->e<sd::LongType>(b);
-            const bool valid = label >= 0 && label < classes;
-            rowCe[b] = kernelspec::distillationCrossEntropyTerm(
-                lane, valid, valid ? logProbabilityOf(lane, sLogits[label], hard, unit) : static_cast<AccT>(0));
+          const RowDistribution<AccT> hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
+          const sd::LongType label = distKlReadLabel_(hardLabels, hDense, hType, hBuf, b);
+          const bool valid = label >= 0 && label < classes;
+          rowCe[b] = kernelspec::distillationCrossEntropyTerm(
+              lane, valid, valid ? logProbabilityOf(lane, sLogits[label], hard, unit) : static_cast<AccT>(0));
         }
-    }
-    };
-    samediff::Threads::parallel_tad(rowChunks, 0, batch);
+      }
+    });
 
     // The rows fold: kdLossKernel's one block -- thread t accumulates rows t, t + lanes, ... and the warp trees merge
     // them (distillationLossBlock), for the KL terms and the cross-entropy terms alike.
@@ -194,54 +302,78 @@ static void distillationKLLossBpImpl(NDArray* studentLogits, NDArray* teacherLog
     const double rows = static_cast<double>(batch);
     const DistillationBlocks blocks = distillationBlocksOf(batch, classes);
 
-    auto gradientRows = PRAGMA_THREADS_FOR {
-    for (auto b = start; b < stop; b++) {
-        std::vector<AccT> sLogits(classes), tLogits(classes);
+    const bool sDense = distKlDenseC_(studentLogits);
+    const bool tDense = distKlDenseC_(teacherLogits);
+    const X* sBuf = sDense ? studentLogits->bufferAsT<X>() : nullptr;
+    const Y* tBuf = tDense ? teacherLogits->bufferAsT<Y>() : nullptr;
+    const bool hDense = ce && distKlDenseC_(hardLabels);
+    const DataType hType = ce ? hardLabels->dataType() : DataType::INT64;
+    const void* hBuf = hDense ? hardLabels->buffer() : nullptr;
+
+    const bool dsDense = distKlDenseC_(dLdStudent);
+    const bool dtDense = distKlDenseC_(dLdTeacher);
+    const DataType dsType = dLdStudent->dataType();
+    const DataType dtType = dLdTeacher->dataType();
+    void* dsBuf = dsDense ? dLdStudent->buffer() : nullptr;
+    void* dtBuf = dtDense ? dLdTeacher->buffer() : nullptr;
+
+    distKlRunRows_(batch, classes, [&](sd::LongType start, sd::LongType stop) {
+      std::vector<AccT> sLogits(classes), tLogits(classes);
+      std::vector<AccT> sLogSm(classes), tLogSm(classes), sSm(classes), tSm(classes);
+      for (sd::LongType b = start; b < stop; b++) {
         const sd::LongType offset = b * classes;
-        for (sd::LongType c = 0; c < classes; c++) {
-            sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
-            tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
+        if (sDense) {
+          const X* sRow = sBuf + offset;
+          for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(sRow[c]);
+        } else {
+          for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
+        }
+        if (tDense) {
+          const Y* tRow = tBuf + offset;
+          for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(tRow[c]);
+        } else {
+          for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
         }
 
         const RowDistribution<AccT> student =
             distributionOf(lane, sLogits.data(), classes, temperature, blocks.classes);
         const RowDistribution<AccT> teacher =
             distributionOf(lane, tLogits.data(), classes, temperature, blocks.classes);
-        std::vector<AccT> sLogSm(classes), tLogSm(classes), sSm(classes), tSm(classes);
         for (sd::LongType c = 0; c < classes; c++) {
-            sLogSm[c] = logProbabilityOf(lane, sLogits[c], student, temperature);
-            tLogSm[c] = logProbabilityOf(lane, tLogits[c], teacher, temperature);
-            sSm[c] = probabilityOf(lane, sLogits[c], student, temperature);
-            tSm[c] = probabilityOf(lane, tLogits[c], teacher, temperature);
+          sLogSm[c] = logProbabilityOf(lane, sLogits[c], student, temperature);
+          tLogSm[c] = logProbabilityOf(lane, tLogits[c], teacher, temperature);
+          sSm[c] = probabilityOf(lane, sLogits[c], student, temperature);
+          tSm[c] = probabilityOf(lane, tLogits[c], teacher, temperature);
         }
         // The row's KL (kdRowStatsKernel's rowStats[kDistillationRowKl], the gradient's teacher term) folds the
         // classes through the declared per-row tree.
         const AccT rowKl = blockSum<AccT>(classes, blocks.classes, [&](sd::LongType c) {
-            return kernelspec::distillationKlTerm(lane, tSm[c], tLogSm[c], sLogSm[c]);
+          return kernelspec::distillationKlTerm(lane, tSm[c], tLogSm[c], sLogSm[c]);
         });
 
         sd::LongType hardLabel = -1;
         RowDistribution<AccT> hard{static_cast<AccT>(0), static_cast<AccT>(0)};
         if (ce) {
-            hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
-            hardLabel = hardLabels->e<sd::LongType>(b);
+          hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
+          hardLabel = distKlReadLabel_(hardLabels, hDense, hType, hBuf, b);
         }
         const bool valid = ce && hardLabel >= 0 && hardLabel < classes;
 
         for (sd::LongType c = 0; c < classes; c++) {
-            const AccT ps = sSm[c];
-            const AccT pt = tSm[c];
-            const AccT hardProbability = valid ? probabilityOf(lane, sLogits[c], hard, unit) : static_cast<AccT>(0);
-            const AccT ceGrad =
-                kernelspec::distillationCrossEntropyGradient(lane, valid, hardProbability, c == hardLabel, alpha);
-            dLdStudent->p(offset + c,
-                          kernelspec::distillationStudentGradient(lane, ps, pt, ceGrad, alpha, temperatureArg, rows));
-            dLdTeacher->p(offset + c, kernelspec::distillationTeacherGradient(lane, pt, tLogSm[c], sLogSm[c], rowKl,
-                                                                              alpha, temperatureArg, rows));
+          const AccT ps = sSm[c];
+          const AccT pt = tSm[c];
+          const AccT hardProbability = valid ? probabilityOf(lane, sLogits[c], hard, unit) : static_cast<AccT>(0);
+          const AccT ceGrad =
+              kernelspec::distillationCrossEntropyGradient(lane, valid, hardProbability, c == hardLabel, alpha);
+          const AccT sGrad =
+              kernelspec::distillationStudentGradient(lane, ps, pt, ceGrad, alpha, temperatureArg, rows);
+          const AccT tGrad = kernelspec::distillationTeacherGradient(lane, pt, tLogSm[c], sLogSm[c], rowKl, alpha,
+                                                                     temperatureArg, rows);
+          distKlWriteElem_(dLdStudent, dsDense, dsType, dsBuf, offset + c, sGrad);
+          distKlWriteElem_(dLdTeacher, dtDense, dtType, dtBuf, offset + c, tGrad);
         }
-    }
-    };
-    samediff::Threads::parallel_tad(gradientRows, 0, batch);
+      }
+    });
 }
 
 void distillationKLLoss(NDArray* studentLogits, NDArray* teacherLogits,

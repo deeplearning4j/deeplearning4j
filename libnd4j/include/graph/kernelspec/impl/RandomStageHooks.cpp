@@ -563,6 +563,13 @@ ExprGraph counterWordsGraph() {
   return g;
 }
 
+ExprGraph ownPositionWordsGraph() {
+  ExprGraph g;
+  g.setRoot(g.positionWord(0));
+  g.addOutput(g.positionWord(1));
+  return g;
+}
+
 }  // namespace
 
 RandomBindingWords randomBindingWords(const RowDispatch& dispatch) {
@@ -668,6 +675,7 @@ LaneTypes randomFamilyRegionTypes(const RowDispatch& dispatch, const KernelStage
 
 const ExprGraph& randomFamilyGraph(RandomFamilyGraph graph) {
   static const ExprGraph counterWords = counterWordsGraph();
+  static const ExprGraph ownPositionWords = ownPositionWordsGraph();
   static const ExprGraph add = exprGraphOf([](ExprGraph& g) { return g.input(0) + g.input(1); });
   static const ExprGraph subtract = exprGraphOf([](ExprGraph& g) { return g.input(0) - g.input(1); });
   static const ExprGraph multiply = exprGraphOf([](ExprGraph& g) { return g.input(0) * g.input(1); });
@@ -687,6 +695,7 @@ const ExprGraph& randomFamilyGraph(RandomFamilyGraph graph) {
   static const ExprGraph equal = exprGraphOf([](ExprGraph& g) { return eq(g.input(0), g.input(1)); });
   switch (graph) {
     case RandomFamilyGraph::COUNTER_WORDS: return counterWords;
+    case RandomFamilyGraph::OWN_POSITION_WORDS: return ownPositionWords;
     case RandomFamilyGraph::ADD: return add;
     case RandomFamilyGraph::SUBTRACT: return subtract;
     case RandomFamilyGraph::MULTIPLY: return multiply;

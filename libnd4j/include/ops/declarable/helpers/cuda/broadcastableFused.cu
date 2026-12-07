@@ -120,6 +120,45 @@ SD_KERNEL static void multiply1DLastKernel(const void* vx, const void* vy, void*
   }
 }
 
+template <typename T>
+SD_KERNEL static void addRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType totalLen = numRows * lastDim;
+  for (sd::LongType i = tid; i < totalLen; i += step) {
+    z[i] = x[i] + y[i / lastDim];
+  }
+}
+
+template <typename T>
+SD_KERNEL static void multiplyRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType totalLen = numRows * lastDim;
+  for (sd::LongType i = tid; i < totalLen; i += step) {
+    z[i] = x[i] * y[i / lastDim];
+  }
+}
+
+template <typename T>
+SD_KERNEL static void divideRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType totalLen = numRows * lastDim;
+  for (sd::LongType i = tid; i < totalLen; i += step) {
+    z[i] = sd::math::sd_quotient<T>(x[i], y[i / lastDim]);
+  }
+}
+
 //////////////////////////////////////////////////////////////////////////
 // Template launcher functions. Launch dimensions come from the "broadcastable_fused"
 // LaunchDims entry: x = blocks, y = threads, z = shared memory.
@@ -158,6 +197,24 @@ template <typename T>
 static void multiply1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
   const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
   multiply1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
+}
+
+template <typename T>
+static void addRowBroadcastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  addRowBroadcastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
+}
+
+template <typename T>
+static void multiplyRowBroadcastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  multiplyRowBroadcastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
+}
+
+template <typename T>
+static void divideRowBroadcastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  divideRowBroadcastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -248,6 +305,45 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   NDArray::registerSpecialUse({&z}, {&x, &y});
 
   sd::DebugHelper::checkErrorCode(stream, "fusedMultiply1DLast failed");
+}
+
+void fusedAddRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  if (numRows == 0) return;
+  auto stream = x.getContext()->getCudaStream();
+  NDArray::prepareSpecialUse({&z}, {&x, &y});
+  BUILD_SINGLE_SELECTOR(x.dataType(), addRowBroadcastLauncher,
+    (x.specialBuffer(), y.specialBuffer(), z.specialBuffer(), numRows, lastDim, stream), SD_COMMON_TYPES);
+  NDArray::registerSpecialUse({&z}, {&x, &y});
+  sd::DebugHelper::checkErrorCode(stream, "fusedAddRowBroadcast failed");
+}
+
+void fusedMultiplyRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  if (numRows == 0) return;
+  auto stream = x.getContext()->getCudaStream();
+  NDArray::prepareSpecialUse({&z}, {&x, &y});
+  BUILD_SINGLE_SELECTOR(x.dataType(), multiplyRowBroadcastLauncher,
+    (x.specialBuffer(), y.specialBuffer(), z.specialBuffer(), numRows, lastDim, stream), SD_COMMON_TYPES);
+  NDArray::registerSpecialUse({&z}, {&x, &y});
+  sd::DebugHelper::checkErrorCode(stream, "fusedMultiplyRowBroadcast failed");
+}
+
+void fusedDivideRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  if (numRows == 0) return;
+  auto stream = x.getContext()->getCudaStream();
+  NDArray::prepareSpecialUse({&z}, {&x, &y});
+  BUILD_SINGLE_SELECTOR(x.dataType(), divideRowBroadcastLauncher,
+    (x.specialBuffer(), y.specialBuffer(), z.specialBuffer(), numRows, lastDim, stream), SD_COMMON_TYPES);
+  NDArray::registerSpecialUse({&z}, {&x, &y});
+  sd::DebugHelper::checkErrorCode(stream, "fusedDivideRowBroadcast failed");
 }
 
 }  // namespace helpers

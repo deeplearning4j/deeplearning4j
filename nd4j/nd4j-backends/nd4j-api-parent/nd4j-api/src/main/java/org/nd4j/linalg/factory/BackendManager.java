@@ -117,10 +117,11 @@ public class BackendManager {
         this.memoryManager = DeviceMemoryManager.getInstance();
         this.routingConfig = DeviceRoutingConfiguration.current();
 
-        // Default priority: CUDA > ROCm > Metal > CPU
+        // Default priority: CUDA > ROCm > Vulkan > Metal > TPU > CPU
         this.devicePriority = Arrays.asList(
                 DeviceType.CUDA_GPU,
                 DeviceType.ROCM_GPU,
+                DeviceType.VULKAN_GPU,
                 DeviceType.METAL_GPU,
                 DeviceType.TPU,
                 DeviceType.CPU
@@ -249,17 +250,18 @@ public class BackendManager {
 
             // Install DeviceAwareOpExecutioner for cross-device routing.
             // Multi-GPU: ops must execute on the device where data lives.
-            // GPU+CPU: ops can spill to CPU when GPU is full.
-            if (numDevices > 1) {
-                // Multi-GPU: always install for cross-device op routing
+            // GPU+CPU (including multi-GPU + CPU): ops can spill to CPU as a 3rd/secondary device when GPUs are full.
+            boolean cpuSpilloverRegistered = false;
+            if (CpuBackendLoader.isCpuBackendAvailable()) {
+                cpuSpilloverRegistered = DeviceAwareOpExecutioner.installWithMultiBackend();
+            }
+            if (!cpuSpilloverRegistered && numDevices > 1) {
                 DeviceAwareOpExecutioner.install();
-                log.info("DeviceAwareOpExecutioner installed for multi-GPU routing ({} devices)", numDevices);
-            } else if (CpuBackendLoader.isCpuBackendAvailable()) {
-                // Single GPU + CPU backend: install with multi-backend support
-                boolean success = DeviceAwareOpExecutioner.installWithMultiBackend();
-                if (success) {
-                    log.info("DeviceAwareOpExecutioner installed with CPU fallback support");
-                }
+            }
+            if (cpuSpilloverRegistered) {
+                log.info("DeviceAwareOpExecutioner installed for {} GPU(s) with CPU spillover support", numDevices);
+            } else if (numDevices > 1) {
+                log.info("DeviceAwareOpExecutioner installed for multi-GPU routing ({} devices, no CPU backend on classpath)", numDevices);
             }
 
         } catch (Exception e) {
@@ -394,8 +396,10 @@ public class BackendManager {
         // Log multi-backend execution status
         if (DeviceAwareOpExecutioner.isInstalled()) {
             DeviceAwareOpExecutioner exec = DeviceAwareOpExecutioner.getInstance();
+            boolean cpuAvailable = (exec != null && exec.hasBackendFor(DeviceType.CPU))
+                    || CpuBackendLoader.isCpuExecutionerLoaded();
             log.info("Multi-backend execution: ENABLED");
-            log.info("  CPU fallback: {}", CpuBackendLoader.isCpuExecutionerLoaded() ? "Available" : "Not loaded");
+            log.info("  CPU fallback: {}", cpuAvailable ? "Available" : "Not loaded");
             if (exec != null) {
                 log.debug(exec.getBackendInfo());
             }

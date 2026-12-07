@@ -40,6 +40,63 @@
 
 namespace sd {
 
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+#endif
+
+namespace {
+
+template <typename Fn>
+static void concatRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 1 || totalBytes <= 65536) {
+    if (workItems > 0) fn(0, workItems);
+    return;
+  }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  const sd::LongType envMax = std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::env_maxMasterThreads()));
+  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = tid * base + (tid < rem ? tid : rem);
+    const sd::LongType en = st + base + (tid < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int workers = static_cast<int>(
+        std::min<sd::LongType>({workItems, physMax, 8, std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int workers = static_cast<int>(
+        std::min<sd::LongType>({workItems, physMax, std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+#else
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(func, 0, workItems, 1);
+#endif
+}
+
+}  // namespace
+
 /**
  * @brief Checks if the shape of NDArray contains 1 before(order c) or after(order f) the specified axis
  *
@@ -172,8 +229,8 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
       zPtrList[i] = z;
       z += inArrs[i]->lengthOf();
     }
-    auto func = [&inArrs, &zPtrList](sd::LongType thread_id, sd::LongType start, sd::LongType stop,
-                                     sd::LongType increment) -> void {
+    const size_t totalBytes = static_cast<size_t>(output.lengthOf()) * sizeof(T);
+    concatRunSpinOrParallel_(numOfInArrs, totalBytes, [&](sd::LongType start, sd::LongType stop) {
       for (sd::LongType i = start; i < stop; ++i) {
         const auto memAmountToCopy = inArrs[i]->lengthOf();
         const auto inputPtr = inArrs[i]->bufferAsT<T>();
@@ -182,9 +239,7 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
         // Use memcpy for contiguous data - much faster than element-by-element
         std::memcpy(zPtr, inputPtr, memAmountToCopy * sizeof(T));
       }
-    };
-
-    samediff::Threads::parallel_tad(func, 0, numOfInArrs, 1);
+    });
     return;
   }
 
@@ -214,10 +269,10 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
                       static_cast<int>(inArrs[i]->lengthOf()) / static_cast<int>(times)};
     }
 
-    auto func = [&inputArgs, z, totalCopySize, numOfInArrs](uint64_t thread_id, int64_t start, int64_t stop,
-                                               int64_t increment) -> void {
+    const size_t totalBytes = static_cast<size_t>(output.lengthOf()) * sizeof(T);
+    concatRunSpinOrParallel_(times, totalBytes, [&](sd::LongType start, sd::LongType stop) {
       auto outPtr = &(z[start * totalCopySize]);
-      for (int i = start; i < stop; i++) {
+      for (sd::LongType i = start; i < stop; i++) {
         for (sd::LongType j = 0; j < numOfInArrs; j++) {
           auto inputCopySize = inputArgs[j].size;
           const T *inputBasePtr = inputArgs[j].ptr;
@@ -227,8 +282,7 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
           outPtr += inputCopySize;
         }
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, times, 1);
+    });
     return;
   }
 
@@ -254,10 +308,10 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
                       static_cast<int>(inArrs[i]->lengthOf()) / static_cast<int>(times)};
     }
 
-    auto func = [&inputArgs, z, totalCopySize, numOfInArrs](uint64_t thread_id, int64_t start, int64_t stop,
-                                               int64_t increment) -> void {
+    const size_t totalBytes = static_cast<size_t>(output.lengthOf()) * sizeof(T);
+    concatRunSpinOrParallel_(times, totalBytes, [&](sd::LongType start, sd::LongType stop) {
       auto outPtr = &(z[start * totalCopySize]);
-      for (int i = start; i < stop; i++) {
+      for (sd::LongType i = start; i < stop; i++) {
         for (sd::LongType j = 0; j < numOfInArrs; j++) {
           auto inputCopySize = inputArgs[j].size;
           const T *inputBasePtr = inputArgs[j].ptr;
@@ -266,8 +320,7 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
           outPtr += inputCopySize;
         }
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, times, 1);
+    });
     return;
   }
 
@@ -307,10 +360,11 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
   }
 
   // general case
-  auto func = PRAGMA_THREADS_FOR {
+  const sd::LongType outLen = output.lengthOf();
+  concatRunSpinOrParallel_(outLen, static_cast<size_t>(outLen) * sizeof(T), [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK], temp;
 
-    for (sd::LongType i = start; i < stop; i += increment) {
+    for (sd::LongType i = start; i < stop; ++i) {
       INDEX2COORDS(i, zRank, zShape, coords);
 
       sd::LongType zOffset;
@@ -332,9 +386,7 @@ void SpecialMethods<T>::concatCpuGeneric(const std::vector<NDArray *> &inArrs, N
 
       coords[axis] = temp;
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, output.lengthOf());
+  });
 }
 /**
  * Concatenate multi array of the same shape together

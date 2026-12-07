@@ -9,10 +9,18 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+#include <algorithm>
 #include <cmath>
 #include <type_traits>
 
 namespace sd {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+#endif
 namespace ops {
 namespace helpers {
 namespace softmaxnumerics {
@@ -123,11 +131,49 @@ SD_INLINE void rows(NDArray* input, NDArray* output, int axis, bool logarithmic)
   const LongType outputStride = output->strideAt(axis);
   const T* x = input->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
-  auto body = PRAGMA_THREADS_FOR {
-    for (LongType i = start; i < stop; i += increment)
+  const LongType totalElems = count * length;
+  if (count <= 1 || totalElems <= 2048) {
+    for (LongType i = 0; i < count; ++i)
       boundedRow(x + inputOffsets[i], inputStride, z + outputOffsets[i], outputStride, length, logarithmic);
-  };
-  samediff::Threads::parallel_tad(body, 0, count);
+  } else {
+    auto runRange = [&](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i)
+        boundedRow(x + inputOffsets[i], inputStride, z + outputOffsets[i], outputStride, length, logarithmic);
+    };
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+    struct SoftmaxSpinCtx {
+      decltype(&runRange) fn;
+      LongType count;
+      int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const SoftmaxSpinCtx*>(raw);
+      const LongType base = c->count / c->workers;
+      const LongType rem = c->count % c->workers;
+      const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+      const LongType en = st + base + (taskId < rem ? 1 : 0);
+      if (st < en) (*c->fn)(st, en);
+    };
+    const LongType envMax =
+        std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    const LongType cap = (totalElems <= 65536) ? std::min<LongType>(8, physMax) : physMax;
+    const int workers = static_cast<int>(std::min<LongType>({count, cap, std::max<LongType>(2, totalElems / 2048)}));
+    bool ranSpin = false;
+    if (workers > 1) {
+      SoftmaxSpinCtx ctx{&runRange, count, workers};
+      ranSpin = (totalElems <= 65536) ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                                      : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+    }
+    if (!ranSpin) {
+      auto body = PRAGMA_THREADS_FOR { runRange(start, stop); };
+      samediff::Threads::parallel_tad(body, 0, count, 1, std::min<LongType>(count, physMax));
+    }
+#else
+    auto body = PRAGMA_THREADS_FOR { runRange(start, stop); };
+    samediff::Threads::parallel_tad(body, 0, count);
+#endif
+  }
   NDArray::registerPrimaryUse({output}, {input});
 }
 

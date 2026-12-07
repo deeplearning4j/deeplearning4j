@@ -161,7 +161,11 @@ public class ImageResizeGradientOpValidationTest extends BaseNd4jTestWithBackend
         INDArray referenceInput = Nd4j.arange(60).castTo(DataType.DOUBLE).subi(17).reshape(inputShape);
         INDArray input = referenceInput.castTo(dtype);
         DynamicCustomOp op = factory.apply(input);
-        DataType expectedType = dtype.isFPType() ? dtype : DataType.FLOAT;
+        // ADR-0203: nearest-neighbor in image_resize / resize_nearest_neighbor is a structural copy
+        // that preserves integer input dtypes (image_resize.cpp, resize_neighbor.cpp, ImageResize.java,
+        // ResizeNearestNeighbor.java); resize_images always promotes integer inputs to FLOAT.
+        boolean preservesIntType = "image_resize_ResizeNearest".equals(name) || "resize_nearest_neighbor".equals(name);
+        DataType expectedType = (dtype.isFPType() || preservesIntType) ? dtype : DataType.FLOAT;
         assertEquals(expectedType, op.calculateOutputDataTypes(Arrays.asList(dtype, DataType.INT32)).get(0), name);
         INDArray actual = Nd4j.exec(op)[0];
         assertEquals(expectedType, actual.dataType(), name);

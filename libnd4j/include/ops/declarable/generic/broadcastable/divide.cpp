@@ -52,15 +52,23 @@ BROADCASTABLE_OP_IMPL(divide, 0, 0) {
 
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
+    const bool xContiguous = shape::isDenseRowMajor(x->shapeInfo());
+    const bool yContiguous = shape::isDenseRowMajor(y->shapeInfo());
+    const bool zContiguous = shape::isDenseRowMajor(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedDivideContiguous(*x, *y, *z);
       cleanupCasts();
       return Status::OK;
     }
+#if !defined(SD_CUDA)
+    if (zContiguous && x->rankOf() >= 2 && x->sizeAt(-1) >= 8 &&
+        x->strideAt(-1) == 1 && y->strideAt(-1) == 1 && x->isSameShape(z)) {
+      helpers::fusedDivideContiguous(*x, *y, *z);
+      cleanupCasts();
+      return Status::OK;
+    }
+#endif
 
     x->applyPairwiseTransform(pairwise::Divide, y, z, nullptr);
     cleanupCasts();
@@ -94,6 +102,25 @@ BROADCASTABLE_OP_IMPL(divide, 0, 0) {
       } else {
         x->applyBroadcast(broadcast::Divide, &dims, y, z);
       }
+      cleanupCasts();
+      return Status::OK;
+    }
+  }
+
+  if (xRank == yRank && xRank >= 2 && y->sizeAt(-1) == 1 && x->isSameShape(z) &&
+      shape::isDenseRowMajor(z->shapeInfo()) &&
+#if defined(SD_CUDA)
+      shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
+#else
+      (x->strideAt(-1) == 1 || x->sizeAt(-1) == 1)
+#endif
+  ) {
+    bool leadingMatch = true;
+    for (int i = 0; i < xRank - 1; ++i) {
+      if (x->sizeAt(i) != y->sizeAt(i)) { leadingMatch = false; break; }
+    }
+    if (leadingMatch) {
+      helpers::fusedDivideRowBroadcast(*x, *y, *z);
       cleanupCasts();
       return Status::OK;
     }

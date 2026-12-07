@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import lombok.val;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataBuffer;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
@@ -143,29 +144,38 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
                 return get(deviceId);
             }
 
-            // Use the backend affinity primitive for the whole cross-device transfer.
-            // It owns source synchronization, target allocation, device switching, and
-            // copy actuality. Reimplementing those steps here can publish a zero-filled
-            // target when the delayed source and current thread belong to different GPUs.
+            // If native migration (e.g. DSP STATE_HOME) already moved delayedArray onto deviceId,
+            // reuse that exact live array instead of forking a duplicate replica on the same device.
+            Integer delayedDevice = (!delayedArray.isEmpty() && delayedArray.data() != null)
+                    ? Nd4j.getAffinityManager().getDeviceForArray(delayedArray) : null;
             INDArray newArray;
-            try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-                newArray = Nd4j.getAffinityManager().replicateToDevice(deviceId, delayedArray);
+            if (delayedDevice != null && delayedDevice == deviceId) {
+                newArray = delayedArray;
+            } else {
+                // Use the backend affinity primitive for the whole cross-device transfer.
+                // It owns source synchronization, target allocation, device switching, and
+                // copy actuality. Reimplementing those steps here can publish a zero-filled
+                // target when the delayed source and current thread belong to different GPUs.
+                try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                    newArray = Nd4j.getAffinityManager().replicateToDevice(deviceId, delayedArray);
+                }
+
+                // A replica must not become immutable until its contents are initialized.
+                // Marking the freshly allocated destination constant before memcpy causes
+                // CUDA constant replicas to retain their zero-filled allocation instead of
+                // the source values. The local strong reference protects the array while
+                // the copy completes; register it only after initialization, then publish it.
+                if (sourceWasConstant) {
+                    newArray = Nd4j.getDeallocatorService().registerPendingConstant(newArray);
+                }
+                applyConstantFlag(newArray);
+                if (sourceWasConstant) {
+                    Nd4j.getDeallocatorService().releasePendingConstant(newArray);
+                }
             }
 
-            // A replica must not become immutable until its contents are initialized.
-            // Marking the freshly allocated destination constant before memcpy causes
-            // CUDA constant replicas to retain their zero-filled allocation instead of
-            // the source values. The local strong reference protects the array while
-            // the copy completes; register it only after initialization, then publish it.
-            if (sourceWasConstant) {
-                newArray = Nd4j.getDeallocatorService().registerPendingConstant(newArray);
-            }
-            applyConstantFlag(newArray);
-            if (sourceWasConstant) {
-                Nd4j.getDeallocatorService().releasePendingConstant(newArray);
-            }
-
-            backingMap.put(deviceId, newArray);
+            INDArray previous = backingMap.put(deviceId, newArray);
+            releaseReplacedConstant(previous, newArray);
 
             // reset updates flag
             updatesMap.get(deviceId).set(deviceId);
@@ -216,6 +226,54 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
     }
 
     /**
+     * Return the current device's resident copy if already present, otherwise an existing
+     * resident copy without triggering lazy cross-device replication.
+     */
+    public synchronized INDArray peekCurrentOrAny() {
+        int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        INDArray current = backingMap.get(deviceId);
+        if (current != null) {
+            return current;
+        }
+        if (delayedArray != null) {
+            return delayedArray;
+        }
+        for (INDArray copy : backingMap.values()) {
+            if (copy != null) {
+                return copy;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Allow GC / DeallocatorService to reclaim an orphaned constant-flagged copy once no
+     * external caller or frozen plan references it, without prematurely closing a buffer
+     * that a caller (such as TensorParallelRunner.originalWeights) may still hold.
+     */
+    private void releaseReplacedConstant(INDArray replaced, INDArray replacement) {
+        if (replaced == null || replaced == replacement || replaced.wasClosed()) {
+            return;
+        }
+        if (replacement != null && replaced.data() == replacement.data()) {
+            return;
+        }
+        if (delayedArray == replaced) {
+            return;
+        }
+        for (INDArray live : backingMap.values()) {
+            if (live == replaced || (live != null && live.data() == replaced.data())) {
+                return;
+            }
+        }
+        DataBuffer data = replaced.data();
+        if (data != null && !data.wasClosed() && data.isConstant()) {
+            data.setConstant(false);
+            replaced.setCloseable(true);
+        }
+    }
+
+    /**
      * This method duplicates array, and stores it to all devices
      *
      * PLEASE NOTE: this method is NOT atomic, so you must be sure no other threads are using this instance during the update
@@ -225,7 +283,7 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
         if (array == null)
             return;
 
-        Preconditions.checkArgument(!array.isView() || array.elementWiseStride() != 1, "View can't be used in DeviceLocalNDArray");
+        Preconditions.checkArgument(!array.isView(), "View can't be used in DeviceLocalNDArray");
         // No stream drain: each replica copy below is the native multi-device buffer copy, ordered after the
         // source's writes on the caller's stream.
 
@@ -233,14 +291,52 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
         // the constant flag to all device-local copies
         sourceWasConstant = isSourceConstant(array);
 
+        // A CPU-spilled host-only array must stay CPU-resident rather than eagerly replicating
+        // onto GPU devices during broadcast.
+        boolean cpuResidentSource = !array.isEmpty() && array.data() != null
+                && array.data().isHybrid()
+                && array.data().asHybrid().getOwnerDevice() != null
+                && array.data().asHybrid().getOwnerDevice().getDeviceType() == DeviceType.CPU;
+        if (cpuResidentSource) {
+            int curDev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+            if (curDev < 0) curDev = 0;
+            if (curDev >= locksMap.size()) {
+                ensureCapacity(curDev);
+            }
+            INDArray detached;
+            try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                detached = sourceWasConstant
+                        ? Nd4j.getDeallocatorService().registerPendingConstant(array.detach())
+                        : array.detach();
+            }
+            propagateConstantFlag(array, detached);
+            if (sourceWasConstant) {
+                Nd4j.getDeallocatorService().releasePendingConstant(detached);
+            }
+            INDArray previous = backingMap.get(curDev);
+            set(curDev, detached);
+            updatesMap.get(curDev).set(curDev);
+            releaseReplacedConstant(previous, detached);
+            return;
+        }
+
         val numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
-        val deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        if (!array.isEmpty() && array.data() != null) {
+            Integer residentDevice = Nd4j.getAffinityManager().getDeviceForArray(array);
+            if (residentDevice != null && residentDevice >= 0 && residentDevice < numDevices) {
+                deviceId = residentDevice;
+            }
+        }
+        if (Math.max(deviceId, numDevices - 1) >= locksMap.size()) {
+            ensureCapacity(Math.max(deviceId, numDevices - 1));
+        }
 
         if (!delayedMode) {
             // in immediate mode we put data in
 
             for (int i = 0; i < numDevices; i++) {
-                // if current thread equal to this device - we just save it, without duplication
+                // if array already resides on this device - we just save it, without duplication
                 if (deviceId == i) {
                     INDArray detached;
                     try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
@@ -253,7 +349,9 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
                     if (sourceWasConstant) {
                         Nd4j.getDeallocatorService().releasePendingConstant(detached);
                     }
+                    INDArray previous = backingMap.get(i);
                     set(i, detached);
+                    releaseReplacedConstant(previous, detached);
                 } else {
                     INDArray replicated;
                     try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
@@ -267,12 +365,14 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
                     if (sourceWasConstant) {
                         Nd4j.getDeallocatorService().releasePendingConstant(replicated);
                     }
+                    INDArray previous = backingMap.get(i);
                     set(i, replicated);
+                    releaseReplacedConstant(previous, replicated);
                 }
 
             }
         } else {
-            // we're only updating this device
+            // we're only updating the array's resident device
             INDArray detachedForCurrentDevice;
             try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
                 detachedForCurrentDevice = sourceWasConstant ?
@@ -283,28 +383,30 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
             if (sourceWasConstant) {
                 Nd4j.getDeallocatorService().releasePendingConstant(detachedForCurrentDevice);
             }
+            INDArray previous = backingMap.get(deviceId);
             set(deviceId, detachedForCurrentDevice);
-           if(!array.isEmpty() && array.data() != null && numDevices > 1) {
-               // Bidirectional sync so HOST has current data for cross-device copies.
-               // ensureHostAccess does H→D then force D→H, handling both device-only
-               // data (compact copies) and host-only data (deserialized arrays).
-               DeviceMemoryManager.getInstance().ensureHostAccess(detachedForCurrentDevice);
-               delayedArray = detachedForCurrentDevice;
+            updatesMap.get(deviceId).set(deviceId);
+            releaseReplacedConstant(previous, detachedForCurrentDevice);
+            if (!array.isEmpty() && array.data() != null && numDevices > 1) {
+                // Lazy cross-device replication in get() delegates to AffinityManager.replicateToDevice(),
+                // which reads whichever side (device or host) is actual via native ticks. Avoid an eager
+                // host readback here so multi-GPU model loading does not duplicate weights into host RAM.
+                delayedArray = detachedForCurrentDevice;
 
-               for (int i = 0; i < numDevices; i++) {
-                   if (i != deviceId) {
-                       updatesMap.get(i).set(deviceId);
-                   }
-               }
-           } else if (array.isEmpty() && numDevices > 1) {
-               // Empty arrays have no data buffer — they are device-agnostic.
-               // Store the same empty array for all devices so get() never returns null.
-               for (int i = 0; i < numDevices; i++) {
-                   if (i != deviceId) {
-                       set(i, detachedForCurrentDevice);
-                   }
-               }
-           }
+                for (int i = 0; i < numDevices; i++) {
+                    if (i != deviceId) {
+                        updatesMap.get(i).set(deviceId);
+                    }
+                }
+            } else if (array.isEmpty() && numDevices > 1) {
+                // Empty arrays have no data buffer — they are device-agnostic.
+                // Store the same empty array for all devices so get() never returns null.
+                for (int i = 0; i < numDevices; i++) {
+                    if (i != deviceId) {
+                        set(i, detachedForCurrentDevice);
+                    }
+                }
+            }
         }
 
     }
@@ -316,7 +418,7 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
      * @param array
      */
     public synchronized void update(@NonNull INDArray array) {
-        Preconditions.checkArgument(!array.isView() || array.elementWiseStride() != 1, "View can't be used in DeviceLocalNDArray");
+        Preconditions.checkArgument(!array.isView(), "View can't be used in DeviceLocalNDArray");
 
         // Update the constant flag tracking
         if (isSourceConstant(array)) {
@@ -325,10 +427,14 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
 
         val numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
         val device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        if (Math.max(device, numDevices - 1) >= locksMap.size()) {
+            ensureCapacity(Math.max(device, numDevices - 1));
+        }
         val currentArray = backingMap.get(device);
         boolean wasDelayed = false;
 
-        if (Arrays.equals(currentArray.shapeInfoJava(), array.shapeInfoJava())) {
+        if (currentArray != null && !currentArray.wasClosed()
+                && Arrays.equals(currentArray.shapeInfoJava(), array.shapeInfoJava())) {
             // if arrays are the same - we'll just issue memcpy
             for (int k = 0; k < numDevices; k++) {
                 val lock = locksMap.get(k);
@@ -356,13 +462,15 @@ public class DeviceLocalNDArray extends DeviceLocal<INDArray> {
                         continue;
                     }
 
-                    Nd4j.getMemoryManager().memcpy(v.data(), array.data());
+                    if (v != array && v.data() != array.data()) {
+                        Nd4j.getMemoryManager().memcpy(v.data(), array.data());
+                    }
                 } finally {
                     lock.writeLock().unlock();
                 }
             }
         } else {
-            // if arrays are not the same - we'll issue broadcast call
+            // if arrays are not the same or current device has no resident copy yet - issue broadcast call
             broadcast(array);
         }
     }

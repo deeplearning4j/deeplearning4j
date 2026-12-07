@@ -62,8 +62,9 @@ public class TranscendentalUlpBoundsTest {
     private static final String[] LATTICE_TYPE_NAMES = {"HALF", "BFLOAT16", "FLOAT", "DOUBLE"};
 
     /** The transcendental class of the user ruling: the only ops a declared vendor bound may name. */
-    private static final String[] RULING_OPS = {"exp", "expm1", "log", "log1p", "sqrt", "tanh", "sin", "cos", "tan",
-            "asin", "acos", "atan", "atan2", "sinh", "cosh", "asinh", "acosh", "atanh", "erf", "erfc", "pow"};
+    private static final String[] RULING_OPS = {"exp", "expm1", "log", "log1p", "log10", "log2", "sqrt", "tanh", "sin",
+            "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "asinh", "acosh", "atanh", "erf", "erfc",
+            "pow"};
 
     /** Ops that are never transcendental: no evaluator may carry a declared bound for any of them. */
     private static final String[] NON_TRANSCENDENTAL_OPS = {"add", "sub", "mul", "div", "abs", "neg", "max", "min",

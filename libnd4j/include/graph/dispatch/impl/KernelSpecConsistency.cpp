@@ -31,6 +31,7 @@
 #include <graph/dispatch/CoverageExemptions.h>
 #include <graph/kernelspec/FoldFamilyOfRow.h>
 #include <graph/kernelspec/FoldUlpBounds.h>
+#include <graph/kernelspec/DenseRecurrenceContract.h>
 #include <graph/kernelspec/LossReductionContract.h>
 #include <graph/kernelspec/NormContract.h>
 #include <graph/dispatch/DerivedDelegationHelper.h>
@@ -3501,6 +3502,7 @@ void appendKernelSpecCatalogInventory(std::ostringstream& out, const std::string
       NormProgram norm;
       bool normRow = false;
       bool normAbsoluteMetric = false;
+      std::vector<ExprGraph> recurrenceGraphs;
       std::vector<const ExprGraph*> programs;
       if (row->hasBody) {
         programs.push_back(&row->body);
@@ -3518,8 +3520,40 @@ void appendKernelSpecCatalogInventory(std::ostringstream& out, const std::string
         FoldFamily family = FoldFamily::SUM;
         normAbsoluteMetric = foldFamilyOfRow(*row, &family) &&
                              (family == FoldFamily::LOG_SOFTMAX || family == FoldFamily::LOGSUMEXP);
+      } else if (row->denseRecurrenceExpansion != DenseRecurrenceExpansion::NONE) {
+        // A dense-recurrence row (lstmLayer, gru, sru, static_rnn, dynamic_rnn) has no flat body:
+        // its per-step nonlinearities are its gate, cell, and output activation graphs
+        // (DenseRecurrenceContract.h). A lane with a non-EXACT transcendental evaluator (e.g.
+        // OpenVINO's OPENVINO_JIT exp/tanh) evaluates those leaves with its own library, so its
+        // vendor share is the sum of the step's activation shares (never LEAF-shaped because GEMM
+        // projections and state combines surround every activation).
+        auto addAct = [&](DenseRecurrenceActivationId id) {
+          ExprGraph g;
+          g.setRoot(denseRecurrenceActivation(g, static_cast<int>(id), g.input(0), 0));
+          recurrenceGraphs.push_back(std::move(g));
+        };
+        switch (row->denseRecurrenceExpansion) {
+          case DenseRecurrenceExpansion::LSTM_LAYER:
+            addAct(DenseRecurrenceActivationId::SIGMOID);  // gateActivation (i, f, o)
+            addAct(DenseRecurrenceActivationId::TANH);     // cellActivation (g)
+            addAct(DenseRecurrenceActivationId::TANH);     // outActivation (tanh(c))
+            break;
+          case DenseRecurrenceExpansion::GRU:
+            addAct(DenseRecurrenceActivationId::SIGMOID);  // gateActivation (r, u)
+            addAct(DenseRecurrenceActivationId::TANH);     // cellActivation (candidate)
+            break;
+          case DenseRecurrenceExpansion::SRU:
+            addAct(DenseRecurrenceActivationId::SIGMOID);  // gateActivation (forget, reset)
+            addAct(DenseRecurrenceActivationId::TANH);     // outActivation (optional tanh(c))
+            break;
+          case DenseRecurrenceExpansion::ELMAN_RNN:
+            addAct(DenseRecurrenceActivationId::TANH);     // cellActivation (tanh)
+            break;
+          default:
+            break;
+        }
       }
-      if (programs.empty() && !normRow) continue;
+      if (programs.empty() && !normRow && recurrenceGraphs.empty()) continue;
       for (size_t laneIndex = 0; laneIndex < lanes.size(); ++laneIndex) {
         const TranscendentalEvaluator evaluator = laneEvaluators[laneIndex];
         if (evaluator == TranscendentalEvaluator::EXACT || !transcendentalEvaluatorHasRowBound(evaluator)) continue;
@@ -3532,6 +3566,10 @@ void appendKernelSpecCatalogInventory(std::ostringstream& out, const std::string
               return vendorTranscendentalUlpBound(graph, lanes[laneIndex], evaluator, type).bound;
             };
             vendorBound.bound = normProgramUlpBound(norm, graphBound, normAbsoluteMetric);
+          } else if (!recurrenceGraphs.empty()) {
+            for (const ExprGraph& graph : recurrenceGraphs) {
+              vendorBound.bound += vendorTranscendentalUlpBound(graph, lanes[laneIndex], evaluator, type).bound;
+            }
           } else {
             for (const ExprGraph* program : programs) {
               const VendorRowBound share = vendorTranscendentalUlpBound(*program, lanes[laneIndex], evaluator, type);

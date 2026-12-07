@@ -293,6 +293,25 @@ int MlxGraphBackend::resolutionPriority(
   return GraphBackendCostModel::hostIsAppleSiliconChip() ? 700 : 50;
 }
 
+GraphBackendPlanningPolicy MlxGraphBackend::planningPolicy(
+    const GraphBackendRequest& request) const {
+  auto policy = GraphBackend::planningPolicy(request);
+  policy.artifactKind = GraphBackendArtifactKind::DIRECT_COMPILED;
+  // compileSegment lowers the admitted range as one dispatch range
+  // (planDispatchRange) and fails the segment on a decline, like
+  // MlirCpuGraphBackend / NvrtcGraphBackend / PtxGraphBackend: partition under
+  // explicit MLX/Metal pins and on Apple Silicon where MLX leads AUTO/PORTABLE_REPLAY
+  // (priority 700). On non-Apple x86/ARM hosts MLX is a priority-50 last-resort
+  // fallback below OpenVINO (600), Triton CPU (550), and OneDNN Graph (500), so
+  // under AUTO/PORTABLE_REPLAY it matches OpenVinoGraphBackend and OneDnnGraphBackend
+  // instead of forcing capability-partitioning across every AUTO plan.
+  policy.requiresCapabilityPartitioning =
+      request.executionMode == GraphExecutionMode::GEM_MLX ||
+      request.executionMode == GraphExecutionMode::GEM_METAL ||
+      GraphBackendCostModel::hostIsAppleSiliconChip();
+  return policy;
+}
+
 // Segment/slot admission is no longer this backend's own: kernelLaneEngine()
 // names mlx's registered KernelLane tables, so GraphBackend.h's defaults for
 // canFuseSegment / canResolveSegment / segmentRejection / slotRejection

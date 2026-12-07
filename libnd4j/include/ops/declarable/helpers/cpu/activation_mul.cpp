@@ -23,7 +23,21 @@
 #include <math/KernelMathConstants.h>
 #include <math/templatemath.h>
 #include <ops/ops.h>
+#include <system/Environment.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
@@ -33,6 +47,261 @@ namespace helpers {
 
 #if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || \
     NOT_EXCLUDED(OP_fused_gemm_swiglu)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool actMulHasAvx2_() {
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
+}
+
+static bool actMulHasAvx2F16c_() {
+    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    return supported;
+}
+
+// 8-wide AVX2 binary32 exp(x) implementing the exact non-FMA operation sequence of ADR-0196
+// 8-wide AVX2 binary32 exp(x) for inputs ALREADY clamped to [-88.0f, 88.0f] (plus NaN).
+// Implements the EXACT non-FMA operation sequence of ADR-0196 sd::math::kernel::composeExpF32
+// (0-ULP bit-identical to sd_expf_raw across [-88.0f, 88.0f] and NaN, eliminating 14 dead
+// overflow/underflow/sign-mask vector instructions per 8 elements).
+static SD_INLINE __attribute__((target("avx2"))) __m256 actMulExp8F32Avx2_(__m256 x) {
+    const __m256 isNan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+    const __m256 xc = _mm256_andnot_ps(isNan, x);
+
+    const __m256 z = _mm256_mul_ps(xc, _mm256_set1_ps(static_cast<float>(1.44269504088896340736)));
+    const __m256 magic = _mm256_set1_ps(12582912.0f);
+    const __m256 u = _mm256_add_ps(z, magic);
+    const __m256i ki = _mm256_sub_epi32(_mm256_castps_si256(u), _mm256_set1_epi32(0x4b400000));
+    const __m256 kf = _mm256_sub_ps(u, magic);
+
+    const __m256 ln2_0 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f317000));
+    const __m256 ln2_1 = _mm256_castsi256_ps(_mm256_set1_epi32(0x3805fc00));
+    const __m256 ln2_2 = _mm256_set1_ps(static_cast<float>(1.820635998504146182e-9));
+    const __m256 r = _mm256_sub_ps(
+        _mm256_sub_ps(_mm256_sub_ps(xc, _mm256_mul_ps(kf, ln2_0)), _mm256_mul_ps(kf, ln2_1)),
+        _mm256_mul_ps(kf, ln2_2));
+
+    const __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 q = _mm256_set1_ps(static_cast<float>(1.0 / 5040.0));
+    q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 720.0)));
+    q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 120.0)));
+    q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 24.0)));
+    q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(static_cast<float>(1.0 / 6.0)));
+    q = _mm256_add_ps(_mm256_mul_ps(q, r), _mm256_set1_ps(0.5f));
+    const __m256 p = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_add_ps(r, _mm256_mul_ps(r2, q)));
+
+    const __m256i k1 = _mm256_srai_epi32(ki, 1);
+    const __m256i k2 = _mm256_sub_epi32(ki, k1);
+    const __m256i bias127 = _mm256_set1_epi32(127);
+    const __m256 s1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k1, bias127), 23));
+    const __m256 s2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k2, bias127), 23));
+    const __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
+
+    return _mm256_blendv_ps(res, x, isNan);
+}
+
+static __attribute__((target("avx2"))) void siluAndMulRangeAvx2F32_(
+    const float* gatePtr, const float* upPtr, float* outPtr, LongType start, LongType stop) {
+    const __m256 vSign = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    const __m256 vMax88 = _mm256_set1_ps(88.0f);
+    const __m256 vMin88 = _mm256_set1_ps(-88.0f);
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const __m256 vx0 = _mm256_loadu_ps(gatePtr + i);
+        const __m256 vx1 = _mm256_loadu_ps(gatePtr + i + 8);
+        const __m256 vu0 = _mm256_loadu_ps(upPtr + i);
+        const __m256 vu1 = _mm256_loadu_ps(upPtr + i + 8);
+        // Match sd_exp<float, float>'s [-88, 88] clamp (NaN stays NaN via ordered comparisons).
+        __m256 negX0 = _mm256_xor_ps(vx0, vSign);
+        __m256 negX1 = _mm256_xor_ps(vx1, vSign);
+        negX0 = _mm256_blendv_ps(negX0, vMax88, _mm256_cmp_ps(negX0, vMax88, _CMP_GT_OQ));
+        negX1 = _mm256_blendv_ps(negX1, vMax88, _mm256_cmp_ps(negX1, vMax88, _CMP_GT_OQ));
+        negX0 = _mm256_blendv_ps(negX0, vMin88, _mm256_cmp_ps(negX0, vMin88, _CMP_LT_OQ));
+        negX1 = _mm256_blendv_ps(negX1, vMin88, _mm256_cmp_ps(negX1, vMin88, _CMP_LT_OQ));
+        const __m256 expNegX0 = actMulExp8F32Avx2_(negX0);
+        const __m256 expNegX1 = actMulExp8F32Avx2_(negX1);
+        const __m256 sig0 = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX0));
+        const __m256 sig1 = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX1));
+        const __m256 silu0 = _mm256_mul_ps(vx0, sig0);
+        const __m256 silu1 = _mm256_mul_ps(vx1, sig1);
+        _mm256_storeu_ps(outPtr + i, _mm256_mul_ps(silu0, vu0));
+        _mm256_storeu_ps(outPtr + i + 8, _mm256_mul_ps(silu1, vu1));
+    }
+    for (; i + 8 <= stop; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(gatePtr + i);
+        const __m256 vu = _mm256_loadu_ps(upPtr + i);
+        // Match sd_exp<float, float>'s [-88, 88] clamp (NaN stays NaN via ordered comparisons).
+        __m256 negX = _mm256_xor_ps(vx, vSign);
+        negX = _mm256_blendv_ps(negX, vMax88, _mm256_cmp_ps(negX, vMax88, _CMP_GT_OQ));
+        negX = _mm256_blendv_ps(negX, vMin88, _mm256_cmp_ps(negX, vMin88, _CMP_LT_OQ));
+        const __m256 expNegX = actMulExp8F32Avx2_(negX);
+        const __m256 sig = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX));
+        const __m256 silu = _mm256_mul_ps(vx, sig);
+        _mm256_storeu_ps(outPtr + i, _mm256_mul_ps(silu, vu));
+    }
+    for (; i < stop; ++i) {
+        const float silu = simdOps::Swish<float>::op(gatePtr[i], nullptr);
+        outPtr[i] = silu * upPtr[i];
+    }
+}
+
+// Non-temporal streaming-store variant for large non-aliasing F32 ranges (>= 4 MiB output):
+// avoids write-allocate DRAM reads on the output tensor while keeping 0-ULP bit-identical math.
+static __attribute__((target("avx2"))) void siluAndMulRangeAvx2F32Stream_(
+    const float* gatePtr, const float* upPtr, float* outPtr, LongType start, LongType stop) {
+    const __m256 vSign = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    const __m256 vMax88 = _mm256_set1_ps(88.0f);
+    const __m256 vMin88 = _mm256_set1_ps(-88.0f);
+    LongType i = start;
+    while (i < stop && (reinterpret_cast<uintptr_t>(outPtr + i) & 31u) != 0u) {
+        const float silu = simdOps::Swish<float>::op(gatePtr[i], nullptr);
+        outPtr[i] = silu * upPtr[i];
+        ++i;
+    }
+    bool didStream = false;
+    for (; i + 16 <= stop; i += 16) {
+        const __m256 vx0 = _mm256_loadu_ps(gatePtr + i);
+        const __m256 vx1 = _mm256_loadu_ps(gatePtr + i + 8);
+        const __m256 vu0 = _mm256_loadu_ps(upPtr + i);
+        const __m256 vu1 = _mm256_loadu_ps(upPtr + i + 8);
+        __m256 negX0 = _mm256_xor_ps(vx0, vSign);
+        __m256 negX1 = _mm256_xor_ps(vx1, vSign);
+        negX0 = _mm256_blendv_ps(negX0, vMax88, _mm256_cmp_ps(negX0, vMax88, _CMP_GT_OQ));
+        negX1 = _mm256_blendv_ps(negX1, vMax88, _mm256_cmp_ps(negX1, vMax88, _CMP_GT_OQ));
+        negX0 = _mm256_blendv_ps(negX0, vMin88, _mm256_cmp_ps(negX0, vMin88, _CMP_LT_OQ));
+        negX1 = _mm256_blendv_ps(negX1, vMin88, _mm256_cmp_ps(negX1, vMin88, _CMP_LT_OQ));
+        const __m256 expNegX0 = actMulExp8F32Avx2_(negX0);
+        const __m256 expNegX1 = actMulExp8F32Avx2_(negX1);
+        const __m256 sig0 = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX0));
+        const __m256 sig1 = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX1));
+        const __m256 silu0 = _mm256_mul_ps(vx0, sig0);
+        const __m256 silu1 = _mm256_mul_ps(vx1, sig1);
+        _mm256_stream_ps(outPtr + i, _mm256_mul_ps(silu0, vu0));
+        _mm256_stream_ps(outPtr + i + 8, _mm256_mul_ps(silu1, vu1));
+        didStream = true;
+    }
+    for (; i + 8 <= stop; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(gatePtr + i);
+        const __m256 vu = _mm256_loadu_ps(upPtr + i);
+        __m256 negX = _mm256_xor_ps(vx, vSign);
+        negX = _mm256_blendv_ps(negX, vMax88, _mm256_cmp_ps(negX, vMax88, _CMP_GT_OQ));
+        negX = _mm256_blendv_ps(negX, vMin88, _mm256_cmp_ps(negX, vMin88, _CMP_LT_OQ));
+        const __m256 expNegX = actMulExp8F32Avx2_(negX);
+        const __m256 sig = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX));
+        const __m256 silu = _mm256_mul_ps(vx, sig);
+        _mm256_stream_ps(outPtr + i, _mm256_mul_ps(silu, vu));
+        didStream = true;
+    }
+    for (; i < stop; ++i) {
+        const float silu = simdOps::Swish<float>::op(gatePtr[i], nullptr);
+        outPtr[i] = silu * upPtr[i];
+    }
+    if (didStream) _mm_sfence();
+}
+
+static __attribute__((target("avx2,f16c"))) void siluAndMulRangeAvx2F16_(
+    const uint16_t* gatePtr, const uint16_t* upPtr, uint16_t* outPtr, LongType start, LongType stop) {
+    const __m256 vSign = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    const __m256 vMax88 = _mm256_set1_ps(88.0f);
+    const __m256 vMin88 = _mm256_set1_ps(-88.0f);
+    const __m256 vCanonNan32 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m128i vCanonNan16 = _mm_set1_epi16(0x7fff);
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+        const __m128i vg16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gatePtr + i));
+        const __m128i vu16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(upPtr + i));
+        __m256 vx = _mm256_cvtph_ps(vg16);
+        vx = _mm256_blendv_ps(vx, vCanonNan32, _mm256_cmp_ps(vx, vx, _CMP_UNORD_Q));
+        __m256 vu = _mm256_cvtph_ps(vu16);
+        vu = _mm256_blendv_ps(vu, vCanonNan32, _mm256_cmp_ps(vu, vu, _CMP_UNORD_Q));
+
+        __m256 negX = _mm256_xor_ps(vx, vSign);
+        negX = _mm256_blendv_ps(negX, vMax88, _mm256_cmp_ps(negX, vMax88, _CMP_GT_OQ));
+        negX = _mm256_blendv_ps(negX, vMin88, _mm256_cmp_ps(negX, vMin88, _CMP_LT_OQ));
+        const __m256 expNegX = actMulExp8F32Avx2_(negX);
+        const __m256 sig = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX));
+        const __m256 siluF = _mm256_mul_ps(vx, sig);
+
+        // Preserve Swish<float16>'s storage boundary before multiplying by up.
+        const __m128i siluH0 = _mm256_cvtps_ph(siluF, _MM_FROUND_TO_NEAREST_INT);
+        const __m256i siluNan32 = _mm256_castps_si256(_mm256_cmp_ps(siluF, siluF, _CMP_UNORD_Q));
+        const __m128i siluNan16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(siluNan32), _mm256_extracti128_si256(siluNan32, 1));
+        const __m128i siluH = _mm_blendv_epi8(siluH0, vCanonNan16, siluNan16);
+        __m256 siluW = _mm256_cvtph_ps(siluH);
+        siluW = _mm256_blendv_ps(siluW, vCanonNan32, _mm256_cmp_ps(siluW, siluW, _CMP_UNORD_Q));
+
+        const __m256 prod = _mm256_mul_ps(siluW, vu);
+        const __m128i outH0 = _mm256_cvtps_ph(prod, _MM_FROUND_TO_NEAREST_INT);
+        const __m256i prodNan32 = _mm256_castps_si256(_mm256_cmp_ps(prod, prod, _CMP_UNORD_Q));
+        const __m128i prodNan16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(prodNan32), _mm256_extracti128_si256(prodNan32, 1));
+        const __m128i outH = _mm_blendv_epi8(outH0, vCanonNan16, prodNan16);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(outPtr + i), outH);
+    }
+    for (; i < stop; ++i) {
+        float16 gH, uH;
+        gH.data.x = gatePtr[i];
+        uH.data.x = upPtr[i];
+        const float16 silu = simdOps::Swish<float16>::op(gH, nullptr);
+        const float16 outH = static_cast<float16>(static_cast<float>(silu) * static_cast<float>(uH));
+        outPtr[i] = outH.data.x;
+    }
+}
+
+static __attribute__((target("avx2"))) void siluAndMulRangeAvx2BF16_(
+    const uint16_t* gatePtr, const uint16_t* upPtr, uint16_t* outPtr, LongType start, LongType stop) {
+    const __m256 vSign = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    const __m256 vMax88 = _mm256_set1_ps(88.0f);
+    const __m256 vMin88 = _mm256_set1_ps(-88.0f);
+    const __m256i vOneI = _mm256_set1_epi32(1);
+    const __m256i vBias = _mm256_set1_epi32(0x7fff);
+    const __m256i vCanonNan = _mm256_set1_epi32(0x7FC0);
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+        const __m128i vg16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gatePtr + i));
+        const __m128i vu16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(upPtr + i));
+        const __m256 vx = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(vg16), 16));
+        const __m256 vu = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(vu16), 16));
+
+        __m256 negX = _mm256_xor_ps(vx, vSign);
+        negX = _mm256_blendv_ps(negX, vMax88, _mm256_cmp_ps(negX, vMax88, _CMP_GT_OQ));
+        negX = _mm256_blendv_ps(negX, vMin88, _mm256_cmp_ps(negX, vMin88, _CMP_LT_OQ));
+        const __m256 expNegX = actMulExp8F32Avx2_(negX);
+        const __m256 sig = _mm256_div_ps(vOne, _mm256_add_ps(vOne, expNegX));
+        const __m256 siluF = _mm256_mul_ps(vx, sig);
+
+        // Preserve Swish<bfloat16>'s storage boundary before multiplying by up.
+        const __m256i siluNan = _mm256_castps_si256(_mm256_cmp_ps(siluF, siluF, _CMP_UNORD_Q));
+        const __m256i su = _mm256_castps_si256(siluF);
+        const __m256i slsb = _mm256_and_si256(_mm256_srli_epi32(su, 16), vOneI);
+        const __m256i sRnd = _mm256_srli_epi32(_mm256_add_epi32(su, _mm256_add_epi32(vBias, slsb)), 16);
+        const __m256i sBf32 = _mm256_blendv_epi8(sRnd, vCanonNan, siluNan);
+        const __m256 siluW = _mm256_castsi256_ps(_mm256_slli_epi32(sBf32, 16));
+
+        const __m256 prod = _mm256_mul_ps(siluW, vu);
+        const __m256i prodNan = _mm256_castps_si256(_mm256_cmp_ps(prod, prod, _CMP_UNORD_Q));
+        const __m256i pu = _mm256_castps_si256(prod);
+        const __m256i plsb = _mm256_and_si256(_mm256_srli_epi32(pu, 16), vOneI);
+        const __m256i pRnd = _mm256_srli_epi32(_mm256_add_epi32(pu, _mm256_add_epi32(vBias, plsb)), 16);
+        const __m256i pBf32 = _mm256_blendv_epi8(pRnd, vCanonNan, prodNan);
+        const __m128i out16 = _mm_packus_epi32(
+            _mm256_castsi256_si128(pBf32), _mm256_extracti128_si256(pBf32, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(outPtr + i), out16);
+    }
+    for (; i < stop; ++i) {
+        const bfloat16 gB = bfloat16::fromBits(gatePtr[i]);
+        const bfloat16 uB = bfloat16::fromBits(upPtr[i]);
+        const bfloat16 silu = simdOps::Swish<bfloat16>::op(gB, nullptr);
+        const bfloat16 outB = static_cast<bfloat16>(static_cast<float>(silu) * static_cast<float>(uB));
+        outPtr[i] = outB._data;
+    }
+}
+#endif
+
 template <typename X, typename Y, typename Z>
 static void siluAndMulImpl(NDArray* gate, NDArray* up, NDArray* output) {
     using ComputeT = typename sd::math::promote_type3<X, Y, Z>::type;
@@ -45,13 +314,202 @@ static void siluAndMulImpl(NDArray* gate, NDArray* up, NDArray* output) {
     const auto* upShape = up->shapeInfo();
     const auto* outShape = output->shapeInfo();
     const bool contiguous = gate->isSameShape(output) && up->isSameShape(output) &&
-        gate->ordering() == 'c' && up->ordering() == 'c' && output->ordering() == 'c' &&
-        shape::strideDescendingCAscendingF(gate->shapeInfo()) &&
-        shape::strideDescendingCAscendingF(up->shapeInfo()) &&
-        shape::strideDescendingCAscendingF(output->shapeInfo());
+        shape::isDenseRowMajor(gate->shapeInfo()) &&
+        shape::isDenseRowMajor(up->shapeInfo()) &&
+        shape::isDenseRowMajor(output->shapeInfo());
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i += increment) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    const LongType physThreads = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    if constexpr (std::is_same<X, float>::value && std::is_same<Y, float>::value && std::is_same<Z, float>::value) {
+        if (contiguous && len >= 8 && actMulHasAvx2_()) {
+            const bool streamOut = (len >= 1048576) &&
+                                   (output->dataBuffer() != gate->dataBuffer()) &&
+                                   (output->dataBuffer() != up->dataBuffer());
+            if (len <= 4096) {
+                siluAndMulRangeAvx2F32_(gatePtr, upPtr, outPtr, 0, len);
+            } else if (len <= 65536) {
+                const int numTasks = static_cast<int>(std::min<LongType>(8, std::max<LongType>(2, len / 2048)));
+                struct SpinCtx {
+                    const float* g;
+                    const float* u;
+                    float* o;
+                    LongType len;
+                    int numTasks;
+                } ctx{gatePtr, upPtr, outPtr, len, numTasks};
+                auto spinFn = +[](int taskId, void* raw) {
+                    auto* c = static_cast<SpinCtx*>(raw);
+                    const LongType blocks = (c->len + 15) / 16;
+                    const LongType b0 = (static_cast<LongType>(taskId) * blocks) / c->numTasks;
+                    const LongType b1 = (static_cast<LongType>(taskId + 1) * blocks) / c->numTasks;
+                    const LongType s0 = std::min(c->len, b0 * 16);
+                    const LongType s1 = std::min(c->len, b1 * 16);
+                    if (s0 < s1) siluAndMulRangeAvx2F32_(c->g, c->u, c->o, s0, s1);
+                };
+                if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+                    auto func = PRAGMA_THREADS_FOR { siluAndMulRangeAvx2F32_(gatePtr, upPtr, outPtr, start, stop); };
+                    samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                }
+            } else {
+                const int nW = static_cast<int>(std::min<LongType>(physThreads, (len + 15) / 16));
+                struct WideCtx {
+                    const float* g;
+                    const float* u;
+                    float* o;
+                    LongType len;
+                    int numTasks;
+                    bool streamOut;
+                } wctx{gatePtr, upPtr, outPtr, len, nW, streamOut};
+                auto wideFn = +[](int taskId, void* raw) {
+                    auto* c = static_cast<WideCtx*>(raw);
+                    const LongType blocks = (c->len + 15) / 16;
+                    const LongType b0 = (static_cast<LongType>(taskId) * blocks) / c->numTasks;
+                    const LongType b1 = (static_cast<LongType>(taskId + 1) * blocks) / c->numTasks;
+                    const LongType s0 = std::min(c->len, b0 * 16);
+                    const LongType s1 = std::min(c->len, b1 * 16);
+                    if (s0 < s1) {
+                        if (c->streamOut) siluAndMulRangeAvx2F32Stream_(c->g, c->u, c->o, s0, s1);
+                        else siluAndMulRangeAvx2F32_(c->g, c->u, c->o, s0, s1);
+                    }
+                };
+                if (!(nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                      sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx))) {
+                    if (streamOut) {
+                        auto func = PRAGMA_THREADS_FOR {
+                            siluAndMulRangeAvx2F32Stream_(gatePtr, upPtr, outPtr, start, stop);
+                        };
+                        samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                    } else {
+                        auto func = PRAGMA_THREADS_FOR {
+                            siluAndMulRangeAvx2F32_(gatePtr, upPtr, outPtr, start, stop);
+                        };
+                        samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                    }
+                }
+            }
+            return;
+        }
+    } else if constexpr (std::is_same<X, float16>::value && std::is_same<Y, float16>::value &&
+                         std::is_same<Z, float16>::value) {
+        if (contiguous && len >= 8 && actMulHasAvx2F16c_()) {
+            const auto* gBits = reinterpret_cast<const uint16_t*>(gatePtr);
+            const auto* uBits = reinterpret_cast<const uint16_t*>(upPtr);
+            auto* oBits = reinterpret_cast<uint16_t*>(outPtr);
+            if (len <= 4096) {
+                siluAndMulRangeAvx2F16_(gBits, uBits, oBits, 0, len);
+            } else if (len <= 65536) {
+                const int numTasks = static_cast<int>(std::min<LongType>(8, std::max<LongType>(2, len / 2048)));
+                struct SpinCtx {
+                    const uint16_t* g;
+                    const uint16_t* u;
+                    uint16_t* o;
+                    LongType len;
+                    int numTasks;
+                } ctx{gBits, uBits, oBits, len, numTasks};
+                auto spinFn = +[](int taskId, void* raw) {
+                    auto* c = static_cast<SpinCtx*>(raw);
+                    const LongType blocks = (c->len + 7) / 8;
+                    const LongType b0 = (static_cast<LongType>(taskId) * blocks) / c->numTasks;
+                    const LongType b1 = (static_cast<LongType>(taskId + 1) * blocks) / c->numTasks;
+                    const LongType s0 = std::min(c->len, b0 * 8);
+                    const LongType s1 = std::min(c->len, b1 * 8);
+                    if (s0 < s1) siluAndMulRangeAvx2F16_(c->g, c->u, c->o, s0, s1);
+                };
+                if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+                    auto func = PRAGMA_THREADS_FOR { siluAndMulRangeAvx2F16_(gBits, uBits, oBits, start, stop); };
+                    samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                }
+            } else {
+                const int nW = static_cast<int>(std::min<LongType>(physThreads, (len + 7) / 8));
+                struct WideCtx {
+                    const uint16_t* g;
+                    const uint16_t* u;
+                    uint16_t* o;
+                    LongType len;
+                    int numTasks;
+                } wctx{gBits, uBits, oBits, len, nW};
+                auto wideFn = +[](int taskId, void* raw) {
+                    auto* c = static_cast<WideCtx*>(raw);
+                    const LongType blocks = (c->len + 7) / 8;
+                    const LongType b0 = (static_cast<LongType>(taskId) * blocks) / c->numTasks;
+                    const LongType b1 = (static_cast<LongType>(taskId + 1) * blocks) / c->numTasks;
+                    const LongType s0 = std::min(c->len, b0 * 8);
+                    const LongType s1 = std::min(c->len, b1 * 8);
+                    if (s0 < s1) siluAndMulRangeAvx2F16_(c->g, c->u, c->o, s0, s1);
+                };
+                if (!(nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                      sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx))) {
+                    auto func = PRAGMA_THREADS_FOR {
+                        siluAndMulRangeAvx2F16_(gBits, uBits, oBits, start, stop);
+                    };
+                    samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                }
+            }
+            return;
+        }
+    } else if constexpr (std::is_same<X, bfloat16>::value && std::is_same<Y, bfloat16>::value &&
+                         std::is_same<Z, bfloat16>::value) {
+        if (contiguous && len >= 8 && actMulHasAvx2_()) {
+            const auto* gBits = reinterpret_cast<const uint16_t*>(gatePtr);
+            const auto* uBits = reinterpret_cast<const uint16_t*>(upPtr);
+            auto* oBits = reinterpret_cast<uint16_t*>(outPtr);
+            if (len <= 4096) {
+                siluAndMulRangeAvx2BF16_(gBits, uBits, oBits, 0, len);
+            } else if (len <= 65536) {
+                const int numTasks = static_cast<int>(std::min<LongType>(8, std::max<LongType>(2, len / 2048)));
+                struct SpinCtx {
+                    const uint16_t* g;
+                    const uint16_t* u;
+                    uint16_t* o;
+                    LongType len;
+                    int numTasks;
+                } ctx{gBits, uBits, oBits, len, numTasks};
+                auto spinFn = +[](int taskId, void* raw) {
+                    auto* c = static_cast<SpinCtx*>(raw);
+                    const LongType blocks = (c->len + 7) / 8;
+                    const LongType b0 = (static_cast<LongType>(taskId) * blocks) / c->numTasks;
+                    const LongType b1 = (static_cast<LongType>(taskId + 1) * blocks) / c->numTasks;
+                    const LongType s0 = std::min(c->len, b0 * 8);
+                    const LongType s1 = std::min(c->len, b1 * 8);
+                    if (s0 < s1) siluAndMulRangeAvx2BF16_(c->g, c->u, c->o, s0, s1);
+                };
+                if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+                    auto func = PRAGMA_THREADS_FOR { siluAndMulRangeAvx2BF16_(gBits, uBits, oBits, start, stop); };
+                    samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                }
+            } else {
+                const int nW = static_cast<int>(std::min<LongType>(physThreads, (len + 7) / 8));
+                struct WideCtx {
+                    const uint16_t* g;
+                    const uint16_t* u;
+                    uint16_t* o;
+                    LongType len;
+                    int numTasks;
+                } wctx{gBits, uBits, oBits, len, nW};
+                auto wideFn = +[](int taskId, void* raw) {
+                    auto* c = static_cast<WideCtx*>(raw);
+                    const LongType blocks = (c->len + 7) / 8;
+                    const LongType b0 = (static_cast<LongType>(taskId) * blocks) / c->numTasks;
+                    const LongType b1 = (static_cast<LongType>(taskId + 1) * blocks) / c->numTasks;
+                    const LongType s0 = std::min(c->len, b0 * 8);
+                    const LongType s1 = std::min(c->len, b1 * 8);
+                    if (s0 < s1) siluAndMulRangeAvx2BF16_(c->g, c->u, c->o, s0, s1);
+                };
+                if (!(nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                      sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx))) {
+                    auto func = PRAGMA_THREADS_FOR {
+                        siluAndMulRangeAvx2BF16_(gBits, uBits, oBits, start, stop);
+                    };
+                    samediff::Threads::parallel_for(func, 0, len, 1, physThreads);
+                }
+            }
+            return;
+        }
+    }
+#endif
+
+    auto runScalar = [&](LongType sStart, LongType sStop, LongType sInc) {
+        for (LongType i = sStart; i < sStop; i += sInc) {
             const auto gOffset = contiguous ? i : shape::subArrayIndex(i, outShape, gateShape);
             const auto uOffset = contiguous ? i : shape::subArrayIndex(i, outShape, upShape);
             const auto zOffset = contiguous ? i : shape::subArrayIndex(i, outShape, outShape);
@@ -61,7 +519,12 @@ static void siluAndMulImpl(NDArray* gate, NDArray* up, NDArray* output) {
             outPtr[zOffset] = static_cast<Z>(static_cast<AccT>(silu) * u);
         }
     };
-    samediff::Threads::parallel_for(func, 0, len);
+    if (len <= 4096) {
+        runScalar(0, len, 1);
+    } else {
+        auto func = PRAGMA_THREADS_FOR { runScalar(start, stop, increment); };
+        samediff::Threads::parallel_for(func, 0, len);
+    }
 }
 
 void siluAndMul(LaunchContext* context, NDArray* gate, NDArray* up, NDArray* output) {
@@ -76,7 +539,7 @@ void siluAndMul(LaunchContext* context, NDArray* gate, NDArray* up, NDArray* out
 
 #if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_gemm_swiglu)
 static bool siluAndMulBackwardDense(NDArray* array) {
-    return array->ordering() == 'c' && shape::strideDescendingCAscendingF(array->shapeInfo());
+    return shape::isDenseRowMajor(array->shapeInfo());
 }
 
 template <typename X, typename D>
@@ -168,10 +631,9 @@ static void geluAndMulImpl(NDArray* gate, NDArray* up, NDArray* output) {
     const auto* upShape = up->shapeInfo();
     const auto* outShape = output->shapeInfo();
     const bool contiguous = gate->isSameShape(output) && up->isSameShape(output) &&
-        gate->ordering() == 'c' && up->ordering() == 'c' && output->ordering() == 'c' &&
-        shape::strideDescendingCAscendingF(gate->shapeInfo()) &&
-        shape::strideDescendingCAscendingF(up->shapeInfo()) &&
-        shape::strideDescendingCAscendingF(output->shapeInfo());
+        shape::isDenseRowMajor(gate->shapeInfo()) &&
+        shape::isDenseRowMajor(up->shapeInfo()) &&
+        shape::isDenseRowMajor(output->shapeInfo());
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; i += increment) {
@@ -224,10 +686,9 @@ static void geluTanhAndMulImpl(NDArray* gate, NDArray* up, NDArray* output) {
     const auto* upShape = up->shapeInfo();
     const auto* outShape = output->shapeInfo();
     const bool contiguous = gate->isSameShape(output) && up->isSameShape(output) &&
-        gate->ordering() == 'c' && up->ordering() == 'c' && output->ordering() == 'c' &&
-        shape::strideDescendingCAscendingF(gate->shapeInfo()) &&
-        shape::strideDescendingCAscendingF(up->shapeInfo()) &&
-        shape::strideDescendingCAscendingF(output->shapeInfo());
+        shape::isDenseRowMajor(gate->shapeInfo()) &&
+        shape::isDenseRowMajor(up->shapeInfo()) &&
+        shape::isDenseRowMajor(output->shapeInfo());
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto i = start; i < stop; i += increment) {

@@ -62,7 +62,9 @@ public class CpuOpContextDeallocator implements Deallocator {
             EventLogger.getInstance().log(logEvent);
         }
 
-        Nd4j.getNativeOps().deleteGraphContext(context);
+        // Release through the context's owning backend (CPU), never through Nd4j.getNativeOps()
+        // which belongs to CUDA/Vulkan when CPU is loaded as a secondary spillover backend.
+        context.close();
     }
 
 

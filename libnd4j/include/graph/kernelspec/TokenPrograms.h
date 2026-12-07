@@ -671,21 +671,23 @@ void tokenSampleDistributionPhases(const TokenDomains<Lane>& d, const TokenSampl
   const Value zeroW = acc.fill(lanes, 0.0);
   const Value oneW = acc.fill(lanes, 1.0);
 
-  out.tvOf = [&](const Value& x, const Value& inverse, const std::vector<LongType>& shape) {
-    return acc.map(tokenTemperatureGraph(d.accType), {x, inverse}, shape);
+  out.tvOf = [&d](const Value& x, const Value& inverse, const std::vector<LongType>& shape) {
+    return d.acc.map(tokenTemperatureGraph(d.accType), {x, inverse}, shape);
   };
   // The key program reads `tv` as the acc value it is (its BITCAST takes the integer pattern of that type) and the
   // threshold as a key: the types its admission declares (tokenProgramChecks).
+  // Capture keyBits, keyInputs, lanes and zeroW by value: these std::function members are called by
+  // emitTokenSampleProgram / emitTokenSampleProbabilitiesProgram after tokenSampleDistributionPhases returns.
   const ExprInputTypes keyInputs = tokenKeyAtLeastInputs(d.accType);
-  out.keyAtLeast = [&](const Value& tv, const Value& thresholdV, const std::vector<LongType>& shape) {
-    return key.map(tokenKeyAtLeastGraph(keyBits), {tv, thresholdV}, shape, &keyInputs);
+  out.keyAtLeast = [&d, keyBits, keyInputs](const Value& tv, const Value& thresholdV, const std::vector<LongType>& shape) {
+    return d.key.map(tokenKeyAtLeastGraph(keyBits), {tv, thresholdV}, shape, &keyInputs);
   };
-  out.topKOnly = [&](const Value& tv, const Value& value) {
+  out.topKOnly = [&d, &p, &out, lanes, zeroW](const Value& tv, const Value& value) {
     if (p.topKActive.off()) return value;
-    return acc.select(out.keyAtLeast(tv, out.thresholdW, lanes), value, zeroW);
+    return d.acc.select(out.keyAtLeast(tv, out.thresholdW, lanes), value, zeroW);
   };
-  out.weightOf = [&](const TokenChunk<Lane>& c, const Value& tv) {
-    return acc.map(tokenWeightGraph(d.storage), {c.x, tv, out.maxW}, lanes);
+  out.weightOf = [&d, &out, lanes](const TokenChunk<Lane>& c, const Value& tv) {
+    return d.acc.map(tokenWeightGraph(d.storage), {c.x, tv, out.maxW}, lanes);
   };
 
   // Phase 1: the row max of the temperature-scaled logits.

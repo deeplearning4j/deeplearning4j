@@ -40,6 +40,7 @@
 #include <graph/DspLoopStructure.h>
 #include <graph/PlanExecutionContext.h>
 #include <graph/RoutingPolicySegmentHelpers.h>
+#include <system/config/RoutingPolicy.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/dispatch/RowDispatchSlot.h>
 #include <graph/dispatch/RuntimeStateStaging.h>
@@ -86,6 +87,18 @@
 #include <graph/DspVerifyUtils.h>
 #include <graph/LegacyOpTypeCodes.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
+
+namespace sd {
+namespace graph {
+void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
+void endBuildSegmentsAdmissionMemo();
+void resetBuildSegmentsLiveMemoEntries();
+}  // namespace graph
+namespace kernelspec {
+void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
+void endBuildSegmentsConstSourceMemo();
+}  // namespace kernelspec
+}  // namespace sd
 #include <graph/kernelspec/NativeTypePolicy.h>
 #include <graph/dispatch/OpCoverageLedger.h>
 #include <graph/gpu/DspCudaDispatch.h>
@@ -135,6 +148,12 @@
  */
 
 namespace sd {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+namespace detail {
+uint64_t beginFlashAttnReadOnlyBiasEpoch();
+void endFlashAttnReadOnlyBiasEpoch(uint64_t prev);
+}  // namespace detail
+#endif
 namespace graph {
 
 #ifdef SD_CUDA
@@ -2325,6 +2344,25 @@ NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, 
   auto dt = ArrayOptions::dataType(newShapeInfo);
   NDArray* cached = outputSlots_[slotIdx];
 
+  auto syncProducerCachedShape = [&](NDArray* arr) {
+    if (arr == nullptr || slots_ == nullptr) return;
+    const LongType* liveShape = ConstantShapeHelper::getInstance().bufferForShapeInfo(arr->shapeInfo())->primary();
+    for (int p = 0; p < numSlots_; ++p) {
+      NativeSlot& prod = slots_[p];
+      if (prod.wiring.outputSlotIndices == nullptr) continue;
+      for (int o = 0; o < prod.wiring.numOutputs; ++o) {
+        if (prod.wiring.outputSlotIndices[o] == slotIdx) {
+          if (o >= static_cast<int>(prod.shapeCache.cachedOutputShapes.size())) {
+            prod.shapeCache.cachedOutputShapes.resize(static_cast<size_t>(o + 1), nullptr);
+          }
+          prod.shapeCache.cachedOutputShapes[static_cast<size_t>(o)] = liveShape;
+          if (!prod.slotPhase.shapeCacheValid) prod.slotPhase.markShapeCached();
+          return;
+        }
+      }
+    }
+  };
+
   // Zero-copy reuse: the existing buffer already has capacity for the newly
   // reported extent. Mirrors DYNAMIC_OUTPUT_REWIDEN exactly (same guard
   // order: dtype match, valid live buffer, capacity check, non-empty).
@@ -2341,6 +2379,7 @@ NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, 
             slotIdx, static_cast<long long>(cached->lengthOf()),
             static_cast<long long>(shape::length(newShapeInfo)), executeCount_);
         cached->setShapeInfo(const_cast<LongType*>(newShapeInfo));
+        syncProducerCachedShape(cached);
         return cached;
       }
     }
@@ -2356,6 +2395,7 @@ NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, 
                        ? new NDArray(const_cast<LongType*>(newShapeInfo), true)
                        : new NDArray(denseOutputShapeInfo(newShapeInfo), true);
   writeOutputSlot(slotIdx, fresh, "ov-dynamic-output-realloc");
+  syncProducerCachedShape(fresh);
   DSP_DIAG_SLOT(SHAPE, slotIdx,
       "OV_DYNAMIC_OUTPUT_REALLOC: slot %d reallocated to %lld elements (execCount=%d)",
       slotIdx, static_cast<long long>(shape::length(newShapeInfo)), executeCount_);
@@ -3994,6 +4034,12 @@ int64_t placementCapacity(int device) {
   int64_t available = static_cast<int64_t>(std::max<LongType>(freeBytes, 0)) + reusable -
                       static_cast<int64_t>(memory::failoverFloorBytes(static_cast<size_t>(total)));
   if (limit > 0) available = std::min<int64_t>(available, limit - counter.allocatedDevice(device));
+  const LongType deviceBudget = Environment::getInstance().maxDeviceMemory();
+  if (deviceBudget > 0 && isMemoryPoolEnabled()) {
+    const int64_t budgetRemaining =
+        deviceBudget > poolUsed ? static_cast<int64_t>(deviceBudget - poolUsed) : 0;
+    available = std::min<int64_t>(available, budgetRemaining);
+  }
   return std::max<int64_t>(available, 0);
 }
 
@@ -4295,6 +4341,19 @@ Status NativeDynamicShapePlan::execute(
   // First: a second thread must be refused before anything below touches plan state.
   ExecutionOwnerScope executionOwner(this);
   if (!executionOwner.admitted()) return refuseConcurrentExecution("execute", executionOwner.owner());
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+  struct FlashAttnReadOnlyBiasEpochScope {
+    bool active = false;
+    uint64_t prev = 0;
+    explicit FlashAttnReadOnlyBiasEpochScope(bool enable) : active(enable) {
+      if (active) prev = sd::detail::beginFlashAttnReadOnlyBiasEpoch();
+    }
+    ~FlashAttnReadOnlyBiasEpochScope() {
+      if (active) sd::detail::endFlashAttnReadOnlyBiasEpoch(prev);
+    }
+  } flashAttnBiasEpochScope(!hasControlFlow_);
+#endif
 
   DSP_DIAG(EXECUTE, "NativeDynamicShapePlan::execute ENTER addr=%p fingerprint=0x%016llx "
            "slots=%d extIn=%d/%d execCount=%d frozen=%d",
@@ -5347,6 +5406,29 @@ Status NativeDynamicShapePlan::execute(
   // backend can honor is a KERNEL_FAILURE at this admission point -- the detail (already recorded by
   // the throwing site) names the rule, the op and every listed backend's reason -- never a switch to
   // native slots.
+  // Keep static producer index, constant-source memo, and content-keyed structural
+  // probe verdicts warm across exec0 (provisional buildSegments -> exec0 segment
+  // admission/lowering -> AUTO_SEAL resegment -> phaseCompile). Live slot/shape
+  // entries are reset after every warmup/segment dispatch so newly populated
+  // outputSlots_ and host-keyed values are always freshly observed.
+  struct Exec0AdmissionMemoGuard {
+    bool active = false;
+    Exec0AdmissionMemoGuard(const NativeSlot* s, int nSlots, bool enable)
+        : active(enable && s != nullptr && nSlots > 0) {
+      if (active) {
+        beginBuildSegmentsAdmissionMemo(s);
+        kernelspec::beginBuildSegmentsConstSourceMemo(s, nSlots);
+      }
+    }
+    ~Exec0AdmissionMemoGuard() {
+      if (active) {
+        kernelspec::endBuildSegmentsConstSourceMemo();
+        endBuildSegmentsAdmissionMemo();
+      }
+    }
+  } exec0AdmissionMemo(slots_, numSlots_,
+                       executeCount_ == 0 && !hasControlFlow_ && !modeContract.isShapeInferenceOnly);
+
   try {
     resolveProvisionalAdmissionIfNeeded();
   } catch (const sd::graph::GraphLanePolicyViolation& violation) {
@@ -5470,6 +5552,8 @@ Status NativeDynamicShapePlan::execute(
            execCtx->graphExecutionMode, (int)execCtx->isFirstFrozenWarmup,
            (int)execCtx->isReplay, executeCount_, (int)anySegmentNeedsWarmup(),
            (int)planLifecycle_.isShapesFrozen());
+  const bool profileExec0 = DSP_DIAG_ENABLED(TIMING) && executeCount_ == 0;
+  const auto exec0DispatchT0 = profileExec0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   switch (execPhase) {
     case PlanExecutionContext::ExecPhase::WARMUP:
       phaseStatus = phaseWarmup(externalInputs, numExternalInputs, stream, &phaseStats);
@@ -5481,6 +5565,7 @@ Status NativeDynamicShapePlan::execute(
       phaseStatus = phaseSlotBySlot(externalInputs, numExternalInputs, stream, &phaseStats);
       break;
   }
+  const auto exec0DispatchT1 = profileExec0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   DSP_DIAG(EXECUTE, "PHASE_DISPATCH: phase returned status=%s (%d)",
            dsp::dspStatusName(phaseStatus), static_cast<int>(phaseStatus));
   // Scatter is part of this execution: publish a setup/status failure through
@@ -5978,6 +6063,7 @@ Status NativeDynamicShapePlan::execute(
   // Set when AUTO_SEAL kept the warmup segments (and whatever the warmup
   // dispatch compiled into them); checked once frozen constants are known.
   bool autoSealKeptSegments = false;
+  const auto exec0AutoSealT0 = profileExec0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (!planLifecycle_.compilationDone && !planLifecycle_.isShapesFrozen() &&
       !planLifecycle_.isReplaying() && !neverAutoSeal &&
       planLifecycle_.isSlotBySlot()) {
@@ -6087,6 +6173,7 @@ Status NativeDynamicShapePlan::execute(
   // The old guard (!explicitSlotBySlot) conflated "slot-by-slot execution" with
   // "never seal" — use !neverAutoSeal instead, which only excludes true GEM_SLOT_BY_SLOT
   // and GEM_SHAPE_INFERENCE_ONLY.
+  const auto exec0PreCompileT0 = profileExec0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (!planLifecycle_.compilationDone && !planLifecycle_.isSlotBySlot() && executeCount_ == 1 && !neverAutoSeal) {
     execCtx->recordFlow(PlanExecutionContext::FlowEventType::PHASE_COMPILE,
                          static_cast<int>(segments_.size()));
@@ -6123,6 +6210,17 @@ Status NativeDynamicShapePlan::execute(
     }
   }
 
+  if (profileExec0) {
+    const auto exec0End = std::chrono::steady_clock::now();
+    const double dispatchMs = std::chrono::duration<double, std::milli>(exec0DispatchT1 - exec0DispatchT0).count();
+    const double midMs = std::chrono::duration<double, std::milli>(exec0AutoSealT0 - exec0DispatchT1).count();
+    const double autoSealMs = std::chrono::duration<double, std::milli>(exec0PreCompileT0 - exec0AutoSealT0).count();
+    const double compileMs = std::chrono::duration<double, std::milli>(exec0End - exec0PreCompileT0).count();
+    const double totalMs = std::chrono::duration<double, std::milli>(exec0End - exec0DispatchT0).count();
+    DSP_DIAG(TIMING,
+             "exec0_profile slots=%d segs=%d total_ms=%.2f dispatch_ms=%.2f mid_ms=%.2f autoSeal_ms=%.2f compile_ms=%.2f",
+             numSlots_, static_cast<int>(segments_.size()), totalMs, dispatchMs, midMs, autoSealMs, compileMs);
+  }
   platformDetectAndPrepareBatchedGemm(externalInputs, numExternalInputs, stream);
 
   // Adaptive segment splitting (GPU only): if a segment's shape key
@@ -7937,6 +8035,8 @@ void NativeDynamicShapePlan::demotePlanPhase(PlanPhase targetPhase, const char* 
 
 Status NativeDynamicShapePlan::phaseFreeze() {
   DSP_REQUIRE_PLAN_PHASE_EXACT(PlanPhase::SLOT_BY_SLOT, "phaseFreeze");
+  const bool profileFreeze = DSP_DIAG_ENABLED(TIMING);
+  const auto tFreeze0 = profileFreeze ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto& env = Environment::getInstance();
   bool mergeSegments = env.dspFreezeMergeSegments();
   frozenSnapshot_.clear();
@@ -8014,7 +8114,9 @@ Status NativeDynamicShapePlan::phaseFreeze() {
   // Resegment: merge data-dependent ops into capturable segments now that
   // shapes are frozen. This collapses hundreds of fragments into a few large
   // segments, enabling monolithic graph capture/replay.
+  const auto tFreezeReseg0 = profileFreeze ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   resegmentForFreeze(true);
+  const auto tFreezeReseg1 = profileFreeze ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // Shared with execute()'s auto-seal and the ADR-0141 case-4 provisional
   // catch-up so every post-resegment-after-freeze site does the identical
   // disableFusedChainsAcrossSegmentBoundaries + per-segment reset sequence.
@@ -8088,6 +8190,16 @@ Status NativeDynamicShapePlan::phaseFreeze() {
   // frozen refs protect against mutation during graph capture/replay — warmup
   // is internal execution that needs full write access to everything.
 
+  if (profileFreeze) {
+    const auto tFreezeEnd = std::chrono::steady_clock::now();
+    DSP_DIAG(TIMING,
+             "phase_freeze_profile slots=%d segments=%d total_ms=%.2f pre_reseg_ms=%.2f reseg_ms=%.2f post_reseg_ms=%.2f",
+             numSlots_, (int)segments_.size(),
+             std::chrono::duration<double, std::milli>(tFreezeEnd - tFreeze0).count(),
+             std::chrono::duration<double, std::milli>(tFreezeReseg0 - tFreeze0).count(),
+             std::chrono::duration<double, std::milli>(tFreezeReseg1 - tFreezeReseg0).count(),
+             std::chrono::duration<double, std::milli>(tFreezeEnd - tFreezeReseg1).count());
+  }
   return Status::OK;
 }
 
@@ -8764,26 +8876,43 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
                 slotLiveness_->lastConsumerStep + unitLiveness.totalOutputSlots,
                 unitLiveness.lastConsumerStep);
       std::vector<bool> nonMaterializingStep(static_cast<size_t>(std::max(0, numSlots_)), false);
-      for (auto& seg : segments_) {
-        const int first = seg.def.startSlot;
-        const int last = seg.def.endSlot;
-        if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND || !seg.def.isCapturable ||
-            seg.def.allFrozenConstants || last <= first) continue;
-        const GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
-        const GraphBackend* backend = seg.resolvedGraphBackend;
-        if (backend == nullptr) {
-          backend = GraphBackendResolver::resolveFirstAdmitted(
-              request, segmentGraphBackendCandidates(seg), slots_, first, last, seg.resolvedGraphBackend);
-        }
-        if (backend != nullptr && !backend->planningPolicy(request).materializesAllFrameworkSlots) {
-          const int clampedFirst = std::max(first, 0);
-          const int clampedLast = std::min(last, numSlots_ - 1);
-          for (int step = clampedFirst; step <= clampedLast; ++step) {
-            nonMaterializingStep[static_cast<size_t>(step)] = true;
+      {
+        struct ColoringAdmissionMemoGuard {
+          bool active = false;
+          ColoringAdmissionMemoGuard(const NativeSlot* slots, int numSlots, bool enable) : active(enable) {
+            if (active) {
+              beginBuildSegmentsAdmissionMemo(slots);
+              kernelspec::beginBuildSegmentsConstSourceMemo(slots, numSlots);
+            }
+          }
+          ~ColoringAdmissionMemoGuard() {
+            if (active) {
+              kernelspec::endBuildSegmentsConstSourceMemo();
+              endBuildSegmentsAdmissionMemo();
+            }
+          }
+        } memoGuard(slots_, numSlots_, segments_.size() > 1);
+        for (auto& seg : segments_) {
+          const int first = seg.def.startSlot;
+          const int last = seg.def.endSlot;
+          if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND || !seg.def.isCapturable ||
+              seg.def.allFrozenConstants || last <= first) continue;
+          const GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
+          const GraphBackend* backend = seg.resolvedGraphBackend;
+          if (backend == nullptr) {
+            backend = GraphBackendResolver::resolveFirstAdmitted(
+                request, segmentGraphBackendCandidates(seg), slots_, first, last, seg.resolvedGraphBackend);
+          }
+          if (backend != nullptr && !backend->planningPolicy(request).materializesAllFrameworkSlots) {
+            const int clampedFirst = std::max(first, 0);
+            const int clampedLast = std::min(last, numSlots_ - 1);
+            for (int step = clampedFirst; step <= clampedLast; ++step) {
+              nonMaterializingStep[static_cast<size_t>(step)] = true;
+            }
           }
         }
+        widenLivenessToUnits(executionUnits(), nonMaterializingStep, coloringProtectedSlots, unitLiveness);
       }
-      widenLivenessToUnits(executionUnits(), nonMaterializingStep, coloringProtectedSlots, unitLiveness);
       colorMap_.compute(unitLiveness, outputSlots_, totalOutputSlots_,
                         slotOwnership_, planOwnedArrays_, coloringProtectedSlots);
       if (colorMap_.numColoredSlots() > 0) {
@@ -9512,11 +9641,11 @@ Status NativeDynamicShapePlan::precompilePlan(NDArray** externalInputs, int numE
 }
 
 void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
-  // Device backends with an ordered execution stream (a CUDA stream, or the
-  // Vulkan per-device queue whose capture barriers order earlier reads before
-  // later writes) color the first slot-by-slot pass. CPU has no execution
-  // stream, so reuseWarmup/recordWarmup would decline every slot there.
-#if defined(SD_CUDA) || defined(SD_VULKAN)
+  // Color the first slot-by-slot pass on device backends with an ordered
+  // execution stream (CUDA/Vulkan) AND on synchronous CPU host execution
+  // (where steps execute sequentially in topological order and
+  // DspBufferColorMap's host-aware warmup helpers reuse primary buffers,
+  // avoiding gigabytes of cold page faults during first-pass prefill).
   if (executeCount_ != 0 ||
       (!planLifecycle_.isSlotBySlot() && !planLifecycle_.isShapesFrozen()) ||
       tl_graphExecutionActive || dspGetReplayActive() || hasControlFlow_ ||
@@ -9585,6 +9714,40 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     }
   }
 
+  // Admit the final output slot of a fused elementwise chain into first-pass
+  // warmup coloring. During warmup, the chain head executes fusedElementwiseChain()
+  // into lastOutputSlotIdx (a full dense C-order non-aliasing write) while all
+  // tail steps skip via FUSED_TAIL_SKIP. If a chain is defused at runtime, an
+  // in-place tail runs through the in-place path without touching reuseWarmup/
+  // recordWarmup, so marking lastOutputSlotIdx eligible remains safe either way.
+  std::vector<int> fusedChainHeadOfLastStep(numSlots_, -1);
+  for (int step = 0; step < numSlots_; ++step) {
+    const auto& head = slots_[step];
+    if (!head.fusedChain.isFusedChainHead || head.fusedChain.fusedChainLength < 2 ||
+        head.fusedChain.fusedChainLength > MAX_FUSED_CHAIN ||
+        head.hasValueDependentShape() || head.flags.ltEpilogueType != 0) {
+      continue;
+    }
+    const int lastStep = head.fusedChain.fusedChainSlots[head.fusedChain.fusedChainLength - 1];
+    if (lastStep < 0 || lastStep >= numSlots_ || lastStep == step) continue;
+    const auto& lastSlot = slots_[lastStep];
+    if (!lastSlot.fusedChain.isFusedChainTail || lastSlot.wiring.numOutputs != 1 ||
+        !lastSlot.isFullyWriting() || lastSlot.needsPrezero() || lastSlot.isIdentityOp() ||
+        lastSlot.hasValueDependentShape() || lastSlot.flags.ltEpilogueType != 0) {
+      continue;
+    }
+    bool sameDevice = true;
+    for (int ci = 0; ci < head.fusedChain.fusedChainLength; ++ci) {
+      const int memberStep = head.fusedChain.fusedChainSlots[ci];
+      if (memberStep < 0 || memberStep >= numSlots_ ||
+          slots_[memberStep].targetDeviceId != head.targetDeviceId) {
+        sameDevice = false;
+        break;
+      }
+    }
+    if (sameDevice) fusedChainHeadOfLastStep[lastStep] = step;
+  }
+
   std::vector<bool> eligible(totalOutputSlots_, false);
   int eligibleWriters = 0, alreadyAllocated = 0, maxSized = 0;
   for (int step = 0; step < numSlots_; ++step) {
@@ -9598,6 +9761,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     // stay dedicated (runtime offset selection).
     const bool viewCapableProducer =
         slot.isViewCapableOp() && !slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE);
+    const bool isFusedChainFinalTail = (fusedChainHeadOfLastStep[step] >= 0);
     // isDynamicShape does not exclude a writer: a colored slot whose shape changes
     // on a later execution takes fresh dedicated storage in the shape-reassign
     // path (executeSlot step 3), and a master still lent to borrowers is kept
@@ -9605,9 +9769,10 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     // outside a native-only graph are colorable too; warmupAncestors keeps them
     // from borrowing.
     if (!slot.isFullyWriting() || slot.needsPrezero() || slot.isIdentityOp() ||
-        slot.isInPlaceFused() ||
+        (!isFusedChainFinalTail && slot.isInPlaceFused()) ||
         (!viewCapableProducer && slot.hasValueDependentShape()) ||
-        slot.fusedChain.isFusedChainHead || slot.fusedChain.isFusedChainTail ||
+        slot.fusedChain.isFusedChainHead ||
+        (!isFusedChainFinalTail && slot.fusedChain.isFusedChainTail) ||
         slot.flags.ltEpilogueType != 0) {
       DSP_DIAG(MEMORY, "WARMUP_COLOR_WRITER_REJECT: step=%d op=%s partialWrite=%d prezero=%d identity=%d "
                "inPlace=%d valueDependentShape=%d fusedHead=%d fusedTail=%d ltEpilogue=%d",
@@ -9640,7 +9805,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
       if (noPayload && outputSlotMaxSizes_.count(si) == 0 &&
           !shapeDerivedConstantSlots[static_cast<size_t>(si)] &&
           slotLiveness_->producerStep[si] == step &&
-          slotLiveness_->lastConsumerStep[si] >= step) {
+          (slotLiveness_->lastConsumerStep[si] >= step || slotLiveness_->lastConsumerStep[si] < 0)) {
         eligible[si] = true;
       } else if (outputSlots_[si] != nullptr && slot.isViewCapableOp()) {
         DSP_DIAG(MEMORY, "WARMUP_COLOR_SEED_REJECT: slot=%d op=%s noPayload=%d maxSized=%d "
@@ -9717,12 +9882,29 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
   for (int step = 0; step < numSlots_; ++step) {
     const auto& slot = slots_[step];
     if (!slot.aliasesInput() && !slot.isInPlaceFused() && !slot.hasValueDependentShape()) continue;
+    const bool fusedTailInPlaceOnly =
+        slot.fusedChain.isFusedChainTail && slot.isInPlaceFused() &&
+        !slot.aliasesInput() && !slot.hasValueDependentShape();
+    if (fusedTailInPlaceOnly) {
+      // A fused-chain tail only aliases its in-place source if the chain is
+      // defused at runtime; its read-only secondary inputs stay colorable, and
+      // the final tail's output is written directly by fusedElementwiseChain().
+      const int inPlaceSrc = slot.inPlaceSourceSlot();
+      if (inPlaceSrc >= 0 && inPlaceSrc < totalOutputSlots_) eligible[inPlaceSrc] = false;
+      if (fusedChainHeadOfLastStep[step] < 0) {
+        for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+          int si = slot.wiring.outputSlotIndices[o];
+          if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
+        }
+      }
+      continue;
+    }
     const bool viewOnly = slot.isViewCapableOp() && !slot.isIdentityOp() && !slot.isInPlaceFused();
     for (int i = viewOnly ? 1 : 0; i < slot.wiring.numInputs; ++i) {
       int si = slot.wiring.inputSourceIndices[i];
       if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
     }
-    if (!slot.isViewCapableOp()) {
+    if (!slot.isViewCapableOp() && fusedChainHeadOfLastStep[step] < 0) {
       for (int o = 0; o < slot.wiring.numOutputs; ++o) {
         int si = slot.wiring.outputSlotIndices[o];
         if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
@@ -9736,8 +9918,12 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     const int producer = slotLiveness_->producerStep[si];
     const int last = slotLiveness_->lastConsumerStep[si];
     const auto& readers = storageReaders[si];
-    if (escapes[si] || producer < 0 || producer >= numSlots_ || last < 0 || last >= numSlots_ ||
-        readers.empty()) {
+    // An unconsumed, non-escaping output (e.g. gated_delta_rule_with_prefix's
+    // prefixOut when prefix capture is disabled) has last < 0 and readers.empty();
+    // once its producer precedes a later writer, its storage is dead and safe to reuse.
+    const bool deadNonEscaping = !escapes[si] && last < 0 && readers.empty();
+    if (escapes[si] || producer < 0 || producer >= numSlots_ || last >= numSlots_ ||
+        (!deadNonEscaping && (last < 0 || readers.empty()))) {
       DSP_DIAG(MEMORY, "WARMUP_COLOR_READER_REJECT: slot=%d producer=%d last=%d readers=%zu escapes=%d",
                si, producer, last, readers.size(), escapes[si] ? 1 : 0);
       eligible[si] = false; continue;
@@ -9745,7 +9931,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     for (int reader : readers) {
       if (slots_[reader].targetDeviceId != slots_[producer].targetDeviceId) { eligible[si] = false; break; }
     }
-    if (eligible[si] && readers.back() > last) ++aliasCovered;
+    if (eligible[si] && !readers.empty() && readers.back() > last) ++aliasCovered;
   }
   DSP_DIAG(MEMORY, "WARMUP_COLOR_ELIGIBILITY: slots=%d beforeAliases=%lld beforeReaders=%lld final=%lld "
            "aliasCovered=%d", totalOutputSlots_, static_cast<long long>(eligibleBeforeAliases),
@@ -9753,7 +9939,6 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
            static_cast<long long>(std::count(eligible.begin(), eligible.end(), true)), aliasCovered);
   warmupUnits_ = executionUnits();
   colorMap_.beginWarmup(*slotLiveness_, eligible, std::move(storageReaders), std::move(aliasSource));
-#endif
 }
 
 // Storage reuse is ordered per execution unit: the steps one program reads and
@@ -9775,6 +9960,21 @@ NativeDynamicShapePlan::ExecutionUnits NativeDynamicShapePlan::executionUnits() 
   units.start.resize(numSlots_);
   units.end.resize(numSlots_);
   for (int step = 0; step < numSlots_; ++step) units.start[step] = units.end[step] = step;
+  struct ExecutionUnitsMemoGuard {
+    bool active = false;
+    ExecutionUnitsMemoGuard(const NativeSlot* slots, int numSlots, bool enable) : active(enable) {
+      if (active) {
+        beginBuildSegmentsAdmissionMemo(slots);
+        kernelspec::beginBuildSegmentsConstSourceMemo(slots, numSlots);
+      }
+    }
+    ~ExecutionUnitsMemoGuard() {
+      if (active) {
+        kernelspec::endBuildSegmentsConstSourceMemo();
+        endBuildSegmentsAdmissionMemo();
+      }
+    }
+  } memoGuard(slots_, numSlots_, segments_.size() > 1);
   auto join = [&](int first, int last) {
     first = std::max(first, 0);
     last = std::min(last, numSlots_ - 1);
@@ -9849,8 +10049,68 @@ static void widenLivenessToUnits(const Units& units,
   }
 }
 
+namespace dsp {
+struct WarmupAncestorsTable {
+  const NativeDynamicShapePlan* plan = nullptr;
+  int numSlots = 0;
+  int wordsPerSlot = 0;
+  std::vector<uint64_t> bits;
+};
+
+static thread_local WarmupAncestorsTable* tl_activeWarmupAncestors = nullptr;
+
+WarmupAncestorsTable* swapActiveWarmupAncestors(WarmupAncestorsTable* next) {
+  WarmupAncestorsTable* prev = tl_activeWarmupAncestors;
+  tl_activeWarmupAncestors = next;
+  return prev;
+}
+}  // namespace dsp
+
 std::vector<bool> NativeDynamicShapePlan::warmupAncestors(int stepIdx) const {
+  // Earlier steps of the writer's own unit run in the writer's program; they
+  // have not finished reading when it stores.
+  if (static_cast<int>(warmupUnits_.start.size()) != numSlots_) {
+    THROW_EXCEPTION(("warmupAncestors: the first-execution coloring units cover " +
+                     std::to_string(warmupUnits_.start.size()) + " steps, the plan has " +
+                     std::to_string(numSlots_)).c_str());
+  }
   std::vector<bool> ancestors(numSlots_, false);
+  // Replay runs a step outside a native-only graph before the launch, ahead of
+  // every captured step, so no step is ordered before its store: it may hold a
+  // color (its readers still precede any later borrower) but never borrow one.
+  if (runsOutsideNativeOnlyGraph(slots_[stepIdx])) return ancestors;
+  const int unitStart = warmupUnits_.start[stepIdx];
+  const int limit = std::min(unitStart, stepIdx);
+  if (limit <= 0) return ancestors;
+
+  if (auto* tbl = dsp::tl_activeWarmupAncestors;
+      tbl != nullptr && tbl->plan == this && tbl->numSlots == numSlots_ &&
+      stepIdx >= 0 && stepIdx < numSlots_) {
+    const uint64_t* row = tbl->bits.data() + static_cast<size_t>(stepIdx) * static_cast<size_t>(tbl->wordsPerSlot);
+    const int maxWord = (limit + 63) >> 6;
+    for (int w = 0; w < maxWord; ++w) {
+      uint64_t word = row[w];
+      if (word == 0) continue;
+      const int base = w << 6;
+      if (base + 64 > limit) {
+        const int rem = limit - base;
+        word &= (1ULL << rem) - 1ULL;
+      }
+#if defined(__GNUC__) || defined(__clang__)
+      while (word != 0) {
+        ancestors[base + __builtin_ctzll(word)] = true;
+        word &= word - 1;
+      }
+#else
+      const int endBit = std::min(64, limit - base);
+      for (int b = 0; b < endBit; ++b) {
+        if ((word >> b) & 1ULL) ancestors[base + b] = true;
+      }
+#endif
+    }
+    return ancestors;
+  }
+
   std::vector<int> pending{stepIdx};
   while (!pending.empty()) {
     int step = pending.back();
@@ -9865,18 +10125,7 @@ std::vector<bool> NativeDynamicShapePlan::warmupAncestors(int stepIdx) const {
       pending.push_back(producer);
     }
   }
-  // Earlier steps of the writer's own unit run in the writer's program; they
-  // have not finished reading when it stores.
-  if (static_cast<int>(warmupUnits_.start.size()) != numSlots_) {
-    THROW_EXCEPTION(("warmupAncestors: the first-execution coloring units cover " +
-                     std::to_string(warmupUnits_.start.size()) + " steps, the plan has " +
-                     std::to_string(numSlots_)).c_str());
-  }
   for (int step = warmupUnits_.start[stepIdx]; step < stepIdx; ++step) ancestors[step] = false;
-  // Replay runs a step outside a native-only graph before the launch, ahead of
-  // every captured step, so no step is ordered before its store: it may hold a
-  // color (its readers still precede any later borrower) but never borrow one.
-  if (runsOutsideNativeOnlyGraph(slots_[stepIdx])) std::fill(ancestors.begin(), ancestors.end(), false);
   return ancestors;
 }
 
@@ -12538,6 +12787,9 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
     try {
       dispatchStatus = dispatchSegment(segment, externalInputs, numExternalInputs,
                                        stream, segUsedGraph);
+      if (executeCount_ == 0) {
+        resetBuildSegmentsLiveMemoEntries();
+      }
     } catch (...) {
       const std::exception_ptr dispatchFailure = std::current_exception();
       try {
@@ -14725,6 +14977,20 @@ SelectedBackend NativeDynamicShapePlan::resolveBackendForSegment(bool isBackendE
 // See that comment for the rationale (single shared admission predicate).
 void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
 void endBuildSegmentsAdmissionMemo();
+}  // namespace graph
+namespace kernelspec {
+void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
+void endBuildSegmentsConstSourceMemo();
+}  // namespace kernelspec
+namespace graph {
+
+static bool backendHasEmissionProbe(const GraphBackend* backend) {
+  if (backend == nullptr) return false;
+  const char* engine = backend->kernelLaneEngine();
+  if (engine == nullptr || engine[0] == '\0') return false;
+  kernelspec::RegisteredLaneTables tables;
+  return kernelspec::findLaneTables(engine, tables) && tables.hasProbeEmission;
+}
 
 static bool graphBackendAdmitsSegment(
     const GraphSegmentDef& def, const GraphBackendRequest& request,
@@ -14736,13 +15002,19 @@ static bool graphBackendAdmitsSegment(
   if (def.isCapturable) {
     if (resolvedOut == nullptr) {
       // Boolean-only admission check: stop at the first admitting candidate
-      // instead of probing every lower-priority fallback backend.
-      for (GraphBackend* backend : candidates) {
-        if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(request)) continue;
-        if (dataDependentExtent && !backend->planningPolicy(request).supportsDataDependentExtents) continue;
-        if (backend->canResolveSegment(request, slots, def.startSlot, def.endSlot)) {
-          resolved.push_back(backend);
-          break;
+      // instead of probing every lower-priority fallback backend. Check
+      // probe-free lanes (pure table admission) before lanes whose admission
+      // invokes vendor compile_model emission probes (exact boolean OR).
+      for (int pass = 0; pass < 2 && resolved.empty(); ++pass) {
+        const bool wantProbe = (pass == 1);
+        for (GraphBackend* backend : candidates) {
+          if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(request)) continue;
+          if (backendHasEmissionProbe(backend) != wantProbe) continue;
+          if (dataDependentExtent && !backend->planningPolicy(request).supportsDataDependentExtents) continue;
+          if (backend->canResolveSegment(request, slots, def.startSlot, def.endSlot)) {
+            resolved.push_back(backend);
+            break;
+          }
         }
       }
     } else {
@@ -14775,6 +15047,14 @@ void NativeDynamicShapePlan::placeSegmentBackend(
     GraphSegment& seg, const GraphBackendRequest& request,
     const std::vector<GraphBackend*>& candidates) {
   const ModeContract modeContract = ModeContract::forMode(graphExecutionMode_);
+  const bool compilerPlacement =
+      modeContract.requiresCompilation || modeContract.needsJitBackend;
+  if (!compilerPlacement) {
+    // Recorder-only modes (CUDA_GRAPHS, SLOT_BY_SLOT, etc.) do not require a
+    // GraphBackend candidate; platformResolveBackend owns their placement.
+    seg.def.selectedBackend = resolveBackendForSegment(seg.def.isCapturable);
+    return;
+  }
   // Each candidate's decline reason is built only when BACKEND diagnostics
   // are on, so the EMULATED_REPLAY placement below can say why no graph
   // backend took the range (an all-native-region range, ADR-0168, otherwise
@@ -14787,13 +15067,7 @@ void NativeDynamicShapePlan::placeSegmentBackend(
   std::string declineReason;
   const bool graphBackendAdmitted = graphBackendAdmitsSegment(
       seg.def, request, candidates, slots_, nullptr, explainDecline ? &declineReason : nullptr);
-  const bool compilerPlacement =
-      modeContract.requiresCompilation || modeContract.needsJitBackend;
-  if (!compilerPlacement) {
-    // Recorder-only modes (CUDA_GRAPHS, Vulkan, etc.) do not require a
-    // GraphBackend candidate; platformResolveBackend owns their placement.
-    seg.def.selectedBackend = resolveBackendForSegment(seg.def.isCapturable);
-  } else if (!graphBackendAdmitted && modeContract.allowsFallback) {
+  if (!graphBackendAdmitted && modeContract.allowsFallback) {
     // Placement is decided before execution: graph candidates have already
     // rejected this range, so its third-tier owner is the platform's own
     // replay. In a capturing mode a capturable range gets the platform's
@@ -14880,7 +15154,8 @@ bool NativeDynamicShapePlan::resegmentForFreeze(bool allowCaptureMemoryBudget, b
   if (keptUnchangedSegments != nullptr) *keptUnchangedSegments = false;
   const ModeContract modeContract = ModeContract::forMode(graphExecutionMode_);
   const bool useCaptureMemoryBudget = allowCaptureMemoryBudget &&
-      modeContract.usesGraphCapture && !modeContract.requiresCompilation;
+      modeContract.usesGraphCapture && !modeContract.requiresCompilation &&
+      platformEstimateCaptureBudget() != SIZE_MAX;
   const bool mergeSegments = Environment::getInstance().dspFreezeMergeSegments();
   // `forceRebuild` is set only by resolveProvisionalAdmissionIfNeeded()'s
   // ADR-0141 case-4 catch-up: that call MUST rebuild against the now-live
@@ -14890,11 +15165,26 @@ bool NativeDynamicShapePlan::resegmentForFreeze(bool allowCaptureMemoryBudget, b
   // caller (normal freeze, auto-seal) leaves this false and keeps the
   // existing early-return behavior unchanged.
   if (!forceRebuild) {
-    if (!mergeSegments && !useCaptureMemoryBudget) return false;
+    if (!mergeSegments && !useCaptureMemoryBudget) {
+      if (keptUnchangedSegments != nullptr && !segments_.empty()) {
+        for (auto& seg : segments_) seg.exec.markArgsStale();
+        *keptUnchangedSegments = true;
+      }
+      return false;
+    }
   }
   int oldSegCount = static_cast<int>(segments_.size());
   if (!forceRebuild) {
-    if (oldSegCount <= 1 && !useCaptureMemoryBudget) return false;
+    // When there is already at most 1 segment and admission is still provisional
+    // (no live shapes yet), memory-budget splitting has 0 bytes per slot and
+    // resolveProvisionalAdmissionIfNeeded() will forceRebuild once shapes arrive.
+    if (oldSegCount <= 1 && (!useCaptureMemoryBudget || segmentsAdmittedWithoutSources_)) {
+      if (keptUnchangedSegments != nullptr && !segments_.empty()) {
+        for (auto& seg : segments_) seg.exec.markArgsStale();
+        *keptUnchangedSegments = true;
+      }
+      return false;
+    }
   }
 
   // ADR-0167 fail-closed (Level 2), BEFORE any state is discarded: when this rebuild is a final
@@ -15138,6 +15428,8 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     DSP_DIAG(SEGMENT, "buildSegments: skipped (numSlots=0)");
     return;
   }
+  const bool profileBuildSegs = DSP_DIAG_ENABLED(TIMING);
+  const auto tBuildSegs0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   // Segmentation-level shape-variance classification (ADR-0135 S1/S2 data
   // point): a slot transitively downstream of a dynamic-output-size producer
@@ -15226,9 +15518,15 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   const GraphBackendPlanningPolicy segmentBackendPolicy =
       getResolvedGraphBackendPlanningPolicy();
   struct BuildSegmentsAdmissionMemoGuard {
-    explicit BuildSegmentsAdmissionMemoGuard(const NativeSlot* s) { beginBuildSegmentsAdmissionMemo(s); }
-    ~BuildSegmentsAdmissionMemoGuard() { endBuildSegmentsAdmissionMemo(); }
-  } buildSegmentsMemoGuard(slots_);
+    BuildSegmentsAdmissionMemoGuard(const NativeSlot* s, int n) {
+      beginBuildSegmentsAdmissionMemo(s);
+      kernelspec::beginBuildSegmentsConstSourceMemo(s, n);
+    }
+    ~BuildSegmentsAdmissionMemoGuard() {
+      kernelspec::endBuildSegmentsConstSourceMemo();
+      endBuildSegmentsAdmissionMemo();
+    }
+  } buildSegmentsMemoGuard(slots_, numSlots_);
   const bool separateMatrixMultiplySegments =
       segmentBackendPolicy.separateMatrixMultiplySegments;
   DSP_DIAG(SEGMENT,
@@ -15490,28 +15788,54 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   const bool autoPlacementDataDependentExtents =
       !useCompilerTopologyEligibility && modeContract.needsJitBackend &&
       anyCandidateSupportsDataDependentExtents;
+  int64_t profDdeUs = 0;
+  int profDdeCalls = 0;
   auto dataDependentExtentLaneAdmitsSlot = [&](int slotIndex) {
-    for (GraphBackend* backend : segmentBackendCandidates) {
-      if (backend != nullptr && backend->isAvailable() &&
-          backend->isResolvable(segmentBackendRequest) &&
-          backend->planningPolicy(segmentBackendRequest).supportsDataDependentExtents &&
-          backend->canResolveSlot(segmentBackendRequest, slots_, slotIndex)) {
-        return true;
+    const auto t0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool ok = false;
+    for (int pass = 0; pass < 2 && !ok; ++pass) {
+      const bool wantProbe = (pass == 1);
+      for (GraphBackend* backend : segmentBackendCandidates) {
+        if (backend != nullptr && backend->isAvailable() &&
+            backend->isResolvable(segmentBackendRequest) &&
+            backendHasEmissionProbe(backend) == wantProbe &&
+            backend->planningPolicy(segmentBackendRequest).supportsDataDependentExtents &&
+            backend->canResolveSlot(segmentBackendRequest, slots_, slotIndex)) {
+          ok = true;
+          break;
+        }
       }
     }
-    return false;
+    if (profileBuildSegs) {
+      profDdeUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - t0).count();
+      ++profDdeCalls;
+    }
+    return ok;
   };
   auto dataDependentExtentRangeAdmitted = [&](int start, int end) {
-    for (GraphBackend* backend : segmentBackendCandidates) {
-      if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(segmentBackendRequest) ||
-          !backend->planningPolicy(segmentBackendRequest).supportsDataDependentExtents) {
-        continue;
-      }
-      if (backend->canResolveSegment(segmentBackendRequest, slots_, start, end)) {
-        return true;
+    const auto t0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool ok = false;
+    for (int pass = 0; pass < 2 && !ok; ++pass) {
+      const bool wantProbe = (pass == 1);
+      for (GraphBackend* backend : segmentBackendCandidates) {
+        if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(segmentBackendRequest) ||
+            backendHasEmissionProbe(backend) != wantProbe ||
+            !backend->planningPolicy(segmentBackendRequest).supportsDataDependentExtents) {
+          continue;
+        }
+        if (backend->canResolveSegment(segmentBackendRequest, slots_, start, end)) {
+          ok = true;
+          break;
+        }
       }
     }
-    return false;
+    if (profileBuildSegs) {
+      profDdeUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - t0).count();
+      ++profDdeCalls;
+    }
+    return ok;
   };
 
   // A caller-pinned segment backend override (setSegmentBackendOverride)
@@ -15542,6 +15866,23 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // device capture.
   const bool autoPlacementLanePrograms =
       !useCompilerTopologyEligibility && modeContract.needsJitBackend;
+  const bool noOverridesOrPolicyRules =
+      segmentBackendOverrides_.empty() &&
+      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE);
+  std::vector<GraphBackend*> unpinnedRankedCandidates;
+  GraphBackendRequest unpinnedProbeRequest = segmentBackendRequest;
+  if (noOverridesOrPolicyRules) {
+    GraphSegment dummyProbe;
+    dummyProbe.def.startSlot = 0;
+    dummyProbe.def.endSlot = 0;
+    dummyProbe.def.isCapturable = true;
+    unpinnedProbeRequest = makeSegmentGraphBackendRequest(dummyProbe);
+    unpinnedRankedCandidates = segmentGraphBackendCandidates(dummyProbe);
+  }
+  int64_t profLpSlotUs = 0;
+  int64_t profLpRangeUs = 0;
+  int profLpSlotCalls = 0;
+  int profLpRangeCalls = 0;
   // The segment placement would form over [start, end]: the pinned lane of the
   // override range holding it, else the plan's own candidates and request.
   auto laneProgramProbe = [&](int start, int end) {
@@ -15549,29 +15890,74 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     probe.def.startSlot = start;
     probe.def.endSlot = end;
     probe.def.isCapturable = true;
-    const auto pinned = segmentBackendOverrides_.find(overrideKeyForSlot(start));
-    if (pinned != segmentBackendOverrides_.end()) probe.def.backendOverride = pinned->second;
+    if (!segmentBackendOverrides_.empty()) {
+      const auto pinned = segmentBackendOverrides_.find(overrideKeyForSlot(start));
+      if (pinned != segmentBackendOverrides_.end()) probe.def.backendOverride = pinned->second;
+    }
     return probe;
   };
   // Placement's own question (placeSegmentBackend -> graphBackendAdmitsSegment)
   // for [start, end], so the topology built here and the placement that follows
   // cannot disagree. A range crossing an override boundary is never one segment.
   auto laneProgramRangeAdmitted = [&](int start, int end) {
-    if (overrideKeyForSlot(start) != overrideKeyForSlot(end)) return false;
-    const GraphSegment probe = laneProgramProbe(start, end);
-    return graphBackendAdmitsSegment(probe.def, makeSegmentGraphBackendRequest(probe),
+    if (!segmentBackendOverrides_.empty() && overrideKeyForSlot(start) != overrideKeyForSlot(end)) return false;
+    const auto t0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool ok = false;
+    if (noOverridesOrPolicyRules) {
+      GraphSegmentDef def;
+      def.startSlot = start;
+      def.endSlot = end;
+      def.isCapturable = true;
+      ok = graphBackendAdmitsSegment(def, unpinnedProbeRequest, unpinnedRankedCandidates, slots_);
+    } else {
+      const GraphSegment probe = laneProgramProbe(start, end);
+      ok = graphBackendAdmitsSegment(probe.def, makeSegmentGraphBackendRequest(probe),
                                      segmentGraphBackendCandidates(probe), slots_);
+    }
+    if (profileBuildSegs) {
+      profLpRangeUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - t0).count();
+      ++profLpRangeCalls;
+    }
+    return ok;
   };
   auto laneProgramAdmitsSlot = [&](int slotIndex) {
-    const GraphSegment probe = laneProgramProbe(slotIndex, slotIndex);
-    const GraphBackendRequest request = makeSegmentGraphBackendRequest(probe);
-    for (GraphBackend* backend : segmentGraphBackendCandidates(probe)) {
-      if (backend != nullptr && backend->isAvailable() && backend->isResolvable(request) &&
-          backend->canResolveSlot(request, slots_, slotIndex)) {
-        return true;
+    const auto t0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool ok = false;
+    if (noOverridesOrPolicyRules) {
+      for (int pass = 0; pass < 2 && !ok; ++pass) {
+        const bool wantProbe = (pass == 1);
+        for (GraphBackend* backend : unpinnedRankedCandidates) {
+          if (backend != nullptr && backend->isAvailable() && backend->isResolvable(unpinnedProbeRequest) &&
+              backendHasEmissionProbe(backend) == wantProbe &&
+              backend->canResolveSlot(unpinnedProbeRequest, slots_, slotIndex)) {
+            ok = true;
+            break;
+          }
+        }
+      }
+    } else {
+      const GraphSegment probe = laneProgramProbe(slotIndex, slotIndex);
+      const GraphBackendRequest request = makeSegmentGraphBackendRequest(probe);
+      const std::vector<GraphBackend*> probeCandidates = segmentGraphBackendCandidates(probe);
+      for (int pass = 0; pass < 2 && !ok; ++pass) {
+        const bool wantProbe = (pass == 1);
+        for (GraphBackend* backend : probeCandidates) {
+          if (backend != nullptr && backend->isAvailable() && backend->isResolvable(request) &&
+              backendHasEmissionProbe(backend) == wantProbe &&
+              backend->canResolveSlot(request, slots_, slotIndex)) {
+            ok = true;
+            break;
+          }
+        }
       }
     }
-    return false;
+    if (profileBuildSegs) {
+      profLpSlotUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+      ++profLpSlotCalls;
+    }
+    return ok;
   };
   auto isSlotBackendEligible = [&](int slotIndex) {
     const NativeSlot& slot = slots_[slotIndex];
@@ -15718,6 +16104,41 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // must not fragment a compiled/captured segment.
   const std::vector<uint8_t> liveValueOutputSlots =
       dsp::computeLiveValueOutputSlots(slots_, numSlots_, totalOutputSlots_);
+  // O(1) incremental shape-control consumer check: precompute producer step per output slot
+  // once so the main loop checks only slot `i` instead of O(N^2) scanning [startSlot..i].
+  // If any shape-control consumer reads an output produced at or after its own step (loop
+  // back-edge), fall back to the full range scan.
+  std::vector<int> outputSlotProducerStep(totalOutputSlots_ > 0 ? static_cast<size_t>(totalOutputSlots_) : 0, -1);
+  for (int s = 0; s < numSlots_; ++s) {
+    if (slots_[s].wiring.outputSlotIndices == nullptr) continue;
+    for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
+      const int outIdx = slots_[s].wiring.outputSlotIndices[o];
+      if (outIdx >= 0 && outIdx < totalOutputSlots_ && outputSlotProducerStep[static_cast<size_t>(outIdx)] < 0) {
+        outputSlotProducerStep[static_cast<size_t>(outIdx)] = s;
+      }
+    }
+  }
+  bool anyBackEdgeShapeControl = false;
+  for (int s = 0; s < numSlots_ && !anyBackEdgeShapeControl; ++s) {
+    const NativeSlot& sl = slots_[s];
+    if (!sl.flags.outputShapeDependsOnInputValues || sl.ident.op == nullptr || sl.wiring.inputSourceIndices == nullptr)
+      continue;
+    const auto* desc = sl.ident.op->getOpDescriptor();
+    if (desc == nullptr || !desc->declaresShapeValueInputs()) continue;
+    for (int inp = 0; inp < sl.wiring.numInputs; ++inp) {
+      if (!desc->usesInputValuesForShape(inp, sl.wiring.numInputs, sl.args.numIArgs, sl.args.bArgs, sl.args.numBArgs))
+        continue;
+      const int srcIdx = sl.wiring.inputSourceIndices[inp];
+      if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
+      if (srcIdx < static_cast<int>(liveValueOutputSlots.size()) && liveValueOutputSlots[srcIdx] == 0) continue;
+      const int p = outputSlotProducerStep[static_cast<size_t>(srcIdx)];
+      if (p >= s) {
+        anyBackEdgeShapeControl = true;
+        break;
+      }
+    }
+  }
+  const auto tBuildMain0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   for (int i = 1; i < numSlots_; i++) {
     bool thisCapturable =
@@ -15930,9 +16351,38 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     if (i > current.def.startSlot) {
       int consumerInput = -1;
       int producerStep = -1;
-      const int consumer = dsp::firstIntraRangeShapeControlConsumer(slots_, current.def.startSlot, i,
-                                                                    &consumerInput, &producerStep,
-                                                                    &liveValueOutputSlots);
+      int consumer = -1;
+      if (anyBackEdgeShapeControl) {
+        consumer = dsp::firstIntraRangeShapeControlConsumer(slots_, current.def.startSlot, i,
+                                                            &consumerInput, &producerStep,
+                                                            &liveValueOutputSlots);
+      } else {
+        // [current.def.startSlot .. i-1] is already clean and no shape-control input reads a
+        // later step, so only slot `i` itself can introduce an intra-range shape-control consumer.
+        const NativeSlot& sl = slots_[i];
+        if (sl.flags.outputShapeDependsOnInputValues && sl.ident.op != nullptr &&
+            sl.wiring.inputSourceIndices != nullptr) {
+          const auto* desc = sl.ident.op->getOpDescriptor();
+          if (desc != nullptr && desc->declaresShapeValueInputs()) {
+            for (int inp = 0; inp < sl.wiring.numInputs; ++inp) {
+              if (!desc->usesInputValuesForShape(inp, sl.wiring.numInputs, sl.args.numIArgs,
+                                                 sl.args.bArgs, sl.args.numBArgs))
+                continue;
+              const int srcIdx = sl.wiring.inputSourceIndices[inp];
+              if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
+              if (srcIdx < static_cast<int>(liveValueOutputSlots.size()) && liveValueOutputSlots[srcIdx] == 0)
+                continue;
+              const int p = outputSlotProducerStep[static_cast<size_t>(srcIdx)];
+              if (p >= current.def.startSlot && p <= i) {
+                consumer = i;
+                consumerInput = inp;
+                producerStep = p;
+                break;
+              }
+            }
+          }
+        }
+      }
       shapeControlBoundary = consumer >= 0;
       if (shapeControlBoundary) {
         DSP_DIAG_SEG(SEGMENT, current.def.startSlot,
@@ -16022,8 +16472,7 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
                                &current.def.cachePositionGuardSlots,
                                &current.def.bandBoundGuardCandidateSlots);
   segments_.push_back(std::move(current));
-
-  // Splits [rangeStart, rangeEnd] into maximal runs of equal capturableAt(slot)
+  const auto tBuildTopo0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // and appends one segment per run. Shared by the two topology passes below.
   auto splitRangeByCapturability = [&](int rangeStart, int rangeEnd, const auto& capturableAt,
                                        const char* what, std::vector<GraphSegment>& pieces) {
@@ -16180,6 +16629,7 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   }
 
   // Propagate outputSlots_, resolve backend, and detect value-dep ops for all segments.
+  const auto tBuildPlace0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   for (auto& seg : segments_) {
     seg.slotArrayCache = outputSlots_;
     seg.def.isFunctionalReplayEligible = !hasControlFlow_;
@@ -16277,6 +16727,7 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // (views, shapes, identity, constants) are merged into the preceding segment.
   // This mirrors XLA's DeclusterNodes which removes trivially small clusters.
   static constexpr int MIN_PROFITABLE_SIZE = 4;
+  const auto tBuildMerge0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   if (segments_.size() > 1) {
     std::vector<GraphSegment> merged;
@@ -16497,6 +16948,24 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   disableFusedChainsAcrossSegmentBoundaries(
       slots_, numSlots_, segments_, "segment-build");
   refreshDynamicSegmentBoundaryAnalysis();
+  if (profileBuildSegs) {
+    const auto tBuildEnd = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(tBuildEnd - tBuildSegs0).count();
+    const double preMs = std::chrono::duration<double, std::milli>(tBuildMain0 - tBuildSegs0).count();
+    const double mainMs = std::chrono::duration<double, std::milli>(tBuildTopo0 - tBuildMain0).count();
+    const double topoMs = std::chrono::duration<double, std::milli>(tBuildPlace0 - tBuildTopo0).count();
+    const double placeMs = std::chrono::duration<double, std::milli>(tBuildMerge0 - tBuildPlace0).count();
+    const double mergeMs = std::chrono::duration<double, std::milli>(tBuildEnd - tBuildMerge0).count();
+    DSP_DIAG(TIMING,
+             "build_segments_profile slots=%d segments=%d total_ms=%.2f budgetReady=%d provisional=%d "
+             "pre_ms=%.2f main_ms=%.2f topo_ms=%.2f place_ms=%.2f merge_ms=%.2f "
+             "lpSlot_ms=%.2f(%d) lpRange_ms=%.2f(%d) dde_ms=%.2f(%d)",
+             numSlots_, (int)segments_.size(), ms, captureMemoryBudgetReady ? 1 : 0,
+             segmentsAdmittedWithoutSources_ ? 1 : 0, preMs, mainMs, topoMs, placeMs, mergeMs,
+             static_cast<double>(profLpSlotUs) / 1000.0, profLpSlotCalls,
+             static_cast<double>(profLpRangeUs) / 1000.0, profLpRangeCalls,
+             static_cast<double>(profDdeUs) / 1000.0, profDdeCalls);
+  }
 }
 
 // ─── fromFlatGraph (delegates to NativePlanCompiler) ─────────────────────────

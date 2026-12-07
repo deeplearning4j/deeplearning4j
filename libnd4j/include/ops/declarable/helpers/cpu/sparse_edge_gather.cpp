@@ -38,11 +38,67 @@
 
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/sparse_edge_gather.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void spEdgeRunSpinOrParallel_(LongType workItems, LongType totalElems, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalElems <= 8192) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+}  // namespace
 
 static SD_INLINE bool edgeNodeInRange(const LongType v, const LongType numNodes) {
   return v >= 0 && v < numNodes;
@@ -61,7 +117,6 @@ static void csrEdgeGather_(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
   const LongType F = xArr.sizeAt(1);
   if (nnz == 0 || F == 0) return;
 
-  // bufferAsT() is already shifted to each view's base: only stride-derived relative offsets below.
   const I* ciBuf = colIdx.bufferAsT<I>();
   const X* xBuf = xArr.bufferAsT<X>();
   X* efBuf = edgeFeat.bufferAsT<X>();
@@ -72,13 +127,27 @@ static void csrEdgeGather_(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
   const LongType es0 = edgeFeat.strideAt(0);
   const LongType es1 = edgeFeat.strideAt(1);
 
-  // Each thread owns whole output rows (edges): fully writing, race-free.
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto e = start; e < stop; e += increment) {
+  if (xs1 == 1 && es1 == 1) {
+    const size_t rowBytes = static_cast<size_t>(F) * sizeof(X);
+    spEdgeRunSpinOrParallel_(nnz, nnz * F, [=](LongType start, LongType stop) {
+      for (LongType e = start; e < stop; ++e) {
+        const LongType rawNode = static_cast<LongType>(ciBuf[e * cs0]);
+        X* efRow = efBuf + e * es0;
+        if (!edgeNodeInRange(rawNode, numNodes)) {
+          std::fill_n(efRow, F, static_cast<X>(0));
+        } else {
+          std::memcpy(efRow, xBuf + rawNode * xs0, rowBytes);
+        }
+      }
+    });
+    return;
+  }
+
+  spEdgeRunSpinOrParallel_(nnz, nnz * F, [=](LongType start, LongType stop) {
+    for (LongType e = start; e < stop; ++e) {
       const LongType rawNode = static_cast<LongType>(ciBuf[e * cs0]);
       X* efRow = efBuf + e * es0;
       if (!edgeNodeInRange(rawNode, numNodes)) {
-        // ADR 0128: an out-of-range node id zero-fills this edge's whole feature row -- no read of X.
         for (LongType f = 0; f < F; ++f) efRow[f * es1] = static_cast<X>(0);
         continue;
       }
@@ -87,8 +156,7 @@ static void csrEdgeGather_(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
         efRow[f * es1] = xRow[f * xs1];
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, nnz);
+  });
 }
 
 void csr_edge_gather(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
@@ -126,20 +194,33 @@ static void csrEdgeGatherBp_(NDArray& colIdx, NDArray& gradEdge, NDArray& dX) {
   const LongType ds0 = dX.strideAt(0);
   const LongType ds1 = dX.strideAt(1);
 
-  // Partition the feature columns: duplicate node rows from different edges only ever collide
-  // within one thread's own column range.
-  auto func = PRAGMA_THREADS_FOR {
+  if (ges1 == 1 && ds1 == 1) {
+    spEdgeRunSpinOrParallel_(F, nnz * F, [=](LongType start, LongType stop) {
+      for (LongType e = 0; e < nnz; ++e) {
+        const LongType rawNode = static_cast<LongType>(ciBuf[e * cs0]);
+        if (!edgeNodeInRange(rawNode, numNodes)) continue;
+        const X* geRow = geBuf + e * ges0;
+        X* dxRow = dxBuf + rawNode * ds0;
+        PRAGMA_OMP_SIMD
+        for (LongType f = start; f < stop; ++f) {
+          dxRow[f] += geRow[f];
+        }
+      }
+    });
+    return;
+  }
+
+  spEdgeRunSpinOrParallel_(F, nnz * F, [=](LongType start, LongType stop) {
     for (LongType e = 0; e < nnz; ++e) {
       const LongType rawNode = static_cast<LongType>(ciBuf[e * cs0]);
-      if (!edgeNodeInRange(rawNode, numNodes)) continue;  // ADR 0128: no gradient for an out-of-range edge.
+      if (!edgeNodeInRange(rawNode, numNodes)) continue;
       const X* geRow = geBuf + e * ges0;
       X* dxRow = dxBuf + rawNode * ds0;
-      for (auto f = start; f < stop; f += increment) {
+      for (LongType f = start; f < stop; ++f) {
         dxRow[f * ds1] += geRow[f * ges1];
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, F);
+  });
 }
 
 void csr_edge_gather_bp(NDArray& colIdx, NDArray& xArr, NDArray& gradEdge, NDArray& dX) {

@@ -21,6 +21,7 @@
 
 #include <array/ArrayOptions.h>
 #include <array/DataTypeUtils.h>
+#include <execution/Threads.h>
 #include <graph/kernelspec/ElementTypeTable.h>
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/OneDnnElements.h>
@@ -30,7 +31,9 @@
 #include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <helpers/MKLDNNStream.h>
 #include <helpers/shape.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -207,6 +210,7 @@ void carrierCopy(uint8_t* source, uint8_t* target, const std::vector<CarrierAxis
 // A flat C-order copy, correct only for a dense row-major pair (denseRowMajorPair above): one run of
 // length * width bytes under the byte carrier (carrierCopy), or a 1-D reorder at the operands' own element type.
 void flatCopy(NDArray* input, NDArray* output, const LayoutCopyForm& form = LayoutCopyForm()) {
+  const onednnUtils::ElementwiseTeamScope team(input->lengthOf());
   dnnl::stream& stream = onednnUtils::threadStream();
   if (form.byteCarrier) {
     const auto width = static_cast<LongType>(DataTypeUtils::sizeOfElement(input->dataType()));
@@ -236,6 +240,94 @@ void flatCopy(NDArray* input, NDArray* output, const LayoutCopyForm& form = Layo
 void permuteCopy(NDArray* input, NDArray* output, const std::vector<LongType>& permutation) {
   std::vector<LongType> perm(permutation);
   NDArray* permuted = input->permute(perm, false, false);
+  // Fast 0-ULP bit-exact contiguous-strip memcpy for dense C-order output when the permuted view
+  // has a contiguous trailing strip >= 64 bytes (e.g. Vision pixel-shuffle {0,1,3,2,4,5} with
+  // inner dim 768 = 3 KB, or BSHD<->BHSD {0,2,1,3} with headDim 64-256).
+  const int pRank = permuted->rankOf();
+  if (!permuted->isS() && !output->isS() && permuted->dataType() == output->dataType() &&
+      output->ordering() == 'c' && shape::strideDescendingCAscendingF(output->shapeInfo()) &&
+      pRank >= 2 && pRank <= 12 && permuted->lengthOf() > 0 &&
+      permuted->lengthOf() == output->lengthOf()) {
+    const size_t elemBytes = static_cast<size_t>(DataTypeUtils::sizeOfElement(permuted->dataType()));
+    const auto* inBytes = reinterpret_cast<const uint8_t*>(permuted->bufferWithOffset(0));
+    auto* outBytes = reinterpret_cast<uint8_t*>(output->bufferWithOffset(0));
+    if (elemBytes > 0 && inBytes != nullptr && outBytes != nullptr && inBytes != outBytes) {
+      LongType innerElems = 1;
+      int splitAxis = pRank;
+      for (int d = pRank - 1; d >= 0; --d) {
+        const LongType sz = permuted->sizeAt(d);
+        if (sz <= 1) {
+          splitAxis = d;
+          continue;
+        }
+        if (permuted->strideAt(d) == innerElems) {
+          innerElems *= sz;
+          splitAxis = d;
+        } else {
+          break;
+        }
+      }
+      const size_t stripBytes = static_cast<size_t>(innerElems) * elemBytes;
+      if (stripBytes >= 64) {
+        const LongType totalElems = permuted->lengthOf();
+        const LongType outerCount = totalElems / innerElems;
+        if (outerCount <= 1) {
+          std::memcpy(outBytes, inBytes, static_cast<size_t>(totalElems) * elemBytes);
+          output->tickWriteHost();
+          delete permuted;
+          return;
+        }
+        LongType outerShape[12];
+        LongType outerSrcByteStrides[12];
+        int outerRank = 0;
+        for (int d = 0; d < splitAxis; ++d) {
+          const LongType sz = permuted->sizeAt(d);
+          if (sz > 1) {
+            outerShape[outerRank] = sz;
+            outerSrcByteStrides[outerRank] = permuted->strideAt(d) * static_cast<LongType>(elemBytes);
+            ++outerRank;
+          }
+        }
+        auto copyRange = [&](LongType rStart, LongType rStop) {
+          LongType coords[12];
+          LongType rem = rStart;
+          LongType srcOff = 0;
+          for (int d = outerRank - 1; d >= 0; --d) {
+            const LongType q = rem / outerShape[d];
+            const LongType c = rem - q * outerShape[d];
+            coords[d] = c;
+            srcOff += c * outerSrcByteStrides[d];
+            rem = q;
+          }
+          for (LongType r = rStart; r < rStop; ++r) {
+            std::memcpy(outBytes + static_cast<size_t>(r) * stripBytes, inBytes + srcOff, stripBytes);
+            if (r + 1 < rStop) {
+              for (int d = outerRank - 1; d >= 0; --d) {
+                ++coords[d];
+                srcOff += outerSrcByteStrides[d];
+                if (coords[d] < outerShape[d]) break;
+                srcOff -= outerShape[d] * outerSrcByteStrides[d];
+                coords[d] = 0;
+              }
+            }
+          }
+        };
+        const size_t totalBytes = static_cast<size_t>(totalElems) * elemBytes;
+        if (totalBytes <= 65536) {
+          copyRange(0, outerCount);
+        } else {
+          const LongType maxThreads = std::min<LongType>(
+              16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+          const LongType numThreads = std::min<LongType>(maxThreads, outerCount);
+          auto func = PRAGMA_THREADS_FOR { copyRange(start, stop); };
+          samediff::Threads::parallel_tad(func, 0, outerCount, 1, numThreads);
+        }
+        output->tickWriteHost();
+        delete permuted;
+        return;
+      }
+    }
+  }
   output->assign(permuted);
   delete permuted;
 }
@@ -291,6 +383,7 @@ void concatCopy(const std::vector<NDArray*>& nonEmpty, NDArray& output, int axis
   std::unordered_map<int, dnnl::memory> args;
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
   dnnl::concat::primitive_desc op_prim_desc(engine, z_mkl_md, axis, x_mkl_md, kernelspec::oneDnnStrictAttr());
+  const onednnUtils::ElementwiseTeamScope team(output.lengthOf());
   dnnl::stream& stream = onednnUtils::threadStream();
 
   // A traced copy records loadDataToMklStream's staging reorders ("load") with the rest.
@@ -338,6 +431,7 @@ void splitCopy(NDArray* input, const std::vector<NDArray*>& outputs, int axis, b
                const LayoutCopyForm& form = LayoutCopyForm()) {
   if (axis < 0) axis += input->rankOf();
 
+  const onednnUtils::ElementwiseTeamScope team(input->lengthOf());
   dnnl::stream& stream = onednnUtils::threadStream();
   if (form.byteCarrier) {
     // Output axis j reads input axis j (UNSTACK: the input axes other than `axis`, so a vector's outputs are rank-0

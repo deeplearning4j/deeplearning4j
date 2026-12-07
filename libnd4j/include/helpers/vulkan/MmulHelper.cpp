@@ -678,6 +678,17 @@ void MmulHelper::releaseCastCacheScopes(const void*) {}
 
 void MmulHelper::bumpCastCacheEpoch() {}
 
+// CPU-only MmulHelper.cpp owns the x86 AVX2 decode/wide spin pool used by host
+// CPU helpers (e.g. ggml_dequantize.cpp). Vulkan replaces helpers/impl/MmulHelper.cpp
+// with this translation unit, so provide the matching fallback symbols that return
+// false / 0 and let callers fall back to samediff::Threads::parallel_for.
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads() { return 0; }
+int cpuWideSpinPoolMaxThreads() { return 0; }
+bool tryRunCpuDecodeSpinTasks(int, void (*)(int, void*), void*) { return false; }
+bool tryRunCpuWideSpinTasks(int, void (*)(int, void*), void*) { return false; }
+}  // namespace detail
+
 }  // namespace sd
 
 #endif  // SD_VULKAN

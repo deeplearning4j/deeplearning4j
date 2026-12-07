@@ -60,7 +60,7 @@ public class ModelMemoryEstimator {
         for (SDVariable var : sd.variables()) {
             VariableType type = var.getVariableType();
             if (type == VariableType.CONSTANT || type == VariableType.VARIABLE) {
-                INDArray arr = var.getArr();
+                INDArray arr = sd.peekArrForVarName(var.name());
                 if (arr != null) {
                     total += arr.length() * arr.dataType().width();
                 }
@@ -83,7 +83,7 @@ public class ModelMemoryEstimator {
             boolean isActivation = (type == VariableType.ARRAY || type == VariableType.PLACEHOLDER);
 
             long bytes = 0;
-            INDArray arr = var.getArr();
+            INDArray arr = sd.peekArrForVarName(var.name());
             if (arr != null) {
                 bytes = arr.length() * arr.dataType().width();
             } else if (var.getShape() != null) {

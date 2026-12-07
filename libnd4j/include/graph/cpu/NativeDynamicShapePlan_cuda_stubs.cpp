@@ -43,19 +43,33 @@
 #include <graph/cpu/FunctionalReplayHandle.h>
 #include <graph/DspPhaseUtils.h>
 #include <graph/DspSegmentLifecycle.h>
+#include <system/config/DispatchEpoch.h>
 #include <graph/DspSegmentHelpers.h>
 #include <graph/WrittenInputOverlap.h>
 #include <graph/DspHashUtils.h>
 #include <graph/RoutingPolicySegmentHelpers.h>
 #include <execution/KernelStatusRecord.h>
+#include <chrono>
 #include <execution/LaunchContext.h>
 #include <helpers/MmulHelper.h>
 #include <config.h>
 
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <string>
 #include <ops/declarable/OpRegistrator.h>
+#include <graph/profiling/OpTimingTracker.h>
+#include <graph/dispatch/OpCoverageLedger.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
+#include <helpers/KernelSelectionEnvironment.h>
+#include <helpers/ReshapeOrder.h>
+#include <system/config/RoutingPolicy.h>
+#include <ops/declarable/helpers/activation_mul.h>
+#include <ops/declarable/helpers/assign.h>
+#include <ops/declarable/helpers/broadcastableFused.h>
+#include <ops/declarable/helpers/fused_llm_ops.h>
+#include <ops/declarable/helpers/rms_norm.h>
 
 #if HAVE_ONEDNN
 #include <graph/cpu/OneDnnGraphBackend.h>
@@ -63,6 +77,20 @@
 #if HAVE_OPENVINO
 #include <graph/cpu/OpenVinoGraphBackend.h>
 #endif
+
+#include <execution/Threads.h>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
+
+namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace graph {
@@ -225,6 +253,15 @@ bool NativeDynamicShapePlan::platformShouldKeepSegmentCache(const GraphSegment& 
 // all segments during phaseCompile() instead of lazily on second execution.
 // This moves compilation latency out of the hot path.
 
+}  // namespace graph
+namespace kernelspec {
+void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
+void endBuildSegmentsConstSourceMemo();
+}  // namespace kernelspec
+namespace graph {
+void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
+void endBuildSegmentsAdmissionMemo();
+
 void NativeDynamicShapePlan::platformPrecompileSegments(
     NDArray** externalInputs, int numExternalInputs) {
   DSP_REQUIRE_PLAN_PHASE_AT_MOST(PlanPhase::SHAPES_FROZEN, "platformPrecompileSegments");
@@ -268,7 +305,29 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     return;
   }
 
-  int compiled = 0, skipped = 0, replayFallback = 0, failed = 0;
+  int compiled = 0, skipped = 0, frozenConstSkipped = 0, replayFallback = 0, failed = 0;
+  const bool profilePrecompile = DSP_DIAG_ENABLED(TIMING);
+  const auto precompileT0 = profilePrecompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  double maxSegMs = 0.0;
+  double shapeKeyMsTotal = 0.0;
+  double lowerMsTotal = 0.0;
+  int maxSegStart = -1, maxSegEnd = -1;
+  std::string maxSegBackend;
+  struct PrecompileMemoGuard {
+    bool active = false;
+    explicit PrecompileMemoGuard(const NativeSlot* slots, int numSlots, bool enable) : active(enable) {
+      if (active) {
+        beginBuildSegmentsAdmissionMemo(slots);
+        kernelspec::beginBuildSegmentsConstSourceMemo(slots, numSlots);
+      }
+    }
+    ~PrecompileMemoGuard() {
+      if (active) {
+        kernelspec::endBuildSegmentsConstSourceMemo();
+        endBuildSegmentsAdmissionMemo();
+      }
+    }
+  } memoGuard(slots_, numSlots_, segments_.size() > 1);
   const bool allowsReplayFallback =
       ModeContract::forMode(graphExecutionMode_).allowsFallback;
   for (auto& seg : segments_) {
@@ -276,6 +335,14 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     // GRAPH_BACKEND.
     if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND) {
       skipped++;
+      continue;
+    }
+    // All-frozen-constant segments never execute after warmup (platformExecuteFrozen
+    // skips them at line 133 and compileAndSealSegments skips them too); unless an
+    // explicit backend override pins the segment, skip dead precompilation.
+    if (seg.def.allFrozenConstants && seg.def.backendOverride.empty()) {
+      skipped++;
+      frozenConstSkipped++;
       continue;
     }
     // Skip segments that already have a resolved backend
@@ -294,9 +361,11 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
       continue;
     }
 
+    const auto segT0 = profilePrecompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const LongType segShapeKey =
         computeSegmentShapeKey(seg, externalInputs, numExternalInputs);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
+    const auto segT1 = profilePrecompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     const GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
     const auto lowering = GraphBackendResolver::lowerSegment(
@@ -304,6 +373,19 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
         seg.def.startSlot, seg.def.endSlot, externalInputs, numExternalInputs,
         outputSlots_, totalOutputSlots_, segShapeKey, numSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
+    if (profilePrecompile) {
+      const auto segT2 = std::chrono::steady_clock::now();
+      shapeKeyMsTotal += std::chrono::duration<double, std::milli>(segT1 - segT0).count();
+      lowerMsTotal += std::chrono::duration<double, std::milli>(segT2 - segT1).count();
+      const double segMs =
+          std::chrono::duration<double, std::milli>(segT2 - segT0).count();
+      if (segMs > maxSegMs) {
+        maxSegMs = segMs;
+        maxSegStart = seg.def.startSlot;
+        maxSegEnd = seg.def.endSlot;
+        maxSegBackend = (lowering.backend != nullptr) ? lowering.backend->name() : "none";
+      }
+    }
     if (lowering.succeeded()) {
       seg.setResolvedGraphBackend(lowering.backend, segmentRequest);
       // ADR-0141: a sealed segment never binds a written input that partially overlaps one of its outputs.
@@ -328,6 +410,11 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
         SegmentLifecycle::markBackendReplayHandleSealed(
             seg.exec, lowering.backend->name(), segShapeKey,
             seg.def.startSlot, seg.def.endSlot);
+      }
+      if (seg.exec.segPhase.isSealed()) {
+        seg.resolvedDispatchFingerprint =
+            sd::config::DispatchEpoch::getInstance().fingerprint();
+        seg.resolvedExecutionMode = graphExecutionMode_;
       }
       compiled++;
       DSP_DIAG(COMPILE,
@@ -399,6 +486,15 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     }
   }
 
+  if (profilePrecompile) {
+    const double totalMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - precompileT0).count();
+    DSP_DIAG(TIMING,
+             "platform_precompile_profile total_ms=%.2f shapeKey_ms=%.2f lower_ms=%.2f compiled=%d skipped=%d frozenConstSkipped=%d "
+             "total=%d max_seg=[%d-%d](%s %.2fms)",
+             totalMs, shapeKeyMsTotal, lowerMsTotal, compiled, skipped, frozenConstSkipped, static_cast<int>(segments_.size()),
+             maxSegStart, maxSegEnd, maxSegBackend.c_str(), maxSegMs);
+  }
   DSP_DIAG(COMPILE,
            "platformPrecompileSegments: compiled=%d skipped=%d explicitReplay=%d "
            "failed=%d total=%d",
@@ -879,6 +975,303 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
   // List ops (ADR-0152) need the VariableSpace-backed harness executeListSlot
   // builds; see its definition in NativeDynamicShapePlan.cpp for why.
   if (slot.isListOp()) return executeListSlot(const_cast<NativeSlot&>(slot), context);
+
+  // Self-verifying direct CPU fast paths for SLOT_BY_SLOT / prefill / warmup execution
+  // (mirroring executeSlotGapFast in NativeDynamicShapePlan_segments.cpp): skips per-slot
+  // DeclarableOp::execute + KernelDispatchHelper::dispatchWithAutoTune + uncached
+  // OneDnnCastPrimitive::capability() reorder probing on hot float ops when unforced/unrouted.
+  if (context.isFastPath() && context.engine() == samediff::ENGINE_ANY &&
+      !sd::coverage::ledgerEnabled() && !graph::OpTimingTracker::getInstance().isEnabled() &&
+      !sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() &&
+      !sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) &&
+      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::EAGER_HELPER) &&
+      !sd::kernelspec::anyEpilogueOffered() && !slot.ident.opName.empty()) {
+    const auto& fIn = context.fastpath_in();
+    const auto& fOut = context.fastpath_out();
+    NDArray* outArr = (fOut.size() == 1) ? fOut[0] : nullptr;
+    if (outArr != nullptr && !outArr->isEmpty()) {
+      auto isNativeFloatDt = [](DataType dt) -> bool {
+        return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 ||
+               dt == DataType::DOUBLE;
+      };
+      const char c0 = slot.ident.opName[0];
+#if NOT_EXCLUDED(OP_cast)
+      if (c0 == 'c' && fIn.size() == 1 && slot.ident.opName == "cast") {
+        NDArray* in0 = fIn[0];
+        if (in0 != nullptr && !in0->isEmpty() && isNativeFloatDt(in0->dataType()) &&
+            isNativeFloatDt(outArr->dataType()) && outArr->isSameShape(in0)) {
+          const auto* iArgs = context.getIArguments();
+          const auto* dArgs = context.getDArguments();
+          const size_t nI = iArgs != nullptr ? iArgs->size() : 0;
+          const size_t nD = dArgs != nullptr ? dArgs->size() : 0;
+          bool targetOk = (nI <= 1 && nD <= 1 && (nI > 0 || nD > 0));
+          if (targetOk && nI == 1) {
+            const LongType code = (*iArgs)[0];
+            targetOk = (code >= 0 && code <= 255 && DataTypeUtils::fromInt(static_cast<int>(code)) == outArr->dataType());
+          }
+          if (targetOk && nD == 1) {
+            targetOk = ((*dArgs)[0] == outArr->dataType());
+          }
+          if (targetOk) {
+            if (in0->dataType() == outArr->dataType()) {
+              if (in0->buffer() != outArr->buffer()) {
+                outArr->assign(in0);
+              }
+              outArr->tickWriteHost();
+              return Status::OK;
+            } else if (in0->buffer() != outArr->buffer()) {
+              sd::ops::helpers::assign(context.launchContext(), outArr, in0);
+              outArr->tickWriteHost();
+              return Status::OK;
+            }
+          }
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_matmul)
+      if (c0 == 'm' && fIn.size() == 2 && slot.ident.opName == "matmul") {
+        const auto* iArgs = context.getIArguments();
+        const auto* tArgs = context.getTArguments();
+        const auto* dArgs = context.getDArguments();
+        const size_t nI = iArgs != nullptr ? iArgs->size() : 0;
+        const size_t nT = tArgs != nullptr ? tArgs->size() : 0;
+        const size_t nD = dArgs != nullptr ? dArgs->size() : 0;
+        const LongType matmulArith = (nI > 3) ? (*iArgs)[3] : 0;
+        const bool defaultI = (nI == 0) ||
+                              ((nI <= 0 || (*iArgs)[0] == 0) &&
+                               (nI <= 2 || (*iArgs)[2] == 0) &&
+                               (matmulArith == 0 || matmulArith == 1));
+        const bool defaultT = (nT == 0) ||
+                              ((nT <= 0 || (*tArgs)[0] == 1.0) &&
+                               (nT <= 1 || (*tArgs)[1] == 0.0));
+        if (nD <= 1 && defaultI && defaultT) {
+          NDArray* x = fIn[0];
+          NDArray* y = fIn[1];
+          if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+              (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::HALF) &&
+              y->dataType() == x->dataType() &&
+              (outArr->dataType() == x->dataType() ||
+               (x->dataType() == DataType::HALF && outArr->dataType() == DataType::FLOAT32)) &&
+              x->getDataBuffer() != outArr->getDataBuffer() &&
+              y->getDataBuffer() != outArr->getDataBuffer()) {
+            const bool serialDArgOk =
+                (matmulArith == 0)
+                    ? (nD == 0)
+                    : (nD == 0 ? (outArr->dataType() == x->dataType()) : (outArr->dataType() == (*dArgs)[0]));
+            const bool transY = (nI > 1 && (*iArgs)[1] != 0);
+            const int xRank = x->rankOf();
+            const int yRank = y->rankOf();
+            const int zRank = outArr->rankOf();
+            bool dimsOk = false;
+            if (serialDArgOk && xRank == 3 && (yRank == 2 || (yRank == 3 && y->sizeAt(0) == 1)) && zRank == 3 &&
+                x->sizeAt(0) == 1 && outArr->sizeAt(0) == 1 && x->sizeAt(1) >= 1 &&
+                outArr->sizeAt(1) == x->sizeAt(1)) {
+              const int yRowAxis = (yRank == 3) ? 1 : 0;
+              const int yColAxis = (yRank == 3) ? 2 : 1;
+              const LongType K = x->sizeAt(2);
+              const LongType yK = transY ? y->sizeAt(yColAxis) : y->sizeAt(yRowAxis);
+              const LongType N = transY ? y->sizeAt(yRowAxis) : y->sizeAt(yColAxis);
+              dimsOk = (K > 0 && N > 0 && K == yK && outArr->sizeAt(2) == N);
+            } else if (serialDArgOk && xRank == 2 && yRank == 2 && zRank == 2 &&
+                       x->sizeAt(0) >= 1 && outArr->sizeAt(0) == x->sizeAt(0)) {
+              const LongType K = x->sizeAt(1);
+              const LongType yK = transY ? y->sizeAt(1) : y->sizeAt(0);
+              const LongType N = transY ? y->sizeAt(0) : y->sizeAt(1);
+              dimsOk = (K > 0 && N > 0 && K == yK && outArr->sizeAt(1) == N);
+            }
+            if (dimsOk) {
+              if (matmulArith == 1) {
+                MmulHelper::matmulSerial(context.launchContext(), x, y, outArr, false, transY, 1.0, 0.0);
+              } else {
+                MmulHelper::matmul(x, y, outArr, false, transY, 1.0, 0.0);
+              }
+              outArr->tickWriteHost();
+              return Status::OK;
+            }
+          }
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_swish_mul)
+      if (c0 == 's' && fIn.size() == 2 && slot.ident.opName == "swish_mul") {
+        NDArray* x = fIn[0];
+        NDArray* y = fIn[1];
+        if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+            isNativeFloatDt(x->dataType()) && y->dataType() == x->dataType() &&
+            outArr->dataType() == x->dataType() && x->isSameShape(outArr) && y->isSameShape(x)) {
+          sd::ops::helpers::siluAndMul(context.launchContext(), x, y, outArr);
+          outArr->tickWriteHost();
+          return Status::OK;
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_add)
+      if (c0 == 'a' && fIn.size() == 2 && slot.ident.opName == "add") {
+        NDArray* x = fIn[0];
+        NDArray* y = fIn[1];
+        if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+            isNativeFloatDt(x->dataType()) && y->dataType() == x->dataType() &&
+            outArr->dataType() == x->dataType() && x->isSameShape(outArr) && y->isSameShape(x) &&
+            shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+            shape::isDenseRowMajor(outArr->shapeInfo())) {
+          sd::ops::helpers::fusedAddContiguous(*x, *y, *outArr);
+          outArr->tickWriteHost();
+          return Status::OK;
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_multiply)
+      if (c0 == 'm' && fIn.size() == 2 && slot.ident.opName == "multiply") {
+        NDArray* x = fIn[0];
+        NDArray* y = fIn[1];
+        if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+            isNativeFloatDt(x->dataType()) && y->dataType() == x->dataType() &&
+            outArr->dataType() == x->dataType() && x->isSameShape(outArr) && y->isSameShape(x) &&
+            shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+            shape::isDenseRowMajor(outArr->shapeInfo())) {
+          sd::ops::helpers::fusedMultiplyContiguous(*x, *y, *outArr);
+          outArr->tickWriteHost();
+          return Status::OK;
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_divide)
+      if (c0 == 'd' && fIn.size() == 2 && slot.ident.opName == "divide") {
+        NDArray* x = fIn[0];
+        NDArray* y = fIn[1];
+        if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+            isNativeFloatDt(x->dataType()) && y->dataType() == x->dataType() &&
+            outArr->dataType() == x->dataType() && x->isSameShape(outArr) &&
+            shape::isDenseRowMajor(outArr->shapeInfo())) {
+          if (y->isSameShape(x) && shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())) {
+            sd::ops::helpers::fusedDivideContiguous(*x, *y, *outArr);
+            outArr->tickWriteHost();
+            return Status::OK;
+          } else if (x->rankOf() == y->rankOf() && x->rankOf() >= 2 && y->sizeAt(-1) == 1 &&
+                     (x->strideAt(-1) == 1 || x->sizeAt(-1) == 1)) {
+            bool leadingMatch = true;
+            for (int d = 0; d < x->rankOf() - 1; ++d) {
+              if (x->sizeAt(d) != y->sizeAt(d)) {
+                leadingMatch = false;
+                break;
+              }
+            }
+            if (leadingMatch) {
+              sd::ops::helpers::fusedDivideRowBroadcast(*x, *y, *outArr);
+              outArr->tickWriteHost();
+              return Status::OK;
+            }
+          }
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_sigmoid)
+      if (c0 == 's' && fIn.size() == 1 && slot.ident.opName == "sigmoid") {
+        NDArray* x = fIn[0];
+        if (x != nullptr && !x->isEmpty() && isNativeFloatDt(x->dataType()) &&
+            outArr->dataType() == x->dataType() && x->isSameShape(outArr)) {
+          x->applyTransform(transform::Sigmoid, outArr);
+          outArr->tickWriteHost();
+          return Status::OK;
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_reshape)
+      if (c0 == 'r' && (fIn.size() == 1 || fIn.size() == 2) && slot.ident.opName == "reshape") {
+        NDArray* x = fIn[0];
+        if (x != nullptr && !x->isEmpty() && !outArr->isEmpty() &&
+            !x->isS() && !outArr->isS() && x->dataType() == outArr->dataType() &&
+            x->lengthOf() > 0 && x->lengthOf() == outArr->lengthOf() &&
+            shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(outArr->shapeInfo())) {
+          const auto* iArgs = context.getIArguments();
+          const LongType numIArgs = iArgs != nullptr ? static_cast<LongType>(iArgs->size()) : 0;
+          const int width = static_cast<int>(fIn.size());
+          const LongType shapeLen = (width == 2 && fIn[1] != nullptr) ? fIn[1]->lengthOf() : 0;
+          if (width == 1 || (fIn[1] != nullptr &&
+                             !sd::ops::helpers::reshapeOrderReadsShapeValues(width, numIArgs, shapeLen,
+                                                                             outArr->rankOf()))) {
+            const char order = sd::ops::helpers::reshapeTraversalOrder(
+                width, iArgs != nullptr ? iArgs->data() : nullptr, numIArgs, nullptr, 0);
+            if (order == 'c') {
+              if (x->dataBuffer() == outArr->dataBuffer() && x->offset() == outArr->offset()) {
+                return Status::OK;
+              }
+              void* srcPtr = x->buffer();
+              void* dstPtr = outArr->buffer();
+              if (srcPtr != nullptr && dstPtr != nullptr) {
+                const size_t bytes = static_cast<size_t>(x->lengthOf()) * x->sizeOfT();
+                if (x->dataBuffer() == outArr->dataBuffer()) {
+                  std::memmove(dstPtr, srcPtr, bytes);
+                } else {
+                  std::memcpy(dstPtr, srcPtr, bytes);
+                }
+                outArr->tickWriteHost();
+                return Status::OK;
+              }
+            }
+          }
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_rms_norm)
+      if (c0 == 'r' && (fIn.size() == 1 || fIn.size() == 2) && slot.ident.opName == "rms_norm") {
+        NDArray* in0 = fIn[0];
+        NDArray* gamma = (fIn.size() == 2) ? fIn[1] : nullptr;
+        const auto* tArgs = context.getTArguments();
+        const double eps = (tArgs != nullptr && !tArgs->empty()) ? (*tArgs)[0] : 1e-5f;
+        if (in0 != nullptr && !in0->isEmpty() && in0->rankOf() >= 1 &&
+            isNativeFloatDt(in0->dataType()) && outArr->dataType() == in0->dataType() &&
+            outArr->isSameShape(in0) && eps >= 0.0 && std::isfinite(eps) &&
+            (fIn.size() == 1 ||
+             (gamma != nullptr && !gamma->isEmpty() && isNativeFloatDt(gamma->dataType()) &&
+              gamma->rankOf() == 1 && gamma->sizeAt(0) == in0->sizeAt(-1)))) {
+          sd::ops::helpers::rmsNorm(context.launchContext(), in0, gamma, outArr, eps);
+          outArr->tickWriteHost();
+          return Status::OK;
+        }
+      }
+#endif
+#if NOT_EXCLUDED(OP_fused_rope)
+      if (c0 == 'f' && (fIn.size() == 2 || fIn.size() == 3) && slot.ident.opName == "fused_rope") {
+        NDArray* in0 = fIn[0];
+        if (in0 != nullptr && !in0->isEmpty() && (in0->rankOf() == 3 || in0->rankOf() == 4) &&
+            isNativeFloatDt(in0->dataType()) && outArr->dataType() == in0->dataType() &&
+            outArr->isSameShape(in0)) {
+          const auto* iArgs = context.getIArguments();
+          const auto* tArgs = context.getTArguments();
+          const int ropeType = (iArgs != nullptr && iArgs->size() > 0) ? static_cast<int>((*iArgs)[0]) : 0;
+          const int rotaryDims = (iArgs != nullptr && iArgs->size() > 2) ? static_cast<int>((*iArgs)[2]) : 0;
+          if (fIn.size() == 2) {
+            NDArray* posArr = fIn[1];
+            if (posArr != nullptr && !posArr->isEmpty() && (posArr->rankOf() == 0 || posArr->isScalar()) &&
+                (posArr->dataType() == DataType::INT64 || posArr->dataType() == DataType::INT32)) {
+              const double freqBase = (tArgs != nullptr && tArgs->size() > 0) ? (*tArgs)[0] : 10000.0;
+              const double freqScale = (tArgs != nullptr && tArgs->size() > 1) ? (*tArgs)[1] : 1.0;
+              sd::ops::helpers::fusedRoPE(in0, outArr, posArr, freqBase, freqScale, ropeType,
+                                          context.launchContext(), rotaryDims);
+              outArr->tickWriteHost();
+              return Status::OK;
+            }
+          } else if (fIn.size() == 3) {
+            NDArray* cosArr = fIn[1];
+            NDArray* sinArr = fIn[2];
+            if (cosArr != nullptr && sinArr != nullptr && !cosArr->isEmpty() && !sinArr->isEmpty() &&
+                isNativeFloatDt(cosArr->dataType()) && isNativeFloatDt(sinArr->dataType()) &&
+                cosArr->rankOf() >= 2 && cosArr->rankOf() <= 4 && sinArr->isSameShape(cosArr) &&
+                cosArr->sizeAt(cosArr->rankOf() == 2 ? 0 : 1) >= in0->sizeAt(1) &&
+                cosArr->sizeAt(cosArr->rankOf() - 1) >= in0->sizeAt(in0->rankOf() - 1) / 2 &&
+                (cosArr->rankOf() == 2 || cosArr->sizeAt(0) >= in0->sizeAt(0))) {
+              sd::ops::helpers::fusedRoPECached(in0, cosArr, sinArr, outArr, ropeType, context.launchContext());
+              outArr->tickWriteHost();
+              return Status::OK;
+            }
+          }
+        }
+      }
+#endif
+    }
+  }
+
   return slot.ident.op->execute(&context);
 }
 
@@ -905,12 +1298,127 @@ static bool isZeroOffsetDenseContiguousCpu(NDArray* arr) {
   return expectedStride == arr->lengthOf();
 }
 
+namespace {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+bool cpuPrezeroHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+__attribute__((target("avx2"))) void cpuZeroRangeNtAvx2_(uint8_t* dst, size_t len) {
+  size_t i = 0;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+  const size_t head = (32u - (addr & 31u)) & 31u;
+  if (head > 0 && head <= len) {
+    std::memset(dst, 0, head);
+    i = head;
+  }
+  const __m256i z = _mm256_setzero_si256();
+  for (; i + 128u <= len; i += 128u) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32u), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64u), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96u), z);
+  }
+  for (; i + 32u <= len; i += 32u) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), z);
+  }
+  if (i < len) {
+    std::memset(dst + i, 0, len - i);
+  }
+  _mm_sfence();
+}
+#endif
+
+void cpuZeroBytesFast_(void* ptr, size_t bytes) {
+  if (bytes == 0 || ptr == nullptr) return;
+  if (bytes < 131072u) {
+    std::memset(ptr, 0, bytes);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const int workers = static_cast<int>(
+      std::max<size_t>(1u, std::min<size_t>(static_cast<size_t>(physCap), bytes / 65536u)));
+  if (workers <= 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (bytes >= 524288u && cpuPrezeroHasAvx2_()) {
+      cpuZeroRangeNtAvx2_(static_cast<uint8_t*>(ptr), bytes);
+      return;
+    }
+#endif
+    std::memset(ptr, 0, bytes);
+    return;
+  }
+
+  const bool useNt =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      (bytes >= 524288u && cpuPrezeroHasAvx2_());
+#else
+      false;
+#endif
+  struct ZeroCtx {
+    uint8_t* base;
+    size_t bytes;
+    int workers;
+    bool useNt;
+  };
+  ZeroCtx zctx{static_cast<uint8_t*>(ptr), bytes, workers, useNt};
+  auto taskFn = [](int tid, void* raw) {
+    const auto* c = static_cast<const ZeroCtx*>(raw);
+    const size_t blocks = (c->bytes + 63u) >> 6;
+    const size_t b0 = (static_cast<size_t>(tid) * blocks) / static_cast<size_t>(c->workers);
+    const size_t b1 = (static_cast<size_t>(tid + 1) * blocks) / static_cast<size_t>(c->workers);
+    const size_t s = b0 << 6;
+    const size_t e = std::min<size_t>(c->bytes, b1 << 6);
+    if (s >= e) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (c->useNt) {
+      cpuZeroRangeNtAvx2_(c->base + s, e - s);
+      return;
+    }
+#endif
+    std::memset(c->base + s, 0, e - s);
+  };
+  const bool ranSpin = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                           ? sd::detail::tryRunCpuDecodeSpinTasks(workers, taskFn, &zctx)
+                           : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                              sd::detail::tryRunCpuWideSpinTasks(workers, taskFn, &zctx));
+  if (ranSpin) {
+    return;
+  }
+  auto fallbackFn = PRAGMA_THREADS_FOR {
+    for (LongType tid = start; tid < stop; ++tid) {
+      taskFn(static_cast<int>(tid), &zctx);
+    }
+  };
+  samediff::Threads::parallel_tad(fallbackFn, 0, workers);
+}
+}  // namespace
+
+void cpuZeroSingleOutputArray(NDArray* arr) {
+  if (arr == nullptr || arr->isView()) return;
+  auto* db = arr->dataBuffer();
+  if (db == nullptr) return;
+  const size_t bufBytes = db->getLenInBytes();
+  if (bufBytes == 0) return;
+  const size_t arrBytes = static_cast<size_t>(arr->lengthOf()) * arr->sizeOfT();
+  if (isZeroOffsetDenseContiguousCpu(arr) && arrBytes > 0 && arrBytes <= bufBytes &&
+      db->primary() != nullptr) {
+    cpuZeroBytesFast_(db->primary(), arrBytes);
+    arr->tickWriteHost();
+  } else {
+    arr->nullify();
+  }
+}
+
 void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& seg, void* stream) {
   (void)stream;
-  // CPU path: direct memset for offset-0 dense contiguous numeric/bool buffers
+  // CPU path: direct zeroing for offset-0 dense contiguous numeric/bool buffers
   // (including color-aliased pool buffers whose capacity exceeds arr->lengthOf(),
   // where NDArray::nullify() would otherwise fall back to assign(0) -> execScalar
-  // with a 32-thread parallel_for barrier per output!).
+  // with a 32-thread parallel_for barrier per output!). Large buffers (>= 128 KiB)
+  // zero in parallel on the spin pool (with AVX2 non-temporal stores >= 512 KiB).
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
     if (s < 0 || s >= numSlots_) continue;
     NativeSlot& slot = slots_[s];
@@ -927,12 +1435,19 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
       if (arr->isView()) continue;
       auto* db = arr->dataBuffer();
       if (db == nullptr) continue;
+      // causal_conv1d_with_prefix always writes 100% of output[0] and stateOut[1] for all effectiveLen;
+      // only prefixOut[2] leaves slots >= min(actualLen, L) untouched and requires pre-zeroing.
+      if (slot.ident.opName == "causal_conv1d_with_prefix" && (o == 0 || o == 1)) {
+        arr->tickWriteHost();
+        didZero = true;
+        continue;
+      }
       const size_t bufBytes = db->getLenInBytes();
       if (bufBytes == 0) continue;
       const size_t arrBytes = static_cast<size_t>(arr->lengthOf()) * arr->sizeOfT();
       if (isZeroOffsetDenseContiguousCpu(arr) && arrBytes > 0 && arrBytes <= bufBytes &&
           db->primary() != nullptr) {
-        std::memset(db->primary(), 0, arrBytes);
+        cpuZeroBytesFast_(db->primary(), arrBytes);
         arr->tickWriteHost();
       } else {
         arr->nullify();

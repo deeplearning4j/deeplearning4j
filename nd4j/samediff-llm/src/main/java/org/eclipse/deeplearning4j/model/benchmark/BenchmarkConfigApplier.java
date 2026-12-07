@@ -117,7 +117,16 @@ public class BenchmarkConfigApplier {
         env.setDspBatchedGemm(false);
         env.setDspCastSinkMatmul(false);
         env.setTritonGraphCapture(false);
-        env.setTritonSectionFusion(false);
+        // On CPU AUTO mode (including GPU-style Triton configs that resolveNonTritonExecutionMode
+        // maps to AUTO on CPU, e.g. BenchmarkConfig.optimal()), TritonCpuGraphBackend honors
+        // tritonSectionFusion() to fuse [matmul, cast], [matmul, add], [cast, elemwise], and
+        // multi-op elementwise chains (such as Vision GELU). Keep section fusion enabled for
+        // CPU AUTO (matching Environment's default), while resetting to false for explicit
+        // non-AUTO modes and GPU configs (which set it explicitly below).
+        boolean cpuAutoMode = env.isCPU()
+                && (config.getExecutionMode() == GraphExecutionMode.AUTO
+                    || (config.getExecutionMode() == null && config.isTriton()));
+        env.setTritonSectionFusion(cpuAutoMode);
         env.setTritonConsolidatedArgTable(false);
         env.setTritonArgDirtyTracking(false);
         env.setTritonSkipKernels(false);

@@ -26,15 +26,79 @@
 #include <helpers/LoopsCoordsHelper.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/relative_position_bias.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <system/selective_rendering.h>
 
 #if NOT_EXCLUDED(OP_relative_position_bias) || NOT_EXCLUDED(OP_apply_alibi)
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+namespace {
+
+static bool rpbIsDenseC_(NDArray* arr) {
+    if (arr == nullptr || arr->ordering() != 'c') return false;
+    sd::LongType* info = arr->shapeInfo();
+    if (!shape::strideDescendingCAscendingF(info)) return false;
+    const int rank = shape::rank(info);
+    const sd::LongType* shp = shape::shapeOf(info);
+    const sd::LongType* str = shape::stride(info);
+    sd::LongType expected = 1;
+    for (int d = rank - 1; d >= 0; --d) {
+        if (shp[d] > 1 && str[d] != expected) return false;
+        expected *= shp[d];
+    }
+    return true;
+}
+
+template <typename Fn>
+static void rpbRunSpinOrParallel_(sd::LongType numItems, sd::LongType workElems, Fn&& runRange) {
+    if (numItems <= 0) return;
+    if (numItems == 1 || workElems < 4096) {
+        runRange(0, numItems);
+        return;
+    }
+    const bool preferWide = workElems > 65536;
+    const sd::LongType physMax = std::min<sd::LongType>(
+        preferWide ? 16 : 8,
+        std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const int nW = static_cast<int>(std::min<sd::LongType>(physMax, numItems));
+    if (nW >= 2) {
+        struct SpinCtx {
+            Fn* fn;
+            sd::LongType total;
+            int workers;
+        } ctx{&runRange, numItems, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const sd::LongType r0 = (static_cast<sd::LongType>(taskId) * c->total) / c->workers;
+            const sd::LongType r1 = (static_cast<sd::LongType>(taskId + 1) * c->total) / c->workers;
+            if (r0 < r1) (*c->fn)(r0, r1);
+        };
+        const bool ran = preferWide
+                             ? (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx))
+                             : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto work = PRAGMA_THREADS_FOR { runRange(start, stop); };
+    samediff::Threads::parallel_tad(work, 0, numItems, 1, std::min<sd::LongType>(numItems, physMax));
+}
+
+}  // namespace
 
 // The ALiBi bias of apply_alibi and of relative_position_bias's ALiBi mode, over the logical (C-order) index of
 // output ([..., seq, kv], rank >= 2): row r = index / (seq * kv) takes coefficient r % heads while r < biasedRows
@@ -55,11 +119,45 @@ static void alibiBias_(NDArray* scores, NDArray* output, const std::vector<float
     const T* x = scores != nullptr ? scores->bufferAsT<T>() : nullptr;
     T* z = output->bufferAsT<T>();
     const float* coefficient = coefficients.data();
-    const sd::LongType plane = zShape[rank - 2] * zShape[rank - 1];
+    const sd::LongType seq = zShape[rank - 2];
+    const sd::LongType kv = zShape[rank - 1];
+    const sd::LongType plane = seq * kv;
 
-    auto func = PRAGMA_THREADS_FOR {
+    if (rpbIsDenseC_(output) && (scores == nullptr || rpbIsDenseC_(scores))) {
+        const sd::LongType totalSeqRows = length / kv;
+        rpbRunSpinOrParallel_(totalSeqRows, length, [&](sd::LongType sr0, sd::LongType sr1) {
+            for (sd::LongType sr = sr0; sr < sr1; ++sr) {
+                const sd::LongType row = sr / seq;
+                const sd::LongType sq = sr % seq;
+                const T* xRow = x != nullptr ? x + sr * kv : nullptr;
+                T* zRow = z + sr * kv;
+                if (row < biasedRows) {
+                    const float coeff = coefficient[row % heads];
+                    if (xRow != nullptr) {
+                        for (sd::LongType sk = 0; sk < kv; ++sk) {
+                            zRow[sk] = static_cast<T>(
+                                alibiBiasedValue(static_cast<double>(xRow[sk]), coeff, sq, sk, symmetric));
+                        }
+                    } else {
+                        for (sd::LongType sk = 0; sk < kv; ++sk) {
+                            zRow[sk] = static_cast<T>(alibiBiasedValue(0.0, coeff, sq, sk, symmetric));
+                        }
+                    }
+                } else {
+                    if (xRow != nullptr) {
+                        if (zRow != xRow) std::memcpy(zRow, xRow, static_cast<size_t>(kv) * sizeof(T));
+                    } else {
+                        std::fill_n(zRow, kv, static_cast<T>(0));
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    rpbRunSpinOrParallel_(length, length, [&](sd::LongType i0, sd::LongType i1) {
         sd::LongType coords[SD_MAX_RANK];
-        for (sd::LongType linearIndex = start; linearIndex < stop; linearIndex += increment) {
+        for (sd::LongType linearIndex = i0; linearIndex < i1; ++linearIndex) {
             INDEX2COORDS(linearIndex, rank, zShape, coords);
             sd::LongType zOffset = 0;
             COORDS2INDEX(rank, zStrides, coords, zOffset);
@@ -76,9 +174,7 @@ static void alibiBias_(NDArray* scores, NDArray* output, const std::vector<float
             }
             z[zOffset] = static_cast<T>(value);
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, length);
+    });
 }
 
 BUILD_SINGLE_TEMPLATE(void alibiBias_,
@@ -140,54 +236,55 @@ static void relativePositionBiasLearned_(sd::LaunchContext* context,
         const auto indexStride0 = relativePositionIndex->strideAt(0);
         const auto indexStride1 = relativePositionIndex->strideAt(1);
 
-        auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-            for (sd::LongType h = start; h < stop; h += increment) {
-                T* outHead = outputBuffer + h * outHeadStride;
+        rpbRunSpinOrParallel_(numHeads, static_cast<sd::LongType>(numHeads) * windowArea * windowArea,
+                              [&](sd::LongType h0, sd::LongType h1) {
+                                  for (sd::LongType h = h0; h < h1; ++h) {
+                                      T* outHead = outputBuffer + h * outHeadStride;
+                                      const T* biasCol = biasBuffer + h * biasTableStride1;
 
-                for (sd::LongType i = 0; i < windowArea; i++) {
-                    for (sd::LongType j = 0; j < windowArea; j++) {
-                        const sd::LongType relIdx = clampRelativePositionRow(
-                            static_cast<sd::LongType>(indexBuffer[i * indexStride0 + j * indexStride1]),
-                            numRelPos);
-                        T biasVal = biasBuffer[relIdx * biasTableStride0 + h * biasTableStride1];
-                        outHead[i * outRowStride + j * outColStride] = biasVal;
-                    }
-                }
-            }
-        };
-
-        samediff::Threads::parallel_for(func, 0, numHeads, 1);
+                                      for (sd::LongType i = 0; i < windowArea; i++) {
+                                          T* outRow = outHead + i * outRowStride;
+                                          const I* idxRow = indexBuffer + i * indexStride0;
+                                          for (sd::LongType j = 0; j < windowArea; j++) {
+                                              const sd::LongType relIdx = clampRelativePositionRow(
+                                                  static_cast<sd::LongType>(idxRow[j * indexStride1]),
+                                                  numRelPos);
+                                              outRow[j * outColStride] = biasCol[relIdx * biasTableStride0];
+                                          }
+                                      }
+                                  }
+                              });
     } else {
         // Compute relative position index on-the-fly
         // For 2D window: relative position = (row_diff + windowSize - 1) * (2*windowSize - 1) + (col_diff + windowSize - 1)
         const sd::LongType maxRelDist = 2 * static_cast<sd::LongType>(windowSize) - 1;
 
-        auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-            for (sd::LongType h = start; h < stop; h += increment) {
-                T* outHead = outputBuffer + h * outHeadStride;
+        rpbRunSpinOrParallel_(numHeads, static_cast<sd::LongType>(numHeads) * windowArea * windowArea,
+                              [&](sd::LongType h0, sd::LongType h1) {
+                                  for (sd::LongType h = h0; h < h1; ++h) {
+                                      T* outHead = outputBuffer + h * outHeadStride;
+                                      const T* biasCol = biasBuffer + h * biasTableStride1;
 
-                for (sd::LongType i = 0; i < windowArea; i++) {
-                    const sd::LongType iRow = i / windowSize;
-                    const sd::LongType iCol = i % windowSize;
+                                      for (sd::LongType i = 0; i < windowArea; i++) {
+                                          const sd::LongType iRow = i / windowSize;
+                                          const sd::LongType iCol = i % windowSize;
+                                          T* outRow = outHead + i * outRowStride;
 
-                    for (sd::LongType j = 0; j < windowArea; j++) {
-                        const sd::LongType jRow = j / windowSize;
-                        const sd::LongType jCol = j % windowSize;
+                                          for (sd::LongType j = 0; j < windowArea; j++) {
+                                              const sd::LongType jRow = j / windowSize;
+                                              const sd::LongType jCol = j % windowSize;
 
-                        const sd::LongType rowDiff = iRow - jRow + windowSize - 1;
-                        const sd::LongType colDiff = iCol - jCol + windowSize - 1;
-                        // A table with fewer than (2*windowSize-1)^2 rows is clamped, not overrun.
-                        const sd::LongType relIdx =
-                            clampRelativePositionRow(rowDiff * maxRelDist + colDiff, numRelPos);
+                                              const sd::LongType rowDiff = iRow - jRow + windowSize - 1;
+                                              const sd::LongType colDiff = iCol - jCol + windowSize - 1;
+                                              // A table with fewer than (2*windowSize-1)^2 rows is clamped, not overrun.
+                                              const sd::LongType relIdx =
+                                                  clampRelativePositionRow(rowDiff * maxRelDist + colDiff, numRelPos);
 
-                        T biasVal = biasBuffer[relIdx * biasTableStride0 + h * biasTableStride1];
-                        outHead[i * outRowStride + j * outColStride] = biasVal;
-                    }
-                }
-            }
-        };
-
-        samediff::Threads::parallel_for(func, 0, numHeads, 1);
+                                              outRow[j * outColStride] = biasCol[relIdx * biasTableStride0];
+                                          }
+                                      }
+                                  }
+                              });
     }
 }
 

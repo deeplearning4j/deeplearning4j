@@ -87,6 +87,7 @@
 //     (possibly different) LLVM version. See TritonTargetDispatch.cpp for
 //     the GPU-side sibling that already relies on this same unconditional
 //     (non-version-gated) include style within the Triton-vendored LLVM. ──
+#include <mlir/Bytecode/BytecodeWriter.h>
 #include <mlir/IR/Builders.h>
 #include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/MLIRContext.h>
@@ -609,11 +610,13 @@ const TritonCpuTarget::PipelineFeatures& TritonCpuTarget::pipelineFeatures() {
   return features;
 }
 
-TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::string& entryPoint) {
+TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::string& entryPoint,
+                                              std::vector<char>* outObjBytes) {
+  if (outObjBytes != nullptr) outObjBytes->clear();
   auto& env = sd::Environment::getInstance();
   const bool verbose = env.tritonVerbose();
 
-  if (!isReady()) {
+  if (!TritonCpuTarget::isReady()) {
     DSP_DIAG(COMPILE, "TritonCpuTarget::compile: TritonCPU dialect failed to load "
               "(install mismatch between libtriton.a and installed TritonCPU headers)");
     return TritonCpuKernel();
@@ -637,7 +640,11 @@ TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::strin
   // Immortal heap cache (matching MLIREngine::getInstance): destroying cached
   // mlir::ExecutionEngine instances during __cxa_finalize tears down LLJIT
   // after libLLVM static registries have already been destroyed.
-  static auto* kernelCachePtr = new std::unordered_map<std::string, TritonCpuKernel>();
+  struct CachedTritonCpuKernel {
+    TritonCpuKernel kernel;
+    std::shared_ptr<const std::vector<char>> objBytes;
+  };
+  static auto* kernelCachePtr = new std::unordered_map<std::string, CachedTritonCpuKernel>();
   auto& kernelCache = *kernelCachePtr;
   constexpr size_t kMaxCachedKernels = 4096;
   const bool bypassCache =
@@ -647,33 +654,66 @@ TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::strin
   std::string cacheKey;
   constexpr const char* kCanonicalEntry = "__triton_cpu_cached_entry__";
   const bool directLlir = module->hasAttr("sd.triton_cpu_direct");
+  mlir::MLIRContext* ctx = module.getContext();
+  bool renamedToCanonical = false;
   JitArtifactRequest diskReq;
   if (!bypassCache && !entryPoint.empty()) {
-    llvm::raw_string_ostream irOs(cacheKey);
-    module.print(irOs);
-    irOs.flush();
-    const std::string symNeedle = "@" + entryPoint;
-    const std::string symPlaceholder = std::string("@") + kCanonicalEntry;
-    size_t pos = 0;
-    while ((pos = cacheKey.find(symNeedle, pos)) != std::string::npos) {
-      cacheKey.replace(pos, symNeedle.size(), symPlaceholder);
-      pos += symPlaceholder.size();
+    // Rename the public kernel entry point to kCanonicalEntry BEFORE hashing/serializing so
+    // identical layers/slots share one cached ELF object without scanning/mutating a printed
+    // ASCII IR string.
+    for (mlir::Operation& op : module.getBody()->getOperations()) {
+      auto symAttr = op.getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName());
+      if (symAttr && symAttr.getValue() == entryPoint) {
+        op.setAttr(mlir::SymbolTable::getSymbolAttrName(), mlir::StringAttr::get(ctx, kCanonicalEntry));
+        renamedToCanonical = true;
+        break;
+      }
+    }
+    bool usedBytecode = false;
+    {
+      llvm::raw_string_ostream irOs(cacheKey);
+      if (renamedToCanonical &&
+          mlir::succeeded(mlir::writeBytecodeToFile(module.getOperation(), irOs,
+                                                    mlir::BytecodeWriterConfig("triton-cpu")))) {
+        irOs.flush();
+        usedBytecode = true;
+      } else {
+        cacheKey.clear();
+        module.print(irOs);
+        irOs.flush();
+        if (!renamedToCanonical) {
+          const std::string symNeedle = "@" + entryPoint;
+          const std::string symPlaceholder = std::string("@") + kCanonicalEntry;
+          size_t pos = 0;
+          while ((pos = cacheKey.find(symNeedle, pos)) != std::string::npos) {
+            cacheKey.replace(pos, symNeedle.size(), symPlaceholder);
+            pos += symPlaceholder.size();
+          }
+        }
+      }
     }
     auto it = kernelCache.find(cacheKey);
-    if (it != kernelCache.end() && it->second.isValid()) {
+    if (it != kernelCache.end() && it->second.kernel.isValid()) {
+      if (outObjBytes != nullptr && it->second.objBytes != nullptr) {
+        *outObjBytes = *it->second.objBytes;
+      }
       DSP_DIAG(COMPILE, "TritonCpuTarget::compile: TTIR cache HIT for '%s' (cacheSize=%zu)",
                entryPoint.c_str(), kernelCache.size());
-      return it->second;
+      return it->second.kernel;
     }
 
     // Check centralized JitArtifactDiskCache (KernelArtifactStore, ADR-0191) BEFORE running
     // any Triton-CPU lowering passes or LLVM codegen.
+    static const std::string kDiskCompilerVersion =
+        sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI;
+    static const std::string kDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
     diskReq.engine = "triton-cpu";
-    diskReq.compilerVersion = sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI;
-    diskReq.targetArch = sd::mlir_runtime::hostStrictFusionArchKey();
+    diskReq.compilerVersion = kDiskCompilerVersion;
+    diskReq.targetArch = kDiskTargetArch;
     diskReq.options = {
         std::string("direct=") + (directLlir ? "1" : "0"),
         "opt=2",
+        std::string("bc=") + (usedBytecode ? "1" : "0"),
     };
     diskReq.source = &cacheKey;
     std::vector<char> cachedObj;
@@ -688,27 +728,14 @@ TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::strin
                      std::chrono::steady_clock::now() - loadStart).count()),
                  cachedObj.size());
         TritonCpuKernel result(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(fn));
+        if (outObjBytes != nullptr) *outObjBytes = cachedObj;
+        auto objPtr = std::make_shared<std::vector<char>>(std::move(cachedObj));
         if (kernelCache.size() < kMaxCachedKernels) {
-          kernelCache.emplace(std::move(cacheKey), result);
+          kernelCache.emplace(std::move(cacheKey), CachedTritonCpuKernel{result, std::move(objPtr)});
         }
         return result;
       }
       JitArtifactDiskCache::evict(diskReq);
-    }
-  }
-
-  mlir::MLIRContext* ctx = module.getContext();
-  // Rename the public kernel entry point to kCanonicalEntry so identical layers/slots share one
-  // cached ELF object file on disk across JVM runs.
-  bool renamedToCanonical = false;
-  if (!bypassCache && !cacheKey.empty()) {
-    for (mlir::Operation& op : module.getBody()->getOperations()) {
-      auto symAttr = op.getAttrOfType<mlir::StringAttr>(mlir::SymbolTable::getSymbolAttrName());
-      if (symAttr && symAttr.getValue() == entryPoint) {
-        op.setAttr(mlir::SymbolTable::getSymbolAttrName(), mlir::StringAttr::get(ctx, kCanonicalEntry));
-        renamedToCanonical = true;
-        break;
-      }
     }
   }
   const std::string compileSymbol = renamedToCanonical ? std::string(kCanonicalEntry) : entryPoint;
@@ -805,8 +832,10 @@ TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::strin
                      std::chrono::steady_clock::now() - emitStart).count()),
                  objBytes.size());
         TritonCpuKernel result(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(fn));
+        if (outObjBytes != nullptr) *outObjBytes = objBytes;
+        auto objPtr = std::make_shared<std::vector<char>>(std::move(objBytes));
         if (!cacheKey.empty() && kernelCache.size() < kMaxCachedKernels) {
-          kernelCache.emplace(std::move(cacheKey), result);
+          kernelCache.emplace(std::move(cacheKey), CachedTritonCpuKernel{result, std::move(objPtr)});
         }
         DSP_DIAG(COMPILE, "TritonCpuTarget::compile: JIT'd+cached '%s' successfully (cacheSize=%zu)",
                  entryPoint.c_str(), kernelCache.size());
@@ -844,11 +873,15 @@ TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::strin
   auto fn = reinterpret_cast<TritonCpuKernel::FnPtr>(*maybeFn);
   TritonCpuKernel result(sharedEngine, fn);
   if (!cacheKey.empty() && kernelCache.size() < kMaxCachedKernels) {
-    kernelCache.emplace(std::move(cacheKey), result);
+    kernelCache.emplace(std::move(cacheKey), CachedTritonCpuKernel{result, nullptr});
   }
   DSP_DIAG(COMPILE, "TritonCpuTarget::compile: JIT'd '%s' successfully (cacheSize=%zu)",
            entryPoint.c_str(), kernelCache.size());
   return result;
+}
+
+TritonCpuKernel TritonCpuTarget::compile(mlir::ModuleOp module, const std::string& entryPoint) {
+  return compileTritonCpuKernelWithObj(module, entryPoint, nullptr);
 }
 
 }  // namespace graph

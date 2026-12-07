@@ -33,6 +33,9 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Paged KV cache for efficient memory management during autoregressive generation.
@@ -130,6 +133,19 @@ public class PagedKVCache implements AutoCloseable {
 
     // Maximum logical blocks per sequence
     private final int maxBlocksPerSeq;
+
+    // Sequences currently swapped out to host RAM (seqIdx -> saved state)
+    private final Map<Integer, SwappedSequenceState> swappedSequences = new HashMap<>();
+
+    private static final class SwappedSequenceState {
+        final int originalSeqLength;
+        final int[] hostBlockKeys;
+
+        SwappedSequenceState(int originalSeqLength, int[] hostBlockKeys) {
+            this.originalSeqLength = originalSeqLength;
+            this.hostBlockKeys = hostBlockKeys;
+        }
+    }
 
     /**
      * Create a paged KV cache.
@@ -310,6 +326,245 @@ public class PagedKVCache implements AutoCloseable {
             }
         }
         seqLengths[seqIdx] = 0;
+        swappedSequences.remove(seqIdx);
+    }
+
+    /**
+     * Swap an entire sequence's KV blocks out of GPU VRAM into host-only CPU memory
+     * ({@code vLLM}-style {@code swap_out}), immediately freeing all of its physical GPU
+     * blocks back into the shared pool for other active sequences.
+     *
+     * @param seqIdx    sequence batch index to swap out
+     * @param offloader host-only CPU offloader storing the swapped blocks
+     * @return number of physical GPU blocks freed
+     */
+    public int swapOutSequence(int seqIdx, KVCacheHostOffloader offloader) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        if (offloader == null) {
+            throw new IllegalArgumentException("offloader must not be null");
+        }
+        if (swappedSequences.containsKey(seqIdx)) {
+            throw new IllegalStateException("Sequence " + seqIdx + " is already swapped out to host");
+        }
+        int numAllocated = getNumAllocatedBlocks(seqIdx);
+        int seqLen = seqLengths[seqIdx];
+        if (numAllocated == 0) {
+            return 0;
+        }
+
+        int[] hostKeys = new int[numAllocated];
+        int copied = 0;
+        try {
+            for (int b = 0; b < numAllocated; b++) {
+                int physBlockId = pageTables[seqIdx][b];
+                int hostKey = offloader.allocateHostKey();
+                INDArray gpuKey = keyBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                INDArray gpuVal = valueBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                offloader.evictBlock(hostKey, gpuKey, gpuVal);
+                hostKeys[b] = hostKey;
+                copied++;
+            }
+        } catch (RuntimeException | Error ex) {
+            for (int i = 0; i < copied; i++) {
+                offloader.releaseBlock(hostKeys[i]);
+            }
+            throw ex;
+        }
+
+        // Only release physical GPU blocks after every block has been safely copied to host
+        for (int b = 0; b < numAllocated; b++) {
+            int physBlockId = pageTables[seqIdx][b];
+            freeBlock(physBlockId);
+            pageTables[seqIdx][b] = -1;
+        }
+        seqLengths[seqIdx] = 0;
+        swappedSequences.put(seqIdx, new SwappedSequenceState(seqLen, hostKeys));
+        return numAllocated;
+    }
+
+    /**
+     * Asynchronously prefetch a swapped-out sequence's host blocks so they are warm in CPU
+     * cache before {@link #swapInSequence(int, KVCacheHostOffloader)}.
+     *
+     * @return future completing with the number of blocks prefetched
+     */
+    public CompletableFuture<Integer> prefetchSwappedSequenceAsync(int seqIdx, KVCacheHostOffloader offloader) {
+        SwappedSequenceState state = swappedSequences.get(seqIdx);
+        if (state == null) {
+            return CompletableFuture.completedFuture(0);
+        }
+        CompletableFuture<?>[] futures = new CompletableFuture<?>[state.hostBlockKeys.length];
+        for (int i = 0; i < state.hostBlockKeys.length; i++) {
+            futures[i] = offloader.prefetchBlockAsync(state.hostBlockKeys[i]);
+        }
+        return CompletableFuture.allOf(futures).thenApply(v -> state.hostBlockKeys.length);
+    }
+
+    /**
+     * Swap a previously swapped-out sequence back from host-only CPU memory into freshly
+     * allocated physical GPU blocks ({@code vLLM}-style {@code swap_in}), remapping its
+     * page table cleanly and releasing its host buffers.
+     *
+     * @param seqIdx    sequence batch index to restore
+     * @param offloader host offloader holding the swapped blocks
+     * @return number of physical GPU blocks allocated and restored
+     */
+    public int swapInSequence(int seqIdx, KVCacheHostOffloader offloader) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        if (offloader == null) {
+            throw new IllegalArgumentException("offloader must not be null");
+        }
+        SwappedSequenceState state = swappedSequences.get(seqIdx);
+        if (state == null) {
+            throw new IllegalStateException("Sequence " + seqIdx + " is not swapped out");
+        }
+        if (getNumAllocatedBlocks(seqIdx) > 0) {
+            throw new IllegalStateException("Sequence " + seqIdx + " already has active GPU blocks");
+        }
+        int needed = state.hostBlockKeys.length;
+        if (getNumFreeBlocks() < needed) {
+            throw new IllegalStateException("PagedKVCache: insufficient free GPU blocks to swap in sequence "
+                    + seqIdx + " (need " + needed + ", free " + getNumFreeBlocks() + ")");
+        }
+
+        int[] newPhysicalIds = new int[needed];
+        int allocated = 0;
+        try {
+            for (int b = 0; b < needed; b++) {
+                newPhysicalIds[b] = allocateBlock();
+                allocated++;
+            }
+            for (int b = 0; b < needed; b++) {
+                int physBlockId = newPhysicalIds[b];
+                INDArray dstKey = keyBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                INDArray dstVal = valueBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                boolean copied = offloader.copyBlockToGpu(state.hostBlockKeys[b], dstKey, dstVal);
+                if (!copied) {
+                    throw new IllegalStateException("Host block " + state.hostBlockKeys[b]
+                            + " for swapped sequence " + seqIdx + " was evicted from host pool");
+                }
+            }
+        } catch (RuntimeException | Error ex) {
+            for (int b = 0; b < allocated; b++) {
+                freeBlock(newPhysicalIds[b]);
+            }
+            throw ex;
+        }
+
+        for (int b = 0; b < needed; b++) {
+            pageTables[seqIdx][b] = newPhysicalIds[b];
+            offloader.releaseBlock(state.hostBlockKeys[b]);
+        }
+        seqLengths[seqIdx] = state.originalSeqLength;
+        swappedSequences.remove(seqIdx);
+        return needed;
+    }
+
+    /** Returns true if the given sequence is currently swapped out to host memory. */
+    public boolean isSequenceSwappedOut(int seqIdx) {
+        return swappedSequences.containsKey(seqIdx);
+    }
+
+    /** Returns the saved token length of a swapped-out sequence (or 0 if not swapped out). */
+    public int getSwappedSequenceLength(int seqIdx) {
+        SwappedSequenceState state = swappedSequences.get(seqIdx);
+        return state != null ? state.originalSeqLength : 0;
+    }
+
+    /**
+     * Gather the logical key tensor {@code [seqLen, numKvHeads, headDim]} for an active sequence
+     * by reading its physical blocks according to its page table.
+     */
+    public INDArray gatherKeys(int seqIdx) {
+        return gatherFromPool(seqIdx, keyBlockPool);
+    }
+
+    /**
+     * Gather the logical value tensor {@code [seqLen, numKvHeads, headDim]} for an active sequence
+     * by reading its physical blocks according to its page table.
+     */
+    public INDArray gatherValues(int seqIdx) {
+        return gatherFromPool(seqIdx, valueBlockPool);
+    }
+
+    private INDArray gatherFromPool(int seqIdx, INDArray pool) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        int len = seqLengths[seqIdx];
+        INDArray out = Nd4j.createUninitialized(dataType, len, numKvHeads, headDim);
+        if (len == 0) {
+            return out;
+        }
+        int pos = 0;
+        int logicalBlock = 0;
+        while (pos < len) {
+            int physBlock = pageTables[seqIdx][logicalBlock];
+            if (physBlock < 0) {
+                out.close();
+                throw new IllegalStateException("Missing physical block for seq " + seqIdx
+                        + " logical block " + logicalBlock);
+            }
+            int take = Math.min(blockSize, len - pos);
+            INDArray src = pool.get(
+                    NDArrayIndex.point(physBlock),
+                    NDArrayIndex.interval(0, take),
+                    NDArrayIndex.all(),
+                    NDArrayIndex.all());
+            INDArray dst = out.get(
+                    NDArrayIndex.interval(pos, pos + take),
+                    NDArrayIndex.all(),
+                    NDArrayIndex.all());
+            dst.assign(src);
+            pos += take;
+            logicalBlock++;
+        }
+        return out;
+    }
+
+    /**
+     * Package-private helper for {@link TieredKVCacheManager}: detach a single physical block from
+     * its owning page-table slot (returning {@code int[]{seqIdx, logicalBlockIdx}} or null if
+     * unowned/shared) and free the physical GPU block back to the pool.
+     */
+    int[] detachAndFreeSingleBlock(int physicalBlockId) {
+        if (physicalBlockId < 0 || physicalBlockId >= numBlocks || refCounts[physicalBlockId] != 1) {
+            return null;
+        }
+        for (int s = 0; s < maxBatchSize; s++) {
+            for (int b = 0; b < maxBlocksPerSeq; b++) {
+                if (pageTables[s][b] == physicalBlockId) {
+                    pageTables[s][b] = -1;
+                    freeBlock(physicalBlockId);
+                    return new int[]{s, b};
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Package-private helper for {@link TieredKVCacheManager}: allocate a fresh physical GPU block
+     * and bind it to {@code pageTables[seqIdx][logicalBlockIdx]}.
+     */
+    int allocateAndBindBlock(int seqIdx, int logicalBlockIdx) {
+        int newPhysId = allocateBlock();
+        if (seqIdx >= 0 && seqIdx < maxBatchSize && logicalBlockIdx >= 0 && logicalBlockIdx < maxBlocksPerSeq) {
+            pageTables[seqIdx][logicalBlockIdx] = newPhysId;
+        }
+        return newPhysId;
     }
 
     /**

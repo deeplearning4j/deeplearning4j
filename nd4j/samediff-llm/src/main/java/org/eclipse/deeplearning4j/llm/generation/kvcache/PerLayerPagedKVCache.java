@@ -24,6 +24,8 @@ import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.concurrent.CompletableFuture;
+
 /**
  * Per-layer paged KV cache with independent cache sizes per transformer layer.
  *
@@ -206,6 +208,79 @@ public class PerLayerPagedKVCache implements AutoCloseable {
         for (int layer = 0; layer < layerCaches.length; layer++) {
             layerCaches[layer].freeSequence(seqIdx);
         }
+    }
+
+    /**
+     * Swap a sequence out of GPU VRAM across ALL layers into a shared host-only offloader
+     * (all layers must share compatible block dimensions), freeing GPU blocks across every layer.
+     */
+    public int swapOutSequence(int seqIdx, KVCacheHostOffloader sharedOffloader) {
+        int totalFreed = 0;
+        for (PagedKVCache cache : layerCaches) {
+            totalFreed += cache.swapOutSequence(seqIdx, sharedOffloader);
+        }
+        return totalFreed;
+    }
+
+    /**
+     * Swap a sequence out of GPU VRAM across ALL layers using per-layer host offloaders.
+     */
+    public int swapOutSequence(int seqIdx, KVCacheHostOffloader[] perLayerOffloaders) {
+        if (perLayerOffloaders == null || perLayerOffloaders.length != layerCaches.length) {
+            throw new IllegalArgumentException("Expected " + layerCaches.length + " offloaders");
+        }
+        int totalFreed = 0;
+        for (int layer = 0; layer < layerCaches.length; layer++) {
+            totalFreed += layerCaches[layer].swapOutSequence(seqIdx, perLayerOffloaders[layer]);
+        }
+        return totalFreed;
+    }
+
+    /**
+     * Asynchronously prefetch a swapped-out sequence across all layers.
+     */
+    public CompletableFuture<Integer> prefetchSwappedSequenceAsync(int seqIdx, KVCacheHostOffloader sharedOffloader) {
+        CompletableFuture<Integer>[] futures = new CompletableFuture[layerCaches.length];
+        for (int layer = 0; layer < layerCaches.length; layer++) {
+            futures[layer] = layerCaches[layer].prefetchSwappedSequenceAsync(seqIdx, sharedOffloader);
+        }
+        return CompletableFuture.allOf(futures).thenApply(v -> {
+            int sum = 0;
+            for (CompletableFuture<Integer> f : futures) {
+                sum += f.join();
+            }
+            return sum;
+        });
+    }
+
+    /**
+     * Swap a previously swapped-out sequence back into freshly allocated GPU blocks across ALL layers.
+     */
+    public int swapInSequence(int seqIdx, KVCacheHostOffloader sharedOffloader) {
+        int totalRestored = 0;
+        for (PagedKVCache cache : layerCaches) {
+            totalRestored += cache.swapInSequence(seqIdx, sharedOffloader);
+        }
+        return totalRestored;
+    }
+
+    /**
+     * Swap a previously swapped-out sequence back into GPU blocks across ALL layers using per-layer offloaders.
+     */
+    public int swapInSequence(int seqIdx, KVCacheHostOffloader[] perLayerOffloaders) {
+        if (perLayerOffloaders == null || perLayerOffloaders.length != layerCaches.length) {
+            throw new IllegalArgumentException("Expected " + layerCaches.length + " offloaders");
+        }
+        int totalRestored = 0;
+        for (int layer = 0; layer < layerCaches.length; layer++) {
+            totalRestored += layerCaches[layer].swapInSequence(seqIdx, perLayerOffloaders[layer]);
+        }
+        return totalRestored;
+    }
+
+    /** Returns true if the sequence is swapped out across all layers. */
+    public boolean isSequenceSwappedOut(int seqIdx) {
+        return layerCaches.length > 0 && layerCaches[0].isSequenceSwappedOut(seqIdx);
     }
 
     /**

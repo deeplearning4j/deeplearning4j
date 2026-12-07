@@ -29,49 +29,133 @@
 #include <ops/declarable/helpers/merge_exact_order.h>
 #include <ops/declarable/helpers/transforms.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_merge)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool mergeAllSameDense_(const sd::LongType* refShapeInfo, const std::vector<NDArray*>& arrs,
+                               sd::LongType count) {
+  if (!shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(refShapeInfo))) return false;
+  for (sd::LongType i = 0; i < count; ++i) {
+    if (!shape::haveSameShapeAndStrides(refShapeInfo, arrs[i]->shapeInfo())) return false;
+  }
+  return true;
+}
+
+template <typename Fn>
+void mergeRunSpinOrParallel_(sd::LongType length, size_t totalBytes, Fn&& fn) {
+  if (length <= 0) return;
+  if (length <= 4096 || totalBytes <= 65536) {
+    fn(0, length);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {length, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {length, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, length, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, length, 1, std::min<sd::LongType>(length, physMax));
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z>
 static void mergeMaxIndex_(const std::vector<NDArray*>& inArrs, NDArray& output) {
   const sd::LongType numArgs = inArrs.size();
   const sd::LongType length = output.lengthOf();
-  const int rank = output.rankOf();
+  if (length <= 0 || numArgs <= 0) return;
 
-  // Logical coordinates through each array's own strides, as mergeMax_ and mergeAvg_ use: t<X>(e)
-  // and r<Z>(e) walk each array in its own order, so an 'f' output paired a 'c' input's element e
-  // with a different element of its own (DL4J's ElementWiseVertex(Max) backward).
   auto outputShape = output.shapeInfo();
+  std::vector<const X*> vBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) vBuffers[i] = inArrs[i]->bufferAsT<X>();
+  Z* outBuffer = output.bufferAsT<Z>();
+  const size_t totalBytes = static_cast<size_t>(length) * (static_cast<size_t>(numArgs) * sizeof(X) + sizeof(Z));
+
+  if (mergeAllSameDense_(outputShape, inArrs, numArgs)) {
+    const X* const* bufs = vBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        X max = bufs[0][e];
+        Z idx = static_cast<Z>(0);
+        for (sd::LongType i = 1; i < numArgs; ++i) {
+          const X v = bufs[i][e];
+          if (sd::math::sd_mergeMaxWins<X>(v, max)) {
+            max = v;
+            idx = static_cast<Z>(i);
+          }
+        }
+        outBuffer[e] = idx;
+      }
+    });
+    return;
+  }
+
+  const int rank = output.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<const X*> vBuffers(numArgs);
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(outputShape, inArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
-    vBuffers[i] = inArrs[i]->bufferAsT<X>();
   }
 
   sd::LongType *outputShapeOf = shape::shapeOf(outputShape);
   sd::LongType *outputStride = shape::stride(outputShape);
-  Z* outBuffer = output.bufferAsT<Z>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, rank, outputShapeOf, coords);
       sd::LongType outOffset;
       COORDS2INDEX(rank, outputStride, coords, outOffset);
 
-      // Fold from input 0: no sentinel seed, so there is no unsigned wraparound
-      // and no finite "fake max" standing in for an all-NaN winner. NaN-first
-      // (ADR-0182, sd_mergeMaxWins): a NaN winner is never displaced, a NaN
-      // candidate displaces a non-NaN winner, otherwise a candidate must be
-      // strictly greater, so ties keep the earlier index.
       sd::LongType firstOffset = outOffset;
       if (!vbSameShapeAndStrides[0]) {
         COORDS2INDEX(vRanks[0], vStridePtrs[0], coords, firstOffset);
@@ -93,9 +177,7 @@ static void mergeMaxIndex_(const std::vector<NDArray*>& inArrs, NDArray& output)
       }
       outBuffer[outOffset] = idx;
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -106,34 +188,58 @@ template <typename Z>
 static void mergeMaxIndexExact_(const std::vector<NDArray*>& inArrs, NDArray& output) {
   const sd::LongType numArgs = inArrs.size();
   const sd::LongType length = output.lengthOf();
-  const int rank = output.rankOf();
+  if (length <= 0 || numArgs <= 0) return;
 
   auto outputShape = output.shapeInfo();
+  std::vector<const void*> vBuffers(numArgs);
+  std::vector<sd::DataType> vTypes(numArgs);
+  for (int i = 0; i < numArgs; ++i) {
+    vBuffers[i] = inArrs[i]->buffer();
+    vTypes[i] = inArrs[i]->dataType();
+  }
+  Z* outBuffer = output.bufferAsT<Z>();
+  const size_t totalBytes = static_cast<size_t>(length) * (static_cast<size_t>(numArgs) * 4 + sizeof(Z));
+
+  if (mergeAllSameDense_(outputShape, inArrs, numArgs)) {
+    const void* const* bufs = vBuffers.data();
+    const sd::DataType* types = vTypes.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        MergeExactKey max = mergeExactKeyAt(bufs[0], e, types[0]);
+        Z idx = static_cast<Z>(0);
+        for (sd::LongType i = 1; i < numArgs; ++i) {
+          const MergeExactKey v = mergeExactKeyAt(bufs[i], e, types[i]);
+          if (mergeExactWins(v, max)) {
+            max = v;
+            idx = static_cast<Z>(i);
+          }
+        }
+        outBuffer[e] = idx;
+      }
+    });
+    return;
+  }
+
+  const int rank = output.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<const void*> vBuffers(numArgs);
-  std::vector<sd::DataType> vTypes(numArgs);
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(outputShape, inArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
-    vBuffers[i] = inArrs[i]->buffer();
-    vTypes[i] = inArrs[i]->dataType();
   }
 
   sd::LongType *outputShapeOf = shape::shapeOf(outputShape);
   sd::LongType *outputStride = shape::stride(outputShape);
-  Z* outBuffer = output.bufferAsT<Z>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, rank, outputShapeOf, coords);
       sd::LongType outOffset;
       COORDS2INDEX(rank, outputStride, coords, outOffset);
 
-      // Fold from input 0 under the same NaN-first winner rule as mergeMaxIndex_ (mergeExactWins).
       sd::LongType firstOffset = outOffset;
       if (!vbSameShapeAndStrides[0]) {
         COORDS2INDEX(vRanks[0], vStridePtrs[0], coords, firstOffset);
@@ -155,9 +261,7 @@ static void mergeMaxIndexExact_(const std::vector<NDArray*>& inArrs, NDArray& ou
       }
       outBuffer[outOffset] = idx;
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 // The typed fold runs when every input shares one storage its SD_NUMERIC_TYPES instantiation covers (BOOL and FP8
@@ -193,38 +297,50 @@ template <typename T>
 static void mergeMax_(const std::vector<NDArray*>& inArrs, NDArray& output) {
   const sd::LongType numArgs = inArrs.size();
   const sd::LongType length = output.lengthOf();
-  const int rank = output.rankOf();
-  
-  // Check if all inputs have same shape and strides as output
+  if (length <= 0 || numArgs <= 0) return;
+
   auto outputShape = output.shapeInfo();
+  std::vector<const T*> vBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) vBuffers[i] = inArrs[i]->bufferAsT<T>();
+  T* outBuffer = output.bufferAsT<T>();
+  const size_t totalBytes = static_cast<size_t>(length) * static_cast<size_t>(numArgs + 1) * sizeof(T);
+
+  if (mergeAllSameDense_(outputShape, inArrs, numArgs)) {
+    const T* const* bufs = vBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        T max = bufs[0][e];
+        for (sd::LongType i = 1; i < numArgs; ++i) {
+          const T v = bufs[i][e];
+          if (sd::math::sd_mergeMaxWins<T>(v, max)) max = v;
+        }
+        outBuffer[e] = max;
+      }
+    });
+    return;
+  }
+
+  const int rank = output.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
-  std::vector<sd::LongType*> vShapePtrs(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<const T*> vBuffers(numArgs);
-  
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(outputShape, inArrs[i]->shapeInfo());
-    vShapePtrs[i] = shape::shapeOf(inArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
-    vBuffers[i] = inArrs[i]->bufferAsT<T>();
   }
-  
+
   sd::LongType *outputShapeOf = shape::shapeOf(outputShape);
   sd::LongType *outputStride = shape::stride(outputShape);
-  T* outBuffer = output.bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, rank, outputShapeOf, coords);
 
       sd::LongType outOffset;
       COORDS2INDEX(rank, outputStride, coords, outOffset);
 
-      // Fold from input 0 (NaN-first, ADR-0182). See mergeMaxIndex_ for the
-      // rationale: a sentinel seed is not an identity for unsigned/NaN inputs.
       sd::LongType firstOffset = outOffset;
       if (!vbSameShapeAndStrides[0]) {
         COORDS2INDEX(vRanks[0], vStridePtrs[0], coords, firstOffset);
@@ -242,9 +358,7 @@ static void mergeMax_(const std::vector<NDArray*>& inArrs, NDArray& output) {
       }
       outBuffer[outOffset] = max;
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void mergeMax(sd::LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
@@ -256,32 +370,52 @@ template <typename T>
 static void mergeMaxBp_(const std::vector<NDArray*>& inArrs, std::vector<NDArray*>& outArrs) {
   // outArrs.size() == inArrs.size() - 1
   const sd::LongType numArgs = outArrs.size();
+  if (numArgs <= 0) return;
   // last array is gradient
   const auto gradient = inArrs[numArgs]->bufferAsT<T>();
-  auto length = inArrs[numArgs]->lengthOf();
+  const auto length = inArrs[numArgs]->lengthOf();
+  if (length <= 0) return;
 
   auto gradShape = inArrs[numArgs]->shapeInfo();
-  std::vector<bool> vbSameShaepeAndStrides(numArgs);
-  std::vector<bool> vbOutSameShapeAndStrides(numArgs);
-  std::vector<sd::LongType*> vShapePtrs(numArgs);
-  std::vector<sd::LongType*> vStridePtrs(numArgs);
-  std::vector<sd::LongType> vRanks(numArgs);
-  for (int i = 0; i < numArgs; ++i) {
-    vbSameShaepeAndStrides[i] = shape::haveSameShapeAndStrides(gradShape, inArrs[i]->shapeInfo());
-    // Output i has its own strides: it took input i's flag, so an output laid out unlike its input
-    // was written at the gradient's offset.
-    vbOutSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(gradShape, outArrs[i]->shapeInfo());
-    vShapePtrs[i] = shape::shapeOf(inArrs[i]->shapeInfo());
-    vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
-    vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
+  std::vector<const T*> vInBuffers(numArgs);
+  std::vector<T*> vOutBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) {
+    vInBuffers[i] = inArrs[i]->bufferAsT<T>();
+    vOutBuffers[i] = outArrs[i]->bufferAsT<T>();
+  }
+  const size_t totalBytes = static_cast<size_t>(length) * static_cast<size_t>(numArgs * 2 + 1) * sizeof(T);
+
+  if (mergeAllSameDense_(gradShape, inArrs, numArgs) && mergeAllSameDense_(gradShape, outArrs, numArgs)) {
+    const T* const* inBufs = vInBuffers.data();
+    T* const* outBufs = vOutBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        T max = inBufs[0][e];
+        sd::LongType nMaxIndex = 0;
+        for (sd::LongType i = 1; i < numArgs; ++i) {
+          const T v = inBufs[i][e];
+          if (sd::math::sd_mergeMaxWins<T>(v, max)) {
+            max = v;
+            nMaxIndex = i;
+          }
+        }
+        outBufs[nMaxIndex][e] = gradient[e];
+      }
+    });
+    return;
   }
 
-
-  std::vector<sd::LongType *> outShapePtrs(numArgs);
-  std::vector<sd::LongType *> outStridePtrs(numArgs);
+  std::vector<bool> vbSameShaepeAndStrides(numArgs);
+  std::vector<bool> vbOutSameShapeAndStrides(numArgs);
+  std::vector<sd::LongType*> vStridePtrs(numArgs);
+  std::vector<sd::LongType> vRanks(numArgs);
+  std::vector<sd::LongType*> outStridePtrs(numArgs);
   std::vector<sd::LongType> outRanks(numArgs);
   for (int i = 0; i < numArgs; ++i) {
-    outShapePtrs[i] = shape::shapeOf(outArrs[i]->shapeInfo());
+    vbSameShaepeAndStrides[i] = shape::haveSameShapeAndStrides(gradShape, inArrs[i]->shapeInfo());
+    vbOutSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(gradShape, outArrs[i]->shapeInfo());
+    vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
+    vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
     outStridePtrs[i] = shape::stride(outArrs[i]->shapeInfo());
     outRanks[i] = shape::rank(outArrs[i]->shapeInfo());
   }
@@ -289,22 +423,19 @@ static void mergeMaxBp_(const std::vector<NDArray*>& inArrs, std::vector<NDArray
   sd::LongType gradRank = shape::rank(gradShape);
   sd::LongType *gradShapeOf = shape::shapeOf(gradShape);
   sd::LongType *gradStride = shape::stride(gradShape);
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, gradRank, gradShapeOf, coords);
 
       sd::LongType gradOffset;
-      COORDS2INDEX(gradRank,gradStride, coords, gradOffset);
+      COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
 
-      // Fold from input 0 (NaN-first, ADR-0182), the same winner rule the
-      // forward mergeMax_/mergeMaxIndex_ use, so the gradient is routed to
-      // exactly the element the forward pass picked.
       sd::LongType firstOffset = gradOffset;
       if (!vbSameShaepeAndStrides[0]) {
         COORDS2INDEX(vRanks[0], vStridePtrs[0], coords, firstOffset);
       }
-      T max = inArrs[0]->bufferAsT<T>()[firstOffset];
+      T max = vInBuffers[0][firstOffset];
       sd::LongType nMaxIndex = 0;
 
       for (sd::LongType i = 1; i < numArgs; i++) {
@@ -312,11 +443,11 @@ static void mergeMaxBp_(const std::vector<NDArray*>& inArrs, std::vector<NDArray
         if (vbSameShaepeAndStrides[i]) {
           xOffset = gradOffset;
         } else {
-          COORDS2INDEX(vRanks[i],vStridePtrs[i], coords, xOffset);
+          COORDS2INDEX(vRanks[i], vStridePtrs[i], coords, xOffset);
         }
-        const T* v = inArrs[i]->bufferAsT<T>();
-        if (sd::math::sd_mergeMaxWins<T>(v[xOffset], max)) {
-          max = v[xOffset];
+        const T v = vInBuffers[i][xOffset];
+        if (sd::math::sd_mergeMaxWins<T>(v, max)) {
+          max = v;
           nMaxIndex = i;
         }
       }
@@ -325,16 +456,12 @@ static void mergeMaxBp_(const std::vector<NDArray*>& inArrs, std::vector<NDArray
       if (vbOutSameShapeAndStrides[nMaxIndex]) {
         zOffset = gradOffset;
       } else {
-        COORDS2INDEX(outRanks[nMaxIndex],outStridePtrs[nMaxIndex], coords, zOffset);
+        COORDS2INDEX(outRanks[nMaxIndex], outStridePtrs[nMaxIndex], coords, zOffset);
       }
 
-      T* z = outArrs[nMaxIndex]->bufferAsT<T>();
-      z[zOffset] = gradient[gradOffset];
+      vOutBuffers[nMaxIndex][zOffset] = gradient[gradOffset];
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
-  return;
+  });
 }
 
 void mergeMaxBp(sd::LaunchContext* context, const std::vector<NDArray*>& inArrs, std::vector<NDArray*>& outArrs) {
@@ -349,31 +476,45 @@ static void mergeAvg_(const std::vector<NDArray*>& inArrs, NDArray& output) {
   using AccT = typename simdOps::AggregateType<T>::type;
   const sd::LongType numArgs = inArrs.size();
   const sd::LongType length = output.lengthOf();
-  const int rank = output.rankOf();
+  if (length <= 0 || numArgs <= 0) return;
 
-  // Use coordinate-based access to correctly handle mixed F/C orderings.
-  // mergeMax_ already uses this pattern. The old e<T>(e)/p<T>(e,...) approach
-  // mis-pairs elements when inputs are F-order and output is C-order.
   auto outputShape = output.shapeInfo();
+  std::vector<const T*> vBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) vBuffers[i] = inArrs[i]->bufferAsT<T>();
+  T* outBuffer = output.bufferAsT<T>();
+  const size_t totalBytes = static_cast<size_t>(length) * static_cast<size_t>(numArgs + 1) * sizeof(T);
+  const AccT denom = static_cast<AccT>(numArgs);
+
+  if (mergeAllSameDense_(outputShape, inArrs, numArgs)) {
+    const T* const* bufs = vBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        AccT sum = static_cast<AccT>(0);
+        for (sd::LongType i = 0; i < numArgs; ++i) {
+          sum += static_cast<AccT>(bufs[i][e]);
+        }
+        outBuffer[e] = static_cast<T>(sum / denom);
+      }
+    });
+    return;
+  }
+
+  const int rank = output.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<const T*> vBuffers(numArgs);
-
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(outputShape, inArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
-    vBuffers[i] = inArrs[i]->bufferAsT<T>();
   }
 
   sd::LongType *outputShapeOf = shape::shapeOf(outputShape);
   sd::LongType *outputStride = shape::stride(outputShape);
-  T* outBuffer = output.bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, rank, outputShapeOf, coords);
       sd::LongType outOffset;
       COORDS2INDEX(rank, outputStride, coords, outOffset);
@@ -388,11 +529,9 @@ static void mergeAvg_(const std::vector<NDArray*>& inArrs, NDArray& output) {
         }
         sum += static_cast<AccT>(vBuffers[i][xOffset]);
       }
-      outBuffer[outOffset] = static_cast<T>(sum / static_cast<AccT>(numArgs));
+      outBuffer[outOffset] = static_cast<T>(sum / denom);
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void mergeAvg(sd::LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
@@ -407,36 +546,47 @@ template <typename T>
 static void mergeAvgBp_(NDArray& gradient, std::vector<NDArray*>& outArrs) {
   const sd::LongType numArgs = outArrs.size();
   const sd::LongType length = gradient.lengthOf();
-  const int gradRank = gradient.rankOf();
+  if (length <= 0 || numArgs <= 0) return;
 
-  // Use coordinate-based access to correctly handle mixed F/C orderings.
-  // The old e<T>(e)/p<T>(e,...) approach mis-pairs elements when gradient is
-  // C-order and outputs are F-order (matching the forward-pass input ordering).
   auto gradShape = gradient.shapeInfo();
+  std::vector<T*> vOutBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) vOutBuffers[i] = outArrs[i]->bufferAsT<T>();
+  const T* gradBuffer = gradient.bufferAsT<T>();
+  const size_t totalBytes = static_cast<size_t>(length) * static_cast<size_t>(numArgs + 1) * sizeof(T);
+  const T denom = static_cast<T>(numArgs);
+
+  if (mergeAllSameDense_(gradShape, outArrs, numArgs)) {
+    T* const* outBufs = vOutBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        const T v = gradBuffer[e] / denom;
+        for (sd::LongType i = 0; i < numArgs; ++i) outBufs[i][e] = v;
+      }
+    });
+    return;
+  }
+
+  const int gradRank = gradient.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<T*> vOutBuffers(numArgs);
-
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(gradShape, outArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(outArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(outArrs[i]->shapeInfo());
-    vOutBuffers[i] = outArrs[i]->bufferAsT<T>();
   }
 
   sd::LongType *gradShapeOf = shape::shapeOf(gradShape);
   sd::LongType *gradStride = shape::stride(gradShape);
-  const T* gradBuffer = gradient.bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, gradRank, gradShapeOf, coords);
       sd::LongType gradOffset;
       COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
 
-      T v = gradBuffer[gradOffset] / static_cast<T>(numArgs);
+      T v = gradBuffer[gradOffset] / denom;
 
       for (sd::LongType i = 0; i < numArgs; i++) {
         sd::LongType outOffset;
@@ -448,9 +598,7 @@ static void mergeAvgBp_(NDArray& gradient, std::vector<NDArray*>& outArrs) {
         vOutBuffers[i][outOffset] = v;
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void mergeAvgBp(sd::LaunchContext* context, NDArray& gradient, std::vector<NDArray*>& outArrs) {
@@ -465,38 +613,51 @@ template <typename T>
 static void mergeAdd_(const std::vector<NDArray*>& inArrs, NDArray& output) {
   const sd::LongType numArgs = inArrs.size();
   const sd::LongType length = output.lengthOf();
-  const int rank = output.rankOf();
+  if (length <= 0 || numArgs <= 0) return;
 
-  // Logical coordinates through each array's own strides, as mergeAvg_: e<T>(e) and p(e, ...) walk
-  // each array in its own order and mispaired elements across 'c' and 'f' arrays.
+  using Acc = std::conditional_t<std::is_integral<T>::value && !std::is_same<T, bool>::value,
+                                 sd::WrappingArithmeticOf<typename simdOps::AggregateType<T>::type>, T>;
+
   auto outputShape = output.shapeInfo();
+  std::vector<const T*> vBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) vBuffers[i] = inArrs[i]->bufferAsT<T>();
+  T* outBuffer = output.bufferAsT<T>();
+  const size_t totalBytes = static_cast<size_t>(length) * static_cast<size_t>(numArgs + 1) * sizeof(T);
+
+  if (mergeAllSameDense_(outputShape, inArrs, numArgs)) {
+    const T* const* bufs = vBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType e = start; e < stop; ++e) {
+        Acc sum = static_cast<Acc>(0);
+        for (sd::LongType i = 0; i < numArgs; ++i) {
+          sum += static_cast<Acc>(bufs[i][e]);
+        }
+        outBuffer[e] = static_cast<T>(sum);
+      }
+    });
+    return;
+  }
+
+  const int rank = output.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<const T*> vBuffers(numArgs);
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(outputShape, inArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(inArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(inArrs[i]->shapeInfo());
-    vBuffers[i] = inArrs[i]->bufferAsT<T>();
   }
 
   sd::LongType *outputShapeOf = shape::shapeOf(outputShape);
   sd::LongType *outputStride = shape::stride(outputShape);
-  T* outBuffer = output.bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, rank, outputShapeOf, coords);
       sd::LongType outOffset;
       COORDS2INDEX(rank, outputStride, coords, outOffset);
 
-      // An integer sum runs in AggregateType<T>'s wrapping arithmetic (a signed sum may overflow) and narrows once;
-      // float types keep their T-typed steps (widening would round once instead of per step) and bool keeps its
-      // logical-OR +=.
-      using Acc = std::conditional_t<std::is_integral<T>::value && !std::is_same<T, bool>::value,
-                                     sd::WrappingArithmeticOf<typename simdOps::AggregateType<T>::type>, T>;
       Acc sum = static_cast<Acc>(0);
       for (sd::LongType i = 0; i < numArgs; i++) {
         sd::LongType xOffset;
@@ -509,9 +670,7 @@ static void mergeAdd_(const std::vector<NDArray*>& inArrs, NDArray& output) {
       }
       outBuffer[outOffset] = static_cast<T>(sum);
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 void mergeAdd(sd::LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
   // BOOL sums are the logical OR (bool +=).
@@ -523,28 +682,44 @@ template <typename T>
 static void mergeAddBp_(NDArray& gradient, std::vector<NDArray*>& outArrs) {
   const sd::LongType numArgs = outArrs.size();
   const sd::LongType length = gradient.lengthOf();
-  const int gradRank = gradient.rankOf();
+  if (length <= 0 || numArgs <= 0) return;
 
-  // Logical coordinates through each array's own strides, as mergeAvgBp_.
   auto gradShape = gradient.shapeInfo();
+  std::vector<T*> vOutBuffers(numArgs);
+  for (sd::LongType i = 0; i < numArgs; ++i) vOutBuffers[i] = outArrs[i]->bufferAsT<T>();
+  const T* gradBuffer = gradient.bufferAsT<T>();
+  const size_t totalBytes = static_cast<size_t>(length) * static_cast<size_t>(numArgs + 1) * sizeof(T);
+
+  if (mergeAllSameDense_(gradShape, outArrs, numArgs)) {
+    T* const* outBufs = vOutBuffers.data();
+    mergeRunSpinOrParallel_(length, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+      const size_t chunkBytes = static_cast<size_t>(stop - start) * sizeof(T);
+      const T* src = gradBuffer + start;
+      for (sd::LongType i = 0; i < numArgs; ++i) {
+        if (outBufs[i] != gradBuffer) {
+          std::memcpy(outBufs[i] + start, src, chunkBytes);
+        }
+      }
+    });
+    return;
+  }
+
+  const int gradRank = gradient.rankOf();
   std::vector<bool> vbSameShapeAndStrides(numArgs);
   std::vector<sd::LongType*> vStridePtrs(numArgs);
   std::vector<sd::LongType> vRanks(numArgs);
-  std::vector<T*> vOutBuffers(numArgs);
   for (int i = 0; i < numArgs; ++i) {
     vbSameShapeAndStrides[i] = shape::haveSameShapeAndStrides(gradShape, outArrs[i]->shapeInfo());
     vStridePtrs[i] = shape::stride(outArrs[i]->shapeInfo());
     vRanks[i] = shape::rank(outArrs[i]->shapeInfo());
-    vOutBuffers[i] = outArrs[i]->bufferAsT<T>();
   }
 
   sd::LongType *gradShapeOf = shape::shapeOf(gradShape);
   sd::LongType *gradStride = shape::stride(gradShape);
-  const T* gradBuffer = gradient.bufferAsT<T>();
 
-  auto func = PRAGMA_THREADS_FOR {
+  mergeRunSpinOrParallel_(length, totalBytes, [&](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto e = start; e < stop; e++) {
+    for (sd::LongType e = start; e < stop; e++) {
       INDEX2COORDS(e, gradRank, gradShapeOf, coords);
       sd::LongType gradOffset;
       COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
@@ -560,9 +735,7 @@ static void mergeAddBp_(NDArray& gradient, std::vector<NDArray*>& outArrs) {
         vOutBuffers[i][outOffset] = v;
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 void mergeAddBp(sd::LaunchContext* context, NDArray& gradient, std::vector<NDArray*>& outArrs) {

@@ -26,15 +26,59 @@
 #include <ops/declarable/helpers/sampling_penalties.h>
 #include <ops/declarable/helpers/speculative_decoding.h>
 #include <ops/declarable/helpers/token_sample_semantics.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+template <typename Fn>
+static void specRunSpinOrParallel_(LongType numItems, LongType workElems, Fn&& runRange) {
+    if (numItems <= 0) return;
+    if (numItems == 1 || workElems < 16384) {
+        runRange(0, numItems);
+        return;
+    }
+    const LongType physMax = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const bool useWide = workElems > 131072;
+    const int nW = static_cast<int>(std::min<LongType>(
+        numItems, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                          : std::min<LongType>(8, physMax)));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, numItems, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // Sampled speculative verification (CPU) - see speculative_decoding.h for the contract.
@@ -96,8 +140,9 @@ static void treeSpeculativeSamplingCpu_(NDArray* targetProbs, NDArray* draftProb
     LongType* accepted = numAccepted->bufferAsT<LongType>();
     const LongType* acceptedInfo = numAccepted->shapeInfo();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; ++b) {
+    specRunSpinOrParallel_(batchSize, batchSize * std::max<LongType>(1, maxSpecLen) * vocabSize,
+                           [&](LongType start, LongType stop) {
+        for (LongType b = start; b < stop; ++b) {
             const T* batchTarget = tProbs + b * tStrides[0];
             const T* batchDraft = dProbs != nullptr ? dProbs + b * dStrides[0] : nullptr;
             auto targetAt = [&](LongType r, LongType v) {
@@ -174,8 +219,7 @@ static void treeSpeculativeSamplingCpu_(NDArray* targetProbs, NDArray* draftProb
             storeToken(numAcc, token < 0 ? 0 : token);
             accepted[speculativeElementOffset(acceptedInfo, b)] = numAcc;
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, batchSize);
+    });
 }
 
 template <typename T>
@@ -192,8 +236,8 @@ static void probabilityRowSampleCpu_(NDArray* probabilities, NDArray* uniforms, 
     const LongType* drawsInfo = uniforms != nullptr ? uniforms->shapeInfo() : nullptr;
     LongType* out = tokens->bufferAsT<LongType>();
     const LongType* outInfo = tokens->shapeInfo();
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto r = start; r < stop; ++r) {
+    specRunSpinOrParallel_(rows, rows * vocabSize, [&](LongType start, LongType stop) {
+        for (LongType r = start; r < stop; ++r) {
             const LongType token = indexOrderDrawCpu<AccT>(
                 [&](LongType v) {
                     return static_cast<AccT>(probs[speculativeElementOffset(probsInfo, r * vocabSize + v)]);
@@ -204,8 +248,7 @@ static void probabilityRowSampleCpu_(NDArray* probabilities, NDArray* uniforms, 
                     : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget)));
             out[speculativeElementOffset(outInfo, r)] = token < 0 ? 0 : token;
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, rows);
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -224,8 +267,9 @@ static void treeVerifyGreedyCpu_(NDArray* targetLogits, NDArray* draftTokenIds,
     int32_t* outTokens = reinterpret_cast<int32_t*>(outputTokenIds->buffer());
     int32_t* accepted = reinterpret_cast<int32_t*>(numAccepted->buffer());
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; ++b) {
+    specRunSpinOrParallel_(batchSize, batchSize * std::max<LongType>(1, maxSpecLen) * vocabSize,
+                           [&](LongType start, LongType stop) {
+        for (LongType b = start; b < stop; ++b) {
             const T* batchLogits = logits + b * maxSpecLen * vocabSize;
             const int32_t* batchDraft = draftTokens + b * maxSpecLen;
             int32_t* batchOut = outTokens + b * (maxSpecLen + 1);
@@ -281,8 +325,7 @@ static void treeVerifyGreedyCpu_(NDArray* targetLogits, NDArray* draftTokenIds,
 
             accepted[b] = numAcc;
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, batchSize);
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////

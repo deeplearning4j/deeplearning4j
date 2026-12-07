@@ -25,16 +25,60 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <vector>
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+template <typename Fn>
+static void moeRunSpinOrParallel_(LongType numItems, LongType workOps, Fn&& runRange) {
+    if (numItems <= 0) return;
+    if (numItems == 1 || workOps < 4096) {
+        runRange(0, numItems);
+        return;
+    }
+    const LongType physMax = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const bool useWide = workOps > 65536;
+    const int nW = static_cast<int>(std::min<LongType>(
+        numItems, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                          : std::min<LongType>(8, physMax)));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            LongType total;
+            int workers;
+        } ctx{&runRange, numItems, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+            const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+}
 
 // Every score, softmax term and routing weight is held in AccT, the DOUBLE_OR_FLOAT32 accumulator over the
 // logit storage T (kernelspec/AccumulatorPolicyTypes.h) -- the accumulator cuda/moe_routing.cu takes -- and
@@ -60,11 +104,11 @@ static void moeTopkSigmoidCpu_(NDArray* gatingLogits, NDArray* expertBias,
     int32_t* indices = reinterpret_cast<int32_t*>(expertIndices->buffer());
     const AccT scale = static_cast<AccT>(routingScale);
 
-    auto func = PRAGMA_THREADS_FOR {
+    moeRunSpinOrParallel_(numTokens, numTokens * numExperts * 4, [&](LongType start, LongType stop) {
         // Per-thread scratch for top-K selection
         std::vector<std::pair<AccT, int32_t>> expertVals(numExperts);
 
-        for (auto t = start; t < stop; ++t) {
+        for (LongType t = start; t < stop; ++t) {
             const T* tokenLogits = logits + t * numExperts;
 
             // Compute sigmoid scores
@@ -104,8 +148,7 @@ static void moeTopkSigmoidCpu_(NDArray* gatingLogits, NDArray* expertBias,
                 tokenIndices[k] = expertVals[k].second;
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -125,11 +168,11 @@ static void moeTopkSoftmaxCpu_(NDArray* gatingLogits, NDArray* expertScores,
     int32_t* indices = reinterpret_cast<int32_t*>(expertIndices->buffer());
     const AccT softcap = static_cast<AccT>(softcapScale);
 
-    auto func = PRAGMA_THREADS_FOR {
+    moeRunSpinOrParallel_(numTokens, numTokens * numExperts * 4, [&](LongType start, LongType stop) {
         std::vector<AccT> softmaxVals(numExperts);
         std::vector<std::pair<AccT, int32_t>> expertVals(numExperts);
 
-        for (auto t = start; t < stop; ++t) {
+        for (LongType t = start; t < stop; ++t) {
             const T* tokenLogits = logits + t * numExperts;
 
             // Optional softcapping: logits = tanh(logits / scale) * scale
@@ -180,8 +223,7 @@ static void moeTopkSoftmaxCpu_(NDArray* gatingLogits, NDArray* expertScores,
                 tokenIndices[k] = expertVals[k].second;
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -282,10 +324,10 @@ static void moeSumReduceCpu_(NDArray* expertOutputs, NDArray* routingWeights, ND
     const T* weights = routingWeights->bufferAsT<T>();
     T* out = output->bufferAsT<T>();
 
-    auto func = PRAGMA_THREADS_FOR {
+    moeRunSpinOrParallel_(numTokens, numTokens * hiddenDim * std::max<int>(1, topK), [&](LongType start, LongType stop) {
         // The row accumulates in AccT and converts into T once, after the last expert.
         std::vector<AccT> accRow(hiddenDim);
-        for (auto t = start; t < stop; ++t) {
+        for (LongType t = start; t < stop; ++t) {
             T* outRow = out + t * hiddenDim;
             const T* wRow = weights + t * topK;
 
@@ -307,8 +349,7 @@ static void moeSumReduceCpu_(NDArray* expertOutputs, NDArray* routingWeights, ND
                 outRow[d] = static_cast<T>(accRow[d]);
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, numTokens);
+    });
 }
 
 void moeSumReduce(LaunchContext* context,

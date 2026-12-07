@@ -25,6 +25,7 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -268,48 +269,79 @@ public class PipelineParallelRunner implements Closeable {
 
         // Sequential pipeline execution (inference mode)
         Map<String, INDArray> currentInputs = new HashMap<>(inputs);
+        List<INDArray> ownedTransferredInputs = new ArrayList<>();
+        AffinityManager affinityManager = Nd4j.getAffinityManager();
+        int numDevices = affinityManager != null ? affinityManager.getNumberOfDevices() : 1;
+        Integer originalDevice = affinityManager != null ? affinityManager.getDeviceForCurrentThread() : null;
 
-        for (int i = 0; i < stages.size(); i++) {
-            StageInfo stage = stages.get(i);
+        try {
+            for (int i = 0; i < stages.size(); i++) {
+                StageInfo stage = stages.get(i);
+                int stageDevice = stage.getDeviceId();
 
-            log.debug("Executing pipeline stage {} on device {}", i, stage.getDeviceId());
+                log.debug("Executing pipeline stage {} on device {}", i, stageDevice);
 
-            // Execute this stage's portion of the graph
-            // In a full implementation, this would run only the stage's sub-graph
-            // on the stage's device. For now, we use the full model and filter.
-            Map<String, INDArray> stageOutputs;
-            if (stage.getStageGraph() != null) {
-                String[] outputNames = stage.getStageGraph().outputs().toArray(new String[0]);
-                stageOutputs = stage.getStageGraph().output(currentInputs, outputNames);
-            } else {
-                // Fallback: run full model (for single-stage or un-partitioned case)
-                stageOutputs = fullModel.output(currentInputs, fullModel.outputs().toArray(new String[0]));
-                return stageOutputs;
-            }
-
-            // Pass activation to next stage
-            if (i < stages.size() - 1 && stage.getOutputVarName() != null) {
-                INDArray activation = stageOutputs.get(stage.getOutputVarName());
-                if (activation == null) {
-                    // Try to find the activation in outputs
-                    if (stageOutputs.size() == 1) {
-                        activation = stageOutputs.values().iterator().next();
-                    } else {
-                        throw new IllegalStateException(
-                                "Cannot find activation '" + stage.getOutputVarName() +
-                                        "' in stage " + i + " outputs: " + stageOutputs.keySet());
+                if (affinityManager != null && stageDevice >= 0 && stageDevice < numDevices) {
+                    Integer activeDevice = affinityManager.getDeviceForCurrentThread();
+                    if (activeDevice == null || activeDevice != stageDevice) {
+                        affinityManager.setDeviceForCurrentThread(stageDevice);
                     }
                 }
 
-                // Transfer activation to next stage's device
-                StageInfo nextStage = stages.get(i + 1);
-                INDArray transferred = transferToDevice(activation, nextStage.getDeviceId());
+                // Execute this stage's portion of the graph on its assigned device.
+                Map<String, INDArray> stageOutputs;
+                if (stage.getStageGraph() != null) {
+                    String[] outputNames = stage.getStageGraph().outputs().toArray(new String[0]);
+                    stageOutputs = stage.getStageGraph().output(currentInputs, outputNames);
+                } else {
+                    // Fallback: run full model (for single-stage or un-partitioned case)
+                    stageOutputs = fullModel.output(currentInputs, fullModel.outputs().toArray(new String[0]));
+                    return stageOutputs;
+                }
 
-                currentInputs = new HashMap<>();
-                currentInputs.put(nextStage.getInputVarName(), transferred);
-            } else {
-                // Last stage: return outputs
-                return stageOutputs;
+                // Pass activation to next stage
+                if (i < stages.size() - 1 && stage.getOutputVarName() != null) {
+                    INDArray activation = stageOutputs.get(stage.getOutputVarName());
+                    if (activation == null) {
+                        // Try to find the activation in outputs
+                        if (stageOutputs.size() == 1) {
+                            activation = stageOutputs.values().iterator().next();
+                        } else {
+                            throw new IllegalStateException(
+                                    "Cannot find activation '" + stage.getOutputVarName() +
+                                            "' in stage " + i + " outputs: " + stageOutputs.keySet());
+                        }
+                    }
+
+                    // Transfer activation to next stage's device
+                    StageInfo nextStage = stages.get(i + 1);
+                    INDArray transferred = transferToDevice(activation, nextStage.getDeviceId());
+                    if (transferred != null && transferred != activation) {
+                        ownedTransferredInputs.add(transferred);
+                    }
+
+                    currentInputs = new HashMap<>();
+                    currentInputs.put(nextStage.getInputVarName(), transferred);
+                } else {
+                    // Last stage: return outputs
+                    return stageOutputs;
+                }
+            }
+        } finally {
+            for (INDArray transferred : ownedTransferredInputs) {
+                if (transferred != null && !transferred.wasClosed() && transferred.closeable()) {
+                    try {
+                        transferred.close();
+                    } catch (Exception ignored) {
+                        // Best-effort cleanup of intermediate cross-stage transfers
+                    }
+                }
+            }
+            if (affinityManager != null && originalDevice != null && originalDevice >= 0 && originalDevice < numDevices) {
+                Integer activeDevice = affinityManager.getDeviceForCurrentThread();
+                if (activeDevice == null || !originalDevice.equals(activeDevice)) {
+                    affinityManager.setDeviceForCurrentThread(originalDevice);
+                }
             }
         }
 
@@ -357,6 +389,17 @@ public class PipelineParallelRunner implements Closeable {
 
     @Override
     public void close() {
+        for (StageInfo stage : stages) {
+            SameDiff stageGraph = stage.getStageGraph();
+            if (stageGraph != null && stageGraph != fullModel) {
+                try {
+                    stageGraph.close();
+                } catch (Exception e) {
+                    log.warn("Failed to close pipeline stage {} graph: {}", stage.getStageIndex(), e.getMessage());
+                }
+                stage.setStageGraph(null);
+            }
+        }
         stages.clear();
         modelSplit = false;
         log.info("PipelineParallelRunner closed");

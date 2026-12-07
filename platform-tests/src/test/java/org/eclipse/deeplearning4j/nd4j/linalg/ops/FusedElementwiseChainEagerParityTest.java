@@ -475,7 +475,8 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
 
     private static INDArray eagerBinary(String opName, INDArray x, INDArray y) {
         INDArray z = sentinel(x.dataType(), x.shape());
-        Nd4j.exec(DynamicCustomOp.builder(opName).addInputs(x, y).addOutputs(z).build());
+        NativeKernelReference.run(() ->
+                Nd4j.exec(DynamicCustomOp.builder(opName).addInputs(x, y).addOutputs(z).build()));
         return z;
     }
 
@@ -492,7 +493,7 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
     private static INDArray eagerLeakyRelu(INDArray x, INDArray alpha) {
         assertEquals(1, alpha.length(), "the eager leakyrelu has one alpha");
         INDArray z = sentinel(x.dataType(), x.shape());
-        Nd4j.exec(new LeakyReLU(x, z, alpha.getDouble(0)));
+        NativeKernelReference.run(() -> Nd4j.exec(new LeakyReLU(x, z, alpha.getDouble(0))));
         return z;
     }
 
@@ -501,14 +502,18 @@ public class FusedElementwiseChainEagerParityTest extends BaseNd4jTestWithBacken
     private static INDArray eagerRelu6(INDArray x, INDArray threshold) {
         assertEquals(1, threshold.length(), "the eager relu6 has one threshold");
         INDArray z = sentinel(x.dataType(), x.shape());
-        Nd4j.exec(new Relu6(x, z, threshold.getDouble(0)));
+        NativeKernelReference.run(() -> Nd4j.exec(new Relu6(x, z, threshold.getDouble(0))));
         return z;
     }
 
+    // Native clipbyvalue reference (helpers off): oneDNN's eltwise_clamp declares CLAMP_NAN_PICK
+    // (maxps(NaN, lo) -> lo) as a vendor edge (onednnOps.cpp), whereas fusedChainStep mirrors
+    // native clip_bound_words.h which preserves NaN.
     private static INDArray eagerClip(INDArray x, double min, double max) {
         INDArray z = sentinel(x.dataType(), x.shape());
-        Nd4j.exec(DynamicCustomOp.builder("clipbyvalue").addInputs(x).addOutputs(z)
-                .addFloatingPointArguments(min, max).build());
+        NativeKernelReference.run(() ->
+                Nd4j.exec(DynamicCustomOp.builder("clipbyvalue").addInputs(x).addOutputs(z)
+                        .addFloatingPointArguments(min, max).build()));
         return z;
     }
 

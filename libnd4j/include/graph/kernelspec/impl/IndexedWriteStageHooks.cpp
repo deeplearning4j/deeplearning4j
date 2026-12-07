@@ -292,16 +292,30 @@ KernelStages familyStages(FamilyTag<RowProgramKind::SCATTER_UPDATE>, const RowDi
 
 // One stage over the output on every lane: a whole-space lane presents the output's shape to the
 // same program a per-position lane runs at each position (IndexedWriteStageHooks.h).
-KernelStages familyStages(FamilyTag<RowProgramKind::SCATTER_INDEX>, const RowDispatch& d, const LaneTableTraits&) {
+KernelStages familyStages(FamilyTag<RowProgramKind::SCATTER_INDEX>, const RowDispatch& d,
+                          const LaneTableTraits& traits) {
   const ScatterIndexProgram program = dispatchScatterIndexProgram(d);
   if (!program.supported()) return rejectedStages(program.reason);
   KernelStages plan;
-  plan.stages.push_back(KernelStage{kScatterIndexValuePart, -1, elementsOf(program.shape), 0, {}});
+  const int outputBase = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+  KernelStage valueStage{kScatterIndexValuePart, -1, elementsOf(program.shape), 0, {}};
+  if (program.runtimeExtents && traits.stageRowsFromShapeTable && !d.slot.outputs.empty() &&
+      d.slot.outputs[0].shape == program.shape) {
+    for (size_t axis = 0; axis < program.shape.size(); ++axis)
+      valueStage.rowExtents.push_back(KernelStageExtent{outputBase, static_cast<int>(axis)});
+  }
+  plan.stages.push_back(std::move(valueStage));
   // A row-shaped GRADIENT's second output, the ids copied: its own stage over
   // that output, independent of the value stage.
   if (program.copiesIds()) {
     plan.staged = true;
-    plan.stages.push_back(KernelStage{kScatterIndexIdsCopyPart, -1, elementsOf(program.idsCopyShape), 0, {}});
+    KernelStage idsStage{kScatterIndexIdsCopyPart, -1, elementsOf(program.idsCopyShape), 0, {}};
+    if (program.runtimeExtents && traits.stageRowsFromShapeTable && d.slot.outputs.size() > 1 &&
+        d.slot.outputs[1].shape == program.idsCopyShape) {
+      for (size_t axis = 0; axis < program.idsCopyShape.size(); ++axis)
+        idsStage.rowExtents.push_back(KernelStageExtent{outputBase + 1, static_cast<int>(axis)});
+    }
+    plan.stages.push_back(std::move(idsStage));
   }
   return plan;
 }

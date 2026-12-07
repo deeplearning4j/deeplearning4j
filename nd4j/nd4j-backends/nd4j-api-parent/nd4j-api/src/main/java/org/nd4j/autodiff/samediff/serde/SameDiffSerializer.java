@@ -80,6 +80,62 @@ import static org.nd4j.linalg.api.buffer.DataType.FLOAT16;
 @Slf4j
 public class SameDiffSerializer {
     private static final ThreadLocal<Boolean> FILE_BACKED_CPU_LOAD = new ThreadLocal<>();
+    private static final ThreadLocal<MmapSpilloverLoadState> MMAP_SPILLOVER_STATE = new ThreadLocal<>();
+
+    private static final class MmapSpilloverLoadState {
+        final long gpuVramBudgetBytes;
+        final long minMmapTensorBytes;
+        long loadedGpuBytes;
+
+        MmapSpilloverLoadState(long gpuVramBudgetBytes, long minMmapTensorBytes) {
+            this.gpuVramBudgetBytes = Math.max(0L, gpuVramBudgetBytes);
+            this.minMmapTensorBytes = Math.max(0L, minMmapTensorBytes);
+        }
+
+        boolean shouldSpillToMmap(long lengthBytes) {
+            if (lengthBytes <= 0L || lengthBytes > Integer.MAX_VALUE) {
+                return false;
+            }
+            if (lengthBytes >= minMmapTensorBytes && loadedGpuBytes + lengthBytes > gpuVramBudgetBytes) {
+                return true;
+            }
+            loadedGpuBytes += lengthBytes;
+            return false;
+        }
+    }
+
+    /**
+     * Loads a serialized SameDiff model while enforcing a GPU VRAM weight budget: once loaded
+     * GPU weights reach {@code gpuVramBudgetBytes}, subsequent appended weights (&gt;= {@code minMmapTensorBytes})
+     * are mapped zero-copy from disk as CPU-resident {@code mmap} tensors (0 bytes GPU VRAM,
+     * {@code ownerDevice = CPU}).
+     *
+     * @param modelFile          the .sdnb model file to load
+     * @param gpuVramBudgetBytes maximum weight bytes to place in GPU VRAM (0 spills all eligible weights to mmap)
+     * @param minMmapTensorBytes minimum tensor byte size eligible for mmap spillover
+     * @return loaded SameDiff instance with overflow weights backed by zero-copy mmap
+     */
+    public static SameDiff loadWithMmapSpillover(@NonNull File modelFile, long gpuVramBudgetBytes,
+                                                 long minMmapTensorBytes) throws IOException {
+        MmapSpilloverLoadState previous = MMAP_SPILLOVER_STATE.get();
+        MMAP_SPILLOVER_STATE.set(new MmapSpilloverLoadState(gpuVramBudgetBytes, minMmapTensorBytes));
+        try {
+            return load(modelFile, false);
+        } finally {
+            if (previous == null) {
+                MMAP_SPILLOVER_STATE.remove();
+            } else {
+                MMAP_SPILLOVER_STATE.set(previous);
+            }
+        }
+    }
+
+    /**
+     * Loads a serialized SameDiff model with mmap spillover using the default 4 MiB tensor threshold.
+     */
+    public static SameDiff loadWithMmapSpillover(@NonNull File modelFile, long gpuVramBudgetBytes) throws IOException {
+        return loadWithMmapSpillover(modelFile, gpuVramBudgetBytes, 4L * 1024 * 1024);
+    }
 
     // Only called for disposable, writable SDZ extraction files. Scope is restored
     // even on failure; other threads and ordinary loads retain existing semantics.
@@ -157,6 +213,35 @@ public class SameDiffSerializer {
      */
     public static void save(@NonNull SameDiff sameDiff, @NonNull File baseFile, boolean saveUpdaterState, Map<String, String> metadata) throws IOException {
         saveAutoShard(sameDiff, baseFile, saveUpdaterState, metadata);
+    }
+
+    /**
+     * Clone a {@link SameDiff} instance purely in memory using the same FlatBuffer metadata round-trip
+     * as {@link #save}/{@link #load}, but without writing any temporary SDNB files or serializing weight
+     * payloads. Every non-ARRAY variable's array is duplicated directly in memory into the cloned graph
+     * before ops are reconstructed and configured.
+     */
+    public static SameDiff dupInMemory(@NonNull SameDiff sameDiff) throws IOException {
+        Set<String> excludedArrays = new LinkedHashSet<>();
+        for (SDVariable v : sameDiff.variables()) {
+            if (v == null || v.name() == null) continue;
+            VariableType vt = v.getVariableType();
+            if (vt != VariableType.ARRAY && vt != VariableType.SEQUENCE) {
+                excludedArrays.add(v.name());
+            }
+        }
+        ByteBuffer metadataBuffer = serializeMetadataFlatBuffer(
+                sameDiff,
+                false,
+                Collections.emptyMap(),
+                excludedArrays,
+                Collections.emptySet(),
+                Collections.emptyMap(),
+                Collections.emptyMap());
+        // FlatBufferBuilder.dataBuffer() writes backwards from limit, so its valid payload begins at
+        // position() rather than 0; slice() rebases position 0 onto the FlatBuffer root before
+        // deserializeFromFlatBuffers() calls rewind().
+        return deserializeFromFlatBuffers(metadataBuffer.slice(), false, Collections.emptyMap(), sameDiff);
     }
 
     /**
@@ -1730,6 +1815,13 @@ public class SameDiffSerializer {
     private static SameDiff deserializeFromFlatBuffers(
             @NonNull ByteBuffer bbIn, boolean loadUpdaterState,
             @NonNull Map<String, Pair<Long, Long>> manifest) throws IOException {
+        return deserializeFromFlatBuffers(bbIn, loadUpdaterState, manifest, null);
+    }
+
+    private static SameDiff deserializeFromFlatBuffers(
+            @NonNull ByteBuffer bbIn, boolean loadUpdaterState,
+            @NonNull Map<String, Pair<Long, Long>> manifest,
+            SameDiff dupArraySource) throws IOException {
 
         Preconditions.checkNotNull(bbIn, "Input ByteBuffer cannot be null");
         bbIn.order(ByteOrder.LITTLE_ENDIAN);
@@ -1811,7 +1903,16 @@ public class SameDiffSerializer {
                 }
 
                 FlatArray fa = fv.ndarray();
-                if (!manifest.containsKey(name) && fa != null) {
+                if (dupArraySource != null) {
+                    if (vt != VariableType.ARRAY && vt != VariableType.SEQUENCE) {
+                        INDArray srcArr = dupArraySource.getArrForVarName(name);
+                        if (srcArr != null) {
+                            try (MemoryWorkspace ws = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
+                                sd.setArrayForVariable(name, srcArr.dup(srcArr.ordering()));
+                            }
+                        }
+                    }
+                } else if (!manifest.containsKey(name) && fa != null) {
                     try {
                         INDArray smallArr = deserializeSmallNdArrayFromInlineBuffer(fa, name, legacyLayout);
                         if (smallArr != null) {
@@ -2339,8 +2440,13 @@ public class SameDiffSerializer {
             log.debug("Preparing to load {} bytes for variable '{}' (dtype={}, shape={}, order={}) from file offset {}",
                     lengthBytes, name, dtype, Arrays.toString(shape), order, offset);
 
-            boolean mapped = !isString && Boolean.TRUE.equals(FILE_BACKED_CPU_LOAD.get())
-                    && lengthBytes >= 4L * 1024 * 1024 && lengthBytes <= Integer.MAX_VALUE;
+            boolean fileBackedMode = Boolean.TRUE.equals(FILE_BACKED_CPU_LOAD.get());
+            MmapSpilloverLoadState spilloverState = MMAP_SPILLOVER_STATE.get();
+            boolean nativeOrderMatch = payloadByteOrder == null || payloadByteOrder.equals(ByteOrder.nativeOrder());
+            boolean spillToMmap = !isString && nativeOrderMatch && spilloverState != null
+                    && spilloverState.shouldSpillToMmap(lengthBytes);
+            boolean mapped = !isString && nativeOrderMatch && (
+                    spillToMmap || (fileBackedMode && lengthBytes >= 4L * 1024 * 1024 && lengthBytes <= Integer.MAX_VALUE));
             if (offset < 0 || lengthBytes < 0 || offset > channel.size()
                     || lengthBytes > channel.size() - offset) {
                 throw new IOException("Appended tensor range outside shard: " + name);
@@ -2353,18 +2459,12 @@ public class SameDiffSerializer {
                 if (lengthBytes == 0 && expectedElements == 0) {
                     resultArr = Nd4j.create(dtype, shape, Nd4j.getStrides(shape, order), order);
                 } else if (mapped) {
-                    // Private writable mapping: native ops may write without changing
-                    // the extracted shard or canonical archive. Pointer proxies retain
-                    // the mapping after the channel closes and extraction files unlink.
-                    ByteBuffer mapping = channel.map(FileChannel.MapMode.PRIVATE, offset, lengthBytes)
-                            .order(ByteOrder.nativeOrder());
-                    DataBuffer mappedBuffer = Nd4j.createBuffer(new BytePointer(mapping), expectedElements, dtype);
-                    try {
-                        resultArr = Nd4j.create(mappedBuffer, shape, Nd4j.getStrides(shape, order), 0L, order);
-                    } catch (RuntimeException | Error failure) {
-                        mappedBuffer.close();
-                        throw failure;
-                    }
+                    // Use READ_ONLY for mmap spillover (works on read-only model files, zero VRAM, CPU-owned)
+                    // and PRIVATE copy-on-write for writable SDZ file-backed CPU loads.
+                    FileChannel.MapMode mapMode = fileBackedMode
+                            ? FileChannel.MapMode.PRIVATE
+                            : FileChannel.MapMode.READ_ONLY;
+                    resultArr = MmapWeightLoader.mapTensor(channel, offset, shape, dtype, order, mapMode);
                 } else if (isString) {
                     // Read the whole storage and rebuild the string buffer from it.
                     ByteBuffer storage = ByteBuffer.allocate(Math.toIntExact(lengthBytes));
@@ -2721,20 +2821,20 @@ public class SameDiffSerializer {
         log.info("Total variables to serialize: {} (original: {}, large: {}, small: {})",
                 allVarNames.size(), variableListForOps.size(), largeArrayNamesToExcludeData.size(), smallArrayNamesToIncludeData.size());
 
-        log.info("Large array names for metadata: {}", largeArrayNamesToExcludeData);
-        log.info("Small array names for metadata: {}", smallArrayNamesToIncludeData);
-        log.info("All variable names to process: {}", allVarNames);
+        log.debug("Large array names for metadata: {}", largeArrayNamesToExcludeData);
+        log.debug("Small array names for metadata: {}", smallArrayNamesToIncludeData);
+        log.debug("All variable names to process: {}", allVarNames);
+        Map<String, SDVariable> varByName = new HashMap<>(variableListForOps.size() * 2);
+        for (SDVariable v : variableListForOps) {
+            if (v != null && v.name() != null) {
+                varByName.put(v.name(), v);
+            }
+        }
         //  Iterate over ALL variable names, not just variableListForOps ***
         for (String varName : allVarNames) {
             if (varName == null) continue;
 
-            SDVariable variable = null;
-            for (SDVariable v : variableListForOps) {
-                if (varName.equals(v.name())) {
-                    variable = v;
-                    break;
-                }
-            }
+            SDVariable variable = varByName.get(varName);
 
             if (variable == null) {
                 log.warn("Variable '{}' not found in variableListForOps but required for serialization. Creating stub.", varName);

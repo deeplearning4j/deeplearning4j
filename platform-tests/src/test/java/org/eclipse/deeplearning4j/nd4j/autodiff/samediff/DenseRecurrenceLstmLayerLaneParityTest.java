@@ -24,6 +24,8 @@ import java.util.Collections;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /**
  * Validates the DenseRecurrenceContract DENSE_RECURRENCE_LSTM DSP lane (ADR-0148) --
@@ -60,7 +62,7 @@ class DenseRecurrenceLstmLayerLaneParityTest {
         INDArray expected = nativeLstmLayer(xArr, wxArr, whArr, bArr, hiddenSize);
 
         SameDiff sd = SameDiff.create();
-        SDVariable x = sd.var("x", xArr);
+        SDVariable x = sd.placeHolder("x", dtype, seqLen, batchSize, inputSize);
         SDVariable wx = sd.var("wx", wxArr);
         SDVariable wh = sd.var("wh", whArr);
         SDVariable b = sd.var("b", bArr);
@@ -80,29 +82,20 @@ class DenseRecurrenceLstmLayerLaneParityTest {
         String outputName = out[0].name();
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);
-        sd.output(Collections.emptyMap(), outputName);
+        Map<String, INDArray> feed = Collections.singletonMap("x", xArr);
+        sd.output(feed, outputName);
         DspPlanCompilation.requireCompiled(sd.dsp(), "LSTM row-contract " + dtype);
         DspPlanCompilation.executeUntilLaneExecuted(sd.dsp(),
-                () -> sd.outputSingle(Collections.emptyMap(), outputName), "LSTM row-contract " + dtype);
+                () -> sd.outputSingle(feed, outputName), "LSTM row-contract " + dtype);
 
         for (int run = 0; run < LANE_RUNS; run++) {
             if (run > 0) {
                 xArr.addi(0.03125);
                 expected = nativeLstmLayer(xArr, wxArr, whArr, bArr, hiddenSize);
             }
-            Map<String, INDArray> result = sd.output(Collections.emptyMap(), outputName);
+            Map<String, INDArray> result = sd.output(feed, outputName);
             INDArray actual = result.get(outputName);
-            assertEquals(expected.dataType(), actual.dataType(), backend + " run=" + run);
-            for (long t = 0; t < seqLen; t++) {
-                for (long bs = 0; bs < batchSize; bs++) {
-                    for (long hs = 0; hs < hiddenSize; hs++) {
-                        double exp = expected.getDouble(t, bs, hs);
-                        double act = actual.getDouble(t, bs, hs);
-                        assertEquals(exp, act,
-                                backend + " run=" + run + " t=" + t + " bs=" + bs + " hs=" + hs);
-                    }
-                }
-            }
+            assertLstmParity(sd, backend + " dtype=" + dtype + " run=" + run, expected, actual);
         }
     }
 
@@ -170,21 +163,8 @@ class DenseRecurrenceLstmLayerLaneParityTest {
                     INDArray actualSeq = result.get(seqOutName);
                     INDArray actualLastC = result.get(lastCName);
                     String info = backend + " hiddenSize=" + hiddenSize + " run=" + run;
-                    assertEquals(expectedSeq.dataType(), actualSeq.dataType(), info);
-                    for (long t = 0; t < seqLen; t++) {
-                        for (long bs = 0; bs < batchSize; bs++) {
-                            for (long hs = 0; hs < hiddenSize; hs++) {
-                                assertEquals(expectedSeq.getDouble(t, bs, hs), actualSeq.getDouble(t, bs, hs),
-                                        info + " seq t=" + t + " bs=" + bs + " hs=" + hs);
-                            }
-                        }
-                    }
-                    for (long bs = 0; bs < batchSize; bs++) {
-                        for (long hs = 0; hs < hiddenSize; hs++) {
-                            assertEquals(expectedLastC.getDouble(bs, hs), actualLastC.getDouble(bs, hs),
-                                    info + " lastC bs=" + bs + " hs=" + hs);
-                        }
-                    }
+                    assertLstmParity(sd, info + " seq", expectedSeq, actualSeq);
+                    assertLstmParity(sd, info + " lastC", expectedLastC, actualLastC);
                 }
 
                 // lstmLayer's 4 gates * hiddenSize * (inputSize + hiddenSize) unrolled MAC terms
@@ -192,13 +172,46 @@ class DenseRecurrenceLstmLayerLaneParityTest {
                 // budget -- not a flat hiddenSize cap -- is what selects the runtime-loop schedule;
                 // every entry in this sweep (32/64/65/96/256) is already above it at inputSize=5.
                 if (4 * hiddenSize * (inputSize + hiddenSize) > 4096 && Nd4j.getNativeOps().isTritonAvailable()) {
-                    assertEquals("Triton GPU", DspPlanAssertions.getSegmentCompiledBackend(sd, 0),
-                            backend + " hiddenSize=" + hiddenSize + ": above-cap retLastC+retFullSequence"
-                                    + " LSTM_LAYER row must compile through the runtime-loop Triton path, not"
-                                    + " silently decline to native (ADR-0141)");
+                    String compiledBackend = DspPlanAssertions.getSegmentCompiledBackend(sd, 0);
+                    if (Nd4j.backends().isCudaAvailable()) {
+                        assertEquals("Triton GPU", compiledBackend,
+                                backend + " hiddenSize=" + hiddenSize + ": above-cap retLastC+retFullSequence"
+                                        + " LSTM_LAYER row must compile through the runtime-loop Triton path, not"
+                                        + " silently decline to native (ADR-0141)");
+                    } else {
+                        assertNotNull(compiledBackend,
+                                backend + " hiddenSize=" + hiddenSize + ": above-cap LSTM_LAYER must compile");
+                        assertFalse("Native".equalsIgnoreCase(compiledBackend),
+                                backend + " hiddenSize=" + hiddenSize
+                                        + ": above-cap LSTM_LAYER must compile through a CPU lane (OpenVINO/Triton CPU/MLIR), not native");
+                    }
                 }
             }
         }
+    }
+
+    /**
+     * Compares a compiled-lane {@code lstmLayer} output against native using the catalog's declared
+     * vendor-transcendental bound (ADR-0179, {@link KernelCatalogComparison#assertWithinDeclaredEngineBound})
+     * when the compiled backend declares one (e.g. OpenVINO's {@code OPENVINO_JIT} exp/tanh at FLOAT),
+     * and stays bit-exact (0 ULP) on every exact lane (Triton, Vulkan, CPU-MLIR, native).
+     */
+    private static void assertLstmParity(SameDiff sd, String context, INDArray expected, INDArray actual) {
+        assertEquals(expected.dataType(), actual.dataType(), context);
+        String compiledBackend = DspPlanAssertions.getSegmentCompiledBackend(sd, 0);
+        if (compiledBackend != null) {
+            for (LaneUnderTest lane : LaneUnderTest.values()) {
+                if (lane.segmentBackend != null && compiledBackend.contains(lane.segmentBackend)) {
+                    if (KernelCatalogComparison.assertWithinDeclaredEngineBound(
+                            lane.coverageEngineName, Collections.singletonList("lstmLayer"),
+                            context, expected, actual)) {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        TranscendentalUlp.assertWithin(context, expected, actual, 0.0, i -> "");
     }
 
     /**

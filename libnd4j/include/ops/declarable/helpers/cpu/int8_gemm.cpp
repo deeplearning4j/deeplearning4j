@@ -24,24 +24,80 @@
 #include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <helpers/shape.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/int8_gemm.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+static inline bool i8gIsDenseC_(NDArray* arr) {
+    if (arr == nullptr || arr->isEmpty()) return false;
+    if (arr->ordering() != 'c') return false;
+    return shape::strideDescendingCAscendingF(const_cast<LongType*>(arr->shapeInfo()));
+}
+
+template <typename Fn>
+static void i8gRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+    if (workItems <= 0) return;
+    if (workItems <= 1 || totalOps <= 8192) {
+        fn(0, workItems);
+        return;
+    }
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->total / c->workers;
+        const LongType rem = c->total % c->workers;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (totalOps <= 131072) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////////
 // INT8 scaled GEMM (CPU)
 // C = (A_int8 * B_int8) * scaleA * scaleB + bias
-//
-// The int32 products dequantize in AccT, the DOUBLE_OR_FLOAT32 accumulator over every floating
-// storage the dequantization reads -- the scales, the bias and the output
-// (kernelspec/AccumulatorPolicyTypes.h) -- and the scaled sum converts into the output's storage Z
-// once, at the store. cuda/int8_gemm.cu takes the same accumulator and the same output dtypes
-// (SD_FLOAT_TYPES). The scales and the bias keep their own storage until int8ScaledGemm_ casts
-// them into AccT vectors, which follows each array's own layout.
 //////////////////////////////////////////////////////////////////////////////
 template <typename AccT, typename Z>
 static void int8ScaledGemm_(NDArray* A, NDArray* B, NDArray* scaleA, NDArray* scaleB, NDArray* output,
@@ -49,6 +105,7 @@ static void int8ScaledGemm_(NDArray* A, NDArray* B, NDArray* scaleA, NDArray* sc
     const LongType M = A->sizeAt(0);
     const LongType K = A->sizeAt(1);
     const LongType N = B->sizeAt(1);
+    if (M <= 0 || N <= 0) return;
 
     const DataType accumulator = DataTypeUtils::fromT<AccT>();
     NDArray* accScaleA = scaleA->cast(accumulator);
@@ -64,30 +121,57 @@ static void int8ScaledGemm_(NDArray* A, NDArray* B, NDArray* scaleA, NDArray* sc
     const bool perTokenA = (scaleA->lengthOf() > 1);
     const bool perChannelB = (scaleB->lengthOf() > 1);
 
-    // buffer() is already shifted to the output's view base, so an element sits at its absolute
-    // offset minus the view offset.
     Z* outPtr = output->bufferAsT<Z>();
     const LongType outBase = output->offset();
+    const bool outDense = i8gIsDenseC_(output);
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto m = start; m < stop; ++m) {
+    // Tile across (m, nBlock) with k outer and 64-wide contiguous n inner so B reads are stride-1 SIMD
+    // and decode (M == 1) still parallelizes across all physical cores on the spin pool.
+    constexpr LongType kNTile = 64;
+    const LongType nBlocks = (N + kNTile - 1) / kNTile;
+    const LongType totalTiles = M * nBlocks;
+    const LongType totalOps = M * N * std::max<LongType>(1, K);
+
+    i8gRunSpinOrParallel_(totalTiles, totalOps, [=](LongType start, LongType stop) {
+        int32_t acc[kNTile];
+        for (LongType tile = start; tile < stop; ++tile) {
+            const LongType m = tile / nBlocks;
+            const LongType nb = tile % nBlocks;
+            const LongType n0 = nb * kNTile;
+            const LongType nLen = std::min<LongType>(kNTile, N - n0);
             const AccT sA = perTokenA ? sAPtr[m] : sAPtr[0];
+            const int8_t* aRow = aPtr + m * K;
 
-            for (LongType n = 0; n < N; ++n) {
-                int32_t acc = 0;
-                for (LongType k = 0; k < K; ++k) {
-                    acc += static_cast<int32_t>(aPtr[m * K + k]) *
-                           static_cast<int32_t>(bPtr[k * N + n]);
+            std::memset(acc, 0, static_cast<size_t>(nLen) * sizeof(int32_t));
+            for (LongType k = 0; k < K; ++k) {
+                const int32_t aVal = static_cast<int32_t>(aRow[k]);
+                const int8_t* bRow = bPtr + k * N + n0;
+                PRAGMA_OMP_SIMD
+                for (LongType j = 0; j < nLen; ++j) {
+                    acc[j] += aVal * static_cast<int32_t>(bRow[j]);
                 }
+            }
 
-                const AccT sB = perChannelB ? sBPtr[n] : sBPtr[0];
-                AccT val = static_cast<AccT>(acc) * sA * sB;
-                if (biasPtr != nullptr) val += biasPtr[n];
-                outPtr[output->getOffset(m * N + n) - outBase] = static_cast<Z>(val);
+            if (outDense) {
+                Z* oRow = outPtr + m * N + n0;
+                for (LongType j = 0; j < nLen; ++j) {
+                    const LongType n = n0 + j;
+                    const AccT sB = perChannelB ? sBPtr[n] : sBPtr[0];
+                    AccT val = static_cast<AccT>(acc[j]) * sA * sB;
+                    if (biasPtr != nullptr) val += biasPtr[n];
+                    oRow[j] = static_cast<Z>(val);
+                }
+            } else {
+                for (LongType j = 0; j < nLen; ++j) {
+                    const LongType n = n0 + j;
+                    const AccT sB = perChannelB ? sBPtr[n] : sBPtr[0];
+                    AccT val = static_cast<AccT>(acc[j]) * sA * sB;
+                    if (biasPtr != nullptr) val += biasPtr[n];
+                    outPtr[output->getOffset(m * N + n) - outBase] = static_cast<Z>(val);
+                }
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, M);
+    });
 
     delete accScaleA;
     delete accScaleB;

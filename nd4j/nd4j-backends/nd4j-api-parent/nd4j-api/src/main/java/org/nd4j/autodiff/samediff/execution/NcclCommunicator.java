@@ -26,6 +26,7 @@ import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
 
 
 /**
@@ -340,14 +341,31 @@ public class NcclCommunicator implements CollectiveCommunicator {
      * Check if NCCL is available in the current build.
      */
     public static boolean isAvailable() {
+        NativeOps ops = Nd4j.getNativeOps();
+        boolean hadPendingError = false;
         try {
-            Pointer p = Nd4j.getNativeOps().ncclGetUniqueId();
-            if (p != null) {
+            hadPendingError = ops.lastErrorCode() != 0;
+            Pointer p = ops.ncclGetUniqueId();
+            if (p != null && !p.isNull()) {
                 // Successfully created a unique ID - NCCL is available
                 return true;
             }
+            if (!hadPendingError && ops.lastErrorCode() != 0) {
+                // Probe failure on backends like Vulkan sets a capability-unavailable error code;
+                // clear it so this capability probe never poisons subsequent operations on the thread.
+                ops.clearLastError();
+            }
             return false;
         } catch (Exception e) {
+            if (!hadPendingError) {
+                try {
+                    if (ops.lastErrorCode() != 0) {
+                        ops.clearLastError();
+                    }
+                } catch (Exception ignored) {
+                    // Best-effort cleanup
+                }
+            }
             return false;
         }
     }

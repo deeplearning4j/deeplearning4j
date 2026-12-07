@@ -25,44 +25,108 @@
 #include <helpers/MmulHelper.h>
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/top_k.h>
+#include <system/Environment.h>
 #include <system/env_functions.h>
 
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 #include <vector>
 #if NOT_EXCLUDED(OP_lup)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
+namespace {
+static inline bool lupIsDenseC_(NDArray* arr) {
+  if (arr == nullptr || arr->isEmpty()) return false;
+  if (arr->ordering() != 'c') return false;
+  return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(arr->shapeInfo()));
+}
+
+template <typename Fn>
+static void lupRunSpinOrParallel_(sd::LongType workItems, sd::LongType totalOps, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalOps <= 8192) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalOps <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+}  // namespace
+
 template <typename T>
 static void swapRows_(NDArray* matrix, sd::LongType theFirst, sd::LongType theSecond) {
-  if (theFirst != theSecond)
-    for (sd::LongType i = 0; i < matrix->columns(); i++) {
-      math::sd_swap(matrix->r<T>(theFirst, i), matrix->r<T>(theSecond, i));
+  if (theFirst != theSecond) {
+    T* buf = matrix->bufferAsT<T>();
+    const sd::LongType cols = matrix->columns();
+    const sd::LongType s0 = matrix->strideAt(0);
+    const sd::LongType s1 = matrix->strideAt(1);
+    T* r1 = buf + theFirst * s0;
+    T* r2 = buf + theSecond * s0;
+    if (s1 == 1) {
+      for (sd::LongType i = 0; i < cols; ++i) math::sd_swap(r1[i], r2[i]);
+    } else {
+      for (sd::LongType i = 0; i < cols; ++i) math::sd_swap(r1[i * s1], r2[i * s1]);
     }
+  }
 }
 BUILD_SINGLE_TEMPLATE( void swapRows_, (NDArray * matrix, sd::LongType theFirst, sd::LongType theSecond), SD_FLOAT_TYPES);
 
 template <typename T>
 static void swapRows(T* matrixBuf, sd::LongType const* matrixShape, sd::LongType theFirst, sd::LongType theSecond) {
   if (theFirst != theSecond) {
-    auto n = shape::sizeAt(matrixShape, static_cast<sd::LongType>(-1));
-
-    auto loop = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        sd::LongType theFirstPos[] = {theFirst, i};
-        sd::LongType theSecondPos[] = {theSecond, i};
-
-        sd::LongType theFirstIndex;
-        COORDS2INDEX(shape::rank(matrixShape), shape::stride(matrixShape), theFirstPos, theFirstIndex);
-
-        sd::LongType theSecondIndex;
-        COORDS2INDEX(shape::rank(matrixShape), shape::stride(matrixShape), theSecondPos, theSecondIndex);
-
-        math::sd_swap(matrixBuf[theFirstIndex], matrixBuf[theSecondIndex]);
-      }
-    };
-
-    samediff::Threads::parallel_tad(loop, 0, n, 1);
+    const sd::LongType n = shape::sizeAt(matrixShape, static_cast<sd::LongType>(-1));
+    const sd::LongType* st = shape::stride(matrixShape);
+    const sd::LongType s0 = st[0];
+    const sd::LongType s1 = st[1];
+    T* r1 = matrixBuf + theFirst * s0;
+    T* r2 = matrixBuf + theSecond * s0;
+    if (s1 == 1) {
+      for (sd::LongType i = 0; i < n; ++i) math::sd_swap(r1[i], r2[i]);
+    } else {
+      for (sd::LongType i = 0; i < n; ++i) math::sd_swap(r1[i * s1], r2[i * s1]);
+    }
   }
 }
 
@@ -72,29 +136,37 @@ void swapRows(NDArray* matrix, sd::LongType theFirst, sd::LongType theSecond) {
 
 template <typename T>
 static void invertLowerMatrix_(NDArray* inputMatrix, NDArray* invertedMatrix) {
-  sd::LongType n = inputMatrix->rows();
+  const sd::LongType n = inputMatrix->rows();
   invertedMatrix->setIdentity();
 
   if (inputMatrix->isIdentityMatrix()) return;
 
-  auto invertDiagonals = PRAGMA_THREADS_FOR {
-    for (sd::LongType i = start; i < stop; i += increment) invertedMatrix->r<T>(i, i) /= inputMatrix->t<T>(i, i);
-  };
+  const T* inBuf = inputMatrix->bufferAsT<T>();
+  T* invBuf = invertedMatrix->bufferAsT<T>();
+  const sd::LongType inS0 = inputMatrix->strideAt(0);
+  const sd::LongType inS1 = inputMatrix->strideAt(1);
+  const sd::LongType invS0 = invertedMatrix->strideAt(0);
+  const sd::LongType invS1 = invertedMatrix->strideAt(1);
 
-  auto invertSubDiagonals = PRAGMA_THREADS_FOR {
-    for (sd::LongType i = start; i < stop; i += increment)
-      invertedMatrix->r<T>(i, i - 1) -=
-          (inputMatrix->t<T>(i, i - 1) * invertedMatrix->t<T>(i - 1, i - 1) / inputMatrix->t<T>(i, i));
-  };
+  for (sd::LongType i = 0; i < n; ++i) {
+    invBuf[i * invS0 + i * invS1] /= inBuf[i * inS0 + i * inS1];
+  }
+  for (sd::LongType i = 1; i < n; ++i) {
+    invBuf[i * invS0 + (i - 1) * invS1] -=
+        (inBuf[i * inS0 + (i - 1) * inS1] * invBuf[(i - 1) * invS0 + (i - 1) * invS1] / inBuf[i * inS0 + i * inS1]);
+  }
 
-  samediff::Threads::parallel_for(invertDiagonals, 0, n, 1);
-  samediff::Threads::parallel_for(invertSubDiagonals, 1, n, 1);
-
-  for (sd::LongType i = 1; i < n; i++) {
-    for (sd::LongType j = 0; j < i - 1; j++)
-      for (sd::LongType k = j; k < i; k++)
-        invertedMatrix->r<T>(i, j) -=
-            ((invertedMatrix->t<T>(k, j) * inputMatrix->t<T>(i, k) / inputMatrix->t<T>(i, i)));
+  for (sd::LongType i = 1; i < n; ++i) {
+    const T inDiag = inBuf[i * inS0 + i * inS1];
+    const T* inRow = inBuf + i * inS0;
+    T* invRow = invBuf + i * invS0;
+    for (sd::LongType j = 0; j < i - 1; ++j) {
+      T& dst = invRow[j * invS1];
+      const sd::LongType jOff = j * invS1;
+      for (sd::LongType k = j; k < i; ++k) {
+        dst -= (invBuf[k * invS0 + jOff] * inRow[k * inS1] / inDiag);
+      }
+    }
   }
 }
 
@@ -107,32 +179,39 @@ void invertLowerMatrix(NDArray* inputMatrix, NDArray* invertedMatrix) {
 
 template <typename T>
 static void _invertUpperMatrix(NDArray* inputMatrix, NDArray* invertedMatrix) {
-  sd::LongType n = inputMatrix->rows();
+  const sd::LongType n = inputMatrix->rows();
   invertedMatrix->setIdentity();
 
   if (inputMatrix->isIdentityMatrix()) {  // the inverse for I is I
     return;
   }
 
-  auto invertDiagonals = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i += increment) invertedMatrix->r<T>(i, i) /= inputMatrix->t<T>(i, i);
-  };
+  const T* inBuf = inputMatrix->bufferAsT<T>();
+  T* invBuf = invertedMatrix->bufferAsT<T>();
+  const sd::LongType inS0 = inputMatrix->strideAt(0);
+  const sd::LongType inS1 = inputMatrix->strideAt(1);
+  const sd::LongType invS0 = invertedMatrix->strideAt(0);
+  const sd::LongType invS1 = invertedMatrix->strideAt(1);
 
-  // PRAGMA_OMP_PARALLEL_FOR_IF(n > Environment::getInstance().elementwiseThreshold())
-  auto invertUpDiagonals = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i += increment)
-      invertedMatrix->r<T>(i, i + 1) -=
-          (inputMatrix->t<T>(i, i + 1) * invertedMatrix->t<T>(i + 1, i + 1) / inputMatrix->t<T>(i, i));
-  };
+  for (sd::LongType i = 0; i < n; ++i) {
+    invBuf[i * invS0 + i * invS1] /= inBuf[i * inS0 + i * inS1];
+  }
+  for (sd::LongType i = 0; i < n - 1; ++i) {
+    invBuf[i * invS0 + (i + 1) * invS1] -=
+        (inBuf[i * inS0 + (i + 1) * inS1] * invBuf[(i + 1) * invS0 + (i + 1) * invS1] / inBuf[i * inS0 + i * inS1]);
+  }
 
-  samediff::Threads::parallel_for(invertDiagonals, 0, n, 1);
-  samediff::Threads::parallel_for(invertUpDiagonals, 0, n - 1, 1);
-
-  for (auto i = n - 2; i >= 0; i--) {
-    for (auto j = i + 2; j < n; j++)
-      for (auto k = i + 1; k <= j; k++)
-        invertedMatrix->r<T>(i, j) -=
-            ((invertedMatrix->t<T>(k, j) * inputMatrix->t<T>(i, k) / inputMatrix->t<T>(i, i)));
+  for (sd::LongType i = n - 2; i >= 0; --i) {
+    const T inDiag = inBuf[i * inS0 + i * inS1];
+    const T* inRow = inBuf + i * inS0;
+    T* invRow = invBuf + i * invS0;
+    for (sd::LongType j = i + 2; j < n; ++j) {
+      T& dst = invRow[j * invS1];
+      const sd::LongType jOff = j * invS1;
+      for (sd::LongType k = i + 1; k <= j; ++k) {
+        dst -= (invBuf[k * invS0 + jOff] * inRow[k * inS1] / inDiag);
+      }
+    }
   }
 }
 
@@ -162,39 +241,56 @@ static NDArray lup_(LaunchContext* context, NDArray* input, NDArray* compound, N
   NDArray& permutationMatrix = *permutationMatrixPtr;
   permutationMatrix.setIdentity();
 
-  T pivotValue;  // = T(0.0);
-  sd::LongType pivot;     // = -1;
+  T* cBuf = compoundMatrix.bufferAsT<T>();
+  T* pBuf = permutationMatrix.bufferAsT<T>();
+  const T minPivot = DataTypeUtils::min<T>();
+
+  T pivotValue;
+  sd::LongType pivot;
   sd::LongType swapCount = 0;
 
-  for (sd::LongType i = 0; i < rowNum; i++) {
+  for (sd::LongType i = 0; i < rowNum; ++i) {
     pivotValue = T(0.0);
     pivot = -1;
-    for (sd::LongType rowCounter = i; rowCounter < rowNum; rowCounter++) {
-      if (sd::math::sd_abs<T,T>(compoundMatrix.t<T>(rowCounter, i)) > pivotValue) {
-        pivotValue = sd::math::sd_abs<T,T>(compoundMatrix.t<T>(rowCounter, i));
+    for (sd::LongType rowCounter = i; rowCounter < rowNum; ++rowCounter) {
+      const T absVal = sd::math::sd_abs<T, T>(cBuf[rowCounter * columnNum + i]);
+      if (absVal > pivotValue) {
+        pivotValue = absVal;
         pivot = rowCounter;
       }
     }
 
-    if (pivotValue > DataTypeUtils::min<T>()) {
-      swapRows(&compoundMatrix, pivot, i);
-      swapRows(&permutationMatrix, pivot, i);
-      if (pivot != i) swapCount++;
+    if (pivotValue > minPivot) {
+      if (pivot != i) {
+        T* cRow1 = cBuf + pivot * columnNum;
+        T* cRow2 = cBuf + i * columnNum;
+        T* pRow1 = pBuf + pivot * columnNum;
+        T* pRow2 = pBuf + i * columnNum;
+        for (sd::LongType c = 0; c < columnNum; ++c) {
+          math::sd_swap(cRow1[c], cRow2[c]);
+          math::sd_swap(pRow1[c], pRow2[c]);
+        }
+        swapCount++;
+      }
 
-      for (sd::LongType j = i + 1; j < rowNum; j++) {
-        compoundMatrix.r<T>(j, i) /= compoundMatrix.t<T>(i, i);
-        for (sd::LongType k = i + 1; k < rowNum; k++) {
-          compoundMatrix.r<T>(j, k) -= compoundMatrix.t<T>(j, i) * compoundMatrix.t<T>(i, k);
+      const T* cRowI = cBuf + i * columnNum;
+      const T diagVal = cRowI[i];
+      for (sd::LongType j = i + 1; j < rowNum; ++j) {
+        T* cRowJ = cBuf + j * columnNum;
+        const T factor = cRowJ[i] / diagVal;
+        cRowJ[i] = factor;
+        for (sd::LongType k = i + 1; k < rowNum; ++k) {
+          cRowJ[k] -= factor * cRowI[k];
         }
       }
     }
   }
 
   T detValue = determinant.t<T>(0);
-  for (sd::LongType e = 0; e < rowNum; e++) {
-    detValue *= compoundMatrix.t<T>(e, e);
+  for (sd::LongType e = 0; e < rowNum; ++e) {
+    detValue *= cBuf[e * columnNum + e];
   }
-  if (swapCount % 2)  {
+  if (swapCount % 2) {
     detValue = -detValue;
   }
   determinant.r<T>(0) = detValue;
@@ -202,20 +298,24 @@ static NDArray lup_(LaunchContext* context, NDArray* input, NDArray* compound, N
   determinant.syncToDevice();
   if (compound != nullptr) compound->assign(&compoundMatrix);
   if (permutation != nullptr) {
-    auto permutaionVector = NDArrayFactory::create('c', {rowNum}, DataTypeUtils::fromT<I>(), input->getContext());
-    for (auto i = 0; i < rowNum; i++) {
-      for (auto j = 0; j < columnNum; j++) {
-        if (permutationMatrix.t<T>(i, j) != 0) {
-          permutaionVector->template r<I>(i) = j;
+    if (permutationMatrix.isSameShape(permutation)) {
+      permutation->assign(&permutationMatrix);
+    } else {
+      auto permutaionVector = NDArrayFactory::create('c', {rowNum}, DataTypeUtils::fromT<I>(), input->getContext());
+      I* pvBuf = permutaionVector->template bufferAsT<I>();
+      for (sd::LongType i = 0; i < rowNum; ++i) {
+        const T* pRow = pBuf + i * columnNum;
+        for (sd::LongType j = 0; j < columnNum; ++j) {
+          if (pRow[j] != T(0)) {
+            pvBuf[i] = static_cast<I>(j);
+          }
         }
       }
+      if (permutation->isSameShape(permutaionVector)) {
+        permutation->assign(permutaionVector);
+      }
+      delete permutaionVector;
     }
-    if (permutationMatrix.isSameShape(permutation))
-      permutation->assign(&permutationMatrix);
-    else if (permutation->isSameShape(permutaionVector)) {
-      permutation->assign(permutaionVector);
-    }
-    delete permutaionVector;
   }
   delete compoundMatrixPtr;
   delete permutationMatrixPtr;
@@ -230,22 +330,17 @@ BUILD_DOUBLE_TEMPLATE( NDArray lup_,
  * */
 template <typename T, typename I>
 static I argmaxCol(I column, T* compoundBuffer, sd::LongType const* compoundShape) {
-  auto rowNum = shape::sizeAt(compoundShape, static_cast<sd::LongType>(0));
-  sd::LongType xInitial[] = {column, column};
-  sd::LongType xInitialIndex;
-  COORDS2INDEX(shape::rank(compoundShape), shape::stride(compoundShape), xInitial, xInitialIndex);
-  auto maxValue = T(0);
-  auto result = -1;
-  auto start = column;
-  auto stop = rowNum;
-  auto increment = 1;
-  for (auto rowCounter = start; rowCounter < stop; rowCounter++) {
-    sd::LongType xPos[] = {rowCounter, column};
-    sd::LongType xIndex;
-    COORDS2INDEX(shape::rank(compoundShape), shape::stride(compoundShape), xPos, xIndex);
-    if (sd::math::sd_abs<T,T>(compoundBuffer[xIndex]) > maxValue) {
-      maxValue = sd::math::sd_max(maxValue, sd::math::sd_abs<T,T>(compoundBuffer[xIndex]));
-      result = rowCounter;
+  const sd::LongType rowNum = shape::sizeAt(compoundShape, static_cast<sd::LongType>(0));
+  const sd::LongType* st = shape::stride(compoundShape);
+  const sd::LongType s0 = st[0];
+  const sd::LongType colOff = static_cast<sd::LongType>(column) * st[1];
+  T maxValue = T(0);
+  I result = -1;
+  for (sd::LongType rowCounter = column; rowCounter < rowNum; ++rowCounter) {
+    const T absVal = sd::math::sd_abs<T, T>(compoundBuffer[rowCounter * s0 + colOff]);
+    if (absVal > maxValue) {
+      maxValue = absVal;
+      result = static_cast<I>(rowCounter);
     }
   }
 
@@ -253,27 +348,46 @@ static I argmaxCol(I column, T* compoundBuffer, sd::LongType const* compoundShap
 }
 
 template <typename T>
-void processColumns(sd::LongType currentRow, sd::LongType rowNum, T* compoundBuf, sd::LongType const* compoundShape) {
-  sd::LongType xDiag[] = {currentRow, currentRow};
-  sd::LongType diagIndex;
-  COORDS2INDEX(shape::rank(compoundShape), shape::stride(compoundShape), xDiag, diagIndex);
-  auto loop = PRAGMA_THREADS_FOR {
-    for (auto j = start; j < stop; j++) {
-      sd::LongType xRow[] = {j, currentRow};
-      sd::LongType rowIndex;
-      COORDS2INDEX(shape::rank(compoundShape), shape::stride(compoundShape), xRow, rowIndex);
-      compoundBuf[rowIndex] /= compoundBuf[diagIndex];  // output->t<T>(i, i);
-      for (sd::LongType k = currentRow + 1; k < rowNum; k++) {
-        sd::LongType yRow[] = {j, k};
-        sd::LongType yCol[] = {currentRow, k};
-        sd::LongType rowIndexY, colIndex;
-        COORDS2INDEX(shape::rank(compoundShape), shape::stride(compoundShape), yRow, rowIndexY);
-        COORDS2INDEX(shape::rank(compoundShape), shape::stride(compoundShape), yCol, colIndex);
-        compoundBuf[rowIndexY] -= compoundBuf[rowIndex] * compoundBuf[colIndex];
+void processColumns(sd::LongType currentRow, sd::LongType rowNum, T* compoundBuf, sd::LongType const* compoundShape,
+                    bool allowParallel = true) {
+  const sd::LongType* st = shape::stride(compoundShape);
+  const sd::LongType s0 = st[0];
+  const sd::LongType s1 = st[1];
+  const T* rowI = compoundBuf + currentRow * s0;
+  const T diagVal = rowI[currentRow * s1];
+  const sd::LongType numRows = rowNum - (currentRow + 1);
+  if (numRows <= 0) return;
+
+  auto runRange = [=](sd::LongType rStart, sd::LongType rStop) {
+    const sd::LongType colOff = currentRow * s1;
+    if (s1 == 1) {
+      for (sd::LongType r = rStart; r < rStop; ++r) {
+        const sd::LongType j = currentRow + 1 + r;
+        T* rowJ = compoundBuf + j * s0;
+        const T factor = rowJ[colOff] / diagVal;
+        rowJ[colOff] = factor;
+        for (sd::LongType k = currentRow + 1; k < rowNum; ++k) {
+          rowJ[k] -= factor * rowI[k];
+        }
+      }
+    } else {
+      for (sd::LongType r = rStart; r < rStop; ++r) {
+        const sd::LongType j = currentRow + 1 + r;
+        T* rowJ = compoundBuf + j * s0;
+        const T factor = rowJ[colOff] / diagVal;
+        rowJ[colOff] = factor;
+        for (sd::LongType k = currentRow + 1; k < rowNum; ++k) {
+          rowJ[k * s1] -= factor * rowI[k * s1];
+        }
       }
     }
   };
-  samediff::Threads::parallel_tad(loop, currentRow + 1, rowNum, 1);
+
+  if (allowParallel && numRows >= 64) {
+    lupRunSpinOrParallel_(numRows, numRows * (rowNum - currentRow), runRange);
+  } else {
+    runRange(0, numRows);
+  }
 }
 
 template <typename T>
@@ -283,37 +397,47 @@ static void doolitleLU(LaunchContext* context, NDArray* compound, sd::LongType r
   // The dot products accumulate in the framework accumulator of T (an integer sum truncated every product).
   using AccT = typename simdOps::AggregateType<T>::type;
 
-  // Decomposing matrix into Upper and Lower
-  // triangular matrix
-  for (sd::LongType i = 0; i < rowNum; i++) {
-    // Upper Triangular
-    for (sd::LongType k = i; k < rowNum; k++) {
-      // Summation of L(i, j) * U(j, k)
-      AccT sum = static_cast<AccT>(0);
-      for (sd::LongType j = 0; j < i; j++)
-        sum += static_cast<AccT>(compound->t<T>(i, j)) * static_cast<AccT>(compound->t<T>(j, k));
+  const T* inBuf = input->bufferAsT<T>();
+  T* cBuf = compound->bufferAsT<T>();
+  const sd::LongType inS0 = input->strideAt(0);
+  const sd::LongType inS1 = input->strideAt(1);
+  const sd::LongType cS0 = compound->strideAt(0);
+  const sd::LongType cS1 = compound->strideAt(1);
 
-      // Evaluating U(i, k)
-      compound->r<T>(i, k) = static_cast<T>(static_cast<AccT>(input->t<T>(i, k)) - sum);
+  // Decomposing matrix into Upper and Lower triangular matrix
+  for (sd::LongType i = 0; i < rowNum; ++i) {
+    const T* cRowI = cBuf + i * cS0;
+    const T* inRowI = inBuf + i * inS0;
+    T* cRowIMut = cBuf + i * cS0;
+    // Upper Triangular
+    for (sd::LongType k = i; k < rowNum; ++k) {
+      AccT sum = static_cast<AccT>(0);
+      const sd::LongType kOff = k * cS1;
+      for (sd::LongType j = 0; j < i; ++j)
+        sum += static_cast<AccT>(cRowI[j * cS1]) * static_cast<AccT>(cBuf[j * cS0 + kOff]);
+
+      cRowIMut[kOff] = static_cast<T>(static_cast<AccT>(inRowI[k * inS1]) - sum);
     }
 
+    const AccT diagAcc = static_cast<AccT>(cBuf[i * cS0 + i * cS1]);
     // Lower Triangular
-    for (sd::LongType k = i + 1; k < rowNum; k++) {
-      // Summation of L(k, j) * U(j, i)
+    for (sd::LongType k = i + 1; k < rowNum; ++k) {
       AccT sum = static_cast<AccT>(0);
-      for (sd::LongType j = 0; j < i; j++)
-        sum += static_cast<AccT>(compound->t<T>(k, j)) * static_cast<AccT>(compound->t<T>(j, i));
+      const T* cRowK = cBuf + k * cS0;
+      const sd::LongType iOff = i * cS1;
+      for (sd::LongType j = 0; j < i; ++j)
+        sum += static_cast<AccT>(cRowK[j * cS1]) * static_cast<AccT>(cBuf[j * cS0 + iOff]);
 
-      // Evaluating L(k, i)
-      compound->r<T>(k, i) =
-          static_cast<T>((static_cast<AccT>(input->t<T>(k, i)) - sum) / static_cast<AccT>(compound->t<T>(i, i)));
+      cBuf[k * cS0 + iOff] =
+          static_cast<T>((static_cast<AccT>(inBuf[k * inS0 + i * inS1]) - sum) / diagAcc);
     }
   }
   delete input;  // Clean up duped array
 }
 
 template <typename T, typename I>
-static void luNN_(LaunchContext* context, NDArray* compound, NDArray* permutation, sd::LongType rowNum) {
+static void luNN_(LaunchContext* context, NDArray* compound, NDArray* permutation, sd::LongType rowNum,
+                  bool allowInnerParallel = true) {
   if (permutation) {  // LUP algorithm
     // Initialize permutation array
     permutation->linspace(0);
@@ -328,34 +452,33 @@ static void luNN_(LaunchContext* context, NDArray* compound, NDArray* permutatio
     const int permRank = shape::rank(permutationShape);
     const sd::LongType* permShape = shape::shapeOf(permutationShape);
     const sd::LongType* permStride = shape::stride(permutationShape);
+    const sd::LongType permS0 = permRank == 1 ? permStride[0] : 0;
 
     // Main LU decomposition loop
-    for (sd::LongType i = 0; i < rowNum - 1; i++) {
+    for (sd::LongType i = 0; i < rowNum - 1; ++i) {
       auto pivotIndex = argmaxCol(i, compoundBuf, compoundShape);
-      // LINALG SINGULAR_CONTINUES (kernelspec/LinalgContract.h), LAPACK getrf's rule: a column that is
-      // exactly zero at and below the diagonal gets no row exchange and no scaling -- U_ii = 0, the L
-      // column stays zero and the trailing update it would apply is zero -- and the factorization goes on.
       if (pivotIndex < 0) continue;
 
-      // Use cached shape values for coordinate transforms
-      sd::LongType firstIndexCoords[SD_MAX_RANK];
-      sd::LongType secondIndexCoords[SD_MAX_RANK];
       sd::LongType firstIndex;
       sd::LongType secondIndex;
-
-      // Transform coordinates using cached shape data
-      INDEX2COORDS(i, permRank, permShape, firstIndexCoords);
-      COORDS2INDEX(permRank, permStride, firstIndexCoords, firstIndex);
-
-      INDEX2COORDS(pivotIndex, permRank, permShape, secondIndexCoords);
-      COORDS2INDEX(permRank, permStride, secondIndexCoords, secondIndex);
+      if (permRank == 1) {
+        firstIndex = i * permS0;
+        secondIndex = pivotIndex * permS0;
+      } else {
+        sd::LongType firstIndexCoords[SD_MAX_RANK];
+        sd::LongType secondIndexCoords[SD_MAX_RANK];
+        INDEX2COORDS(i, permRank, permShape, firstIndexCoords);
+        COORDS2INDEX(permRank, permStride, firstIndexCoords, firstIndex);
+        INDEX2COORDS(pivotIndex, permRank, permShape, secondIndexCoords);
+        COORDS2INDEX(permRank, permStride, secondIndexCoords, secondIndex);
+      }
 
       // Perform the swaps
       math::sd_swap(permutationBuf[firstIndex], permutationBuf[secondIndex]);
       swapRows(compoundBuf, compoundShape, i, pivotIndex);
 
       // Process remaining columns
-      processColumns(i, rowNum, compoundBuf, compoundShape);
+      processColumns(i, rowNum, compoundBuf, compoundShape, allowInnerParallel);
     }
   } else {  // Doolitle algorithm with LU decomposition
     doolitleLU<T>(context, compound, rowNum);
@@ -370,25 +493,24 @@ static void lu_(LaunchContext* context, NDArray* input, NDArray* output, NDArray
   // For unbatched (2D) inputs, allTensorsAlongDimension({-2,-1}) produces rank-0 TADs
   // which breaks coordinate-based indexing in luNN_. Process the single matrix directly.
   if (input->rankOf() == 2) {
-    luNN_<T, I>(context, output, permutationVectors, n);
+    luNN_<T, I>(context, output, permutationVectors, n, true);
     return;
   }
 
   ResultSet outputs = output->allTensorsAlongDimension({-2, -1});
   ResultSet permutations;
-  // One pivot vector per matrix: split along the last axis named by index. A lone {-1} is the
-  // TAD helper's "all dimensions" sentinel and would return the whole [..., n] array as one TAD.
   if (permutationVectors) {
     permutations = permutationVectors->allTensorsAlongDimension(
         {static_cast<sd::LongType>(permutationVectors->rankOf()) - 1});
   }
 
-  auto loop = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++) {
-      luNN_<T, I>(context, outputs.at(i), permutationVectors ? permutations.at(i) : nullptr, n);
+  const sd::LongType batchCount = static_cast<sd::LongType>(outputs.size());
+  const sd::LongType opsPerMat = std::max<sd::LongType>(1, n * n * n);
+  lupRunSpinOrParallel_(batchCount, batchCount * opsPerMat, [&](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType i = start; i < stop; ++i) {
+      luNN_<T, I>(context, outputs.at(i), permutationVectors ? permutations.at(i) : nullptr, n, batchCount <= 1);
     }
-  };
-  samediff::Threads::parallel_for(loop, 0, outputs.size(), 1);
+  });
 }
 
 void lu(LaunchContext* context, NDArray* input, NDArray* output, NDArray* permutation) {
@@ -400,59 +522,82 @@ void lu(LaunchContext* context, NDArray* input, NDArray* output, NDArray* permut
 
 template <typename T>
 static sd::Status determinant_(LaunchContext* context, NDArray* input, NDArray* output) {
-  sd::LongType n = input->sizeAt(-1);
-  sd::LongType n2 = n * n;
+  const sd::LongType n = input->sizeAt(-1);
+  const sd::LongType n2 = n * n;
+  const sd::LongType totalCount = output->lengthOf();
+  if (totalCount <= 0) return sd::Status::OK;
 
-  auto matrix =
-      NDArrayFactory::create(input->ordering(), {n, n}, input->dataType(), context);
+  const bool inDense = lupIsDenseC_(input);
+  const bool outDense = lupIsDenseC_(output);
+  const T* inBuf = inDense ? input->bufferAsT<T>() : nullptr;
+  T* outBuf = outDense ? output->bufferAsT<T>() : nullptr;
+  std::vector<T> detTmp;
+  if (!outDense) detTmp.resize(static_cast<size_t>(totalCount));
+  T* detOut = outDense ? outBuf : detTmp.data();
+  const T minPivot = DataTypeUtils::min<T>();
 
-  for (sd::LongType e = 0; e < output->lengthOf(); e++) {
-    for (sd::LongType k = e * n2, row = 0; k < (e + 1) * n2; ++k, ++row) matrix->r<T>(row) = input->t<T>(k);
-    matrix->tickWriteHost();
-    matrix->syncToDevice();
-
-    // Compute determinant using LU decomposition
-    T determinant = static_cast<T>(1.0);
-    NDArray compoundMatrix = *matrix;
-    sd::LongType swapCount = 0;
-
-    for (sd::LongType i = 0; i < n; i++) {
-      T pivotValue = T(0.0);
-      sd::LongType pivot = -1;
-      for (sd::LongType rowCounter = i; rowCounter < n; rowCounter++) {
-        if (sd::math::sd_abs<T,T>(compoundMatrix.t<T>(rowCounter, i)) > pivotValue) {
-          pivotValue = sd::math::sd_abs<T,T>(compoundMatrix.t<T>(rowCounter, i));
-          pivot = rowCounter;
-        }
+  const sd::LongType opsPerMat = std::max<sd::LongType>(1, n * n * n);
+  lupRunSpinOrParallel_(totalCount, totalCount * opsPerMat, [&](sd::LongType start, sd::LongType stop) {
+    std::vector<T> buf(static_cast<size_t>(n2));
+    T* m = buf.data();
+    for (sd::LongType e = start; e < stop; ++e) {
+      if (inDense) {
+        std::memcpy(m, inBuf + e * n2, static_cast<size_t>(n2) * sizeof(T));
+      } else {
+        for (sd::LongType k = 0; k < n2; ++k) m[k] = input->t<T>(e * n2 + k);
       }
 
-      if (pivotValue > DataTypeUtils::min<T>()) {
-        if (pivot != i) {
-          swapRows(&compoundMatrix, pivot, i);
-          swapCount++;
+      T determinant = static_cast<T>(1.0);
+      sd::LongType swapCount = 0;
+
+      for (sd::LongType i = 0; i < n; ++i) {
+        T pivotValue = T(0.0);
+        sd::LongType pivot = -1;
+        for (sd::LongType rowCounter = i; rowCounter < n; ++rowCounter) {
+          const T absVal = sd::math::sd_abs<T, T>(m[rowCounter * n + i]);
+          if (absVal > pivotValue) {
+            pivotValue = absVal;
+            pivot = rowCounter;
+          }
         }
 
-        for (sd::LongType j = i + 1; j < n; j++) {
-          compoundMatrix.r<T>(j, i) /= compoundMatrix.t<T>(i, i);
-          for (sd::LongType k = i + 1; k < n; k++) {
-            compoundMatrix.r<T>(j, k) -= compoundMatrix.t<T>(j, i) * compoundMatrix.t<T>(i, k);
+        if (pivotValue > minPivot) {
+          if (pivot != i) {
+            T* r1 = m + pivot * n;
+            T* r2 = m + i * n;
+            for (sd::LongType c = 0; c < n; ++c) math::sd_swap(r1[c], r2[c]);
+            swapCount++;
+          }
+
+          const T* rowI = m + i * n;
+          const T diagVal = rowI[i];
+          for (sd::LongType j = i + 1; j < n; ++j) {
+            T* rowJ = m + j * n;
+            const T factor = rowJ[i] / diagVal;
+            rowJ[i] = factor;
+            for (sd::LongType k = i + 1; k < n; ++k) {
+              rowJ[k] -= factor * rowI[k];
+            }
           }
         }
       }
-    }
 
-    for (sd::LongType e2 = 0; e2 < n; e2++) {
-      determinant *= compoundMatrix.t<T>(e2, e2);
-    }
-    if (swapCount % 2) {
-      determinant = -determinant;
-    }
+      for (sd::LongType e2 = 0; e2 < n; ++e2) {
+        determinant *= m[e2 * n + e2];
+      }
+      if (swapCount % 2) {
+        determinant = -determinant;
+      }
 
-    output->r<T>(e) = determinant;
+      detOut[e] = determinant;
+    }
+  });
+
+  if (!outDense) {
+    for (sd::LongType e = 0; e < totalCount; ++e) output->r<T>(e) = detTmp[static_cast<size_t>(e)];
   }
   output->tickWriteHost();
   output->syncToDevice();
-  delete matrix;
 
   return sd::Status::OK;
 }
@@ -505,62 +650,57 @@ sd::Status logAbsDeterminant(sd::LaunchContext* context, NDArray* input, NDArray
 
 template <typename T>
 static sd::Status inverse_(LaunchContext* context, NDArray* input, NDArray* output) {
-  auto n = input->sizeAt(-1);
-  auto n2 = n * n;
-  auto totalCount = output->lengthOf() / n2;
-  float zerof = 0.f;
+  const sd::LongType n = input->sizeAt(-1);
+  const sd::LongType n2 = n * n;
+  const sd::LongType totalCount = output->lengthOf() / n2;
 
   // matrix_inverse is declared in-place capable (output may alias input's buffer).
-  // Snapshot every input element into an independent array before any write to
-  // output: zero-filling output below would otherwise clobber input first and the
-  // per-matrix copy loop further down would read back zeros instead of the real
-  // matrix contents. Always copy (rather than only when aliasing is detected) so
-  // correctness does not depend on being able to prove non-aliasing from pointers.
-  NDArray* inputSnapshot = input->dup();
+  NDArray* inputSnapshot = input->dup('c');
+  const T* snapBuf = inputSnapshot->bufferAsT<T>();
+  const bool outDense = lupIsDenseC_(output);
+  T* outBuf = outDense ? output->bufferAsT<T>() : nullptr;
 
-  output->assign(zerof);  // fill up output tensor with zeros
   auto matrix = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
   auto compound = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
   auto permutation = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
   auto lowerMatrix = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
   auto upperMatrix = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
-  float zero = 0.f;
-  for (sd::LongType e = 0; e < totalCount; e++) {
-    if (e) matrix->assign(zero);
+  T* matBuf = matrix->template bufferAsT<T>();
+  T* cmpBuf = compound->template bufferAsT<T>();
+  T* lowBuf = lowerMatrix->template bufferAsT<T>();
+  T* uppBuf = upperMatrix->template bufferAsT<T>();
 
-    for (sd::LongType k = e * n2, row = 0; k < (e + 1) * n2; k++) {
-      matrix->template r<T>(row++) = inputSnapshot->template t<T>(k);
-    }
+  for (sd::LongType e = 0; e < totalCount; ++e) {
+    std::memcpy(matBuf, snapBuf + e * n2, static_cast<size_t>(n2) * sizeof(T));
     matrix->tickWriteHost();
     matrix->syncToDevice();
     lup_<T, sd::LongType>(context, matrix, compound, permutation);
 
-    // LINALG SINGULAR_NAN_INVERSE (kernelspec/LinalgContract.h): singular under the region's one rule
-    // (linalgFactorsSingular: a negligible pivot; lup_ skips eliminating with such a pivot -- the determinant's
-    // size says nothing about it, 0.1 * I of size 8 has determinant 1e-8 and an exact inverse). That matrix's
-    // inverse is all NaN, the rest of the batch is inverted, and the status stays OK: the CUDA path reads the
-    // same fact on the device and cannot return a host status without a synchronization.
-    if (kernelspec::linalgFactorsSingular(compound->template bufferAsT<T>(), n)) {
-      for (sd::LongType k = e * n2; k < (e + 1) * n2; k++)
-        output->template r<T>(k) = kernelspec::linalgSingularInverseValue<T>();
+    if (kernelspec::linalgFactorsSingular(cmpBuf, n)) {
+      const T nanVal = kernelspec::linalgSingularInverseValue<T>();
+      if (outDense) {
+        std::fill_n(outBuf + e * n2, n2, nanVal);
+      } else {
+        for (sd::LongType k = e * n2; k < (e + 1) * n2; ++k) output->template r<T>(k) = nanVal;
+      }
       continue;
     }
-    lowerMatrix->setIdentity();     // set up L to identity matrix
-    for (sd::LongType k = 1; k < n; k++) {  // and then put all values under main diagonal on to it
-      for (sd::LongType j = 0; j < k; j++) lowerMatrix->template r<T>(k, j) = compound->template t<T>(k, j);
-    }
-    upperMatrix->setIdentity();     // set up U to identity matrix
-    for (sd::LongType k = 0; k < n; k++) {  // and then put all values on or above main diagonal on to it
-      for (sd::LongType j = k; j < n; j++) upperMatrix->template r<T>(k, j) = compound->template t<T>(k, j);
+    std::fill_n(lowBuf, n2, T(0));
+    std::fill_n(uppBuf, n2, T(0));
+    for (sd::LongType k = 0; k < n; ++k) {
+      lowBuf[k * n + k] = T(1);
+      for (sd::LongType j = 0; j < k; ++j) lowBuf[k * n + j] = cmpBuf[k * n + j];
+      for (sd::LongType j = k; j < n; ++j) uppBuf[k * n + j] = cmpBuf[k * n + j];
     }
     invertUpperMatrix(upperMatrix, matrix);
-
     invertLowerMatrix(lowerMatrix, upperMatrix);
 
     sd::MmulHelper::mmul(matrix, upperMatrix, compound, 1.0, 0.0);
     sd::MmulHelper::mmul(compound, permutation, matrix, 1.0, 0.0);
-    for (sd::LongType k = e * n2, row = 0; k < (e + 1) * n2; k++) {
-      output->r<T>(k) = matrix->template t<T>(row++);
+    if (outDense) {
+      std::memcpy(outBuf + e * n2, matBuf, static_cast<size_t>(n2) * sizeof(T));
+    } else {
+      for (sd::LongType k = 0; k < n2; ++k) output->r<T>(e * n2 + k) = matBuf[k];
     }
   }
   output->tickWriteHost();
@@ -703,54 +843,96 @@ bool checkCholeskyInput(sd::LaunchContext* context, NDArray * input) {
 
 template <typename T>
 sd::Status cholesky_(LaunchContext* context, NDArray* input, NDArray* output, bool inplace) {
-  // The LINALG work type (kernelspec::linalgWorkType): 16-bit (and FP8) storage factorizes in FLOAT32 -- the
-  // policy native CUDA applies (helpers/cuda/lup.cu cholesky_) -- FLOAT32 / DOUBLE as stored. Computing in the
-  // storage type made the positive-definiteness decision, and every L entry, at 8- or 11-bit precision.
   using W = typename simdOps::AggregateType<T>::type;
-  auto n = input->sizeAt(-1);
-  auto n2 = n * n;
-  auto totalCount = output->lengthOf() / n2;
-  float zero = 0.f;
-  if (!inplace) output->assign(zero);  // fill up output tensor with zeros only inplace=false
+  const sd::LongType n = input->sizeAt(-1);
+  const sd::LongType n2 = n * n;
+  const sd::LongType totalCount = output->lengthOf() / n2;
+  if (totalCount <= 0 || n <= 0) return sd::Status::OK;
 
-  // Host work buffers: each matrix is read whole before its output is written, so an in-place call (output
-  // aliasing input) stays correct.
-  std::vector<W> matrix(n2);
-  std::vector<W> lower(n2);
-  std::vector<T> result(n2);
+  const bool inDense = lupIsDenseC_(input);
+  const bool outDense = lupIsDenseC_(output);
+  const bool canParallel = inDense && outDense;
 
-  for (sd::LongType e = 0; e < totalCount; e++) {
-    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; k++) matrix[l++] = static_cast<W>(input->t<T>(k));
-    lower.assign(n2, static_cast<W>(0));
+  if (canParallel) {
+    const T* inBuf = input->bufferAsT<T>();
+    T* outBuf = output->bufferAsT<T>();
+    const sd::LongType opsPerMat = std::max<sd::LongType>(1, n * n * n);
+    lupRunSpinOrParallel_(totalCount, totalCount * opsPerMat, [=](sd::LongType start, sd::LongType stop) {
+      std::vector<W> matrix(static_cast<size_t>(n2));
+      std::vector<W> lower(static_cast<size_t>(n2));
+      std::vector<T> result(static_cast<size_t>(n2));
+      for (sd::LongType e = start; e < stop; ++e) {
+        const T* src = inBuf + e * n2;
+        for (sd::LongType l = 0; l < n2; ++l) matrix[static_cast<size_t>(l)] = static_cast<W>(src[l]);
+        std::fill(lower.begin(), lower.end(), static_cast<W>(0));
 
-    // The LINALG contract (kernelspec/LinalgContract.h): only A's lower triangle (and diagonal) is read,
-    // the triangle cuSOLVER/LAPACK potrf read through the row-major == column-major-upper flip; a matrix
-    // that is not positive definite (a radicand <= 0 or NaN, LAPACK info > 0) yields a NaN lower
-    // triangle and a zero strict upper triangle.
+        bool positiveDefinite = true;
+        for (sd::LongType col = 0; col < n && positiveDefinite; ++col) {
+          W* lowerCol = lower.data() + col * n;
+          const W* matCol = matrix.data() + col * n;
+          for (sd::LongType row = 0; row < col; ++row) {
+            const W* lowerRow = lower.data() + row * n;
+            W rowSum = static_cast<W>(0);
+            for (sd::LongType k = 0; k < row; ++k) rowSum += lowerCol[k] * lowerRow[k];
+            lowerCol[row] = (matCol[row] - rowSum) / lowerRow[row];
+          }
+          W diagonalSum = static_cast<W>(0);
+          for (sd::LongType k = 0; k < col; ++k) diagonalSum += lowerCol[k] * lowerCol[k];
+          const W radicand = matCol[col] - diagonalSum;
+          if (!(radicand > static_cast<W>(0))) {
+            positiveDefinite = false;
+            break;
+          }
+          lowerCol[col] = sd::math::sd_sqrt<W, W>(radicand);
+        }
+        T* dst = outBuf + e * n2;
+        if (positiveDefinite) {
+          for (sd::LongType l = 0; l < n2; ++l) dst[l] = static_cast<T>(lower[static_cast<size_t>(l)]);
+        } else {
+          kernelspec::linalgFillNotPositiveDefinite(result.data(), n);
+          std::memcpy(dst, result.data(), static_cast<size_t>(n2) * sizeof(T));
+        }
+      }
+    });
+    output->tickWriteHost();
+    output->syncToDevice();
+    return sd::Status::OK;
+  }
+
+  // General (non-dense / view) fallback: preserves in-place aliasing safety.
+  std::vector<W> matrix(static_cast<size_t>(n2));
+  std::vector<W> lower(static_cast<size_t>(n2));
+  std::vector<T> result(static_cast<size_t>(n2));
+
+  for (sd::LongType e = 0; e < totalCount; ++e) {
+    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; ++k) matrix[static_cast<size_t>(l++)] = static_cast<W>(input->t<T>(k));
+    lower.assign(static_cast<size_t>(n2), static_cast<W>(0));
+
     bool positiveDefinite = true;
-    for (sd::LongType col = 0; col < n && positiveDefinite; col++) {
-      for (sd::LongType row = 0; row < col; row++) {
+    for (sd::LongType col = 0; col < n && positiveDefinite; ++col) {
+      W* lowerCol = lower.data() + col * n;
+      const W* matCol = matrix.data() + col * n;
+      for (sd::LongType row = 0; row < col; ++row) {
+        const W* lowerRow = lower.data() + row * n;
         W rowSum = static_cast<W>(0);
-        for (sd::LongType k = 0; k < row; ++k) rowSum += lower[col * n + k] * lower[row * n + k];
-        lower[col * n + row] = (matrix[col * n + row] - rowSum) / lower[row * n + row];
+        for (sd::LongType k = 0; k < row; ++k) rowSum += lowerCol[k] * lowerRow[k];
+        lowerCol[row] = (matCol[row] - rowSum) / lowerRow[row];
       }
       W diagonalSum = static_cast<W>(0);
-      for (sd::LongType k = 0; k < col; ++k) diagonalSum += lower[col * n + k] * lower[col * n + k];
-      const W radicand = matrix[col * n + col] - diagonalSum;
+      for (sd::LongType k = 0; k < col; ++k) diagonalSum += lowerCol[k] * lowerCol[k];
+      const W radicand = matCol[col] - diagonalSum;
       if (!(radicand > static_cast<W>(0))) {
         positiveDefinite = false;
         break;
       }
-      lower[col * n + col] = sd::math::sd_sqrt<W, W>(radicand);
+      lowerCol[col] = sd::math::sd_sqrt<W, W>(radicand);
     }
-    // NOT_POSITIVE_DEFINITE is filled in the storage type: T's own NaN (DataTypeUtils::nanOrZero, the canonical
-    // bits for 16-bit storage), not a work-type NaN narrowed per build.
     if (positiveDefinite) {
-      for (sd::LongType l = 0; l < n2; l++) result[l] = static_cast<T>(lower[l]);
+      for (sd::LongType l = 0; l < n2; ++l) result[static_cast<size_t>(l)] = static_cast<T>(lower[static_cast<size_t>(l)]);
     } else {
       kernelspec::linalgFillNotPositiveDefinite(result.data(), n);
     }
-    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; k++) output->r<T>(k) = result[l++];
+    for (sd::LongType k = e * n2, l = 0; k < (e + 1) * n2; ++k) output->r<T>(k) = result[static_cast<size_t>(l++)];
   }
   output->tickWriteHost();
   output->syncToDevice();

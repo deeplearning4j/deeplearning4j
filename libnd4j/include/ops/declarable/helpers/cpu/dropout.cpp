@@ -31,11 +31,91 @@
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/dropout.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
+
+#include <algorithm>
+#include <type_traits>
 
 #if NOT_EXCLUDED(OP_dropout)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+template <typename Fn>
+void dropoutRunSpinOrParallel_(LongType total, size_t totalBytes, LongType inlineMax, Fn&& fn) {
+  if (total <= 0) return;
+  if (total <= inlineMax || totalBytes <= 32768) {
+    fn(0, total);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 524288) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {total, static_cast<LongType>(cap),
+         std::max<LongType>(2, static_cast<LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, total, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {total, static_cast<LongType>(cap),
+         std::max<LongType>(2, static_cast<LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, total, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, total, 1, std::min<LongType>(total, physMax));
+}
+
+template <typename T, typename AccT, bool AlphaMode, bool HasMask>
+void dropoutForwardDenseRun_(const T* x, T* z, T* m, const graph::RandomGenerator& baseRng, double keepProb,
+                             AccT a, AccT b, T dropped, LongType start, LongType stop) {
+  graph::RandomGenerator rng = baseRng;
+  const T one = static_cast<T>(1);
+  const T zero = static_cast<T>(0);
+  for (LongType linear = start; linear < stop; ++linear) {
+    const bool keep = dropoutKeep(rng, linear, keepProb);
+    const T xValue = x[linear];
+    if (AlphaMode) {
+      z[linear] = keep ? static_cast<T>(a * static_cast<AccT>(xValue) + b) : dropped;
+    } else {
+      z[linear] = keep ? xValue : dropped;
+    }
+    if (HasMask) {
+      m[linear] = keep ? one : zero;
+    }
+  }
+}
+
+}  // namespace
 
 // offset == logical C-order linear index for every element of this array.
 static bool dropoutCLinear(NDArray* array) {
@@ -51,28 +131,50 @@ static void dropoutForward_(NDArray* input, NDArray* output, NDArray* mask, cons
                             double beta, double alphaPrime) {
   using AccT = typename simdOps::AggregateType<T>::type;
   const LongType length = input->lengthOf();
+  if (length == 0) return;
   const T* x = input->bufferAsT<T>();
   T* z = output->bufferAsT<T>();
   T* m = mask != nullptr ? mask->bufferAsT<T>() : nullptr;
 
-  const int rank = input->rankOf();
-  const LongType* shapeOf = input->shapeOf();
-  const LongType* xStrides = input->stridesOf();
-  const LongType* zStrides = output->stridesOf();
-  const LongType* mStrides = mask != nullptr ? mask->stridesOf() : nullptr;
   const bool dense = dropoutCLinear(input) && dropoutCLinear(output) && dropoutCLinear(mask);
   const bool needCoords = !dense || noise.rank != 0;
 
   const AccT a = static_cast<AccT>(alpha);
   const AccT b = static_cast<AccT>(beta);
   const T dropped = alphaMode ? static_cast<T>(a * static_cast<AccT>(alphaPrime) + b) : static_cast<T>(0);
+  const size_t totalBytes = static_cast<size_t>(length) * sizeof(T) * (m != nullptr ? 3 : 2);
 
-  auto func = PRAGMA_THREADS_FOR {
+  if (!needCoords) {
+    dropoutRunSpinOrParallel_(length, totalBytes, 2048, [=](LongType start, LongType stop) {
+      if (alphaMode) {
+        if (m != nullptr) {
+          dropoutForwardDenseRun_<T, AccT, true, true>(x, z, m, baseRng, keepProb, a, b, dropped, start, stop);
+        } else {
+          dropoutForwardDenseRun_<T, AccT, true, false>(x, z, m, baseRng, keepProb, a, b, dropped, start, stop);
+        }
+      } else {
+        if (m != nullptr) {
+          dropoutForwardDenseRun_<T, AccT, false, true>(x, z, m, baseRng, keepProb, a, b, dropped, start, stop);
+        } else {
+          dropoutForwardDenseRun_<T, AccT, false, false>(x, z, m, baseRng, keepProb, a, b, dropped, start, stop);
+        }
+      }
+    });
+    return;
+  }
+
+  const int rank = input->rankOf();
+  const LongType* shapeOf = input->shapeOf();
+  const LongType* xStrides = input->stridesOf();
+  const LongType* zStrides = output->stridesOf();
+  const LongType* mStrides = mask != nullptr ? mask->stridesOf() : nullptr;
+
+  dropoutRunSpinOrParallel_(length, totalBytes, 2048, [=](LongType start, LongType stop) {
     graph::RandomGenerator rng = baseRng;
     LongType coords[SD_MAX_RANK];
-    for (auto linear = start; linear < stop; linear++) {
+    for (LongType linear = start; linear < stop; ++linear) {
       LongType xOffset = linear, zOffset = linear, mOffset = linear;
-      if (needCoords) INDEX2COORDS(linear, rank, shapeOf, coords);
+      INDEX2COORDS(linear, rank, shapeOf, coords);
       if (!dense) {
         COORDS2INDEX(rank, xStrides, coords, xOffset);
         COORDS2INDEX(rank, zStrides, coords, zOffset);
@@ -87,9 +189,7 @@ static void dropoutForward_(NDArray* input, NDArray* output, NDArray* mask, cons
         z[zOffset] = dropped;
       if (m != nullptr) m[mOffset] = keep ? static_cast<T>(1) : static_cast<T>(0);
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 // gradIn = scale * gradOut * mask (mask == nullptr: scale * gradOut). scale == 1 is exact.
@@ -97,35 +197,50 @@ template <typename T>
 static void dropoutGrad_(NDArray* gradOut, NDArray* mask, NDArray* gradIn, double scale) {
   using AccT = typename simdOps::AggregateType<T>::type;
   const LongType length = gradIn->lengthOf();
+  if (length == 0) return;
   const T* g = gradOut->bufferAsT<T>();
   const T* m = mask != nullptr ? mask->bufferAsT<T>() : nullptr;
   T* z = gradIn->bufferAsT<T>();
+
+  const bool dense = dropoutCLinear(gradOut) && dropoutCLinear(mask) && dropoutCLinear(gradIn);
+  const AccT s = static_cast<AccT>(scale);
+  const size_t totalBytes = static_cast<size_t>(length) * sizeof(T) * (m != nullptr ? 3 : 2);
+
+  if (dense) {
+    dropoutRunSpinOrParallel_(length, totalBytes, 4096, [=](LongType start, LongType stop) {
+      if (m != nullptr) {
+        for (LongType linear = start; linear < stop; ++linear) {
+          const AccT value = (s * static_cast<AccT>(g[linear])) * static_cast<AccT>(m[linear]);
+          z[linear] = static_cast<T>(value);
+        }
+      } else {
+        for (LongType linear = start; linear < stop; ++linear) {
+          z[linear] = static_cast<T>(s * static_cast<AccT>(g[linear]));
+        }
+      }
+    });
+    return;
+  }
 
   const int rank = gradIn->rankOf();
   const LongType* shapeOf = gradIn->shapeOf();
   const LongType* gStrides = gradOut->stridesOf();
   const LongType* mStrides = mask != nullptr ? mask->stridesOf() : nullptr;
   const LongType* zStrides = gradIn->stridesOf();
-  const bool dense = dropoutCLinear(gradOut) && dropoutCLinear(mask) && dropoutCLinear(gradIn);
-  const AccT s = static_cast<AccT>(scale);
 
-  auto func = PRAGMA_THREADS_FOR {
+  dropoutRunSpinOrParallel_(length, totalBytes, 4096, [=](LongType start, LongType stop) {
     LongType coords[SD_MAX_RANK];
-    for (auto linear = start; linear < stop; linear++) {
+    for (LongType linear = start; linear < stop; ++linear) {
       LongType gOffset = linear, mOffset = linear, zOffset = linear;
-      if (!dense) {
-        INDEX2COORDS(linear, rank, shapeOf, coords);
-        COORDS2INDEX(rank, gStrides, coords, gOffset);
-        COORDS2INDEX(rank, zStrides, coords, zOffset);
-        if (m != nullptr) COORDS2INDEX(rank, mStrides, coords, mOffset);
-      }
+      INDEX2COORDS(linear, rank, shapeOf, coords);
+      COORDS2INDEX(rank, gStrides, coords, gOffset);
+      COORDS2INDEX(rank, zStrides, coords, zOffset);
+      if (m != nullptr) COORDS2INDEX(rank, mStrides, coords, mOffset);
       AccT value = s * static_cast<AccT>(g[gOffset]);
       if (m != nullptr) value *= static_cast<AccT>(m[mOffset]);
       z[zOffset] = static_cast<T>(value);
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, length);
+  });
 }
 
 // The stream a call draws (helpers/dropout.h): fixed by a nonzero seed, otherwise the context generator's node.

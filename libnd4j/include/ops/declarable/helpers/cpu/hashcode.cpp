@@ -22,83 +22,131 @@
 #include <execution/Threads.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/hashcode.h>
+#include <system/Environment.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 #if NOT_EXCLUDED(OP_hashcode)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
-// The hash of the elements of the array in C order (the order its logical coordinates give, not the order of its
-// memory), a tree of polynomial hashes: blocks of 32 consecutive elements hash to one value each, blocks of 32 of
-// those values to one value each, and so on until one value is left. The values of the upper levels are 64-bit
-// hashes and are combined as they are.
+
+namespace {
+template <typename Fn>
+static void hcRunSpinOrParallel_(LongType numBlocks, LongType totalElems, Fn&& fn) {
+  if (numBlocks <= 0) return;
+  if (numBlocks <= 1 || totalElems <= 8192) {
+    fn(0, numBlocks);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {numBlocks, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, numBlocks, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {numBlocks, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, numBlocks, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, numBlocks, 1, std::min<LongType>(numBlocks, physMax));
+}
+}  // namespace
+
 template <typename T>
 static void hashCode_(LaunchContext *context, NDArray &array, NDArray &result) {
   const LongType blockSize = 32;
   const LongType length = array.lengthOf();
 
-  // the hash of no element is the seed of the polynomial
   if (length == 0) {
     result.p(0, static_cast<LongType>(1));
     return;
   }
 
   const LongType numBlocks = length / blockSize + ((length % blockSize == 0) ? 0 : 1);
-  std::vector<LongType> levelA(numBlocks);
-  std::vector<LongType> levelB(numBlocks / blockSize + ((numBlocks % blockSize == 0) ? 0 : 1));
+  std::vector<LongType> levelA(static_cast<size_t>(numBlocks));
+  std::vector<LongType> levelB(static_cast<size_t>(numBlocks / blockSize + ((numBlocks % blockSize == 0) ? 0 : 1)));
 
   const T *buffer = array.bufferAsT<T>();
   const LongType rank = array.rankOf();
   const LongType *xShape = shape::shapeOf(array.shapeInfo());
   const LongType *xStride = shape::stride(array.shapeInfo());
-  // the elements of a dense C-order array are its memory in order, any other layout goes through its strides
   const bool dense = shape::isDenseRowMajor(array.shapeInfo());
 
   LongType *current = levelA.data();
   LongType *next = levelB.data();
 
-  // we divide the array into 32 element blocks, and store each block's hash
-  auto split = PRAGMA_THREADS_FOR {
-    LongType coords[SD_MAX_RANK];
-    for (auto b = start; b < stop; b++) {
-      const LongType first = b * blockSize;
-      const LongType last = std::min(first + blockSize, length);
-
-      LongType r = 1;
-      for (LongType e = first; e < last; e++) {
-        LongType offset = e;
-        if (!dense) {
+  if (dense) {
+    hcRunSpinOrParallel_(numBlocks, length, [=](LongType start, LongType stop) {
+      for (LongType b = start; b < stop; ++b) {
+        const LongType first = b * blockSize;
+        const LongType last = std::min(first + blockSize, length);
+        LongType r = 1;
+        for (LongType e = first; e < last; ++e) r = hashCodeStep(r, longBytes<T>(buffer[e]));
+        current[b] = r;
+      }
+    });
+  } else {
+    hcRunSpinOrParallel_(numBlocks, length, [=](LongType start, LongType stop) {
+      LongType coords[SD_MAX_RANK];
+      for (LongType b = start; b < stop; ++b) {
+        const LongType first = b * blockSize;
+        const LongType last = std::min(first + blockSize, length);
+        LongType r = 1;
+        for (LongType e = first; e < last; ++e) {
+          LongType offset = 0;
           INDEX2COORDS(e, rank, xShape, coords);
           COORDS2INDEX(rank, xStride, coords, offset);
+          r = hashCodeStep(r, longBytes<T>(buffer[offset]));
         }
-        r = hashCodeStep(r, longBytes<T>(buffer[offset]));
+        current[b] = r;
       }
+    });
+  }
 
-      current[b] = r;
-    }
-  };
-  samediff::Threads::parallel_for(split, 0, numBlocks);
-
-  // then we hash the hashes of a level in blocks of 32, until one block is left
   LongType count = numBlocks;
   while (count > 1) {
     const LongType numMerged = count / blockSize + ((count % blockSize == 0) ? 0 : 1);
-
-    auto merge = PRAGMA_THREADS_FOR {
-      for (auto b = start; b < stop; b++) {
+    hcRunSpinOrParallel_(numMerged, count, [=](LongType start, LongType stop) {
+      for (LongType b = start; b < stop; ++b) {
         const LongType first = b * blockSize;
         const LongType last = std::min(first + blockSize, count);
-
         LongType r = 1;
-        for (LongType e = first; e < last; e++) r = hashCodeStep(r, current[e]);
-
+        for (LongType e = first; e < last; ++e) r = hashCodeStep(r, current[e]);
         next[b] = r;
       }
-    };
-    samediff::Threads::parallel_for(merge, 0, numMerged);
-
-    // the level just written is the one hashed next
+    });
     std::swap(current, next);
     count = numMerged;
   }

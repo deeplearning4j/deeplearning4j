@@ -204,6 +204,13 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
   }
 }
 
+namespace sd {
+namespace graph {
+void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
+void popOutputAxis1Slices();
+}  // namespace graph
+}  // namespace sd
+
 // Share Vulkan context mapping, stream ownership and completion for both entries.
 static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
                               sd::Pointer stream, bool steadyState) {
@@ -304,6 +311,14 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
     }
 
     VulkanExecutionStreamGuard streamGuard(executionStream);
+    struct OutputAxis1SliceScope {
+      explicit OutputAxis1SliceScope(OpaqueContext* c) {
+        auto* iArgs = c != nullptr ? c->getIArguments() : nullptr;
+        sd::graph::pushOutputAxis1Slices(iArgs != nullptr ? iArgs->data() : nullptr,
+                                         iArgs != nullptr ? iArgs->size() : 0);
+      }
+      ~OutputAxis1SliceScope() { sd::graph::popOutputAxis1Slices(); }
+    } outputAxis1SliceScope(opContext);
     auto status = steadyState
         ? plan->executeSteadyState(inputs.data(), numInputs, outputs.data(), numOutputs,
                                   reinterpret_cast<void*>(executionStream))

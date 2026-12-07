@@ -27,12 +27,92 @@
 #include <ops/declarable/helpers/activations.h>
 #include <ops/declarable/helpers/cpu/SoftmaxNumerics.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <numeric>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool actDenseC_(const sd::LongType* shapeInfo) {
+  return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(shapeInfo)) &&
+         (shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c');
+}
+
+template <typename Fn>
+void actRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalBytes <= 65536) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+
+// Detects whether right-aligned alpha has at most one non-unit axis in input coordinates;
+// returns that input axis index (or -1 if alpha is all-1s/scalar, or -2 if multiple non-unit axes).
+inline int preluSingleBroadcastAxis_(int rank, const sd::LongType* inShape, int alphaRank,
+                                     const sd::LongType* alphaShape) {
+  int foundAxis = -1;
+  for (int d = 0; d < alphaRank; ++d) {
+    if (alphaShape[d] != 1) {
+      const int inAxis = d + rank - alphaRank;
+      if (inAxis < 0 || inAxis >= rank || alphaShape[d] != inShape[inAxis]) return -2;
+      if (foundAxis != -1) return -2;
+      foundAxis = inAxis;
+    }
+  }
+  return foundAxis;
+}
+
+}  // namespace
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
@@ -44,6 +124,21 @@ void static _softMaxDerivForVector(sd::LaunchContext* context, const void* input
   T max = -DataTypeUtils::max<T>();
   T sum = static_cast<T>(0.);
   const sd::LongType length = shape::length(inShapeInfo);
+  if (length <= 0) return;
+
+  if (actDenseC_(inShapeInfo)) {
+    for (sd::LongType i = 0; i < length; ++i) max = sd::math::sd_max(max, inBuff[i]);
+    for (sd::LongType i = 0; i < length; ++i) {
+      const T e = sd::math::sd_exp<T, T>(inBuff[i] - max);
+      outBuff[i] = e;
+      sum += e;
+    }
+    for (sd::LongType i = 0; i < length; ++i) {
+      T p = outBuff[i] / sum;
+      outBuff[i] = p * (1.f - p);
+    }
+    return;
+  }
 
   const sd::LongType rank = shape::rank(inShapeInfo);
   const sd::LongType* shape = shape::shapeOf(inShapeInfo);
@@ -134,6 +229,9 @@ static SD_INLINE sd::LongType preluAlphaOffset(const sd::LongType* coords, int r
 
 template <typename X, typename Y>
 static void prelu_(NDArray* input, NDArray* alpha, NDArray* output) {
+  const sd::LongType inputLen = input->lengthOf();
+  if (inputLen <= 0) return;
+
   using AccT = typename simdOps::AggregateType<typename sd::math::promote_type<X, Y>::type>::type;
   const X* x = input->bufferAsT<X>();
   const Y* a = alpha->bufferAsT<Y>();
@@ -141,29 +239,92 @@ static void prelu_(NDArray* input, NDArray* alpha, NDArray* output) {
   const int rank = input->rankOf();
   const int alphaRank = alpha->rankOf();
   const sd::LongType* shapeOf = shape::shapeOf(input->shapeInfo());
+  const sd::LongType* alphaShape = shape::shapeOf(alpha->shapeInfo());
+  const size_t totalBytes = static_cast<size_t>(inputLen) * sizeof(X) * 2;
+  const AccT zero = static_cast<AccT>(0);
+
+  if (actDenseC_(input->shapeInfo()) && actDenseC_(output->shapeInfo()) && actDenseC_(alpha->shapeInfo())) {
+    if (alpha->lengthOf() == 1) {
+      const AccT slope = static_cast<AccT>(a[0]);
+      actRunSpinOrParallel_(inputLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
+          const X value = x[i];
+          const AccT av = static_cast<AccT>(value);
+          z[i] = av < zero ? static_cast<X>(av * slope) : value;
+        }
+      });
+      return;
+    }
+    if (shape::equalsSoft(input->shapeInfo(), alpha->shapeInfo())) {
+      actRunSpinOrParallel_(inputLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
+          const X value = x[i];
+          const AccT av = static_cast<AccT>(value);
+          z[i] = av < zero ? static_cast<X>(av * static_cast<AccT>(a[i])) : value;
+        }
+      });
+      return;
+    }
+    const int bAxis = preluSingleBroadcastAxis_(rank, shapeOf, alphaRank, alphaShape);
+    if (bAxis >= 0) {
+      sd::LongType outer = 1;
+      for (int d = 0; d < bAxis; ++d) outer *= shapeOf[d];
+      const sd::LongType C = shapeOf[bAxis];
+      sd::LongType inner = 1;
+      for (int d = bAxis + 1; d < rank; ++d) inner *= shapeOf[d];
+      if (inner == 1) {
+        actRunSpinOrParallel_(outer, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+          for (sd::LongType o = start; o < stop; ++o) {
+            const X* xRow = x + o * C;
+            X* zRow = z + o * C;
+            for (sd::LongType c = 0; c < C; ++c) {
+              const X value = xRow[c];
+              const AccT av = static_cast<AccT>(value);
+              zRow[c] = av < zero ? static_cast<X>(av * static_cast<AccT>(a[c])) : value;
+            }
+          }
+        });
+      } else {
+        const sd::LongType totalOC = outer * C;
+        actRunSpinOrParallel_(totalOC, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+          for (sd::LongType oc = start; oc < stop; ++oc) {
+            const sd::LongType c = oc % C;
+            const AccT slope = static_cast<AccT>(a[c]);
+            const X* xRow = x + oc * inner;
+            X* zRow = z + oc * inner;
+            for (sd::LongType k = 0; k < inner; ++k) {
+              const X value = xRow[k];
+              const AccT av = static_cast<AccT>(value);
+              zRow[k] = av < zero ? static_cast<X>(av * slope) : value;
+            }
+          }
+        });
+      }
+      return;
+    }
+  }
+
   const sd::LongType* xStrides = shape::stride(input->shapeInfo());
   const sd::LongType* zStrides = shape::stride(output->shapeInfo());
-  const sd::LongType* alphaShape = shape::shapeOf(alpha->shapeInfo());
   const sd::LongType* alphaStrides = shape::stride(alpha->shapeInfo());
 
-  auto func = PRAGMA_THREADS_FOR {
+  actRunSpinOrParallel_(inputLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto i = start; i < stop; i++) {
+    for (sd::LongType i = start; i < stop; i++) {
       INDEX2COORDS(i, rank, shapeOf, coords);
       sd::LongType xOffset, zOffset;
       COORDS2INDEX(rank, xStrides, coords, xOffset);
       COORDS2INDEX(rank, zStrides, coords, zOffset);
       // Read before the store: the output may alias the input.
       const X value = x[xOffset];
-      if (static_cast<AccT>(value) < static_cast<AccT>(0)) {
+      if (static_cast<AccT>(value) < zero) {
         const Y slope = a[preluAlphaOffset(coords, rank, alphaShape, alphaStrides, alphaRank)];
         z[zOffset] = static_cast<X>(static_cast<AccT>(value) * static_cast<AccT>(slope));
       } else {
         z[zOffset] = value;
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, input->lengthOf());
+  });
 }
 
 void prelu(LaunchContext* context, NDArray* input, NDArray* alpha, NDArray* output) {
@@ -177,6 +338,10 @@ void prelu(LaunchContext* context, NDArray* input, NDArray* alpha, NDArray* outp
 //////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
 static void preluBP_(NDArray* input, NDArray* alpha, NDArray* dLdO, NDArray* dLdI, NDArray* dLdA) {
+  const sd::LongType inputLen = input->lengthOf();
+  const sd::LongType alphaLen = alpha->lengthOf();
+  if (alphaLen <= 0) return;
+
   using AccT = typename simdOps::AggregateType<typename sd::math::promote_type<X, Y>::type>::type;
   const X* x = input->bufferAsT<X>();
   const Y* a = alpha->bufferAsT<Y>();
@@ -186,22 +351,94 @@ static void preluBP_(NDArray* input, NDArray* alpha, NDArray* dLdO, NDArray* dLd
   const int rank = input->rankOf();
   const int alphaRank = alpha->rankOf();
   const sd::LongType* shapeOf = shape::shapeOf(input->shapeInfo());
+  const sd::LongType* alphaShape = shape::shapeOf(alpha->shapeInfo());
+  const size_t totalBytes = static_cast<size_t>(inputLen) * sizeof(X) * 3;
+  const AccT zero = static_cast<AccT>(0);
+
+  if (inputLen > 0 && actDenseC_(input->shapeInfo()) && actDenseC_(alpha->shapeInfo()) &&
+      actDenseC_(dLdO->shapeInfo()) && actDenseC_(dLdI->shapeInfo()) && actDenseC_(dLdA->shapeInfo())) {
+    if (alphaLen == 1) {
+      // Exact ascending sum order for scalar alphaGrad.
+      const AccT slope = static_cast<AccT>(a[0]);
+      AccT alphaAcc = zero;
+      for (sd::LongType i = 0; i < inputLen; ++i) {
+        const AccT value = static_cast<AccT>(x[i]);
+        const AccT grad = static_cast<AccT>(g[i]);
+        if (value < zero) {
+          dx[i] = static_cast<X>(grad * slope);
+          alphaAcc += grad * value;
+        } else {
+          dx[i] = static_cast<X>(grad);
+        }
+      }
+      da[0] = static_cast<Y>(alphaAcc);
+      return;
+    }
+    if (shape::equalsSoft(input->shapeInfo(), alpha->shapeInfo())) {
+      actRunSpinOrParallel_(inputLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType i = start; i < stop; ++i) {
+          const AccT value = static_cast<AccT>(x[i]);
+          const AccT grad = static_cast<AccT>(g[i]);
+          if (value < zero) {
+            dx[i] = static_cast<X>(grad * static_cast<AccT>(a[i]));
+            da[i] = static_cast<Y>(grad * value);
+          } else {
+            dx[i] = static_cast<X>(grad);
+            da[i] = static_cast<Y>(0);
+          }
+        }
+      });
+      return;
+    }
+    const int bAxis = preluSingleBroadcastAxis_(rank, shapeOf, alphaRank, alphaShape);
+    if (bAxis >= 0) {
+      sd::LongType outer = 1;
+      for (int d = 0; d < bAxis; ++d) outer *= shapeOf[d];
+      const sd::LongType C = shapeOf[bAxis];
+      sd::LongType inner = 1;
+      for (int d = bAxis + 1; d < rank; ++d) inner *= shapeOf[d];
+      // Each channel c owns its disjoint elements in exact ascending (o, k) order:
+      // 100% bit-identical to the sequential loop with zero atomics.
+      actRunSpinOrParallel_(C, totalBytes, [=](sd::LongType startC, sd::LongType stopC) {
+        for (sd::LongType c = startC; c < stopC; ++c) {
+          const AccT slope = static_cast<AccT>(a[c]);
+          AccT alphaAcc = zero;
+          for (sd::LongType o = 0; o < outer; ++o) {
+            const sd::LongType base = (o * C + c) * inner;
+            const X* xRow = x + base;
+            const X* gRow = g + base;
+            X* dxRow = dx + base;
+            for (sd::LongType k = 0; k < inner; ++k) {
+              const AccT value = static_cast<AccT>(xRow[k]);
+              const AccT grad = static_cast<AccT>(gRow[k]);
+              if (value < zero) {
+                dxRow[k] = static_cast<X>(grad * slope);
+                alphaAcc += grad * value;
+              } else {
+                dxRow[k] = static_cast<X>(grad);
+              }
+            }
+          }
+          da[c] = static_cast<Y>(alphaAcc);
+        }
+      });
+      return;
+    }
+  }
+
   const sd::LongType* xStrides = shape::stride(input->shapeInfo());
   const sd::LongType* gStrides = shape::stride(dLdO->shapeInfo());
   const sd::LongType* dxStrides = shape::stride(dLdI->shapeInfo());
-  const sd::LongType* alphaShape = shape::shapeOf(alpha->shapeInfo());
   const sd::LongType* alphaStrides = shape::stride(alpha->shapeInfo());
   const sd::LongType* daStrides = shape::stride(dLdA->shapeInfo());
 
   // Each alpha element's gradient sums over every input position sharing it, in AccT, and is stored once. The sums
   // are indexed by alpha's logical (C-order) position, which preluAlphaOffset finds through a dense C-order shape.
-  const sd::LongType alphaLen = alpha->lengthOf();
-  std::vector<AccT> alphaGrad(alphaLen, static_cast<AccT>(0));
+  std::vector<AccT> alphaGrad(alphaLen, zero);
   std::vector<sd::LongType> denseStrides(alphaRank > 0 ? alphaRank : 1, 1);
   for (int d = alphaRank - 2; d >= 0; --d) denseStrides[d] = denseStrides[d + 1] * alphaShape[d + 1];
 
   sd::LongType coords[SD_MAX_RANK];
-  const sd::LongType inputLen = input->lengthOf();
   for (sd::LongType i = 0; i < inputLen; ++i) {
     INDEX2COORDS(i, rank, shapeOf, coords);
     sd::LongType xOffset, gOffset, dxOffset;
@@ -211,7 +448,7 @@ static void preluBP_(NDArray* input, NDArray* alpha, NDArray* dLdO, NDArray* dLd
     // Read before the store: dLdI may alias the input or dLdO.
     const AccT value = static_cast<AccT>(x[xOffset]);
     const AccT grad = static_cast<AccT>(g[gOffset]);
-    if (value < static_cast<AccT>(0)) {
+    if (value < zero) {
       const Y slope = a[preluAlphaOffset(coords, rank, alphaShape, alphaStrides, alphaRank)];
       dx[dxOffset] = static_cast<X>(grad * static_cast<AccT>(slope));
       alphaGrad[preluAlphaOffset(coords, rank, alphaShape, denseStrides.data(), alphaRank)] += grad * value;

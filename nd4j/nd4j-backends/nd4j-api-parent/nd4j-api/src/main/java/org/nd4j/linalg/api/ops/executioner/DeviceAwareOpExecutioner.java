@@ -41,6 +41,8 @@ import org.nd4j.linalg.profiler.ProfilerConfig;
 import org.nd4j.linalg.profiler.data.array.eventlog.Nd4jEventLog;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.OpaqueContext;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -49,6 +51,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -247,6 +250,30 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         return executionerLookupMisses.sum();
     }
 
+    private final LongAdder cpuSpilloverExecutions = new LongAdder();
+
+    /**
+     * Number of eager ops executed through the secondary CPU executioner.
+     */
+    public long getCpuSpilloverExecutionCount() {
+        return cpuSpilloverExecutions.sum();
+    }
+
+    /**
+     * Returns true if an executioner is registered for the given device type.
+     */
+    public boolean hasBackendFor(DeviceType deviceType) {
+        return deviceType != null && backendExecutioners.containsKey(deviceType);
+    }
+
+    /**
+     * Returns true when a secondary CPU executioner is installed and available for spillover.
+     */
+    public static boolean isCpuExecutionAvailable() {
+        DeviceAwareOpExecutioner inst = INSTANCE;
+        return inst != null && inst.hasBackendFor(DeviceType.CPU);
+    }
+
     /**
      * Get the executioner for a specific device.
      *
@@ -371,6 +398,13 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
                 return false;
             }
 
+            // If CPU was already registered (e.g. via Nd4j.initializeMultiBackendIfAvailable()),
+            // avoid reloading a duplicate CPU executioner.
+            if (INSTANCE.hasBackendFor(DeviceType.CPU)) {
+                log.debug("CPU fallback executioner already registered on DeviceAwareOpExecutioner");
+                return true;
+            }
+
             // Try to load CPU backend as fallback
             if (!CpuBackendLoader.isCpuBackendAvailable()) {
                 log.info("CPU backend (nd4j-native) not available - single-backend mode only");
@@ -475,13 +509,90 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     // Op Execution with Device Awareness and Multi-Backend Routing
     // =========================================================================
 
+    private boolean isSecondaryCpuExecution(DeviceDescriptor targetDevice, OpExecutioner targetExecutioner) {
+        return targetDevice != null
+                && targetDevice.getDeviceType() == DeviceType.CPU
+                && targetExecutioner != null
+                && targetExecutioner != delegate;
+    }
+
+    private <R> R runOnTargetExecutioner(DeviceDescriptor targetDevice,
+                                         OpExecutioner targetExecutioner,
+                                         Supplier<R> action) {
+        if (isSecondaryCpuExecution(targetDevice, targetExecutioner)) {
+            cpuSpilloverExecutions.increment();
+            try (OpaqueDataBuffer.CpuSpilloverScope ignored = OpaqueDataBuffer.enterCpuSpilloverAllocationScope()) {
+                return action.get();
+            }
+        }
+        return action.get();
+    }
+
+    private boolean isForeignContextForSecondary(OpContext context, OpExecutioner targetExecutioner) {
+        if (context == null || targetExecutioner == delegate) {
+            return false;
+        }
+        OpaqueContext nativeCtx = context.contextPointer();
+        return nativeCtx != null && !nativeCtx.isNull()
+                && nativeCtx.backendOwner().nativeOps() == Nd4j.getNativeOps();
+    }
+
+    private OpContext copyToTargetContext(OpContext source, OpExecutioner targetExecutioner, boolean inplace) {
+        OpContext target = targetExecutioner.buildContext();
+        target.setExecutionMode(source.getExecutionMode());
+        List<INDArray> inputs = source.getInputArrays();
+        if (inputs != null && !inputs.isEmpty()) {
+            target.setInputArrays(inputs);
+        }
+        List<INDArray> outputs = source.getOutputArrays();
+        if (outputs != null && !outputs.isEmpty()) {
+            target.setOutputArrays(outputs);
+        }
+        List<Long> iArgs = source.getIArguments();
+        if (iArgs != null && !iArgs.isEmpty()) {
+            long[] arr = new long[iArgs.size()];
+            for (int i = 0; i < arr.length; i++) {
+                arr[i] = iArgs.get(i);
+            }
+            target.setIArguments(arr);
+        }
+        List<Double> tArgs = source.getTArguments();
+        if (tArgs != null && !tArgs.isEmpty()) {
+            double[] arr = new double[tArgs.size()];
+            for (int i = 0; i < arr.length; i++) {
+                arr[i] = tArgs.get(i);
+            }
+            target.setTArguments(arr);
+        }
+        List<Boolean> bArgs = source.getBArguments();
+        if (bArgs != null && !bArgs.isEmpty()) {
+            boolean[] arr = new boolean[bArgs.size()];
+            for (int i = 0; i < arr.length; i++) {
+                arr[i] = bArgs.get(i);
+            }
+            target.setBArguments(arr);
+        }
+        List<DataType> dArgs = source.getDArguments();
+        if (dArgs != null && !dArgs.isEmpty()) {
+            target.setDArguments(dArgs.toArray(new DataType[0]));
+        }
+        List<String> sArgs = source.getSArguments();
+        if (sArgs != null && !sArgs.isEmpty()) {
+            target.setSArguments(sArgs.toArray(new String[0]));
+        }
+        if (inplace) {
+            target.markInplace(true);
+        }
+        return target;
+    }
+
     @Override
     public INDArray[] exec(CustomOp op) {
         DeviceDescriptor targetDevice = prepareOpForExecution(op);
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -493,7 +604,18 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op, context);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> {
+                if (isForeignContextForSecondary(context, targetExecutioner)) {
+                    try (OpContext bridgedCtx = copyToTargetContext(context, targetExecutioner, op.isInplaceCall())) {
+                        return targetExecutioner.exec(op, bridgedCtx);
+                    } catch (RuntimeException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        throw new RuntimeException("Failed closing bridged secondary OpContext", e);
+                    }
+                }
+                return targetExecutioner.exec(op, context);
+            });
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -505,7 +627,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -517,7 +639,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -529,7 +651,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -541,7 +663,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -553,7 +675,19 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op, opContext);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> {
+                if (isForeignContextForSecondary(opContext, targetExecutioner)) {
+                    boolean inplace = op.x() != null && op.x() == op.z();
+                    try (OpContext bridgedCtx = copyToTargetContext(opContext, targetExecutioner, inplace)) {
+                        return targetExecutioner.exec(op, bridgedCtx);
+                    } catch (RuntimeException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        throw new RuntimeException("Failed closing bridged secondary OpContext", e);
+                    }
+                }
+                return targetExecutioner.exec(op, opContext);
+            });
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -576,7 +710,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(accumulation);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(accumulation));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -767,50 +901,16 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         if (!enabled || op == null) {
             return null;
         }
+        if (isDspRoutingSuppressed()) {
+            return null;
+        }
 
         DeviceRoutingConfiguration config = DeviceRoutingConfiguration.current();
         if (!config.isAutoTransferEnabled()) {
             return getDefaultTargetDevice(op);
         }
 
-        // Determine target device from all operands (inputs + output)
-        INDArray x = op.x();
-        INDArray y = op.y();
-        INDArray z = op.z();
-
-        // For ops with a pre-allocated output (z != x), the output device is the
-        // correct target. The output was allocated there intentionally (e.g., by
-        // device routing) and migrating it back would defeat the purpose.
-        // For in-place ops (z == x) or no output, use input device.
-        DeviceDescriptor targetDevice = null;
-        if (z != null && z != x) {
-            targetDevice = getArrayDevice(z);
-        }
-        if (targetDevice == null) {
-            List<INDArray> inputs = new ArrayList<>(2);
-            if (x != null) inputs.add(x);
-            if (y != null) inputs.add(y);
-            if (!inputs.isEmpty()) {
-                targetDevice = delegator.selectTargetDeviceForArrays(inputs);
-            }
-        }
-
-        if (targetDevice == null) {
-            return null;
-        }
-
-        // Transfer all operands to target device
-        if (x != null) {
-            delegator.transferArrayToDevice(x, targetDevice, config);
-        }
-        if (y != null) {
-            delegator.transferArrayToDevice(y, targetDevice, config);
-        }
-        if (z != null && z != x) {
-            delegator.transferArrayToDevice(z, targetDevice, config);
-        }
-
-        return targetDevice;
+        return delegator.prepareForExecution(op);
     }
 
     /**
@@ -820,6 +920,9 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
      */
     private DeviceDescriptor prepareOpForExecution(Op op, OpContext context) {
         if (!enabled || op == null) {
+            return null;
+        }
+        if (isDspRoutingSuppressed()) {
             return null;
         }
 
@@ -963,7 +1066,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1080,7 +1183,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.exec(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.exec(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1092,7 +1195,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1104,7 +1207,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1116,7 +1219,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1128,7 +1231,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1140,7 +1243,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1152,7 +1255,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1164,7 +1267,7 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
         int originalDevice = setDeviceContextForExecution(targetDevice);
         try {
             OpExecutioner targetExecutioner = selectExecutionerForDevice(targetDevice);
-            return targetExecutioner.execAndReturn(op);
+            return runOnTargetExecutioner(targetDevice, targetExecutioner, () -> targetExecutioner.execAndReturn(op));
         } finally {
             restoreDeviceContext(originalDevice);
         }
@@ -1228,6 +1331,13 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
 
     @Override
     public List<DataBuffer> calculateOutputShape(CustomOp op, OpContext opContext) {
+        if (opContext != null && hasBackendFor(DeviceType.CPU)) {
+            OpaqueContext nativeCtx = opContext.contextPointer();
+            if (nativeCtx != null && !nativeCtx.isNull()
+                    && nativeCtx.backendOwner().nativeOps() != Nd4j.getNativeOps()) {
+                return getExecutionerForDeviceType(DeviceType.CPU).calculateOutputShape(op, opContext);
+            }
+        }
         return delegate.calculateOutputShape(op, opContext);
     }
 }

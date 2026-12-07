@@ -18,10 +18,12 @@ import org.nd4j.graph.FlatArray;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.buffer.StringStorage;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.BaseNDArray;
 import org.nd4j.linalg.api.ndarray.BaseNDArrayProxy;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.ops.impl.transforms.any.Assign;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
@@ -371,6 +373,16 @@ public class VulkanNDArray extends BaseNDArray {
             // Strings are copied as BaseNDArray copies them: dense 'c' storage read through this array's own offset
             // and strides, whatever order is asked (ADR 0198). No order change needs a string device emitter.
             return denseStringCopy();
+        }
+        // Preserve CPU spillover locality: if this array is CPU-owned and secondary CPU execution
+        // is active, delegate to BaseNDArray.dup(order) which duplicates host-only on CPU instead
+        // of eagerly replicating onto a Vulkan GPU.
+        DataBuffer localData = this.data;
+        if (localData != null && localData.isHybrid()
+                && localData.asHybrid().getOwnerDevice() != null
+                && localData.asHybrid().getOwnerDevice().getDeviceType() == DeviceType.CPU
+                && DeviceAwareOpExecutioner.isCpuExecutionAvailable()) {
+            return super.dup(order);
         }
         VulkanRuntime runtime = VulkanRuntime.getInstance();
         VulkanAffinityManager affinity = runtime.affinityManager();

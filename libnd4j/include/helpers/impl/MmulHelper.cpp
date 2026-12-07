@@ -39,9 +39,26 @@
 #include <system/openmp_pragmas.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <numeric>
+#include <set>
+#include <thread>
 #include <vector>
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+#include <immintrin.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+#endif
 
 #include "ops/declarable/headers/blas.h"
 
@@ -51,6 +68,9 @@
 
 #if HAVE_ONEDNN
 #include <dnnl.hpp>
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <dnnl_threadpool.hpp>
+#endif
 #include <graph/kernelspec/OneDnnNumerics.h>
 #include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
 #endif
@@ -59,8 +79,15 @@
 #include <helpers/MklBlasHelper.h>
 #endif
 #include <graph/DspDeviceDispatch.h>
+#include <graph/DspDiagnostics.h>
 
 namespace sd {
+
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 
 // ============================================================================
 // BATCHED MATMUL BACKEND DISPATCH
@@ -545,6 +572,39 @@ void MmulHelper::manualBatchedGemm(NDArray* A, NDArray* B, NDArray* C,
     const LongType strideA = static_cast<LongType>(M) * K;
     const LongType strideB = static_cast<LongType>(K) * N;
     const LongType strideC = static_cast<LongType>(M) * N;
+    const LongType totalWorkOps = totalRows * static_cast<LongType>(K) * static_cast<LongType>(N);
+
+    auto dispatchBatchedRows = [&](auto&& runRange) {
+      if (totalRows <= 1 || totalWorkOps < 16384) {
+        if (totalRows > 0) runRange(0, totalRows);
+        return;
+      }
+      const LongType physMax = std::min<LongType>(
+          16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      const bool useWide = totalWorkOps > 262144;
+      const int nW = static_cast<int>(std::min<LongType>(
+          totalRows, useWide ? std::min<LongType>(physMax, detail::cpuWideSpinPoolMaxThreads())
+                             : std::min<LongType>(8, physMax)));
+      if (nW >= 2) {
+        using FnT = typename std::remove_reference<decltype(runRange)>::type;
+        struct SpinCtx {
+          FnT* fn;
+          LongType total;
+          int workers;
+        } ctx{&runRange, totalRows, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+          auto* c = static_cast<SpinCtx*>(raw);
+          const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+          const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+          if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+      }
+      auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+      samediff::Threads::parallel_tad(func, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+    };
 
     if (xType == DataType::FLOAT32) {
       float* aPtr = A->bufferAsT<float>();
@@ -554,8 +614,8 @@ void MmulHelper::manualBatchedGemm(NDArray* A, NDArray* B, NDArray* C,
       const float betaF = static_cast<float>(beta);
       const bool betaPresent = (beta != 0.0);
 
-      auto func = PRAGMA_THREADS_FOR {
-        for (auto rowIdx = start; rowIdx < stop; ++rowIdx) {
+      dispatchBatchedRows([&](LongType start, LongType stop) {
+        for (LongType rowIdx = start; rowIdx < stop; ++rowIdx) {
           const LongType b = rowIdx / M;
           const LongType m = rowIdx % M;
           float* aRow = aPtr + b * strideA + m * K;
@@ -583,16 +643,15 @@ void MmulHelper::manualBatchedGemm(NDArray* A, NDArray* B, NDArray* C,
             }
           }
         }
-      };
-      samediff::Threads::parallel_tad(func, 0, totalRows);
+      });
     } else {
       double* aPtr = A->bufferAsT<double>();
       double* bPtr = B->bufferAsT<double>();
       double* cPtr = C->bufferAsT<double>();
       const bool betaPresent = (beta != 0.0);
 
-      auto func = PRAGMA_THREADS_FOR {
-        for (auto rowIdx = start; rowIdx < stop; ++rowIdx) {
+      dispatchBatchedRows([&](LongType start, LongType stop) {
+        for (LongType rowIdx = start; rowIdx < stop; ++rowIdx) {
           const LongType b = rowIdx / M;
           const LongType m = rowIdx % M;
           double* aRow = aPtr + b * strideA + m * K;
@@ -620,8 +679,7 @@ void MmulHelper::manualBatchedGemm(NDArray* A, NDArray* B, NDArray* C,
             }
           }
         }
-      };
-      samediff::Threads::parallel_tad(func, 0, totalRows);
+      });
     }
   } else {
     // Generic slice-based fallback for non-contiguous or unsupported types
@@ -1016,38 +1074,1174 @@ bool MmulHelper::resolveTranspose(sd::NDArray& a, sd::NDArray& b, bool& transA, 
 // HIGH-LEVEL MATMUL WITH TRANSPOSE SUPPORT
 // ============================================================================
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+namespace {
+
+struct MmulDecodeTopology_ {
+  static constexpr int kMaxCpuMap = 256;
+  int maxThreads = 1;
+  int maxWideThreads = 1;
+  int decodeWorkerCount = 0;
+  std::vector<int> workerCpus;       // -1 = unpinned
+  std::vector<int> workerPhysCore;   // physical core index [0..totalPhys-1] or -1
+  std::vector<int> workerDomain;     // L3 domain index [0..numDomains-1] or -1
+  int cpuToPhysCore[kMaxCpuMap];     // logical CPU (incl. SMT siblings) -> physical core id
+  int cpuToDomain[kMaxCpuMap];       // logical CPU (incl. SMT siblings) -> L3 domain id
+  MmulDecodeTopology_() {
+    for (int i = 0; i < kMaxCpuMap; ++i) {
+      cpuToPhysCore[i] = -1;
+      cpuToDomain[i] = -1;
+    }
+  }
+};
+
+static const MmulDecodeTopology_& mmulImplDetectDecodeTopology_() {
+  static const MmulDecodeTopology_ topo = []() -> MmulDecodeTopology_ {
+    MmulDecodeTopology_ out;
+#if defined(__linux__)
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool haveMask = (sched_getaffinity(0, sizeof(cpu_set_t), &allowed) == 0);
+    std::map<std::pair<int, int>, int> coreToPhysId;
+    std::map<std::string, int> l3KeyToDom;
+    std::vector<std::vector<int>> domCpus;
+    for (int cpu = 0; cpu < 1024; ++cpu) {
+      if (haveMask && (cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &allowed))) continue;
+      std::ifstream pkgFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+      std::ifstream coreFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+      if (!pkgFile.is_open() || !coreFile.is_open()) continue;
+      int pkg = 0, core = 0;
+      if (!(pkgFile >> pkg) || !(coreFile >> core)) continue;
+      std::string l3Key = "pkg" + std::to_string(pkg);
+      {
+        std::ifstream l3File("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list");
+        std::string line;
+        if (l3File.is_open() && std::getline(l3File, line) && !line.empty()) l3Key = line;
+      }
+      int domIdx = 0;
+      auto dIt = l3KeyToDom.find(l3Key);
+      if (dIt == l3KeyToDom.end()) {
+        domIdx = static_cast<int>(domCpus.size());
+        l3KeyToDom[l3Key] = domIdx;
+        domCpus.emplace_back();
+      } else {
+        domIdx = dIt->second;
+      }
+      int physId = 0;
+      bool isFirstLogical = false;
+      auto cIt = coreToPhysId.find({pkg, core});
+      if (cIt == coreToPhysId.end()) {
+        physId = static_cast<int>(coreToPhysId.size());
+        coreToPhysId[{pkg, core}] = physId;
+        isFirstLogical = true;
+      } else {
+        physId = cIt->second;
+      }
+      if (cpu >= 0 && cpu < MmulDecodeTopology_::kMaxCpuMap) {
+        out.cpuToPhysCore[cpu] = physId;
+        out.cpuToDomain[cpu] = domIdx;
+      }
+      if (isFirstLogical) {
+        domCpus[domIdx].push_back(cpu);
+      }
+    }
+    const int totalPhys = static_cast<int>(coreToPhysId.size());
+    if (totalPhys > 0 && !domCpus.empty()) {
+      const int l3Cores = static_cast<int>(domCpus[0].size());
+      auto pushWorker = [&](int cpu, int domIdx) {
+        out.workerCpus.push_back(cpu);
+        out.workerPhysCore.push_back(
+            (cpu >= 0 && cpu < MmulDecodeTopology_::kMaxCpuMap) ? out.cpuToPhysCore[cpu] : -1);
+        out.workerDomain.push_back(domIdx);
+      };
+      if (domCpus.size() >= 2 && totalPhys >= 8) {
+        // Multi-CCD / multi-L3 system (e.g. dual-CCD Zen 3): decode calls run up to 8 active threads
+        // (l3Cores) across the first 8 workers (4+4 cross-CCD) to stay below all-core PPT boost
+        // throttling; wide compute-bound calls (prefill GEMM, Vision xw_plus_b) can wake all
+        // remaining physical cores (totalPhys, e.g. 16) with zero-futex spin dispatch while keeping
+        // the extra workers parked on cv.wait during decode.
+        out.maxThreads = std::max(1, std::min(totalPhys, l3Cores));
+        const int wantDecodeWorkers = std::min(totalPhys, out.maxThreads);
+        std::vector<size_t> cursors(domCpus.size(), 0);
+        const auto& dom0 = domCpus[0];
+        size_t dom0Pos = dom0.size();
+        while (static_cast<int>(out.workerCpus.size()) < wantDecodeWorkers) {
+          bool added = false;
+          for (size_t d = 1; d < domCpus.size() && static_cast<int>(out.workerCpus.size()) < wantDecodeWorkers; ++d) {
+            const auto& vec = domCpus[d];
+            if (cursors[d] < vec.size()) {
+              pushWorker(vec[cursors[d]++], static_cast<int>(d));
+              added = true;
+            }
+          }
+          if (static_cast<int>(out.workerCpus.size()) < wantDecodeWorkers && dom0Pos > 1) {
+            pushWorker(dom0[--dom0Pos], 0);
+            added = true;
+          }
+          if (!added) break;
+        }
+        out.decodeWorkerCount = static_cast<int>(out.workerCpus.size());
+        if (out.decodeWorkerCount < out.maxThreads - 1) {
+          out.maxThreads = out.decodeWorkerCount + 1;
+        }
+        const int wantAllWorkers = std::min(totalPhys, 32);
+        while (static_cast<int>(out.workerCpus.size()) < wantAllWorkers) {
+          bool added = false;
+          for (size_t d = 1; d < domCpus.size() && static_cast<int>(out.workerCpus.size()) < wantAllWorkers; ++d) {
+            const auto& vec = domCpus[d];
+            if (cursors[d] < vec.size()) {
+              pushWorker(vec[cursors[d]++], static_cast<int>(d));
+              added = true;
+            }
+          }
+          if (static_cast<int>(out.workerCpus.size()) < wantAllWorkers && dom0Pos > 0) {
+            pushWorker(dom0[--dom0Pos], 0);
+            added = true;
+          }
+          if (!added) break;
+        }
+        out.maxWideThreads = std::max(out.maxThreads, std::min(totalPhys, static_cast<int>(out.workerCpus.size())));
+        return out;
+      }
+      out.maxThreads = std::max(1, l3Cores);
+      const auto& dom0 = domCpus[0];
+      const int wantWorkers = std::min(static_cast<int>(dom0.size()), out.maxThreads);
+      for (size_t i = dom0.size(); i > 0 && static_cast<int>(out.workerCpus.size()) < wantWorkers; --i) {
+        pushWorker(dom0[i - 1], 0);
+      }
+      out.decodeWorkerCount = static_cast<int>(out.workerCpus.size());
+      if (out.decodeWorkerCount < out.maxThreads - 1) {
+        out.maxThreads = out.decodeWorkerCount + 1;
+      }
+      out.maxWideThreads = out.maxThreads;
+      return out;
+    }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    out.maxThreads = hc > 0 ? static_cast<int>(hc) : 1;
+    out.maxWideThreads = out.maxThreads;
+    const int nW = std::max(0, out.maxThreads - 1);
+    out.decodeWorkerCount = nW;
+    out.workerCpus.assign(static_cast<size_t>(nW), -1);
+    out.workerPhysCore.assign(static_cast<size_t>(nW), -1);
+    out.workerDomain.assign(static_cast<size_t>(nW), -1);
+    return out;
+  }();
+  return topo;
+}
+
+template <int NVECS, bool Accumulate>
+static __attribute__((target("avx2,fma"))) void mmulImplF32RowMajorM1Tile_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType kBegin, sd::LongType kEnd, sd::LongType n0, sd::LongType ykS) {
+  __m256 acc[NVECS];
+  float* dst = cRow + n0;
+  if constexpr (Accumulate) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+    for (int v = 0; v < NVECS; ++v) acc[v] = _mm256_loadu_ps(dst + v * 8);
+  } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+    for (int v = 0; v < NVECS; ++v) acc[v] = _mm256_setzero_ps();
+  }
+  const float* yr = bBase + kBegin * ykS + n0;
+  for (sd::LongType k = kBegin; k < kEnd; ++k) {
+    const __m256 va = _mm256_set1_ps(aRow[k]);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+    for (int v = 0; v < NVECS; ++v) {
+      acc[v] = _mm256_fmadd_ps(va, _mm256_loadu_ps(yr + v * 8), acc[v]);
+    }
+    yr += ykS;
+  }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 12
+#endif
+  for (int v = 0; v < NVECS; ++v) {
+    _mm256_storeu_ps(dst + v * 8, acc[v]);
+  }
+}
+
+template <bool Accumulate>
+static void mmulImplF32RowMajorM1RangeK_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType kBegin, sd::LongType kEnd, sd::LongType n0, sd::LongType n1, sd::LongType ykS) {
+  sd::LongType c = n0;
+  for (; c + 96 <= n1; c += 96) {
+    mmulImplF32RowMajorM1Tile_<12, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);
+  }
+  const sd::LongType remVecs = (n1 - c) / 8;
+  switch (remVecs) {
+    case 11: mmulImplF32RowMajorM1Tile_<11, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS); c += 88; break;
+    case 10: mmulImplF32RowMajorM1Tile_<10, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS); c += 80; break;
+    case 9:  mmulImplF32RowMajorM1Tile_<9, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 72; break;
+    case 8:  mmulImplF32RowMajorM1Tile_<8, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 64; break;
+    case 7:  mmulImplF32RowMajorM1Tile_<7, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 56; break;
+    case 6:  mmulImplF32RowMajorM1Tile_<6, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 48; break;
+    case 5:  mmulImplF32RowMajorM1Tile_<5, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 40; break;
+    case 4:  mmulImplF32RowMajorM1Tile_<4, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 32; break;
+    case 3:  mmulImplF32RowMajorM1Tile_<3, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 24; break;
+    case 2:  mmulImplF32RowMajorM1Tile_<2, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 16; break;
+    case 1:  mmulImplF32RowMajorM1Tile_<1, Accumulate>(aRow, bBase, cRow, kBegin, kEnd, c, ykS);  c += 8;  break;
+    default: break;
+  }
+  if (c < n1) {
+    for (sd::LongType col = c; col < n1; ++col) {
+      float acc = Accumulate ? cRow[col] : 0.0f;
+      const float* bp = bBase + kBegin * ykS + col;
+      for (sd::LongType k = kBegin; k < kEnd; ++k) {
+        acc = std::fmaf(aRow[k], *bp, acc);
+        bp += ykS;
+      }
+      cRow[col] = acc;
+    }
+  }
+}
+
+static void mmulImplF32RowMajorM1Avx2_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ykS) {
+  if (ykS >= 4096 && (n1 - n0) > 256 && K > 64) {
+    constexpr sd::LongType kColBlock = 1024;
+    constexpr sd::LongType kRowBlock = 64;
+    for (sd::LongType c0 = n0; c0 < n1; c0 += kColBlock) {
+      const sd::LongType c1 = (c0 + kColBlock < n1) ? (c0 + kColBlock) : n1;
+      for (sd::LongType k0 = 0; k0 < K; k0 += kRowBlock) {
+        const sd::LongType k1 = (k0 + kRowBlock < K) ? (k0 + kRowBlock) : K;
+        if (k0 == 0) {
+          mmulImplF32RowMajorM1RangeK_<false>(aRow, bBase, cRow, k0, k1, c0, c1, ykS);
+        } else {
+          mmulImplF32RowMajorM1RangeK_<true>(aRow, bBase, cRow, k0, k1, c0, c1, ykS);
+        }
+      }
+    }
+    return;
+  }
+  mmulImplF32RowMajorM1RangeK_<false>(aRow, bBase, cRow, 0, K, n0, n1, ykS);
+}
+
+static __attribute__((target("avx2,fma"))) void mmulImplF32KContigM1Avx2_(
+    const float* aRow, const float* bBase, float* cRow,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ynS) {
+  sd::LongType n = n0;
+  const sd::LongType kVec16 = (K / 16) * 16;
+  const sd::LongType kVec8 = (K / 8) * 8;
+  for (; n + 4 <= n1; n += 4) {
+    const float* b0 = bBase + (n + 0) * ynS;
+    const float* b1 = bBase + (n + 1) * ynS;
+    const float* b2 = bBase + (n + 2) * ynS;
+    const float* b3 = bBase + (n + 3) * ynS;
+    __m256 s0a = _mm256_setzero_ps(), s0b = _mm256_setzero_ps();
+    __m256 s1a = _mm256_setzero_ps(), s1b = _mm256_setzero_ps();
+    __m256 s2a = _mm256_setzero_ps(), s2b = _mm256_setzero_ps();
+    __m256 s3a = _mm256_setzero_ps(), s3b = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k < kVec16; k += 16) {
+      if (k + 48 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(b0 + k + 48), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b1 + k + 48), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b2 + k + 48), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b3 + k + 48), _MM_HINT_T0);
+      }
+      const __m256 va0 = _mm256_loadu_ps(aRow + k);
+      const __m256 va1 = _mm256_loadu_ps(aRow + k + 8);
+      s0a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b0 + k), s0a);
+      s0b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b0 + k + 8), s0b);
+      s1a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b1 + k), s1a);
+      s1b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b1 + k + 8), s1b);
+      s2a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b2 + k), s2a);
+      s2b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b2 + k + 8), s2b);
+      s3a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b3 + k), s3a);
+      s3b = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b3 + k + 8), s3b);
+    }
+    s0a = _mm256_add_ps(s0a, s0b);
+    s1a = _mm256_add_ps(s1a, s1b);
+    s2a = _mm256_add_ps(s2a, s2b);
+    s3a = _mm256_add_ps(s3a, s3b);
+    for (; k < kVec8; k += 8) {
+      const __m256 va0 = _mm256_loadu_ps(aRow + k);
+      s0a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b0 + k), s0a);
+      s1a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b1 + k), s1a);
+      s2a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b2 + k), s2a);
+      s3a = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b3 + k), s3a);
+    }
+    __m128 h0 = _mm_add_ps(_mm256_castps256_ps128(s0a), _mm256_extractf128_ps(s0a, 1));
+    __m128 h1 = _mm_add_ps(_mm256_castps256_ps128(s1a), _mm256_extractf128_ps(s1a, 1));
+    __m128 h2 = _mm_add_ps(_mm256_castps256_ps128(s2a), _mm256_extractf128_ps(s2a, 1));
+    __m128 h3 = _mm_add_ps(_mm256_castps256_ps128(s3a), _mm256_extractf128_ps(s3a, 1));
+    __m128 p01 = _mm_hadd_ps(h0, h1);
+    __m128 p23 = _mm_hadd_ps(h2, h3);
+    __m128 sums = _mm_hadd_ps(p01, p23);
+    alignas(16) float out4[4];
+    _mm_store_ps(out4, sums);
+    for (sd::LongType kt = k; kt < K; ++kt) {
+      const float av = aRow[kt];
+      out4[0] += av * b0[kt];
+      out4[1] += av * b1[kt];
+      out4[2] += av * b2[kt];
+      out4[3] += av * b3[kt];
+    }
+    cRow[n + 0] = out4[0];
+    cRow[n + 1] = out4[1];
+    cRow[n + 2] = out4[2];
+    cRow[n + 3] = out4[3];
+  }
+  for (; n < n1; ++n) {
+    const float* bn = bBase + n * ynS;
+    __m256 sa = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k < kVec8; k += 8) {
+      sa = _mm256_fmadd_ps(_mm256_loadu_ps(aRow + k), _mm256_loadu_ps(bn + k), sa);
+    }
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(sa), _mm256_extractf128_ps(sa, 1));
+    h = _mm_hadd_ps(h, h);
+    h = _mm_hadd_ps(h, h);
+    float sum = _mm_cvtss_f32(h);
+    for (; k < K; ++k) sum += aRow[k] * bn[k];
+    cRow[n] = sum;
+  }
+}
+
+// Self-parking short-spin cross-CCD worker pool dedicated to M=1 FP32 decode GEMV & decode attention.
+// Eliminates per-op mutex/futex roundtrips (~40us x 241 ops/token) during active decode while parking
+// all workers on cv.wait after 200us idle (0% CPU waste during Vision/Prefill/OpenVINO).
+// Uses per-worker wake controls + vDSO sched_getcpu() caller-core avoidance so every dispatch runs on
+// distinct physical cores with 50/50 cross-CCD balance and zero core/SMT collisions.
+class MmulM1SpinPool_ {
+  static constexpr int kMaxPoolWorkers = 32;
+
+  struct Job {
+    const float* aRow = nullptr;
+    const float* bBase = nullptr;
+    float* cRow = nullptr;
+    sd::LongType K = 0;
+    sd::LongType N = 0;
+    sd::LongType stride = 0;
+    bool bNContig = true;
+    int activeThreads = 1;
+    void (*customFn)(int, void*) = nullptr;
+    void* customCtx = nullptr;
+    int customNumTasks = 0;
+  };
+
+  struct alignas(64) WorkerCtrl {
+    std::atomic<uint64_t> gen{0};
+    std::atomic<int> sleeping{0};
+    int slot = -1;
+    std::mutex mtx;
+    std::condition_variable cv;
+  };
+
+  const MmulDecodeTopology_& topo_;
+  alignas(64) std::atomic<int> done_{0};
+  alignas(64) std::atomic<int> nextChunk_{0};
+  alignas(64) std::atomic<bool> inUse_{false};
+  std::atomic<bool> stop_{false};
+  uint64_t dispatchSeq_ = 0;
+  uint32_t workerRot_ = 0;
+  Job job_;
+  int maxThreads_ = 1;
+  int maxWideThreads_ = 1;
+  int decodeWorkerCount_ = 0;
+  int numWorkers_ = 0;
+  std::vector<WorkerCtrl*> ctrls_;
+  std::vector<std::thread> workers_;
+
+  void execSlice_(int tid) {
+    if (job_.customFn != nullptr) {
+      for (int task = tid; task < job_.customNumTasks; task += job_.activeThreads) {
+        job_.customFn(task, job_.customCtx);
+      }
+      return;
+    }
+    // Dynamic 768-column (8x96 exact NVECS=12 tiles) work-stealing for wide row-major vocab/LM-head
+    // projections, 96-column (exact NVECS=12 tile) work-stealing for medium/large row-major
+    // projections (N >= 576), and 48-column (exact NVECS=6 / 192B cache-line-aligned tile)
+    // work-stealing for narrow projections (192 <= N < 576, e.g. SmolDocling k/v 576x192):
+    // eliminates straggler wait stalls while preserving exact 0-ULP ascending k=0..K-1 FMA order.
+    if (job_.bNContig && job_.N >= 192) {
+      const sd::LongType kChunkCols =
+          (job_.stride >= 4096 && job_.N >= 8192) ? 768 : (job_.N >= 576 ? 96 : 48);
+      const int numChunks = static_cast<int>((job_.N + kChunkCols - 1) / kChunkCols);
+      for (;;) {
+        const int chunk = nextChunk_.fetch_add(1, std::memory_order_relaxed);
+        if (chunk >= numChunks) break;
+        const sd::LongType c0 = static_cast<sd::LongType>(chunk) * kChunkCols;
+        const sd::LongType c1 = (c0 + kChunkCols < job_.N) ? (c0 + kChunkCols) : job_.N;
+        mmulImplF32RowMajorM1Avx2_(job_.aRow, job_.bBase, job_.cRow, job_.K, c0, c1, job_.stride);
+      }
+      return;
+    }
+    const sd::LongType nVecs = (job_.N + 7) / 8;
+    const sd::LongType base = nVecs / job_.activeThreads;
+    const sd::LongType rem = nVecs % job_.activeThreads;
+    const sd::LongType v0 = tid * base + (tid < rem ? tid : rem);
+    const sd::LongType v1 = v0 + base + (tid < rem ? 1 : 0);
+    const sd::LongType c0 = v0 * 8;
+    const sd::LongType c1 = (v1 * 8 < job_.N) ? (v1 * 8) : job_.N;
+    if (c0 >= c1) return;
+    if (job_.bNContig) {
+      mmulImplF32RowMajorM1Avx2_(job_.aRow, job_.bBase, job_.cRow, job_.K, c0, c1, job_.stride);
+    } else {
+      mmulImplF32KContigM1Avx2_(job_.aRow, job_.bBase, job_.cRow, job_.K, c0, c1, job_.stride);
+    }
+  }
+
+  void workerLoop_(int wIdx, int pinCpu) {
+#if defined(__linux__)
+    if (pinCpu >= 0 && pinCpu < CPU_SETSIZE) {
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      CPU_SET(pinCpu, &set);
+      (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+    }
+#else
+    (void)pinCpu;
+#endif
+    WorkerCtrl& ctrl = *ctrls_[static_cast<size_t>(wIdx)];
+    uint64_t myGen = 0;
+    bool firstWait = true;
+    for (;;) {
+      uint64_t curGen = ctrl.gen.load(std::memory_order_acquire);
+      if (!firstWait && curGen == myGen && !stop_.load(std::memory_order_acquire)) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+        int iter = 0;
+        while (true) {
+          curGen = ctrl.gen.load(std::memory_order_acquire);
+          if (curGen != myGen || stop_.load(std::memory_order_acquire)) break;
+          for (int p = 0; p < 4; ++p) _mm_pause();
+          if ((++iter & 255) == 0 && std::chrono::steady_clock::now() >= deadline) break;
+        }
+      }
+      if (curGen == myGen) {
+        if (stop_.load(std::memory_order_acquire)) return;
+        ctrl.sleeping.store(1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        curGen = ctrl.gen.load(std::memory_order_acquire);
+        if (curGen == myGen && !stop_.load(std::memory_order_acquire)) {
+          std::unique_lock<std::mutex> lk(ctrl.mtx);
+          ctrl.cv.wait(lk, [&]() {
+            return ctrl.gen.load(std::memory_order_acquire) != myGen ||
+                   stop_.load(std::memory_order_acquire);
+          });
+          curGen = ctrl.gen.load(std::memory_order_acquire);
+        }
+        ctrl.sleeping.store(0, std::memory_order_release);
+      }
+      if (stop_.load(std::memory_order_acquire)) return;
+      firstWait = false;
+      myGen = curGen;
+      const int slot = ctrl.slot;
+      if (slot > 0 && slot < job_.activeThreads) {
+        execSlice_(slot);
+      }
+      done_.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  // Pick `need` workers avoiding the caller's physical core (and SMT siblings) while alternating
+  // across L3 domains starting with the opposite domain from the caller (exact 50/50 cross-CCD balance).
+  // For partial dispatches (need < nOther + nSame), rotate starting indices across both domains so
+  // every worker stays active within the 200us spin window instead of starving the last workers into
+  // per-layer futex sleeps between 8T gate/up projections.
+  int selectWorkers_(int need, int chosen[kMaxPoolWorkers], int& callerCpuOut, bool& hasCollisionOut,
+                     bool allowWide = false) {
+    hasCollisionOut = false;
+    int callerCpu = -1;
+#if defined(__linux__)
+    callerCpu = sched_getcpu();
+#endif
+    callerCpuOut = callerCpu;
+    const int callerPhys =
+        (callerCpu >= 0 && callerCpu < MmulDecodeTopology_::kMaxCpuMap) ? topo_.cpuToPhysCore[callerCpu] : -1;
+    const int callerDom =
+        (callerCpu >= 0 && callerCpu < MmulDecodeTopology_::kMaxCpuMap) ? topo_.cpuToDomain[callerCpu] : -1;
+
+    const bool wideMode = allowWide && (need > maxThreads_ - 1);
+    const int workerLimit = wideMode ? numWorkers_ : std::min(numWorkers_, decodeWorkerCount_);
+
+    int otherList[kMaxPoolWorkers];
+    int sameList[kMaxPoolWorkers];
+    int nOther = 0;
+    int nSame = 0;
+    int collisionW = -1;
+    for (int w = 0; w < workerLimit; ++w) {
+      if (callerPhys >= 0 && topo_.workerPhysCore[static_cast<size_t>(w)] == callerPhys) {
+        collisionW = w;
+        continue;
+      }
+      if (callerDom >= 0 && topo_.workerDomain[static_cast<size_t>(w)] == callerDom) {
+        sameList[nSame++] = w;
+      } else {
+        otherList[nOther++] = w;
+      }
+    }
+    // Cap active non-colliding workers to tier limit - 1 (dropping spare same-domain workers first
+    // so caller + same-domain workers stay balanced 50/50 with other-domain workers). Without this
+    // cap, when the caller lands on a core outside workerCpus (e.g. core 0/16), 8 non-colliding
+    // workers rotate across 7-worker gate/up calls, waking the 8th spare worker on every layer.
+    const int maxActiveWorkers = std::max(1, (wideMode ? maxWideThreads_ : maxThreads_) - 1);
+    while (nOther + nSame > maxActiveWorkers) {
+      if (nSame >= nOther && nSame > 0) {
+        --nSame;
+      } else {
+        --nOther;
+      }
+    }
+    const uint32_t rot = (!wideMode && need < nOther + nSame) ? workerRot_++ : 0u;
+    int count = 0;
+    int io = 0;
+    int is = 0;
+    while (count < need && (io < nOther || is < nSame)) {
+      if (io < nOther && count < need) {
+        chosen[count++] = otherList[static_cast<int>((rot + static_cast<uint32_t>(io)) % static_cast<uint32_t>(nOther))];
+        ++io;
+      }
+      if (is < nSame && count < need) {
+        chosen[count++] = sameList[static_cast<int>((rot + static_cast<uint32_t>(is)) % static_cast<uint32_t>(nSame))];
+        ++is;
+      }
+    }
+    if (count < need && collisionW >= 0) {
+      chosen[count++] = collisionW;
+      hasCollisionOut = true;
+    }
+    return count;
+  }
+
+  explicit MmulM1SpinPool_(const MmulDecodeTopology_& topo)
+      : topo_(topo),
+        maxThreads_(std::max(1, topo.maxThreads)),
+        maxWideThreads_(std::max(maxThreads_, topo.maxWideThreads)),
+        decodeWorkerCount_(std::min(kMaxPoolWorkers, topo.decodeWorkerCount)),
+        numWorkers_(std::min(kMaxPoolWorkers, static_cast<int>(topo.workerCpus.size()))) {
+    ctrls_.reserve(static_cast<size_t>(numWorkers_));
+    workers_.reserve(static_cast<size_t>(numWorkers_));
+    for (int w = 0; w < numWorkers_; ++w) {
+      ctrls_.push_back(new WorkerCtrl());
+    }
+    for (int w = 0; w < numWorkers_; ++w) {
+      workers_.emplace_back(&MmulM1SpinPool_::workerLoop_, this, w, topo.workerCpus[static_cast<size_t>(w)]);
+    }
+  }
+
+ public:
+  ~MmulM1SpinPool_() {
+    stop_.store(true, std::memory_order_seq_cst);
+    for (int w = 0; w < numWorkers_; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(ctrls_[static_cast<size_t>(w)]->mtx);
+      }
+      ctrls_[static_cast<size_t>(w)]->cv.notify_one();
+    }
+    for (auto& w : workers_) {
+      if (w.joinable()) w.join();
+    }
+    for (int w = 0; w < numWorkers_; ++w) {
+      delete ctrls_[static_cast<size_t>(w)];
+    }
+  }
+
+  static MmulM1SpinPool_& instance() {
+    static MmulM1SpinPool_ pool(mmulImplDetectDecodeTopology_());
+    return pool;
+  }
+
+  bool tryDispatchCustom(int numTasks, void (*fn)(int, void*), void* ctx, int envMax, bool allowWide = false) {
+    if (numWorkers_ <= 0 || numTasks <= 1 || fn == nullptr) return false;
+    const int capMax = allowWide ? maxWideThreads_ : maxThreads_;
+    const int active = std::min(numTasks, std::min(envMax, std::min(capMax, numWorkers_ + 1)));
+    if (active <= 1) return false;
+    if (inUse_.exchange(true, std::memory_order_acquire)) return false;
+    struct Guard {
+      std::atomic<bool>& flag;
+      ~Guard() { flag.store(false, std::memory_order_release); }
+    } guard{inUse_};
+
+    int chosen[kMaxPoolWorkers];
+    int callerCpu = -1;
+    bool hasCollision = false;
+    const int need = selectWorkers_(active - 1, chosen, callerCpu, hasCollision, allowWide);
+    const int effActive = need + 1;
+    if (effActive <= 1) return false;
+
+    job_ = {};
+    job_.activeThreads = effActive;
+    job_.customFn = fn;
+    job_.customCtx = ctx;
+    job_.customNumTasks = numTasks;
+    done_.store(0, std::memory_order_relaxed);
+    const uint64_t nextGen = ++dispatchSeq_;
+    for (int i = 0; i < need; ++i) {
+      WorkerCtrl& ctrl = *ctrls_[static_cast<size_t>(chosen[i])];
+      ctrl.slot = i + 1;
+      ctrl.gen.store(nextGen, std::memory_order_release);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (int i = 0; i < need; ++i) {
+      WorkerCtrl& ctrl = *ctrls_[static_cast<size_t>(chosen[i])];
+      if (ctrl.sleeping.load(std::memory_order_relaxed) != 0) {
+        {
+          std::lock_guard<std::mutex> lk(ctrl.mtx);
+        }
+        ctrl.cv.notify_one();
+      }
+    }
+    execSlice_(0);
+    uint32_t waitIters = 0;
+    while (done_.load(std::memory_order_acquire) < need) {
+      if (hasCollision) {
+        if (++waitIters >= 8192u && (waitIters & 255u) == 0u) {
+          std::this_thread::yield();
+        } else {
+          _mm_pause();
+        }
+      } else {
+        // Every active worker is pinned to a distinct physical core from the caller;
+        // yielding after ~139us (8192 pauses) causes Linux CFS to preempt the caller for
+        // a 4-8ms timeslice during normal multi-ms GEMM/attention worker variance.
+        if (++waitIters >= 524288u && (waitIters & 4095u) == 0u) {
+          std::this_thread::yield();
+        } else {
+          _mm_pause();
+        }
+      }
+    }
+    return true;
+  }
+
+  bool tryDispatch(const float* aRow, const float* bBase, float* cRow,
+                   sd::LongType K, sd::LongType N, sd::LongType stride,
+                   bool bNContig, int numThreads) {
+    if (numWorkers_ <= 0) return false;
+    if (inUse_.exchange(true, std::memory_order_acquire)) return false;
+    struct Guard {
+      std::atomic<bool>& flag;
+      ~Guard() { flag.store(false, std::memory_order_release); }
+    } guard{inUse_};
+
+    const bool diagTiming =
+        sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_TIMING);
+    const auto tStart = diagTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    int active = std::min(numThreads, std::min(maxThreads_, numWorkers_ + 1));
+    if (bNContig && N >= 192) {
+      const sd::LongType kChunkCols = (stride >= 4096 && N >= 8192) ? 768 : (N >= 576 ? 96 : 48);
+      const int numChunks = static_cast<int>((N + kChunkCols - 1) / kChunkCols);
+      if (numChunks < active) active = std::max(1, numChunks);
+    }
+    int chosen[kMaxPoolWorkers];
+    int callerCpu = -1;
+    bool hasCollision = false;
+    const int need = selectWorkers_(active - 1, chosen, callerCpu, hasCollision);
+    const int effActive = need + 1;
+    job_ = {aRow, bBase, cRow, K, N, stride, bNContig, effActive, nullptr, nullptr, 0};
+    done_.store(0, std::memory_order_relaxed);
+    nextChunk_.store(0, std::memory_order_relaxed);
+    const uint64_t nextGen = ++dispatchSeq_;
+    bool wokeCv = false;
+    for (int i = 0; i < need; ++i) {
+      WorkerCtrl& ctrl = *ctrls_[static_cast<size_t>(chosen[i])];
+      ctrl.slot = i + 1;
+      ctrl.gen.store(nextGen, std::memory_order_release);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (int i = 0; i < need; ++i) {
+      WorkerCtrl& ctrl = *ctrls_[static_cast<size_t>(chosen[i])];
+      if (ctrl.sleeping.load(std::memory_order_relaxed) != 0) {
+        wokeCv = true;
+        {
+          std::lock_guard<std::mutex> lk(ctrl.mtx);
+        }
+        ctrl.cv.notify_one();
+      }
+    }
+    const auto tAfterWake = diagTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    execSlice_(0);
+    const auto tAfterSlice0 = diagTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    uint32_t waitIters = 0;
+    while (done_.load(std::memory_order_acquire) < need) {
+      if (hasCollision) {
+        if (++waitIters >= 8192u && (waitIters & 255u) == 0u) {
+          std::this_thread::yield();
+        } else {
+          _mm_pause();
+        }
+      } else {
+        if (++waitIters >= 524288u && (waitIters & 4095u) == 0u) {
+          std::this_thread::yield();
+        } else {
+          _mm_pause();
+        }
+      }
+    }
+    if (diagTiming) {
+      const auto tEnd = std::chrono::steady_clock::now();
+      const double wakeUs = std::chrono::duration<double, std::micro>(tAfterWake - tStart).count();
+      const double s0Us = std::chrono::duration<double, std::micro>(tAfterSlice0 - tAfterWake).count();
+      const double waitUs = std::chrono::duration<double, std::micro>(tEnd - tAfterSlice0).count();
+      struct DiagBucket {
+        uint64_t cnt = 0, wakeCnt = 0, contigCnt = 0;
+        double wakeSum = 0, s0Sum = 0, waitSum = 0;
+      };
+      static uint64_t totalCnt = 0;
+      static DiagBucket bGate, bDown, bQO, bKV, bLM, bOther;
+      auto accBucket = [&](DiagBucket& b) {
+        ++b.cnt;
+        if (wokeCv) ++b.wakeCnt;
+        if (bNContig) ++b.contigCnt;
+        b.wakeSum += wakeUs;
+        b.s0Sum += s0Us;
+        b.waitSum += waitUs;
+      };
+      if (K == 576 && N == 1536) accBucket(bGate);
+      else if (K == 1536 && N == 576) accBucket(bDown);
+      else if (K == 576 && N == 576) accBucket(bQO);
+      else if (K == 576 && N == 192) accBucket(bKV);
+      else if (K == 576 && N == 49280) accBucket(bLM);
+      else accBucket(bOther);
+      ++totalCnt;
+      if (totalCnt == 422 || totalCnt == 633) {
+        auto dump = [&](const char* name, const DiagBucket& b) {
+          if (b.cnt == 0) return;
+          const double inv = 1.0 / static_cast<double>(b.cnt);
+          DSP_DIAG(TIMING,
+                   "MmulM1SpinPool %s cnt=%llu bNContig=%llu cvWakes=%llu avgTotal=%.1fus (wake=%.1f s0=%.1f wait=%.1f)",
+                   name, static_cast<unsigned long long>(b.cnt), static_cast<unsigned long long>(b.contigCnt),
+                   static_cast<unsigned long long>(b.wakeCnt),
+                   (b.wakeSum + b.s0Sum + b.waitSum) * inv, b.wakeSum * inv, b.s0Sum * inv, b.waitSum * inv);
+        };
+        DSP_DIAG(TIMING, "MmulM1SpinPool SUMMARY total=%llu workers=%d active=%d callerCpu=%d",
+                 static_cast<unsigned long long>(totalCnt), numWorkers_, effActive, callerCpu);
+        dump("gate/up(576x1536)", bGate);
+        dump("down(1536x576)   ", bDown);
+        dump("q/o(576x576)     ", bQO);
+        dump("k/v(576x192)     ", bKV);
+        dump("lm(576x49280)    ", bLM);
+        dump("other            ", bOther);
+        bGate = {}; bDown = {}; bQO = {}; bKV = {}; bLM = {}; bOther = {};
+      }
+    }
+    return true;
+  }
+};
+
+static bool tryCpuM1SpinGemvF32_(NDArray* x, NDArray* y, NDArray* z,
+                                 bool transY, sd::LongType K, sd::LongType N,
+                                 sd::LongType aKStride, sd::LongType cNStride,
+                                 int yRowAxis = 0, int yColAxis = 1) {
+  static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  if (!hasAvx2Fma || !sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff()) return false;
+  if (x->buffer() == nullptr || y->buffer() == nullptr || z->buffer() == nullptr) return false;
+  if (x->getDataBuffer() == z->getDataBuffer() || y->getDataBuffer() == z->getDataBuffer()) return false;
+
+  const bool aKContig = (K == 1 || aKStride == 1);
+  const bool cNContig = (N == 1 || cNStride == 1);
+  if (!aKContig || !cNContig) return false;
+
+  const sd::LongType yRowStride = y->strideAt(yRowAxis);
+  const sd::LongType yColStride = y->strideAt(yColAxis);
+  const bool bNContig = transY ? (N == 1 || yRowStride == 1) : (N == 1 || yColStride == 1);
+  const bool bKContig = !bNContig && (transY ? (K == 1 || yColStride == 1) : (K == 1 || yRowStride == 1));
+  if (!bNContig && !bKContig) return false;
+
+  const sd::LongType ykS = transY ? ((K > 1) ? yColStride : N) : ((K > 1) ? yRowStride : N);
+  const sd::LongType ynS = transY ? ((N > 1) ? yRowStride : K) : ((N > 1) ? yColStride : K);
+  if (ykS < 0 || ynS < 0) return false;
+
+  const float* aRow = x->bufferAsT<float>();
+  const float* bBase = y->bufferAsT<float>();
+  float* cRow = z->bufferAsT<float>();
+  const sd::LongType stride = bNContig ? ykS : ynS;
+
+  const sd::LongType nVecs8 = (N + 7) / 8;
+  const sd::LongType totalMacs = N * K;
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int poolMax = std::min(envMax, mmulImplDetectDecodeTopology_().maxThreads);
+
+  int capThreads = poolMax;
+  if (totalMacs <= 49152LL) {
+    capThreads = std::min(capThreads, 2);
+  } else if (totalMacs <= 163840LL) {
+    capThreads = std::min(capThreads, 4);
+  }
+  const int numThreads = static_cast<int>(std::max<sd::LongType>(1, std::min<sd::LongType>(capThreads, nVecs8)));
+
+  if (totalMacs <= 8192LL || nVecs8 <= 1 || numThreads <= 1) {
+    if (bNContig) {
+      mmulImplF32RowMajorM1Avx2_(aRow, bBase, cRow, K, 0, N, ykS);
+    } else {
+      mmulImplF32KContigM1Avx2_(aRow, bBase, cRow, K, 0, N, ynS);
+    }
+    return true;
+  }
+
+  return MmulM1SpinPool_::instance().tryDispatch(aRow, bBase, cRow, K, N, stride, bNContig, numThreads);
+}
+
+template <bool OutputF32>
+static __attribute__((target("avx2,fma,f16c"))) void mmulImplF16RowMajorM1Avx2_(
+    const float* aRowF32, const uint16_t* bBase, void* cRowRaw,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ykS) {
+  constexpr sd::LongType kTile = 96;
+  alignas(32) float accum[kTile];
+  for (sd::LongType c0 = n0; c0 < n1; c0 += kTile) {
+    const sd::LongType cnt = (c0 + kTile < n1) ? kTile : (n1 - c0);
+    std::memset(accum, 0, static_cast<size_t>(cnt) * sizeof(float));
+    for (sd::LongType k = 0; k < K; ++k) {
+      const float aVal = aRowF32[k];
+      const __m256 vA = _mm256_set1_ps(aVal);
+      const uint16_t* bPtr = bBase + k * ykS + c0;
+      sd::LongType j = 0;
+      for (; j + 16 <= cnt; j += 16) {
+        const __m256 b0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bPtr + j)));
+        const __m256 b1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bPtr + j + 8)));
+        _mm256_store_ps(accum + j, _mm256_fmadd_ps(vA, b0, _mm256_load_ps(accum + j)));
+        _mm256_store_ps(accum + j + 8, _mm256_fmadd_ps(vA, b1, _mm256_load_ps(accum + j + 8)));
+      }
+      for (; j + 8 <= cnt; j += 8) {
+        const __m256 b0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bPtr + j)));
+        _mm256_store_ps(accum + j, _mm256_fmadd_ps(vA, b0, _mm256_load_ps(accum + j)));
+      }
+      for (; j < cnt; ++j) {
+        const float bVal = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bPtr[j]))));
+        accum[j] = std::fmaf(aVal, bVal, accum[j]);
+      }
+    }
+    if constexpr (OutputF32) {
+      float* dst = reinterpret_cast<float*>(cRowRaw) + c0;
+      std::memcpy(dst, accum, static_cast<size_t>(cnt) * sizeof(float));
+    } else {
+      uint16_t* dst = reinterpret_cast<uint16_t*>(cRowRaw) + c0;
+      sd::LongType j = 0;
+      for (; j + 8 <= cnt; j += 8) {
+        const __m128i outH = _mm256_cvtps_ph(_mm256_load_ps(accum + j), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j), outH);
+      }
+      for (; j < cnt; ++j) {
+        dst[j] = static_cast<uint16_t>(_mm_cvtsi128_si32(
+            _mm_cvtps_ph(_mm_set_ss(accum[j]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+      }
+    }
+  }
+}
+
+template <bool OutputF32>
+static __attribute__((target("avx2,fma,f16c"))) void mmulImplF16KContigM1Avx2_(
+    const float* aRowF32, const uint16_t* bBase, void* cRowRaw,
+    sd::LongType K, sd::LongType n0, sd::LongType n1, sd::LongType ynS) {
+  sd::LongType n = n0;
+  const sd::LongType kVec16 = (K / 16) * 16;
+  const sd::LongType kVec8 = (K / 8) * 8;
+  for (; n + 4 <= n1; n += 4) {
+    const uint16_t* b0 = bBase + (n + 0) * ynS;
+    const uint16_t* b1 = bBase + (n + 1) * ynS;
+    const uint16_t* b2 = bBase + (n + 2) * ynS;
+    const uint16_t* b3 = bBase + (n + 3) * ynS;
+    __m256 s0a = _mm256_setzero_ps(), s0b = _mm256_setzero_ps();
+    __m256 s1a = _mm256_setzero_ps(), s1b = _mm256_setzero_ps();
+    __m256 s2a = _mm256_setzero_ps(), s2b = _mm256_setzero_ps();
+    __m256 s3a = _mm256_setzero_ps(), s3b = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k < kVec16; k += 16) {
+      if (k + 64 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(b0 + k + 64), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b1 + k + 64), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b2 + k + 64), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(b3 + k + 64), _MM_HINT_T0);
+      }
+      const __m256 va0 = _mm256_loadu_ps(aRowF32 + k);
+      const __m256 va1 = _mm256_loadu_ps(aRowF32 + k + 8);
+      s0a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + k))), s0a);
+      s0b = _mm256_fmadd_ps(va1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + k + 8))), s0b);
+      s1a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + k))), s1a);
+      s1b = _mm256_fmadd_ps(va1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + k + 8))), s1b);
+      s2a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + k))), s2a);
+      s2b = _mm256_fmadd_ps(va1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + k + 8))), s2b);
+      s3a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + k))), s3a);
+      s3b = _mm256_fmadd_ps(va1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + k + 8))), s3b);
+    }
+    s0a = _mm256_add_ps(s0a, s0b);
+    s1a = _mm256_add_ps(s1a, s1b);
+    s2a = _mm256_add_ps(s2a, s2b);
+    s3a = _mm256_add_ps(s3a, s3b);
+    for (; k < kVec8; k += 8) {
+      const __m256 va0 = _mm256_loadu_ps(aRowF32 + k);
+      s0a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + k))), s0a);
+      s1a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + k))), s1a);
+      s2a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + k))), s2a);
+      s3a = _mm256_fmadd_ps(va0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + k))), s3a);
+    }
+    __m128 h0 = _mm_add_ps(_mm256_castps256_ps128(s0a), _mm256_extractf128_ps(s0a, 1));
+    __m128 h1 = _mm_add_ps(_mm256_castps256_ps128(s1a), _mm256_extractf128_ps(s1a, 1));
+    __m128 h2 = _mm_add_ps(_mm256_castps256_ps128(s2a), _mm256_extractf128_ps(s2a, 1));
+    __m128 h3 = _mm_add_ps(_mm256_castps256_ps128(s3a), _mm256_extractf128_ps(s3a, 1));
+    __m128 p01 = _mm_hadd_ps(h0, h1);
+    __m128 p23 = _mm_hadd_ps(h2, h3);
+    __m128 sums = _mm_hadd_ps(p01, p23);
+    alignas(16) float out4[4];
+    _mm_store_ps(out4, sums);
+    for (sd::LongType kt = k; kt < K; ++kt) {
+      const float av = aRowF32[kt];
+      out4[0] = std::fmaf(av, _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b0[kt])))), out4[0]);
+      out4[1] = std::fmaf(av, _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b1[kt])))), out4[1]);
+      out4[2] = std::fmaf(av, _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b2[kt])))), out4[2]);
+      out4[3] = std::fmaf(av, _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(b3[kt])))), out4[3]);
+    }
+    if constexpr (OutputF32) {
+      _mm_storeu_ps(reinterpret_cast<float*>(cRowRaw) + n, _mm_load_ps(out4));
+    } else {
+      const __m128i out4H = _mm_cvtps_ph(_mm_load_ps(out4), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      std::memcpy(reinterpret_cast<uint16_t*>(cRowRaw) + n, &out4H, 8);
+    }
+  }
+  for (; n < n1; ++n) {
+    const uint16_t* bn = bBase + n * ynS;
+    __m256 sa = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k < kVec8; k += 8) {
+      sa = _mm256_fmadd_ps(_mm256_loadu_ps(aRowF32 + k),
+                           _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bn + k))), sa);
+    }
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(sa), _mm256_extractf128_ps(sa, 1));
+    h = _mm_hadd_ps(h, h);
+    h = _mm_hadd_ps(h, h);
+    float acc = _mm_cvtss_f32(h);
+    for (sd::LongType kt = k; kt < K; ++kt) {
+      acc = std::fmaf(aRowF32[kt], _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(bn[kt])))), acc);
+    }
+    if constexpr (OutputF32) {
+      reinterpret_cast<float*>(cRowRaw)[n] = acc;
+    } else {
+      reinterpret_cast<uint16_t*>(cRowRaw)[n] = static_cast<uint16_t>(_mm_cvtsi128_si32(
+          _mm_cvtps_ph(_mm_set_ss(acc), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    }
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void mmulImplConvertF16ToF32_(const uint16_t* src, float* dst,
+                                                                         sd::LongType K) {
+  sd::LongType k = 0;
+  for (; k + 8 <= K; k += 8) {
+    _mm256_storeu_ps(dst + k, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k))));
+  }
+  for (; k < K; ++k) {
+    dst[k] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src[k]))));
+  }
+}
+
+static bool tryCpuM1SpinGemvF16_(NDArray* x, NDArray* y, NDArray* z,
+                                 bool transY, sd::LongType K, sd::LongType N,
+                                 sd::LongType aKStride, sd::LongType cNStride,
+                                 int yRowAxis = 0, int yColAxis = 1) {
+  static const bool hasAvx2FmaF16c =
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+  if (!hasAvx2FmaF16c || !sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff()) return false;
+  if (x->buffer() == nullptr || y->buffer() == nullptr || z->buffer() == nullptr) return false;
+  if (x->getDataBuffer() == z->getDataBuffer() || y->getDataBuffer() == z->getDataBuffer()) return false;
+  const bool outF32 = (z->dataType() == DataType::FLOAT32);
+  if (!outF32 && z->dataType() != DataType::HALF) return false;
+
+  const bool aKContig = (K == 1 || aKStride == 1);
+  const bool cNContig = (N == 1 || cNStride == 1);
+  if (!aKContig || !cNContig) return false;
+
+  const sd::LongType yRowStride = y->strideAt(yRowAxis);
+  const sd::LongType yColStride = y->strideAt(yColAxis);
+  const bool bNContig = transY ? (N == 1 || yRowStride == 1) : (N == 1 || yColStride == 1);
+  const bool bKContig = !bNContig && (transY ? (K == 1 || yColStride == 1) : (K == 1 || yRowStride == 1));
+  if (!bNContig && !bKContig) return false;
+
+  const sd::LongType ykS = transY ? ((K > 1) ? yColStride : N) : ((K > 1) ? yRowStride : N);
+  const sd::LongType ynS = transY ? ((N > 1) ? yRowStride : K) : ((N > 1) ? yColStride : K);
+  if (ykS < 0 || ynS < 0) return false;
+
+  const uint16_t* aRowH = reinterpret_cast<const uint16_t*>(x->buffer());
+  const uint16_t* bBase = reinterpret_cast<const uint16_t*>(y->buffer());
+  void* cRow = z->buffer();
+  const sd::LongType stride = bNContig ? ykS : ynS;
+
+  alignas(32) float stackA[4096];
+  std::vector<float> heapA;
+  float* aRowF32 = stackA;
+  if (K > 4096) {
+    heapA.resize(static_cast<size_t>(K));
+    aRowF32 = heapA.data();
+  }
+  mmulImplConvertF16ToF32_(aRowH, aRowF32, K);
+
+  const sd::LongType nVecs8 = (N + 7) / 8;
+  const sd::LongType totalMacs = N * K;
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int poolMax = std::min(envMax, mmulImplDetectDecodeTopology_().maxThreads);
+  int capThreads = poolMax;
+  if (totalMacs <= 49152LL) {
+    capThreads = std::min(capThreads, 2);
+  } else if (totalMacs <= 163840LL) {
+    capThreads = std::min(capThreads, 4);
+  }
+  const int numThreads = static_cast<int>(std::max<sd::LongType>(1, std::min<sd::LongType>(capThreads, nVecs8)));
+
+  if (totalMacs <= 8192LL || nVecs8 <= 1 || numThreads <= 1) {
+    if (outF32) {
+      if (bNContig) mmulImplF16RowMajorM1Avx2_<true>(aRowF32, bBase, cRow, K, 0, N, ykS);
+      else mmulImplF16KContigM1Avx2_<true>(aRowF32, bBase, cRow, K, 0, N, ynS);
+    } else {
+      if (bNContig) mmulImplF16RowMajorM1Avx2_<false>(aRowF32, bBase, cRow, K, 0, N, ykS);
+      else mmulImplF16KContigM1Avx2_<false>(aRowF32, bBase, cRow, K, 0, N, ynS);
+    }
+    return true;
+  }
+
+  // Assign each worker ONE contiguous column/row block (aligned to 8 cols) for linear hardware
+  // streaming prefetch across wide projections such as lm_head (N=248320).
+  struct F16GemvTaskCtx {
+    const float* aRowF32;
+    const uint16_t* bBase;
+    void* cRow;
+    sd::LongType K;
+    sd::LongType N;
+    sd::LongType stride;
+    bool bNContig;
+    bool outF32;
+    int numTasks;
+  };
+  F16GemvTaskCtx ctx{aRowF32, bBase, cRow, K, N, stride, bNContig, outF32, numThreads};
+  auto taskFn = [](int taskIdx, void* raw) {
+    const auto* c = static_cast<const F16GemvTaskCtx*>(raw);
+    const sd::LongType nVecs = (c->N + 7) / 8;
+    const sd::LongType base = nVecs / c->numTasks;
+    const sd::LongType rem = nVecs % c->numTasks;
+    const sd::LongType v0 = taskIdx * base + (taskIdx < rem ? taskIdx : rem);
+    const sd::LongType v1 = v0 + base + (taskIdx < rem ? 1 : 0);
+    const sd::LongType c0 = v0 * 8;
+    const sd::LongType c1 = (v1 * 8 < c->N) ? (v1 * 8) : c->N;
+    if (c0 >= c1) return;
+    if (c->outF32) {
+      if (c->bNContig) mmulImplF16RowMajorM1Avx2_<true>(c->aRowF32, c->bBase, c->cRow, c->K, c0, c1, c->stride);
+      else mmulImplF16KContigM1Avx2_<true>(c->aRowF32, c->bBase, c->cRow, c->K, c0, c1, c->stride);
+    } else {
+      if (c->bNContig) mmulImplF16RowMajorM1Avx2_<false>(c->aRowF32, c->bBase, c->cRow, c->K, c0, c1, c->stride);
+      else mmulImplF16KContigM1Avx2_<false>(c->aRowF32, c->bBase, c->cRow, c->K, c0, c1, c->stride);
+    }
+  };
+  return MmulM1SpinPool_::instance().tryDispatchCustom(numThreads, taskFn, &ctx, numThreads);
+}
+
+}  // namespace
+
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads() {
+  return mmulImplDetectDecodeTopology_().maxThreads;
+}
+
+int cpuWideSpinPoolMaxThreads() {
+  return mmulImplDetectDecodeTopology_().maxWideThreads;
+}
+
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx) {
+  if (numTasks <= 1 || fn == nullptr) return false;
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  if (envMax <= 1) return false;
+  return MmulM1SpinPool_::instance().tryDispatchCustom(numTasks, fn, ctx, envMax, false);
+}
+
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx) {
+  if (numTasks <= 1 || fn == nullptr) return false;
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  if (envMax <= 1) return false;
+  return MmulM1SpinPool_::instance().tryDispatchCustom(numTasks, fn, ctx, envMax, true);
+}
+}  // namespace detail
+#else
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads() { return 0; }
+int cpuWideSpinPoolMaxThreads() { return 0; }
+bool tryRunCpuDecodeSpinTasks(int, void (*)(int, void*), void*) { return false; }
+bool tryRunCpuWideSpinTasks(int, void (*)(int, void*), void*) { return false; }
+}  // namespace detail
+#endif
+
 //////////////////////////////////////////////////////////////////////////
 void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, const bool transY,
                         double alpha, double beta, NDArray* realFinalResult) {
   int xRank = x->rankOf();
   int yRank = y->rankOf();
 
-  // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x 2D [K, N] FP32 decode:
-  // skips ShapeUtils::evalShapeForMatmul heap vector and routes directly into mmulNxN's
-  // AVX2+FMA single-CCD decode kernel.
-  if (!sd::graph::dspHasDeviceMemory() && xRank == 3 && yRank == 2 && z->rankOf() == 3 && !transX &&
+  // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x (2D [K, N] or 3D [1, K, N]) FP32/FP16 decode:
+  // skips ShapeUtils::evalShapeForMatmul heap vector; for M==1 uses the self-parking
+  // short-spin single-CCD GEMV pool (zero per-op futex barriers, zero y->permute alloc).
+  if (!sd::graph::dspHasDeviceMemory() && xRank == 3 && (yRank == 2 || (yRank == 3 && y->sizeAt(0) == 1)) &&
+      z->rankOf() == 3 && !transX &&
       x->sizeAt(0) == 1 && z->sizeAt(0) == 1 && x->sizeAt(1) >= 1 && x->sizeAt(1) <= 4 &&
-      x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32 &&
+      (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::HALF) &&
+      y->dataType() == x->dataType() &&
+      (z->dataType() == x->dataType() || (x->dataType() == DataType::HALF && z->dataType() == DataType::FLOAT32)) &&
       alpha == 1.0 && beta == 0.0 && realFinalResult == nullptr &&
       x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
     const LongType M = x->sizeAt(1);
     const LongType K = x->sizeAt(2);
+    const int yRowAxis = (yRank == 3) ? 1 : 0;
+    const int yColAxis = (yRank == 3) ? 2 : 1;
+    const LongType yK = transY ? y->sizeAt(yColAxis) : y->sizeAt(yRowAxis);
+    const LongType N = transY ? y->sizeAt(yRowAxis) : y->sizeAt(yColAxis);
+    if (K == yK && z->sizeAt(1) == M && z->sizeAt(2) == N && M > 0 && K > 0 && N > 0) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+      if (M == 1) {
+        if (x->dataType() == DataType::FLOAT32 &&
+            tryCpuM1SpinGemvF32_(x, y, z, transY, K, N, x->strideAt(2), z->strideAt(2), yRowAxis, yColAxis)) {
+          return;
+        }
+        if (x->dataType() == DataType::HALF &&
+            tryCpuM1SpinGemvF16_(x, y, z, transY, K, N, x->strideAt(2), z->strideAt(2), yRowAxis, yColAxis)) {
+          return;
+        }
+      }
+#endif
+      if (x->dataType() == DataType::FLOAT32 && yRank == 2) {
+        if (!transY) {
+          mmulNxN(x, y, z, 1.0, 0.0, z->ordering());
+          return;
+        }
+        if ((y->sizeAt(1) <= 1 || y->strideAt(1) == 1) && (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1))) {
+          std::vector<LongType> permut = {1, 0};
+          NDArray* yView = y->permute(permut, false, false);
+          mmulNxN(x, yView, z, 1.0, 0.0, z->ordering());
+          delete yView;
+          return;
+        }
+      }
+    }
+  }
+
+  // Zero-alloc fast path for CPU M=1 2D [1, K] x 2D [K, N] FP32/FP16 decode.
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+  if (!sd::graph::dspHasDeviceMemory() && xRank == 2 && yRank == 2 && z->rankOf() == 2 && !transX &&
+      x->sizeAt(0) == 1 && z->sizeAt(0) == 1 &&
+      (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::HALF) &&
+      y->dataType() == x->dataType() &&
+      (z->dataType() == x->dataType() || (x->dataType() == DataType::HALF && z->dataType() == DataType::FLOAT32)) &&
+      alpha == 1.0 && beta == 0.0 && realFinalResult == nullptr &&
+      x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
+    const LongType K = x->sizeAt(1);
     const LongType yK = transY ? y->sizeAt(1) : y->sizeAt(0);
     const LongType N = transY ? y->sizeAt(0) : y->sizeAt(1);
-    if (K == yK && z->sizeAt(1) == M && z->sizeAt(2) == N && M > 0 && K > 0 && N > 0) {
-      if (!transY) {
-        mmulNxN(x, y, z, 1.0, 0.0, z->ordering());
+    if (K == yK && z->sizeAt(1) == N && K > 0 && N > 0) {
+      if (x->dataType() == DataType::FLOAT32 &&
+          tryCpuM1SpinGemvF32_(x, y, z, transY, K, N, x->strideAt(1), z->strideAt(1))) {
         return;
       }
-      if ((y->sizeAt(1) <= 1 || y->strideAt(1) == 1) && (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1))) {
-        std::vector<LongType> permut = {1, 0};
-        NDArray* yView = y->permute(permut, false, false);
-        mmulNxN(x, yView, z, 1.0, 0.0, z->ordering());
-        delete yView;
+      if (x->dataType() == DataType::HALF &&
+          tryCpuM1SpinGemvF16_(x, y, z, transY, K, N, x->strideAt(1), z->strideAt(1))) {
         return;
       }
     }
   }
+#endif
 
   auto outShape = ShapeUtils::evalShapeForMatmul(x->shapeInfo(), y->shapeInfo(), transX, transY);
   if (!z->isSameShape(outShape)) {
@@ -1112,34 +2306,155 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
     if (!preferSmallMCpuDecode && sameTypes && (isFloat || isDouble) && xRowMajor && yRowMajor && zRowMajor &&
         BlasHelper::getInstance().hasGEMM(xType)) {
 
-      const CBLAS_TRANSPOSE transAblas = transX ? CblasTrans : CblasNoTrans;
-      const CBLAS_TRANSPOSE transBblas = transY ? CblasTrans : CblasNoTrans;
+      bool usedOneDnnSgemm = false;
+#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
+      // Prefer oneDNN JIT AVX2+FMA sgemm on samediff::ThreadPool for large FP32 2D GEMMs:
+      // 13-21% faster than MKL on AMD Zen 3 (e.g. SigLIP Vision xw_plus_b) and avoids waking
+      // libiomp5's separate OpenMP pool whose 200ms spin-wait fights samediff::ThreadPool.
+      if (isFloat && sd::env_helpersAllowed() && K >= 8 && M * N * K >= 65536LL) {
+        dnnl::stream& stream = onednnUtils::threadStream();
+        auto* tp = dnnl::threadpool_interop::get_threadpool(stream);
+        if (tp != nullptr) {
+          const char ta = transX ? 'T' : 'N';
+          const char tb = transY ? 'T' : 'N';
+          if (dnnl::threadpool_interop::sgemm(
+                  ta, tb, static_cast<dnnl_dim_t>(M), static_cast<dnnl_dim_t>(N), static_cast<dnnl_dim_t>(K),
+                  static_cast<float>(alpha), x->bufferAsT<float>(), static_cast<dnnl_dim_t>(ldA),
+                  y->bufferAsT<float>(), static_cast<dnnl_dim_t>(ldB), static_cast<float>(beta),
+                  z->bufferAsT<float>(), static_cast<dnnl_dim_t>(ldC), tp) == dnnl::status::success) {
+            usedOneDnnSgemm = true;
+          }
+        }
+      }
+#endif
 
-      auto& blasHelper = BlasHelper::getInstance();
-      auto blasLock = blasHelper.lockBlas();
+      if (!usedOneDnnSgemm) {
+        const CBLAS_TRANSPOSE transAblas = transX ? CblasTrans : CblasNoTrans;
+        const CBLAS_TRANSPOSE transBblas = transY ? CblasTrans : CblasNoTrans;
 
-      if (isFloat) {
-        blasHelper.sgemm()(CblasRowMajor, transAblas, transBblas,
-                           static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
-                           static_cast<float>(alpha),
-                           x->bufferAsT<float>(), ldA,
-                           y->bufferAsT<float>(), ldB,
-                           static_cast<float>(beta),
-                           z->bufferAsT<float>(), ldC);
-      } else {
-        blasHelper.dgemm()(CblasRowMajor, transAblas, transBblas,
-                           static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
-                           alpha,
-                           x->bufferAsT<double>(), ldA,
-                           y->bufferAsT<double>(), ldB,
-                           beta,
-                           z->bufferAsT<double>(), ldC);
+        auto& blasHelper = BlasHelper::getInstance();
+        auto blasLock = blasHelper.lockBlas();
+
+        if (isFloat) {
+          blasHelper.sgemm()(CblasRowMajor, transAblas, transBblas,
+                             static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                             static_cast<float>(alpha),
+                             x->bufferAsT<float>(), ldA,
+                             y->bufferAsT<float>(), ldB,
+                             static_cast<float>(beta),
+                             z->bufferAsT<float>(), ldC);
+        } else {
+          blasHelper.dgemm()(CblasRowMajor, transAblas, transBblas,
+                             static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                             alpha,
+                             x->bufferAsT<double>(), ldA,
+                             y->bufferAsT<double>(), ldB,
+                             beta,
+                             z->bufferAsT<double>(), ldC);
+        }
       }
 
       if (realFinalResult != nullptr && realFinalResult != z) {
         realFinalResult->assign(z);
       }
       return;
+    }
+  }
+
+  // Fast path for CPU 3D [B, M, K] x (2D [K, N] or broadcast 3D [1, K, N]) with BLAS/oneDNN transpose flags:
+  // flattens batch-contiguous [B, M, K] to [B*M, K], avoids y->permute()->dup() weight copies on transY,
+  // and routes large FP32 Prefill GEMMs to oneDNN JIT AVX2+FMA sgemm on samediff::ThreadPool.
+  if (!sd::graph::dspHasDeviceMemory() && xRank == 3 &&
+      (yRank == 2 || (yRank == 3 && y->sizeAt(0) == 1)) && z->rankOf() == 3 && !transX &&
+      Environment::getInstance().isEnableBlas()) {
+    const auto xType = x->dataType();
+    const bool sameTypes = (xType == y->dataType()) && (xType == z->dataType());
+    const bool isFloat = (xType == DataType::FLOAT32);
+    const bool isDouble = (xType == DataType::DOUBLE);
+
+    const LongType B = x->sizeAt(0);
+    const LongType M = x->sizeAt(1);
+    const LongType K = x->sizeAt(2);
+    const LongType BM = B * M;
+    const int yRowAxis = (yRank == 3) ? 1 : 0;
+    const int yColAxis = (yRank == 3) ? 2 : 1;
+    const LongType yK = transY ? y->sizeAt(yColAxis) : y->sizeAt(yRowAxis);
+    const LongType N = transY ? y->sizeAt(yRowAxis) : y->sizeAt(yColAxis);
+
+    const bool dimsMatch = (B > 0 && M > 0 && K > 0 && N > 0 && K == yK &&
+                            z->sizeAt(0) == B && z->sizeAt(1) == M && z->sizeAt(2) == N);
+    const bool preferSmallMCpuDecode =
+        isFloat && BM >= 1 && BM <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
+        x->buffer() != z->buffer() && y->buffer() != z->buffer();
+
+    if (dimsMatch && !preferSmallMCpuDecode && sameTypes && (isFloat || isDouble) &&
+        x->buffer() != z->buffer() && y->buffer() != z->buffer() &&
+        BlasHelper::getInstance().hasGEMM(xType)) {
+      const LongType ldA64 = (BM == 1) ? K : x->strideAt(1);
+      const LongType yRows = transY ? N : K;
+      const LongType yCols = transY ? K : N;
+      const LongType ldB64 = (yRows == 1) ? yCols : y->strideAt(yRowAxis);
+      const LongType ldC64 = (BM == 1) ? N : z->strideAt(1);
+
+      const bool xRowMajor = (K == 1 || x->strideAt(2) == 1) &&
+                             (BM == 1 || (ldA64 >= K && (B == 1 || x->strideAt(0) == M * ldA64)));
+      const bool yRowMajor = (yCols == 1 || y->strideAt(yColAxis) == 1) &&
+                             (yRows == 1 || ldB64 >= yCols);
+      const bool zRowMajor = (N == 1 || z->strideAt(2) == 1) &&
+                             (BM == 1 || (ldC64 >= N && (B == 1 || z->strideAt(0) == M * ldC64)));
+      const LongType kIntMax = static_cast<LongType>(std::numeric_limits<int>::max());
+      const bool fitsInt = (BM <= kIntMax && N <= kIntMax && K <= kIntMax &&
+                            ldA64 <= kIntMax && ldB64 <= kIntMax && ldC64 <= kIntMax);
+
+      if (xRowMajor && yRowMajor && zRowMajor && fitsInt) {
+        const int ldA = static_cast<int>(ldA64);
+        const int ldB = static_cast<int>(ldB64);
+        const int ldC = static_cast<int>(ldC64);
+        bool usedOneDnnSgemm = false;
+#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
+        if (isFloat && sd::env_helpersAllowed() && K >= 8 && BM * N * K >= 65536LL) {
+          dnnl::stream& stream = onednnUtils::threadStream();
+          auto* tp = dnnl::threadpool_interop::get_threadpool(stream);
+          if (tp != nullptr) {
+            const char tb = transY ? 'T' : 'N';
+            if (dnnl::threadpool_interop::sgemm(
+                    'N', tb, static_cast<dnnl_dim_t>(BM), static_cast<dnnl_dim_t>(N), static_cast<dnnl_dim_t>(K),
+                    static_cast<float>(alpha), x->bufferAsT<float>(), static_cast<dnnl_dim_t>(ldA64),
+                    y->bufferAsT<float>(), static_cast<dnnl_dim_t>(ldB64), static_cast<float>(beta),
+                    z->bufferAsT<float>(), static_cast<dnnl_dim_t>(ldC64), tp) == dnnl::status::success) {
+              usedOneDnnSgemm = true;
+            }
+          }
+        }
+#endif
+        if (!usedOneDnnSgemm) {
+          const CBLAS_TRANSPOSE transBblas = transY ? CblasTrans : CblasNoTrans;
+          auto& blasHelper = BlasHelper::getInstance();
+          auto blasLock = blasHelper.lockBlas();
+          if (isFloat) {
+            blasHelper.sgemm()(CblasRowMajor, CblasNoTrans, transBblas,
+                               static_cast<int>(BM), static_cast<int>(N), static_cast<int>(K),
+                               static_cast<float>(alpha),
+                               x->bufferAsT<float>(), ldA,
+                               y->bufferAsT<float>(), ldB,
+                               static_cast<float>(beta),
+                               z->bufferAsT<float>(), ldC);
+          } else {
+            blasHelper.dgemm()(CblasRowMajor, CblasNoTrans, transBblas,
+                               static_cast<int>(BM), static_cast<int>(N), static_cast<int>(K),
+                               alpha,
+                               x->bufferAsT<double>(), ldA,
+                               y->bufferAsT<double>(), ldB,
+                               beta,
+                               z->bufferAsT<double>(), ldC);
+          }
+        }
+
+        if (realFinalResult != nullptr && realFinalResult != z) {
+          realFinalResult->assign(z);
+        }
+        return;
+      }
     }
   }
 

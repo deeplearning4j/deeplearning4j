@@ -17,6 +17,8 @@
 
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_layer_norm) || NOT_EXCLUDED(OP_fused_layer_norm)
+#include <algorithm>
+#include <cstdint>
 #include <vector>
 #include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
@@ -26,8 +28,18 @@
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/declarable/helpers/layer_norm.h>
+#include <system/Environment.h>
+#include <type_traits>
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <helpers/cpu/x86_cpu_features.h>
+#include <immintrin.h>
+#endif
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
 
@@ -84,6 +96,222 @@ static void checkLayerNormParam(NDArray* param, LongType rowLen, const char* mes
   if (!param->isR() || param->rankOf() != 1 || param->lengthOf() != rowLen) THROW_EXCEPTION(message);
 }
 
+template <typename P>
+static void layerNormWidenParamF32_(NDArray* param, float* dst) {
+  const P* p = param->bufferAsT<P>();
+  const LongType stride = param->strideAt(0);
+  const LongType len = param->lengthOf();
+  for (LongType i = 0; i < len; ++i) dst[i] = static_cast<float>(p[i * stride]);
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+static SD_INLINE float layerNormAddF32_(float a, float b) { return a + b; }
+
+// 0-ULP bit-exact AVX2 tree merge for a single 32-lane group: exact binary pairing
+// p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
+static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormTreeMerge32Avx2_(const float* p) {
+  const __m256 a0 = _mm256_add_ps(_mm256_load_ps(p + 0), _mm256_load_ps(p + 16));
+  const __m256 a1 = _mm256_add_ps(_mm256_load_ps(p + 8), _mm256_load_ps(p + 24));
+  const __m256 b = _mm256_add_ps(a0, a1);
+  const __m128 c = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+  const __m128 d = _mm_add_ps(c, _mm_movehl_ps(c, c));
+  return _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps(d, d, 1)));
+}
+
+static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormFinishPartialsAvx2_(
+    float* partials, int lanes, int group) {
+  const int groups = lanes / group;
+  if (group == 32) {
+    alignas(32) float groupTotals[32];
+    const __m256 zero = _mm256_setzero_ps();
+    for (int g = 0; g < 32; g += 8) _mm256_store_ps(groupTotals + g, zero);
+    for (int g = 0; g < groups; ++g) groupTotals[g] = layerNormTreeMerge32Avx2_(partials + g * 32);
+    return layerNormTreeMerge32Avx2_(groupTotals);
+  }
+  for (int g = 0; g < groups; ++g) rowBlockTreeMerge(partials + g * group, group / 2, layerNormAddF32_);
+  float groupTotals[kRowBlockFoldMaxLanes];
+  for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+  for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+  rowBlockTreeMerge(groupTotals, group / 2, layerNormAddF32_);
+  return groupTotals[0];
+}
+
+// 0-ULP bit-exact AVX2 rowBlockFold sum for F32 rows: starts from +0.0f so 0.0f + (-0.0f) == +0.0f
+// matches rowBlockFold identically, then folds lanes in strictly ascending k order.
+static __attribute__((target("avx2,f16c"))) float layerNormRowBlockSumAvx2_(
+    const float* xF32, LongType rowLen, int lanes, int group) {
+  alignas(32) float partials[kRowBlockFoldMaxLanes];
+  const __m256 zero = _mm256_setzero_ps();
+  for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
+  LongType base = 0;
+  for (; base + lanes <= rowLen; base += lanes) {
+    const float* rowChunk = xF32 + base;
+    for (int l = 0; l < lanes; l += 8) {
+      const __m256 v = _mm256_loadu_ps(rowChunk + l);
+      const __m256 p = _mm256_load_ps(partials + l);
+      _mm256_store_ps(partials + l, _mm256_add_ps(p, v));
+    }
+  }
+  const int rem = static_cast<int>(rowLen - base);
+  if (rem > 0) {
+    const float* rowChunk = xF32 + base;
+    int l = 0;
+    for (; l + 8 <= rem; l += 8) {
+      const __m256 v = _mm256_loadu_ps(rowChunk + l);
+      const __m256 p = _mm256_load_ps(partials + l);
+      _mm256_store_ps(partials + l, _mm256_add_ps(p, v));
+    }
+    for (; l < rem; ++l) {
+      partials[l] = partials[l] + rowChunk[l];
+    }
+  }
+  return layerNormFinishPartialsAvx2_(partials, lanes, group);
+}
+
+// 0-ULP bit-exact AVX2 rowBlockFold variance sum: target("avx2,f16c") without "fma" so
+// (x - mean)^2 and partials[l] + sq round separately, matching ScalarLayerNormLane's LayerNormProductSum.
+static __attribute__((target("avx2,f16c"))) float layerNormRowBlockVarSumAvx2_(
+    const float* xF32, LongType rowLen, float mean, int lanes, int group) {
+  alignas(32) float partials[kRowBlockFoldMaxLanes];
+  const __m256 vMean = _mm256_set1_ps(mean);
+  LongType base = 0;
+  if (rowLen >= lanes) {
+    for (int l = 0; l < lanes; l += 8) {
+      const __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(xF32 + l), vMean);
+      _mm256_store_ps(partials + l, _mm256_mul_ps(dev, dev));
+    }
+    base = lanes;
+  } else {
+    const __m256 zero = _mm256_setzero_ps();
+    for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
+  }
+  for (; base + lanes <= rowLen; base += lanes) {
+    const float* rowChunk = xF32 + base;
+    for (int l = 0; l < lanes; l += 8) {
+      const __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(rowChunk + l), vMean);
+      const __m256 sq = _mm256_mul_ps(dev, dev);
+      const __m256 p = _mm256_load_ps(partials + l);
+      _mm256_store_ps(partials + l, _mm256_add_ps(p, sq));
+    }
+  }
+  const int rem = static_cast<int>(rowLen - base);
+  if (rem > 0) {
+    const float* rowChunk = xF32 + base;
+    int l = 0;
+    for (; l + 8 <= rem; l += 8) {
+      const __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(rowChunk + l), vMean);
+      const __m256 sq = _mm256_mul_ps(dev, dev);
+      const __m256 p = _mm256_load_ps(partials + l);
+      _mm256_store_ps(partials + l, _mm256_add_ps(p, sq));
+    }
+    for (; l < rem; ++l) {
+      const float dev = rowChunk[l] - mean;
+      partials[l] = partials[l] + (dev * dev);
+    }
+  }
+  return layerNormFinishPartialsAvx2_(partials, lanes, group);
+}
+
+template <typename T>
+static __attribute__((target("avx2,f16c"))) void layerNormConvertToF32Avx2_(
+    const T* src, float* dst, LongType rowLen) {
+  LongType i = 0;
+  if constexpr (std::is_same<T, float16>::value) {
+    const auto* u16 = reinterpret_cast<const uint16_t*>(src);
+    for (; i + 8 <= rowLen; i += 8) {
+      _mm256_store_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u16 + i))));
+    }
+    for (; i < rowLen; ++i) {
+      dst[i] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(u16[i]))));
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    const auto* u16 = reinterpret_cast<const uint16_t*>(src);
+    for (; i + 8 <= rowLen; i += 8) {
+      const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u16 + i));
+      _mm256_store_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16)));
+    }
+    for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+  } else {
+    for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+  }
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c"))) void layerNormFusedStoreAvx2_(
+    const float* xF32, const float* gF32, const float* bF32, Z* z, LongType rowLen, float mean, float invStd) {
+  const __m256 vMean = _mm256_set1_ps(mean);
+  const __m256 vInvStd = _mm256_set1_ps(invStd);
+  LongType i = 0;
+  for (; i + 8 <= rowLen; i += 8) {
+    __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(xF32 + i), vMean);
+    __m256 norm = _mm256_mul_ps(dev, vInvStd);
+    asm("" : "+x"(norm));
+    __m256 out = _mm256_mul_ps(norm, _mm256_loadu_ps(gF32 + i));
+    asm("" : "+x"(out));
+    if (bF32 != nullptr) {
+      out = _mm256_add_ps(out, _mm256_loadu_ps(bF32 + i));
+      asm("" : "+x"(out));
+    }
+    if constexpr (std::is_same<Z, float>::value) {
+      _mm256_storeu_ps(z + i, out);
+    } else if constexpr (std::is_same<Z, float16>::value) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(z + i),
+                       _mm256_cvtps_ph(out, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    } else {
+      alignas(32) float outTmp[8];
+      _mm256_store_ps(outTmp, out);
+      for (int j = 0; j < 8; ++j) z[i + j] = static_cast<Z>(outTmp[j]);
+    }
+  }
+  for (; i < rowLen; ++i) {
+    float val = (xF32[i] - mean) * invStd;
+    asm("" : "+x"(val));
+    val = val * gF32[i];
+    asm("" : "+x"(val));
+    if (bF32 != nullptr) {
+      val = val + bF32[i];
+      asm("" : "+x"(val));
+    }
+    if constexpr (std::is_same<Z, float16>::value) {
+      *reinterpret_cast<uint16_t*>(z + i) = static_cast<uint16_t>(
+          _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(val), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    } else {
+      z[i] = static_cast<Z>(val);
+    }
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void layerNormStoredF32Avx2_(
+    const float* xF32, const float* gF32, const float* bF32, float* z, LongType rowLen, float mean, float stdev) {
+  const __m256 vMean = _mm256_set1_ps(mean);
+  const __m256 vStdev = _mm256_set1_ps(stdev);
+  LongType i = 0;
+  for (; i + 8 <= rowLen; i += 8) {
+    __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(xF32 + i), vMean);
+    __m256 quot = _mm256_div_ps(dev, vStdev);
+    asm("" : "+x"(quot));
+    __m256 out = _mm256_mul_ps(quot, _mm256_loadu_ps(gF32 + i));
+    asm("" : "+x"(out));
+    if (bF32 != nullptr) {
+      out = _mm256_add_ps(out, _mm256_loadu_ps(bF32 + i));
+      asm("" : "+x"(out));
+    }
+    _mm256_storeu_ps(z + i, out);
+  }
+  for (; i < rowLen; ++i) {
+    float val = (xF32[i] - mean) / stdev;
+    asm("" : "+x"(val));
+    val = val * gF32[i];
+    asm("" : "+x"(val));
+    if (bF32 != nullptr) {
+      val = val + bF32[i];
+      asm("" : "+x"(val));
+    }
+    z[i] = val;
+  }
+}
+#endif
+
 // The mean of one row and its centered variance sum, two-pass, folded
 // through the row's resolved block (rowBlockFold above) exactly as the
 // native CUDA kernel's blockReduceSum does: the mean by plain addition, the
@@ -119,30 +347,93 @@ static void layerNormRowStats(const T* x, LongType xs, LongType rowLen, const ke
 
 // The output takes any floating dtype. FUSED rounds each value once from the
 // accumulator into it; STORED rounds each step of LayerNormValue::STORED to
-// Z. gain/bias are widened to double once (layerNormWidenParam, lossless for
-// every floating storage type) and narrowed to AccT at each use below --
-// float(AccT) -> double -> float(AccT) round-trips exactly, so this is the
-// same value a direct cast from the stored type would give, matching
-// helpers/cuda/layer_norm.cu's layerNormParam<AccT>.
+// Z. For FLOAT32/HALF/BFLOAT16 inputs (AccT == float), gain/bias are passed as
+// float* (zero-copy when already contiguous FLOAT32, stack-widened otherwise);
+// for DOUBLE inputs (AccT == double), gain/bias are widened to double*.
 template <typename T, typename Z>
-static void layerNorm_(NDArray* input, const std::vector<double>& gain, const std::vector<double>* bias,
+static void layerNorm_(NDArray* input, const double* g, const double* b, const float* gF32, const float* bF32,
                        NDArray* output, double epsilon, LayerNormValue value) {
   const LongType rowLen = input->sizeAt(-1);
   const LongType numRows = input->lengthOf() / rowLen;
   const LongType xs = input->strideAt(-1), zs = output->strideAt(-1);
   const T* x = input->bufferAsT<T>();
   Z* z = output->bufferAsT<Z>();
-  const double* g = gain.data();
-  const double* b = bias != nullptr ? bias->data() : nullptr;
   using AccT = typename simdOps::AggregateType<T>::type;
   const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::layerNormRowBlock(), rowLen);
   const LayerNormLane<AccT, Z> storedLane{};
   const LayerNormLane<AccT> lane{};
-  auto func = PRAGMA_THREADS_FOR {
+  const LongType* inShape = input->shapeInfo();
+  const LongType* outShape = output->shapeInfo();
+  auto isPackedC = [](const LongType* info) -> bool {
+    const int r = shape::rank(info);
+    LongType expected = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      const LongType sz = shape::shapeOf(info)[d];
+      if (sz > 1 && shape::stride(info)[d] != expected) return false;
+      expected *= sz;
+    }
+    return true;
+  };
+  const bool simpleContigRows = (numRows == 1) || (isPackedC(inShape) && isPackedC(outShape));
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
+  const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c && xs == 1 && zs == 1 && rowLen <= 8192 &&
+                       gF32 != nullptr &&
+                       (value == LayerNormValue::FUSED || (std::is_same<T, float>::value && std::is_same<Z, float>::value));
+#else
+  const bool useAvx2 = false;
+#endif
+
+  auto runRange = [&](LongType start, LongType stop, LongType increment) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    alignas(32) float xBufStack[8192];
+#endif
     for (LongType row = start; row < stop; row += increment) {
-      const T* xRow = x + layerNormRowOffset(row, input->shapeInfo());
-      Z* zRow = z + layerNormRowOffset(row, output->shapeInfo());
+      const T* xRow = simpleContigRows ? (x + row * rowLen) : (x + layerNormRowOffset(row, inShape));
+      Z* zRow = simpleContigRows ? (z + row * rowLen) : (z + layerNormRowOffset(row, outShape));
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+      if (useAvx2) {
+        if constexpr (std::is_same<AccT, float>::value) {
+          const float* xF32 = nullptr;
+          if constexpr (std::is_same<T, float>::value) {
+            xF32 = xRow;
+          } else {
+            layerNormConvertToF32Avx2_<T>(xRow, xBufStack, rowLen);
+            xF32 = xBufStack;
+          }
+          const bool fastTree = (block.lanes >= 8 && (block.lanes & 7) == 0 && block.lanes <= kRowBlockFoldMaxLanes &&
+                                 block.group <= block.lanes);
+          const float sum = fastTree ? layerNormRowBlockSumAvx2_(xF32, rowLen, block.lanes, block.group)
+                                     : rowBlockFold<float>(
+                                           rowLen, block, [&](LongType i) { return xF32[i]; },
+                                           [](float acc, float v) { return acc + v; });
+          const float mean = sum / static_cast<float>(rowLen);
+          const float varSum = fastTree ? layerNormRowBlockVarSumAvx2_(xF32, rowLen, mean, block.lanes, block.group)
+                                        : rowBlockFold<float>(
+                                              rowLen, block, [&](LongType i) { return xF32[i]; },
+                                              [&](float acc, float xi) {
+                                                const float dev = xi - mean;
+                                                return acc + (dev * dev);
+                                              });
+          if (value == LayerNormValue::FUSED) {
+            const float invStd =
+                1.0f / math::sd_sqrt<float, float>(varSum / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+            layerNormFusedStoreAvx2_<Z>(xF32, gF32, bF32, zRow, rowLen, mean, invStd);
+            continue;
+          } else if constexpr (std::is_same<T, float>::value && std::is_same<Z, float>::value) {
+            const float stdev =
+                math::sd_sqrt<float, float>(varSum / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+            layerNormStoredF32Avx2_(xF32, gF32, bF32, zRow, rowLen, mean, stdev);
+            continue;
+          }
+        }
+      }
+#endif
       // Element i is read before it is written, so output may alias input.
+      auto readG = [&](LongType i) -> AccT { return g != nullptr ? static_cast<AccT>(g[i]) : static_cast<AccT>(gF32[i]); };
+      auto readB = [&](LongType i) -> AccT { return b != nullptr ? static_cast<AccT>(b[i]) : static_cast<AccT>(bF32[i]); };
+      const bool hasBias = (b != nullptr || bF32 != nullptr);
       if (value == LayerNormValue::STORED) {
         AccT mean, varianceSum;
         layerNormRowMoments<AccT>(xRow, xs, rowLen, block, &mean, &varianceSum);
@@ -152,9 +443,8 @@ static void layerNorm_(NDArray* input, const std::vector<double>& gain, const st
           const AccT quotient =
               kernelspec::layerNormStoredQuotient(storedLane, static_cast<AccT>(xRow[i * xs]), mean, stdev);
           zRow[i * zs] = static_cast<Z>(
-              b != nullptr ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, static_cast<AccT>(g[i]),
-                                                                   static_cast<AccT>(b[i]))
-                           : kernelspec::layerNormStoredScale(storedLane, quotient, static_cast<AccT>(g[i])));
+              hasBias ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, readG(i), readB(i))
+                      : kernelspec::layerNormStoredScale(storedLane, quotient, readG(i)));
         }
         continue;
       }
@@ -163,13 +453,38 @@ static void layerNorm_(NDArray* input, const std::vector<double>& gain, const st
       for (LongType i = 0; i < rowLen; ++i) {
         const AccT normalized = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i * xs]), mean, invStd);
         zRow[i * zs] = static_cast<Z>(
-            b != nullptr ? kernelspec::layerNormScaleShift(lane, normalized, static_cast<AccT>(g[i]),
-                                                            static_cast<AccT>(b[i]))
-                         : kernelspec::layerNormScale(lane, normalized, static_cast<AccT>(g[i])));
+            hasBias ? kernelspec::layerNormScaleShift(lane, normalized, readG(i), readB(i))
+                    : kernelspec::layerNormScale(lane, normalized, readG(i)));
       }
     }
   };
-  samediff::Threads::parallel_tad(func, 0, numRows);
+
+  if (numRows <= 1 || numRows * rowLen < 2048) {
+    runRange(0, numRows, 1);
+  } else {
+    const LongType physThreads = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const int nW = static_cast<int>(std::min<LongType>(physThreads, numRows));
+    bool ranSpin = false;
+    if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+      struct LnSpinCtx {
+        decltype(&runRange) fn;
+        LongType numRows;
+        int workers;
+      } sctx{&runRange, numRows, nW};
+      auto spinTask = +[](int tid, void* raw) {
+        auto* c = static_cast<LnSpinCtx*>(raw);
+        const LongType r0 = (static_cast<LongType>(tid) * c->numRows) / c->workers;
+        const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->workers;
+        if (r0 < r1) (*c->fn)(r0, r1, 1);
+      };
+      ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx);
+    }
+    if (!ranSpin) {
+      auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+      samediff::Threads::parallel_tad(func, 0, numRows, 1, physThreads);
+    }
+  }
 }
 
 void layerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output, const std::vector<LongType>& axis,
@@ -187,12 +502,41 @@ void layerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output, co
   if (input->isEmpty()) return;
 
   NDArray::preparePrimaryUse({output}, {input, gain, bias});
-  const std::vector<double> gainValues = layerNormWidenParam(gain);
-  std::vector<double> biasValues;
-  if (bias != nullptr) biasValues = layerNormWidenParam(bias);
-  BUILD_DOUBLE_SELECTOR(input->dataType(), output->dataType(), layerNorm_,
-                        (input, gainValues, bias != nullptr ? &biasValues : nullptr, output, epsilon, value),
-                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  if (input->dataType() == DataType::DOUBLE) {
+    const std::vector<double> gainValues = layerNormWidenParam(gain);
+    std::vector<double> biasValues;
+    if (bias != nullptr) biasValues = layerNormWidenParam(bias);
+    BUILD_DOUBLE_SELECTOR(input->dataType(), output->dataType(), layerNorm_,
+                          (input, gainValues.data(), bias != nullptr ? biasValues.data() : nullptr, nullptr, nullptr,
+                           output, epsilon, value),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  } else {
+    float gStack[8192];
+    float bStack[8192];
+    std::vector<float> gHeap;
+    std::vector<float> bHeap;
+    const float* gF32 = nullptr;
+    if (gain->dataType() == DataType::FLOAT32 && gain->strideAt(0) == 1) {
+      gF32 = gain->bufferAsT<float>();
+    } else {
+      float* dst = (rowLen <= 8192) ? gStack : (gHeap.resize(static_cast<size_t>(rowLen)), gHeap.data());
+      BUILD_SINGLE_SELECTOR(gain->dataType(), layerNormWidenParamF32_, (gain, dst), SD_FLOAT_TYPES);
+      gF32 = dst;
+    }
+    const float* bF32 = nullptr;
+    if (bias != nullptr) {
+      if (bias->dataType() == DataType::FLOAT32 && bias->strideAt(0) == 1) {
+        bF32 = bias->bufferAsT<float>();
+      } else {
+        float* dst = (rowLen <= 8192) ? bStack : (bHeap.resize(static_cast<size_t>(rowLen)), bHeap.data());
+        BUILD_SINGLE_SELECTOR(bias->dataType(), layerNormWidenParamF32_, (bias, dst), SD_FLOAT_TYPES);
+        bF32 = dst;
+      }
+    }
+    BUILD_DOUBLE_SELECTOR(input->dataType(), output->dataType(), layerNorm_,
+                          (input, nullptr, nullptr, gF32, bF32, output, epsilon, value),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  }
   NDArray::registerPrimaryUse({output}, {input, gain, bias});
 }
 

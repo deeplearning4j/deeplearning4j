@@ -23,14 +23,65 @@
 #include <array/DataBuffer.h>
 #include <array/DataBufferLifecycleTracker.h>
 #include <array/DataTypeUtils.h>
+#include <execution/Threads.h>
 #include <memory/MemoryCounter.h>
 #include <system/CanaryConstants.h>
+#include <system/Environment.h>
 #include <system/env_functions.h>
 #include <system/type_boilerplate.h>
 #include <types/types.h>
-
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+
+#if defined(__linux__)
+int8_t* cpuAllocateZeroedLargePrimaryBuffer(size_t dataBytes, size_t paddingBytes);
+bool cpuReleaseLargePrimaryBufferIfMapped(void* ptr);
+#endif
+
+namespace {
+int8_t* allocateCanaryPaddedHostBufferCpuFast_(size_t dataBytes, size_t paddingBytes) {
+#if defined(__linux__)
+  if (dataBytes >= 262144u) {
+    if (int8_t* mapped = sd::cpuAllocateZeroedLargePrimaryBuffer(dataBytes, paddingBytes)) {
+      return mapped;
+    }
+  }
+#elif defined(SD_ALIGNED_ALLOC)
+  if (dataBytes >= 262144u) {
+    const size_t requestedBytes = dataBytes + paddingBytes;
+    const size_t allocBytes = requestedBytes + SD_ALLOC_PADDING;
+    const size_t alignedBytes =
+        (allocBytes + SD_DESIRED_ALIGNMENT - 1) & (-static_cast<size_t>(SD_DESIRED_ALIGNMENT));
+    auto* buffer = static_cast<int8_t*>(aligned_alloc(SD_DESIRED_ALIGNMENT, alignedBytes));
+    if (buffer == nullptr) return nullptr;
+    constexpr size_t kChunk = 65536u;
+    const LongType numChunks = static_cast<LongType>((dataBytes + kChunk - 1) / kChunk);
+    auto func = PRAGMA_THREADS_FOR {
+      const size_t byteStart = static_cast<size_t>(start) * kChunk;
+      const size_t byteStop = std::min<size_t>(dataBytes, static_cast<size_t>(stop) * kChunk);
+      if (byteStop > byteStart) std::memset(buffer + byteStart, 0, byteStop - byteStart);
+    };
+    samediff::Threads::parallel_tad(func, 0, numChunks);
+    CanaryConstants::fillHostCanary(buffer + dataBytes);
+    return buffer;
+  }
+#endif
+  return sd::allocateCanaryPaddedHostBuffer(dataBytes, paddingBytes);
+}
+}  // namespace
 
 SD_LIB_EXPORT DataBufferThreadState& dataBufferThreadState() {
   static thread_local DataBufferThreadState state;
@@ -62,8 +113,8 @@ void DataBuffer::expand(const uint64_t size) {
     size_t allocSize = size + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
     if (_workspace == nullptr) {
       // Zeroes the data and writes the canary prefix only (same region as allocatePrimary).
-      newBuffer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(size),
-                                                     static_cast<size_t>(HOST_ALLOC_PADDING));
+      newBuffer = allocateCanaryPaddedHostBufferCpuFast_(static_cast<size_t>(size),
+                                                         static_cast<size_t>(HOST_ALLOC_PADDING));
       if (newBuffer == nullptr) {
         std::string msg = "DataBuffer::expand: host allocation of " + std::to_string(allocSize) + " bytes failed";
         THROW_EXCEPTION(msg.c_str());
@@ -88,7 +139,15 @@ void DataBuffer::expand(const uint64_t size) {
       sd::array::DataBufferLifecycleTracker::getInstance().recordDeallocation(
           _primaryBuffer, sd::array::BufferType::PRIMARY);
 #endif
-      RELEASE(reinterpret_cast<int8_t*>(_primaryBuffer), _workspace);
+      bool releasedMapped = false;
+#if defined(__linux__)
+      if (_workspace == nullptr) {
+        releasedMapped = sd::cpuReleaseLargePrimaryBufferIfMapped(_primaryBuffer);
+      }
+#endif
+      if (!releasedMapped) {
+        RELEASE(reinterpret_cast<int8_t*>(_primaryBuffer), _workspace);
+      }
     }
 
     _primaryBuffer = newBuffer;
@@ -237,10 +296,23 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
     THROW_EXCEPTION("DataBuffer::copyBufferFrom: destination has no primary buffer");
   }
   // The source may be this buffer, so the two ranges may overlap.
-  std::memmove(
-      static_cast<int8_t*>(_primaryBuffer) + thisOffsetBytes,
-      static_cast<const int8_t*>(other._primaryBuffer) + otherOffsetBytes,
-      sizeToCopyinBytes);
+  auto* dstPtr = static_cast<int8_t*>(_primaryBuffer) + thisOffsetBytes;
+  const auto* srcPtr = static_cast<const int8_t*>(other._primaryBuffer) + otherOffsetBytes;
+  const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dstPtr);
+  const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(srcPtr);
+  const bool nonOverlapping = (dstAddr + sizeToCopyinBytes <= srcAddr) || (srcAddr + sizeToCopyinBytes <= dstAddr);
+  if (nonOverlapping && sizeToCopyinBytes >= 262144u) {
+    constexpr size_t kChunk = 65536u;
+    const sd::LongType numChunks = static_cast<sd::LongType>((sizeToCopyinBytes + kChunk - 1u) / kChunk);
+    auto copyFunc = PRAGMA_THREADS_FOR {
+      const size_t b0 = static_cast<size_t>(start) * kChunk;
+      const size_t b1 = std::min<size_t>(sizeToCopyinBytes, static_cast<size_t>(stop) * kChunk);
+      if (b1 > b0) std::memcpy(dstPtr + b0, srcPtr + b0, b1 - b0);
+    };
+    samediff::Threads::parallel_tad(copyFunc, 0, numChunks);
+  } else {
+    std::memmove(dstPtr, srcPtr, sizeToCopyinBytes);
+  }
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -286,7 +358,24 @@ void memcpyWithT(DataBuffer* dst, DataBuffer* src, sd::LongType startingOffset, 
   if (copyBytes > dstAvailable) copyBytes = dstAvailable;
   if (copyBytes <= 0) return;
 
-  std::memcpy(dst->primaryAtOffset<T>(dstOffset), src->primaryAtOffset<T>(startingOffset), copyBytes);
+  auto* dstPtr = reinterpret_cast<int8_t*>(dst->primaryAtOffset<T>(dstOffset));
+  const auto* srcPtr = reinterpret_cast<const int8_t*>(src->primaryAtOffset<T>(startingOffset));
+  const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dstPtr);
+  const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(srcPtr);
+  const size_t nBytes = static_cast<size_t>(copyBytes);
+  const bool nonOverlapping = (dstAddr + nBytes <= srcAddr) || (srcAddr + nBytes <= dstAddr);
+  if (nonOverlapping && nBytes >= 262144u) {
+    constexpr size_t kChunk = 65536u;
+    const sd::LongType numChunks = static_cast<sd::LongType>((nBytes + kChunk - 1u) / kChunk);
+    auto copyFunc = PRAGMA_THREADS_FOR {
+      const size_t b0 = static_cast<size_t>(start) * kChunk;
+      const size_t b1 = std::min<size_t>(nBytes, static_cast<size_t>(stop) * kChunk);
+      if (b1 > b0) std::memcpy(dstPtr + b0, srcPtr + b0, b1 - b0);
+    };
+    samediff::Threads::parallel_tad(copyFunc, 0, numChunks);
+  } else {
+    std::memcpy(dstPtr, srcPtr, nBytes);
+  }
   dst->readPrimary();
 }
 
@@ -389,7 +478,99 @@ DataBuffer DataBuffer::dup() {
 void DataBuffer::setSpecial(void* special, const bool isOwnerSpecial) {}
 
 ////////////////////////////////////////////////////////////////////////
-void DataBuffer::setToZeroBuffers(const bool both) { memset(primary(), 0, getLenInBytes()); }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool dbZeroHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void dbZeroRangeNtAvx2_(uint8_t* dst, size_t len) {
+  size_t i = 0;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+  const size_t head = (32u - (addr & 31u)) & 31u;
+  if (head > 0 && head <= len) {
+    std::memset(dst, 0, head);
+    i = head;
+  }
+  const __m256i z = _mm256_setzero_si256();
+  for (; i + 128u <= len; i += 128u) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32u), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64u), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96u), z);
+  }
+  for (; i + 32u <= len; i += 32u) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), z);
+  }
+  if (i < len) {
+    std::memset(dst + i, 0, len - i);
+  }
+  _mm_sfence();
+}
+#endif
+
+void DataBuffer::setToZeroBuffers(const bool both) {
+  auto* dst = reinterpret_cast<uint8_t*>(primary());
+  const size_t lenBytes = static_cast<size_t>(getLenInBytes());
+  if (dst == nullptr || lenBytes == 0) return;
+  if (lenBytes < 131072u) {
+    std::memset(dst, 0, lenBytes);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int tierCap = (lenBytes <= 1048576u) ? std::min(8, maxT) : std::min(16, maxT);
+  const int workers = static_cast<int>(
+      std::max<size_t>(1u, std::min<size_t>(static_cast<size_t>(tierCap), lenBytes / 65536u)));
+  const bool useNt =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      (lenBytes >= 524288u && dbZeroHasAvx2_());
+#else
+      false;
+#endif
+  if (workers <= 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useNt) {
+      dbZeroRangeNtAvx2_(dst, lenBytes);
+      return;
+    }
+#endif
+    std::memset(dst, 0, lenBytes);
+    return;
+  }
+  struct DbZeroCtx {
+    uint8_t* base;
+    size_t bytes;
+    int workers;
+    bool useNt;
+  } zctx{dst, lenBytes, workers, useNt};
+  auto taskFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const DbZeroCtx*>(raw);
+    const size_t blocks = (c->bytes + 63u) >> 6;
+    const size_t b0 = (static_cast<size_t>(tid) * blocks) / static_cast<size_t>(c->workers);
+    const size_t b1 = (static_cast<size_t>(tid + 1) * blocks) / static_cast<size_t>(c->workers);
+    const size_t s = b0 << 6;
+    const size_t e = std::min<size_t>(c->bytes, b1 << 6);
+    if (s >= e) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (c->useNt) {
+      dbZeroRangeNtAvx2_(c->base + s, e - s);
+      return;
+    }
+#endif
+    std::memset(c->base + s, 0, e - s);
+  };
+  const bool ranSpin = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                           ? sd::detail::tryRunCpuDecodeSpinTasks(workers, taskFn, &zctx)
+                           : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                              sd::detail::tryRunCpuWideSpinTasks(workers, taskFn, &zctx));
+  if (ranSpin) return;
+  auto func = PRAGMA_THREADS_FOR {
+    for (LongType tid = start; tid < stop; ++tid) {
+      taskFn(static_cast<int>(tid), &zctx);
+    }
+  };
+  samediff::Threads::parallel_tad(func, 0, workers, 1, workers);
+}
 
 ////////////////////////////////////////////////////////////////////////
 void DataBuffer::syncToSpecial(const bool forceSync) {}

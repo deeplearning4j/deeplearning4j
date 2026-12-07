@@ -181,6 +181,39 @@ bool MemoryCounter::transferDeviceAllocation(int fromDevice, LongType fromBytes,
   return true;
 }
 
+namespace {
+
+bool validateSoftLimitWithHostUsage(int softLimit, LongType ourUsage, LongType numBytes) {
+  if (softLimit <= 0) return true;  // disabled
+
+  size_t freeBytes = MemoryUtils::getSystemFreeMemoryBytes();
+  if (freeBytes == 0) return true;  // query failed, don't block
+
+  // Estimate total system RAM from free + our tracked allocations.
+  // Include the pending request (numBytes) in the projected usage so a single
+  // large allocation cannot blow past the soft limit while current usage is
+  // slightly below the threshold.
+  size_t estimatedTotal = freeBytes + static_cast<size_t>(ourUsage > 0 ? ourUsage : 0);
+  if (estimatedTotal == 0) return true;
+
+  const size_t requested = numBytes > 0 ? static_cast<size_t>(numBytes) : 0;
+  const size_t projectedFree = freeBytes > requested ? freeBytes - requested : 0;
+  double usagePercent = 100.0 * (1.0 - static_cast<double>(projectedFree) / static_cast<double>(estimatedTotal));
+
+  if (usagePercent >= static_cast<double>(softLimit)) {
+    if (sd::Environment::getInstance().isVerbose()) {
+      sd_debug("MemoryCounter: CPU soft limit hit — projected %.1f%% usage "
+                "(soft limit %d%%), free: %zu MB, rejecting %lld bytes\n",
+                usagePercent, softLimit, freeBytes / (1024 * 1024), (long long)numBytes);
+    }
+    return false;
+  }
+
+  return true;
+}
+
+}  // namespace
+
 bool MemoryCounter::reserveHostGrowth(LongType ownedBytes, LongType growth, bool commit) {
   if (ownedBytes < 0 || growth < 0)
     THROW_EXCEPTION("MemoryCounter::reserveHostGrowth: invalid HOST charge or growth");
@@ -190,9 +223,12 @@ bool MemoryCounter::reserveHostGrowth(LongType ownedBytes, LongType growth, bool
   if (allocated < 0 || allocated < ownedBytes ||
       allocated > std::numeric_limits<LongType>::max() - growth)
     THROW_EXCEPTION("MemoryCounter::reserveHostGrowth: HOST accounting invariant violated");
-  // validateSoftLimit reads the HOST counter but does not acquire _locker.
-  // Keep both admission checks and publication in this same critical section.
-  if (growth > 0 && (!validateSoftLimit(growth) || (limit > 0 && allocated + growth > limit))) return false;
+  // Keep both admission checks and publication in this same critical section
+  // without re-entering _locker.
+  const int softLimit = _softLimitPercent.load(std::memory_order_relaxed);
+  if (growth > 0 && (!validateSoftLimitWithHostUsage(softLimit, allocated, growth) ||
+                     (limit > 0 && allocated + growth > limit)))
+    return false;
   if (commit) allocated += growth;
   return true;
 }
@@ -247,32 +283,15 @@ int MemoryCounter::getSoftLimitPercent() {
 }
 
 bool MemoryCounter::validateSoftLimit(LongType numBytes) {
-  int softLimit = _softLimitPercent.load(std::memory_order_relaxed);
+  const int softLimit = _softLimitPercent.load(std::memory_order_relaxed);
   if (softLimit <= 0) return true;  // disabled
 
-  size_t freeBytes = MemoryUtils::getSystemFreeMemoryBytes();
-  if (freeBytes == 0) return true;  // query failed, don't block
-
-  // Estimate total system RAM from free + our tracked allocations.
-  // This is approximate but avoids an extra syscall — MemoryUtils only
-  // provides free memory, not total. We use HOST group counter as a
-  // proxy for our consumption.
-  LongType ourUsage = _groupCounters[HOST];
-  size_t estimatedTotal = freeBytes + static_cast<size_t>(ourUsage > 0 ? ourUsage : 0);
-  if (estimatedTotal == 0) return true;
-
-  double usagePercent = 100.0 * (1.0 - static_cast<double>(freeBytes) / static_cast<double>(estimatedTotal));
-
-  if (usagePercent >= static_cast<double>(softLimit)) {
-    if (sd::Environment::getInstance().isVerbose()) {
-      sd_debug("MemoryCounter: CPU soft limit hit — system at %.1f%% usage "
-                "(soft limit %d%%), free: %zu MB, rejecting %lld bytes\n",
-                usagePercent, softLimit, freeBytes / (1024 * 1024), (long long)numBytes);
-    }
-    return false;
+  LongType ourUsage = 0;
+  {
+    std::lock_guard<std::mutex> lock(_locker);
+    ourUsage = _groupCounters[HOST];
   }
-
-  return true;
+  return validateSoftLimitWithHostUsage(softLimit, ourUsage, numBytes);
 }
 
 }  // namespace memory

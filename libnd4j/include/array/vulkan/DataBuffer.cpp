@@ -487,6 +487,21 @@ void DataBuffer::allocateSpecial() {
 
 void DataBuffer::deleteSpecial() {
   if (_isOwnerSpecial && _specialBuffer != nullptr && getLenInBytes() != 0) {
+    auto& pool = sd::graph::VulkanMemoryPool::getInstance();
+    // If the allocation was already invalidated by vulkanSuspend() or
+    // DeviceManager::shutdown() (suspendRelease), release its tombstone cleanly
+    // without throwing from ~DataBuffer() (noexcept).
+    if (pool.releaseInvalidated(_specialBuffer)) {
+      _writeEvent = nullptr;
+      _writeEventRecorded.store(false, std::memory_order_release);
+      _writeEventDeviceId.store(-1, std::memory_order_release);
+      _specialBuffer = nullptr;
+      _specialDeviceId.store(-1);
+      _deviceId.store(-1);
+      _isOwnerSpecial = false;
+      return;
+    }
+
     const int devId = resolveVulkanAllocationDevice(
         _specialBuffer, _specialDeviceId, _deviceId,
         "DataBuffer::deleteSpecial: owned Vulkan allocation has invalid device identity");
@@ -741,29 +756,61 @@ void DataBuffer::migrate() {
   // Migration is a direct Vulkan device-to-device operation. The host copy is
   // neither read nor written, so primary/special actuality remains unchanged.
   if (isConstant) return;
-  if (_specialBuffer == nullptr || getLenInBytes() == 0) return;
+  std::lock_guard<std::mutex> lock(_deleteMutex);
+  if (closed || getLenInBytes() == 0) return;
+
+  const int newDev = currentVulkanDeviceId();
+  if (newDev < 0) {
+    THROW_EXCEPTION("DataBuffer::migrate: invalid target Vulkan device identity");
+  }
+
+  // Host-only buffer with no device allocation yet: just update its target
+  // device tag (when not frozen) so subsequent allocateSpecial/syncToSpecial
+  // lands on newDev instead of staying stuck on the old device.
+  if (_specialBuffer == nullptr) {
+    if (_deviceId.load() == newDev) return;
+    throwIfFrozen("migrate");
+    if (_workspace != nullptr) {
+      THROW_EXCEPTION(
+          "DataBuffer::migrate: workspace-attached buffers require explicit detachment before migration");
+    }
+    _deviceId.store(newDev);
+    return;
+  }
 
   auto& pool = sd::graph::VulkanMemoryPool::getInstance();
-  const int newDev = currentVulkanDeviceId();
   // Resolving the allocation's pool-recorded device repairs stale _deviceId
   // metadata (e.g. a buffer constructed while device 0 was current but
-  // allocated by a device-1 segment). That repair, and the same-device no-op,
-  // keep the storage identity, so they are legal on frozen buffers: a frozen
-  // plan's own producer-device view materialization reaches this point through
-  // NDArray::syncToDevice. Only an actual cross-device move mutates identity.
+  // allocated by a device-1 segment). That repair, and a real same-device
+  // VRAM no-op, keep the storage identity, so they are legal on frozen buffers:
+  // a frozen plan's own producer-device view materialization reaches this point
+  // through NDArray::syncToDevice. Only an actual move (cross-device or
+  // host-resident failover promotion) mutates identity.
   const int oldDev = resolveVulkanAllocationDevice(
       _specialBuffer, _specialDeviceId, _deviceId,
       "DataBuffer::migrate: invalid Vulkan allocation identity");
-  if (oldDev == newDev) return;
+  sd::graph::VulkanAllocRecord sourceRecord;
+  const bool hasSourceRecord = pool.queryRecord(_specialBuffer, sourceRecord);
+  const bool oldHostResident = hasSourceRecord && sourceRecord.hostAllocation;
+  if (oldDev == newDev && !oldHostResident) return;
   throwIfFrozen("migrate");
 
-  std::string capabilityReason;
-  if (!sd::graph::VulkanExecutionStream::isCrossDeviceTransferAvailable(
-          oldDev, newDev, &capabilityReason)) {
-    std::string message =
-        "DataBuffer::migrate: Vulkan cross-device transfer is unavailable: ";
-    message += capabilityReason;
-    THROW_EXCEPTION(message.c_str());
+  // _workspace owns BOTH primary and special storage. Detaching only special
+  // would corrupt workspace ownership or leak the new pool allocation.
+  if (_workspace != nullptr) {
+    THROW_EXCEPTION(
+        "DataBuffer::migrate: workspace-attached buffers require explicit detachment before migration");
+  }
+
+  if (oldDev != newDev) {
+    std::string capabilityReason;
+    if (!sd::graph::VulkanExecutionStream::isCrossDeviceTransferAvailable(
+            oldDev, newDev, &capabilityReason)) {
+      std::string message =
+          "DataBuffer::migrate: Vulkan cross-device transfer is unavailable: ";
+      message += capabilityReason;
+      THROW_EXCEPTION(message.c_str());
+    }
   }
 
   auto* targetStream =
@@ -804,11 +851,10 @@ void DataBuffer::migrate() {
 
   void* oldBuffer = _specialBuffer;
   const bool releaseOld = _isOwnerSpecial;
-  // A pair without a direct path is read on the source device's copy queue
-  // (copyDeviceToDeviceThroughHost); order that read after the last recorded
-  // write of this buffer.
-  sd::graph::VulkanAllocRecord sourceRecord;
-  if (pool.queryRecord(oldBuffer, sourceRecord) &&
+  // Order the read of oldBuffer after the last recorded write on both the
+  // host-staged path (source copy queue) and the direct peer/same-device path
+  // (targetStream) so migration never copies half-written bytes.
+  if (hasSourceRecord &&
       !sd::graph::VulkanExecutionStream::canReadDirectly(sourceRecord, newDev)) {
     auto* sourceCopyStream =
         sd::graph::VulkanExecutionStream::defaultCopy(oldDev);
@@ -818,6 +864,8 @@ void DataBuffer::migrate() {
           "DataBuffer::migrate: source Vulkan copy stream is unavailable");
     }
     waitForSpecialWriteEvent(sourceCopyStream);
+  } else {
+    waitForSpecialWriteEvent(targetStream);
   }
   if (!pool.copyDeviceToDeviceAsync(
           newBuffer, oldBuffer, bytes, targetStream)) {
@@ -1201,21 +1249,23 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
         other._specialBuffer, other._specialDeviceId,
         "DataBuffer::copyBufferFrom: invalid source Vulkan allocation identity");
 
-    auto* sourceStream =
-        sd::graph::VulkanExecutionStream::currentOrDefault(srcDevice);
+    // A device with no direct path to the source's memory reads it through
+    // host memory on defaultCopy(srcDevice). Order that stream after the last
+    // recorded write on srcDevice (mirroring DataBuffer::migrate()).
+    sd::graph::VulkanAllocRecord sourceRecord;
+    const bool direct =
+        srcDevice == dstDevice ||
+        (pool.queryRecord(other._specialBuffer, sourceRecord) &&
+         sd::graph::VulkanExecutionStream::canReadDirectly(sourceRecord, dstDevice));
+    auto* sourceStream = direct
+        ? sd::graph::VulkanExecutionStream::currentOrDefault(srcDevice)
+        : sd::graph::VulkanExecutionStream::defaultCopy(srcDevice);
     if (sourceStream == nullptr || sourceStream->deviceId() != srcDevice) {
       THROW_EXCEPTION(
           "DataBuffer::copyBufferFrom: source Vulkan stream is unavailable");
     }
     other.waitForSpecialWriteEvent(sourceStream);
 
-    // A device with no direct path to the source's memory reads it through
-    // host memory.
-    sd::graph::VulkanAllocRecord sourceRecord;
-    const bool direct =
-        srcDevice == dstDevice ||
-        (pool.queryRecord(other._specialBuffer, sourceRecord) &&
-         sd::graph::VulkanExecutionStream::canReadDirectly(sourceRecord, dstDevice));
     const bool copied =
         direct ? pool.copyDeviceToDeviceAsync(
                      _specialBuffer, other._specialBuffer, copyBytes,

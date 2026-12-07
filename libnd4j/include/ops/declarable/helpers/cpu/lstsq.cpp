@@ -36,22 +36,33 @@ namespace ops {
 namespace helpers {
 
 template <typename T>
-static void fillRegularizer(NDArray* ioMatrix, double const value) {
-  auto rows = ioMatrix->sizeAt(-2);
+static void addRegularizerInPlace_(NDArray* ioMatrix, double const value) {
+  const sd::LongType rows = ioMatrix->sizeAt(-2);
+  const int rank = ioMatrix->rankOf();
+  const T regVal = static_cast<T>(value);
+  T* base = ioMatrix->bufferAsT<T>();
+  const sd::LongType* strides = ioMatrix->stridesOf();
+  const sd::LongType diagStride = strides[rank - 2] + strides[rank - 1];
 
-  // For unbatched (2D) inputs, allTensorsAlongDimension({-2,-1}) produces rank-0 TADs.
-  // Process the single matrix directly.
-  if (ioMatrix->rankOf() == 2) {
-    for (auto r = 0; r < rows; r++) {
-      ioMatrix->r<T>(r, r) = (T)value;
+  if (rank == 2) {
+    for (sd::LongType r = 0; r < rows; ++r) {
+      base[r * diagStride] += regVal;
     }
     return;
   }
 
-  auto lastDims = ioMatrix->allTensorsAlongDimension({-2, -1});
-  for (auto x = 0; x < lastDims.size(); x++) {
-    for (auto r = 0; r < rows; r++) {
-      lastDims[x]->r<T>(r, r) = (T)value;
+  const int batchRank = rank - 2;
+  const sd::LongType* shape = ioMatrix->shapeOf();
+  sd::LongType numBatches = 1;
+  for (int d = 0; d < batchRank; ++d) numBatches *= shape[d];
+  sd::LongType coords[SD_MAX_RANK];
+  for (sd::LongType b = 0; b < numBatches; ++b) {
+    INDEX2COORDS(b, batchRank, shape, coords);
+    sd::LongType off = 0;
+    for (int d = 0; d < batchRank; ++d) off += coords[d] * strides[d];
+    T* mat = base + off;
+    for (sd::LongType r = 0; r < rows; ++r) {
+      mat[r * diagStride] += regVal;
     }
   }
 }
@@ -71,13 +82,9 @@ sd::Status leastSquaresSolveFunctor_(sd::LaunchContext* context, NDArray* leftIn
     auto rightOutput = output->ulike();
 
     MmulHelper::matmul(leftInput, rightInput, rightOutput, true, false, 1.0, 0.0, rightOutput);  // Computing B' = A^T * b
-    // 3. Apply l2 regularization if needed: A' = A2 + l2Regularizer * I
+    // 3. Apply l2 regularization directly to the diagonal in place (zero extra matrix allocation).
     if (l2Regularizer != 0.0) {
-      auto regularizer = leftOutput.ulike();
-      regularizer->nullify();
-      fillRegularizer<T>(regularizer, l2Regularizer);
-      leftOutput += *regularizer;
-      delete regularizer;
+      addRegularizerInPlace_<T>(&leftOutput, l2Regularizer);
     }
     // 4. Cholesky decomposition -- output matrix is square and lower triangular
     //            auto leftOutputT = leftOutput.ulike();
@@ -92,7 +99,6 @@ sd::Status leastSquaresSolveFunctor_(sd::LaunchContext* context, NDArray* leftIn
 
     // 5. Solve two triangular systems:
     auto rightB = rightOutput->ulike();
-    rightB->nullify();
     helpers::triangularSolveFunctor(context, &leftOutput, rightOutput, true, false, rightB);
     helpers::adjointMatrix(context, &leftOutput, true, &leftOutput);
     helpers::triangularSolveFunctor(context, &leftOutput, rightB, false, false, output);

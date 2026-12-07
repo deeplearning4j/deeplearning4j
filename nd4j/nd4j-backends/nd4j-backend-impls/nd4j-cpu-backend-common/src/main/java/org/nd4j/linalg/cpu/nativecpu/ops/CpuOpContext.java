@@ -27,6 +27,8 @@ import org.bytedeco.javacpp.*;
 import org.nd4j.common.primitives.Pair;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.HybridDataBuffer;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.memory.Deallocatable;
 import org.nd4j.linalg.api.memory.Deallocator;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -38,30 +40,190 @@ import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.*;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class CpuOpContext extends BaseOpContext implements OpContext, Deallocatable {
-    // The native context carries its owner so arrays read back from it can be resolved.
-    private final NativeBufferOwner backendOwner = OpaqueDataBuffer.primaryOwner();
-    private final NativeOps nativeOps = backendOwner.nativeOps();
-    private volatile OpaqueContext context = OpaqueContext.create(backendOwner, 1);
+    // The native context carries its owner so arrays read back from it can be resolved
+    // and secondary CPU execution never passes foreign GPU-backend pointers into libnd4jcpu.
+    private final NativeBufferOwner backendOwner;
+    private final NativeOps nativeOps;
+    private volatile OpaqueContext context;
     private final transient long id = Nd4j.getDeallocatorService().nextValue();
     public final static long BASE_CPU_OP_CONTEXT_OFFSET = RandomUtils.nextLong();
 
     // Keep strong references to INDArrays to prevent GC while this OpContext is alive.
-    private final java.util.Map<Integer, INDArray> singleInputArrayRefs = new java.util.HashMap<>();
-    private final java.util.Map<Integer, INDArray> singleOutputArrayRefs = new java.util.HashMap<>();
+    private final Map<Integer, INDArray> singleInputArrayRefs = new HashMap<>();
+    private final Map<Integer, INDArray> singleOutputArrayRefs = new HashMap<>();
 
-    private final java.util.Map<Integer, OpaqueNDArray> inputOpaqueArrayRefs = new java.util.HashMap<>();
-    private final java.util.Map<Integer, OpaqueNDArray> outputOpaqueArrayRefs = new java.util.HashMap<>();
+    private final Map<Integer, OpaqueNDArray> inputOpaqueArrayRefs = new HashMap<>();
+    private final Map<Integer, OpaqueNDArray> outputOpaqueArrayRefs = new HashMap<>();
 
-    private transient  long deallocationId;
+    // Temporary CPU-owned externalized wrappers when primary-backend (CUDA/Vulkan) arrays
+    // are bridged into this secondary CPU context via host memory.
+    private final List<OpaqueNDArray> bridgedOpaqueArrays = new ArrayList<>();
+    private final List<OpaqueDataBuffer> bridgedOpaqueBuffers = new ArrayList<>();
+    private final List<INDArray> bridgedOutputArrays = new ArrayList<>();
+
+    private transient long deallocationId;
 
 
     public CpuOpContext() {
-        this.deallocationId = Nd4j.getDeallocatorService().pickObject(this);
+        this(OpaqueDataBuffer.primaryOwner());
+    }
 
+    public CpuOpContext(@NonNull NativeBufferOwner owner) {
+        this.backendOwner = owner;
+        this.nativeOps = owner.nativeOps();
+        this.context = OpaqueContext.create(owner, 1);
+        this.deallocationId = Nd4j.getDeallocatorService().pickObject(this);
+    }
+
+    public NativeBufferOwner backendOwner() {
+        return backendOwner;
+    }
+
+    private boolean isForeignBackend(INDArray array) {
+        if (array == null) {
+            return false;
+        }
+        DataBuffer shapeBuf = array.shapeInfoDataBuffer();
+        if (shapeBuf != null) {
+            OpaqueDataBuffer shapeOpaque = shapeBuf.opaqueBuffer();
+            if (shapeOpaque != null && !shapeOpaque.isNull()
+                    && shapeOpaque.backendOwner().nativeOps() != this.nativeOps) {
+                return true;
+            }
+        }
+        if (!array.isEmpty()) {
+            DataBuffer dataBuf = array.data();
+            if (dataBuf != null) {
+                OpaqueDataBuffer dataOpaque = dataBuf.opaqueBuffer();
+                if (dataOpaque != null && !dataOpaque.isNull()
+                        && dataOpaque.backendOwner().nativeOps() != this.nativeOps) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private OpaqueNDArray wrapForBackend(INDArray array, boolean isOutput) {
+        if (!isForeignBackend(array)) {
+            return OpaqueNDArray.fromINDArray(array);
+        }
+
+        DataBuffer shapeInfo = array.shapeInfoDataBuffer();
+        if (shapeInfo == null || shapeInfo.wasClosed()) {
+            throw new IllegalStateException("Cannot bridge array without live shape information to CPU");
+        }
+        OpaqueDataBuffer foreignShape = shapeInfo.opaqueBuffer();
+        Pointer hostShapePtr = foreignShape.primaryBuffer();
+        if (hostShapePtr == null || hostShapePtr.isNull()) {
+            foreignShape.syncToPrimary();
+            hostShapePtr = foreignShape.primaryBuffer();
+        }
+        if (hostShapePtr == null || hostShapePtr.isNull()) {
+            throw new IllegalStateException("Cannot bridge array with null host shapeInfo pointer to CPU");
+        }
+
+        OpaqueDataBuffer cpuShapeBuf = OpaqueDataBuffer.externalizedDataBuffer(
+                shapeInfo.length(), DataType.INT64, hostShapePtr, null, false, backendOwner);
+        bridgedOpaqueBuffers.add(cpuShapeBuf);
+
+        OpaqueDataBuffer cpuDataBuf = null;
+        if (!array.isEmpty()) {
+            DataBuffer dataBuf = array.data();
+            if (dataBuf == null || dataBuf.wasClosed()) {
+                throw new IllegalStateException("Cannot bridge non-empty array without live DataBuffer to CPU");
+            }
+            OpaqueDataBuffer foreignData = dataBuf.opaqueBuffer();
+            boolean needsHostSync = !isOutput || isAlreadyBoundAsInput(array);
+            if (needsHostSync) {
+                if (dataBuf.isHybrid()) {
+                    dataBuf.asHybrid().ensureAvailableOn(DeviceDescriptor.cpu());
+                } else {
+                    foreignData.syncToPrimary();
+                }
+            }
+            Pointer hostDataPtr = foreignData.primaryBuffer();
+            if (hostDataPtr == null || hostDataPtr.isNull()) {
+                foreignData.backendOwner().nativeOps().dbAllocatePrimaryBuffer(foreignData);
+                if (needsHostSync) {
+                    foreignData.syncToPrimary();
+                }
+                hostDataPtr = foreignData.primaryBuffer();
+            }
+            if (hostDataPtr == null || hostDataPtr.isNull()) {
+                throw new IllegalStateException("Cannot bridge array with null host data pointer to CPU");
+            }
+            cpuDataBuf = OpaqueDataBuffer.externalizedDataBuffer(
+                    dataBuf.length(), dataBuf.dataType(), hostDataPtr, null, false, backendOwner);
+            bridgedOpaqueBuffers.add(cpuDataBuf);
+        }
+
+        OpaqueNDArray cpuArray = OpaqueNDArray.create(
+                backendOwner, cpuShapeBuf, cpuDataBuf, cpuDataBuf, array.offset());
+        bridgedOpaqueArrays.add(cpuArray);
+        if (isOutput) {
+            bridgedOutputArrays.add(array);
+        }
+        return cpuArray;
+    }
+
+    private boolean isAlreadyBoundAsInput(INDArray array) {
+        for (INDArray in : singleInputArrayRefs.values()) {
+            if (in == array || (in != null && in.data() != null && in.data() == array.data())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void closeBridgedResources() {
+        for (OpaqueNDArray arr : bridgedOpaqueArrays) {
+            if (arr != null && !arr.isNull()) {
+                arr.close();
+            }
+        }
+        bridgedOpaqueArrays.clear();
+        for (OpaqueDataBuffer buf : bridgedOpaqueBuffers) {
+            if (buf != null && !buf.isNull()) {
+                buf.closeBuffer();
+            }
+        }
+        bridgedOpaqueBuffers.clear();
+        bridgedOutputArrays.clear();
+    }
+
+    @Override
+    public void syncBridgedOutputsAfterExec() {
+        if (bridgedOutputArrays.isEmpty()) {
+            return;
+        }
+        for (INDArray out : bridgedOutputArrays) {
+            if (out == null || out.wasClosed() || out.isEmpty()) {
+                continue;
+            }
+            DataBuffer dataBuf = out.data();
+            if (dataBuf == null || dataBuf.wasClosed()) {
+                continue;
+            }
+            OpaqueDataBuffer primaryOpaque = dataBuf.opaqueBuffer();
+            if (primaryOpaque != null && !primaryOpaque.isNull()) {
+                primaryOpaque.backendOwner().nativeOps().dbTickHostWrite(primaryOpaque);
+            }
+            if (dataBuf.isHybrid()) {
+                HybridDataBuffer hybrid = dataBuf.asHybrid();
+                hybrid.markValidOn(DeviceDescriptor.cpu());
+                if (hybrid.getPinnedDevice() == null) {
+                    hybrid.setOwnerDevice(DeviceDescriptor.cpu());
+                }
+            }
+        }
     }
 
     @Override
@@ -77,12 +239,13 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
             }
 
             purge();
-            // Clear array references - OpaqueNDArrays are managed by DeallocatorService
-            // and will be cleaned up when they become unreachable after we clear these refs
+            // Clear array references and close any temporary cross-backend bridge wrappers
+            // AFTER purging the native context so libnd4jcpu never sees dangling wrappers.
             singleInputArrayRefs.clear();
             singleOutputArrayRefs.clear();
             inputOpaqueArrayRefs.clear();
             outputOpaqueArrayRefs.clear();
+            closeBridgedResources();
             Nd4j.getDeallocatorService().getReferenceMap().remove(this.deallocationId);
 
             if (context != null) {
@@ -285,7 +448,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
             // Always store the array reference, not null - prevents use-after-free under memory pressure
             fastpath_in.put(i, array);
             singleInputArrayRefs.put(i, array);
-            OpaqueNDArray opaqueArray = OpaqueNDArray.fromINDArray(array);
+            OpaqueNDArray opaqueArray = wrapForBackend(array, false);
             inputOpaqueArrayRefs.put(i, opaqueArray);
             nativeOps.setGraphContextInputArray(context, i, opaqueArray);
         }
@@ -297,7 +460,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
             INDArray array = arrays.get(i);
             fastpath_out.put(i, array);
             singleOutputArrayRefs.put(i, array);
-            OpaqueNDArray opaqueArray = OpaqueNDArray.fromINDArray(array);
+            OpaqueNDArray opaqueArray = wrapForBackend(array, true);
             outputOpaqueArrayRefs.put(i, opaqueArray);
             nativeOps.setGraphContextOutputArray(context, i, opaqueArray);
         }
@@ -318,7 +481,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
     @Override
     public void setInputArray(int index, @NonNull INDArray array) {
         singleInputArrayRefs.put(index, array);
-        OpaqueNDArray opaqueArray = OpaqueNDArray.fromINDArray(array);
+        OpaqueNDArray opaqueArray = wrapForBackend(array, false);
         inputOpaqueArrayRefs.put(index, opaqueArray);
         nativeOps.setGraphContextInputArray(context, index, opaqueArray);
         super.setInputArray(index, array);
@@ -327,7 +490,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
     @Override
     public void setOutputArray(int index, @NonNull INDArray array) {
         singleOutputArrayRefs.put(index, array);
-        OpaqueNDArray opaqueArray = OpaqueNDArray.fromINDArray(array);
+        OpaqueNDArray opaqueArray = wrapForBackend(array, true);
         outputOpaqueArrayRefs.put(index, opaqueArray);
         nativeOps.setGraphContextOutputArray(context, index, opaqueArray);
         super.setOutputArray(index, array);
@@ -371,6 +534,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
         if (context != null && !context.isNull()) {
             nativeOps.ctxPurge(context);
         }
+        closeBridgedResources();
     }
 
     @Override
@@ -386,6 +550,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
         if (context != null && !context.isNull()) {
             nativeOps.ctxPurgeNoSync(context);
         }
+        closeBridgedResources();
     }
 
     @Override

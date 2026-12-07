@@ -52,6 +52,12 @@
 #include <immintrin.h>
 #endif
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 // Runtime-dispatched AVX2+F16C helpers for FP16 and mixed FP16/FP32 GEMM/GEMV.
@@ -327,6 +333,278 @@ static __attribute__((target("avx2,f16c"))) void mixedGemvF16DepthMajorAvx2_(
   }
 }
 
+// ─── AVX2 BFLOAT16 GEMM/GEMV helpers (0-ULP bit-exact RNE + canonical NaN 0x7FC0) ───
+static inline __attribute__((always_inline, target("avx2"))) __m256 mmulLoadBf16x8Avx2_(const uint16_t* p) {
+  return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
+}
+
+static inline __attribute__((always_inline, target("avx2"))) float mmulLoadBf16Scalar_(uint16_t bits) {
+  uint32_t u = static_cast<uint32_t>(bits) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(float));
+  return f;
+}
+
+static inline __attribute__((always_inline, target("avx2"))) uint16_t mmulStoreBf16Scalar_(float v) {
+  if (v != v) return static_cast<uint16_t>(0x7FC0u);
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(uint32_t));
+  const uint32_t lsb = (u >> 16) & 1u;
+  return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+static inline __attribute__((always_inline, target("avx2"))) __m128i mmulStoreBf16x8Avx2_(__m256 vf) {
+  const __m256i vOne = _mm256_set1_epi32(1);
+  const __m256i vBias = _mm256_set1_epi32(0x7fff);
+  const __m256i vCanonNan = _mm256_set1_epi32(0x7FC0);
+  const __m256i isNan = _mm256_castps_si256(_mm256_cmp_ps(vf, vf, _CMP_UNORD_Q));
+  const __m256i u = _mm256_castps_si256(vf);
+  const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), vOne);
+  const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, _mm256_add_epi32(vBias, lsb)), 16);
+  const __m256i res32 = _mm256_blendv_epi8(rounded, vCanonNan, isNan);
+  return _mm_packus_epi32(_mm256_castsi256_si128(res32), _mm256_extracti128_si256(res32, 1));
+}
+
+static inline __attribute__((always_inline, target("avx2"))) void usualGemmBf16StoreOne_(
+    uint16_t* C, sd::LongType m, sd::LongType M, sd::LongType N, sd::LongType n,
+    bool cRowMajor, float sum, float alphaZ, float betaZ, bool betaPresent) {
+  uint16_t& dst = cRowMajor ? C[m * N + n] : C[m + n * M];
+  float v = alphaZ * sum;
+  if (betaPresent) {
+    v += betaZ * mmulLoadBf16Scalar_(dst);
+  }
+  dst = mmulStoreBf16Scalar_(v);
+}
+
+static __attribute__((target("avx2"))) void usualGemmBf16ConvertRow_(
+    const uint16_t* src, float* dst, sd::LongType K) {
+  sd::LongType k = 0;
+  for (; k + 8 <= K; k += 8) {
+    _mm256_storeu_ps(dst + k, mmulLoadBf16x8Avx2_(src + k));
+  }
+  for (; k < K; ++k) {
+    dst[k] = mmulLoadBf16Scalar_(src[k]);
+  }
+}
+
+static __attribute__((target("avx2"))) void usualGemmBf16RowMajorTile_(
+    const uint16_t* aRow, const uint16_t* B, uint16_t* C,
+    sd::LongType m, sd::LongType M, sd::LongType K, sd::LongType N,
+    sd::LongType n0, sd::LongType n1, bool cRowMajor,
+    float alphaZ, float betaZ, bool betaPresent) {
+  const sd::LongType cnt = n1 - n0;
+  alignas(32) float accum[MMUL_F16_TILE_N];
+  std::memset(accum, 0, static_cast<size_t>(cnt) * sizeof(float));
+
+  for (sd::LongType k = 0; k < K; ++k) {
+    const float aVal = mmulLoadBf16Scalar_(aRow[k]);
+    const __m256 vA = _mm256_set1_ps(aVal);
+    const uint16_t* bPtr = B + k * N + n0;
+    sd::LongType j = 0;
+    for (; j + 16 <= cnt; j += 16) {
+      const __m256 b0 = mmulLoadBf16x8Avx2_(bPtr + j);
+      const __m256 b1 = mmulLoadBf16x8Avx2_(bPtr + j + 8);
+      __m256 p0 = _mm256_mul_ps(vA, b0);
+      __m256 p1 = _mm256_mul_ps(vA, b1);
+      asm("" : "+x"(p0), "+x"(p1));
+      __m256 a0 = _mm256_add_ps(_mm256_load_ps(accum + j), p0);
+      __m256 a1 = _mm256_add_ps(_mm256_load_ps(accum + j + 8), p1);
+      asm("" : "+x"(a0), "+x"(a1));
+      _mm256_store_ps(accum + j, a0);
+      _mm256_store_ps(accum + j + 8, a1);
+    }
+    for (; j + 8 <= cnt; j += 8) {
+      const __m256 b0 = mmulLoadBf16x8Avx2_(bPtr + j);
+      __m256 p0 = _mm256_mul_ps(vA, b0);
+      asm("" : "+x"(p0));
+      __m256 a0 = _mm256_add_ps(_mm256_load_ps(accum + j), p0);
+      asm("" : "+x"(a0));
+      _mm256_store_ps(accum + j, a0);
+    }
+    for (; j < cnt; ++j) {
+      float prod = aVal * mmulLoadBf16Scalar_(bPtr[j]);
+      asm("" : "+x"(prod));
+      float next = accum[j] + prod;
+      asm("" : "+x"(next));
+      accum[j] = next;
+    }
+  }
+
+  const __m256 vAlpha = _mm256_set1_ps(alphaZ);
+  const __m256 vBeta = _mm256_set1_ps(betaZ);
+  if (cRowMajor) {
+    uint16_t* cPtr = C + m * N + n0;
+    sd::LongType j = 0;
+    for (; j + 8 <= cnt; j += 8) {
+      __m256 v = _mm256_mul_ps(vAlpha, _mm256_load_ps(accum + j));
+      if (betaPresent) {
+        __m256 cOld = mmulLoadBf16x8Avx2_(cPtr + j);
+        v = _mm256_add_ps(v, _mm256_mul_ps(vBeta, cOld));
+      }
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(cPtr + j), mmulStoreBf16x8Avx2_(v));
+    }
+    for (; j < cnt; ++j) {
+      float v = alphaZ * accum[j];
+      if (betaPresent) v += betaZ * mmulLoadBf16Scalar_(cPtr[j]);
+      cPtr[j] = mmulStoreBf16Scalar_(v);
+    }
+  } else {
+    for (sd::LongType j = 0; j < cnt; ++j) {
+      uint16_t& dst = C[m + (n0 + j) * M];
+      float v = alphaZ * accum[j];
+      if (betaPresent) v += betaZ * mmulLoadBf16Scalar_(dst);
+      dst = mmulStoreBf16Scalar_(v);
+    }
+  }
+}
+
+static __attribute__((target("avx2"))) void usualGemmBf16ColMajorBBlock_(
+    const float* aRowF32, const uint16_t* B, uint16_t* C,
+    sd::LongType m, sd::LongType M, sd::LongType K, sd::LongType N,
+    sd::LongType n0, sd::LongType n1, bool cRowMajor,
+    float alphaZ, float betaZ, bool betaPresent) {
+  sd::LongType n = n0;
+  for (; n + 4 <= n1; n += 4) {
+    const uint16_t* b0 = B + (n + 0) * K;
+    const uint16_t* b1 = B + (n + 1) * K;
+    const uint16_t* b2 = B + (n + 2) * K;
+    const uint16_t* b3 = B + (n + 3) * K;
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 vA = _mm256_loadu_ps(aRowF32 + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(vA, mmulLoadBf16x8Avx2_(b0 + k)));
+      s1 = _mm256_add_ps(s1, _mm256_mul_ps(vA, mmulLoadBf16x8Avx2_(b1 + k)));
+      s2 = _mm256_add_ps(s2, _mm256_mul_ps(vA, mmulLoadBf16x8Avx2_(b2 + k)));
+      s3 = _mm256_add_ps(s3, _mm256_mul_ps(vA, mmulLoadBf16x8Avx2_(b3 + k)));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    float r1 = mmulHsumAvx2_(s1);
+    float r2 = mmulHsumAvx2_(s2);
+    float r3 = mmulHsumAvx2_(s3);
+    for (; k < K; ++k) {
+      const float av = aRowF32[k];
+      r0 += av * mmulLoadBf16Scalar_(b0[k]);
+      r1 += av * mmulLoadBf16Scalar_(b1[k]);
+      r2 += av * mmulLoadBf16Scalar_(b2[k]);
+      r3 += av * mmulLoadBf16Scalar_(b3[k]);
+    }
+    usualGemmBf16StoreOne_(C, m, M, N, n + 0, cRowMajor, r0, alphaZ, betaZ, betaPresent);
+    usualGemmBf16StoreOne_(C, m, M, N, n + 1, cRowMajor, r1, alphaZ, betaZ, betaPresent);
+    usualGemmBf16StoreOne_(C, m, M, N, n + 2, cRowMajor, r2, alphaZ, betaZ, betaPresent);
+    usualGemmBf16StoreOne_(C, m, M, N, n + 3, cRowMajor, r3, alphaZ, betaZ, betaPresent);
+  }
+  for (; n < n1; ++n) {
+    const uint16_t* b0 = B + n * K;
+    __m256 s0 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 vA = _mm256_loadu_ps(aRowF32 + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(vA, mmulLoadBf16x8Avx2_(b0 + k)));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    for (; k < K; ++k) {
+      r0 += aRowF32[k] * mmulLoadBf16Scalar_(b0[k]);
+    }
+    usualGemmBf16StoreOne_(C, m, M, N, n, cRowMajor, r0, alphaZ, betaZ, betaPresent);
+  }
+}
+
+static __attribute__((target("avx2"))) void mixedGemvBf16RowBlockAvx2_(
+    const uint16_t* weights, const float* xVals, float* sums,
+    sd::LongType depth, sd::LongType depthStride, sd::LongType count) {
+  std::memset(sums, 0, static_cast<size_t>(count) * sizeof(float));
+  for (sd::LongType k = 0; k < depth; ++k) {
+    const float xv = xVals[k];
+    const __m256 vX = _mm256_set1_ps(xv);
+    const uint16_t* wRow = weights + k * depthStride;
+    sd::LongType r = 0;
+    for (; r + 16 <= count; r += 16) {
+      const __m256 w0 = mmulLoadBf16x8Avx2_(wRow + r);
+      const __m256 w1 = mmulLoadBf16x8Avx2_(wRow + r + 8);
+      __m256 p0 = _mm256_mul_ps(w0, vX);
+      __m256 p1 = _mm256_mul_ps(w1, vX);
+      asm("" : "+x"(p0), "+x"(p1));
+      __m256 s0 = _mm256_add_ps(_mm256_load_ps(sums + r), p0);
+      __m256 s1 = _mm256_add_ps(_mm256_load_ps(sums + r + 8), p1);
+      asm("" : "+x"(s0), "+x"(s1));
+      _mm256_store_ps(sums + r, s0);
+      _mm256_store_ps(sums + r + 8, s1);
+    }
+    for (; r + 8 <= count; r += 8) {
+      const __m256 w0 = mmulLoadBf16x8Avx2_(wRow + r);
+      __m256 p0 = _mm256_mul_ps(w0, vX);
+      asm("" : "+x"(p0));
+      __m256 s0 = _mm256_add_ps(_mm256_load_ps(sums + r), p0);
+      asm("" : "+x"(s0));
+      _mm256_store_ps(sums + r, s0);
+    }
+    for (; r < count; ++r) {
+      float prod = mmulLoadBf16Scalar_(wRow[r]) * xv;
+      asm("" : "+x"(prod));
+      float next = sums[r] + prod;
+      asm("" : "+x"(next));
+      sums[r] = next;
+    }
+  }
+}
+
+static __attribute__((target("avx2"))) void mixedGemvBf16DepthMajorAvx2_(
+    const uint16_t* weights, const float* xVals, float* outSums,
+    sd::LongType rowStart, sd::LongType rowStop, sd::LongType depth, sd::LongType rowStride) {
+  sd::LongType row = rowStart;
+  for (; row + 4 <= rowStop; row += 4) {
+    const uint16_t* w0 = weights + (row + 0) * rowStride;
+    const uint16_t* w1 = weights + (row + 1) * rowStride;
+    const uint16_t* w2 = weights + (row + 2) * rowStride;
+    const uint16_t* w3 = weights + (row + 3) * rowStride;
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= depth; k += 8) {
+      const __m256 vX = _mm256_loadu_ps(xVals + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(mmulLoadBf16x8Avx2_(w0 + k), vX));
+      s1 = _mm256_add_ps(s1, _mm256_mul_ps(mmulLoadBf16x8Avx2_(w1 + k), vX));
+      s2 = _mm256_add_ps(s2, _mm256_mul_ps(mmulLoadBf16x8Avx2_(w2 + k), vX));
+      s3 = _mm256_add_ps(s3, _mm256_mul_ps(mmulLoadBf16x8Avx2_(w3 + k), vX));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    float r1 = mmulHsumAvx2_(s1);
+    float r2 = mmulHsumAvx2_(s2);
+    float r3 = mmulHsumAvx2_(s3);
+    for (; k < depth; ++k) {
+      const float xv = xVals[k];
+      r0 += mmulLoadBf16Scalar_(w0[k]) * xv;
+      r1 += mmulLoadBf16Scalar_(w1[k]) * xv;
+      r2 += mmulLoadBf16Scalar_(w2[k]) * xv;
+      r3 += mmulLoadBf16Scalar_(w3[k]) * xv;
+    }
+    outSums[row - rowStart + 0] = r0;
+    outSums[row - rowStart + 1] = r1;
+    outSums[row - rowStart + 2] = r2;
+    outSums[row - rowStart + 3] = r3;
+  }
+  for (; row < rowStop; ++row) {
+    const uint16_t* w0 = weights + row * rowStride;
+    __m256 s0 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= depth; k += 8) {
+      const __m256 vX = _mm256_loadu_ps(xVals + k);
+      s0 = _mm256_add_ps(s0, _mm256_mul_ps(mmulLoadBf16x8Avx2_(w0 + k), vX));
+    }
+    float r0 = mmulHsumAvx2_(s0);
+    for (; k < depth; ++k) {
+      r0 += mmulLoadBf16Scalar_(w0[k]) * xVals[k];
+    }
+    outSums[row - rowStart] = r0;
+  }
+}
+
 // ============================================================================
 // Bit-exact (0-ULP) AVX2+F16C+FMA kernels for MATMUL SERIAL_FMA (arithmetic=1).
 // Every output element executes the exact sequential k=0..K-1 IEEE-754 FMA
@@ -533,6 +811,206 @@ static __attribute__((target("avx2,f16c,fma"))) void serialGemmRowMajorYTile_(
     serialStore8_<Z>(zRow + 0 * znS, c0, alphaF, betaF, betaPresent, znS);
     return;
   }
+  if (mCount == 6 && cnt == 16) {
+    __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+    __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+    __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+    __m256 a3c0 = _mm256_setzero_ps(), a3c1 = _mm256_setzero_ps();
+    __m256 a4c0 = _mm256_setzero_ps(), a4c1 = _mm256_setzero_ps();
+    __m256 a5c0 = _mm256_setzero_ps(), a5c1 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = aF32 + 1 * K;
+    const float* a2 = aF32 + 2 * K;
+    const float* a3 = aF32 + 3 * K;
+    const float* a4 = aF32 + 4 * K;
+    const float* a5 = aF32 + 5 * K;
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const Y* yr = yBase + k * ykS + n0;
+      const __m256 y0 = serialLoad8F32_<Y>(yr + 0);
+      const __m256 y1 = serialLoad8F32_<Y>(yr + 8);
+      __m256 va = _mm256_set1_ps(a0[k]);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_set1_ps(a1[k]);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+      va = _mm256_set1_ps(a2[k]);
+      a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+      va = _mm256_set1_ps(a3[k]);
+      a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+      a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+      va = _mm256_set1_ps(a4[k]);
+      a4c0 = _mm256_fmadd_ps(va, y0, a4c0);
+      a4c1 = _mm256_fmadd_ps(va, y1, a4c1);
+      va = _mm256_set1_ps(a5[k]);
+      a5c0 = _mm256_fmadd_ps(va, y0, a5c0);
+      a5c1 = _mm256_fmadd_ps(va, y1, a5c1);
+    }
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 3 * zmS + n0 * znS + 0 * znS, a3c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 3 * zmS + n0 * znS + 8 * znS, a3c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 4 * zmS + n0 * znS + 0 * znS, a4c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 4 * zmS + n0 * znS + 8 * znS, a4c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 5 * zmS + n0 * znS + 0 * znS, a5c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 5 * zmS + n0 * znS + 8 * znS, a5c1, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 5 && cnt == 16) {
+    __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+    __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+    __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+    __m256 a3c0 = _mm256_setzero_ps(), a3c1 = _mm256_setzero_ps();
+    __m256 a4c0 = _mm256_setzero_ps(), a4c1 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = aF32 + 1 * K;
+    const float* a2 = aF32 + 2 * K;
+    const float* a3 = aF32 + 3 * K;
+    const float* a4 = aF32 + 4 * K;
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const Y* yr = yBase + k * ykS + n0;
+      const __m256 y0 = serialLoad8F32_<Y>(yr + 0);
+      const __m256 y1 = serialLoad8F32_<Y>(yr + 8);
+      __m256 va = _mm256_set1_ps(a0[k]);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_set1_ps(a1[k]);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+      va = _mm256_set1_ps(a2[k]);
+      a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+      va = _mm256_set1_ps(a3[k]);
+      a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+      a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+      va = _mm256_set1_ps(a4[k]);
+      a4c0 = _mm256_fmadd_ps(va, y0, a4c0);
+      a4c1 = _mm256_fmadd_ps(va, y1, a4c1);
+    }
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 3 * zmS + n0 * znS + 0 * znS, a3c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 3 * zmS + n0 * znS + 8 * znS, a3c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 4 * zmS + n0 * znS + 0 * znS, a4c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 4 * zmS + n0 * znS + 8 * znS, a4c1, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 4 && cnt == 16) {
+    __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+    __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+    __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+    __m256 a3c0 = _mm256_setzero_ps(), a3c1 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = aF32 + 1 * K;
+    const float* a2 = aF32 + 2 * K;
+    const float* a3 = aF32 + 3 * K;
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const Y* yr = yBase + k * ykS + n0;
+      const __m256 y0 = serialLoad8F32_<Y>(yr + 0);
+      const __m256 y1 = serialLoad8F32_<Y>(yr + 8);
+      const __m256 va0 = _mm256_set1_ps(a0[k]);
+      const __m256 va1 = _mm256_set1_ps(a1[k]);
+      const __m256 va2 = _mm256_set1_ps(a2[k]);
+      const __m256 va3 = _mm256_set1_ps(a3[k]);
+      a0c0 = _mm256_fmadd_ps(va0, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va0, y1, a0c1);
+      a1c0 = _mm256_fmadd_ps(va1, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va1, y1, a1c1);
+      a2c0 = _mm256_fmadd_ps(va2, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va2, y1, a2c1);
+      a3c0 = _mm256_fmadd_ps(va3, y0, a3c0);
+      a3c1 = _mm256_fmadd_ps(va3, y1, a3c1);
+    }
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 3 * zmS + n0 * znS + 0 * znS, a3c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 3 * zmS + n0 * znS + 8 * znS, a3c1, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 3 && cnt == 16) {
+    __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+    __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+    __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = aF32 + 1 * K;
+    const float* a2 = aF32 + 2 * K;
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const Y* yr = yBase + k * ykS + n0;
+      const __m256 y0 = serialLoad8F32_<Y>(yr + 0);
+      const __m256 y1 = serialLoad8F32_<Y>(yr + 8);
+      const __m256 va0 = _mm256_set1_ps(a0[k]);
+      const __m256 va1 = _mm256_set1_ps(a1[k]);
+      const __m256 va2 = _mm256_set1_ps(a2[k]);
+      a0c0 = _mm256_fmadd_ps(va0, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va0, y1, a0c1);
+      a1c0 = _mm256_fmadd_ps(va1, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va1, y1, a1c1);
+      a2c0 = _mm256_fmadd_ps(va2, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va2, y1, a2c1);
+    }
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 2 * zmS + n0 * znS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+    return;
+  }
+  if (mCount == 2 && cnt == 16) {
+    __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+    __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+    const float* a0 = aF32;
+    const float* a1 = aF32 + 1 * K;
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+    for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+      }
+      const Y* yr = yBase + k * ykS + n0;
+      const __m256 y0 = serialLoad8F32_<Y>(yr + 0);
+      const __m256 y1 = serialLoad8F32_<Y>(yr + 8);
+      const __m256 va0 = _mm256_set1_ps(a0[k]);
+      const __m256 va1 = _mm256_set1_ps(a1[k]);
+      a0c0 = _mm256_fmadd_ps(va0, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va0, y1, a0c1);
+      a1c0 = _mm256_fmadd_ps(va1, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va1, y1, a1c1);
+    }
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 0 * zmS + n0 * znS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+    serialStore8_<Z>(zBase + 1 * zmS + n0 * znS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+    return;
+  }
   if (mCount == 2 && cnt == 32) {
     __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
     __m256 a0c2 = _mm256_setzero_ps(), a0c3 = _mm256_setzero_ps();
@@ -540,7 +1018,15 @@ static __attribute__((target("avx2,f16c,fma"))) void serialGemmRowMajorYTile_(
     __m256 a1c2 = _mm256_setzero_ps(), a1c3 = _mm256_setzero_ps();
     const float* a0 = aF32;
     const float* a1 = aF32 + K;
+    const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
     for (sd::LongType k = 0; k < K; ++k) {
+      if (doPrefetch && k + 8 < K) {
+        const char* pf = reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0);
+        _mm_prefetch(pf, _MM_HINT_T0);
+        if (sizeof(Y) == 4) {
+          _mm_prefetch(pf + 64, _MM_HINT_T0);
+        }
+      }
       const __m256 va0 = _mm256_set1_ps(a0[k]);
       const __m256 va1 = _mm256_set1_ps(a1[k]);
       const Y* yr = yBase + k * ykS + n0;
@@ -596,6 +1082,527 @@ static __attribute__((target("avx2,f16c,fma"))) void serialGemmRowMajorYTile_(
     for (; j < cnt; ++j) {
       serialStore1_<Z>(zRow + j * znS, accum[j], alphaF, betaF, betaPresent);
     }
+  }
+}
+
+// 1-pass L2-resident FP32 packing for row-major Y [K, 16]: converts Y once and eliminates
+// M/6-fold redundant F16C/BF16 conversions and huge-stride L1 DTLB misses during prefill.
+// Exact 0-ULP bit-identity: produces identical float32 bit patterns for ascending-K FMA.
+template <typename Y>
+static __attribute__((target("avx2,f16c,fma"))) void serialPackRowMajorY16_(
+    const Y* yBase, sd::LongType K, sd::LongType n0, sd::LongType ykS, float* dst16) {
+  const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+  for (sd::LongType k = 0; k < K; ++k) {
+    if (doPrefetch && k + 8 < K) {
+      _mm_prefetch(reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0), _MM_HINT_T0);
+    }
+    const Y* yr = yBase + k * ykS + n0;
+    _mm256_storeu_ps(dst16 + k * 16 + 0, serialLoad8F32_<Y>(yr + 0));
+    _mm256_storeu_ps(dst16 + k * 16 + 8, serialLoad8F32_<Y>(yr + 8));
+  }
+}
+
+// 1-pass L2-resident FP32 packing for row-major Y [K, 32] split into two contiguous [K, 16]
+// strips: reads one full 64B cache line per k row for F16/BF16 weights (zero cache-line waste,
+// single TLB walk across all M rows).
+template <typename Y>
+static __attribute__((target("avx2,f16c,fma"))) void serialPackRowMajorY32To2x16_(
+    const Y* yBase, sd::LongType K, sd::LongType n0, sd::LongType ykS, float* dstA16, float* dstB16) {
+  const bool doPrefetch = (K >= 16) && (ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048);
+  for (sd::LongType k = 0; k < K; ++k) {
+    if (doPrefetch && k + 8 < K) {
+      const char* pf = reinterpret_cast<const char*>(yBase + (k + 8) * ykS + n0);
+      _mm_prefetch(pf, _MM_HINT_T0);
+      if (sizeof(Y) == 4) {
+        _mm_prefetch(pf + 64, _MM_HINT_T0);
+      }
+    }
+    const Y* yr = yBase + k * ykS + n0;
+    _mm256_storeu_ps(dstA16 + k * 16 + 0, serialLoad8F32_<Y>(yr + 0));
+    _mm256_storeu_ps(dstA16 + k * 16 + 8, serialLoad8F32_<Y>(yr + 8));
+    _mm256_storeu_ps(dstB16 + k * 16 + 0, serialLoad8F32_<Y>(yr + 16));
+    _mm256_storeu_ps(dstB16 + k * 16 + 8, serialLoad8F32_<Y>(yr + 24));
+  }
+}
+
+// 1-pass L2-resident FP32 transpose-pack for col-major Y [N, K] (16 columns [n0, n0+16))
+// into contiguous row-major [K, 16]: executes the 8x8 AVX2 transpose and F16C/BF16 decode
+// ONCE instead of M/4 times, then feeds the 12-accumulator 6x16 serial FMA microkernel.
+template <typename Y>
+static __attribute__((target("avx2,f16c,fma"))) void serialPackColMajorY16_(
+    const Y* yBase, sd::LongType K, sd::LongType n0, sd::LongType ynS, float* dst16) {
+  for (int half = 0; half < 2; ++half) {
+    const sd::LongType nb = n0 + half * 8;
+    const Y* yp0 = yBase + (nb + 0) * ynS;
+    const Y* yp1 = yBase + (nb + 1) * ynS;
+    const Y* yp2 = yBase + (nb + 2) * ynS;
+    const Y* yp3 = yBase + (nb + 3) * ynS;
+    const Y* yp4 = yBase + (nb + 4) * ynS;
+    const Y* yp5 = yBase + (nb + 5) * ynS;
+    const Y* yp6 = yBase + (nb + 6) * ynS;
+    const Y* yp7 = yBase + (nb + 7) * ynS;
+    float* outHalf = dst16 + half * 8;
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 r0 = serialLoad8F32_<Y>(yp0 + k);
+      const __m256 r1 = serialLoad8F32_<Y>(yp1 + k);
+      const __m256 r2 = serialLoad8F32_<Y>(yp2 + k);
+      const __m256 r3 = serialLoad8F32_<Y>(yp3 + k);
+      const __m256 r4 = serialLoad8F32_<Y>(yp4 + k);
+      const __m256 r5 = serialLoad8F32_<Y>(yp5 + k);
+      const __m256 r6 = serialLoad8F32_<Y>(yp6 + k);
+      const __m256 r7 = serialLoad8F32_<Y>(yp7 + k);
+
+      const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+      const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+      _mm256_storeu_ps(outHalf + (k + 0) * 16, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(outHalf + (k + 1) * 16, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(outHalf + (k + 2) * 16, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(outHalf + (k + 3) * 16, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(outHalf + (k + 4) * 16, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(outHalf + (k + 5) * 16, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(outHalf + (k + 6) * 16, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(outHalf + (k + 7) * 16, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (; k < K; ++k) {
+      float* dstRow = outHalf + k * 16;
+      dstRow[0] = serialLoad1F32_<Y>(yp0 + k);
+      dstRow[1] = serialLoad1F32_<Y>(yp1 + k);
+      dstRow[2] = serialLoad1F32_<Y>(yp2 + k);
+      dstRow[3] = serialLoad1F32_<Y>(yp3 + k);
+      dstRow[4] = serialLoad1F32_<Y>(yp4 + k);
+      dstRow[5] = serialLoad1F32_<Y>(yp5 + k);
+      dstRow[6] = serialLoad1F32_<Y>(yp6 + k);
+      dstRow[7] = serialLoad1F32_<Y>(yp7 + k);
+    }
+  }
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedY16_(
+    const float* aBatch, sd::LongType M, const float* yPack16, Z* zBatch,
+    sd::LongType K, sd::LongType nCol, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  Z* zCol = zBatch + nCol * znS;
+  sd::LongType m0 = 0;
+  while (m0 + 6 <= M) {
+    serialGemmRowMajorYTile_<float, Z>(aBatch + m0 * K, 6, yPack16, zCol + m0 * zmS,
+                                       K, 0, 16, 16, zmS, znS, alphaF, betaF, betaPresent);
+    m0 += 6;
+  }
+  if (m0 + 5 <= M) {
+    serialGemmRowMajorYTile_<float, Z>(aBatch + m0 * K, 5, yPack16, zCol + m0 * zmS,
+                                       K, 0, 16, 16, zmS, znS, alphaF, betaF, betaPresent);
+    m0 += 5;
+  }
+  if (m0 + 4 <= M) {
+    serialGemmRowMajorYTile_<float, Z>(aBatch + m0 * K, 4, yPack16, zCol + m0 * zmS,
+                                       K, 0, 16, 16, zmS, znS, alphaF, betaF, betaPresent);
+    m0 += 4;
+  }
+  if (m0 + 3 <= M) {
+    serialGemmRowMajorYTile_<float, Z>(aBatch + m0 * K, 3, yPack16, zCol + m0 * zmS,
+                                       K, 0, 16, 16, zmS, znS, alphaF, betaF, betaPresent);
+    m0 += 3;
+  }
+  if (m0 + 2 <= M) {
+    serialGemmRowMajorYTile_<float, Z>(aBatch + m0 * K, 2, yPack16, zCol + m0 * zmS,
+                                       K, 0, 16, 16, zmS, znS, alphaF, betaF, betaPresent);
+    m0 += 2;
+  }
+  if (m0 < M) {
+    serialGemmRowMajorYTile_<float, Z>(aBatch + m0 * K, 1, yPack16, zCol + m0 * zmS,
+                                       K, 0, 16, 16, zmS, znS, alphaF, betaF, betaPresent);
+  }
+}
+
+// Pack A [M, K] into contiguous mStep-interleaved panels [K, mStep] (mStep = 6 for full panels,
+// mRem = M % 6 for the final panel). Same total footprint (M * K floats), but eliminates 6-way
+// 4 KiB/8 KiB/16 KiB L1d set-aliasing on K = 1024/2048/4096 and collapses 6 A streams into 1
+// sequential stream across all N/16 column panels while preserving 0-ULP bit-exact FMA order.
+template <typename X>
+static __attribute__((target("avx2,f16c,fma"))) void serialPackAPanelRange_(
+    const X* xSlice, float* dstBatch, sd::LongType M, sd::LongType K,
+    sd::LongType xmS, sd::LongType xkS) {
+  sd::LongType m0 = 0;
+  while (m0 < M) {
+    const sd::LongType mStep = (m0 + 6 <= M) ? 6 : (M - m0);
+    float* ap = dstBatch + m0 * K;
+    const X* rows[6];
+    for (sd::LongType r = 0; r < mStep; ++r) rows[r] = xSlice + (m0 + r) * xmS;
+    sd::LongType k = 0;
+    if (xkS == 1) {
+      alignas(32) float tmp[6][8];
+      for (; k + 8 <= K; k += 8) {
+        for (sd::LongType r = 0; r < mStep; ++r) {
+          _mm256_store_ps(tmp[r], serialLoad8F32_<X>(rows[r] + k));
+        }
+        for (sd::LongType j = 0; j < 8; ++j) {
+          float* dstK = ap + (k + j) * mStep;
+          for (sd::LongType r = 0; r < mStep; ++r) dstK[r] = tmp[r][j];
+        }
+      }
+    }
+    for (; k < K; ++k) {
+      float* dstK = ap + k * mStep;
+      for (sd::LongType r = 0; r < mStep; ++r) {
+        dstK[r] = serialLoad1F32_<X>(rows[r] + k * xkS);
+      }
+    }
+    m0 += mStep;
+  }
+}
+
+// 4x k-unrolled 0-ULP bit-exact microkernels for contiguous packed A [K, mStep] x packed Y [K, 16].
+// Preserves exact ascending k = 0..K-1 IEEE-754 FMA recurrence; reads 2 contiguous streams only.
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB_6x16_(
+    const float* __restrict ap, const float* __restrict yp, Z* __restrict zCol,
+    sd::LongType K, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+  __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+  __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+  __m256 a3c0 = _mm256_setzero_ps(), a3c1 = _mm256_setzero_ps();
+  __m256 a4c0 = _mm256_setzero_ps(), a4c1 = _mm256_setzero_ps();
+  __m256 a5c0 = _mm256_setzero_ps(), a5c1 = _mm256_setzero_ps();
+  sd::LongType k = 0;
+  for (; k + 4 <= K; k += 4, ap += 24, yp += 64) {
+    for (int u = 0; u < 4; ++u) {
+      const float* au = ap + u * 6;
+      const float* yu = yp + u * 16;
+      const __m256 y0 = _mm256_loadu_ps(yu + 0);
+      const __m256 y1 = _mm256_loadu_ps(yu + 8);
+      __m256 va = _mm256_broadcast_ss(au + 0);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_broadcast_ss(au + 1);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+      va = _mm256_broadcast_ss(au + 2);
+      a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+      va = _mm256_broadcast_ss(au + 3);
+      a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+      a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+      va = _mm256_broadcast_ss(au + 4);
+      a4c0 = _mm256_fmadd_ps(va, y0, a4c0);
+      a4c1 = _mm256_fmadd_ps(va, y1, a4c1);
+      va = _mm256_broadcast_ss(au + 5);
+      a5c0 = _mm256_fmadd_ps(va, y0, a5c0);
+      a5c1 = _mm256_fmadd_ps(va, y1, a5c1);
+    }
+  }
+  for (; k < K; ++k, ap += 6, yp += 16) {
+    const __m256 y0 = _mm256_loadu_ps(yp + 0);
+    const __m256 y1 = _mm256_loadu_ps(yp + 8);
+    __m256 va = _mm256_broadcast_ss(ap + 0);
+    a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+    a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+    va = _mm256_broadcast_ss(ap + 1);
+    a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+    a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+    va = _mm256_broadcast_ss(ap + 2);
+    a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+    a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+    va = _mm256_broadcast_ss(ap + 3);
+    a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+    a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+    va = _mm256_broadcast_ss(ap + 4);
+    a4c0 = _mm256_fmadd_ps(va, y0, a4c0);
+    a4c1 = _mm256_fmadd_ps(va, y1, a4c1);
+    va = _mm256_broadcast_ss(ap + 5);
+    a5c0 = _mm256_fmadd_ps(va, y0, a5c0);
+    a5c1 = _mm256_fmadd_ps(va, y1, a5c1);
+  }
+  serialStore8_<Z>(zCol + 0 * zmS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 0 * zmS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 3 * zmS + 0 * znS, a3c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 3 * zmS + 8 * znS, a3c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 4 * zmS + 0 * znS, a4c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 4 * zmS + 8 * znS, a4c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 5 * zmS + 0 * znS, a5c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 5 * zmS + 8 * znS, a5c1, alphaF, betaF, betaPresent, znS);
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB_5x16_(
+    const float* __restrict ap, const float* __restrict yp, Z* __restrict zCol,
+    sd::LongType K, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+  __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+  __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+  __m256 a3c0 = _mm256_setzero_ps(), a3c1 = _mm256_setzero_ps();
+  __m256 a4c0 = _mm256_setzero_ps(), a4c1 = _mm256_setzero_ps();
+  sd::LongType k = 0;
+  for (; k + 4 <= K; k += 4, ap += 20, yp += 64) {
+    for (int u = 0; u < 4; ++u) {
+      const float* au = ap + u * 5;
+      const float* yu = yp + u * 16;
+      const __m256 y0 = _mm256_loadu_ps(yu + 0);
+      const __m256 y1 = _mm256_loadu_ps(yu + 8);
+      __m256 va = _mm256_broadcast_ss(au + 0);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_broadcast_ss(au + 1);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+      va = _mm256_broadcast_ss(au + 2);
+      a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+      va = _mm256_broadcast_ss(au + 3);
+      a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+      a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+      va = _mm256_broadcast_ss(au + 4);
+      a4c0 = _mm256_fmadd_ps(va, y0, a4c0);
+      a4c1 = _mm256_fmadd_ps(va, y1, a4c1);
+    }
+  }
+  for (; k < K; ++k, ap += 5, yp += 16) {
+    const __m256 y0 = _mm256_loadu_ps(yp + 0);
+    const __m256 y1 = _mm256_loadu_ps(yp + 8);
+    __m256 va = _mm256_broadcast_ss(ap + 0);
+    a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+    a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+    va = _mm256_broadcast_ss(ap + 1);
+    a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+    a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+    va = _mm256_broadcast_ss(ap + 2);
+    a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+    a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+    va = _mm256_broadcast_ss(ap + 3);
+    a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+    a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+    va = _mm256_broadcast_ss(ap + 4);
+    a4c0 = _mm256_fmadd_ps(va, y0, a4c0);
+    a4c1 = _mm256_fmadd_ps(va, y1, a4c1);
+  }
+  serialStore8_<Z>(zCol + 0 * zmS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 0 * zmS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 3 * zmS + 0 * znS, a3c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 3 * zmS + 8 * znS, a3c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 4 * zmS + 0 * znS, a4c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 4 * zmS + 8 * znS, a4c1, alphaF, betaF, betaPresent, znS);
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB_4x16_(
+    const float* __restrict ap, const float* __restrict yp, Z* __restrict zCol,
+    sd::LongType K, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+  __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+  __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+  __m256 a3c0 = _mm256_setzero_ps(), a3c1 = _mm256_setzero_ps();
+  sd::LongType k = 0;
+  for (; k + 4 <= K; k += 4, ap += 16, yp += 64) {
+    for (int u = 0; u < 4; ++u) {
+      const float* au = ap + u * 4;
+      const float* yu = yp + u * 16;
+      const __m256 y0 = _mm256_loadu_ps(yu + 0);
+      const __m256 y1 = _mm256_loadu_ps(yu + 8);
+      __m256 va = _mm256_broadcast_ss(au + 0);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_broadcast_ss(au + 1);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+      va = _mm256_broadcast_ss(au + 2);
+      a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+      va = _mm256_broadcast_ss(au + 3);
+      a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+      a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+    }
+  }
+  for (; k < K; ++k, ap += 4, yp += 16) {
+    const __m256 y0 = _mm256_loadu_ps(yp + 0);
+    const __m256 y1 = _mm256_loadu_ps(yp + 8);
+    __m256 va = _mm256_broadcast_ss(ap + 0);
+    a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+    a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+    va = _mm256_broadcast_ss(ap + 1);
+    a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+    a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+    va = _mm256_broadcast_ss(ap + 2);
+    a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+    a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+    va = _mm256_broadcast_ss(ap + 3);
+    a3c0 = _mm256_fmadd_ps(va, y0, a3c0);
+    a3c1 = _mm256_fmadd_ps(va, y1, a3c1);
+  }
+  serialStore8_<Z>(zCol + 0 * zmS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 0 * zmS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 3 * zmS + 0 * znS, a3c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 3 * zmS + 8 * znS, a3c1, alphaF, betaF, betaPresent, znS);
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB_3x16_(
+    const float* __restrict ap, const float* __restrict yp, Z* __restrict zCol,
+    sd::LongType K, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+  __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+  __m256 a2c0 = _mm256_setzero_ps(), a2c1 = _mm256_setzero_ps();
+  sd::LongType k = 0;
+  for (; k + 4 <= K; k += 4, ap += 12, yp += 64) {
+    for (int u = 0; u < 4; ++u) {
+      const float* au = ap + u * 3;
+      const float* yu = yp + u * 16;
+      const __m256 y0 = _mm256_loadu_ps(yu + 0);
+      const __m256 y1 = _mm256_loadu_ps(yu + 8);
+      __m256 va = _mm256_broadcast_ss(au + 0);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_broadcast_ss(au + 1);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+      va = _mm256_broadcast_ss(au + 2);
+      a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+      a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+    }
+  }
+  for (; k < K; ++k, ap += 3, yp += 16) {
+    const __m256 y0 = _mm256_loadu_ps(yp + 0);
+    const __m256 y1 = _mm256_loadu_ps(yp + 8);
+    __m256 va = _mm256_broadcast_ss(ap + 0);
+    a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+    a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+    va = _mm256_broadcast_ss(ap + 1);
+    a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+    a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+    va = _mm256_broadcast_ss(ap + 2);
+    a2c0 = _mm256_fmadd_ps(va, y0, a2c0);
+    a2c1 = _mm256_fmadd_ps(va, y1, a2c1);
+  }
+  serialStore8_<Z>(zCol + 0 * zmS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 0 * zmS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 0 * znS, a2c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 2 * zmS + 8 * znS, a2c1, alphaF, betaF, betaPresent, znS);
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB_2x16_(
+    const float* __restrict ap, const float* __restrict yp, Z* __restrict zCol,
+    sd::LongType K, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+  __m256 a1c0 = _mm256_setzero_ps(), a1c1 = _mm256_setzero_ps();
+  sd::LongType k = 0;
+  for (; k + 4 <= K; k += 4, ap += 8, yp += 64) {
+    for (int u = 0; u < 4; ++u) {
+      const float* au = ap + u * 2;
+      const float* yu = yp + u * 16;
+      const __m256 y0 = _mm256_loadu_ps(yu + 0);
+      const __m256 y1 = _mm256_loadu_ps(yu + 8);
+      __m256 va = _mm256_broadcast_ss(au + 0);
+      a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+      a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+      va = _mm256_broadcast_ss(au + 1);
+      a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+      a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+    }
+  }
+  for (; k < K; ++k, ap += 2, yp += 16) {
+    const __m256 y0 = _mm256_loadu_ps(yp + 0);
+    const __m256 y1 = _mm256_loadu_ps(yp + 8);
+    __m256 va = _mm256_broadcast_ss(ap + 0);
+    a0c0 = _mm256_fmadd_ps(va, y0, a0c0);
+    a0c1 = _mm256_fmadd_ps(va, y1, a0c1);
+    va = _mm256_broadcast_ss(ap + 1);
+    a1c0 = _mm256_fmadd_ps(va, y0, a1c0);
+    a1c1 = _mm256_fmadd_ps(va, y1, a1c1);
+  }
+  serialStore8_<Z>(zCol + 0 * zmS + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 0 * zmS + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 0 * znS, a1c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 1 * zmS + 8 * znS, a1c1, alphaF, betaF, betaPresent, znS);
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB_1x16_(
+    const float* __restrict ap, const float* __restrict yp, Z* __restrict zCol,
+    sd::LongType K, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  __m256 a0c0 = _mm256_setzero_ps(), a0c1 = _mm256_setzero_ps();
+  sd::LongType k = 0;
+  for (; k + 4 <= K; k += 4, ap += 4, yp += 64) {
+    for (int u = 0; u < 4; ++u) {
+      const float* yu = yp + u * 16;
+      const __m256 va = _mm256_broadcast_ss(ap + u);
+      a0c0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(yu + 0), a0c0);
+      a0c1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(yu + 8), a0c1);
+    }
+  }
+  for (; k < K; ++k, ap += 1, yp += 16) {
+    const __m256 va = _mm256_broadcast_ss(ap);
+    a0c0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(yp + 0), a0c0);
+    a0c1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(yp + 8), a0c1);
+  }
+  serialStore8_<Z>(zCol + 0 * znS, a0c0, alphaF, betaF, betaPresent, znS);
+  serialStore8_<Z>(zCol + 8 * znS, a0c1, alphaF, betaF, betaPresent, znS);
+}
+
+template <typename Z>
+static __attribute__((target("avx2,f16c,fma"))) void serialGemmPackedAB16_(
+    const float* aPackedBatch, sd::LongType M, const float* yPack16, Z* zBatch,
+    sd::LongType K, sd::LongType nCol, sd::LongType zmS, sd::LongType znS,
+    float alphaF, float betaF, bool betaPresent) {
+  Z* zCol = zBatch + nCol * znS;
+  sd::LongType m0 = 0;
+  while (m0 + 6 <= M) {
+    serialGemmPackedAB_6x16_<Z>(aPackedBatch + m0 * K, yPack16, zCol + m0 * zmS,
+                                K, zmS, znS, alphaF, betaF, betaPresent);
+    m0 += 6;
+  }
+  const sd::LongType rem = M - m0;
+  if (rem == 5) {
+    serialGemmPackedAB_5x16_<Z>(aPackedBatch + m0 * K, yPack16, zCol + m0 * zmS,
+                                K, zmS, znS, alphaF, betaF, betaPresent);
+  } else if (rem == 4) {
+    serialGemmPackedAB_4x16_<Z>(aPackedBatch + m0 * K, yPack16, zCol + m0 * zmS,
+                                K, zmS, znS, alphaF, betaF, betaPresent);
+  } else if (rem == 3) {
+    serialGemmPackedAB_3x16_<Z>(aPackedBatch + m0 * K, yPack16, zCol + m0 * zmS,
+                                K, zmS, znS, alphaF, betaF, betaPresent);
+  } else if (rem == 2) {
+    serialGemmPackedAB_2x16_<Z>(aPackedBatch + m0 * K, yPack16, zCol + m0 * zmS,
+                                K, zmS, znS, alphaF, betaF, betaPresent);
+  } else if (rem == 1) {
+    serialGemmPackedAB_1x16_<Z>(aPackedBatch + m0 * K, yPack16, zCol + m0 * zmS,
+                                K, znS, alphaF, betaF, betaPresent);
   }
 }
 
@@ -1095,9 +2102,10 @@ static sd::LongType mmulChooseThreads_(sd::LongType M, sd::LongType totalMacs, s
   const MmulCpuTopology_ topo = mmulDetectCpuTopology_();
   const int physMax = std::min(envMax, topo.physicalCores);
   const int l3Max = std::min(envMax, topo.l3PhysicalCores);
-  // Multi-row compute-bound GEMMs (prefill / batched) scale across all physical cores;
-  // single/tiny-batch memory-bound GEMVs stay inside one physical L3 domain (CCD 0).
-  int desired = (M >= 4 && totalMacs >= 8388608LL) ? physMax : l3Max;
+  // Multi-row compute-bound GEMMs (prefill M >= 12 / batched) scale across all physical cores;
+  // single/small-batch memory-bound GEMVs (M <= 11, incl. decode M=1 & MTP verify W=5) stay on
+  // the zero-futex 8-core cross-CCD spin pool which already saturates DDR4 bandwidth.
+  int desired = (M >= 12 && totalMacs >= 8388608LL) ? physMax : l3Max;
   if (totalMacs < 262144LL) {
     const int64_t scaled = (totalMacs + 65535LL) / 65536LL;
     desired = static_cast<int>(std::min<int64_t>(std::max<int64_t>(2, scaled), l3Max));
@@ -1149,11 +2157,26 @@ static void serialGemm(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty, dou
         const float betaF = static_cast<float>(beta);
         const bool betaPresent = (beta != 0.0);
 
-        // Precompute per-batch base offsets (handles broadcast and arbitrary strides).
-        std::vector<sd::LongType> xBatchOff(static_cast<size_t>(batchCount), 0);
-        std::vector<sd::LongType> yBatchOff(static_cast<size_t>(batchCount), 0);
-        std::vector<sd::LongType> zBatchOff(static_cast<size_t>(batchCount), 0);
-        if (batchRank > 0) {
+        // Precompute per-batch base offsets (handles broadcast and arbitrary strides)
+        // using stack storage for small batch counts (zero heap alloc on batchCount == 1).
+        sd::LongType xboStack[8] = {};
+        sd::LongType yboStack[8] = {};
+        sd::LongType zboStack[8] = {};
+        std::vector<sd::LongType> xBatchOff;
+        std::vector<sd::LongType> yBatchOff;
+        std::vector<sd::LongType> zBatchOff;
+        sd::LongType* xboMut = xboStack;
+        sd::LongType* yboMut = yboStack;
+        sd::LongType* zboMut = zboStack;
+        if (batchCount > 8) {
+          xBatchOff.assign(static_cast<size_t>(batchCount), 0);
+          yBatchOff.assign(static_cast<size_t>(batchCount), 0);
+          zBatchOff.assign(static_cast<size_t>(batchCount), 0);
+          xboMut = xBatchOff.data();
+          yboMut = yBatchOff.data();
+          zboMut = zBatchOff.data();
+        }
+        if (batchRank > 0 && batchCount > 1) {
           sd::LongType bCoords[SD_MAX_RANK] = {};
           const auto* zShape = shape::shapeOf(zs);
           const auto* zStr = shape::stride(zs);
@@ -1173,37 +2196,253 @@ static void serialGemm(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty, dou
               if (xShape[d] != 1) xo += bCoords[batchRank - (xr - 2) + d] * xStr[d];
             for (int d = 0; d < yr - 2; ++d)
               if (yShape[d] != 1) yo += bCoords[batchRank - (yr - 2) + d] * yStr[d];
-            xBatchOff[static_cast<size_t>(b)] = xo;
-            yBatchOff[static_cast<size_t>(b)] = yo;
-            zBatchOff[static_cast<size_t>(b)] = zo;
+            xboMut[b] = xo;
+            yboMut[b] = yo;
+            zboMut[b] = zo;
           }
         }
+        const sd::LongType* xboPtr = xboMut;
+        const sd::LongType* yboPtr = yboMut;
+        const sd::LongType* zboPtr = zboMut;
 
-        // Pre-convert A to float32 when total size is modest (all LLM decode/prefill shapes).
+        // Pre-convert A to float32 when total size is modest (all LLM decode/prefill shapes),
+        // using a stack buffer up to 8192 floats (zero heap alloc on decode/small prefill).
         const sd::LongType totalARows = batchCount * M;
         const bool preconvertA = (K > 0 && totalARows * K <= 1048576);
+        const bool useRowYPack =
+            preconvertA && yRowMajor && K > 0 && K <= 8192 &&
+            ((sizeof(Y) < 4 && M >= 4) ||
+             (M >= 6 && ykS * static_cast<sd::LongType>(sizeof(Y)) >= 2048));
+        const bool useColYPack = preconvertA && !yRowMajor && K > 0 && K <= 8192 && M >= 4;
+        const bool usePackedAPanels = (useRowYPack || useColYPack) && ((N & 15) == 0);
+        alignas(32) float aStack[8192];
         std::vector<float> aAllF32;
+        float* aAllMut = nullptr;
         if (preconvertA) {
-          aAllF32.resize(static_cast<size_t>(totalARows * K));
-          for (sd::LongType b = 0; b < batchCount; ++b) {
-            const X* xSlice = xb + xBatchOff[static_cast<size_t>(b)];
-            for (sd::LongType m = 0; m < M; ++m) {
-              serialConvertRowF32_<X>(xSlice + m * xmS,
-                                      aAllF32.data() + static_cast<size_t>((b * M + m) * K), K, xkS);
+          const sd::LongType totalA = totalARows * K;
+          if (totalA <= 8192) {
+            aAllMut = aStack;
+          } else {
+            aAllF32.resize(static_cast<size_t>(totalA));
+            aAllMut = aAllF32.data();
+          }
+          if (usePackedAPanels) {
+            for (sd::LongType b = 0; b < batchCount; ++b) {
+              const X* xSlice = xb + xboPtr[b];
+              serialPackAPanelRange_<X>(xSlice, aAllMut + b * M * K, M, K, xmS, xkS);
+            }
+          } else {
+            for (sd::LongType b = 0; b < batchCount; ++b) {
+              const X* xSlice = xb + xboPtr[b];
+              for (sd::LongType m = 0; m < M; ++m) {
+                serialConvertRowF32_<X>(xSlice + m * xmS, aAllMut + (b * M + m) * K, K, xkS);
+              }
             }
           }
         }
-        const float* aAllPtr = preconvertA ? aAllF32.data() : nullptr;
-        const sd::LongType* xboPtr = xBatchOff.data();
-        const sd::LongType* yboPtr = yBatchOff.data();
-        const sd::LongType* zboPtr = zBatchOff.data();
+        const float* aAllPtr = aAllMut;
+        const sd::LongType totalMacs = batchCount * M * N * std::max<sd::LongType>(K, 1);
+
+        if (preconvertA) {
+          // L2-cache-blocked N-outer / M-inner scheduling with 1-pass L2-resident FP32 Y packing
+          // for prefill (M >= 4): reads each weight strip ONCE (full 64B cache lines for F16/BF16,
+          // single TLB walk, single F16C/BF16 decode & col-major 8x8 transpose) and runs the 0-ULP
+          // bit-exact 6x16/5x16/4x16/3x16/2x16/1x16 ascending-K FMA microkernels over contiguous L2 data.
+          const sd::LongType nTile =
+              useRowYPack ? (K <= 2048 ? 32 : 16)
+                          : (useColYPack ? (K <= 2048 ? 32 : 16)
+                                         : (yRowMajor ? (M == 1 ? 64
+                                                                : (M == 2 ? 32
+                                                                          : ((K * 64 * static_cast<sd::LongType>(sizeof(Y)) <= 262144) ? 64 : 32)))
+                                                      : 32));
+          const sd::LongType nTiles = (N + nTile - 1) / nTile;
+          const sd::LongType totalNTasks = batchCount * nTiles;
+
+          auto runNTask = [&](sd::LongType taskIdx) {
+            const sd::LongType nIdx = taskIdx % nTiles;
+            const sd::LongType b = taskIdx / nTiles;
+            const sd::LongType n0 = nIdx * nTile;
+            const sd::LongType n1 = std::min(N, n0 + nTile);
+            const float* aBatch = aAllPtr + b * M * K;
+            const Y* ySlice = yb + yboPtr[b];
+            Z* zBatch = zb + zboPtr[b];
+            if (useRowYPack) {
+              thread_local std::vector<float> tlRowYPack;
+              const sd::LongType width = n1 - n0;
+              if (width == 32) {
+                const size_t need = static_cast<size_t>(K) * 32u;
+                if (tlRowYPack.size() < need) tlRowYPack.resize(need);
+                float* packA = tlRowYPack.data();
+                float* packB = packA + static_cast<size_t>(K) * 16u;
+                serialPackRowMajorY32To2x16_<Y>(ySlice, K, n0, ykS, packA, packB);
+                if (usePackedAPanels) {
+                  serialGemmPackedAB16_<Z>(aBatch, M, packA, zBatch, K, n0, zmS, znS, alphaF, betaF, betaPresent);
+                  serialGemmPackedAB16_<Z>(aBatch, M, packB, zBatch, K, n0 + 16, zmS, znS, alphaF, betaF, betaPresent);
+                } else {
+                  serialGemmPackedY16_<Z>(aBatch, M, packA, zBatch, K, n0, zmS, znS, alphaF, betaF, betaPresent);
+                  serialGemmPackedY16_<Z>(aBatch, M, packB, zBatch, K, n0 + 16, zmS, znS, alphaF, betaF, betaPresent);
+                }
+                return;
+              }
+              sd::LongType subN = n0;
+              if (subN + 16 <= n1) {
+                const size_t need = static_cast<size_t>(K) * 16u;
+                if (tlRowYPack.size() < need) tlRowYPack.resize(need);
+                float* packA = tlRowYPack.data();
+                for (; subN + 16 <= n1; subN += 16) {
+                  serialPackRowMajorY16_<Y>(ySlice, K, subN, ykS, packA);
+                  if (usePackedAPanels) {
+                    serialGemmPackedAB16_<Z>(aBatch, M, packA, zBatch, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+                  } else {
+                    serialGemmPackedY16_<Z>(aBatch, M, packA, zBatch, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                }
+              }
+              if (subN < n1) {
+                serialGemmRowMajorYTile_<Y, Z>(aBatch, M, ySlice, zBatch, K, subN, n1, ykS, zmS, znS,
+                                               alphaF, betaF, betaPresent);
+              }
+              return;
+            }
+            if (useColYPack) {
+              thread_local std::vector<float> tlColYPack;
+              sd::LongType subN = n0;
+              if (subN + 16 <= n1) {
+                const size_t need = static_cast<size_t>(K) * 16u;
+                if (tlColYPack.size() < need) tlColYPack.resize(need);
+                float* packA = tlColYPack.data();
+                for (; subN + 16 <= n1; subN += 16) {
+                  serialPackColMajorY16_<Y>(ySlice, K, subN, ynS, packA);
+                  if (usePackedAPanels) {
+                    serialGemmPackedAB16_<Z>(aBatch, M, packA, zBatch, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+                  } else {
+                    serialGemmPackedY16_<Z>(aBatch, M, packA, zBatch, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                }
+              }
+              if (subN < n1) {
+                for (sd::LongType m0 = 0; m0 < M; m0 += 4) {
+                  const sd::LongType mCnt = (m0 + 4 <= M) ? 4 : (M - m0);
+                  serialGemmColMajorYTile_<Y, Z>(aBatch + m0 * K, mCnt, ySlice, zBatch + m0 * zmS,
+                                                 K, subN, n1, ynS, zmS, znS, alphaF, betaF, betaPresent);
+                }
+              }
+              return;
+            }
+            if (yRowMajor) {
+              if (M == 1) {
+                serialGemmRowMajorYTile_<Y, Z>(aBatch, 1, ySlice, zBatch, K, n0, n1, ykS, zmS, znS,
+                                               alphaF, betaF, betaPresent);
+              } else if (M == 2) {
+                serialGemmRowMajorYTile_<Y, Z>(aBatch, 2, ySlice, zBatch, K, n0, n1, ykS, zmS, znS,
+                                               alphaF, betaF, betaPresent);
+              } else {
+                sd::LongType m0 = 0;
+                while (m0 + 6 <= M) {
+                  for (sd::LongType subN = n0; subN < n1; subN += 16) {
+                    const sd::LongType subN1 = (subN + 16 < n1) ? (subN + 16) : n1;
+                    serialGemmRowMajorYTile_<Y, Z>(aBatch + m0 * K, 6, ySlice, zBatch + m0 * zmS,
+                                                   K, subN, subN1, ykS, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                  m0 += 6;
+                }
+                if (m0 + 5 <= M) {
+                  for (sd::LongType subN = n0; subN < n1; subN += 16) {
+                    const sd::LongType subN1 = (subN + 16 < n1) ? (subN + 16) : n1;
+                    serialGemmRowMajorYTile_<Y, Z>(aBatch + m0 * K, 5, ySlice, zBatch + m0 * zmS,
+                                                   K, subN, subN1, ykS, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                  m0 += 5;
+                }
+                if (m0 + 4 <= M) {
+                  for (sd::LongType subN = n0; subN < n1; subN += 16) {
+                    const sd::LongType subN1 = (subN + 16 < n1) ? (subN + 16) : n1;
+                    serialGemmRowMajorYTile_<Y, Z>(aBatch + m0 * K, 4, ySlice, zBatch + m0 * zmS,
+                                                   K, subN, subN1, ykS, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                  m0 += 4;
+                }
+                if (m0 + 3 <= M) {
+                  for (sd::LongType subN = n0; subN < n1; subN += 16) {
+                    const sd::LongType subN1 = (subN + 16 < n1) ? (subN + 16) : n1;
+                    serialGemmRowMajorYTile_<Y, Z>(aBatch + m0 * K, 3, ySlice, zBatch + m0 * zmS,
+                                                   K, subN, subN1, ykS, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                  m0 += 3;
+                }
+                if (m0 + 2 <= M) {
+                  for (sd::LongType subN = n0; subN < n1; subN += 32) {
+                    const sd::LongType subN1 = (subN + 32 < n1) ? (subN + 32) : n1;
+                    serialGemmRowMajorYTile_<Y, Z>(aBatch + m0 * K, 2, ySlice, zBatch + m0 * zmS,
+                                                   K, subN, subN1, ykS, zmS, znS, alphaF, betaF, betaPresent);
+                  }
+                  m0 += 2;
+                }
+                if (m0 < M) {
+                  serialGemmRowMajorYTile_<Y, Z>(aBatch + m0 * K, 1, ySlice, zBatch + m0 * zmS,
+                                                 K, n0, n1, ykS, zmS, znS, alphaF, betaF, betaPresent);
+                }
+              }
+            } else {
+              for (sd::LongType m0 = 0; m0 < M; m0 += 4) {
+                const sd::LongType mCnt = (m0 + 4 <= M) ? 4 : (M - m0);
+                serialGemmColMajorYTile_<Y, Z>(aBatch + m0 * K, mCnt, ySlice, zBatch + m0 * zmS,
+                                               K, n0, n1, ynS, zmS, znS, alphaF, betaF, betaPresent);
+              }
+            }
+          };
+
+          if (totalNTasks <= 1 || totalMacs <= 32768) {
+            if (std::fegetround() != FE_TONEAREST)
+              THROW_EXCEPTION("MATMUL SERIAL_FMA requires round-to-nearest arithmetic");
+            for (sd::LongType t = 0; t < totalNTasks; ++t) runNTask(t);
+          } else {
+            const sd::LongType numThreads = mmulChooseThreads_(M, totalMacs, totalNTasks);
+            struct SpinSerialCtx {
+              decltype(&runNTask) fn;
+              sd::LongType totalNTasks;
+              int numWorkers;
+              std::atomic<bool> roundErr;
+            };
+            const int numWorkers = static_cast<int>(numThreads);
+            SpinSerialCtx sctx{&runNTask, totalNTasks, numWorkers, false};
+            auto spinFn = [](int workerIdx, void* raw) {
+              auto* c = static_cast<SpinSerialCtx*>(raw);
+              if (std::fegetround() != FE_TONEAREST) {
+                c->roundErr.store(true, std::memory_order_relaxed);
+                return;
+              }
+              const sd::LongType base = c->totalNTasks / c->numWorkers;
+              const sd::LongType rem = c->totalNTasks % c->numWorkers;
+              const sd::LongType t0 = workerIdx * base + (workerIdx < rem ? workerIdx : rem);
+              const sd::LongType t1 = t0 + base + (workerIdx < rem ? 1 : 0);
+              for (sd::LongType t = t0; t < t1; ++t) (*c->fn)(t);
+            };
+            const bool useWideSpin =
+                (numWorkers > 1 && numWorkers <= sd::detail::cpuWideSpinPoolMaxThreads());
+            if (useWideSpin &&
+                (numWorkers <= sd::detail::cpuDecodeSpinPoolMaxThreads()
+                     ? sd::detail::tryRunCpuDecodeSpinTasks(numWorkers, spinFn, &sctx)
+                     : sd::detail::tryRunCpuWideSpinTasks(numWorkers, spinFn, &sctx))) {
+              if (sctx.roundErr.load(std::memory_order_relaxed))
+                THROW_EXCEPTION("MATMUL SERIAL_FMA requires round-to-nearest arithmetic");
+            } else {
+              auto work = PRAGMA_THREADS_FOR {
+                if (std::fegetround() != FE_TONEAREST)
+                  THROW_EXCEPTION("MATMUL SERIAL_FMA requires round-to-nearest arithmetic");
+                for (auto t = start; t < stop; ++t) runNTask(t);
+              };
+              samediff::Threads::parallel_tad(work, 0, totalNTasks, 1, numThreads);
+            }
+          }
+          return;
+        }
 
         const sd::LongType mTile = yRowMajor ? (M >= 2 ? 2 : 1) : (M >= 4 ? 4 : M);
         const sd::LongType nTile = yRowMajor ? (mTile == 2 ? 32 : 64) : 32;
         const sd::LongType mTiles = (M + mTile - 1) / mTile;
         const sd::LongType nTiles = (N + nTile - 1) / nTile;
         const sd::LongType totalTasks = batchCount * mTiles * nTiles;
-        const sd::LongType totalMacs = batchCount * M * N * std::max<sd::LongType>(K, 1);
 
         auto runTask = [&](sd::LongType taskIdx, std::vector<float>& localA) {
           const sd::LongType nIdx = taskIdx % nTiles;
@@ -1215,18 +2454,13 @@ static void serialGemm(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty, dou
           const sd::LongType n0 = nIdx * nTile;
           const sd::LongType n1 = std::min(N, n0 + nTile);
 
-          const float* aPtr = nullptr;
-          if (preconvertA) {
-            aPtr = aAllPtr + (b * M + m0) * K;
-          } else {
-            if (static_cast<sd::LongType>(localA.size()) < mCnt * K)
-              localA.resize(static_cast<size_t>(mCnt * K));
-            const X* xSlice = xb + xboPtr[b];
-            for (sd::LongType mi = 0; mi < mCnt; ++mi) {
-              serialConvertRowF32_<X>(xSlice + (m0 + mi) * xmS, localA.data() + mi * K, K, xkS);
-            }
-            aPtr = localA.data();
+          if (static_cast<sd::LongType>(localA.size()) < mCnt * K)
+            localA.resize(static_cast<size_t>(mCnt * K));
+          const X* xSlice = xb + xboPtr[b];
+          for (sd::LongType mi = 0; mi < mCnt; ++mi) {
+            serialConvertRowF32_<X>(xSlice + (m0 + mi) * xmS, localA.data() + mi * K, K, xkS);
           }
+          const float* aPtr = localA.data();
           const Y* ySlice = yb + yboPtr[b];
           Z* zSlice = zb + zboPtr[b] + m0 * zmS;
           if (yRowMajor) {
@@ -1290,6 +2524,287 @@ void* MmulHelper::enterCastCacheScope(const void*, LongType) { return nullptr; }
 void MmulHelper::restoreCastCacheScope(void*) {}
 void MmulHelper::releaseCastCacheScopes(const void*) {}
 
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+// L2-cache-blocked N-outer / M-inner F16/BF16 GEMM for usualGemm & batchedGemm (M >= 2).
+// Reads each [K, 32]/[K, 16] weight strip from DRAM ONCE (single F16C/BF16 decode & col-major
+// 8x8 transpose) instead of M times, then drives the 0-ULP bit-exact 6x16/5x16/4x16/3x16/2x16/1x16
+// ascending-K AVX2+FMA microkernels across all M rows.
+template <typename T>
+static void usualGemmPackedF16Bf16_(
+    const T* A, const T* B, T* C,
+    sd::LongType batchSize, sd::LongType M, sd::LongType N, sd::LongType K,
+    bool bRowMajor, bool cRowMajor,
+    float alphaF, float betaF, bool betaPresent) {
+  const sd::LongType totalA = batchSize * M * K;
+  alignas(32) float stackAF32[8192];
+  std::vector<float> heapAF32;
+  float* aAllMut = stackAF32;
+  if (totalA > 8192) {
+    heapAF32.resize(static_cast<size_t>(totalA));
+    aAllMut = heapAF32.data();
+  }
+  const sd::LongType totalRows = batchSize * M;
+  const sd::LongType physCores = std::max<sd::LongType>(1, static_cast<sd::LongType>(mmulDetectCpuTopology_().physicalCores));
+  const sd::LongType envMax = std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const sd::LongType physThreads = std::min<sd::LongType>(physCores, envMax);
+  const bool usePackedAPanels = (M >= 4) && ((N & 15) == 0);
+  if (usePackedAPanels) {
+    if (batchSize >= 2 && totalA >= 65536 && physThreads > 1) {
+      const int nW = static_cast<int>(std::min<sd::LongType>(physThreads, batchSize));
+      struct PackABatchCtx {
+        const T* A;
+        float* aAllMut;
+        sd::LongType batchSize;
+        sd::LongType M;
+        sd::LongType K;
+        int workers;
+      } pctx{A, aAllMut, batchSize, M, K, nW};
+      auto packFn = +[](int tid, void* raw) {
+        const auto* c = static_cast<const PackABatchCtx*>(raw);
+        const sd::LongType b0 = (static_cast<sd::LongType>(tid) * c->batchSize) / c->workers;
+        const sd::LongType b1 = (static_cast<sd::LongType>(tid + 1) * c->batchSize) / c->workers;
+        for (sd::LongType b = b0; b < b1; ++b) {
+          serialPackAPanelRange_<T>(c->A + b * c->M * c->K, c->aAllMut + b * c->M * c->K, c->M, c->K, c->K, 1);
+        }
+      };
+      const bool ranPack = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                               ? sd::detail::tryRunCpuDecodeSpinTasks(nW, packFn, &pctx)
+                               : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                  sd::detail::tryRunCpuWideSpinTasks(nW, packFn, &pctx));
+      if (!ranPack) {
+        auto convFn = PRAGMA_THREADS_FOR {
+          for (auto b = start; b < stop; ++b) {
+            serialPackAPanelRange_<T>(A + b * M * K, aAllMut + b * M * K, M, K, K, 1);
+          }
+        };
+        samediff::Threads::parallel_tad(convFn, 0, batchSize, 1, nW);
+      }
+    } else {
+      for (sd::LongType b = 0; b < batchSize; ++b) {
+        serialPackAPanelRange_<T>(A + b * M * K, aAllMut + b * M * K, M, K, K, 1);
+      }
+    }
+  } else if (totalA >= 65536 && totalRows >= 4 && physThreads > 1) {
+    const int nW = static_cast<int>(std::min<sd::LongType>(physThreads, totalRows));
+    struct ConvACtx {
+      const T* A;
+      float* aAllMut;
+      sd::LongType totalRows;
+      sd::LongType K;
+      int workers;
+    } cctx{A, aAllMut, totalRows, K, nW};
+    auto convSpinFn = +[](int tid, void* raw) {
+      const auto* c = static_cast<const ConvACtx*>(raw);
+      const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->totalRows) / c->workers;
+      const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->totalRows) / c->workers;
+      for (sd::LongType r = r0; r < r1; ++r) {
+        serialConvertRowF32_<T>(c->A + r * c->K, c->aAllMut + r * c->K, c->K, 1);
+      }
+    };
+    const bool ranConv = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                             ? sd::detail::tryRunCpuDecodeSpinTasks(nW, convSpinFn, &cctx)
+                             : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                sd::detail::tryRunCpuWideSpinTasks(nW, convSpinFn, &cctx));
+    if (!ranConv) {
+      auto convFn = PRAGMA_THREADS_FOR {
+        for (auto r = start; r < stop; ++r) {
+          serialConvertRowF32_<T>(A + r * K, aAllMut + r * K, K, 1);
+        }
+      };
+      samediff::Threads::parallel_tad(convFn, 0, totalRows, 1, nW);
+    }
+  } else {
+    for (sd::LongType r = 0; r < totalRows; ++r) {
+      serialConvertRowF32_<T>(A + r * K, aAllMut + r * K, K, 1);
+    }
+  }
+  const float* aAllPtr = aAllMut;
+
+  const sd::LongType strideB = K * N;
+  const sd::LongType strideC = M * N;
+  const sd::LongType zmS = cRowMajor ? N : 1;
+  const sd::LongType znS = cRowMajor ? 1 : M;
+  const sd::LongType nTile = (M >= 4) ? (K <= 2048 ? 32 : 16) : 32;
+  const sd::LongType nTiles = (N + nTile - 1) / nTile;
+  const sd::LongType bnTiles = batchSize * nTiles;
+
+  sd::LongType mParts = 1;
+  sd::LongType mChunk = M;
+  if (bnTiles < physThreads && M >= 12) {
+    const sd::LongType wantParts = (physThreads + bnTiles - 1) / bnTiles;
+    const sd::LongType maxParts = (M + 5) / 6;
+    mParts = std::min<sd::LongType>(wantParts, maxParts);
+    mChunk = ((M + mParts - 1) / mParts + 5) / 6 * 6;
+    mParts = (M + mChunk - 1) / mChunk;
+  }
+  const sd::LongType totalTasks = bnTiles * mParts;
+  const sd::LongType totalMacs = batchSize * M * N * K;
+
+  auto runTask = [&](sd::LongType taskIdx) {
+    const sd::LongType mp = taskIdx % mParts;
+    const sd::LongType bnIdx = taskIdx / mParts;
+    const sd::LongType nIdx = bnIdx % nTiles;
+    const sd::LongType b = bnIdx / nTiles;
+    const sd::LongType n0 = nIdx * nTile;
+    const sd::LongType n1 = std::min(N, n0 + nTile);
+    const sd::LongType mStart = mp * mChunk;
+    const sd::LongType mEnd = std::min(M, mStart + mChunk);
+    const sd::LongType mSlice = mEnd - mStart;
+    const float* aSlice = aAllPtr + (b * M + mStart) * K;
+    const T* bSlice = B + b * strideB;
+    T* cSlice = C + b * strideC + mStart * zmS;
+
+    if (bRowMajor) {
+      if (mSlice >= 4 || usePackedAPanels) {
+        thread_local std::vector<float> tlUsualRowYPack;
+        const sd::LongType width = n1 - n0;
+        if (width == 32) {
+          const size_t need = static_cast<size_t>(K) * 32u;
+          if (tlUsualRowYPack.size() < need) tlUsualRowYPack.resize(need);
+          float* packA = tlUsualRowYPack.data();
+          float* packB = packA + static_cast<size_t>(K) * 16u;
+          serialPackRowMajorY32To2x16_<T>(bSlice, K, n0, N, packA, packB);
+          if (usePackedAPanels) {
+            serialGemmPackedAB16_<T>(aSlice, mSlice, packA, cSlice, K, n0, zmS, znS, alphaF, betaF, betaPresent);
+            serialGemmPackedAB16_<T>(aSlice, mSlice, packB, cSlice, K, n0 + 16, zmS, znS, alphaF, betaF, betaPresent);
+          } else {
+            serialGemmPackedY16_<T>(aSlice, mSlice, packA, cSlice, K, n0, zmS, znS, alphaF, betaF, betaPresent);
+            serialGemmPackedY16_<T>(aSlice, mSlice, packB, cSlice, K, n0 + 16, zmS, znS, alphaF, betaF, betaPresent);
+          }
+          return;
+        }
+        sd::LongType subN = n0;
+        if (subN + 16 <= n1) {
+          const size_t need = static_cast<size_t>(K) * 16u;
+          if (tlUsualRowYPack.size() < need) tlUsualRowYPack.resize(need);
+          float* packA = tlUsualRowYPack.data();
+          for (; subN + 16 <= n1; subN += 16) {
+            serialPackRowMajorY16_<T>(bSlice, K, subN, N, packA);
+            if (usePackedAPanels) {
+              serialGemmPackedAB16_<T>(aSlice, mSlice, packA, cSlice, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+            } else {
+              serialGemmPackedY16_<T>(aSlice, mSlice, packA, cSlice, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+            }
+          }
+        }
+        if (subN < n1) {
+          serialGemmRowMajorYTile_<T, T>(aSlice, mSlice, bSlice, cSlice, K, subN, n1, N, zmS, znS,
+                                         alphaF, betaF, betaPresent);
+        }
+        return;
+      }
+      for (sd::LongType subN = n0; subN < n1; subN += 16) {
+        const sd::LongType subN1 = (subN + 16 < n1) ? (subN + 16) : n1;
+        serialGemmRowMajorYTile_<T, T>(aSlice, mSlice, bSlice, cSlice, K, subN, subN1, N, zmS, znS,
+                                       alphaF, betaF, betaPresent);
+      }
+      return;
+    }
+
+    // bColMajor (B is [N, K] contiguous in K)
+    if (mSlice >= 4 || usePackedAPanels) {
+      thread_local std::vector<float> tlUsualColYPack;
+      sd::LongType subN = n0;
+      if (subN + 16 <= n1) {
+        const size_t need = static_cast<size_t>(K) * 16u;
+        if (tlUsualColYPack.size() < need) tlUsualColYPack.resize(need);
+        float* packA = tlUsualColYPack.data();
+        for (; subN + 16 <= n1; subN += 16) {
+          serialPackColMajorY16_<T>(bSlice, K, subN, K, packA);
+          if (usePackedAPanels) {
+            serialGemmPackedAB16_<T>(aSlice, mSlice, packA, cSlice, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+          } else {
+            serialGemmPackedY16_<T>(aSlice, mSlice, packA, cSlice, K, subN, zmS, znS, alphaF, betaF, betaPresent);
+          }
+        }
+      }
+      if (subN < n1) {
+        for (sd::LongType m0 = 0; m0 < mSlice; m0 += 4) {
+          const sd::LongType mCnt = (m0 + 4 <= mSlice) ? 4 : (mSlice - m0);
+          serialGemmColMajorYTile_<T, T>(aSlice + m0 * K, mCnt, bSlice, cSlice + m0 * zmS,
+                                         K, subN, n1, K, zmS, znS, alphaF, betaF, betaPresent);
+        }
+      }
+      return;
+    }
+    serialGemmColMajorYTile_<T, T>(aSlice, mSlice, bSlice, cSlice, K, n0, n1, K, zmS, znS,
+                                   alphaF, betaF, betaPresent);
+  };
+
+  if (totalTasks <= 1 || totalMacs <= 32768 || physThreads <= 1) {
+    for (sd::LongType t = 0; t < totalTasks; ++t) runTask(t);
+  } else {
+    const sd::LongType numThreads = mmulChooseThreads_(totalTasks, totalMacs, M);
+    const int nW = static_cast<int>(numThreads);
+    bool ranSpin = false;
+    if (nW >= 2) {
+      struct UsualGemmSpinCtx {
+        decltype(&runTask) fn;
+        sd::LongType totalTasks;
+        std::atomic<sd::LongType> nextTask{0};
+      } sctx{&runTask, totalTasks};
+      auto spinFn = +[](int /*tid*/, void* raw) {
+        auto* c = static_cast<UsualGemmSpinCtx*>(raw);
+        for (;;) {
+          const sd::LongType t = c->nextTask.fetch_add(1, std::memory_order_relaxed);
+          if (t >= c->totalTasks) break;
+          (*c->fn)(t);
+        }
+      };
+      ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                    ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &sctx)
+                    : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                       sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &sctx));
+    }
+    if (!ranSpin) {
+      auto func = PRAGMA_THREADS_FOR {
+        for (auto t = start; t < stop; ++t) runTask(t);
+      };
+      samediff::Threads::parallel_tad(func, 0, totalTasks, 1, numThreads);
+    }
+  }
+}
+#endif
+
+template <typename Fn>
+static void mmulCpuRunSpinOrParallel_(sd::LongType numItems, sd::LongType workOps, bool allowWide, Fn&& fn) {
+  if (numItems <= 1 || workOps <= 16384) {
+    if (numItems > 0) fn(0, numItems);
+    return;
+  }
+  const sd::LongType envMax = std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType numItems;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->numItems / c->numTasks;
+    const sd::LongType rem = c->numItems % c->numTasks;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (!allowWide || workOps <= 262144) {
+    const int numTasks = static_cast<int>(std::min<sd::LongType>({numItems, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, numItems, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<sd::LongType>(numItems, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, numItems, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, numItems, 1, std::min<sd::LongType>(numItems, physMax));
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // MXK x KxN = MxN              -> actual sequence of axes doesn't matter
@@ -1356,19 +2871,41 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
   const bool cColMajor = (M <= 1 || cStride[cMaxis] == 1) && (N <= 1 || cStride[cNaxis] == M);
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-  if constexpr (std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
-                std::is_same<T3, float16>::value) {
+  if constexpr ((std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
+                 std::is_same<T3, float16>::value) ||
+                (std::is_same<T1, bfloat16>::value && std::is_same<T2, bfloat16>::value &&
+                 std::is_same<T3, bfloat16>::value)) {
+    constexpr bool isF16 = std::is_same<T1, float16>::value;
     static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
-    if (hasAvx2F16c && aRowMajor && (cRowMajor || cColMajor) && (bRowMajor || bColMajor) &&
+    static const bool hasAvx2 = __builtin_cpu_supports("avx2");
+    static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    const bool isaOk = isF16 ? hasAvx2F16c : hasAvx2;
+    const bool fmaIsaOk = isF16 ? (hasAvx2Fma && hasAvx2F16c) : hasAvx2Fma;
+    if (isaOk && aRowMajor && (cRowMajor || cColMajor) && (bRowMajor || bColMajor) &&
         M > 0 && N > 0 && K >= 0) {
-      const auto* aU16 = reinterpret_cast<const uint16_t*>(A);
-      const auto* bU16 = reinterpret_cast<const uint16_t*>(B);
-      auto* cU16 = reinterpret_cast<uint16_t*>(C);
       const float alphaF = static_cast<float>(alpha);
       const float betaF = static_cast<float>(beta);
       const sd::LongType mL = static_cast<sd::LongType>(M);
       const sd::LongType nL = static_cast<sd::LongType>(N);
       const sd::LongType kL = static_cast<sd::LongType>(K);
+      if (mL >= 2 && kL > 0 && kL <= 8192 && fmaIsaOk &&
+          vA->getDataBuffer() != vC->getDataBuffer() && vB->getDataBuffer() != vC->getDataBuffer()) {
+        usualGemmPackedF16Bf16_<T1>(A, B, C, 1, mL, nL, kL, bRowMajor, cRowMajor,
+                                    alphaF, betaF, betaPresent);
+        return;
+      }
+      const auto* aU16 = reinterpret_cast<const uint16_t*>(A);
+      const auto* bU16 = reinterpret_cast<const uint16_t*>(B);
+      auto* cU16 = reinterpret_cast<uint16_t*>(C);
+      auto runRowMajorTile = [&](sd::LongType m, sd::LongType n0, sd::LongType n1) {
+        if constexpr (isF16) {
+          usualGemmF16RowMajorTile_(aU16 + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                    alphaF, betaF, betaPresent);
+        } else {
+          usualGemmBf16RowMajorTile_(aU16 + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                     alphaF, betaF, betaPresent);
+        }
+      };
       if (bRowMajor) {
         const sd::LongType nTiles = (nL + MMUL_F16_TILE_N - 1) / MMUL_F16_TILE_N;
         const sd::LongType totalTasks = mL * nTiles;
@@ -1378,8 +2915,7 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
             const sd::LongType m = t / nTiles;
             const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
             const sd::LongType n1 = std::min(nL, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
-            usualGemmF16RowMajorTile_(aU16 + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
-                                      alphaF, betaF, betaPresent);
+            runRowMajorTile(m, n0, n1);
           }
         } else {
           auto func = PRAGMA_THREADS_FOR {
@@ -1387,11 +2923,12 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
               const sd::LongType m = t / nTiles;
               const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
               const sd::LongType n1 = std::min(nL, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
-              usualGemmF16RowMajorTile_(aU16 + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
-                                        alphaF, betaF, betaPresent);
+              runRowMajorTile(m, n0, n1);
             }
           };
-          samediff::Threads::parallel_tad(func, 0, totalTasks);
+          const sd::LongType envMax = std::max<sd::LongType>(1, sd::Environment::getInstance().maxMasterThreads());
+          const sd::LongType numThreads = std::min<sd::LongType>(std::min<sd::LongType>(16, envMax), totalTasks);
+          samediff::Threads::parallel_tad(func, 0, totalTasks, 1, numThreads);
         }
         return;
       }
@@ -1400,30 +2937,45 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
         const sd::LongType nBlocks = (nL + kColBlock - 1) / kColBlock;
         const sd::LongType totalTasks = mL * nBlocks;
         const sd::LongType totalMacs = mL * nL * kL;
-        std::vector<float> aF32(static_cast<size_t>(mL * kL));
-        for (sd::LongType m = 0; m < mL; ++m) {
-          usualGemmF16ConvertRow_(aU16 + m * kL, aF32.data() + m * kL, kL);
+        alignas(32) float stackAF32[4096];
+        std::vector<float> heapAF32;
+        float* aF32Ptr = stackAF32;
+        if (mL * kL > 4096) {
+          heapAF32.resize(static_cast<size_t>(mL * kL));
+          aF32Ptr = heapAF32.data();
         }
-        const float* aF32Ptr = aF32.data();
+        for (sd::LongType m = 0; m < mL; ++m) {
+          if constexpr (isF16) {
+            usualGemmF16ConvertRow_(aU16 + m * kL, aF32Ptr + m * kL, kL);
+          } else {
+            usualGemmBf16ConvertRow_(aU16 + m * kL, aF32Ptr + m * kL, kL);
+          }
+        }
+        auto runColMajorBlock = [&](sd::LongType m, sd::LongType n0, sd::LongType n1) {
+          if constexpr (isF16) {
+            usualGemmF16ColMajorBBlock_(aF32Ptr + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                        alphaF, betaF, betaPresent);
+          } else {
+            usualGemmBf16ColMajorBBlock_(aF32Ptr + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
+                                         alphaF, betaF, betaPresent);
+          }
+        };
         if (totalTasks <= 1 || totalMacs <= 32768) {
           for (sd::LongType t = 0; t < totalTasks; ++t) {
             const sd::LongType m = t / nBlocks;
             const sd::LongType n0 = (t % nBlocks) * kColBlock;
             const sd::LongType n1 = std::min(nL, n0 + kColBlock);
-            usualGemmF16ColMajorBBlock_(aF32Ptr + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
-                                        alphaF, betaF, betaPresent);
+            runColMajorBlock(m, n0, n1);
           }
         } else {
-          auto func = PRAGMA_THREADS_FOR {
-            for (auto t = start; t < stop; ++t) {
+          mmulCpuRunSpinOrParallel_(totalTasks, totalMacs, mL >= 12, [&](sd::LongType start, sd::LongType stop) {
+            for (sd::LongType t = start; t < stop; ++t) {
               const sd::LongType m = t / nBlocks;
               const sd::LongType n0 = (t % nBlocks) * kColBlock;
               const sd::LongType n1 = std::min(nL, n0 + kColBlock);
-              usualGemmF16ColMajorBBlock_(aF32Ptr + m * kL, bU16, cU16, m, mL, kL, nL, n0, n1, cRowMajor,
-                                          alphaF, betaF, betaPresent);
+              runColMajorBlock(m, n0, n1);
             }
-          };
-          samediff::Threads::parallel_tad(func, 0, totalTasks);
+          });
         }
         return;
       }
@@ -1441,11 +2993,12 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
   }
 #endif
 
+  const sd::LongType usualMacs = static_cast<sd::LongType>(M) * static_cast<sd::LongType>(N) * static_cast<sd::LongType>(K);
   if (aRowMajor && bRowMajor && cRowMajor) {
     // Fast path: all row-major - cache-friendly loop order
-    auto func = PRAGMA_THREADS_FOR {
+    mmulCpuRunSpinOrParallel_(static_cast<sd::LongType>(M), usualMacs, M >= 12, [&](sd::LongType start, sd::LongType stop) {
       std::vector<AccT> accum(N);
-      for (auto m = start; m < stop; ++m) {
+      for (sd::LongType m = start; m < stop; ++m) {
         T1* aRow = A + m * K;
         T3* cRow = C + m * N;
         std::fill(accum.begin(), accum.end(), static_cast<AccT>(0));
@@ -1463,14 +3016,13 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
           cRow[n] = static_cast<T3>(alphaZ * accum[n] +
               (betaPresent ? betaZ * static_cast<AccT>(cRow[n]) : static_cast<AccT>(0)));
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, M);
+    });
   } else if (aRowMajor && bRowMajor && cColMajor) {
     // Fast path: A,B row-major, C column-major (common from tensorDot)
     // C column-major means C[m,n] is at offset m + n*M
-    auto func = PRAGMA_THREADS_FOR {
+    mmulCpuRunSpinOrParallel_(static_cast<sd::LongType>(M), usualMacs, M >= 12, [&](sd::LongType start, sd::LongType stop) {
       std::vector<AccT> accum(N);
-      for (auto m = start; m < stop; ++m) {
+      for (sd::LongType m = start; m < stop; ++m) {
         T1* aRow = A + m * K;
         std::fill(accum.begin(), accum.end(), static_cast<AccT>(0));
 
@@ -1487,16 +3039,15 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
           C[m + n * M] = static_cast<T3>(alphaZ * accum[n] +
               (betaPresent ? betaZ * static_cast<AccT>(C[m + n * M]) : static_cast<AccT>(0)));
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, M);
+    });
   } else {
     // General strided path - original implementation
     const sd::LongType cLen = vC->lengthOf();
 
-    auto func = PRAGMA_THREADS_FOR {
+    mmulCpuRunSpinOrParallel_(cLen, cLen * static_cast<sd::LongType>(K), M >= 12, [&](sd::LongType start, sd::LongType stop) {
       std::vector<sd::LongType> aCoords(aRank), bCoords(bRank), cCoords(cRank);
 
-      for (auto i = start; i < stop; i++) {
+      for (sd::LongType i = start; i < stop; i++) {
         // evaluate C coordinates
         INDEX2COORDS(i, cRank, shape::shapeOf(cShapeInfo), cCoords.data());
 
@@ -1530,8 +3081,7 @@ static void usualGemm(NDArray* vA, NDArray* vB, NDArray* vC, const int aMaxis, c
           C[cOffset] = alphaZ * val;
         }
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, cLen);
+    });
   }
 }
 
@@ -1563,8 +3113,9 @@ static void usualGemv( NDArray* vA, NDArray* vX, NDArray* vY, const int incx, co
   const auto aMstride = vA->strideAt(aMaxis);
   const auto aNstride = vA->strideAt(aMaxis == 0 ? 1 : 0);
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; ++i) {
+  mmulCpuRunSpinOrParallel_(static_cast<sd::LongType>(M), static_cast<sd::LongType>(M) * static_cast<sd::LongType>(N), false,
+                            [&](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType i = start; i < stop; ++i) {
       // evaluate offsets
       auto aOffset = i * aMstride;
       auto xOffset = 0;
@@ -1585,9 +3136,7 @@ static void usualGemv( NDArray* vA, NDArray* vX, NDArray* vY, const int incx, co
       else
         Y[yOffset] = alphaZ * val;
     }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, M);
+  });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1654,41 +3203,53 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
 
   if (layout.depthMajor()) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-    if constexpr (std::is_same<W, float16>::value && std::is_same<AccT, float>::value) {
+    if constexpr ((std::is_same<W, float16>::value || std::is_same<W, bfloat16>::value) &&
+                  std::is_same<AccT, float>::value) {
+      constexpr bool isF16 = std::is_same<W, float16>::value;
       static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
-      if (hasAvx2F16c && layout.depthStride == 1 && layout.rows > 0 && layout.depth >= 0) {
-        std::vector<float> xF32(static_cast<size_t>(layout.depth));
+      static const bool hasAvx2 = __builtin_cpu_supports("avx2");
+      const bool isaOk = isF16 ? hasAvx2F16c : hasAvx2;
+      if (isaOk && layout.depthStride == 1 && layout.rows > 0 && layout.depth >= 0) {
+        alignas(32) float stackX[4096];
+        std::vector<float> heapX;
+        float* xF32 = stackX;
+        if (layout.depth > 4096) {
+          heapX.resize(static_cast<size_t>(layout.depth));
+          xF32 = heapX.data();
+        }
         for (sd::LongType k = 0; k < layout.depth; ++k) {
-          xF32[static_cast<size_t>(k)] = static_cast<float>(vector[k * layout.xStride]);
+          xF32[k] = static_cast<float>(vector[k * layout.xStride]);
         }
         const auto* wU16 = reinterpret_cast<const uint16_t*>(weights);
         constexpr sd::LongType kRowBlock = 32;
         const sd::LongType numBlocks = (layout.rows + kRowBlock - 1) / kRowBlock;
-        auto rows = PRAGMA_THREADS_FOR {
+        mmulCpuRunSpinOrParallel_(numBlocks, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
           float sums[kRowBlock];
-          for (auto blk = start; blk < stop; ++blk) {
+          for (sd::LongType blk = start; blk < stop; ++blk) {
             const sd::LongType r0 = blk * kRowBlock;
             const sd::LongType r1 = std::min(layout.rows, r0 + kRowBlock);
-            mixedGemvF16DepthMajorAvx2_(wU16, xF32.data(), sums, r0, r1, layout.depth, layout.rowStride);
+            if constexpr (isF16) {
+              mixedGemvF16DepthMajorAvx2_(wU16, xF32, sums, r0, r1, layout.depth, layout.rowStride);
+            } else {
+              mixedGemvBf16DepthMajorAvx2_(wU16, xF32, sums, r0, r1, layout.depth, layout.rowStride);
+            }
             for (sd::LongType r = r0; r < r1; ++r) store(r, sums[r - r0]);
           }
-        };
-        samediff::Threads::parallel_tad(rows, 0, numBlocks);
+        });
         return;
       }
     }
 #endif
     // A row's weights are adjacent: one dot product per row.
-    auto rows = PRAGMA_THREADS_FOR {
-      for (auto row = start; row < stop; ++row) {
+    mmulCpuRunSpinOrParallel_(layout.rows, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType row = start; row < stop; ++row) {
         const W* rowWeights = weights + row * layout.rowStride;
         AccT sum = static_cast<AccT>(0);
         for (sd::LongType k = 0; k < layout.depth; ++k)
           sum += static_cast<AccT>(rowWeights[k * layout.depthStride]) * static_cast<AccT>(vector[k * layout.xStride]);
         store(row, sum);
       }
-    };
-    samediff::Threads::parallel_tad(rows, 0, layout.rows);
+    });
     return;
   }
 
@@ -1697,31 +3258,44 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
   constexpr sd::LongType kBlockRows = 256;
   const sd::LongType blocks = (layout.rows + kBlockRows - 1) / kBlockRows;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-  if constexpr (std::is_same<W, float16>::value && std::is_same<AccT, float>::value) {
+  if constexpr ((std::is_same<W, float16>::value || std::is_same<W, bfloat16>::value) &&
+                std::is_same<AccT, float>::value) {
+    constexpr bool isF16 = std::is_same<W, float16>::value;
     static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
-    if (hasAvx2F16c && layout.rowStride == 1 && layout.rows > 0 && layout.depth >= 0) {
-      std::vector<float> xF32(static_cast<size_t>(layout.depth));
+    static const bool hasAvx2 = __builtin_cpu_supports("avx2");
+    const bool isaOk = isF16 ? hasAvx2F16c : hasAvx2;
+    if (isaOk && layout.rowStride == 1 && layout.rows > 0 && layout.depth >= 0) {
+      alignas(32) float stackX[4096];
+      std::vector<float> heapX;
+      float* xF32 = stackX;
+      if (layout.depth > 4096) {
+        heapX.resize(static_cast<size_t>(layout.depth));
+        xF32 = heapX.data();
+      }
       for (sd::LongType k = 0; k < layout.depth; ++k) {
-        xF32[static_cast<size_t>(k)] = static_cast<float>(vector[k * layout.xStride]);
+        xF32[k] = static_cast<float>(vector[k * layout.xStride]);
       }
       const auto* wU16 = reinterpret_cast<const uint16_t*>(weights);
-      auto rowBlocks = PRAGMA_THREADS_FOR {
+      mmulCpuRunSpinOrParallel_(blocks, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
         alignas(32) float sums[kBlockRows];
-        for (auto block = start; block < stop; ++block) {
+        for (sd::LongType block = start; block < stop; ++block) {
           const sd::LongType first = block * kBlockRows;
           const sd::LongType count = std::min(kBlockRows, layout.rows - first);
-          mixedGemvF16RowBlockAvx2_(wU16 + first, xF32.data(), sums, layout.depth, layout.depthStride, count);
+          if constexpr (isF16) {
+            mixedGemvF16RowBlockAvx2_(wU16 + first, xF32, sums, layout.depth, layout.depthStride, count);
+          } else {
+            mixedGemvBf16RowBlockAvx2_(wU16 + first, xF32, sums, layout.depth, layout.depthStride, count);
+          }
           for (sd::LongType r = 0; r < count; ++r) store(first + r, sums[r]);
         }
-      };
-      samediff::Threads::parallel_tad(rowBlocks, 0, blocks);
+      });
       return;
     }
   }
 #endif
-  auto rowBlocks = PRAGMA_THREADS_FOR {
+  mmulCpuRunSpinOrParallel_(blocks, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
     AccT sums[kBlockRows];
-    for (auto block = start; block < stop; ++block) {
+    for (sd::LongType block = start; block < stop; ++block) {
       const sd::LongType first = block * kBlockRows;
       const sd::LongType count = std::min(kBlockRows, layout.rows - first);
       std::fill(sums, sums + count, static_cast<AccT>(0));
@@ -1733,8 +3307,7 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
       }
       for (sd::LongType r = 0; r < count; ++r) store(first + r, sums[r]);
     }
-  };
-  samediff::Threads::parallel_tad(rowBlocks, 0, blocks);
+  });
 }
 
 static void mixedGemv(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::MixedGemvLayout& layout,
@@ -2196,47 +3769,58 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
   const bool allBatchContiguous = aBatchContiguous && bBatchContiguous && cBatchContiguous;
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-  if constexpr (std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
-                std::is_same<T3, float16>::value) {
+  if constexpr ((std::is_same<T1, float16>::value && std::is_same<T2, float16>::value &&
+                 std::is_same<T3, float16>::value) ||
+                (std::is_same<T1, bfloat16>::value && std::is_same<T2, bfloat16>::value &&
+                 std::is_same<T3, bfloat16>::value)) {
+    constexpr bool isF16 = std::is_same<T1, float16>::value;
     static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
-    if (hasAvx2F16c && is3D && aRowMajor && cRowMajor && (bRowMajor || bColMajor) && allBatchContiguous &&
+    static const bool hasAvx2 = __builtin_cpu_supports("avx2");
+    static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    const bool isaOk = isF16 ? hasAvx2F16c : hasAvx2;
+    const bool fmaIsaOk = isF16 ? (hasAvx2Fma && hasAvx2F16c) : hasAvx2Fma;
+    if (isaOk && is3D && aRowMajor && cRowMajor && (bRowMajor || bColMajor) && allBatchContiguous &&
         M > 0 && N > 0 && K >= 0) {
       const sd::LongType batchSize = vA->sizeAt(0);
+      const float alphaF = static_cast<float>(alpha);
+      const float betaF = static_cast<float>(beta);
+      if (M >= 2 && K > 0 && K <= 8192 && fmaIsaOk &&
+          vA->getDataBuffer() != vC->getDataBuffer() && vB->getDataBuffer() != vC->getDataBuffer()) {
+        usualGemmPackedF16Bf16_<T1>(A, B, C, batchSize, M, N, K, bRowMajor, true,
+                                    alphaF, betaF, betaPresent);
+        return;
+      }
       const sd::LongType strideA = M * K;
       const sd::LongType strideB = K * N;
       const sd::LongType strideC = M * N;
       const auto* aU16 = reinterpret_cast<const uint16_t*>(A);
       const auto* bU16 = reinterpret_cast<const uint16_t*>(B);
       auto* cU16 = reinterpret_cast<uint16_t*>(C);
-      const float alphaF = static_cast<float>(alpha);
-      const float betaF = static_cast<float>(beta);
       if (bRowMajor) {
         const sd::LongType nTiles = (N + MMUL_F16_TILE_N - 1) / MMUL_F16_TILE_N;
         const sd::LongType totalTasks = batchSize * M * nTiles;
         const sd::LongType totalMacs = batchSize * M * N * K;
-        if (totalTasks <= 1 || totalMacs <= 32768) {
-          for (sd::LongType t = 0; t < totalTasks; ++t) {
-            const sd::LongType bm = t / nTiles;
-            const sd::LongType b = bm / M;
-            const sd::LongType m = bm % M;
-            const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
-            const sd::LongType n1 = std::min(N, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
+        auto runRmTask = [&](sd::LongType t) {
+          const sd::LongType bm = t / nTiles;
+          const sd::LongType b = bm / M;
+          const sd::LongType m = bm % M;
+          const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
+          const sd::LongType n1 = std::min(N, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
+          if constexpr (isF16) {
             usualGemmF16RowMajorTile_(aU16 + b * strideA + m * K, bU16 + b * strideB, cU16 + b * strideC,
                                       m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
+          } else {
+            usualGemmBf16RowMajorTile_(aU16 + b * strideA + m * K, bU16 + b * strideB, cU16 + b * strideC,
+                                       m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
           }
+        };
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          for (sd::LongType t = 0; t < totalTasks; ++t) runRmTask(t);
         } else {
-          auto func = PRAGMA_THREADS_FOR {
-            for (auto t = start; t < stop; ++t) {
-              const sd::LongType bm = t / nTiles;
-              const sd::LongType b = bm / M;
-              const sd::LongType m = bm % M;
-              const sd::LongType n0 = (t % nTiles) * MMUL_F16_TILE_N;
-              const sd::LongType n1 = std::min(N, n0 + static_cast<sd::LongType>(MMUL_F16_TILE_N));
-              usualGemmF16RowMajorTile_(aU16 + b * strideA + m * K, bU16 + b * strideB, cU16 + b * strideC,
-                                        m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
-            }
-          };
-          samediff::Threads::parallel_tad(func, 0, totalTasks);
+          mmulCpuRunSpinOrParallel_(totalTasks, totalMacs, M >= 12 || totalMacs >= 2000000,
+                                    [&](sd::LongType start, sd::LongType stop) {
+            for (sd::LongType t = start; t < stop; ++t) runRmTask(t);
+          });
         }
         return;
       }
@@ -2245,34 +3829,42 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
         const sd::LongType nBlocks = (N + kColBlock - 1) / kColBlock;
         const sd::LongType totalTasks = batchSize * M * nBlocks;
         const sd::LongType totalMacs = batchSize * M * N * K;
-        std::vector<float> aF32(static_cast<size_t>(batchSize * M * K));
-        for (sd::LongType bm = 0; bm < batchSize * M; ++bm) {
-          usualGemmF16ConvertRow_(aU16 + bm * K, aF32.data() + bm * K, K);
+        const sd::LongType totalA = batchSize * M * K;
+        alignas(32) float stackAF32[4096];
+        std::vector<float> heapAF32;
+        float* aF32Ptr = stackAF32;
+        if (totalA > 4096) {
+          heapAF32.resize(static_cast<size_t>(totalA));
+          aF32Ptr = heapAF32.data();
         }
-        const float* aF32Ptr = aF32.data();
-        if (totalTasks <= 1 || totalMacs <= 32768) {
-          for (sd::LongType t = 0; t < totalTasks; ++t) {
-            const sd::LongType bm = t / nBlocks;
-            const sd::LongType b = bm / M;
-            const sd::LongType m = bm % M;
-            const sd::LongType n0 = (t % nBlocks) * kColBlock;
-            const sd::LongType n1 = std::min(N, n0 + kColBlock);
+        for (sd::LongType bm = 0; bm < batchSize * M; ++bm) {
+          if constexpr (isF16) {
+            usualGemmF16ConvertRow_(aU16 + bm * K, aF32Ptr + bm * K, K);
+          } else {
+            usualGemmBf16ConvertRow_(aU16 + bm * K, aF32Ptr + bm * K, K);
+          }
+        }
+        auto runCmTask = [&](sd::LongType t) {
+          const sd::LongType bm = t / nBlocks;
+          const sd::LongType b = bm / M;
+          const sd::LongType m = bm % M;
+          const sd::LongType n0 = (t % nBlocks) * kColBlock;
+          const sd::LongType n1 = std::min(N, n0 + kColBlock);
+          if constexpr (isF16) {
             usualGemmF16ColMajorBBlock_(aF32Ptr + bm * K, bU16 + b * strideB, cU16 + b * strideC,
                                         m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
+          } else {
+            usualGemmBf16ColMajorBBlock_(aF32Ptr + bm * K, bU16 + b * strideB, cU16 + b * strideC,
+                                         m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
           }
+        };
+        if (totalTasks <= 1 || totalMacs <= 32768) {
+          for (sd::LongType t = 0; t < totalTasks; ++t) runCmTask(t);
         } else {
-          auto func = PRAGMA_THREADS_FOR {
-            for (auto t = start; t < stop; ++t) {
-              const sd::LongType bm = t / nBlocks;
-              const sd::LongType b = bm / M;
-              const sd::LongType m = bm % M;
-              const sd::LongType n0 = (t % nBlocks) * kColBlock;
-              const sd::LongType n1 = std::min(N, n0 + kColBlock);
-              usualGemmF16ColMajorBBlock_(aF32Ptr + bm * K, bU16 + b * strideB, cU16 + b * strideC,
-                                          m, M, K, N, n0, n1, true, alphaF, betaF, betaPresent);
-            }
-          };
-          samediff::Threads::parallel_tad(func, 0, totalTasks);
+          mmulCpuRunSpinOrParallel_(totalTasks, totalMacs, M >= 12 || totalMacs >= 2000000,
+                                    [&](sd::LongType start, sd::LongType stop) {
+            for (sd::LongType t = start; t < stop; ++t) runCmTask(t);
+          });
         }
         return;
       }
@@ -2295,10 +3887,12 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
     const sd::LongType strideA = M * K;
     const sd::LongType strideB = K * N;
     const sd::LongType strideC = M * N;
+    const sd::LongType totalMacs = totalRows * N * K;
 
-    auto func = PRAGMA_THREADS_FOR {
+    mmulCpuRunSpinOrParallel_(totalRows, totalMacs, M >= 12 || totalMacs >= 2000000,
+                              [&](sd::LongType start, sd::LongType stop) {
       std::vector<AccT> accum(N);
-      for (auto rowIdx = start; rowIdx < stop; ++rowIdx) {
+      for (sd::LongType rowIdx = start; rowIdx < stop; ++rowIdx) {
         const sd::LongType b = rowIdx / M;
         const sd::LongType m = rowIdx % M;
         T1* aRow = A + b * strideA + m * K;
@@ -2319,15 +3913,15 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
           cRow[n] = static_cast<T3>(alphaZ * accum[n] +
               (betaPresent ? betaZ * static_cast<AccT>(cRow[n]) : static_cast<AccT>(0)));
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, totalRows);
+    });
   } else {
     // General strided path - original implementation
     const sd::LongType cLen = vC->lengthOf();
 
     sd::LongType *cShape = shape::shapeOf(cShapeInfo);
 
-    auto func = PRAGMA_THREADS_FOR {
+    mmulCpuRunSpinOrParallel_(cLen, cLen * K, M >= 12 || (cLen * K) >= 2000000,
+                              [&](sd::LongType start, sd::LongType stop) {
       std::vector<sd::LongType> aCoords(aRank), bCoords(bRank), cCoords(cRank);
 
       for (sd::LongType i = start; i < stop; ++i) {
@@ -2373,9 +3967,7 @@ static void batchedGemm(NDArray* vA, NDArray* vB, NDArray* vC, const sd::LongTyp
         else
           C[cOffset] = alphaZ * val;
       }
-    };
-
-    samediff::Threads::parallel_tad(func, 0, cLen);
+    });
   }
 }
 //////////////////////////////////////////////////////////////////////////

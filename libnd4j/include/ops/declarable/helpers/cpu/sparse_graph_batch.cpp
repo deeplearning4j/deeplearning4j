@@ -29,13 +29,68 @@
 
 #include <ops/declarable/helpers/sparse_graph_batch.h>
 #include <execution/Threads.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
+#include <algorithm>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void sgbRunSpinOrParallel_(sd::LongType workItems, sd::LongType totalElems, Fn&& fn) {
+    if (workItems <= 0) return;
+    if (workItems <= 1 || totalElems <= 8192) {
+        fn(0, workItems);
+        return;
+    }
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        sd::LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const sd::LongType base = c->total / c->workers;
+        const sd::LongType rem = c->total % c->workers;
+        const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (totalElems <= 131072) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<sd::LongType>(
+            {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalElems / 8192)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<sd::LongType>(
+            {workItems, static_cast<sd::LongType>(cap), std::max<sd::LongType>(2, totalElems / 32768)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+}  // namespace
 
 // ────────────────────────────────────────────────────────────────────────────
 // Forward helpers (typed)
@@ -62,73 +117,96 @@ static void graphDisjointUnionFwd_(
     I*  rpBuf  = rowPtrOut.bufferAsT<I>();
     int* bvBuf = batchVec.bufferAsT<int>();
 
-    sd::LongType cumN   = 0;
-    sd::LongType cumNnz = 0;
+    const sd::LongType xos0 = Xout.strideAt(0);
+    const sd::LongType xos1 = Xout.strideAt(1);
+    const sd::LongType vos0 = valsOut.strideAt(0);
+    const sd::LongType cios0 = colIdxOut.strideAt(0);
+    const sd::LongType rpos0 = rowPtrOut.strideAt(0);
+
+    std::vector<sd::LongType> cumN(static_cast<size_t>(K + 1), 0);
+    std::vector<sd::LongType> cumNnz(static_cast<size_t>(K + 1), 0);
+    for (sd::LongType k = 0; k < K; ++k) {
+        cumN[static_cast<size_t>(k + 1)] = cumN[static_cast<size_t>(k)] + Xs[k]->sizeAt(0);
+        cumNnz[static_cast<size_t>(k + 1)] = cumNnz[static_cast<size_t>(k)] + vals[k]->lengthOf();
+    }
 
     rpBuf[0] = static_cast<I>(0);
+    const sd::LongType totalWork = cumN[static_cast<size_t>(K)] * (F + 2) + cumNnz[static_cast<size_t>(K)] * 2;
 
-    for (sd::LongType k = 0; k < K; ++k) {
-        const sd::LongType Nk   = Xs[k]->sizeAt(0);
+    auto processGraph = [&](sd::LongType k) {
+        const sd::LongType cN = cumN[static_cast<size_t>(k)];
+        const sd::LongType cNnz = cumNnz[static_cast<size_t>(k)];
+        const sd::LongType Nk = Xs[k]->sizeAt(0);
         const sd::LongType nnzk = vals[k]->lengthOf();
 
-        // --- copy X_k rows into Xout ---
-        const X*  xkBuf  = Xs[k]->bufferAsT<X>();
+        const X* xkBuf = Xs[k]->bufferAsT<X>();
         const sd::LongType xks0 = Xs[k]->strideAt(0);
         const sd::LongType xks1 = Xs[k]->strideAt(1);
-        const sd::LongType xos0 = Xout.strideAt(0);
-        const sd::LongType xos1 = Xout.strideAt(1);
-
-        auto copyRows = PRAGMA_THREADS_FOR {
-            for (auto i = start; i < stop; ++i) {
-                for (sd::LongType f = 0; f < F; ++f) {
-                    xoBuf[(cumN + i) * xos0 + f * xos1] = xkBuf[i * xks0 + f * xks1];
+        if (Nk > 0) {
+            std::fill_n(bvBuf + cN, Nk, static_cast<int>(k));
+            if (xks1 == 1 && xos1 == 1) {
+                if (xks0 == F && xos0 == F) {
+                    std::memcpy(xoBuf + cN * xos0, xkBuf, static_cast<size_t>(Nk * F) * sizeof(X));
+                } else {
+                    const size_t rowBytes = static_cast<size_t>(F) * sizeof(X);
+                    for (sd::LongType i = 0; i < Nk; ++i) {
+                        std::memcpy(xoBuf + (cN + i) * xos0, xkBuf + i * xks0, rowBytes);
+                    }
                 }
-                bvBuf[cumN + i] = static_cast<int>(k);
+            } else {
+                for (sd::LongType i = 0; i < Nk; ++i) {
+                    for (sd::LongType f = 0; f < F; ++f) {
+                        xoBuf[(cN + i) * xos0 + f * xos1] = xkBuf[i * xks0 + f * xks1];
+                    }
+                }
             }
-        };
-        samediff::Threads::parallel_for(copyRows, 0, Nk);
+        }
 
-        // --- copy vals_k ---
         const X* vkBuf = vals[k]->bufferAsT<X>();
         const sd::LongType vks0 = vals[k]->strideAt(0);
-        const sd::LongType vos0 = valsOut.strideAt(0);
-        auto copyValues = PRAGMA_THREADS_FOR {
-            for (auto e = start; e < stop; ++e) {
-                voBuf[(cumNnz + e) * vos0] = vkBuf[e * vks0];
+        if (nnzk > 0) {
+            if (vks0 == 1 && vos0 == 1) {
+                std::memcpy(voBuf + cNnz, vkBuf, static_cast<size_t>(nnzk) * sizeof(X));
+            } else {
+                for (sd::LongType e = 0; e < nnzk; ++e) {
+                    voBuf[(cNnz + e) * vos0] = vkBuf[e * vks0];
+                }
             }
-        };
-        samediff::Threads::parallel_for(copyValues, 0, nnzk);
+        }
 
-        // --- copy and offset colIdx_k ---
         const I* cikBuf = colIdxs[k]->bufferAsT<I>();
         const sd::LongType ciks0 = colIdxs[k]->strideAt(0);
-        const sd::LongType cios0 = colIdxOut.strideAt(0);
-        const I  colOffset = static_cast<I>(cumN);
-        auto offsetColumns = PRAGMA_THREADS_FOR {
-            for (auto e = start; e < stop; ++e) {
-                ciBuf[(cumNnz + e) * cios0] = cikBuf[e * ciks0] + colOffset;
-            }
-        };
-        samediff::Threads::parallel_for(offsetColumns, 0, nnzk);
+        const I colOffset = static_cast<I>(cN);
+        if (ciks0 == 1 && cios0 == 1) {
+            I* ciDst = ciBuf + cNnz;
+            PRAGMA_OMP_SIMD
+            for (sd::LongType e = 0; e < nnzk; ++e) ciDst[e] = cikBuf[e] + colOffset;
+        } else {
+            for (sd::LongType e = 0; e < nnzk; ++e) ciBuf[(cNnz + e) * cios0] = cikBuf[e * ciks0] + colOffset;
+        }
 
-        // --- stitch rowPtr_k (skip the first element since rowPtr[0] = 0 always) ---
         const I* rpkBuf = rowPtrs[k]->bufferAsT<I>();
         const sd::LongType rpks0 = rowPtrs[k]->strideAt(0);
-        const sd::LongType rpos0 = rowPtrOut.strideAt(0);
-        const I  nnzOffset = static_cast<I>(cumNnz);
-        // write rowPtr_combined[cumN+1 .. cumN+Nk] from rowPtrs[k][1..Nk]
-        auto stitchRowPointers = PRAGMA_THREADS_FOR {
-            for (auto i = start; i < stop; ++i) {
-                rpBuf[(cumN + i + 1) * rpos0] = rpkBuf[(i + 1) * rpks0] + nnzOffset;
-            }
-        };
-        samediff::Threads::parallel_for(stitchRowPointers, 0, Nk);
+        const I nnzOffset = static_cast<I>(cNnz);
+        if (rpks0 == 1 && rpos0 == 1) {
+            I* rpDst = rpBuf + cN + 1;
+            const I* rpSrc = rpkBuf + 1;
+            PRAGMA_OMP_SIMD
+            for (sd::LongType i = 0; i < Nk; ++i) rpDst[i] = rpSrc[i] + nnzOffset;
+        } else {
+            for (sd::LongType i = 0; i < Nk; ++i) rpBuf[(cN + i + 1) * rpos0] = rpkBuf[(i + 1) * rpks0] + nnzOffset;
+        }
+    };
 
-        cumN   += Nk;
-        cumNnz += nnzk;
+    if (K > 1) {
+        sgbRunSpinOrParallel_(K, totalWork, [&](sd::LongType start, sd::LongType stop) {
+            for (sd::LongType k = start; k < stop; ++k) processGraph(k);
+        });
+    } else if (K == 1) {
+        processGraph(0);
     }
-    // final element (should already be set by the last graph's last row)
-    rpBuf[cumN] = static_cast<I>(cumNnz);
+
+    rpBuf[cumN[static_cast<size_t>(K)]] = static_cast<I>(cumNnz[static_cast<size_t>(K)]);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -152,32 +230,56 @@ static void graphDisjointUnionBp_(
     const sd::LongType dxos0 = dXout.strideAt(0);
     const sd::LongType dxos1 = dXout.strideAt(1);
     const sd::LongType dvos0 = dValsOut.strideAt(0);
+    const sd::LongType totalWork =
+        K > 0 ? (cumN[static_cast<size_t>(K)] * F + cumNnz[static_cast<size_t>(K)]) : 0;
 
-    for (sd::LongType k = 0; k < K; ++k) {
-        const sd::LongType Nk   = cumN[k + 1]   - cumN[k];
-        const sd::LongType nnzk = cumNnz[k + 1] - cumNnz[k];
+    auto processGraphBp = [&](sd::LongType k) {
+        const sd::LongType cN = cumN[static_cast<size_t>(k)];
+        const sd::LongType cNnz = cumNnz[static_cast<size_t>(k)];
+        const sd::LongType Nk = cumN[static_cast<size_t>(k + 1)] - cN;
+        const sd::LongType nnzk = cumNnz[static_cast<size_t>(k + 1)] - cNnz;
 
         X* dxkBuf = dXs[k]->bufferAsT<X>();
         const sd::LongType dxks0 = dXs[k]->strideAt(0);
         const sd::LongType dxks1 = dXs[k]->strideAt(1);
-
-        auto copyRowGradients = PRAGMA_THREADS_FOR {
-            for (auto i = start; i < stop; ++i) {
-                for (sd::LongType f = 0; f < F; ++f) {
-                    dxkBuf[i * dxks0 + f * dxks1] = dxoBuf[(cumN[k] + i) * dxos0 + f * dxos1];
+        if (Nk > 0) {
+            if (dxks1 == 1 && dxos1 == 1) {
+                if (dxks0 == F && dxos0 == F) {
+                    std::memcpy(dxkBuf, dxoBuf + cN * dxos0, static_cast<size_t>(Nk * F) * sizeof(X));
+                } else {
+                    const size_t rowBytes = static_cast<size_t>(F) * sizeof(X);
+                    for (sd::LongType i = 0; i < Nk; ++i) {
+                        std::memcpy(dxkBuf + i * dxks0, dxoBuf + (cN + i) * dxos0, rowBytes);
+                    }
+                }
+            } else {
+                for (sd::LongType i = 0; i < Nk; ++i) {
+                    for (sd::LongType f = 0; f < F; ++f) {
+                        dxkBuf[i * dxks0 + f * dxks1] = dxoBuf[(cN + i) * dxos0 + f * dxos1];
+                    }
                 }
             }
-        };
-        samediff::Threads::parallel_for(copyRowGradients, 0, Nk);
+        }
 
         X* dvkBuf = dVals[k]->bufferAsT<X>();
         const sd::LongType dvks0 = dVals[k]->strideAt(0);
-        auto copyValueGradients = PRAGMA_THREADS_FOR {
-            for (auto e = start; e < stop; ++e) {
-                dvkBuf[e * dvks0] = dvoeBuf[(cumNnz[k] + e) * dvos0];
+        if (nnzk > 0) {
+            if (dvks0 == 1 && dvos0 == 1) {
+                std::memcpy(dvkBuf, dvoeBuf + cNnz, static_cast<size_t>(nnzk) * sizeof(X));
+            } else {
+                for (sd::LongType e = 0; e < nnzk; ++e) {
+                    dvkBuf[e * dvks0] = dvoeBuf[(cNnz + e) * dvos0];
+                }
             }
-        };
-        samediff::Threads::parallel_for(copyValueGradients, 0, nnzk);
+        }
+    };
+
+    if (K > 1) {
+        sgbRunSpinOrParallel_(K, totalWork, [&](sd::LongType start, sd::LongType stop) {
+            for (sd::LongType k = start; k < stop; ++k) processGraphBp(k);
+        });
+    } else if (K == 1) {
+        processGraphBp(0);
     }
 }
 

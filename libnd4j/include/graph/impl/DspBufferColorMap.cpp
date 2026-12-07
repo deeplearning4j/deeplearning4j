@@ -36,6 +36,26 @@
 namespace sd {
 namespace graph {
 
+namespace {
+
+inline bool warmupDeviceAllowed(int device) {
+  return dspHasDeviceMemory() ? (device >= 0) : true;
+}
+
+inline bool warmupStreamAllowed(void* stream) {
+  return dspHasDeviceMemory() ? (stream != nullptr) : true;
+}
+
+inline bool warmupBufferMatchesDevice(DataBuffer* db, int device) {
+  if (db == nullptr) return false;
+  if (dspHasDeviceMemory()) {
+    return db->special() != nullptr && db->deviceId() == device;
+  }
+  return db->primary() != nullptr;
+}
+
+}  // namespace
+
 // ─── SlotLivenessData validation ─────────────────────────────────────────────
 
 void SlotLivenessData::validate() const {
@@ -107,7 +127,7 @@ bool DspBufferColorMap::warmupReadersPrecede(int occupant, int step,
     return s >= 0 && s < step && static_cast<size_t>(s) < ancestors.size() && ancestors[s];
   };
   const auto& readers = warmupReaders_[occupant];
-  if (readers.empty() || !precedes(warmupProducer_[occupant])) return false;
+  if (!precedes(warmupProducer_[occupant])) return false;
   for (int reader : readers) {
     if (!precedes(reader)) return false;
   }
@@ -125,17 +145,24 @@ bool DspBufferColorMap::aliasReachesColor(int slot, int c) const {
   return false;
 }
 
+static bool isWarmupDenseContiguous_(const LongType* info) {
+  if (info == nullptr) return false;
+  if (shape::order(info) == 'c') return shape::isDenseRowMajor(info);
+  return shape::strideDescendingCAscendingF(const_cast<LongType*>(info));
+}
+
 NDArray* DspBufferColorMap::reuseWarmup(
     int slot, int step, const LongType* shapeInfo, int device, void* stream,
     const std::vector<bool>& ancestors, NDArray** outputSlots) {
-  if (!warmupEligible(slot) || colorOf_[slot] >= 0 || device < 0 || stream == nullptr ||
+  if (!warmupEligible(slot) || colorOf_[slot] >= 0 ||
+      !warmupDeviceAllowed(device) || !warmupStreamAllowed(stream) ||
       shape::isEmptyConst(shapeInfo) ||
-      !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) {
+      !isWarmupDenseContiguous_(shapeInfo)) {
     DSP_DIAG(MEMORY, "WARMUP_REUSE_DECLINE: slot=%d eligible=%d hasColor=%d device=%d stream=%p "
              "empty=%d contig=%d",
              slot, warmupEligible(slot) ? 1 : 0, colorOf_[slot] >= 0 ? 1 : 0, device, stream,
              shape::isEmptyConst(shapeInfo) ? 1 : 0,
-             shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo)) ? 1 : 0);
+             isWarmupDenseContiguous_(shapeInfo) ? 1 : 0);
     return nullptr;
   }
   const auto dtype = ArrayOptions::dataType(shapeInfo);
@@ -158,7 +185,7 @@ NDArray* DspBufferColorMap::reuseWarmup(
     auto* master = outputSlots[color.masterSlotIdx];
     if (master == nullptr || master->dataBuffer() != color.sharedBuffer ||
         !color.sharedBuffer->isValid() || color.sharedBuffer->isClosed() ||
-        color.sharedBuffer->deviceId() != device) continue;
+        !warmupBufferMatchesDevice(color.sharedBuffer, device)) continue;
     // Best fit: the smallest free storage that holds this slot keeps larger
     // colors free for the larger writers that follow.
     if (best < 0 || color.bufferBytes < colorInfos_[best].bufferBytes) best = c;
@@ -201,9 +228,10 @@ void DspBufferColorMap::noteWarmupRead(int slot, NDArray* published, int device,
 }
 
 void DspBufferColorMap::recordWarmup(int slot, NDArray* array, int device, void* stream) {
-  if (!warmupEligible(slot) || colorOf_[slot] >= 0 || device < 0 || stream == nullptr ||
+  if (!warmupEligible(slot) || colorOf_[slot] >= 0 ||
+      !warmupDeviceAllowed(device) || !warmupStreamAllowed(stream) ||
       array == nullptr || array->offset() != 0 ||
-      !shape::strideDescendingCAscendingF(array->shapeInfo())) {
+      !isWarmupDenseContiguous_(array->shapeInfo())) {
     if (DSP_DIAG_ENABLED(MEMORY)) {
       DSP_DIAG(MEMORY, "WARMUP_RECORD_DECLINE: slot=%d eligible=%d hasColor=%d device=%d "
                "stream=%p array=%p offset=%lld contig=%d",
@@ -211,7 +239,7 @@ void DspBufferColorMap::recordWarmup(int slot, NDArray* array, int device, void*
                device, stream, (void*)array,
                array != nullptr ? (long long)array->offset() : -1LL,
                array != nullptr
-                   ? shape::strideDescendingCAscendingF(array->shapeInfo()) ? 1 : 0
+                   ? isWarmupDenseContiguous_(array->shapeInfo()) ? 1 : 0
                    : 0);
     }
     return;
@@ -228,7 +256,7 @@ void DspBufferColorMap::recordWarmup(int slot, NDArray* array, int device, void*
     return;
   }
   auto* db = array->dataBuffer();
-  if (db == nullptr || db->special() == nullptr || db->deviceId() != device) return;
+  if (!warmupBufferMatchesDevice(db, device)) return;
   ColorInfo color;
   color.masterSlotIdx = slot;
   color.memberCount = 1;

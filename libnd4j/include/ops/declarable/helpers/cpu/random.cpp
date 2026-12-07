@@ -25,19 +25,82 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/RandomLauncher.h>
 #include <helpers/ShapeUtils.h>
+#include <system/Environment.h>
+#include <algorithm>
 #if NOT_EXCLUDED(OP_random)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
 
+namespace {
+inline bool randIsDenseC_(const LongType* shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' ||
+      !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) {
+    return false;
+  }
+  const int rank = shape::rank(shapeInfo);
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+inline void randRunSpinOrParallel_(LongType totalTasks, LongType totalOps, Fn&& fn) {
+  if (totalTasks <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (totalTasks <= 1 || physMax <= 1 || totalOps < 4096) {
+    fn(0, totalTasks);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalOps < 65536) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalTasks, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalTasks, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+}  // namespace
 
 template <typename Z>
 static void fillRandomGamma_(LaunchContext* context, graph::RandomGenerator& rng, NDArray* alpha, NDArray* beta,
                              NDArray* output) {
   using C = RandomComputeT<Z>;
-  // Output element i samples with parameters i % length of alpha and beta broadcast together.
-  // evalBroadcastShapeInfo requires a null out-pointer, so alpha's own shape is only the
-  // no-beta parameter shape.
   LongType* parameterShape = nullptr;
   if (beta == nullptr) {
     parameterShape = alpha->shapeInfo();
@@ -48,34 +111,40 @@ static void fillRandomGamma_(LaunchContext* context, graph::RandomGenerator& rng
   NDArray* alphas = randomParameter(alpha, parameterShape, DataTypeUtils::fromT<C>(), context);
   NDArray* rates = beta != nullptr ? randomParameter(beta, parameterShape, DataTypeUtils::fromT<C>(), context) : nullptr;
 
-  // Zero-length output draws nothing and must leave the generator unchanged (ADR-0126: a random
-  // op advances the generator only once a draw is written; CUDA's fillGammaKernel caller below
-  // already gates its randomStateAdvance the same way). rewindH is not a no-op for steps == 0
-  // (it unconditionally permutes _nodeState), so the call itself -- not just its argument --
-  // must be skipped.
-  if (output->lengthOf() > 0) {
+  const LongType outLen = output->lengthOf();
+  if (outLen > 0) {
     NDArray::preparePrimaryUse({output}, {alphas, rates});
     const C* alphaBuf = alphas->bufferAsT<C>();
     const C* rateBuf = rates != nullptr ? rates->bufferAsT<C>() : nullptr;
     const LongType parameters = alphas->lengthOf();
     Z* outputBuf = output->bufferAsT<Z>();
     const LongType* outputShapeInfo = output->shapeInfo();
-    const LongType rank = shape::rank(outputShapeInfo);
 
-    auto func = PRAGMA_THREADS_FOR {
-      LongType coords[SD_MAX_RANK];
-      LongType offset;
-      for (auto i = start; i < stop; i++) {
-        const LongType p = i % parameters;
-        const C sample = sampleGamma<C>(rng, i, alphaBuf[p], rateBuf != nullptr ? rateBuf[p] : C(1));
-        INDEX2COORDS(i, rank, shape::shapeOf(outputShapeInfo), coords);
-        COORDS2INDEX(rank, shape::stride(outputShapeInfo), coords, offset);
-        outputBuf[offset] = static_cast<Z>(sample);
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, output->lengthOf());
+    if (randIsDenseC_(outputShapeInfo)) {
+      randRunSpinOrParallel_(outLen, outLen * 8, [&](LongType start, LongType stop) {
+        for (LongType i = start; i < stop; ++i) {
+          const LongType p = (parameters == 1) ? 0 : (i % parameters);
+          outputBuf[i] = static_cast<Z>(sampleGamma<C>(rng, i, alphaBuf[p], rateBuf != nullptr ? rateBuf[p] : C(1)));
+        }
+      });
+    } else {
+      const LongType rank = shape::rank(outputShapeInfo);
+      const LongType* outShape = shape::shapeOf(outputShapeInfo);
+      const LongType* outStride = shape::stride(outputShapeInfo);
+      randRunSpinOrParallel_(outLen, outLen * 8, [&](LongType start, LongType stop) {
+        LongType coords[SD_MAX_RANK];
+        LongType offset;
+        for (LongType i = start; i < stop; ++i) {
+          const LongType p = (parameters == 1) ? 0 : (i % parameters);
+          const C sample = sampleGamma<C>(rng, i, alphaBuf[p], rateBuf != nullptr ? rateBuf[p] : C(1));
+          INDEX2COORDS(i, rank, outShape, coords);
+          COORDS2INDEX(rank, outStride, coords, offset);
+          outputBuf[offset] = static_cast<Z>(sample);
+        }
+      });
+    }
     NDArray::registerPrimaryUse({output}, {alphas, rates});
-    rng.rewindH(output->lengthOf());
+    rng.rewindH(outLen);
   }
 
   delete alphas;
@@ -94,33 +163,41 @@ BUILD_SINGLE_TEMPLATE( void fillRandomGamma_,
 template <typename Z>
 static void fillRandomPoisson_(LaunchContext* context, graph::RandomGenerator& rng, NDArray* lambda, NDArray* output) {
   using C = RandomComputeT<Z>;
-  // Output element i samples with lambda i % lambda's length.
   NDArray* lambdas = randomParameter(lambda, lambda->shapeInfo(), DataTypeUtils::fromT<C>(), context);
 
-  // Zero-length output draws nothing and must leave the generator unchanged -- see the matching
-  // guard and comment in fillRandomGamma_ above (ADR-0126; CUDA's fillPoissonKernel caller below
-  // already gates its randomStateAdvance the same way).
-  if (output->lengthOf() > 0) {
+  const LongType outLen = output->lengthOf();
+  if (outLen > 0) {
     NDArray::preparePrimaryUse({output}, {lambdas});
     const C* lambdaBuf = lambdas->bufferAsT<C>();
     const LongType parameters = lambdas->lengthOf();
     Z* outputBuf = output->bufferAsT<Z>();
     const LongType* outputShapeInfo = output->shapeInfo();
-    const LongType rank = shape::rank(outputShapeInfo);
 
-    auto func = PRAGMA_THREADS_FOR {
-      LongType coords[SD_MAX_RANK];
-      LongType offset;
-      for (auto i = start; i < stop; i++) {
-        const C sample = samplePoisson<C>(rng, i, lambdaBuf[i % parameters]);
-        INDEX2COORDS(i, rank, shape::shapeOf(outputShapeInfo), coords);
-        COORDS2INDEX(rank, shape::stride(outputShapeInfo), coords, offset);
-        outputBuf[offset] = static_cast<Z>(sample);
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, output->lengthOf());
+    if (randIsDenseC_(outputShapeInfo)) {
+      randRunSpinOrParallel_(outLen, outLen * 8, [&](LongType start, LongType stop) {
+        for (LongType i = start; i < stop; ++i) {
+          const LongType p = (parameters == 1) ? 0 : (i % parameters);
+          outputBuf[i] = static_cast<Z>(samplePoisson<C>(rng, i, lambdaBuf[p]));
+        }
+      });
+    } else {
+      const LongType rank = shape::rank(outputShapeInfo);
+      const LongType* outShape = shape::shapeOf(outputShapeInfo);
+      const LongType* outStride = shape::stride(outputShapeInfo);
+      randRunSpinOrParallel_(outLen, outLen * 8, [&](LongType start, LongType stop) {
+        LongType coords[SD_MAX_RANK];
+        LongType offset;
+        for (LongType i = start; i < stop; ++i) {
+          const LongType p = (parameters == 1) ? 0 : (i % parameters);
+          const C sample = samplePoisson<C>(rng, i, lambdaBuf[p]);
+          INDEX2COORDS(i, rank, outShape, coords);
+          COORDS2INDEX(rank, outStride, coords, offset);
+          outputBuf[offset] = static_cast<Z>(sample);
+        }
+      });
+    }
     NDArray::registerPrimaryUse({output}, {lambdas});
-    rng.rewindH(output->lengthOf());
+    rng.rewindH(outLen);
   }
 
   delete lambdas;
@@ -145,17 +222,18 @@ void fillRandomUniform_(LaunchContext* context, graph::RandomGenerator& rng, NDA
   if (output->isR())
     RandomLauncher::fillUniform(context, rng, output, minVal, maxVal);
   else if (output->lengthOf() > 0) {
-    // Zero-length output draws nothing and must leave the generator unchanged -- see the
-    // matching guard and comment in fillRandomGamma_ above (ADR-0126; CUDA's fillRandomUniform_
-    // integer branch below already gates its randomStateAdvance the same way).
-    auto draw = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        output->r<T>(i) = rng.relativeT<T>(i, minVal, maxVal);
-      }
-    };
-    samediff::Threads::parallel_for(draw, 0, output->lengthOf());
-    // The floating fill above rewinds inside the random launcher; the next fill must draw anew.
-    rng.rewindH(output->lengthOf());
+    const LongType outLen = output->lengthOf();
+    if (randIsDenseC_(output->shapeInfo())) {
+      T* outBuf = output->bufferAsT<T>();
+      randRunSpinOrParallel_(outLen, outLen * 2, [&](LongType start, LongType stop) {
+        for (LongType i = start; i < stop; ++i) outBuf[i] = rng.relativeT<T>(i, minVal, maxVal);
+      });
+    } else {
+      randRunSpinOrParallel_(outLen, outLen * 4, [&](LongType start, LongType stop) {
+        for (LongType i = start; i < stop; ++i) output->r<T>(i) = rng.relativeT<T>(i, minVal, maxVal);
+      });
+    }
+    rng.rewindH(outLen);
   }
 }
 
@@ -164,19 +242,16 @@ void fillRandomUniform(LaunchContext* context, graph::RandomGenerator& rng, NDAr
   BUILD_SINGLE_SELECTOR(output->dataType(), fillRandomUniform_, (context, rng, min, max, output), SD_NUMERIC_TYPES);
 }
 
-// used https://en.wikipedia.org/wiki/Categorical_distribution
-// methods: gumbel trick + softmax + argmax
 template <typename Tx, typename Tz>
 void fillRandomMultiNomial_(LaunchContext* context, graph::RandomGenerator& rng, NDArray& input, NDArray& output,
                             const sd::LongType numOfSamples, const int dimC) {
   const Tx* x = input.bufferAsT<Tx>();
   Tz* z = output.bufferAsT<Tz>();
 
-  // Uniform draws stay in (0, 1): a zero draw makes -log(-log(u)) = -inf and drops the class.
   Tx minVal = DataTypeUtils::min<Tx>();
   Tx maxVal = static_cast<Tx>(1.0);
 
-  auto dimA = (0 == dimC) ? 1 : 0;
+  const int dimA = (0 == dimC) ? 1 : 0;
   const sd::LongType batchValue = output.sizeAt(dimC);
   const sd::LongType numOfClassX = input.sizeAt(dimA);
 
@@ -185,42 +260,45 @@ void fillRandomMultiNomial_(LaunchContext* context, graph::RandomGenerator& rng,
   const sd::LongType zDimCstride = output.stridesOf()[dimC];
   const sd::LongType xDimCstride = input.stridesOf()[dimC];
 
-  auto func = PRAGMA_THREADS_FOR_2D {
-    for (auto nBatchIndex = start_x; nBatchIndex < stop_x; nBatchIndex += inc_x) {
-      for (auto nSampleIndexInBatch = start_y; nSampleIndexInBatch < stop_y; nSampleIndexInBatch += inc_y) {
+  const sd::LongType steps = output.lengthOf() * numOfClassX;
+  const sd::LongType totalTasks = batchValue * numOfSamples;
+  if (steps > 0 && totalTasks > 0) {
+    const Tx negInf = -DataTypeUtils::infinityOrMax<Tx>();
+    randRunSpinOrParallel_(totalTasks, steps * 4, [&](LongType start, LongType stop) {
+      for (LongType task = start; task < stop; ++task) {
+        const sd::LongType nBatchIndex = task / numOfSamples;
+        const sd::LongType nSampleIndexInBatch = task % numOfSamples;
         const Tx* xTad = x + (nBatchIndex * xDimCstride);
         Tz* zTad = z + (nBatchIndex * zDimCstride);
         Tz& arg = zTad[nSampleIndexInBatch * zDimAstride];
-        // argmax identity: logit + Gumbel noise is routinely negative for every class
-        // (log-probability logits), so starting near zero left arg at its nullified 0.
-        Tx Max = -DataTypeUtils::infinityOrMax<Tx>();
+        Tx Max = negInf;
 
-        auto nSamplesPerBatch = nBatchIndex * numOfClassX * numOfSamples;
-        auto nClassesPerSample = nSampleIndexInBatch * numOfClassX;
-        for (sd::LongType nClass = 0; nClass < numOfClassX; nClass += 1) {
-          auto nIndex = nSamplesPerBatch + nClassesPerSample + nClass;
-          auto unifornLog =
-              sd::math::sd_log<Tx, Tx>(-sd::math::sd_log<Tx, Tx>(rng.relativeT<Tx>(nIndex, minVal, maxVal)));
-          Tx tValue = (xTad[nClass * xDimAstride] - unifornLog);
-          if (tValue > Max) {
-            Max = tValue;
-            arg = nClass;
+        const sd::LongType baseIndex = (nBatchIndex * numOfSamples + nSampleIndexInBatch) * numOfClassX;
+        if (xDimAstride == 1) {
+          for (sd::LongType nClass = 0; nClass < numOfClassX; ++nClass) {
+            const auto unifornLog =
+                sd::math::sd_log<Tx, Tx>(-sd::math::sd_log<Tx, Tx>(rng.relativeT<Tx>(baseIndex + nClass, minVal, maxVal)));
+            const Tx tValue = (xTad[nClass] - unifornLog);
+            if (tValue > Max) {
+              Max = tValue;
+              arg = nClass;
+            }
+          }
+        } else {
+          for (sd::LongType nClass = 0; nClass < numOfClassX; ++nClass) {
+            const auto unifornLog =
+                sd::math::sd_log<Tx, Tx>(-sd::math::sd_log<Tx, Tx>(rng.relativeT<Tx>(baseIndex + nClass, minVal, maxVal)));
+            const Tx tValue = (xTad[nClass * xDimAstride] - unifornLog);
+            if (tValue > Max) {
+              Max = tValue;
+              arg = nClass;
+            }
           }
         }
       }
-    }
-  };
-
-  // Zero-length output or zero classes draws nothing and must leave the generator unchanged --
-  // see the matching guard and comment in fillRandomGamma_ above (ADR-0126; the CUDA launcher
-  // below has the matching fix applied so both backends agree).
-  const sd::LongType steps = output.lengthOf() * numOfClassX;
-  if (steps > 0) {
-    samediff::Threads::parallel_for(func, 0, batchValue, 1, 0, numOfSamples, 1);
+    });
     rng.rewindH(steps);
   }
-
-  return;
 }
 
 void fillRandomMultiNomial(LaunchContext* context, graph::RandomGenerator& rng, NDArray& input, NDArray& output,

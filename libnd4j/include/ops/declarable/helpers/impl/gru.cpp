@@ -81,52 +81,63 @@ void gruCell(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* W, ND
   // × means matrix multiplication
   // * means element-wise product or so called Hadamard product
 
+  std::vector<LongType> cellShape = {bS, nOut};
+
   // r = sigmoid(x × Wrx + hI × Wrh + br)
-  auto xWrx = mmul(*x, *Wrx);
-  auto hIWrh = mmul(*hI, *Wrh);
-  auto* sum1 = *xWrx + *hIWrh;
-  auto* rAssign = (*sum1) + (*br);
-  delete sum1;
-  delete hIWrh;
-  r->assign(rAssign);  // [bS, nIn] × [nIn, nOut] + [bS, nOut] × [nOut, nOut] + [nOut] = [bS, nOut]
-  delete rAssign;
-  r->applyTransform(transform::Sigmoid, r);
+  {
+    NDArray hIWrh(r->ordering(), cellShape, r->dataType(), context);
+    MmulHelper::mmul(x, Wrx, r);
+    MmulHelper::mmul(hI, Wrh, &hIWrh);
+    *r += hIWrh;
+    r->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), br, r, false);
+    r->applyTransform(transform::Sigmoid, r);
+  }
 
   // u = sigmoid(x × Wux + hI × Wuh + bu)
-  auto xWux = mmul(*x, *Wux);
-  auto hIWuh = mmul(*hI, *Wuh);
-  auto* sum2 = *xWux + *hIWuh;
-  auto* uAssign = (*sum2) + (*bu);
-  delete sum2;
-  delete xWux;
-  u->assign(uAssign);  // [bS, nIn] × [nIn, nOut] + [bS, nOut] × [nOut, nOut] + [nOut] = [bS, nOut]
-  delete uAssign;
-  u->applyTransform(transform::Sigmoid, u);
+  {
+    NDArray hIWuh(u->ordering(), cellShape, u->dataType(), context);
+    MmulHelper::mmul(x, Wux, u);
+    MmulHelper::mmul(hI, Wuh, &hIWuh);
+    *u += hIWuh;
+    u->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), bu, u, false);
+    u->applyTransform(transform::Sigmoid, u);
+  }
 
   // c = tanh(x × Wcx + (r * hI) × Wch + bc)
-  auto* rTimesHi = (*r) * (*hI);
-  auto xWcx = mmul(*x, *Wcx);
-  auto rTimesHiWch = mmul(*rTimesHi, *Wch);
-  delete rTimesHi;
-  auto* sum3 = *xWcx + *rTimesHiWch;
-  auto* cAssign = (*sum3) + (*bc);
-  delete sum3;
-  delete xWcx;
-  delete rTimesHiWch;
-  c->assign(cAssign);  // [bS, nIn] × [nIn, nOut] + [bS, nOut] × [nOut, nOut] + [nOut] = [bS, nOut]
-  delete cAssign;
-  c->applyTransform(transform::Tanh, c);
+  {
+    NDArray rTimesHi(c->ordering(), cellShape, c->dataType(), context);
+    r->applyPairwiseTransform(pairwise::Multiply, hI, &rTimesHi);
+    NDArray rTimesHiWch(c->ordering(), cellShape, c->dataType(), context);
+    MmulHelper::mmul(x, Wcx, c);
+    MmulHelper::mmul(&rTimesHi, Wch, &rTimesHiWch);
+    *c += rTimesHiWch;
+    c->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), bc, c, false);
+    c->applyTransform(transform::Tanh, c);
+  }
 
-  // h = (1 - u) * c + u * hI
-  auto* uTimesHi = (*u) * (*hI);
-  auto* oneMinusU = 1.f - (*u);
-  auto* oneMinusUTimesC = (*oneMinusU) * (*c);
-  delete oneMinusU;
-  auto* hAssign = (*uTimesHi) + (*oneMinusUTimesC);
-  delete uTimesHi;
-  delete oneMinusUTimesC;
-  h->assign(hAssign);
-  delete hAssign;
+  // h = u * hI + (1 - u) * c
+  {
+    const bool hAliases =
+        (h == hI || h == u || h == c || h->buffer() == hI->buffer() || h->buffer() == u->buffer() ||
+         h->buffer() == c->buffer());
+    if (!hAliases) {
+      NDArray uTimesHi(h->ordering(), cellShape, h->dataType(), context);
+      u->applyPairwiseTransform(pairwise::Multiply, hI, &uTimesHi);
+      u->applyScalar(scalar::ReverseSubtract, 1.f, h);
+      *h *= *c;
+      *h += uTimesHi;
+    } else {
+      auto* uTimesHi = (*u) * (*hI);
+      auto* oneMinusU = 1.f - (*u);
+      auto* oneMinusUTimesC = (*oneMinusU) * (*c);
+      delete oneMinusU;
+      auto* hAssign = (*uTimesHi) + (*oneMinusUTimesC);
+      delete uTimesHi;
+      delete oneMinusUTimesC;
+      h->assign(hAssign);
+      delete hAssign;
+    }
+  }
 
   delete Wrx;
   delete Wux;
@@ -278,15 +289,25 @@ void gruCell(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b, NDAr
   }
 
   // h = (1-u)*c + u*hI
-  auto* uTimesHi = (*u) * (*hI);
-  auto* oneMinusU = 1.f - (*u);
-  auto* oneMinusUTimesC = (*oneMinusU) * (*c);
-  delete oneMinusU;
-  auto* hAssign = (*uTimesHi) + (*oneMinusUTimesC);
-  delete uTimesHi;
-  delete oneMinusUTimesC;
-  h->assign(hAssign);
-  delete hAssign;
+  const bool hAliases =
+      (h == hI || h == gates || h->buffer() == hI->buffer() || h->buffer() == gates->buffer());
+  if (!hAliases) {
+    NDArray uTimesHi(h->ordering(), cShape, h->dataType(), h->getContext());
+    u->applyPairwiseTransform(pairwise::Multiply, hI, &uTimesHi);
+    u->applyScalar(scalar::ReverseSubtract, 1.f, h);
+    *h *= *c;
+    *h += uTimesHi;
+  } else {
+    auto* uTimesHi = (*u) * (*hI);
+    auto* oneMinusU = 1.f - (*u);
+    auto* oneMinusUTimesC = (*oneMinusU) * (*c);
+    delete oneMinusU;
+    auto* hAssign = (*uTimesHi) + (*oneMinusUTimesC);
+    delete uTimesHi;
+    delete oneMinusUTimesC;
+    h->assign(hAssign);
+    delete hAssign;
+  }
 
   delete ru;
   delete r;

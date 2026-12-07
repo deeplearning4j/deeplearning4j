@@ -30,15 +30,59 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 #include <math/templatemath.h>
+#include <system/Environment.h>
 #include <system/selective_rendering.h>
 
 #if NOT_EXCLUDED(OP_mixture_of_experts)
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+template <typename Fn>
+static void moeSimpleRunSpinOrParallel_(sd::LongType totalTokens, sd::LongType workOps, Fn&& runRange) {
+    if (totalTokens <= 0) return;
+    if (totalTokens == 1 || workOps < 4096) {
+        runRange(0, totalTokens);
+        return;
+    }
+    const sd::LongType physMax = std::min<sd::LongType>(
+        16, std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const bool useWide = workOps > 65536;
+    const int nW = static_cast<int>(std::min<sd::LongType>(
+        totalTokens, useWide ? std::min<sd::LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                             : std::min<sd::LongType>(8, physMax)));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            sd::LongType total;
+            int workers;
+        } ctx{&runRange, totalTokens, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const sd::LongType s0 = (static_cast<sd::LongType>(taskId) * c->total) / c->workers;
+            const sd::LongType s1 = (static_cast<sd::LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<sd::LongType>(start), static_cast<sd::LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, totalTokens, 1, std::min<sd::LongType>(totalTokens, physMax));
+}
 
 // Softmax of `data` in place, max-subtracted so the exponent never overflows. `data` is the accumulator type.
 template <typename AccT>
@@ -165,13 +209,14 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
 
     // Routing pass, one token at a time in parallel. The router rows (logits, probabilities) and the indices are the
     // router's own, written whether or not the capacity drops an assignment below.
-    auto routeTokens = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
+    moeSimpleRunSpinOrParallel_(totalTokens, totalTokens * hiddenDim * numExperts,
+                                [&](sd::LongType start, sd::LongType stop) {
         std::vector<AccT> routing(numExperts);
         std::vector<char> taken(numExperts);
         std::vector<int> selectedExperts(topK);
         std::vector<AccT> expertScores(topK);
 
-        for (sd::LongType idx = start; idx < stop; idx += increment) {
+        for (sd::LongType idx = start; idx < stop; idx++) {
             const sd::LongType b = idx / seqLen;
             const sd::LongType s = idx % seqLen;
 
@@ -226,8 +271,7 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
                 routedScore[idx * topK + k] = expertScores[k];
             }
         }
-    };
-    samediff::Threads::parallel_for(routeTokens, 0, totalTokens, 1);
+    });
 
     // Capacity: the assignments are visited in ascending token order (the flat batch * seq_len index; a token selects an
     // expert at most once, so the order inside a token never matters) and an expert keeps the first `expertCapacity` it is
@@ -238,10 +282,11 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
 
     // Expert pass, one token at a time in parallel. Every output element of a token is written below, from the
     // accumulator, so no output is zeroed first.
-    auto applyExperts = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
+    moeSimpleRunSpinOrParallel_(totalTokens, totalTokens * topK * expertDim * hiddenDim,
+                                [&](sd::LongType start, sd::LongType stop) {
         std::vector<AccT> accumulator(hiddenDim);
 
-        for (sd::LongType idx = start; idx < stop; idx += increment) {
+        for (sd::LongType idx = start; idx < stop; idx++) {
             const sd::LongType b = idx / seqLen;
             const sd::LongType s = idx % seqLen;
 
@@ -277,8 +322,7 @@ static void mixtureOfExpertsSimple_(sd::LaunchContext* context,
                 tokenOutput[d * outDimStride] = static_cast<T>(accumulator[d]);
             }
         }
-    };
-    samediff::Threads::parallel_for(applyExperts, 0, totalTokens, 1);
+    });
 }
 
 void mixtureOfExpertsSimple(sd::LaunchContext* context,

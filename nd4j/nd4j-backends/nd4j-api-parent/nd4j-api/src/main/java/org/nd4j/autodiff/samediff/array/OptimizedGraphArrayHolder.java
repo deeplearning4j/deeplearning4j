@@ -78,6 +78,16 @@ public class OptimizedGraphArrayHolder implements ArrayHolder {
     }
 
     @Override
+    public List<INDArray> peekAllCopies(String name) {
+        Supplier<INDArray> s = functions.get(name);
+        if(s != null) {
+            INDArray arr = s.get();
+            return arr == null ? Collections.emptyList() : Collections.singletonList(arr);
+        }
+        return underlyingHolder.peekAllCopies(name);
+    }
+
+    @Override
     public int size() {
         return underlyingHolder.size() + functions.size();
     }

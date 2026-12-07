@@ -80,16 +80,7 @@ class MlxGraphBackend : public GraphBackend {
   bool isResolvable(const GraphBackendRequest& request) const override;
   int resolutionPriority(const GraphBackendRequest& request) const override;
   GraphBackendPlanningPolicy planningPolicy(
-      const GraphBackendRequest& request) const override {
-    auto policy = GraphBackend::planningPolicy(request);
-    policy.artifactKind = GraphBackendArtifactKind::DIRECT_COMPILED;
-    // compileSegment lowers the admitted range as one dispatch range
-    // (planDispatchRange) and fails the segment on a decline, like
-    // MlirCpuGraphBackend / NvrtcGraphBackend / PtxGraphBackend: the plan must
-    // split at every boundary the lane's own range admission rejects.
-    policy.requiresCapabilityPartitioning = true;
-    return policy;
-  }
+      const GraphBackendRequest& request) const override;
   // RowDispatch.h lowering lane: names mlx's registered KernelLane tables
   // (MlxKernelExprLane.cpp's registerLaneTables<MlxExprLane>) so
   // GraphBackend.h's defaults answer canFuseSegment / canResolveSegment /

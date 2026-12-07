@@ -188,6 +188,17 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
     public BaseCudaDataBuffer(Pointer pointer, Indexer indexer, long length) {
         super(pointer, indexer, length);
 
+        MappedByteBuffer mmapBacking = OpaqueDataBuffer.currentMmapHostBacking();
+        if (mmapBacking != null) {
+            this.ptrDataBuffer = OpaqueDataBuffer.mmapHostDataBuffer(mmapBacking, pointer, length, type, false);
+            this.allocationPoint = new AllocationPoint(ptrDataBuffer, length * elementSize);
+            allocationPoint.tickHostWrite();
+            this.ownerDevice = DeviceDescriptor.cpu();
+            this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
+                    ptrDataBuffer.getDeallocator().getUniqueId() : -1;
+            return;
+        }
+
         // allocating interop buffer: special only, since the caller's pointer becomes the primary (a host primary
         // allocated here was replaced right away and never freed)
         this.ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, false);
@@ -387,13 +398,26 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         this.length = length;
         this.elementSize =  (byte) elementSize;
 
-        // Allocate both host and device buffers. The native C++ layer (CudaMemoryPool)
-        // handles device selection and OOM failover (trim pool + retry, other GPUs, pinned host).
+        // Allocate both host and device buffers (or host-only if CPU spillover engaged).
+        // The native C++ layer (CudaMemoryPool) handles device selection and OOM failover.
         ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, true);
         // elementSize, as the other initPointers variants use: type.width() is -1 for the string types.
         this.allocationPoint = new AllocationPoint(ptrDataBuffer, length * elementSize);
 
-        if (initialize) {
+        boolean hostOnlySpillover = ptrDataBuffer.allocationDevice() != null
+                && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU;
+        if (hostOnlySpillover) {
+            if (initialize && length > 0) {
+                Pointer hostPtr = ptrDataBuffer.primaryBuffer();
+                if (hostPtr != null && !hostPtr.isNull()) {
+                    Pointer.memset(hostPtr, 0, length * elementSize);
+                    ptrDataBuffer.backendOwner().nativeOps().dbTickHostWrite(ptrDataBuffer);
+                }
+            }
+            this.cpuValid = true;
+            this.gpuValid = false;
+            this.ownerDevice = DeviceDescriptor.cpu();
+        } else if (initialize) {
             val devicePtr = allocationPoint.getDevicePointer();
             int bufferDeviceId = allocationPoint.getDeviceId();
             val nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
@@ -2298,16 +2322,25 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
     @Override
     public DeviceDescriptor getOwnerDevice() {
-        if (ownerDevice == null) {
-            if (released.get()) {
-                throw new IllegalStateException(
-                    "BUFFER_LIFECYCLE: getOwnerDevice() called on a CLOSED DataBuffer. " +
-                    "length=" + length + ", type=" + type +
-                    ". The buffer was freed but a caller is still trying to determine its device. " +
-                    "This typically means a DSP output was freed by closeSlotArrayCache/releaseGpuIntermediates " +
-                    "before TOKEN_SAMPLE or dup() could use it.");
-            }
-            int deviceId = targetDevice();
+        if (released.get()) {
+            throw new IllegalStateException(
+                "BUFFER_LIFECYCLE: getOwnerDevice() called on a CLOSED DataBuffer. " +
+                "length=" + length + ", type=" + type +
+                ". The buffer was freed but a caller is still trying to determine its device. " +
+                "This typically means a DSP output was freed by closeSlotArrayCache/releaseGpuIntermediates " +
+                "before TOKEN_SAMPLE or dup() could use it.");
+        }
+        if (ownerDevice == null && ptrDataBuffer != null
+                && ptrDataBuffer.allocationDevice() != null
+                && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU) {
+            ownerDevice = DeviceDescriptor.cpu();
+            return ownerDevice;
+        }
+        int deviceId = targetDevice();
+        // Reconcile cached Java descriptor against native ptrDataBuffer.deviceId() so native
+        // migrations (e.g. DSP STATE_HOME) never leave getOwnerDevice() reporting a stale GPU.
+        if (ownerDevice == null || (deviceId >= 0 && ownerDevice.getDeviceType().isGpu()
+                && ownerDevice.getDeviceIndex() != deviceId)) {
             // The backend's own identity of the device (ZLUDA: ("zluda", ROCM_GPU, i)), never a CUDA descriptor.
             ownerDevice = Nd4j.getAffinityManager().getDeviceDescriptor(deviceId);
         }
@@ -2356,14 +2389,22 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
     @Override
     public boolean isValidOn(DeviceDescriptor device) {
-        if (device == null) {
+        if (device == null || released.get()) {
             return false;
         }
-        // Check explicit validity flags
         if (device.getDeviceType() == DeviceType.CPU) {
-            return cpuValid;
+            return allocationPoint != null ? allocationPoint.isActualOnHostSide() : cpuValid;
         } else if (device.getDeviceType().isGpu()) {
-            return gpuValid;
+            int nativeDev = targetDevice();
+            if (nativeDev >= 0 && nativeDev != device.getDeviceIndex()) {
+                return false;
+            }
+            if (ptrDataBuffer != null && ptrDataBuffer.allocationDevice() != null
+                    && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU
+                    && (ptrDataBuffer.specialBuffer() == null || ptrDataBuffer.specialBuffer().isNull())) {
+                return false;
+            }
+            return gpuValid || (!deviceDirty && allocationPoint != null && allocationPoint.isActualOnDeviceSide());
         }
         return false;
     }
@@ -2376,11 +2417,17 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         if (device.getDeviceType() == DeviceType.CPU) {
             cpuValid = true;
             hostDirty = false;
+            if (ptrDataBuffer != null && !ptrDataBuffer.isNull()) {
+                ptrDataBuffer.backendOwner().nativeOps().dbTickHostWrite(ptrDataBuffer);
+            }
         } else if (device.getDeviceType().isGpu()) {
             validatePinnedDevice(device);
             gpuValid = true;
             deviceDirty = false;
             ownerDevice = device;
+            if (ptrDataBuffer != null && !ptrDataBuffer.isNull()) {
+                ptrDataBuffer.backendOwner().nativeOps().dbTickDeviceWrite(ptrDataBuffer);
+            }
         }
     }
 
@@ -2392,9 +2439,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         if (device.getDeviceType() == DeviceType.CPU) {
             cpuValid = false;
             hostDirty = true;
+            if (ptrDataBuffer != null && !ptrDataBuffer.isNull()) {
+                ptrDataBuffer.backendOwner().nativeOps().dbTickDeviceWrite(ptrDataBuffer);
+            }
         } else if (device.getDeviceType().isGpu()) {
             gpuValid = false;
             deviceDirty = true;
+            if (ptrDataBuffer != null && !ptrDataBuffer.isNull()) {
+                ptrDataBuffer.backendOwner().nativeOps().dbTickHostWrite(ptrDataBuffer);
+            }
         }
     }
 
@@ -2407,8 +2460,9 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         validatePinnedDevice(device);
 
         if (device.getDeviceType() == DeviceType.CPU) {
-            // Need data on CPU/host
-            if (!cpuValid) {
+            // Need data on CPU/host — consult native tick state so native GPU writes are never missed
+            boolean hostActual = allocationPoint != null ? allocationPoint.isActualOnHostSide() : cpuValid;
+            if (!hostActual) {
                 // Sync from GPU to CPU
                 syncToPrimary();
                 cpuValid = true;
@@ -2418,6 +2472,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             // Need data on GPU
             int targetDeviceIndex = device.getDeviceIndex();
             int currentNativeDevice = targetDevice();
+            boolean deviceActual = allocationPoint != null ? allocationPoint.isActualOnDeviceSide() : gpuValid;
 
             if (currentNativeDevice != -1 && currentNativeDevice != targetDeviceIndex) {
                 // Check if we need to migrate or if P2P is enough
@@ -2429,33 +2484,46 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                     // device (error 700: illegal memory access).
                     int callerDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
                     DeviceMemoryManager.getInstance().switchDevice(targetDeviceIndex, "BaseCudaDataBuffer.ensureAvailableOn", "migrate-to-target");
-                    // Call native migrate to move buffer to target device
-                    ptrDataBuffer.migrate();
-                    gpuValid = true;
-                    hostDirty = false;
-                    // Re-read actual device from native layer — migrate's internal
-                    // failover may have routed to a different device than requested
-                    int actualDevice = targetDevice();
-                    ownerDevice = Nd4j.getAffinityManager().getDeviceDescriptor(actualDevice);
-                    // Restore caller's device context so the thread doesn't stay on
-                    // the target device after the transfer
-                    if (callerDevice != targetDeviceIndex) {
-                        DeviceMemoryManager.getInstance().switchDevice(callerDevice, "BaseCudaDataBuffer.ensureAvailableOn", "restore-caller-context");
+                    try {
+                        // Call native migrate to move buffer to target device
+                        ptrDataBuffer.migrate();
+                        gpuValid = true;
+                        hostDirty = false;
+                        // Re-read actual device from native layer — migrate's internal
+                        // failover may have routed to a different device than requested
+                        int actualDevice = targetDevice();
+                        ownerDevice = Nd4j.getAffinityManager().getDeviceDescriptor(actualDevice);
+                        return;
+                    } finally {
+                        // Restore caller's device context even if migrate throws so the thread
+                        // never stays stuck on the target device
+                        if (callerDevice != targetDeviceIndex) {
+                            DeviceMemoryManager.getInstance().switchDevice(callerDevice, "BaseCudaDataBuffer.ensureAvailableOn", "restore-caller-context");
+                        }
                     }
-                    return;
                 } else {
-                    // P2P is available - treat device data as valid on target
+                    // P2P is available — upload any dirty host data before marking GPU valid,
+                    // but do NOT overwrite ownerDevice to targetDeviceIndex since the physical
+                    // allocation remains on currentNativeDevice.
+                    if (!deviceActual) {
+                        syncToSpecial();
+                    }
                     gpuValid = true;
                     hostDirty = false;
+                    ownerDevice = Nd4j.getAffinityManager().getDeviceDescriptor(targetDevice());
+                    return;
                 }
-            } else if (!gpuValid) {
+            } else if (!deviceActual) {
                 // Sync from CPU to GPU
                 syncToSpecial();
                 gpuValid = true;
                 hostDirty = false;
             }
-            // Update owner to target device
-            ownerDevice = device;
+            // Update owner to actual native device
+            int actualDevice = targetDevice();
+            ownerDevice = actualDevice >= 0
+                    ? Nd4j.getAffinityManager().getDeviceDescriptor(actualDevice)
+                    : device;
         }
     }
 

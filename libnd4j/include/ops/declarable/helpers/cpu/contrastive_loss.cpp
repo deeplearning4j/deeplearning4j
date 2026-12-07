@@ -22,14 +22,66 @@
 #include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+void runContrastiveRows_(sd::LongType rows, sd::LongType rowWork, Fn&& fn) {
+  if (rows <= 0) return;
+  if (rows == 1 || rows * rowWork <= 16384) {
+    fn(0, rows);
+    return;
+  }
+  const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physCap = std::min(16, maxT);
+  const sd::LongType minRowChunk = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, rowWork));
+  const sd::LongType byChunk = std::max<sd::LongType>(1, (rows + minRowChunk - 1) / minRowChunk);
+  const int workers = static_cast<int>(std::min<sd::LongType>(physCap, byChunk));
+  if (workers <= 1) {
+    fn(0, rows);
+    return;
+  }
+  struct Ctx {
+    sd::LongType rows;
+    int workers;
+    Fn* fn;
+  };
+  Ctx ctx{rows, workers, &fn};
+  auto task = [](int tid, void* raw) {
+    const auto* c = static_cast<const Ctx*>(raw);
+    const sd::LongType s = (static_cast<sd::LongType>(tid) * c->rows) / c->workers;
+    const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->rows) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  const bool ran = (workers <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                       ? sd::detail::tryRunCpuDecodeSpinTasks(workers, task, &ctx)
+                       : (workers <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                          sd::detail::tryRunCpuWideSpinTasks(workers, task, &ctx));
+  if (!ran) {
+    auto fallback = PRAGMA_THREADS_FOR {
+      for (sd::LongType tid = start; tid < stop; ++tid) {
+        task(static_cast<int>(tid), &ctx);
+      }
+    };
+    samediff::Threads::parallel_tad(fallback, 0, workers);
+  }
+}
+}  // namespace
 
 // The embeddings are read in their own storage T. The similarity matrix, the softmaxes, the losses and the
 // gradients run in the DOUBLE_OR_FLOAT32 accumulator over T (kernelspec/AccumulatorPolicyTypes.h) -- the
@@ -66,19 +118,37 @@ static void similarityMatrix(NDArray* imageEmbeddings, NDArray* textEmbeddings, 
     const AccT temp = static_cast<AccT>(temperature);
     AccT* simBuf = sim->data();
 
-    auto rows = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-            for (sd::LongType j = 0; j < batch; j++) {
-                AccT dot = static_cast<AccT>(0);
-                for (sd::LongType k = 0; k < embedDim; k++) {
-                    dot += static_cast<AccT>(image[i * imageStrideRow + k * imageStrideCol]) *
-                           static_cast<AccT>(text[j * textStrideRow + k * textStrideCol]);
+    const bool unitCol = (imageStrideCol == 1 && textStrideCol == 1);
+    runContrastiveRows_(batch, batch * embedDim, [&](sd::LongType i0, sd::LongType i1) {
+        if (unitCol) {
+            for (sd::LongType i = i0; i < i1; ++i) {
+                const T* imgRow = image + i * imageStrideRow;
+                AccT* simRow = simBuf + i * batch;
+                for (sd::LongType j = 0; j < batch; ++j) {
+                    const T* txtRow = text + j * textStrideRow;
+                    AccT dot = static_cast<AccT>(0);
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        dot += static_cast<AccT>(imgRow[k]) * static_cast<AccT>(txtRow[k]);
+                    }
+                    simRow[j] = dot * temp;
                 }
-                simBuf[i * batch + j] = dot * temp;
+            }
+        } else {
+            for (sd::LongType i = i0; i < i1; ++i) {
+                const T* imgRow = image + i * imageStrideRow;
+                AccT* simRow = simBuf + i * batch;
+                for (sd::LongType j = 0; j < batch; ++j) {
+                    const T* txtRow = text + j * textStrideRow;
+                    AccT dot = static_cast<AccT>(0);
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        dot += static_cast<AccT>(imgRow[k * imageStrideCol]) *
+                               static_cast<AccT>(txtRow[k * textStrideCol]);
+                    }
+                    simRow[j] = dot * temp;
+                }
             }
         }
-    };
-    samediff::Threads::parallel_tad(rows, 0, batch);
+    });
 }
 
 template <typename T>
@@ -94,26 +164,24 @@ static void contrastiveLossCpu_(NDArray* imageEmbeddings, NDArray* textEmbedding
     // Compute cross-entropy loss where target for row i and col i is index i
     AccT totalLoss = static_cast<AccT>(0);
     const AccT minProb = static_cast<AccT>(1e-12);
+    std::vector<AccT> scratch(static_cast<size_t>(batch));
+    AccT* scratchBuf = scratch.data();
 
     // CE along rows (image-to-text): for each row, target = diagonal index
     for (sd::LongType i = 0; i < batch; i++) {
-        std::vector<AccT> rowData(batch);
-        for (sd::LongType j = 0; j < batch; j++) {
-            rowData[j] = logits[i * batch + j];
-        }
-        rowSoftmax<AccT>(rowData.data(), batch);
-        const AccT prob = std::max(rowData[i], minProb);
+        std::memcpy(scratchBuf, logits.data() + i * batch, static_cast<size_t>(batch) * sizeof(AccT));
+        rowSoftmax<AccT>(scratchBuf, batch);
+        const AccT prob = std::max(scratchBuf[i], minProb);
         totalLoss += -sd::math::sd_log<AccT, AccT>(prob);
     }
 
     // CE along columns (text-to-image): for each col, target = diagonal index
     for (sd::LongType j = 0; j < batch; j++) {
-        std::vector<AccT> colData(batch);
         for (sd::LongType i = 0; i < batch; i++) {
-            colData[i] = logits[i * batch + j];
+            scratchBuf[i] = logits[i * batch + j];
         }
-        rowSoftmax<AccT>(colData.data(), batch);
-        const AccT prob = std::max(colData[j], minProb);
+        rowSoftmax<AccT>(scratchBuf, batch);
+        const AccT prob = std::max(scratchBuf[j], minProb);
         totalLoss += -sd::math::sd_log<AccT, AccT>(prob);
     }
 
@@ -147,24 +215,20 @@ static void contrastiveLossBpCpu_(NDArray* imageEmbeddings, NDArray* textEmbeddi
     std::vector<AccT> colSoftmaxMat(static_cast<size_t>(batch * batch));
 
     for (sd::LongType i = 0; i < batch; i++) {
-        std::vector<AccT> rowData(batch);
-        for (sd::LongType j = 0; j < batch; j++) {
-            rowData[j] = logits[i * batch + j];
-        }
-        rowSoftmax<AccT>(rowData.data(), batch);
-        for (sd::LongType j = 0; j < batch; j++) {
-            rowSoftmaxMat[i * batch + j] = rowData[j];
-        }
+        AccT* dstRow = rowSoftmaxMat.data() + i * batch;
+        std::memcpy(dstRow, logits.data() + i * batch, static_cast<size_t>(batch) * sizeof(AccT));
+        rowSoftmax<AccT>(dstRow, batch);
     }
 
+    std::vector<AccT> colData(static_cast<size_t>(batch));
+    AccT* colBuf = colData.data();
     for (sd::LongType j = 0; j < batch; j++) {
-        std::vector<AccT> colData(batch);
         for (sd::LongType i = 0; i < batch; i++) {
-            colData[i] = logits[i * batch + j];
+            colBuf[i] = logits[i * batch + j];
         }
-        rowSoftmax<AccT>(colData.data(), batch);
+        rowSoftmax<AccT>(colBuf, batch);
         for (sd::LongType i = 0; i < batch; i++) {
-            colSoftmaxMat[i * batch + j] = colData[i];
+            colSoftmaxMat[i * batch + j] = colBuf[i];
         }
     }
 
@@ -185,34 +249,101 @@ static void contrastiveLossBpCpu_(NDArray* imageEmbeddings, NDArray* textEmbeddi
     const sd::LongType imageStrideRow = imageEmbeddings->strideAt(0), imageStrideCol = imageEmbeddings->strideAt(1);
     const sd::LongType textStrideRow = textEmbeddings->strideAt(0), textStrideCol = textEmbeddings->strideAt(1);
     const AccT temp = static_cast<AccT>(temperature);
+    const AccT* dLogits = dLdLogits.data();
+
+    const bool imgGradSameDt = (dLdImage->dataType() == imageEmbeddings->dataType());
+    T* dImgBuf = imgGradSameDt ? dLdImage->bufferAsT<T>() : nullptr;
+    const sd::LongType dImgStrideRow = dLdImage->strideAt(0), dImgStrideCol = dLdImage->strideAt(1);
 
     // dL/dImage = dL/dLogits @ textEmbeddings, scaled by temperature
-    auto imageRows = PRAGMA_THREADS_FOR {
-        for (auto i = start; i < stop; i++) {
-            for (sd::LongType k = 0; k < embedDim; k++) {
-                AccT grad = static_cast<AccT>(0);
-                for (sd::LongType j = 0; j < batch; j++) {
-                    grad += dLdLogits[i * batch + j] * static_cast<AccT>(text[j * textStrideRow + k * textStrideCol]);
+    // Loop interchange (j middle, k inner) preserves exact per-(i,k) j=0..batch-1 sum order while streaming text rows contiguously.
+    runContrastiveRows_(batch, batch * embedDim, [&](sd::LongType i0, sd::LongType i1) {
+        std::vector<AccT> acc(static_cast<size_t>(embedDim));
+        AccT* accBuf = acc.data();
+        for (sd::LongType i = i0; i < i1; ++i) {
+            std::fill(accBuf, accBuf + embedDim, static_cast<AccT>(0));
+            const AccT* wRow = dLogits + i * batch;
+            if (textStrideCol == 1) {
+                for (sd::LongType j = 0; j < batch; ++j) {
+                    const AccT w = wRow[j];
+                    const T* txtRow = text + j * textStrideRow;
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        accBuf[k] += w * static_cast<AccT>(txtRow[k]);
+                    }
                 }
-                dLdImage->p(i, k, static_cast<double>(grad * temp));
+            } else {
+                for (sd::LongType j = 0; j < batch; ++j) {
+                    const AccT w = wRow[j];
+                    const T* txtRow = text + j * textStrideRow;
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        accBuf[k] += w * static_cast<AccT>(txtRow[k * textStrideCol]);
+                    }
+                }
+            }
+            if (imgGradSameDt) {
+                T* outRow = dImgBuf + i * dImgStrideRow;
+                if (dImgStrideCol == 1) {
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        outRow[k] = static_cast<T>(static_cast<double>(accBuf[k] * temp));
+                    }
+                } else {
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        outRow[k * dImgStrideCol] = static_cast<T>(static_cast<double>(accBuf[k] * temp));
+                    }
+                }
+            } else {
+                for (sd::LongType k = 0; k < embedDim; ++k) {
+                    dLdImage->p(i, k, static_cast<double>(accBuf[k] * temp));
+                }
             }
         }
-    };
-    samediff::Threads::parallel_tad(imageRows, 0, batch);
+    });
+
+    const bool txtGradSameDt = (dLdText->dataType() == textEmbeddings->dataType());
+    T* dTxtBuf = txtGradSameDt ? dLdText->bufferAsT<T>() : nullptr;
+    const sd::LongType dTxtStrideRow = dLdText->strideAt(0), dTxtStrideCol = dLdText->strideAt(1);
 
     // dL/dText = dL/dLogits^T @ imageEmbeddings, scaled by temperature
-    auto textRows = PRAGMA_THREADS_FOR {
-        for (auto j = start; j < stop; j++) {
-            for (sd::LongType k = 0; k < embedDim; k++) {
-                AccT grad = static_cast<AccT>(0);
-                for (sd::LongType i = 0; i < batch; i++) {
-                    grad += dLdLogits[i * batch + j] * static_cast<AccT>(image[i * imageStrideRow + k * imageStrideCol]);
+    runContrastiveRows_(batch, batch * embedDim, [&](sd::LongType j0, sd::LongType j1) {
+        std::vector<AccT> acc(static_cast<size_t>(embedDim));
+        AccT* accBuf = acc.data();
+        for (sd::LongType j = j0; j < j1; ++j) {
+            std::fill(accBuf, accBuf + embedDim, static_cast<AccT>(0));
+            if (imageStrideCol == 1) {
+                for (sd::LongType i = 0; i < batch; ++i) {
+                    const AccT w = dLogits[i * batch + j];
+                    const T* imgRow = image + i * imageStrideRow;
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        accBuf[k] += w * static_cast<AccT>(imgRow[k]);
+                    }
                 }
-                dLdText->p(j, k, static_cast<double>(grad * temp));
+            } else {
+                for (sd::LongType i = 0; i < batch; ++i) {
+                    const AccT w = dLogits[i * batch + j];
+                    const T* imgRow = image + i * imageStrideRow;
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        accBuf[k] += w * static_cast<AccT>(imgRow[k * imageStrideCol]);
+                    }
+                }
+            }
+            if (txtGradSameDt) {
+                T* outRow = dTxtBuf + j * dTxtStrideRow;
+                if (dTxtStrideCol == 1) {
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        outRow[k] = static_cast<T>(static_cast<double>(accBuf[k] * temp));
+                    }
+                } else {
+                    for (sd::LongType k = 0; k < embedDim; ++k) {
+                        outRow[k * dTxtStrideCol] = static_cast<T>(static_cast<double>(accBuf[k] * temp));
+                    }
+                }
+            } else {
+                for (sd::LongType k = 0; k < embedDim; ++k) {
+                    dLdText->p(j, k, static_cast<double>(accBuf[k] * temp));
+                }
             }
         }
-    };
-    samediff::Threads::parallel_tad(textRows, 0, batch);
+    });
 }
 
 void contrastiveLossBp(NDArray* imageEmbeddings, NDArray* textEmbeddings,

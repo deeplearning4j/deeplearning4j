@@ -126,8 +126,12 @@ CONFIGURABLE_OP_IMPL(prelu_bp, 3, 2, true, 0, 0) {
                DataTypeUtils::asString(input->dataType()).c_str(), DataTypeUtils::asString(dLdO->dataType()).c_str(),
                DataTypeUtils::asString(dLdI->dataType()).c_str());
   // An integer or bool alpha differentiates at dLdA's floating type (converted below).
-  REQUIRE_TRUE(!alpha->isR() || dLdA->dataType() == alpha->dataType(), 0,
-               "PRELU_BP OP: dLdA must have alpha's type %s, but got %s !",
+  // ValueInputDtypeGuard may also stage a floating dLdA strictly wider than alpha (e.g. alpha=HALF staged to
+  // FLOAT/DOUBLE to match VALUE inputs {0, 2}); widening alpha losslessly to dLdA's type keeps exact single-rounding
+  // parity while rejecting any narrowing dLdA mismatch.
+  REQUIRE_TRUE(!alpha->isR() || dLdA->dataType() == alpha->dataType() ||
+                   DataTypeUtils::resultType(alpha->dataType(), dLdA->dataType()) == dLdA->dataType(),
+               0, "PRELU_BP OP: dLdA must have alpha's type %s (or a lossless widening), but got %s !",
                DataTypeUtils::asString(alpha->dataType()).c_str(), DataTypeUtils::asString(dLdA->dataType()).c_str());
   // The gradient of a loss summed to a scalar (SameDiff seeds every loss with one) arrives as that
   // scalar and applies to every element.
@@ -137,7 +141,7 @@ CONFIGURABLE_OP_IMPL(prelu_bp, 3, 2, true, 0, 0) {
   // ***** end of validation ***** //
 
   NDArray* const alphaIn = alpha;
-  if (!alpha->isR()) alpha = alpha->cast(dLdA->dataType());
+  if (!alpha->isR() || alpha->dataType() != dLdA->dataType()) alpha = alpha->cast(dLdA->dataType());
 
   NDArray* dLdOFull = dLdO;
   if (!dLdO->isSameShape(input)) {

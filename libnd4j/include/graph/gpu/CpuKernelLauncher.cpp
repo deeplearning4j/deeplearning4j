@@ -24,6 +24,7 @@
 #include <graph/DspDiagnostics.h>
 #include <system/Environment.h>
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <set>
 #include <string>
@@ -31,6 +32,11 @@
 #include <utility>
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace graph {
 
 namespace {
@@ -113,14 +119,16 @@ CpuTopologyInfo detectCpuTopology() {
 int chooseCpuKernelThreads(int64_t elementCount, uint32_t gridX) {
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
   const CpuTopologyInfo topo = detectCpuTopology();
-  // Keep memory-bandwidth-bound CPU kernels within one physical L3 cache domain (CCD 0
-  // on multi-CCD Zen CPUs; all physical cores on single-L3 CPUs). ThreadPool pins workers
-  // 0..l3PhysicalCores-1 onto physical cores sharing cpu0's L3 cache, avoiding SMT sibling
-  // contention, cross-CCD Infinity Fabric snoops, and all-core boost clock downclocking.
+  // Keep small/medium decode and MTP kernels (< 512K elements) within one physical L3 cache
+  // domain (8 physical cores on dual-CCD Zen 3) so extra wide workers stay parked on cv.wait.
+  // Scale large Vision / prefill compiled kernels (>= 512K elements, e.g. 3.15M-element 9-op
+  // Vision GELU and 786K-element Vision residual adds) across all physical cores (16) so
+  // compute-bound kernels double throughput and keep all 16 wide spin workers hot across layers.
   const int l3Max = std::min(envMax, topo.l3PhysicalCores);
-  int desired = l3Max;
-  if (elementCount < 262144LL) {
-    const int64_t scaled = (elementCount + 65535LL) / 65536LL;
+  const int physMax = std::min(envMax, topo.physicalCores);
+  int desired = (elementCount >= 524288LL) ? physMax : l3Max;
+  if (elementCount < 65536LL) {
+    const int64_t scaled = (elementCount + 4095LL) / 4096LL;
     desired = static_cast<int>(std::min<int64_t>(std::max<int64_t>(2, scaled), l3Max));
   }
   return std::max(1, std::min(desired, static_cast<int>(gridX)));
@@ -148,11 +156,11 @@ bool CpuKernelLauncher::launch(const TritonCpuKernel& kernel, void* argumentTabl
     return true;
   }
 
-  // Tiny elementwise ops stay on the calling thread to avoid thread-pool wake overhead.
-  // Coarse program grids (e.g. matmul with gridX <= 128 and elementCount >= 32768) MUST
-  // use parallel_tad rather than parallel_for: parallel_for divides gridX by 1024
-  // (ThreadsHelper::numberOfThreads) and collapses every gridX <= 128 kernel to 1 core!
-  if (elementCount < 32768) {
+  // Tiny elementwise ops stay on the calling thread to avoid even spin-pool barrier overhead.
+  // Medium decode/MTP kernels (4096..65535 elems, e.g. Qwen3.5 M=5 swish_mul/sigmoid/div/cast)
+  // dispatch directly onto the already-warm decode spin pool (~0.5us latency), falling back to
+  // inline execution if the spin pool is unavailable and elementCount < 32768.
+  if (elementCount < 4096) {
     for (uint32_t pid = 0; pid < gridX; ++pid) {
       fn(argumentTable, elementCount, pid, 0, 0, gridX, 1, 1);
     }
@@ -160,6 +168,46 @@ bool CpuKernelLauncher::launch(const TritonCpuKernel& kernel, void* argumentTabl
   }
 
   const int numThreads = chooseCpuKernelThreads(elementCount, gridX);
+  if (numThreads >= 2) {
+    // Dispatch through the shared cross-CCD decode spin pool (4+4 physical cores across both L3
+    // domains on dual-CCD Zen CPUs, ~0.5us atomic wake vs ~30us ThreadPool CV wake, unlocking
+    // full dual-channel DDR4 bandwidth instead of single-CCD GMI2 link saturation). Partition
+    // [0, gridX) statically into contiguous per-worker ranges: every tile in a CPU direct kernel
+    // performs uniform work, so static slicing eliminates cross-CCD atomic cache-line bouncing
+    // on a shared counter and maximizes contiguous DRAM streaming / hardware prefetcher locality.
+    struct CpuKernelSpinCtx {
+      TritonCpuKernel::FnPtr fn;
+      void* argumentTable;
+      int64_t elementCount;
+      uint32_t gridX;
+      uint32_t numTasks;
+    };
+    const uint32_t numTasks = static_cast<uint32_t>(numThreads);
+    CpuKernelSpinCtx spinCtx{fn, argumentTable, elementCount, gridX, numTasks};
+    auto spinTask = +[](int taskId, void* raw) {
+      auto* c = static_cast<CpuKernelSpinCtx*>(raw);
+      const uint32_t tid = static_cast<uint32_t>(taskId);
+      const uint32_t base = c->gridX / c->numTasks;
+      const uint32_t rem = c->gridX % c->numTasks;
+      const uint32_t start = tid * base + (tid < rem ? tid : rem);
+      const uint32_t stop = start + base + (tid < rem ? 1u : 0u);
+      for (uint32_t pid = start; pid < stop; ++pid) {
+        c->fn(c->argumentTable, c->elementCount, pid, 0, 0, c->gridX, 1, 1);
+      }
+    };
+    const bool useWide =
+        (numThreads > detectCpuTopology().l3PhysicalCores && numThreads <= sd::detail::cpuWideSpinPoolMaxThreads());
+    if (useWide ? sd::detail::tryRunCpuWideSpinTasks(numThreads, spinTask, &spinCtx)
+                : sd::detail::tryRunCpuDecodeSpinTasks(numThreads, spinTask, &spinCtx)) {
+      return true;
+    }
+  }
+  if (elementCount < 32768) {
+    for (uint32_t pid = 0; pid < gridX; ++pid) {
+      fn(argumentTable, elementCount, pid, 0, 0, gridX, 1, 1);
+    }
+    return true;
+  }
   samediff::Threads::parallel_tad(
       [fn, argumentTable, elementCount, gridX](sd::LongType /*threadId*/, sd::LongType rangeStart,
                                                 sd::LongType rangeStop, sd::LongType rangeIncrement) {

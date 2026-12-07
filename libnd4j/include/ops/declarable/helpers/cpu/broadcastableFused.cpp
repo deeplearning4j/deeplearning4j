@@ -17,10 +17,836 @@
 
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/broadcastableFused.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <cstdint>
+#include <type_traits>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+static inline sd::LongType bfPhysicalThreads_(sd::LongType workItems, sd::LongType minItemsPerThread) {
+  if (workItems <= minItemsPerThread) return 1;
+  const sd::LongType envMax =
+      std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  const sd::LongType byWork = std::max<sd::LongType>(1, workItems / std::max<sd::LongType>(1, minItemsPerThread));
+  return std::max<sd::LongType>(1, std::min<sd::LongType>(physMax, byWork));
+}
+
+template <typename T>
+static inline bool bfDisjointRanges_(const T* a, const T* b, sd::LongType len) {
+  const auto aStart = reinterpret_cast<uintptr_t>(a);
+  const auto bStart = reinterpret_cast<uintptr_t>(b);
+  const uintptr_t bytes = static_cast<uintptr_t>(len) * sizeof(T);
+  return (aStart + bytes <= bStart) || (bStart + bytes <= aStart);
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool bfHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static bool bfHasAvx2F16c_() {
+  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  return supported;
+}
+
+// Exact bit-for-bit match with bfloat16::operator=(float): round-to-nearest-even with
+// canonical quiet NaN 0x7FC0 for any NaN lane.
+static inline __attribute__((always_inline, target("avx2"))) __m256 bfBf16ToF32_(__m128i raw) {
+  return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+}
+
+static inline __attribute__((always_inline, target("avx2"))) __m128i bfF32ToBf16Exact_(__m256 v) {
+  const __m256i bits = _mm256_castps_si256(v);
+  const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+  const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(bits, _mm256_add_epi32(_mm256_set1_epi32(0x7fff), lsb)), 16);
+  const __m256 nanMaskF = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+  __m256i res32 = rounded;
+  if (__builtin_expect(_mm256_movemask_ps(nanMaskF) != 0, 0)) {
+    res32 = _mm256_blendv_epi8(rounded, _mm256_set1_epi32(0x7fc0), _mm256_castps_si256(nanMaskF));
+  }
+  const __m128i lo = _mm256_castsi256_si128(res32);
+  const __m128i hi = _mm256_extracti128_si256(res32, 1);
+  return _mm_packus_epi32(lo, hi);
+}
+
+static __attribute__((target("avx2"))) void addContigRangeAvx2Bf16_(
+    const bfloat16* x, const bfloat16* y, bfloat16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_add_ps(vx0, vy0)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToBf16Exact_(_mm256_add_ps(vx1, vy1)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_add_ps(vx, vy)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] + y[i];
+}
+
+static __attribute__((target("avx2"))) void subContigRangeAvx2Bf16_(
+    const bfloat16* x, const bfloat16* y, bfloat16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_sub_ps(vx0, vy0)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToBf16Exact_(_mm256_sub_ps(vx1, vy1)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_sub_ps(vx, vy)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] - y[i];
+}
+
+static __attribute__((target("avx2"))) void mulContigRangeAvx2Bf16_(
+    const bfloat16* x, const bfloat16* y, bfloat16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_mul_ps(vx0, vy0)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToBf16Exact_(_mm256_mul_ps(vx1, vy1)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_mul_ps(vx, vy)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] * y[i];
+}
+
+static __attribute__((target("avx2"))) void divContigRangeAvx2Bf16_(
+    const bfloat16* x, const bfloat16* y, bfloat16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_div_ps(vx0, vy0)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToBf16Exact_(_mm256_div_ps(vx1, vy1)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToBf16Exact_(_mm256_div_ps(vx, vy)));
+  }
+  for (; i < stop; ++i) z[i] = sd::math::sd_quotient<bfloat16>(x[i], y[i]);
+}
+
+static __attribute__((target("avx2"))) void add1DLastRangeAvx2Bf16_(
+    const bfloat16* x, const bfloat16* y, bfloat16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const bfloat16* xRow = x + row * lastDim;
+    bfloat16* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      __m256 vx1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      __m256 vy1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToBf16Exact_(_mm256_add_ps(vx0, vy0)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToBf16Exact_(_mm256_add_ps(vx1, vy1)));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToBf16Exact_(_mm256_add_ps(vx, vy)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + y[i];
+  }
+}
+
+static __attribute__((target("avx2"))) void mul1DLastRangeAvx2Bf16_(
+    const bfloat16* x, const bfloat16* y, bfloat16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const bfloat16* xRow = x + row * lastDim;
+    bfloat16* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy0 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      __m256 vx1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      __m256 vy1 = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToBf16Exact_(_mm256_mul_ps(vx0, vy0)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToBf16Exact_(_mm256_mul_ps(vx1, vy1)));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy = bfBf16ToF32_(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToBf16Exact_(_mm256_mul_ps(vx, vy)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * y[i];
+  }
+}
+
+// Exact bit-for-bit match with cpu_float2ihalf_rn (ADR-0154): F16C vcvtps2ph
+// round-to-nearest-even (imm 0) plus canonical 0x7fff for any NaN lane.
+static inline __attribute__((always_inline, target("avx2,f16c"))) __m128i bfF32ToF16Exact_(
+    __m256 v, __m128i vCanonNan) {
+  __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+  __m256 nanMaskF = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+  if (__builtin_expect(_mm256_movemask_ps(nanMaskF) != 0, 0)) {
+    __m256i nan32 = _mm256_castps_si256(nanMaskF);
+    __m128i nanLo = _mm256_castsi256_si128(nan32);
+    __m128i nanHi = _mm256_extracti128_si256(nan32, 1);
+    __m128i nan16 = _mm_packs_epi32(nanLo, nanHi);
+    h = _mm_blendv_epi8(h, vCanonNan, nan16);
+  }
+  return h;
+}
+
+static __attribute__((target("avx2,f16c"))) void addContigRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_add_ps(vx0, vy0), vCanonNan));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToF16Exact_(_mm256_add_ps(vx1, vy1), vCanonNan));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_add_ps(vx, vy), vCanonNan));
+  }
+  for (; i < stop; ++i) z[i] = x[i] + y[i];
+}
+
+static __attribute__((target("avx2,f16c"))) void subContigRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_sub_ps(vx0, vy0), vCanonNan));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToF16Exact_(_mm256_sub_ps(vx1, vy1), vCanonNan));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_sub_ps(vx, vy), vCanonNan));
+  }
+  for (; i < stop; ++i) z[i] = x[i] - y[i];
+}
+
+static __attribute__((target("avx2,f16c"))) void mulContigRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_mul_ps(vx0, vy0), vCanonNan));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToF16Exact_(_mm256_mul_ps(vx1, vy1), vCanonNan));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_mul_ps(vx, vy), vCanonNan));
+  }
+  for (; i < stop; ++i) z[i] = x[i] * y[i];
+}
+
+static __attribute__((target("avx2,f16c"))) void divContigRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType start, sd::LongType stop) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i + 8)));
+    __m256 vy1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_div_ps(vx0, vy0), vCanonNan));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i + 8), bfF32ToF16Exact_(_mm256_div_ps(vx1, vy1), vCanonNan));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xb + i)));
+    __m256 vy = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(zb + i), bfF32ToF16Exact_(_mm256_div_ps(vx, vy), vCanonNan));
+  }
+  for (; i < stop; ++i) z[i] = sd::math::sd_quotient<float16>(x[i], y[i]);
+}
+
+static __attribute__((target("avx2,f16c"))) void add1DLastRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const float16* xRow = x + row * lastDim;
+    float16* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      __m256 vy1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_add_ps(vx0, vy0), vCanonNan));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToF16Exact_(_mm256_add_ps(vx1, vy1), vCanonNan));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_add_ps(vx, vy), vCanonNan));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + y[i];
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void mul1DLastRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  const auto* yb = reinterpret_cast<const uint16_t*>(y);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const float16* xRow = x + row * lastDim;
+    float16* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      __m256 vy1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_mul_ps(vx0, vy0), vCanonNan));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToF16Exact_(_mm256_mul_ps(vx1, vy1), vCanonNan));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vy = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yb + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_mul_ps(vx, vy), vCanonNan));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * y[i];
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void addRowBroadcastRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const float16* xRow = x + row * lastDim;
+    float16* zRow = z + row * lastDim;
+    const float16 yr = y[row];
+    const __m256 vy = _mm256_set1_ps(static_cast<float>(yr));
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_add_ps(vx0, vy), vCanonNan));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToF16Exact_(_mm256_add_ps(vx1, vy), vCanonNan));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_add_ps(vx, vy), vCanonNan));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + yr;
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void mulRowBroadcastRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const float16* xRow = x + row * lastDim;
+    float16* zRow = z + row * lastDim;
+    const float16 yr = y[row];
+    const __m256 vy = _mm256_set1_ps(static_cast<float>(yr));
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_mul_ps(vx0, vy), vCanonNan));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToF16Exact_(_mm256_mul_ps(vx1, vy), vCanonNan));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_mul_ps(vx, vy), vCanonNan));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * yr;
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void divRowBroadcastRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const float16* xRow = x + row * lastDim;
+    float16* zRow = z + row * lastDim;
+    const float16 yr = y[row];
+    const __m256 vy = _mm256_set1_ps(static_cast<float>(yr));
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_div_ps(vx0, vy), vCanonNan));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToF16Exact_(_mm256_div_ps(vx1, vy), vCanonNan));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_div_ps(vx, vy), vCanonNan));
+    }
+    for (; i < lastDim; ++i) zRow[i] = sd::math::sd_quotient<float16>(xRow[i], yr);
+  }
+}
+
+static __attribute__((target("avx2"))) void addContigRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_add_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_storeu_ps(z + i + 16, _mm256_add_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_storeu_ps(z + i + 24, _mm256_add_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] + y[i];
+}
+
+static __attribute__((target("avx2"))) void subContigRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_storeu_ps(z + i, _mm256_sub_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_sub_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_storeu_ps(z + i + 16, _mm256_sub_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_storeu_ps(z + i + 24, _mm256_sub_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_sub_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] - y[i];
+}
+
+static __attribute__((target("avx2"))) void mulContigRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_storeu_ps(z + i + 16, _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_storeu_ps(z + i + 24, _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] * y[i];
+}
+
+static __attribute__((target("avx2"))) void add1DLastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_add_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_add_ps(_mm256_loadu_ps(xRow + i + 8), _mm256_loadu_ps(y + i + 8)));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_add_ps(_mm256_loadu_ps(xRow + i + 16), _mm256_loadu_ps(y + i + 16)));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_add_ps(_mm256_loadu_ps(xRow + i + 24), _mm256_loadu_ps(y + i + 24)));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_add_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + y[i];
+  }
+}
+
+static __attribute__((target("avx2"))) void mul1DLastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_mul_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_mul_ps(_mm256_loadu_ps(xRow + i + 8), _mm256_loadu_ps(y + i + 8)));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_mul_ps(_mm256_loadu_ps(xRow + i + 16), _mm256_loadu_ps(y + i + 16)));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_mul_ps(_mm256_loadu_ps(xRow + i + 24), _mm256_loadu_ps(y + i + 24)));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_mul_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * y[i];
+  }
+}
+
+static __attribute__((target("avx2"))) void divContigRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_storeu_ps(z + i, _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_div_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_storeu_ps(z + i + 16, _mm256_div_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_storeu_ps(z + i + 24, _mm256_div_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] / y[i];
+}
+
+static __attribute__((target("avx2"))) void addRowBroadcastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const __m256 vy = _mm256_set1_ps(yr);
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_add_ps(_mm256_loadu_ps(xRow + i), vy));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_add_ps(_mm256_loadu_ps(xRow + i + 8), vy));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_add_ps(_mm256_loadu_ps(xRow + i + 16), vy));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_add_ps(_mm256_loadu_ps(xRow + i + 24), vy));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_add_ps(_mm256_loadu_ps(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + yr;
+  }
+}
+
+static __attribute__((target("avx2"))) void mulRowBroadcastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const __m256 vy = _mm256_set1_ps(yr);
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_mul_ps(_mm256_loadu_ps(xRow + i), vy));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_mul_ps(_mm256_loadu_ps(xRow + i + 8), vy));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_mul_ps(_mm256_loadu_ps(xRow + i + 16), vy));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_mul_ps(_mm256_loadu_ps(xRow + i + 24), vy));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_mul_ps(_mm256_loadu_ps(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * yr;
+  }
+}
+
+static __attribute__((target("avx2"))) void divRowBroadcastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const __m256 vy = _mm256_set1_ps(yr);
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_div_ps(_mm256_loadu_ps(xRow + i), vy));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_div_ps(_mm256_loadu_ps(xRow + i + 8), vy));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_div_ps(_mm256_loadu_ps(xRow + i + 16), vy));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_div_ps(_mm256_loadu_ps(xRow + i + 24), vy));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_div_ps(_mm256_loadu_ps(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] / yr;
+  }
+}
+static __attribute__((target("avx2"))) void addContigRangeAvx2F32Stream_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  while (i < stop && (reinterpret_cast<uintptr_t>(z + i) & 31u) != 0) {
+    z[i] = x[i] + y[i];
+    ++i;
+  }
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_stream_ps(z + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_stream_ps(z + i + 8, _mm256_add_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_stream_ps(z + i + 16, _mm256_add_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_stream_ps(z + i + 24, _mm256_add_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_stream_ps(z + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  _mm_sfence();
+  for (; i < stop; ++i) z[i] = x[i] + y[i];
+}
+
+static __attribute__((target("avx2"))) void subContigRangeAvx2F32Stream_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  while (i < stop && (reinterpret_cast<uintptr_t>(z + i) & 31u) != 0) {
+    z[i] = x[i] - y[i];
+    ++i;
+  }
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_stream_ps(z + i, _mm256_sub_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_stream_ps(z + i + 8, _mm256_sub_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_stream_ps(z + i + 16, _mm256_sub_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_stream_ps(z + i + 24, _mm256_sub_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_stream_ps(z + i, _mm256_sub_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  _mm_sfence();
+  for (; i < stop; ++i) z[i] = x[i] - y[i];
+}
+
+static __attribute__((target("avx2"))) void mulContigRangeAvx2F32Stream_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  while (i < stop && (reinterpret_cast<uintptr_t>(z + i) & 31u) != 0) {
+    z[i] = x[i] * y[i];
+    ++i;
+  }
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_stream_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_stream_ps(z + i + 8, _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_stream_ps(z + i + 16, _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_stream_ps(z + i + 24, _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_stream_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  _mm_sfence();
+  for (; i < stop; ++i) z[i] = x[i] * y[i];
+}
+
+static __attribute__((target("avx2"))) void divContigRangeAvx2F32Stream_(
+    const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  while (i < stop && (reinterpret_cast<uintptr_t>(z + i) & 31u) != 0) {
+    z[i] = x[i] / y[i];
+    ++i;
+  }
+  for (; i + 32 <= stop; i += 32) {
+    _mm256_stream_ps(z + i, _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    _mm256_stream_ps(z + i + 8, _mm256_div_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(y + i + 8)));
+    _mm256_stream_ps(z + i + 16, _mm256_div_ps(_mm256_loadu_ps(x + i + 16), _mm256_loadu_ps(y + i + 16)));
+    _mm256_stream_ps(z + i + 24, _mm256_div_ps(_mm256_loadu_ps(x + i + 24), _mm256_loadu_ps(y + i + 24)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_stream_ps(z + i, _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+  }
+  _mm_sfence();
+  for (; i < stop; ++i) z[i] = x[i] / y[i];
+}
+
+template <typename T>
+static void bfDispatchContig_(const T* x, const T* y, T* z, sd::LongType len,
+                              void (*rangeFn)(const T*, const T*, T*, sd::LongType, sd::LongType)) {
+  if (len <= 4096) {
+    rangeFn(x, y, z, 0, len);
+    return;
+  }
+  if (len <= 65536) {
+    const int numTasks = static_cast<int>(std::min<sd::LongType>(8, std::max<sd::LongType>(2, (len + 4095) / 4096)));
+    struct SpinCtx {
+      const T* x;
+      const T* y;
+      T* z;
+      sd::LongType len;
+      int numTasks;
+      void (*fn)(const T*, const T*, T*, sd::LongType, sd::LongType);
+    };
+    SpinCtx ctx{x, y, z, len, numTasks, rangeFn};
+    auto spinFn = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const SpinCtx*>(raw);
+      const sd::LongType base = c->len / c->numTasks;
+      const sd::LongType rem = c->len % c->numTasks;
+      const sd::LongType s = taskId * base + (taskId < rem ? taskId : rem);
+      const sd::LongType e = s + base + (taskId < rem ? 1 : 0);
+      if (s < e) c->fn(c->x, c->y, c->z, s, e);
+    };
+    if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+      return;
+    }
+    if (len <= 32768) {
+      rangeFn(x, y, z, 0, len);
+      return;
+    }
+  }
+  const sd::LongType numThreads = bfPhysicalThreads_(len, 8192);
+  if (numThreads >= 2) {
+    const int nW = static_cast<int>(numThreads);
+    struct WideContigCtx {
+      const T* x;
+      const T* y;
+      T* z;
+      sd::LongType len;
+      int numTasks;
+      void (*fn)(const T*, const T*, T*, sd::LongType, sd::LongType);
+    } wctx{x, y, z, len, nW, rangeFn};
+    auto wideFn = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const WideContigCtx*>(raw);
+      const sd::LongType base = c->len / c->numTasks;
+      const sd::LongType rem = c->len % c->numTasks;
+      const sd::LongType s = taskId * base + (taskId < rem ? taskId : rem);
+      const sd::LongType e = s + base + (taskId < rem ? 1 : 0);
+      if (s < e) c->fn(c->x, c->y, c->z, s, e);
+    };
+    const bool ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                             ? sd::detail::tryRunCpuDecodeSpinTasks(nW, wideFn, &wctx)
+                             : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx));
+    if (ranSpin) return;
+  }
+  auto func = PRAGMA_THREADS_FOR { rangeFn(x, y, z, start, stop); };
+  samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
+}
+
+template <typename T>
+static void bfDispatchRows_(const T* x, const T* y, T* z, sd::LongType numRows, sd::LongType lastDim,
+                            void (*rowFn)(const T*, const T*, T*, sd::LongType, sd::LongType, sd::LongType)) {
+  const sd::LongType totalElems = numRows * lastDim;
+  if (numRows <= 1 || totalElems <= 4096) {
+    rowFn(x, y, z, 0, numRows, lastDim);
+    return;
+  }
+  if (totalElems <= 65536) {
+    const int numTasks = static_cast<int>(
+        std::min<sd::LongType>(numRows, std::min<sd::LongType>(8, std::max<sd::LongType>(2, (totalElems + 4095) / 4096))));
+    if (numTasks >= 2) {
+      struct RowSpinCtx {
+        const T* x;
+        const T* y;
+        T* z;
+        sd::LongType numRows;
+        sd::LongType lastDim;
+        int numTasks;
+        void (*fn)(const T*, const T*, T*, sd::LongType, sd::LongType, sd::LongType);
+      };
+      RowSpinCtx ctx{x, y, z, numRows, lastDim, numTasks, rowFn};
+      auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const RowSpinCtx*>(raw);
+        const sd::LongType base = c->numRows / c->numTasks;
+        const sd::LongType rem = c->numRows % c->numTasks;
+        const sd::LongType s = taskId * base + (taskId < rem ? taskId : rem);
+        const sd::LongType e = s + base + (taskId < rem ? 1 : 0);
+        if (s < e) c->fn(c->x, c->y, c->z, s, e, c->lastDim);
+      };
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+        return;
+      }
+    }
+    if (totalElems <= 32768) {
+      rowFn(x, y, z, 0, numRows, lastDim);
+      return;
+    }
+  }
+  const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+  const sd::LongType numThreads = bfPhysicalThreads_(numRows, minRows);
+  if (numThreads >= 2) {
+    const int nW = static_cast<int>(numThreads);
+    struct WideRowCtx {
+      const T* x;
+      const T* y;
+      T* z;
+      sd::LongType numRows;
+      sd::LongType lastDim;
+      int numTasks;
+      void (*fn)(const T*, const T*, T*, sd::LongType, sd::LongType, sd::LongType);
+    } wctx{x, y, z, numRows, lastDim, nW, rowFn};
+    auto wideFn = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const WideRowCtx*>(raw);
+      const sd::LongType base = c->numRows / c->numTasks;
+      const sd::LongType rem = c->numRows % c->numTasks;
+      const sd::LongType s = taskId * base + (taskId < rem ? taskId : rem);
+      const sd::LongType e = s + base + (taskId < rem ? 1 : 0);
+      if (s < e) c->fn(c->x, c->y, c->z, s, e, c->lastDim);
+    };
+    const bool ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                             ? sd::detail::tryRunCpuDecodeSpinTasks(nW, wideFn, &wctx)
+                             : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx));
+    if (ranSpin) return;
+  }
+  auto func = PRAGMA_THREADS_FOR { rowFn(x, y, z, start, stop, lastDim); };
+  samediff::Threads::parallel_tad(func, 0, numRows, 1, numThreads);
+}
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 // Template implementations for same-shape contiguous operations
@@ -31,13 +857,42 @@ static void addContiguous_(const void* vx, const void* vy, void* vz, sd::LongTyp
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      if (len >= 2621440 && bfDisjointRanges_(x, z, len) && bfDisjointRanges_(y, z, len)) {
+        bfDispatchContig_(x, y, z, len, addContigRangeAvx2F32Stream_);
+      } else {
+        bfDispatchContig_(x, y, z, len, addContigRangeAvx2F32_);
+      }
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchContig_(x, y, z, len, addContigRangeAvx2F16_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchContig_(x, y, z, len, addContigRangeAvx2Bf16_);
+      return;
+    }
+  }
+#endif
+
+  if (len <= 16384) {
+    PRAGMA_OMP_SIMD
+    for (sd::LongType i = 0; i < len; ++i) z[i] = x[i] + y[i];
+    return;
+  }
+  const sd::LongType numThreads = bfPhysicalThreads_(len, 8192);
   auto func = PRAGMA_THREADS_FOR {
     PRAGMA_OMP_SIMD
     for (auto i = start; i < stop; ++i) {
       z[i] = x[i] + y[i];
     }
   };
-  samediff::Threads::parallel_for(func, 0, len);
+  samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
 }
 
 template <typename T>
@@ -46,13 +901,42 @@ static void subtractContiguous_(const void* vx, const void* vy, void* vz, sd::Lo
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      if (len >= 2621440 && bfDisjointRanges_(x, z, len) && bfDisjointRanges_(y, z, len)) {
+        bfDispatchContig_(x, y, z, len, subContigRangeAvx2F32Stream_);
+      } else {
+        bfDispatchContig_(x, y, z, len, subContigRangeAvx2F32_);
+      }
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchContig_(x, y, z, len, subContigRangeAvx2F16_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchContig_(x, y, z, len, subContigRangeAvx2Bf16_);
+      return;
+    }
+  }
+#endif
+
+  if (len <= 16384) {
+    PRAGMA_OMP_SIMD
+    for (sd::LongType i = 0; i < len; ++i) z[i] = x[i] - y[i];
+    return;
+  }
+  const sd::LongType numThreads = bfPhysicalThreads_(len, 8192);
   auto func = PRAGMA_THREADS_FOR {
     PRAGMA_OMP_SIMD
     for (auto i = start; i < stop; ++i) {
       z[i] = x[i] - y[i];
     }
   };
-  samediff::Threads::parallel_for(func, 0, len);
+  samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
 }
 
 template <typename T>
@@ -61,13 +945,42 @@ static void multiplyContiguous_(const void* vx, const void* vy, void* vz, sd::Lo
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      if (len >= 2621440 && bfDisjointRanges_(x, z, len) && bfDisjointRanges_(y, z, len)) {
+        bfDispatchContig_(x, y, z, len, mulContigRangeAvx2F32Stream_);
+      } else {
+        bfDispatchContig_(x, y, z, len, mulContigRangeAvx2F32_);
+      }
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchContig_(x, y, z, len, mulContigRangeAvx2F16_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchContig_(x, y, z, len, mulContigRangeAvx2Bf16_);
+      return;
+    }
+  }
+#endif
+
+  if (len <= 16384) {
+    PRAGMA_OMP_SIMD
+    for (sd::LongType i = 0; i < len; ++i) z[i] = x[i] * y[i];
+    return;
+  }
+  const sd::LongType numThreads = bfPhysicalThreads_(len, 8192);
   auto func = PRAGMA_THREADS_FOR {
     PRAGMA_OMP_SIMD
     for (auto i = start; i < stop; ++i) {
       z[i] = x[i] * y[i];
     }
   };
-  samediff::Threads::parallel_for(func, 0, len);
+  samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
 }
 
 template <typename T>
@@ -76,13 +989,42 @@ static void divideContiguous_(const void* vx, const void* vy, void* vz, sd::Long
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      if (len >= 2621440 && bfDisjointRanges_(x, z, len) && bfDisjointRanges_(y, z, len)) {
+        bfDispatchContig_(x, y, z, len, divContigRangeAvx2F32Stream_);
+      } else {
+        bfDispatchContig_(x, y, z, len, divContigRangeAvx2F32_);
+      }
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchContig_(x, y, z, len, divContigRangeAvx2F16_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchContig_(x, y, z, len, divContigRangeAvx2Bf16_);
+      return;
+    }
+  }
+#endif
+
+  if (len <= 16384) {
+    PRAGMA_OMP_SIMD
+    for (sd::LongType i = 0; i < len; ++i) z[i] = sd::math::sd_quotient<T>(x[i], y[i]);
+    return;
+  }
+  const sd::LongType numThreads = bfPhysicalThreads_(len, 8192);
   auto func = PRAGMA_THREADS_FOR {
     PRAGMA_OMP_SIMD
     for (auto i = start; i < stop; ++i) {
       z[i] = sd::math::sd_quotient<T>(x[i], y[i]);
     }
   };
-  samediff::Threads::parallel_for(func, 0, len);
+  samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -93,6 +1035,26 @@ static void add1DLast_(const void* vx, const void* vy, void* vz, sd::LongType nu
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, add1DLastRangeAvx2F32_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, add1DLastRangeAvx2F16_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, add1DLastRangeAvx2Bf16_);
+      return;
+    }
+  }
+#endif
 
   auto func = PRAGMA_THREADS_FOR {
     for (auto row = start; row < stop; ++row) {
@@ -104,7 +1066,12 @@ static void add1DLast_(const void* vx, const void* vy, void* vz, sd::LongType nu
       }
     }
   };
-  samediff::Threads::parallel_for(func, 0, numRows);
+  if (numRows <= 1 || totalElems <= 16384) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
 }
 
 template <typename T>
@@ -112,6 +1079,26 @@ static void multiply1DLast_(const void* vx, const void* vy, void* vz, sd::LongTy
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, mul1DLastRangeAvx2F32_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, mul1DLastRangeAvx2F16_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, bfloat16>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, mul1DLastRangeAvx2Bf16_);
+      return;
+    }
+  }
+#endif
 
   auto func = PRAGMA_THREADS_FOR {
     for (auto row = start; row < stop; ++row) {
@@ -123,7 +1110,203 @@ static void multiply1DLast_(const void* vx, const void* vy, void* vz, sd::LongTy
       }
     }
   };
-  samediff::Threads::parallel_for(func, 0, numRows);
+  if (numRows <= 1 || totalElems <= 16384) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Inner-contiguous strided-view helpers (stride[-1] == 1, dense output z)
+
+enum class StridedBinOp_ { ADD, SUB, MUL, DIV };
+
+template <typename T, StridedBinOp_ Op>
+static void binaryStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
+  const auto* xShapeInfo = x.shapeInfo();
+  const auto* yShapeInfo = y.shapeInfo();
+  const int rank = shape::rank(xShapeInfo);
+  const sd::LongType* xShape = shape::shapeOf(xShapeInfo);
+  const sd::LongType* xStride = shape::stride(xShapeInfo);
+  const sd::LongType* yStride = shape::stride(yShapeInfo);
+  const sd::LongType innerLen = xShape[rank - 1];
+  const sd::LongType totalElems = z.lengthOf();
+  if (innerLen <= 0 || totalElems <= 0) return;
+  const sd::LongType numRows = totalElems / innerLen;
+  const int outerRank = rank - 1;
+  const T* xBase = reinterpret_cast<const T*>(x.buffer());
+  const T* yBase = reinterpret_cast<const T*>(y.buffer());
+  T* zBase = reinterpret_cast<T*>(z.buffer());
+  if (xBase == nullptr || yBase == nullptr || zBase == nullptr) return;
+
+  const bool useAvx2F32 =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      std::is_same<T, float>::value && bfHasAvx2_();
+#else
+      false;
+#endif
+  const bool useAvx2F16 =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      std::is_same<T, float16>::value && bfHasAvx2F16c_();
+#else
+      false;
+#endif
+
+  auto rowFunc = PRAGMA_THREADS_FOR {
+    sd::LongType coords[SD_MAX_RANK];
+    for (auto row = start; row < stop; ++row) {
+      INDEX2COORDS(row, outerRank, xShape, coords);
+      sd::LongType xOff = 0, yOff = 0;
+      for (int d = 0; d < outerRank; ++d) {
+        xOff += coords[d] * xStride[d];
+        yOff += coords[d] * yStride[d];
+      }
+      const T* xRow = xBase + xOff;
+      const T* yRow = yBase + yOff;
+      T* zRow = zBase + row * innerLen;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      if constexpr (std::is_same<T, float>::value) {
+        if (useAvx2F32) {
+          if constexpr (Op == StridedBinOp_::ADD) addContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::SUB) subContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::MUL) mulContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+          else divContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+          continue;
+        }
+      } else if constexpr (std::is_same<T, float16>::value) {
+        if (useAvx2F16) {
+          if constexpr (Op == StridedBinOp_::ADD) addContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::SUB) subContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::MUL) mulContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+          else divContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+          continue;
+        }
+      }
+#endif
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < innerLen; ++i) {
+        if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yRow[i];
+        else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yRow[i];
+        else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yRow[i];
+        else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yRow[i]);
+      }
+    }
+  };
+  if (numRows <= 1 || totalElems <= 32768) {
+    rowFunc(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, innerLen));
+    samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+template <typename T, StridedBinOp_ Op>
+static void rowBroadcastStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
+  const auto* xShapeInfo = x.shapeInfo();
+  const auto* yShapeInfo = y.shapeInfo();
+  const int rank = shape::rank(xShapeInfo);
+  const sd::LongType* xShape = shape::shapeOf(xShapeInfo);
+  const sd::LongType* xStride = shape::stride(xShapeInfo);
+  const sd::LongType* yStride = shape::stride(yShapeInfo);
+  const sd::LongType lastDim = xShape[rank - 1];
+  const sd::LongType totalElems = z.lengthOf();
+  if (lastDim <= 0 || totalElems <= 0) return;
+  const sd::LongType numRows = totalElems / lastDim;
+  const int outerRank = rank - 1;
+  const T* xBase = reinterpret_cast<const T*>(x.buffer());
+  const T* yBase = reinterpret_cast<const T*>(y.buffer());
+  T* zBase = reinterpret_cast<T*>(z.buffer());
+  if (xBase == nullptr || yBase == nullptr || zBase == nullptr) return;
+
+  const bool yDense = shape::isDenseRowMajor(yShapeInfo);
+  const bool useAvx2F32 =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      std::is_same<T, float>::value && bfHasAvx2_();
+#else
+      false;
+#endif
+  const bool useAvx2F16 =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      std::is_same<T, float16>::value && bfHasAvx2F16c_();
+#else
+      false;
+#endif
+
+  auto rowFunc = PRAGMA_THREADS_FOR {
+    sd::LongType coords[SD_MAX_RANK];
+    for (auto row = start; row < stop; ++row) {
+      INDEX2COORDS(row, outerRank, xShape, coords);
+      sd::LongType xOff = 0, yOff = 0;
+      for (int d = 0; d < outerRank; ++d) {
+        xOff += coords[d] * xStride[d];
+        if (!yDense) yOff += coords[d] * yStride[d];
+      }
+      const T* xRow = xBase + xOff;
+      const T* yPtr = yBase + (yDense ? row : yOff);
+      T* zRow = zBase + row * lastDim;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      if constexpr (std::is_same<T, float>::value) {
+        if (useAvx2F32) {
+          if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else divRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          continue;
+        }
+      } else if constexpr (std::is_same<T, float16>::value) {
+        if (useAvx2F16) {
+          if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else divRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
+          continue;
+        }
+      }
+#endif
+      const T yr = *yPtr;
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) {
+        if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yr;
+        else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yr;
+        else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yr);
+      }
+    }
+  };
+  if (numRows <= 1 || totalElems <= 32768) {
+    rowFunc(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+template <typename T>
+static void addStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
+  binaryStridedInnerContig_<T, StridedBinOp_::ADD>(x, y, z);
+}
+template <typename T>
+static void subStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
+  binaryStridedInnerContig_<T, StridedBinOp_::SUB>(x, y, z);
+}
+template <typename T>
+static void mulStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
+  binaryStridedInnerContig_<T, StridedBinOp_::MUL>(x, y, z);
+}
+template <typename T>
+static void divStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
+  binaryStridedInnerContig_<T, StridedBinOp_::DIV>(x, y, z);
+}
+template <typename T>
+static void addRowBroadcastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  rowBroadcastStridedInnerContig_<T, StridedBinOp_::ADD>(x, y, z);
+}
+template <typename T>
+static void mulRowBroadcastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  rowBroadcastStridedInnerContig_<T, StridedBinOp_::MUL>(x, y, z);
+}
+template <typename T>
+static void divRowBroadcastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  rowBroadcastStridedInnerContig_<T, StridedBinOp_::DIV>(x, y, z);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -139,6 +1322,10 @@ void fusedAddContiguous(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || len == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), addStridedInnerContig_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), addContiguous_, (xBuf, yBuf, zBuf, len), SD_COMMON_TYPES);
 }
 
@@ -148,6 +1335,10 @@ void fusedSubtractContiguous(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || len == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), subStridedInnerContig_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), subtractContiguous_, (xBuf, yBuf, zBuf, len), SD_COMMON_TYPES);
 }
 
@@ -157,6 +1348,10 @@ void fusedMultiplyContiguous(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || len == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), mulStridedInnerContig_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), multiplyContiguous_, (xBuf, yBuf, zBuf, len), SD_COMMON_TYPES);
 }
 
@@ -166,6 +1361,10 @@ void fusedDivideContiguous(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || len == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), divStridedInnerContig_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), divideContiguous_, (xBuf, yBuf, zBuf, len), SD_COMMON_TYPES);
 }
 
@@ -191,6 +1390,165 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
   BUILD_SINGLE_SELECTOR(x.dataType(), multiply1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
+template <typename T>
+static void addRowBroadcast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, addRowBroadcastRangeAvx2F32_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, addRowBroadcastRangeAvx2F16_);
+      return;
+    }
+  }
+#endif
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto row = start; row < stop; ++row) {
+      const T* xRow = x + row * lastDim;
+      T* zRow = z + row * lastDim;
+      const T yr = y[row];
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) zRow[i] = xRow[i] + yr;
+    }
+  };
+  if (numRows <= 1 || totalElems <= 32768) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+template <typename T>
+static void multiplyRowBroadcast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, mulRowBroadcastRangeAvx2F32_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, mulRowBroadcastRangeAvx2F16_);
+      return;
+    }
+  }
+#endif
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto row = start; row < stop; ++row) {
+      const T* xRow = x + row * lastDim;
+      T* zRow = z + row * lastDim;
+      const T yr = y[row];
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) zRow[i] = xRow[i] * yr;
+    }
+  };
+  if (numRows <= 1 || totalElems <= 32768) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+template <typename T>
+static void divideRowBroadcast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, divRowBroadcastRangeAvx2F32_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, divRowBroadcastRangeAvx2F16_);
+      return;
+    }
+  }
+#endif
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto row = start; row < stop; ++row) {
+      const T* xRow = x + row * lastDim;
+      T* zRow = z + row * lastDim;
+      const T yr = y[row];
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) zRow[i] = sd::math::sd_quotient<T>(xRow[i], yr);
+    }
+  };
+  if (numRows <= 1 || totalElems <= 32768) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+void fusedAddRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), addRowBroadcastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
+  BUILD_SINGLE_SELECTOR(x.dataType(), addRowBroadcast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
+void fusedMultiplyRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), mulRowBroadcastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
+  BUILD_SINGLE_SELECTOR(x.dataType(), multiplyRowBroadcast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
+void fusedDivideRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), divRowBroadcastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
+  BUILD_SINGLE_SELECTOR(x.dataType(), divideRowBroadcast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
 }  // namespace helpers

@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -56,6 +57,15 @@
 using namespace dnnl;
 
 #include <system/BackendNamespace.h>
+
+namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 SD_BACKEND_ROOT_INLINE_NAMESPACE_BEGIN
@@ -307,8 +317,11 @@ int onednnPhysicalCores_() {
 int configuredTeam() {
   int limit = std::min(Environment::getInstance().maxMasterThreads(),
                        samediff::ThreadPool::getInstance().teamLimit());
-  const char* allowSmt = std::getenv("SD_ALLOW_SMT_ONEDNN");
-  if (allowSmt == nullptr || std::string(allowSmt) != "1") {
+  static const bool allowSmt = []() {
+    const char* env = std::getenv("SD_ALLOW_SMT_ONEDNN");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  if (!allowSmt) {
     limit = std::min(limit, onednnPhysicalCores_());
   }
   return std::max(1, limit);
@@ -351,9 +364,42 @@ class WorkerPoolThreadpool final : public dnnl::threadpool_interop::threadpool_i
 
   void parallel_for(int n, const std::function<void(int, int)>& fn) override {
     if (n <= 0) return;
-    if (n == 1) {
-      runShare(fn, 0, 1, 1);
+    const int team = std::min(n, get_num_threads());
+    if (team <= 1) {
+      runShare(fn, 0, n, n);
       return;
+    }
+    // Fast zero-futex dispatch on the shared physical-core spin pool (<=8 workers stay in the 4+4
+    // decode tier; wider teams up to cpuWideSpinPoolMaxThreads() wake all physical cores across
+    // both CCDs with ~0.5us wake latency and auto-park after 500us idle).
+    if (!tl_inTeam && team <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+      struct OneDnnSpinCtx {
+        const std::function<void(int, int)>* fn;
+        int n;
+        int team;
+        std::mutex excMtx;
+        std::exception_ptr firstExc;
+      };
+      OneDnnSpinCtx sctx{&fn, n, team, {}, nullptr};
+      auto spinTask = [](int member, void* raw) {
+        auto* c = static_cast<OneDnnSpinCtx*>(raw);
+        const int begin = static_cast<int>(static_cast<LongType>(member) * c->n / c->team);
+        const int end = static_cast<int>(static_cast<LongType>(member + 1) * c->n / c->team);
+        if (begin >= end) return;
+        try {
+          runShare(*c->fn, begin, end, c->n);
+        } catch (...) {
+          std::lock_guard<std::mutex> lk(c->excMtx);
+          if (c->firstExc == nullptr) c->firstExc = std::current_exception();
+        }
+      };
+      const bool ranSpin = (team <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+          ? sd::detail::tryRunCpuDecodeSpinTasks(team, spinTask, &sctx)
+          : sd::detail::tryRunCpuWideSpinTasks(team, spinTask, &sctx);
+      if (ranSpin) {
+        if (sctx.firstExc != nullptr) std::rethrow_exception(sctx.firstExc);
+        return;
+      }
     }
     // n is oneDNN's split of the work, which a primitive may have fixed when it was created;
     // the team is this thread's own limit. Workers beside the calling thread: as many of the
@@ -361,8 +407,7 @@ class WorkerPoolThreadpool final : public dnnl::threadpool_interop::threadpool_i
     // runs either way: each member takes a contiguous share of the n indices, the calling
     // thread the last one.
     int workers = 0;
-    samediff::Ticket* ticket =
-        samediff::ThreadPool::getInstance().tryAcquireTeam(std::min(n, get_num_threads()), workers);
+    samediff::Ticket* ticket = samediff::ThreadPool::getInstance().tryAcquireTeam(team, workers);
     const int members = workers + 1;
     const auto shareBegin = [n, members](int member) {
       return static_cast<int>(static_cast<LongType>(member) * n / members);
@@ -393,15 +438,28 @@ WorkerPoolThreadpool g_workerPoolThreadpool;
 // executions will get.
 void syncCreationConcurrency() {
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-  dnnl_threadpool_interop_set_max_concurrency(configuredTeam());
+  const int team = configuredTeam();
+  thread_local int tl_lastCreationConcurrency = -1;
+  if (team != tl_lastCreationConcurrency) {
+    dnnl_threadpool_interop_set_max_concurrency(team);
+    tl_lastCreationConcurrency = team;
+  }
 #endif
 }
 
 }  // namespace
 
 ElementwiseTeamScope::ElementwiseTeamScope(LongType elements) : _previousLimit(tl_teamLimit) {
-  tl_teamLimit = samediff::ThreadsHelper::numberOfThreads(
-      configuredTeam(), static_cast<uint64_t>(std::max<LongType>(elements, 0)));
+  // Small tensors (<= 16384 elements) run inline on 1 thread; medium tensors (16K..32K) use up to
+  // 4 zero-futex spin workers; larger tensors scale via ThreadsHelper on the physical-core team.
+  if (elements <= 16384) {
+    tl_teamLimit = 1;
+  } else if (elements <= 32768) {
+    tl_teamLimit = std::min(4, configuredTeam());
+  } else {
+    tl_teamLimit = samediff::ThreadsHelper::numberOfThreads(
+        configuredTeam(), static_cast<uint64_t>(std::max<LongType>(elements, 0)));
+  }
 }
 
 ElementwiseTeamScope::~ElementwiseTeamScope() { tl_teamLimit = _previousLimit; }

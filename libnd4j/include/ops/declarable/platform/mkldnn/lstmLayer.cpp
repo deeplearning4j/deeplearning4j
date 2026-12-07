@@ -482,6 +482,21 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
 
     const int dirDim = directionMode < 2 ? 1 : 2;  // number of dimensions, 1 unidirectional, 2 for bidirectional
 
+    auto isDenseC = [](NDArray* arr) -> bool {
+      if (arr == nullptr) return true;
+      const LongType* si = arr->shapeInfo();
+      if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+      const int r = shape::rank(si);
+      const LongType* shp = shape::shapeOf(si);
+      const LongType* str = shape::stride(si);
+      LongType expected = 1;
+      for (int d = r - 1; d >= 0; --d) {
+        if (shp[d] > 1 && str[d] != expected) return false;
+        expected *= shp[d];
+      }
+      return true;
+    };
+
     // permute x and h to tnc format if they have ntc format
     NDArray *xP(const_cast<NDArray*>(x)), *hP(h);
     if (dataFormat == 1) {
@@ -490,27 +505,59 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
       hP = h->permute(permute.data(), 3, false, false);
     }
 
-    // reshape arrays in accordance to mkl allowed formats
+    // Materialize dense C-order staging buffers for F-order or non-contiguous views so C-order
+    // gate reshaping ([..., 4*nOut] -> [..., 4, nOut]) never scrambles F-order weights and
+    // outputs written to staged views are always copied back into h/hL/cL (matching mkldnn/gru.cpp).
+    NDArray *xDenseOwned(nullptr), *wxDenseOwned(nullptr), *wrDenseOwned(nullptr), *bDenseOwned(nullptr);
+    NDArray *hIDenseOwned(nullptr), *cIDenseOwned(nullptr);
+    NDArray *hDenseOwned(nullptr), *hLDenseOwned(nullptr), *cLDenseOwned(nullptr);
+
+    auto materializeInputC = [&](NDArray* src, NDArray*& owned) -> NDArray* {
+      if (src == nullptr || isDenseC(src)) return src;
+      std::vector<sd::LongType> shp(src->shapeOf(), src->shapeOf() + src->rankOf());
+      owned = new NDArray('c', shp, src->dataType(), src->getContext());
+      owned->assign(src);
+      return owned;
+    };
+    auto stageOutputC = [&](NDArray* dst, NDArray*& owned) -> NDArray* {
+      if (dst == nullptr || isDenseC(dst)) return dst;
+      std::vector<sd::LongType> shp(dst->shapeOf(), dst->shapeOf() + dst->rankOf());
+      owned = new NDArray('c', shp, dst->dataType(), dst->getContext());
+      return owned;
+    };
+
+    NDArray* xIn = materializeInputC(xP, xDenseOwned);
+    NDArray* wxIn = materializeInputC(Wx, wxDenseOwned);
+    NDArray* wrIn = materializeInputC(Wr, wrDenseOwned);
+    NDArray* bIn = materializeInputC(b, bDenseOwned);
+    NDArray* hIIn = materializeInputC(hI, hIDenseOwned);
+    NDArray* cIIn = materializeInputC(cI, cIDenseOwned);
+
+    NDArray* hOut = stageOutputC(hP, hDenseOwned);
+    NDArray* hLOut = stageOutputC(hL, hLDenseOwned);
+    NDArray* cLOut = stageOutputC(cL, cLDenseOwned);
+
+    // reshape dense C-order arrays in accordance to mkl allowed formats (logical C-order gate split)
     NDArray *WxR(nullptr), *WrR(nullptr), *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr);
 
     std::vector<sd::LongType> shapeOne = {1, dirDim, nIn, 4, nOut};
-    WxR = Wx->reshape(Wx->ordering(), shapeOne);
+    WxR = wxIn->reshape('c', shapeOne, false);
     std::vector<sd::LongType> shapeOneWr = {1, dirDim, nOut, 4, nOut};
-    WrR = Wr->reshape(Wr->ordering(), shapeOneWr);
+    WrR = wrIn->reshape('c', shapeOneWr, false);
 
     std::vector<sd::LongType> shapeTwo = {1, dirDim, 4, nOut};
-    if (b)
-      bR = b->reshape(b->ordering(), shapeTwo);
+    if (bIn)
+      bR = bIn->reshape('c', shapeTwo, false);
     else
-      bR = new NDArray(x->ordering(), shapeTwo, x->dataType(), x->getContext());  // already nullified
+      bR = new NDArray('c', shapeTwo, x->dataType(), x->getContext());  // already nullified
 
     std::vector<sd::LongType> shapeThree = {1, dirDim, bS, nOut};
-    if (hI) hIR = hI->reshape(hI->ordering(), shapeThree);
-    if (cI) cIR = cI->reshape(cI->ordering(), shapeThree);
-    if (hL) hLR = hL->reshape(hL->ordering(), shapeThree, false);
-    if (cL) cLR = cL->reshape(cL->ordering(), shapeThree, false);
+    if (hIIn) hIR = hIIn->reshape('c', shapeThree, false);
+    if (cIIn) cIR = cIIn->reshape('c', shapeThree, false);
+    if (hLOut) hLR = hLOut->reshape('c', shapeThree, false);
+    if (cLOut) cLR = cLOut->reshape('c', shapeThree, false);
 
-    lstmLayerMKLDNN(xP, WxR, WrR, bR, hIR, cIR, params, hP, hLR, cLR);
+    lstmLayerMKLDNN(xIn, WxR, WrR, bR, hIR, cIR, params, hOut, hLR, cLR);
 
     delete WxR;
     delete WrR;
@@ -519,6 +566,26 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     delete cIR;
     delete hLR;
     delete cLR;
+
+    if (hDenseOwned != nullptr) {
+      hP->assign(hDenseOwned);
+      delete hDenseOwned;
+    }
+    if (hLDenseOwned != nullptr) {
+      hL->assign(hLDenseOwned);
+      delete hLDenseOwned;
+    }
+    if (cLDenseOwned != nullptr) {
+      cL->assign(cLDenseOwned);
+      delete cLDenseOwned;
+    }
+
+    delete xDenseOwned;
+    delete wxDenseOwned;
+    delete wrDenseOwned;
+    delete bDenseOwned;
+    delete hIDenseOwned;
+    delete cIDenseOwned;
 
     if (dataFormat == 1) {
       delete xP;

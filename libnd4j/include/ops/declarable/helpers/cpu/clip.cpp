@@ -31,13 +31,77 @@
 // clip_by_value's one word definition (native and every lane).
 #include <ops/declarable/helpers/clip_bound_words.h>
 #include <ops/declarable/helpers/clip_norm_axes.h>
+#include <system/Environment.h>
 
+#include <algorithm>
+#include <cstring>
 #include <numeric>
 
 #if NOT_EXCLUDED(OP_clip)
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+namespace {
+
+static bool clipIsDenseC_(NDArray* arr) {
+  if (arr == nullptr || arr->ordering() != 'c') return false;
+  LongType* info = arr->shapeInfo();
+  if (!shape::strideDescendingCAscendingF(info)) return false;
+  const int rank = shape::rank(info);
+  const LongType* shp = shape::shapeOf(info);
+  const LongType* str = shape::stride(info);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+static void clipRunSpinOrParallel_(LongType numItems, LongType workElems, Fn&& runRange) {
+  if (numItems <= 0) return;
+  if (numItems == 1 || workElems < 4096) {
+    runRange(0, numItems);
+    return;
+  }
+  const bool preferWide = workElems > 65536;
+  const LongType physMax = std::min<LongType>(
+      preferWide ? 16 : 8,
+      std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+  const int nW = static_cast<int>(std::min<LongType>(physMax, numItems));
+  if (nW >= 2) {
+    struct SpinCtx {
+      Fn* fn;
+      LongType total;
+      int workers;
+    } ctx{&runRange, numItems, nW};
+    auto spinFn = +[](int taskId, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType r0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+      const LongType r1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+      if (r0 < r1) (*c->fn)(r0, r1);
+    };
+    const bool ran = preferWide
+                         ? (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                            sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx))
+                         : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+    if (ran) return;
+  }
+  auto work = PRAGMA_THREADS_FOR { runRange(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 // Scales every tensor of z along `axes` (canonical, clipNormAxes) so its norm -- its average norm with useAverage --
@@ -75,25 +139,64 @@ static void clipByNorm_(NDArray* z, const std::vector<LongType>& axes, NDArray* 
   const LongType* normStride = shape::stride(norms->shapeInfo());
   const LongType keptLen = static_cast<LongType>(kept->size());
   const LongType* keptAxes = kept->data();
-  const AccT tadLen = static_cast<AccT>(zLen / norms->lengthOf());
+  const LongType numNorms = norms->lengthOf();
+  const AccT tadLen = static_cast<AccT>(zLen / numNorms);
 
-  auto func = PRAGMA_THREADS_FOR {
-    LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
-    for (auto i = start; i < stop; i++) {
-      INDEX2COORDS(i, zRank, zShape, zCoords);
-      for (LongType j = 0; j < keptLen; ++j) normCoords[j] = zCoords[keptAxes[j]];
-
-      LongType zOffset, normOffset;
-      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-      COORDS2INDEX(normRank, normStride, normCoords, normOffset);
-
-      const AccT plainNorm = static_cast<AccT>(normBuffer[normOffset]);
-      const AccT actualNorm = useAverage ? plainNorm / tadLen : plainNorm;
-      if (actualNorm > clipNormVal)
-        zBuffer[zOffset] = static_cast<T>(static_cast<AccT>(zBuffer[zOffset]) * (clipNormVal / actualNorm));
+  const bool zDenseC = clipIsDenseC_(z);
+  bool trailingAxes = zDenseC && clipIsDenseC_(norms);
+  if (trailingAxes) {
+    for (LongType j = 0; j < keptLen; ++j) {
+      if (keptAxes[j] != j) {
+        trailingAxes = false;
+        break;
+      }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, zLen);
+  }
+
+  if (zDenseC && numNorms == 1) {
+    const AccT plainNorm = static_cast<AccT>(normBuffer[0]);
+    const AccT actualNorm = useAverage ? plainNorm / tadLen : plainNorm;
+    if (actualNorm > clipNormVal) {
+      const AccT scale = clipNormVal / actualNorm;
+      clipRunSpinOrParallel_(zLen, zLen, [&](LongType i0, LongType i1) {
+        for (LongType i = i0; i < i1; ++i) {
+          zBuffer[i] = static_cast<T>(static_cast<AccT>(zBuffer[i]) * scale);
+        }
+      });
+    }
+  } else if (trailingAxes && numNorms > 1) {
+    const LongType rowLen = zLen / numNorms;
+    clipRunSpinOrParallel_(numNorms, zLen, [&](LongType r0, LongType r1) {
+      for (LongType r = r0; r < r1; ++r) {
+        const AccT plainNorm = static_cast<AccT>(normBuffer[r]);
+        const AccT actualNorm = useAverage ? plainNorm / tadLen : plainNorm;
+        if (actualNorm > clipNormVal) {
+          const AccT scale = clipNormVal / actualNorm;
+          T* zRow = zBuffer + r * rowLen;
+          for (LongType j = 0; j < rowLen; ++j) {
+            zRow[j] = static_cast<T>(static_cast<AccT>(zRow[j]) * scale);
+          }
+        }
+      }
+    });
+  } else {
+    clipRunSpinOrParallel_(zLen, zLen, [&](LongType i0, LongType i1) {
+      LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
+      for (LongType i = i0; i < i1; ++i) {
+        INDEX2COORDS(i, zRank, zShape, zCoords);
+        for (LongType j = 0; j < keptLen; ++j) normCoords[j] = zCoords[keptAxes[j]];
+
+        LongType zOffset, normOffset;
+        COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+        COORDS2INDEX(normRank, normStride, normCoords, normOffset);
+
+        const AccT plainNorm = static_cast<AccT>(normBuffer[normOffset]);
+        const AccT actualNorm = useAverage ? plainNorm / tadLen : plainNorm;
+        if (actualNorm > clipNormVal)
+          zBuffer[zOffset] = static_cast<T>(static_cast<AccT>(zBuffer[zOffset]) * (clipNormVal / actualNorm));
+      }
+    });
+  }
   NDArray::registerPrimaryUse({z}, {z, norms});
 
   delete kept;
@@ -163,34 +266,87 @@ static void clipByNormBp_(NDArray *input, NDArray *gradO, NDArray *gradI,
   const LongType* sumStride = shape::stride(sums->shapeInfo());
   const LongType keptLen = static_cast<LongType>(kept->size());
   const LongType* keptAxes = kept->data();
-  const LongType tadLen = zLen / norms->lengthOf();
+  const LongType numNorms = norms->lengthOf();
+  const LongType tadLen = zLen / numNorms;
 
-  auto func = PRAGMA_THREADS_FOR {
-    LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
-    for (auto i = start; i < stop; i++) {
-      INDEX2COORDS(i, zRank, zShape, zCoords);
-      for (LongType j = 0; j < keptLen; ++j) normCoords[j] = zCoords[keptAxes[j]];
-
-      LongType zOffset, xOffset, yOffset, normOffset, sumOffset;
-      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-      COORDS2INDEX(yRank, yStride, zCoords, yOffset);
-      COORDS2INDEX(normRank, normStride, normCoords, normOffset);
-
-      const T plainNorm = norm[normOffset];
-      const T actualNorm =
-          useAverage ? static_cast<T>(static_cast<AccT>(plainNorm) / static_cast<AccT>(tadLen)) : plainNorm;
-
-      if (actualNorm > clipVal) {
-        COORDS2INDEX(xRank, xStride, zCoords, xOffset);
-        COORDS2INDEX(sumRank, sumStride, normCoords, sumOffset);
-        const T dotVal = sum[sumOffset];
-        z[zOffset] = (clipVal / actualNorm) * (y[yOffset] - (x[xOffset] * dotVal) / (plainNorm * plainNorm));
-      } else {
-        z[zOffset] = y[yOffset];
+  const bool allDenseC = clipIsDenseC_(input) && clipIsDenseC_(gradO) && clipIsDenseC_(gradI);
+  bool trailingAxes = allDenseC && clipIsDenseC_(norms) && clipIsDenseC_(sums);
+  if (trailingAxes) {
+    for (LongType j = 0; j < keptLen; ++j) {
+      if (keptAxes[j] != j) {
+        trailingAxes = false;
+        break;
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, zLen);
+  }
+
+  if (allDenseC && numNorms == 1) {
+    const T plainNorm = norm[0];
+    const T actualNorm =
+        useAverage ? static_cast<T>(static_cast<AccT>(plainNorm) / static_cast<AccT>(tadLen)) : plainNorm;
+    if (actualNorm > clipVal) {
+      const T scale = clipVal / actualNorm;
+      const T dotVal = sum[0];
+      const T normSq = plainNorm * plainNorm;
+      clipRunSpinOrParallel_(zLen, zLen, [&](LongType i0, LongType i1) {
+        for (LongType i = i0; i < i1; ++i) {
+          z[i] = scale * (y[i] - (x[i] * dotVal) / normSq);
+        }
+      });
+    } else if (z != y) {
+      clipRunSpinOrParallel_(zLen, zLen, [&](LongType i0, LongType i1) {
+        std::memcpy(z + i0, y + i0, static_cast<size_t>(i1 - i0) * sizeof(T));
+      });
+    }
+  } else if (trailingAxes && numNorms > 1) {
+    const LongType rowLen = zLen / numNorms;
+    clipRunSpinOrParallel_(numNorms, zLen, [&](LongType r0, LongType r1) {
+      for (LongType r = r0; r < r1; ++r) {
+        const T plainNorm = norm[r];
+        const T actualNorm =
+            useAverage ? static_cast<T>(static_cast<AccT>(plainNorm) / static_cast<AccT>(tadLen)) : plainNorm;
+        const T* yRow = y + r * rowLen;
+        T* zRow = z + r * rowLen;
+        if (actualNorm > clipVal) {
+          const T scale = clipVal / actualNorm;
+          const T dotVal = sum[r];
+          const T normSq = plainNorm * plainNorm;
+          const T* xRow = x + r * rowLen;
+          for (LongType j = 0; j < rowLen; ++j) {
+            zRow[j] = scale * (yRow[j] - (xRow[j] * dotVal) / normSq);
+          }
+        } else if (zRow != yRow) {
+          std::memcpy(zRow, yRow, static_cast<size_t>(rowLen) * sizeof(T));
+        }
+      }
+    });
+  } else {
+    clipRunSpinOrParallel_(zLen, zLen, [&](LongType i0, LongType i1) {
+      LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
+      for (LongType i = i0; i < i1; ++i) {
+        INDEX2COORDS(i, zRank, zShape, zCoords);
+        for (LongType j = 0; j < keptLen; ++j) normCoords[j] = zCoords[keptAxes[j]];
+
+        LongType zOffset, xOffset, yOffset, normOffset, sumOffset;
+        COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+        COORDS2INDEX(yRank, yStride, zCoords, yOffset);
+        COORDS2INDEX(normRank, normStride, normCoords, normOffset);
+
+        const T plainNorm = norm[normOffset];
+        const T actualNorm =
+            useAverage ? static_cast<T>(static_cast<AccT>(plainNorm) / static_cast<AccT>(tadLen)) : plainNorm;
+
+        if (actualNorm > clipVal) {
+          COORDS2INDEX(xRank, xStride, zCoords, xOffset);
+          COORDS2INDEX(sumRank, sumStride, normCoords, sumOffset);
+          const T dotVal = sum[sumOffset];
+          z[zOffset] = (clipVal / actualNorm) * (y[yOffset] - (x[xOffset] * dotVal) / (plainNorm * plainNorm));
+        } else {
+          z[zOffset] = y[yOffset];
+        }
+      }
+    });
+  }
   NDArray::registerPrimaryUse({gradI}, {input, gradO, norms, sums});
 
   delete kept;

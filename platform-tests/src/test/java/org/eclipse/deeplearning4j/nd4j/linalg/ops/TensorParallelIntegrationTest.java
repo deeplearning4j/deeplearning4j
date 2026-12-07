@@ -32,10 +32,12 @@ import org.nd4j.autodiff.samediff.execution.PipelineParallelRunner;
 import org.nd4j.autodiff.samediff.execution.TensorParallelConfig;
 import org.nd4j.autodiff.samediff.execution.TensorParallelRunner;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ColumnParallelLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RowParallelLinear;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -497,5 +499,75 @@ public class TensorParallelIntegrationTest {
         assertTrue(shardedOutput.equalsWithEps(referenceOutput, 1e-3),
                 "Tensor-parallel MLP output should match single-GPU reference.\n" +
                 "Max diff: " + referenceOutput.sub(shardedOutput).amaxNumber().doubleValue());
+    }
+
+    @Test
+    public void testNcclAvailabilityProbeLeavesCleanNativeErrorState() {
+        NativeOps ops = Nd4j.getNativeOps();
+        ops.clearLastError();
+        // Probing distributed communicator availability must never leave a pending native error
+        // (such as Vulkan's capability-unavailable code 50) on the calling thread.
+        CollectiveCommunicatorFactory.isDistributedAvailable();
+        assertEquals(0, ops.lastErrorCode(),
+                "CollectiveCommunicatorFactory.isDistributedAvailable() must leave lastErrorCode() == 0");
+
+        // Follow-up array creation must succeed without seeing a stale probe error.
+        INDArray arr = Nd4j.rand(DataType.FLOAT, 4, 4);
+        assertNotNull(arr);
+        assertEquals(0, ops.lastErrorCode());
+    }
+
+    @Test
+    public void testRowParallelLinearSkipsBiasWhenTpSizeGreaterThanOne() {
+        SameDiff sd = SameDiff.create();
+
+        int B = 4, I = 16, O = 8;
+        SDVariable input = sd.var("input", Nd4j.rand(DataType.FLOAT, B, I));
+        SDVariable weight = sd.var("weight", Nd4j.rand(DataType.FLOAT, I, O));
+        // Non-zero bias that must NOT be added by the op when tpSize > 1 (added after AllReduce).
+        SDVariable bias = sd.var("bias", Nd4j.ones(DataType.FLOAT, O).muli(10.0));
+
+        SDVariable output = new RowParallelLinear(sd, input, weight, bias, 2, 0, 1)
+                .outputVariable();
+
+        INDArray result = sd.outputAll(null).get(output.name());
+        assertNotNull(result);
+        assertArrayEquals(new long[]{B, O}, result.shape());
+
+        INDArray expected = input.getArr().mmul(weight.getArr());
+        assertTrue(result.equalsWithEps(expected, 1e-4),
+                "Row-parallel (tpSize=2) must not add bias inside the op before AllReduce");
+    }
+
+    @Test
+    @EnabledIf("hasMultipleGpus")
+    public void testTensorParallelRunnerRestoresCallerDeviceAffinity() {
+        AffinityManager affinity = Nd4j.getAffinityManager();
+        int initialDevice = affinity.getDeviceForCurrentThread();
+        int targetDevice = initialDevice == 0 ? 1 : 0;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable input = sd.var("input", Nd4j.rand(DataType.FLOAT, 2, 8));
+        SDVariable weight = sd.var("weight", Nd4j.rand(DataType.FLOAT, 8, 4));
+        sd.mmul("output", input, weight);
+
+        TensorParallelConfig config = TensorParallelConfig.create(2, 1)
+                .withDeviceIds(initialDevice, targetDevice);
+
+        try (TensorParallelRunner runner = new TensorParallelRunner(sd, config)) {
+            runner.setCommunicator(new LocalCollectiveCommunicator(2, 1));
+            Map<String, INDArray> inputs = new HashMap<>();
+            inputs.put("input", Nd4j.rand(DataType.FLOAT, 2, 8));
+            Map<String, INDArray> results = runner.execute(inputs);
+            assertNotNull(results);
+            assertFalse(results.isEmpty());
+        } finally {
+            int afterDevice = affinity.getDeviceForCurrentThread();
+            if (afterDevice != initialDevice) {
+                affinity.setDeviceForCurrentThread(initialDevice);
+            }
+            assertEquals(initialDevice, afterDevice,
+                    "TensorParallelRunner.execute must restore the caller's thread device affinity");
+        }
     }
 }

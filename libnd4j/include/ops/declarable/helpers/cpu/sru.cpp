@@ -26,7 +26,8 @@
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/sru.h>
 #include <ops/op_types.h>
-
+#include <system/Environment.h>
+#include <algorithm>
 #include <vector>
 
 // Each function below is rendered for the ops that call it, under the same op-name guards as the generic ops in
@@ -39,8 +40,57 @@
 // instead of the whole file hanging off OP_sru.
 #if NOT_EXCLUDED(OP_sru) || NOT_EXCLUDED(OP_sruCell) || NOT_EXCLUDED(OP_sru_bi) || NOT_EXCLUDED(OP_sru_bi_bp)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+inline void sruRunSpinOrParallel_(LongType totalCols, LongType totalOps, Fn&& fn) {
+  if (totalCols <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (totalCols <= 1 || physMax <= 1 || totalOps < 4096) {
+    fn(0, totalCols);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalOps < 65536) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalCols, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalCols, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {totalCols, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, totalCols, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, totalCols, 1, std::min<LongType>(totalCols, physMax));
+}
+}  // namespace
 
 #if NOT_EXCLUDED(OP_sru) || NOT_EXCLUDED(OP_sruCell)
 //////////////////////////////////////////////////////////////////////////
@@ -232,8 +282,10 @@ static void sruBI_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* mas
   const sd::LongType* htStride = ht->stridesOf();
   const sd::LongType* ctStride = ct->stridesOf();
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto col = start; col < stop; col++) {
+  const sd::LongType wiStride2 = wiStride[2];
+  const sd::LongType wiStride2x2 = 2 * wiStride2;
+  sruRunSpinOrParallel_(ncols, ncols * time, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType col = start; col < stop; ++col) {
       const sd::LongType batch = col / d2;
       const sd::LongType k = col % d2;
       const bool flip = k >= K;  // the second half of the features runs backwards in time
@@ -244,11 +296,10 @@ static void sruBI_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* mas
       const AccT bF = static_cast<AccT>(pBias[k * biasStride]);
       const AccT bR = static_cast<AccT>(pBias[(k + d2) * biasStride]);
 
-      // the first time step of the column, and the step from one time step to the next
       const sd::LongType first = flip ? time - 1 : 0;
       const sd::LongType dir = flip ? -1 : 1;
       sd::LongType xOffset = first * xStride[0] + batch * xStride[1] + k * xStride[2];
-      sd::LongType wiOffset = first * wiStride[0] + batch * wiStride[1] + 3 * k * wiStride[2];
+      sd::LongType wiOffset = first * wiStride[0] + batch * wiStride[1] + 3 * k * wiStride2;
       sd::LongType htOffset = first * htStride[0] + batch * htStride[1] + k * htStride[2];
       sd::LongType ctOffset = first * ctStride[0] + batch * ctStride[1] + k * ctStride[2];
       const sd::LongType xStep = dir * xStride[0];
@@ -258,11 +309,10 @@ static void sruBI_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* mas
 
       for (sd::LongType t = 0; t < time; ++t) {
         const AccT u0 = static_cast<AccT>(pWi[wiOffset]);
-        const AccT u1 = static_cast<AccT>(pWi[wiOffset + wiStride[2]]);
-        const AccT u2 = static_cast<AccT>(pWi[wiOffset + 2 * wiStride[2]]);
+        const AccT u1 = static_cast<AccT>(pWi[wiOffset + wiStride2]);
+        const AccT u2 = static_cast<AccT>(pWi[wiOffset + wiStride2x2]);
         const AccT xVal = static_cast<AccT>(pX[xOffset]);
 
-        // evaluate sigmoids
         const AccT ft = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(u1 + bF)));
         const AccT rt = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(u2 + bR)));
 
@@ -277,9 +327,7 @@ static void sruBI_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* mas
         ctOffset += ctStep;
       }
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, ncols);
+  });
 
   delete wi;
   delete xMasked;
@@ -358,8 +406,12 @@ static void sruBIBP_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* c
   const sd::LongType* gradBiasStride = gradBias.stridesOf();
   const sd::LongType* gradInitStride = gradC0->stridesOf();
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto col = start; col < stop; col++) {
+  const sd::LongType wiStride2 = wiStride[2];
+  const sd::LongType wiStride2x2 = 2 * wiStride2;
+  const sd::LongType gradWiStride2 = gradWiStride[2];
+  const sd::LongType gradWiStride2x2 = 2 * gradWiStride2;
+  sruRunSpinOrParallel_(ncols, ncols * time, [=](sd::LongType start, sd::LongType stop) {
+    for (sd::LongType col = start; col < stop; ++col) {
       const sd::LongType batch = col / d2;
       const sd::LongType k = col % d2;
       const bool flip = k >= K;  // the second half of the features runs backwards in time
@@ -369,19 +421,18 @@ static void sruBIBP_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* c
       const AccT maskVal =
           pMask != nullptr ? static_cast<AccT>(pMask[batch * maskStride[0] + k * maskStride[1]]) : static_cast<AccT>(1);
       AccT cur = static_cast<AccT>(pInGradCt[batch * inGradCtStride[0] + k * inGradCtStride[1]]);
+      const AccT initVal = static_cast<AccT>(pInit[batch * initStride[0] + k * initStride[1]]);
       const AccT bF = static_cast<AccT>(pBias[k * biasStride]);
       const AccT bR = static_cast<AccT>(pBias[(k + d2) * biasStride]);
 
-      // the sweep goes back through the time steps of the forward pass: from the last one it handled, in the direction
-      // opposite to the one it went
       const sd::LongType first = flip ? 0 : time - 1;
       const sd::LongType dir = flip ? 1 : -1;
       sd::LongType xOffset = first * xStride[0] + batch * xStride[1] + k * xStride[2];
-      sd::LongType wiOffset = first * wiStride[0] + batch * wiStride[1] + 3 * k * wiStride[2];
+      sd::LongType wiOffset = first * wiStride[0] + batch * wiStride[1] + 3 * k * wiStride2;
       sd::LongType stateOffset = first * stateStride[0] + batch * stateStride[1] + k * stateStride[2];
       sd::LongType inGradHtOffset = first * inGradHtStride[0] + batch * inGradHtStride[1] + k * inGradHtStride[2];
       sd::LongType gradInputOffset = first * gradInputStride[0] + batch * gradInputStride[1] + k * gradInputStride[2];
-      sd::LongType gradWiOffset = first * gradWiStride[0] + batch * gradWiStride[1] + 3 * k * gradWiStride[2];
+      sd::LongType gradWiOffset = first * gradWiStride[0] + batch * gradWiStride[1] + 3 * k * gradWiStride2;
       const sd::LongType xStep = dir * xStride[0];
       const sd::LongType wiStep = dir * wiStride[0];
       const sd::LongType stateStep = dir * stateStride[0];
@@ -391,34 +442,25 @@ static void sruBIBP_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* c
 
       for (sd::LongType t = 0; t < time; ++t) {
         const AccT u0 = static_cast<AccT>(pWi[wiOffset]);
-        const AccT u1 = static_cast<AccT>(pWi[wiOffset + wiStride[2]]);
-        const AccT u2 = static_cast<AccT>(pWi[wiOffset + 2 * wiStride[2]]);
+        const AccT u1 = static_cast<AccT>(pWi[wiOffset + wiStride2]);
+        const AccT u2 = static_cast<AccT>(pWi[wiOffset + wiStride2x2]);
         const AccT xVal = static_cast<AccT>(pX[xOffset]);
         const AccT gradHt = static_cast<AccT>(pInGradHt[inGradHtOffset]);
 
-        // evaluate sigmoids
         const AccT ft = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(u1 + bF)));
         const AccT rt = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(u2 + bR)));
 
         const AccT val = sd::math::sd_tanh<AccT, AccT>(static_cast<AccT>(pState[stateOffset]));
-        // the state before this time step: the one the sweep reaches next, c0 after the last
-        const AccT prevVal = (t < time - 1) ? static_cast<AccT>(pState[stateOffset + stateStep])
-                                            : static_cast<AccT>(pInit[batch * initStride[0] + k * initStride[1]]);
-        // grad wrt input: the highway connection (the gradient through U is added to it below)
+        const AccT prevVal = (t < time - 1) ? static_cast<AccT>(pState[stateOffset + stateStep]) : initVal;
         pGradInput[gradInputOffset] = static_cast<T>(gradHt - gradHt * rt);
-        // grad wrt rt, wiR and bR
         const AccT grt = gradHt * (val * maskVal - xVal) * (rt - rt * rt);
-        pGradWi[gradWiOffset + 2 * gradWiStride[2]] = static_cast<T>(grt);
+        pGradWi[gradWiOffset + gradWiStride2x2] = static_cast<T>(grt);
         gbR += grt;
-        // grad wrt state
         const AccT gradStateVal = gradHt * maskVal * (rt - rt * val * val) + cur;
-        // grad wrt wi0
         pGradWi[gradWiOffset] = static_cast<T>(gradStateVal - gradStateVal * ft);
-        // grad wrt ft, wi1, and bF
         const AccT gft = gradStateVal * (prevVal - u0) * (ft - ft * ft);
-        pGradWi[gradWiOffset + gradWiStride[2]] = static_cast<T>(gft);
+        pGradWi[gradWiOffset + gradWiStride2] = static_cast<T>(gft);
         gbF += gft;
-        // grad wrt c_previous
         cur = gradStateVal * ft;
 
         xOffset += xStep;
@@ -432,9 +474,7 @@ static void sruBIBP_(NDArray* x, NDArray* w, NDArray* b, NDArray* c0, NDArray* c
       pGradBias[batch * gradBiasStride[0] + (k + d2) * gradBiasStride[1]] = static_cast<T>(gbR);
       pGradInit[batch * gradInitStride[0] + k * gradInitStride[1]] = static_cast<T>(cur);
     }
-  };
-
-  samediff::Threads::parallel_for(func, 0, ncols);
+  });
 
   // the input also reaches the cells through U = xm * w: gradI += gradWi * w^T, and the mask scales what flows back to x
   NDArray* wT = w->transpose();  // [2*K x 6*K] -> [6*K x 2*K]

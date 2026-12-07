@@ -38,9 +38,11 @@ import org.nd4j.linalg.api.ops.impl.scalar.ScalarAdd;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MeanSquare;
 import org.nd4j.linalg.api.ops.impl.transforms.floating.RSqrt;
 import org.nd4j.linalg.api.ops.impl.transforms.floating.Sqrt;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.DivOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.MulOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.PowPairwise;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.SubOp;
 import org.nd4j.linalg.api.ops.impl.transforms.same.Square;
 
 import org.nd4j.linalg.api.buffer.DataType;
@@ -506,6 +508,218 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
                 return null;
             }
             return scalar.getDouble(0);
+        }
+    }
+
+    /**
+     * Fuse LayerNorm decomposed as Add(RmsNorm(Sub(x, Mean(x, axis=-1, keepDims=true)), gamma, eps), beta)
+     * into a single {@code fused_layer_norm(x, gamma, beta, eps)} op.
+     *
+     * <p>When {@link FuseRMSNormPattern} runs on ONNX-imported LayerNorm (e.g. SigLIP / ViT / BERT),
+     * it collapses the inner variance/rsqrt/scale chain into {@code rms_norm(x - mean, gamma, eps)},
+     * leaving 4 full-tensor ops ({@code reduce_mean -> subtract -> rms_norm -> add}). Fusing all 4
+     * into {@code fused_layer_norm} eliminates 3 full-tensor DRAM round-trips per LayerNorm.
+     */
+    public static class FuseLayerNormPattern implements Optimizer {
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            Set<Class<? extends DifferentialFunction>> types = new HashSet<>();
+            types.add(AddOp.class);
+            return types;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (op == null || op.getOp() == null || !(op.getOp() instanceof AddOp)) {
+                return false;
+            }
+            List<String> addInputs = op.getInputsToOp();
+            List<String> addOutputs = op.getOutputsOfOp();
+            if (addInputs == null || addInputs.size() != 2 || addOutputs == null || addOutputs.isEmpty()) {
+                return false;
+            }
+            String finalOutputVar = addOutputs.get(0);
+            List<String> graphOutputs = sd.outputs();
+
+            for (int i = 0; i < 2; i++) {
+                String betaVar = addInputs.get(i);
+                String rmsOutVar = addInputs.get(1 - i);
+                long betaLen = param1DLength(sd, betaVar);
+                if (betaLen <= 1) {
+                    continue;
+                }
+                if (graphOutputs != null && graphOutputs.contains(rmsOutVar)) {
+                    continue;
+                }
+                if (!hasOnlyConsumer(sd, helper, rmsOutVar, op.getName())) {
+                    continue;
+                }
+                SameDiffOp rmsOp = producerOp(sd, helper, rmsOutVar);
+                if (rmsOp == null || !(rmsOp.getOp() instanceof RmsNorm)) {
+                    continue;
+                }
+                List<String> rmsInputs = rmsOp.getInputsToOp();
+                if (rmsInputs == null || rmsInputs.size() != 2) {
+                    continue;
+                }
+                String centeredVar = rmsInputs.get(0);
+                String gammaVar = rmsInputs.get(1);
+                long gammaLen = param1DLength(sd, gammaVar);
+                if (gammaLen != betaLen) {
+                    continue;
+                }
+                if (graphOutputs != null && graphOutputs.contains(centeredVar)) {
+                    continue;
+                }
+                if (!hasOnlyConsumer(sd, helper, centeredVar, rmsOp.getName())) {
+                    continue;
+                }
+                SameDiffOp subOp = producerOp(sd, helper, centeredVar);
+                if (subOp == null || !(subOp.getOp() instanceof SubOp)) {
+                    continue;
+                }
+                List<String> subInputs = subOp.getInputsToOp();
+                if (subInputs == null || subInputs.size() != 2) {
+                    continue;
+                }
+                String xVar = subInputs.get(0);
+                String meanVar = subInputs.get(1);
+                if (graphOutputs != null && graphOutputs.contains(meanVar)) {
+                    continue;
+                }
+                if (!hasOnlyConsumer(sd, helper, meanVar, subOp.getName())) {
+                    continue;
+                }
+                SameDiffOp meanOp = producerOp(sd, helper, meanVar);
+                if (meanOp == null || !(meanOp.getOp() instanceof Mean)) {
+                    continue;
+                }
+                Mean meanFunc = (Mean) meanOp.getOp();
+                if (!meanFunc.isKeepDims()) {
+                    continue;
+                }
+                List<String> meanInputs = meanOp.getInputsToOp();
+                if (meanInputs == null || meanInputs.isEmpty() || !xVar.equals(meanInputs.get(0))) {
+                    continue;
+                }
+                SDVariable x = sd.getVariable(xVar);
+                SDVariable gamma = sd.getVariable(gammaVar);
+                SDVariable beta = sd.getVariable(betaVar);
+                if (x == null || gamma == null || beta == null) {
+                    continue;
+                }
+                if (!isSupportedFloating(x.dataType()) || !isSupportedFloating(gamma.dataType())
+                        || !isSupportedFloating(beta.dataType())) {
+                    continue;
+                }
+                if (!isTrailingAxisMean(sd, meanFunc, meanInputs, x)) {
+                    continue;
+                }
+                if (xVar.equals(gammaVar) || xVar.equals(betaVar)) {
+                    continue;
+                }
+
+                double epsilon = ((RmsNorm) rmsOp.getOp()).getEpsilon();
+                if (!Double.isFinite(epsilon) || epsilon < 0.0) {
+                    continue;
+                }
+
+                try {
+                    SDVariable fused = sd.nn().fusedLayerNorm(x, gamma, beta, epsilon);
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, finalOutputVar, fused.name());
+
+                    boolean wasOutput = graphOutputs != null && graphOutputs.remove(finalOutputVar);
+
+                    OptimizationUtils.removeOp(sd, helper, op.getName());
+                    OptimizationUtils.removeOp(sd, helper, rmsOp.getName());
+                    OptimizationUtils.removeOp(sd, helper, subOp.getName());
+                    OptimizationUtils.removeOp(sd, helper, meanOp.getName());
+
+                    OptimizationUtils.removeVariable(sd, helper, finalOutputVar);
+                    OptimizationUtils.removeVariable(sd, helper, rmsOutVar);
+                    OptimizationUtils.removeVariable(sd, helper, centeredVar);
+                    OptimizationUtils.removeVariable(sd, helper, meanVar);
+
+                    sd.renameVariable(fused.name(), finalOutputVar);
+                    if (wasOutput) {
+                        graphOutputs.add(finalOutputVar);
+                    }
+
+                    log.info("Fused LayerNorm pattern: x={}, gamma={}, beta={}, eps={} -> {}",
+                            xVar, gammaVar, betaVar, epsilon, finalOutputVar);
+                    return true;
+                } catch (Exception e) {
+                    log.debug("Failed to fuse LayerNorm pattern at op {}: {}", op.getName(), e.getMessage());
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private boolean isSupportedFloating(DataType dt) {
+            if (dt == null) return false;
+            return dt == DataType.FLOAT || dt == DataType.DOUBLE || dt == DataType.HALF || dt == DataType.BFLOAT16;
+        }
+
+        private long param1DLength(SameDiff sd, String varName) {
+            SDVariable v = sd.getVariable(varName);
+            if (v == null) return -1;
+            VariableType vt = v.getVariableType();
+            if (vt != VariableType.CONSTANT && vt != VariableType.VARIABLE) {
+                return -1;
+            }
+            INDArray arr = vt == VariableType.CONSTANT
+                    ? sd.getConstantArrays().getArray(varName)
+                    : sd.getVariablesArrays().getArray(varName);
+            if (arr == null || arr.rank() != 1) return -1;
+            return arr.shape()[0];
+        }
+
+        private boolean isTrailingAxisMean(SameDiff sd, Mean meanFunc, List<String> meanInputs, SDVariable x) {
+            long[] xShape = x.getShape();
+            long trailingPos = (xShape != null && xShape.length > 0) ? (xShape.length - 1) : -1;
+
+            if (meanInputs.size() == 2) {
+                String axesVar = meanInputs.get(1);
+                INDArray axesArr = sd.getConstantArrays().getArray(axesVar);
+                if (axesArr == null || axesArr.length() != 1) {
+                    return false;
+                }
+                long axis = axesArr.getLong(0);
+                return axis == -1 || (trailingPos >= 0 && axis == trailingPos);
+            }
+            if (meanInputs.size() != 1) {
+                return false;
+            }
+            long[] dims = meanFunc.getDimensions();
+            if (dims == null || dims.length != 1) {
+                return false;
+            }
+            long axis = dims[0];
+            return axis == -1 || (trailingPos >= 0 && axis == trailingPos);
+        }
+
+        private boolean hasOnlyConsumer(SameDiff sd, OptimizationHelper helper, String varName, String expectedConsumerOp) {
+            Variable v = helper != null ? helper.getVariable(varName) : null;
+            if (v == null) {
+                v = sd.getVariables().get(varName);
+            }
+            if (v == null) return false;
+            List<String> users = v.getInputsForOp();
+            return users != null && users.size() == 1 && expectedConsumerOp.equals(users.get(0));
+        }
+
+        private SameDiffOp producerOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = helper != null ? helper.getVariable(varName) : null;
+            if (v == null) {
+                v = sd.getVariables().get(varName);
+            }
+            if (v == null) return null;
+            String opName = v.getOutputOfOp();
+            if (opName == null) return null;
+            return sd.getOps().get(opName);
         }
     }
 

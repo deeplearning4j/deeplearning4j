@@ -33,11 +33,20 @@
 #include <graph/kernelspec/ReduceBlock.h>
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/declarable/helpers/rms_norm.h>
+#include <system/Environment.h>
 #include <type_traits>
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
@@ -68,15 +77,54 @@ static LongType rmsRowOffset(LongType row, const LongType* info) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 static SD_INLINE float rmsNormAddF32_(float a, float b) { return a + b; }
 
+// 0-ULP bit-exact AVX2 tree merge for a single 32-lane group: exact binary pairing
+// p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
+static __attribute__((target("avx2,f16c"))) SD_INLINE float rmsNormTreeMerge32Avx2_(const float* p) {
+    const __m256 a0 = _mm256_add_ps(_mm256_load_ps(p + 0), _mm256_load_ps(p + 16));
+    const __m256 a1 = _mm256_add_ps(_mm256_load_ps(p + 8), _mm256_load_ps(p + 24));
+    const __m256 b = _mm256_add_ps(a0, a1);
+    const __m128 c = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+    const __m128 d = _mm_add_ps(c, _mm_movehl_ps(c, c));
+    return _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps(d, d, 1)));
+}
+
+static __attribute__((target("avx2,f16c"))) SD_INLINE float rmsNormFinishPartialsAvx2_(
+    float* partials, int lanes, int group) {
+    const int groups = lanes / group;
+    if (group == 32) {
+        alignas(32) float groupTotals[32];
+        const __m256 zero = _mm256_setzero_ps();
+        for (int g = 0; g < 32; g += 8) _mm256_store_ps(groupTotals + g, zero);
+        for (int g = 0; g < groups; ++g) groupTotals[g] = rmsNormTreeMerge32Avx2_(partials + g * 32);
+        return rmsNormTreeMerge32Avx2_(groupTotals);
+    }
+    for (int g = 0; g < groups; ++g) rowBlockTreeMerge(partials + g * group, group / 2, rmsNormAddF32_);
+    float groupTotals[kRowBlockFoldMaxLanes];
+    for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+    for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+    rowBlockTreeMerge(groupTotals, group / 2, rmsNormAddF32_);
+    return groupTotals[0];
+}
+
 // 0-ULP bit-exact AVX2 rowBlockFold sum-of-squares for F32 rows: each lane l in [0, lanes)
 // accumulates xF32[l + k*lanes]^2 in strictly ascending k order using separate IEEE-754 mul+add
 // (target("avx2,f16c") without "fma"), then merges via the exact shared rowBlockTreeMerge tree.
 static __attribute__((target("avx2,f16c"))) float rmsNormRowBlockSumSqAvx2_(
     const float* xF32, LongType rowLen, int lanes, int group) {
     alignas(32) float partials[kRowBlockFoldMaxLanes];
-    const __m256 zero = _mm256_setzero_ps();
-    for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
     LongType base = 0;
+    if (rowLen >= lanes) {
+        // First full chunk initializes partials directly: v*v is always +0.0f or positive/NaN,
+        // so 0.0f + (v*v) is bit-identical to v*v while skipping zero-init + 0-loads + 0-adds.
+        for (int l = 0; l < lanes; l += 8) {
+            const __m256 v = _mm256_loadu_ps(xF32 + l);
+            _mm256_store_ps(partials + l, _mm256_mul_ps(v, v));
+        }
+        base = lanes;
+    } else {
+        const __m256 zero = _mm256_setzero_ps();
+        for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
+    }
     for (; base + lanes <= rowLen; base += lanes) {
         const float* rowChunk = xF32 + base;
         for (int l = 0; l < lanes; l += 8) {
@@ -101,13 +149,7 @@ static __attribute__((target("avx2,f16c"))) float rmsNormRowBlockSumSqAvx2_(
             partials[l] = partials[l] + (v * v);
         }
     }
-    const int groups = lanes / group;
-    for (int g = 0; g < groups; ++g) rowBlockTreeMerge(partials + g * group, group / 2, rmsNormAddF32_);
-    float groupTotals[kRowBlockFoldMaxLanes];
-    for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
-    for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
-    rowBlockTreeMerge(groupTotals, group / 2, rmsNormAddF32_);
-    return groupTotals[0];
+    return rmsNormFinishPartialsAvx2_(partials, lanes, group);
 }
 
 template <typename T>
@@ -271,13 +313,54 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
         }
     };
 
-    if (numRows <= 1 || numRows * rowLen <= 16384) {
+    if (numRows <= 1 || numRows * rowLen < 2048) {
         runRange(0, numRows, 1);
-    } else {
-        auto func = PRAGMA_THREADS_FOR {
-            runRange(start, stop, increment);
+    } else if (numRows * rowLen <= 65536) {
+        const int numTasks = static_cast<int>(std::min<LongType>(8, numRows));
+        struct SpinCtx {
+            decltype(runRange)* fn;
+            LongType numRows;
+            int numTasks;
+        } ctx{&runRange, numRows, numTasks};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType r0 = (static_cast<LongType>(taskId) * c->numRows) / c->numTasks;
+            const LongType r1 = (static_cast<LongType>(taskId + 1) * c->numRows) / c->numTasks;
+            if (r0 < r1) (*c->fn)(r0, r1, 1);
         };
-        samediff::Threads::parallel_tad(func, 0, numRows);
+        if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+            if (numRows * rowLen <= 16384) {
+                runRange(0, numRows, 1);
+            } else {
+                auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+                samediff::Threads::parallel_tad(func, 0, numRows);
+            }
+        }
+    } else {
+        const LongType physThreads = std::min<LongType>(
+            16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+        const int nW = static_cast<int>(std::min<LongType>(physThreads, numRows));
+        bool ranSpin = false;
+        if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+            struct RmsWideCtx {
+                decltype(&runRange) fn;
+                LongType numRows;
+                int workers;
+            } sctx{&runRange, numRows, nW};
+            auto spinFn = +[](int tid, void* raw) {
+                auto* c = static_cast<RmsWideCtx*>(raw);
+                const LongType r0 = (static_cast<LongType>(tid) * c->numRows) / c->workers;
+                const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->workers;
+                if (r0 < r1) (*c->fn)(r0, r1, 1);
+            };
+            ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &sctx);
+        }
+        if (!ranSpin) {
+            auto func = PRAGMA_THREADS_FOR {
+                runRange(start, stop, increment);
+            };
+            samediff::Threads::parallel_tad(func, 0, numRows, 1, physThreads);
+        }
     }
 }
 
@@ -397,7 +480,7 @@ static __attribute__((target("avx2,f16c"))) void skipRmsNormAddAvx2_(
             vv = _mm256_add_ps(vv, vb);
             asm("" : "+x"(vv));
         }
-        _mm256_store_ps(vOut + i, vv);
+        _mm256_storeu_ps(vOut + i, vv);
         if (hOut != nullptr) {
             if constexpr (std::is_same<T, float>::value) {
                 _mm256_storeu_ps(hOut + i, vv);
@@ -428,6 +511,149 @@ static __attribute__((target("avx2,f16c"))) void skipRmsNormAddAvx2_(
             }
         }
     }
+}
+
+// 0-ULP bit-exact fused F32 skip-add + rowBlockFold sum-of-squares in one pass: writes
+// v = x + s (+ b) directly to `vDst` (which may be `hiddenOut` itself, avoiding any 32 KB
+// temporary buffer!) and accumulates v*v into `partials[0..lanes)` in strictly ascending order.
+static __attribute__((target("avx2,f16c"))) float skipRmsNormAddSumSqF32Avx2_(
+    const float* x, const float* s, const float* b, float* vDst, LongType rowLen, int lanes, int group) {
+    alignas(32) float partials[kRowBlockFoldMaxLanes];
+    LongType base = 0;
+    if (rowLen >= lanes) {
+        for (int l = 0; l < lanes; l += 8) {
+            __m256 vv = _mm256_add_ps(_mm256_loadu_ps(x + l), _mm256_loadu_ps(s + l));
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = _mm256_add_ps(vv, _mm256_loadu_ps(b + l));
+                asm("" : "+x"(vv));
+            }
+            _mm256_storeu_ps(vDst + l, vv);
+            _mm256_store_ps(partials + l, _mm256_mul_ps(vv, vv));
+        }
+        base = lanes;
+    } else {
+        const __m256 zero = _mm256_setzero_ps();
+        for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
+    }
+    for (; base + lanes <= rowLen; base += lanes) {
+        for (int l = 0; l < lanes; l += 8) {
+            const LongType idx = base + l;
+            __m256 vv = _mm256_add_ps(_mm256_loadu_ps(x + idx), _mm256_loadu_ps(s + idx));
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = _mm256_add_ps(vv, _mm256_loadu_ps(b + idx));
+                asm("" : "+x"(vv));
+            }
+            _mm256_storeu_ps(vDst + idx, vv);
+            const __m256 sq = _mm256_mul_ps(vv, vv);
+            _mm256_store_ps(partials + l, _mm256_add_ps(_mm256_load_ps(partials + l), sq));
+        }
+    }
+    const int rem = static_cast<int>(rowLen - base);
+    if (rem > 0) {
+        int l = 0;
+        for (; l + 8 <= rem; l += 8) {
+            const LongType idx = base + l;
+            __m256 vv = _mm256_add_ps(_mm256_loadu_ps(x + idx), _mm256_loadu_ps(s + idx));
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = _mm256_add_ps(vv, _mm256_loadu_ps(b + idx));
+                asm("" : "+x"(vv));
+            }
+            _mm256_storeu_ps(vDst + idx, vv);
+            const __m256 sq = _mm256_mul_ps(vv, vv);
+            _mm256_store_ps(partials + l, _mm256_add_ps(_mm256_load_ps(partials + l), sq));
+        }
+        for (; l < rem; ++l) {
+            const LongType idx = base + l;
+            float vv = x[idx] + s[idx];
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = vv + b[idx];
+                asm("" : "+x"(vv));
+            }
+            vDst[idx] = vv;
+            partials[l] = partials[l] + (vv * vv);
+        }
+    }
+    return rmsNormFinishPartialsAvx2_(partials, lanes, group);
+}
+
+// Non-temporal hiddenOut streaming variant for large prefill tensors: writes v = x + s (+ b) into
+// the hot L1d row buffer `vTmp` (immediately consumed by rmsNormScaleStoreAvx2_) while streaming v
+// directly to `hDst` via _mm256_stream_ps (avoiding write-allocate DRAM reads on hiddenOut).
+// Caller must issue _mm_sfence() after finishing its row range.
+static __attribute__((target("avx2,f16c"))) float skipRmsNormAddSumSqF32StreamHAvx2_(
+    const float* x, const float* s, const float* b, float* vTmp, float* hDst, LongType rowLen, int lanes, int group) {
+    alignas(32) float partials[kRowBlockFoldMaxLanes];
+    const bool alignedH = ((reinterpret_cast<uintptr_t>(hDst) & 31u) == 0u);
+    LongType base = 0;
+    if (rowLen >= lanes) {
+        for (int l = 0; l < lanes; l += 8) {
+            __m256 vv = _mm256_add_ps(_mm256_loadu_ps(x + l), _mm256_loadu_ps(s + l));
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = _mm256_add_ps(vv, _mm256_loadu_ps(b + l));
+                asm("" : "+x"(vv));
+            }
+            _mm256_storeu_ps(vTmp + l, vv);
+            if (alignedH) _mm256_stream_ps(hDst + l, vv);
+            else _mm256_storeu_ps(hDst + l, vv);
+            _mm256_store_ps(partials + l, _mm256_mul_ps(vv, vv));
+        }
+        base = lanes;
+    } else {
+        const __m256 zero = _mm256_setzero_ps();
+        for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
+    }
+    for (; base + lanes <= rowLen; base += lanes) {
+        for (int l = 0; l < lanes; l += 8) {
+            const LongType idx = base + l;
+            __m256 vv = _mm256_add_ps(_mm256_loadu_ps(x + idx), _mm256_loadu_ps(s + idx));
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = _mm256_add_ps(vv, _mm256_loadu_ps(b + idx));
+                asm("" : "+x"(vv));
+            }
+            _mm256_storeu_ps(vTmp + idx, vv);
+            if (alignedH) _mm256_stream_ps(hDst + idx, vv);
+            else _mm256_storeu_ps(hDst + idx, vv);
+            const __m256 sq = _mm256_mul_ps(vv, vv);
+            _mm256_store_ps(partials + l, _mm256_add_ps(_mm256_load_ps(partials + l), sq));
+        }
+    }
+    const int rem = static_cast<int>(rowLen - base);
+    if (rem > 0) {
+        int l = 0;
+        for (; l + 8 <= rem; l += 8) {
+            const LongType idx = base + l;
+            __m256 vv = _mm256_add_ps(_mm256_loadu_ps(x + idx), _mm256_loadu_ps(s + idx));
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = _mm256_add_ps(vv, _mm256_loadu_ps(b + idx));
+                asm("" : "+x"(vv));
+            }
+            _mm256_storeu_ps(vTmp + idx, vv);
+            if (alignedH) _mm256_stream_ps(hDst + idx, vv);
+            else _mm256_storeu_ps(hDst + idx, vv);
+            const __m256 sq = _mm256_mul_ps(vv, vv);
+            _mm256_store_ps(partials + l, _mm256_add_ps(_mm256_load_ps(partials + l), sq));
+        }
+        for (; l < rem; ++l) {
+            const LongType idx = base + l;
+            float vv = x[idx] + s[idx];
+            asm("" : "+x"(vv));
+            if (b != nullptr) {
+                vv = vv + b[idx];
+                asm("" : "+x"(vv));
+            }
+            vTmp[idx] = vv;
+            hDst[idx] = vv;
+            partials[l] = partials[l] + (vv * vv);
+        }
+    }
+    return rmsNormFinishPartialsAvx2_(partials, lanes, group);
 }
 #endif
 
@@ -473,9 +699,34 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
 #else
     const bool useAvx2 = false;
 #endif
+    const bool hiddenNoAlias =
+        h != nullptr &&
+        hiddenOut->dataBuffer() != input->dataBuffer() &&
+        hiddenOut->dataBuffer() != skip->dataBuffer() &&
+        (bias == nullptr || hiddenOut->dataBuffer() != bias->dataBuffer());
+    const bool streamHidden =
+        std::is_same<T, float>::value && hiddenNoAlias &&
+        hiddenOut->dataBuffer() != output->dataBuffer() &&
+        (numRows * rowLen >= 524288);
     auto runRange = [&](LongType start, LongType stop, LongType increment) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-        alignas(32) float vBufStack[8192];
+        // Avoid probing a 32 KB stack frame on every single-row decode skip_rms_norm call:
+        // when T == float and non-aliasing hiddenOut is bound (the LLM decode fast path), write v
+        // directly into hiddenOut and fuse add + sum-of-squares in one pass (zero temp buffer).
+        // For large prefill tensors (streamHidden), stream hiddenOut via NT stores while keeping v
+        // hot in L1d (tlVBuf) for the immediate scale-store pass.
+        const int blockLanes = block.lanes > 0 ? block.lanes : 1;
+        const int blockGroup = block.group > 0 ? block.group : blockLanes;
+        const bool blockAvx2 = (blockLanes >= 8 && (blockLanes & 7) == 0 && blockLanes <= kRowBlockFoldMaxLanes);
+        thread_local std::vector<float> tlVBuf;
+        float* vTmp = nullptr;
+        if constexpr (std::is_same<AccT, float>::value) {
+            if (useAvx2 && (streamHidden || !(std::is_same<T, float>::value && hiddenNoAlias && blockAvx2))) {
+                if (tlVBuf.size() < static_cast<size_t>(rowLen)) tlVBuf.resize(static_cast<size_t>(rowLen));
+                vTmp = tlVBuf.data();
+            }
+        }
+        bool didStreamH = false;
 #endif
         for (LongType row = start; row < stop; row += increment) {
             const LongType xo = simpleContigRows ? (row * rowLen) : rmsRowOffset(row, inShape);
@@ -485,18 +736,39 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
             if constexpr (std::is_same<AccT, float>::value) {
                 if (useAvx2) {
-                    skipRmsNormAddAvx2_<T>(x + xo, s + so, b, vBufStack, h != nullptr ? (h + ho) : nullptr, rowLen);
-                    const int blockLanes = block.lanes > 0 ? block.lanes : 1;
-                    const int blockGroup = block.group > 0 ? block.group : blockLanes;
-                    const float sumSq = (blockLanes >= 8 && (blockLanes & 7) == 0 && blockLanes <= kRowBlockFoldMaxLanes)
-                        ? rmsNormRowBlockSumSqAvx2_(vBufStack, rowLen, blockLanes, blockGroup)
+                    if constexpr (std::is_same<T, float>::value) {
+                        if (blockAvx2) {
+                            if (streamHidden) {
+                                const float sumSq = skipRmsNormAddSumSqF32StreamHAvx2_(
+                                    x + xo, s + so, b, vTmp, h + ho, rowLen, blockLanes, blockGroup);
+                                didStreamH = true;
+                                const float inv = 1.0f / math::sd_sqrt<float, float>(
+                                    sumSq / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+                                rmsNormScaleStoreAvx2_<G, T>(vTmp, g, z + zo, rowLen, inv);
+                                continue;
+                            }
+                            float* vDst = hiddenNoAlias ? (h + ho) : vTmp;
+                            const float sumSq =
+                                skipRmsNormAddSumSqF32Avx2_(x + xo, s + so, b, vDst, rowLen, blockLanes, blockGroup);
+                            if (h != nullptr && !hiddenNoAlias) {
+                                std::memcpy(h + ho, vDst, static_cast<size_t>(rowLen) * sizeof(float));
+                            }
+                            const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) +
+                                                                                 static_cast<float>(epsilon));
+                            rmsNormScaleStoreAvx2_<G, T>(vDst, g, z + zo, rowLen, inv);
+                            continue;
+                        }
+                    }
+                    skipRmsNormAddAvx2_<T>(x + xo, s + so, b, vTmp, h != nullptr ? (h + ho) : nullptr, rowLen);
+                    const float sumSq = blockAvx2
+                        ? rmsNormRowBlockSumSqAvx2_(vTmp, rowLen, blockLanes, blockGroup)
                         : rowBlockFold<float>(rowLen, block, [&](LongType i) {
-                              const float v = vBufStack[i];
+                              const float v = vTmp[i];
                               return v * v;
                           });
                     const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) +
                                                                          static_cast<float>(epsilon));
-                    rmsNormScaleStoreAvx2_<G, T>(vBufStack, g, z + zo, rowLen, inv);
+                    rmsNormScaleStoreAvx2_<G, T>(vTmp, g, z + zo, rowLen, inv);
                     continue;
                 }
             }
@@ -514,12 +786,56 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
                 if (h != nullptr) h[ho + i * hs] = static_cast<T>(v);
             }
         }
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+        if (didStreamH) _mm_sfence();
+#endif
     };
-    if (numRows <= 1 || numRows * rowLen <= 16384) {
+    if (numRows <= 1 || numRows * rowLen < 2048) {
         runRange(0, numRows, 1);
+    } else if (numRows * rowLen <= 65536) {
+        const int numTasks = static_cast<int>(std::min<LongType>(8, numRows));
+        struct SpinCtx {
+            decltype(runRange)* fn;
+            LongType numRows;
+            int numTasks;
+        } ctx{&runRange, numRows, numTasks};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const LongType r0 = (static_cast<LongType>(taskId) * c->numRows) / c->numTasks;
+            const LongType r1 = (static_cast<LongType>(taskId + 1) * c->numRows) / c->numTasks;
+            if (r0 < r1) (*c->fn)(r0, r1, 1);
+        };
+        if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+            if (numRows * rowLen <= 16384) {
+                runRange(0, numRows, 1);
+            } else {
+                auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+                samediff::Threads::parallel_tad(func, 0, numRows);
+            }
+        }
     } else {
-        auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
-        samediff::Threads::parallel_tad(func, 0, numRows);
+        const LongType physThreads = std::min<LongType>(
+            16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+        const int nW = static_cast<int>(std::min<LongType>(physThreads, numRows));
+        bool ranSpin = false;
+        if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+            struct SkipRmsWideCtx {
+                decltype(&runRange) fn;
+                LongType numRows;
+                int workers;
+            } sctx{&runRange, numRows, nW};
+            auto spinFn = +[](int tid, void* raw) {
+                auto* c = static_cast<SkipRmsWideCtx*>(raw);
+                const LongType r0 = (static_cast<LongType>(tid) * c->numRows) / c->workers;
+                const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->workers;
+                if (r0 < r1) (*c->fn)(r0, r1, 1);
+            };
+            ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &sctx);
+        }
+        if (!ranSpin) {
+            auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+            samediff::Threads::parallel_tad(func, 0, numRows, 1, physThreads);
+        }
     }
 }
 

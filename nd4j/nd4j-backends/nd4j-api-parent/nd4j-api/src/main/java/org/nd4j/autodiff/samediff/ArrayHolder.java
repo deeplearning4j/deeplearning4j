@@ -72,6 +72,18 @@ public interface ArrayHolder {
     }
 
     /**
+     * Return every currently stored copy for {@code name} without removing the entry and
+     * without triggering lazy cross-device replication.
+     *
+     * @param name Name of the array to inspect
+     * @return Every currently resident copy held for {@code name}, or an empty list if none
+     */
+    default List<INDArray> peekAllCopies(String name) {
+        INDArray arr = getArray(name);
+        return arr == null ? Collections.emptyList() : Collections.singletonList(arr);
+    }
+
+    /**
      * @return Number of arrays in the ArrayHolder
      */
     int size();

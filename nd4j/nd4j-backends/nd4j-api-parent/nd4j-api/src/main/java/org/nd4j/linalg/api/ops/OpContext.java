@@ -389,6 +389,14 @@ public interface OpContext extends AutoCloseable {
     }
 
     /**
+     * Synchronize host-write state and data-locality ownership back onto any primary-backend
+     * output arrays that were bridged into a secondary backend (e.g. secondary CPU spillover).
+     * Single-backend contexts have nothing to bridge and leave this as a no-op.
+     */
+    default void syncBridgedOutputsAfterExec() {
+    }
+
+    /**
      * set context arguments
      * @param inputArrs
      * @param iArgs

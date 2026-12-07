@@ -418,8 +418,7 @@ Status executeCompiledMlirHelper(const kernelspec::EagerIdentity& identity, grap
                                  CachedMlirHelper* compiled, const std::vector<NDArray*>& outputs) {
     kernelspec::EagerInvocation call(identity, block, outputs, graph::SOURCE_PLACEHOLDER, &block.randomGenerator());
     auto status = graph::MlirCpuGraphBackend::getInstance().executeSegment(
-        compiled->segment, &call.slot, call.inputData(), call.numInputs(), call.outputData(), call.numOutputs(),
-        nullptr);
+        compiled->segment, &call.slot, call.inputData(), call.numInputs(), call.outputData(), call.numOutputs(), nullptr);
     if (status != Status::OK)
         throw std::runtime_error("MLIR eager execution failed after admission: " + identity.opName);
     return status;
@@ -461,9 +460,20 @@ class MlirEagerHelper final : public PlatformHelper {
 
     static bool hasFasterNativeVectorizedCpuKernel(const std::string& opName) {
         return opName == "matmul" || opName == "mmul" || opName == "gemm" || opName == "gemv" || opName == "dot" ||
+               opName == "xw_plus_b" ||
                opName == "causal_conv1d" || opName == "causal_conv1d_with_prefix" ||
                opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
-               opName == "rms_norm" || opName == "fused_rope";
+               opName == "rms_norm" || opName == "skip_rms_norm" || opName == "fused_rope" ||
+               opName == "layer_norm" || opName == "fused_layer_norm" ||
+               opName == "swish_mul" || opName == "silu_and_mul" ||
+               opName == "add" || opName == "multiply" || opName == "subtract" || opName == "divide" ||
+               opName == "assign" || opName == "reshape" || opName == "reshape_no_copy" || opName == "cast" ||
+               opName == "sigmoid" || opName == "zeros_as" || opName == "create" || opName == "broadcast_to" ||
+               opName == "split" || opName == "split_v" || opName == "concat" || opName == "stack" ||
+               opName == "unstack" || opName == "slice" || opName == "strided_slice" || opName == "gather" ||
+               opName == "gather_nd" || opName == "permute" || opName == "transpose" || opName == "squeeze" ||
+               opName == "expand_dims" || opName == "tile" || opName == "pad" || opName == "scatter_nd_update" ||
+               opName == "ggml_dequantize" || opName == "ggml_qmatmul";
     }
 
     int outputCount(graph::Context& block) {
@@ -539,16 +549,32 @@ static bool mlirLegacyOperandsSameOrderDisjoint(NDArray* x, NDArray* z) {
 
 class MlirEagerLegacyHelper final : public PlatformHelperLegacy {
     kernelspec::EagerIdentity _identity;
+    bool _deferToNativeWhenUnforced = false;
+
+    static bool hasFasterNativeLegacyCpuKernel(const std::string& opName) {
+        return opName == "add" || opName == "multiply" || opName == "subtract" || opName == "divide" ||
+               opName == "add_scalar" || opName == "multiply_scalar" ||
+               opName == "subtract_scalar" || opName == "divide_scalar" ||
+               opName == "sigmoid";
+    }
 
 public:
     MlirEagerLegacyHelper(const std::string& name, LegacyOpFamily family, const kernelspec::EagerLaneRow& row)
         : PlatformHelperLegacy(name.c_str(), family, row.legacyOpNum, samediff::ENGINE_MLIR),
-          _identity(kernelspec::eagerLegacyIdentity(row.legacyFamily, row.legacyOpNum)) {
+          _identity(kernelspec::eagerLegacyIdentity(row.legacyFamily, row.legacyOpNum)),
+          _deferToNativeWhenUnforced(hasFasterNativeLegacyCpuKernel(row.opName)) {
         if (!_identity.rejection.empty())
             THROW_EXCEPTION(("MLIR eager legacy helper " + name + ": " + _identity.rejection).c_str());
     }
 
     bool isUsable(graph::Context& block) override {
+        if (_deferToNativeWhenUnforced &&
+            !KernelSelectionEnvironment::hasForcedEngine() &&
+            !KernelSelectionEnvironment::isEngineDisabled(samediff::ENGINE_CPU) &&
+            !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::EAGER_HELPER) &&
+            sd::Environment::getInstance().core().helperEnginePriorityOrder().empty()) {
+            return false;
+        }
         auto outputs = eagerOutputs(*this, block, 1);
         if (outputs.empty() || outputs[0] == nullptr || !_identity.rejection.empty() ||
             !graph::GraphBackendCostModel::clearsEagerElementFloor(outputs[0]->lengthOf()))

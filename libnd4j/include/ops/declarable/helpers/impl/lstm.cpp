@@ -154,6 +154,7 @@ void lstmBlockTimeLoop(NDArray* maxSeqLength, NDArray* xSeq, NDArray* c0, NDArra
     }
 
 
+    delete xt;
     delete it;
     delete ft;
     delete ot;

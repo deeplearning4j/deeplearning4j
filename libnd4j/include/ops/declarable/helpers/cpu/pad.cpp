@@ -26,11 +26,73 @@
 #include <system/Environment.h>
 
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 #if NOT_EXCLUDED(OP_pad)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+
+inline bool padDenseC_(const sd::LongType* shapeInfo) {
+  return shape::strideDescendingCAscendingF(const_cast<sd::LongType*>(shapeInfo)) &&
+         (shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c');
+}
+
+template <typename Fn>
+void padRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalBytes <= 65536) {
+    fn(0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalBytes <= 1048576) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<sd::LongType>(
+        {workItems, static_cast<sd::LongType>(cap),
+         std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+
+}  // namespace
 
 template <typename T, size_t constRank>
 static void copy_core_rank(const T* x, T* coreZ, const sd::LongType* xShapes, const sd::LongType* xStrides,
@@ -43,12 +105,9 @@ static void copy_core_rank(const T* x, T* coreZ, const sd::LongType* xShapes, co
   auto lastStrideZ = zStrides[constRank - 1];
   auto inputLastSize = xShapes[constRank - 1];
   if (lastStrideZ == 1 && lastStrideX == 1) {
+    const size_t rowBytes = static_cast<size_t>(inputLastSize) * sizeof(T);
     for (sd::LongType k = 0; k < loop_count; k++) {
-      auto xPtr = &(x[offset.first]);
-      auto zPtr = &(coreZ[offset.second]);
-      for (sd::LongType i = 0; i < inputLastSize; i++) {
-        zPtr[i] = xPtr[i];
-      }
+      std::memcpy(&(coreZ[offset.second]), &(x[offset.first]), rowBytes);
       offset = sd::inc_coords<constRank - 1>(cst, offset);
     }
   } else {
@@ -79,12 +138,9 @@ void copy_core_generic(int rank, const T* x, T* coreZ, const sd::LongType* xShap
     COORDS2INDEX(rank - 1, zStrides, ptrCoords, offset.second);
   }
   if (lastStrideZ == 1 && lastStrideX == 1) {
+    const size_t rowBytes = static_cast<size_t>(inputLastSize) * sizeof(T);
     for (sd::LongType k = 0; k < stop - start; k++) {
-      auto xPtr = &(x[offset.first]);
-      auto zPtr = &(coreZ[offset.second]);
-      for (sd::LongType i = 0; i < inputLastSize; i++) {
-        zPtr[i] = xPtr[i];
-      }
+      std::memcpy(&(coreZ[offset.second]), &(x[offset.first]), rowBytes);
       offset = inc_coords(xShapes, xStrides, zStrides, ptrCoords, offset, rank - 1);
     }
   } else {
@@ -110,13 +166,14 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
   const int rank = input.rankOf();  // both input and output have the same rank
   const int rankMinusOne = rank - 1;
   const auto zLen = output.lengthOf();
+  if (zLen == 0) return;
+  const size_t zTotalBytes = static_cast<size_t>(zLen) * sizeof(T) * 2;
 
   if (mode == 0) {  // CONSTANT case
 
     T padVal = padValue.e<T>(0);
 
     auto xShapes = input.shapeOf();
-    auto outShapes = output.shapeOf();
     auto xStrides = input.stridesOf();
     auto zStrides = output.stridesOf();
     sd::LongType paddingOffsetCoords[SD_MAX_RANK] = {};
@@ -130,6 +187,18 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
       all_paddings_zero = all_paddings_zero && (p0 == 0) && (p1 == 0);
     }
 
+    // Zero-padding dense C-order fast path: pure contiguous copy.
+    if (all_paddings_zero && padDenseC_(input.shapeInfo()) && padDenseC_(output.shapeInfo())) {
+      const sd::LongType inLen = input.lengthOf();
+      if (inLen == 0) return;
+      if (x != z) {
+        padRunSpinOrParallel_(inLen, static_cast<size_t>(inLen) * sizeof(T) * 2, [=](sd::LongType start, sd::LongType stop) {
+          std::memcpy(z + start, x + start, static_cast<size_t>(stop - start) * sizeof(T));
+        });
+      }
+      return;
+    }
+
     sd::LongType paddingOffset;
     COORDS2INDEX(rank, zStrides, ptrPaddingCoords, paddingOffset);
 
@@ -139,20 +208,22 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
     if (!all_paddings_zero) output.assign(padVal, true);
 
     // an empty input has no core: the output is padding only
-    if (input.lengthOf() == 0) return;
+    const sd::LongType inLen = input.lengthOf();
+    if (inLen == 0) return;
 
     // fill the core from input
     auto coreZ = &(z[paddingOffset]);
     // iterate over core
-    auto len = input.lengthOf() / inputLastSize;
+    auto len = inLen / inputLastSize;
+    const size_t inBytes = static_cast<size_t>(inLen) * sizeof(T) * 2;
 
-    const auto maxThreads = sd::Environment::getInstance().maxMasterThreads();
-    if (len < maxThreads && input.lengthOf() > 4096) {
+    const auto maxThreads = std::min(16, std::max(1, sd::Environment::getInstance().maxMasterThreads()));
+    if (len < maxThreads && inBytes > 65536) {
       // Fewer rows than threads (a single long row included): threads take element runs that
       // may start or end inside a row, so the copy uses every thread like the per-element CUDA kernel.
       const sd::LongType lastStrideX = xStrides[rankMinusOne];
       const sd::LongType lastStrideZ = zStrides[rankMinusOne];
-      auto runs = PRAGMA_THREADS_FOR {
+      padRunSpinOrParallel_(inLen, inBytes, [=](sd::LongType start, sd::LongType stop) {
         sd::LongType rowCoords[SD_MAX_RANK] = {};
         sd::LongType linear = start;
         while (linear < stop) {
@@ -168,18 +239,17 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
           const T* xPtr = x + xRowOffset + column * lastStrideX;
           T* zPtr = coreZ + zRowOffset + column * lastStrideZ;
           if (lastStrideX == 1 && lastStrideZ == 1) {
-            for (sd::LongType i = 0; i < count; i++) zPtr[i] = xPtr[i];
+            std::memcpy(zPtr, xPtr, static_cast<size_t>(count) * sizeof(T));
           } else {
             for (sd::LongType i = 0; i < count; i++) zPtr[i * lastStrideZ] = xPtr[i * lastStrideX];
           }
           linear += count;
         }
-      };
-      samediff::Threads::parallel_for(runs, 0, input.lengthOf());
+      });
       return;
     }
 
-    auto func = PRAGMA_THREADS_FOR {
+    padRunSpinOrParallel_(len, inBytes, [=](sd::LongType start, sd::LongType stop) {
       if (rank == 3) {
         copy_core_rank<T, 3>(x, coreZ, xShapes, xStrides, zStrides, start, stop);
       } else if (rank == 4) {
@@ -189,10 +259,7 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
       } else {
         copy_core_generic(rank, x, coreZ, xShapes, xStrides, zStrides, start, stop);
       }
-    };
-    // fixed restriction for smaller inputs
-    auto numThreads = (zLen > 64 || inputLastSize > 4096) ? sd::Environment::getInstance().maxMasterThreads() : 1;
-    samediff::Threads::parallel_tad(func, 0, len, 1, numThreads);
+    });
 
   } else {  // REFLECT and SYMMETRIC cases
 
@@ -205,10 +272,62 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
     const sd::LongType* xStrides = input.stridesOf();
     const sd::LongType* zStrides = output.stridesOf();
 
-    auto func = PRAGMA_THREADS_FOR {
+    // Dense C-order row-wise fast path: compute outer coordinates once per row and memcpy the
+    // unpadded middle span along the trailing axis.
+    if (rank >= 1 && padDenseC_(input.shapeInfo()) && padDenseC_(output.shapeInfo()) && leftPaddings[rankMinusOne] >= 0) {
+      const sd::LongType zLast = zShape[rankMinusOne];
+      const sd::LongType xLast = xShape[rankMinusOne];
+      const sd::LongType leftLast = leftPaddings[rankMinusOne];
+      const sd::LongType numRows = zLen / zLast;
+      const bool lastUnpadded = (xLast == zLast);
+      const sd::LongType midStart = std::min<sd::LongType>(zLast, leftLast);
+      const sd::LongType midEnd = std::min<sd::LongType>(zLast, leftLast + xLast);
+      const size_t midBytes = midEnd > midStart ? static_cast<size_t>(midEnd - midStart) * sizeof(T) : 0;
+
+      padRunSpinOrParallel_(numRows, zTotalBytes, [=](sd::LongType start, sd::LongType stop) {
+        sd::LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
+        for (sd::LongType r = start; r < stop; ++r) {
+          sd::LongType xRowBase = 0;
+          if (rank > 1) {
+            INDEX2COORDS(r, rankMinusOne, zShape, zCoords);
+            for (int j = 0; j < rankMinusOne; ++j) {
+              if (xShape[j] == zShape[j]) {
+                xCoords[j] = zCoords[j];
+              } else {
+                sd::LongType xc = zCoords[j] - leftPaddings[j];
+                if (xc < 0)
+                  xc = -xc - shift1;
+                else if (xc >= xShape[j])
+                  xc = 2 * xShape[j] - xc - shift2;
+                xCoords[j] = xc;
+              }
+            }
+            COORDS2INDEX(rankMinusOne, xStrides, xCoords, xRowBase);
+          }
+          const T* xRow = x + xRowBase;
+          T* zRow = z + r * zLast;
+          if (lastUnpadded) {
+            std::memcpy(zRow, xRow, static_cast<size_t>(zLast) * sizeof(T));
+          } else {
+            for (sd::LongType c = 0; c < midStart; ++c) {
+              zRow[c] = xRow[leftLast - c - shift1];
+            }
+            if (midBytes > 0) {
+              std::memcpy(zRow + midStart, xRow, midBytes);
+            }
+            for (sd::LongType c = midEnd; c < zLast; ++c) {
+              zRow[c] = xRow[2 * xLast - (c - leftLast) - shift2];
+            }
+          }
+        }
+      });
+      return;
+    }
+
+    padRunSpinOrParallel_(zLen, zTotalBytes, [=](sd::LongType start, sd::LongType stop) {
       sd::LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
 
-      for (auto i = start; i < stop; i++) {
+      for (sd::LongType i = start; i < stop; i++) {
         INDEX2COORDS(i, rank, zShape, zCoords);
         sd::LongType zOffset;
         COORDS2INDEX(rank, zStrides, zCoords, zOffset);
@@ -230,9 +349,7 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
         COORDS2INDEX(rank, xStrides, xCoords, xOffset);
         z[zOffset] = x[xOffset];
       }
-    };
-
-    samediff::Threads::parallel_tad(func, 0, zLen);
+    });
   }
 }
 
@@ -249,11 +366,11 @@ static void mirrorPad_(NDArray& input, NDArray& paddings, NDArray& output, const
   const int reflBorder = (bool)mode ? 1 : 0;
   const int rank = input.rankOf();
   const sd::LongType outLen = output.lengthOf();
+  if (outLen == 0) return;
 
   // Cache shape information
   const sd::LongType* inShapeInfo = input.shapeInfo();
   const sd::LongType* outShapeInfo = output.shapeInfo();
-  const sd::LongType* inShape = shape::shapeOf(inShapeInfo);
   const sd::LongType* outShape = shape::shapeOf(outShapeInfo);
   const sd::LongType* inStride = shape::stride(inShapeInfo);
   const sd::LongType* outStride = shape::stride(outShapeInfo);
@@ -261,6 +378,7 @@ static void mirrorPad_(NDArray& input, NDArray& paddings, NDArray& output, const
   // Cache buffers
   T* outBuf = reinterpret_cast<T*>(output.buffer());
   const T* inBuf = reinterpret_cast<T const*>(input.buffer());
+  const size_t totalBytes = static_cast<size_t>(outLen) * sizeof(T) * 2;
 
   if (rank <= 1) {
     // One mirrored axis (the CUDA helper's split too): a [1, n] input is rank 2 and takes the general
@@ -272,7 +390,7 @@ static void mirrorPad_(NDArray& input, NDArray& paddings, NDArray& output, const
     const sd::LongType inStep = rank == 0 ? 0 : inStride[0];
     const sd::LongType outStep = outStride[0];
 
-    auto func = PRAGMA_THREADS_FOR {
+    padRunSpinOrParallel_(outLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
       for (sd::LongType i = start; i < stop; i++) {
         sd::LongType inIndex;
         if (i < leftSide)  // left side
@@ -283,15 +401,13 @@ static void mirrorPad_(NDArray& input, NDArray& paddings, NDArray& output, const
           inIndex = len - i;
         outBuf[i * outStep] = inBuf[inIndex * inStep];
       }
-    };
-
-    samediff::Threads::parallel_for(func, 0, outLen);
+    });
   } else {
-    // Cache input sizes
-    std::vector<sd::LongType> inSizes(rank);
-    std::vector<sd::LongType> leftSides(rank);
-    std::vector<sd::LongType> leftSidesCorrected(rank);
-    std::vector<sd::LongType> lens(rank);
+    // Cache input sizes on the stack (zero heap allocations)
+    sd::LongType inSizes[SD_MAX_RANK] = {};
+    sd::LongType leftSides[SD_MAX_RANK] = {};
+    sd::LongType leftSidesCorrected[SD_MAX_RANK] = {};
+    sd::LongType lens[SD_MAX_RANK] = {};
     // A rank-1 paddings [left, right] pads every dimension alike (as the shape function sizes it)
     const bool paddingsIsRank1 = paddings.rankOf() == 1;
 
@@ -304,7 +420,50 @@ static void mirrorPad_(NDArray& input, NDArray& paddings, NDArray& output, const
       lens[j] = 2 * (inSizes[j] - 1) + leftSides[j] + reflBorder;
     }
 
-    auto func = PRAGMA_THREADS_FOR {
+    // Dense C-order row-wise fast path: resolve outer axes once per row and memcpy the trailing middle.
+    const int lastAxis = rank - 1;
+    if (padDenseC_(inShapeInfo) && padDenseC_(outShapeInfo) && leftSides[lastAxis] >= 0) {
+      const sd::LongType outLast = outShape[lastAxis];
+      const sd::LongType inLast = inSizes[lastAxis];
+      const sd::LongType leftLast = leftSides[lastAxis];
+      const sd::LongType leftCorrLast = leftSidesCorrected[lastAxis];
+      const sd::LongType lenLast = lens[lastAxis];
+      const sd::LongType numRows = outLen / outLast;
+      const sd::LongType midStart = std::min<sd::LongType>(outLast, leftLast);
+      const sd::LongType midEnd = std::min<sd::LongType>(outLast, leftLast + inLast);
+      const size_t midBytes = midEnd > midStart ? static_cast<size_t>(midEnd - midStart) * sizeof(T) : 0;
+
+      padRunSpinOrParallel_(numRows, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        sd::LongType inIdx[SD_MAX_RANK], outIdx[SD_MAX_RANK];
+        for (sd::LongType r = start; r < stop; ++r) {
+          INDEX2COORDS(r, lastAxis, outShape, outIdx);
+          for (int j = 0; j < lastAxis; ++j) {
+            if (outIdx[j] < leftSides[j])
+              inIdx[j] = leftSidesCorrected[j] - outIdx[j];
+            else if (outIdx[j] < leftSides[j] + inSizes[j])
+              inIdx[j] = outIdx[j] - leftSides[j];
+            else
+              inIdx[j] = lens[j] - outIdx[j];
+          }
+          sd::LongType inRowBase = 0;
+          COORDS2INDEX(lastAxis, inStride, inIdx, inRowBase);
+          const T* srcRow = inBuf + inRowBase;
+          T* dstRow = outBuf + r * outLast;
+          for (sd::LongType c = 0; c < midStart; ++c) {
+            dstRow[c] = srcRow[leftCorrLast - c];
+          }
+          if (midBytes > 0) {
+            std::memcpy(dstRow + midStart, srcRow, midBytes);
+          }
+          for (sd::LongType c = midEnd; c < outLast; ++c) {
+            dstRow[c] = srcRow[lenLast - c];
+          }
+        }
+      });
+      return;
+    }
+
+    padRunSpinOrParallel_(outLen, totalBytes, [=](sd::LongType start, sd::LongType stop) {
       // Pre-allocate coordinate arrays
       sd::LongType inIdx[SD_MAX_RANK], outIdx[SD_MAX_RANK];
 
@@ -325,9 +484,7 @@ static void mirrorPad_(NDArray& input, NDArray& paddings, NDArray& output, const
         COORDS2INDEX(rank, inStride, inIdx, inOffset);
         outBuf[outOffset] = inBuf[inOffset];
       }
-    };
-
-    samediff::Threads::parallel_for(func, 0, outLen);
+    });
   }
 }
 void mirrorPad(sd::LaunchContext* context, NDArray& input, NDArray& paddings, NDArray& output,

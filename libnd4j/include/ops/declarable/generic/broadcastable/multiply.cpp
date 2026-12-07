@@ -54,15 +54,23 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
 
   // Fast path: same shape - skip BroadcastHelper dispatch overhead
   if (x->isSameShape(y)) {
-    const bool xContiguous = x->ordering() == 'c' && shape::strideDescendingCAscendingF(x->shapeInfo());
-    const bool yContiguous = y->ordering() == 'c' && shape::strideDescendingCAscendingF(y->shapeInfo());
-    const bool zContiguous = z->ordering() == 'c' && shape::strideDescendingCAscendingF(z->shapeInfo());
+    const bool xContiguous = shape::isDenseRowMajor(x->shapeInfo());
+    const bool yContiguous = shape::isDenseRowMajor(y->shapeInfo());
+    const bool zContiguous = shape::isDenseRowMajor(z->shapeInfo());
 
     if (xContiguous && yContiguous && zContiguous) {
       helpers::fusedMultiplyContiguous(*x, *y, *z);
       cleanupCasts();
       return Status::OK;
     }
+#if !defined(SD_CUDA)
+    if (zContiguous && x->rankOf() >= 2 && x->sizeAt(-1) >= 8 &&
+        x->strideAt(-1) == 1 && y->strideAt(-1) == 1 && x->isSameShape(z)) {
+      helpers::fusedMultiplyContiguous(*x, *y, *z);
+      cleanupCasts();
+      return Status::OK;
+    }
+#endif
 
     x->applyPairwiseTransform(pairwise::Multiply, y, z, nullptr);
     cleanupCasts();
@@ -92,6 +100,13 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
       if (y->sizeAt(i) != 1) { compatible = false; break; }
     }
     if (compatible && (yRank == 1 || y->sizeAt(-1) == x->sizeAt(-1))) {
+      if (shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedMultiply1DLast(*x, *y, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+
       std::vector<sd::LongType> dims = {xRank - 1};
       // applyBroadcast expects the other array to match TAD shape exactly,
       // so reshape y to strip leading 1s when yRank > 1.
@@ -115,6 +130,13 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
       if (x->sizeAt(i) != 1) { compatible = false; break; }
     }
     if (compatible && (xRank == 1 || x->sizeAt(-1) == y->sizeAt(-1))) {
+      if (shape::isDenseRowMajor(y->shapeInfo()) && shape::isDenseRowMajor(x->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedMultiply1DLast(*y, *x, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+
       std::vector<sd::LongType> dims = {yRank - 1};
       if (xRank > 1) {
         std::vector<sd::LongType> xShape = {xLen};
@@ -175,6 +197,42 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
       delete xReshaped;
       cleanupCasts();
       return Status::OK;
+    }
+  }
+
+  if (xRank == yRank && xRank >= 2 && shape::isDenseRowMajor(z->shapeInfo())) {
+    if (y->sizeAt(-1) == 1 && x->isSameShape(z) &&
+#if defined(SD_CUDA)
+        shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
+#else
+        (x->strideAt(-1) == 1 || x->sizeAt(-1) == 1)
+#endif
+    ) {
+      bool leadingMatch = true;
+      for (int i = 0; i < xRank - 1; ++i) {
+        if (x->sizeAt(i) != y->sizeAt(i)) { leadingMatch = false; break; }
+      }
+      if (leadingMatch) {
+        helpers::fusedMultiplyRowBroadcast(*x, *y, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+    } else if (x->sizeAt(-1) == 1 && y->isSameShape(z) &&
+#if defined(SD_CUDA)
+               shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
+#else
+               (y->strideAt(-1) == 1 || y->sizeAt(-1) == 1)
+#endif
+    ) {
+      bool leadingMatch = true;
+      for (int i = 0; i < yRank - 1; ++i) {
+        if (y->sizeAt(i) != x->sizeAt(i)) { leadingMatch = false; break; }
+      }
+      if (leadingMatch) {
+        helpers::fusedMultiplyRowBroadcast(*y, *x, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
     }
   }
 

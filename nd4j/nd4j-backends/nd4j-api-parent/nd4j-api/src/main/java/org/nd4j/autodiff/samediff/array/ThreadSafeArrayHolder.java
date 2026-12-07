@@ -123,12 +123,18 @@ public class ThreadSafeArrayHolder implements ArrayHolder {
         DeviceLocalNDArray arr = map.remove(name);
         if (arr == null)
             return null;
-        return arr.get();
+        return arr.peekCurrentOrAny();
     }
 
     @Override
     public List<INDArray> removeAllCopies(@NonNull String name) {
         DeviceLocalNDArray arr = map.remove(name);
+        return arr == null ? Collections.emptyList() : arr.allCopies();
+    }
+
+    @Override
+    public List<INDArray> peekAllCopies(@NonNull String name) {
+        DeviceLocalNDArray arr = map.get(name);
         return arr == null ? Collections.emptyList() : arr.allCopies();
     }
 

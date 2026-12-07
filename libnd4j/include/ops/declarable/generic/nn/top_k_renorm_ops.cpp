@@ -66,25 +66,9 @@ CUSTOM_OP_IMPL(top_k_renorm, 1, 1, false, 0, 1) {
     // The helpers write one probability per logit: an output of another shape would be written out of bounds.
     REQUIRE_TRUE(output->isSameShape(logits), 0, "top_k_renorm: output must have the shape of the logits");
 
-    // The helpers write the output at the logits' floating type; an output of another floating type (the descriptor
-    // admits any) receives the result from a temporary of that type.
-    NDArray* target = output;
-    NDArray* converted = nullptr;
-    if (output->dataType() != logits->dataType()) {
-        std::vector<sd::LongType> shapeVector(logitsRank);
-        for (int d = 0; d < logitsRank; d++) shapeVector[d] = logits->sizeAt(d);
-        converted = new NDArray('c', shapeVector, logits->dataType(), block.launchContext());
-        target = converted;
-    }
-
-    helpers::topKRenorm(block.launchContext(), logits, target, k);
-
-    if (converted != nullptr) {
-        output->assign(converted);
-        // Read by the assign (and written by the helper) asynchronously on the op's stream: retire it on that stream
-        // instead of returning its storage to the pool with a plain delete.
-        MmulHelper::deleteTemporary(converted);
-    }
+    // The helpers compute in the wider accumulator (float, or double if either operand is double)
+    // and store directly into output's floating type without an intermediate narrowing cast.
+    helpers::topKRenorm(block.launchContext(), logits, output, k);
 
     return sd::Status::OK;
 }
@@ -152,25 +136,9 @@ CUSTOM_OP_IMPL(top_p_renorm, 1, 1, false, 1, 0) {
     // The helpers write one probability per logit: an output of another shape would be written out of bounds.
     REQUIRE_TRUE(output->isSameShape(logits), 0, "top_p_renorm: output must have the shape of the logits");
 
-    // The helpers write the output at the logits' floating type; an output of another floating type (the descriptor
-    // admits any) receives the result from a temporary of that type.
-    NDArray* target = output;
-    NDArray* converted = nullptr;
-    if (output->dataType() != logits->dataType()) {
-        std::vector<sd::LongType> shapeVector(logitsRank);
-        for (int d = 0; d < logitsRank; d++) shapeVector[d] = logits->sizeAt(d);
-        converted = new NDArray('c', shapeVector, logits->dataType(), block.launchContext());
-        target = converted;
-    }
-
-    helpers::topPRenorm(block.launchContext(), logits, target, p);
-
-    if (converted != nullptr) {
-        output->assign(converted);
-        // Read by the assign (and written by the helper) asynchronously on the op's stream: retire it on that stream
-        // instead of returning its storage to the pool with a plain delete.
-        MmulHelper::deleteTemporary(converted);
-    }
+    // The helpers compute in the wider accumulator (float, or double if either operand is double)
+    // and store directly into output's floating type without an intermediate narrowing cast.
+    helpers::topPRenorm(block.launchContext(), logits, output, p);
 
     return sd::Status::OK;
 }

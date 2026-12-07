@@ -24,15 +24,88 @@
 //  all-false row (a signed 64 bit comparison for the signed types, an unsigned 64 bit one for the unsigned types).
 //
 #include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/segment_semantics.h>
 #include <ops/declarable/helpers/sequence_mask.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <type_traits>
 
 #if NOT_EXCLUDED(OP_sequence_mask)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+static inline bool smIsDenseC_(NDArray* arr) {
+  if (arr == nullptr || arr->isEmpty()) return false;
+  if (arr->ordering() != 'c') return false;
+  return shape::strideDescendingCAscendingF(const_cast<LongType*>(arr->shapeInfo()));
+}
+
+template <typename Fn>
+static void smRunSpinOrParallel_(LongType rows, LongType totalElems, Fn&& fn) {
+  if (rows <= 0) return;
+  if (rows <= 1 || totalElems <= 8192) {
+    fn(0, rows);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {rows, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, rows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {rows, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, rows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, rows, 1, std::min<LongType>(rows, physMax));
+}
+
+template <typename I>
+static inline LongType clampMaskSplit_(I length, LongType width) {
+  if constexpr (std::is_signed<I>::value) {
+    const LongType v = static_cast<LongType>(length);
+    if (v <= 0) return 0;
+    return v >= width ? width : v;
+  } else {
+    const UnsignedLong v = static_cast<UnsignedLong>(length);
+    return v >= static_cast<UnsignedLong>(width) ? width : static_cast<LongType>(v);
+  }
+}
+}  // namespace
 
 template <typename I, typename B>
 static void sequenceMask_(NDArray* input, NDArray* output, LongType width) {
@@ -46,24 +119,35 @@ static void sequenceMask_(NDArray* input, NDArray* output, LongType width) {
   const LongType outRank = output->rankOf();
   const LongType* outStride = shape::stride(output->shapeInfo());
   const LongType columnStride = outStride[outRank - 1];
+  const B oneVal = static_cast<B>(1.0f);
+  const B zeroVal = static_cast<B>(0.0f);
 
-  auto func = PRAGMA_THREADS_FOR {
+  if (smIsDenseC_(input) && smIsDenseC_(output)) {
+    smRunSpinOrParallel_(rows, rows * width, [=](LongType start, LongType stop) {
+      for (LongType row = start; row < stop; ++row) {
+        const LongType split = clampMaskSplit_<I>(lengths[row], width);
+        B* maskRow = mask + row * width;
+        if (split > 0) std::fill_n(maskRow, split, oneVal);
+        if (split < width) std::fill_n(maskRow + split, width - split, zeroVal);
+      }
+    });
+    return;
+  }
+
+  smRunSpinOrParallel_(rows, rows * width, [=](LongType start, LongType stop) {
     for (LongType row = start; row < stop; ++row) {
       const I length = lengths[segment_sem::logicalOffset(row, inRank, inShape, inStride)];
-      // the row's coordinates over the leading dimensions (the lengths' shape), through the mask's strides
+      const LongType split = clampMaskSplit_<I>(length, width);
       B* maskRow = mask + segment_sem::logicalOffset(row, inRank, inShape, outStride);
-      for (LongType column = 0; column < width; ++column) {
-        bool on;
-        if constexpr (std::is_signed<I>::value) {
-          on = column < static_cast<LongType>(length);
-        } else {
-          on = static_cast<UnsignedLong>(column) < static_cast<UnsignedLong>(length);
-        }
-        maskRow[column * columnStride] = static_cast<B>(on ? 1.0f : 0.0f);
+      if (columnStride == 1) {
+        if (split > 0) std::fill_n(maskRow, split, oneVal);
+        if (split < width) std::fill_n(maskRow + split, width - split, zeroVal);
+      } else {
+        for (LongType c = 0; c < split; ++c) maskRow[c * columnStride] = oneVal;
+        for (LongType c = split; c < width; ++c) maskRow[c * columnStride] = zeroVal;
       }
     }
-  };
-  samediff::Threads::parallel_for(func, 0, rows);
+  });
 }
 
 // The width of the mask is the last dimension of the output (the shape function owns the contract); maxIndex is the

@@ -36,6 +36,8 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import javax.imageio.ImageIO;
 import java.awt.*;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
+import java.awt.image.SinglePixelPackedSampleModel;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -75,6 +77,7 @@ public class VLMImagePreprocessor implements AutoCloseable {
     private final int targetHeight;
     private final int targetWidth;
     private final int numChannels;
+    private final float[][] channelLuts;
 
     // Device-aware fields for multi-chip support
     @Setter
@@ -106,9 +109,39 @@ public class VLMImagePreprocessor implements AutoCloseable {
         this.targetHeight = this.config.getTargetHeight();
         this.targetWidth = this.config.getTargetWidth();
         this.numChannels = this.config.getNumChannels() != null ? this.config.getNumChannels() : 3;
+        this.channelLuts = buildChannelLuts(this.config, this.numChannels);
         this.targetDevice = targetDevice;
         this.workspace = workspace;
         // prefetchExecutor is lazy-initialized only when async methods are called
+    }
+
+    private static float[][] buildChannelLuts(PreprocessorConfig cfg, int channels) {
+        float[][] luts = new float[channels][256];
+        boolean doRescale = cfg.isDoRescale();
+        float rescaleF = (float) cfg.getRescaleFactor();
+        boolean doNormalize = cfg.isDoNormalize();
+        double[] mean = doNormalize ? cfg.getMean() : null;
+        double[] std = doNormalize ? cfg.getStd() : null;
+        int normChannels = (doNormalize && mean != null && std != null)
+                ? Math.min(channels, Math.min(mean.length, std.length))
+                : 0;
+        for (int c = 0; c < channels; c++) {
+            float[] lut = luts[c];
+            float meanF = c < normChannels ? (float) mean[c] : 0.0f;
+            float stdF = c < normChannels ? (float) std[c] : 1.0f;
+            boolean normThis = c < normChannels;
+            for (int v = 0; v < 256; v++) {
+                float f = (float) v;
+                if (doRescale) {
+                    f = f * rescaleF;
+                }
+                if (normThis) {
+                    f = (f - meanF) / stdF;
+                }
+                lut[v] = f;
+            }
+        }
+        return luts;
     }
 
     /**
@@ -220,13 +253,68 @@ public class VLMImagePreprocessor implements AutoCloseable {
      * @return preprocessed tensor [1, C, H, W]
      */
     public INDArray preprocess(BufferedImage image) {
-        // Resize to target dimensions
-        BufferedImage resized = resize(image, targetWidth, targetHeight);
+        float[] data = new float[numChannels * targetHeight * targetWidth];
+        preprocessInto(image, data, 0);
+        return Nd4j.create(data, new int[]{1, numChannels, targetHeight, targetWidth});
+    }
 
-        // Convert to tensor [1, C, H, W]
-        INDArray tensor = imageToTensor(resized);
+    /**
+     * Resize (if needed), extract RGB pixels in bulk, and apply rescaling + normalization
+     * via precomputed 256-entry per-channel LUTs directly into {@code dst[offset .. offset + C*H*W)}.
+     * Thread-safe across disjoint destination slices.
+     */
+    public void preprocessInto(BufferedImage image, float[] dst, int offset) {
+        BufferedImage src = (image.getWidth() == targetWidth && image.getHeight() == targetHeight)
+                ? image
+                : resize(image, targetWidth, targetHeight);
+        int width = src.getWidth();
+        int height = src.getHeight();
+        int plane = width * height;
+        int[] rgb = extractRgbBulk(src, width, height, plane);
 
-        return preprocessLoaded(tensor);
+        if (numChannels == 3) {
+            float[] lutR = channelLuts[0];
+            float[] lutG = channelLuts[1];
+            float[] lutB = channelLuts[2];
+            int offR = offset;
+            int offG = offset + plane;
+            int offB = offset + (plane << 1);
+            for (int p = 0; p < plane; p++) {
+                int pixel = rgb[p];
+                dst[offR + p] = lutR[(pixel >> 16) & 0xFF];
+                dst[offG + p] = lutG[(pixel >> 8) & 0xFF];
+                dst[offB + p] = lutB[pixel & 0xFF];
+            }
+        } else {
+            for (int c = 0; c < numChannels; c++) {
+                float[] lut = channelLuts[c];
+                int shift = c == 0 ? 16 : (c == 1 ? 8 : 0);
+                int cOff = offset + c * plane;
+                for (int p = 0; p < plane; p++) {
+                    dst[cOff + p] = lut[(rgb[p] >> shift) & 0xFF];
+                }
+            }
+        }
+    }
+
+    private static int[] extractRgbBulk(BufferedImage src, int width, int height, int plane) {
+        int type = src.getType();
+        if ((type == BufferedImage.TYPE_INT_RGB || type == BufferedImage.TYPE_INT_ARGB)
+                && src.getRaster().getParent() == null
+                && src.getRaster().getSampleModelTranslateX() == 0
+                && src.getRaster().getSampleModelTranslateY() == 0
+                && src.getRaster().getDataBuffer() instanceof DataBufferInt
+                && src.getRaster().getSampleModel() instanceof SinglePixelPackedSampleModel) {
+            SinglePixelPackedSampleModel sm = (SinglePixelPackedSampleModel) src.getRaster().getSampleModel();
+            DataBufferInt dbi = (DataBufferInt) src.getRaster().getDataBuffer();
+            if (sm.getScanlineStride() == width && dbi.getOffset() == 0) {
+                int[] raw = dbi.getData();
+                if (raw.length == plane) {
+                    return raw;
+                }
+            }
+        }
+        return src.getRGB(0, 0, width, height, null, 0, width);
     }
 
     /**

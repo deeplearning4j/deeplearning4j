@@ -24,9 +24,20 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/mamba2_ssm.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
@@ -78,36 +89,46 @@ static void mamba2Ssm_(LaunchContext* context,
     dS0 = D->strideAt(0);
   }
 
-  // Working state buffer: contiguous [B, H, N, P], in the accumulator
-  const LongType stateElems = Batch * H * N * P;
-  std::vector<AccT> state(stateElems, static_cast<AccT>(0));
-
-  // Copy stateIn if provided
+  // stateIn — optional
+  const T* siBuf = nullptr;
+  LongType siS0 = 0, siS1 = 0, siS2 = 0, siS3 = 0;
   if (stateIn != nullptr) {
-    const T* siBuf = stateIn->bufferAsT<T>();
-    const auto siS0 = stateIn->strideAt(0), siS1 = stateIn->strideAt(1);
-    const auto siS2 = stateIn->strideAt(2), siS3 = stateIn->strideAt(3);
-    for (LongType b = 0; b < Batch; ++b)
-      for (LongType h = 0; h < H; ++h)
-        for (LongType n = 0; n < N; ++n)
-          for (LongType p = 0; p < P; ++p)
-            state[((b * H + h) * N + n) * P + p] =
-                static_cast<AccT>(siBuf[b * siS0 + h * siS1 + n * siS2 + p * siS3]);
+    siBuf = stateIn->bufferAsT<T>();
+    siS0 = stateIn->strideAt(0);
+    siS1 = stateIn->strideAt(1);
+    siS2 = stateIn->strideAt(2);
+    siS3 = stateIn->strideAt(3);
   }
 
-  // Sequential over timesteps (recurrence), parallel over batch * heads
-  for (LongType t = 0; t < L; ++t) {
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto bh = start; bh < stop; ++bh) {
-        const LongType b = bh / H;
-        const LongType h = bh % H;
+  const LongType totalHeads = Batch * H;
+  if (totalHeads <= 0) return;
 
-        // A_bar = exp(A[h] * dt[b,t,h])
-        const AccT logA = static_cast<AccT>(aBuf[h * aS0]);
+  // Each (b, h) head is completely independent across all timesteps t = 0..L-1.
+  // Parallelizing over (b, h) outside the timestep loop eliminates L thread barriers and
+  // keeps each head's [N, P] state L1/L2-resident with bit-identical arithmetic.
+  auto runRange = [&](LongType bh0, LongType bh1) {
+    std::vector<AccT> headState(static_cast<size_t>(N) * static_cast<size_t>(P));
+    AccT* sPtr = headState.data();
+    for (LongType bh = bh0; bh < bh1; ++bh) {
+      const LongType b = bh / H;
+      const LongType h = bh % H;
+      const AccT logA = static_cast<AccT>(aBuf[h * aS0]);
+      const AccT dVal = (dBuf != nullptr) ? static_cast<AccT>(dBuf[h * dS0]) : static_cast<AccT>(0);
+
+      if (siBuf != nullptr) {
+        const LongType siBase = b * siS0 + h * siS1;
+        for (LongType n = 0; n < N; ++n) {
+          for (LongType p = 0; p < P; ++p) {
+            sPtr[n * P + p] = static_cast<AccT>(siBuf[siBase + n * siS2 + p * siS3]);
+          }
+        }
+      } else {
+        std::fill(headState.begin(), headState.end(), static_cast<AccT>(0));
+      }
+
+      for (LongType t = 0; t < L; ++t) {
         const AccT dtVal = static_cast<AccT>(dtBuf[b * dtS0 + t * dtS1 + h * dtS2]);
         const AccT aBar = sd::math::sd_exp<AccT, AccT>(logA * dtVal);
-
-        AccT* sPtr = state.data() + ((b * H + h) * N) * P;
 
         // State update: for each (n, p)
         //   state[n,p] = aBar * state[n,p] + B[b,t,n] * dt * x[b,t,h*P+p]
@@ -127,27 +148,52 @@ static void mamba2Ssm_(LaunchContext* context,
             const AccT cVal = static_cast<AccT>(cBuf[b * cS0 + t * cS1 + n * cS2]);
             yVal += cVal * sPtr[n * P + p];
           }
-
-          // Skip connection: y += D[h] * x[b,t,h*P+p]
           if (dBuf != nullptr) {
             const AccT xVal = static_cast<AccT>(xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2]);
-            yVal += static_cast<AccT>(dBuf[h * dS0]) * xVal;
+            yVal += dVal * xVal;
           }
-
           yBuf[b * yS0 + t * yS1 + (h * P + p) * yS2] = static_cast<T>(yVal);
         }
       }
-    };
-    samediff::Threads::parallel_tad(func, 0, Batch * H);
-  }
 
-  // Copy final state to stateOut
-  for (LongType b = 0; b < Batch; ++b)
-    for (LongType h = 0; h < H; ++h)
-      for (LongType n = 0; n < N; ++n)
-        for (LongType p = 0; p < P; ++p)
-          soBuf[b * soS0 + h * soS1 + n * soS2 + p * soS3] =
-              static_cast<T>(state[((b * H + h) * N + n) * P + p]);
+      const LongType soBase = b * soS0 + h * soS1;
+      for (LongType n = 0; n < N; ++n) {
+        for (LongType p = 0; p < P; ++p) {
+          soBuf[soBase + n * soS2 + p * soS3] = static_cast<T>(sPtr[n * P + p]);
+        }
+      }
+    }
+  };
+
+  const LongType workOps = totalHeads * std::max<LongType>(1, L) * N * P;
+  if (totalHeads == 1 || workOps < 4096) {
+    runRange(0, totalHeads);
+    return;
+  }
+  const LongType physMax = std::min<LongType>(
+      16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+  const bool useWide = (L >= 8 && workOps > 65536);
+  const int nW = static_cast<int>(std::min<LongType>(
+      totalHeads, useWide ? std::min<LongType>(physMax, sd::detail::cpuWideSpinPoolMaxThreads())
+                          : std::min<LongType>(8, physMax)));
+  if (nW >= 2) {
+    struct SpinCtx {
+      decltype(runRange)* fn;
+      LongType total;
+      int workers;
+    } ctx{&runRange, totalHeads, nW};
+    auto spinFn = +[](int taskId, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+      const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+      if (s0 < s1) (*c->fn)(s0, s1);
+    };
+    const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                             : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+    if (ran) return;
+  }
+  auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+  samediff::Threads::parallel_tad(func, 0, totalHeads, 1, std::min<LongType>(totalHeads, physMax));
 }
 
 void mamba2Ssm(LaunchContext* context,

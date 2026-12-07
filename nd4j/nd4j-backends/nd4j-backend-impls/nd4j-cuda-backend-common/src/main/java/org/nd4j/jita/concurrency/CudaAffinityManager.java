@@ -499,23 +499,30 @@ public class CudaAffinityManager extends BasicAffinityManager {
             // replicateToDevice -> dup -> assign -> exec -> ensureDeviceCoherency -> replicateToDevice
             int sourceDeviceId = AtomicAllocator.getInstance().getAllocationPoint(array).getDeviceId();
             int currentDeviceId = getDeviceForCurrentThread();
-            if (sourceDeviceId >= 0 && sourceDeviceId != currentDeviceId) {
-                DeviceMemoryManager.getInstance().switchDevice(sourceDeviceId, "CudaAffinityManager.replicateToDevice", "view-dup-source");
-            }
-            Nd4j.getExecutioner().setSkipDeviceCoherency(true);
+            boolean switchedToSource = false;
             INDArray contiguous;
-            try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-                contiguous = array.dup(array.ordering());
+            try {
+                if (sourceDeviceId >= 0 && sourceDeviceId != currentDeviceId) {
+                    DeviceMemoryManager.getInstance().switchDevice(sourceDeviceId, "CudaAffinityManager.replicateToDevice", "view-dup-source");
+                    switchedToSource = true;
+                }
+                Nd4j.getExecutioner().setSkipDeviceCoherency(true);
+                try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                    contiguous = array.dup(array.ordering());
+                } finally {
+                    Nd4j.getExecutioner().setSkipDeviceCoherency(false);
+                }
             } finally {
-                Nd4j.getExecutioner().setSkipDeviceCoherency(false);
+                // Restore original device even if dup() throws
+                if (switchedToSource && getDeviceForCurrentThread() != currentDeviceId) {
+                    DeviceMemoryManager.getInstance().switchDevice(currentDeviceId, "CudaAffinityManager.replicateToDevice", "restore-after-dup");
+                }
             }
-            // Restore original device before recursive replicateToDevice call
-            if (sourceDeviceId >= 0 && sourceDeviceId != currentDeviceId) {
-                DeviceMemoryManager.getInstance().switchDevice(currentDeviceId, "CudaAffinityManager.replicateToDevice", "restore-after-dup");
+            try {
+                return replicateToDevice(deviceId, contiguous);
+            } finally {
+                contiguous.close();
             }
-            INDArray result = replicateToDevice(deviceId, contiguous);
-            contiguous.close();
-            return result;
         }
 
         val shape = array.shape();
@@ -553,27 +560,41 @@ public class CudaAffinityManager extends BasicAffinityManager {
         // GPU-to-GPU transfer: the buffer copy (replicateToDevice below -> DataBuffer::copyBufferFrom) routes between
         // the devices on the GPU, peer or not, ordered after the source's writers. No readback, no stream drain.
 
-        // Switch to target device for buffer creation
-        if (currentDeviceId != deviceId.intValue()) {
-            DeviceMemoryManager.getInstance().switchDevice(deviceId, "CudaAffinityManager.replicateToDevice", "target-device-create");
+        // Switch to target device for buffer creation, always restoring caller device and freeing
+        // any newly allocated buffer if a downstream step throws.
+        boolean switchedToTarget = false;
+        DataBuffer newDataBuffer = null;
+        try {
+            if (currentDeviceId != deviceId.intValue()) {
+                DeviceMemoryManager.getInstance().switchDevice(deviceId, "CudaAffinityManager.replicateToDevice", "target-device-create");
+                switchedToTarget = true;
+            }
+
+            // Create new data buffer on target device and copy data
+            newDataBuffer = replicateToDevice(deviceId, array.data());
+
+            INDArray result;
+            try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                // Create shape buffer on TARGET device (we're already on it)
+                DataBuffer newShapeBuffer = Nd4j.getShapeInfoProvider().createShapeInformation(shape, stride, elementWiseStride, ordering, dtype, empty).getFirst();
+                result = Nd4j.createArrayFromShapeBuffer(newDataBuffer, newShapeBuffer);
+            }
+            newDataBuffer = null; // Ownership transferred to result
+            return result;
+        } catch (RuntimeException | Error failure) {
+            if (newDataBuffer != null && !newDataBuffer.wasClosed()) {
+                try {
+                    newDataBuffer.close();
+                } catch (Exception ignored) {
+                    // Preserve original exception
+                }
+            }
+            throw failure;
+        } finally {
+            if (switchedToTarget && getDeviceForCurrentThread() != currentDeviceId) {
+                DeviceMemoryManager.getInstance().switchDevice(currentDeviceId, "CudaAffinityManager.replicateToDevice", "restore-after-array-replicate");
+            }
         }
-
-        // Create new data buffer on target device and copy data
-        DataBuffer newDataBuffer = replicateToDevice(deviceId, array.data());
-
-        INDArray result;
-        try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-            // Create shape buffer on TARGET device (we're already on it)
-            DataBuffer newShapeBuffer = Nd4j.getShapeInfoProvider().createShapeInformation(shape, stride, elementWiseStride, ordering, dtype, empty).getFirst();
-            result = Nd4j.createArrayFromShapeBuffer(newDataBuffer, newShapeBuffer);
-        }
-
-        // Switch back to original device
-        if (getDeviceForCurrentThread() != currentDeviceId) {
-            DeviceMemoryManager.getInstance().switchDevice(currentDeviceId, "CudaAffinityManager.replicateToDevice", "restore-after-array-replicate");
-        }
-
-        return result;
     }
 
     /**
@@ -607,35 +628,58 @@ public class CudaAffinityManager extends BasicAffinityManager {
                 dstBuffer = Nd4j.createBuffer(buffer.dataType(), buffer.length(), false);
             }
 
-            // memcpy from source (already synced to host) to destination
+            try {
+                // memcpy from source (already synced to host) to destination
+                AtomicAllocator.getInstance().memcpy(dstBuffer, buffer);
+
+                // Tag the destination as host-resident
+                tagLocation(dstBuffer, Location.HOST);
+
+                return dstBuffer;
+            } catch (RuntimeException | Error failure) {
+                if (!dstBuffer.wasClosed()) {
+                    try {
+                        dstBuffer.close();
+                    } catch (Exception ignored) {
+                        // Preserve original exception
+                    }
+                }
+                throw failure;
+            }
+        }
+
+        // GPU-to-GPU transfer — restore caller device and free dstBuffer on failure
+        boolean switchedToTarget = false;
+        DataBuffer dstBuffer = null;
+        try {
+            if (currentDeviceId != deviceId.intValue()) {
+                DeviceMemoryManager.getInstance().switchDevice(deviceId, "CudaAffinityManager.replicateToDevice", "target-device-buffer");
+                switchedToTarget = true;
+            }
+
+            try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                dstBuffer = Nd4j.createBuffer(buffer.dataType(), buffer.length(), false);
+            }
+
+            // memcpy handles cross-device copying
             AtomicAllocator.getInstance().memcpy(dstBuffer, buffer);
-
-            // Tag the destination as host-resident
-            tagLocation(dstBuffer, Location.HOST);
-
-            return dstBuffer;
+            DataBuffer completed = dstBuffer;
+            dstBuffer = null; // Ownership transferred to caller
+            return completed;
+        } catch (RuntimeException | Error failure) {
+            if (dstBuffer != null && !dstBuffer.wasClosed()) {
+                try {
+                    dstBuffer.close();
+                } catch (Exception ignored) {
+                    // Preserve original exception
+                }
+            }
+            throw failure;
+        } finally {
+            if (switchedToTarget && Nd4j.getAffinityManager().getDeviceForCurrentThread() != currentDeviceId) {
+                DeviceMemoryManager.getInstance().switchDevice(currentDeviceId, "CudaAffinityManager.replicateToDevice", "restore-after-buffer-replicate");
+            }
         }
-
-        // GPU-to-GPU transfer
-        // Switch to target device for buffer creation
-        if (currentDeviceId != deviceId.intValue()) {
-            DeviceMemoryManager.getInstance().switchDevice(deviceId, "CudaAffinityManager.replicateToDevice", "target-device-buffer");
-        }
-
-        DataBuffer dstBuffer;
-        try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-            dstBuffer = Nd4j.createBuffer(buffer.dataType(), buffer.length(), false);
-        }
-
-        // memcpy handles cross-device copying
-        AtomicAllocator.getInstance().memcpy(dstBuffer, buffer);
-
-        // Switch back to original device
-        if (Nd4j.getAffinityManager().getDeviceForCurrentThread() != currentDeviceId) {
-            DeviceMemoryManager.getInstance().switchDevice(currentDeviceId, "CudaAffinityManager.replicateToDevice", "restore-after-buffer-replicate");
-        }
-
-        return dstBuffer;
     }
 
     /**

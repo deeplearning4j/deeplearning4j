@@ -171,11 +171,13 @@ CUSTOM_OP_IMPL(matmul, 2, 1, false, 0, -2) {
 
   if (xRank > 2 && yRank == 2 && !transX) {
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
-    // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x 2D [K, N] FP32 decode:
+    // Zero-alloc fast path for CPU small-M 3D [1, M<=4, K] x 2D [K, N] FP32/FP16 decode:
     // avoids 2x NDArray::reshape() + ConstantShapeHelper lookups + heap allocs per matmul.
     if (xRank == 3 && zRank == 3 && x->sizeAt(0) == 1 && z->sizeAt(0) == 1 &&
         x->sizeAt(1) >= 1 && x->sizeAt(1) <= 4 &&
-        x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32 &&
+        ((x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32) ||
+         (x->sizeAt(1) == 1 && x->dataType() == DataType::HALF && y->dataType() == DataType::HALF &&
+          (z->dataType() == DataType::HALF || z->dataType() == DataType::FLOAT32))) &&
         alpha == 1.0 && beta == 0.0) {
       MmulHelper::matmul(x, y, z, false, transY, 1.0, 0.0);
       return Status::OK;

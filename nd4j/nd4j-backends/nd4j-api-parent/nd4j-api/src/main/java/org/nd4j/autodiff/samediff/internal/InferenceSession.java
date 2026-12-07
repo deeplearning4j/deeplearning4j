@@ -26,9 +26,11 @@ import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.OpTraits;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.listeners.At;
 import org.nd4j.autodiff.listeners.Listener;
+import org.nd4j.autodiff.samediff.ArrayHolder;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.autodiff.samediff.config.ExecutionResult;
 import org.nd4j.autodiff.samediff.config.SDValue;
 import org.nd4j.autodiff.samediff.config.SDValueType;
@@ -436,6 +438,64 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     // or the session is reset (any of which will trigger a new capture).
     protected volatile boolean variablesSyncedBeforeCapture = false;
 
+    /**
+     * Sync every resident {@link VariableType#VARIABLE} array on its OWN owning device without
+     * triggering {@code DeviceLocalNDArray} lazy cross-device replication or native
+     * {@code DataBuffer::migrate()}.
+     */
+    private void syncVariablesOnResidentDevices() {
+        ArrayHolder varHolder = sameDiff.getVariablesArrays();
+        if (varHolder == null) {
+            return;
+        }
+        AffinityManager affinity = Nd4j.getAffinityManager();
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        int numDevices = affinity != null ? affinity.getNumberOfDevices() : 1;
+        int callerDevice = affinity != null ? affinity.getDeviceForCurrentThread() : 0;
+        int activeDevice = callerDevice;
+        try {
+            for (SDVariable var : sameDiff.variables()) {
+                if (var.getVariableType() != VariableType.VARIABLE) {
+                    continue;
+                }
+                List<INDArray> copies = varHolder.peekAllCopies(var.name());
+                for (INDArray arr : copies) {
+                    if (arr == null || arr.isEmpty() || arr.wasClosed()
+                            || arr.data() == null || arr.data().wasClosed()) {
+                        continue;
+                    }
+                    int targetDevice = activeDevice;
+                    if (numDevices > 1) {
+                        int dbDev = -1;
+                        if (arr.data().opaqueBuffer() != null) {
+                            dbDev = nativeOps.dbDeviceId(arr.data().opaqueBuffer());
+                        }
+                        if (dbDev < 0 && affinity != null) {
+                            Integer affDev = affinity.getDeviceForArray(arr);
+                            if (affDev != null) {
+                                dbDev = affDev;
+                            }
+                        }
+                        if (dbDev >= 0 && dbDev < numDevices) {
+                            targetDevice = dbDev;
+                        }
+                    }
+                    if (targetDevice != activeDevice && numDevices > 1) {
+                        DeviceMemoryManager.getInstance().switchDevice(
+                                targetDevice, "InferenceSession.syncVariablesOnResidentDevices", "resident-sync");
+                        activeDevice = targetDevice;
+                    }
+                    arr.syncToDevice();
+                }
+            }
+        } finally {
+            if (activeDevice != callerDevice && numDevices > 1) {
+                DeviceMemoryManager.getInstance().switchDevice(
+                        callerDevice, "InferenceSession.syncVariablesOnResidentDevices", "restore-caller");
+            }
+        }
+    }
+
     private Set<Long> freedArrays() {
         return freedArrayIds;
     }
@@ -623,9 +683,10 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 continue;
             }
 
-            INDArray arr = variable.getArr();
-            if (arr != null && !arr.wasClosed() && arr.data() != null) {
-                snapshot.put(arr.data(), Boolean.TRUE);
+            for (INDArray arr : sameDiff.peekAllArrsForVarName(variable.name())) {
+                if (arr != null && !arr.wasClosed() && arr.data() != null) {
+                    snapshot.put(arr.data(), Boolean.TRUE);
+                }
             }
         }
         // Include DataBuffers captured by the executor at compile time.
@@ -1587,14 +1648,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // (markDynamicShapePlanInputsMutable, applied above) so no slot derived from them
         // is frozen as a constant.
         if (!variablesSyncedToDevice) {
-            for (SDVariable var : sameDiff.variables()) {
-                if (var.getVariableType() == VariableType.VARIABLE) {
-                    INDArray arr = var.getArr();
-                    if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
-                        arr.syncToDevice();
-                    }
-                }
-            }
+            syncVariablesOnResidentDevices();
             variablesSyncedToDevice = true;
         }
 
@@ -1607,34 +1661,13 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // permanently into the CUDA graph — every subsequent replay reads 0.0 and
         // produces wrong outputs (e.g. sigmoid-cross-entropy score → 0.0).
         //
-        // The variablesSyncedToDevice flag (above) is set true on the FIRST call (the
-        // first SLOT_BY_SLOT pass, call 0) and suppresses re-sync on all later calls —
-        // including call N+1, which is the capture call. This is correct for performance
-        // (weights don't change during inference), but WRONG for the capture call, which
-        // must see live device values before the graph is baked.
-        //
-        // Condition: executor.isShapesFrozen() becomes true AFTER the last SLOT_BY_SLOT
-        // execution returns (the C++ plan auto-seals when shapes are stable). On the
-        // VERY NEXT call (the capture call), isShapesFrozen() is already true and
-        // getFrozenExecutionCount() is still 0 (no frozen execution has completed yet).
-        // That combination uniquely identifies the capture call.
-        //
-        // We sync unconditionally here (ignoring variablesSyncedToDevice) to guarantee
-        // all VARIABLE device buffers hold live values before cudaStreamBeginCapture.
-        // variablesSyncedBeforeCapture is set true afterwards so this block fires exactly
-        // once per plan lifetime (not on every replay step, which would reintroduce the
-        // 5-15ms per-step overhead we optimised away).
-        if (executor.isShapesFrozen() && !variablesSyncedBeforeCapture) {
-            log.debug("DSP_CAPTURE_SYNC: plan entered SHAPES_FROZEN — force-syncing all VARIABLE " +
-                    "arrays to device before CUDA graph capture bakes their addresses");
-            for (SDVariable var : sameDiff.variables()) {
-                if (var.getVariableType() == VariableType.VARIABLE) {
-                    INDArray arr = var.getArr();
-                    if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
-                        arr.syncToDevice();
-                    }
-                }
-            }
+        // Sync each variable on its OWN resident device (never via var.getArr() +
+        // caller-device syncToDevice, which would replicate or migrate GPU-1 weights
+        // and STATE_HOME KV caches back to GPU 0).
+        if (executor.isShapesFrozen() && (!variablesSyncedBeforeCapture || executor.getFrozenExecutionCount() == 0)) {
+            log.debug("DSP_CAPTURE_SYNC: plan entered SHAPES_FROZEN — syncing all resident VARIABLE " +
+                    "arrays on their owning devices before graph capture bakes their addresses");
+            syncVariablesOnResidentDevices();
             variablesSyncedBeforeCapture = true;
         }
 

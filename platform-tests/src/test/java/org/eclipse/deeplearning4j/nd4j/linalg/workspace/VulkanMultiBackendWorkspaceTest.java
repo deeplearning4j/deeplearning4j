@@ -66,7 +66,6 @@ public class VulkanMultiBackendWorkspaceTest extends BaseNd4jTestWithBackends {
     private static final int DEVICE_TO_HOST = 2;
     private static final long MIB = 1024 * 1024;
     private static final int BLOCK = 4096;
-    private static final String PEER_COPY_REFUSED = "Vulkan MultiBackendWorkspace cross-device copy is unsupported";
     // Transfers wait for Vulkan queues. Bodies that copy run on a timeout thread, close included,
     // so a hung queue or a lock-order regression fails the test instead of hanging the fork.
     private static final Duration NATIVE_CALL_TIMEOUT = Duration.ofSeconds(60);
@@ -576,27 +575,68 @@ public class VulkanMultiBackendWorkspaceTest extends BaseNd4jTestWithBackends {
     }
 
     /**
-     * Vulkan devices that cannot share memory have no direct copy path. A transfer between them is
-     * refused before the target exists, rather than failing after it allocated target memory.
+     * Distinct physical Vulkan devices without direct opaque-FD memory sharing still transfer
+     * workspace contents via host-staged transport (matching CUDA's non-peer multi-GPU contract).
+     * Verifies both coherence state and exact mirrored bytes read back exclusively from the target.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    public void testTransferBetweenUnsharedDevicesIsRefusedBeforeAnyChange(Nd4jBackend backend) {
+    public void testTransferBetweenUnsharedDevicesStagesThroughHost(Nd4jBackend backend) {
         NativeOps ops = vulkanOps();
         int[] pair = unsharedDevicePair(ops);
         byte[] a = filled(BLOCK, 0x11);
+        byte[] b = filled(BLOCK, 0x22);
         runWithinTimeout(() -> {
+            // 1. Fresh Vulkan-primary workspace with no CPU copy at all: direct transferTo between
+            //    unshared Vulkan GPUs succeeds via host-staged transport.
             try (NativeMultiBackendWorkspace ws = new NativeMultiBackendWorkspace(MIB, VULKAN, pair[0])) {
                 Pointer device = ws.allocateBytes(BLOCK);
                 writeDevice(ops, device, a);
 
-                assertNativeThrows(ops, PEER_COPY_REFUSED,
-                        () -> ws.transferTo(VULKAN, pair[0], VULKAN, pair[1]));
+                ws.transferTo(VULKAN, pair[0], VULKAN, pair[1]);
 
-                assertEquals(0, ws.getAllocatedSizeOnDevice(VULKAN, pair[1]), "The refused transfer must not create the target");
-                assertEquals(EXCLUSIVE, ws.getCoherenceState(VULKAN, pair[0]));
-                assertEquals(BLOCK, ws.getCurrentOffset());
+                assertEquals(BLOCK, ws.getCurrentOffsetOnDevice(VULKAN, pair[1]),
+                        "Host-staged transfer must mirror the source offset onto the target device");
+                assertEquals(SHARED, ws.getCoherenceState(VULKAN, pair[0]));
+                assertEquals(SHARED, ws.getCoherenceState(VULKAN, pair[1]));
                 assertArrayEquals(a, readDevice(ops, device, BLOCK), "The source must keep its data");
+            } finally {
+                clearLastErrorOnEveryDevice(ops);
+            }
+
+            // 2. Verify exact mirrored bytes read back exclusively from the non-peer target GPU,
+            //    both on initial transfer and after extending the source with a second allocation.
+            try (NativeMultiBackendWorkspace ws = new NativeMultiBackendWorkspace(MIB, CPU, 0)) {
+                Pointer host = ws.allocateBytes(BLOCK);
+                ws.scopeOut();
+
+                writeDevice(ops, ws.allocateBytesOnDevice(BLOCK, VULKAN, pair[0]), a);
+                assertEquals(INVALID, ws.getCoherenceState(CPU, 0));
+
+                ws.transferTo(VULKAN, pair[0], VULKAN, pair[1]);
+                assertEquals(SHARED, ws.getCoherenceState(VULKAN, pair[0]));
+                assertEquals(SHARED, ws.getCoherenceState(VULKAN, pair[1]));
+
+                // Invalidate source so CPU readback MUST come from the non-peer target device.
+                ws.invalidateDevice(VULKAN, pair[0]);
+                assertEquals(INVALID, ws.getCoherenceState(VULKAN, pair[0]));
+                writeHost(host, filled(BLOCK, 0x5A));
+                ws.ensureValidOn(CPU, 0);
+                assertArrayEquals(a, readHost(host, BLOCK),
+                        "Target Vulkan device must hold the exact bytes transferred from the non-peer source");
+
+                // Extend source (invalidating CPU and pair[1]), transfer again, and verify concat(a, b)
+                // exclusively from pair[1].
+                ws.ensureValidOn(VULKAN, pair[0]);
+                writeDevice(ops, ws.allocateBytesOnDevice(BLOCK, VULKAN, pair[0]), b);
+                ws.transferTo(VULKAN, pair[0], VULKAN, pair[1]);
+                assertEquals(SHARED, ws.getCoherenceState(VULKAN, pair[1]));
+
+                ws.invalidateDevice(VULKAN, pair[0]);
+                assertEquals(INVALID, ws.getCoherenceState(CPU, 0));
+                writeHost(host, filled(2 * BLOCK, 0x5A));
+                ws.ensureValidOn(CPU, 0);
+                assertArrayEquals(concat(a, b), readHost(host, 2 * BLOCK));
             } finally {
                 clearLastErrorOnEveryDevice(ops);
             }
@@ -604,13 +644,14 @@ public class VulkanMultiBackendWorkspaceTest extends BaseNd4jTestWithBackends {
     }
 
     /**
-     * Every valid copy holds the newest data, so a device that a Vulkan copy cannot reach is
-     * restored from a CPU copy of the same version. When the only valid copy cannot reach it, the
-     * restore is refused before anything changes, and routing the data through the CPU copy works.
+     * When one Vulkan GPU holds a newer version than the CPU copy, {@code ensureValidOn} on a
+     * second unshared Vulkan GPU restores directly from the newer Vulkan copy via host-staged
+     * transport without requiring an intermediate CPU restore, preserving byte offsets across
+     * subsequent allocations and CPU readback.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    public void testUnsharedDeviceIsRestoredOnlyFromACopyThatCanReachIt(Nd4jBackend backend) {
+    public void testUnsharedDeviceIsRestoredDirectlyFromNewerVulkanCopy(Nd4jBackend backend) {
         NativeOps ops = vulkanOps();
         int[] pair = unsharedDevicePair(ops);
         int first = pair[0];
@@ -624,22 +665,23 @@ public class VulkanMultiBackendWorkspaceTest extends BaseNd4jTestWithBackends {
                 writeHost(host, a);
                 ws.transferTo(CPU, 0, VULKAN, first);
 
-                // The CPU and the first device both hold the data; only the CPU copy reaches the second.
+                // Both CPU and first hold version v; second can be restored directly.
                 ws.ensureValidOn(VULKAN, second);
                 assertEquals(SHARED, ws.getCoherenceState(VULKAN, second));
 
+                // Advancing first invalidates CPU and second; ensureValidOn(second) restores
+                // directly from first via host-staged cross-GPU transfer.
                 writeDevice(ops, ws.allocateBytesOnDevice(BLOCK, VULKAN, first), b);
-                long secondBytes = ws.getAllocatedSizeOnDevice(VULKAN, second);
-                assertNativeThrows(ops, PEER_COPY_REFUSED, () -> ws.ensureValidOn(VULKAN, second));
+                assertEquals(INVALID, ws.getCoherenceState(CPU, 0));
                 assertEquals(INVALID, ws.getCoherenceState(VULKAN, second));
-                assertEquals(secondBytes, ws.getAllocatedSizeOnDevice(VULKAN, second), "The refused restore must not grow the target");
 
-                writeHost(host, filled(2 * BLOCK, 0x5A));
-                ws.ensureValidOn(CPU, 0);
                 ws.ensureValidOn(VULKAN, second);
+                assertEquals(SHARED, ws.getCoherenceState(VULKAN, first));
                 assertEquals(SHARED, ws.getCoherenceState(VULKAN, second));
+                assertEquals(INVALID, ws.getCoherenceState(CPU, 0),
+                        "Direct cross-GPU restore must not alter the invalidated CPU state");
 
-                // The second device's copy, read back through the CPU, holds a and b at their offsets.
+                // The second device's copy, extended and read back through CPU, holds a, b, and c.
                 writeDevice(ops, ws.allocateBytesOnDevice(BLOCK, VULKAN, second), c);
                 writeHost(host, filled(3 * BLOCK, 0x5A));
                 ws.ensureValidOn(CPU, 0);
@@ -652,8 +694,7 @@ public class VulkanMultiBackendWorkspaceTest extends BaseNd4jTestWithBackends {
     }
 
     /**
-     * {@code releaseOnDevice} frees a non-primary Vulkan device's allocation entirely, independent of
-     * {@code transferTo} (which two Vulkan GPUs refuse, see {@link #PEER_COPY_REFUSED}): a direct
+     * {@code releaseOnDevice} frees a non-primary Vulkan device's allocation entirely: a direct
      * {@code allocateBytesOnDevice} on the second device is enough to exercise it.
      *
      * <p>Before this task, {@code nativeMbwReleaseOnDevice} was not bound for any backend, so

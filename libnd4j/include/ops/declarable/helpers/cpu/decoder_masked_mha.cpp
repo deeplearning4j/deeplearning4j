@@ -29,13 +29,61 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/decoder_masked_mha.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 #if NOT_EXCLUDED(OP_decoder_masked_mha)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void dmhaRunSpinOrParallel_(LongType numItems, LongType workOps, Fn&& fn) {
+    if (numItems <= 1 || workOps <= 4096) {
+        if (numItems > 0) fn(0, numItems);
+        return;
+    }
+    const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType numItems;
+        int numTasks;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->numItems / c->numTasks;
+        const LongType rem = c->numItems % c->numTasks;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (workOps <= 262144) {
+        const int numTasks = static_cast<int>(std::min<LongType>({numItems, physMax, 8}));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, numItems, numTasks};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    } else {
+        const int numTasks = static_cast<int>(std::min<LongType>(numItems, physMax));
+        if (numTasks > 1) {
+            SpinCtx ctx{&fn, numItems, numTasks};
+            if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_tad(work, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+}
+}  // namespace
 
 template <typename T>
 static void decoderMaskedMhaCpu_(
@@ -80,14 +128,13 @@ static void decoderMaskedMhaCpu_(
     // Copy existing cache to output cache
     const LongType kvCacheMaxSeq = keyCache->sizeAt(2);
     const LongType kvCacheSize = batch * numKvHeads * kvCacheMaxSeq * headDim;
-    auto copyCache = PRAGMA_THREADS_FOR {
+    dmhaRunSpinOrParallel_(kvCacheSize, kvCacheSize, [&](LongType start, LongType stop) {
         PRAGMA_OMP_SIMD
-        for (auto i = start; i < stop; ++i) {
+        for (LongType i = start; i < stop; ++i) {
             updatedKBuf[i] = keyCacheBuf[i];
             updatedVBuf[i] = valueCacheBuf[i];
         }
-    };
-    samediff::Threads::parallel_for(copyCache, 0, kvCacheSize);
+    });
 
     // Compute attention scale in the accumulator; a configured scale (a float) is widened, never narrowed.
     const AccT attScale = config.attScale != 0.0f
@@ -96,15 +143,15 @@ static void decoderMaskedMhaCpu_(
 
     const LongType totalQkvDim = 3 * hiddenDim;
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto b = start; b < stop; ++b) {
+    auto runBatchRange = [&](LongType bStart, LongType bStop, bool allowInnerParallel) {
+        for (LongType b = bStart; b < bStop; ++b) {
             // Temporary storage for QKV projection result: [3 * hiddenDim]
             std::vector<AccT> qkv(totalQkvDim, static_cast<AccT>(0));
 
             // Step 1: QKV projection: hidden [1, H] @ qkvWeight [H, 3H] -> qkv [3H]
             const T* hRow = hiddenBuf + b * hiddenDim;
-            auto projectQkv = PRAGMA_THREADS_FOR {
-                for (auto j = start; j < stop; ++j) {
+            auto projectQkvRange = [&](LongType start, LongType stop) {
+                for (LongType j = start; j < stop; ++j) {
                     AccT sum = static_cast<AccT>(0);
                     for (LongType k = 0; k < hiddenDim; ++k) {
                         sum += static_cast<AccT>(hRow[k]) * static_cast<AccT>(qkvW[k * totalQkvDim + j]);
@@ -112,7 +159,11 @@ static void decoderMaskedMhaCpu_(
                     qkv[j] = sum;
                 }
             };
-            samediff::Threads::parallel_tad(projectQkv, 0, totalQkvDim);
+            if (allowInnerParallel) {
+                dmhaRunSpinOrParallel_(totalQkvDim, totalQkvDim * hiddenDim, projectQkvRange);
+            } else {
+                projectQkvRange(0, totalQkvDim);
+            }
 
             // Step 2: Split into Q, K, V
             // Q: [numHeads, headDim], K: [numKvHeads, headDim], V: [numKvHeads, headDim]
@@ -190,10 +241,10 @@ static void decoderMaskedMhaCpu_(
             // attnOut: [numHeads, headDim]
             std::vector<AccT> attnOut(numHeads * headDim, static_cast<AccT>(0));
 
-            auto attend = PRAGMA_THREADS_FOR {
-            for (auto qh = start; qh < stop; ++qh) {
+            auto attendRange = [&](LongType start, LongType stop) {
+            for (LongType qh = start; qh < stop; ++qh) {
                 // GQA mapping: which KV head does this query head use
-                int kvh = qh * numKvHeads / numHeads;
+                int kvh = static_cast<int>(qh) * numKvHeads / numHeads;
 
                 const AccT* qHead = qPtr + qh * headDim;
 
@@ -244,14 +295,20 @@ static void decoderMaskedMhaCpu_(
                 }
             }
             };
-            samediff::Threads::parallel_tad(attend, 0, numHeads);
+            if (allowInnerParallel) {
+                dmhaRunSpinOrParallel_(static_cast<LongType>(numHeads),
+                                       static_cast<LongType>(numHeads) * seqLen * static_cast<LongType>(headDim),
+                                       attendRange);
+            } else {
+                attendRange(0, static_cast<LongType>(numHeads));
+            }
 
             // Step 6: Concatenate heads and output projection
             // attnOut is [numHeads * headDim] = [hiddenDim]
             // output = attnOut @ oWeight [H, H]
             T* outRow = outputBuf + b * hiddenDim;
-            auto projectOut = PRAGMA_THREADS_FOR {
-                for (auto j = start; j < stop; ++j) {
+            auto projectOutRange = [&](LongType start, LongType stop) {
+                for (LongType j = start; j < stop; ++j) {
                     AccT sum = static_cast<AccT>(0);
                     for (LongType k = 0; k < hiddenDim; ++k) {
                         sum += attnOut[k] * static_cast<AccT>(oW[k * hiddenDim + j]);
@@ -259,11 +316,22 @@ static void decoderMaskedMhaCpu_(
                     outRow[j] = static_cast<T>(sum);
                 }
             };
-            samediff::Threads::parallel_tad(projectOut, 0, hiddenDim);
+            if (allowInnerParallel) {
+                dmhaRunSpinOrParallel_(hiddenDim, hiddenDim * hiddenDim, projectOutRange);
+            } else {
+                projectOutRange(0, hiddenDim);
+            }
         }
     };
 
-    samediff::Threads::parallel_tad(func, 0, batch);
+    if (batch <= 1) {
+        if (batch == 1) runBatchRange(0, 1, true);
+    } else {
+        const LongType batchWorkOps = batch * (4 * hiddenDim * hiddenDim + static_cast<LongType>(numHeads) * seqLen * headDim);
+        dmhaRunSpinOrParallel_(batch, batchWorkOps, [&](LongType start, LongType stop) {
+            runBatchRange(start, stop, false);
+        });
+    }
 }
 
 void decoderMaskedMha(

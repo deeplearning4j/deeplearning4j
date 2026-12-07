@@ -34,6 +34,9 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.framework.device.DevicePinPolicy;
+import org.nd4j.linalg.framework.device.DevicePinning;
 import org.nd4j.linalg.api.ops.BaseBroadcastBoolOp;
 import org.nd4j.linalg.api.ops.BaseBroadcastOp;
 import org.nd4j.linalg.api.ops.BaseIndexAccumulation;
@@ -1456,12 +1459,12 @@ public class DynamicShapePlanCompiler {
                     if (srcIdx < 0) {
                         int extIdx = -(srcIdx + 1);
                         extName = extIdx < externalInputKeys.size() ? externalInputKeys.get(extIdx) : "OUT_OF_RANGE";
-                        // Try to get the actual array shape
-                        INDArray arr = sd.getArrForVarName(extName);
+                        // Try to get the actual array shape without triggering cross-device replication
+                        INDArray arr = sd.peekArrForVarName(extName);
                         if (arr == null) {
                             // Try with :0 suffix stripped
                             String base = extName.contains(":") ? extName.substring(0, extName.lastIndexOf(':')) : extName;
-                            arr = sd.getArrForVarName(base);
+                            arr = sd.peekArrForVarName(base);
                         }
                         shapeStr = arr != null ? Arrays.toString(arr.shape()) + " len=" + arr.length() : "NULL";
                     }
@@ -1940,10 +1943,10 @@ public class DynamicShapePlanCompiler {
             byte srcType = externalInputSourceTypes.get(i);
             if (srcType == DynamicShapeSlot.SOURCE_CONSTANT || srcType == DynamicShapeSlot.SOURCE_VARIABLE) {
                 String extName = externalInputKeys.get(i);
-                INDArray arr = sd.getArrForVarName(extName);
+                INDArray arr = sd.peekArrForVarName(extName);
                 if (arr == null) {
                     String base = extName.contains(":") ? extName.substring(0, extName.lastIndexOf(':')) : extName;
-                    arr = sd.getArrForVarName(base);
+                    arr = sd.peekArrForVarName(base);
                 }
                 if (arr == null || arr.isEmpty() || arr.length() == 0) {
                     String typeStr = srcType == DynamicShapeSlot.SOURCE_CONSTANT ? "CONSTANT" : "VARIABLE";
@@ -1988,17 +1991,36 @@ public class DynamicShapePlanCompiler {
             // prefixed at splice time -- so look it up by the bare name. stripInvokePrefix is a
             // no-op for any name that was never invoke-renamed (e.g. a plain top-level name
             // owned directly by `sd`), so this is safe unconditionally.
-            INDArray arr = extNameOwner.getArrForVarName(stripInvokePrefix(extName));
-            if (arr == null) {
+            // Peek resident array without triggering DeviceLocalNDArray replication onto the
+            // calling thread's device so externalInputDevicesArr records the weight's true GPU.
+            String bareExtName = stripInvokePrefix(extName);
+            INDArray arr = extNameOwner.peekArrForVarName(bareExtName);
+            DevicePinning pin = extNameOwner.getVariablePinning(bareExtName);
+            if (arr == null || pin == null) {
                 String base = extName.contains(":")
                         ? extName.substring(0, extName.lastIndexOf(':')) : extName;
                 SameDiff baseOwner = externalInputOwners.containsKey(base) ? externalInputOwners.get(base) : sd;
-                arr = baseOwner.getArrForVarName(stripInvokePrefix(base));
+                String bareBase = stripInvokePrefix(base);
+                if (arr == null) {
+                    arr = baseOwner.peekArrForVarName(bareBase);
+                }
+                if (pin == null) {
+                    pin = baseOwner.getVariablePinning(bareBase);
+                }
             }
             if (arr != null && !arr.isEmpty()) {
                 externalInputBytesArr[i] = (long) arr.dataType().width() * arr.length();
-                Integer arrDevice = Nd4j.getAffinityManager().getDeviceForArray(arr);
-                externalInputDevicesArr[i] = arrDevice != null ? arrDevice : -1;
+                if (arr.data() != null && arr.data().isHybrid()
+                        && arr.data().asHybrid().getOwnerDevice() != null
+                        && arr.data().asHybrid().getOwnerDevice().getDeviceType() == DeviceType.CPU) {
+                    externalInputDevicesArr[i] = DynamicShapePlan.CPU_SPILLOVER_DEVICE_ID;
+                } else {
+                    Integer arrDevice = Nd4j.getAffinityManager().getDeviceForArray(arr);
+                    externalInputDevicesArr[i] = arrDevice != null ? arrDevice : -1;
+                }
+            }
+            if (pin != null && pin.getPolicy() == DevicePinPolicy.EXPLICIT && pin.getExplicitDeviceId() >= 0) {
+                externalInputDevicesArr[i] = pin.getExplicitDeviceId();
             }
         }
 

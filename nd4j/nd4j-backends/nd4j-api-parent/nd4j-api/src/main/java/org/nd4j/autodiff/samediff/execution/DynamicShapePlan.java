@@ -28,8 +28,12 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
 import org.nd4j.linalg.api.device.MultiGpuTracer;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
 import org.nd4j.linalg.factory.Nd4j;
@@ -68,6 +72,12 @@ import java.util.*;
 @Slf4j
 @Getter
 public class DynamicShapePlan implements Closeable {
+
+    /**
+     * Sentinel {@code targetDeviceId} indicating that a slot is spilled onto the secondary CPU
+     * backend (distinct from {@code -1} = default GPU and {@code >= 0} = GPU device index).
+     */
+    public static final int CPU_SPILLOVER_DEVICE_ID = -2;
 
     /** Pre-compiled per-op descriptors in execution order. */
     private final DynamicShapeSlot[] slots;
@@ -333,9 +343,15 @@ public class DynamicShapePlan implements Closeable {
         } catch (Exception e) {
             return; // CPU backend or no devices
         }
-        if (numDevices <= 1 || slots == null || slots.length == 0) return;
+        if (slots == null || slots.length == 0 || numDevices <= 0) return;
+        DeviceRoutingConfiguration routingConfig = DeviceRoutingConfiguration.current();
+        boolean cpuSpilloverAvailable = DeviceAwareOpExecutioner.isCpuExecutionAvailable()
+                && routingConfig != null && routingConfig.isAutoFallbackEnabled();
+        if (numDevices <= 1 && !cpuSpilloverAvailable) return;
 
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        DeviceMemoryManager memoryManager = DeviceMemoryManager.getInstance();
+        boolean simulationActive = memoryManager.isMemorySimulationEnabled();
 
         // Include every available device. Non-P2P boundaries are handled by the native
         // segment input/output migration path, so peer topology must not remove a GPU
@@ -350,6 +366,7 @@ public class DynamicShapePlan implements Closeable {
         AffinityManager affinity = Nd4j.getAffinityManager();
         int callerDevice = affinity.getDeviceForCurrentThread();
         Map<Integer, Long> freeMemory = new LinkedHashMap<>();
+        long totalGpuBudget = 0L;
         for (int d = 0; d < numDevices; d++) {
             if (callerDevice >= 0 && d != callerDevice
                     && (!affinity.canTransferBetweenDevices(callerDevice, d)
@@ -378,8 +395,15 @@ public class DynamicShapePlan implements Closeable {
                     ? Math.max(0L, deviceLimit - deviceAllocated)
                     : Long.MAX_VALUE;
             long available = Math.min(physicalAvailable, limitAvailable);
+
+            DeviceDescriptor regDev = memoryManager.getRegisteredDevice(d);
+            if (regDev != null && (simulationActive || memoryManager.getMemoryCap(regDev) > 0L)) {
+                available = Math.min(available, memoryManager.getAvailableMemory(regDev));
+            }
+
             if (available > 0) {
                 freeMemory.put(d, available);
+                totalGpuBudget += available;
             }
             log.debug("  Device {}: {}MB cudaFree + {}MB poolReusable = {}MB physical, "
                             + "{}MB placement budget / {}MB total (limit: {}, allocated: {}MB, P2P: {})",
@@ -389,10 +413,104 @@ public class DynamicShapePlan implements Closeable {
                     deviceAllocated / (1024 * 1024),
                     d == 0 ? "self" : p2p ? "yes" : "no (host-staged transfers)");
         }
+
+        // Include CPU as a 3rd/secondary spillover device ONLY when aggregate GPU budgets cannot
+        // hold the plan's estimated footprint or when weights are already CPU-resident. When all
+        // GPUs comfortably fit the plan, keep 100% of slots on GPU without changing GPU placement.
+        if (cpuSpilloverAvailable) {
+            long estimatedPlanFootprint = estimatePlanFootprintBytes();
+            boolean cpuResidentWeights = hasCpuResidentExternalInputs();
+            if (freeMemory.isEmpty() || cpuResidentWeights
+                    || (estimatedPlanFootprint > 0L && totalGpuBudget < estimatedPlanFootprint)) {
+                long cpuAvailable = memoryManager.getAvailableMemory(DeviceDescriptor.cpu());
+                if (cpuAvailable > 0L) {
+                    freeMemory.put(CPU_SPILLOVER_DEVICE_ID, cpuAvailable);
+                    log.info("DSP placement: enabling CPU spillover (gpuBudget={}MB, planFootprint={}MB, "
+                                    + "cpuResidentWeights={}, cpuAvailable={}MB)",
+                            totalGpuBudget / (1024 * 1024), estimatedPlanFootprint / (1024 * 1024),
+                            cpuResidentWeights, cpuAvailable / (1024 * 1024));
+                }
+            }
+        }
+
         if (freeMemory.isEmpty()) return;
+        if (freeMemory.size() == 1 && !freeMemory.containsKey(CPU_SPILLOVER_DEVICE_ID) && numDevices <= 1) {
+            return;
+        }
         MultiGpuTracer.traceParallelExec("device-discovery",
                 "found " + numDevices + " devices, " + freeMemory.size() + " usable");
         assignDevices(freeMemory, forceShard);
+    }
+
+    /**
+     * Returns true if any slot in this plan is assigned to {@link #CPU_SPILLOVER_DEVICE_ID}.
+     */
+    public boolean hasCpuSpilloverSlots() {
+        if (slots == null) return false;
+        for (DynamicShapeSlot slot : slots) {
+            if (slot != null && slot.getTargetDeviceId() == CPU_SPILLOVER_DEVICE_ID) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true if every slot in this plan is assigned to {@link #CPU_SPILLOVER_DEVICE_ID}.
+     */
+    public boolean isAllCpuSpillover() {
+        if (slots == null || slots.length == 0) return false;
+        for (DynamicShapeSlot slot : slots) {
+            if (slot == null || slot.getTargetDeviceId() != CPU_SPILLOVER_DEVICE_ID) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns the count of slots assigned to {@link #CPU_SPILLOVER_DEVICE_ID}.
+     */
+    public int getCpuSpilloverSlotCount() {
+        if (slots == null) return 0;
+        int count = 0;
+        for (DynamicShapeSlot slot : slots) {
+            if (slot != null && slot.getTargetDeviceId() == CPU_SPILLOVER_DEVICE_ID) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean hasCpuResidentExternalInputs() {
+        if (externalInputDevices == null) return false;
+        for (int dev : externalInputDevices) {
+            if (dev == CPU_SPILLOVER_DEVICE_ID) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private long estimatePlanFootprintBytes() {
+        long total = 0L;
+        if (externalInputBytes != null) {
+            for (int i = 0; i < externalInputBytes.length; i++) {
+                if (externalInputBytes[i] > 0L
+                        && (externalInputDevices == null || i >= externalInputDevices.length
+                                || externalInputDevices[i] != CPU_SPILLOVER_DEVICE_ID)) {
+                    total += externalInputBytes[i];
+                }
+            }
+        }
+        if (slots != null) {
+            for (DynamicShapeSlot slot : slots) {
+                if (slot != null) {
+                    total += estimateSlotOutputBytes(slot);
+                }
+            }
+        }
+        return total;
     }
 
     /**
@@ -453,6 +571,12 @@ public class DynamicShapePlan implements Closeable {
     public void assignDevices(Map<Integer, Long> deviceMemoryBudgets, boolean forceShard) {
         if (deviceMemoryBudgets == null || deviceMemoryBudgets.isEmpty()
                 || slots == null || slots.length == 0) return;
+
+        Long cpuBudget = deviceMemoryBudgets.get(CPU_SPILLOVER_DEVICE_ID);
+        if (cpuBudget != null && cpuBudget > 0L) {
+            assignDevicesWithCpuSpillover(deviceMemoryBudgets, forceShard);
+            return;
+        }
 
         // RESIDENT-DEVICE GUARD: the device that holds THIS plan's model (its constant and
         // variable inputs) is the weight-residency anchor. Its REMAINING budget is small by
@@ -527,7 +651,13 @@ public class DynamicShapePlan implements Closeable {
         try {
             NativeOps totalOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             for (Map.Entry<Integer, Long> entry : sorted) {
-                totalsById.put(entry.getKey(), totalOps.getDeviceTotalMemory(entry.getKey()));
+                int devId = entry.getKey();
+                long physicalTotal = totalOps.getDeviceTotalMemory(devId);
+                long deviceLimit = Nd4j.getEnvironment().getDeviceLimit(devId);
+                long effectiveTotal = (deviceLimit > 0 && physicalTotal > 0)
+                        ? Math.min(physicalTotal, deviceLimit)
+                        : (deviceLimit > 0 ? deviceLimit : physicalTotal);
+                totalsById.put(devId, effectiveTotal);
             }
         } catch (Exception totalQueryFailure) {
             log.warn("Device placement: total-memory query failed ({}); retaining budget order",
@@ -834,6 +964,159 @@ public class DynamicShapePlan implements Closeable {
 
         log.debug("Device placement: {} slots across {} devices — {}",
                 slots.length, numDistinctDevices, getDeviceAssignmentSummary());
+    }
+
+    /**
+     * Capacity-bounded placement when {@link #CPU_SPILLOVER_DEVICE_ID} is present as a
+     * 3rd/secondary spillover target.
+     *
+     * <p>Unlike GPU-only proportional sharding, CPU host RAM (typically 64-256 GB) must NEVER
+     * drown out GPU devices via a naive budget ratio. Instead:
+     * <ol>
+     *   <li>Any slot whose weight is already CPU-resident is pinned to CPU for data locality.</li>
+     *   <li>GPU devices (ordered resident-first, then largest capability) fill consecutive slots
+     *       up to each GPU's real remaining byte budget.</li>
+     *   <li>Once all GPU budgets are exhausted, overflow tail slots spill onto
+     *       {@link #CPU_SPILLOVER_DEVICE_ID}.</li>
+     *   <li>Loop regions remain cohesive (never split across GPU and CPU inside a loop).</li>
+     * </ol></p>
+     */
+    private void assignDevicesWithCpuSpillover(Map<Integer, Long> deviceMemoryBudgets, boolean forceShard) {
+        int residentDevice = weightResidentDevice();
+
+        // Separate GPUs (>= 0) from CPU spillover (-2)
+        List<Map.Entry<Integer, Long>> gpuEntries = new ArrayList<>();
+        for (Map.Entry<Integer, Long> entry : deviceMemoryBudgets.entrySet()) {
+            Integer devId = entry.getKey();
+            Long mem = entry.getValue();
+            if (devId != null && devId >= 0 && mem != null && mem > 0L) {
+                gpuEntries.add(entry);
+            }
+        }
+
+        // Order GPUs deterministically: resident anchor first, then largest total memory, then id
+        Map<Integer, Long> totalsById = new HashMap<>();
+        try {
+            NativeOps totalOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            for (Map.Entry<Integer, Long> entry : gpuEntries) {
+                int devId = entry.getKey();
+                long physicalTotal = totalOps.getDeviceTotalMemory(devId);
+                long deviceLimit = Nd4j.getEnvironment().getDeviceLimit(devId);
+                long effectiveTotal = (deviceLimit > 0 && physicalTotal > 0)
+                        ? Math.min(physicalTotal, deviceLimit)
+                        : (deviceLimit > 0 ? deviceLimit : physicalTotal);
+                totalsById.put(devId, effectiveTotal);
+            }
+        } catch (Exception e) {
+            for (Map.Entry<Integer, Long> entry : gpuEntries) {
+                totalsById.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+        }
+        final int residentFinal = residentDevice;
+        gpuEntries.sort((a, b) -> {
+            if (a.getKey() == residentFinal) return -1;
+            if (b.getKey() == residentFinal) return 1;
+            long totalA = totalsById.getOrDefault(a.getKey(), 0L);
+            long totalB = totalsById.getOrDefault(b.getKey(), 0L);
+            if (totalA != totalB) return Long.compare(totalB, totalA);
+            return Integer.compare(a.getKey(), b.getKey());
+        });
+
+        // Compute per-slot cost: slot's own output bytes + first-use external weight bytes
+        long[] slotCost = new long[slots.length];
+        boolean[] pinnedToCpu = new boolean[slots.length];
+        long[] extBytes = getExternalInputBytes();
+        int[] extDevs = getExternalInputDevices();
+        boolean[] extCounted = extBytes != null ? new boolean[extBytes.length] : null;
+        long knownCostSum = 0L;
+        int knownCostCount = 0;
+
+        for (int s = 0; s < slots.length; s++) {
+            DynamicShapeSlot slot = slots[s];
+            long cost = estimateSlotOutputBytes(slot);
+            int[] srcIdx = slot.getInputSourceIndices();
+            byte[] srcTypes = slot.getInputSourceTypes();
+            if (srcIdx != null && srcTypes != null) {
+                for (int i = 0; i < srcIdx.length && i < srcTypes.length; i++) {
+                    byte type = srcTypes[i];
+                    if ((type == DynamicShapeSlot.SOURCE_CONSTANT || type == DynamicShapeSlot.SOURCE_VARIABLE)
+                            && srcIdx[i] < 0) {
+                        int extIdx = -(srcIdx[i] + 1);
+                        if (extDevs != null && extIdx >= 0 && extIdx < extDevs.length
+                                && extDevs[extIdx] == CPU_SPILLOVER_DEVICE_ID) {
+                            pinnedToCpu[s] = true;
+                        }
+                        if (extBytes != null && extIdx >= 0 && extIdx < extBytes.length
+                                && extBytes[extIdx] > 0L && !extCounted[extIdx]) {
+                            extCounted[extIdx] = true;
+                            if (!pinnedToCpu[s]) {
+                                cost += extBytes[extIdx];
+                            }
+                        }
+                    }
+                }
+            }
+            slotCost[s] = cost;
+            if (cost > 0L) {
+                knownCostSum += cost;
+                knownCostCount++;
+            }
+        }
+        long defaultSlotCost = knownCostCount > 0 ? Math.max(1L, knownCostSum / knownCostCount) : 1L;
+
+        // Track remaining budget per GPU and fill GPUs in order until budgets are exhausted
+        long[] gpuRemaining = new long[gpuEntries.size()];
+        for (int i = 0; i < gpuEntries.size(); i++) {
+            gpuRemaining[i] = gpuEntries.get(i).getValue();
+        }
+
+        int gpuCursor = 0;
+        for (int s = 0; s < slots.length; s++) {
+            if (pinnedToCpu[s]) {
+                slots[s].setTargetDeviceId(CPU_SPILLOVER_DEVICE_ID);
+                continue;
+            }
+            long cost = slotCost[s] > 0L ? slotCost[s] : defaultSlotCost;
+
+            // Advance past GPUs that cannot fit this slot
+            while (gpuCursor < gpuEntries.size() && gpuRemaining[gpuCursor] < cost) {
+                gpuCursor++;
+            }
+
+            if (gpuCursor < gpuEntries.size()) {
+                int gpuId = gpuEntries.get(gpuCursor).getKey();
+                slots[s].setTargetDeviceId(gpuId);
+                gpuRemaining[gpuCursor] -= cost;
+            } else {
+                // All GPUs exhausted: spill remaining tail slots to CPU
+                slots[s].setTargetDeviceId(CPU_SPILLOVER_DEVICE_ID);
+            }
+        }
+
+        // Keep loop regions cohesive: if any slot in a loop body spilled to CPU,
+        // place the entire loop region on CPU to avoid per-iteration GPU<->CPU bouncing.
+        if (loopRegions != null) {
+            for (LoopRegion lr : loopRegions) {
+                int start = Math.max(0, Math.min(lr.mergeSlot, lr.bodyStartSlot));
+                int end = Math.min(slots.length - 1, Math.max(lr.exitSlot, lr.bodyEndSlot));
+                boolean anyCpu = false;
+                for (int s = start; s <= end; s++) {
+                    if (slots[s].getTargetDeviceId() == CPU_SPILLOVER_DEVICE_ID) {
+                        anyCpu = true;
+                        break;
+                    }
+                }
+                if (anyCpu) {
+                    for (int s = start; s <= end; s++) {
+                        slots[s].setTargetDeviceId(CPU_SPILLOVER_DEVICE_ID);
+                    }
+                }
+            }
+        }
+
+        computeNumDistinctDevices();
+        log.info("assignDevicesWithCpuSpillover: {} slots (cpuSpillover={}) -> {}",
+                slots.length, getCpuSpilloverSlotCount(), getDeviceAssignmentSummary());
     }
 
     private static boolean lastDeviceTrace(int i, List<Map.Entry<Integer, Long>> sorted) {

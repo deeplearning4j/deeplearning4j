@@ -26,77 +26,140 @@
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/helpers/ismax.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
+#include <algorithm>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
+
+namespace {
+inline bool ismaxIsDenseC_(const LongType* shapeInfo) {
+  if (shape::order(shapeInfo) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) return false;
+  const int rank = shape::rank(shapeInfo);
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+inline void ismaxRunSpinOrParallel_(LongType numTads, Fn&& fn) {
+  if (numTads <= 0) return;
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  if (numTads < 4096 || physMax <= 1) {
+    fn(0, numTads);
+    return;
+  }
+  struct SpinCtx {
+    Fn* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = [](int tid, void* raw) {
+    auto* c = static_cast<SpinCtx*>(raw);
+    const LongType s = (c->total * tid) / c->workers;
+    const LongType e = (c->total * (tid + 1)) / c->workers;
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (numTads < 65536) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {numTads, static_cast<LongType>(cap), std::max<LongType>(2, numTads / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, numTads, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {numTads, static_cast<LongType>(cap), std::max<LongType>(2, numTads / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, numTads, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, numTads, 1, std::min<LongType>(numTads, physMax));
+}
+}  // namespace
 
 template <typename T>
 static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
                    const std::vector<LongType>& dimensions) {
-    // Every read of the input happens before the first write to the output. ismax is in-place capable
-    // (CUSTOM_OP_IMPL(ismax, 1, 1, true, ...)), so output may be the input itself, and zero-filling first
-    // would leave the index reduction a zeroed input (position 0 everywhere). helpers/cuda/ismax.cu uses the
-    // same order. The index array is the input's reduction (INT64), so it never depends on the output.
     if (dimensions.size() == 0 || (dimensions.size() == 1 && dimensions[0] == sd::DataTypeUtils::max<int>())) {
-        // Scalar case - find the single maximum in the entire array
-        auto indexMax = input->applyIndexReduce(indexreduce::IndexMax, &dimensions);
+        std::vector<LongType> emptyDims;
+        auto indexMax = input->applyIndexReduce(indexreduce::IndexMax, &emptyDims);
         auto targetIdx = indexMax->e<LongType>(0);
         delete indexMax;
 
         output->nullify();
-        // Set the maximum position to 1
         output->p(targetIdx, static_cast<T>(1));
     } else {
-        // Dimensional case - find maximum along specified dimensions.
-        // One axis list serves the index reduction AND the output TADs. The index reduction normalizes its axes
-        // (shape::checkDimensions: negative -> +rank, sorted, deduplicated), while tadForDimensions reads a raw {-1}
-        // as its all-dimensions sentinel: a raw copy made dims {-1} one whole-array TAD set against one index per
-        // last-axis row, so only TAD 0 received its one-hot. Normalizing once here also stops the index reduction
-        // from rewriting the caller's (const) dimension vector in place.
         std::vector<LongType> axes(dimensions);
         shape::checkDimensions(input->rankOf(), &axes);
 
-        // Get the indices of maximum values along the specified dimensions
         auto indexMaxArr = input->applyIndexReduce(indexreduce::IndexMax, &axes);
-        // Only now, with the input fully consumed, may the output (possibly the input itself) be written.
         output->nullify();
 
-        // Get TAD information for the output
         auto packZ = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), axes.data(), axes.size());
         auto zTadShapeInfo = packZ->primaryShapeInfo();
         auto zTadOffsets = packZ->primaryOffsets();
 
-        auto numTads = packZ->numberOfTads();
-        auto tadLen = shape::length(zTadShapeInfo);
+        const LongType numTads = packZ->numberOfTads();
+        const LongType tadLen = shape::length(zTadShapeInfo);
+        const int tadRank = shape::rank(zTadShapeInfo);
+        const LongType* tadShape = shape::shapeOf(zTadShapeInfo);
+        const LongType* tadStride = shape::stride(zTadShapeInfo);
+        const bool denseIdx = indexMaxArr->dataType() == DataType::INT64 && ismaxIsDenseC_(indexMaxArr->shapeInfo());
+        const LongType* idxPtr = denseIdx ? indexMaxArr->bufferAsT<LongType>() : nullptr;
+        const bool denseTad = ismaxIsDenseC_(zTadShapeInfo);
+        const bool rank1Tad = (tadRank == 1);
+        const LongType rank1Stride = rank1Tad ? tadStride[0] : 1;
 
-        auto zBuffer = output->bufferAsT<T>();
+        T* zBuffer = output->bufferAsT<T>();
+        const T oneVal = static_cast<T>(1);
 
-        // For each TAD, set the maximum index position to 1
-        auto func = PRAGMA_THREADS_FOR {
-            for (auto t = start; t < stop; t++) {
-                auto zTadOffset = zTadOffsets[t];
-                auto maxIdx = indexMaxArr->e<LongType>(t);
-
-                // Calculate the actual offset within this TAD
-                if (maxIdx >= 0 && maxIdx < tadLen) {
-                    sd::LongType coords[SD_MAX_RANK];
-                    sd::LongType zOffset;
-
-                    const int tadRank = shape::rank(zTadShapeInfo);
-                    const sd::LongType* tadShape = shape::shapeOf(zTadShapeInfo);
-                    const sd::LongType* tadStride = shape::stride(zTadShapeInfo);
-
-                    INDEX2COORDS(maxIdx, tadRank, tadShape, coords);
-                    COORDS2INDEX(tadRank, tadStride, coords, zOffset);
-
-                    zBuffer[zTadOffset + zOffset] = static_cast<T>(1);
+        if (denseIdx && denseTad) {
+            ismaxRunSpinOrParallel_(numTads, [=](LongType start, LongType stop) {
+                for (LongType t = start; t < stop; ++t) {
+                    const LongType maxIdx = idxPtr[t];
+                    if (maxIdx >= 0 && maxIdx < tadLen) zBuffer[zTadOffsets[t] + maxIdx] = oneVal;
                 }
-            }
-        };
-
-        samediff::Threads::parallel_for(func, 0, numTads);
+            });
+        } else if (denseIdx && rank1Tad) {
+            ismaxRunSpinOrParallel_(numTads, [=](LongType start, LongType stop) {
+                for (LongType t = start; t < stop; ++t) {
+                    const LongType maxIdx = idxPtr[t];
+                    if (maxIdx >= 0 && maxIdx < tadLen) zBuffer[zTadOffsets[t] + maxIdx * rank1Stride] = oneVal;
+                }
+            });
+        } else {
+            ismaxRunSpinOrParallel_(numTads, [=](LongType start, LongType stop) {
+                sd::LongType coords[SD_MAX_RANK];
+                for (LongType t = start; t < stop; ++t) {
+                    const LongType maxIdx = denseIdx ? idxPtr[t] : indexMaxArr->e<LongType>(t);
+                    if (maxIdx >= 0 && maxIdx < tadLen) {
+                        sd::LongType zOffset;
+                        INDEX2COORDS(maxIdx, tadRank, tadShape, coords);
+                        COORDS2INDEX(tadRank, tadStride, coords, zOffset);
+                        zBuffer[zTadOffsets[t] + zOffset] = oneVal;
+                    }
+                }
+            });
+        }
 
         delete indexMaxArr;
     }

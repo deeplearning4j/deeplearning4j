@@ -87,6 +87,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -96,6 +97,68 @@ namespace graph {
 using namespace ir_builder_internal;
 
 namespace {
+
+// Pool of reusable single-threaded mlir::MLIRContext instances for Triton stage emission.
+// Creating a fresh MLIRContext and loading 7-10 dialects (Triton, GPU, LLVM, Vector, Func,
+// Arith, Math, SCF, CF, UB) costs ~2-2.5 ms per range; a 30-layer decoder emits 89+ ranges
+// during warmup (~200 ms of pure context churn). Each pooled context is capped at 256 reuses
+// to bound MLIRContext arena growth and lives on the immortal heap so __cxa_finalize never
+// tears down contexts after LLVM static registries.
+struct PooledTritonMlirContext_ {
+  mlir::MLIRContext* ctx;
+  int reuses;
+};
+
+struct TritonMlirContextPool_ {
+  std::mutex mtx;
+  std::vector<PooledTritonMlirContext_> idle;
+  std::unordered_map<mlir::MLIRContext*, int> checkedOut;
+};
+
+TritonMlirContextPool_& tritonMlirContextPool_() {
+  static auto* pool = new TritonMlirContextPool_();
+  return *pool;
+}
+
+mlir::MLIRContext* acquireTritonMlirContext_() {
+  auto& pool = tritonMlirContextPool_();
+  {
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    if (!pool.idle.empty()) {
+      PooledTritonMlirContext_ entry = pool.idle.back();
+      pool.idle.pop_back();
+      pool.checkedOut[entry.ctx] = entry.reuses;
+      return entry.ctx;
+    }
+  }
+  mlir::MLIRContext* fresh = TritonIRBuilder::createMlirContext();
+  {
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    pool.checkedOut[fresh] = 0;
+  }
+  return fresh;
+}
+
+void releaseTritonMlirContext_(mlir::MLIRContext* ctx) {
+  if (ctx == nullptr) return;
+  auto& pool = tritonMlirContextPool_();
+  bool recycle = false;
+  {
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    auto it = pool.checkedOut.find(ctx);
+    if (it != pool.checkedOut.end()) {
+      const int reuses = it->second;
+      pool.checkedOut.erase(it);
+      if (reuses < 256 && pool.idle.size() < 16) {
+        pool.idle.push_back({ctx, reuses + 1});
+        recycle = true;
+      }
+    }
+  }
+  if (!recycle) {
+    delete ctx;
+  }
+}
 
 using kernelspec::ExprNode;
 using kernelspec::ExprOp;
@@ -4911,6 +4974,16 @@ struct CpuSerialMatmulSpec {
   DataType rightType = DataType::FLOAT32;
   DataType matmulOutType = DataType::FLOAT32;
   DataType storeOutType = DataType::FLOAT32;
+  enum class EpilogueAddKind : uint8_t {
+    NONE = 0,
+    TENSOR = 1,
+    COL_BROADCAST = 2,
+  };
+  EpilogueAddKind epilogueAddKind = EpilogueAddKind::NONE;
+  int epilogueAddArgIdx = -1;
+  DataType epilogueAddType = DataType::FLOAT32;
+  DataType epilogueAddOutType = DataType::FLOAT32;
+  bool hasFusedCast = false;
   int64_t batch = 1;
   int64_t m = 1;
   int64_t n = 1;
@@ -5090,15 +5163,14 @@ bool planCpuSerialMatmulCore(const kernelspec::RowDispatch& d,
       nVecs = 2;
     }
   } else {
-    const int64_t bElemBytes = (rightOp.type == DataType::FLOAT32) ? 4 : 2;
-    const int64_t bRowStrideBytes = bStrideN * bElemBytes;
-    // Reading 16 B rows (nVecs=2) with a power-of-2 / 512B-aligned stride >= 1KB aliases
-    // onto the same 8-way 32KB L1D cache sets on Zen 3/x86; keep nVecs=1 (8 rows) there.
-    const bool l1SetAliasing = (mTile == 1) && (bRowStrideBytes >= 1024) && ((bRowStrideBytes % 512) == 0);
-    if (!l1SetAliasing && mTile <= 2 && a.n >= 16 && (a.n % 16 == 0) &&
-        (a.batch * mGroups * (a.n / 16) >= 32)) {
-      nVecs = 2;
-    }
+    // bKContig (row-major B transposed: each output column is a contiguous K-row of B).
+    // Keep nVecs = 1 (8 B row streams) for all mTile: nVecs = 2 (16 B row streams) spills
+    // bColBase[16] GPRs on x86-64, fills all 8 ways of Zen 3's 32KB L1D sets on 2048B/4096B
+    // row strides (e.g. Qwen3.5 K=1024 FP16 -> 2048B stride leaves zero ways for A/prefetch),
+    // and exceeds the hardware L1/L2 stream prefetcher, slowing M=1 FP16 lm_head by ~22%
+    // (15.26ms vs 12.54ms on M=5 nVecs=1). With nVecs=1, 8 FMA steps/iter still exceed 3x
+    // DDR4 bandwidth across 8 cores with zero GPR/YMM spills.
+    nVecs = 1;
   }
   const int64_t nBlock = 8 * static_cast<int64_t>(nVecs);
   const int64_t nGroups = (a.n + nBlock - 1) / nBlock;
@@ -5148,38 +5220,36 @@ bool planCpuSerialMatmulRange(const std::vector<kernelspec::RowDispatch>& member
                               const kernelspec::DispatchRangePlan& rangePlan,
                               const kernelspec::KernelStages& stages,
                               CpuSerialMatmulSpec& spec) {
-  if (members.size() != 2 || !rangePlan.ok()) return false;
+  if ((members.size() != 2 && members.size() != 3) || !rangePlan.ok()) return false;
   const kernelspec::RowDispatch& mm = members[0];
-  const kernelspec::RowDispatch& ep = members[1];
   if (mm.kind != kernelspec::RowProgramKind::MATMUL || mm.slot.opName != "matmul" ||
-      ep.slot.opName != "cast" ||
-      (ep.kind != kernelspec::RowProgramKind::CAST && ep.kind != kernelspec::RowProgramKind::MAP)) {
+      mm.slot.outputs.size() != 1 || !mm.runtimeState.empty()) {
     return false;
   }
-  if (ep.kind == kernelspec::RowProgramKind::CAST &&
-      (ep.layout.storageAction != kernelspec::LayoutStorageAction::LOGICAL ||
-       ep.castPairs.size() != 1 || ep.castPairs[0].source != 0)) {
+  if (rangePlan.kernel.outputs.size() != 1 || !rangePlan.kernel.runtimeStateSources.empty()) {
     return false;
   }
-  if (mm.slot.outputs.size() != 1 || ep.slot.inputs.size() != 1 || ep.slot.outputs.size() != 1) {
+  if (rangePlan.inputs.size() != members.size() || rangePlan.outputs.size() != members.size() ||
+      rangePlan.outputs[0].size() != 1 || rangePlan.outputs[0][0] != -1) {
     return false;
   }
-  if (rangePlan.kernel.outputs.size() != 1 || rangePlan.kernel.inputs.size() != mm.slot.inputs.size() ||
-      !rangePlan.kernel.runtimeStateSources.empty() || !mm.runtimeState.empty() || !ep.runtimeState.empty()) {
-    return false;
-  }
-  if (rangePlan.inputs.size() != 2 || rangePlan.outputs.size() != 2 ||
-      rangePlan.outputs[0].size() != 1 || rangePlan.outputs[0][0] != -1 ||
-      rangePlan.outputs[1].size() != 1 || rangePlan.outputs[1][0] != 0 ||
-      rangePlan.inputs[1].size() != 1 || rangePlan.inputs[1][0].argument >= 0 ||
-      rangePlan.inputs[1][0].member != 0 || rangePlan.inputs[1][0].output != 0) {
-    return false;
-  }
+
+  auto isValidCastMember = [](const kernelspec::RowDispatch& c) {
+    if (c.slot.opName != "cast" || !c.runtimeState.empty() ||
+        c.slot.inputs.size() != 1 || c.slot.outputs.size() != 1) {
+      return false;
+    }
+    if (c.kind == kernelspec::RowProgramKind::CAST) {
+      return c.layout.storageAction == kernelspec::LayoutStorageAction::LOGICAL &&
+             c.castPairs.size() == 1 && c.castPairs[0].source == 0;
+    }
+    return c.kind == kernelspec::RowProgramKind::MAP;
+  };
+  auto supportedStorage = [](DataType dt) {
+    return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16;
+  };
+
   const kernelspec::SlotOperand& mmOut = mm.slot.outputs[0];
-  const kernelspec::SlotOperand& epOut = ep.slot.outputs[0];
-  if (epOut.shape != mmOut.shape || epOut.strides.size() != mmOut.strides.size()) {
-    return false;
-  }
   const kernelspec::MatmulAddressing& a = mm.matmulAddressing;
   if (a.rightInputs.size() != 1 || a.leftInput < 0 || a.rightInputs[0] < 0 ||
       static_cast<size_t>(a.leftInput) >= rangePlan.inputs[0].size() ||
@@ -5188,7 +5258,118 @@ bool planCpuSerialMatmulRange(const std::vector<kernelspec::RowDispatch>& member
   }
   const int leftArgIdx = rangePlan.inputs[0][static_cast<size_t>(a.leftInput)].argument;
   const int rightArgIdx = rangePlan.inputs[0][static_cast<size_t>(a.rightInputs[0])].argument;
-  return planCpuSerialMatmulCore(mm, epOut, rangePlan.kernel, stages, leftArgIdx, rightArgIdx, spec);
+
+  // Pattern 1: [matmul, cast]
+  if (members.size() == 2 && isValidCastMember(members[1])) {
+    const kernelspec::RowDispatch& ep = members[1];
+    if (rangePlan.kernel.inputs.size() != mm.slot.inputs.size() ||
+        rangePlan.outputs[1].size() != 1 || rangePlan.outputs[1][0] != 0 ||
+        rangePlan.inputs[1].size() != 1 || rangePlan.inputs[1][0].argument >= 0 ||
+        rangePlan.inputs[1][0].member != 0 || rangePlan.inputs[1][0].output != 0) {
+      return false;
+    }
+    const kernelspec::SlotOperand& epOut = ep.slot.outputs[0];
+    if (epOut.shape != mmOut.shape || epOut.strides.size() != mmOut.strides.size()) {
+      return false;
+    }
+    if (!planCpuSerialMatmulCore(mm, epOut, rangePlan.kernel, stages, leftArgIdx, rightArgIdx, spec)) {
+      return false;
+    }
+    spec.hasFusedCast = true;
+    return true;
+  }
+
+  // Pattern 2 & 3: [matmul, add] or [matmul, add, cast] (bias/residual fusion)
+  const kernelspec::RowDispatch& addM = members[1];
+  if (!addM.hasProgram() || addM.kind != kernelspec::RowProgramKind::MAP || addM.slot.opName != "add" ||
+      !addM.runtimeState.empty() || addM.compute != DataType::FLOAT32 || addM.map.indexRead.present ||
+      addM.map.outputs.size() != 1 || addM.map.outputs[0].summed || addM.map.outputs[0].boolean ||
+      addM.map.inputs.size() != 2 || addM.slot.inputs.size() != 2 || addM.slot.outputs.size() != 1 ||
+      addM.map.space != mmOut.shape || rangePlan.inputs[1].size() != 2 || rangePlan.outputs[1].size() != 1) {
+    return false;
+  }
+  const kernelspec::SlotOperand& addOut = addM.slot.outputs[0];
+  if (addOut.liveType != DataType::UNKNOWN || !supportedStorage(addOut.type) ||
+      addOut.shape != mmOut.shape || addOut.strides.size() != mmOut.strides.size()) {
+    return false;
+  }
+
+  int mmStream = -1;
+  int rhsStream = -1;
+  int rhsArgIdx = -1;
+  for (int idx = 0; idx < 2; ++idx) {
+    const auto& mi = addM.map.inputs[static_cast<size_t>(idx)];
+    if (mi.viaOutput || mi.gathered || mi.rawTruthiness || mi.bound) return false;
+    if (mi.stream < 0 || static_cast<size_t>(mi.stream) >= rangePlan.inputs[1].size()) return false;
+    const kernelspec::RangeSource& rs = rangePlan.inputs[1][static_cast<size_t>(mi.stream)];
+    if (rs.scratchBound() || rs.outputBound()) return false;
+    if (rs.internal()) {
+      if (rs.member != 0 || rs.output != 0 || mmStream >= 0) return false;
+      mmStream = mi.stream;
+    } else {
+      if (rs.argument < 0 || static_cast<size_t>(rs.argument) >= rangePlan.kernel.inputs.size() || rhsStream >= 0) {
+        return false;
+      }
+      rhsStream = mi.stream;
+      rhsArgIdx = rs.argument;
+    }
+  }
+  if (mmStream < 0 || rhsStream < 0 || rhsArgIdx < 0) return false;
+
+  const kernelspec::SlotOperand& rhsOp = addM.slot.inputs[static_cast<size_t>(rhsStream)];
+  if (rhsOp.liveType != DataType::UNKNOWN || !supportedStorage(rhsOp.type) ||
+      rangePlan.kernel.inputs[static_cast<size_t>(rhsArgIdx)].id != rhsOp.id ||
+      rangePlan.kernel.inputs[static_cast<size_t>(rhsArgIdx)].type != rhsOp.type) {
+    return false;
+  }
+
+  const bool hasTrailingCast = (members.size() == 3);
+  const kernelspec::SlotOperand* storeOutPtr = &addOut;
+  if (hasTrailingCast) {
+    const kernelspec::RowDispatch& castM = members[2];
+    if (!isValidCastMember(castM)) return false;
+    if (rangePlan.outputs[1][0] != -1 || rangePlan.outputs[2].size() != 1 || rangePlan.outputs[2][0] != 0 ||
+        rangePlan.inputs[2].size() != 1 || rangePlan.inputs[2][0].argument >= 0 ||
+        rangePlan.inputs[2][0].member != 1 || rangePlan.inputs[2][0].output != 0) {
+      return false;
+    }
+    storeOutPtr = &castM.slot.outputs[0];
+    if (storeOutPtr->shape != mmOut.shape || storeOutPtr->strides.size() != mmOut.strides.size()) {
+      return false;
+    }
+  } else {
+    if (rangePlan.outputs[1][0] != 0) return false;
+  }
+
+  CpuSerialMatmulSpec::EpilogueAddKind addKind = CpuSerialMatmulSpec::EpilogueAddKind::NONE;
+  if (rhsOp.shape == storeOutPtr->shape && rhsOp.strides == storeOutPtr->strides) {
+    addKind = CpuSerialMatmulSpec::EpilogueAddKind::TENSOR;
+  } else if (!rhsOp.shape.empty() && rhsOp.shape.size() <= storeOutPtr->shape.size() &&
+             rhsOp.strides.size() == rhsOp.shape.size() && rhsOp.shape.back() == a.n &&
+             (a.n == 1 || rhsOp.strides.back() == 1) &&
+             !a.output.empty() && (a.n == 1 || a.output.back().component == kernelspec::MatmulDim::N)) {
+    bool allLeadingOnes = true;
+    for (size_t i = 0; i + 1 < rhsOp.shape.size(); ++i) {
+      if (rhsOp.shape[i] != 1) {
+        allLeadingOnes = false;
+        break;
+      }
+    }
+    if (allLeadingOnes) {
+      addKind = CpuSerialMatmulSpec::EpilogueAddKind::COL_BROADCAST;
+    }
+  }
+  if (addKind == CpuSerialMatmulSpec::EpilogueAddKind::NONE) return false;
+
+  if (!planCpuSerialMatmulCore(mm, *storeOutPtr, rangePlan.kernel, stages, leftArgIdx, rightArgIdx, spec)) {
+    return false;
+  }
+  spec.epilogueAddKind = addKind;
+  spec.epilogueAddArgIdx = rhsArgIdx;
+  spec.epilogueAddType = rhsOp.type;
+  spec.epilogueAddOutType = addOut.type;
+  spec.hasFusedCast = hasTrailingCast;
+  return true;
 }
 
 TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
@@ -5197,7 +5378,7 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
                                        const std::vector<int>& memberSlots,
                                        const std::string& kernelPrefix,
                                        bool fusedCast) {
-  auto* context = TritonIRBuilder::createMlirContext();
+  auto* context = acquireTritonMlirContext_();
   context->getOrLoadDialect<mlir::func::FuncDialect>();
   context->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   context->getOrLoadDialect<mlir::vector::VectorDialect>();
@@ -5295,9 +5476,9 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
     mlir::Value sel = b.create<mlir::arith::SelectOp>(loc, isNan, qnan, rounded);
     return b.create<mlir::arith::TruncIOp>(loc, v8i16Ty, sel);
   };
-  auto roundMidScalar = [&](mlir::Value v) -> mlir::Value {
-    if (spec.matmulOutType == spec.storeOutType || spec.matmulOutType == DataType::FLOAT32) return v;
-    if (spec.matmulOutType == DataType::HALF) {
+  auto roundToStorageScalar = [&](mlir::Value v, DataType dt) -> mlir::Value {
+    if (dt == DataType::FLOAT32) return v;
+    if (dt == DataType::HALF) {
       mlir::Value h = b.create<mlir::arith::TruncFOp>(loc, f16Ty, v);
       return b.create<mlir::arith::ExtFOp>(loc, f32Ty, h);
     }
@@ -5306,9 +5487,9 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
     mlir::Value c16 = b.create<mlir::arith::ConstantIntOp>(loc, 16, 32);
     return b.create<mlir::arith::BitcastOp>(loc, f32Ty, b.create<mlir::arith::ShLIOp>(loc, ext, c16));
   };
-  auto roundMidVec8 = [&](mlir::Value v) -> mlir::Value {
-    if (spec.matmulOutType == spec.storeOutType || spec.matmulOutType == DataType::FLOAT32) return v;
-    if (spec.matmulOutType == DataType::HALF) {
+  auto roundToStorageVec8 = [&](mlir::Value v, DataType dt) -> mlir::Value {
+    if (dt == DataType::FLOAT32) return v;
+    if (dt == DataType::HALF) {
       mlir::Value h = b.create<mlir::arith::TruncFOp>(loc, v8f16Ty, v);
       return b.create<mlir::arith::ExtFOp>(loc, v8f32Ty, h);
     }
@@ -5318,8 +5499,18 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
         loc, v8i32Ty, mlir::DenseElementsAttr::get(v8i32Ty, static_cast<int32_t>(16)));
     return b.create<mlir::arith::BitcastOp>(loc, v8f32Ty, b.create<mlir::arith::ShLIOp>(loc, ext, c16));
   };
-  auto storeScalarF32 = [&](mlir::Value basePtr, mlir::Value elemOffI64, mlir::Value valF32) {
-    mlir::Value v = roundMidScalar(valF32);
+  auto storeScalarF32 = [&](mlir::Value basePtr, mlir::Value elemOffI64, mlir::Value valF32,
+                            mlir::Value biasValF32) {
+    mlir::Value v = valF32;
+    if (spec.epilogueAddKind != CpuSerialMatmulSpec::EpilogueAddKind::NONE) {
+      v = roundToStorageScalar(v, spec.matmulOutType);
+      v = b.create<mlir::arith::AddFOp>(loc, v, biasValF32);
+      if (spec.epilogueAddOutType != spec.storeOutType) {
+        v = roundToStorageScalar(v, spec.epilogueAddOutType);
+      }
+    } else if (spec.matmulOutType != spec.storeOutType) {
+      v = roundToStorageScalar(v, spec.matmulOutType);
+    }
     mlir::Type elemTy = storageElemTy(spec.storeOutType);
     mlir::Value ptr = b.create<mlir::LLVM::GEPOp>(loc, ptrTy, elemTy, basePtr, mlir::ValueRange{elemOffI64});
     mlir::Value outVal = v;
@@ -5327,8 +5518,18 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
     else if (spec.storeOutType == DataType::BFLOAT16) outVal = f32ToBf16BitsScalar(v);
     b.create<mlir::LLVM::StoreOp>(loc, outVal, ptr, /*alignment=*/1);
   };
-  auto storeVec8F32 = [&](mlir::Value basePtr, mlir::Value elemOffI64, mlir::Value valF32) {
-    mlir::Value v = roundMidVec8(valF32);
+  auto storeVec8F32 = [&](mlir::Value basePtr, mlir::Value elemOffI64, mlir::Value valF32,
+                          mlir::Value biasVecF32) {
+    mlir::Value v = valF32;
+    if (spec.epilogueAddKind != CpuSerialMatmulSpec::EpilogueAddKind::NONE) {
+      v = roundToStorageVec8(v, spec.matmulOutType);
+      v = b.create<mlir::arith::AddFOp>(loc, v, biasVecF32);
+      if (spec.epilogueAddOutType != spec.storeOutType) {
+        v = roundToStorageVec8(v, spec.epilogueAddOutType);
+      }
+    } else if (spec.matmulOutType != spec.storeOutType) {
+      v = roundToStorageVec8(v, spec.matmulOutType);
+    }
     mlir::Type elemTy = storageElemTy(spec.storeOutType);
     mlir::Value ptr = b.create<mlir::LLVM::GEPOp>(loc, ptrTy, elemTy, basePtr, mlir::ValueRange{elemOffI64});
     mlir::Value outVal = v;
@@ -5337,7 +5538,13 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
     b.create<mlir::LLVM::StoreOp>(loc, outVal, ptr, /*alignment=*/1);
   };
 
-  const std::string kName = kernelPrefix + (fusedCast ? "_s0_matmul_cast" : "_s0_matmul");
+  const char* suffix = "_s0_matmul";
+  if (spec.epilogueAddKind != CpuSerialMatmulSpec::EpilogueAddKind::NONE) {
+    suffix = spec.hasFusedCast ? "_s0_matmul_add_cast" : "_s0_matmul_add";
+  } else if (fusedCast || spec.hasFusedCast) {
+    suffix = "_s0_matmul_cast";
+  }
+  const std::string kName = kernelPrefix + suffix;
   mlir::ModuleOp module = mlir::ModuleOp::create(loc);
   module->setAttr("sd.triton_cpu_direct", b.getUnitAttr());
   b.setInsertionPointToEnd(module.getBody());
@@ -5361,13 +5568,28 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
   mlir::Value ptrA = loadTablePtr(spec.leftArgIdx);
   mlir::Value ptrB = loadTablePtr(spec.rightArgIdx);
   mlir::Value ptrC = loadTablePtr(spec.outArgIdx);
+  mlir::Value ptrBias = (spec.epilogueAddKind != CpuSerialMatmulSpec::EpilogueAddKind::NONE)
+                            ? loadTablePtr(spec.epilogueAddArgIdx)
+                            : mlir::Value();
 
-  const int64_t tilesPerPid = (spec.totalTiles + spec.gridX - 1) / spec.gridX;
+  // Exact Bresenham proportional tile partition across pid in [0, gridX): guarantees ±1 tile
+  // load balance for every worker count under CpuKernelLauncher's static contiguous slicing
+  // (eliminating trailing empty pids that starved Worker 7 on N=3584 and SmolDocling lm_head).
   mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
-  mlir::Value tileStart = b.create<mlir::arith::MulIOp>(loc, pidIdx, cIdx(tilesPerPid));
-  mlir::Value tileEndCand = b.create<mlir::arith::AddIOp>(loc, tileStart, cIdx(tilesPerPid));
   mlir::Value totalTilesIdx = cIdx(spec.totalTiles);
-  mlir::Value tileEnd = b.create<mlir::arith::MinUIOp>(loc, tileEndCand, totalTilesIdx);
+  mlir::Value tileStart;
+  mlir::Value tileEnd;
+  if (spec.gridX == 1) {
+    tileStart = cIdx(0);
+    tileEnd = totalTilesIdx;
+  } else {
+    mlir::Value gridIdx = cIdx(spec.gridX);
+    mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
+    tileStart = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalTilesIdx), gridIdx);
+    tileEnd = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalTilesIdx), gridIdx);
+  }
 
   mlir::Value zeroF32 = b.create<mlir::arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
   mlir::Value zeroV8F32 = b.create<mlir::arith::ConstantOp>(
@@ -5504,30 +5726,26 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
       }
       if (kMain > 0) {
         const int64_t bElemBytes = (spec.rightType == DataType::FLOAT32) ? 4 : 2;
-        const bool emitPrefetchK = (mTile == 1) && (spec.k >= 64);
-        const int64_t pfStepK = 128 / bElemBytes;
+        const bool emitPrefetchK = (mTile <= 8) && (spec.k >= 64);
+        // For small mTile (mTile <= 2, e.g. M=1 decode / MTP draft lm_head), unroll the bKContig
+        // k-loop to exact 64-byte cache-line steps (32 elems for FP16/BF16, 16 elems for FP32)
+        // with 1x prefetcht0 per cache line at 256B ahead: eliminates 4x redundant FP16 prefetches
+        // and fits cleanly inside Zen 3's op cache (M=1 lm_head 14.18 -> 11.27-12.43 ms).
+        // For mTile >= 3 (e.g. M=5 MTP verify, M=6 prefill), keep k+=8 with 128B prefetch so the
+        // larger mTile body stays compact in the op cache with zero register spills / JIT bloat.
+        const bool useCacheLineUnroll = (mTile <= 2);
+        const int64_t kLineStep = useCacheLineUnroll ? (64 / bElemBytes) : 8;
+        const int64_t kLineMain = (spec.k / kLineStep) * kLineStep;
+        const int64_t pfStepK = (useCacheLineUnroll ? 256 : 128) / bElemBytes;
         const mlir::Type bElemTy = storageElemTy(spec.rightType);
         mlir::Value kMaxI64 = cI64(spec.k - 1);
-        auto kLoop = b.create<mlir::scf::ForOp>(loc, cIdx(0), cIdx(kMain), cIdx(8), curAccs);
-        b.setInsertionPointToStart(kLoop.getBody());
-        mlir::Value kI64 = idxToI64(kLoop.getInductionVar());
-        mlir::Value pfKI64 = emitPrefetchK
-                                 ? b.create<mlir::arith::MinSIOp>(
-                                       loc, b.create<mlir::arith::AddIOp>(loc, kI64, cI64(pfStepK)), kMaxI64)
-                                 : mlir::Value();
         // Preload A vectors when reused across multiple nVecs groups OR for mTile == 1
-        // (1 YMM hides L1+F16C load latency behind the transpose). For FP32 A with nVecs == 1
-        // and mTile == 1, loading each scalar A[0, k+stepK] directly via vbroadcastss from L1
-        // frees a YMM register across the transpose and avoids 8-way vpermps/vextractf128.
-        const bool directF32BroadcastA = (nVecs == 1 && spec.leftType == DataType::FLOAT32);
-        const bool preloadA = (nVecs > 1) || (mTile == 1 && !directF32BroadcastA);
-        llvm::SmallVector<mlir::Value, 4> aVecs(mTile);
-        if (preloadA) {
-          for (int r = 0; r < mTile; ++r) {
-            mlir::Value aOff = b.create<mlir::arith::AddIOp>(loc, aRowOff[r], kI64);
-            aVecs[r] = loadVec8F32(ptrA, aOff, spec.leftType);
-          }
-        }
+        // (1 YMM hides L1+F16C load latency behind the transpose). For nVecs == 1 with
+        // FP32 A (or mTile >= 4, where holding mTile A-vectors alongside 8 transposed B cols
+        // and mTile accumulators exceeds AVX2's 16 YMM registers and spills to stack on every
+        // k+=8 iteration), load each scalar A[r, k+stepK] directly from L1 and broadcast.
+        const bool directScalarBroadcastA = (nVecs == 1 && (spec.leftType == DataType::FLOAT32 || mTile >= 4));
+        const bool preloadA = (nVecs > 1) || (mTile == 1 && !directScalarBroadcastA);
         // In-register 8x8 transpose masks: col[t][lane] == B[j+v*8+lane, k+t]
         static constexpr int64_t kS1Lo[8] = {0, 8, 1, 9, 2, 10, 3, 11};
         static constexpr int64_t kS1Hi[8] = {4, 12, 5, 13, 6, 14, 7, 15};
@@ -5535,76 +5753,113 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
         static constexpr int64_t kS2Hi[8] = {4, 5, 12, 13, 6, 7, 14, 15};
         static constexpr int64_t kS3Lo[8] = {0, 1, 2, 3, 8, 9, 10, 11};
         static constexpr int64_t kS3Hi[8] = {4, 5, 6, 7, 12, 13, 14, 15};
-        llvm::SmallVector<mlir::Value, 8> nextAccs(numAccs);
-        for (int v = 0; v < nVecs; ++v) {
-          mlir::Value bRow[8];
-          for (int lane = 0; lane < 8; ++lane) {
-            if (emitPrefetchK) {
-              mlir::Value pfOff = b.create<mlir::arith::AddIOp>(loc, bColBase[v * 8 + lane], pfKI64);
-              mlir::Value pfPtr = b.create<mlir::LLVM::GEPOp>(loc, ptrTy, bElemTy, ptrB, mlir::ValueRange{pfOff});
-              b.create<mlir::LLVM::Prefetch>(loc, pfPtr, /*rw=*/0u, /*hint=*/3u, /*cache=*/1u);
-            }
-            mlir::Value bOff = b.create<mlir::arith::AddIOp>(loc, bColBase[v * 8 + lane], kI64);
-            bRow[lane] = loadVec8F32(ptrB, bOff, spec.rightType);
-          }
-          mlir::Value t[8];
-          t[0] = b.create<mlir::vector::ShuffleOp>(loc, bRow[0], bRow[1], kS1Lo);
-          t[1] = b.create<mlir::vector::ShuffleOp>(loc, bRow[0], bRow[1], kS1Hi);
-          t[2] = b.create<mlir::vector::ShuffleOp>(loc, bRow[2], bRow[3], kS1Lo);
-          t[3] = b.create<mlir::vector::ShuffleOp>(loc, bRow[2], bRow[3], kS1Hi);
-          t[4] = b.create<mlir::vector::ShuffleOp>(loc, bRow[4], bRow[5], kS1Lo);
-          t[5] = b.create<mlir::vector::ShuffleOp>(loc, bRow[4], bRow[5], kS1Hi);
-          t[6] = b.create<mlir::vector::ShuffleOp>(loc, bRow[6], bRow[7], kS1Lo);
-          t[7] = b.create<mlir::vector::ShuffleOp>(loc, bRow[6], bRow[7], kS1Hi);
-          mlir::Value u[8];
-          u[0] = b.create<mlir::vector::ShuffleOp>(loc, t[0], t[2], kS2Lo);
-          u[1] = b.create<mlir::vector::ShuffleOp>(loc, t[0], t[2], kS2Hi);
-          u[2] = b.create<mlir::vector::ShuffleOp>(loc, t[1], t[3], kS2Lo);
-          u[3] = b.create<mlir::vector::ShuffleOp>(loc, t[1], t[3], kS2Hi);
-          u[4] = b.create<mlir::vector::ShuffleOp>(loc, t[4], t[6], kS2Lo);
-          u[5] = b.create<mlir::vector::ShuffleOp>(loc, t[4], t[6], kS2Hi);
-          u[6] = b.create<mlir::vector::ShuffleOp>(loc, t[5], t[7], kS2Lo);
-          u[7] = b.create<mlir::vector::ShuffleOp>(loc, t[5], t[7], kS2Hi);
-          mlir::Value col[8];
-          col[0] = b.create<mlir::vector::ShuffleOp>(loc, u[0], u[4], kS3Lo);
-          col[1] = b.create<mlir::vector::ShuffleOp>(loc, u[0], u[4], kS3Hi);
-          col[2] = b.create<mlir::vector::ShuffleOp>(loc, u[1], u[5], kS3Lo);
-          col[3] = b.create<mlir::vector::ShuffleOp>(loc, u[1], u[5], kS3Hi);
-          col[4] = b.create<mlir::vector::ShuffleOp>(loc, u[2], u[6], kS3Lo);
-          col[5] = b.create<mlir::vector::ShuffleOp>(loc, u[2], u[6], kS3Hi);
-          col[6] = b.create<mlir::vector::ShuffleOp>(loc, u[3], u[7], kS3Lo);
-          col[7] = b.create<mlir::vector::ShuffleOp>(loc, u[3], u[7], kS3Hi);
 
-          if (!preloadA && !directF32BroadcastA) {
+        auto emitK8SubStep = [&](mlir::Value kSubI64, llvm::SmallVector<mlir::Value, 8>& stepAccs) {
+          llvm::SmallVector<mlir::Value, 4> aVecs(mTile);
+          if (preloadA) {
             for (int r = 0; r < mTile; ++r) {
-              mlir::Value aOff = b.create<mlir::arith::AddIOp>(loc, aRowOff[r], kI64);
+              mlir::Value aOff = b.create<mlir::arith::AddIOp>(loc, aRowOff[r], kSubI64);
               aVecs[r] = loadVec8F32(ptrA, aOff, spec.leftType);
             }
           }
+          for (int v = 0; v < nVecs; ++v) {
+            mlir::Value bRow[8];
+            for (int lane = 0; lane < 8; ++lane) {
+              mlir::Value bOff = b.create<mlir::arith::AddIOp>(loc, bColBase[v * 8 + lane], kSubI64);
+              bRow[lane] = loadVec8F32(ptrB, bOff, spec.rightType);
+            }
+            mlir::Value t[8];
+            t[0] = b.create<mlir::vector::ShuffleOp>(loc, bRow[0], bRow[1], kS1Lo);
+            t[1] = b.create<mlir::vector::ShuffleOp>(loc, bRow[0], bRow[1], kS1Hi);
+            t[2] = b.create<mlir::vector::ShuffleOp>(loc, bRow[2], bRow[3], kS1Lo);
+            t[3] = b.create<mlir::vector::ShuffleOp>(loc, bRow[2], bRow[3], kS1Hi);
+            t[4] = b.create<mlir::vector::ShuffleOp>(loc, bRow[4], bRow[5], kS1Lo);
+            t[5] = b.create<mlir::vector::ShuffleOp>(loc, bRow[4], bRow[5], kS1Hi);
+            t[6] = b.create<mlir::vector::ShuffleOp>(loc, bRow[6], bRow[7], kS1Lo);
+            t[7] = b.create<mlir::vector::ShuffleOp>(loc, bRow[6], bRow[7], kS1Hi);
+            mlir::Value u[8];
+            u[0] = b.create<mlir::vector::ShuffleOp>(loc, t[0], t[2], kS2Lo);
+            u[1] = b.create<mlir::vector::ShuffleOp>(loc, t[0], t[2], kS2Hi);
+            u[2] = b.create<mlir::vector::ShuffleOp>(loc, t[1], t[3], kS2Lo);
+            u[3] = b.create<mlir::vector::ShuffleOp>(loc, t[1], t[3], kS2Hi);
+            u[4] = b.create<mlir::vector::ShuffleOp>(loc, t[4], t[6], kS2Lo);
+            u[5] = b.create<mlir::vector::ShuffleOp>(loc, t[4], t[6], kS2Hi);
+            u[6] = b.create<mlir::vector::ShuffleOp>(loc, t[5], t[7], kS2Lo);
+            u[7] = b.create<mlir::vector::ShuffleOp>(loc, t[5], t[7], kS2Hi);
+            mlir::Value col[8];
+            col[0] = b.create<mlir::vector::ShuffleOp>(loc, u[0], u[4], kS3Lo);
+            col[1] = b.create<mlir::vector::ShuffleOp>(loc, u[0], u[4], kS3Hi);
+            col[2] = b.create<mlir::vector::ShuffleOp>(loc, u[1], u[5], kS3Lo);
+            col[3] = b.create<mlir::vector::ShuffleOp>(loc, u[1], u[5], kS3Hi);
+            col[4] = b.create<mlir::vector::ShuffleOp>(loc, u[2], u[6], kS3Lo);
+            col[5] = b.create<mlir::vector::ShuffleOp>(loc, u[2], u[6], kS3Hi);
+            col[6] = b.create<mlir::vector::ShuffleOp>(loc, u[3], u[7], kS3Lo);
+            col[7] = b.create<mlir::vector::ShuffleOp>(loc, u[3], u[7], kS3Hi);
 
-          // Strictly ascending k = kBase + 0..7 IEEE-754 single-rounding FMA per row.
-          // Iterate stepK outer and row r inner so col[stepK] is consumed immediately (freeing
-          // YMM registers on mTile > 1) and all mTile accumulators issue in parallel per stepK.
-          llvm::SmallVector<mlir::Value, 8> rowAccs(mTile);
-          for (int r = 0; r < mTile; ++r) rowAccs[r] = kLoop.getRegionIterArgs()[r * nVecs + v];
-          for (int stepK = 0; stepK < 8; ++stepK) {
-            mlir::Value kStepI64 =
-                (directF32BroadcastA && stepK > 0) ? b.create<mlir::arith::AddIOp>(loc, kI64, cI64(stepK)) : kI64;
-            for (int r = 0; r < mTile; ++r) {
-              mlir::Value aScalar = directF32BroadcastA
-                                        ? loadScalarF32(ptrA, b.create<mlir::arith::AddIOp>(loc, aRowOff[r], kStepI64),
-                                                        spec.leftType)
-                                        : b.create<mlir::vector::ExtractOp>(loc, aVecs[r], llvm::ArrayRef<int64_t>{stepK})
-                                              .getResult();
-              mlir::Value aBroad = b.create<mlir::vector::BroadcastOp>(loc, v8f32Ty, aScalar);
-              rowAccs[r] = b.create<mlir::math::FmaOp>(loc, aBroad, col[stepK], rowAccs[r]);
+            if (!preloadA && !directScalarBroadcastA) {
+              for (int r = 0; r < mTile; ++r) {
+                mlir::Value aOff = b.create<mlir::arith::AddIOp>(loc, aRowOff[r], kSubI64);
+                aVecs[r] = loadVec8F32(ptrA, aOff, spec.leftType);
+              }
+            }
+
+            // Strictly ascending k = kSub + 0..7 IEEE-754 single-rounding FMA per row.
+            llvm::SmallVector<mlir::Value, 8> rowAccs(mTile);
+            for (int r = 0; r < mTile; ++r) rowAccs[r] = stepAccs[r * nVecs + v];
+            for (int stepK = 0; stepK < 8; ++stepK) {
+              mlir::Value kStepI64 = (directScalarBroadcastA && stepK > 0)
+                                         ? b.create<mlir::arith::AddIOp>(loc, kSubI64, cI64(stepK))
+                                         : kSubI64;
+              for (int r = 0; r < mTile; ++r) {
+                mlir::Value aScalar =
+                    directScalarBroadcastA
+                        ? loadScalarF32(ptrA, b.create<mlir::arith::AddIOp>(loc, aRowOff[r], kStepI64), spec.leftType)
+                        : b.create<mlir::vector::ExtractOp>(loc, aVecs[r], llvm::ArrayRef<int64_t>{stepK}).getResult();
+                mlir::Value aBroad = b.create<mlir::vector::BroadcastOp>(loc, v8f32Ty, aScalar);
+                rowAccs[r] = b.create<mlir::math::FmaOp>(loc, aBroad, col[stepK], rowAccs[r]);
+              }
+            }
+            for (int r = 0; r < mTile; ++r) stepAccs[r * nVecs + v] = rowAccs[r];
+          }
+        };
+
+        if (kLineMain > 0) {
+          const int subSteps = static_cast<int>(kLineStep / 8);
+          auto kLineLoop = b.create<mlir::scf::ForOp>(loc, cIdx(0), cIdx(kLineMain), cIdx(kLineStep), curAccs);
+          b.setInsertionPointToStart(kLineLoop.getBody());
+          mlir::Value kI64 = idxToI64(kLineLoop.getInductionVar());
+          if (emitPrefetchK) {
+            mlir::Value pfKI64 = b.create<mlir::arith::MinSIOp>(
+                loc, b.create<mlir::arith::AddIOp>(loc, kI64, cI64(pfStepK)), kMaxI64);
+            for (int v = 0; v < nVecs; ++v) {
+              for (int lane = 0; lane < 8; ++lane) {
+                mlir::Value pfOff = b.create<mlir::arith::AddIOp>(loc, bColBase[v * 8 + lane], pfKI64);
+                mlir::Value pfPtr = b.create<mlir::LLVM::GEPOp>(loc, ptrTy, bElemTy, ptrB, mlir::ValueRange{pfOff});
+                b.create<mlir::LLVM::Prefetch>(loc, pfPtr, /*rw=*/0u, /*hint=*/3u, /*cache=*/1u);
+              }
             }
           }
-          for (int r = 0; r < mTile; ++r) nextAccs[r * nVecs + v] = rowAccs[r];
+          llvm::SmallVector<mlir::Value, 8> stepAccs(numAccs);
+          for (int i = 0; i < numAccs; ++i) stepAccs[i] = kLineLoop.getRegionIterArgs()[i];
+          for (int sub = 0; sub < subSteps; ++sub) {
+            mlir::Value kSubI64 = (sub == 0) ? kI64 : b.create<mlir::arith::AddIOp>(loc, kI64, cI64(sub * 8));
+            emitK8SubStep(kSubI64, stepAccs);
+          }
+          b.create<mlir::scf::YieldOp>(loc, stepAccs);
+          b.setInsertionPointAfter(kLineLoop);
+          for (int i = 0; i < numAccs; ++i) curAccs[i] = kLineLoop.getResult(i);
         }
-        b.create<mlir::scf::YieldOp>(loc, nextAccs);
-        b.setInsertionPointAfter(kLoop);
-        for (int i = 0; i < numAccs; ++i) curAccs[i] = kLoop.getResult(i);
+        if (kLineMain < kMain) {
+          auto kLoop = b.create<mlir::scf::ForOp>(loc, cIdx(kLineMain), cIdx(kMain), cIdx(8), curAccs);
+          b.setInsertionPointToStart(kLoop.getBody());
+          mlir::Value kI64 = idxToI64(kLoop.getInductionVar());
+          llvm::SmallVector<mlir::Value, 8> stepAccs(numAccs);
+          for (int i = 0; i < numAccs; ++i) stepAccs[i] = kLoop.getRegionIterArgs()[i];
+          emitK8SubStep(kI64, stepAccs);
+          b.create<mlir::scf::YieldOp>(loc, stepAccs);
+          b.setInsertionPointAfter(kLoop);
+          for (int i = 0; i < numAccs; ++i) curAccs[i] = kLoop.getResult(i);
+        }
       }
       if (kMain < spec.k) {
         auto ktLoop = b.create<mlir::scf::ForOp>(loc, cIdx(kMain), cIdx(spec.k), cIdx(1), curAccs);
@@ -5718,12 +5973,28 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
       }
     }
 
+    const bool hasEpilogueAdd = (spec.epilogueAddKind != CpuSerialMatmulSpec::EpilogueAddKind::NONE);
+    const bool isColBias = (spec.epilogueAddKind == CpuSerialMatmulSpec::EpilogueAddKind::COL_BROADCAST);
+    llvm::SmallVector<mlir::Value, 8> colBiasVecs;
+    if (isColBias) {
+      colBiasVecs.resize(nVecs);
+      for (int v = 0; v < nVecs; ++v) {
+        mlir::Value bOffV = (v == 0) ? jBaseI64 : b.create<mlir::arith::AddIOp>(loc, jBaseI64, cI64(v * 8));
+        colBiasVecs[v] = loadVec8F32(ptrBias, bOffV, spec.epilogueAddType);
+      }
+    }
     for (int r = 0; r < mTile; ++r) {
       mlir::Value cOff = b.create<mlir::arith::AddIOp>(loc, cRowOff[r], jBaseI64);
       auto storeRow = [&]() {
         for (int v = 0; v < nVecs; ++v) {
           mlir::Value cOffV = (v == 0) ? cOff : b.create<mlir::arith::AddIOp>(loc, cOff, cI64(v * 8));
-          storeVec8F32(ptrC, cOffV, curAccs[r * nVecs + v]);
+          mlir::Value biasV;
+          if (isColBias) {
+            biasV = colBiasVecs[v];
+          } else if (hasEpilogueAdd) {
+            biasV = loadVec8F32(ptrBias, cOffV, spec.epilogueAddType);
+          }
+          storeVec8F32(ptrC, cOffV, curAccs[r * nVecs + v], biasV);
         }
       };
       if (rowInBounds[r]) {
@@ -5760,15 +6031,27 @@ TritonIRModule emitCpuSerialMatmulMlir(const CpuSerialMatmulSpec& spec,
     }
     b.create<mlir::scf::YieldOp>(loc, nextSums);
     b.setInsertionPointAfter(kLoop);
+    const bool hasEpilogueAdd = (spec.epilogueAddKind != CpuSerialMatmulSpec::EpilogueAddKind::NONE);
+    const bool isColBias = (spec.epilogueAddKind == CpuSerialMatmulSpec::EpilogueAddKind::COL_BROADCAST);
+    mlir::Value colBiasScalar = isColBias ? loadScalarF32(ptrBias, colI64, spec.epilogueAddType) : mlir::Value();
     for (int r = 0; r < mTile; ++r) {
       mlir::Value cOff = b.create<mlir::arith::AddIOp>(loc, cRowOff[r], colI64);
+      auto storeScalarRow = [&]() {
+        mlir::Value biasS;
+        if (isColBias) {
+          biasS = colBiasScalar;
+        } else if (hasEpilogueAdd) {
+          biasS = loadScalarF32(ptrBias, cOff, spec.epilogueAddType);
+        }
+        storeScalarF32(ptrC, cOff, kLoop.getResult(r), biasS);
+      };
       if (rowInBounds[r]) {
         auto ifOp = b.create<mlir::scf::IfOp>(loc, rowInBounds[r], /*withElseRegion=*/false);
         b.setInsertionPointToStart(&ifOp.getThenRegion().front());
-        storeScalarF32(ptrC, cOff, kLoop.getResult(r));
+        storeScalarRow();
         b.setInsertionPointAfter(ifOp);
       } else {
-        storeScalarF32(ptrC, cOff, kLoop.getResult(r));
+        storeScalarRow();
       }
     }
     b.setInsertionPointAfter(colLoop);
@@ -5899,9 +6182,9 @@ bool planCpuDirectCastSingle(const kernelspec::RowDispatch& d,
   spec.srcType = s;
   spec.dstType = t;
   spec.totalElems = total;
-  // Single-call gridX=1 for <= 32768 elements eliminates 480-iteration pid dispatch overhead
-  // on Qwen3.5 decode/MTP casts; large tensors parallelize within CCD-0 (<= 8 threads).
-  spec.gridX = (total <= 32768) ? 1 : std::min<int64_t>(8, (total + 16383) / 16384);
+  // Single-call gridX=1 for <= 8192 elements keeps tiny M=1 decode ops inline; medium decode/MTP
+  // tensors (> 8192, e.g. Qwen3.5 M=5 17920-elem casts/chains) parallelize across the warm spin pool.
+  spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(8, (total + 4095) / 4096);
   spec.useWideIndex = total > 2147483647LL;
   return true;
 }
@@ -5911,7 +6194,7 @@ TritonIRModule emitCpuDirectCastMlir(const CpuDirectCastSpec& spec,
                                      const kernelspec::KernelStages& stages,
                                      const std::vector<int>& memberSlots,
                                      const std::string& kernelPrefix) {
-  auto* context = TritonIRBuilder::createMlirContext();
+  auto* context = acquireTritonMlirContext_();
   context->getOrLoadDialect<mlir::func::FuncDialect>();
   context->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   context->getOrLoadDialect<mlir::vector::VectorDialect>();
@@ -6059,14 +6342,18 @@ TritonIRModule emitCpuDirectCastMlir(const CpuDirectCastSpec& spec,
     startIdx = cIdx(0);
     endIdx = cIdx(spec.totalElems);
   } else {
-    const int64_t rawChunk = (spec.totalElems + spec.gridX - 1) / spec.gridX;
-    const int64_t alignedChunk = ((rawChunk + vecW - 1) / vecW) * vecW;
+    const int64_t totalBlocks = (spec.totalElems + vecW - 1) / vecW;
     mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
+    mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
+    mlir::Value totalBlocksIdx = cIdx(totalBlocks);
+    mlir::Value gridIdx = cIdx(spec.gridX);
     mlir::Value totalIdx = cIdx(spec.totalElems);
-    mlir::Value candStart = b.create<mlir::arith::MulIOp>(loc, pidIdx, cIdx(alignedChunk));
-    startIdx = b.create<mlir::arith::MinUIOp>(loc, candStart, totalIdx);
-    mlir::Value candEnd = b.create<mlir::arith::AddIOp>(loc, startIdx, cIdx(alignedChunk));
-    endIdx = b.create<mlir::arith::MinUIOp>(loc, candEnd, totalIdx);
+    mlir::Value blkStart = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalBlocksIdx), gridIdx);
+    mlir::Value blkEnd = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalBlocksIdx), gridIdx);
+    startIdx = b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkStart, cIdx(vecW)), totalIdx);
+    endIdx = b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkEnd, cIdx(vecW)), totalIdx);
   }
 
   mlir::Value lenIdx = b.create<mlir::arith::SubIOp>(loc, endIdx, startIdx);
@@ -6149,6 +6436,7 @@ enum class CpuDirectElemwiseOp : uint8_t {
   SOFTPLUS = 7,
   TANH = 8,
   EXP = 9,
+  CAST = 10,
 };
 
 enum class CpuDirectRhsKind : uint8_t {
@@ -6291,7 +6579,7 @@ bool planCpuDirectElemwiseSingle(const kernelspec::RowDispatch& d,
         spec.gridX = std::min<int64_t>(8, (total + 1023) / 1024);
       }
     } else {
-      spec.gridX = (total <= 32768) ? 1 : std::min<int64_t>(8, (total + 16383) / 16384);
+      spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(8, (total + 4095) / 4096);
     }
     spec.useWideIndex = total > 2147483647LL;
     return true;
@@ -6421,9 +6709,9 @@ bool planCpuDirectElemwiseSingle(const kernelspec::RowDispatch& d,
       spec.gridX = std::min<int64_t>(8, (total + 1023) / 1024);
     }
   } else if (rhsKind == CpuDirectRhsKind::ROW_BROADCAST || rhsKind == CpuDirectRhsKind::COL_BROADCAST) {
-    spec.gridX = (total <= 32768) ? 1 : std::min<int64_t>(8, std::min<int64_t>(outerRows, (total + 16383) / 16384));
+    spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(8, std::min<int64_t>(outerRows, (total + 4095) / 4096));
   } else {
-    spec.gridX = (total <= 32768) ? 1 : std::min<int64_t>(8, (total + 16383) / 16384);
+    spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(8, (total + 4095) / 4096);
   }
   spec.useWideIndex = total > 2147483647LL;
   return true;
@@ -6484,7 +6772,7 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
                                          const kernelspec::KernelStages& stages,
                                          const std::vector<int>& memberSlots,
                                          const std::string& kernelPrefix) {
-  auto* context = TritonIRBuilder::createMlirContext();
+  auto* context = acquireTritonMlirContext_();
   context->getOrLoadDialect<mlir::func::FuncDialect>();
   context->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   context->getOrLoadDialect<mlir::vector::VectorDialect>();
@@ -6697,6 +6985,7 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
       case CpuDirectElemwiseOp::SOFTPLUS:
       case CpuDirectElemwiseOp::TANH:
       case CpuDirectElemwiseOp::EXP:
+      case CpuDirectElemwiseOp::CAST:
         break;
     }
     return lhs;
@@ -6768,13 +7057,14 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
       rStartIdx = cIdx(0);
       rEndIdx = cIdx(spec.outerRows);
     } else {
-      const int64_t rowsPerPid = (spec.outerRows + spec.gridX - 1) / spec.gridX;
       mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
+      mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
       mlir::Value totalRowsIdx = cIdx(spec.outerRows);
-      mlir::Value candStart = b.create<mlir::arith::MulIOp>(loc, pidIdx, cIdx(rowsPerPid));
-      rStartIdx = b.create<mlir::arith::MinUIOp>(loc, candStart, totalRowsIdx);
-      mlir::Value candEnd = b.create<mlir::arith::AddIOp>(loc, rStartIdx, cIdx(rowsPerPid));
-      rEndIdx = b.create<mlir::arith::MinUIOp>(loc, candEnd, totalRowsIdx);
+      mlir::Value gridIdx = cIdx(spec.gridX);
+      rStartIdx = b.create<mlir::arith::DivUIOp>(
+          loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalRowsIdx), gridIdx);
+      rEndIdx = b.create<mlir::arith::DivUIOp>(
+          loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalRowsIdx), gridIdx);
     }
 
     const int64_t step4 = 4 * vecW;
@@ -6904,15 +7194,21 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
     startIdx = cIdx(0);
     endIdx = cIdx(spec.totalElems);
   } else {
-    const int64_t rawChunk = (spec.totalElems + spec.gridX - 1) / spec.gridX;
     const int64_t chunkAlign = (isScalarTranscendental && !isVecF32Transcendental) ? 1 : vecW;
-    const int64_t alignedChunk = ((rawChunk + chunkAlign - 1) / chunkAlign) * chunkAlign;
+    const int64_t totalBlocks = (spec.totalElems + chunkAlign - 1) / chunkAlign;
     mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
+    mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
+    mlir::Value totalBlocksIdx = cIdx(totalBlocks);
+    mlir::Value gridIdx = cIdx(spec.gridX);
     mlir::Value totalIdx = cIdx(spec.totalElems);
-    mlir::Value candStart = b.create<mlir::arith::MulIOp>(loc, pidIdx, cIdx(alignedChunk));
-    startIdx = b.create<mlir::arith::MinUIOp>(loc, candStart, totalIdx);
-    mlir::Value candEnd = b.create<mlir::arith::AddIOp>(loc, startIdx, cIdx(alignedChunk));
-    endIdx = b.create<mlir::arith::MinUIOp>(loc, candEnd, totalIdx);
+    mlir::Value blkStart = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalBlocksIdx), gridIdx);
+    mlir::Value blkEnd = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalBlocksIdx), gridIdx);
+    startIdx =
+        b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkStart, cIdx(chunkAlign)), totalIdx);
+    endIdx =
+        b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkEnd, cIdx(chunkAlign)), totalIdx);
   }
 
   if (isScalarTranscendental) {
@@ -7118,7 +7414,28 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
   const kernelspec::DispatchKernel& kernel = rangePlan.kernel;
   if (!kernel.runtimeStateSources.empty() || kernel.outputs.empty()) return false;
 
-  const DataType computeType = members[0].compute;
+  DataType computeType = DataType::UNKNOWN;
+  const std::vector<LongType>* spacePtr = nullptr;
+  for (const kernelspec::RowDispatch& dm : members) {
+    if (dm.kind == kernelspec::RowProgramKind::MAP) {
+      if (computeType == DataType::UNKNOWN && dm.slot.opName != "cast") computeType = dm.compute;
+      if (spacePtr == nullptr && !dm.map.space.empty()) spacePtr = &dm.map.space;
+    }
+  }
+  if (spacePtr == nullptr) {
+    if (kernel.outputs[0].shape.empty()) return false;
+    spacePtr = &kernel.outputs[0].shape;
+  }
+  if (computeType == DataType::UNKNOWN) {
+    bool anyDouble = false;
+    for (const kernelspec::SlotOperand& ki : kernel.inputs) {
+      if (ki.type == DataType::DOUBLE) anyDouble = true;
+    }
+    for (const kernelspec::SlotOperand& ko : kernel.outputs) {
+      if (ko.type == DataType::DOUBLE) anyDouble = true;
+    }
+    computeType = anyDouble ? DataType::DOUBLE : DataType::FLOAT32;
+  }
   const bool f32Compute = (computeType == DataType::FLOAT32);
   const bool f64Compute = (computeType == DataType::DOUBLE);
   if (!f32Compute && !f64Compute) return false;
@@ -7127,7 +7444,7 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
     return dt == DataType::DOUBLE;
   };
 
-  const std::vector<LongType>& space = members[0].map.space;
+  const std::vector<LongType>& space = *spacePtr;
   int64_t total = 1;
   for (LongType dim : space) {
     if (dim <= 0) return false;
@@ -7176,10 +7493,7 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
   spec.steps.reserve(members.size());
   for (size_t m = 0; m < members.size(); ++m) {
     const kernelspec::RowDispatch& d = members[m];
-    if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::MAP || !d.runtimeState.empty() ||
-        d.map.indexRead.present || d.map.outputs.size() != 1 || d.map.outputs[0].summed ||
-        d.map.outputs[0].boolean || d.slot.outputs.size() != 1 || d.map.space != space ||
-        d.compute != computeType) {
+    if (!d.hasProgram() || !d.runtimeState.empty() || d.slot.outputs.size() != 1) {
       return false;
     }
     const kernelspec::SlotOperand& mOut = d.slot.outputs[0];
@@ -7190,6 +7504,46 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
       if (static_cast<size_t>(kOutIdx) >= kernel.outputs.size() || kernel.outputs[static_cast<size_t>(kOutIdx)].type != mOut.type) {
         return false;
       }
+    }
+
+    auto resolveRangeSource = [&](const kernelspec::RangeSource& rs, CpuDirectChainOperand& outOpnd) -> bool {
+      if (rs.scratchBound() || rs.outputBound()) return false;
+      if (rs.internal()) {
+        if (rs.member < 0 || static_cast<size_t>(rs.member) >= m || rs.output != 0) return false;
+        outOpnd.kind = CpuDirectChainOperandKind::INTERNAL;
+        outOpnd.index = rs.member;
+        return true;
+      }
+      if (rs.argument < 0 || static_cast<size_t>(rs.argument) >= kernel.inputs.size()) return false;
+      outOpnd.kind = spec.inputIsScalar[static_cast<size_t>(rs.argument)]
+                         ? CpuDirectChainOperandKind::KERNEL_SCALAR
+                         : CpuDirectChainOperandKind::KERNEL_TENSOR;
+      outOpnd.index = rs.argument;
+      return true;
+    };
+
+    if (d.kind == kernelspec::RowProgramKind::CAST && d.slot.opName == "cast" &&
+        d.layout.storageAction == kernelspec::LayoutStorageAction::LOGICAL &&
+        d.castPairs.size() == 1 && d.castPairs[0].source == 0) {
+      if (d.slot.inputs.size() != 1 || rangePlan.inputs[m].size() != 1) return false;
+      const kernelspec::SlotOperand& mIn = d.slot.inputs[0];
+      if (mIn.liveType != DataType::UNKNOWN || !validOperandType(mIn.type) ||
+          mIn.shape != space || mOut.shape != space) {
+        return false;
+      }
+      CpuDirectChainStep step;
+      step.op = CpuDirectElemwiseOp::CAST;
+      step.outType = mOut.type;
+      step.kernelOutIdx = kOutIdx;
+      if (!resolveRangeSource(rangePlan.inputs[m][0], step.arg0)) return false;
+      spec.steps.push_back(step);
+      continue;
+    }
+
+    if (d.kind != kernelspec::RowProgramKind::MAP || d.map.indexRead.present || d.map.outputs.size() != 1 ||
+        d.map.outputs[0].summed || d.map.outputs[0].boolean || d.map.space != space ||
+        (d.compute != computeType && d.slot.opName != "cast")) {
+      return false;
     }
 
     const std::string& name = d.slot.opName;
@@ -7205,6 +7559,9 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
       op = CpuDirectElemwiseOp::DIV;
     } else if (name == "sqrt") {
       op = CpuDirectElemwiseOp::SQRT;
+      isUnary = true;
+    } else if (name == "cast") {
+      op = CpuDirectElemwiseOp::CAST;
       isUnary = true;
     } else if (name == "tanh") {
       op = CpuDirectElemwiseOp::TANH;
@@ -7248,20 +7605,7 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
         return true;
       }
       if (mi.stream < 0 || static_cast<size_t>(mi.stream) >= rangePlan.inputs[m].size()) return false;
-      const kernelspec::RangeSource& rs = rangePlan.inputs[m][static_cast<size_t>(mi.stream)];
-      if (rs.scratchBound() || rs.outputBound()) return false;
-      if (rs.internal()) {
-        if (rs.member < 0 || static_cast<size_t>(rs.member) >= m || rs.output != 0) return false;
-        outOpnd.kind = CpuDirectChainOperandKind::INTERNAL;
-        outOpnd.index = rs.member;
-        return true;
-      }
-      if (rs.argument < 0 || static_cast<size_t>(rs.argument) >= kernel.inputs.size()) return false;
-      outOpnd.kind = spec.inputIsScalar[static_cast<size_t>(rs.argument)]
-                         ? CpuDirectChainOperandKind::KERNEL_SCALAR
-                         : CpuDirectChainOperandKind::KERNEL_TENSOR;
-      outOpnd.index = rs.argument;
-      return true;
+      return resolveRangeSource(rangePlan.inputs[m][static_cast<size_t>(mi.stream)], outOpnd);
     };
 
     CpuDirectChainStep step;
@@ -7296,7 +7640,7 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
       spec.gridX = std::min<int64_t>(8, (total + 1023) / 1024);
     }
   } else {
-    spec.gridX = (total <= 32768) ? 1 : std::min<int64_t>(8, (total + 16383) / 16384);
+    spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(8, (total + 4095) / 4096);
   }
   spec.useWideIndex = total > 2147483647LL;
   return true;
@@ -7307,7 +7651,7 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
                                               const kernelspec::KernelStages& stages,
                                               const std::vector<int>& memberSlots,
                                               const std::string& kernelPrefix) {
-  auto* context = TritonIRBuilder::createMlirContext();
+  auto* context = acquireTritonMlirContext_();
   context->getOrLoadDialect<mlir::func::FuncDialect>();
   context->getOrLoadDialect<mlir::LLVM::LLVMDialect>();
   context->getOrLoadDialect<mlir::vector::VectorDialect>();
@@ -7497,15 +7841,21 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
     startIdx = cIdx(0);
     endIdx = cIdx(spec.totalElems);
   } else {
-    const int64_t rawChunk = (spec.totalElems + spec.gridX - 1) / spec.gridX;
     const int64_t chunkAlign = spec.hasTranscendental ? 16 : vecW;
-    const int64_t alignedChunk = ((rawChunk + chunkAlign - 1) / chunkAlign) * chunkAlign;
+    const int64_t totalBlocks = (spec.totalElems + chunkAlign - 1) / chunkAlign;
     mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
+    mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
+    mlir::Value totalBlocksIdx = cIdx(totalBlocks);
+    mlir::Value gridIdx = cIdx(spec.gridX);
     mlir::Value totalIdx = cIdx(spec.totalElems);
-    mlir::Value candStart = b.create<mlir::arith::MulIOp>(loc, pidIdx, cIdx(alignedChunk));
-    startIdx = b.create<mlir::arith::MinUIOp>(loc, candStart, totalIdx);
-    mlir::Value candEnd = b.create<mlir::arith::AddIOp>(loc, startIdx, cIdx(alignedChunk));
-    endIdx = b.create<mlir::arith::MinUIOp>(loc, candEnd, totalIdx);
+    mlir::Value blkStart = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalBlocksIdx), gridIdx);
+    mlir::Value blkEnd = b.create<mlir::arith::DivUIOp>(
+        loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalBlocksIdx), gridIdx);
+    startIdx =
+        b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkStart, cIdx(chunkAlign)), totalIdx);
+    endIdx =
+        b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkEnd, cIdx(chunkAlign)), totalIdx);
   }
 
   mlir::Value cZero = spec.hasTranscendental ? cFloatScalar(0.0) : mlir::Value();
@@ -7561,6 +7911,9 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
           break;
         case CpuDirectElemwiseOp::SQRT:
           res = b.create<mlir::math::SqrtOp>(loc, a);
+          break;
+        case CpuDirectElemwiseOp::CAST:
+          res = a;
           break;
         case CpuDirectElemwiseOp::TANH:
           res = b.create<mlir::func::CallOp>(loc, tanhFn, mlir::ValueRange{a}).getResult(0);
@@ -7681,6 +8034,9 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         case CpuDirectElemwiseOp::SQRT:
           res = b.create<mlir::math::SqrtOp>(loc, a);
           break;
+        case CpuDirectElemwiseOp::CAST:
+          res = a;
+          break;
         case CpuDirectElemwiseOp::TANH:
           res = math::kernel::composeTanhF32(vecMath, a);
           break;
@@ -7761,6 +8117,28 @@ std::string tritonRangeRejection(const std::vector<kernelspec::RowDispatch>& mem
   // rule for a SHAPE_TABLE (planDispatchRange).
   for (const kernelspec::RowDispatch& member : members)
     if (kernelspec::dispatchDrawsRuntimeState(member)) return "a chained range carries no runtime state";
+  // Fast early-out for non-leading dedicated SERIAL_FMA matmuls (mIdx > 0) before running
+  // full admitDispatchRange, since a non-leading serial-FMA matmul can never fuse into a prior op.
+  if (TritonTargetTraits::currentTarget() == TritonGpuTarget::NVIDIA ||
+      TritonTargetTraits::currentTarget() == TritonGpuTarget::CPU) {
+    const bool isCuda = TritonTargetTraits::currentTarget() == TritonGpuTarget::NVIDIA;
+    const kernelspec::LaneTableTraits& traits = tritonKernelLane().traits;
+    for (size_t mIdx = 1; mIdx < members.size(); ++mIdx) {
+      const kernelspec::RowDispatch& member = members[mIdx];
+      if (member.kind == kernelspec::RowProgramKind::MATMUL && member.slot.opName == "matmul") {
+        const kernelspec::DispatchKernel mKernel = kernelspec::dispatchKernelOf(member);
+        const kernelspec::KernelStages mStages = kernelspec::dispatchStages(member, traits);
+        CudaSerialMatmulSpec cudaSingle;
+        CpuSerialMatmulSpec cpuSingle;
+        const bool singleMatched = isCuda ? planCudaSerialMatmulSingle(member, mKernel, mStages, cudaSingle)
+                                          : planCpuSerialMatmulSingle(member, mKernel, mStages, cpuSingle);
+        if (singleMatched) {
+          return isCuda ? "matmul uses dedicated coalesced shared-memory PTX lowering"
+                        : "matmul uses dedicated vectorized CPU SERIAL_FMA lowering";
+        }
+      }
+    }
+  }
   const std::string baseRejection =
       kernelspec::admitDispatchRange(lane, tritonKernelLane(), members, segmentOutputs).text();
   if (!baseRejection.empty()) return baseRejection;
@@ -7803,6 +8181,97 @@ std::string tritonRangeRejection(const std::vector<kernelspec::RowDispatch>& mem
       }
     }
   }
+  return "";
+}
+
+std::string tritonAdmittedRangeRejection(const std::vector<kernelspec::RowDispatch>& members,
+                                         const std::vector<LongType>& segmentOutputs,
+                                         const kernelspec::DispatchRangePlan& plan) {
+  if (members.empty()) return "an empty range";
+  if (members.size() == 1) return "";
+  for (const kernelspec::RowDispatch& member : members)
+    if (kernelspec::dispatchDrawsRuntimeState(member)) return "a chained range carries no runtime state";
+  const bool isCudaOrCpu = TritonTargetTraits::currentTarget() == TritonGpuTarget::NVIDIA ||
+                           TritonTargetTraits::currentTarget() == TritonGpuTarget::CPU;
+  const bool isCuda = TritonTargetTraits::currentTarget() == TritonGpuTarget::NVIDIA;
+  const kernelspec::KernelLane<TritonExprLane>& tables = tritonKernelLane();
+  const kernelspec::LaneTableTraits& traits = tables.traits;
+  if (isCudaOrCpu) {
+    for (size_t mIdx = 1; mIdx < members.size(); ++mIdx) {
+      const kernelspec::RowDispatch& member = members[mIdx];
+      if (member.kind == kernelspec::RowProgramKind::MATMUL && member.slot.opName == "matmul") {
+        const kernelspec::DispatchKernel mKernel = kernelspec::dispatchKernelOf(member);
+        const kernelspec::KernelStages mStages = kernelspec::dispatchStages(member, traits);
+        CudaSerialMatmulSpec cudaSingle;
+        CpuSerialMatmulSpec cpuSingle;
+        const bool singleMatched = isCuda ? planCudaSerialMatmulSingle(member, mKernel, mStages, cudaSingle)
+                                          : planCpuSerialMatmulSingle(member, mKernel, mStages, cpuSingle);
+        if (singleMatched) {
+          return isCuda ? "matmul uses dedicated coalesced shared-memory PTX lowering"
+                        : "matmul uses dedicated vectorized CPU SERIAL_FMA lowering";
+        }
+      }
+    }
+  }
+  const kernelspec::DeviceProfile& device = kernelspec::row_dispatch::admissionDevice(members.front());
+  kernelspec::AdmissionDeviceScope scope(device);
+  std::vector<kernelspec::SlotOperand> outputs;
+  outputs.reserve(members.size());
+  for (const kernelspec::RowDispatch& member : members)
+    outputs.insert(outputs.end(), member.slot.outputs.begin(), member.slot.outputs.end());
+  const std::string workingSet = kernelspec::dispatchWorkingSetRejection(outputs, device);
+  if (!workingSet.empty()) return workingSet;
+  if (!traits.retypesStorageViewsInRange) {
+    const std::string retype = kernelspec::storageRetypeEdgeRejection(members);
+    if (!retype.empty()) return retype;
+  }
+  if (!traits.bindsRangeShapeTable) {
+    for (size_t m = 0; m < members.size(); ++m) {
+      for (size_t state = 0; state < members[m].runtimeState.size(); ++state) {
+        if (kernelspec::runtimeStateContent(members[m], state) == kernelspec::RuntimeStateContent::SHAPE_TABLE) {
+          return "member " + std::to_string(m) + " (" + kernelspec::row_dispatch::memberName(members[m]) +
+                 ") carries a SHAPE_TABLE, which " + std::string(tables.tensors.laneName()) +
+                 " binds only per dispatch (LaneTableTraits::bindsRangeShapeTable, ADR-0194 R1)";
+        }
+      }
+    }
+  }
+  if (!plan.ok()) return plan.rejection;
+  const kernelspec::KernelStages stages = kernelspec::dispatchRangeStages(members, plan, traits);
+  if (!stages.ok()) return stages.rejection;
+  const size_t scheduled = plan.producer >= 0 ? static_cast<size_t>(plan.producer) : 0;
+  for (size_t m = 0; m < members.size(); ++m) {
+    if (m == scheduled) continue;
+    // Every member already passed single-member admission (dispatchStages); dispatchRangeMemberStages
+    // only adds SHAPE_TABLE rowExtents remapping, which is non-empty solely when mapReadsShapeTableExtents.
+    if (!members[m].mapReadsShapeTableExtents) continue;
+    const kernelspec::KernelStages own = kernelspec::dispatchRangeMemberStages(members, plan, traits, m);
+    if (!own.ok()) return own.rejection;
+  }
+  const kernelspec::RouteVerdict widthRej = kernelspec::dispatchStageWidthRejection(stages, traits);
+  if (!widthRej.empty()) return widthRej.text();
+  if (isCudaOrCpu) {
+    const kernelspec::RowDispatch& lead = members[0];
+    if (lead.kind == kernelspec::RowProgramKind::MATMUL && lead.slot.opName == "matmul") {
+      const kernelspec::DispatchKernel mKernel = kernelspec::dispatchKernelOf(lead);
+      const kernelspec::KernelStages mStages = kernelspec::dispatchStages(lead, traits);
+      CudaSerialMatmulSpec cudaSingle;
+      CpuSerialMatmulSpec cpuSingle;
+      const bool singleMatched = isCuda ? planCudaSerialMatmulSingle(lead, mKernel, mStages, cudaSingle)
+                                        : planCpuSerialMatmulSingle(lead, mKernel, mStages, cpuSingle);
+      if (singleMatched) {
+        CudaSerialMatmulSpec cudaRange;
+        CpuSerialMatmulSpec cpuRange;
+        const bool rangeMatched = isCuda ? planCudaSerialMatmulRange(members, plan, stages, cudaRange)
+                                         : planCpuSerialMatmulRange(members, plan, stages, cpuRange);
+        if (!rangeMatched) {
+          return isCuda ? "matmul uses dedicated coalesced shared-memory PTX lowering"
+                        : "matmul uses dedicated vectorized CPU SERIAL_FMA lowering";
+        }
+      }
+    }
+  }
+  (void)segmentOutputs;
   return "";
 }
 
@@ -7882,7 +8351,7 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
   }
 
   for (size_t s = 0; s < stages.stages.size(); ++s) {
-    auto* context = TritonIRBuilder::createMlirContext();
+    auto* context = acquireTritonMlirContext_();
     mlir::OpBuilder builder(context);
     TritonExprLane lane;
     lane.builder = &builder;
@@ -7895,7 +8364,7 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
         kernelspec::emitDispatchRangeStage(lane, tables, members, segmentOutputs, s);
     } catch (const std::exception& error) {
       if (lane.module) lane.module.erase();
-      delete context;
+      releaseTritonMlirContext_(context);
       for (TritonIRModule& built : out.stages) releaseTritonIRModule(built);
       out.stages.clear();
       return std::string("stage ") + std::to_string(s) + " emission: " + error.what();
@@ -7929,7 +8398,7 @@ void releaseTritonIRModule(TritonIRModule& module) {
     module.mlirModule = nullptr;
   }
   if (module.mlirContext != nullptr) {
-    delete static_cast<mlir::MLIRContext*>(module.mlirContext);
+    releaseTritonMlirContext_(static_cast<mlir::MLIRContext*>(module.mlirContext));
     module.mlirContext = nullptr;
   }
 }

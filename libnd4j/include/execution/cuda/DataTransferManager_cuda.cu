@@ -286,6 +286,9 @@ void DataTransferManager::shutdown() {
 
 void DataTransferManager::initializeP2PConnections() {
     auto& dm = DeviceManager::getInstance();
+    if (!dm.isInitialized()) {
+        dm.initialize();
+    }
     int gpuCount = dm.getCudaGpuCount();
 
     for (int i = 0; i < gpuCount; ++i) {

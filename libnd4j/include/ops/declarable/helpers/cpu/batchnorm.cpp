@@ -25,11 +25,75 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/batchnorm.h>
 #include <ops/declarable/helpers/batchnorm_scale.h>
+#include <system/Environment.h>
+#include <algorithm>
+#include <vector>
 
 #if NOT_EXCLUDED(OP_batchnorm)
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
+namespace sd {
 namespace ops {
 namespace helpers {
+
+namespace {
+
+static bool bnIsDenseC_(NDArray* arr) {
+  if (arr == nullptr || arr->ordering() != 'c') return false;
+  LongType* info = arr->shapeInfo();
+  if (!shape::strideDescendingCAscendingF(info)) return false;
+  const int rank = shape::rank(info);
+  const LongType* shp = shape::shapeOf(info);
+  const LongType* str = shape::stride(info);
+  LongType expected = 1;
+  for (int d = rank - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename Fn>
+static void bnRunSpinOrParallel_(LongType numItems, LongType workElems, Fn&& runRange) {
+  if (numItems <= 0) return;
+  if (numItems == 1 || workElems < 4096) {
+    runRange(0, numItems);
+    return;
+  }
+  const bool preferWide = workElems > 65536;
+  const LongType physMax = std::min<LongType>(
+      preferWide ? 16 : 8,
+      std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+  const int nW = static_cast<int>(std::min<LongType>(physMax, numItems));
+  if (nW >= 2) {
+    struct SpinCtx {
+      Fn* fn;
+      LongType total;
+      int workers;
+    } ctx{&runRange, numItems, nW};
+    auto spinFn = +[](int taskId, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType r0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+      const LongType r1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+      if (r0 < r1) (*c->fn)(r0, r1);
+    };
+    const bool ran = preferWide
+                         ? (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                            sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx))
+                         : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+    if (ran) return;
+  }
+  auto work = PRAGMA_THREADS_FOR { runRange(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -54,6 +118,103 @@ static void batchnorm_(NDArray* input, NDArray* mean, NDArray* variance, NDArray
 
   const sd::LongType lenBig = input->lengthOf();
   const sd::LongType lenSmall = mean->lengthOf();
+  if (lenBig == 0 || lenSmall == 0) return;
+
+  // Dense C-order single-axis fast path (covers NCHW axis=1, NHWC axis=rank-1, and 2D [N, C]):
+  // precomputes per-channel (mean, sigmaInvGam, beta) once with zero per-thread xOffsets/zOffsets
+  // allocation or outerArrayOffsets coordinate sweeps, preserving exact scalar T arithmetic.
+  if (axes.size() == 1 && axes[0] >= 0 && axes[0] < input->rankOf() &&
+      input->sizeAt(static_cast<int>(axes[0])) == lenSmall && bnIsDenseC_(input) && bnIsDenseC_(output)) {
+    const int rank = input->rankOf();
+    const int axis = static_cast<int>(axes[0]);
+    const LongType C = lenSmall;
+    LongType outer = 1;
+    for (int d = 0; d < axis; ++d) outer *= input->sizeAt(d);
+    LongType inner = 1;
+    for (int d = axis + 1; d < rank; ++d) inner *= input->sizeAt(d);
+
+    std::vector<T> meanVec(static_cast<size_t>(C));
+    std::vector<T> scaleVec(static_cast<size_t>(C));
+    std::vector<T> betaVec(static_cast<size_t>(C));
+    const LongType meanRank = shape::rank(mean->shapeInfo());
+    const LongType varianceRank = shape::rank(variance->shapeInfo());
+    const LongType gammaRank = gamma == nullptr ? 0 : shape::rank(gamma->shapeInfo());
+    const LongType betaRank = beta == nullptr ? 0 : shape::rank(beta->shapeInfo());
+    const LongType* meanShape = shape::shapeOf(mean->shapeInfo());
+    const LongType* varianceShape = shape::shapeOf(variance->shapeInfo());
+    const LongType* gammaShape = gamma == nullptr ? nullptr : shape::shapeOf(gamma->shapeInfo());
+    const LongType* betaShape = beta == nullptr ? nullptr : shape::shapeOf(beta->shapeInfo());
+    const LongType* meanStride = shape::stride(mean->shapeInfo());
+    const LongType* varianceStride = shape::stride(variance->shapeInfo());
+    const LongType* gammaStride = gamma == nullptr ? nullptr : shape::stride(gamma->shapeInfo());
+    const LongType* betaStride = beta == nullptr ? nullptr : shape::stride(beta->shapeInfo());
+    LongType coords[SD_MAX_RANK];
+    for (LongType j = 0; j < C; ++j) {
+      LongType meanOffset = 0;
+      INDEX2COORDS(j, meanRank, meanShape, coords);
+      COORDS2INDEX(meanRank, meanStride, coords, meanOffset);
+      LongType varOffset = paramSameOffset ? meanOffset : 0;
+      if (!paramSameOffset) {
+        INDEX2COORDS(j, varianceRank, varianceShape, coords);
+        COORDS2INDEX(varianceRank, varianceStride, coords, varOffset);
+      }
+      meanVec[static_cast<size_t>(j)] = m[meanOffset];
+      T sigmaInvGam =
+          static_cast<T>(1) / sd::math::sd_sqrt<T, T>(batchnormVariancePlusEpsilon<T>(v[varOffset], epsilon));
+      if (g != nullptr) {
+        LongType gammaOffset = paramSameOffset ? meanOffset : 0;
+        if (!paramSameOffset) {
+          INDEX2COORDS(j, gammaRank, gammaShape, coords);
+          COORDS2INDEX(gammaRank, gammaStride, coords, gammaOffset);
+        }
+        sigmaInvGam *= g[gammaOffset];
+      }
+      scaleVec[static_cast<size_t>(j)] = sigmaInvGam;
+      T betaVal = static_cast<T>(0);
+      if (b != nullptr) {
+        LongType betaOffset = paramSameOffset ? meanOffset : 0;
+        if (!paramSameOffset) {
+          INDEX2COORDS(j, betaRank, betaShape, coords);
+          COORDS2INDEX(betaRank, betaStride, coords, betaOffset);
+        }
+        betaVal = b[betaOffset];
+      }
+      betaVec[static_cast<size_t>(j)] = betaVal;
+    }
+
+    const T* meanPtr = meanVec.data();
+    const T* scalePtr = scaleVec.data();
+    const T* betaPtr = betaVec.data();
+    if (inner > 1) {
+      const LongType totalPlanes = outer * C;
+      bnRunSpinOrParallel_(totalPlanes, lenBig, [&](LongType p0, LongType p1) {
+        for (LongType p = p0; p < p1; ++p) {
+          const LongType c = p % C;
+          const T mv = meanPtr[c];
+          const T sv = scalePtr[c];
+          const T bv = betaPtr[c];
+          const T* xPlane = x + p * inner;
+          T* zPlane = z + p * inner;
+          PRAGMA_OMP_SIMD
+          for (LongType i = 0; i < inner; ++i) {
+            zPlane[i] = (xPlane[i] - mv) * sv + bv;
+          }
+        }
+      });
+    } else {
+      bnRunSpinOrParallel_(outer, lenBig, [&](LongType r0, LongType r1) {
+        for (LongType r = r0; r < r1; ++r) {
+          const T* xRow = x + r * C;
+          T* zRow = z + r * C;
+          PRAGMA_OMP_SIMD
+          for (LongType c = 0; c < C; ++c) {
+            zRow[c] = (xRow[c] - meanPtr[c]) * scalePtr[c] + betaPtr[c];
+          }
+        }
+      });
+    }
+    return;
+  }
 
   const sd::LongType steps = lenBig / lenSmall;
   std::vector<sd::LongType> *dimsToExclude = ShapeUtils::evalDimsToExclude(input->rankOf(), axes.size(),axes.data());

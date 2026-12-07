@@ -38,6 +38,9 @@ import org.nd4j.linalg.profiler.data.array.event.NDArrayMetaData;
 import org.nd4j.linalg.profiler.data.array.eventlog.Nd4jEventLog;
 import org.nd4j.linalg.profiler.data.array.event.NDArrayEvent;
 import org.nd4j.linalg.profiler.data.array.event.NDArrayEventType;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
+import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.nativeblas.OpaqueNDArray;
 import org.nd4j.shade.guava.primitives.Longs;
@@ -2207,19 +2210,39 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         //    shape). Duplicating its buffer verbatim keeps those strides, so dup(order) would
         //    not be in `order`'s canonical layout and flat readers (toFloatVector, data())
         //    would see physical rather than logical order.
+        boolean preserveCpuLocality = localData.isHybrid()
+                && localData.asHybrid().getOwnerDevice() != null
+                && localData.asHybrid().getOwnerDevice().getDeviceType() == DeviceType.CPU
+                && DeviceAwareOpExecutioner.isCpuExecutionAvailable();
+
         INDArray z;
-        if (isS()) {
-            // A string copy owns dense 'c' storage whatever order is asked: slot i is C-order element i for every
-            // string reader and writer, so 'f' strides would describe nothing they use (ADR 0198). Every element is
-            // read through this array's own offset and strides (a view's storage is the array it was taken from).
-            z = denseStringCopy();
-        } else if (isView() || this.ordering() != order || !Shape.hasDefaultStridesForShape(this)) {
-            // Create a new contiguous array with the proper shape and ordering
-            z = Nd4j.create(dataType(), shape(), order);
-            // Copy all elements from this array to the new contiguous array
-            z.assign(this);
-        } else {
-            z = Nd4j.create(localData.dup(), shape(), stride(), offset(), order);
+        OpaqueDataBuffer.CpuSpilloverScope cpuScope = preserveCpuLocality
+                ? OpaqueDataBuffer.enterCpuSpilloverAllocationScope()
+                : null;
+        try {
+            if (isS()) {
+                // A string copy owns dense 'c' storage whatever order is asked: slot i is C-order element i for every
+                // string reader and writer, so 'f' strides would describe nothing they use (ADR 0198). Every element is
+                // read through this array's own offset and strides (a view's storage is the array it was taken from).
+                z = denseStringCopy();
+            } else if (isView() || this.ordering() != order || !Shape.hasDefaultStridesForShape(this)) {
+                // Create a new contiguous array with the proper shape and ordering
+                z = Nd4j.create(dataType(), shape(), order);
+                // Copy all elements from this array to the new contiguous array
+                z.assign(this);
+            } else {
+                z = Nd4j.create(localData.dup(), shape(), stride(), offset(), order);
+            }
+            if (preserveCpuLocality && z != null && z.data() != null && z.data().isHybrid()) {
+                z.data().asHybrid().markValidOn(DeviceDescriptor.cpu());
+                if (z.data().asHybrid().getPinnedDevice() == null) {
+                    z.data().asHybrid().setOwnerDevice(DeviceDescriptor.cpu());
+                }
+            }
+        } finally {
+            if (cpuScope != null) {
+                cpuScope.close();
+            }
         }
 
         if(Nd4j.getEnvironment().isLogNDArrayEvents() && !callingToString.get()) {

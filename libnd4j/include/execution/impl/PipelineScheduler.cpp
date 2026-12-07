@@ -37,6 +37,35 @@ namespace modelparallel {
 
 namespace {
 
+// RAII device-affinity scope so stage forward/backward execution always runs on stage.deviceId
+// and restores the caller's device even when a stage callback or transfer throws.
+struct StageDeviceScope {
+    int previousDevice = -1;
+    bool switched = false;
+    explicit StageDeviceScope(int targetDevice) {
+        const int numDevices = AffinityManager::numberOfDevices();
+        if (targetDevice >= 0 && numDevices > 0 && targetDevice < numDevices) {
+            previousDevice = AffinityManager::currentDeviceId();
+            if (previousDevice != targetDevice) {
+                AffinityManager::setCurrentDevice(targetDevice);
+                switched = true;
+            }
+        }
+    }
+    ~StageDeviceScope() {
+        if (switched && previousDevice >= 0) {
+            AffinityManager::setCurrentDevice(previousDevice);
+        }
+    }
+};
+
+// RAII guard so `_executing` is always cleared even if a stage callback or transfer throws.
+struct ExecutingFlagGuard {
+    std::atomic<bool>& flag;
+    explicit ExecutingFlagGuard(std::atomic<bool>& target) : flag(target) { flag.store(true); }
+    ~ExecutingFlagGuard() { flag.store(false); }
+};
+
 // Allocates a dense NDArray with the shape, dtype and order of `source` on `targetDevice`. NDArray and
 // DataBuffer allocation lands on the calling thread's AffinityManager::currentDeviceId(), so the
 // current device is switched for the allocation only and restored afterwards, also when it throws.
@@ -341,7 +370,7 @@ std::vector<std::vector<NDArray*>> PipelineScheduler::forward(
         return {};
     }
 
-    _executing.store(true);
+    ExecutingFlagGuard executingGuard(_executing);
 
     // Initialize micro-batches
     initializeMicroBatches(inputs);
@@ -365,7 +394,6 @@ std::vector<std::vector<NDArray*>> PipelineScheduler::forward(
         outputs.push_back(_microBatches[mb].outputs);
     }
 
-    _executing.store(false);
     return outputs;
 }
 
@@ -376,7 +404,7 @@ std::vector<std::vector<NDArray*>> PipelineScheduler::backward(
         return {};
     }
 
-    _executing.store(true);
+    ExecutingFlagGuard executingGuard(_executing);
 
     // Set gradient outputs for each micro-batch
     for (int mb = 0; mb < _numMicroBatches; ++mb) {
@@ -397,7 +425,6 @@ std::vector<std::vector<NDArray*>> PipelineScheduler::backward(
         gradInputs.push_back(_microBatches[mb].gradInputs);
     }
 
-    _executing.store(false);
     return gradInputs;
 }
 
@@ -435,8 +462,13 @@ PipelineResult PipelineScheduler::execute(
     for (const auto& stage : _stages) {
         result.computeTimeMs += stage.totalForwardTime + stage.totalBackwardTime;
     }
-    result.pipelineEfficiency = static_cast<float>(result.computeTimeMs / result.totalTimeMs);
-    result.bubbleRatio = 1.0f - result.pipelineEfficiency;
+    if (result.totalTimeMs > 0.0) {
+        result.pipelineEfficiency = static_cast<float>(result.computeTimeMs / result.totalTimeMs);
+        result.bubbleRatio = 1.0f - result.pipelineEfficiency;
+    } else {
+        result.pipelineEfficiency = 0.0f;
+        result.bubbleRatio = 0.0f;
+    }
 
     result.success = true;
     _lastResult = result;
@@ -445,6 +477,7 @@ PipelineResult PipelineScheduler::execute(
 
 void PipelineScheduler::executeStageForward(int stageId, MicroBatch& batch) {
     auto& stage = _stages[stageId];
+    StageDeviceScope deviceScope(stage.deviceId);
 
     batch.currentStage = stageId;
     stage.state = StageState::EXECUTING_FORWARD;
@@ -490,6 +523,7 @@ void PipelineScheduler::executeStageForward(int stageId, MicroBatch& batch) {
 
 void PipelineScheduler::executeStageBackward(int stageId, MicroBatch& batch) {
     auto& stage = _stages[stageId];
+    StageDeviceScope deviceScope(stage.deviceId);
 
     batch.currentStage = stageId;
     stage.state = StageState::EXECUTING_BACKWARD;

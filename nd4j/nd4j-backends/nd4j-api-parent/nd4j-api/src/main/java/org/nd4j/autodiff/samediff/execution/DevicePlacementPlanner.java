@@ -27,6 +27,10 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.framework.device.DevicePinPolicy;
+import org.nd4j.linalg.framework.device.DevicePinning;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -164,12 +168,17 @@ public class DevicePlacementPlanner {
             DynamicShapeSlot slot = slots[i];
             int device = defaultDevice;
 
-            // Check output variable names for custom mapping
+            // Check output variable names for custom mapping, then per-model variable pins
             String[] outputNames = slot.getOutputVarNames();
             if (outputNames != null) {
                 for (String name : outputNames) {
                     if (variableToDevice.containsKey(name)) {
                         device = variableToDevice.get(name);
+                        break;
+                    }
+                    Integer pinned = resolvePinnedDevice(sd, name);
+                    if (pinned != null) {
+                        device = pinned;
                         break;
                     }
                 }
@@ -181,6 +190,11 @@ public class DevicePlacementPlanner {
                 for (String name : inputNames) {
                     if (variableToDevice.containsKey(name)) {
                         device = variableToDevice.get(name);
+                        break;
+                    }
+                    Integer pinned = resolvePinnedDevice(sd, name);
+                    if (pinned != null) {
+                        device = pinned;
                         break;
                     }
                 }
@@ -237,7 +251,8 @@ public class DevicePlacementPlanner {
         Map<String, Integer> constantDevices = new HashMap<>();
         for (SDVariable var : sd.variables()) {
             if (var.getVariableType() == VariableType.CONSTANT || var.getVariableType() == VariableType.VARIABLE) {
-                constantDevices.put(var.name(), deviceId);
+                Integer pinned = resolvePinnedDevice(sd, var.name());
+                constantDevices.put(var.name(), pinned != null ? pinned : deviceId);
             }
         }
 
@@ -255,11 +270,37 @@ public class DevicePlacementPlanner {
         Map<String, Integer> constantDevices = new HashMap<>();
         for (SDVariable var : sd.variables()) {
             if (var.getVariableType() == VariableType.CONSTANT || var.getVariableType() == VariableType.VARIABLE) {
-                int device = variableToDevice.getOrDefault(var.name(), defaultDevice);
-                constantDevices.put(var.name(), device);
+                Integer device = variableToDevice.get(var.name());
+                if (device == null) {
+                    device = resolvePinnedDevice(sd, var.name());
+                }
+                constantDevices.put(var.name(), device != null ? device : defaultDevice);
             }
         }
         return constantDevices;
+    }
+
+    private static Integer resolvePinnedDevice(SameDiff sd, String varName) {
+        if (sd == null || varName == null) {
+            return null;
+        }
+        DevicePinning pin = sd.getVariablePinning(varName);
+        if (pin == null || pin.getPolicy() == null) {
+            return null;
+        }
+        if (pin.getPolicy() == DevicePinPolicy.EXPLICIT && pin.getExplicitDeviceId() >= 0) {
+            return pin.getExplicitDeviceId();
+        }
+        if (pin.getPolicy() == DevicePinPolicy.STICKY) {
+            INDArray arr = sd.peekArrForVarName(varName);
+            if (arr != null) {
+                Integer dev = Nd4j.getAffinityManager().getDeviceForArray(arr);
+                if (dev != null && dev >= 0) {
+                    return dev;
+                }
+            }
+        }
+        return null;
     }
 
     private static PlacementPlan singleDevicePlan(int numSlots, int deviceId, PlacementStrategy strategy) {

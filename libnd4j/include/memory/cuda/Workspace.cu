@@ -286,6 +286,13 @@ void Workspace::expandBy(LongType numBytes, LongType secondaryBytes) {
 void Workspace::expandTo(LongType numBytes, LongType secondaryBytes) { this->init(numBytes, secondaryBytes); }
 
 void Workspace::freeSpills() {
+  std::vector<void*> deviceSpills;
+  std::vector<void*> hostSpills;
+  {
+    std::lock_guard<std::mutex> spillsLock(_mutexSpills);
+    deviceSpills.swap(_spills);
+    hostSpills.swap(_spillsSecondary);
+  }
   _spillsSize = 0;
   _spillsSizeSecondary = 0;
 
@@ -294,19 +301,27 @@ void Workspace::freeSpills() {
   // When called from scopeIn() on a fresh workspace (no spills), this unnecessary
   // initialization can fail with cudaErrorMemoryAllocation if GPU memory is tight
   // (e.g., after a large DSP execution that hasn't fully released pool memory).
-  if (!_spills.empty()) {
+  if (!deviceSpills.empty()) {
+    int savedDevice = -1;
+    bool switchedDevice = false;
+    if (this->_deviceId >= 0 && cudaGetDevice(&savedDevice) == cudaSuccess && savedDevice != this->_deviceId) {
+      if (cudaSetDevice(this->_deviceId) == cudaSuccess) {
+        switchedDevice = true;
+      }
+    }
     cudaStream_t stream = currentStream();
-    for (auto v : _spills) {
+    for (auto v : deviceSpills) {
       // A spill can outlive its scope in a borrowed buffer that another stream still reads:
       // it returns to the pool on a stream ordered after every recorded access.
       leases::releaseBacking(v, stream);
     }
-    _spills.clear();
+    if (switchedDevice && savedDevice >= 0) {
+      cudaSetDevice(savedDevice);
+    }
   }
 
-  if (!_spillsSecondary.empty()) {
-    for (auto v : _spillsSecondary) releaseHostStorage(this, v, _secondaryUsePlainMalloc, "spill");
-    _spillsSecondary.clear();
+  if (!hostSpills.empty()) {
+    for (auto v : hostSpills) releaseHostStorage(this, v, _secondaryUsePlainMalloc, "spill");
   }
 }
 
@@ -315,7 +330,19 @@ Workspace::~Workspace() {
   // storage of an external workspace and true for storage init() allocated to replace it.
   if (this->_allocatedHost) releaseHostStorage(this, this->_ptrHost, _secondaryUsePlainMalloc, "base-destructor");
 
-  if (this->_allocatedDevice) leases::releaseBacking(this->_ptrDevice, currentStream());
+  if (this->_allocatedDevice) {
+    int savedDevice = -1;
+    bool switchedDevice = false;
+    if (this->_deviceId >= 0 && cudaGetDevice(&savedDevice) == cudaSuccess && savedDevice != this->_deviceId) {
+      if (cudaSetDevice(this->_deviceId) == cudaSuccess) {
+        switchedDevice = true;
+      }
+    }
+    leases::releaseBacking(this->_ptrDevice, currentStream());
+    if (switchedDevice && savedDevice >= 0) {
+      cudaSetDevice(savedDevice);
+    }
+  }
 
   freeSpills();
 }

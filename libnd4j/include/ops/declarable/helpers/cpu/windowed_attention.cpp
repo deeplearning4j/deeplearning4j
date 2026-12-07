@@ -28,15 +28,71 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/attention_mask_semantics.h>
 #include <ops/declarable/helpers/windowed_attention.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cmath>
 #include <system/selective_rendering.h>
+#include <type_traits>
+#include <vector>
 
 #if NOT_EXCLUDED(OP_windowed_attention)
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void windowedAttnRunSpinOrParallel_(LongType totalTasks, LongType totalWork, Fn&& fn) {
+    if (totalTasks <= 0) return;
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    if (totalTasks <= 1 || physMax <= 1 || totalWork < 8192) {
+        fn(0, totalTasks);
+        return;
+    }
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int tid, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->total / c->workers;
+        const LongType rem = c->total % c->workers;
+        const LongType s = tid * base + (tid < rem ? tid : rem);
+        const LongType e = s + base + (tid < rem ? 1 : 0);
+        if (s < e) (*c->fn)(s, e);
+    };
+    if (totalWork < 262144) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 8192)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, totalTasks, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, totalTasks, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+}  // namespace
 
 // Accumulator type: double when T=double for precision, float otherwise (matches the
 // shared_kv_attention / lightning_attention / mla_attention convention elsewhere in this
@@ -138,112 +194,145 @@ static void windowedAttention_(sd::LaunchContext* context,
     const auto outHeadStride = output->strideAt(2);
     const auto outDimStride = output->strideAt(3);
 
-    // Parallel over batch and heads
-    auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
-        // Temporary buffers for attention scores, sized to the true worst-case window span.
-        std::vector<AccT> scores(maxWindowSpan);
-        std::vector<AccT> softmaxScores(maxWindowSpan);
+    // Parallel over batch * numHeads * seqLen
+    const sd::LongType headQueries = static_cast<sd::LongType>(numHeads) * seqLen;
+    const sd::LongType totalQueries = batchSize * headQueries;
+    const sd::LongType totalWork =
+        totalQueries * std::max<sd::LongType>(1, maxWindowSpan) * std::max<sd::LongType>(1, headDim) * 2;
+    const bool qkUnitDim = (qDimStride == 1 && kDimStride == 1);
+    const bool vUnitDim = (vDimStride == 1);
+    const bool outUnitDim = (outDimStride == 1);
+    const AccT maskedSentinel = static_cast<AccT>(attentionMaskedScore<T>());
 
-        for (sd::LongType idx = start; idx < stop; idx += increment) {
-            const sd::LongType b = idx / numHeads;
-            const sd::LongType h = idx % numHeads;
+    if (totalQueries <= 0 || headDim <= 0) return;
 
-            const T* batchQuery = queryBuffer + b * qBatchStride + h * qHeadStride;
+    windowedAttnRunSpinOrParallel_(totalQueries, totalWork, [=](sd::LongType start, sd::LongType stop) {
+        static thread_local std::vector<AccT> tlScores;
+        static thread_local std::vector<AccT> tlSoftmax;
+        static thread_local std::vector<AccT> tlAcc;
+        if (static_cast<int>(tlScores.size()) < maxWindowSpan) {
+            tlScores.resize(static_cast<size_t>(maxWindowSpan));
+            tlSoftmax.resize(static_cast<size_t>(maxWindowSpan));
+        }
+        if (static_cast<sd::LongType>(tlAcc.size()) < headDim) {
+            tlAcc.resize(static_cast<size_t>(headDim));
+        }
+        AccT* scores = tlScores.data();
+        AccT* softmaxScores = tlSoftmax.data();
+        AccT* acc = tlAcc.data();
+
+        for (sd::LongType idx = start; idx < stop; ++idx) {
+            const sd::LongType b = idx / headQueries;
+            const sd::LongType rem = idx % headQueries;
+            const sd::LongType h = rem / seqLen;
+            const sd::LongType q = rem % seqLen;
+
             const T* batchKey = keyBuffer + b * kBatchStride + h * kHeadStride;
             const T* batchValue = valueBuffer + b * vBatchStride + h * vHeadStride;
-            T* batchOutput = outputBuffer + b * outBatchStride + h * outHeadStride;
+            const T* queryVec = queryBuffer + b * qBatchStride + h * qHeadStride + q * qSeqStride;
+            T* outputVec = outputBuffer + b * outBatchStride + h * outHeadStride + q * outSeqStride;
+            const T* biasRow =
+                (biasBuffer != nullptr) ? (biasBuffer + h * biasHeadStride + static_cast<int>(q % windowSize) * biasQStride) : nullptr;
+            const T* maskRow =
+                (maskBuffer != nullptr) ? (maskBuffer + b * maskBatchStride + q * maskQStride) : nullptr;
 
-            // For each query position
-            for (sd::LongType q = 0; q < seqLen; q++) {
-                // Apply shift if specified
-                sd::LongType shiftedQ = q;
-                if (shiftSize > 0) {
-                    shiftedQ = (q + shiftSize) % seqLen;
-                }
+            // Apply shift if specified
+            sd::LongType shiftedQ = q;
+            if (shiftSize > 0) {
+                shiftedQ = (q + shiftSize) % seqLen;
+            }
 
-                const T* queryVec = batchQuery + q * qSeqStride;
-                T* outputVec = batchOutput + q * outSeqStride;
+            // Determine window bounds
+            const sd::LongType windowStart = std::max(static_cast<sd::LongType>(0), shiftedQ - halfWindow);
+            const sd::LongType windowEnd = std::min(seqLen, shiftedQ + halfWindow + 1);
+            const int actualWindowSize = static_cast<int>(windowEnd - windowStart);
 
-                // Determine window bounds
-                sd::LongType windowStart = std::max(static_cast<sd::LongType>(0), shiftedQ - halfWindow);
-                sd::LongType windowEnd = std::min(seqLen, shiftedQ + halfWindow + 1);
-                int actualWindowSize = static_cast<int>(windowEnd - windowStart);
+            // Compute attention scores within window
+            AccT maxScore = maskedSentinel;
+            for (int w = 0; w < actualWindowSize; w++) {
+                const sd::LongType k = windowStart + w;
+                const T* keyVec = batchKey + k * kSeqStride;
 
-                // Compute attention scores within window
-                AccT maxScore = static_cast<AccT>(attentionMaskedScore<T>());
-                for (int w = 0; w < actualWindowSize; w++) {
-                    sd::LongType k = windowStart + w;
-                    const T* keyVec = batchKey + k * kSeqStride;
-
-                    // Dot product, accumulated in AccT so HALF/BFLOAT16 don't lose precision
-                    // across headDim additions.
-                    AccT score = static_cast<AccT>(0);
+                AccT score = static_cast<AccT>(0);
+                if (qkUnitDim) {
+                    for (sd::LongType d = 0; d < headDim; d++) {
+                        score += static_cast<AccT>(queryVec[d]) * static_cast<AccT>(keyVec[d]);
+                    }
+                } else {
                     for (sd::LongType d = 0; d < headDim; d++) {
                         score += static_cast<AccT>(queryVec[d * qDimStride]) *
                                  static_cast<AccT>(keyVec[d * kDimStride]);
                     }
-                    score *= scaleFactor;
+                }
+                score *= scaleFactor;
 
-                    // Add relative position bias if provided
-                    if (biasBuffer != nullptr) {
-                        // Bias shape: [num_heads, window_size, window_size]
-                        // Map positions to bias indices
-                        int biasQ = static_cast<int>(q % windowSize);
-                        int biasK = static_cast<int>(k % windowSize);
-                        score += static_cast<AccT>(
-                            biasBuffer[h * biasHeadStride + biasQ * biasQStride + biasK * biasKStride]);
-                    }
-
-                    // Apply attention mask if provided. isAttentionMaskMasked/attentionMaskedScore
-                    // (attention_mask_semantics.h) are the single shared definition of "masked" for
-                    // every dtype/backend: the legacy FLOAT/DOUBLE threshold (-1e30) is preserved,
-                    // and HALF/BFLOAT16 correctly treat their own finite sentinel as masked instead
-                    // of silently never matching.
-                    if (maskBuffer != nullptr) {
-                        T maskVal = maskBuffer[b * maskBatchStride + q * maskQStride + k * maskKStride];
-                        if (isAttentionMaskMasked<T>(maskVal)) {
-                            score = static_cast<AccT>(attentionMaskedScore<T>());
-                        }
-                    }
-
-                    scores[w] = score;
-                    maxScore = std::max(maxScore, score);
+                if (biasRow != nullptr) {
+                    const int biasK = static_cast<int>(k % windowSize);
+                    score += static_cast<AccT>(biasRow[biasK * biasKStride]);
                 }
 
-                // Softmax (accumulated in AccT)
-                AccT sumExp = static_cast<AccT>(0);
+                if (maskRow != nullptr) {
+                    const T maskVal = maskRow[k * maskKStride];
+                    if (isAttentionMaskMasked<T>(maskVal)) {
+                        score = maskedSentinel;
+                    }
+                }
+
+                scores[w] = score;
+                maxScore = std::max(maxScore, score);
+            }
+
+            // Softmax (accumulated in AccT; keep /= sumExp for 0-ULP parity)
+            AccT sumExp = static_cast<AccT>(0);
+            for (int w = 0; w < actualWindowSize; w++) {
+                softmaxScores[w] = sd::math::sd_exp<AccT, AccT>(scores[w] - maxScore);
+                sumExp += softmaxScores[w];
+            }
+            for (int w = 0; w < actualWindowSize; w++) {
+                softmaxScores[w] /= sumExp;
+            }
+
+            // Store attention weights if requested
+            if (weightsBuffer != nullptr) {
+                T* weightsRow = weightsBuffer + b * weightsBatchStride + h * weightsHeadStride + q * weightsQStride;
                 for (int w = 0; w < actualWindowSize; w++) {
-                    softmaxScores[w] = sd::math::sd_exp<AccT, AccT>(scores[w] - maxScore);
-                    sumExp += softmaxScores[w];
+                    const sd::LongType k = windowStart + w;
+                    weightsRow[k * weightsKStride] = static_cast<T>(softmaxScores[w]);
                 }
-                for (int w = 0; w < actualWindowSize; w++) {
-                    softmaxScores[w] /= sumExp;
-                }
+            }
 
-                // Store attention weights if requested
-                if (weightsBuffer != nullptr) {
-                    for (int w = 0; w < actualWindowSize; w++) {
-                        sd::LongType k = windowStart + w;
-                        weightsBuffer[b * weightsBatchStride + h * weightsHeadStride +
-                                      q * weightsQStride + k * weightsKStride] = static_cast<T>(softmaxScores[w]);
+            // Weighted sum of values: w outer, d inner (exact ascending-w order = 0-ULP bit-exact, unit-stride V reads).
+            std::fill_n(acc, headDim, static_cast<AccT>(0));
+            if (vUnitDim) {
+                for (int w = 0; w < actualWindowSize; w++) {
+                    const AccT sw = softmaxScores[w];
+                    const T* valueVec = batchValue + (windowStart + w) * vSeqStride;
+                    PRAGMA_OMP_SIMD
+                    for (sd::LongType d = 0; d < headDim; d++) {
+                        acc[d] += sw * static_cast<AccT>(valueVec[d]);
                     }
                 }
+            } else {
+                for (int w = 0; w < actualWindowSize; w++) {
+                    const AccT sw = softmaxScores[w];
+                    const T* valueVec = batchValue + (windowStart + w) * vSeqStride;
+                    for (sd::LongType d = 0; d < headDim; d++) {
+                        acc[d] += sw * static_cast<AccT>(valueVec[d * vDimStride]);
+                    }
+                }
+            }
 
-                // Weighted sum of values, accumulated in AccT.
+            if (outUnitDim) {
                 for (sd::LongType d = 0; d < headDim; d++) {
-                    AccT sum = static_cast<AccT>(0);
-                    for (int w = 0; w < actualWindowSize; w++) {
-                        sd::LongType v = windowStart + w;
-                        const T* valueVec = batchValue + v * vSeqStride;
-                        sum += softmaxScores[w] * static_cast<AccT>(valueVec[d * vDimStride]);
-                    }
-                    outputVec[d * outDimStride] = static_cast<T>(sum);
+                    outputVec[d] = static_cast<T>(acc[d]);
+                }
+            } else {
+                for (sd::LongType d = 0; d < headDim; d++) {
+                    outputVec[d * outDimStride] = static_cast<T>(acc[d]);
                 }
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, batchSize * numHeads, 1);
+    });
 }
 
 void windowedAttention(sd::LaunchContext* context,

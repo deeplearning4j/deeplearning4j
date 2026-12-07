@@ -44,6 +44,7 @@
 #include <graph/kernelspec/VendorTensorLayout.h>
 #include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <helpers/MKLDNNStream.h>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/batchnorm_scale.h>
 #include <ops/declarable/helpers/lrn.h>
 #include <ops/declarable/platform/VendorNativeFixup.h>
@@ -401,6 +402,8 @@ struct EltwiseForwardArtifact {
   dnnl::memory::desc xUser, zUser;
   dnnl::eltwise_forward::primitive_desc pd;
   dnnl::eltwise_forward primitive;
+  dnnl::memory xMem, zMem;
+  bool directLayout = false;
 };
 
 struct EltwiseBackwardArtifact {
@@ -430,6 +433,11 @@ EltwiseForwardArtifact buildEltwiseForward(NDArray* x, NDArray* z, dnnl::algorit
   built.pd = dnnl::eltwise_forward::primitive_desc(engine, dnnl::prop_kind::forward_inference, alg, built.xUser,
                                                    primitiveDst, alpha, beta, attr);
   built.primitive = dnnl::eltwise_forward(built.pd);
+  built.directLayout = (built.pd.src_desc() == built.xUser) && (built.pd.dst_desc() == built.zUser);
+  if (built.directLayout) {
+    built.xMem = dnnl::memory(built.xUser, engine, DNNL_MEMORY_NONE);
+    built.zMem = dnnl::memory(built.zUser, engine, DNNL_MEMORY_NONE);
+  }
   return built;
 }
 
@@ -437,9 +445,22 @@ EltwiseForwardArtifact buildEltwiseForward(NDArray* x, NDArray* z, dnnl::algorit
 // share also takes it in mkldnnUtils.cpp's runShare): an eltwise kernel's subnormal handling is native's.
 void runEltwiseForward(EltwiseForwardArtifact& artifact, NDArray* x, NDArray* z) {
   const graph::CpuIslandNativeMathScope nativeMath;
+  const onednnUtils::ElementwiseTeamScope team(x->lengthOf());
+  dnnl::stream& stream = onednnUtils::threadStream();
+  if (artifact.directLayout) {
+    artifact.xMem.set_data_handle(x->buffer());
+    artifact.zMem.set_data_handle(z->buffer());
+    const dnnl_exec_arg_t execArgs[2] = {
+        {DNNL_ARG_SRC, artifact.xMem.get()},
+        {DNNL_ARG_DST, artifact.zMem.get()},
+    };
+    const dnnl_status_t st = dnnl_primitive_execute(artifact.primitive.get(), stream.get(), 2, execArgs);
+    if (st != dnnl_success) throw dnnl::error(st, "could not execute a primitive");
+    stream.wait();
+    return;
+  }
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
   std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream& stream = onednnUtils::threadStream();
   onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser, artifact.pd.src_desc(), args[DNNL_ARG_SRC]);
   auto zMem =
       onednnUtils::loadDataToMklStream(*z, engine, stream, artifact.zUser, artifact.pd.dst_desc(), args[DNNL_ARG_DST]);
@@ -510,6 +531,7 @@ struct IntegerPowMultiplyArtifact {
   dnnl::memory::desc xMd, zMd;
   dnnl::binary::primitive_desc pd;
   dnnl::binary primitive;
+  dnnl::memory xMem, zMem;
   int steps = 1;
 };
 
@@ -530,23 +552,35 @@ IntegerPowMultiplyArtifact buildIntegerPowMultiply(NDArray* x, NDArray* z, int s
   }
   built.pd = dnnl::binary::primitive_desc(engine, dnnl::algorithm::binary_mul, built.xMd, built.xMd, built.zMd, attr);
   built.primitive = dnnl::binary(built.pd);
+  built.xMem = dnnl::memory(built.xMd, engine, DNNL_MEMORY_NONE);
+  built.zMem = dnnl::memory(built.zMd, engine, DNNL_MEMORY_NONE);
   return built;
 }
 
 void runIntegerPowMultiply(IntegerPowMultiplyArtifact& artifact, NDArray* x, NDArray* z) {
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+  const onednnUtils::ElementwiseTeamScope team(x->lengthOf());
   dnnl::stream& stream = onednnUtils::threadStream();
   // No loadDataToMklStream reorder negotiation: binary_mul accepts the arrays' own strided
   // layout directly (the deleted cube hand file's own approach -- binary primitives, unlike
   // eltwise_forward, never request format_tag::any).
-  dnnl::memory xMem(artifact.xMd, engine, x->buffer());
-  dnnl::memory zMem(artifact.zMd, engine, z->buffer());
-  std::unordered_map<int, dnnl::memory> args;
-  args[DNNL_ARG_SRC_0] = xMem;
-  args[DNNL_ARG_SRC_1] = xMem;
-  args[DNNL_ARG_DST] = zMem;
-  for (int i = 1; i < artifact.steps; ++i) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(i - 1) | DNNL_ARG_SRC_1] = xMem;
-  artifact.primitive.execute(stream, args);
+  artifact.xMem.set_data_handle(x->buffer());
+  artifact.zMem.set_data_handle(z->buffer());
+  const int nArgs = 2 + artifact.steps;
+  dnnl_exec_arg_t stackArgs[16];
+  std::vector<dnnl_exec_arg_t> heapArgs;
+  dnnl_exec_arg_t* execArgs = stackArgs;
+  if (nArgs > 16) {
+    heapArgs.resize(static_cast<size_t>(nArgs));
+    execArgs = heapArgs.data();
+  }
+  execArgs[0] = {DNNL_ARG_SRC_0, artifact.xMem.get()};
+  execArgs[1] = {DNNL_ARG_SRC_1, artifact.xMem.get()};
+  execArgs[2] = {DNNL_ARG_DST, artifact.zMem.get()};
+  for (int i = 1; i < artifact.steps; ++i) {
+    execArgs[2 + i] = {DNNL_ARG_ATTR_MULTIPLE_POST_OP(i - 1) | DNNL_ARG_SRC_1, artifact.xMem.get()};
+  }
+  const dnnl_status_t st = dnnl_primitive_execute(artifact.primitive.get(), stream.get(), nArgs, execArgs);
+  if (st != dnnl_success) throw dnnl::error(st, "could not execute a primitive");
   stream.wait();
 }
 
@@ -992,12 +1026,16 @@ struct ReduceArtifact {
   dnnl::memory::desc xDesc;
   dnnl::memory::desc zDesc;
   dnnl::reduction::primitive_desc primDesc;
+  dnnl::reduction primitive;
   // Every reduced axis has extent 1, so src and dst (in dnnl's kept-axis form) have the same
   // dims. dnnl::reduction refuses that descriptor ("reduction primitive doesn't support identity
   // operation", oneDNN 3.8.1 src/common/reduction.cpp), and the sum, mean and product of one
   // element are that element: the call is oneDNN's copy.
   bool identity = false;
   dnnl::reorder::primitive_desc copyDesc;
+  dnnl::reorder copyPrimitive;
+  dnnl::memory xMem;
+  dnnl::memory zMem;
 };
 
 // Shared by capability() and run() below: the central "reduce"/"axes"
@@ -1008,11 +1046,12 @@ struct ReduceArtifact {
 // independent derivations of which axes a call collapses.
 struct OneDnnReduceAxes {
   bool keepDims = false;
-  std::vector<bool> reducedAxis;  // size == x's rank
+  bool reducedAxis[DNNL_MAX_NDIMS] = {};
   int reducedCount = 0;
 };
 
 std::string decodeOneDnnReduceAxes(const ResolvedProgramCall& call, int rank, OneDnnReduceAxes& out) {
+  if (rank <= 0 || rank > DNNL_MAX_NDIMS) return "the rank must be in [1, DNNL_MAX_NDIMS (12)]";
   const auto* reduce = findAttribute(call, "reduce");
   if (reduce == nullptr || reduce->integers.size() != 3) return "the central reduce region is incomplete";
   out.keepDims = reduce->integers[0] != 0;
@@ -1020,15 +1059,15 @@ std::string decodeOneDnnReduceAxes(const ResolvedProgramCall& call, int rank, On
   if (identity) return "an empty axes input returns the input unchanged";
   const auto* axesAttr = findAttribute(call, "axes");
   if (axesAttr == nullptr || axesAttr->integers.empty()) return "the central reduce axes list is incomplete";
-  out.reducedAxis.assign(static_cast<size_t>(rank), false);
+  for (int i = 0; i < rank; ++i) out.reducedAxis[i] = false;
   for (LongType rawAxis : axesAttr->integers) {
     LongType axis = rawAxis < 0 ? rawAxis + rank : rawAxis;
     if (axis < 0 || axis >= rank) return "a reduce axis is out of range";
-    out.reducedAxis[static_cast<size_t>(axis)] = true;
+    out.reducedAxis[axis] = true;
   }
   out.reducedCount = 0;
-  for (bool reduced : out.reducedAxis)
-    if (reduced) ++out.reducedCount;
+  for (int i = 0; i < rank; ++i)
+    if (out.reducedAxis[i]) ++out.reducedCount;
   if (out.reducedCount == 0) return "no dimension is collapsed";
   return "";
 }
@@ -1092,16 +1131,16 @@ class OneDnnReductionPrimitive final : public kernelspec::VendorPrimitive {
             const std::vector<NDArray*>& outputs) override {
     NDArray* x = inputs[0];
     NDArray* z = outputs[0];
-    const int rank = x->rankOf();
-    OneDnnReduceAxes decoded;
-    const std::string axesRejection = decodeOneDnnReduceAxes(call, rank, decoded);
-    if (!axesRejection.empty())
-      throw std::runtime_error("oneDNN REDUCE run: " + axesRejection);
-    const dnnl::algorithm alg = call.entry == "reduction_sum" ? dnnl::algorithm::reduction_sum
-                                : call.entry == "reduction_mean" ? dnnl::algorithm::reduction_mean
-                                                                  : dnnl::algorithm::reduction_mul;
-    auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     ReduceArtifact& artifact = _cache.getOrBuild(call, [&]() {
+      const int rank = x->rankOf();
+      OneDnnReduceAxes decoded;
+      const std::string axesRejection = decodeOneDnnReduceAxes(call, rank, decoded);
+      if (!axesRejection.empty())
+        throw std::runtime_error("oneDNN REDUCE run: " + axesRejection);
+      const dnnl::algorithm alg = call.entry == "reduction_sum" ? dnnl::algorithm::reduction_sum
+                                  : call.entry == "reduction_mean" ? dnnl::algorithm::reduction_mean
+                                                                    : dnnl::algorithm::reduction_mul;
+      auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
       ReduceArtifact entry;
       dnnl::memory::dims xDims = *x->getShapeAsFlatVector();
       const dnnl::memory::data_type xType = onednnUtils::storageType(x->dataType());
@@ -1115,8 +1154,9 @@ class OneDnnReductionPrimitive final : public kernelspec::VendorPrimitive {
       } else {
         // keepDims=false: dnnl's dst still needs every reduced axis present at size 1 (see
         // capability() above). Describe it directly over z's own buffer with those axes
-        // reinserted at size 1 -- never a copy. A reduced axis's stride is never read by oneDNN (a
-        // unit-extent axis is never indexed past 0), so 0 is as correct as any other value.
+        // reinserted at size 1 -- never a copy. Assign canonical descending strides to
+        // size-1 reduced axes (instead of 0) so dense C-order outputs still match oneDNN's
+        // plain nchw/ncw/nc format tags and select jit_uni_reduction_t instead of ref_reduction_t.
         dnnl::memory::dims zDims(rank), zStrides(rank);
         int zi = 0;
         for (int i = 0; i < rank; ++i) {
@@ -1129,29 +1169,43 @@ class OneDnnReductionPrimitive final : public kernelspec::VendorPrimitive {
             ++zi;
           }
         }
+        dnnl::memory::dim runningStride = 1;
+        for (int i = rank - 1; i >= 0; --i) {
+          if (decoded.reducedAxis[i]) {
+            zStrides[i] = runningStride;
+          } else {
+            runningStride = zStrides[i] * zDims[i];
+          }
+        }
         entry.zDesc = dnnl::memory::desc(zDims, zType, zStrides);
       }
       entry.identity = true;
       for (int i = 0; i < rank; ++i)
         if (decoded.reducedAxis[i] && x->sizeAt(i) != 1) entry.identity = false;
-      if (entry.identity)
+      if (entry.identity) {
         entry.copyDesc =
             dnnl::reorder::primitive_desc(engine, entry.xDesc, engine, entry.zDesc, kernelspec::oneDnnStrictAttr());
-      else
+        entry.copyPrimitive = dnnl::reorder(entry.copyDesc);
+      } else {
         entry.primDesc = dnnl::reduction::primitive_desc(engine, alg, entry.xDesc, entry.zDesc, 0.f, 0.f,
                                                          kernelspec::oneDnnStrictAttr());
+        entry.primitive = dnnl::reduction(entry.primDesc);
+      }
+      entry.xMem = dnnl::memory(entry.xDesc, engine, DNNL_MEMORY_NONE);
+      entry.zMem = dnnl::memory(entry.zDesc, engine, DNNL_MEMORY_NONE);
       return entry;
     });
+    const onednnUtils::ElementwiseTeamScope team(x->lengthOf());
     dnnl::stream& stream = onednnUtils::threadStream();
-    std::unordered_map<int, dnnl::memory> args;
-    dnnl::memory xMem(artifact.xDesc, engine, x->buffer());
-    dnnl::memory zMem(artifact.zDesc, engine, z->buffer());
-    args[DNNL_ARG_SRC] = xMem;
-    args[DNNL_ARG_DST] = zMem;
-    if (artifact.identity)
-      dnnl::reorder(artifact.copyDesc).execute(stream, args);
-    else
-      dnnl::reduction(artifact.primDesc).execute(stream, args);
+    artifact.xMem.set_data_handle(x->buffer());
+    artifact.zMem.set_data_handle(z->buffer());
+    const dnnl_exec_arg_t execArgs[2] = {
+        {DNNL_ARG_SRC, artifact.xMem.get()},
+        {DNNL_ARG_DST, artifact.zMem.get()},
+    };
+    dnnl_primitive_t prim = artifact.identity ? artifact.copyPrimitive.get() : artifact.primitive.get();
+    const dnnl_status_t st = dnnl_primitive_execute(prim, stream.get(), 2, execArgs);
+    if (st != dnnl_success) throw dnnl::error(st, "could not execute a primitive");
     stream.wait();
     return Status::OK;
   }
@@ -2305,6 +2359,22 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
   Status runMatmul(const ResolvedProgramCall& call, NDArray* x, NDArray* y, NDArray* z,
                    const kernelspec::DelegatedEpilogue& epilogue, int& applied) {
     applied = 0;
+    // Fast path for FP32 plain M=1 decode GEMV (no bias/activation epilogue):
+    // bypasses dnnl::matmul's per-call unordered_map/memory wrapping and 32-thread ThreadPool
+    // futex wakeups, routing directly into MmulHelper::matmul's 0-ULP AVX2+FMA short-spin pool.
+    if (epilogue.members == 0 && x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 &&
+        z->dataType() == DataType::FLOAT32 && x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
+      const int xRank = x->rankOf();
+      const int yRank = y->rankOf();
+      const int zRank = z->rankOf();
+      const bool isM1Rank3 = (xRank == 3 && zRank == 3 && (yRank == 2 || (yRank == 3 && y->sizeAt(0) == 1)) &&
+                              x->sizeAt(0) == 1 && z->sizeAt(0) == 1 && x->sizeAt(1) == 1 && z->sizeAt(1) == 1);
+      const bool isM1Rank2 = (xRank == 2 && yRank == 2 && zRank == 2 && x->sizeAt(0) == 1 && z->sizeAt(0) == 1);
+      if (isM1Rank3 || isM1Rank2) {
+        MmulHelper::matmul(x, y, z, false, false, 1.0, 0.0);
+        return Status::OK;
+      }
+    }
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     // The epilogue members attached as post-ops are not in the call fingerprint.
     MatmulArtifact& artifact = _cache.getOrBuild(call, kernelspec::epilogueCacheKey(epilogue), [&]() {

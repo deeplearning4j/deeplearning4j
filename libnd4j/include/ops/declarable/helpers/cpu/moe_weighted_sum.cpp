@@ -36,21 +36,64 @@
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/moe_weighted_sum.h>
 #include <ops/ops.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 #include <system/selective_rendering.h>
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
 #if NOT_EXCLUDED(OP_moe_weighted_sum)
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
 
+namespace {
+template <typename Fn>
+static void moeWsRunSpinOrParallel_(sd::LongType numItems, sd::LongType workElems, Fn&& runRange) {
+    if (numItems <= 0) return;
+    const int maxMaster = std::max(1, static_cast<int>(sd::Environment::getInstance().maxMasterThreads()));
+    if (numItems == 1 || workElems < 8192 || maxMaster <= 1) {
+        runRange(0, numItems);
+        return;
+    }
+    const bool useWide = workElems >= 65536;
+    const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : 8;
+    const int nW = static_cast<int>(std::min<sd::LongType>(
+        numItems, std::min<sd::LongType>(maxMaster, std::min<int>(useWide ? 16 : 8, std::max(1, poolMax)))));
+    if (nW >= 2) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        struct SpinCtx {
+            FnT* fn;
+            sd::LongType total;
+            int workers;
+        } ctx{&runRange, numItems, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<SpinCtx*>(raw);
+            const sd::LongType s0 = (static_cast<sd::LongType>(taskId) * c->total) / c->workers;
+            const sd::LongType s1 = (static_cast<sd::LongType>(taskId + 1) * c->total) / c->workers;
+            if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { runRange(static_cast<sd::LongType>(start), static_cast<sd::LongType>(stop)); };
+    samediff::Threads::parallel_tad(func, 0, numItems, 1, std::min<sd::LongType>(numItems, maxMaster));
+}
+}  // namespace
+
 // weights [T, topK], of data type W, as a contiguous AccT buffer.
 template <typename W, typename AccT>
-static void moeLoadWeights_(NDArray* weights, std::vector<AccT>& dst) {
+static void moeLoadWeights_(NDArray* weights, AccT* dst) {
     using WideW = typename simdOps::AggregateType<W>::type;
 
     const sd::LongType numTokens = weights->sizeAt(0);
@@ -59,16 +102,25 @@ static void moeLoadWeights_(NDArray* weights, std::vector<AccT>& dst) {
     const sd::LongType wStrideK  = weights->strideAt(1);
     const W* wPtr = weights->bufferAsT<W>();
 
+    if (wStrideK == 1 && wStrideT == topK) {
+        const sd::LongType n = numTokens * topK;
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < n; ++i) {
+            dst[i] = static_cast<AccT>(static_cast<WideW>(wPtr[i]));
+        }
+        return;
+    }
     for (sd::LongType t = 0; t < numTokens; t++) {
+        const W* wRow = wPtr + t * wStrideT;
+        AccT* dRow = dst + t * topK;
         for (sd::LongType k = 0; k < topK; k++) {
-            dst[t * topK + k] = static_cast<AccT>(static_cast<WideW>(wPtr[t * wStrideT + k * wStrideK]));
+            dRow[k] = static_cast<AccT>(static_cast<WideW>(wRow[k * wStrideK]));
         }
     }
 }
 
 template <typename AccT>
-static void moeLoadWeights(NDArray* weights, std::vector<AccT>& dst) {
-    dst.resize(weights->sizeAt(0) * weights->sizeAt(1));
+static void moeLoadWeights(NDArray* weights, AccT* dst) {
     BUILD_SINGLE_SELECTOR(weights->dataType(), moeLoadWeights_, (weights, dst), SD_FLOAT_TYPES);
 }
 
@@ -89,6 +141,7 @@ static void moeWeightedSumDense_(sd::LaunchContext* context,
     const sd::LongType numTokens = expertOutputs->sizeAt(0);
     const sd::LongType topK      = expertOutputs->sizeAt(1);
     const sd::LongType D         = expertOutputs->sizeAt(2);
+    if (numTokens <= 0 || D <= 0) return;
 
     // Strides
     const sd::LongType eoStrideT    = expertOutputs->strideAt(0);
@@ -101,33 +154,75 @@ static void moeWeightedSumDense_(sd::LaunchContext* context,
     const T* eoPtr  = expertOutputs->bufferAsT<T>();
     T*       outPtr = output->bufferAsT<T>();
 
-    std::vector<AccT> w;
-    moeLoadWeights(weights, w);
+    const sd::LongType wCount = numTokens * topK;
+    AccT wStack[256];
+    std::vector<AccT> wHeap;
+    AccT* wPtr = wStack;
+    if (wCount > 256) {
+        wHeap.resize(static_cast<size_t>(wCount));
+        wPtr = wHeap.data();
+    }
+    moeLoadWeights(weights, wPtr);
 
-    // Parallel over T tokens; each token's row accumulates its topK experts in AccT
-    auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t inc) {
-        std::vector<AccT> row(D);
+    const bool eoContigD = (eoStrideD == 1);
+    const bool outContigD = (outStrideD == 1);
+    const bool disjoint = (expertOutputs->dataBuffer() != output->dataBuffer());
+    const bool directOut = std::is_same<T, AccT>::value && outContigD && disjoint;
 
-        for (sd::LongType t = start; t < stop; t += inc) {
-            std::fill(row.begin(), row.end(), static_cast<AccT>(0));
+    moeWsRunSpinOrParallel_(numTokens, numTokens * std::max<sd::LongType>(1, topK) * D, [&](sd::LongType start, sd::LongType stop) {
+        std::vector<AccT> row;
+        if (!directOut) row.resize(static_cast<size_t>(D));
 
-            for (sd::LongType k = 0; k < topK; k++) {
-                const AccT wk = w[t * topK + k];
-                const T* eo   = eoPtr + t * eoStrideT + k * eoStrideK;
+        for (sd::LongType t = start; t < stop; ++t) {
+            T* out_t = outPtr + t * outStrideT;
+            AccT* accRow = directOut ? reinterpret_cast<AccT*>(out_t) : row.data();
 
-                for (sd::LongType d = 0; d < D; d++) {
-                    row[d] += wk * static_cast<AccT>(eo[d * eoStrideD]);
+            if (topK == 0) {
+                std::memset(accRow, 0, static_cast<size_t>(D) * sizeof(AccT));
+            } else {
+                const AccT w0 = wPtr[t * topK];
+                const T* eo0 = eoPtr + t * eoStrideT;
+                if (eoContigD) {
+                    PRAGMA_OMP_SIMD
+                    for (sd::LongType d = 0; d < D; ++d) {
+                        accRow[d] = w0 * static_cast<AccT>(eo0[d]);
+                    }
+                    for (sd::LongType k = 1; k < topK; ++k) {
+                        const AccT wk = wPtr[t * topK + k];
+                        const T* eo = eoPtr + t * eoStrideT + k * eoStrideK;
+                        PRAGMA_OMP_SIMD
+                        for (sd::LongType d = 0; d < D; ++d) {
+                            accRow[d] += wk * static_cast<AccT>(eo[d]);
+                        }
+                    }
+                } else {
+                    for (sd::LongType d = 0; d < D; ++d) {
+                        accRow[d] = w0 * static_cast<AccT>(eo0[d * eoStrideD]);
+                    }
+                    for (sd::LongType k = 1; k < topK; ++k) {
+                        const AccT wk = wPtr[t * topK + k];
+                        const T* eo = eoPtr + t * eoStrideT + k * eoStrideK;
+                        for (sd::LongType d = 0; d < D; ++d) {
+                            accRow[d] += wk * static_cast<AccT>(eo[d * eoStrideD]);
+                        }
+                    }
                 }
             }
 
-            T* out_t = outPtr + t * outStrideT;
-            for (sd::LongType d = 0; d < D; d++) {
-                out_t[d * outStrideD] = static_cast<T>(row[d]);
+            if (!directOut) {
+                if (outContigD) {
+                    PRAGMA_OMP_SIMD
+                    for (sd::LongType d = 0; d < D; ++d) {
+                        out_t[d] = static_cast<T>(accRow[d]);
+                    }
+                } else {
+                    for (sd::LongType d = 0; d < D; ++d) {
+                        out_t[d * outStrideD] = static_cast<T>(accRow[d]);
+                    }
+                }
             }
         }
-    };
-
-    samediff::Threads::parallel_for(func, 0, numTokens, 1);
+    });
 }
 
 void moeWeightedSumDense(sd::LaunchContext* context,
@@ -160,6 +255,7 @@ static void moeWeightedSumFlat_(sd::LaunchContext* context,
     const sd::LongType D         = expertOutputs->sizeAt(1);
     const sd::LongType numTokens = output->sizeAt(0);
     const sd::LongType topK      = weights->sizeAt(1);
+    if (numTokens <= 0 || D <= 0) return;
 
     const sd::LongType eoStrideRow = expertOutputs->strideAt(0);
     const sd::LongType eoStrideD   = expertOutputs->strideAt(1);
@@ -174,12 +270,109 @@ static void moeWeightedSumFlat_(sd::LaunchContext* context,
     const IdxT* riPtr  = rowIndex->bufferAsT<IdxT>();
     T*          outPtr = output->bufferAsT<T>();
 
-    std::vector<AccT> w;
-    moeLoadWeights(weights, w);
+    const sd::LongType wCount = numTokens * topK;
+    AccT wStack[256];
+    std::vector<AccT> wHeap;
+    AccT* wPtr = wStack;
+    if (wCount > 256) {
+        wHeap.resize(static_cast<size_t>(wCount));
+        wPtr = wHeap.data();
+    }
+    moeLoadWeights(weights, wPtr);
 
-    // The rows of one token are not adjacent, so every token needs its accumulator for the
-    // whole scan. Where T is its own accumulation type the output rows are the accumulators;
-    // otherwise the sums are kept in a [T, D] AccT buffer and stored once at the end.
+    const bool eoContigD = (eoStrideD == 1);
+    const bool outContigD = (outStrideD == 1);
+    const bool disjoint = (expertOutputs->dataBuffer() != output->dataBuffer());
+    const bool inPlaceAcc = std::is_same<T, AccT>::value && outContigD && disjoint;
+
+    // Build per-token CSR buckets preserving exact ascending row order r = 0..totalRows-1.
+    // This makes token accumulation 100% bit-exact with sequential scatter-add while running
+    // in parallel across tokens without any [numTokens, D] widened staging buffer.
+    if (numTokens >= 2 && totalRows * D >= 8192) {
+        std::vector<sd::LongType> counts(static_cast<size_t>(numTokens) + 1, 0);
+        for (sd::LongType r = 0; r < totalRows; ++r) {
+            const sd::LongType token_idx = static_cast<sd::LongType>(riPtr[r * riStrideRow]);
+            const sd::LongType k_idx     = static_cast<sd::LongType>(riPtr[r * riStrideRow + riStrideCol]);
+            if (token_idx < 0 || token_idx >= numTokens || k_idx < 0 || k_idx >= topK) continue;
+            ++counts[static_cast<size_t>(token_idx) + 1];
+        }
+        for (sd::LongType t = 1; t <= numTokens; ++t) {
+            counts[static_cast<size_t>(t)] += counts[static_cast<size_t>(t - 1)];
+        }
+        const sd::LongType validTotal = counts[static_cast<size_t>(numTokens)];
+        struct FlatEntry {
+            sd::LongType row;
+            AccT weight;
+        };
+        std::vector<FlatEntry> entries(static_cast<size_t>(validTotal));
+        std::vector<sd::LongType> cursor(counts.begin(), counts.begin() + static_cast<size_t>(numTokens));
+        for (sd::LongType r = 0; r < totalRows; ++r) {
+            const sd::LongType token_idx = static_cast<sd::LongType>(riPtr[r * riStrideRow]);
+            const sd::LongType k_idx     = static_cast<sd::LongType>(riPtr[r * riStrideRow + riStrideCol]);
+            if (token_idx < 0 || token_idx >= numTokens || k_idx < 0 || k_idx >= topK) continue;
+            const sd::LongType pos = cursor[static_cast<size_t>(token_idx)]++;
+            entries[static_cast<size_t>(pos)] = FlatEntry{r, wPtr[token_idx * topK + k_idx]};
+        }
+
+        moeWsRunSpinOrParallel_(numTokens, std::max<sd::LongType>(validTotal, numTokens) * D,
+                                [&](sd::LongType start, sd::LongType stop) {
+            std::vector<AccT> rowBuf;
+            if (!inPlaceAcc) rowBuf.resize(static_cast<size_t>(D));
+
+            for (sd::LongType t = start; t < stop; ++t) {
+                T* out_t = outPtr + t * outStrideT;
+                AccT* accRow = inPlaceAcc ? reinterpret_cast<AccT*>(out_t) : rowBuf.data();
+                const sd::LongType beg = counts[static_cast<size_t>(t)];
+                const sd::LongType end = counts[static_cast<size_t>(t) + 1];
+                if (beg == end) {
+                    std::memset(accRow, 0, static_cast<size_t>(D) * sizeof(AccT));
+                } else {
+                    const FlatEntry& e0 = entries[static_cast<size_t>(beg)];
+                    const T* eo0 = eoPtr + e0.row * eoStrideRow;
+                    if (eoContigD) {
+                        PRAGMA_OMP_SIMD
+                        for (sd::LongType d = 0; d < D; ++d) {
+                            accRow[d] = e0.weight * static_cast<AccT>(eo0[d]);
+                        }
+                        for (sd::LongType p = beg + 1; p < end; ++p) {
+                            const FlatEntry& ep = entries[static_cast<size_t>(p)];
+                            const T* eo_r = eoPtr + ep.row * eoStrideRow;
+                            PRAGMA_OMP_SIMD
+                            for (sd::LongType d = 0; d < D; ++d) {
+                                accRow[d] += ep.weight * static_cast<AccT>(eo_r[d]);
+                            }
+                        }
+                    } else {
+                        for (sd::LongType d = 0; d < D; ++d) {
+                            accRow[d] = e0.weight * static_cast<AccT>(eo0[d * eoStrideD]);
+                        }
+                        for (sd::LongType p = beg + 1; p < end; ++p) {
+                            const FlatEntry& ep = entries[static_cast<size_t>(p)];
+                            const T* eo_r = eoPtr + ep.row * eoStrideRow;
+                            for (sd::LongType d = 0; d < D; ++d) {
+                                accRow[d] += ep.weight * static_cast<AccT>(eo_r[d * eoStrideD]);
+                            }
+                        }
+                    }
+                }
+                if (!inPlaceAcc) {
+                    if (outContigD) {
+                        PRAGMA_OMP_SIMD
+                        for (sd::LongType d = 0; d < D; ++d) {
+                            out_t[d] = static_cast<T>(accRow[d]);
+                        }
+                    } else {
+                        for (sd::LongType d = 0; d < D; ++d) {
+                            out_t[d * outStrideD] = static_cast<T>(accRow[d]);
+                        }
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    // Small-problem direct scan
     const bool inPlace = std::is_same<T, AccT>::value;
     std::vector<AccT> widened;
     AccT*        acc;
@@ -191,43 +384,45 @@ static void moeWeightedSumFlat_(sd::LaunchContext* context,
         accStrideT = outStrideT;
         accStrideD = outStrideD;
     } else {
-        widened.assign(numTokens * D, static_cast<AccT>(0));
+        widened.assign(static_cast<size_t>(numTokens * D), static_cast<AccT>(0));
         acc        = widened.data();
         accStrideT = D;
         accStrideD = 1;
     }
 
-    // Sequential scatter-add over rows.  For the typical MoE sizes (T=1024,
-    // topK=8, D=4096) the working set fits in L3 and the sequential scan is
-    // competitive with a sorted approach.
+    const bool accContigD = (accStrideD == 1);
     for (sd::LongType r = 0; r < totalRows; r++) {
         const sd::LongType token_idx = static_cast<sd::LongType>(riPtr[r * riStrideRow]);
         const sd::LongType k_idx     = static_cast<sd::LongType>(riPtr[r * riStrideRow + riStrideCol]);
-
-        // An entry outside the weights addresses neither a weight nor an accumulator row: skip the row.
         if (token_idx < 0 || token_idx >= numTokens || k_idx < 0 || k_idx >= topK) continue;
 
-        const AccT wk   = w[token_idx * topK + k_idx];
+        const AccT wk   = wPtr[token_idx * topK + k_idx];
         const T*   eo_r = eoPtr + r * eoStrideRow;
         AccT*      row  = acc + token_idx * accStrideT;
 
-        for (sd::LongType d = 0; d < D; d++) {
-            row[d * accStrideD] += wk * static_cast<AccT>(eo_r[d * eoStrideD]);
+        if (eoContigD && accContigD) {
+            PRAGMA_OMP_SIMD
+            for (sd::LongType d = 0; d < D; d++) {
+                row[d] += wk * static_cast<AccT>(eo_r[d]);
+            }
+        } else {
+            for (sd::LongType d = 0; d < D; d++) {
+                row[d * accStrideD] += wk * static_cast<AccT>(eo_r[d * eoStrideD]);
+            }
         }
     }
 
     if (!inPlace) {
-        auto store = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t inc) {
-            for (sd::LongType t = start; t < stop; t += inc) {
-                const AccT* row = acc + t * accStrideT;
-                T* out_t = outPtr + t * outStrideT;
-                for (sd::LongType d = 0; d < D; d++) {
-                    out_t[d * outStrideD] = static_cast<T>(row[d]);
-                }
+        for (sd::LongType t = 0; t < numTokens; ++t) {
+            const AccT* row = acc + t * accStrideT;
+            T* out_t = outPtr + t * outStrideT;
+            if (outContigD) {
+                PRAGMA_OMP_SIMD
+                for (sd::LongType d = 0; d < D; ++d) out_t[d] = static_cast<T>(row[d]);
+            } else {
+                for (sd::LongType d = 0; d < D; ++d) out_t[d * outStrideD] = static_cast<T>(row[d]);
             }
-        };
-
-        samediff::Threads::parallel_for(store, 0, numTokens, 1);
+        }
     }
 }
 

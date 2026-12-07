@@ -299,7 +299,55 @@ std::string DeviceProfile::unmetClaim(const DeviceProfile& measured) const {
   return "";
 }
 
+static bool sameProfileKeyFields_(const DeviceProfile& a, const DeviceProfile& b) {
+  if (a.fp16 != b.fp16 || a.bf16 != b.bf16 || a.fp8 != b.fp8 || a.fp64 != b.fp64 ||
+      a.int64 != b.int64 || a.int8 != b.int8 || a.storage16 != b.storage16 ||
+      a.storage8 != b.storage8 || a.int8Dot != b.int8Dot || a.subgroups != b.subgroups ||
+      a.atomics != b.atomics || a.hostMemory != b.hostMemory ||
+      a.subgroupSize != b.subgroupSize || a.maxWorkgroupSize != b.maxWorkgroupSize ||
+      a.sharedMemoryBytes != b.sharedMemoryBytes ||
+      a.fusedWorkingSetBytes != b.fusedWorkingSetBytes ||
+      a.registerFileBytes != b.registerFileBytes ||
+      a.positionsPerProgram != b.positionsPerProgram ||
+      a.mapExtentsFromShapeTable != b.mapExtentsFromShapeTable) {
+    return false;
+  }
+  if (a.floatEnvironment.arithmeticPreservesSubnormals != b.floatEnvironment.arithmeticPreservesSubnormals ||
+      a.floatEnvironment.comparisonsPreserveSubnormals != b.floatEnvironment.comparisonsPreserveSubnormals ||
+      a.floatEnvironment.conversionsPreserveSubnormals != b.floatEnvironment.conversionsPreserveSubnormals ||
+      a.floatEnvironment.halfConversionsPreserveSubnormals != b.floatEnvironment.halfConversionsPreserveSubnormals ||
+      a.floatEnvironment.bfloat16ConversionsPreserveSubnormals != b.floatEnvironment.bfloat16ConversionsPreserveSubnormals ||
+      a.floatEnvironment.preservesSignedZero != b.floatEnvironment.preservesSignedZero ||
+      a.floatEnvironment.preservesInfNan != b.floatEnvironment.preservesInfNan) {
+    return false;
+  }
+  if (a.engine != b.engine || a.deviceId != b.deviceId || a.acceleratorName != b.acceleratorName ||
+      a.storageTypes != b.storageTypes || a.computeTypes != b.computeTypes ||
+      a.matrixUnitTypes != b.matrixUnitTypes || a.atomicTypes != b.atomicTypes ||
+      a.quantizedFormats != b.quantizedFormats || a.apis.size() != b.apis.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.apis.size(); ++i) {
+    if (a.apis[i].name != b.apis[i].name || a.apis[i].revision != b.apis[i].revision) return false;
+  }
+  return true;
+}
+
 std::string DeviceProfile::profileKey() const {
+  // Thread-local 4-entry MRU cache avoids rebuilding the ~500B ostringstream + locale lock
+  // on every RowDispatchRange / EmissionIdentity / EmissionProbe call for the active device.
+  struct ProfileKeyCacheEntry {
+    bool valid = false;
+    DeviceProfile profile;
+    std::string key;
+  };
+  static thread_local ProfileKeyCacheEntry tlCache[4];
+  static thread_local size_t tlNext = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    if (tlCache[i].valid && sameProfileKeyFields_(tlCache[i].profile, *this)) {
+      return tlCache[i].key;
+    }
+  }
   // kCapabilityAbi's serialized capability contract (DeviceProfile.h): the
   // members below, in its order. Exporter and runtime read only this text.
   std::ostringstream key;
@@ -326,7 +374,13 @@ std::string DeviceProfile::profileKey() const {
   key << "];apis=[";
   for (const auto& api : apis) key << api.name.size() << ':' << api.name << ':' << api.revision << ';';
   key << ']';
-  return key.str();
+  std::string result = key.str();
+  ProfileKeyCacheEntry& slot = tlCache[tlNext & 3u];
+  ++tlNext;
+  slot.valid = true;
+  slot.profile = *this;
+  slot.key = result;
+  return result;
 }
 
 RouteVerdict deviceTypeRejection(const DeviceProfile& device, DataType compute, DataType storage,

@@ -147,15 +147,21 @@ using StorageOriginOf = std::function<bool(DataBuffer* buffer, StorageOrigin& or
 
 // A fused range runs every member's loads and stores as one program, so a
 // stored output may not share storage with another stored output, nor with
-// an argument input the program still reads. A MAP chain (no producer)
-// reading and storing one dense span with one layout is exempt: element i
-// belongs to the same invocation for both accesses. Empty when the range's
-// storage is independent, otherwise which operands collide. `originOf` is the
-// one lane-specific piece; the span and overlap math is shared, and an
-// unresolvable reach answers the widest span so it always reports a hazard.
+// an argument input the program still reads. A MAP/cast chain (no producer)
+// reading and storing one dense span with one layout is exempt ONLY when every
+// member is a pure non-folding MAP or logical shape-preserving cast over the
+// output space and every read of that input is an identity-aligned read at
+// shift 0 (element i belongs to the same invocation for both accesses -- never
+// reverse, color-space cross-channel reads, roll, transpose, or single-member
+// non-MAP programs). When `members` is passed, that per-member proof is
+// checked directly. Empty when the range's storage is independent, otherwise
+// which operands collide. `originOf` is the one lane-specific piece; the span
+// and overlap math is shared, and an unresolvable reach answers the widest
+// span so it always reports a hazard.
 SD_LIB_EXPORT std::string rangeStorageHazard(const kernelspec::DispatchRangePlan& plan, NDArray** externalInputs,
                                              int numExternalInputs, NDArray** outputSlots, int totalOutputSlots,
-                                             const StorageOriginOf& originOf);
+                                             const StorageOriginOf& originOf,
+                                             const std::vector<kernelspec::RowDispatch>* members = nullptr);
 
 // The origin of a lane whose programs address host memory: one shared space,
 // the buffer's host pointer. The fused-kernel ABI lanes (CPU-MLIR, Hexagon)
@@ -176,7 +182,8 @@ SD_LIB_EXPORT StorageOriginOf hostStorageOrigin();
 SD_LIB_EXPORT std::string resolvedViewRangeStorageHazard(const kernelspec::DispatchRangePlan& plan, NativeSlot* slots,
                                                          int startSlot, NDArray** externalInputs,
                                                          int numExternalInputs, NDArray** outputSlots,
-                                                         int totalOutputSlots, const StorageOriginOf& originOf);
+                                                         int totalOutputSlots, const StorageOriginOf& originOf,
+                                                         const std::vector<kernelspec::RowDispatch>* members = nullptr);
 
 // ─── Greedy partition into fused runs ───────────────────────────────────────
 

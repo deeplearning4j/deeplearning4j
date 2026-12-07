@@ -28,13 +28,69 @@
 #include <array/NDArrayFactory.h>
 #include <math/templatemath.h>
 #include <ops/ops.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
+#include <algorithm>
 #include <cfloat>
+#include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void paRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+    if (workItems <= 0) return;
+    if (workItems <= 1 || totalOps <= 4096) {
+        fn(0, workItems);
+        return;
+    }
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->total / c->workers;
+        const LongType rem = c->total % c->workers;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        if (st < en) (*c->fn)(st, en);
+    };
+    if (totalOps <= 131072) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 4096)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 16384)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, workItems, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+}  // namespace
 
 template <typename T>
 static void pagedAttentionForward_(
@@ -47,112 +103,170 @@ static void pagedAttentionForward_(
     const PagedAttentionConfig& config,
     LaunchContext* context) {
 
-    // The dot products, the softmax statistics and the P.V sum run in AccT (FLOAT for HALF/BFLOAT16, T
-    // otherwise): the same accumulator the CUDA kernel uses (AccType<T>). A T-typed running sum of exps or
-    // dot products loses the tail of a long context in HALF/BFLOAT16, and a T-typed 1e-8 denominator
-    // epsilon underflows to zero in HALF.
     using AccT = typename simdOps::AggregateType<T>::type;
 
-    int batch = static_cast<int>(query->sizeAt(0));
-    int numHeads = config.numHeads > 0 ? config.numHeads : static_cast<int>(query->sizeAt(2));
-    int headDim = config.headDim > 0 ? config.headDim : static_cast<int>(query->sizeAt(3));
-    int numKvHeads = config.numKvHeads > 0 ? config.numKvHeads : numHeads;
-    int blockSize = config.blockSize;
-    int maxBlocksPerSeq = static_cast<int>(pageTables->sizeAt(1));
-    // Physical blocks the key/value pools hold: a page-table entry at or past it addresses no block.
+    const int batch = static_cast<int>(query->sizeAt(0));
+    const int numHeads = config.numHeads > 0 ? config.numHeads : static_cast<int>(query->sizeAt(2));
+    const int headDim = config.headDim > 0 ? config.headDim : static_cast<int>(query->sizeAt(3));
+    const int numKvHeads = config.numKvHeads > 0 ? config.numKvHeads : numHeads;
+    const int blockSize = config.blockSize;
+    const int maxBlocksPerSeq = static_cast<int>(pageTables->sizeAt(1));
     const LongType numBlocks = keyBlockPool->sizeAt(0);
+    if (batch <= 0 || numHeads <= 0 || headDim <= 0) return;
 
     AccT scale = static_cast<AccT>(config.scale);
     if (config.scale <= 0.0) {
         scale = static_cast<AccT>(1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim)));
     }
 
-    // Finite masked score at the ACCUMULATOR's range (attention_mask_semantics.h): -FLT_MAX for FLOAT and
-    // for HALF/BFLOAT16 (accumulated in FLOAT), -DBL_MAX for DOUBLE. The former (T)(-FLT_MAX) was -inf in
-    // HALF/BFLOAT16 and turned an all-unmapped row into (-inf) - (-inf) == NaN. It is taken at AccT, not
-    // T, because a HALF-range sentinel (-65504) would sit above a legitimate large negative FLOAT score.
     const AccT maskedScore = attentionMaskedScore<AccT>();
 
-    // Simple CPU implementation: iterate over batch, heads, compute attention.
-    // Collapse (batch, head) so decode (batch=1) still parallelizes across heads —
-    // a batch-only parallel-for is single-threaded at batch=1.
-    auto heads = PRAGMA_THREADS_FOR_2D {
-    for (int b = static_cast<int>(start_x); b < stop_x; b++) {
-        for (int h = static_cast<int>(start_y); h < stop_y; h++) {
-            // Same contract as the CUDA reference: a context longer than the page table can
-            // address is clamped to it, and an empty context yields a zero output (never stale).
-            int ctxLen = contextLens->e<int>(b);
-            if (ctxLen > maxBlocksPerSeq * blockSize) ctxLen = maxBlocksPerSeq * blockSize;
+    // Cache raw buffers and strides once outside parallel loop (zero per-element e<T>/p<T>).
+    const T* qBuf = query->bufferAsT<T>();
+    const T* kBuf = keyBlockPool->bufferAsT<T>();
+    const T* vBuf = valueBlockPool->bufferAsT<T>();
+    T* oBuf = output->bufferAsT<T>();
+
+    const LongType qS0 = query->strideAt(0);
+    const LongType qS2 = query->strideAt(2);
+    const LongType qS3 = query->strideAt(3);
+    const LongType kS0 = keyBlockPool->strideAt(0);
+    const LongType kS1 = keyBlockPool->strideAt(1);
+    const LongType kS2 = keyBlockPool->strideAt(2);
+    const LongType kS3 = keyBlockPool->strideAt(3);
+    const LongType vS0 = valueBlockPool->strideAt(0);
+    const LongType vS1 = valueBlockPool->strideAt(1);
+    const LongType vS2 = valueBlockPool->strideAt(2);
+    const LongType vS3 = valueBlockPool->strideAt(3);
+    const LongType oS0 = output->strideAt(0);
+    const LongType oS2 = output->strideAt(2);
+    const LongType oS3 = output->strideAt(3);
+
+    // Pre-read context lengths and page table entries once (eliminates O(headDim * ctxLen) pageTables->e<int> calls).
+    std::vector<int> ctxLensVec(static_cast<size_t>(batch));
+    std::vector<int> pageTabVec(static_cast<size_t>(batch) * static_cast<size_t>(maxBlocksPerSeq));
+    LongType totalCtx = 0;
+    for (int b = 0; b < batch; ++b) {
+        int cLen = contextLens->e<int>(b);
+        if (cLen > maxBlocksPerSeq * blockSize) cLen = maxBlocksPerSeq * blockSize;
+        ctxLensVec[static_cast<size_t>(b)] = cLen;
+        if (cLen > 0) totalCtx += cLen;
+        for (int blk = 0; blk < maxBlocksPerSeq; ++blk) {
+            pageTabVec[static_cast<size_t>(b) * static_cast<size_t>(maxBlocksPerSeq) + static_cast<size_t>(blk)] =
+                pageTables->e<int>(b, blk);
+        }
+    }
+    const int* ctxLensPtr = ctxLensVec.data();
+    const int* pageTabPtr = pageTabVec.data();
+
+    const LongType totalHeads = static_cast<LongType>(batch) * numHeads;
+    const LongType totalOps = std::max<LongType>(1, totalCtx) * numHeads * headDim * 2;
+
+    paRunSpinOrParallel_(totalHeads, totalOps, [=](LongType start, LongType stop) {
+        std::vector<AccT> qVec(static_cast<size_t>(headDim));
+        std::vector<AccT> outAcc(static_cast<size_t>(headDim));
+        std::vector<AccT> scores;
+
+        for (LongType bh = start; bh < stop; ++bh) {
+            const int b = static_cast<int>(bh / numHeads);
+            const int h = static_cast<int>(bh % numHeads);
+            const int ctxLen = ctxLensPtr[b];
+            T* oRow = oBuf + b * oS0 + h * oS2;
+
             if (ctxLen <= 0) {
-                for (int d = 0; d < headDim; d++) output->p<T>(b, 0, h, d, static_cast<T>(0));
+                if (oS3 == 1) {
+                    std::fill_n(oRow, headDim, static_cast<T>(0));
+                } else {
+                    for (int d = 0; d < headDim; ++d) oRow[d * oS3] = static_cast<T>(0);
+                }
                 continue;
             }
 
-            int kvHead = (numKvHeads > 0 && numKvHeads < numHeads)
-                ? (h * numKvHeads / numHeads) : h;
+            const int kvHead = (numKvHeads > 0 && numKvHeads < numHeads) ? (h * numKvHeads / numHeads) : h;
+            const T* qRow = qBuf + b * qS0 + h * qS2;
+            if (qS3 == 1) {
+                for (int d = 0; d < headDim; ++d) qVec[static_cast<size_t>(d)] = static_cast<AccT>(qRow[d]);
+            } else {
+                for (int d = 0; d < headDim; ++d) qVec[static_cast<size_t>(d)] = static_cast<AccT>(qRow[d * qS3]);
+            }
+            const AccT* qPtr = qVec.data();
+            const int* bPageTab = pageTabPtr + static_cast<size_t>(b) * static_cast<size_t>(maxBlocksPerSeq);
 
-            // Compute attention scores
-            std::vector<AccT> scores(ctxLen);
+            if (static_cast<int>(scores.size()) < ctxLen) scores.resize(static_cast<size_t>(ctxLen));
+            AccT* scoresPtr = scores.data();
             AccT maxScore = maskedScore;
 
-            for (int pos = 0; pos < ctxLen; pos++) {
-                int logicalBlock = pos / blockSize;
-                int offsetInBlock = pos % blockSize;
-                int physicalBlock = pageTables->e<int>(b, logicalBlock);
+            const T* kHeadBase = kBuf + kvHead * kS2;
+            for (int pos = 0; pos < ctxLen; ++pos) {
+                const int logicalBlock = pos / blockSize;
+                const int offsetInBlock = pos % blockSize;
+                const int physicalBlock = bPageTab[logicalBlock];
 
-                // A page-table entry that addresses no pool block (negative padding, or an index at or
-                // past the pool's block count) is an unmapped position: masked out of the softmax and
-                // skipped in P.V. Dereferencing it would read past the key/value pools (the append path
-                // already skips the same entries).
                 if (physicalBlock < 0 || physicalBlock >= numBlocks) {
-                    scores[pos] = maskedScore;
+                    scoresPtr[pos] = maskedScore;
                     continue;
                 }
 
+                const T* kRow = kHeadBase + physicalBlock * kS0 + offsetInBlock * kS1;
                 AccT score = static_cast<AccT>(0);
-                for (int d = 0; d < headDim; d++) {
-                    const AccT q = static_cast<AccT>(query->e<T>(b, 0, h, d));
-                    const AccT k = static_cast<AccT>(keyBlockPool->e<T>(physicalBlock, offsetInBlock, kvHead, d));
-                    score += q * k;
+                if (kS3 == 1) {
+                    for (int d = 0; d < headDim; ++d) {
+                        score += qPtr[d] * static_cast<AccT>(kRow[d]);
+                    }
+                } else {
+                    for (int d = 0; d < headDim; ++d) {
+                        score += qPtr[d] * static_cast<AccT>(kRow[d * kS3]);
+                    }
                 }
-                scores[pos] = score * scale;
-                if (scores[pos] > maxScore) maxScore = scores[pos];
+                const AccT sVal = score * scale;
+                scoresPtr[pos] = sVal;
+                if (sVal > maxScore) maxScore = sVal;
             }
 
-            // Softmax, in AccT. The 1e-8 denominator epsilon is the documented contract of this op
-            // (KernelSpecRowsAT.cpp paged_attention row) and is applied at the accumulator's precision.
+            // Softmax, in AccT.
             AccT sumExp = static_cast<AccT>(0);
-            for (int pos = 0; pos < ctxLen; pos++) {
-                scores[pos] = sd::math::sd_exp<AccT, AccT>(scores[pos] - maxScore);
-                sumExp += scores[pos];
+            for (int pos = 0; pos < ctxLen; ++pos) {
+                const AccT e = sd::math::sd_exp<AccT, AccT>(scoresPtr[pos] - maxScore);
+                scoresPtr[pos] = e;
+                sumExp += e;
             }
             const AccT invSum = static_cast<AccT>(1) / (sumExp + static_cast<AccT>(1e-8));
-            // NOTE: no nested PARALLEL pragmas here — we are already inside the
-            // collapsed (b,h) parallel region; nested parallelism is disabled by
-            // default so an inner omp-parallel-for is dead weight. SIMD only.
             PRAGMA_OMP_SIMD
-            for (int pos = 0; pos < ctxLen; pos++) {
-                scores[pos] *= invSum;
+            for (int pos = 0; pos < ctxLen; ++pos) {
+                scoresPtr[pos] *= invSum;
             }
 
-            // Weighted sum of values
-            for (int d = 0; d < headDim; d++) {
-                AccT acc = static_cast<AccT>(0);
-                for (int pos = 0; pos < ctxLen; pos++) {
-                    int logicalBlock = pos / blockSize;
-                    int offsetInBlock = pos % blockSize;
-                    int physicalBlock = pageTables->e<int>(b, logicalBlock);
-                    if (physicalBlock < 0 || physicalBlock >= numBlocks) continue;
+            // Weighted sum of values: outer pos (exact ascending pos order per d), inner contiguous d.
+            std::fill_n(outAcc.data(), headDim, static_cast<AccT>(0));
+            AccT* accPtr = outAcc.data();
+            const T* vHeadBase = vBuf + kvHead * vS2;
+            for (int pos = 0; pos < ctxLen; ++pos) {
+                const int logicalBlock = pos / blockSize;
+                const int offsetInBlock = pos % blockSize;
+                const int physicalBlock = bPageTab[logicalBlock];
+                if (physicalBlock < 0 || physicalBlock >= numBlocks) continue;
 
-                    const AccT v = static_cast<AccT>(valueBlockPool->e<T>(physicalBlock, offsetInBlock, kvHead, d));
-                    acc += scores[pos] * v;
+                const AccT weight = scoresPtr[pos];
+                const T* vRow = vHeadBase + physicalBlock * vS0 + offsetInBlock * vS1;
+                if (vS3 == 1) {
+                    PRAGMA_OMP_SIMD
+                    for (int d = 0; d < headDim; ++d) {
+                        accPtr[d] += weight * static_cast<AccT>(vRow[d]);
+                    }
+                } else {
+                    for (int d = 0; d < headDim; ++d) {
+                        accPtr[d] += weight * static_cast<AccT>(vRow[d * vS3]);
+                    }
                 }
-                output->p<T>(b, 0, h, d, static_cast<T>(acc));
+            }
+
+            if (oS3 == 1) {
+                for (int d = 0; d < headDim; ++d) oRow[d] = static_cast<T>(accPtr[d]);
+            } else {
+                for (int d = 0; d < headDim; ++d) oRow[d * oS3] = static_cast<T>(accPtr[d]);
             }
         }
-    }
-    };
-    samediff::Threads::parallel_for(heads, 0, batch, 1, 0, numHeads, 1);
+    });
 }
 
 void pagedAttentionForward(
@@ -183,6 +297,87 @@ static void assignPagedToken(NDArray* pool, NDArray* entries, LongType batch, Lo
     delete source;
 }
 
+template <typename T>
+static void copyPagedTokenSameType_(T* poolBuf, LongType pS0, LongType pS1, LongType pS2, LongType pS3,
+                                    const T* srcBuf, LongType eS0, LongType eS1, LongType eS2, LongType eS3,
+                                    LongType numKvHeads, LongType headDim,
+                                    LongType batch, LongType token, LongType physicalBlock, LongType offsetInBlock) {
+    const T* srcTok = srcBuf + batch * eS0 + token * eS1;
+    T* dstTok = poolBuf + physicalBlock * pS0 + offsetInBlock * pS1;
+    if (pS3 == 1 && eS3 == 1) {
+        if (pS2 == headDim && eS2 == headDim) {
+            std::memcpy(dstTok, srcTok, static_cast<size_t>(numKvHeads * headDim) * sizeof(T));
+        } else {
+            for (LongType h = 0; h < numKvHeads; ++h) {
+                std::memcpy(dstTok + h * pS2, srcTok + h * eS2, static_cast<size_t>(headDim) * sizeof(T));
+            }
+        }
+    } else {
+        for (LongType h = 0; h < numKvHeads; ++h) {
+            const T* sH = srcTok + h * eS2;
+            T* dH = dstTok + h * pS2;
+            for (LongType d = 0; d < headDim; ++d) {
+                dH[d * pS3] = sH[d * eS3];
+            }
+        }
+    }
+}
+
+template <typename T>
+static void pagedKvCacheAppendSameType_(
+    NDArray* keyBlockPool,
+    NDArray* valueBlockPool,
+    NDArray* newKeys,
+    NDArray* newValues,
+    const int* pageTabPtr,
+    const int* ctxLensPtr,
+    LongType batch,
+    LongType newLen,
+    LongType maxBlocksPerSeq,
+    int blockSize) {
+
+    const LongType numBlocks = keyBlockPool->sizeAt(0);
+    const LongType numKvHeads = newKeys->sizeAt(2);
+    const LongType headDim = newKeys->sizeAt(3);
+    T* kPoolBuf = keyBlockPool->bufferAsT<T>();
+    T* vPoolBuf = valueBlockPool->bufferAsT<T>();
+    const T* nkBuf = newKeys->bufferAsT<T>();
+    const T* nvBuf = newValues->bufferAsT<T>();
+
+    const LongType kpS0 = keyBlockPool->strideAt(0), kpS1 = keyBlockPool->strideAt(1),
+                   kpS2 = keyBlockPool->strideAt(2), kpS3 = keyBlockPool->strideAt(3);
+    const LongType vpS0 = valueBlockPool->strideAt(0), vpS1 = valueBlockPool->strideAt(1),
+                   vpS2 = valueBlockPool->strideAt(2), vpS3 = valueBlockPool->strideAt(3);
+    const LongType nkS0 = newKeys->strideAt(0), nkS1 = newKeys->strideAt(1),
+                   nkS2 = newKeys->strideAt(2), nkS3 = newKeys->strideAt(3);
+    const LongType nvS0 = newValues->strideAt(0), nvS1 = newValues->strideAt(1),
+                   nvS2 = newValues->strideAt(2), nvS3 = newValues->strideAt(3);
+
+    const LongType totalTokens = batch * newLen;
+    const LongType totalElems = totalTokens * numKvHeads * headDim * 2;
+    paRunSpinOrParallel_(totalTokens, totalElems, [=](LongType start, LongType stop) {
+        for (LongType bt = start; bt < stop; ++bt) {
+            const LongType b = bt / newLen;
+            const LongType t = bt % newLen;
+            const LongType pos = static_cast<LongType>(ctxLensPtr[b]) + t;
+            if (pos < 0) continue;
+            const LongType logicalBlock = pos / blockSize;
+            const LongType offsetInBlock = pos % blockSize;
+            if (logicalBlock >= maxBlocksPerSeq) continue;
+
+            const LongType physicalBlock = static_cast<LongType>(
+                pageTabPtr[static_cast<size_t>(b) * static_cast<size_t>(maxBlocksPerSeq) +
+                           static_cast<size_t>(logicalBlock)]);
+            if (physicalBlock < 0 || physicalBlock >= numBlocks) continue;
+
+            copyPagedTokenSameType_<T>(kPoolBuf, kpS0, kpS1, kpS2, kpS3, nkBuf, nkS0, nkS1, nkS2, nkS3,
+                                       numKvHeads, headDim, b, t, physicalBlock, offsetInBlock);
+            copyPagedTokenSameType_<T>(vPoolBuf, vpS0, vpS1, vpS2, vpS3, nvBuf, nvS0, nvS1, nvS2, nvS3,
+                                       numKvHeads, headDim, b, t, physicalBlock, offsetInBlock);
+        }
+    });
+}
+
 void pagedKvCacheAppend(
     NDArray* keyBlockPool,
     NDArray* valueBlockPool,
@@ -196,6 +391,26 @@ void pagedKvCacheAppend(
     const LongType batch = newKeys->sizeAt(0);
     const LongType newLen = newKeys->sizeAt(1);
     const LongType maxBlocksPerSeq = pageTables->sizeAt(1);
+    if (batch <= 0 || newLen <= 0) return;
+
+    if (keyBlockPool->dataType() == newKeys->dataType() &&
+        valueBlockPool->dataType() == newValues->dataType() &&
+        keyBlockPool->dataType() == valueBlockPool->dataType()) {
+        std::vector<int> ctxLensVec(static_cast<size_t>(batch));
+        std::vector<int> pageTabVec(static_cast<size_t>(batch) * static_cast<size_t>(maxBlocksPerSeq));
+        for (LongType b = 0; b < batch; ++b) {
+            ctxLensVec[static_cast<size_t>(b)] = contextLens->e<int>(b);
+            for (LongType blk = 0; blk < maxBlocksPerSeq; ++blk) {
+                pageTabVec[static_cast<size_t>(b) * static_cast<size_t>(maxBlocksPerSeq) + static_cast<size_t>(blk)] =
+                    pageTables->e<int>(b, blk);
+            }
+        }
+        BUILD_SINGLE_SELECTOR(keyBlockPool->dataType(), pagedKvCacheAppendSameType_,
+                              (keyBlockPool, valueBlockPool, newKeys, newValues, pageTabVec.data(), ctxLensVec.data(),
+                               batch, newLen, maxBlocksPerSeq, blockSize),
+                              SD_COMMON_TYPES);
+        return;
+    }
 
     auto appendRows = PRAGMA_THREADS_FOR {
     for (auto b = start; b < stop; b++) {
@@ -203,7 +418,6 @@ void pagedKvCacheAppend(
 
         for (LongType t = 0; t < newLen; t++) {
             const LongType pos = startPos + t;
-            // Negative positions and page-table misses address no cache slot.
             if (pos < 0) continue;
             const LongType logicalBlock = pos / blockSize;
             const LongType offsetInBlock = pos % blockSize;
@@ -212,8 +426,6 @@ void pagedKvCacheAppend(
             const LongType physicalBlock = pageTables->e<int>(b, logicalBlock);
             if (physicalBlock < 0 || physicalBlock >= keyBlockPool->sizeAt(0)) continue;
 
-            // NDArray view assignment performs dtype conversion and honours the
-            // independent strides/offsets of each source and destination tensor.
             assignPagedToken(keyBlockPool, newKeys, b, t, physicalBlock, offsetInBlock);
             assignPagedToken(valueBlockPool, newValues, b, t, physicalBlock, offsetInBlock);
         }

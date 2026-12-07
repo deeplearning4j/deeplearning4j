@@ -23,6 +23,7 @@ package org.nd4j.autodiff.samediff.execution;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.NativePlanCacheOwner;
+import org.nd4j.autodiff.samediff.ArrayHolder;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
@@ -167,6 +168,45 @@ public class DynamicShapePlanExecutor implements Closeable {
     @Getter
     private DynamicShapePlan currentPlan;
     private RuntimeIArgsBinding runtimeIArgsBinding;
+    private CpuSpilloverSubPlanRunner cpuSpilloverRunner;
+    private DynamicShapePlan cpuSpilloverRunnerPlan;
+
+    /**
+     * Number of CPU spillover sub-plan stages executed by this executor (0 for GPU-only plans).
+     */
+    public long getCpuSpilloverStageExecutionCount() {
+        return cpuSpilloverRunner != null ? cpuSpilloverRunner.getCpuStageExecutionCount() : 0L;
+    }
+
+    /**
+     * Number of GPU sub-plan stages executed alongside CPU spillover by this executor.
+     */
+    public long getGpuSpilloverStageExecutionCount() {
+        return cpuSpilloverRunner != null ? cpuSpilloverRunner.getGpuStageExecutionCount() : 0L;
+    }
+
+    /**
+     * Number of CPU-spillover stages dynamically streamed H2D into bounded GPU staging buffers
+     * by {@link SpilloverExecutionCostModel}.
+     */
+    public long getStreamedGpuSpilloverStageExecutionCount() {
+        return cpuSpilloverRunner != null ? cpuSpilloverRunner.getStreamedGpuStageExecutionCount() : 0L;
+    }
+
+    /**
+     * Number of streamed stages whose CPU weights were prefetched asynchronously overlapped with
+     * the preceding GPU stage.
+     */
+    public long getAsyncPrefetchHitCount() {
+        return cpuSpilloverRunner != null ? cpuSpilloverRunner.getAsyncPrefetchHitCount() : 0L;
+    }
+
+    /**
+     * Total bytes of CPU-resident weights streamed H2D into temporary GPU staging buffers.
+     */
+    public long getTotalStreamedWeightBytes() {
+        return cpuSpilloverRunner != null ? cpuSpilloverRunner.getTotalStreamedWeightBytes() : 0L;
+    }
 
     /** Per-invoker packet, never stored in a shared plan definition or module.
      * Slot ordinals are serialized-plan ordinals, not flat output indices. */
@@ -687,15 +727,25 @@ public class DynamicShapePlanExecutor implements Closeable {
 
     private long planLeaseBudgetBytes() {
         // Budget against the registered descriptor of the device this executor's plans run
-        // on, resolved through the active backend's device type so any accelerator backend
-        // (CUDA, Vulkan, ...) supplies its own real capacity.
+        // on, bounded by any active per-device cap (Environment.setDeviceLimit or
+        // DeviceMemoryManager.setMemoryCap) so small-budget multi-GPU configs size plan
+        // lease eviction against the effective cap rather than raw physical VRAM.
         AffinityManager affinity = Nd4j.getAffinityManager();
         int device = nativeExecutionDevice >= 0
                 ? nativeExecutionDevice : affinity.getDeviceForCurrentThread();
         DeviceDescriptor descriptor = DeviceMemoryManager.getInstance()
                 .getRegisteredDevice(affinity.getDeviceType(device), device);
         long total = descriptor != null ? descriptor.getTotalMemory() : 0;
-        if (total > 0) return (long) (total * planLeaseBudgetFraction);
+        long envLimit = Nd4j.getEnvironment().getDeviceLimit(device);
+        long mgrCap = descriptor != null ? DeviceMemoryManager.getInstance().getMemoryCap(descriptor) : 0;
+        long effectiveTotal = total;
+        if (envLimit > 0) {
+            effectiveTotal = effectiveTotal > 0 ? Math.min(effectiveTotal, envLimit) : envLimit;
+        }
+        if (mgrCap > 0) {
+            effectiveTotal = effectiveTotal > 0 ? Math.min(effectiveTotal, mgrCap) : mgrCap;
+        }
+        if (effectiveTotal > 0) return Math.max(1L, (long) (effectiveTotal * planLeaseBudgetFraction));
         return 1L << 32; // 4 GiB default budget for host-only backends without device memory
     }
 
@@ -879,6 +929,77 @@ public class DynamicShapePlanExecutor implements Closeable {
         return directOutputMode;
     }
 
+    /**
+     * Optional per-call axis-1 row slice readback map for 3D contiguous C-order outputs
+     * (e.g. prefill logits [1, seqLen, vocab] when the caller only samples one position).
+     * Full native execution still runs unchanged; only host publication copies [1, 1, vocab]
+     * at the clamped row index instead of materializing the full [1, seqLen, vocab] buffer.
+     * Caller must clear via {@link #clearOutputAxis1SliceIndices()} in a finally block.
+     */
+    private static final long OUTPUT_AXIS1_SLICE_IARG_MAGIC = 0x534C494345415831L;
+    private static final long[] EMPTY_LONG_IARGS = new long[0];
+
+    private Map<String, Integer> outputAxis1SliceIndices;
+
+    public void setOutputAxis1SliceIndex(String outputName, int rowIndex) {
+        if (outputName == null) return;
+        if (outputAxis1SliceIndices == null) {
+            outputAxis1SliceIndices = new LinkedHashMap<>();
+        }
+        outputAxis1SliceIndices.put(outputName, rowIndex);
+    }
+
+    public void clearOutputAxis1SliceIndices() {
+        if (outputAxis1SliceIndices != null) {
+            outputAxis1SliceIndices.clear();
+        }
+    }
+
+    private long[] encodeOutputAxis1SliceIArgs(DynamicShapePlan plan) {
+        if (outputAxis1SliceIndices == null || outputAxis1SliceIndices.isEmpty()
+                || Boolean.getBoolean(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS)) {
+            return null;
+        }
+        Map<String, Integer> outputNameToSlotIndex = plan.getOutputNameToSlotIndex();
+        if (outputNameToSlotIndex == null || outputNameToSlotIndex.isEmpty()) {
+            return null;
+        }
+        Map<Integer, Integer> slotToRow = new LinkedHashMap<>();
+        Set<Integer> conflictedSlots = null;
+        for (String outName : plan.getRequestedOutputs()) {
+            Integer slotIdx = outputNameToSlotIndex.get(outName);
+            if (slotIdx == null || slotIdx < 0) continue;
+            Integer rowIdx = outputAxis1SliceIndices.get(outName);
+            if (rowIdx == null) {
+                if (conflictedSlots == null) conflictedSlots = new HashSet<>();
+                conflictedSlots.add(slotIdx);
+                slotToRow.remove(slotIdx);
+                continue;
+            }
+            if (conflictedSlots != null && conflictedSlots.contains(slotIdx)) continue;
+            Integer existing = slotToRow.get(slotIdx);
+            if (existing == null) {
+                slotToRow.put(slotIdx, rowIdx);
+            } else if (!existing.equals(rowIdx)) {
+                if (conflictedSlots == null) conflictedSlots = new HashSet<>();
+                conflictedSlots.add(slotIdx);
+                slotToRow.remove(slotIdx);
+            }
+        }
+        if (slotToRow.isEmpty()) {
+            return null;
+        }
+        long[] encoded = new long[2 + slotToRow.size() * 2];
+        encoded[0] = OUTPUT_AXIS1_SLICE_IARG_MAGIC;
+        encoded[1] = slotToRow.size();
+        int pos = 2;
+        for (Map.Entry<Integer, Integer> entry : slotToRow.entrySet()) {
+            encoded[pos++] = entry.getKey().longValue();
+            encoded[pos++] = entry.getValue().longValue();
+        }
+        return encoded;
+    }
+
     /** Count of frozen executeNative() calls. Used to force full input re-set on the
      *  first few calls (warmup + Triton compile) to prevent stale OpaqueNDArray pointers. */
     private int frozenCallCount;
@@ -981,6 +1102,10 @@ public class DynamicShapePlanExecutor implements Closeable {
      *  them to the execution device. Cached here to avoid re-copying 100s of MB of weights
      *  on every decode step. Cleared on close() and when nativeExecutionDevice changes. */
     Map<Integer, INDArray> nativeConstantReplicaCache;
+
+    /** Source DataBuffer identity corresponding to each nativeConstantReplicaCache entry so
+     *  rebound or replaced model weights invalidate stale replicas instead of silently reusing them. */
+    Map<Integer, DataBuffer> nativeConstantReplicaSources;
 
     /** Mutable destinations belong to an input of one native plan lease, not a caller
      * array identity. Refresh their contents on EVERY call; A/B/A keeps separate owners. */
@@ -1789,6 +1914,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         
         int closed = closeReplicaCache(nativeConstantReplicaCache);
         nativeConstantReplicaCache = null;
+        nativeConstantReplicaSources = null;
         return closed;
     }
 
@@ -1877,6 +2003,69 @@ public class DynamicShapePlanExecutor implements Closeable {
      * intermediates that happen to share DataBuffers with model weights get force-closed,
      * leaving the native DSP plan with stale pointers and preventing CUDA graph replay.
      */
+    /**
+     * Return all resident copies of {@code var} without triggering DeviceLocalNDArray lazy
+     * cross-device replication onto the calling thread's device.
+     */
+    private List<INDArray> peekAllVariableCopies(SDVariable var) {
+        if (var == null) return Collections.emptyList();
+        SameDiff owner = var.getSameDiff();
+        if (owner != null) {
+            ArrayHolder holder = null;
+            if (var.getVariableType() == VariableType.CONSTANT) {
+                holder = owner.getConstantArrays();
+            } else if (var.getVariableType() == VariableType.VARIABLE) {
+                holder = owner.getVariablesArrays();
+            }
+            if (holder != null && holder.hasArray(var.name())) {
+                List<INDArray> copies = holder.peekAllCopies(var.name());
+                if (copies != null && !copies.isEmpty()) {
+                    return copies;
+                }
+            }
+        }
+        INDArray arr = var.getArr();
+        return arr == null ? Collections.emptyList() : Collections.singletonList(arr);
+    }
+
+    /**
+     * Resolve a variable's resident array WITHOUT triggering DeviceLocalNDArray lazy cross-device
+     * replication onto the calling thread's device. Prefers an already-resident copy on the
+     * current thread's device if one exists; otherwise returns the variable's existing copy on
+     * its owning device so DSP's own multi-device placement and replica cache remain authoritative.
+     */
+    private INDArray peekVariableArray(SDVariable var) {
+        if (var == null) return null;
+        SameDiff owner = var.getSameDiff();
+        if (owner != null) {
+            ArrayHolder holder = null;
+            if (var.getVariableType() == VariableType.CONSTANT) {
+                holder = owner.getConstantArrays();
+            } else if (var.getVariableType() == VariableType.VARIABLE) {
+                holder = owner.getVariablesArrays();
+            }
+            if (holder != null && holder.hasArray(var.name())) {
+                List<INDArray> copies = holder.peekAllCopies(var.name());
+                if (copies != null && !copies.isEmpty()) {
+                    if (copies.size() == 1) {
+                        return copies.get(0);
+                    }
+                    int currentDev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+                    for (INDArray copy : copies) {
+                        if (copy != null && !copy.wasClosed()) {
+                            Integer copyDev = Nd4j.getAffinityManager().getDeviceForArray(copy);
+                            if (copyDev != null && copyDev == currentDev) {
+                                return copy;
+                            }
+                        }
+                    }
+                    return copies.get(0);
+                }
+            }
+        }
+        return var.getArr();
+    }
+
     private IdentityHashMap<DataBuffer, Boolean> collectProtectedModelBuffers() {
         IdentityHashMap<DataBuffer, Boolean> protectedBuffers = new IdentityHashMap<>();
         for (NativeExecutionBinding binding : nativeExecutionBindings) {
@@ -1887,9 +2076,10 @@ public class DynamicShapePlanExecutor implements Closeable {
             if (variable == null) continue;
             VariableType type = variable.getVariableType();
             if (type != VariableType.CONSTANT && type != VariableType.VARIABLE) continue;
-            INDArray arr = variable.getArr();
-            if (arr != null && !arr.wasClosed() && arr.data() != null) {
-                protectedBuffers.put(arr.data(), Boolean.TRUE);
+            for (INDArray arr : peekAllVariableCopies(variable)) {
+                if (arr != null && !arr.wasClosed() && arr.data() != null) {
+                    protectedBuffers.put(arr.data(), Boolean.TRUE);
+                }
             }
         }
         // Also include DataBuffers captured at compile time — these may no longer
@@ -1984,7 +2174,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             return null;
         }
         SDVariable var = resolveExternalVariable(planRef, varName);
-        return var != null ? detachIfWorkspaceBacked(var.getArr(), varName) : null;
+        return var != null ? detachIfWorkspaceBacked(peekVariableArray(var), varName) : null;
     }
 
     /**
@@ -3198,10 +3388,11 @@ public class DynamicShapePlanExecutor implements Closeable {
             for (int i = 0; i < extKeys.length; i++) {
                 SDVariable var = resolveExternalVariable(plan, extKeys[i]);
                 if (var != null && (var.getVariableType() == VariableType.CONSTANT || var.getVariableType() == VariableType.VARIABLE)) {
-                    INDArray arr = var.getArr();
-                    if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
-                        protectedConstantBuffers.put(arr.data(), Boolean.TRUE);
-                        protectedCount++;
+                    for (INDArray arr : peekAllVariableCopies(var)) {
+                        if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
+                            protectedConstantBuffers.put(arr.data(), Boolean.TRUE);
+                            protectedCount++;
+                        }
                     }
                 }
             }
@@ -3319,10 +3510,11 @@ public class DynamicShapePlanExecutor implements Closeable {
             SDVariable var = resolveExternalVariable(plan, extKey);
             if (var != null && (var.getVariableType() == VariableType.CONSTANT
                     || var.getVariableType() == VariableType.VARIABLE)) {
-                INDArray arr = var.getArr();
-                if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
-                    rebuilt.put(arr.data(), Boolean.TRUE);
-                    protectedCount++;
+                for (INDArray arr : peekAllVariableCopies(var)) {
+                    if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
+                        rebuilt.put(arr.data(), Boolean.TRUE);
+                        protectedCount++;
+                    }
                 }
             }
         }
@@ -3391,7 +3583,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         INDArray arr = placeholderArrays != null ? placeholderArrays.get(phKey) : null;
         if (arr == null) {
             SDVariable v = sd.getVariable(phKey);
-            arr = v != null ? v.getArr() : null;
+            arr = v != null ? peekVariableArray(v) : null;
         }
         if (arr != null) {
             long[] shapeInfo = arr.shapeInfoJava();
@@ -3645,7 +3837,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             INDArray arr = placeholderArrays != null ? placeholderArrays.get(phKey) : null;
             if (arr == null) {
                 SDVariable v = sd.getVariable(phKey);
-                arr = v != null ? v.getArr() : null;
+                arr = v != null ? peekVariableArray(v) : null;
             }
             // NOTE: closed arrays are safe to shape-key here — shape-info buffers are
             // ConstantShapeHelper-owned and outlive the array's DataBuffer, and the key
@@ -4385,6 +4577,20 @@ public class DynamicShapePlanExecutor implements Closeable {
             return result;
         }
 
+        // Partitioned GPU+CPU execution when plan has slots spilled to CPU_SPILLOVER_DEVICE_ID:
+        // GPU ranges execute natively with full CUDA graph / Vulkan replay, while CPU spillover
+        // ranges execute natively on libnd4jcpu with host data locality.
+        if (plan.hasCpuSpilloverSlots()) {
+            if (cpuSpilloverRunner == null || cpuSpilloverRunnerPlan != plan) {
+                if (cpuSpilloverRunner != null) {
+                    cpuSpilloverRunner.close();
+                }
+                cpuSpilloverRunner = new CpuSpilloverSubPlanRunner(sd, mmgr, plan);
+                cpuSpilloverRunnerPlan = plan;
+            }
+            return cpuSpilloverRunner.execute(placeholderArrays);
+        }
+
         // Native C++ graph executor — no fallback to Java allowed.
         if (NATIVE_EXECUTOR_ENABLED) {
             if (nativeExecutorFailed) {
@@ -5085,7 +5291,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             }
             int variableRebindCount = 0;
             for (int vi : cachedVariableTypeIndices) {
-                INDArray current = resolveExternalVariable(plan, extKeys[vi]).getArr();
+                INDArray current = peekVariableArray(resolveExternalVariable(plan, extKeys[vi]));
                 if (current != null && current != cachedInputArrays[vi]) {
                     extInputs[vi] = detachIfWorkspaceBacked(current, extKeys[vi]);
                     variableRebindCount++;
@@ -5108,12 +5314,15 @@ public class DynamicShapePlanExecutor implements Closeable {
             for (int i = 0; i < extKeys.length; i++) {
                 if (extInputs[i] != null && !isArrayLive(extInputs[i])) {
                     staleCount++;
+                    boolean overriddenByPlaceholder = inputIsPlaceholder != null && i < inputIsPlaceholder.length
+                            && inputIsPlaceholder[i] && placeholderArrays != null
+                            && placeholderArrays.containsKey(extKeys[i]);
                     SDVariable var = resolveExternalVariable(plan, extKeys[i]);
                     VariableType vt = var != null ? var.getVariableType() : null;
-                    if (var != null && (vt == VariableType.CONSTANT
+                    if (!overriddenByPlaceholder && var != null && (vt == VariableType.CONSTANT
                             || vt == VariableType.VARIABLE)) {
                         staleConstantCount++;
-                        INDArray fresh = var.getArr();
+                        INDArray fresh = peekVariableArray(var);
                         if (isArrayLive(fresh)) {
                             // The Java layer can re-resolve to the new array, but the C++ frozen
                             // plan holds raw NDArray* pointers baked into segment snapshots and
@@ -5142,7 +5351,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                                 "(dtype=" + (fresh != null ? fresh.dataType() : "unknown") +
                                 ", shape=" + (fresh != null ? Arrays.toString(fresh.shape()) : "unknown") + ")");
                         }
-                    } else if (vt == VariableType.PLACEHOLDER && placeholderArrays != null) {
+                    } else if ((overriddenByPlaceholder || vt == VariableType.PLACEHOLDER) && placeholderArrays != null) {
                         stalePlaceholderCount++;
                         INDArray ph = placeholderArrays.get(extKeys[i]);
                         if (ph != null && isArrayLive(ph)) {
@@ -5221,7 +5430,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                             (var.getVariableType() == VariableType.CONSTANT ||
                                     var.getVariableType() == VariableType.VARIABLE ||
                                     var.getVariableType() == VariableType.ARRAY)) {
-                        arr = detachIfWorkspaceBacked(var.getArr(), varName);
+                        arr = detachIfWorkspaceBacked(peekVariableArray(var), varName);
                         if (arr != null && !isArrayLive(arr)) {
                             throw new RuntimeException(
                                 "LIFECYCLE_ERROR: external input '" + varName + "' (type=" +
@@ -5446,6 +5655,9 @@ public class DynamicShapePlanExecutor implements Closeable {
                 if (nativeConstantReplicaCache == null) {
                     nativeConstantReplicaCache = new HashMap<>();
                 }
+                if (nativeConstantReplicaSources == null) {
+                    nativeConstantReplicaSources = new HashMap<>();
+                }
 
                 // Get device management subsystems for tracking
                 TransferSubsystem transferSubsystem = null;
@@ -5544,13 +5756,33 @@ public class DynamicShapePlanExecutor implements Closeable {
 
                             if (isCacheable) {
                                 INDArray cached = nativeConstantReplicaCache.get(i);
-                                if (cached != null && !cached.wasClosed()
-                                        && cached.data() != null && !cached.data().wasClosed()) {
+                                DataBuffer cachedSource = nativeConstantReplicaSources.get(i);
+                                boolean sourceMatches = cachedSource == arr.data()
+                                        && cached != null && !cached.wasClosed()
+                                        && cached.data() != null && !cached.data().wasClosed()
+                                        && cached.dataType() == arr.dataType()
+                                        && Arrays.equals(cached.shape(), arr.shape())
+                                        && resolveArrayDevice(cached, numDevices, nativeExecutionDevice) == nativeExecutionDevice;
+                                if (sourceMatches) {
                                     extInputs[i] = cached;
                                     if (cachedInputArrays != null && i < cachedInputArrays.length) {
                                         cachedInputArrays[i] = cached;
                                     }
                                     continue;
+                                } else if (cached != null) {
+                                    // Source weight was rebound/reshaped/replaced; drop stale replica cleanly
+                                    nativeConstantReplicaCache.remove(i);
+                                    nativeConstantReplicaSources.remove(i);
+                                    if (replicaDetector != null && !cached.wasClosed()) {
+                                        replicaDetector.unregisterReplica(cached.getId());
+                                    }
+                                    if (!cached.wasClosed() && cached.closeable()) {
+                                        try {
+                                            cached.close();
+                                        } catch (Exception ignored) {
+                                            // Best-effort cleanup of replaced replica
+                                        }
+                                    }
                                 }
                             }
 
@@ -5593,6 +5825,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                             // Cache non-placeholder replicas for reuse across decode steps
                             if (isCacheable) {
                                 nativeConstantReplicaCache.put(i, migrated);
+                                nativeConstantReplicaSources.put(i, arr.data());
                             }
 
                             // Update frozen cache AND invalidate cached opaque pointer.
@@ -5824,7 +6057,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                                 SDVariable var = resolveExternalVariable(plan, extKeys[i]);
                                 if (var != null && (var.getVariableType() == VariableType.CONSTANT
                                         || var.getVariableType() == VariableType.VARIABLE)) {
-                                    extInputs[i] = var.getArr();
+                                    extInputs[i] = peekVariableArray(var);
                                 }
                             }
                         }
@@ -5882,7 +6115,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                         // Try to resolve a fresh copy from the variable
                         SDVariable var = resolveExternalVariable(plan, extKeys[i]);
                         if (var != null) {
-                            INDArray fresh = var.getArr();
+                            INDArray fresh = peekVariableArray(var);
                             if (fresh != null && !fresh.isEmpty() && fresh.data() != null && !fresh.data().wasClosed()) {
                                 arr = fresh;
                             } else if (fresh != null && fresh.isEmpty()) {
@@ -6130,10 +6363,21 @@ public class DynamicShapePlanExecutor implements Closeable {
             // Both normal and steady execution, including retained/redispatched
             // plans, bind current invocation values before entering native DSP.
             refreshRuntimeIArgs(nativeOps, plan, nativePlanHandle, opContext);
+            long[] outputAxis1SliceIArgs = encodeOutputAxis1SliceIArgs(plan);
+            if (outputAxis1SliceIArgs != null) {
+                nativeOps.setGraphContextIArguments(opContext, outputAxis1SliceIArgs, outputAxis1SliceIArgs.length);
+            }
             long execStart = System.nanoTime();
-            int status = steadyState
-                    ? nativeOps.executeSteadyStatePlan(nativePlanHandle, opContext, execStream)
-                    : nativeOps.executeDynamicShapePlan(nativePlanHandle, opContext, execStream);
+            int status;
+            try {
+                status = steadyState
+                        ? nativeOps.executeSteadyStatePlan(nativePlanHandle, opContext, execStream)
+                        : nativeOps.executeDynamicShapePlan(nativePlanHandle, opContext, execStream);
+            } finally {
+                if (outputAxis1SliceIArgs != null) {
+                    nativeOps.setGraphContextIArguments(opContext, EMPTY_LONG_IARGS, 0);
+                }
+            }
             long execMs = (System.nanoTime() - execStart) / 1_000_000;
             if (log.isTraceEnabled()) {
                 log.trace("DSP_EXEC_POST: status={} execMs={} executionCount={}", status, execMs,
@@ -6299,7 +6543,8 @@ public class DynamicShapePlanExecutor implements Closeable {
             // Guard: if any cached output array has been externally closed (e.g., KV outputs
             // closed by the GenerationPipeline after scatter), the cache is stale. Drop it so
             // we fall through to the allocation path below and rebuild a fresh cache.
-            if (directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
+            boolean hasOutputAxis1Slices = outputAxis1SliceIndices != null && !outputAxis1SliceIndices.isEmpty();
+            if (!hasOutputAxis1Slices && directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
                 List<INDArray> cachedArrays = new ArrayList<>(zeroCopyOutputCache.values());
                 if (zeroCopyOutputStaging != null) cachedArrays.addAll(zeroCopyOutputStaging.values());
                 for (INDArray arr : cachedArrays) {
@@ -6310,7 +6555,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                     }
                 }
             }
-            if (directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
+            if (!hasOutputAxis1Slices && directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
                 int copiedOutputs = 0;
                 boolean cacheDtypeMismatch = false;
                 for (int i = 0; i < numOutputs; i++) {
@@ -6442,6 +6687,8 @@ public class DynamicShapePlanExecutor implements Closeable {
             Map<String, INDArray> results = new LinkedHashMap<>();
             // Native-layout destinations of the non-dense outputs, kept if this call builds the cache.
             Map<String, INDArray> resultStaging = new LinkedHashMap<>();
+            boolean anyOutputSliced = false;
+            boolean dumpNativeOutputs = Boolean.getBoolean(ND4JSystemProperties.DSP_NATIVE_DUMP_OUTPUTS);
             for (int i = 0; i < numOutputs; i++) {
                 String outputName = requestedOutputs.get(i);
 
@@ -6504,6 +6751,35 @@ public class DynamicShapePlanExecutor implements Closeable {
                 INDArray result;
                 if (isEmptyOutput) {
                     result = Nd4j.emptyWithShape(shape, dtype);
+                    results.put(outputName, result);
+                    continue;
+                }
+
+                Integer requestedSliceRow = (hasOutputAxis1Slices && !dumpNativeOutputs)
+                        ? outputAxis1SliceIndices.get(outputName) : null;
+                boolean canSliceAxis1 = requestedSliceRow != null
+                        && shape.length == 3 && shape[0] == 1 && shape[1] > 1 && shape[2] > 0
+                        && ordering == 'c'
+                        && strides[2] == 1 && strides[1] == shape[2] && strides[0] == shape[1] * shape[2];
+                if (canSliceAxis1) {
+                    long sliceRow = Math.max(0L, Math.min(requestedSliceRow.longValue(), shape[1] - 1L));
+                    long sliceCols = shape[2];
+                    long fromElemOffset = sliceRow * sliceCols;
+                    result = Nd4j.createUninitialized(dtype, new long[]{1, 1, sliceCols}, 'c');
+                    retiredMigrationArrays.add(result);
+                    OpaqueDataBuffer dstOdb = result.data().opaqueBuffer();
+                    if (dstOdb == null || dstOdb.isNull()) {
+                        throw new IllegalStateException("Missing publication storage for '" + outputName + "'");
+                    }
+                    beginOutputReadback(result);
+                    nativeOps.clearLastError();
+                    int copyStatus = nativeOps.copyBufferFromNDArray(
+                            dstOdb, sliceCols, opaqueOut, fromElemOffset, result.offset());
+                    if (copyStatus != 0) {
+                        throw new IllegalStateException("Native output publication failed for '"
+                                + outputName + "': " + nativeOps.lastErrorMessage());
+                    }
+                    anyOutputSliced = true;
                     results.put(outputName, result);
                     continue;
                 }
@@ -6626,7 +6902,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             // Cache allocated arrays for reuse on subsequent frozen direct-mode executions.
             // Only cache when directOutputMode=true: SameDiff.output() results belong to the
             // caller, so a later call must never write into them.
-            if (directOutputMode && isShapesFrozen() && zeroCopyOutputCache == null && !results.isEmpty()) {
+            if (!anyOutputSliced && directOutputMode && isShapesFrozen() && zeroCopyOutputCache == null && !results.isEmpty()) {
                 zeroCopyOutputCache = new LinkedHashMap<>(results);
                 // Mark cached outputs as non-closeable — they are reused across steps
                 for (INDArray arr : zeroCopyOutputCache.values()) {
@@ -6975,6 +7251,12 @@ public class DynamicShapePlanExecutor implements Closeable {
                 it.remove();
             }
             freeNativePlanHandle("EXECUTOR_CLOSE");
+
+            if (cpuSpilloverRunner != null) {
+                cpuSpilloverRunner.close();
+                cpuSpilloverRunner = null;
+                cpuSpilloverRunnerPlan = null;
+            }
 
             // Only after every native lease has been released may protected Java buffer owners
             // be dropped. The TAD-cache guard stays with the plan cache (hasFrozenPlans()).

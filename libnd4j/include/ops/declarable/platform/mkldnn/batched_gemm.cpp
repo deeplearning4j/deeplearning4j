@@ -30,12 +30,9 @@
 // Every operand is its LOGICAL [rows, cols] matrix whatever its order (the native CPU helper copies
 // a layout it cannot read in place to F order). Each operand is described to oneDNN by its own
 // strides, so C order, F order and views with one unit stride run in place; any other layout is
-// declined. A pair whose alpha == 0 never reaches dnnl::matmul: native follows reference BLAS and
-// does not form the product then, and since batched_gemm has no C input (each output's C is an
-// implicit zero), alpha_e == 0 makes C_e == 0 * anything + beta_e * 0 == 0 exactly, with no read of
-// A_e/B_e and so no risk of a non-finite product turning into NaN under the alpha post-op. run()
-// writes that pair's output directly (nullify) and skips building a primitive for it; capability()
-// admits alpha == 0 rather than declining the whole call.
+// declined. A pair whose alpha == 0 is declined in capability() (matching Accelerate and MPS):
+// native follows reference BLAS and skips forming A_e * B_e while still keeping beta_e as a real
+// operand (so non-finite beta_e * 0 propagates NaN).
 //
 
 #include <graph/kernelspec/ContractRegion.h>
@@ -125,8 +122,7 @@ class OneDnnBatchedGemmPrimitive final : public kernelspec::StatefulVendorPrimit
   // Admits only what run() computes exactly like the native helper: every pair's matrices of the
   // registered storage type (FLOAT32, or HALF/BFLOAT16 where the ISA computes them -- the rows are
   // registered only then), rank 2, logically [M, K] x [K, N] -> [M, N] after the transposes, in a
-  // layout the matmul reads in place; alpha/beta holding one value or one per pair. A pair whose
-  // alpha == 0 is admitted (run() writes that pair's output as zero directly, see the file header).
+  // layout the matmul reads in place; alpha/beta holding one value or one per pair; alpha != 0.
   std::string capability(const kernelspec::ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
                          const std::vector<NDArray*>& outputs, kernelspec::DelegationCallState& state) const override {
     const kernelspec::ContractListRegion& region = batchedGemmRegion(call, state);
@@ -141,14 +137,19 @@ class OneDnnBatchedGemmPrimitive final : public kernelspec::StatefulVendorPrimit
     if (!reason.empty()) return reason;
     // oneDNN reads alpha and beta as float attributes. Native applies them in promote(AccT, their own
     // dtype), so a DOUBLE scalar that float cannot hold exactly (out of range, below the subnormal range, or
-    // between two floats) would be narrowed here and disagree with native: decline it. The values are the
-    // host values the value-baked gates already admit (ContractRegion.h value_baked_inputs).
+    // between two floats) would be narrowed here and disagree with native: decline it. Also decline alpha == 0
+    // (native skips forming the product while still applying beta to the implicit zero C, matching Accelerate/MPS).
+    // The values are the host values the value-baked gates already admit (ContractRegion.h value_baked_inputs).
     NDArray::preparePrimaryUse({}, {alphas, betas});
     std::string scalarReason;
     for (int p = 0; p < region.pairs && scalarReason.empty(); ++p) {
-      if (!batchedGemmScalarExactInFloat(kernelspec::contractListScalar(alphas, p, 1.0)))
+      const double alphaVal = kernelspec::contractListScalar(alphas, p, 1.0);
+      const double betaVal = kernelspec::contractListScalar(betas, p, 0.0);
+      if (alphaVal == 0.0)
+        scalarReason = "alpha == 0: native forms no product (reference BLAS); decline to native";
+      else if (!batchedGemmScalarExactInFloat(alphaVal))
         scalarReason = "an alpha value is not exactly representable in oneDNN's float attribute; native applies it in its own type";
-      else if (!batchedGemmScalarExactInFloat(kernelspec::contractListScalar(betas, p, 0.0)))
+      else if (!batchedGemmScalarExactInFloat(betaVal))
         scalarReason = "a beta value is not exactly representable in oneDNN's float attribute; native applies it in its own type";
     }
     NDArray::registerPrimaryUse({}, {alphas, betas});

@@ -20,9 +20,19 @@
 // @author George A. Shulinok <sgazeos@gmail.com>, created on 4/18/2019
 //
 #include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/BarnesHutTsne.h>
+#include <system/Environment.h>
+
+#include <algorithm>
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+
 namespace ops {
 namespace helpers {
 
@@ -120,33 +130,68 @@ BUILD_SINGLE_TEMPLATE( void barnes_symmetrize_,
 template <typename T>
 static void barnes_edge_forces_(NDArray* rowP, NDArray * colP, NDArray * valP, int N,
                                 NDArray * data, NDArray* output) {
+  if (N <= 0) return;
   T const* dataP = reinterpret_cast<T const*>(data->buffer());
   T const* vals = reinterpret_cast<T const*>(valP->buffer());
   T* outputP = reinterpret_cast<T*>(output->buffer());
-  int colCount = data->columns();
+  const int colCount = static_cast<int>(data->columns());
 
-  auto rowSize = sizeof(T) * colCount;
+  const bool directRows = (rowP->dataType() == DataType::INT32 && rowP->ordering() == 'c' &&
+                           shape::strideDescendingCAscendingF(const_cast<LongType*>(rowP->shapeInfo())));
+  const bool directCols = (colP->dataType() == DataType::INT32 && colP->ordering() == 'c' &&
+                           shape::strideDescendingCAscendingF(const_cast<LongType*>(colP->shapeInfo())));
+  const int* pRows = directRows ? reinterpret_cast<const int*>(rowP->buffer()) : nullptr;
+  const int* pCols = directCols ? reinterpret_cast<const int*>(colP->buffer()) : nullptr;
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto n = start; n < stop; n++) {
-      int s = rowP->e<int>(n);
-      int end = rowP->e<int>(n + 1);
-      int shift = n * colCount;
-      for (int i = s; i < end; i++) {
-        T const* thisSlice = dataP + colP->e<int>(i) * colCount;
+  auto runRange = [&](LongType start, LongType stop) {
+    for (LongType n = start; n < stop; ++n) {
+      const int s = directRows ? pRows[n] : rowP->e<int>(n);
+      const int end = directRows ? pRows[n + 1] : rowP->e<int>(n + 1);
+      const T* dataRow = dataP + n * colCount;
+      T* outRow = outputP + n * colCount;
+      for (int i = s; i < end; ++i) {
+        const int colIdx = directCols ? pCols[i] : colP->e<int>(i);
+        const T* thisSlice = dataP + static_cast<LongType>(colIdx) * colCount;
         T res = static_cast<T>(1);
-
-        for (int k = 0; k < colCount; k++) {
-          auto tempVal = dataP[shift + k] - thisSlice[k];  // thisSlice[k];
+        for (int k = 0; k < colCount; ++k) {
+          const T tempVal = dataRow[k] - thisSlice[k];
           res += tempVal * tempVal;
         }
-
         res = vals[i] / res;
-        for (int k = 0; k < colCount; k++) outputP[shift + k] += ((dataP[shift + k] - thisSlice[k]) * res);
+        PRAGMA_OMP_SIMD
+        for (int k = 0; k < colCount; ++k) {
+          outRow[k] += (dataRow[k] - thisSlice[k]) * res;
+        }
       }
     }
   };
 
+  const int maxMaster = std::max(1, static_cast<int>(sd::Environment::getInstance().maxMasterThreads()));
+  if (N < 64 || maxMaster <= 1) {
+    runRange(0, N);
+    return;
+  }
+  const bool useWide = (N >= 1024);
+  const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : 8;
+  const int nW = std::min<int>(N, std::min<int>(maxMaster, std::min<int>(useWide ? 16 : 8, std::max(1, poolMax))));
+  if (nW >= 2) {
+    struct SpinCtx {
+      decltype(runRange)* fn;
+      LongType total;
+      int workers;
+    } ctx{&runRange, static_cast<LongType>(N), nW};
+    auto spinFn = +[](int tid, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType s0 = (static_cast<LongType>(tid) * c->total) / c->workers;
+      const LongType s1 = (static_cast<LongType>(tid + 1) * c->total) / c->workers;
+      if (s0 < s1) (*c->fn)(s0, s1);
+    };
+    const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                             : sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+    if (ran) return;
+  }
+
+  auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
   samediff::Threads::parallel_tad(func, 0, N);
 }
 

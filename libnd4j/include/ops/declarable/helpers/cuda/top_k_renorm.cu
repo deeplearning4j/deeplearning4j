@@ -207,16 +207,15 @@ SD_DEVICE static void zeroBelowAndStore(AccT* probs, T* output, const LongType v
 
 // The probabilities and output of one launch: where the output already is an AccT array the probabilities live in
 // it, otherwise (HALF / BFLOAT16 outputs) in an AccT scratch with one contiguous row per batch element.
-template <typename T>
+template <typename Z, typename AccT>
 struct RenormProbabilities {
-    using AccT = typename AccType<T>::type;
     void* data;
     LongType rowStride;
     LongType elemStride;
 
     RenormProbabilities(PointersManager& pm, NDArray* output, LongType batch, LongType vocabSize,
                         LongType outRowStride, LongType outElemStride) {
-        if (std::is_same<T, AccT>::value) {
+        if (std::is_same<Z, AccT>::value) {
             data = output->specialBuffer();
             rowStride = outRowStride;
             elemStride = outElemStride;
@@ -230,20 +229,8 @@ struct RenormProbabilities {
 
 // ────────────────────────────────────────────────────────────────────────────
 // Top-K Renormalization kernel
-//
-// Per batch element (one block):
-//   Pass 1: softmax probabilities in AccT
-//   Pass 2: the K-th largest probability, found EXACTLY by bisecting its bit pattern (ties at it are kept, as on
-//           the CPU; a k outside (0, vocab) filters nothing)
-//   Pass 3/4: zero probs below the threshold, renormalize by the kept sum, store as T
 // ────────────────────────────────────────────────────────────────────────────
-
-/**
- * Kernel: softmax + top-K filtering + renormalization
- *
- * One block per batch element. Threads cooperate via shared memory reductions.
- */
-template <typename T>
+template <typename T, typename Z>
 static SD_KERNEL __launch_bounds__(256, 2) void topKRenormKernel(const void* vLogits,
                                         void* vOutput,
                                         void* vProbs,
@@ -255,7 +242,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void topKRenormKernel(const void* vLo
                                         const LongType probRowStride,
                                         const LongType probElemStride,
                                         const int k) {
-    using AccT = typename AccType<T>::type;
+    using AccT = typename std::conditional<std::is_same<T, double>::value || std::is_same<Z, double>::value,
+                                           double, float>::type;
     using KeyT = typename std::conditional<sizeof(AccT) == 8, unsigned long long, unsigned int>::type;
 
     extern __shared__ char sharedMem[];
@@ -263,7 +251,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void topKRenormKernel(const void* vLo
     int* idata = reinterpret_cast<int*>(sharedMem + blockDim.x * sizeof(AccT));
 
     auto logits = reinterpret_cast<const T*>(vLogits);
-    auto output = reinterpret_cast<T*>(vOutput);
+    auto output = reinterpret_cast<Z*>(vOutput);
     auto probs = reinterpret_cast<AccT*>(vProbs);
     const LongType b = blockIdx.x;
     const LongType inBase = b * inRowStride;
@@ -271,14 +259,14 @@ static SD_KERNEL __launch_bounds__(256, 2) void topKRenormKernel(const void* vLo
     const LongType probBase = b * probRowStride;
 
     if (!rowProbabilities<T, AccT>(logits, probs, vocabSize, inBase, inElemStride, probBase, probElemStride, sdata)) {
-        storeNoCandidateRow<T, AccT>(output, vocabSize, outBase, outElemStride);
+        storeNoCandidateRow<Z, AccT>(output, vocabSize, outBase, outElemStride);
         return;
     }
 
     // A k outside (0, vocab) filters nothing: just the softmax, stored as it is (the CPU helper's no-filter branch).
     if (k <= 0 || k >= vocabSize) {
         for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-            output[outBase + v * outElemStride] = static_cast<T>(probs[probBase + v * probElemStride]);
+            output[outBase + v * outElemStride] = static_cast<Z>(probs[probBase + v * probElemStride]);
         }
         return;
     }
@@ -296,13 +284,14 @@ static SD_KERNEL __launch_bounds__(256, 2) void topKRenormKernel(const void* vLo
     }
     const AccT threshold = keyProbability(key, static_cast<AccT>(0));
 
-    zeroBelowAndStore<T, AccT>(probs, output, vocabSize, probBase, probElemStride, outBase, outElemStride,
+    zeroBelowAndStore<Z, AccT>(probs, output, vocabSize, probBase, probElemStride, outBase, outElemStride,
                                threshold, sdata);
 }
 
-template <typename T>
+template <typename T, typename Z>
 static void topKRenormLauncher(LaunchContext* context, NDArray* logits, NDArray* output, int k) {
-    using AccT = typename AccType<T>::type;
+    using AccT = typename std::conditional<std::is_same<T, double>::value || std::is_same<Z, double>::value,
+                                           double, float>::type;
     auto stream = context->getCudaStream();
     auto rank = logits->rankOf();
 
@@ -333,9 +322,9 @@ static void topKRenormLauncher(LaunchContext* context, NDArray* logits, NDArray*
     if (dims.z > sharedSize) sharedSize = dims.z;
 
     PointersManager pm(context, "topKRenorm");
-    RenormProbabilities<T> probs(pm, output, batch, vocabSize, outRowStride, outElemStride);
+    RenormProbabilities<Z, AccT> probs(pm, output, batch, vocabSize, outRowStride, outElemStride);
 
-    topKRenormKernel<T><<<batch, blockSize, sharedSize, *stream>>>(
+    topKRenormKernel<T, Z><<<batch, blockSize, sharedSize, *stream>>>(
         logits->specialBuffer(),
         output->specialBuffer(),
         probs.data,
@@ -351,24 +340,16 @@ void topKRenorm(LaunchContext* context, NDArray* logits, NDArray* output, int k)
     // Launch geometry (registry key "top_k_renorm") is validated before the bracket opens; the launcher re-derives it.
     (void)topKRenormDims();
     NDArray::prepareSpecialUse({output}, {logits});
-    BUILD_SINGLE_SELECTOR(logits->dataType(), topKRenormLauncher,
+    BUILD_DOUBLE_SELECTOR(logits->dataType(), output->dataType(), topKRenormLauncher,
                           (context, logits, output, k),
-                          SD_FLOAT_TYPES);
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({output}, {logits});
 }
 
 // ────────────────────────────────────────────────────────────────────────────
 // Top-P (Nucleus) Renormalization kernel
-//
-// Approach:
-//   1. Compute softmax probabilities in AccT
-//   2. Find the nucleus boundary probability EXACTLY: the largest probability (bisected on its bit pattern) such
-//      that the probabilities at or above it still hold mass >= p. Tokens tied with the boundary are kept, as on
-//      the CPU and in every sampler (token_sample_semantics.h)
-//   3. Zero probs below it, renormalize, store as T
 // ────────────────────────────────────────────────────────────────────────────
-
-template <typename T>
+template <typename T, typename Z>
 static SD_KERNEL __launch_bounds__(256, 2) void topPRenormKernel(const void* vLogits,
                                         void* vOutput,
                                         void* vProbs,
@@ -380,7 +361,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void topPRenormKernel(const void* vLo
                                         const LongType probRowStride,
                                         const LongType probElemStride,
                                         const double p) {
-    using AccT = typename AccType<T>::type;
+    using AccT = typename std::conditional<std::is_same<T, double>::value || std::is_same<Z, double>::value,
+                                           double, float>::type;
     using KeyT = typename std::conditional<sizeof(AccT) == 8, unsigned long long, unsigned int>::type;
 
     extern __shared__ char sharedMem[];
@@ -388,7 +370,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void topPRenormKernel(const void* vLo
     int* idata = reinterpret_cast<int*>(sharedMem + blockDim.x * sizeof(AccT));
 
     auto logits = reinterpret_cast<const T*>(vLogits);
-    auto output = reinterpret_cast<T*>(vOutput);
+    auto output = reinterpret_cast<Z*>(vOutput);
     auto probs = reinterpret_cast<AccT*>(vProbs);
     const LongType b = blockIdx.x;
     const LongType inBase = b * inRowStride;
@@ -396,18 +378,13 @@ static SD_KERNEL __launch_bounds__(256, 2) void topPRenormKernel(const void* vLo
     const LongType probBase = b * probRowStride;
 
     if (!rowProbabilities<T, AccT>(logits, probs, vocabSize, inBase, inElemStride, probBase, probElemStride, sdata)) {
-        storeNoCandidateRow<T, AccT>(output, vocabSize, outBase, outElemStride);
+        storeNoCandidateRow<Z, AccT>(output, vocabSize, outBase, outElemStride);
         return;
     }
 
-    // p is compared in AccT, as on the CPU (not narrowed to float). The nucleus always holds the top token, so a
-    // target of zero (or one that rounds to it in AccT) is the smallest positive one: the key search then never
-    // runs past the largest probability.
     AccT pAcc = static_cast<AccT>(p);
     if (!(pAcc > static_cast<AccT>(0))) pAcc = sd::DataTypeUtils::min<AccT>();
 
-    // The largest key whose kept mass (tokens with a key >= it) still reaches p, built from the top bit down: the
-    // kept mass only falls as the key rises. The sign bit is always clear.
     KeyT key = 0;
     for (int bit = static_cast<int>(sizeof(KeyT) * 8) - 2; bit >= 0; bit--) {
         const KeyT candidate = key | (static_cast<KeyT>(1) << bit);
@@ -426,13 +403,14 @@ static SD_KERNEL __launch_bounds__(256, 2) void topPRenormKernel(const void* vLo
     }
     const AccT threshold = keyProbability(key, static_cast<AccT>(0));
 
-    zeroBelowAndStore<T, AccT>(probs, output, vocabSize, probBase, probElemStride, outBase, outElemStride,
+    zeroBelowAndStore<Z, AccT>(probs, output, vocabSize, probBase, probElemStride, outBase, outElemStride,
                                threshold, sdata);
 }
 
-template <typename T>
+template <typename T, typename Z>
 static void topPRenormLauncher(LaunchContext* context, NDArray* logits, NDArray* output, double p) {
-    using AccT = typename AccType<T>::type;
+    using AccT = typename std::conditional<std::is_same<T, double>::value || std::is_same<Z, double>::value,
+                                           double, float>::type;
     auto stream = context->getCudaStream();
     auto rank = logits->rankOf();
 
@@ -446,7 +424,6 @@ static void topPRenormLauncher(LaunchContext* context, NDArray* logits, NDArray*
         vocabSize = logits->sizeAt(1);
     }
 
-    // Nothing to write (a zero-block launch is an invalid configuration).
     if (batch <= 0 || vocabSize <= 0) return;
 
     auto inStrides = logits->stridesOf();
@@ -463,9 +440,9 @@ static void topPRenormLauncher(LaunchContext* context, NDArray* logits, NDArray*
     if (dims.z > sharedSize) sharedSize = dims.z;
 
     PointersManager pm(context, "topPRenorm");
-    RenormProbabilities<T> probs(pm, output, batch, vocabSize, outRowStride, outElemStride);
+    RenormProbabilities<Z, AccT> probs(pm, output, batch, vocabSize, outRowStride, outElemStride);
 
-    topPRenormKernel<T><<<batch, blockSize, sharedSize, *stream>>>(
+    topPRenormKernel<T, Z><<<batch, blockSize, sharedSize, *stream>>>(
         logits->specialBuffer(),
         output->specialBuffer(),
         probs.data,
@@ -481,9 +458,9 @@ void topPRenorm(LaunchContext* context, NDArray* logits, NDArray* output, double
     // Launch geometry (registry key "top_k_renorm") is validated before the bracket opens; the launcher re-derives it.
     (void)topKRenormDims();
     NDArray::prepareSpecialUse({output}, {logits});
-    BUILD_SINGLE_SELECTOR(logits->dataType(), topPRenormLauncher,
+    BUILD_DOUBLE_SELECTOR(logits->dataType(), output->dataType(), topPRenormLauncher,
                           (context, logits, output, p),
-                          SD_FLOAT_TYPES);
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({output}, {logits});
 }
 

@@ -418,52 +418,91 @@ bool emitStrictFusionObject(mlir::ModuleOp module, int optLevel, std::vector<cha
 #endif
 }
 
+namespace {
+// Process-immortal shared LLJIT for loading cached CPU object files (TritonCpuTarget + MLIREngine).
+// Sharing one LLJIT avoids constructing a brand-new TargetMachine, ExecutionSession, runtime symbol
+// map, and DynamicLibrarySearchGenerator on every ~1 KB cached kernel load (400-900 us -> ~20-40 us).
+// Intentionally leaked (matching MLIREngine::getInstance and TritonCpuTarget::kernelCachePtr) so
+// __cxa_finalize never tears down LLJIT after libLLVM static registries have been destroyed.
+struct SharedCpuObjectJit {
+    std::mutex mtx;
+    llvm::orc::LLJIT* jit = nullptr;
+    uint64_t nextDylibId = 0;
+    bool initFailed = false;
+};
+
+SharedCpuObjectJit& sharedCpuObjectJit() {
+    static auto* instance = new SharedCpuObjectJit();
+    return *instance;
+}
+}  // namespace
+
 bool loadCpuObjectIntoJit(const std::vector<char>& objBytes, const std::string& symbolName,
                           std::shared_ptr<void>& ownerOut, void*& fnOut) {
     ownerOut.reset();
     fnOut = nullptr;
     if (objBytes.empty() || symbolName.empty()) return false;
     ensureLlvmTargetsRegistered();
-    auto jitOrErr = llvm::orc::LLJITBuilder().create();
-    if (!jitOrErr) {
-        DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: LLJIT creation failed: %s",
-                 llvm::toString(jitOrErr.takeError()).c_str());
-        return false;
-    }
-    std::unique_ptr<llvm::orc::LLJIT> jit = std::move(*jitOrErr);
-    auto& mainJD = jit->getMainJITDylib();
 
-    // Register shared host runtime symbols (sd_mlir_parallel_for et al.) identically to
-    // createStrictFusionEngine so RTLD_LOCAL JNI deployments resolve every runtime call.
-    llvm::orc::MangleAndInterner interner(jit->getExecutionSession(), jit->getDataLayout());
-    llvm::orc::SymbolMap symbolMap;
-    for (const auto& sym : mlirHostRuntimeSymbols()) {
-        symbolMap[interner(sym.name)] = llvm::orc::ExecutorSymbolDef(
-            llvm::orc::ExecutorAddr::fromPtr(sym.address),
-            llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+    auto& shared = sharedCpuObjectJit();
+    std::lock_guard<std::mutex> lock(shared.mtx);
+    if (shared.jit == nullptr) {
+        if (shared.initFailed) return false;
+        auto jitOrErr = llvm::orc::LLJITBuilder().create();
+        if (!jitOrErr) {
+            shared.initFailed = true;
+            DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: LLJIT creation failed: %s",
+                     llvm::toString(jitOrErr.takeError()).c_str());
+            return false;
+        }
+        auto jitOwner = std::move(*jitOrErr);
+        auto& mainJD = jitOwner->getMainJITDylib();
+
+        // Register shared host runtime symbols (sd_mlir_parallel_for et al.) identically to
+        // createStrictFusionEngine so RTLD_LOCAL JNI deployments resolve every runtime call.
+        llvm::orc::MangleAndInterner interner(jitOwner->getExecutionSession(), jitOwner->getDataLayout());
+        llvm::orc::SymbolMap symbolMap;
+        for (const auto& sym : mlirHostRuntimeSymbols()) {
+            symbolMap[interner(sym.name)] = llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr::fromPtr(sym.address),
+                llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+        }
+        if (auto err = mainJD.define(llvm::orc::absoluteSymbols(std::move(symbolMap)))) {
+            shared.initFailed = true;
+            DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: registerSymbols failed: %s",
+                     llvm::toString(std::move(err)).c_str());
+            return false;
+        }
+        auto procGen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+            jitOwner->getDataLayout().getGlobalPrefix());
+        if (!procGen) {
+            shared.initFailed = true;
+            DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: process symbol generator failed: %s",
+                     llvm::toString(procGen.takeError()).c_str());
+            return false;
+        }
+        mainJD.addGenerator(std::move(*procGen));
+        shared.jit = jitOwner.release();
     }
-    if (auto err = mainJD.define(llvm::orc::absoluteSymbols(std::move(symbolMap)))) {
-        DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: registerSymbols failed: %s",
-                 llvm::toString(std::move(err)).c_str());
+
+    const std::string jdName = "sd_cpu_obj_" + std::to_string(shared.nextDylibId++);
+    auto jdOrErr = shared.jit->createJITDylib(jdName);
+    if (!jdOrErr) {
+        DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: createJITDylib '%s' failed: %s", jdName.c_str(),
+                 llvm::toString(jdOrErr.takeError()).c_str());
         return false;
     }
-    auto procGen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
-        jit->getDataLayout().getGlobalPrefix());
-    if (!procGen) {
-        DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: process symbol generator failed: %s",
-                 llvm::toString(procGen.takeError()).c_str());
-        return false;
-    }
-    mainJD.addGenerator(std::move(*procGen));
+    auto& jd = *jdOrErr;
+    jd.addToLinkOrder(shared.jit->getMainJITDylib());
 
     auto memBuf = llvm::MemoryBuffer::getMemBufferCopy(
-        llvm::StringRef(objBytes.data(), objBytes.size()), "cached_cpu_kernel.o");
-    if (auto err = jit->addObjectFile(std::move(memBuf))) {
+        llvm::StringRef(objBytes.data(), objBytes.size()), jdName + ".o");
+    if (auto err = shared.jit->addObjectFile(jd, std::move(memBuf))) {
         DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: addObjectFile failed: %s",
                  llvm::toString(std::move(err)).c_str());
         return false;
     }
-    auto symOrErr = jit->lookup(symbolName);
+    auto symOrErr = shared.jit->lookup(jd, symbolName);
     if (!symOrErr) {
         DSP_DIAG(COMPILE, "loadCpuObjectIntoJit: lookup '%s' failed: %s", symbolName.c_str(),
                  llvm::toString(symOrErr.takeError()).c_str());
@@ -471,7 +510,8 @@ bool loadCpuObjectIntoJit(const std::vector<char>& objBytes, const std::string& 
     }
     fnOut = symOrErr->toPtr<void*>();
     if (fnOut == nullptr) return false;
-    ownerOut = std::shared_ptr<llvm::orc::LLJIT>(std::move(jit));
+    // Non-owning handle keeping non-null owner semantics for the process-immortal shared LLJIT.
+    ownerOut = std::shared_ptr<void>(shared.jit, [](void*) {});
     return true;
 }
 

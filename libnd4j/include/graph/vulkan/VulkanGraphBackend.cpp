@@ -385,7 +385,8 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
                                origin.space = buffer;
                                origin.base = 0;
                                return true;
-                             }));
+                             }),
+                             &candidate.members);
       if (!hazard.empty()) return "Vulkan range storage hazard: " + hazard;
       if (caps == nullptr || caps->bufferDeviceAddress) return "";
       const uint32_t limit = vulkanMaxStorageBuffersPerDispatch(*caps);

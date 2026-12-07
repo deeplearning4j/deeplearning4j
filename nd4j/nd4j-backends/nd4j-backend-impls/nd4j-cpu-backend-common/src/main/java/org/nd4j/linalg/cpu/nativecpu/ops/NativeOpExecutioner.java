@@ -38,6 +38,7 @@ import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.environment.Nd4jEnvironment;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import java.lang.ref.Reference;
@@ -68,8 +69,11 @@ import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.exception.ND4JOpExceptionUtils;
 import org.nd4j.linalg.exception.ND4JOpProfilerException;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
+import org.nd4j.nativeblas.NativeBufferOwner;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.OpaqueConstantShapeBuffer;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.nativeblas.OpaqueNDArray;
 import org.nd4j.nativeblas.OpaqueTadPack;
 
@@ -99,8 +103,9 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
 
     protected AtomicBoolean experimentalMode = new AtomicBoolean(false);
 
-    // For multi-backend support: allow using a specific NativeOps instance
+    // For multi-backend support: allow using a specific NativeOps instance and its exact owner
     protected NativeOps nativeOps;
+    protected NativeBufferOwner cpuBackendOwner;
     protected boolean isSecondaryBackend = false;
 
     /**
@@ -138,8 +143,26 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         }
 
         if (isSecondary) {
+            MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(DeviceType.CPU, nativeOps);
+            this.cpuBackendOwner = MultiBackendNativeOpsHolder.getInstance().getOwnerForNativeOps(nativeOps);
             log.info("NativeOpExecutioner initialized as secondary backend for CPU fallback");
         }
+    }
+
+    /**
+     * Get the exact NativeBufferOwner for this executioner (CPU when running as secondary backend).
+     */
+    protected NativeBufferOwner getCpuBackendOwner() {
+        if (cpuBackendOwner != null) {
+            return cpuBackendOwner;
+        }
+        if (isSecondaryBackend) {
+            NativeOps ops = getNativeOps();
+            MultiBackendNativeOpsHolder.getInstance().registerPreloadedBackend(DeviceType.CPU, ops);
+            cpuBackendOwner = MultiBackendNativeOpsHolder.getInstance().getOwnerForNativeOps(ops);
+            return cpuBackendOwner;
+        }
+        return OpaqueDataBuffer.primaryOwner();
     }
 
     /**
@@ -1108,8 +1131,7 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
             return this.nextOpContext.get();
         }
 
-        CpuOpContext ctx =  new CpuOpContext();
-        return ctx;
+        return isSecondaryBackend ? new CpuOpContext(getCpuBackendOwner()) : new CpuOpContext();
     }
 
     @Override
@@ -1139,6 +1161,7 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
             }
             publishRuntimeSizedOutputs(op, context);
             publishInplaceDtypePromotion(op, context);
+            context.syncBridgedOutputsAfterExec();
             if (context.getOutputArrays().isEmpty())
                 return new INDArray[0];
             else
@@ -1271,9 +1294,28 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         try {
             getNativeOps().clearLastError();
             OpaqueTadPack pack;
-            // tadForDimensions copies the axes, so the pointer can be freed right after the call
-            try (LongPointer dims = new LongPointer(inputDimensions)) {
-                pack = getNativeOps().tadOnlyShapeInfo(array.shapeInfoDataBuffer().opaqueBuffer(), dims, dimension.length);
+            OpaqueDataBuffer shapeOpaque = array.shapeInfoDataBuffer().opaqueBuffer();
+            OpaqueDataBuffer bridgedShape = null;
+            try {
+                if (isSecondaryBackend && shapeOpaque != null && !shapeOpaque.isNull()
+                        && shapeOpaque.backendOwner().nativeOps() != getNativeOps()) {
+                    Pointer hostShape = shapeOpaque.primaryBuffer();
+                    if (hostShape == null || hostShape.isNull()) {
+                        shapeOpaque.syncToPrimary();
+                        hostShape = shapeOpaque.primaryBuffer();
+                    }
+                    bridgedShape = OpaqueDataBuffer.externalizedDataBuffer(
+                            array.shapeInfoDataBuffer().length(), DataType.INT64, hostShape, null, false, getCpuBackendOwner());
+                    shapeOpaque = bridgedShape;
+                }
+                // tadForDimensions copies the axes, so the pointer can be freed right after the call
+                try (LongPointer dims = new LongPointer(inputDimensions)) {
+                    pack = getNativeOps().tadOnlyShapeInfo(shapeOpaque, dims, dimension.length);
+                }
+            } finally {
+                if (bridgedShape != null && !bridgedShape.isNull()) {
+                    bridgedShape.closeBuffer();
+                }
             }
 
             if (getNativeOps().lastErrorCode() != 0)

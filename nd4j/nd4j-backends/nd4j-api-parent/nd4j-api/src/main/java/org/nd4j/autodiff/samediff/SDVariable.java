@@ -237,12 +237,14 @@ public class SDVariable implements Serializable {
         if (variableType == VariableType.PLACEHOLDER) {
             return shape;
         } else if(variableType == VariableType.VARIABLE || variableType == VariableType.CONSTANT) {
-            // Prefer the actual array shape over a cached shape field.
+            // Prefer the actual array shape over a cached shape field, using peekArrForVarName()
+            // so reading metadata never triggers DeviceLocalNDArray lazy cross-device replication.
             // After FlatBuffers deserialization, VARIABLE/CONSTANT shape is not written to the
             // flatbuffer (only PLACEHOLDER shape is), so the shape field is deserialized as
-            // new long[0] (empty, non-null). Fall through to getArr() to get the real shape.
-            if(getArr() != null)
-                return getArr().shape();
+            // new long[0] (empty, non-null).
+            INDArray arr = sameDiff != null ? sameDiff.peekArrForVarName(varName) : getArr();
+            if(arr != null)
+                return arr.shape();
             if(shape != null)
                 return shape;
         }
@@ -263,13 +265,13 @@ public class SDVariable implements Serializable {
     }
 
     public DataType dataType() {
-        // For VARIABLE/CONSTANT types, always prefer the actual array's dtype.
-        // Mirrors getShape() which also defers to getArr().shape() for these types.
+        // For VARIABLE/CONSTANT types, always prefer the actual array's dtype without
+        // triggering DeviceLocalNDArray cross-device replication.
         // Without this, optimizer passes that replace arrays in the ArrayHolder
         // (e.g. quantization, constant folding) leave a stale cached dtype, causing
         // serialization manifest mismatches during dup().
         if (variableType == VariableType.VARIABLE || variableType == VariableType.CONSTANT) {
-            INDArray arr = getArr();
+            INDArray arr = sameDiff != null ? sameDiff.peekArrForVarName(varName) : getArr();
             if (arr != null) {
                 this.dataType = arr.dataType();
                 return this.dataType;

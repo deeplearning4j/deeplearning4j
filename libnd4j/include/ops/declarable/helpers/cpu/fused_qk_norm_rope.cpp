@@ -28,7 +28,18 @@
 #include <ops/declarable/helpers/fused_qk_norm_rope.h>
 #include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <ops/op_types.h>
+#include <system/Environment.h>
 #include <system/type_boilerplate.h>
+#include <algorithm>
+#include <vector>
+
+namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
 
 namespace sd {
 namespace ops {
@@ -66,9 +77,45 @@ static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, Lo
   const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
 
-  auto func = PRAGMA_THREADS_FOR {
+  // Precompute inverse frequency table once instead of calling pow() per (row, pair).
+  std::vector<RopeAccT> invFreq(static_cast<size_t>(halfRotate));
+  for (LongType p = 0; p < halfRotate; ++p) {
+    invFreq[static_cast<size_t>(p)] =
+        ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width);
+  }
+  const RopeAccT* invFreqPtr = invFreq.data();
+
+  // Precompute cos/sin once per sequence position instead of redundantly recomputing across every
+  // batch and attention head (8x-32x fewer trig evaluations, 0-ULP identical).
+  const bool precomputeTrig = halfRotate > 0 && seqLen > 0 && seqLen * halfRotate <= 16384;
+  std::vector<RopeAccT> cosTable;
+  std::vector<RopeAccT> sinTable;
+  if (precomputeTrig) {
+    cosTable.resize(static_cast<size_t>(seqLen * halfRotate));
+    sinTable.resize(static_cast<size_t>(seqLen * halfRotate));
+    for (LongType s = 0; s < seqLen; ++s) {
+      const RopeAccT position = static_cast<RopeAccT>(startPosition + s);
+      RopeAccT* cosRow = cosTable.data() + s * halfRotate;
+      RopeAccT* sinRow = sinTable.data() + s * halfRotate;
+      for (LongType p = 0; p < halfRotate; ++p) {
+        const RopeAccT theta = position * invFreqPtr[p];
+        cosRow[p] = math::sd_cos<RopeAccT, RopeAccT>(theta);
+        sinRow[p] = math::sd_sin<RopeAccT, RopeAccT>(theta);
+      }
+    }
+  }
+  const RopeAccT* cosTablePtr = precomputeTrig ? cosTable.data() : nullptr;
+  const RopeAccT* sinTablePtr = precomputeTrig ? sinTable.data() : nullptr;
+
+  const bool xDenseC = xs == 1 && input->strideAt(2) == headDim && input->strideAt(1) == heads * headDim &&
+                       input->strideAt(0) == seqLen * heads * headDim;
+  const bool zDenseC = zs == 1 && output->strideAt(2) == headDim && output->strideAt(1) == heads * headDim &&
+                       output->strideAt(0) == seqLen * heads * headDim;
+
+  auto runRange = [&](LongType start, LongType stop, LongType increment) {
     for (LongType row = start; row < stop; row += increment) {
-      const LongType xo = qkNormRopeRowOffset(row, xInfo), zo = qkNormRopeRowOffset(row, zInfo);
+      const LongType xo = xDenseC ? row * headDim : qkNormRopeRowOffset(row, xInfo);
+      const LongType zo = zDenseC ? row * headDim : qkNormRopeRowOffset(row, zInfo);
       const NormAccT sumSq = rowBlockFold<NormAccT>(headDim, block, [&](LongType i) {
         const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
         return v * v;
@@ -79,24 +126,82 @@ static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, Lo
         return static_cast<T>(static_cast<NormAccT>(x[xo + i * xs]) * inv * static_cast<NormAccT>(g[i * gs]));
       };
 
-      const RopeAccT position = static_cast<RopeAccT>(startPosition + (row / heads) % seqLen);
-      for (LongType p = 0; p < halfRotate; ++p) {
-        const RopeAccT theta =
-            position * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width);
-        const LongType first = ropeType == 1 ? 2 * p : p;
-        const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
-        RopeAccT a, b;
-        ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(normalized(first)), static_cast<RopeAccT>(normalized(second)),
-                                 math::sd_cos<RopeAccT, RopeAccT>(theta), math::sd_sin<RopeAccT, RopeAccT>(theta), a,
-                                 b);
-        z[zo + first * zs] = static_cast<T>(a);
-        z[zo + second * zs] = static_cast<T>(b);
+      const LongType seqIdx = (row / heads) % seqLen;
+      if (precomputeTrig) {
+        const RopeAccT* cosRow = cosTablePtr + seqIdx * halfRotate;
+        const RopeAccT* sinRow = sinTablePtr + seqIdx * halfRotate;
+        for (LongType p = 0; p < halfRotate; ++p) {
+          const LongType first = ropeType == 1 ? 2 * p : p;
+          const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
+          RopeAccT a, b;
+          ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(normalized(first)), static_cast<RopeAccT>(normalized(second)),
+                                   cosRow[p], sinRow[p], a, b);
+          z[zo + first * zs] = static_cast<T>(a);
+          z[zo + second * zs] = static_cast<T>(b);
+        }
+      } else {
+        const RopeAccT position = static_cast<RopeAccT>(startPosition + seqIdx);
+        for (LongType p = 0; p < halfRotate; ++p) {
+          const RopeAccT theta = position * invFreqPtr[p];
+          const LongType first = ropeType == 1 ? 2 * p : p;
+          const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
+          RopeAccT a, b;
+          ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(normalized(first)), static_cast<RopeAccT>(normalized(second)),
+                                   math::sd_cos<RopeAccT, RopeAccT>(theta), math::sd_sin<RopeAccT, RopeAccT>(theta), a,
+                                   b);
+          z[zo + first * zs] = static_cast<T>(a);
+          z[zo + second * zs] = static_cast<T>(b);
+        }
       }
       // fused_rope copies the unrotated tail of its input: rms_norm's stored values.
       for (LongType i = rotaryDims; i < headDim; ++i) z[zo + i * zs] = normalized(i);
     }
   };
-  samediff::Threads::parallel_tad(func, 0, rows);
+  if (rows <= 1 || rows * headDim < 2048) {
+    runRange(0, rows, 1);
+  } else if (rows * headDim <= 65536) {
+    const int numTasks = static_cast<int>(std::min<LongType>(8, rows));
+    struct SpinCtx {
+      decltype(runRange)* fn;
+      LongType rows;
+      int numTasks;
+    } ctx{&runRange, rows, numTasks};
+    auto spinFn = +[](int taskId, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType r0 = (static_cast<LongType>(taskId) * c->rows) / c->numTasks;
+      const LongType r1 = (static_cast<LongType>(taskId + 1) * c->rows) / c->numTasks;
+      if (r0 < r1) (*c->fn)(r0, r1, 1);
+    };
+    if (!sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+      const LongType physThreads = std::min<LongType>(
+          8, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+      samediff::Threads::parallel_tad(func, 0, rows, 1, std::min<LongType>(rows, physThreads));
+    }
+  } else {
+    const LongType physThreads = std::min<LongType>(
+        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+    const int nW = static_cast<int>(std::min<LongType>(physThreads, rows));
+    bool ranSpin = false;
+    if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+      struct QkWideCtx {
+        decltype(&runRange) fn;
+        LongType rows;
+        int workers;
+      } wctx{&runRange, rows, nW};
+      auto spinFn = +[](int taskId, void* raw) {
+        auto* c = static_cast<QkWideCtx*>(raw);
+        const LongType r0 = (static_cast<LongType>(taskId) * c->rows) / c->workers;
+        const LongType r1 = (static_cast<LongType>(taskId + 1) * c->rows) / c->workers;
+        if (r0 < r1) (*c->fn)(r0, r1, 1);
+      };
+      ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &wctx);
+    }
+    if (!ranSpin) {
+      auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+      samediff::Threads::parallel_tad(func, 0, rows, 1, physThreads);
+    }
+  }
 }
 
 void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* position, NDArray* output,

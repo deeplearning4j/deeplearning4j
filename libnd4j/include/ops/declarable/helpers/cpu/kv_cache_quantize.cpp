@@ -33,7 +33,11 @@
 #include <ops/op_types.h>
 #include <graph/kernelspec/NativeFloatStorage.h>
 
+#include <system/Environment.h>
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include <execution/KernelStatusRecord.h>
@@ -43,8 +47,101 @@
 #if NOT_EXCLUDED(OP_kv_cache_quantize) || NOT_EXCLUDED(OP_kv_cache_dequantize) || \
     NOT_EXCLUDED(OP_dot_product_attention_v2)
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+static inline bool kvQuantIsDenseC_(NDArray* arr) {
+    if (arr == nullptr) return true;
+    const LongType* shapeInfo = arr->shapeInfo();
+    if (shape::order(shapeInfo) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(shapeInfo))) {
+        return false;
+    }
+    const int rank = shape::rank(shapeInfo);
+    const LongType* shp = shape::shapeOf(shapeInfo);
+    const LongType* str = shape::stride(shapeInfo);
+    LongType expected = 1;
+    for (int d = rank - 1; d >= 0; --d) {
+        if (shp[d] > 1 && str[d] != expected) return false;
+        expected *= shp[d];
+    }
+    return true;
+}
+
+template <typename Fn>
+static void kvQuantRunSpinOrParallel_(LongType totalTasks, LongType totalWork, Fn&& fn) {
+    if (totalTasks <= 0) return;
+    const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, envMax);
+    if (totalTasks <= 1 || physMax <= 1 || totalWork < 8192) {
+        fn(0, totalTasks);
+        return;
+    }
+    using FnT = typename std::remove_reference<Fn>::type;
+    struct SpinCtx {
+        FnT* fn;
+        LongType total;
+        int workers;
+    };
+    auto spinFn = +[](int tid, void* raw) {
+        const auto* c = static_cast<const SpinCtx*>(raw);
+        const LongType base = c->total / c->workers;
+        const LongType rem = c->total % c->workers;
+        const LongType s = tid * base + (tid < rem ? tid : rem);
+        const LongType e = s + base + (tid < rem ? 1 : 0);
+        if (s < e) (*c->fn)(s, e);
+    };
+    if (totalWork < 262144) {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 8192)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, totalTasks, workers};
+            if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    } else {
+        const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+        const int workers = static_cast<int>(std::min<LongType>(
+            {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+        if (workers > 1) {
+            SpinCtx ctx{&fn, totalTasks, workers};
+            if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+        }
+    }
+    auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+    samediff::Threads::parallel_tad(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+
+// 256-entry L1-resident LUT for FP8 byte -> float decode (0-ULP bit-identical to float8_e4m3 / float8_e5m2).
+static const float* fp8DecodeLut_(int fp8Format) {
+    static const std::array<float, 256> kE4M3 = []() {
+        std::array<float, 256> lut{};
+        for (int b = 0; b < 256; ++b) {
+            lut[static_cast<size_t>(b)] = static_cast<float>(float8_e4m3(quarter_e4m3{static_cast<unsigned char>(b)}));
+        }
+        return lut;
+    }();
+    static const std::array<float, 256> kE5M2 = []() {
+        std::array<float, 256> lut{};
+        for (int b = 0; b < 256; ++b) {
+            lut[static_cast<size_t>(b)] = static_cast<float>(float8_e5m2(quarter_e5m2{static_cast<unsigned char>(b)}));
+        }
+        return lut;
+    }();
+    return (fp8Format == FP8_QUANT_FORMAT_E5M2) ? kE5M2.data() : kE4M3.data();
+}
+
+template <typename AccT>
+static SD_INLINE AccT dequantizeFp8Fast_(int8_t code, AccT scaleAcc, const float* lut) {
+    return reproducible::multiply<AccT>(static_cast<AccT>(lut[static_cast<unsigned char>(code)]), scaleAcc);
+}
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////////
 // Rows run along the last dimension (layout contract in kv_cache_quantize.h). TAD r along that
@@ -69,67 +166,116 @@ static void kvCacheQuantizeInt8Cpu_(NDArray* input, NDArray* quantized, NDArray*
     const LongType rowLen = input->sizeAt(-1);
     const bool inlineScale = (scales == nullptr);
 
+    const T* x = input->bufferAsT<T>();
+    int8_t* q = reinterpret_cast<int8_t*>(quantized->buffer());
+    float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
+
+    const bool denseC = kvQuantIsDenseC_(input) && kvQuantIsDenseC_(quantized) && (inlineScale || kvQuantIsDenseC_(scales));
+    if (denseC) {
+        const LongType numRows = rowLen > 0 ? (input->lengthOf() / rowLen) : 0;
+        const LongType qRowWidth = quantized->sizeAt(-1);
+        kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 4, [=](LongType start, LongType stop) {
+            for (LongType row = start; row < stop; ++row) {
+                const T* xRow = x + row * rowLen;
+                int8_t* qRow = q + row * qRowWidth;
+
+                AbsMaxFold<AccT> absMax;
+                for (LongType i = 0; i < rowLen; ++i) {
+                    absMax.offer(static_cast<AccT>(xRow[i]), i);
+                }
+
+                float scale = static_cast<float>(absMax.value() / static_cast<AccT>(127));
+                if (scale == 0.0f) scale = 1.0f;
+                if (inlineScale) {
+                    std::memcpy(qRow + rowLen, &scale, sizeof(float));
+                } else {
+                    s[row] = scale;
+                }
+
+                const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(scale);
+                for (LongType i = 0; i < rowLen; ++i) {
+                    AccT val = static_cast<AccT>(xRow[i]) * invScale;
+                    val = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), val));
+                    qRow[i] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(val));
+                }
+            }
+        });
+        return;
+    }
+
     auto inRows = kvRows(input);
     auto quantRows = kvRows(quantized);
     const LongType* xOffsets = inRows->primaryOffsets();
     const LongType* qOffsets = quantRows->primaryOffsets();
     const LongType xStride = input->strideAt(-1);
-    // Row-inline rows have a unit stride (kv_cache_quantize validates it), so the scale bytes
-    // directly follow the rowLen values.
     const LongType qStride = quantized->strideAt(-1);
+    const LongType numRows = inRows->numberOfTads();
 
-    const T* x = input->bufferAsT<T>();
-    int8_t* q = reinterpret_cast<int8_t*>(quantized->buffer());
-    // Scales are FLOAT32 for every input dtype (kv_cache_quantize output 1 and the inline slot).
-    float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
-    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
+    kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 4, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const T* xRow = x + xOffsets[row];
             int8_t* qRow = q + qOffsets[row];
 
-            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
             AbsMaxFold<AccT> absMax;
             for (LongType i = 0; i < rowLen; ++i) {
                 absMax.offer(static_cast<AccT>(xRow[i * xStride]), i);
             }
 
-            // Compute scale. It is stored as FLOAT32, so quantize against the stored value.
             float scale = static_cast<float>(absMax.value() / static_cast<AccT>(127));
             if (scale == 0.0f) scale = 1.0f;
             if (inlineScale) {
-                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
                 std::memcpy(qRow + rowLen, &scale, sizeof(float));
             } else {
                 s[kvRowScaleOffset(sShapeInfo, row)] = scale;
             }
 
             const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(scale);
-
-            // Pass 2: quantize
             for (LongType i = 0; i < rowLen; ++i) {
                 AccT val = static_cast<AccT>(xRow[i * xStride]) * invScale;
-                // Clamp to [-127, 127] and round
                 val = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), val));
                 qRow[i * qStride] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(val));
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, inRows->numberOfTads());
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // INT8 dequantization: output = quantized * scale
 //////////////////////////////////////////////////////////////////////////////
-// ADR 0107 V2 ROW-INLINE: when `scales` is null the quantized rows are rowLen+4 int8 elements with
-// a unit stride and the row's float32 scale in the trailing 4 bytes (the layout
-// kvCacheQuantizeInt8Cpu_ writes); kvCacheDequantize validates that shape before dispatching.
 template <typename T>
 static void kvCacheDequantizeInt8Cpu_(NDArray* quantized, NDArray* scales, NDArray* output) {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType rowLen = output->sizeAt(-1);
     const bool inlineScale = (scales == nullptr);
+
+    const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
+    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
+    T* z = output->bufferAsT<T>();
+
+    const bool denseC = kvQuantIsDenseC_(quantized) && kvQuantIsDenseC_(output) && (inlineScale || kvQuantIsDenseC_(scales));
+    if (denseC) {
+        const LongType numRows = rowLen > 0 ? (output->lengthOf() / rowLen) : 0;
+        const LongType qRowWidth = quantized->sizeAt(-1);
+        kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 2, [=](LongType start, LongType stop) {
+            for (LongType row = start; row < stop; ++row) {
+                const int8_t* qRow = q + row * qRowWidth;
+                T* zRow = z + row * rowLen;
+                float storedScale;
+                if (inlineScale) {
+                    std::memcpy(&storedScale, qRow + rowLen, sizeof(float));
+                } else {
+                    storedScale = s[row];
+                }
+                const AccT scale = static_cast<AccT>(storedScale);
+                for (LongType i = 0; i < rowLen; ++i) {
+                    zRow[i] = static_cast<T>(static_cast<AccT>(qRow[i]) * scale);
+                }
+            }
+        });
+        return;
+    }
 
     auto quantRows = kvRows(quantized);
     auto outRows = kvRows(output);
@@ -137,31 +283,24 @@ static void kvCacheDequantizeInt8Cpu_(NDArray* quantized, NDArray* scales, NDArr
     const LongType* zOffsets = outRows->primaryOffsets();
     const LongType qStride = quantized->strideAt(-1);
     const LongType zStride = output->strideAt(-1);
+    const LongType numRows = outRows->numberOfTads();
 
-    const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
-    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
-    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
-    T* z = output->bufferAsT<T>();
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
+    kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 2, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const int8_t* qRow = q + qOffsets[row];
             T* zRow = z + zOffsets[row];
             float storedScale;
             if (inlineScale) {
-                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
                 std::memcpy(&storedScale, qRow + rowLen, sizeof(float));
             } else {
                 storedScale = s[kvRowScaleOffset(sShapeInfo, row)];
             }
             const AccT scale = static_cast<AccT>(storedScale);
-
             for (LongType i = 0; i < rowLen; ++i) {
                 zRow[i * zStride] = static_cast<T>(static_cast<AccT>(qRow[i * qStride]) * scale);
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, outRows->numberOfTads());
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -178,46 +317,74 @@ static void kvCacheQuantizeInt4Cpu_(NDArray* input, NDArray* quantized, NDArray*
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType rowLen = input->sizeAt(-1);
     const bool inlineScale = (scales == nullptr);
-    // Packed row length: ceil(rowLen / 2) code bytes, the inline scale following them
     const LongType packedRowLen = kvRowCodeBytes(KV_RESOLVED_INT4, rowLen);
-
-    auto inRows = kvRows(input);
-    auto quantRows = kvRows(quantized);
-    const LongType* xOffsets = inRows->primaryOffsets();
-    const LongType* qOffsets = quantRows->primaryOffsets();
-    const LongType xStride = input->strideAt(-1);
-    // Row-inline rows have a unit stride (kv_cache_quantize validates it), so the scale bytes
-    // directly follow the packedRowLen code bytes.
-    const LongType qStride = quantized->strideAt(-1);
 
     const T* x = input->bufferAsT<T>();
     uint8_t* q = reinterpret_cast<uint8_t*>(quantized->buffer());
     float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
     const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
+    const bool denseC = kvQuantIsDenseC_(input) && kvQuantIsDenseC_(quantized) && (inlineScale || kvQuantIsDenseC_(scales));
+    if (denseC) {
+        const LongType numRows = rowLen > 0 ? (input->lengthOf() / rowLen) : 0;
+        const LongType qRowWidth = quantized->sizeAt(-1);
+        kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 4, [=](LongType start, LongType stop) {
+            for (LongType row = start; row < stop; ++row) {
+                const T* xRow = x + row * rowLen;
+                uint8_t* qRow = q + row * qRowWidth;
+
+                AbsMaxFold<AccT> absMax;
+                for (LongType i = 0; i < rowLen; ++i) {
+                    absMax.offer(static_cast<AccT>(xRow[i]), i);
+                }
+
+                const float scale = kvInt4ScaleFromAbsMax<AccT>(absMax.value());
+                if (inlineScale) {
+                    std::memcpy(qRow + packedRowLen, &scale, sizeof(float));
+                } else {
+                    s[row] = scale;
+                }
+
+                const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(scale);
+                for (LongType j = 0; j < packedRowLen; ++j) {
+                    const LongType i = 2 * j;
+                    const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(xRow[i]) * invScale);
+                    const int q1 = i + 1 < rowLen
+                                       ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(xRow[i + 1]) * invScale)
+                                       : 0;
+                    qRow[j] = kvPackInt4(q0, q1);
+                }
+            }
+        });
+        return;
+    }
+
+    auto inRows = kvRows(input);
+    auto quantRows = kvRows(quantized);
+    const LongType* xOffsets = inRows->primaryOffsets();
+    const LongType* qOffsets = quantRows->primaryOffsets();
+    const LongType xStride = input->strideAt(-1);
+    const LongType qStride = quantized->strideAt(-1);
+    const LongType numRows = inRows->numberOfTads();
+
+    kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 4, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const T* xRow = x + xOffsets[row];
             uint8_t* qRow = q + qOffsets[row];
 
-            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
             AbsMaxFold<AccT> absMax;
             for (LongType i = 0; i < rowLen; ++i) {
                 absMax.offer(static_cast<AccT>(xRow[i * xStride]), i);
             }
 
-            // Compute scale. It is stored as FLOAT32, so quantize against the stored value.
             const float scale = kvInt4ScaleFromAbsMax<AccT>(absMax.value());
             if (inlineScale) {
-                // The slot starts packedRowLen bytes into the row, which is not float-aligned in general.
                 std::memcpy(qRow + packedRowLen, &scale, sizeof(float));
             } else {
                 s[kvRowScaleOffset(sShapeInfo, row)] = scale;
             }
 
             const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(scale);
-
-            // Pass 2: quantize and pack 2 values per byte; an odd rowLen packs its last element with code 0
             for (LongType j = 0; j < packedRowLen; ++j) {
                 const LongType i = 2 * j;
                 const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(xRow[i * xStride]) * invScale);
@@ -227,15 +394,11 @@ static void kvCacheQuantizeInt4Cpu_(NDArray* input, NDArray* quantized, NDArray*
                 qRow[j * qStride] = kvPackInt4(q0, q1);
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, inRows->numberOfTads());
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // INT4 dequantization: unpack byte j of each row into elements 2j, 2j+1 and multiply by scale
-// ROW-INLINE: null `scales` = the row's float32 scale is in bytes [packedRowLen, packedRowLen+4) of its unit-stride
-// packedRowLen+4 row, as kvCacheQuantizeInt4Cpu_ writes it (kvCacheDequantize validates that shape). rowLen is the
-// OUTPUT's last dimension: an INT4 row does not determine it (an odd rowLen leaves the last byte's high nibble unused).
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void kvCacheDequantizeInt4Cpu_(NDArray* quantized, NDArray* scales, NDArray* output) {
@@ -244,30 +407,56 @@ static void kvCacheDequantizeInt4Cpu_(NDArray* quantized, NDArray* scales, NDArr
     const bool inlineScale = (scales == nullptr);
     const LongType packedRowLen = kvRowCodeBytes(KV_RESOLVED_INT4, rowLen);
 
+    const uint8_t* q = reinterpret_cast<const uint8_t*>(quantized->buffer());
+    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
+    T* z = output->bufferAsT<T>();
+
+    const bool denseC = kvQuantIsDenseC_(quantized) && kvQuantIsDenseC_(output) && (inlineScale || kvQuantIsDenseC_(scales));
+    if (denseC) {
+        const LongType numRows = rowLen > 0 ? (output->lengthOf() / rowLen) : 0;
+        const LongType qRowWidth = quantized->sizeAt(-1);
+        kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 2, [=](LongType start, LongType stop) {
+            for (LongType row = start; row < stop; ++row) {
+                const uint8_t* qRow = q + row * qRowWidth;
+                T* zRow = z + row * rowLen;
+                float storedScale;
+                if (inlineScale) {
+                    std::memcpy(&storedScale, qRow + packedRowLen, sizeof(float));
+                } else {
+                    storedScale = s[row];
+                }
+                for (LongType j = 0; j < packedRowLen; ++j) {
+                    const uint8_t packed = qRow[j];
+                    const LongType i = 2 * j;
+                    zRow[i] = static_cast<T>(kvDequantizeInt4<AccT>(kvUnpackInt4(packed, false), storedScale));
+                    if (i + 1 < rowLen) {
+                        zRow[i + 1] = static_cast<T>(kvDequantizeInt4<AccT>(kvUnpackInt4(packed, true), storedScale));
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     auto quantRows = kvRows(quantized);
     auto outRows = kvRows(output);
     const LongType* qOffsets = quantRows->primaryOffsets();
     const LongType* zOffsets = outRows->primaryOffsets();
     const LongType qStride = quantized->strideAt(-1);
     const LongType zStride = output->strideAt(-1);
+    const LongType numRows = outRows->numberOfTads();
 
-    const uint8_t* q = reinterpret_cast<const uint8_t*>(quantized->buffer());
-    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
-    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
-    T* z = output->bufferAsT<T>();
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
+    kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 2, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const uint8_t* qRow = q + qOffsets[row];
             T* zRow = z + zOffsets[row];
             float storedScale;
             if (inlineScale) {
-                // The slot starts packedRowLen bytes into the row, which is not float-aligned in general.
                 std::memcpy(&storedScale, qRow + packedRowLen, sizeof(float));
             } else {
                 storedScale = s[kvRowScaleOffset(sShapeInfo, row)];
             }
-
             for (LongType j = 0; j < packedRowLen; ++j) {
                 const uint8_t packed = qRow[j * qStride];
                 const LongType i = 2 * j;
@@ -278,66 +467,81 @@ static void kvCacheDequantizeInt4Cpu_(NDArray* quantized, NDArray* scales, NDArr
                 }
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, outRows->numberOfTads());
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // FP8 quantization: scale = max(abs(row)) / FP8_MAX, codes = real FP8 bytes (E4M3 or E5M2)
-// FP8_E4M3 range: [-448, 448], FP8_E5M2 range: [-57344, 57344]
-// The scale, the round-to-nearest-even saturating encoding of x / scale and the decode are the FP8
-// codes of per_token_quant.h (fp8Format is its FP8_QUANT_FORMAT_*), shared with the CUDA kernels and
-// with fp8_quantize/fp8_dequantize, so every backend writes the same bytes. The layout is INT8's:
-// one byte per element, with separate scales or row-inline (the float32 scale in the trailing 4 bytes
-// of each rowLen+4 row). Arithmetic is FLOAT32 whatever the input dtype: the scale is stored FLOAT32.
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void kvCacheQuantizeFp8Cpu_(NDArray* input, NDArray* quantized, NDArray* scales, int fp8Format) {
     const LongType rowLen = input->sizeAt(-1);
     const bool inlineScale = (scales == nullptr);
 
-    auto inRows = kvRows(input);
-    auto quantRows = kvRows(quantized);
-    const LongType* xOffsets = inRows->primaryOffsets();
-    const LongType* qOffsets = quantRows->primaryOffsets();
-    const LongType xStride = input->strideAt(-1);
-    // Row-inline rows have a unit stride (kv_cache_quantize validates it), so the scale bytes
-    // directly follow the rowLen values.
-    const LongType qStride = quantized->strideAt(-1);
-
     const T* x = input->bufferAsT<T>();
     int8_t* q = reinterpret_cast<int8_t*>(quantized->buffer());
     float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
     const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
+    const bool denseC = kvQuantIsDenseC_(input) && kvQuantIsDenseC_(quantized) && (inlineScale || kvQuantIsDenseC_(scales));
+    if (denseC) {
+        const LongType numRows = rowLen > 0 ? (input->lengthOf() / rowLen) : 0;
+        const LongType qRowWidth = quantized->sizeAt(-1);
+        kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 6, [=](LongType start, LongType stop) {
+            for (LongType row = start; row < stop; ++row) {
+                const T* xRow = x + row * rowLen;
+                int8_t* qRow = q + row * qRowWidth;
+
+                AbsMaxFold<float> absMax;
+                for (LongType i = 0; i < rowLen; ++i) {
+                    absMax.offer(static_cast<float>(xRow[i]), i);
+                }
+
+                const float scale = fp8ScaleFromAbsMax(absMax.value(), fp8Format);
+                if (inlineScale) {
+                    std::memcpy(qRow + rowLen, &scale, sizeof(float));
+                } else {
+                    s[row] = scale;
+                }
+
+                for (LongType i = 0; i < rowLen; ++i) {
+                    qRow[i] = quantizeFp8(static_cast<float>(xRow[i]), scale, fp8Format);
+                }
+            }
+        });
+        return;
+    }
+
+    auto inRows = kvRows(input);
+    auto quantRows = kvRows(quantized);
+    const LongType* xOffsets = inRows->primaryOffsets();
+    const LongType* qOffsets = quantRows->primaryOffsets();
+    const LongType xStride = input->strideAt(-1);
+    const LongType qStride = quantized->strideAt(-1);
+    const LongType numRows = inRows->numberOfTads();
+
+    kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 6, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const T* xRow = x + xOffsets[row];
             int8_t* qRow = q + qOffsets[row];
 
-            // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h)
             AbsMaxFold<float> absMax;
             for (LongType i = 0; i < rowLen; ++i) {
                 absMax.offer(static_cast<float>(xRow[i * xStride]), i);
             }
 
-            // scale = absMax / FP8_MAX (1 for an all-zero row). It is stored as FLOAT32, so quantize against the
-            // stored value.
             const float scale = fp8ScaleFromAbsMax(absMax.value(), fp8Format);
             if (inlineScale) {
-                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
                 std::memcpy(qRow + rowLen, &scale, sizeof(float));
             } else {
                 s[kvRowScaleOffset(sShapeInfo, row)] = scale;
             }
 
-            // Pass 2: the FP8 code of every element / scale (round to nearest even, saturating)
             for (LongType i = 0; i < rowLen; ++i) {
                 qRow[i * qStride] = quantizeFp8(static_cast<float>(xRow[i * xStride]), scale, fp8Format);
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, inRows->numberOfTads());
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -348,6 +552,35 @@ static void kvCacheDequantizeFp8Cpu_(NDArray* quantized, NDArray* scales, NDArra
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType rowLen = output->sizeAt(-1);
     const bool inlineScale = (scales == nullptr);
+    const float* lut = fp8DecodeLut_(fp8Format);
+
+    const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
+    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
+    T* z = output->bufferAsT<T>();
+
+    const bool denseC = kvQuantIsDenseC_(quantized) && kvQuantIsDenseC_(output) && (inlineScale || kvQuantIsDenseC_(scales));
+    if (denseC) {
+        const LongType numRows = rowLen > 0 ? (output->lengthOf() / rowLen) : 0;
+        const LongType qRowWidth = quantized->sizeAt(-1);
+        kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 2, [=](LongType start, LongType stop) {
+            for (LongType row = start; row < stop; ++row) {
+                const int8_t* qRow = q + row * qRowWidth;
+                T* zRow = z + row * rowLen;
+                float storedScale;
+                if (inlineScale) {
+                    std::memcpy(&storedScale, qRow + rowLen, sizeof(float));
+                } else {
+                    storedScale = s[row];
+                }
+                const AccT scaleAcc = static_cast<AccT>(storedScale);
+                for (LongType i = 0; i < rowLen; ++i) {
+                    zRow[i] = static_cast<T>(dequantizeFp8Fast_<AccT>(qRow[i], scaleAcc, lut));
+                }
+            }
+        });
+        return;
+    }
 
     auto quantRows = kvRows(quantized);
     auto outRows = kvRows(output);
@@ -355,30 +588,24 @@ static void kvCacheDequantizeFp8Cpu_(NDArray* quantized, NDArray* scales, NDArra
     const LongType* zOffsets = outRows->primaryOffsets();
     const LongType qStride = quantized->strideAt(-1);
     const LongType zStride = output->strideAt(-1);
+    const LongType numRows = outRows->numberOfTads();
 
-    const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
-    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
-    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
-    T* z = output->bufferAsT<T>();
-
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto row = start; row < stop; ++row) {
+    kvQuantRunSpinOrParallel_(numRows, numRows * rowLen * 2, [=](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
             const int8_t* qRow = q + qOffsets[row];
             T* zRow = z + zOffsets[row];
             float storedScale;
             if (inlineScale) {
-                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
                 std::memcpy(&storedScale, qRow + rowLen, sizeof(float));
             } else {
                 storedScale = s[kvRowScaleOffset(sShapeInfo, row)];
             }
-
+            const AccT scaleAcc = static_cast<AccT>(storedScale);
             for (LongType i = 0; i < rowLen; ++i) {
-                zRow[i * zStride] = static_cast<T>(dequantizeFp8<AccT>(qRow[i * qStride], storedScale, fp8Format));
+                zRow[i * zStride] = static_cast<T>(dequantizeFp8Fast_<AccT>(qRow[i * qStride], scaleAcc, lut));
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, outRows->numberOfTads());
+    });
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -507,28 +734,25 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
     const LongType scS1 = inlineScale ? 0 : scaleCache->strideAt(1);
     const LongType scS2 = inlineScale ? 0 : scaleCache->strideAt(2);
 
-    auto func = PRAGMA_THREADS_FOR {
-        for (auto unit = start; unit < stop; ++unit) {
-            // A unit is one (batch, window row, kvHead) in C order and owns exactly the bytes of one cache row, so
-            // the units never overlap whatever the thread split is.
+    const LongType totalUnits = batch * window * kvHeads;
+    const bool unitStrides = (nkS3 == 1 && qcS3 == 1);
+    kvQuantRunSpinOrParallel_(totalUnits, totalUnits * headDim * 4, [=](LongType start, LongType stop) {
+        for (LongType unit = start; unit < stop; ++unit) {
             const LongType h = unit % kvHeads;
             const LongType w = (unit / kvHeads) % window;
             const LongType b = unit / (kvHeads * window);
-
-            // Window row w lands at cachePos + w, inside the cache: kvInPlaceWriteQuantisedBSHD admitted the whole
-            // window.
             const LongType pos = cachePos + w;
 
             const T* srcRow = src + b * nkS0 + w * nkS1 + h * nkS2;
             int8_t* qRow = qBuf + b * qcS0 + pos * qcS1 + h * qcS2;
 
             if (fp8Format == KV_RESOLVED_INT4) {
-                // INT4: pass 1 absmax, the scale, pass 2 the code pair of byte j packed into that byte; the row is
-                // the compact codeBytes = ceil(headDim/2) bytes (kvCacheQuantizeInt4Cpu_'s bytes).
                 uint8_t* qRowU = reinterpret_cast<uint8_t*>(qRow);
                 AbsMaxFold<AccT> int4AbsMax;
-                for (LongType d = 0; d < headDim; ++d) {
-                    int4AbsMax.offer(static_cast<AccT>(srcRow[d * nkS3]), d);
+                if (unitStrides) {
+                    for (LongType d = 0; d < headDim; ++d) int4AbsMax.offer(static_cast<AccT>(srcRow[d]), d);
+                } else {
+                    for (LongType d = 0; d < headDim; ++d) int4AbsMax.offer(static_cast<AccT>(srcRow[d * nkS3]), d);
                 }
                 const float int4RowScale = kvInt4ScaleFromAbsMax<AccT>(int4AbsMax.value());
                 if (inlineScale) {
@@ -537,22 +761,34 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
                     scaleBuf[b * scS0 + pos * scS1 + h * scS2] = int4RowScale;
                 }
                 const AccT int4InvScale = static_cast<AccT>(1) / static_cast<AccT>(int4RowScale);
-                for (LongType j = 0; j < codeBytes; ++j) {
-                    const LongType d = 2 * j;
-                    const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[d * nkS3]) * int4InvScale);
-                    const int q1 = d + 1 < headDim
-                                       ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[(d + 1) * nkS3]) * int4InvScale)
-                                       : 0;
-                    qRowU[j * qcS3] = kvPackInt4(q0, q1);
+                if (unitStrides) {
+                    for (LongType j = 0; j < codeBytes; ++j) {
+                        const LongType d = 2 * j;
+                        const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[d]) * int4InvScale);
+                        const int q1 = d + 1 < headDim
+                                           ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[d + 1]) * int4InvScale)
+                                           : 0;
+                        qRowU[j] = kvPackInt4(q0, q1);
+                    }
+                } else {
+                    for (LongType j = 0; j < codeBytes; ++j) {
+                        const LongType d = 2 * j;
+                        const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[d * nkS3]) * int4InvScale);
+                        const int q1 = d + 1 < headDim
+                                           ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(srcRow[(d + 1) * nkS3]) * int4InvScale)
+                                           : 0;
+                        qRowU[j * qcS3] = kvPackInt4(q0, q1);
+                    }
                 }
                 continue;
             }
 
             if (fp8Format >= 0) {
-                // FP8: pass 1 absmax (NaN-first, abs_max_fold.h), the scale, pass 2 the FP8 byte of every element / scale.
                 AbsMaxFold<float> fp8AbsMax;
-                for (LongType d = 0; d < headDim; ++d) {
-                    fp8AbsMax.offer(static_cast<float>(srcRow[d * nkS3]), d);
+                if (unitStrides) {
+                    for (LongType d = 0; d < headDim; ++d) fp8AbsMax.offer(static_cast<float>(srcRow[d]), d);
+                } else {
+                    for (LongType d = 0; d < headDim; ++d) fp8AbsMax.offer(static_cast<float>(srcRow[d * nkS3]), d);
                 }
                 const float fp8RowScale = fp8ScaleFromAbsMax(fp8AbsMax.value(), fp8Format);
                 if (inlineScale) {
@@ -560,19 +796,25 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
                 } else {
                     scaleBuf[b * scS0 + pos * scS1 + h * scS2] = fp8RowScale;
                 }
-                for (LongType d = 0; d < headDim; ++d) {
-                    qRow[d * qcS3] = quantizeFp8(static_cast<float>(srcRow[d * nkS3]), fp8RowScale, fp8Format);
+                if (unitStrides) {
+                    for (LongType d = 0; d < headDim; ++d) {
+                        qRow[d] = quantizeFp8(static_cast<float>(srcRow[d]), fp8RowScale, fp8Format);
+                    }
+                } else {
+                    for (LongType d = 0; d < headDim; ++d) {
+                        qRow[d * qcS3] = quantizeFp8(static_cast<float>(srcRow[d * nkS3]), fp8RowScale, fp8Format);
+                    }
                 }
                 continue;
             }
 
-            // Pass 1: absmax, NaN-first (abs_max_fold.h)
             AbsMaxFold<AccT> absMax;
-            for (LongType d = 0; d < headDim; ++d) {
-                absMax.offer(static_cast<AccT>(srcRow[d * nkS3]), d);
+            if (unitStrides) {
+                for (LongType d = 0; d < headDim; ++d) absMax.offer(static_cast<AccT>(srcRow[d]), d);
+            } else {
+                for (LongType d = 0; d < headDim; ++d) absMax.offer(static_cast<AccT>(srcRow[d * nkS3]), d);
             }
 
-            // The scale is stored as FLOAT32, so quantize against the stored value.
             float rowScale = static_cast<float>(absMax.value() / static_cast<AccT>(127));
             if (rowScale == 0.0f) rowScale = 1.0f;
             if (inlineScale) {
@@ -582,15 +824,21 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
             }
             const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(rowScale);
 
-            // Pass 2: quantize + scatter
-            for (LongType d = 0; d < headDim; ++d) {
-                AccT v = static_cast<AccT>(srcRow[d * nkS3]) * invScale;
-                v = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), v));
-                qRow[d * qcS3] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(v));
+            if (unitStrides) {
+                for (LongType d = 0; d < headDim; ++d) {
+                    AccT v = static_cast<AccT>(srcRow[d]) * invScale;
+                    v = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), v));
+                    qRow[d] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(v));
+                }
+            } else {
+                for (LongType d = 0; d < headDim; ++d) {
+                    AccT v = static_cast<AccT>(srcRow[d * nkS3]) * invScale;
+                    v = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), v));
+                    qRow[d * qcS3] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(v));
+                }
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, batch * window * kvHeads);
+    });
 }
 
 void kvInPlaceWriteQuantisedBSHD(
@@ -819,18 +1067,37 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
     const AccT scaleAcc = static_cast<AccT>(scale);
     const LongType rowsPerBatch = seqQ * numQHeads;
 
+    const LongType totalRows = batch * seqQ * numQHeads;
+    const LongType totalWork = totalRows * std::max<LongType>(1, writtenKV) * std::max<LongType>(1, headDim) * 2;
+    const bool qkUnit = (qS3 == 1 && kS3 == 1);
+    const bool qcKUnit = (qS3 == 1 && cK3 == 1);
+    const bool vUnit = (vS3 == 1);
+    const bool cVUnit = (cV3 == 1);
+    const bool oUnit = (oS3 == 1);
+    const float* fp8Lut = fp8Format >= 0 ? fp8DecodeLut_(fp8Format) : nullptr;
+    const LongType int4Pairs = headDim / 2;
+    const bool int4HasOdd = (headDim & 1) != 0;
+
     // One (batch, query row, query head) per iteration; every iteration writes disjoint output/score/logit rows.
-    auto func = PRAGMA_THREADS_FOR {
-        std::vector<AccT> weights(static_cast<size_t>(writtenKV > 0 ? writtenKV : 0));
-        std::vector<AccT> acc(headDim);
-        for (auto row = start; row < stop; ++row) {
+    kvQuantRunSpinOrParallel_(totalRows, totalWork, [=](LongType start, LongType stop) {
+        static thread_local std::vector<AccT> tlWeights;
+        static thread_local std::vector<AccT> tlAcc;
+        const LongType needW = writtenKV > 0 ? writtenKV : 0;
+        if (static_cast<LongType>(tlWeights.size()) < needW) {
+            tlWeights.resize(static_cast<size_t>(needW));
+        }
+        if (static_cast<LongType>(tlAcc.size()) < headDim) {
+            tlAcc.resize(static_cast<size_t>(headDim));
+        }
+        AccT* weights = tlWeights.data();
+        AccT* acc = tlAcc.data();
+
+        for (LongType row = start; row < stop; ++row) {
             const LongType b = row / rowsPerBatch;
             const LongType qi = (row % rowsPerBatch) / numQHeads;
             const LongType qHead = row % numQHeads;
             const LongType kvHead = qHead / headsPerKvHead;
 
-            // The absolute position of this query row, the causal bound it implies and the one cache row (its own
-            // window row) that is read from the float window.
             const LongType queryPosition = cacheWindow.queryPosition(qi);
             const LongType boundKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV) : writtenKV;
             const LongType maxKV = boundKV > 0 ? boundKV : 0;
@@ -848,28 +1115,60 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
                 AccT dot = static_cast<AccT>(0);
                 if (useCurrent) {
                     const T* kRow = curKBuf + b * cK0 + qi * cK1 + kvHead * cK2;
-                    for (LongType d = 0; d < headDim; ++d) {
-                        dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * cK3]);
+                    if (qcKUnit) {
+                        for (LongType d = 0; d < headDim; ++d) {
+                            dot += static_cast<AccT>(Q[d]) * static_cast<AccT>(kRow[d]);
+                        }
+                    } else {
+                        for (LongType d = 0; d < headDim; ++d) {
+                            dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * cK3]);
+                        }
                     }
                 } else {
                     const int8_t* kRow = kBuf + b * kS0 + kvIdx * kS1 + kvHead * kS2;
                     const float kRowScale = quantisedRowScale(
                         kRow, codeBytes, inlineScales ? nullptr : ksBuf + b * ksS0 + kvIdx * ksS1 + kvHead * ksS2);
                     if (fp8Format == KV_RESOLVED_INT4) {
-                        // INT4: every element is code * rowScale, then the float dot over those values.
-                        for (LongType d = 0; d < headDim; ++d) {
-                            dot += static_cast<AccT>(Q[d * qS3]) *
-                                   kvDequantizeInt4<AccT>(kvInt4Code(kRow, kS3, d), kRowScale);
+                        if (qkUnit) {
+                            const auto* kBytes = reinterpret_cast<const uint8_t*>(kRow);
+                            for (LongType j = 0; j < int4Pairs; ++j) {
+                                const uint8_t packed = kBytes[j];
+                                const LongType d = 2 * j;
+                                dot += static_cast<AccT>(Q[d]) * kvDequantizeInt4<AccT>(kvUnpackInt4(packed, false), kRowScale);
+                                dot += static_cast<AccT>(Q[d + 1]) * kvDequantizeInt4<AccT>(kvUnpackInt4(packed, true), kRowScale);
+                            }
+                            if (int4HasOdd) {
+                                const LongType d = 2 * int4Pairs;
+                                dot += static_cast<AccT>(Q[d]) *
+                                       kvDequantizeInt4<AccT>(kvUnpackInt4(kBytes[int4Pairs], false), kRowScale);
+                            }
+                        } else {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                dot += static_cast<AccT>(Q[d * qS3]) *
+                                       kvDequantizeInt4<AccT>(kvInt4Code(kRow, kS3, d), kRowScale);
+                            }
                         }
                     } else if (fp8Format >= 0) {
-                        // FP8: every element is decode(code) * rowScale, then the float dot over those values.
-                        for (LongType d = 0; d < headDim; ++d) {
-                            dot += static_cast<AccT>(Q[d * qS3]) *
-                                   dequantizeFp8<AccT>(kRow[d * kS3], kRowScale, fp8Format);
+                        const AccT kScaleAcc = static_cast<AccT>(kRowScale);
+                        if (qkUnit) {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                dot += static_cast<AccT>(Q[d]) * dequantizeFp8Fast_<AccT>(kRow[d], kScaleAcc, fp8Lut);
+                            }
+                        } else {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                dot += static_cast<AccT>(Q[d * qS3]) *
+                                       dequantizeFp8Fast_<AccT>(kRow[d * kS3], kScaleAcc, fp8Lut);
+                            }
                         }
                     } else {
-                        for (LongType d = 0; d < headDim; ++d) {
-                            dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * kS3]);
+                        if (qkUnit) {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                dot += static_cast<AccT>(Q[d]) * static_cast<AccT>(kRow[d]);
+                            }
+                        } else {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                dot += static_cast<AccT>(Q[d * qS3]) * static_cast<AccT>(kRow[d * kS3]);
+                            }
                         }
                         dot *= static_cast<AccT>(kRowScale);
                     }
@@ -905,47 +1204,86 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             }
 
             // Weighted sum over V; the V row scale folds into the weight.
-            for (LongType d = 0; d < headDim; ++d) acc[d] = static_cast<AccT>(0);
+            std::fill_n(acc, headDim, static_cast<AccT>(0));
             for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
                 const bool useCurrent = kvIdx == ownRow;
                 if (useCurrent) {
                     const T* vRow = curVBuf + b * cV0 + qi * cV1 + kvHead * cV2;
                     const AccT w = weights[kvIdx];
-                    for (LongType d = 0; d < headDim; ++d) {
-                        acc[d] += w * static_cast<AccT>(vRow[d * cV3]);
+                    if (cVUnit) {
+                        PRAGMA_OMP_SIMD
+                        for (LongType d = 0; d < headDim; ++d) {
+                            acc[d] += w * static_cast<AccT>(vRow[d]);
+                        }
+                    } else {
+                        for (LongType d = 0; d < headDim; ++d) {
+                            acc[d] += w * static_cast<AccT>(vRow[d * cV3]);
+                        }
                     }
                 } else {
                     const int8_t* vRow = vBuf + b * vS0 + kvIdx * vS1 + kvHead * vS2;
                     const float vRowScale = quantisedRowScale(
                         vRow, codeBytes, inlineScales ? nullptr : vsBuf + b * vsS0 + kvIdx * vsS1 + kvHead * vsS2);
                     if (fp8Format == KV_RESOLVED_INT4) {
-                        // INT4: the weight multiplies code * rowScale, as it multiplies a float V row.
                         const AccT w = weights[kvIdx];
-                        for (LongType d = 0; d < headDim; ++d) {
-                            acc[d] += w * kvDequantizeInt4<AccT>(kvInt4Code(vRow, vS3, d), vRowScale);
+                        if (vUnit) {
+                            const auto* vBytes = reinterpret_cast<const uint8_t*>(vRow);
+                            for (LongType j = 0; j < int4Pairs; ++j) {
+                                const uint8_t packed = vBytes[j];
+                                const LongType d = 2 * j;
+                                acc[d] += w * kvDequantizeInt4<AccT>(kvUnpackInt4(packed, false), vRowScale);
+                                acc[d + 1] += w * kvDequantizeInt4<AccT>(kvUnpackInt4(packed, true), vRowScale);
+                            }
+                            if (int4HasOdd) {
+                                const LongType d = 2 * int4Pairs;
+                                acc[d] += w * kvDequantizeInt4<AccT>(kvUnpackInt4(vBytes[int4Pairs], false), vRowScale);
+                            }
+                        } else {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                acc[d] += w * kvDequantizeInt4<AccT>(kvInt4Code(vRow, vS3, d), vRowScale);
+                            }
                         }
                     } else if (fp8Format >= 0) {
-                        // FP8: the weight multiplies decode(code) * rowScale, as it multiplies a float V row.
                         const AccT w = weights[kvIdx];
-                        for (LongType d = 0; d < headDim; ++d) {
-                            acc[d] += w * dequantizeFp8<AccT>(vRow[d * vS3], vRowScale, fp8Format);
+                        const AccT vScaleAcc = static_cast<AccT>(vRowScale);
+                        if (vUnit) {
+                            PRAGMA_OMP_SIMD
+                            for (LongType d = 0; d < headDim; ++d) {
+                                acc[d] += w * dequantizeFp8Fast_<AccT>(vRow[d], vScaleAcc, fp8Lut);
+                            }
+                        } else {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                acc[d] += w * dequantizeFp8Fast_<AccT>(vRow[d * vS3], vScaleAcc, fp8Lut);
+                            }
                         }
                     } else {
                         const AccT w = weights[kvIdx] * static_cast<AccT>(vRowScale);
-                        for (LongType d = 0; d < headDim; ++d) {
-                            acc[d] += w * static_cast<AccT>(vRow[d * vS3]);
+                        if (vUnit) {
+                            PRAGMA_OMP_SIMD
+                            for (LongType d = 0; d < headDim; ++d) {
+                                acc[d] += w * static_cast<AccT>(vRow[d]);
+                            }
+                        } else {
+                            for (LongType d = 0; d < headDim; ++d) {
+                                acc[d] += w * static_cast<AccT>(vRow[d * vS3]);
+                            }
                         }
                     }
                 }
             }
 
             T* O = oBuf + b * oS0 + qi * oS1 + qHead * oS2;
-            for (LongType d = 0; d < headDim; ++d) {
-                O[d * oS3] = static_cast<T>(acc[d] * invSum);
+            if (oUnit) {
+                for (LongType d = 0; d < headDim; ++d) {
+                    O[d] = static_cast<T>(acc[d] * invSum);
+                }
+            } else {
+                for (LongType d = 0; d < headDim; ++d) {
+                    O[d * oS3] = static_cast<T>(acc[d] * invSum);
+                }
             }
         }
-    };
-    samediff::Threads::parallel_tad(func, 0, batch * seqQ * numQHeads);
+    });
 }
 
 void fusedGQADecodeQuantisedCpu(

@@ -21,7 +21,11 @@
 //
 
 #include <helpers/Loops.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/transforms.h>
+
+#include <cstdint>
+#include <vector>
 #if NOT_EXCLUDED(OP_invert_permutation)
 namespace sd {
 namespace ops {
@@ -29,20 +33,59 @@ namespace helpers {
 
 ////////////////////////////////////////////////////////////////////////
 void invertPermutation(sd::LaunchContext* context, NDArray& input, NDArray& output) {
-  std::set<int> uniqueElems;
-  const int length = input.lengthOf();
+  const sd::LongType length = input.lengthOf();
+  if (length <= 0) return;
 
-  for (int i = 0; i < length; ++i) {
-    int elem = input.e<int>(i);
+  // O(N) duplicate tracker replaces std::set<int> (O(N log N) per-node heap allocs).
+  // Range is checked before duplicate insertion: an out-of-range element always throws on its first
+  // occurrence (never reaching a duplicate), preserving identical exception behavior on every input.
+  std::vector<uint8_t> seen(static_cast<size_t>(length), 0);
+  const bool inDense = shape::strideDescendingCAscendingF(input.shapeInfo()) &&
+                       (input.rankOf() <= 1 || input.ordering() == 'c');
+  const bool outDense = shape::strideDescendingCAscendingF(output.shapeInfo()) &&
+                        (output.rankOf() <= 1 || output.ordering() == 'c');
 
-    if (!uniqueElems.insert(elem).second)  // this operation forbids us to use #pragma omp
-      THROW_EXCEPTION("helpers::invertPermutation function: input array contains duplicates !");
+  if (inDense && outDense && input.dataType() == DataType::INT32 && output.dataType() == DataType::INT32) {
+    const int* inBuf = input.bufferAsT<int>();
+    int* outBuf = output.bufferAsT<int>();
+    for (sd::LongType i = 0; i < length; ++i) {
+      const int elem = inBuf[i];
+      if (elem < 0 || elem >= length)
+        THROW_EXCEPTION(
+            "helpers::invertPermutation function: element of input array is out of range (0, length-1) !");
+      if (seen[static_cast<size_t>(elem)])
+        THROW_EXCEPTION("helpers::invertPermutation function: input array contains duplicates !");
+      seen[static_cast<size_t>(elem)] = 1;
+      outBuf[elem] = static_cast<int>(i);
+    }
+    return;
+  }
 
-    if (elem < 0 || elem > length - 1)
+  if (inDense && outDense && input.dataType() == DataType::INT64 && output.dataType() == DataType::INT64) {
+    const sd::LongType* inBuf = input.bufferAsT<sd::LongType>();
+    sd::LongType* outBuf = output.bufferAsT<sd::LongType>();
+    for (sd::LongType i = 0; i < length; ++i) {
+      const sd::LongType elem = inBuf[i];
+      if (elem < 0 || elem >= length)
+        THROW_EXCEPTION(
+            "helpers::invertPermutation function: element of input array is out of range (0, length-1) !");
+      if (seen[static_cast<size_t>(elem)])
+        THROW_EXCEPTION("helpers::invertPermutation function: input array contains duplicates !");
+      seen[static_cast<size_t>(elem)] = 1;
+      outBuf[elem] = i;
+    }
+    return;
+  }
+
+  for (sd::LongType i = 0; i < length; ++i) {
+    const sd::LongType elem = input.e<sd::LongType>(i);
+    if (elem < 0 || elem >= length)
       THROW_EXCEPTION(
           "helpers::invertPermutation function: element of input array is out of range (0, length-1) !");
-
-    output.p<int>(elem, i);
+    if (seen[static_cast<size_t>(elem)])
+      THROW_EXCEPTION("helpers::invertPermutation function: input array contains duplicates !");
+    seen[static_cast<size_t>(elem)] = 1;
+    output.p<sd::LongType>(elem, i);
   }
 }
 
