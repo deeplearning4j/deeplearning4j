@@ -1498,7 +1498,7 @@ class MmulM1SpinPool_ {
       cpu_set_t set;
       CPU_ZERO(&set);
       CPU_SET(pinCpu, &set);
-      (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+      (void)sched_setaffinity(0, sizeof(cpu_set_t), &set);
     }
 #else
     (void)pinCpu;
