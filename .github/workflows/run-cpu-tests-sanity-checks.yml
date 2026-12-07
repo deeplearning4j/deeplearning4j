@@ -3,23 +3,29 @@ name: CPU Sanity Tests
 on:
   workflow_dispatch:
     inputs:
+      testTier:
+        description: 'Tier: smoke (-Psmoke + platform delegation parity), platform-parity (delegation parity only), full-ci (-Pfull-ci), classes (legacy 4 classes).'
+        required: false
+        default: 'smoke'
+        type: choice
+        options:
+          - smoke
+          - platform-parity
+          - full-ci
+          - classes
+
       testFilter:
-        description: 'Surefire -Dtest filter (e.g. SameDiffTests#testLinearModule). Empty = default sanity set.'
+        description: 'Optional Surefire -Dtest override (e.g. AccelerateDerivedDelegationParityTest). Skips tier groups and extra_tests.'
         required: false
         default: ''
 
-      testTier:
-        description: 'Tag tier: classes (default -Dtest list), smoke (-Psmoke, ~30s), full-ci (-Pfull-ci, ~5min). Ignored when testFilter is set.'
+      platforms:
+        description: 'Optional comma-separated platform filter (e.g. macosx-arm64-mps,linux-arm64-armcompute,windows-x86_64-onednn-avx2). Empty = all.'
         required: false
-        default: 'classes'
-        type: choice
-        options:
-          - classes
-          - smoke
-          - full-ci
+        default: ''
 
       runsOn:
-        description: 'Override runner for all jobs'
+        description: 'Optional runner override for all jobs'
         required: false
         default: ''
 
@@ -29,71 +35,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # ── Linux x86_64 variants ──
-          - platform: linux-x86_64
-            classifier: linux-x86_64
-            javacpp_platform: linux-x86_64
-            javacpp_extension: ''
-            runner: ubuntu-22.04
-            os: linux
-
-          - platform: linux-x86_64-onednn
-            classifier: linux-x86_64-onednn
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-onednn'
-            runner: ubuntu-22.04
-            os: linux
-
-          - platform: linux-x86_64-avx2
-            classifier: linux-x86_64-avx2
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-avx2'
-            runner: ubuntu-22.04
-            os: linux
-
-          - platform: linux-x86_64-onednn-avx2
-            classifier: linux-x86_64-onednn-avx2
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-onednn-avx2'
-            runner: ubuntu-22.04
-            os: linux
-
-          - platform: linux-x86_64-compile
-            classifier: linux-x86_64-compile
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-compile'
-            runner: ubuntu-22.04
-            os: linux
-
-          # ── Linux ARM64 variants ──
-          - platform: linux-arm64
-            classifier: linux-arm64
-            javacpp_platform: linux-arm64
-            javacpp_extension: ''
-            runner: ubuntu-22.04-arm
-            os: linux
-
-          - platform: linux-arm64-armcompute
-            classifier: linux-arm64-armcompute
-            javacpp_platform: linux-arm64
-            javacpp_extension: '-armcompute'
-            runner: ubuntu-22.04-arm
-            os: linux
-
-          - platform: linux-arm64-compile
-            classifier: linux-arm64-compile
-            javacpp_platform: linux-arm64
-            javacpp_extension: '-compile'
-            runner: ubuntu-22.04-arm
-            os: linux
-
-          # ── macOS ARM64 variants ──
+          # ── macOS ARM64 (Apple Silicon — Accelerate, NEON, MLIR, no-Metal fallback) ──
           - platform: macosx-arm64
             classifier: macosx-arm64
             javacpp_platform: macosx-arm64
             javacpp_extension: ''
             runner: macos-15
             os: macos
+            extra_tests: ''
 
           - platform: macosx-arm64-compile
             classifier: macosx-arm64-compile
@@ -101,6 +50,7 @@ jobs:
             javacpp_extension: '-compile'
             runner: macos-15
             os: macos
+            extra_tests: ''
 
           - platform: macosx-arm64-mps
             classifier: macosx-arm64-mps
@@ -108,6 +58,7 @@ jobs:
             javacpp_extension: '-mps'
             runner: macos-15
             os: macos
+            extra_tests: 'AccelerateDerivedDelegationParityTest,BatchedGemmDelegationParityTest'
 
           - platform: macosx-arm64-mps-compile
             classifier: macosx-arm64-mps-compile
@@ -115,25 +66,108 @@ jobs:
             javacpp_extension: '-mps-compile'
             runner: macos-15
             os: macos
+            extra_tests: 'AccelerateDerivedDelegationParityTest,BatchedGemmDelegationParityTest'
 
-    runs-on: ${{ github.event.inputs.runsOn || matrix.runner }}
-    timeout-minutes: 90
+          # ── Linux ARM64 (NEON, ARM Compute Library, oneDNN-ARM, MLIR) ──
+          - platform: linux-arm64
+            classifier: linux-arm64
+            javacpp_platform: linux-arm64
+            javacpp_extension: ''
+            runner: ubuntu-22.04-arm
+            os: linux
+            extra_tests: ''
+
+          - platform: linux-arm64-armcompute
+            classifier: linux-arm64-armcompute
+            javacpp_platform: linux-arm64
+            javacpp_extension: '-armcompute'
+            runner: ubuntu-22.04-arm
+            os: linux
+            extra_tests: 'AclDerivedDelegationParityTest'
+
+          - platform: linux-arm64-onednn
+            classifier: linux-arm64-onednn
+            javacpp_platform: linux-arm64
+            javacpp_extension: '-onednn'
+            runner: ubuntu-22.04-arm
+            os: linux
+            extra_tests: ''
+
+          - platform: linux-arm64-compile
+            classifier: linux-arm64-compile
+            javacpp_platform: linux-arm64
+            javacpp_extension: '-compile'
+            runner: ubuntu-22.04-arm
+            os: linux
+            extra_tests: ''
+
+          # ── Windows x86_64 (DLL loading, OpenMP, oneDNN, AVX2, native compile) ──
+          - platform: windows-x86_64
+            classifier: windows-x86_64
+            javacpp_platform: windows-x86_64
+            javacpp_extension: ''
+            runner: windows-2022
+            os: windows
+            extra_tests: ''
+
+          - platform: windows-x86_64-onednn-avx2
+            classifier: windows-x86_64-onednn-avx2
+            javacpp_platform: windows-x86_64
+            javacpp_extension: '-onednn-avx2'
+            runner: windows-2022
+            os: windows
+            extra_tests: ''
+
+          - platform: windows-x86_64-compile
+            classifier: windows-x86_64-compile
+            javacpp_platform: windows-x86_64
+            javacpp_extension: '-compile'
+            runner: windows-2022
+            os: windows
+            extra_tests: ''
+
+          # ── Linux x86_64 (base, oneDNN+AVX2, MLIR compile, GCC 8 compat) ──
+          - platform: linux-x86_64
+            classifier: linux-x86_64
+            javacpp_platform: linux-x86_64
+            javacpp_extension: ''
+            runner: ubuntu-22.04
+            os: linux
+            extra_tests: ''
+
+          - platform: linux-x86_64-onednn-avx2
+            classifier: linux-x86_64-onednn-avx2
+            javacpp_platform: linux-x86_64
+            javacpp_extension: '-onednn-avx2'
+            runner: ubuntu-22.04
+            os: linux
+            extra_tests: ''
+
+          - platform: linux-x86_64-compile
+            classifier: linux-x86_64-compile
+            javacpp_platform: linux-x86_64
+            javacpp_extension: '-compile'
+            runner: ubuntu-22.04
+            os: linux
+            extra_tests: ''
+
+          - platform: linux-x86_64-compat
+            classifier: linux-x86_64-compat
+            javacpp_platform: linux-x86_64
+            javacpp_extension: '-compat'
+            runner: ubuntu-22.04
+            os: linux
+            extra_tests: ''
+
+    if: >-
+      (inputs.platforms == '' || contains(format(',{0},', inputs.platforms), format(',{0},', matrix.platform)))
+      && (inputs.testTier != 'platform-parity' || matrix.extra_tests != '' || inputs.testFilter != '')
+    runs-on: ${{ inputs.runsOn || matrix.runner }}
+    timeout-minutes: 60
     name: ${{ matrix.platform }}
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Free Disk Space (Linux)
-        if: matrix.os == 'linux'
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
 
       - name: Set up Java 11
         uses: actions/setup-java@v5
@@ -142,11 +176,12 @@ jobs:
           distribution: 'temurin'
           cache: 'maven'
 
-      - name: Configure Maven snapshot repository
+      - name: Configure Maven Central Portal Snapshots
         shell: bash
         run: |
-          mkdir -p ~/.m2
-          cat > ~/.m2/settings.xml << 'SETTINGS'
+          set -euo pipefail
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" << 'SETTINGS'
           <settings>
             <profiles>
               <profile>
@@ -168,65 +203,120 @@ jobs:
           </settings>
           SETTINGS
 
-      - name: Build Java modules from source (native jars from snapshots)
+      - name: Install dl4j-test-resources (portable curl + tar)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/test-resources"
+          curl -fsSL "https://github.com/KonduitAI/dl4j-test-resources/archive/refs/heads/master.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/test-resources" --strip-components=1
+          cd "$RUNNER_TEMP/test-resources"
+          mvn install -DskipTests --no-transfer-progress --batch-mode
+
+      - name: Install root parent POM and compile platform-tests against live snapshots
+        id: compile
         shell: bash
         env:
           MAVEN_OPTS: -Xmx2g
         run: |
-          mvn install -DskipTests -DskipTestResourceEnforcement=true \
-              -Dbackend.artifactId=nd4j-native \
-              -Djavacpp.platform=${{ matrix.javacpp_platform }} \
-              -Djavacpp.platform.extension=${{ matrix.javacpp_extension }} \
-              -Dplatform.classifier=${{ matrix.classifier }} \
-              -Dmaven.javadoc.skip=true \
-              -pl :platform-tests --also-make \
-              -pl !:libnd4j \
-              --no-transfer-progress --batch-mode
-
-      - name: Download test resources
-        shell: bash
-        run: |
-          wget -q https://github.com/KonduitAI/dl4j-test-resources/archive/master.zip && unzip -q master.zip
-          cd dl4j-test-resources-master
-          mvn clean install -DskipTests --no-transfer-progress --batch-mode
-
-      - name: Run sanity tests
-        shell: bash
-        env:
-          MAVEN_OPTS: -Xmx2g
-        run: |
-          TIER="${{ github.event.inputs.testTier }}"
-          TEST_FILTER="${{ github.event.inputs.testFilter }}"
-          TIER_FLAGS=""
-          if [ -n "$TEST_FILTER" ]; then
-            TEST_FLAGS="-Dtest=${TEST_FILTER}"
-          elif [ "$TIER" = "smoke" ]; then
-            TIER_FLAGS="-Psmoke"; TEST_FLAGS=""
-          elif [ "$TIER" = "full-ci" ]; then
-            TIER_FLAGS="-Pfull-ci"; TEST_FLAGS=""
-          else
-            TEST_FLAGS="-Dtest=SameDiffTests,SameDiffTrainingTest,BasicOpValidationTests,CustomOpsTests"
-          fi
+          set -euo pipefail
+          mvn -N install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
           cd platform-tests
-          # NOTE: the pom binds surefire excludedGroups to ${excludedTests} and the forked-JVM
-          # OMP_NUM_THREADS to ${omp.num.threads} — shell exports / -DexcludedGroups are no-ops here.
-          mvn test \
-              ${TIER_FLAGS} \
-              -Dbackend.artifactId=nd4j-native \
-              -Djavacpp.platform=${{ matrix.javacpp_platform }} \
-              -Djavacpp.platform.extension=${{ matrix.javacpp_extension }} \
-              -Dplatform.classifier=${{ matrix.classifier }} \
-              -Dtest.heap.size=4g -Dtest.offheap.size=6g \
-              -Domp.num.threads=1 \
-              -DskipTestResourceEnforcement=true \
-              -DexcludedTests="long-running-test,large-resources,downloads" \
-              ${TEST_FLAGS} \
-              --no-transfer-progress --batch-mode --fail-at-end
+          mvn test-compile \
+            -Dbackend.artifactId=nd4j-native \
+            -Djavacpp.platform="${{ matrix.javacpp_platform }}" \
+            -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}" \
+            -Dplatform.classifier="${{ matrix.classifier }}" \
+            -DskipTestResourceEnforcement=true \
+            --no-transfer-progress --batch-mode 2>&1 | tee platform-tests-compile.log
 
-      - name: Upload surefire reports
+      - name: Run CPU sanity tier
+        if: ${{ inputs.testTier != 'platform-parity' || inputs.testFilter != '' }}
+        shell: bash
+        env:
+          MAVEN_OPTS: >-
+            ${{ matrix.os == 'windows'
+              && '-Xmx4g -Dorg.bytedeco.javacpp.maxphysicalbytes=6g -Dorg.bytedeco.javacpp.maxbytes=6g -Dorg.bytedeco.javacpp.pathsFirst=false'
+              || '-Xmx2g' }}
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          TIER="${{ inputs.testTier }}"
+          TEST_FILTER="${{ inputs.testFilter }}"
+          ARGS=(surefire:test
+                -Dbackend.artifactId=nd4j-native
+                -Djavacpp.platform="${{ matrix.javacpp_platform }}"
+                -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}"
+                -Dplatform.classifier="${{ matrix.classifier }}"
+                -Dtest.heap.size=4g
+                -Dtest.offheap.size=6g
+                -Domp.num.threads=1
+                -DskipTestResourceEnforcement=true
+                -DexcludedTests="long-running-test,large-resources,downloads"
+                --no-transfer-progress --batch-mode --fail-at-end)
+
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            # platform-tests/bin/java is a POSIX bash wrapper; run in-process on Windows.
+            ARGS+=(-Dsurefire.forks=0)
+          fi
+
+          if [ -n "$TEST_FILTER" ]; then
+            ARGS+=("-Dtest=${TEST_FILTER}")
+          elif [ "$TIER" = "smoke" ]; then
+            ARGS+=(-Psmoke)
+          elif [ "$TIER" = "full-ci" ]; then
+            ARGS+=(-Pfull-ci)
+          else
+            ARGS+=("-Dtest=SameDiffTests,SameDiffTrainingTest,BasicOpValidationTests,CustomOpsTests")
+          fi
+
+          cd platform-tests
+          mvn "${ARGS[@]}" 2>&1 | tee "sanity-${{ matrix.platform }}.log"
+
+      - name: Run platform-specific delegation parity tests
+        if: >-
+          !cancelled() && steps.compile.outcome == 'success'
+          && matrix.extra_tests != ''
+          && inputs.testFilter == ''
+          && (inputs.testTier == 'smoke' || inputs.testTier == 'platform-parity')
+        shell: bash
+        env:
+          MAVEN_OPTS: >-
+            ${{ matrix.os == 'windows'
+              && '-Xmx4g -Dorg.bytedeco.javacpp.maxphysicalbytes=6g -Dorg.bytedeco.javacpp.maxbytes=6g -Dorg.bytedeco.javacpp.pathsFirst=false'
+              || '-Xmx2g' }}
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          ARGS=(surefire:test
+                -Dbackend.artifactId=nd4j-native
+                -Djavacpp.platform="${{ matrix.javacpp_platform }}"
+                -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}"
+                -Dplatform.classifier="${{ matrix.classifier }}"
+                -Dtest.heap.size=4g
+                -Dtest.offheap.size=6g
+                -Domp.num.threads=1
+                -DskipTestResourceEnforcement=true
+                -DexcludedTests="long-running-test,large-resources,downloads"
+                "-Dtest=${{ matrix.extra_tests }}"
+                --no-transfer-progress --batch-mode --fail-at-end)
+
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            ARGS+=(-Dsurefire.forks=0)
+          fi
+
+          cd platform-tests
+          mvn "${ARGS[@]}" 2>&1 | tee "parity-${{ matrix.platform }}.log"
+
+      - name: Upload logs and surefire reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: surefire-${{ matrix.platform }}
-          path: platform-tests/target/surefire-reports/
+          name: cpu-sanity-${{ matrix.platform }}
+          path: |
+            platform-tests/target/surefire-reports/
+            platform-tests/platform-tests-compile.log
+            platform-tests/sanity-${{ matrix.platform }}.log
+            platform-tests/parity-${{ matrix.platform }}.log
+          if-no-files-found: ignore
           retention-days: 14

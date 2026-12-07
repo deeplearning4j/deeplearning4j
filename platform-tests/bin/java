@@ -30,18 +30,18 @@ script_dir=$( cd -- "$( dirname -- "${bash_source[0]}" )" &> /dev/null && pwd )
 echo "RUNNING WITH CUSTOM JVM"
 echo "TEST RUNNER PREFIX: $test_runner_prefix"
 #source "${script_dir}/env.sh"
-# find libjvm.so
-if [[ -n $libjvm_so ]]; then
+# find libjvm.so (Linux) or libjvm.dylib (macOS) for valgrind dynamic suppressions
+if [[ -n ${libjvm_so:-} ]]; then
     libjvm_path=$libjvm_so
 else
-    java_real_path=$(readlink -f $(which java))
-    java_home=$(dirname $(dirname $java_real_path))
-    libjvm_path=$(find $java_home -type f -name "libjvm.so" | grep "/server/" | head -n 1)
+    java_real_path=$(readlink -f "$(which java)" 2>/dev/null || which java)
+    java_home=$(dirname "$(dirname "$java_real_path")")
+    libjvm_path=$(find "$java_home" -type f \( -name "libjvm.so" -o -name "libjvm.dylib" \) 2>/dev/null | grep "/server/" | head -n 1 || true)
 fi
 
-# if libjvm.so not found, terminate
-if [[ -z $libjvm_path ]]; then
-    echo "libjvm.so not found"
+# only require libjvm_path when valgrind suppressions actually need it
+if [[ -z $libjvm_path && -n ${TEST_RUNNER_PREFIX:-} && $TEST_RUNNER_PREFIX =~ "valgrind" ]]; then
+    echo "libjvm not found"
     exit 1
 fi
 
