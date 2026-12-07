@@ -58,18 +58,18 @@ inline bool prefixDenseC_(const sd::LongType* shapeInfo) {
          (shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c');
 }
 
-template <typename Fn>
-void prefixRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+static void prefixRunSpinOrParallelImpl_(sd::LongType workItems, size_t totalBytes,
+                                         void (*fn)(void*, sd::LongType, sd::LongType), void* ctx) {
   if (workItems <= 0) return;
   if (workItems <= 1 || totalBytes <= 32768) {
-    fn(0, workItems);
+    fn(ctx, 0, workItems);
     return;
   }
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
   const int physMax = std::min(16, envMax);
-  using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
-    FnT* fn;
+    void (*fn)(void*, sd::LongType, sd::LongType);
+    void* ctx;
     sd::LongType total;
     int workers;
   };
@@ -79,7 +79,7 @@ void prefixRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn
     const sd::LongType rem = c->total % c->workers;
     const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
     const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
-    if (st < en) (*c->fn)(st, en);
+    if (st < en) c->fn(c->ctx, st, en);
   };
   if (totalBytes <= 524288) {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
@@ -87,8 +87,8 @@ void prefixRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn
         {workItems, static_cast<sd::LongType>(cap),
          std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, workItems, workers};
-      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
     }
   } else {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
@@ -96,12 +96,19 @@ void prefixRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn
         {workItems, static_cast<sd::LongType>(cap),
          std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 65536))}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, workItems, workers};
-      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
     }
   }
-  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  auto func = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
   samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
+
+template <typename Fn>
+inline void prefixRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  auto thunk = [](void* raw, sd::LongType s, sd::LongType e) { (*static_cast<FnT*>(raw))(s, e); };
+  prefixRunSpinOrParallelImpl_(workItems, totalBytes, thunk, &fn);
 }
 
 template <typename X, typename Z, bool IsAdd, bool Exclusive, bool Reverse>
@@ -608,11 +615,45 @@ static void prefixValidate(scalar::Ops op, NDArray* x, NDArray* z) {
     THROW_EXCEPTION("prefix (cumsum/cumprod): input and output lengths must be equal");
 }
 
+template <typename Z>
+static void prefixDispatchWhole_(scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse) {
+  using AggT = typename simdOps::AggregateType<Z>::type;
+  if (x->dataType() == z->dataType()) {
+    prefix_<Z, Z>(op, x, z, exclusive, reverse);
+    return;
+  }
+  const DataType aggType = DataTypeUtils::fromT<AggT>();
+  if (x->dataType() == aggType) {
+    prefix_<AggT, Z>(op, x, z, exclusive, reverse);
+    return;
+  }
+  NDArray* castX = x->cast(aggType);
+  prefix_<AggT, Z>(op, castX, z, exclusive, reverse);
+  delete castX;
+}
+
+template <typename Z>
+static void prefixDispatchDims_(scalar::Ops op, NDArray* x, NDArray* z, const std::vector<sd::LongType>& dims,
+                                bool exclusive, bool reverse) {
+  using AggT = typename simdOps::AggregateType<Z>::type;
+  if (x->dataType() == z->dataType()) {
+    prefix_<Z, Z>(op, x, z, dims, exclusive, reverse);
+    return;
+  }
+  const DataType aggType = DataTypeUtils::fromT<AggT>();
+  if (x->dataType() == aggType) {
+    prefix_<AggT, Z>(op, x, z, dims, exclusive, reverse);
+    return;
+  }
+  NDArray* castX = x->cast(aggType);
+  prefix_<AggT, Z>(op, castX, z, dims, exclusive, reverse);
+  delete castX;
+}
+
 void prefix(sd::LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse) {
   prefixValidate(op, x, z);
   if (x->lengthOf() == 0) return;
-  BUILD_DOUBLE_SELECTOR(x->dataType(), z->dataType(), prefix_, (op, x, z, exclusive, reverse), SD_COMMON_TYPES,
-                        SD_COMMON_TYPES);
+  BUILD_SINGLE_SELECTOR(z->dataType(), prefixDispatchWhole_, (op, x, z, exclusive, reverse), SD_COMMON_TYPES);
 }
 
 void prefix(sd::LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, const std::vector<sd::LongType>& dims,
@@ -624,20 +665,8 @@ void prefix(sd::LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, 
   }
   prefixValidate(op, x, z);
   if (x->lengthOf() == 0) return;
-  BUILD_DOUBLE_SELECTOR(x->dataType(), z->dataType(), prefix_, (op, x, z, dims, exclusive, reverse),
-                        SD_COMMON_TYPES, SD_COMMON_TYPES);
+  BUILD_SINGLE_SELECTOR(z->dataType(), prefixDispatchDims_, (op, x, z, dims, exclusive, reverse), SD_COMMON_TYPES);
 }
-
-BUILD_DOUBLE_TEMPLATE(void prefix_,
-                      (scalar::Ops op, const void* vx, sd::LongType const* xShapeInfo, void* vz,
-                       sd::LongType const* zShapeInfo, bool exclusive, bool reverse),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
-BUILD_DOUBLE_TEMPLATE(void prefix_,
-                      (scalar::Ops op, NDArray* x, NDArray* z, const std::vector<sd::LongType>& dims, bool exclusive,
-                       bool reverse),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
-BUILD_DOUBLE_TEMPLATE(void prefix_, (scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
 
 }  // namespace helpers
 }  // namespace ops
