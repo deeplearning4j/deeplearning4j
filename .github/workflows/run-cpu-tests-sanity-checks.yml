@@ -29,6 +29,12 @@ on:
         required: false
         default: ''
 
+      javacppDebug:
+        description: 'Enable JavaCPP native library loader debug logging'
+        required: false
+        default: false
+        type: boolean
+
 jobs:
   select:
     runs-on: ubuntu-22.04
@@ -165,7 +171,7 @@ jobs:
         env:
           MAVEN_OPTS: >-
             ${{ matrix.os == 'windows'
-              && '-Xmx4g -Dorg.bytedeco.javacpp.maxphysicalbytes=6g -Dorg.bytedeco.javacpp.maxbytes=6g -Dorg.bytedeco.javacpp.pathsFirst=false'
+              && format('-Xmx4g -Dorg.bytedeco.javacpp.maxphysicalbytes=6g -Dorg.bytedeco.javacpp.maxbytes=6g -Dorg.bytedeco.javacpp.pathsFirst=false -Dorg.bytedeco.javacpp.platform.extension={0} -Dorg.bytedeco.javacpp.logger.debug={1}', matrix.javacpp_extension, inputs.javacppDebug)
               || '-Xmx2g' }}
           OMP_NUM_THREADS: '1'
         run: |
@@ -176,6 +182,7 @@ jobs:
                 -Dbackend.artifactId=nd4j-native
                 -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}"
                 -Dplatform.classifier="${{ matrix.classifier }}"
+                -Dorg.bytedeco.javacpp.logger.debug="${{ inputs.javacppDebug }}"
                 -Dtest.heap.size=4g
                 -Dtest.offheap.size=6g
                 -Domp.num.threads=1
@@ -211,7 +218,7 @@ jobs:
         env:
           MAVEN_OPTS: >-
             ${{ matrix.os == 'windows'
-              && '-Xmx4g -Dorg.bytedeco.javacpp.maxphysicalbytes=6g -Dorg.bytedeco.javacpp.maxbytes=6g -Dorg.bytedeco.javacpp.pathsFirst=false'
+              && format('-Xmx4g -Dorg.bytedeco.javacpp.maxphysicalbytes=6g -Dorg.bytedeco.javacpp.maxbytes=6g -Dorg.bytedeco.javacpp.pathsFirst=false -Dorg.bytedeco.javacpp.platform.extension={0} -Dorg.bytedeco.javacpp.logger.debug={1}', matrix.javacpp_extension, inputs.javacppDebug)
               || '-Xmx2g' }}
           OMP_NUM_THREADS: '1'
         run: |
@@ -220,6 +227,7 @@ jobs:
                 -Dbackend.artifactId=nd4j-native
                 -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}"
                 -Dplatform.classifier="${{ matrix.classifier }}"
+                -Dorg.bytedeco.javacpp.logger.debug="${{ inputs.javacppDebug }}"
                 -Dtest.heap.size=4g
                 -Dtest.offheap.size=6g
                 -Domp.num.threads=1
