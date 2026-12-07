@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
 
@@ -74,7 +75,7 @@ static bool scHasAvx2_() {
 }
 
 static bool scHasAvx2F16c_() {
-  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  static const bool supported = __builtin_cpu_supports("avx2") && sd::cpuSupportsF16c();
   return supported;
 }
 

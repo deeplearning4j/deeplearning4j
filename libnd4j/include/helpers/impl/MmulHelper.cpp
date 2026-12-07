@@ -53,6 +53,7 @@
 #include <vector>
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #if defined(__linux__)
 #include <pthread.h>
@@ -2039,7 +2040,7 @@ static bool tryCpuM1SpinGemvF16_(NDArray* x, NDArray* y, NDArray* z,
                                  sd::LongType aKStride, sd::LongType cNStride,
                                  int yRowAxis = 0, int yColAxis = 1) {
   static const bool hasAvx2FmaF16c =
-      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && sd::cpuSupportsF16c();
   if (!hasAvx2FmaF16c || !sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff()) return false;
   if (x->buffer() == nullptr || y->buffer() == nullptr || z->buffer() == nullptr) return false;
   if (x->getDataBuffer() == z->getDataBuffer() || y->getDataBuffer() == z->getDataBuffer()) return false;
