@@ -70,16 +70,17 @@ inline bool scatterTailIsDenseC_(const LongType* shape, const LongType* stride, 
   return true;
 }
 
-template <typename Fn>
-inline void scatterRunSpinOrParallel_(LongType totalTasks, LongType totalOps, Fn&& fn) {
+static void scatterRunSpinOrParallelImpl_(LongType totalTasks, LongType totalOps,
+                                          void (*fn)(void*, LongType, LongType), void* ctx) {
   if (totalTasks <= 0) return;
   const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
   if (totalTasks <= 1 || physMax <= 1 || totalOps < 16384) {
-    fn(0, totalTasks);
+    fn(ctx, 0, totalTasks);
     return;
   }
   struct SpinCtx {
-    Fn* fn;
+    void (*fn)(void*, LongType, LongType);
+    void* ctx;
     LongType total;
     int workers;
   };
@@ -87,27 +88,34 @@ inline void scatterRunSpinOrParallel_(LongType totalTasks, LongType totalOps, Fn
     auto* c = static_cast<SpinCtx*>(raw);
     const LongType s = (c->total * tid) / c->workers;
     const LongType e = (c->total * (tid + 1)) / c->workers;
-    if (s < e) (*c->fn)(s, e);
+    if (s < e) c->fn(c->ctx, s, e);
   };
   if (totalOps < 262144) {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
     const int workers = static_cast<int>(std::min<LongType>(
         {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 16384)}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, totalTasks, workers};
-      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, totalTasks, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
     }
   } else {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
     const int workers = static_cast<int>(std::min<LongType>(
         {totalTasks, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, totalTasks, workers};
-      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, totalTasks, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
     }
   }
-  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  auto work = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
   samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
+}
+
+template <typename Fn>
+inline void scatterRunSpinOrParallel_(LongType totalTasks, LongType totalOps, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  auto thunk = [](void* raw, LongType s, LongType e) { (*static_cast<FnT*>(raw))(s, e); };
+  scatterRunSpinOrParallelImpl_(totalTasks, totalOps, thunk, &fn);
 }
 }  // namespace
 
@@ -256,25 +264,53 @@ static SD_INLINE void applyScatterUpdate(const pairwise::Ops op, Y& z, const Y y
 // (Multiply/Divide/Max/Min/CopyPws/...) keep applying directly to storage in index order: CopyPws's "last
 // row wins" and Max/Min's idempotence need no fold, and Multiply/Divide are outside this cohort's decided
 // accumulation-width contract.
-template <typename X, typename Y>
-static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArray& output, const bool lock) {
-  const auto x = indices.bufferAsT<X>();
+template <typename I>
+static void copyScatterIndicesToInt64_(NDArray& indices, LongType* dst) {
+  const auto* x = indices.bufferAsT<I>();
+  const LongType len = indices.lengthOf();
+  const LongType* xShapeInfo = indices.shapeInfo();
+  if (scatterIsDenseC_(xShapeInfo)) {
+    scatterRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
+      for (LongType k = start; k < stop; ++k) dst[k] = static_cast<LongType>(x[k]);
+    });
+  } else {
+    const int xRank = shape::rank(xShapeInfo);
+    const LongType* xShape = shape::shapeOf(xShapeInfo);
+    const LongType* xStride = shape::stride(xShapeInfo);
+    scatterRunSpinOrParallel_(len, len * 4, [=](LongType start, LongType stop) {
+      LongType coords[SD_MAX_RANK];
+      for (LongType k = start; k < stop; ++k) {
+        LongType xOffset;
+        INDEX2COORDS(k, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStride, coords, xOffset);
+        dst[k] = static_cast<LongType>(x[xOffset]);
+      }
+    });
+  }
+}
+
+static const LongType* resolveScatterIndicesInt64_(NDArray& indices, std::vector<LongType>& storage) {
+  if (indices.dataType() == DataType::INT64 && scatterIsDenseC_(indices.shapeInfo())) {
+    return indices.bufferAsT<LongType>();
+  }
+  storage.resize(static_cast<size_t>(indices.lengthOf()));
+  BUILD_SINGLE_SELECTOR(indices.dataType(), copyScatterIndicesToInt64_, (indices, storage.data()), SD_INTEGER_TYPES);
+  return storage.data();
+}
+
+template <typename Y>
+static void scatter_(pairwise::Ops op, const LongType* x, LongType xLen, NDArray& updates, NDArray& output,
+                     const bool lock) {
   const auto y = updates.bufferAsT<Y>();
   auto z = output.bufferAsT<Y>();
-  const auto xShapeInfo = indices.shapeInfo();
   const auto yShapeInfo = updates.shapeInfo();
   const auto zShapeInfo = output.shapeInfo();
-  const int xRank = indices.rankOf();
   const int yRank = updates.rankOf();
   const int zRank = output.rankOf();
-  const LongType xLen = indices.lengthOf();
   const LongType numSlices = zRank == 0 ? 1 : output.sizeAt(0);
   const LongType sliceLen = output.lengthOf() / numSlices;
-  const bool denseX = scatterIsDenseC_(xShapeInfo);
   const bool denseY = scatterIsDenseC_(yShapeInfo);
   const bool denseZ = scatterIsDenseC_(zShapeInfo);
-  const LongType* xShape = shape::shapeOf(xShapeInfo);
-  const LongType* xStride = shape::stride(xShapeInfo);
   const LongType* yShape = shape::shapeOf(yShapeInfo);
   const LongType* yStride = shape::stride(yShapeInfo);
   const LongType* zShape = shape::shapeOf(zShapeInfo);
@@ -283,30 +319,14 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
   bool ordered = lock;
   if (!ordered) {
     std::vector<uint8_t> named(static_cast<size_t>(numSlices), 0);
-    if (denseX) {
-      for (LongType k = 0; k < xLen; ++k) {
-        const auto slice = static_cast<LongType>(x[k]);
-        if (slice < 0 || slice >= numSlices) continue;
-        if (named[slice]) {
-          ordered = true;
-          break;
-        }
-        named[slice] = 1;
+    for (LongType k = 0; k < xLen; ++k) {
+      const LongType slice = x[k];
+      if (slice < 0 || slice >= numSlices) continue;
+      if (named[slice]) {
+        ordered = true;
+        break;
       }
-    } else {
-      LongType coords[SD_MAX_RANK];
-      for (LongType k = 0; k < xLen; ++k) {
-        LongType xOffset;
-        INDEX2COORDS(k, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStride, coords, xOffset);
-        const auto slice = static_cast<LongType>(x[xOffset]);
-        if (slice < 0 || slice >= numSlices) continue;
-        if (named[slice]) {
-          ordered = true;
-          break;
-        }
-        named[slice] = 1;
-      }
+      named[slice] = 1;
     }
   }
 
@@ -320,25 +340,12 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
     constexpr LongType kNoKey = std::numeric_limits<LongType>::max();
     std::vector<LongType> keys(static_cast<size_t>(xLen));
     LongType* keysPtr = keys.data();
-    if (denseX) {
-      scatterRunSpinOrParallel_(xLen, xLen, [=](LongType start, LongType stop) {
-        for (LongType k = start; k < stop; ++k) {
-          const auto slice = static_cast<LongType>(x[k]);
-          keysPtr[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
-        }
-      });
-    } else {
-      scatterRunSpinOrParallel_(xLen, xLen * 4, [=](LongType start, LongType stop) {
-        LongType coords[SD_MAX_RANK];
-        for (LongType k = start; k < stop; ++k) {
-          LongType xOffset;
-          INDEX2COORDS(k, xRank, xShape, coords);
-          COORDS2INDEX(xRank, xStride, coords, xOffset);
-          const auto slice = static_cast<LongType>(x[xOffset]);
-          keysPtr[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
-        }
-      });
-    }
+    scatterRunSpinOrParallel_(xLen, xLen, [=](LongType start, LongType stop) {
+      for (LongType k = start; k < stop; ++k) {
+        const LongType slice = x[k];
+        keysPtr[k] = (slice < 0 || slice >= numSlices) ? kNoKey : slice * xLen + k;
+      }
+    });
 
     std::sort(keys.begin(), keys.end());
     LongType numValid = xLen;
@@ -442,20 +449,9 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
     // Pre-resolve valid (k, slice) pairs once outside the parallel loop.
     std::vector<std::pair<LongType, LongType>> validKS;
     validKS.reserve(static_cast<size_t>(xLen));
-    if (denseX) {
-      for (LongType k = 0; k < xLen; ++k) {
-        const auto slice = static_cast<LongType>(x[k]);
-        if (slice >= 0 && slice < numSlices) validKS.emplace_back(k, slice);
-      }
-    } else {
-      LongType coords[SD_MAX_RANK];
-      for (LongType k = 0; k < xLen; ++k) {
-        LongType xOffset;
-        INDEX2COORDS(k, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStride, coords, xOffset);
-        const auto slice = static_cast<LongType>(x[xOffset]);
-        if (slice >= 0 && slice < numSlices) validKS.emplace_back(k, slice);
-      }
+    for (LongType k = 0; k < xLen; ++k) {
+      const LongType slice = x[k];
+      if (slice >= 0 && slice < numSlices) validKS.emplace_back(k, slice);
     }
     if (validKS.empty()) return;
     const auto* ksPtr = validKS.data();
@@ -493,11 +489,11 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
     });
   } else {
     const LongType uLen = updates.lengthOf();
-    if (denseX && denseY && denseZ) {
+    if (denseY && denseZ) {
       if (xLen >= 16) {
         scatterRunSpinOrParallel_(xLen, uLen, [=](LongType kStart, LongType kStop) {
           for (LongType k = kStart; k < kStop; ++k) {
-            const auto slice = static_cast<LongType>(x[k]);
+            const LongType slice = x[k];
             if (slice < 0 || slice >= numSlices) continue;
             const Y* yRow = y + k * sliceLen;
             Y* zRow = z + slice * sliceLen;
@@ -512,7 +508,7 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
         scatterRunSpinOrParallel_(uLen, uLen, [=](LongType start, LongType stop) {
           for (LongType i = start; i < stop; ++i) {
             const LongType k = i / sliceLen;
-            const auto slice = static_cast<LongType>(x[k]);
+            const LongType slice = x[k];
             if (slice < 0 || slice >= numSlices) continue;
             applyScatterUpdate<Y>(op, z[slice * sliceLen + (i - k * sliceLen)], y[i]);
           }
@@ -524,12 +520,10 @@ static void scatter_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArr
     scatterRunSpinOrParallel_(uLen, uLen * 4, [=](LongType start, LongType stop) {
       LongType coords[SD_MAX_RANK];
       for (LongType i = start; i < stop; ++i) {
-        LongType xOffset, yOffset, zOffset;
-        INDEX2COORDS(i / sliceLen, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStride, coords, xOffset);
-        const auto slice = static_cast<LongType>(x[xOffset]);
+        const LongType slice = x[i / sliceLen];
         if (slice < 0 || slice >= numSlices) continue;
 
+        LongType yOffset, zOffset;
         INDEX2COORDS(i, yRank, yShape, coords);
         COORDS2INDEX(yRank, yStride, coords, yOffset);
         INDEX2COORDS(slice * sliceLen + i % sliceLen, zRank, zShape, coords);
@@ -549,27 +543,27 @@ void scatter(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, NDA
   // The updates are read in output's type.
   NDArray* castUpdates = updates.dataType() == output.dataType() ? nullptr : updates.cast(output.dataType());
   NDArray& typedUpdates = castUpdates != nullptr ? *castUpdates : updates;
-  BUILD_DOUBLE_SELECTOR(indices.dataType(), output.dataType(), scatter_, (op, indices, typedUpdates, output, lock),
-                        SD_INTEGER_TYPES, SD_COMMON_TYPES);
+  std::vector<LongType> idxStorage;
+  const LongType* idxPtr = resolveScatterIndicesInt64_(indices, idxStorage);
+  BUILD_SINGLE_SELECTOR(output.dataType(), scatter_, (op, idxPtr, indices.lengthOf(), typedUpdates, output, lock),
+                        SD_COMMON_TYPES);
   delete castUpdates;
 }
 
 ///////////////////////////////////////////////////////////////////
-template <typename X, typename Y>
-static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDArray& output) {
+template <typename Y>
+static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xShapeInfo, NDArray& updates,
+                       NDArray& output) {
   using AccT = sd::WrappingArithmeticOf<typename simdOps::AggregateType<Y>::type>;
-  const X* x = indices.bufferAsT<X>();
   const Y* y = updates.bufferAsT<Y>();
   Y* z = output.bufferAsT<Y>();
 
-  const LongType* xShapeInfo = indices.shapeInfo();
   const LongType* yShapeInfo = updates.shapeInfo();
   const LongType* zShapeInfo = output.shapeInfo();
 
   const LongType xRank = shape::rank(xShapeInfo);
   const LongType zRank = shape::rank(zShapeInfo);
   const LongType* xShape = shape::shapeOf(xShapeInfo);
-  const LongType* xStride = shape::stride(xShapeInfo);
   const LongType* yStride = shape::stride(yShapeInfo);
   const LongType* zShape = shape::shapeOf(zShapeInfo);
   const LongType* zStride = shape::stride(zShapeInfo);
@@ -589,7 +583,6 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
   if (targetRows > std::numeric_limits<LongType>::max() / numRows)
     THROW_EXCEPTION("scatterND: (output target rows) x (index rows) exceeds the int64 key range");
 
-  const bool denseX = scatterIsDenseC_(xShapeInfo);
   const bool denseY = scatterIsDenseC_(yShapeInfo);
   const LongType* zSliceShape = zShape + depth;
   const LongType* zSliceStride = zStride + depth;
@@ -605,15 +598,15 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
   LongType* rowZPtr = rowZ.data();
   LongType* keysPtr = keys.data();
 
-  if (denseX && denseY) {
+  if (denseY) {
     scatterRunSpinOrParallel_(numRows, numRows * std::max<LongType>(1, depth), [=](LongType start, LongType stop) {
       for (LongType u = start; u < stop; ++u) {
-        const X* xRow = x + u * depth;
+        const LongType* xRow = x + u * depth;
         LongType zRowOffset = 0;
         LongType targetRow = 0;
         bool valid = true;
         for (LongType j = 0; j < depth; ++j) {
-          const LongType target = static_cast<LongType>(xRow[j]);
+          const LongType target = xRow[j];
           if (target < 0 || target >= zShape[j]) {
             valid = false;
             break;
@@ -633,14 +626,12 @@ static void scatterND_(pairwise::Ops op, NDArray& indices, NDArray& updates, NDA
         INDEX2COORDS(u, prefixRank, xShape, xCoords);
         LongType yRowOffset;
         COORDS2INDEX(prefixRank, yStride, xCoords, yRowOffset);
+        const LongType* xRow = x + u * depth;
         LongType zRowOffset = 0;
         LongType targetRow = 0;
         bool valid = true;
         for (LongType j = 0; j < depth; ++j) {
-          xCoords[prefixRank] = j;
-          LongType xOffset;
-          COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-          const LongType target = static_cast<LongType>(x[xOffset]);
+          const LongType target = xRow[j];
           if (target < 0 || target >= zShape[j]) {
             valid = false;
             break;
@@ -778,8 +769,10 @@ void scatterND(sd::LaunchContext* context, pairwise::Ops op, NDArray& indices, N
   // The updates are read in output's type (matches scatter() above).
   NDArray* castUpdates = updates.dataType() == output.dataType() ? nullptr : updates.cast(output.dataType());
   NDArray& typedUpdates = castUpdates != nullptr ? *castUpdates : updates;
-  BUILD_DOUBLE_SELECTOR(indices.dataType(), output.dataType(), scatterND_, (op, indices, typedUpdates, output),
-                        SD_INTEGER_TYPES, SD_NUMERIC_TYPES);
+  std::vector<LongType> idxStorage;
+  const LongType* idxPtr = resolveScatterIndicesInt64_(indices, idxStorage);
+  BUILD_SINGLE_SELECTOR(output.dataType(), scatterND_, (op, idxPtr, indices.shapeInfo(), typedUpdates, output),
+                        SD_NUMERIC_TYPES);
   delete castUpdates;
 }
 

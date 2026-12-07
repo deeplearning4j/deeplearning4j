@@ -50,18 +50,18 @@ static inline bool smIsDenseC_(NDArray* arr) {
   return shape::strideDescendingCAscendingF(const_cast<LongType*>(arr->shapeInfo()));
 }
 
-template <typename Fn>
-static void smRunSpinOrParallel_(LongType rows, LongType totalElems, Fn&& fn) {
+static void smRunSpinOrParallelImpl_(LongType rows, LongType totalElems,
+                                     void (*fn)(void*, LongType, LongType), void* ctx) {
   if (rows <= 0) return;
   if (rows <= 1 || totalElems <= 8192) {
-    fn(0, rows);
+    fn(ctx, 0, rows);
     return;
   }
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
   const int physMax = std::min(16, envMax);
-  using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
-    FnT* fn;
+    void (*fn)(void*, LongType, LongType);
+    void* ctx;
     LongType total;
     int workers;
   };
@@ -71,27 +71,34 @@ static void smRunSpinOrParallel_(LongType rows, LongType totalElems, Fn&& fn) {
     const LongType rem = c->total % c->workers;
     const LongType st = taskId * base + (taskId < rem ? taskId : rem);
     const LongType en = st + base + (taskId < rem ? 1 : 0);
-    if (st < en) (*c->fn)(st, en);
+    if (st < en) c->fn(c->ctx, st, en);
   };
   if (totalElems <= 131072) {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
     const int workers = static_cast<int>(std::min<LongType>(
         {rows, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 8192)}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, rows, workers};
-      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, rows, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
     }
   } else {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
     const int workers = static_cast<int>(std::min<LongType>(
         {rows, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / 32768)}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, rows, workers};
-      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, rows, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
     }
   }
-  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  auto work = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
   samediff::Threads::parallel_for(work, 0, rows, 1, std::min<LongType>(rows, physMax));
+}
+
+template <typename Fn>
+static inline void smRunSpinOrParallel_(LongType rows, LongType totalElems, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  auto thunk = [](void* raw, LongType s, LongType e) { (*static_cast<FnT*>(raw))(s, e); };
+  smRunSpinOrParallelImpl_(rows, totalElems, thunk, &fn);
 }
 
 template <typename I>

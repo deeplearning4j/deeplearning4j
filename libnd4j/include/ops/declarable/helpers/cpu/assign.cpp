@@ -280,6 +280,163 @@ static inline void assignContiguousChunk_(const X* xBuffer, Z* zBuffer, sd::Long
     }
 }
 
+static void assignDenseMemcpy_(const void* xBuffer, void* zBuffer, size_t totalBytes) {
+    if (xBuffer == zBuffer || totalBytes == 0) return;
+    if (totalBytes > 262144) {
+        const uint8_t* srcB = static_cast<const uint8_t*>(xBuffer);
+        uint8_t* dstB = static_cast<uint8_t*>(zBuffer);
+        const bool disjoint = (dstB + totalBytes <= srcB) || (srcB + totalBytes <= dstB);
+        if (disjoint) {
+            const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+            const int physMax = std::min(16, maxT);
+            const bool useWide = totalBytes > 1048576;
+            const int nW = static_cast<int>(std::min<size_t>(
+                useWide ? static_cast<size_t>(std::min(physMax, sd::detail::cpuWideSpinPoolMaxThreads()))
+                        : static_cast<size_t>(std::min(8, physMax)),
+                std::max<size_t>(1, totalBytes / 65536)));
+            if (nW >= 2) {
+                struct CopyCtx {
+                    const uint8_t* src;
+                    uint8_t* dst;
+                    size_t totalBytes;
+                    int workers;
+                } cctx{srcB, dstB, totalBytes, nW};
+                auto copyFn = +[](int tid, void* raw) {
+                    const auto* c = static_cast<const CopyCtx*>(raw);
+                    const size_t s0 = ((static_cast<size_t>(tid) * c->totalBytes) / static_cast<size_t>(c->workers)) & ~static_cast<size_t>(63);
+                    const size_t s1 = (tid + 1 == c->workers)
+                                          ? c->totalBytes
+                                          : (((static_cast<size_t>(tid + 1) * c->totalBytes) / static_cast<size_t>(c->workers)) & ~static_cast<size_t>(63));
+                    if (s0 < s1) std::memcpy(c->dst + s0, c->src + s0, s1 - s0);
+                };
+                const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, copyFn, &cctx)
+                                         : sd::detail::tryRunCpuDecodeSpinTasks(nW, copyFn, &cctx);
+                if (ran) return;
+            }
+        }
+    }
+    std::memcpy(zBuffer, xBuffer, totalBytes);
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static void dispatchAssignRangeImpl_(LongType len, void (*rangeFn)(const void*, void*, LongType, LongType),
+                                     const void* src, void* dst) {
+    if (len <= 16384) {
+        rangeFn(src, dst, 0, len);
+        return;
+    }
+    const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+    const int physMax = std::min(16, maxT);
+    struct AssignSpinCtx {
+        void (*fn)(const void*, void*, LongType, LongType);
+        const void* src;
+        void* dst;
+        LongType len;
+        int numWorkers;
+    };
+    auto spinFn = +[](int tid, void* raw) {
+        const auto* c = static_cast<const AssignSpinCtx*>(raw);
+        const LongType blocks = (c->len + 31) / 32;
+        const LongType base = blocks / c->numWorkers;
+        const LongType rem = blocks % c->numWorkers;
+        const LongType b0 = tid * base + (tid < rem ? tid : rem);
+        const LongType b1 = b0 + base + (tid < rem ? 1 : 0);
+        const LongType s = b0 * 32;
+        const LongType e = (b1 * 32 < c->len) ? (b1 * 32) : c->len;
+        if (s < e) c->fn(c->src, c->dst, s, e);
+    };
+    if (len <= 524288) {
+        const int spinWorkers = static_cast<int>(
+            std::max<LongType>(2, std::min<LongType>(std::min(8, physMax), len / 8192)));
+        AssignSpinCtx sctx{rangeFn, src, dst, len, spinWorkers};
+        if (sd::detail::tryRunCpuDecodeSpinTasks(spinWorkers, spinFn, &sctx)) {
+            return;
+        }
+        if (len <= 65536) {
+            rangeFn(src, dst, 0, len);
+            return;
+        }
+    }
+    const LongType numThreads =
+        std::max<LongType>(1, std::min<LongType>(physMax, len / 16384));
+    if (numThreads >= 2) {
+        const int nW = static_cast<int>(numThreads);
+        AssignSpinCtx wctx{rangeFn, src, dst, len, nW};
+        const bool ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                                 ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &wctx)
+                                 : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                    sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &wctx));
+        if (ranSpin) return;
+    }
+    auto func = PRAGMA_THREADS_FOR { rangeFn(src, dst, start, stop); };
+    samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
+}
+
+static void assignF32ToF16Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToF16RangeAvx2_(static_cast<const float*>(s), static_cast<uint16_t*>(d), a, b);
+}
+static void assignF16ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF16ToF32RangeAvx2_(static_cast<const uint16_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignF32ToBF16Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToBF16RangeAvx2_(static_cast<const float*>(s), static_cast<uint16_t*>(d), a, b);
+}
+static void assignBF16ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignBF16ToF32RangeAvx2_(static_cast<const uint16_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignF16ToBF16Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF16ToBF16RangeAvx2_(static_cast<const uint16_t*>(s), static_cast<uint16_t*>(d), a, b);
+}
+static void assignBF16ToF16Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignBF16ToF16RangeAvx2_(static_cast<const uint16_t*>(s), static_cast<uint16_t*>(d), a, b);
+}
+#endif
+
+static void assignDispatchWorkImpl_(LongType numItems, LongType len, LongType smallLen, LongType elemDivisor,
+                                    LongType fallbackSerialLen, bool useParallelTad,
+                                    void (*chunkFn)(void*, LongType, LongType), void* ctx) {
+    if (numItems <= 1 || len <= smallLen) {
+        if (numItems > 0) chunkFn(ctx, 0, numItems);
+        return;
+    }
+    const sd::LongType envMax = std::max<sd::LongType>(
+        1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const sd::LongType tierCap = (len <= 262144) ? std::min<sd::LongType>(8, envMax) : std::min<sd::LongType>(16, envMax);
+    const sd::LongType desired = std::max<sd::LongType>(2, len / elemDivisor);
+    const int nW = static_cast<int>(std::min<sd::LongType>(std::min<sd::LongType>(tierCap, desired), numItems));
+    bool ranSpin = false;
+    if (nW >= 2) {
+        struct WorkSpinCtx {
+            void (*fn)(void*, LongType, LongType);
+            void* ctx;
+            sd::LongType total;
+            int workers;
+        } wctx{chunkFn, ctx, numItems, nW};
+        auto spinFn = +[](int tid, void* raw) {
+            const auto* c = static_cast<const WorkSpinCtx*>(raw);
+            const sd::LongType i0 = (static_cast<sd::LongType>(tid) * c->total) / c->workers;
+            const sd::LongType i1 = (static_cast<sd::LongType>(tid + 1) * c->total) / c->workers;
+            if (i0 < i1) c->fn(c->ctx, i0, i1);
+        };
+        ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                      ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &wctx)
+                      : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                         sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &wctx));
+    }
+    if (!ranSpin) {
+        if (fallbackSerialLen > 0 && len <= fallbackSerialLen) {
+            chunkFn(ctx, 0, numItems);
+        } else {
+            auto parFn = PRAGMA_THREADS_FOR { chunkFn(ctx, start, stop); };
+            if (useParallelTad) {
+                samediff::Threads::parallel_tad(parFn, 0, numItems, 1, std::max<sd::LongType>(1, nW));
+            } else {
+                samediff::Threads::parallel_for(parFn, 0, numItems, 1, std::max<sd::LongType>(1, nW));
+            }
+        }
+    }
+}
+
 template <typename X, typename Z>
 static void assignImpl_(NDArray* source, NDArray* target) {
     auto xBuffer = source->bufferAsT<X>();
@@ -300,146 +457,38 @@ static void assignImpl_(NDArray* source, NDArray* target) {
     // size-1 normalized strides (e.g. [1, 7, 1024] with stride [1, 1024, 1]).
     if (shape::isDenseRowMajor(xShapeInfo) && shape::isDenseRowMajor(zShapeInfo)) {
         if constexpr (std::is_same<X, Z>::value) {
-            if (xBuffer != zBuffer && len > 0) {
-                const size_t totalBytes = static_cast<size_t>(len) * sizeof(X);
-                if (totalBytes > 262144) {
-                    const uint8_t* srcB = reinterpret_cast<const uint8_t*>(xBuffer);
-                    uint8_t* dstB = reinterpret_cast<uint8_t*>(zBuffer);
-                    const bool disjoint = (dstB + totalBytes <= srcB) || (srcB + totalBytes <= dstB);
-                    if (disjoint) {
-                        const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
-                        const int physMax = std::min(16, maxT);
-                        const bool useWide = totalBytes > 1048576;
-                        const int nW = static_cast<int>(std::min<size_t>(
-                            useWide ? static_cast<size_t>(std::min(physMax, sd::detail::cpuWideSpinPoolMaxThreads()))
-                                    : static_cast<size_t>(std::min(8, physMax)),
-                            std::max<size_t>(1, totalBytes / 65536)));
-                        if (nW >= 2) {
-                            struct CopyCtx {
-                                const uint8_t* src;
-                                uint8_t* dst;
-                                size_t totalBytes;
-                                int workers;
-                            } cctx{srcB, dstB, totalBytes, nW};
-                            auto copyFn = +[](int tid, void* raw) {
-                                const auto* c = static_cast<const CopyCtx*>(raw);
-                                const size_t s0 = ((static_cast<size_t>(tid) * c->totalBytes) / static_cast<size_t>(c->workers)) & ~static_cast<size_t>(63);
-                                const size_t s1 = (tid + 1 == c->workers)
-                                                      ? c->totalBytes
-                                                      : (((static_cast<size_t>(tid + 1) * c->totalBytes) / static_cast<size_t>(c->workers)) & ~static_cast<size_t>(63));
-                                if (s0 < s1) std::memcpy(c->dst + s0, c->src + s0, s1 - s0);
-                            };
-                            const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nW, copyFn, &cctx)
-                                                     : sd::detail::tryRunCpuDecodeSpinTasks(nW, copyFn, &cctx);
-                            if (ran) return;
-                        }
-                    }
-                }
-                std::memcpy(zBuffer, xBuffer, totalBytes);
-            }
+            if (len > 0) assignDenseMemcpy_(xBuffer, zBuffer, static_cast<size_t>(len) * sizeof(X));
             return;
         }
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-        auto dispatchAssignRange = [&](auto rangeFn) {
-            if (len <= 16384) {
-                rangeFn(0, len);
-                return;
-            }
-            const int maxT = std::max(1, sd::Environment::getInstance().maxMasterThreads());
-            const int physMax = std::min(16, maxT);
-            if (len <= 524288) {
-                const int spinWorkers = static_cast<int>(
-                    std::max<LongType>(2, std::min<LongType>(std::min(8, physMax), len / 8192)));
-                struct AssignSpinCtx {
-                    decltype(&rangeFn) fn;
-                    LongType len;
-                    int numWorkers;
-                };
-                AssignSpinCtx sctx{&rangeFn, len, spinWorkers};
-                auto spinFn = [](int tid, void* raw) {
-                    const auto* c = static_cast<const AssignSpinCtx*>(raw);
-                    const LongType blocks = (c->len + 31) / 32;
-                    const LongType base = blocks / c->numWorkers;
-                    const LongType rem = blocks % c->numWorkers;
-                    const LongType b0 = tid * base + (tid < rem ? tid : rem);
-                    const LongType b1 = b0 + base + (tid < rem ? 1 : 0);
-                    const LongType s = b0 * 32;
-                    const LongType e = (b1 * 32 < c->len) ? (b1 * 32) : c->len;
-                    if (s < e) (*c->fn)(s, e);
-                };
-                if (sd::detail::tryRunCpuDecodeSpinTasks(spinWorkers, spinFn, &sctx)) {
-                    return;
-                }
-                if (len <= 65536) {
-                    rangeFn(0, len);
-                    return;
-                }
-            }
-            const LongType numThreads =
-                std::max<LongType>(1, std::min<LongType>(physMax, len / 16384));
-            if (numThreads >= 2) {
-                const int nW = static_cast<int>(numThreads);
-                struct AssignWideCtx {
-                    decltype(&rangeFn) fn;
-                    LongType len;
-                    int numWorkers;
-                } wctx{&rangeFn, len, nW};
-                auto wideFn = +[](int tid, void* raw) {
-                    const auto* c = static_cast<const AssignWideCtx*>(raw);
-                    const LongType blocks = (c->len + 31) / 32;
-                    const LongType base = blocks / c->numWorkers;
-                    const LongType rem = blocks % c->numWorkers;
-                    const LongType b0 = tid * base + (tid < rem ? tid : rem);
-                    const LongType b1 = b0 + base + (tid < rem ? 1 : 0);
-                    const LongType s = b0 * 32;
-                    const LongType e = (b1 * 32 < c->len) ? (b1 * 32) : c->len;
-                    if (s < e) (*c->fn)(s, e);
-                };
-                const bool ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
-                                         ? sd::detail::tryRunCpuDecodeSpinTasks(nW, wideFn, &wctx)
-                                         : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
-                                            sd::detail::tryRunCpuWideSpinTasks(nW, wideFn, &wctx));
-                if (ranSpin) return;
-            }
-            auto func = PRAGMA_THREADS_FOR { rangeFn(start, stop); };
-            samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
-        };
         if constexpr (std::is_same<X, float>::value && std::is_same<Z, float16>::value) {
             if (len >= 8 && assignHasAvx2F16c_()) {
-                auto* dstBits = reinterpret_cast<uint16_t*>(zBuffer);
-                dispatchAssignRange([&](LongType s, LongType e) { assignF32ToF16RangeAvx2_(xBuffer, dstBits, s, e); });
+                dispatchAssignRangeImpl_(len, assignF32ToF16Thunk_, xBuffer, zBuffer);
                 return;
             }
         } else if constexpr (std::is_same<X, float16>::value && std::is_same<Z, float>::value) {
             if (len >= 8 && assignHasAvx2F16c_()) {
-                const auto* srcBits = reinterpret_cast<const uint16_t*>(xBuffer);
-                dispatchAssignRange([&](LongType s, LongType e) { assignF16ToF32RangeAvx2_(srcBits, zBuffer, s, e); });
+                dispatchAssignRangeImpl_(len, assignF16ToF32Thunk_, xBuffer, zBuffer);
                 return;
             }
         } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, bfloat16>::value) {
             if (len >= 8 && assignHasAvx2_()) {
-                auto* dstBits = reinterpret_cast<uint16_t*>(zBuffer);
-                dispatchAssignRange([&](LongType s, LongType e) { assignF32ToBF16RangeAvx2_(xBuffer, dstBits, s, e); });
+                dispatchAssignRangeImpl_(len, assignF32ToBF16Thunk_, xBuffer, zBuffer);
                 return;
             }
         } else if constexpr (std::is_same<X, bfloat16>::value && std::is_same<Z, float>::value) {
             if (len >= 8 && assignHasAvx2_()) {
-                const auto* srcBits = reinterpret_cast<const uint16_t*>(xBuffer);
-                dispatchAssignRange([&](LongType s, LongType e) { assignBF16ToF32RangeAvx2_(srcBits, zBuffer, s, e); });
+                dispatchAssignRangeImpl_(len, assignBF16ToF32Thunk_, xBuffer, zBuffer);
                 return;
             }
         } else if constexpr (std::is_same<X, float16>::value && std::is_same<Z, bfloat16>::value) {
             if (len >= 16 && assignHasAvx2F16c_()) {
-                const auto* srcBits = reinterpret_cast<const uint16_t*>(xBuffer);
-                auto* dstBits = reinterpret_cast<uint16_t*>(zBuffer);
-                dispatchAssignRange([&](LongType s, LongType e) { assignF16ToBF16RangeAvx2_(srcBits, dstBits, s, e); });
+                dispatchAssignRangeImpl_(len, assignF16ToBF16Thunk_, xBuffer, zBuffer);
                 return;
             }
         } else if constexpr (std::is_same<X, bfloat16>::value && std::is_same<Z, float16>::value) {
             if (len >= 16 && assignHasAvx2F16c_()) {
-                const auto* srcBits = reinterpret_cast<const uint16_t*>(xBuffer);
-                auto* dstBits = reinterpret_cast<uint16_t*>(zBuffer);
-                dispatchAssignRange([&](LongType s, LongType e) { assignBF16ToF16RangeAvx2_(srcBits, dstBits, s, e); });
+                dispatchAssignRangeImpl_(len, assignBF16ToF16Thunk_, xBuffer, zBuffer);
                 return;
             }
         }
@@ -468,100 +517,58 @@ static void assignImpl_(NDArray* source, NDArray* target) {
             const sd::LongType innerLen = xShape[xRank - 1];
             const sd::LongType numRows = len / innerLen;
             const int outerRank = xRank - 1;
-            auto rowFunc = PRAGMA_THREADS_FOR {
+            struct RowCtx {
+                const X* xBuffer;
+                Z* zBuffer;
+                const sd::LongType* xShape;
+                const sd::LongType* xStride;
+                const sd::LongType* zStride;
+                sd::LongType innerLen;
+                int outerRank;
+            } rctx{xBuffer, zBuffer, xShape, xStride, zStride, innerLen, outerRank};
+            auto rowChunkFn = +[](void* raw, sd::LongType start, sd::LongType stop) {
+                const auto* c = static_cast<const RowCtx*>(raw);
                 sd::LongType coords[SD_MAX_RANK];
                 for (auto row = start; row < stop; ++row) {
-                    INDEX2COORDS(row, outerRank, xShape, coords);
+                    INDEX2COORDS(row, c->outerRank, c->xShape, coords);
                     sd::LongType xOff = 0, zOff = 0;
-                    for (int d = 0; d < outerRank; ++d) {
-                        xOff += coords[d] * xStride[d];
-                        zOff += coords[d] * zStride[d];
+                    for (int d = 0; d < c->outerRank; ++d) {
+                        xOff += coords[d] * c->xStride[d];
+                        zOff += coords[d] * c->zStride[d];
                     }
-                    assignContiguousChunk_<X, Z>(xBuffer + xOff, zBuffer + zOff, innerLen);
+                    assignContiguousChunk_<X, Z>(c->xBuffer + xOff, c->zBuffer + zOff, c->innerLen);
                 }
             };
-            if (numRows <= 1 || len <= 8192) {
-                rowFunc(0, 0, numRows, 1);
-            } else {
-                const sd::LongType envMax = std::max<sd::LongType>(
-                    1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
-                const sd::LongType tierCap = (len <= 262144) ? std::min<sd::LongType>(8, envMax) : std::min<sd::LongType>(16, envMax);
-                const sd::LongType desired = std::max<sd::LongType>(2, len / 8192);
-                const int nW = static_cast<int>(std::min<sd::LongType>(std::min<sd::LongType>(tierCap, desired), numRows));
-                bool ranSpin = false;
-                if (nW >= 2) {
-                    struct RowAssignSpinCtx {
-                        decltype(&rowFunc) fn;
-                        sd::LongType numRows;
-                        int workers;
-                    } rctx{&rowFunc, numRows, nW};
-                    auto rowSpinFn = +[](int tid, void* raw) {
-                        const auto* c = static_cast<const RowAssignSpinCtx*>(raw);
-                        const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->numRows) / c->workers;
-                        const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->numRows) / c->workers;
-                        if (r0 < r1) (*c->fn)(static_cast<uint64_t>(tid), r0, r1, 1);
-                    };
-                    ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
-                                  ? sd::detail::tryRunCpuDecodeSpinTasks(nW, rowSpinFn, &rctx)
-                                  : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
-                                     sd::detail::tryRunCpuWideSpinTasks(nW, rowSpinFn, &rctx));
-                }
-                if (!ranSpin) {
-                    if (len <= 32768) {
-                        rowFunc(0, 0, numRows, 1);
-                    } else {
-                        samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, std::max<sd::LongType>(1, nW));
-                    }
-                }
-            }
+            assignDispatchWorkImpl_(numRows, len, 8192, 8192, 32768, true, rowChunkFn, &rctx);
             return;
         }
     }
 
-    auto func = PRAGMA_THREADS_FOR {
+    struct GenCtx {
+        const X* xBuffer;
+        Z* zBuffer;
+        const sd::LongType* xShape;
+        const sd::LongType* zShape;
+        const sd::LongType* xStride;
+        const sd::LongType* zStride;
+        int xRank;
+        int zRank;
+    } gctx{xBuffer, zBuffer, xShape, zShape, xStride, zStride, xRank, zRank};
+    auto genChunkFn = +[](void* raw, sd::LongType start, sd::LongType stop) {
+        const auto* c = static_cast<const GenCtx*>(raw);
         for (auto i = start; i < stop; i++) {
             sd::LongType xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
             sd::LongType xOffset, zOffset;
 
-            INDEX2COORDS(i, zRank, zShape, zCoords);
-            INDEX2COORDS(i, xRank, xShape, xCoords);
-            COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-            COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+            INDEX2COORDS(i, c->zRank, c->zShape, zCoords);
+            INDEX2COORDS(i, c->xRank, c->xShape, xCoords);
+            COORDS2INDEX(c->xRank, c->xStride, xCoords, xOffset);
+            COORDS2INDEX(c->zRank, c->zStride, zCoords, zOffset);
 
-            zBuffer[zOffset] = sd::sd_cast<X, Z>(xBuffer[xOffset]);
+            c->zBuffer[zOffset] = sd::sd_cast<X, Z>(c->xBuffer[xOffset]);
         }
     };
-
-    if (len <= 4096) {
-        func(0, 0, len, 1);
-    } else {
-        const sd::LongType envMax = std::max<sd::LongType>(
-            1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
-        const sd::LongType tierCap = (len <= 262144) ? std::min<sd::LongType>(8, envMax) : std::min<sd::LongType>(16, envMax);
-        const sd::LongType desired = std::max<sd::LongType>(2, len / 4096);
-        const int nW = static_cast<int>(std::min<sd::LongType>(tierCap, desired));
-        bool ranSpin = false;
-        if (nW >= 2) {
-            struct GenAssignSpinCtx {
-                decltype(&func) fn;
-                sd::LongType len;
-                int workers;
-            } gctx{&func, len, nW};
-            auto genSpinFn = +[](int tid, void* raw) {
-                const auto* c = static_cast<const GenAssignSpinCtx*>(raw);
-                const sd::LongType i0 = (static_cast<sd::LongType>(tid) * c->len) / c->workers;
-                const sd::LongType i1 = (static_cast<sd::LongType>(tid + 1) * c->len) / c->workers;
-                if (i0 < i1) (*c->fn)(static_cast<uint64_t>(tid), i0, i1, 1);
-            };
-            ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
-                          ? sd::detail::tryRunCpuDecodeSpinTasks(nW, genSpinFn, &gctx)
-                          : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
-                             sd::detail::tryRunCpuWideSpinTasks(nW, genSpinFn, &gctx));
-        }
-        if (!ranSpin) {
-            samediff::Threads::parallel_for(func, 0, len, 1, std::max<sd::LongType>(1, nW));
-        }
-    }
+    assignDispatchWorkImpl_(len, len, 4096, 4096, 0, false, genChunkFn, &gctx);
 }
 
 template <typename X>

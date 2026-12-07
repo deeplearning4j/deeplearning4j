@@ -52,18 +52,18 @@ namespace segment_cpu {
 using namespace segment_sem;
 namespace shost = segment_sem::host;
 
-template <typename Fn>
-static void segRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+static void segRunSpinOrParallelImpl_(LongType workItems, LongType totalOps,
+                                      void (*fn)(void*, LongType, LongType), void* ctx) {
   if (workItems <= 0) return;
   if (workItems <= 1 || totalOps <= 8192) {
-    fn(0, workItems);
+    fn(ctx, 0, workItems);
     return;
   }
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
   const int physMax = std::min(16, envMax);
-  using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
-    FnT* fn;
+    void (*fn)(void*, LongType, LongType);
+    void* ctx;
     LongType total;
     int workers;
   };
@@ -73,27 +73,34 @@ static void segRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn
     const LongType rem = c->total % c->workers;
     const LongType st = taskId * base + (taskId < rem ? taskId : rem);
     const LongType en = st + base + (taskId < rem ? 1 : 0);
-    if (st < en) (*c->fn)(st, en);
+    if (st < en) c->fn(c->ctx, st, en);
   };
   if (totalOps <= 131072) {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
     const int workers = static_cast<int>(std::min<LongType>(
         {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, workItems, workers};
-      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
     }
   } else {
     const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
     const int workers = static_cast<int>(std::min<LongType>(
         {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
     if (workers > 1) {
-      SpinCtx ctx{&fn, workItems, workers};
-      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
     }
   }
-  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  auto work = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
   samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+
+template <typename Fn>
+static inline void segRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  auto thunk = [](void* raw, LongType s, LongType e) { (*static_cast<FnT*>(raw))(s, e); };
+  segRunSpinOrParallelImpl_(workItems, totalOps, thunk, &fn);
 }
 
 // The segment ids of any integer type, rank and strides as one dense sequence of signed 64 bit values.

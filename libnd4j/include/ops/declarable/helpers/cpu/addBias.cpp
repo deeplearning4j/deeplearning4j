@@ -655,6 +655,142 @@ static void channel_generic_F( sd::LongType* bases,  sd::LongType* x_strides,  s
   }
 }
 
+template <typename X>
+static void addBiasNhwcContigC_(X* x, const X* bias_new, X* z, bool inplaceOp, sd::LongType totalN,
+                                sd::LongType incL) {
+  const sd::LongType numChunks = (totalN + incL - 1) / incL;
+  const int maxMaster = std::max(1, static_cast<int>(sd::env_maxMasterThreads()));
+  if (totalN <= 8192 || numChunks <= 1 || maxMaster <= 1) {
+    channel_atTheEnd_continous_C(x, bias_new, z, inplaceOp, 0, totalN, incL);
+    return;
+  }
+  const bool useWide = (totalN >= 32768);
+  const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : sd::detail::cpuDecodeSpinPoolMaxThreads();
+  const int maxT = std::min<int>(maxMaster, std::min<int>(useWide ? 16 : 4, std::max(1, poolMax)));
+  const int nTasks = static_cast<int>(std::min<sd::LongType>(numChunks, std::min<sd::LongType>(maxT, (totalN + 4095) / 4096)));
+  if (nTasks > 1) {
+    struct NhwcCtx {
+      X* x;
+      const X* b;
+      X* z;
+      bool inplaceOp;
+      sd::LongType totalN;
+      sd::LongType incL;
+      sd::LongType numChunks;
+      int nTasks;
+    } ctx{x, bias_new, z, inplaceOp, totalN, incL, numChunks, nTasks};
+    auto worker = [](int tid, void* raw) {
+      const auto& c = *static_cast<const NhwcCtx*>(raw);
+      const sd::LongType cStart = (static_cast<sd::LongType>(tid) * c.numChunks) / c.nTasks;
+      const sd::LongType cEnd = (static_cast<sd::LongType>(tid + 1) * c.numChunks) / c.nTasks;
+      if (cStart >= cEnd) return;
+      const sd::LongType s = cStart * c.incL;
+      const sd::LongType e = std::min<sd::LongType>(cEnd * c.incL, c.totalN);
+      channel_atTheEnd_continous_C(c.x, c.b, c.z, c.inplaceOp, s, e, c.incL);
+    };
+    const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, worker, &ctx)
+                             : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, worker, &ctx);
+    if (ran) return;
+  }
+  channel_atTheEnd_continous_C(x, bias_new, z, inplaceOp, 0, totalN, incL);
+}
+
+template <typename X>
+static void addBiasNchwContigC_(const X* x, const X* biasX, X* z, bool inplaceOp, sd::LongType nNC, sd::LongType nHW,
+                                sd::LongType C, sd::LongType total_num) {
+  const int maxMaster = std::max(1, static_cast<int>(sd::env_maxMasterThreads()));
+  auto runSingle = [&]() {
+    for (sd::LongType nc = 0; nc < nNC; ++nc) {
+      const X yy = biasX[nc % C];
+      const sd::LongType off = nc * nHW;
+      if (inplaceOp) {
+        _add_broadcast_inplace<X>(const_cast<X*>(x) + off, yy, static_cast<size_t>(nHW));
+      } else {
+        _add_broadcast<X>(x + off, yy, z + off, static_cast<size_t>(nHW));
+      }
+    }
+  };
+  if (total_num <= 8192 || maxMaster <= 1) {
+    runSingle();
+    return;
+  }
+  const bool useWide = (total_num >= 32768);
+  const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : sd::detail::cpuDecodeSpinPoolMaxThreads();
+  const int maxT = std::min<int>(maxMaster, std::min<int>(useWide ? 16 : 4, std::max(1, poolMax)));
+  if (nNC >= 2 && (nNC >= maxT || nHW < 16384)) {
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(nNC, std::min<sd::LongType>(maxT, (total_num + 4095) / 4096)));
+    if (nTasks > 1) {
+      struct NchwPlaneCtx {
+        const X* x;
+        const X* biasX;
+        X* z;
+        bool inplaceOp;
+        sd::LongType nNC;
+        sd::LongType nHW;
+        sd::LongType C;
+        int nTasks;
+      } ctx{x, biasX, z, inplaceOp, nNC, nHW, C, nTasks};
+      auto worker = [](int tid, void* raw) {
+        const auto& c = *static_cast<const NchwPlaneCtx*>(raw);
+        const sd::LongType pStart = (static_cast<sd::LongType>(tid) * c.nNC) / c.nTasks;
+        const sd::LongType pEnd = (static_cast<sd::LongType>(tid + 1) * c.nNC) / c.nTasks;
+        for (sd::LongType nc = pStart; nc < pEnd; ++nc) {
+          const X yy = c.biasX[nc % c.C];
+          const sd::LongType off = nc * c.nHW;
+          if (c.inplaceOp) {
+            _add_broadcast_inplace<X>(const_cast<X*>(c.x) + off, yy, static_cast<size_t>(c.nHW));
+          } else {
+            _add_broadcast<X>(c.x + off, yy, c.z + off, static_cast<size_t>(c.nHW));
+          }
+        }
+      };
+      const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, worker, &ctx)
+                               : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, worker, &ctx);
+      if (ran) return;
+    }
+  } else {
+    constexpr sd::LongType kTile = 4096;
+    const sd::LongType tilesPerPlane = (nHW + kTile - 1) / kTile;
+    const sd::LongType totalTiles = nNC * tilesPerPlane;
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(totalTiles, maxT));
+    if (nTasks > 1) {
+      struct NchwTileCtx {
+        const X* x;
+        const X* biasX;
+        X* z;
+        bool inplaceOp;
+        sd::LongType nHW;
+        sd::LongType C;
+        sd::LongType tilesPerPlane;
+        sd::LongType totalTiles;
+        int nTasks;
+      } ctx{x, biasX, z, inplaceOp, nHW, C, tilesPerPlane, totalTiles, nTasks};
+      auto worker = [](int tid, void* raw) {
+        const auto& c = *static_cast<const NchwTileCtx*>(raw);
+        const sd::LongType tStart = (static_cast<sd::LongType>(tid) * c.totalTiles) / c.nTasks;
+        const sd::LongType tEnd = (static_cast<sd::LongType>(tid + 1) * c.totalTiles) / c.nTasks;
+        for (sd::LongType t = tStart; t < tEnd; ++t) {
+          constexpr sd::LongType kTileInner = 4096;
+          const sd::LongType nc = t / c.tilesPerPlane;
+          const sd::LongType hwStart = (t % c.tilesPerPlane) * kTileInner;
+          const sd::LongType hwLen = std::min<sd::LongType>(kTileInner, c.nHW - hwStart);
+          const X yy = c.biasX[nc % c.C];
+          const sd::LongType off = nc * c.nHW + hwStart;
+          if (c.inplaceOp) {
+            _add_broadcast_inplace<X>(const_cast<X*>(c.x) + off, yy, static_cast<size_t>(hwLen));
+          } else {
+            _add_broadcast<X>(c.x + off, yy, c.z + off, static_cast<size_t>(hwLen));
+          }
+        }
+      };
+      const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, worker, &ctx)
+                               : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, worker, &ctx);
+      if (ran) return;
+    }
+  }
+  runSingle();
+}
+
 template <typename X, typename Y>
 static void addBias_(NDArray& input, NDArray& bias, NDArray& output, const bool isNCHW) {
   // Early return for empty tensors
@@ -882,44 +1018,8 @@ static void addBias_(NDArray& input, NDArray& bias, NDArray& output, const bool 
     validateParallelParams(0, total_num, inc, total_num);
 
     if (order == 'c' && isContinuous) {
-      const bool inplaceOp = (x == z);
-      const sd::LongType totalN = static_cast<sd::LongType>(total_num);
-      const sd::LongType incL = static_cast<sd::LongType>(inc);
-      const sd::LongType numChunks = (totalN + incL - 1) / incL;
-      const int maxMaster = std::max(1, static_cast<int>(sd::env_maxMasterThreads()));
-      if (totalN <= 8192 || numChunks <= 1 || maxMaster <= 1) {
-        channel_atTheEnd_continous_C(const_cast<X*>(x), bias_new, z, inplaceOp, 0, totalN, incL);
-        return;
-      }
-      const bool useWide = (totalN >= 32768);
-      const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : sd::detail::cpuDecodeSpinPoolMaxThreads();
-      const int maxT = std::min<int>(maxMaster, std::min<int>(useWide ? 16 : 4, std::max(1, poolMax)));
-      const int nTasks = static_cast<int>(std::min<sd::LongType>(numChunks, std::min<sd::LongType>(maxT, (totalN + 4095) / 4096)));
-      if (nTasks > 1) {
-        struct NhwcCtx {
-          X* x;
-          const X* b;
-          X* z;
-          bool inplaceOp;
-          sd::LongType totalN;
-          sd::LongType incL;
-          sd::LongType numChunks;
-          int nTasks;
-        } ctx{const_cast<X*>(x), bias_new, z, inplaceOp, totalN, incL, numChunks, nTasks};
-        auto worker = [](int tid, void* raw) {
-          const auto& c = *static_cast<const NhwcCtx*>(raw);
-          const sd::LongType cStart = (static_cast<sd::LongType>(tid) * c.numChunks) / c.nTasks;
-          const sd::LongType cEnd = (static_cast<sd::LongType>(tid + 1) * c.numChunks) / c.nTasks;
-          if (cStart >= cEnd) return;
-          const sd::LongType s = cStart * c.incL;
-          const sd::LongType e = std::min<sd::LongType>(cEnd * c.incL, c.totalN);
-          channel_atTheEnd_continous_C(c.x, c.b, c.z, c.inplaceOp, s, e, c.incL);
-        };
-        const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, worker, &ctx)
-                                 : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, worker, &ctx);
-        if (ran) return;
-      }
-      channel_atTheEnd_continous_C(const_cast<X*>(x), bias_new, z, inplaceOp, 0, totalN, incL);
+      addBiasNhwcContigC_<X>(const_cast<X*>(x), bias_new, z, x == z, static_cast<sd::LongType>(total_num),
+                             static_cast<sd::LongType>(inc));
       return;
     }
 
@@ -1036,118 +1136,26 @@ static void addBias_(NDArray& input, NDArray& bias, NDArray& output, const bool 
     }
     
     if (order == 'c' && isContinuous) {
-      const sd::LongType nNC = static_cast<sd::LongType>(numNC);
-      const sd::LongType nHW = static_cast<sd::LongType>(numHW);
       const sd::LongType C = bases[1];
-      const bool inplaceOp = (x == z);
-      const int maxMaster = std::max(1, static_cast<int>(sd::env_maxMasterThreads()));
-      auto runSingle = [&]() {
-        for (sd::LongType nc = 0; nc < nNC; ++nc) {
-          const X yy = static_cast<X>(b[(nc % C) * yStrideC]);
-          const sd::LongType off = nc * nHW;
-          if (inplaceOp) {
-            _add_broadcast_inplace<X>(const_cast<X*>(x) + off, yy, static_cast<size_t>(nHW));
-          } else {
-            _add_broadcast<X>(x + off, yy, z + off, static_cast<size_t>(nHW));
-          }
-        }
-      };
-      if (total_num <= 8192 || maxMaster <= 1) {
-        runSingle();
-        return;
-      }
-      const bool useWide = (total_num >= 32768);
-      const int poolMax = useWide ? sd::detail::cpuWideSpinPoolMaxThreads() : sd::detail::cpuDecodeSpinPoolMaxThreads();
-      const int maxT = std::min<int>(maxMaster, std::min<int>(useWide ? 16 : 4, std::max(1, poolMax)));
-      if (nNC >= 2 && (nNC >= maxT || nHW < 16384)) {
-        const int nTasks = static_cast<int>(std::min<sd::LongType>(nNC, std::min<sd::LongType>(maxT, (total_num + 4095) / 4096)));
-        if (nTasks > 1) {
-          struct NchwPlaneCtx {
-            const X* x;
-            const Y* b;
-            X* z;
-            bool inplaceOp;
-            sd::LongType nNC;
-            sd::LongType nHW;
-            sd::LongType C;
-            sd::LongType yStrideC;
-            int nTasks;
-          } ctx{x, b, z, inplaceOp, nNC, nHW, C, yStrideC, nTasks};
-          auto worker = [](int tid, void* raw) {
-            const auto& c = *static_cast<const NchwPlaneCtx*>(raw);
-            const sd::LongType pStart = (static_cast<sd::LongType>(tid) * c.nNC) / c.nTasks;
-            const sd::LongType pEnd = (static_cast<sd::LongType>(tid + 1) * c.nNC) / c.nTasks;
-            for (sd::LongType nc = pStart; nc < pEnd; ++nc) {
-              const X yy = static_cast<X>(c.b[(nc % c.C) * c.yStrideC]);
-              const sd::LongType off = nc * c.nHW;
-              if (c.inplaceOp) {
-                _add_broadcast_inplace<X>(const_cast<X*>(c.x) + off, yy, static_cast<size_t>(c.nHW));
-              } else {
-                _add_broadcast<X>(c.x + off, yy, c.z + off, static_cast<size_t>(c.nHW));
-              }
-            }
-          };
-          const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, worker, &ctx)
-                                   : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, worker, &ctx);
-          if (ran) return;
-        }
-      } else {
-        constexpr sd::LongType kTile = 4096;
-        const sd::LongType tilesPerPlane = (nHW + kTile - 1) / kTile;
-        const sd::LongType totalTiles = nNC * tilesPerPlane;
-        const int nTasks = static_cast<int>(std::min<sd::LongType>(totalTiles, maxT));
-        if (nTasks > 1) {
-          struct NchwTileCtx {
-            const X* x;
-            const Y* b;
-            X* z;
-            bool inplaceOp;
-            sd::LongType nHW;
-            sd::LongType C;
-            sd::LongType yStrideC;
-            sd::LongType tilesPerPlane;
-            sd::LongType totalTiles;
-            int nTasks;
-          } ctx{x, b, z, inplaceOp, nHW, C, yStrideC, tilesPerPlane, totalTiles, nTasks};
-          auto worker = [](int tid, void* raw) {
-            const auto& c = *static_cast<const NchwTileCtx*>(raw);
-            const sd::LongType tStart = (static_cast<sd::LongType>(tid) * c.totalTiles) / c.nTasks;
-            const sd::LongType tEnd = (static_cast<sd::LongType>(tid + 1) * c.totalTiles) / c.nTasks;
-            for (sd::LongType t = tStart; t < tEnd; ++t) {
-              constexpr sd::LongType kTileInner = 4096;
-              const sd::LongType nc = t / c.tilesPerPlane;
-              const sd::LongType hwStart = (t % c.tilesPerPlane) * kTileInner;
-              const sd::LongType hwLen = std::min<sd::LongType>(kTileInner, c.nHW - hwStart);
-              const X yy = static_cast<X>(c.b[(nc % c.C) * c.yStrideC]);
-              const sd::LongType off = nc * c.nHW + hwStart;
-              if (c.inplaceOp) {
-                _add_broadcast_inplace<X>(const_cast<X*>(c.x) + off, yy, static_cast<size_t>(hwLen));
-              } else {
-                _add_broadcast<X>(c.x + off, yy, c.z + off, static_cast<size_t>(hwLen));
-              }
-            }
-          };
-          const bool ran = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, worker, &ctx)
-                                   : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, worker, &ctx);
-          if (ran) return;
+      constexpr sd::LongType kBiasStack = 256;
+      X bStack[kBiasStack];
+      std::unique_ptr<X[]> bHeap;
+      const X* biasX = nullptr;
+      if constexpr (std::is_same<X, Y>::value) {
+        if (C == 1 || yStrideC == 1) {
+          biasX = reinterpret_cast<const X*>(b);
         }
       }
-      runSingle();
+      if (biasX == nullptr) {
+        X* dstB = (C <= kBiasStack) ? bStack : (bHeap.reset(new X[C]), bHeap.get());
+        for (sd::LongType c = 0; c < C; ++c) dstB[c] = static_cast<X>(b[c * yStrideC]);
+        biasX = dstB;
+      }
+      addBiasNchwContigC_<X>(x, biasX, z, x == z, static_cast<sd::LongType>(numNC), static_cast<sd::LongType>(numHW),
+                             C, total_num);
       return;
     }
 
-    if (order == 'c' && isContinuous) {
-      // sometimes last dimension is too big and multithreading could suffer using unfair partitioning
-      // so we will do it only when inc is smaller our value or multithreading turned off
-      sd::LongType req_numThreads = sd::env_maxMasterThreads();
-      if (req_numThreads < 2 || numNC >= static_cast<size_t>(req_numThreads)  || inc <= 2 * 8196 || rank == 3) {
-        inc = numHW;
-      } else {
-        // treat it as stride1c case
-        isContinuous = false;
-      }
-    }
-    
     // Final validation before parallel execution
     validateParallelParams(0, total_num, inc, total_num);
     
@@ -1195,6 +1203,20 @@ static void addBias_(NDArray& input, NDArray& bias, NDArray& output, const bool 
     samediff::Threads::parallel_aligned_increment(func, 0, total_num, inc);
   }
 }
+template <typename X, typename Y>
+static void castBiasVector_(const void* srcRaw, void* dstRaw, sd::LongType len, sd::LongType stride) {
+  const auto* src = static_cast<const Y*>(srcRaw);
+  auto* dst = static_cast<X*>(dstRaw);
+  for (sd::LongType i = 0; i < len; ++i) {
+    dst[i] = static_cast<X>(src[i * stride]);
+  }
+}
+
+template <typename X>
+static void addBiasSameType_(NDArray& input, NDArray& bias, NDArray& output, const bool isNCHW) {
+  addBias_<X, X>(input, bias, output, isNCHW);
+}
+
 //////////////////////////////////////////////////////////////////////////
 void addBias(sd::graph::Context& block, NDArray& input, NDArray& bias, NDArray& output, const bool isNCHW) {
   // Early return for empty tensors - this is valid for dynamic batching
@@ -1216,13 +1238,38 @@ void addBias(sd::graph::Context& block, NDArray& input, NDArray& bias, NDArray& 
   if (bias.lengthOf() == 1 && input.rankOf() > 0 && input.sizeAt(isNCHW ? 1 : input.rankOf() - 1) != 1)
     THROW_EXCEPTION("addBias: a one-element bias is one channel's bias, but the input has more than one channel");
 
-  auto inputDType = input.dataType();
-  auto biasDType = bias.dataType();
-  
+  const auto inputDType = input.dataType();
+  const auto biasDType = bias.dataType();
+
   // Every numeric type: an integer product (conv2d, pointwise_conv2d, deconv2d of integer operands) takes its bias
   // in its own type. The bias is rounded to the input's type before the add, as for the floating pairs.
-  BUILD_DOUBLE_SELECTOR(input.dataType(), bias.dataType(), addBias_, (input, bias, output, isNCHW), SD_NUMERIC_TYPES,
-                        SD_NUMERIC_TYPES);
+  // Cast the small 1D bias vector once instead of instantiating all 18x18=324 full addBias_ kernels.
+  if (inputDType == biasDType) {
+    BUILD_SINGLE_SELECTOR(inputDType, addBiasSameType_, (input, bias, output, isNCHW), SD_NUMERIC_TYPES);
+    return;
+  }
+
+  if (!bias.buffer()) {
+    THROW_EXCEPTION("addBias: Bias buffer is null");
+  }
+  sd::LongType posOfNonUnityDim = 0;
+  bias.isCommonVector(posOfNonUnityDim);
+  if (posOfNonUnityDim < 0 || posOfNonUnityDim >= bias.rankOf()) {
+    posOfNonUnityDim = 0;
+  }
+  const sd::LongType yStrideC = bias.rankOf() == 0 ? 1 : bias.strideAt(posOfNonUnityDim);
+  if (yStrideC == 0 && bias.lengthOf() > 1) {
+    std::stringstream ss;
+    ss << "addBias: Bias stride is zero at dimension " << posOfNonUnityDim << " for non-scalar bias";
+    THROW_EXCEPTION(ss.str().c_str());
+  }
+
+  const sd::LongType biasLen = bias.lengthOf();
+  std::vector<sd::LongType> biasShape = {biasLen};
+  NDArray typedBias('c', biasShape, inputDType, input.getContext());
+  BUILD_DOUBLE_SELECTOR(inputDType, biasDType, castBiasVector_,
+                        (bias.buffer(), typedBias.buffer(), biasLen, yStrideC), SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
+  BUILD_SINGLE_SELECTOR(inputDType, addBiasSameType_, (input, typedBias, output, isNCHW), SD_NUMERIC_TYPES);
 }
 
 }  // namespace helpers
