@@ -171,6 +171,38 @@ class SharedCompilerRuntimeTest {
                 .anyMatch(value -> value.contains(":libcuda.so")));
     }
 
+    @Test
+    void prependsWindowsBuildCompilerDirectoryToPreloadPathWithoutDroppingLinkPaths() throws Exception {
+        Path toolchainBin = Files.createDirectories(cacheDirectory.resolve("mingw64/bin"));
+        Path compiler = toolchainBin.resolve("g++.exe");
+        Files.writeString(compiler, "stub", StandardCharsets.UTF_8);
+
+        Path buildDir = Files.createDirectories(cacheDirectory.resolve("blasbuild/cpu"));
+        Files.write(buildDir.resolve(SharedCompilerRuntime.MANIFEST_NAME), List.of(
+                "# nd4j-shared-runtime-manifest-v1",
+                "# runtime-count=0"), StandardCharsets.UTF_8);
+        Files.writeString(
+                buildDir.resolve("javacpp-build-toolchain.properties"),
+                "platform.compiler=" + compiler.toAbsolutePath() + "\n",
+                StandardCharsets.UTF_8);
+
+        Properties base = new Properties();
+        base.setProperty("platform", "windows-x86_64");
+        ClassProperties properties = new ClassProperties(base);
+        properties.addAll("platform.linkpath", buildDir.toString(), "/some/openblas/lib");
+        properties.addAll("platform.preloadpath", "/existing/preload");
+
+        SharedCompilerRuntime.configureWindowsBuildToolchainUnchecked(properties);
+
+        assertEquals(compiler.toAbsolutePath().toString(),
+                properties.getProperty("platform.compiler"));
+        assertEquals(toolchainBin.toAbsolutePath().toString(),
+                properties.get("platform.preloadpath").get(0));
+        assertTrue(properties.get("platform.preloadpath").contains("/existing/preload"));
+        assertEquals(List.of(buildDir.toString(), "/some/openblas/lib"),
+                properties.get("platform.linkpath"));
+    }
+
     private static void restoreProperty(String name, String value) {
         if (value == null) {
             System.clearProperty(name);

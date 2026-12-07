@@ -306,6 +306,40 @@ public final class SharedCompilerRuntime {
                             + compiler);
         }
         properties.setProperty("platform.compiler", compilerPath.toString());
+        if (properties.getProperty("platform", "").startsWith("windows")
+                && compilerPath.getParent() != null) {
+            // Ensure JavaCPP copyLibs resolves MinGW runtime DLLs (libstdc++-6,
+            // libgcc_s_seh-1, libwinpthread-1, libgomp-1) from the exact compiler
+            // directory that built libnd4j instead of an unrelated toolchain earlier
+            // on PATH (such as Git for Windows's ucrt64\bin).
+            List<String> preloadPaths = properties.get("platform.preloadpath");
+            String compilerDir = compilerPath.getParent().toString();
+            preloadPaths.remove(compilerDir);
+            preloadPaths.add(0, compilerDir);
+        }
+    }
+
+    /**
+     * Applies the build-time compiler and compiler-directory {@code platform.preloadpath}
+     * on Windows when a CMake runtime manifest is present in {@code platform.linkpath},
+     * without replacing inherited link paths (e.g. OpenBLAS in {@code Nd4jCpuPresets}).
+     */
+    public static void configureWindowsBuildToolchain(ClassProperties properties) {
+        if (Loader.isLoadLibraries()) {
+            return;
+        }
+        configureWindowsBuildToolchainUnchecked(properties);
+    }
+
+    static void configureWindowsBuildToolchainUnchecked(ClassProperties properties) {
+        String platform = properties.getProperty("platform", "");
+        if (!platform.startsWith("windows")) {
+            return;
+        }
+        Path manifestPath = findBuildManifest(properties);
+        if (manifestPath != null) {
+            configureBuildToolchain(properties, manifestPath.getParent());
+        }
     }
 
     private static void configureBuildLinking(
