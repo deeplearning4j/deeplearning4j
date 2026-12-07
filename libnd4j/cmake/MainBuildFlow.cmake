@@ -1112,6 +1112,10 @@ function(configure_vulkan_linking main_target_name)
     endif()
 
     # SDZ archives are common backend metadata.
+    # On MinGW/MSYS2, link static libz.a so Windows DLLs do not depend on an unbundled libz-1.dll.
+    if(WIN32 AND MINGW)
+        set(ZLIB_USE_STATIC_LIBS ON)
+    endif()
     find_package(ZLIB QUIET)
     if(ZLIB_FOUND)
         if(TARGET ${_vulkan_object_target})
@@ -1464,6 +1468,10 @@ function(configure_cpu_linking main_target_name)
     endif()
 
     # SDZ SameDiff archives are ZIP/DEFLATE by default, so link zlib when available.
+    # On MinGW/MSYS2, link static libz.a so Windows DLLs do not depend on an unbundled libz-1.dll.
+    if(WIN32 AND MINGW)
+        set(ZLIB_USE_STATIC_LIBS ON)
+    endif()
     find_package(ZLIB QUIET)
     if(ZLIB_FOUND)
         set(_sdx_object_target "${main_target_name}_object")

@@ -192,7 +192,12 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
 
     @Override
     public void init(ClassProperties properties) {
-        properties.get("platform.preload").remove("libnd4jvulkan");
+        // On Windows MinGW, JavaCPP bundles libnd4jvulkan.dll into the JAR through platform.preload
+        // (matching Nd4jCpuPresets); keep it on Windows and only drop the duplicate entry elsewhere.
+        String platform = properties.getProperty("platform");
+        if (platform == null || !platform.startsWith("windows")) {
+            properties.get("platform.preload").remove("libnd4jvulkan");
+        }
         SharedCompilerRuntime.configure(
                 properties,
                 Nd4jVulkanPresets.class,

@@ -699,6 +699,9 @@ function(configure_cuda_linking main_target_name)
     link_cuda_cross_openmp_runtime(${main_target_name})
 
     # SDZ SameDiff archives are ZIP/DEFLATE by default, so link zlib when available.
+    if(WIN32 AND MINGW)
+        set(ZLIB_USE_STATIC_LIBS ON)
+    endif()
     find_package(ZLIB QUIET)
     if(ZLIB_FOUND)
         set(_sdx_object_target "${main_target_name}_object")
