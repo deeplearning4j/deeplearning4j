@@ -1373,10 +1373,11 @@ function(build_cuda_compiler_flags CUDA_ARCH_FLAGS)
         # instance on every platform. Static CUDART is especially problematic on
         # Windows because its archive can exceed MSVC's object-count limit.
         set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --cudart=shared --expt-extended-lambda -Xfatbin -compress-all")
-    elseif(WIN32 AND CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    elseif((WIN32 OR SCCACHE_PROGRAM OR SD_COMPUTE_PROFILE STREQUAL "release") AND CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
         # CUDA 12.8/12.9 default -Xfatbin -compress-all to LZ4, which pushes
-        # 5-arch Windows DLLs (sm_80/86/90/100/120 + compute_120) past the
-        # 2 GiB PE/COFF image limit (LINK fatal error LNK1248, ~3.05 GiB).
+        # 5-arch release libraries (sm_80/86/90/100/120 + compute_120) past the
+        # 2 GiB image/relocation limit on both Windows (LINK fatal error LNK1248,
+        # ~3.05 GiB) and Linux x86_64 (R_X86_64_PC32 / R_X86_64_REX_GOTPCRELX).
         # --compress-mode=size enables ZSTD fatbin compression (~2.8x smaller,
         # matching CUDA 13.x defaults) while keeping CUBIN/PTX sccache keys intact.
         set(LOCAL_CUDA_FLAGS "${LOCAL_CUDA_FLAGS} --cudart=shared --expt-extended-lambda --compress-mode=size")
