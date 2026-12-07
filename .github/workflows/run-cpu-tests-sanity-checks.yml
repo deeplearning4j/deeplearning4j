@@ -30,138 +30,61 @@ on:
         default: ''
 
 jobs:
+  select:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.build.outputs.matrix }}
+    steps:
+      - id: build
+        shell: bash
+        env:
+          PLATFORMS_FILTER: ${{ inputs.platforms }}
+          TEST_TIER: ${{ inputs.testTier }}
+          TEST_FILTER: ${{ inputs.testFilter }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY' > "$RUNNER_TEMP/matrix.json"
+          import json, os
+
+          rows = [
+              # macOS ARM64 (Apple Silicon — Accelerate, NEON, MLIR, no-Metal fallback)
+              {"platform": "macosx-arm64", "classifier": "macosx-arm64", "javacpp_platform": "macosx-arm64", "javacpp_extension": "", "runner": "macos-15", "os": "macos", "extra_tests": ""},
+              {"platform": "macosx-arm64-compile", "classifier": "macosx-arm64-compile", "javacpp_platform": "macosx-arm64", "javacpp_extension": "-compile", "runner": "macos-15", "os": "macos", "extra_tests": ""},
+              {"platform": "macosx-arm64-mps", "classifier": "macosx-arm64-mps", "javacpp_platform": "macosx-arm64", "javacpp_extension": "-mps", "runner": "macos-15", "os": "macos", "extra_tests": "AccelerateDerivedDelegationParityTest,BatchedGemmDelegationParityTest"},
+              {"platform": "macosx-arm64-mps-compile", "classifier": "macosx-arm64-mps-compile", "javacpp_platform": "macosx-arm64", "javacpp_extension": "-mps-compile", "runner": "macos-15", "os": "macos", "extra_tests": "AccelerateDerivedDelegationParityTest,BatchedGemmDelegationParityTest"},
+              # Linux ARM64 (NEON, ARM Compute Library, oneDNN-ARM, MLIR)
+              {"platform": "linux-arm64", "classifier": "linux-arm64", "javacpp_platform": "linux-arm64", "javacpp_extension": "", "runner": "ubuntu-22.04-arm", "os": "linux", "extra_tests": ""},
+              {"platform": "linux-arm64-armcompute", "classifier": "linux-arm64-armcompute", "javacpp_platform": "linux-arm64", "javacpp_extension": "-armcompute", "runner": "ubuntu-22.04-arm", "os": "linux", "extra_tests": "AclDerivedDelegationParityTest"},
+              {"platform": "linux-arm64-onednn", "classifier": "linux-arm64-onednn", "javacpp_platform": "linux-arm64", "javacpp_extension": "-onednn", "runner": "ubuntu-22.04-arm", "os": "linux", "extra_tests": ""},
+              {"platform": "linux-arm64-compile", "classifier": "linux-arm64-compile", "javacpp_platform": "linux-arm64", "javacpp_extension": "-compile", "runner": "ubuntu-22.04-arm", "os": "linux", "extra_tests": ""},
+              # Windows x86_64 (DLL loading, OpenMP, oneDNN, AVX2, native compile)
+              {"platform": "windows-x86_64", "classifier": "windows-x86_64", "javacpp_platform": "windows-x86_64", "javacpp_extension": "", "runner": "windows-2022", "os": "windows", "extra_tests": ""},
+              {"platform": "windows-x86_64-onednn-avx2", "classifier": "windows-x86_64-onednn-avx2", "javacpp_platform": "windows-x86_64", "javacpp_extension": "-onednn-avx2", "runner": "windows-2022", "os": "windows", "extra_tests": ""},
+              {"platform": "windows-x86_64-compile", "classifier": "windows-x86_64-compile", "javacpp_platform": "windows-x86_64", "javacpp_extension": "-compile", "runner": "windows-2022", "os": "windows", "extra_tests": ""},
+              # Linux x86_64 (base, oneDNN+AVX2, MLIR compile, GCC 8 compat)
+              {"platform": "linux-x86_64", "classifier": "linux-x86_64", "javacpp_platform": "linux-x86_64", "javacpp_extension": "", "runner": "ubuntu-22.04", "os": "linux", "extra_tests": ""},
+              {"platform": "linux-x86_64-onednn-avx2", "classifier": "linux-x86_64-onednn-avx2", "javacpp_platform": "linux-x86_64", "javacpp_extension": "-onednn-avx2", "runner": "ubuntu-22.04", "os": "linux", "extra_tests": ""},
+              {"platform": "linux-x86_64-compile", "classifier": "linux-x86_64-compile", "javacpp_platform": "linux-x86_64", "javacpp_extension": "-compile", "runner": "ubuntu-22.04", "os": "linux", "extra_tests": ""},
+              {"platform": "linux-x86_64-compat", "classifier": "linux-x86_64-compat", "javacpp_platform": "linux-x86_64", "javacpp_extension": "-compat", "runner": "ubuntu-22.04", "os": "linux", "extra_tests": ""},
+          ]
+
+          wanted = {p.strip() for p in os.environ.get("PLATFORMS_FILTER", "").split(",") if p.strip()}
+          if wanted:
+              rows = [r for r in rows if r["platform"] in wanted]
+          if os.environ.get("TEST_TIER") == "platform-parity" and not os.environ.get("TEST_FILTER", "").strip():
+              rows = [r for r in rows if r["extra_tests"]]
+          if not rows:
+              raise SystemExit("No matrix rows matched the requested platforms/testTier filter")
+          print(json.dumps({"include": rows}, separators=(",", ":")))
+          PY
+          echo "matrix=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/matrix.json"
+
   sanity-tests:
+    needs: select
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # ── macOS ARM64 (Apple Silicon — Accelerate, NEON, MLIR, no-Metal fallback) ──
-          - platform: macosx-arm64
-            classifier: macosx-arm64
-            javacpp_platform: macosx-arm64
-            javacpp_extension: ''
-            runner: macos-15
-            os: macos
-            extra_tests: ''
-
-          - platform: macosx-arm64-compile
-            classifier: macosx-arm64-compile
-            javacpp_platform: macosx-arm64
-            javacpp_extension: '-compile'
-            runner: macos-15
-            os: macos
-            extra_tests: ''
-
-          - platform: macosx-arm64-mps
-            classifier: macosx-arm64-mps
-            javacpp_platform: macosx-arm64
-            javacpp_extension: '-mps'
-            runner: macos-15
-            os: macos
-            extra_tests: 'AccelerateDerivedDelegationParityTest,BatchedGemmDelegationParityTest'
-
-          - platform: macosx-arm64-mps-compile
-            classifier: macosx-arm64-mps-compile
-            javacpp_platform: macosx-arm64
-            javacpp_extension: '-mps-compile'
-            runner: macos-15
-            os: macos
-            extra_tests: 'AccelerateDerivedDelegationParityTest,BatchedGemmDelegationParityTest'
-
-          # ── Linux ARM64 (NEON, ARM Compute Library, oneDNN-ARM, MLIR) ──
-          - platform: linux-arm64
-            classifier: linux-arm64
-            javacpp_platform: linux-arm64
-            javacpp_extension: ''
-            runner: ubuntu-22.04-arm
-            os: linux
-            extra_tests: ''
-
-          - platform: linux-arm64-armcompute
-            classifier: linux-arm64-armcompute
-            javacpp_platform: linux-arm64
-            javacpp_extension: '-armcompute'
-            runner: ubuntu-22.04-arm
-            os: linux
-            extra_tests: 'AclDerivedDelegationParityTest'
-
-          - platform: linux-arm64-onednn
-            classifier: linux-arm64-onednn
-            javacpp_platform: linux-arm64
-            javacpp_extension: '-onednn'
-            runner: ubuntu-22.04-arm
-            os: linux
-            extra_tests: ''
-
-          - platform: linux-arm64-compile
-            classifier: linux-arm64-compile
-            javacpp_platform: linux-arm64
-            javacpp_extension: '-compile'
-            runner: ubuntu-22.04-arm
-            os: linux
-            extra_tests: ''
-
-          # ── Windows x86_64 (DLL loading, OpenMP, oneDNN, AVX2, native compile) ──
-          - platform: windows-x86_64
-            classifier: windows-x86_64
-            javacpp_platform: windows-x86_64
-            javacpp_extension: ''
-            runner: windows-2022
-            os: windows
-            extra_tests: ''
-
-          - platform: windows-x86_64-onednn-avx2
-            classifier: windows-x86_64-onednn-avx2
-            javacpp_platform: windows-x86_64
-            javacpp_extension: '-onednn-avx2'
-            runner: windows-2022
-            os: windows
-            extra_tests: ''
-
-          - platform: windows-x86_64-compile
-            classifier: windows-x86_64-compile
-            javacpp_platform: windows-x86_64
-            javacpp_extension: '-compile'
-            runner: windows-2022
-            os: windows
-            extra_tests: ''
-
-          # ── Linux x86_64 (base, oneDNN+AVX2, MLIR compile, GCC 8 compat) ──
-          - platform: linux-x86_64
-            classifier: linux-x86_64
-            javacpp_platform: linux-x86_64
-            javacpp_extension: ''
-            runner: ubuntu-22.04
-            os: linux
-            extra_tests: ''
-
-          - platform: linux-x86_64-onednn-avx2
-            classifier: linux-x86_64-onednn-avx2
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-onednn-avx2'
-            runner: ubuntu-22.04
-            os: linux
-            extra_tests: ''
-
-          - platform: linux-x86_64-compile
-            classifier: linux-x86_64-compile
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-compile'
-            runner: ubuntu-22.04
-            os: linux
-            extra_tests: ''
-
-          - platform: linux-x86_64-compat
-            classifier: linux-x86_64-compat
-            javacpp_platform: linux-x86_64
-            javacpp_extension: '-compat'
-            runner: ubuntu-22.04
-            os: linux
-            extra_tests: ''
-
-    if: >-
-      (inputs.platforms == '' || contains(format(',{0},', inputs.platforms), format(',{0},', matrix.platform)))
-      && (inputs.testTier != 'platform-parity' || matrix.extra_tests != '' || inputs.testFilter != '')
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     runs-on: ${{ inputs.runsOn || matrix.runner }}
     timeout-minutes: 60
     name: ${{ matrix.platform }}
