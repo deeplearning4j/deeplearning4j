@@ -146,11 +146,14 @@ jobs:
           mvn -N install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
           mvn -f nd4j/pom.xml -N install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
           mvn -f nd4j/nd4j-common-tests/pom.xml install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
-          mvn -f nd4j/sdx-aot/pom.xml install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
+          mvn -f nd4j/sdx-aot/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
+            -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}" \
+            --no-transfer-progress --batch-mode
           cd platform-tests
+          # Do not pass -Djavacpp.platform on native runners: setting it on the CLI deactivates
+          # root pom.xml's javacpp-platform-default (!javacpp.platform) inside transitive POMs like sdx-aot.
           mvn test-compile \
             -Dbackend.artifactId=nd4j-native \
-            -Djavacpp.platform="${{ matrix.javacpp_platform }}" \
             -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}" \
             -Dplatform.classifier="${{ matrix.classifier }}" \
             -DskipTestResourceEnforcement=true \
@@ -171,7 +174,6 @@ jobs:
           TEST_FILTER="${{ inputs.testFilter }}"
           ARGS=(surefire:test
                 -Dbackend.artifactId=nd4j-native
-                -Djavacpp.platform="${{ matrix.javacpp_platform }}"
                 -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}"
                 -Dplatform.classifier="${{ matrix.classifier }}"
                 -Dtest.heap.size=4g
@@ -216,7 +218,6 @@ jobs:
           set -euo pipefail
           ARGS=(surefire:test
                 -Dbackend.artifactId=nd4j-native
-                -Djavacpp.platform="${{ matrix.javacpp_platform }}"
                 -Djavacpp.platform.extension="${{ matrix.javacpp_extension }}"
                 -Dplatform.classifier="${{ matrix.classifier }}"
                 -Dtest.heap.size=4g
