@@ -131,12 +131,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/test-resources"
-          curl -fsSL "https://github.com/KonduitAI/dl4j-test-resources/archive/refs/heads/master.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/test-resources" --strip-components=1
           cd "$RUNNER_TEMP/test-resources"
+          curl -fsSL "https://github.com/KonduitAI/dl4j-test-resources/archive/refs/heads/master.tar.gz" \
+            | tar -xz --strip-components=1
           mvn install -DskipTests --no-transfer-progress --batch-mode
 
-      - name: Install root parent POM and compile platform-tests against live snapshots
+      - name: Install unpublished test helpers and compile platform-tests against live snapshots
         id: compile
         shell: bash
         env:
@@ -144,6 +144,9 @@ jobs:
         run: |
           set -euo pipefail
           mvn -N install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
+          mvn -f nd4j/pom.xml -N install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
+          mvn -f nd4j/nd4j-common-tests/pom.xml install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
+          mvn -f nd4j/sdx-aot/pom.xml install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
           cd platform-tests
           mvn test-compile \
             -Dbackend.artifactId=nd4j-native \
