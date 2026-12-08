@@ -3203,6 +3203,13 @@ function(setup_triton)
                 -DHAVE_LIBRT=OFF)
         endif()
 
+        if(APPLE)
+            # Prevent fresh macOS LLVM builds from dynamically linking Homebrew's
+            # libzstd.1.dylib, which is not guaranteed to exist on end-user Macs.
+            list(APPEND TRITON_LLVM_CMAKE_ARGS
+                -DLLVM_ENABLE_ZSTD=OFF)
+        endif()
+
         if(_TRITON_MINGW_VULKAN_STATIC)
             list(APPEND TRITON_LLVM_CMAKE_ARGS
                 -DLLVM_BUILD_LLVM_DYLIB=OFF

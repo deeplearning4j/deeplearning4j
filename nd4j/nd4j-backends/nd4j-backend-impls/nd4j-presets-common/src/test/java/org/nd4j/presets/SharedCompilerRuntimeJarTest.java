@@ -38,7 +38,7 @@ class SharedCompilerRuntimeJarTest {
             "org/nd4j/presets/runtime-jar-fixture/";
 
     @TempDir
-    Path temporaryDirectory;
+    static Path temporaryDirectory;
 
     @Test
     void materializesAliasesBesideCanonicalRuntimeFromJarResources()
@@ -175,6 +175,63 @@ class SharedCompilerRuntimeJarTest {
                     .anyMatch(value -> value.contains("libdefault.so")));
             assertTrue(properties.get("platform.preload").stream()
                     .noneMatch(value -> value.contains("librocm10.so")));
+        } finally {
+            if (previousCache == null) {
+                System.clearProperty(cacheProperty);
+            } else {
+                System.setProperty(cacheProperty, previousCache);
+            }
+        }
+    }
+
+    @Test
+    void materializesMlxMetallibBesideCanonicalRuntimeFromJarResources()
+            throws Exception {
+        Properties loaderProperties = Loader.loadProperties();
+        String platform = loaderProperties.getProperty("platform");
+        Assumptions.assumeTrue(platform != null && !platform.isEmpty());
+
+        String classifierRoot = RESOURCE_ROOT + platform + "/";
+        Path fixtureJar = temporaryDirectory.resolve("mlx-metallib-fixture.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(fixtureJar))) {
+            addEntry(output, classifierRoot + SharedCompilerRuntime.MANIFEST_NAME,
+                    String.join("\n",
+                            "# nd4j-shared-runtime-manifest-v1",
+                            "# runtime-count=1",
+                            "# resource-count=1",
+                            "# resource=mlx.metallib",
+                            "libmlx.dylib",
+                            ""));
+            addEntry(output, classifierRoot + "libmlx.dylib", "mlx-runtime");
+            addEntry(output, classifierRoot + "mlx.metallib", "compiled-metal-shaders");
+        }
+
+        String cacheProperty = "org.bytedeco.javacpp.cachedir";
+        String previousCache = System.getProperty(cacheProperty);
+        Path cacheDirectory = temporaryDirectory.resolve("mlx-javacpp-cache");
+        System.setProperty(cacheProperty, cacheDirectory.toString());
+        try (URLClassLoader resourceLoader = new URLClassLoader(
+                new URL[]{fixtureJar.toUri().toURL()}, null)) {
+            Class<?> presetClass = Proxy.newProxyInstance(
+                    resourceLoader,
+                    new Class<?>[]{Runnable.class},
+                    (proxy, method, arguments) -> null).getClass();
+
+            ClassProperties properties = new ClassProperties(loaderProperties);
+            assertEquals(1, SharedCompilerRuntime.configure(
+                    properties, presetClass, RESOURCE_ROOT));
+
+            URL canonicalResource = resourceLoader.getResource(
+                    classifierRoot + "libmlx.dylib");
+            assertTrue(canonicalResource != null);
+            File cachedCanonical = Loader.cacheResource(canonicalResource);
+            assertTrue(cachedCanonical != null && cachedCanonical.isFile());
+            Path materializedMetallib = cachedCanonical.toPath().getParent()
+                    .resolve("mlx.metallib");
+            assertTrue(Files.isRegularFile(materializedMetallib));
+            assertEquals("compiled-metal-shaders",
+                    Files.readString(materializedMetallib));
         } finally {
             if (previousCache == null) {
                 System.clearProperty(cacheProperty);

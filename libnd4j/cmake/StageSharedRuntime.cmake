@@ -590,6 +590,98 @@ if(_runtime_search_roots)
     list(REMOVE_DUPLICATES _runtime_alias_entries)
 endif()
 
+# On macOS, staged runtimes (for example a cached LLVM/MLIR build linked against
+# Homebrew's /opt/homebrew/opt/zstd/lib/libzstd.1.dylib) can carry non-system
+# absolute LC_LOAD_DYLIB dependencies outside /usr/lib and /System/Library.
+# Walk their transitive closure BEFORE topological ordering so every non-system
+# dylib is staged in dependency-first preload order and rewritten to @rpath.
+if(APPLE AND (DEFINED OTOOL AND NOT OTOOL STREQUAL "" AND EXISTS "${OTOOL}"))
+    set(_macos_closure_queue ${_runtime_libraries})
+    if(DEFINED PRIMARY_RUNTIME AND NOT PRIMARY_RUNTIME STREQUAL "" AND
+       EXISTS "${PRIMARY_RUNTIME}" AND NOT IS_DIRECTORY "${PRIMARY_RUNTIME}")
+        list(PREPEND _macos_closure_queue "${PRIMARY_RUNTIME}")
+    endif()
+    set(_macos_closure_seen "")
+    while(_macos_closure_queue)
+        list(POP_FRONT _macos_closure_queue _macos_cand)
+        if(NOT EXISTS "${_macos_cand}" OR IS_DIRECTORY "${_macos_cand}")
+            continue()
+        endif()
+        get_filename_component(_macos_cand_real "${_macos_cand}" REALPATH)
+        list(FIND _macos_closure_seen "${_macos_cand_real}" _macos_seen_idx)
+        if(NOT _macos_seen_idx EQUAL -1)
+            continue()
+        endif()
+        list(APPEND _macos_closure_seen "${_macos_cand_real}")
+
+        execute_process(
+            COMMAND "${OTOOL}" -D "${_macos_cand_real}"
+            RESULT_VARIABLE _macos_cd_res
+            OUTPUT_VARIABLE _macos_cd_out
+            ERROR_QUIET)
+        set(_macos_cand_id "")
+        if(_macos_cd_res EQUAL 0)
+            string(REGEX MATCH "\n[ \t]*([^ \t\r\n]+)" _macos_cd_match "${_macos_cd_out}")
+            set(_macos_cand_id "${CMAKE_MATCH_1}")
+        endif()
+
+        execute_process(
+            COMMAND "${OTOOL}" -L "${_macos_cand_real}"
+            RESULT_VARIABLE _macos_cl_res
+            OUTPUT_VARIABLE _macos_cl_out
+            ERROR_VARIABLE _macos_cl_err)
+        if(NOT _macos_cl_res EQUAL 0)
+            message(FATAL_ERROR
+                "Failed to inspect Mach-O closure of '${_macos_cand_real}': ${_macos_cl_err}")
+        endif()
+        string(REPLACE "\r\n" "\n" _macos_cl_out "${_macos_cl_out}")
+        string(REPLACE "\n" ";" _macos_cl_lines "${_macos_cl_out}")
+        set(_macos_cl_idx 0)
+        foreach(_macos_cl_line IN LISTS _macos_cl_lines)
+            if(_macos_cl_idx EQUAL 0)
+                math(EXPR _macos_cl_idx "${_macos_cl_idx} + 1")
+                continue()
+            endif()
+            math(EXPR _macos_cl_idx "${_macos_cl_idx} + 1")
+            string(STRIP "${_macos_cl_line}" _macos_dep)
+            if(_macos_dep STREQUAL "")
+                continue()
+            endif()
+            string(REGEX REPLACE "[ \t]+\\(compatibility version.*$" "" _macos_dep "${_macos_dep}")
+            string(STRIP "${_macos_dep}" _macos_dep)
+            if(_macos_dep STREQUAL "" OR _macos_dep STREQUAL _macos_cand_id)
+                continue()
+            endif()
+            # Keep system libraries and relocatable @-references as-is.
+            if(NOT _macos_dep MATCHES "^/" OR
+               _macos_dep MATCHES "^/usr/lib/" OR
+               _macos_dep MATCHES "^/System/Library/")
+                continue()
+            endif()
+            get_filename_component(_macos_dep_name "${_macos_dep}" NAME)
+            # JVM and JavaCPP OpenBLAS runtimes are provided by their own loaders.
+            if(_macos_dep_name MATCHES "^libjvm\\.dylib$" OR
+               _macos_dep_name MATCHES "^libopenblas")
+                continue()
+            endif()
+            if(NOT EXISTS "${_macos_dep}")
+                message(FATAL_ERROR
+                    "macOS runtime '${_macos_cand_real}' depends on non-system dylib "
+                    "'${_macos_dep}', which does not exist on the build host")
+            endif()
+            get_filename_component(_macos_dep_real "${_macos_dep}" REALPATH)
+            list(FIND _runtime_libraries "${_macos_dep_real}" _macos_dep_idx)
+            if(_macos_dep_idx EQUAL -1)
+                list(APPEND _runtime_libraries "${_macos_dep_real}")
+                message(STATUS
+                    "Discovered macOS transitive non-system runtime: ${_macos_dep_real} (via ${_macos_cand_real})")
+            endif()
+            list(APPEND _macos_closure_queue "${_macos_dep_real}")
+        endforeach()
+    endwhile()
+    list(REMOVE_DUPLICATES _runtime_libraries)
+endif()
+
 # JavaCPP preloads the manifest entries in order. The closure walk above is
 # intentionally breadth-first so it can discover every transitive dependency,
 # but breadth-first order is unsafe for ELF constructors: a consumer such as
@@ -1086,12 +1178,21 @@ if(APPLE AND _staged_runtime_names)
                 continue()
             endif()
             get_filename_component(_dep_basename "${_dep_path}" NAME)
-            list(FIND _staged_runtime_names "${_dep_basename}" _staged_dep_idx)
+            set(_staged_dep_target_name "${_dep_basename}")
+            list(FIND _staged_runtime_names "${_staged_dep_target_name}" _staged_dep_idx)
+            if(_staged_dep_idx EQUAL -1 AND _dep_path MATCHES "^/" AND EXISTS "${_dep_path}")
+                get_filename_component(_dep_real_path "${_dep_path}" REALPATH)
+                _try_shared_runtime_loader_name(_dep_real_loader _dep_real_ok "${_dep_real_path}")
+                if(_dep_real_ok)
+                    set(_staged_dep_target_name "${_dep_real_loader}")
+                    list(FIND _staged_runtime_names "${_staged_dep_target_name}" _staged_dep_idx)
+                endif()
+            endif()
             if(_staged_dep_idx EQUAL -1)
                 continue()
             endif()
-            set(_dep_desired "@rpath/${_dep_basename}")
-            if(_dep_path STREQUAL _dep_desired OR _dep_path STREQUAL "@loader_path/${_dep_basename}")
+            set(_dep_desired "@rpath/${_staged_dep_target_name}")
+            if(_dep_path STREQUAL _dep_desired OR _dep_path STREQUAL "@loader_path/${_staged_dep_target_name}")
                 continue()
             endif()
             if(NOT DEFINED PRIMARY_RUNTIME OR NOT _macho_file STREQUAL PRIMARY_RUNTIME)
@@ -1111,6 +1212,38 @@ if(APPLE AND _staged_runtime_names)
             endif()
             list(APPEND _macos_modified_binaries "${_macho_file}")
         endforeach()
+
+        # Ensure every staged dylib (e.g. libMLIR.dylib, libMLIRExecutionEngineShared.dylib,
+        # libLLVM.dylib) and PRIMARY_RUNTIME has @loader_path in LC_RPATH so JavaCPP's
+        # individual dlopen() preload calls resolve sibling @rpath/<lib>.dylib files in the
+        # JavaCPP extraction directory (not only @loader_path/../lib from upstream LLVM).
+        execute_process(
+            COMMAND "${OTOOL}" -l "${_macho_file}"
+            RESULT_VARIABLE _otool_rpath_res
+            OUTPUT_VARIABLE _otool_rpath_out
+            ERROR_VARIABLE _otool_rpath_err)
+        if(NOT _otool_rpath_res EQUAL 0)
+            message(FATAL_ERROR
+                "Failed to inspect Mach-O load commands of '${_macho_file}': ${_otool_rpath_err}")
+        endif()
+        if(NOT _otool_rpath_out MATCHES "path @loader_path \\(offset")
+            if(NOT DEFINED PRIMARY_RUNTIME OR NOT _macho_file STREQUAL PRIMARY_RUNTIME)
+                list(FIND _macos_detached_files "${_macho_file}" _detached_rpath_idx)
+                if(_detached_rpath_idx EQUAL -1)
+                    _macos_ensure_writable_copy("${_macho_file}")
+                    list(APPEND _macos_detached_files "${_macho_file}")
+                endif()
+            endif()
+            execute_process(
+                COMMAND "${_macos_install_name_tool}" -add_rpath "@loader_path" "${_macho_file}"
+                RESULT_VARIABLE _rpath_add_res
+                ERROR_VARIABLE _rpath_add_err)
+            if(NOT _rpath_add_res EQUAL 0)
+                message(FATAL_ERROR
+                    "install_name_tool -add_rpath @loader_path failed for '${_macho_file}': ${_rpath_add_err}")
+            endif()
+            list(APPEND _macos_modified_binaries "${_macho_file}")
+        endif()
     endforeach()
 
     list(REMOVE_DUPLICATES _macos_modified_binaries)
@@ -1126,6 +1259,56 @@ if(APPLE AND _staged_runtime_names)
             endif()
         endif()
         message(STATUS "Normalized macOS @rpath install names and re-signed: ${_modified_macho}")
+    endforeach()
+
+    # Fail-closed check: verify zero non-system absolute LC_LOAD_DYLIB paths
+    # (e.g. /opt/homebrew/... or build-host paths) remain in any staged Mach-O.
+    foreach(_verify_macho IN LISTS _macos_check_files)
+        execute_process(
+            COMMAND "${OTOOL}" -D "${_verify_macho}"
+            RESULT_VARIABLE _verify_d_res
+            OUTPUT_VARIABLE _verify_d_out
+            ERROR_QUIET)
+        set(_verify_self_id "")
+        if(_verify_d_res EQUAL 0)
+            string(REGEX MATCH "\n[ \t]*([^ \t\r\n]+)" _verify_d_match "${_verify_d_out}")
+            set(_verify_self_id "${CMAKE_MATCH_1}")
+        endif()
+        execute_process(
+            COMMAND "${OTOOL}" -L "${_verify_macho}"
+            RESULT_VARIABLE _verify_l_res
+            OUTPUT_VARIABLE _verify_l_out
+            ERROR_VARIABLE _verify_l_err)
+        if(NOT _verify_l_res EQUAL 0)
+            message(FATAL_ERROR
+                "Failed to verify Mach-O dependencies of '${_verify_macho}': ${_verify_l_err}")
+        endif()
+        string(REPLACE "\r\n" "\n" _verify_l_out "${_verify_l_out}")
+        string(REPLACE "\n" ";" _verify_l_lines "${_verify_l_out}")
+        set(_verify_idx 0)
+        foreach(_verify_line IN LISTS _verify_l_lines)
+            if(_verify_idx EQUAL 0)
+                math(EXPR _verify_idx "${_verify_idx} + 1")
+                continue()
+            endif()
+            math(EXPR _verify_idx "${_verify_idx} + 1")
+            string(STRIP "${_verify_line}" _verify_dep)
+            if(_verify_dep STREQUAL "")
+                continue()
+            endif()
+            string(REGEX REPLACE "[ \t]+\\(compatibility version.*$" "" _verify_dep "${_verify_dep}")
+            string(STRIP "${_verify_dep}" _verify_dep)
+            if(_verify_dep STREQUAL "" OR _verify_dep STREQUAL _verify_self_id)
+                continue()
+            endif()
+            if(_verify_dep MATCHES "^/" AND
+               NOT _verify_dep MATCHES "^/usr/lib/" AND
+               NOT _verify_dep MATCHES "^/System/Library/")
+                message(FATAL_ERROR
+                    "macOS packaged binary '${_verify_macho}' still references non-system "
+                    "absolute dependency '${_verify_dep}' after runtime normalization")
+            endif()
+        endforeach()
     endforeach()
 endif()
 
@@ -1178,6 +1361,25 @@ if(DEFINED PACKAGE_DIR AND NOT PACKAGE_DIR STREQUAL "")
             message(FATAL_ERROR
                 "Failed to copy classifier runtime '${_runtime_package_source}' "
                 "to '${_runtime_package_output}'")
+        endif()
+    endforeach()
+
+    foreach(_staged_resource_name IN LISTS _staged_resource_names)
+        set(_staged_resource_src "${OUTPUT_DIR}/${_staged_resource_name}")
+        if(EXISTS "${_staged_resource_src}" AND NOT IS_DIRECTORY "${_staged_resource_src}")
+            set(_staged_resource_dst "${_runtime_package_dir_absolute}/${_staged_resource_name}")
+            get_filename_component(_staged_resource_dst_dir "${_staged_resource_dst}" DIRECTORY)
+            file(MAKE_DIRECTORY "${_staged_resource_dst_dir}")
+            execute_process(
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${_staged_resource_src}" "${_staged_resource_dst}"
+                RESULT_VARIABLE _staged_resource_copy_result)
+            if(NOT _staged_resource_copy_result EQUAL 0 OR
+               NOT EXISTS "${_staged_resource_dst}")
+                message(FATAL_ERROR
+                    "Failed to copy classifier resource '${_staged_resource_src}' "
+                    "to '${_staged_resource_dst}'")
+            endif()
         endif()
     endforeach()
 

@@ -644,7 +644,8 @@ public final class SharedCompilerRuntime {
                 || resourceName.contains("../")
                 || resourceName.equals("..")
                 || !(resourceName.startsWith("rocblas/library/")
-                || resourceName.startsWith(".kpack/"))) {
+                || resourceName.startsWith(".kpack/")
+                || resourceName.equals("mlx.metallib"))) {
             throw new IllegalStateException(
                     "Invalid runtime resource path '" + resourceName
                             + "' in compiler runtime manifest " + source);
