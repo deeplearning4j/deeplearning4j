@@ -1206,7 +1206,9 @@ void MLIREngine::buildHostCPUPipeline(mlir::PassManager& pm,
 #if defined(SD_MLIR_HAS_VECTOR_TO_ARMSME_PASS) && defined(SD_MLIR_HAS_ARMSME_TO_LLVM_PASS)
     if (options.enableVectorization && options.enableArmSME && armLowerings) {
         pm.addPass(mlir::createConvertVectorToArmSMEPass());
-        pm.addPass(mlir::createConvertArmSMEToLLVMPass(/*dumpTileLiveRanges=*/false));
+        // ConvertArmSMEToLLVM is an InterfacePass<FunctionOpInterface>, not a ModuleOp pass.
+        pm.addNestedPass<mlir::func::FuncOp>(
+            mlir::createConvertArmSMEToLLVMPass(/*dumpTileLiveRanges=*/false));
     }
 #endif
 #ifdef SD_MLIR_HAS_VECTOR_TO_LLVM_PASS

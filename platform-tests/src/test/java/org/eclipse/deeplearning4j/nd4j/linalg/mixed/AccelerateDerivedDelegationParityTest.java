@@ -870,7 +870,8 @@ public class AccelerateDerivedDelegationParityTest {
 
         INDArray nativeOut = unaryTransform(op, false, x);
         INDArray[] helperOut = new INDArray[1];
-        boolean ran = helperRan(op, () -> helperOut[0] = unaryTransform(op, true, x));
+        boolean ran = HelperEngineTiming.legacyHelperRanOn(
+                HelperEngineTiming.ACCELERATE, () -> helperOut[0] = unaryTransform(op, true, x));
         assertBitExact(nativeOut, helperOut[0], what);
         if (accelerateCompiledIn()) assertTrue(ran, what + ": the Accelerate helper did not run on the edge grid");
     }
