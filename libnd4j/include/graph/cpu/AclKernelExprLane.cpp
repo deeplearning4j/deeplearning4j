@@ -175,6 +175,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -255,19 +256,33 @@ arm_compute::TensorShape toArmShape(const std::vector<LongType>& shape) {
 // inputs/outputs (resolved by AclGraphBackend::buildFunctions before this
 // lane ever runs, via its existing getOrCreateTensor / getExternalTensor)
 // are backed by NDArray memory and re-imported per execution.
+// Hard vendor-library ABI ceiling: arm_compute::Dimensions::_id has fixed size
+// arm_compute::MAX_DIMS (6). When an admitted row's intermediate stage (e.g.
+// upsampling3d_bp's 8D reshape) exceeds MAX_DIMS, throw this typed limit so
+// probeEmission answers with RouteVerdict::libraryLimit("ACL_MAX_DIMS", ...)
+// instead of reclassifying a vendor ABI limit as an EMISSION_DEFECT (mirroring
+// OneDnnGraphKernelExprLane's OneDnnNarrowFloatCopyLimit).
+struct AclTensorRankLimit : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+std::string aclFormatRankLimit(const char* where, const std::vector<LongType>& shape) {
+  std::string msg = std::string(where) + ": tensor rank " + std::to_string(shape.size()) +
+                    " exceeds arm_compute::MAX_DIMS (" + std::to_string(arm_compute::MAX_DIMS) + ") for shape [";
+  for (size_t d = 0; d < shape.size(); ++d) {
+    if (d > 0) msg += ", ";
+    msg += std::to_string(shape[d]);
+  }
+  msg += "]";
+  return msg;
+}
+
 std::shared_ptr<arm_compute::Tensor> aclFreshTensor(arm_compute::DataType type, const std::vector<LongType>& shape) {
   if (type == arm_compute::DataType::UNKNOWN) {
     THROW_EXCEPTION("aclFreshTensor: cannot allocate arm_compute::Tensor with UNKNOWN DataType");
   }
   if (shape.size() > arm_compute::MAX_DIMS) {
-    std::string msg = "aclFreshTensor: tensor rank " + std::to_string(shape.size()) +
-                      " exceeds arm_compute::MAX_DIMS (" + std::to_string(arm_compute::MAX_DIMS) + ") for shape [";
-    for (size_t d = 0; d < shape.size(); ++d) {
-      if (d > 0) msg += ", ";
-      msg += std::to_string(shape[d]);
-    }
-    msg += "]";
-    THROW_EXCEPTION(msg.c_str());
+    throw AclTensorRankLimit(aclFormatRankLimit("aclFreshTensor", shape));
   }
   for (LongType extent : shape) {
     if (extent < 0) {
@@ -696,7 +711,9 @@ bool aclPermute(const AclKernelExprContext& ctx, const AclValue& src, const arm_
 bool aclTransposeReverse(const AclKernelExprContext& ctx, const AclValue& src, AclValue* out) {
   if (!src.valid || !src.tensor) return false;
   const int rank = static_cast<int>(src.shape.size());
-  if (rank > static_cast<int>(arm_compute::MAX_DIMS)) return false;
+  if (rank > static_cast<int>(arm_compute::MAX_DIMS)) {
+    throw AclTensorRankLimit(aclFormatRankLimit("aclTransposeReverse", src.shape));
+  }
   arm_compute::PermutationVector perm;
   for (int i = 0; i < rank; ++i) perm.set(static_cast<size_t>(i), static_cast<unsigned int>(rank - 1 - i));
   const std::vector<LongType> newShape(src.shape.rbegin(), src.shape.rend());
@@ -711,7 +728,10 @@ bool aclTransposeReverse(const AclKernelExprContext& ctx, const AclValue& src, A
 bool aclSwapLastTwo(const AclKernelExprContext& ctx, const AclValue& src, AclValue* out) {
   if (!src.valid || !src.tensor) return false;
   const int rank = static_cast<int>(src.shape.size());
-  if (rank < 2 || rank > static_cast<int>(arm_compute::MAX_DIMS)) return false;
+  if (rank < 2) return false;
+  if (rank > static_cast<int>(arm_compute::MAX_DIMS)) {
+    throw AclTensorRankLimit(aclFormatRankLimit("aclSwapLastTwo", src.shape));
+  }
   arm_compute::PermutationVector perm;
   perm.set(0, 1);
   perm.set(1, 0);
@@ -2356,8 +2376,12 @@ std::vector<std::shared_ptr<arm_compute::Tensor>> emitAclKernelExprSlot(
       return reject("ACL runtime operand has no exact allocated storage");
     lane.arguments.emplace_back(ctx.runtimeOperands[state], type, descriptor.shape, descriptor.type);
   }
-  kernelspec::emitDispatch(lane, aclKernelLane(), dispatch);
-  bindEmptyOutputs(lane, dispatch);
+  try {
+    kernelspec::emitDispatch(lane, aclKernelLane(), dispatch);
+    bindEmptyOutputs(lane, dispatch);
+  } catch (const AclTensorRankLimit& e) {
+    return reject(e.what());
+  }
   std::vector<std::shared_ptr<arm_compute::Tensor>> results;
   for (size_t o = 0; o < outputs.size(); ++o) {
     const auto& value = lane.kernelOutputs.at(o);
@@ -2427,6 +2451,9 @@ kernelspec::ProbeResult AclExprLane::probeEmission(const kernelspec::KernelLane<
         return result;
       }
     }
+  } catch (const AclTensorRankLimit& e) {
+    // Hard vendor-library ABI limit (arm_compute::MAX_DIMS == 6), not a defect in the lane.
+    result.verdict = kernelspec::RouteVerdict::libraryLimit("ACL_MAX_DIMS", e.what());
   } catch (const std::exception& e) {
     result.rejection = std::string("real emission threw: ") + e.what();
   } catch (...) {
