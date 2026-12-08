@@ -2519,7 +2519,7 @@ public class AclDerivedDelegationParityTest {
      * </pre>
      */
     @ParameterizedTest(name = "{0}")
-    @EnumSource(value = DataType.class, names = {"FLOAT", "BOOL", "INT32", "INT64"})
+    @EnumSource(value = DataType.class, names = {"FLOAT", "BOOL", "INT", "LONG"})
     void derivedAclAssignMatchesNative(DataType type) {
         assumeTrue(Nd4j.getEnvironment().isCPU());
         long[] shape = {3, 4};

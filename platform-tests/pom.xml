@@ -1395,14 +1395,12 @@
             </build>
         </profile>
 
-        <!-- Profile for MPS (Metal Performance Shaders) testing on macOS -->
+        <!-- Profile for MPS (Metal Performance Shaders) testing on macOS (opt-in via -Ptest-mps;
+             auto-activating on os.family=mac forced <groups>mps</groups> and silenced all non-mps tests on macOS). -->
         <profile>
             <id>test-mps</id>
             <activation>
                 <activeByDefault>false</activeByDefault>
-                <os>
-                    <family>mac</family>
-                </os>
             </activation>
             <properties>
                 <sd.test.helpers>mps,accelerate</sd.test.helpers>
