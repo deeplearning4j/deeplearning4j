@@ -652,7 +652,8 @@ struct AclExprLane {
   using Index = LongType;
 
   AclKernelExprContext ctx;
-  std::vector<LongType> shape;  // the invocation's uniform (whole-space) shape
+  std::vector<LongType> shape;       // the active expression's whole-space shape
+  std::vector<LongType> stageShape;  // the stage's own output shape (for INPUT_GATHER / OUTPUT_COORD / OUTPUT_EXTENT)
   // ExprOp::REDUCE_POSITION (ReduceContract.h's matchPositionProgram): bound by KernelTemplates.h's
   // emittedPass for the duration of one REDUCE pass's own .map() call -- the pass's pre-reduction
   // shape and which of its axes are reduced (RowDispatch.cpp's admitGeometry already proves them
@@ -750,7 +751,8 @@ struct AclExprLane {
     // A central multi-output program may emit one stage per output. Keep
     // earlier stages' results until the complete dispatch is published.
     if (kernel.outputs.size() > kernelOutputs.size()) kernelOutputs.resize(kernel.outputs.size());
-    shape = kernelspec::stageOutputShape(kernel, stage);
+    stageShape = kernelspec::stageOutputShape(kernel, stage);
+    shape = stageShape;
     failed = false;
     return {};
   }
@@ -789,9 +791,26 @@ struct AclExprLane {
   void bind(const kernelspec::ExprGraph& body, std::vector<Value> values) {
     graph = &body;
     inputTotal = static_cast<int>(values.size());
-    // Expr primitives use vendor broadcasting; a scalar control/value may be
-    // the first operand while another operand owns the full presentation.
-    if (!values.empty()) {
+    // Gather and output-coordinate expressions (e.g. shiftedMapReadGraph for
+    // geglu/swiglu/reglu lastAxisHalves, or INPUT_GATHER over a wider source
+    // table) iterate over the stage's output space (`stageShape`), while
+    // `values` carry the raw gather sources whose shapes differ from
+    // `stageShape` (e.g. [2, 4] source vs [2, 2] map space). Keep `stageShape`
+    // for those bodies instead of overwriting `shape` with the source shape.
+    bool usesOutputSpace = false;
+    for (const auto& node : body.nodes()) {
+      if (node.op == ExprOp::INPUT_GATHER || node.op == ExprOp::OUTPUT_COORD ||
+          node.op == ExprOp::OUTPUT_EXTENT) {
+        usesOutputSpace = true;
+        break;
+      }
+    }
+    // Pure elementwise bodies use vendor broadcasting over `values`; a scalar
+    // control/value may be the first operand while another operand owns the
+    // full presentation.
+    if (usesOutputSpace || values.empty()) {
+      shape = stageShape;
+    } else {
       size_t rank = 0;
       for (const auto& value : values) rank = std::max(rank, value.shape.size());
       shape.assign(rank, 1);
