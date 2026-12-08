@@ -742,12 +742,14 @@ struct AclExprLane {
     return {};
   }
   std::string beginKernel(const kernelspec::DispatchKernel& kernel, const kernelspec::KernelStage& stage,
-                          const std::vector<kernelspec::KernelScratch>& scratch) {
+                          const std::vector<kernelspec::KernelScratch>&) {
     if (!ctx.valid()) return "ACL function sink is not bound";
+    // A staged program's scratch is the dispatch's own value table
+    // (WholeSpaceScratchTable, RowDispatch.h): DispatchIO holds each ordinal
+    // as a Value and this lane binds nothing for it, matching OpenVinoKernelExprLane.
     // A central multi-output program may emit one stage per output. Keep
     // earlier stages' results until the complete dispatch is published.
-    kernelOutputs.resize(kernel.outputs.size());
-    if (!scratch.empty()) return "ACL whole-tensor functions have no indexed scratch argument";
+    if (kernel.outputs.size() > kernelOutputs.size()) kernelOutputs.resize(kernel.outputs.size());
     shape = kernelspec::stageOutputShape(kernel, stage);
     failed = false;
     return {};
