@@ -330,7 +330,7 @@ DeviceProfile aclDevice() {
                  {"acl.reduce", 1},        {"acl.norm", 1},           {"acl.lrn", 1},
                  {"acl.pool", 1},          {"acl.convolution", 1},    {"acl.contract", 1},
                  {"acl.fill", 1},          {"acl.index_reduce", 1},   {"acl.index_read", 1},
-                 {"acl.layout", 1},        {"acl.resample", 1}};
+                 {"acl.layout", 1},        {"acl.cast", 1},           {"acl.resample", 1}};
   return device;
 }
 
@@ -631,7 +631,7 @@ std::vector<DelegatedOp> aclOps() {
     const std::vector<OperandBinding> indexResult = {{kernelspec::denseAs(DataType::INT32)}};
     for (DataType indexType : {DataType::INT64, DataType::INT32}) {
       for (DataType storage : aclStorage(AclStorageClass::FLOAT)) {
-        const std::vector<OperandBinding> values = {bindingOf(storage)};
+        const std::vector<OperandBinding> values = {{kernelspec::storageIn({storage})}};
         ops.push_back(delegate(kernelspec::indexReduceRegionMapping("acl.index_reduce", "acl_argmax", 1, storage,
                                                                     ReduceMonoid::ARGMAX, indexType),
                                indexReduce, values, indexResult));

@@ -97,7 +97,13 @@ namespace {
 // armKernelExprUsable runs. A BOUNDED_LOOP node is never translated by this
 // lane (REJECT in SD_ACL_EXPR_TRANSLATIONS), so its nested body needs no walk.
 bool rowExcludedFromAclDerivedEager(const kernelspec::EagerLaneRow& row, const kernelspec::RegisteredLaneTables& lane) {
-  if (row.row == nullptr || !row.row->hasBody) return false;
+  if (row.row == nullptr) return false;
+  if (!row.row->hasBody) {
+    // ADR-0184: bodyless NORMALIZATION rows not already claimed by acl.norm/acl.lrn
+    // (layer_norm, l2_normalize) expand to multi-pass chains of ACL functions rather
+    // than one vendor primitive and must stay native.
+    return row.row->category == kernelspec::KernelCategory::NORMALIZATION;
+  }
   int32_t tensorInput = -1;
   bool singleTensor = true;
   for (const auto& node : row.row->body.nodes()) {

@@ -1302,6 +1302,7 @@ void describeBlockRearrange(RowDispatch& d, const KernelSpec* row) {
       axisCoords[static_cast<size_t>(wAxis)] = inW;
       axisCoords[static_cast<size_t>(cAxis)] =
           dCoord + (offsetH * blockSizeC + offsetW) * g.c(static_cast<double>(outputDepth));
+      key << ":block=" << contract.blockSize << ":nhwc=" << (isNHWC ? 1 : 0) << ":od=" << outputDepth;
     } else {
       const LongType inputDepth = inputShape[static_cast<size_t>(cAxis)];
       Expr inputDepthC = g.c(static_cast<double>(inputDepth));
@@ -1315,9 +1316,9 @@ void describeBlockRearrange(RowDispatch& d, const KernelSpec* row) {
       axisCoords[static_cast<size_t>(hAxis)] = outH * blockSizeC + offsetH;
       axisCoords[static_cast<size_t>(wAxis)] = outW * blockSizeC + offsetW;
       axisCoords[static_cast<size_t>(cAxis)] = dCoord;
+      key << ":block=" << contract.blockSize << ":nhwc=" << (isNHWC ? 1 : 0) << ":id=" << inputDepth;
     }
     root = g.inputGather(0, axisCoords);
-    key << ":block=" << contract.blockSize << ":nhwc=" << (isNHWC ? 1 : 0);
   } else {
     // BATCH_TO_SPACE covers both batch_to_space (2 inputs: data, crop) and
     // batch_to_space_nd (3: data, block_shape, crop); SPACE_TO_BATCH the
@@ -1364,9 +1365,12 @@ void describeBlockRearrange(RowDispatch& d, const KernelSpec* row) {
     } else {
       root = spaceToBatchResult(g, rank, numSpatialDims, blockShape, cropOrPad, inputShape, smallBatch);
     }
-    key << ":M=" << numSpatialDims;
+    key << ":r=" << rank << ":M=" << numSpatialDims << ":sb=" << smallBatch;
     for (LongType b : blockShape) key << ":bs=" << b;
     for (LongType c : cropOrPad) key << ":c=" << c;
+    if (!toSpace) {
+      for (int j = 1; j <= numSpatialDims; ++j) key << ":in=" << inputShape[static_cast<size_t>(j)];
+    }
   }
 
   g.setRoot(root);

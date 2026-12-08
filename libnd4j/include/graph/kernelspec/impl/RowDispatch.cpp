@@ -4475,8 +4475,11 @@ ProgramApiMapping indexReduceRegionMapping(const char* api, const char* entry, i
   // never HALF -- the two are the same value only when storage itself already
   // has no narrower accumulator (FLOAT/DOUBLE rows).
   mapping.computeTypes = {accumulator};
-  mapping.storageTypes = {storage};
+  // describeReduceFamily binds d.storage = d.reduce.outputType (the index output dtype),
+  // while input_storage_0 pins the compared value's storage dtype and output_storage_0 pins indexType.
+  mapping.storageTypes = {indexType};
   const LongType stored = static_cast<LongType>(storage);
+  const LongType indexed = static_cast<LongType>(indexType);
   const LongType plain = static_cast<LongType>(QuantFormat::NONE);
   // `monoid` is the caller's responsibility to pass as ARGMAX/ARGMIN only
   // (RowDispatch.h's own doc: FIRST_MATCH/LAST_MATCH have no single-primitive
@@ -4495,9 +4498,9 @@ ProgramApiMapping indexReduceRegionMapping(const char* api, const char* entry, i
                          ints("reduce_finalize", {static_cast<LongType>(ReduceFinalizeShape::IDENTITY)}),
                          ints("accumulator", {static_cast<LongType>(accumulator)}),
                          ints("compute_type", {static_cast<LongType>(accumulator)}),
-                         ints("storage_type", {stored}),
+                         ints("storage_type", {indexed}),
                          ints("input_storage_0", {stored, plain}),
-                         ints("output_storage_0", {static_cast<LongType>(indexType)}),
+                         ints("output_storage_0", {indexed}),
                          text("nan_policy", kReduceNanFirstExactPolicy)};
   // monoid/accumulator (reduceMonoidLegality's inputs) reach every
   // index-reduce primitive through the call's matched constraints.
@@ -4876,6 +4879,34 @@ bool classifyUnaryMathDispatch(const RowDispatch& dispatch, ExprOp& op, double& 
   if (kDirectUnary.count(root.op) != 0 && isStreamInput(root.a)) {
     op = root.op;
     return true;
+  }
+  // boolean_not (KernelSpecOpTable.cpp): logicalNot(truthy(INPUT(0))) -> NOT(TRUTH(INPUT(0))).
+  if (root.op == ExprOp::NOT) {
+    const ExprNode* inner = nodeAt(root.a);
+    if (isPlain(inner) && inner->op == ExprOp::TRUTH && isStreamInput(inner->a)) {
+      op = ExprOp::NOT;
+      return true;
+    }
+  }
+  // transform_strict/Log (KernelSpecFusedMembers.cpp): logEquation(INPUT(0)) =
+  // LOG(SELECT(CMP_EQ(INPUT(0), 0.0), [STORAGE_ROUND(]SD_EPSILON[)], INPUT(0))).
+  // Every ExprOp::LOG unary-math backend (acl_log, vforce_log) runs native Log edge fixup at x == 0.
+  if (root.op == ExprOp::LOG) {
+    const ExprNode* sel = nodeAt(root.a);
+    if (isPlain(sel) && sel->op == ExprOp::SELECT && isStreamInput(sel->c)) {
+      const ExprNode* cond = nodeAt(sel->a);
+      const bool eqZero = isPlain(cond) && cond->op == ExprOp::CMP_EQ &&
+                          ((isStreamInput(cond->a) && isConstF(nodeAt(cond->b), 0.0)) ||
+                           (isStreamInput(cond->b) && isConstF(nodeAt(cond->a), 0.0)));
+      const ExprNode* epsNode = nodeAt(sel->b);
+      const bool isEps = isConstF(epsNode, static_cast<double>(SD_EPSILON)) ||
+                         (isPlain(epsNode) && epsNode->op == ExprOp::STORAGE_ROUND &&
+                          isConstF(nodeAt(epsNode->a), static_cast<double>(SD_EPSILON)));
+      if (eqZero && isEps) {
+        op = ExprOp::LOG;
+        return true;
+      }
+    }
   }
   // Constant-exponent power idioms: square, cube,
   // reciprocal and rsqrt are ALL reported as ExprOp::POW with `exponent` set,

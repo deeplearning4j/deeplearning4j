@@ -51,10 +51,16 @@ constexpr int ACL_MIN_VERSION_MAJOR = 24;
 constexpr int ACL_MIN_VERSION_MINOR = 0;
 constexpr int ACL_MIN_VERSION_PATCH = 0;
 
-// Maximum supported version
-constexpr int ACL_MAX_VERSION_MAJOR = 25;
+// Maximum supported version (covers both YY.MM release strings like v25.04 and ACL's SemVer scheme 51.x+ introduced in v25.04)
+constexpr int ACL_MAX_VERSION_MAJOR = 59;
 constexpr int ACL_MAX_VERSION_MINOR = 99;
 constexpr int ACL_MAX_VERSION_PATCH = 99;
+
+// Compile-time pinned version when ACL's CMake build (cmake/version.cmake in v25.04) embeds a bare git SHA
+// or empty string in arm_compute_version.embed instead of "arm_compute_version=vYY.MM".
+constexpr int ACL_COMPILED_VERSION_MAJOR = 25;
+constexpr int ACL_COMPILED_VERSION_MINOR = 4;
+constexpr int ACL_COMPILED_VERSION_PATCH = 0;
 
 // Feature availability versions
 constexpr int ACL_DYNAMIC_FUSION_VERSION_MAJOR = 23;
@@ -102,8 +108,13 @@ class SD_LIB_EXPORT ArmComputeVersionProvider {
    */
   static HelperVersion getCompileTimeVersion() {
 #if HAVE_ARMCOMPUTE
-    // ARM_COMPUTE_VERSION_STR is typically "vYY.MM"
-    return parseVersionString(arm_compute::build_information());
+    // SCons builds emit "arm_compute_version=vYY.MM ..."; CMake builds (ACL v25.04 cmake/version.cmake)
+    // embed only the git SHA or empty string in arm_compute_version.embed. Since ACL is linked directly
+    // against the compile-time pinned tree (cmake/Dependencies.cmake), fall back to the compiled version
+    // when build_information() carries no dotted version string.
+    const HelperVersion parsed = parseVersionString(arm_compute::build_information());
+    if (parsed.major != 0 || parsed.minor != 0 || parsed.patch != 0) return parsed;
+    return HelperVersion(ACL_COMPILED_VERSION_MAJOR, ACL_COMPILED_VERSION_MINOR, ACL_COMPILED_VERSION_PATCH);
 #else
     return HelperVersion(0, 0, 0);
 #endif

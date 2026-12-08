@@ -540,11 +540,15 @@ void aclActivationFixup(const kernelspec::EpilogueDescriptor& d, NDArray& x, NDA
       vendorfixup::fixupActivation<T>(d, x, z, [](T v) { return aclFiniteNotSubnormal<T>(v); }, vendor);
       return;
     case EpilogueActivation::ELU:
-      // Below the exp flush both give -alpha (native's expm1 clamps at -88 to -1); a negative subnormal or
-      // non-finite argument is native's.
+      // Below the exp flush both give -alpha (native's expm1 clamps at -88 to -1); negative zero (-0.0, which NEON
+      // ELU flushes to +0.0), -FLT_MIN, negative subnormals, and non-finite arguments are native's.
       vendorfixup::fixupActivation<T>(
           d, x, z,
-          [](T v) { return std::isfinite(v) && !(v < T(0) && v > -std::numeric_limits<T>::min()); }, vendor);
+          [](T v) {
+            return std::isfinite(v) && !(v == T(0) && std::signbit(v)) &&
+                   !(v < T(0) && v >= -std::numeric_limits<T>::min());
+          },
+          vendor);
       return;
     case EpilogueActivation::SILU:
       vendorfixup::fixupActivation<T>(d, x, z, [](T v) { return aclSwishTrusted<T>(v, T(1)); }, vendor);
@@ -2280,7 +2284,9 @@ Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* i
   NDArray* wOwned = nullptr;
   NDArray* wSrc = weights;
   if (!perm4d.empty()) {
-    wOwned = weights->permute(perm4d, /*copyToNewBuff=*/true, /*resetStrides=*/true);
+    NDArray* wView = weights->permute(perm4d, /*copyToNewBuff=*/false, /*resetStrides=*/false);
+    wOwned = new NDArray(wView->dup('c'));
+    delete wView;
     wSrc = wOwned;
   }
   std::vector<LongType> shape3d = region.channelsFirst

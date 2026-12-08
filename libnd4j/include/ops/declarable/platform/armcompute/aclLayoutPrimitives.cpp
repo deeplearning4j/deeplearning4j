@@ -23,6 +23,7 @@
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/RowDispatch.h>
 
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -88,6 +89,45 @@ bool stageArmOutput(NDArray& array, Arm_Tensor& tensor) {
   return true;
 }
 
+// Output admission for layout ops (TRANSPOSE/PERMUTE, SLICE/STRIDED_SLICE) whose output
+// may be a shared-buffer view with F-order, non-contiguous, or negative strides (or a
+// separate non-C-order buffer staged through a dense-C ACL tensor and copied back via
+// copyFromTensor -> copyAclTensorBytes).
+std::string armRelaxedFloatOutputRejection(NDArray* input, NDArray* output) {
+  if (output == nullptr || output->isEmpty()) return "ACL layout output is missing or empty";
+  if (output->dataType() != input->dataType()) return "ACL layout output dtype differs from input";
+  if (output->rankOf() > static_cast<int>(arm_compute::MAX_DIMS))
+    return "ACL layout output rank exceeds arm_compute::MAX_DIMS";
+  if (input->dataBuffer() != output->dataBuffer()) {
+    for (int d = 0; d < output->rankOf(); ++d) {
+      if (output->sizeAt(d) > 1 && output->strideAt(d) == 0)
+        return "ACL layout output has a zero-stride broadcast alias";
+    }
+  }
+  return "";
+}
+
+// Initializes outTensor from `output` directly when ACL accepts its strides, or as a
+// dense-C staging tensor otherwise (returns true when dense staging is used).
+bool initLayoutOutputTensor(NDArray& output, Arm_Tensor& outTensor) {
+  if (armOperandRejection({&output}, AclStorageClass::FLOAT).empty()) {
+    outTensor.allocator()->init(getArmTensorInfo(output, Arm_DataLayout::UNKNOWN));
+    return false;
+  }
+  std::vector<LongType> outShape(output.shapeOf(), output.shapeOf() + output.rankOf());
+  outTensor.allocator()->init(
+      Arm_TensorInfo(armReversedTensorShape(outShape), 1, getArmType(output.dataType())));
+  return true;
+}
+
+bool stageLayoutOutput(NDArray& output, Arm_Tensor& outTensor, bool denseStaging) {
+  if (denseStaging) {
+    outTensor.allocator()->allocate();
+    return true;
+  }
+  return stageArmOutput(output, outTensor);
+}
+
 // CONCAT: concat.cpp's PLATFORM_IMPL body over the resolved call's operands.
 Status concatRun(const std::vector<NDArray*>& inputs, NDArray& output, int axis) {
   std::vector<NDArray*> nonEmpty;
@@ -134,20 +174,36 @@ Status concatRun(const std::vector<NDArray*>& inputs, NDArray& output, int axis)
   return Status::OK;
 }
 
-// SPLIT: split.cpp's PLATFORM_IMPL body over the resolved call's operands.
-Status splitRun(NDArray& input, const std::vector<NDArray*>& outputs, int axis) {
+// SPLIT / UNSTACK: NESplit requires every output tensor to have the same rank as input
+// (with extent 1 along the split axis for UNSTACK, whose NDArray outputs are squeezed to
+// rank N-1). When `unstack` is true, build each ACL output TensorInfo with the unsqueezed
+// rank-N shape so NESplit validates cleanly, importing dense row-major buffers directly and
+// copying back strided/padded outputs cleanly.
+Status splitRun(NDArray& input, const std::vector<NDArray*>& outputs, int axis, bool unstack) {
   if (axis < 0) axis += input.rankOf();
-  const unsigned int armAxis = static_cast<unsigned int>(input.rankOf() - 1 - axis);
+  const int rank = input.rankOf();
+  const unsigned int armAxis = static_cast<unsigned int>(rank - 1 - axis);
 
   Arm_Tensor inTensor;
   inTensor.allocator()->init(getArmTensorInfo(input, Arm_DataLayout::UNKNOWN));
+
+  std::vector<LongType> unsqueezedShape;
+  if (unstack) {
+    unsqueezedShape.assign(input.shapeOf(), input.shapeOf() + rank);
+    unsqueezedShape[static_cast<size_t>(axis)] = 1;
+  }
 
   const size_t count = outputs.size();
   std::vector<Arm_Tensor> outTensors(count);
   std::vector<arm_compute::ITensor*> outPtrs(count);
   std::vector<bool> copyOutputs(count, false);
   for (size_t i = 0; i < count; ++i) {
-    outTensors[i].allocator()->init(getArmTensorInfo(*outputs[i], Arm_DataLayout::UNKNOWN));
+    if (unstack) {
+      outTensors[i].allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape(unsqueezedShape), 1, getArmType(outputs[i]->dataType())));
+    } else {
+      outTensors[i].allocator()->init(getArmTensorInfo(*outputs[i], Arm_DataLayout::UNKNOWN));
+    }
     outPtrs[i] = &outTensors[i];
   }
 
@@ -155,10 +211,46 @@ Status splitRun(NDArray& input, const std::vector<NDArray*>& outputs, int axis) 
   split.configure(&inTensor, outPtrs, armAxis);
 
   stageArmInput(input, inTensor);
-  for (size_t i = 0; i < count; ++i) copyOutputs[i] = stageArmOutput(*outputs[i], outTensors[i]);
+  for (size_t i = 0; i < count; ++i) {
+    if (unstack) {
+      if (!outputs[i]->hasPaddedBuffer() && !outTensors[i].info()->has_padding() &&
+          shape::isDenseRowMajor(outputs[i]->shapeInfo())) {
+        outTensors[i].allocator()->import_memory(outputs[i]->buffer());
+        copyOutputs[i] = false;
+      } else {
+        outTensors[i].allocator()->allocate();
+        copyOutputs[i] = true;
+      }
+    } else {
+      copyOutputs[i] = stageArmOutput(*outputs[i], outTensors[i]);
+    }
+  }
   split.run();
-  for (size_t i = 0; i < count; ++i)
-    if (copyOutputs[i]) copyFromTensor(outTensors[i], *outputs[i]);
+  for (size_t i = 0; i < count; ++i) {
+    if (!copyOutputs[i]) continue;
+    if (unstack) {
+      NDArray* out = outputs[i];
+      const auto* info = outTensors[i].info();
+      const size_t width = out->sizeOfT();
+      auto* arrayBase = static_cast<uint8_t*>(out->buffer());
+      const auto* tensorBase = outTensors[i].buffer() + info->offset_first_element_in_bytes();
+      for (LongType linear = 0; linear < out->lengthOf(); ++linear) {
+        LongType rest = linear;
+        LongType arrayOffset = 0;
+        size_t tensorOffset = 0;
+        for (int d = out->rankOf() - 1; d >= 0; --d) {
+          const LongType coord = rest % out->sizeAt(d);
+          rest /= out->sizeAt(d);
+          arrayOffset += coord * out->stridesOf()[d];
+          const int unsqueezedDim = d >= axis ? d + 1 : d;
+          tensorOffset += static_cast<size_t>(coord) * info->strides_in_bytes()[rank - 1 - unsqueezedDim];
+        }
+        std::memcpy(arrayBase + arrayOffset * static_cast<LongType>(width), tensorBase + tensorOffset, width);
+      }
+    } else {
+      copyFromTensor(outTensors[i], *outputs[i]);
+    }
+  }
   return Status::OK;
 }
 
@@ -176,13 +268,13 @@ Status permuteRun(NDArray& input, NDArray& output, const std::vector<LongType>& 
 
   Arm_Tensor inTensor, outTensor;
   inTensor.allocator()->init(getArmTensorInfo(input, Arm_DataLayout::UNKNOWN));
-  outTensor.allocator()->init(getArmTensorInfo(output, Arm_DataLayout::UNKNOWN));
+  const bool denseStaging = initLayoutOutputTensor(output, outTensor);
 
   arm_compute::NEPermute permute;
   permute.configure(&inTensor, &outTensor, armPerm);
 
   stageArmInput(input, inTensor);
-  const bool copyOutput = stageArmOutput(output, outTensor);
+  const bool copyOutput = stageLayoutOutput(output, outTensor, denseStaging);
   permute.run();
   if (copyOutput) copyFromTensor(outTensor, output);
   return Status::OK;
@@ -354,7 +446,8 @@ Status padRun(NDArray& input, NDArray& output, const std::vector<LongType>& padd
   outTensor.allocator()->init(getArmTensorInfo(output, Arm_DataLayout::UNKNOWN));
 
   arm_compute::NEPadLayer pad;
-  pad.configure(&inTensor, &outTensor, armPadding, arm_compute::PixelValue(padConstant), mode);
+  pad.configure(&inTensor, &outTensor, armPadding,
+                arm_compute::PixelValue(padConstant, inTensor.info()->data_type()), mode);
 
   stageArmInput(input, inTensor);
   const bool copyOutput = stageArmOutput(output, outTensor);
@@ -457,13 +550,13 @@ bool sliceKeptAxesMatchOutputRank(const std::vector<LongType>& outputAxis, int o
 Status sliceRun(NDArray& input, NDArray& output, const AclSliceSpec& spec) {
   Arm_Tensor inTensor, outTensor;
   inTensor.allocator()->init(getArmTensorInfo(input, Arm_DataLayout::UNKNOWN));
-  outTensor.allocator()->init(getArmTensorInfo(output, Arm_DataLayout::UNKNOWN));
+  const bool denseStaging = initLayoutOutputTensor(output, outTensor);
 
   arm_compute::NESlice slice;
   slice.configure(&inTensor, &outTensor, spec.starts, spec.ends);
 
   stageArmInput(input, inTensor);
-  const bool copyOutput = stageArmOutput(output, outTensor);
+  const bool copyOutput = stageLayoutOutput(output, outTensor, denseStaging);
   slice.run();
   if (copyOutput) copyFromTensor(outTensor, output);
   return Status::OK;
@@ -472,14 +565,14 @@ Status sliceRun(NDArray& input, NDArray& output, const AclSliceSpec& spec) {
 Status stridedSliceRun(NDArray& input, NDArray& output, const AclSliceSpec& spec) {
   Arm_Tensor inTensor, outTensor;
   inTensor.allocator()->init(getArmTensorInfo(input, Arm_DataLayout::UNKNOWN));
-  outTensor.allocator()->init(getArmTensorInfo(output, Arm_DataLayout::UNKNOWN));
+  const bool denseStaging = initLayoutOutputTensor(output, outTensor);
 
   arm_compute::NEStridedSlice stridedSlice;
   stridedSlice.configure(&inTensor, &outTensor, spec.starts, spec.ends, spec.strides, /*begin_mask=*/0,
                          spec.endMask, spec.shrinkAxisMask);
 
   stageArmInput(input, inTensor);
-  const bool copyOutput = stageArmOutput(output, outTensor);
+  const bool copyOutput = stageLayoutOutput(output, outTensor, denseStaging);
   stridedSlice.run();
   if (copyOutput) copyFromTensor(outTensor, output);
   return Status::OK;
@@ -585,7 +678,9 @@ class AclLayoutPrimitive final : public VendorPrimitive {
       if (input->rankOf() <= 0) return "ACL PERMUTE/TRANSPOSE input rank must be positive";
       if (callInts(call, "permutation").size() != static_cast<size_t>(input->rankOf()))
         return "ACL PERMUTE/TRANSPOSE needs a decoded permutation matching the input rank";
-      const std::string rejection = armOperandRejection({input, output}, AclStorageClass::FLOAT);
+      std::string rejection = armOperandRejection({input}, AclStorageClass::FLOAT);
+      if (!rejection.empty()) return rejection;
+      rejection = armRelaxedFloatOutputRejection(input, output);
       if (!rejection.empty()) return rejection;
       return "";
     }
@@ -676,7 +771,9 @@ class AclLayoutPrimitive final : public VendorPrimitive {
       // than reach NESlice::configure/NEStridedSlice::configure with one.
       if (output->lengthOf() == 0)
         return "ACL LAYOUT SLICE declines a zero-extent output (no ACL TensorInfo form for an empty dimension)";
-      const std::string rejection = armOperandRejection({input, output}, AclStorageClass::FLOAT);
+      std::string rejection = armOperandRejection({input}, AclStorageClass::FLOAT);
+      if (!rejection.empty()) return rejection;
+      rejection = armRelaxedFloatOutputRejection(input, output);
       if (!rejection.empty()) return rejection;
       return "";
     }
@@ -692,7 +789,7 @@ class AclLayoutPrimitive final : public VendorPrimitive {
     }
     if (isSplitLike(expansion)) {
       const int axis = static_cast<int>(callInts(call, "axis").at(0));
-      return splitRun(*inputs.at(0), outputs, axis);
+      return splitRun(*inputs.at(0), outputs, axis, expansion == LayoutExpansion::UNSTACK);
     }
     if (expansion == LayoutExpansion::STACK) {
       const int axis = static_cast<int>(callInts(call, "axis").at(0));

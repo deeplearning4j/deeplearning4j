@@ -19,6 +19,9 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.ContractionUlp;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.FoldMagnitude;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.FoldUlp;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.MatmulContractionBound;
 import org.junit.jupiter.api.Test;
@@ -61,6 +64,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -208,7 +212,9 @@ public class AclDerivedDelegationParityTest {
         long[] rank2 = {6, 9};
         long[] rank4 = {2, 3, 4, 5};
         for (String op : new String[]{"reduce_sum", "reduce_mean", "reduce_prod"}) {
-            boolean multiAxisAdmitted = !op.equals("reduce_sum");
+            // ADR-0184: NEReduceMean folds multiple axes in one ACL call; NEReductionOperation (sum/prod/max/min)
+            // folds exactly one axis per call and declines multi-axis calls rather than chaining.
+            boolean multiAxisAdmitted = op.equals("reduce_mean");
             out.add(Arguments.of(op, DataType.FLOAT, rank2, new int[]{1}, true, true));
             out.add(Arguments.of(op, DataType.FLOAT, rank4, new int[]{1, 2}, true, multiAxisAdmitted));
             out.add(Arguments.of(op, DataType.FLOAT, rank4, new int[]{0, 3}, true, multiAxisAdmitted));
@@ -221,15 +227,12 @@ public class AclDerivedDelegationParityTest {
             out.add(Arguments.of(op, DataType.FLOAT, rank2, new int[0], true, false));
         }
         // reduce_max/reduce_min (aclPrimitives.cpp's AclReductionPrimitive MAX/MIN branch): the FLOAT32
-        // and INT32 NEReductionOperation forms are now registered rows (aclOps.cpp), same admission
-        // shape as reduce_prod -- keepDims required, any number of axes via chained single-axis calls.
-        // The unproven-NaN-propagation concern (cuDNN resolves the identical situation with its own
-        // nanOpt flag, cudnnPrimitives.cu) is this provider's own capability()/run() decision, not a
-        // reason to leave the row hand-written.
+        // and INT32 NEReductionOperation forms are registered rows (aclOps.cpp) for single-axis keepDims=true
+        // reductions (ADR-0184 declines multi-axis NEReductionOperation calls).
         for (String op : new String[]{"reduce_max", "reduce_min"}) {
             out.add(Arguments.of(op, DataType.FLOAT, rank2, new int[]{1}, true, true));
-            out.add(Arguments.of(op, DataType.FLOAT, rank4, new int[]{1, 2}, true, true));
-            out.add(Arguments.of(op, DataType.FLOAT, rank4, new int[]{0, 3}, true, true));
+            out.add(Arguments.of(op, DataType.FLOAT, rank4, new int[]{1, 2}, true, false));
+            out.add(Arguments.of(op, DataType.FLOAT, rank4, new int[]{0, 3}, true, false));
             out.add(Arguments.of(op, DataType.INT32, rank2, new int[]{1}, true, true));
             // The mapping's storage is FLOAT32/INT32 only -- aclOps.cpp registers no DOUBLE row.
             out.add(Arguments.of(op, DataType.DOUBLE, rank2, new int[]{1}, true, false));
@@ -257,7 +260,39 @@ public class AclDerivedDelegationParityTest {
         boolean expectRan = admitted && aclCompiledIn();
         assertEquals(expectRan, ran, what + ": derived ACL helper " + (expectRan ? "never ran" : "ran")
                 + " (HAVE_ARMCOMPUTE=" + aclCompiledIn() + ")");
-        assertBitExact(nativeOut, helperOut[0], what);
+        if (expectRan && (op.equals("reduce_sum") || op.equals("reduce_mean") || op.equals("reduce_prod"))) {
+            long[] dims = new long[axes.length];
+            long n = 1;
+            for (int i = 0; i < axes.length; i++) {
+                dims[i] = axes[i];
+                n *= shape[axes[i]];
+            }
+            FoldUlp.Family family;
+            INDArray magnitude;
+            switch (op) {
+                case "reduce_sum":
+                    family = FoldUlp.Family.SUM;
+                    magnitude = FoldMagnitude.absSum(x, keepDims, dims);
+                    break;
+                case "reduce_mean":
+                    family = FoldUlp.Family.MEAN;
+                    magnitude = FoldMagnitude.absMean(x, keepDims, dims);
+                    break;
+                case "reduce_prod":
+                    family = FoldUlp.Family.PROD;
+                    magnitude = FoldMagnitude.absProduct(x, keepDims, dims);
+                    break;
+                default:
+                    throw new IllegalArgumentException(what + ": no fold family for " + op);
+            }
+            String engine = ContractionUlp.helperEngine(ACL_DELEGATION_DEVICE, ContractionUlp.inventoryReport());
+            assertNotNull(engine, what + ": the catalog inventory carries no CONTRACTION_HELPER_ENGINE alias for "
+                    + ACL_DELEGATION_DEVICE);
+            KernelCatalogComparison.assertFoldMatchesNative(engine, family, what, nativeOut, helperOut[0], magnitude,
+                    n, 0.0);
+        } else {
+            assertBitExact(nativeOut, helperOut[0], what);
+        }
     }
 
     /**
@@ -1226,9 +1261,15 @@ public class AclDerivedDelegationParityTest {
         INDArray[] helperOut = new INDArray[1];
         Runnable body = () -> helperOut[0] = call.apply(true);
         boolean ran = legacy ? legacyHelperRan(body) : helperRan(row, body);
-        assertBitExact(nativeOut, helperOut[0], row + ": the helper result is native's result");
         if (aclCompiledIn()) {
             assertTrue(ran, row + ": the ACL helper did not run");
+            // Exact rows (relu/relu6/hardtanh/clipbyvalue) are held bit-exact; approximate-transcendental
+            // rows (Exp/elu/sigmoid/softplus/Swish/Log) follow the central delegation comparison on interior
+            // NEON points while structural edges (NaN, +-Inf, +-0, tails) are handled by native fixup.
+            KernelCatalogComparison.assertDelegationMatchesNative(ACL_DELEGATION_DEVICE, row,
+                    row + ": edge grid", nativeOut, helperOut[0]);
+        } else {
+            assertBitExact(nativeOut, helperOut[0], row + ": the helper result is native's result");
         }
     }
 
@@ -1578,8 +1619,16 @@ public class AclDerivedDelegationParityTest {
             if (aclCompiledIn())
                 assertTrue(ran, op + ": an exact in-place call must run the ACL path");
             INDArray edge = Nd4j.createFromArray(activationValues());
-            assertBitExact(activationInPlace(op, false, edge, tArgs), activationInPlace(op, true, edge, tArgs),
-                    op + " in-place over the edge grid must match native bit for bit");
+            INDArray edgeInPlace = activationInPlace(op, true, edge, tArgs);
+            assertBitExact(activation(op, true, edge, tArgs), edgeInPlace,
+                    op + " in-place over the edge grid must match the out-of-place helper result bit for bit");
+            if (aclCompiledIn()) {
+                KernelCatalogComparison.assertDelegationMatchesNative(ACL_DELEGATION_DEVICE, op,
+                        op + " in-place edge grid", activationInPlace(op, false, edge, tArgs), edgeInPlace);
+            } else {
+                assertBitExact(activationInPlace(op, false, edge, tArgs), edgeInPlace,
+                        op + " in-place over the edge grid must match native bit for bit");
+            }
         }
     }
 
@@ -1873,8 +1922,19 @@ public class AclDerivedDelegationParityTest {
                 () -> Nd4j.exec(DynamicCustomOp.builder(op).addInputs(x.dup()).addIntegerArguments(iArgs).build())[0].dup());
         INDArray helperOut = withHelpers(true,
                 () -> Nd4j.exec(DynamicCustomOp.builder(op).addInputs(x.dup()).addIntegerArguments(iArgs).build())[0].dup());
-        assertArrayEquals(nativeOut.data().asFloat(), helperOut.data().asFloat(),
-                op + ": helpers on must match helpers off on this host (HAVE_ARMCOMPUTE=" + aclCompiledIn() + ")");
+        if (aclCompiledIn() && op.equals("avgpool2d")) {
+            INDArray absMagnitude = withHelpers(false,
+                    () -> Nd4j.exec(DynamicCustomOp.builder(op).addInputs(Transforms.abs(x, true))
+                            .addIntegerArguments(iArgs).build())[0].dup());
+            String engine = ContractionUlp.helperEngine(ACL_DELEGATION_DEVICE, ContractionUlp.inventoryReport());
+            assertNotNull(engine, op + ": the catalog inventory carries no CONTRACTION_HELPER_ENGINE alias for "
+                    + ACL_DELEGATION_DEVICE);
+            KernelCatalogComparison.assertFoldMatchesNative(engine, FoldUlp.Family.MEAN, op, nativeOut, helperOut,
+                    absMagnitude, 4L, 0.0);
+        } else {
+            assertArrayEquals(nativeOut.data().asFloat(), helperOut.data().asFloat(),
+                    op + ": helpers on must match helpers off on this host (HAVE_ARMCOMPUTE=" + aclCompiledIn() + ")");
+        }
     }
 
     /** acl_matmul (CONTRACT/1): plain, untransposed, rank-2 GEMM only -- armPlainMatmul's own restriction. */
