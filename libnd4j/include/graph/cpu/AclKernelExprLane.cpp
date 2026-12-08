@@ -601,6 +601,47 @@ bool aclReshapeTo(const AclKernelExprContext& ctx, const AclValue& src, const st
   return true;
 }
 
+bool aclBroadcastTo(const AclKernelExprContext& ctx, const AclValue& input, const std::vector<LongType>& target,
+                    AclValue* out) {
+  AclValue src = input;
+  if (src.shape == target) {
+    *out = src;
+    return true;
+  }
+  if (src.shape.size() > target.size()) return false;
+  if (src.shape.size() < target.size()) {
+    std::vector<LongType> expanded(target.size() - src.shape.size(), 1);
+    expanded.insert(expanded.end(), src.shape.begin(), src.shape.end());
+    AclValue reshaped;
+    if (!aclReshapeTo(ctx, src, expanded, &reshaped)) return false;
+    src = std::move(reshaped);
+  }
+  std::vector<LongType> multiples(target.size());
+  bool identity = true;
+  for (size_t i = 0; i < target.size(); ++i) {
+    if (src.shape[i] == target[i]) {
+      multiples[i] = 1;
+      continue;
+    }
+    if (src.shape[i] != 1) return false;
+    multiples[i] = target[i];
+    identity = false;
+  }
+  if (identity) {
+    *out = src;
+    return true;
+  }
+  std::vector<uint32_t> armMultiples;
+  armMultiples.reserve(multiples.size());
+  for (auto it = multiples.rbegin(); it != multiples.rend(); ++it) armMultiples.push_back(static_cast<uint32_t>(*it));
+  auto dst = aclFreshTensor(src.armType, target);
+  auto fn = std::make_unique<arm_compute::NETile>();
+  fn->configure(src.tensor.get(), dst.get(), arm_compute::Multiples(armMultiples));
+  if (!appendFunction(ctx, std::move(fn), {src.tensor, dst})) return false;
+  *out = AclValue(dst, src.armType, target, src.type);
+  return true;
+}
+
 bool aclPermute(const AclKernelExprContext& ctx, const AclValue& src, const arm_compute::PermutationVector& perm,
                 const std::vector<LongType>& newShape, AclValue* out) {
   auto dst = aclFreshTensor(src.armType, newShape);
@@ -795,26 +836,35 @@ struct AclExprLane {
     // geglu/swiglu/reglu lastAxisHalves, or INPUT_GATHER over a wider source
     // table) iterate over the stage's output space (`stageShape`), while
     // `values` carry the raw gather sources whose shapes differ from
-    // `stageShape` (e.g. [2, 4] source vs [2, 2] map space). Keep `stageShape`
-    // for those bodies instead of overwriting `shape` with the source shape.
+    // `stageShape` (e.g. [2, 4] source vs [2, 2] map space). Likewise, a shifted
+    // MAP body (describeLastAxisHalves) passes the unreferenced raw input at
+    // ordinal 0 alongside the two shifted halves at ordinals 1..2; only the
+    // `values` actually referenced by ExprOp::INPUT nodes participate in the
+    // expression's broadcast shape.
     bool usesOutputSpace = false;
+    std::vector<bool> referenced(values.size(), false);
+    bool anyReferenced = false;
     for (const auto& node : body.nodes()) {
       if (node.op == ExprOp::INPUT_GATHER || node.op == ExprOp::OUTPUT_COORD ||
           node.op == ExprOp::OUTPUT_EXTENT) {
         usesOutputSpace = true;
         break;
       }
+      if (node.op == ExprOp::INPUT && node.index >= 0 && static_cast<size_t>(node.index) < values.size()) {
+        referenced[static_cast<size_t>(node.index)] = true;
+        anyReferenced = true;
+      }
     }
-    // Pure elementwise bodies use vendor broadcasting over `values`; a scalar
-    // control/value may be the first operand while another operand owns the
-    // full presentation.
-    if (usesOutputSpace || values.empty()) {
+    if (usesOutputSpace || !anyReferenced) {
       shape = stageShape;
     } else {
       size_t rank = 0;
-      for (const auto& value : values) rank = std::max(rank, value.shape.size());
+      for (size_t i = 0; i < values.size(); ++i)
+        if (referenced[i]) rank = std::max(rank, values[i].shape.size());
       shape.assign(rank, 1);
-      for (const auto& value : values) {
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (!referenced[i]) continue;
+        const auto& value = values[i];
         const size_t leading = rank - value.shape.size();
         for (size_t d = 0; d < value.shape.size(); ++d) {
           auto& extent = shape[leading + d];
@@ -1143,14 +1193,21 @@ AclValue kexprLogical(AclExprLane& lane, const AclExprArgs& args) {
 }
 
 AclValue kexprSelect(AclExprLane& lane, const AclExprArgs& args) {
-  auto dst = aclFreshTensor(args.b->armType, lane.shape);
-  auto fn = std::make_unique<arm_compute::NESelect>();
-  fn->configure(args.a->tensor.get(), args.b->tensor.get(), args.c->tensor.get(), dst.get());
-  if (!appendFunction(lane.ctx, std::move(fn), {args.a->tensor, args.b->tensor, args.c->tensor, dst})) {
+  AclValue cond, ifTrue, ifFalse;
+  if (!aclBroadcastTo(lane.ctx, *args.a, lane.shape, &cond) ||
+      !aclBroadcastTo(lane.ctx, *args.b, lane.shape, &ifTrue) ||
+      !aclBroadcastTo(lane.ctx, *args.c, lane.shape, &ifFalse)) {
     lane.failed = true;
     return {};
   }
-  return AclValue(dst, args.b->armType, lane.shape);
+  auto dst = aclFreshTensor(ifTrue.armType, lane.shape);
+  auto fn = std::make_unique<arm_compute::NESelect>();
+  fn->configure(cond.tensor.get(), ifTrue.tensor.get(), ifFalse.tensor.get(), dst.get());
+  if (!appendFunction(lane.ctx, std::move(fn), {cond.tensor, ifTrue.tensor, ifFalse.tensor, dst})) {
+    lane.failed = true;
+    return {};
+  }
+  return AclValue(dst, ifTrue.armType, lane.shape);
 }
 
 // FLOOR: arm_compute::NEFloor. Bit-exact (NEON vfloorq_f32 / scalar
@@ -1765,48 +1822,12 @@ std::vector<AclValue> tokenPrefix(AclExprLane& lane, const AclTokenArgs& args) {
 // identity size-1 axis is tiled by the target's extent via arm_compute::
 // NETile, every other axis must already match.
 std::vector<AclValue> tokenBroadcast(AclExprLane& lane, const AclTokenArgs& args) {
-  AclValue src = args.operands[0];
-  const std::vector<LongType>& target = args.shape;
-  if (src.shape.size() > target.size()) {
+  AclValue out;
+  if (!aclBroadcastTo(lane.ctx, args.operands[0], args.shape, &out)) {
     lane.failed = true;
     return {};
   }
-  if (src.shape.size() < target.size()) {
-    std::vector<LongType> expanded(target.size() - src.shape.size(), 1);
-    expanded.insert(expanded.end(), src.shape.begin(), src.shape.end());
-    AclValue reshaped;
-    if (!aclReshapeTo(lane.ctx, src, expanded, &reshaped)) {
-      lane.failed = true;
-      return {};
-    }
-    src = std::move(reshaped);
-  }
-  std::vector<LongType> multiples(target.size());
-  bool identity = true;
-  for (size_t i = 0; i < target.size(); ++i) {
-    if (src.shape[i] == target[i]) {
-      multiples[i] = 1;
-      continue;
-    }
-    if (src.shape[i] != 1) {
-      lane.failed = true;
-      return {};
-    }
-    multiples[i] = target[i];
-    identity = false;
-  }
-  if (identity) return tokenValue(src);
-  std::vector<uint32_t> armMultiples;
-  armMultiples.reserve(multiples.size());
-  for (auto it = multiples.rbegin(); it != multiples.rend(); ++it) armMultiples.push_back(static_cast<uint32_t>(*it));
-  auto dst = aclFreshTensor(src.armType, target);
-  auto fn = std::make_unique<arm_compute::NETile>();
-  fn->configure(src.tensor.get(), dst.get(), arm_compute::Multiples(armMultiples));
-  if (!appendFunction(lane.ctx, std::move(fn), {src.tensor, dst})) {
-    lane.failed = true;
-    return {};
-  }
-  return tokenValue(AclValue(dst, src.armType, target));
+  return tokenValue(std::move(out));
 }
 
 std::vector<AclValue> tokenReshape(AclExprLane& lane, const AclTokenArgs& args) {
