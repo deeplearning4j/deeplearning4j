@@ -2104,11 +2104,67 @@ ConvKind aclKindOfExpansion(kernelspec::ConvolutionExpansion expansion) {
 // branch (armcomputeUtils.h) already assumes for its hand-built literal
 // vectors. NOT independently confirmed against an ACL build on this host --
 // see the class comment in aclPrimitives.h.
-arm_compute::PermutationVector armWeightPermutationVector(const std::vector<int64_t>& permutation) {
+// Convert an ND4J (outermost-first) axis permutation `dst[d] = src[nd4jPerm[d]]`
+// into ACL's innermost-first PermutationVector:
+//   dstAcl[a] = srcAcl[rank - 1 - nd4jPerm[rank - 1 - a]].
+arm_compute::PermutationVector armAclPermutationFromNd4j(const std::vector<int64_t>& nd4jPerm) {
+  const size_t rank = nd4jPerm.size();
   arm_compute::PermutationVector vector;
-  vector.set_num_dimensions(permutation.size());
-  for (size_t i = 0; i < permutation.size(); ++i) vector[i] = static_cast<unsigned int>(permutation[i]);
+  vector.set_num_dimensions(rank);
+  for (size_t a = 0; a < rank; ++a) {
+    vector[a] = static_cast<unsigned int>(rank - 1 - static_cast<size_t>(nd4jPerm[rank - 1 - a]));
+  }
   return vector;
+}
+
+// Derive the 4D ND4J weight permutation needed to put `weights` into the
+// exact layout ACL's NEConvolutionLayer / NEDeconvolutionLayer expects:
+//   - NCHW (`region.channelsFirst == true`):  ND4J [oC, iC, kH, kW] -> ACL [kW, kH, iC, oC]
+//   - NHWC (`region.channelsFirst == false`): ND4J [oC, kH, kW, iC] -> ACL [iC, kW, kH, oC]
+// For deconv2d, DL4J's weight layouts store (iC, oC) in the opposite slots of
+// conv2d (`wFormat 0: [kH,kW,oC,iC]`, `1: [iC,oC,kH,kW]`, `2: [iC,kH,kW,oC]`),
+// so windowWeights' toFormat1 yields [iC, oC, kH, kW] and we swap axes 0 and 1.
+// Returns an empty vector when the weights are already in ACL's target order.
+std::vector<int64_t> aclConvWeightNd4jPerm(const kernelspec::WindowRegion& region,
+                                           const std::vector<LongType>& weightShape, bool isDeconv,
+                                           std::string& error) {
+  const kernelspec::WindowWeights perm = kernelspec::windowWeights(region, weightShape, /*grouped=*/false);
+  if (!perm.reason.empty()) {
+    error = perm.reason;
+    return {};
+  }
+  std::vector<int64_t> toFormat1 =
+      perm.permutation.empty() ? std::vector<int64_t>{0, 1, 2, 3} : perm.permutation;
+  if (toFormat1.size() != 4) {
+    error = "ACL 2D convolution weight permutation requires rank 4";
+    return {};
+  }
+  if (isDeconv) std::swap(toFormat1[0], toFormat1[1]);
+  std::vector<int64_t> nd4jPerm =
+      region.channelsFirst ? toFormat1
+                           : std::vector<int64_t>{toFormat1[0], toFormat1[2], toFormat1[3], toFormat1[1]};
+  bool identity = true;
+  for (size_t d = 0; d < 4; ++d) identity = identity && nd4jPerm[d] == static_cast<int64_t>(d);
+  if (identity) nd4jPerm.clear();
+  return nd4jPerm;
+}
+
+void armStageConvInput(NDArray* array, Arm_Tensor& tensor) {
+  if (!array->hasPaddedBuffer() && !tensor.info()->has_padding()) {
+    tensor.allocator()->import_memory(array->buffer());
+  } else {
+    tensor.allocator()->allocate();
+    copyToTensor(*array, tensor);
+  }
+}
+
+bool armStageConvOutput(NDArray* array, Arm_Tensor& tensor) {
+  if (!array->hasPaddedBuffer() && !tensor.info()->has_padding()) {
+    tensor.allocator()->import_memory(array->buffer());
+    return false;
+  }
+  tensor.allocator()->allocate();
+  return true;
 }
 
 // Native's convolution bias add, on the FINISHED output: helpers::addBias, exactly as convolutions_conv2d.cpp:188-191,
@@ -2127,230 +2183,193 @@ void addConvBiasAtStorage(NDArray* bias, NDArray* output, bool channelsFirst) {
 }
 
 // ── conv2d / conv1d (NEConvolutionLayer) ────────────────────────────────────
-struct ArmConv2DArtifact {
-  Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
-  bool inImported = false, outImported = false, wImported = false;
-  bool hasPermute = false;
-  bool hasBias = false;
-  arm_compute::NEPermute permuter;
-  arm_compute::NEConvolutionLayer conv;
-};
-
-// Shared by conv2d and conv1d: conv1d's own synthetic-4D call site (run()
-// below) inserts the synthetic kH=1 axis at whichever slot
-// region.weightLayout's wFormat convention puts the kernel dims
-// (ConvolutionUtils::expectWeightsShape, the same helper conv1d.cpp's native
-// reshape uses), so the 4D weight shape reaching this function is genuinely
-// in that weightLayout's order with kH=1 inserted -- windowWeights() below
-// then permutes it into format1 exactly as it does for a real conv2d call
-// (identity when weightLayout is already format1, a real permutation
-// otherwise). `input`/`weights`/`output` are already the (possibly
-// reshaped-to-4D) NDArrays; `region` is the row's own decoded geometry;
-// `bias` is the call's own third operand, when it has one.
-Status runAclConv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArray* weights, NDArray* bias,
+// Configured per call rather than cached in DelegationArtifactCache: ACL's
+// NEConvolutionLayer::run() runs prepare() once to pre-pack weights into an
+// internal GEMM buffer and marks the weight tensor unused, so reusing a cached
+// NEConvolutionLayer across calls with new weight values would read stale weights.
+Status runAclConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDArray* weights, NDArray* bias,
                         NDArray* output, const kernelspec::WindowRegion& region) {
-  const auto dataLayout =
-      armDataLayoutTag(region.channelsFirst);
+  const auto dataLayout = armDataLayoutTag(region.channelsFirst);
   const bool hasBias = bias != nullptr;
 
-  static kernelspec::DelegationArtifactCache<ArmConv2DArtifact> cache;
-  ArmConv2DArtifact& artifact = cache.getOrBuild(call, [&](ArmConv2DArtifact& built) {
-    built.hasBias = hasBias;
-    built.inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
-    built.outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
-    built.wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
+  Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
+  inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+  outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+  wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
 
-    const std::vector<LongType> weightShape = *weights->getShapeAsVector();
-    const kernelspec::WindowWeights perm = kernelspec::windowWeights(region, weightShape, /*grouped=*/false);
-    Arm_Tensor* weightOperand = &built.wTensor;
-    if (!perm.reason.empty()) throw std::runtime_error("ACL CONVOLUTION run: " + perm.reason);
-    built.hasPermute = !perm.permutation.empty();
-    if (built.hasPermute) {
-      const arm_compute::PermutationVector permVector = armWeightPermutationVector(perm.permutation);
-      Arm_TensorShape permShape;
-      const int rank = static_cast<int>(perm.permutation.size());
-      permShape.set_num_dimensions(rank);
-      const auto* wInfoPtr = built.wTensor.info();
-      for (int i = 0; i < rank; i++) permShape[i] = wInfoPtr->dimension(permVector[i]);
-      for (int i = rank; i < arm_compute::MAX_DIMS; i++) permShape[i] = 1;
-      Arm_TensorInfo permInfo(permShape, 1, wInfoPtr->data_type(), dataLayout);
-      built.wPermTensor.allocator()->init(permInfo);
-      built.permuter.configure(&built.wTensor, &built.wPermTensor, permVector);
-      built.wPermTensor.allocator()->allocate();
-      weightOperand = &built.wPermTensor;
-    }
+  const std::vector<LongType> weightShape = *weights->getShapeAsVector();
+  std::string permError;
+  const std::vector<int64_t> nd4jPerm = aclConvWeightNd4jPerm(region, weightShape, /*isDeconv=*/false, permError);
+  if (!permError.empty()) throw std::runtime_error("ACL CONVOLUTION run: " + permError);
 
-    Arm_WeightsInfo weightsInfo(false, static_cast<unsigned int>(region.kernel[region.kernel.size() - 1]),
-                                static_cast<unsigned int>(region.kernel[0]), 1);
-    arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[region.dilations.size() - 1]),
-                                 static_cast<unsigned int>(region.dilations[0]));
-    arm_compute::PadStrideInfo pad(
-        static_cast<unsigned int>(region.strides[region.strides.size() - 1]),
-        static_cast<unsigned int>(region.strides[0]),
-        static_cast<unsigned int>(region.padsBegin[region.padsBegin.size() - 1]),
-        static_cast<unsigned int>(region.padsEnd[region.padsEnd.size() - 1]),
-        static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
-        arm_compute::DimensionRoundingType::FLOOR);
+  Arm_Tensor* weightOperand = &wTensor;
+  arm_compute::NEPermute permuter;
+  const bool hasPermute = !nd4jPerm.empty();
+  if (hasPermute) {
+    const arm_compute::PermutationVector permVector = armAclPermutationFromNd4j(nd4jPerm);
+    Arm_TensorShape permShape;
+    permShape.set_num_dimensions(4);
+    const auto* wInfoPtr = wTensor.info();
+    for (int i = 0; i < 4; i++) permShape[i] = wInfoPtr->dimension(permVector[i]);
+    for (int i = 4; i < arm_compute::MAX_DIMS; i++) permShape[i] = 1;
+    Arm_TensorInfo permInfo(permShape, 1, wInfoPtr->data_type(), dataLayout);
+    wPermTensor.allocator()->init(permInfo);
+    permuter.configure(&wTensor, &wPermTensor, permVector);
+    weightOperand = &wPermTensor;
+  }
 
-    // No bias operand: the bias is added at storage after the contraction (addConvBiasAtStorage).
-    // ADR-0184 decision 5: the translation states every numeric knob ACL exposes. enable_fast_math=false keeps
-    // Winograd and reduced-precision kernels out of the contraction, as the GEMM and FC translations do.
-    built.conv.configure(&built.inTensor, weightOperand, /*biases=*/nullptr, &built.outTensor, pad, weightsInfo,
-                         dilation, arm_compute::ActivationLayerInfo(), /*enable_fast_math=*/false,
-                         /*num_groups=*/1);
+  Arm_WeightsInfo weightsInfo(false, static_cast<unsigned int>(region.kernel[region.kernel.size() - 1]),
+                              static_cast<unsigned int>(region.kernel[0]), 1);
+  arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[region.dilations.size() - 1]),
+                               static_cast<unsigned int>(region.dilations[0]));
+  arm_compute::PadStrideInfo pad(
+      static_cast<unsigned int>(region.strides[region.strides.size() - 1]),
+      static_cast<unsigned int>(region.strides[0]),
+      static_cast<unsigned int>(region.padsBegin[region.padsBegin.size() - 1]),
+      static_cast<unsigned int>(region.padsEnd[region.padsEnd.size() - 1]),
+      static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
+      arm_compute::DimensionRoundingType::FLOOR);
 
-    built.inImported = armPrepareCachedTensor(input, built.inTensor);
-    built.outImported = armPrepareCachedTensor(output, built.outTensor);
-    // wTensor is always prepared, permuted or not: when hasPermute it is the
-    // SOURCE permuter.run() reads from every call, not the operand the conv
-    // layer itself was configured against (wPermTensor, already allocated
-    // and persistent above).
-    built.wImported = armPrepareCachedTensor(weights, built.wTensor);
-  });
+  // No bias operand: the bias is added at storage after the contraction (addConvBiasAtStorage).
+  // ADR-0184 decision 5: enable_fast_math=false keeps Winograd and reduced-precision kernels out.
+  arm_compute::NEConvolutionLayer conv;
+  conv.configure(&inTensor, weightOperand, /*biases=*/nullptr, &outTensor, pad, weightsInfo, dilation,
+                 arm_compute::ActivationLayerInfo(), /*enable_fast_math=*/false, /*num_groups=*/1);
 
-  NDArray* copyIn = nullptr;
-  NDArray* copyOut = nullptr;
-  NDArray* copyW = nullptr;
-  armRebindCachedTensor(input, artifact.inTensor, artifact.inImported, &copyIn);
-  armRebindCachedTensor(output, artifact.outTensor, artifact.outImported, &copyOut);
-  armRebindCachedTensor(weights, artifact.wTensor, artifact.wImported, &copyW);
-  if (copyIn) copyToTensor(*copyIn, artifact.inTensor);
-  if (copyW) copyToTensor(*copyW, artifact.wTensor);
-  if (artifact.hasPermute) artifact.permuter.run();
+  if (hasPermute) wPermTensor.allocator()->allocate();
+  armStageConvInput(input, inTensor);
+  armStageConvInput(weights, wTensor);
+  const bool copyOut = armStageConvOutput(output, outTensor);
 
-  artifact.conv.run();
-  if (copyOut) copyFromTensor(artifact.outTensor, *copyOut);
+  if (hasPermute) permuter.run();
+  conv.run();
+  if (copyOut) copyFromTensor(outTensor, *output);
   if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
   return sd::Status::OK;
 }
 
 // ── depthwise_conv2d (NEDepthwiseConvolutionLayer) ──────────────────────────
-// Never permutes its weights, matching depthwiseConv2d.cpp's own hand code
-// exactly (direct import at `dataLayout`, no PermutationVector anywhere).
-struct ArmDepthwiseConvArtifact {
-  Arm_Tensor inTensor, outTensor, wTensor;
-  bool inImported = false, outImported = false, wImported = false;
-  bool hasBias = false;
-  arm_compute::NEDepthwiseConvolutionLayer depthwise;
-};
-
-Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArray* weights, NDArray* bias,
+// ACL v25.04 NEDepthwiseConvolutionLayer expects 3D weights:
+//   - NCHW: ACL [kW, kH, iC * mC]  (ND4J [iC * mC, kH, kW], channel = ic * mC + m)
+//   - NHWC: ACL [iC * mC, kW, kH]  (ND4J [kH, kW, iC * mC], channel = ic * mC + m)
+Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDArray* weights, NDArray* bias,
                                  NDArray* output, const kernelspec::WindowRegion& region) {
-  const auto dataLayout =
-      armDataLayoutTag(region.channelsFirst);
+  const auto dataLayout = armDataLayoutTag(region.channelsFirst);
   const bool hasBias = bias != nullptr;
 
-  static kernelspec::DelegationArtifactCache<ArmDepthwiseConvArtifact> cache;
-  ArmDepthwiseConvArtifact& artifact = cache.getOrBuild(call, [&](ArmDepthwiseConvArtifact& built) {
-    built.hasBias = hasBias;
-    built.inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
-    built.outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
-    built.wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
+  const LongType iC = region.channelsFirst ? input->sizeAt(1) : input->sizeAt(3);
+  const LongType mC = region.depthMultiplier;
+  const LongType kH = region.kernel[0];
+  const LongType kW = region.kernel[1];
 
-    arm_compute::PadStrideInfo pad(
-        static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
-        static_cast<unsigned int>(region.padsBegin[1]), static_cast<unsigned int>(region.padsEnd[1]),
-        static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
-        arm_compute::DimensionRoundingType::FLOOR);
-    arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[1]),
-                                 static_cast<unsigned int>(region.dilations[0]));
+  std::vector<LongType> perm4d;
+  if (region.channelsFirst) {
+    // Target ND4J [iC, mC, kH, kW] -> reshape [iC * mC, kH, kW]
+    if (region.weightLayout == 0) perm4d = {2, 3, 0, 1};       // [kH, kW, iC, mC]
+    else if (region.weightLayout == 1) perm4d = {1, 0, 2, 3};  // [mC, iC, kH, kW]
+    else if (region.weightLayout == 2) perm4d = {3, 0, 1, 2};  // [mC, kH, kW, iC]
+    else throw std::runtime_error("ACL depthwise_conv2d: unsupported weightLayout");
+  } else {
+    // Target ND4J [kH, kW, iC, mC] -> reshape [kH, kW, iC * mC]
+    if (region.weightLayout == 0) perm4d = {};                 // already [kH, kW, iC, mC]
+    else if (region.weightLayout == 1) perm4d = {2, 3, 1, 0};  // [mC, iC, kH, kW]
+    else if (region.weightLayout == 2) perm4d = {1, 2, 3, 0};  // [mC, kH, kW, iC]
+    else throw std::runtime_error("ACL depthwise_conv2d: unsupported weightLayout");
+  }
 
-    // No bias operand: the arm_conv kernels would seed the accumulator with it (addConvBiasAtStorage).
-    built.depthwise.configure(&built.inTensor, &built.wTensor, /*biases=*/nullptr, &built.outTensor, pad,
-                              static_cast<unsigned int>(region.depthMultiplier), arm_compute::ActivationLayerInfo(),
-                              dilation);
+  NDArray* wOwned = nullptr;
+  NDArray* wSrc = weights;
+  if (!perm4d.empty()) {
+    wOwned = weights->permute(perm4d, /*copyToNewBuff=*/true, /*resetStrides=*/true);
+    wSrc = wOwned;
+  }
+  std::vector<LongType> shape3d = region.channelsFirst
+                                      ? std::vector<LongType>{iC * mC, kH, kW}
+                                      : std::vector<LongType>{kH, kW, iC * mC};
+  const bool copyReshape = wOwned == nullptr && (weights->ordering() != 'c' || weights->isView());
+  NDArray* w3d = wSrc->reshape('c', shape3d, copyReshape);
 
-    built.inImported = armPrepareCachedTensor(input, built.inTensor);
-    built.outImported = armPrepareCachedTensor(output, built.outTensor);
-    built.wImported = armPrepareCachedTensor(weights, built.wTensor);
-  });
+  Arm_Tensor inTensor, outTensor, wTensor;
+  inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+  outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+  wTensor.allocator()->init(getArmTensorInfo(*w3d, dataLayout));
 
-  NDArray* copyIn = nullptr;
-  NDArray* copyOut = nullptr;
-  NDArray* copyW = nullptr;
-  armRebindCachedTensor(input, artifact.inTensor, artifact.inImported, &copyIn);
-  armRebindCachedTensor(output, artifact.outTensor, artifact.outImported, &copyOut);
-  armRebindCachedTensor(weights, artifact.wTensor, artifact.wImported, &copyW);
-  if (copyIn) copyToTensor(*copyIn, artifact.inTensor);
-  if (copyW) copyToTensor(*copyW, artifact.wTensor);
+  arm_compute::PadStrideInfo pad(
+      static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
+      static_cast<unsigned int>(region.padsBegin[1]), static_cast<unsigned int>(region.padsEnd[1]),
+      static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
+      arm_compute::DimensionRoundingType::FLOOR);
+  arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[1]),
+                               static_cast<unsigned int>(region.dilations[0]));
 
-  artifact.depthwise.run();
-  if (copyOut) copyFromTensor(artifact.outTensor, *copyOut);
+  // No bias operand: the arm_conv kernels would seed the accumulator with it (addConvBiasAtStorage).
+  arm_compute::NEDepthwiseConvolutionLayer depthwise;
+  depthwise.configure(&inTensor, &wTensor, /*biases=*/nullptr, &outTensor, pad,
+                      static_cast<unsigned int>(region.depthMultiplier), arm_compute::ActivationLayerInfo(), dilation);
+
+  armStageConvInput(input, inTensor);
+  armStageConvInput(w3d, wTensor);
+  const bool copyOut = armStageConvOutput(output, outTensor);
+
+  depthwise.run();
+  if (copyOut) copyFromTensor(outTensor, *output);
+  delete w3d;
+  delete wOwned;
   if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
   return sd::Status::OK;
 }
 
 // ── deconv2d (NEDeconvolutionLayer) -- bias only: the layer takes no activation ─
-struct ArmDeconvArtifact {
-  Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
-  bool inImported = false, outImported = false, wImported = false;
-  bool hasPermute = false;
-  bool hasBias = false;
-  arm_compute::NEPermute permuter;
-  arm_compute::NEDeconvolutionLayer deconv;
-};
-
-Status runAclDeconv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArray* weights, NDArray* bias,
+Status runAclDeconv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDArray* weights, NDArray* bias,
                           NDArray* output, const kernelspec::WindowRegion& region) {
-  const auto dataLayout =
-      armDataLayoutTag(region.channelsFirst);
+  const auto dataLayout = armDataLayoutTag(region.channelsFirst);
   const bool hasBias = bias != nullptr;
 
-  static kernelspec::DelegationArtifactCache<ArmDeconvArtifact> cache;
-  ArmDeconvArtifact& artifact = cache.getOrBuild(call, [&](ArmDeconvArtifact& built) {
-    built.hasBias = hasBias;
-    built.inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
-    built.outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
-    built.wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
+  Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
+  inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+  outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+  wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
 
-    const std::vector<LongType> weightShape = *weights->getShapeAsVector();
-    const kernelspec::WindowWeights perm = kernelspec::windowWeights(region, weightShape, /*grouped=*/false);
-    if (!perm.reason.empty()) throw std::runtime_error("ACL CONVOLUTION (deconv2d) run: " + perm.reason);
-    Arm_Tensor* weightOperand = &built.wTensor;
-    built.hasPermute = !perm.permutation.empty();
-    if (built.hasPermute) {
-      const arm_compute::PermutationVector permVector = armWeightPermutationVector(perm.permutation);
-      Arm_TensorShape permShape;
-      const int rank = static_cast<int>(perm.permutation.size());
-      permShape.set_num_dimensions(rank);
-      const auto* wInfoPtr = built.wTensor.info();
-      for (int i = 0; i < rank; i++) permShape[i] = wInfoPtr->dimension(permVector[i]);
-      for (int i = rank; i < arm_compute::MAX_DIMS; i++) permShape[i] = 1;
-      Arm_TensorInfo permInfo(permShape, 1, wInfoPtr->data_type(), dataLayout);
-      built.wPermTensor.allocator()->init(permInfo);
-      built.permuter.configure(&built.wTensor, &built.wPermTensor, permVector);
-      built.wPermTensor.allocator()->allocate();
-      weightOperand = &built.wPermTensor;
-    }
+  const std::vector<LongType> weightShape = *weights->getShapeAsVector();
+  std::string permError;
+  const std::vector<int64_t> nd4jPerm = aclConvWeightNd4jPerm(region, weightShape, /*isDeconv=*/true, permError);
+  if (!permError.empty()) throw std::runtime_error("ACL CONVOLUTION (deconv2d) run: " + permError);
 
-    arm_compute::PadStrideInfo pad(
-        static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
-        static_cast<unsigned int>(region.padsBegin[1]), static_cast<unsigned int>(region.padsEnd[1]),
-        static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
-        arm_compute::DimensionRoundingType::FLOOR);
+  Arm_Tensor* weightOperand = &wTensor;
+  arm_compute::NEPermute permuter;
+  const bool hasPermute = !nd4jPerm.empty();
+  if (hasPermute) {
+    const arm_compute::PermutationVector permVector = armAclPermutationFromNd4j(nd4jPerm);
+    Arm_TensorShape permShape;
+    permShape.set_num_dimensions(4);
+    const auto* wInfoPtr = wTensor.info();
+    for (int i = 0; i < 4; i++) permShape[i] = wInfoPtr->dimension(permVector[i]);
+    for (int i = 4; i < arm_compute::MAX_DIMS; i++) permShape[i] = 1;
+    Arm_TensorInfo permInfo(permShape, 1, wInfoPtr->data_type(), dataLayout);
+    wPermTensor.allocator()->init(permInfo);
+    permuter.configure(&wTensor, &wPermTensor, permVector);
+    weightOperand = &wPermTensor;
+  }
 
-    // No bias operand: the upsampled NEConvolutionLayer would hand it to CpuGemm's C (addConvBiasAtStorage).
-    // ADR-0184 decision 5: enable_fast_math=false, stated, as the forward convolution states it.
-    built.deconv.configure(&built.inTensor, weightOperand, /*bias=*/nullptr, &built.outTensor, pad,
-                           /*enable_fast_math=*/false);
+  arm_compute::PadStrideInfo pad(
+      static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
+      static_cast<unsigned int>(region.padsBegin[1]), static_cast<unsigned int>(region.padsEnd[1]),
+      static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
+      arm_compute::DimensionRoundingType::FLOOR);
 
-    built.inImported = armPrepareCachedTensor(input, built.inTensor);
-    built.outImported = armPrepareCachedTensor(output, built.outTensor);
-    built.wImported = armPrepareCachedTensor(weights, built.wTensor);
-  });
+  // No bias operand: the upsampled NEConvolutionLayer would hand it to CpuGemm's C (addConvBiasAtStorage).
+  // ADR-0184 decision 5: enable_fast_math=false, stated, as the forward convolution states it.
+  arm_compute::NEDeconvolutionLayer deconv;
+  deconv.configure(&inTensor, weightOperand, /*bias=*/nullptr, &outTensor, pad, /*enable_fast_math=*/false);
 
-  NDArray* copyIn = nullptr;
-  NDArray* copyOut = nullptr;
-  NDArray* copyW = nullptr;
-  armRebindCachedTensor(input, artifact.inTensor, artifact.inImported, &copyIn);
-  armRebindCachedTensor(output, artifact.outTensor, artifact.outImported, &copyOut);
-  armRebindCachedTensor(weights, artifact.wTensor, artifact.wImported, &copyW);
-  if (copyIn) copyToTensor(*copyIn, artifact.inTensor);
-  if (copyW) copyToTensor(*copyW, artifact.wTensor);
-  if (artifact.hasPermute) artifact.permuter.run();
+  if (hasPermute) wPermTensor.allocator()->allocate();
+  armStageConvInput(input, inTensor);
+  armStageConvInput(weights, wTensor);
+  const bool copyOut = armStageConvOutput(output, outTensor);
 
-  artifact.deconv.run();
-  if (copyOut) copyFromTensor(artifact.outTensor, *copyOut);
+  if (hasPermute) permuter.run();
+  deconv.run();
+  if (copyOut) copyFromTensor(outTensor, *output);
   if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
   return sd::Status::OK;
 }
@@ -2465,9 +2484,9 @@ Status AclConvolutionPrimitive::run(const ResolvedProgramCall& call, const std::
     // already NDArray*) returns an owning NDArray*, never freed here -- the
     // SAME lifetime convention conv1d.cpp's own hand code already relied on
     // (it never deletes input4D/output4D/weights4D either).
-    NDArray* input4D = input->reshape(input->ordering(), inputShape);
-    NDArray* output4D = output->reshape(output->ordering(), outputShape);
-    NDArray* weights4D = weights->reshape(weights->ordering(), weightsShape);
+    NDArray* input4D = input->reshape(input->ordering(), inputShape, /*copyToNewBuff=*/false);
+    NDArray* output4D = output->reshape(output->ordering(), outputShape, /*copyToNewBuff=*/false);
+    NDArray* weights4D = weights->reshape(weights->ordering(), weightsShape, /*copyToNewBuff=*/false);
     kernelspec::WindowRegion region2D = region;
     region2D.spatial = 2;
     region2D.kernel = {1, region.kernel[0]};
@@ -2475,7 +2494,11 @@ Status AclConvolutionPrimitive::run(const ResolvedProgramCall& call, const std::
     region2D.dilations = {1, region.dilations[0]};
     region2D.padsBegin = {0, region.padsBegin[0]};
     region2D.padsEnd = {0, region.padsEnd[0]};
-    return runAclConv2DCore(call, input4D, weights4D, bias, output4D, region2D);
+    const Status status = runAclConv2DCore(call, input4D, weights4D, bias, output4D, region2D);
+    delete input4D;
+    delete output4D;
+    delete weights4D;
+    return status;
   }
   if (kind == ConvKind::DECONV) return runAclDeconv2DCore(call, inputs[0], inputs[1], bias, output, region);
   throw std::runtime_error("ACL CONVOLUTION run: unmapped entry " + call.entry);

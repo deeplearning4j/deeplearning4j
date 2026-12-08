@@ -266,6 +266,16 @@ struct AclTensorRankLimit : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Hard vendor-library tuple limit: ACL v25.04's CpuCastKernel::validate rejects
+// unsupported (src, dst) pairs (notably every BFLOAT16 cast: CpuCastKernel.cpp
+// has no BFLOAT16 cases despite stale header doc comments), whereas configure()
+// does not call validate() in Release builds. Answering with
+// RouteVerdict::libraryLimit("ACL_CAST_TUPLE", ...) prevents admitting casts
+// that throw in CpuCastKernel::run_op.
+struct AclCastTupleLimit : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 std::string aclFormatRankLimit(const char* where, const std::vector<LongType>& shape) {
   std::string msg = std::string(where) + ": tensor rank " + std::to_string(shape.size()) +
                     " exceeds arm_compute::MAX_DIMS (" + std::to_string(arm_compute::MAX_DIMS) + ") for shape [";
@@ -479,11 +489,21 @@ bool aclCastConvert(const AclKernelExprContext& ctx, const AclValue& src, arm_co
   // bits of f32), so ConvertPolicy is inert here -- WRAP for parity with
   // every other aclCastConvert call.
   if (src.armType == arm_compute::DataType::BFLOAT16) {
+    const auto status = arm_compute::NEDepthConvertLayer::validate(src.tensor->info(), dst->info(),
+                                                                   arm_compute::ConvertPolicy::WRAP);
+    if (!status) {
+      throw AclCastTupleLimit("ACL25.04 NEDepthConvertLayer rejected cast tuple: " + status.error_description());
+    }
     auto fn = std::make_unique<arm_compute::NEDepthConvertLayer>();
     fn->configure(src.tensor.get(), dst.get(), arm_compute::ConvertPolicy::WRAP);
     if (!appendFunction(ctx, std::move(fn), {src.tensor, dst})) return false;
     *out = AclValue(dst, targetArmType, shape);
     return true;
+  }
+  const auto status =
+      arm_compute::NECast::validate(src.tensor->info(), dst->info(), arm_compute::ConvertPolicy::WRAP);
+  if (!status) {
+    throw AclCastTupleLimit("ACL25.04 NECast rejected cast tuple: " + status.error_description());
   }
   auto fn = std::make_unique<arm_compute::NECast>();
   fn->configure(src.tensor.get(), dst.get(), arm_compute::ConvertPolicy::WRAP);
@@ -2381,6 +2401,8 @@ std::vector<std::shared_ptr<arm_compute::Tensor>> emitAclKernelExprSlot(
     bindEmptyOutputs(lane, dispatch);
   } catch (const AclTensorRankLimit& e) {
     return reject(e.what());
+  } catch (const AclCastTupleLimit& e) {
+    return reject(e.what());
   }
   std::vector<std::shared_ptr<arm_compute::Tensor>> results;
   for (size_t o = 0; o < outputs.size(); ++o) {
@@ -2454,6 +2476,9 @@ kernelspec::ProbeResult AclExprLane::probeEmission(const kernelspec::KernelLane<
   } catch (const AclTensorRankLimit& e) {
     // Hard vendor-library ABI limit (arm_compute::MAX_DIMS == 6), not a defect in the lane.
     result.verdict = kernelspec::RouteVerdict::libraryLimit("ACL_MAX_DIMS", e.what());
+  } catch (const AclCastTupleLimit& e) {
+    // Hard vendor-library cast tuple limit (ACL v25.04 CpuCastKernel::validate), not a defect in the lane.
+    result.verdict = kernelspec::RouteVerdict::libraryLimit("ACL_CAST_TUPLE", e.what());
   } catch (const std::exception& e) {
     result.rejection = std::string("real emission threw: ") + e.what();
   } catch (...) {
