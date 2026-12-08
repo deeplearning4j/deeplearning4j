@@ -1290,10 +1290,18 @@ function(setup_armcompute)
     if(TARGET armcompute_external)
         set(HAVE_ARMCOMPUTE 1 PARENT_SCOPE)
         set(ARMCOMPUTE_LIBRARIES armcompute_interface PARENT_SCOPE)
+        if(NOT (ANDROID OR SD_ANDROID_BUILD OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
+            set(_ac_install_dir "${CMAKE_BINARY_DIR}/armcompute_install")
+            set(ARMCOMPUTE_SHARED_LIBRARIES
+                "${_ac_install_dir}/lib/armv8a-neon/libarm_compute.so"
+                "${_ac_install_dir}/lib/armv8a-neon/libarm_compute_graph.so"
+                PARENT_SCOPE)
+        endif()
         return()
     endif()
 
-    if(LIBND4J_BUILD_WITH_ARMCOMPUTE AND (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm64|ARM64"))
+    if(NOT (ANDROID OR SD_ANDROID_BUILD OR CMAKE_SYSTEM_NAME STREQUAL "Android") AND
+       (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm64|ARM64"))
         set(ARMCOMPUTE_INSTALL_DIR "${CMAKE_BINARY_DIR}/armcompute_install")
         set(ARMCOMPUTE_VERSION "v25.04")
         set(ARMCOMPUTE_ARCH "aarch64")
@@ -1302,6 +1310,9 @@ function(setup_armcompute)
         set(ARMCOMPUTE_PKG_NAME "arm_compute-${ARMCOMPUTE_VERSION}-${ARMCOMPUTE_PLATFORM}-${ARMCOMPUTE_ARCH}-${ARMCOMPUTE_FLAVOR}-bin")
         set(ARMCOMPUTE_URL "https://github.com/ARM-software/ComputeLibrary/releases/download/${ARMCOMPUTE_VERSION}/${ARMCOMPUTE_PKG_NAME}.tar.gz")
         set(ARMCOMPUTE_URL_HASH "SHA256=c7296ddb163a14da239b896b44dcb4b5d73d79623c4ba83c8ad1b8e653a99c92")
+        set(_ac_shared_libs
+            "${ARMCOMPUTE_INSTALL_DIR}/lib/armv8a-neon/libarm_compute.so"
+            "${ARMCOMPUTE_INSTALL_DIR}/lib/armv8a-neon/libarm_compute_graph.so")
 
         # --- Dependency cache check ---
         if(SD_DEP_CACHE)
@@ -1322,6 +1333,7 @@ function(setup_armcompute)
                 target_link_libraries(armcompute_interface INTERFACE arm_compute arm_compute_graph)
                 add_dependencies(armcompute_interface armcompute_external)
                 set(ARMCOMPUTE_LIBRARIES armcompute_interface PARENT_SCOPE)
+                set(ARMCOMPUTE_SHARED_LIBRARIES "${_ac_shared_libs}" PARENT_SCOPE)
                 set(HAVE_ARMCOMPUTE 1 PARENT_SCOPE)
                 message(STATUS "✅ ARM Compute setup complete (from cache)")
                 return()
@@ -1336,7 +1348,10 @@ function(setup_armcompute)
                 CONFIGURE_COMMAND ""
                 BUILD_COMMAND     ""
                 INSTALL_COMMAND   ${CMAKE_COMMAND} -E copy_directory <SOURCE_DIR> ${ARMCOMPUTE_INSTALL_DIR}
-                BUILD_BYPRODUCTS "${ARMCOMPUTE_INSTALL_DIR}/arm_compute/core/CL/CLKernelLibrary.h"
+                BUILD_BYPRODUCTS
+                    "${ARMCOMPUTE_INSTALL_DIR}/arm_compute/core/CL/CLKernelLibrary.h"
+                    "${ARMCOMPUTE_INSTALL_DIR}/lib/armv8a-neon/libarm_compute.so"
+                    "${ARMCOMPUTE_INSTALL_DIR}/lib/armv8a-neon/libarm_compute_graph.so"
                 ${SD_EXTERNAL_PROJECT_DOWNLOAD_TIMESTAMP_ARGS}
                 LOG_DOWNLOAD      OFF
                 LOG_CONFIGURE     OFF
@@ -1355,6 +1370,7 @@ function(setup_armcompute)
         add_dependencies(armcompute_interface armcompute_external)
 
         set(ARMCOMPUTE_LIBRARIES armcompute_interface PARENT_SCOPE)
+        set(ARMCOMPUTE_SHARED_LIBRARIES "${_ac_shared_libs}" PARENT_SCOPE)
         set(HAVE_ARMCOMPUTE 1 PARENT_SCOPE)
 
         # --- Cache store ---
@@ -3888,6 +3904,7 @@ function(setup_mlx)
         message(STATUS "MLX disabled (use -DSD_MLX=ON to enable)")
         set(HAVE_MLX OFF CACHE BOOL "MLX availability" FORCE)
         set(MLX "" PARENT_SCOPE)
+        set(MLX_SHARED_LIBRARY "" PARENT_SCOPE)
         return()
     endif()
 
@@ -3946,6 +3963,14 @@ function(setup_mlx)
         endif()
         set(HAVE_MLX ON CACHE BOOL "MLX availability" FORCE)
         set(MLX mlx_interface PARENT_SCOPE)
+        set(_mlx_shared_lib "")
+        foreach(_mlx_lib_item IN LISTS MLX_LIBRARIES)
+            if(_mlx_lib_item MATCHES "\\.(dylib|so)(\\.[0-9]+)*$")
+                set(_mlx_shared_lib "${_mlx_lib_item}")
+                break()
+            endif()
+        endforeach()
+        set(MLX_SHARED_LIBRARY "${_mlx_shared_lib}" PARENT_SCOPE)
         message(STATUS "MLX setup complete (pre-installed)")
         return()
     endif()
@@ -4183,6 +4208,11 @@ function(setup_mlx)
 
     set(HAVE_MLX ON CACHE BOOL "MLX availability" FORCE)
     set(MLX mlx_interface PARENT_SCOPE)
+    if(MLX_LIB_FILE MATCHES "\\.(dylib|so)(\\.[0-9]+)*$")
+        set(MLX_SHARED_LIBRARY "${MLX_LIB_FILE}" PARENT_SCOPE)
+    else()
+        set(MLX_SHARED_LIBRARY "" PARENT_SCOPE)
+    endif()
 
     if(_mlx_use_metal)
         message(STATUS "MLX ${MLX_VERSION} setup complete (building from source, Metal backend)")

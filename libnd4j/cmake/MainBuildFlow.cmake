@@ -1452,19 +1452,21 @@ function(configure_cpu_linking main_target_name)
             message(STATUS "✅ Android: added -fopenmp -static-openmp to linker for ${main_target_name}")
         endif()
 
-        # Bundle OpenMP runtime library for cross-platform deployment
-        if(NOT WIN32 AND NOT ANDROID AND OpenMP_omp_LIBRARY AND EXISTS "${OpenMP_omp_LIBRARY}")
-            message(STATUS "📦 Bundling OpenMP library: ${OpenMP_omp_LIBRARY}")
-            add_custom_command(TARGET ${main_target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OpenMP_omp_LIBRARY}" "${CMAKE_BINARY_DIR}/libomp.dylib"
-                COMMENT "Copying libomp to output directory for bundling"
-            )
-        endif()
+        # On macOS, OpenMP_omp_LIBRARY (e.g. Homebrew libomp.dylib) is staged
+        # through StageSharedRuntime.cmake below so it is recorded in
+        # shared-runtime-manifest.txt, rewritten to @rpath/libomp.dylib, and
+        # ad-hoc signed alongside the backend dylib.
     elseif(NOT APPLE)
         # Only use -fopenmp fallback on non-Apple platforms (Apple Clang rejects it)
         target_link_libraries(${main_target_name} PUBLIC "-fopenmp")
     else()
         message(WARNING "⚠️ OpenMP not found on macOS — building without OpenMP support")
+    endif()
+
+    if(APPLE)
+        # Ensure libnd4jcpu.dylib resolves @rpath/*.dylib (libomp, libmlx,
+        # LLVM/MLIR) from the extracted classifier directory beside itself.
+        target_link_options(${main_target_name} PRIVATE "-Wl,-rpath,@loader_path")
     endif()
 
     # SDZ SameDiff archives are ZIP/DEFLATE by default, so link zlib when available.
@@ -1507,10 +1509,21 @@ function(configure_cpu_linking main_target_name)
         list(APPEND _cpu_shared_runtimes "$<TARGET_FILE:${_compiler_runtime_target}>")
     endforeach()
     list(APPEND _cpu_shared_runtimes ${_cpu_openvino_runtimes})
+    if(APPLE AND OpenMP_CXX_FOUND AND OpenMP_omp_LIBRARY AND EXISTS "${OpenMP_omp_LIBRARY}")
+        list(APPEND _cpu_shared_runtimes "${OpenMP_omp_LIBRARY}")
+    endif()
+    if(HAVE_MLX AND DEFINED MLX_SHARED_LIBRARY AND MLX_SHARED_LIBRARY)
+        list(APPEND _cpu_shared_runtimes "${MLX_SHARED_LIBRARY}")
+    endif()
+    if(HAVE_ARMCOMPUTE AND DEFINED ARMCOMPUTE_SHARED_LIBRARIES AND ARMCOMPUTE_SHARED_LIBRARIES AND
+       NOT (ANDROID OR SD_ANDROID_BUILD OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
+        list(APPEND _cpu_shared_runtimes ${ARMCOMPUTE_SHARED_LIBRARIES})
+    endif()
     list(JOIN _cpu_shared_runtimes "|" _cpu_shared_runtimes_pipe)
     add_custom_command(TARGET ${main_target_name} POST_BUILD
         COMMAND ${CMAKE_COMMAND}
             "-DRUNTIME_LIBRARIES_PIPE=${_cpu_shared_runtimes_pipe}"
+            "-DPRIMARY_RUNTIME=$<TARGET_FILE:${main_target_name}>"
             "-DREADELF=${CMAKE_READELF}"
             "-DOTOOL=${CMAKE_OTOOL}"
             "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"

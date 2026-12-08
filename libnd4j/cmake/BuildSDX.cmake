@@ -376,6 +376,23 @@ function(configure_sdx_cpu_linking main_target_name)
     find_package(OpenMP QUIET)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(${main_target_name} PUBLIC OpenMP::OpenMP_CXX)
+        if(APPLE AND OpenMP_omp_LIBRARY AND EXISTS "${OpenMP_omp_LIBRARY}")
+            target_link_options(${main_target_name} PRIVATE "-Wl,-rpath,@loader_path")
+            find_program(_sdx_install_name_tool NAMES install_name_tool)
+            find_program(_sdx_codesign NAMES codesign)
+            if(_sdx_install_name_tool)
+                add_custom_command(TARGET ${main_target_name} POST_BUILD
+                    COMMAND "${_sdx_install_name_tool}" -change "${OpenMP_omp_LIBRARY}" "@rpath/libomp.dylib" "$<TARGET_FILE:${main_target_name}>"
+                    COMMENT "Rewriting libomp install name to @rpath/libomp.dylib in ${main_target_name}"
+                    VERBATIM)
+                if(_sdx_codesign)
+                    add_custom_command(TARGET ${main_target_name} POST_BUILD
+                        COMMAND "${_sdx_codesign}" --force --sign - "$<TARGET_FILE:${main_target_name}>"
+                        COMMENT "Ad-hoc signing ${main_target_name} after install_name_tool"
+                        VERBATIM)
+                endif()
+            endif()
+        endif()
     elseif(NOT APPLE)
         target_link_libraries(${main_target_name} PUBLIC "-fopenmp")
     endif()

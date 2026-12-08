@@ -198,13 +198,19 @@
                         </goals>
                         <configuration>
                             <target>
-                                <!-- Copy any additional .so files from libnd4j build dir (e.g., libomp.so) -->
+                                <!-- Copy staged shared runtimes and sidecar resources from libnd4j build dir (e.g., libLLVM, libMLIR, libomp.dylib, libmlx.dylib, mlx.metallib, libarm_compute.so) -->
                                 <copy todir="${javacpp.build.output.path}" failonerror="false" verbose="true" overwrite="true">
                                     <fileset dir="${libnd4j.outputPath}">
                                         <include name="*.so"/>
                                         <include name="*.so.*"/>
+                                        <include name="*.dylib"/>
+                                        <include name="*.metallib"/>
                                         <exclude name="libnd4jcpu.so"/>
+                                        <exclude name="libnd4jcpu.dylib"/>
+                                        <exclude name="libjnind4jcpu.dylib"/>
+                                        <exclude name="libsdx_*.dylib"/>
                                         <exclude name="*.so.tmp*"/>
+                                        <exclude name="*.dylib.tmp*"/>
                                     </fileset>
                                 </copy>
                             </target>

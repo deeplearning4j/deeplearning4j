@@ -787,7 +787,9 @@ set(_runtime_manifest_path "${OUTPUT_DIR}/shared-runtime-manifest.txt")
 if(EXISTS "${_runtime_manifest_path}")
     file(STRINGS "${_runtime_manifest_path}" _previous_runtime_names)
     foreach(_previous_runtime_name IN LISTS _previous_runtime_names)
-        if(NOT _previous_runtime_name STREQUAL "" AND
+        if(_previous_runtime_name MATCHES "^# resource=([^/\\\\]+)$")
+            file(REMOVE "${OUTPUT_DIR}/${CMAKE_MATCH_1}")
+        elseif(NOT _previous_runtime_name STREQUAL "" AND
            NOT _previous_runtime_name MATCHES "^#" AND
            NOT _previous_runtime_name MATCHES "[/\\\\]")
             file(REMOVE "${OUTPUT_DIR}/${_previous_runtime_name}")
@@ -836,6 +838,29 @@ foreach(_runtime_library IN LISTS _runtime_libraries)
     list(APPEND _staged_runtime_names "${_runtime_name}")
     list(APPEND _staged_package_names "${_runtime_name}")
     message(STATUS "Staged shared runtime: ${_runtime_output}")
+
+    # MLX on Apple Silicon loads its compiled Metal shader library (mlx.metallib)
+    # from beside libmlx.dylib. Stage it as a manifest-tracked resource so
+    # SharedCompilerRuntime extracts it into the same cache directory at runtime.
+    if(APPLE AND _runtime_name STREQUAL "libmlx.dylib")
+        get_filename_component(_mlx_runtime_dir "${_runtime_real_path}" DIRECTORY)
+        set(_mlx_metallib_src "${_mlx_runtime_dir}/mlx.metallib")
+        if(EXISTS "${_mlx_metallib_src}")
+            set(_mlx_metallib_dst "${OUTPUT_DIR}/mlx.metallib")
+            execute_process(
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DINPUT_FILE=${_mlx_metallib_src}"
+                    "-DOUTPUT_FILE=${_mlx_metallib_dst}"
+                    -P "${CMAKE_CURRENT_LIST_DIR}/StageArtifact.cmake"
+                RESULT_VARIABLE _metallib_copy_result)
+            if(NOT _metallib_copy_result EQUAL 0 OR NOT EXISTS "${_mlx_metallib_dst}")
+                message(FATAL_ERROR
+                    "Failed to stage MLX Metal shader library '${_mlx_metallib_src}' at '${_mlx_metallib_dst}'")
+            endif()
+            list(APPEND _staged_resource_names "mlx.metallib")
+            message(STATUS "Staged MLX Metal shader resource: ${_mlx_metallib_dst}")
+        endif()
+    endif()
 endforeach()
 
 # Preserve compatibility filenames that intentionally differ from a library's
@@ -931,6 +956,176 @@ if(DEFINED RUNTIME_POLICY AND RUNTIME_POLICY STREQUAL "zluda-amd" AND
         _set_zluda_origin_runpath("${_zluda_runpath_file}")
         message(STATUS
             "Set self-contained ZLUDA RUNPATH: ${_zluda_runpath_file}")
+    endforeach()
+endif()
+
+# On macOS, Homebrew/build-tree dylibs (such as libomp.dylib from
+# /opt/homebrew/opt/libomp/lib/libomp.dylib) embed absolute install names that
+# do not exist on end-user machines. Normalize every staged dylib's LC_ID_DYLIB
+# and every matching LC_LOAD_DYLIB reference in PRIMARY_RUNTIME and staged
+# dylibs to @rpath/<name>, breaking any StageArtifact hardlink first so build-host
+# files are never mutated, then ad-hoc re-sign modified Mach-O binaries for Apple
+# Silicon signature verification.
+if(APPLE AND _staged_runtime_names)
+    find_program(_macos_install_name_tool NAMES install_name_tool)
+    find_program(_macos_codesign NAMES codesign)
+    if(NOT _macos_install_name_tool)
+        message(FATAL_ERROR
+            "macOS shared-runtime staging requires install_name_tool")
+    endif()
+    if(NOT DEFINED OTOOL OR OTOOL STREQUAL "" OR NOT EXISTS "${OTOOL}")
+        message(FATAL_ERROR
+            "macOS shared-runtime staging requires OTOOL")
+    endif()
+
+    function(_macos_ensure_writable_copy _file_path)
+        string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef _macos_copy_nonce)
+        set(_macos_tmp "${_file_path}.macos-copy-${_macos_copy_nonce}")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_file_path}" "${_macos_tmp}"
+            RESULT_VARIABLE _macos_copy_res)
+        if(NOT _macos_copy_res EQUAL 0 OR NOT EXISTS "${_macos_tmp}")
+            message(FATAL_ERROR "Failed to create writable copy of '${_file_path}'")
+        endif()
+        file(REMOVE "${_file_path}")
+        file(RENAME "${_macos_tmp}" "${_file_path}")
+        file(CHMOD "${_file_path}" PERMISSIONS
+            OWNER_READ OWNER_WRITE OWNER_EXECUTE
+            GROUP_READ GROUP_EXECUTE
+            WORLD_READ WORLD_EXECUTE)
+    endfunction()
+
+    set(_macos_detached_files "")
+    set(_macos_modified_binaries "")
+
+    foreach(_staged_dylib_name IN LISTS _staged_runtime_names)
+        if(NOT _staged_dylib_name MATCHES "\\.dylib$")
+            continue()
+        endif()
+        set(_staged_dylib_path "${OUTPUT_DIR}/${_staged_dylib_name}")
+        execute_process(
+            COMMAND "${OTOOL}" -D "${_staged_dylib_path}"
+            RESULT_VARIABLE _otool_d_res
+            OUTPUT_VARIABLE _otool_d_out
+            ERROR_VARIABLE _otool_d_err)
+        if(NOT _otool_d_res EQUAL 0)
+            message(FATAL_ERROR
+                "Failed to read Mach-O install name of '${_staged_dylib_path}': ${_otool_d_err}")
+        endif()
+        string(REGEX MATCH "\n[ \t]*([^ \t\r\n]+)" _otool_d_match "${_otool_d_out}")
+        set(_staged_current_id "${CMAKE_MATCH_1}")
+        set(_staged_desired_id "@rpath/${_staged_dylib_name}")
+        if(NOT _staged_current_id STREQUAL _staged_desired_id)
+            _macos_ensure_writable_copy("${_staged_dylib_path}")
+            list(APPEND _macos_detached_files "${_staged_dylib_path}")
+            execute_process(
+                COMMAND "${_macos_install_name_tool}" -id "${_staged_desired_id}" "${_staged_dylib_path}"
+                RESULT_VARIABLE _id_res
+                ERROR_VARIABLE _id_err)
+            if(NOT _id_res EQUAL 0)
+                message(FATAL_ERROR
+                    "install_name_tool -id failed for '${_staged_dylib_path}': ${_id_err}")
+            endif()
+            list(APPEND _macos_modified_binaries "${_staged_dylib_path}")
+        endif()
+    endforeach()
+
+    set(_macos_check_files "")
+    foreach(_staged_dylib_name IN LISTS _staged_runtime_names)
+        if(_staged_dylib_name MATCHES "\\.dylib$")
+            list(APPEND _macos_check_files "${OUTPUT_DIR}/${_staged_dylib_name}")
+        endif()
+    endforeach()
+    if(DEFINED PRIMARY_RUNTIME AND
+       NOT PRIMARY_RUNTIME STREQUAL "" AND
+       EXISTS "${PRIMARY_RUNTIME}" AND
+       NOT IS_DIRECTORY "${PRIMARY_RUNTIME}")
+        list(APPEND _macos_check_files "${PRIMARY_RUNTIME}")
+    endif()
+    list(REMOVE_DUPLICATES _macos_check_files)
+
+    foreach(_macho_file IN LISTS _macos_check_files)
+        execute_process(
+            COMMAND "${OTOOL}" -D "${_macho_file}"
+            RESULT_VARIABLE _self_d_res
+            OUTPUT_VARIABLE _self_d_out
+            ERROR_QUIET)
+        set(_self_id "")
+        if(_self_d_res EQUAL 0)
+            string(REGEX MATCH "\n[ \t]*([^ \t\r\n]+)" _self_d_match "${_self_d_out}")
+            set(_self_id "${CMAKE_MATCH_1}")
+        endif()
+
+        execute_process(
+            COMMAND "${OTOOL}" -L "${_macho_file}"
+            RESULT_VARIABLE _otool_l_res
+            OUTPUT_VARIABLE _otool_l_out
+            ERROR_VARIABLE _otool_l_err)
+        if(NOT _otool_l_res EQUAL 0)
+            message(FATAL_ERROR
+                "Failed to inspect Mach-O dependencies of '${_macho_file}': ${_otool_l_err}")
+        endif()
+
+        string(REPLACE "\r\n" "\n" _otool_l_out "${_otool_l_out}")
+        string(REPLACE "\n" ";" _otool_l_lines "${_otool_l_out}")
+        list(LENGTH _otool_l_lines _otool_l_len)
+        set(_line_idx 0)
+        foreach(_otool_line IN LISTS _otool_l_lines)
+            if(_line_idx EQUAL 0)
+                math(EXPR _line_idx "${_line_idx} + 1")
+                continue()
+            endif()
+            math(EXPR _line_idx "${_line_idx} + 1")
+            string(STRIP "${_otool_line}" _dep_line)
+            if(_dep_line STREQUAL "")
+                continue()
+            endif()
+            string(REGEX REPLACE "[ \t]+\\(compatibility version.*$" "" _dep_path "${_dep_line}")
+            string(STRIP "${_dep_path}" _dep_path)
+            if(_dep_path STREQUAL "" OR _dep_path STREQUAL _self_id)
+                continue()
+            endif()
+            get_filename_component(_dep_basename "${_dep_path}" NAME)
+            list(FIND _staged_runtime_names "${_dep_basename}" _staged_dep_idx)
+            if(_staged_dep_idx EQUAL -1)
+                continue()
+            endif()
+            set(_dep_desired "@rpath/${_dep_basename}")
+            if(_dep_path STREQUAL _dep_desired OR _dep_path STREQUAL "@loader_path/${_dep_basename}")
+                continue()
+            endif()
+            if(NOT DEFINED PRIMARY_RUNTIME OR NOT _macho_file STREQUAL PRIMARY_RUNTIME)
+                list(FIND _macos_detached_files "${_macho_file}" _detached_idx)
+                if(_detached_idx EQUAL -1)
+                    _macos_ensure_writable_copy("${_macho_file}")
+                    list(APPEND _macos_detached_files "${_macho_file}")
+                endif()
+            endif()
+            execute_process(
+                COMMAND "${_macos_install_name_tool}" -change "${_dep_path}" "${_dep_desired}" "${_macho_file}"
+                RESULT_VARIABLE _chg_res
+                ERROR_VARIABLE _chg_err)
+            if(NOT _chg_res EQUAL 0)
+                message(FATAL_ERROR
+                    "install_name_tool -change '${_dep_path}' -> '${_dep_desired}' failed for '${_macho_file}': ${_chg_err}")
+            endif()
+            list(APPEND _macos_modified_binaries "${_macho_file}")
+        endforeach()
+    endforeach()
+
+    list(REMOVE_DUPLICATES _macos_modified_binaries)
+    foreach(_modified_macho IN LISTS _macos_modified_binaries)
+        if(_macos_codesign)
+            execute_process(
+                COMMAND "${_macos_codesign}" --force --sign - "${_modified_macho}"
+                RESULT_VARIABLE _sign_res
+                ERROR_VARIABLE _sign_err)
+            if(NOT _sign_res EQUAL 0)
+                message(FATAL_ERROR
+                    "codesign --force --sign - failed for '${_modified_macho}': ${_sign_err}")
+            endif()
+        endif()
+        message(STATUS "Normalized macOS @rpath install names and re-signed: ${_modified_macho}")
     endforeach()
 endif()
 

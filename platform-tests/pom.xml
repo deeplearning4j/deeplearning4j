@@ -2303,7 +2303,7 @@
                     <testFailureIgnore>false</testFailureIgnore>
                     <properties>
                         <org.nd4j.imports.tfgraphs.failfast>true</org.nd4j.imports.tfgraphs.failfast>
-                        <org.bytedeco.javacpp.logger.debug>false</org.bytedeco.javacpp.logger.debug>
+                        <org.bytedeco.javacpp.logger.debug>${org.bytedeco.javacpp.logger.debug}</org.bytedeco.javacpp.logger.debug>
                     </properties>
                     <environmentVariables>
                         <CUDA_LAUNCH_BLOCKING>${cuda.launch.blocking}</CUDA_LAUNCH_BLOCKING>
@@ -2430,6 +2430,7 @@
                         <!-- Supported JavaCPP native-library sideload for incremental native tests: opt in with
                              -Dorg.bytedeco.javacpp.pathsFirst=true (false in <properties>). -->
                         <org.bytedeco.javacpp.pathsFirst>${org.bytedeco.javacpp.pathsFirst}</org.bytedeco.javacpp.pathsFirst>
+                        <org.bytedeco.javacpp.platform.extension>${javacpp.platform.extension}</org.bytedeco.javacpp.platform.extension>
                         <!-- VLM test configuration -->
                         <vlm.test.pdf.path>${vlm.test.pdf.path}</vlm.test.pdf.path>
                         <vlm.test.pdf.page>${vlm.test.pdf.page}</vlm.test.pdf.page>
@@ -2509,7 +2510,7 @@
                     </classpathDependencyExcludes>
                     <useManifestOnlyJar>false</useManifestOnlyJar>
                     <shutdown>kill</shutdown>
-                    <argLine>-Dorg.bytedeco.javacpp.logger.debug=false   ${jdk9.exports}  -Djava.library.path=${java.library.path} -Dorg.nd4j.noarraygc=${test.nogc}  -Dorg.bytedeco.javacpp.nopointergc=${test.nogc} -Xmx${test.heap.size} -Dorg.bytedeco.javacpp.maxphysicalbytes=${test.maxphysicalbytes} -Dorg.bytedeco.javacpp.maxbytes=${test.offheap.size} </argLine>
+                    <argLine>-Dorg.bytedeco.javacpp.logger.debug=${org.bytedeco.javacpp.logger.debug}   ${jdk9.exports}  -Djava.library.path=${java.library.path} -Dorg.nd4j.noarraygc=${test.nogc}  -Dorg.bytedeco.javacpp.nopointergc=${test.nogc} -Xmx${test.heap.size} -Dorg.bytedeco.javacpp.maxphysicalbytes=${test.maxphysicalbytes} -Dorg.bytedeco.javacpp.maxbytes=${test.offheap.size} </argLine>
                     <forkedProcessTimeoutInSeconds>${test.fork.timeout.seconds}</forkedProcessTimeoutInSeconds>
                     <forkCount>${surefire.forks}</forkCount>
                     <threadCount>${surefire.threads}</threadCount>
