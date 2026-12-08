@@ -113,7 +113,7 @@ class SD_LIB_EXPORT ArmComputeVersionProvider {
     // against the compile-time pinned tree (cmake/Dependencies.cmake), fall back to the compiled version
     // when build_information() carries no dotted version string.
     const HelperVersion parsed = parseVersionString(arm_compute::build_information());
-    if (parsed.major != 0 || parsed.minor != 0 || parsed.patch != 0) return parsed;
+    if (parsed.majorVersion != 0 || parsed.minorVersion != 0 || parsed.patchVersion != 0) return parsed;
     return HelperVersion(ACL_COMPILED_VERSION_MAJOR, ACL_COMPILED_VERSION_MINOR, ACL_COMPILED_VERSION_PATCH);
 #else
     return HelperVersion(0, 0, 0);
