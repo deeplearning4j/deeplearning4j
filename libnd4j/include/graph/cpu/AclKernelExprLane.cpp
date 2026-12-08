@@ -528,7 +528,10 @@ struct AclConversionLane {
     arm_compute::ComparisonOperation armOp;
     switch (op) {
       case ExprOp::CMP_LT: armOp = arm_compute::ComparisonOperation::Less; break;
+      case ExprOp::CMP_LE: armOp = arm_compute::ComparisonOperation::LessEqual; break;
       case ExprOp::CMP_GT: armOp = arm_compute::ComparisonOperation::Greater; break;
+      case ExprOp::CMP_GE: armOp = arm_compute::ComparisonOperation::GreaterEqual; break;
+      case ExprOp::CMP_EQ: armOp = arm_compute::ComparisonOperation::Equal; break;
       case ExprOp::CMP_NE: armOp = arm_compute::ComparisonOperation::NotEqual; break;
       default:
         THROW_EXCEPTION("AclConversionLane: compare op not needed by any composition this lane uses");
