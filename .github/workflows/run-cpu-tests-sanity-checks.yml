@@ -210,6 +210,11 @@ jobs:
             ARGS+=("-Dtest=SameDiffTests,SameDiffTrainingTest,BasicOpValidationTests,CustomOpsTests")
           fi
 
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            ulimit -c unlimited || true
+            sudo sh -c 'echo core.%p > /proc/sys/kernel/core_pattern' 2>/dev/null || true
+          fi
+
           cd platform-tests
           mvn "${ARGS[@]}" 2>&1 | tee "sanity-${{ matrix.platform }}.log"
 
@@ -244,10 +249,33 @@ jobs:
 
           if [ "${{ matrix.os }}" = "windows" ]; then
             ARGS+=(-Dsurefire.forks=0)
+          elif [ "${{ matrix.os }}" = "linux" ]; then
+            ulimit -c unlimited || true
+            sudo sh -c 'echo core.%p > /proc/sys/kernel/core_pattern' 2>/dev/null || true
           fi
 
           cd platform-tests
           mvn "${ARGS[@]}" 2>&1 | tee "parity-${{ matrix.platform }}.log"
+
+      - name: Capture native crash backtrace on Linux failure
+        if: failure() && matrix.os == 'linux'
+        shell: bash
+        run: |
+          set +e
+          shopt -s nullglob
+          CORES=(platform-tests/core platform-tests/core.*)
+          if [ "${#CORES[@]}" -eq 0 ]; then
+            echo "No core dump found in platform-tests/ (core_pattern=$(cat /proc/sys/kernel/core_pattern 2>/dev/null || true))"
+            exit 0
+          fi
+          if ! command -v gdb >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq gdb
+          fi
+          JAVA_BIN="$(command -v java)"
+          for core in "${CORES[@]}"; do
+            echo "=== Core dump: ${core} ===" | tee -a platform-tests/crash-backtrace.log
+            gdb -batch -ex "set pagination off" -ex "bt 60" -ex "info registers" -ex "thread apply all bt 25" "${JAVA_BIN}" "${core}" 2>&1 | tee -a platform-tests/crash-backtrace.log
+          done
 
       - name: Upload logs and surefire reports
         if: always()
@@ -260,6 +288,7 @@ jobs:
             platform-tests/sanity-${{ matrix.platform }}.log
             platform-tests/parity-${{ matrix.platform }}.log
             platform-tests/hs_err_*.log
+            platform-tests/crash-backtrace.log
             platform-tests/target/stderr-*.log
           if-no-files-found: ignore
           retention-days: 14
