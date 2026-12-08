@@ -667,27 +667,26 @@ std::vector<DelegatedOp> aclOps() {
         kernelspec::normRegionMapping("acl.norm", "acl_log_softmax", 1, NormKind::LOG_SOFTMAX, storage, accumulator, 0,
                                       1),
         norm, values));
-    // acl_batchnorm: NEBatchNormalizationLayer's 1 / sqrt(var + eps) is the reciprocal-square-root ESTIMATE with
+    // acl_batchnorm*: NEBatchNormalizationLayer's 1 / sqrt(var + eps) is the reciprocal-square-root ESTIMATE with
     // Newton steps on every fp32 path (ACL v25.04 batchnormalization/impl/NEON/fp32.cpp wrapper::vinvsqrt,
     // impl/SVE/fp32.cpp svrsqrte + svrsqrts, fuse_batch_normalization/generic/impl.h:109), not native's sqrt and
     // divide: approximate, delegated to ACL NEON by user ruling 2026-11-25 (accuracy UNTESTED, no NEON evaluator
     // bound declared); its structural edges are native (aclBatchnormTrusted, aclPrimitives.cpp).
+    // Each operand-count arity (3 / 4 / 5 inputs) gets its own entry name, matching miopenOps.cpp and
+    // DelegationBackend's shared-(api, entry) binding contract.
     ops.push_back(delegateUniform(
         kernelspec::normRegionMapping("acl.norm", "acl_batchnorm", 1, NormKind::BATCHNORM, storage, accumulator, 2, 1,
                                       /*approximate=*/true),
         norm, values));
     // Exactly one of gamma / beta (params 3): the call's affine_terms names which (BatchnormAffineTerms.h), and
-    // NEBatchNormalizationLayer takes each of them optionally. The same layer's rsqrt estimate as the rows either
-    // side, so the same approximate declaration. UNTESTED and not compiled locally: no ACL host runs the parity
-    // suite and the development host has no ACL toolchain, so CI's ARM lane is the first compiler (the user's
-    // ruling: delegate, leave it untested, document it).
+    // NEBatchNormalizationLayer takes each of them optionally.
     ops.push_back(delegateUniform(
-        kernelspec::normRegionMapping("acl.norm", "acl_batchnorm", 1, NormKind::BATCHNORM, storage, accumulator, 3, 1,
-                                      /*approximate=*/true),
+        kernelspec::normRegionMapping("acl.norm", "acl_batchnorm_one_term", 1, NormKind::BATCHNORM, storage,
+                                      accumulator, 3, 1, /*approximate=*/true),
         norm, values));
     ops.push_back(delegateUniform(
-        kernelspec::normRegionMapping("acl.norm", "acl_batchnorm", 1, NormKind::BATCHNORM, storage, accumulator, 4, 1,
-                                      /*approximate=*/true),
+        kernelspec::normRegionMapping("acl.norm", "acl_batchnorm_scale", 1, NormKind::BATCHNORM, storage, accumulator,
+                                      4, 1, /*approximate=*/true),
         norm, values));
   }
 

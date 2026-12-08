@@ -1881,8 +1881,9 @@ Status AclNormPrimitive::run(const ResolvedProgramCall& call, const std::vector<
       // exactly as the generic batchnorm op calls it (generic/nn/batchnorm.cpp:104); inside them
       // NEBatchNormalizationLayer's rsqrt-estimate interior is delegated (user ruling 2026-11-25, accuracy UNTESTED).
       if (!aclBatchnormTrusted(inputs, region.epsilon)) {
-        NDArray* gamma = inputs.size() == 5 ? inputs[3] : nullptr;
-        NDArray* beta = inputs.size() == 5 ? inputs[4] : nullptr;
+        const kernelspec::BatchnormAffineTerms terms = kernelspec::decodeBatchnormAffineTerms(call, inputs.size());
+        NDArray* gamma = terms.gain ? inputs[terms.gammaOperand()] : nullptr;
+        NDArray* beta = terms.offset ? inputs[terms.betaOperand()] : nullptr;
         const std::vector<LongType> axes = {region.featureAxes[0]};
         helpers::batchnorm(inputs[0], inputs[1], inputs[2], gamma, beta, outputs[0], axes, region.epsilon);
         return sd::Status::OK;
