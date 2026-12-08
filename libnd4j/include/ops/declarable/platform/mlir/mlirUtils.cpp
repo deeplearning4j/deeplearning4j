@@ -357,6 +357,7 @@ CachedMlirHelper* compileHelper(kernelspec::EagerInvocation& call, bool fastPath
     entry.key = key;
     entry.segment.def.startSlot = 0;
     entry.segment.def.endSlot = 0;
+    entry.segment.def.rangeHasDataDependentExtent = call.slot.hasDynamicOutputSize();
     try {
         if (!graph::MlirCpuGraphBackend::getInstance().compileSegment(entry.segment, &call.slot, call.inputData(),
                                                                        call.numInputs(), call.outputData(),
@@ -414,11 +415,60 @@ CachedMlirHelper* lookupOrCompileMlirHelper(const kernelspec::EagerIdentity& ide
     return compiled;
 }
 
+class EagerDynamicOutputResizer final : public graph::DynamicOutputResizer {
+    std::vector<NDArray*>& slots_;
+    std::vector<NDArray*> owned_;
+
+public:
+    explicit EagerDynamicOutputResizer(std::vector<NDArray*>& slots) : slots_(slots) {}
+    ~EagerDynamicOutputResizer() override {
+        for (NDArray* arr : owned_) delete arr;
+    }
+
+    NDArray* resizeDynamicOutputSlot(int slotIdx, const LongType* newShapeInfo) override {
+        if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= slots_.size() || newShapeInfo == nullptr) {
+            THROW_EXCEPTION("EagerDynamicOutputResizer: invalid slot index or null shapeInfo");
+        }
+        NDArray* current = slots_[static_cast<size_t>(slotIdx)];
+        const LongType neededElems = shape::length(newShapeInfo);
+        const DataType dtype = ArrayOptions::dataType(newShapeInfo);
+        const size_t neededBytes = static_cast<size_t>(neededElems) * DataTypeUtils::sizeOf(dtype);
+        const bool isOwned = std::find(owned_.begin(), owned_.end(), current) != owned_.end();
+        if (isOwned && current != nullptr && current->dataType() == dtype &&
+            current->dataBuffer() != nullptr && current->dataBuffer()->getLenInBytes() >= neededBytes) {
+            current->setShapeInfo(const_cast<LongType*>(newShapeInfo));
+            return current;
+        }
+        NDArray* fresh = new NDArray(const_cast<LongType*>(newShapeInfo), false, LaunchContext::defaultContext());
+        owned_.push_back(fresh);
+        slots_[static_cast<size_t>(slotIdx)] = fresh;
+        return fresh;
+    }
+};
+
 Status executeCompiledMlirHelper(const kernelspec::EagerIdentity& identity, graph::Context& block,
                                  CachedMlirHelper* compiled, const std::vector<NDArray*>& outputs) {
     kernelspec::EagerInvocation call(identity, block, outputs, graph::SOURCE_PLACEHOLDER, &block.randomGenerator());
-    auto status = graph::MlirCpuGraphBackend::getInstance().executeSegment(
-        compiled->segment, &call.slot, call.inputData(), call.numInputs(), call.outputData(), call.numOutputs(), nullptr);
+    Status status;
+    if (compiled->segment.def.rangeHasDataDependentExtent) {
+        std::vector<NDArray*> stagedOutputs(call.outputData(), call.outputData() + call.numOutputs());
+        EagerDynamicOutputResizer resizer(stagedOutputs);
+        status = graph::MlirCpuGraphBackend::getInstance().executeSegment(
+            graph::GraphBackendRequest{graph::GraphExecutionMode::GEM_AUTO}, compiled->segment, &call.slot,
+            call.inputData(), call.numInputs(), stagedOutputs.data(), call.numOutputs(), nullptr, &resizer);
+        if (status == Status::OK) {
+            for (int k = 0; k < call.numOutputs(); ++k) {
+                if (stagedOutputs[static_cast<size_t>(k)] != outputs[static_cast<size_t>(k)] &&
+                    stagedOutputs[static_cast<size_t>(k)] != nullptr && outputs[static_cast<size_t>(k)] != nullptr) {
+                    outputs[static_cast<size_t>(k)]->assign(stagedOutputs[static_cast<size_t>(k)]);
+                }
+            }
+        }
+    } else {
+        status = graph::MlirCpuGraphBackend::getInstance().executeSegment(
+            compiled->segment, &call.slot, call.inputData(), call.numInputs(), call.outputData(), call.numOutputs(),
+            nullptr);
+    }
     if (status != Status::OK)
         throw std::runtime_error("MLIR eager execution failed after admission: " + identity.opName);
     return status;
@@ -460,7 +510,7 @@ class MlirEagerHelper final : public PlatformHelper {
 
     static bool hasFasterNativeVectorizedCpuKernel(const std::string& opName) {
         return opName == "matmul" || opName == "mmul" || opName == "gemm" || opName == "gemv" || opName == "dot" ||
-               opName == "xw_plus_b" ||
+               opName == "batched_gemm" || opName == "xw_plus_b" ||
                opName == "causal_conv1d" || opName == "causal_conv1d_with_prefix" ||
                opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
                opName == "rms_norm" || opName == "skip_rms_norm" || opName == "fused_rope" ||
@@ -473,6 +523,8 @@ class MlirEagerHelper final : public PlatformHelper {
                opName == "unstack" || opName == "slice" || opName == "strided_slice" || opName == "gather" ||
                opName == "gather_nd" || opName == "permute" || opName == "transpose" || opName == "squeeze" ||
                opName == "expand_dims" || opName == "tile" || opName == "pad" || opName == "scatter_nd_update" ||
+               opName == "where_np" || opName == "where" || opName == "unique" || opName == "unique_with_counts" ||
+               opName == "listdiff" ||
                opName == "ggml_dequantize" || opName == "ggml_qmatmul";
     }
 

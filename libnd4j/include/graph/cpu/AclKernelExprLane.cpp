@@ -407,7 +407,7 @@ bool aclLiteralFill(const AclKernelExprContext& ctx, arm_compute::DataType type,
 // Numeric->BOOL uses the vendor's nonzero comparison, not a truncating cast.
 bool aclCastConvert(const AclKernelExprContext& ctx, const AclValue& src, arm_compute::DataType targetArmType,
                     const std::vector<LongType>& shape, AclValue* out) {
-  if (!ctx.valid()) return false;
+  if (!ctx.valid() || !src.valid || !src.tensor) return false;
   if (src.armType == arm_compute::DataType::U8 || targetArmType == arm_compute::DataType::U8) {
     AclValue predicate = src;
     if (src.armType != arm_compute::DataType::U8) {
@@ -505,6 +505,10 @@ struct AclConversionLane {
     return out;
   }
   Value convert(const Value& x, DataType, DataType to) {
+    if (failed || !x.valid || !x.tensor) {
+      failed = true;
+      return {};
+    }
     AclValue out;
     if (!aclCastConvert(ctx, x, dataTypeToArmCode(to), shape, &out)) failed = true;
     return out;
@@ -525,6 +529,10 @@ struct AclConversionLane {
   // predicate operand gets the same representation every other comparison in
   // this file already produces, not ACL's raw 0xff truth byte.
   Value compare(ExprOp op, const Value& a, const Value& b, DataType) {
+    if (failed || !a.valid || !a.tensor || !b.valid || !b.tensor) {
+      failed = true;
+      return {};
+    }
     arm_compute::ComparisonOperation armOp;
     switch (op) {
       case ExprOp::CMP_LT: armOp = arm_compute::ComparisonOperation::Less; break;
@@ -551,6 +559,10 @@ struct AclConversionLane {
     return canonical;
   }
   Value select(const Value& p, const Value& a, const Value& b, DataType) {
+    if (failed || !p.valid || !p.tensor || !a.valid || !a.tensor || !b.valid || !b.tensor) {
+      failed = true;
+      return {};
+    }
     auto dst = aclFreshTensor(a.armType, shape);
     auto fn = std::make_unique<arm_compute::NESelect>();
     fn->configure(p.tensor.get(), a.tensor.get(), b.tensor.get(), dst.get());
@@ -592,6 +604,7 @@ bool aclFloatWiden(const AclKernelExprContext& ctx, const AclValue& src, DataTyp
 
 bool aclReshapeTo(const AclKernelExprContext& ctx, const AclValue& src, const std::vector<LongType>& newShape,
                   AclValue* out) {
+  if (!src.valid || !src.tensor) return false;
   if (src.shape == newShape) {
     *out = src;
     return true;
@@ -606,6 +619,7 @@ bool aclReshapeTo(const AclKernelExprContext& ctx, const AclValue& src, const st
 
 bool aclBroadcastTo(const AclKernelExprContext& ctx, const AclValue& input, const std::vector<LongType>& target,
                     AclValue* out) {
+  if (!input.valid || !input.tensor) return false;
   AclValue src = input;
   if (src.shape == target) {
     *out = src;

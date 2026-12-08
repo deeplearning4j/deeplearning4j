@@ -259,5 +259,7 @@ jobs:
             platform-tests/platform-tests-compile.log
             platform-tests/sanity-${{ matrix.platform }}.log
             platform-tests/parity-${{ matrix.platform }}.log
+            platform-tests/hs_err_*.log
+            platform-tests/target/stderr-*.log
           if-no-files-found: ignore
           retention-days: 14

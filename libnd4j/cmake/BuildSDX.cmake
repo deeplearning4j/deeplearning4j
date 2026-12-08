@@ -110,6 +110,11 @@ function(build_sdx_library)
     # so they don't generate unsatisfied external references without libjvm.
     add_library(${SDX_LIB_NAME} SHARED $<TARGET_OBJECTS:${MAIN_OBJECT_LIB}>)
     add_dependencies(${SDX_LIB_NAME} ${MAIN_OBJECT_LIB})
+    if(TARGET ${SD_LIBRARY_NAME})
+        # Serialize SDX post-build runtime staging after the main library target
+        # because both write shared-runtime-manifest.txt into the same OUTPUT_DIR.
+        add_dependencies(${SDX_LIB_NAME} ${SD_LIBRARY_NAME})
+    endif()
     set_target_properties(${SDX_LIB_NAME} PROPERTIES
         OUTPUT_NAME ${SDX_LIB_NAME}
         POSITION_INDEPENDENT_CODE ON
@@ -180,6 +185,21 @@ function(configure_sdx_triton_linking main_target_name)
             list(APPEND _sdx_shared_runtimes
                 "$<TARGET_FILE:${_triton_runtime_target}>")
         endforeach()
+        if(SDX_ENABLE_MLIR AND HAVE_MLIR AND TARGET MLIRExecutionEngineShared)
+            list(APPEND _sdx_runtime_targets MLIRExecutionEngineShared)
+            list(APPEND _sdx_shared_runtimes "$<TARGET_FILE:MLIRExecutionEngineShared>")
+        endif()
+    endif()
+
+    if(APPLE AND OpenMP_omp_LIBRARY AND EXISTS "${OpenMP_omp_LIBRARY}")
+        list(APPEND _sdx_shared_runtimes "${OpenMP_omp_LIBRARY}")
+    endif()
+    if(HAVE_MLX AND DEFINED MLX_SHARED_LIBRARY AND MLX_SHARED_LIBRARY)
+        list(APPEND _sdx_shared_runtimes "${MLX_SHARED_LIBRARY}")
+    endif()
+    if(HAVE_ARMCOMPUTE AND DEFINED ARMCOMPUTE_SHARED_LIBRARIES AND ARMCOMPUTE_SHARED_LIBRARIES AND
+       NOT (ANDROID OR SD_ANDROID_BUILD OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
+        list(APPEND _sdx_shared_runtimes ${ARMCOMPUTE_SHARED_LIBRARIES})
     endif()
 
     if(SD_ZLUDA)
@@ -345,6 +365,10 @@ function(configure_sdx_cpu_linking main_target_name)
         target_compile_definitions(${main_target_name} PUBLIC HAVE_MLIR=1)
     endif()
 
+    # OpenMP (resolve before configure_sdx_triton_linking so OpenMP_omp_LIBRARY is
+    # included in the macOS shared runtime closure staged into OUTPUT_DIR).
+    find_package(OpenMP QUIET)
+
     # Triton
     configure_sdx_triton_linking(${main_target_name})
 
@@ -372,8 +396,7 @@ function(configure_sdx_cpu_linking main_target_name)
         target_compile_definitions(${main_target_name} PUBLIC SD_KERNEL_STRATEGY="${SD_KERNEL_STRATEGY}")
     endif()
 
-    # OpenMP
-    find_package(OpenMP QUIET)
+    # OpenMP linking
     if(OpenMP_CXX_FOUND)
         target_link_libraries(${main_target_name} PUBLIC OpenMP::OpenMP_CXX)
         if(APPLE AND OpenMP_omp_LIBRARY AND EXISTS "${OpenMP_omp_LIBRARY}")
