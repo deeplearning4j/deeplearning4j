@@ -784,6 +784,8 @@ class MlxOrderedRegionParityTest {
     void mlxSoftmaxReduceSumAndRmsNormMatchNative(NormRow row, DataType dtype, long length) {
         String testName = MLX + " " + row + " " + dtype + " length=" + length;
         assumeTrue(laneAvailableOnThisHost(), testName + ": " + MLX + " is not built into this binary/host");
+        assumeFalse(row == NormRow.SOFTMAX && dtype == DataType.DOUBLE && deviceClassIsGpu() && metalHost(),
+                METAL_DOUBLE_SCOPE);
         INDArray x = signedUniform(dtype, length * 13 + row.ordinal(), 4, length);
 
         INDArray expected;
@@ -858,15 +860,17 @@ class MlxOrderedRegionParityTest {
 
     /**
      * sin, cos and lgamma against native through the declared-bound comparison. On a GPU class sin and cos are
-     * the shared composition over the lane's primitive map, so the lane's multiply-add must round once, as
-     * native's fused operation does; with no vendor allowance declared for them the result is bit-exact. On the
-     * CPU backend sin and cos are the exact libm leaf and lgamma is the composed body.
+     * the shared composition ({@code composeSinCos<32>}) over the lane's primitive map with fused multiply-add,
+     * held to the {@code MLX_DEVICE} policy bound declared in {@code TranscendentalUlpBounds.h}. On the CPU
+     * backend sin and cos are the exact libm leaf and lgamma is the composed body.
      */
     @ParameterizedTest(name = "{0}/{1}")
     @MethodSource("unaryCases")
     void mlxSinCosAndLgammaMatchNative(UnaryRow row, DataType dtype) {
         String testName = MLX + " " + row + " " + dtype;
         assumeTrue(laneAvailableOnThisHost(), testName + ": " + MLX + " is not built into this binary/host");
+        assumeFalse((dtype == DataType.DOUBLE || row == UnaryRow.LGAMMA) && deviceClassIsGpu() && metalHost(),
+                METAL_DOUBLE_SCOPE);
         assumeTrue(KernelSpecContract.admits(row.spec, ENGINE, dtype),
                 testName + ": the lane does not take this call, so native runs it");
         INDArray x = unaryOperand(row, dtype);

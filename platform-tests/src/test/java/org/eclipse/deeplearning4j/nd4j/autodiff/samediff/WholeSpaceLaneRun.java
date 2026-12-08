@@ -22,6 +22,7 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.regex.Matcher;
@@ -63,14 +64,34 @@ final class WholeSpaceLaneRun {
     static final String MLX_ENGINE = LaneUnderTest.MLX.coverageEngineName;
     /** The coverage census's name for the StableHLO lowering the TPU backend compiles. */
     static final String STABLEHLO_ENGINE = LaneUnderTest.TPU.coverageEngineName;
+    /** Explanation when a DOUBLE libm transcendental has no exact soft-binary64 form on Metal GPU. */
+    static final String METAL_DOUBLE_LIBM =
+            "Metal has no hardware float64: DOUBLE libm transcendentals have no exact soft-binary64 form on MLX Metal GPU";
 
     private static final long[] PROBE_SHAPE = {4, 4};
     private static volatile Boolean mlxAvailable;
+    private static volatile Boolean mlxGpu;
 
     private WholeSpaceLaneRun() {
     }
 
     // ── host capability ─────────────────────────────────────────────────────────────────────────
+
+    /** Whether this process's MLX default device is a GPU class (Metal or MLX CUDA), read from the catalog's
+     *  registered transcendental evaluator ({@code MLX_DEVICE} on GPU, {@code EXACT} on CPU). */
+    static boolean mlxDeviceIsGpu() {
+        Boolean cached = mlxGpu;
+        if (cached == null) {
+            cached = "MLX_DEVICE".equals(TranscendentalUlp.evaluatorOf(MLX_ENGINE, TranscendentalUlp.inventoryReport()));
+            mlxGpu = cached;
+        }
+        return cached;
+    }
+
+    /** True when MLX's active device is Apple Metal GPU (no hardware float64; DOUBLE uses FP64_SOFT_EXACT). */
+    static boolean mlxIsMetalGpu() {
+        return mlxDeviceIsGpu() && System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("mac");
+    }
 
     /** Whether the MLX lane is compiled into this binary and reports available for a plain add. A build/host
      *  capability probe through the shared DSP plan compiler, never a stand-in for an admission decision. */

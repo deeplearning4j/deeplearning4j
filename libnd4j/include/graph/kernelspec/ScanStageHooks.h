@@ -272,8 +272,10 @@ struct HasSequentialAffineScanAxis<
 // The Hillis-Steele fold regroups the line. That is exact for an integer or
 // bool accumulator, but a floating line rounds as native's own artifact
 // associates it (ScanBlock.h), and the lane's fold order names that artifact:
-//   - HOST_CHUNKS: native is one serial AggregateType pass (helpers/cpu/prefix.cpp). A line of more than two
-//     elements runs the lane's serial primitive (owesSerialFold); up to two, the Hillis-Steele round is that pass.
+//   - HOST_CHUNKS: native is one serial AggregateType pass seeded at the monoid's identity (helpers/cpu/prefix.cpp).
+//     Even a 1- or 2-element floating line differs from an unseeded Hillis-Steele round on -0.0 (identity + (-0.0) =
+//     +0.0, whereas Hillis-Steele leaves a 1-element -0.0 untouched and leaves (-0.0) + (-0.0) = -0.0 at position 1),
+//     so every non-empty floating line runs the lane's serial primitive (owesSerialFold).
 //   - DEVICE_BLOCK: native is helpers/cuda/prefix.cu's tiled Kogge-Stone scan at the geometry deriveScanBlock
 //     derives -- the association the streamed plan's SEGMENTS / TOTALS / STORE stages fold. A whole-space lane has
 //     no thread or block to tile across, so planOf plans it one stage, and that stage folds the same association
@@ -284,7 +286,7 @@ struct HasSequentialAffineScanAxis<
 // serially on every fold order (owesSerialAffineFold).
 inline bool owesSerialFold(const Plan& plan, const LaneTableTraits& traits) {
   return traits.foldOrder == LaneFoldOrder::HOST_CHUNKS && DataTypeUtils::isR(plan.geometry.accumulator) &&
-         plan.geometry.count > 2;
+         plan.geometry.count > 0;
 }
 inline bool foldsTiled(const Plan& plan, const LaneTableTraits& traits) {
   return traits.foldOrder == LaneFoldOrder::DEVICE_BLOCK && DataTypeUtils::isR(plan.geometry.accumulator) &&
@@ -292,6 +294,23 @@ inline bool foldsTiled(const Plan& plan, const LaneTableTraits& traits) {
 }
 inline bool owesSerialAffineFold(const Plan& plan) {
   return DataTypeUtils::isR(plan.geometry.accumulator) && plan.geometry.count > 2;
+}
+// A whole-array scan over a contiguous C-order multi-axis tensor flattens to one 1D line {count} along axis 0,
+// runs the exact same single-axis fold, and reshapes back to inputShape.
+inline bool flattenWholeArray(const RowDispatch& d, const Plan& plan) {
+  if (!d.scan.wholeArray || plan.geometry.axes.size() <= 1) return false;
+  const int dataInput = dispatchInputOf(d, d.scan.dataSrc);
+  if (dataInput < 0 || static_cast<size_t>(dataInput) >= d.slot.inputs.size()) return false;
+  if (d.slot.inputs[static_cast<size_t>(dataInput)].order != 'c') return false;
+  if (d.scan.gradSrc >= 0 && !d.scan.gradIsScalarBroadcast) {
+    const int gradInput = dispatchInputOf(d, d.scan.gradSrc);
+    if (gradInput < 0 || static_cast<size_t>(gradInput) >= d.slot.inputs.size()) return false;
+    if (d.slot.inputs[static_cast<size_t>(gradInput)].order != 'c') return false;
+  }
+  return true;
+}
+inline bool supportedAxes(const RowDispatch& d, const Plan& plan) {
+  return plan.geometry.axes.size() == 1 || flattenWholeArray(d, plan);
 }
 template <typename Lane>
 bool runsSerialFold(const Lane& lane) {
@@ -308,7 +327,7 @@ template <typename Lane>
 RouteVerdict admit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, size_t s) {
   const auto plan = planOf(d, tables.traits);
   if (!plan.schedule.ok()) return plan.schedule.rejection;
-  if (plan.geometry.axes.size() != 1)
+  if (!supportedAxes(d, plan))
     return "the tensorized scan folds exactly one contiguous axis, never a merged multi-axis line";
   const Step step = plan.steps.at(s);
   // emit() writes an AXIS_ZERO step as narrow(fill(0)) only, so admission asks exactly those two tokens
@@ -316,6 +335,8 @@ RouteVerdict admit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch
   if (step.phase == AXIS_ZERO)
     return kernel_templates::requireTokens(tables.tensors, {TensorOp::FILL, TensorOp::NARROW});
   RouteVerdict why = kernel_templates::requireTokens(tables.tensors, {TensorOp::FILL, TensorOp::WIDEN, TensorOp::NARROW});
+  if (why.empty() && flattenWholeArray(d, plan))
+    why = kernel_templates::requireTokens(tables.tensors, {TensorOp::RESHAPE});
   if (why.empty() && step.phase == AFFINE_FOLD && owesSerialAffineFold(plan) && !runsSerialAffineFold(lane))
     return "the lane owes native's serial floating AFFINE fold and has no serial AFFINE scan primitive";
   if (why.empty() && step.phase == SERIAL && owesSerialFold(plan, tables.traits) && !runsSerialFold(lane))
@@ -466,8 +487,10 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
   const auto plan = planOf(d, tables.traits);
   const Step step = plan.steps.at(s);
   const auto& c = d.scan;
-  const auto axis = static_cast<size_t>(plan.geometry.axes.at(0));
-  const LongType count = c.inputShape.at(axis);
+  const bool flattenWhole = flattenWholeArray(d, plan);
+  const std::vector<LongType> scanShape = flattenWhole ? std::vector<LongType>{plan.geometry.count} : c.inputShape;
+  const auto axis = flattenWhole ? size_t{0} : static_cast<size_t>(plan.geometry.axes.at(0));
+  const LongType count = scanShape.at(axis);
   const KernelStage& stage = stages.stages.at(s);
   const LaneTypes types = dispatchLaneTypes(d, stage);
   // The fold's values are held in the binding's compute type.
@@ -478,6 +501,9 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
     const auto why = bindLaneTypes(lane, types);
     if (!why.empty()) THROW_EXCEPTION(why.c_str());
   }};
+  const auto at = [&](const std::vector<LongType>& space) {
+    return kernel_templates::Emitter<Lane>{lane, tables, [&]() { setAmbientSpace(lane, space); }};
+  };
   row_dispatch::storeMemberRegion(stage, io, [&]() {
     if (step.phase == AXIS_ZERO) {
       const int output = dispatchOutputOf(d, c.axisGradientOutSlot);
@@ -485,29 +511,37 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
       io.write(output, {}, e.narrow(e.fill(shape, 0), d.slot.outputs[static_cast<size_t>(output)].type));
     } else if (step.phase == SERIAL) {
       Value x = heldOperand(e, c, io.read(dispatchInputOf(d, c.dataSrc), {}), c.inputType);
+      if (flattenWhole) x = at(scanShape).reshape(x, scanShape);
+      setAmbientSpace(lane, scanShape);
       if (owesSerialFold(plan, tables.traits)) {
         if constexpr (HasSequentialScanAxis<Lane>::value) {
-          x = lane.sequentialScanAxis(x, c.inputShape, held, axis, step.monoid, step.reverse, step.exclusive);
+          x = lane.sequentialScanAxis(x, scanShape, held, axis, step.monoid, step.reverse, step.exclusive);
         } else {
           THROW_EXCEPTION("tensorized scan reached a serial floating fold its admission declines");
         }
       } else {
-        if (step.reverse) x = lane.reverseAxis(x, c.inputShape, held, axis);
+        if (step.reverse) x = lane.reverseAxis(x, scanShape, held, axis);
         const Value id = identityOf(e, step.monoid);
         if (foldsTiled(plan, tables.traits)) {
           const ScanBlock block = resolveScanBlock(ScanAssociation::KOGGE_STONE_TILED, plan.geometry.rows, count,
                                                    DataTypeUtils::sizeOfElement(plan.geometry.accumulator));
-          x = tiledKoggeStoneScan(lane, tables, types, x, c.inputShape, held, axis, step.monoid, block);
+          x = tiledKoggeStoneScan(lane, tables, types, x, scanShape, held, axis, step.monoid, block);
         } else {
           const ExprGraph combine = scanProgramOfMonoid(step.monoid).combine;
-          for (LongType shift = 1; shift < count; shift <<= 1) {
-            const Value behind = lane.padAxis(x, c.inputShape, held, axis, shift, -shift, id);
-            x = e.map(combine, {behind, x}, c.inputShape);
+          if (count == 1 && !step.exclusive) {
+            x = at(scanShape).map(combine, {at(scanShape).fill(scanShape, scanMonoidIdentity(step.monoid)), x}, scanShape);
+          } else {
+            for (LongType shift = 1; shift < count; shift <<= 1) {
+              const Value behind = lane.padAxis(x, scanShape, held, axis, shift, -shift, id);
+              x = at(scanShape).map(combine, {behind, x}, scanShape);
+            }
           }
         }
-        if (step.exclusive) x = lane.padAxis(x, c.inputShape, held, axis, 1, -1, id);
-        if (step.reverse) x = lane.reverseAxis(x, c.inputShape, held, axis);
+        if (step.exclusive) x = lane.padAxis(x, scanShape, held, axis, 1, -1, id);
+        if (step.reverse) x = lane.reverseAxis(x, scanShape, held, axis);
       }
+      if (flattenWhole) x = at(c.inputShape).reshape(x, c.inputShape);
+      setAmbientSpace(lane, c.inputShape);
       if (step.destination >= 0) {
         const int slot = io.scratchBase + local(stage, plan.scratch.at(static_cast<size_t>(step.destination)));
         lane.storeScratch(slot, io.constant(0), e.narrow(x, c.heldType));
@@ -519,42 +553,49 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
       const int grad = dispatchInputOf(d, c.gradSrc);
       Value a = heldOperand(e, c, io.read(dispatchInputOf(d, c.dataSrc), {}), c.inputType);
       const Value gradValue = e.widen(io.read(grad, {}), d.slot.inputs[static_cast<size_t>(grad)].type);
-      Value b = c.gradIsScalarBroadcast ? e.broadcast(gradValue, c.inputShape) : gradValue;
+      Value b = c.gradIsScalarBroadcast ? at(scanShape).broadcast(gradValue, scanShape) : gradValue;
+      if (flattenWhole) {
+        a = at(scanShape).reshape(a, scanShape);
+        if (!c.gradIsScalarBroadcast) b = at(scanShape).reshape(b, scanShape);
+      }
+      setAmbientSpace(lane, scanShape);
       if (step.reverse) {
-        a = lane.reverseAxis(a, c.inputShape, held, axis);
-        b = lane.reverseAxis(b, c.inputShape, held, axis);
+        a = lane.reverseAxis(a, scanShape, held, axis);
+        b = lane.reverseAxis(b, scanShape, held, axis);
       }
       const Value idA = identityOf(e, ScanMonoid::AFFINE);
       const Value idB = e.fill({}, scanMonoidIdentityB(ScanMonoid::AFFINE));
       // cumprodBpScan (helpers/cpu/prefix.cpp) folds S[k] = g'[k] + x[k-1]*S[k-1] in this order:
       // position k's multiplier is the previous position's x, and g'[k] is g[k], or g[k-1] when
       // exclusive (0 at the start). The streamed fold below carries the same lagged pair.
-      a = lane.padAxis(a, c.inputShape, held, axis, 1, -1, idA);
-      if (step.exclusive) b = lane.padAxis(b, c.inputShape, held, axis, 1, -1, idB);
+      a = lane.padAxis(a, scanShape, held, axis, 1, -1, idA);
+      if (step.exclusive) b = lane.padAxis(b, scanShape, held, axis, 1, -1, idB);
       if (owesSerialAffineFold(plan)) {
         // A floating line longer than two elements folds S[0] = b[0], S[k] = a[k] * S[k-1] + b[k] one position at a
         // time, as cumprodBpScan does: the lane's serial AFFINE primitive over the lagged operands above, which the
         // Hillis-Steele rounds below would regroup.
         if constexpr (HasSequentialAffineScanAxis<Lane>::value) {
-          b = lane.sequentialAffineScanAxis(a, b, c.inputShape, held, axis);
+          b = lane.sequentialAffineScanAxis(a, b, scanShape, held, axis);
         } else {
           THROW_EXCEPTION("tensorized scan reached a serial floating AFFINE fold its admission declines");
         }
       } else {
         // 1 at every position; shifted like the operands it marks where a predecessor exists.
-        const Value present = e.fill(c.inputShape, 1.0);
+        const Value present = at(scanShape).fill(scanShape, 1.0);
         const Value absent = e.fill({}, 0.0);
         for (LongType shift = 1; shift < count; shift <<= 1) {
-          const Value behindA = lane.padAxis(a, c.inputShape, held, axis, shift, -shift, idA);
-          const Value behindB = lane.padAxis(b, c.inputShape, held, axis, shift, -shift, idB);
-          const Value hasBehind = lane.padAxis(present, c.inputShape, held, axis, shift, -shift, absent);
-          const Value newA = e.map(affine.combine, {behindA, behindB, a, b}, c.inputShape);
-          const Value newB = e.map(affine.combineBWhere, {behindA, behindB, a, b, hasBehind}, c.inputShape);
+          const Value behindA = lane.padAxis(a, scanShape, held, axis, shift, -shift, idA);
+          const Value behindB = lane.padAxis(b, scanShape, held, axis, shift, -shift, idB);
+          const Value hasBehind = lane.padAxis(present, scanShape, held, axis, shift, -shift, absent);
+          const Value newA = at(scanShape).map(affine.combine, {behindA, behindB, a, b}, scanShape);
+          const Value newB = at(scanShape).map(affine.combineBWhere, {behindA, behindB, a, b, hasBehind}, scanShape);
           a = newA;
           b = newB;
         }
       }
-      if (step.reverse) b = lane.reverseAxis(b, c.inputShape, held, axis);
+      if (step.reverse) b = lane.reverseAxis(b, scanShape, held, axis);
+      if (flattenWhole) b = at(c.inputShape).reshape(b, c.inputShape);
+      setAmbientSpace(lane, c.inputShape);
       Value result = b;
       if (plan.scratch[0] >= 0) {
         const int slot = io.scratchBase + local(stage, plan.scratch.at(0));

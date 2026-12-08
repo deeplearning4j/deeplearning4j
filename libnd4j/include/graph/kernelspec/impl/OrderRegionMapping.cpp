@@ -153,12 +153,14 @@ ProgramApiMapping inTopKRegionMapping(const char* api, const char* entry, int re
   mapping.operands = {0, 1};
   mapping.results = {0};
   mapping.computeTypes = {storage};
-  mapping.storageTypes = {storage};
+  // RowDispatchSelect.cpp binds d.compute = d.order.inputType (the key float dtype) and
+  // d.storage = outputTypeOf(s) (BOOL, matching index_reduce's convention in RowDispatch.cpp).
+  mapping.storageTypes = {DataType::BOOL};
   const LongType stored = static_cast<LongType>(storage);
   const LongType plain = static_cast<LongType>(QuantFormat::NONE);
   mapping.constraints = {programInts("order_kind", {static_cast<LongType>(OrderKind::IN_TOP_K)}),
                          programInts("compute_type", {stored}),
-                         programInts("storage_type", {stored}),
+                         programInts("storage_type", {static_cast<LongType>(DataType::BOOL)}),
                          programInts("input_storage_0", {stored, plain}),
                          programInts("output_storage_0", {static_cast<LongType>(DataType::BOOL)})};
   for (const char* name : orderAttributeReads()) passThroughAttribute(mapping, name);

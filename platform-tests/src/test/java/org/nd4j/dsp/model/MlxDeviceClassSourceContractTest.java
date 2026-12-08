@@ -72,9 +72,9 @@ class MlxDeviceClassSourceContractTest {
 
         assertTrue(lane.contains("hostClass = profileIsHostClass(types.device);"),
                 "bindTypes takes the admitted class from the helper");
-        assertTrue(lane.contains("profileIsHostClass(probe.slot.device)"),
-                "the emission probe takes its stream's class from the helper");
-        assertFalse(lane.contains("probe.slot.device.hostMemory"), "the emission probe reads hostMemory directly");
+        assertTrue(lane.contains("MLX's emission probe is retired: MlxExprLane may not declare probeEmission"),
+                "the retired emission probe stays statically absent under ADR-0202 CWU-4.2");
+        assertFalse(lane.contains("probe.slot.device.hostMemory"), "no probe reads hostMemory directly");
 
         // The field's own default is the process's class and bindTypes' assignment is the helper's: no statement
         // sets the class from a profile's hostMemory directly.
@@ -129,7 +129,8 @@ class MlxDeviceClassSourceContractTest {
 
         assertTrue(code(source("MlxGraphBackend.cpp")).contains("int ordinal = mlxregion::processDeviceOrdinal();"),
                 "the backend's current-device ordinal comes from the one read");
-        assertTrue(code(source("MlxKernelExprLane.cpp")).contains(": mlxregion::processDefaultStream();"),
-                "the emission probe's default stream comes from the one read");
+        assertTrue(code(source("MlxKernelExprLane.cpp")).contains(
+                "MLX's emission probe is retired: MlxExprLane may not declare probeEmission"),
+                "no emission probe remains to open a second default stream");
     }
 }

@@ -1001,7 +1001,9 @@ MlxExprLane::Value kexprFmod(MlxExprLane& lane, const MlxExprArgs& args) {
     THROW_EXCEPTION("MlxKernelExprLane: FMOD of a DOUBLE has no exact soft binary64 form on a device with no f64");
   const auto& stream = lane.executionStream.value();
   const mx::array& a = operand(args.a);
-  const mx::array r = mx::remainder(mx::abs(a, stream), mx::abs(operand(args.b), stream), stream);
+  const mx::array& b = operand(args.b);
+  if (!mlxregion::streamIsHost(stream)) return mlxregion::exactFmod(a, b, stream);
+  const mx::array r = mx::remainder(mx::abs(a, stream), mx::abs(b, stream), stream);
   // zero/one in the lane's own compute type (laneConstant), not a hardcoded
   // FLOAT32 computeConstant: under a DOUBLE lane this kept `a`'s sign test
   // and the 1/a probe for a==-0 at full float64 precision instead of

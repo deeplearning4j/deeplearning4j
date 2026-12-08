@@ -1844,6 +1844,88 @@ mx::array fusedMultiplyAdd(const mx::array& a, const mx::array& b, const mx::arr
   return mx::reshape(result[0], shape, stream);
 }
 
+mx::array exactFmod(const mx::array& a, const mx::array& b, const mx::Stream& stream) {
+  if (!isReal(a.dtype()) || b.dtype() != a.dtype())
+    THROW_EXCEPTION("MlxKernelRegion: exactFmod takes two operands of one floating dtype");
+  const std::vector<mx::array> shaped = mx::broadcast_arrays({a, b}, stream);
+  const mx::Shape shape = shaped[0].shape();
+  const int64_t total = static_cast<int64_t>(shaped[0].size());
+  if (total == 0) return mx::zeros(shape, a.dtype(), stream);
+  const Dialect dialect = gpuDialect();
+  std::string source;
+  source += "const int64_t sd_i = " + threadIndex(dialect) + ";\n";
+  source += "if (sd_i >= dims[0]) return;\n";
+  if (dialect == Dialect::METAL) {
+    if (a.dtype() != mx::float32)
+      THROW_EXCEPTION("MlxKernelRegion: Metal exactFmod supports float32 only");
+    source += R"(uint hx = as_type<uint>(a[sd_i]);
+uint hy = as_type<uint>(b[sd_i]);
+const uint sx = hx & 0x80000000u;
+hx &= 0x7FFFFFFFu;
+hy &= 0x7FFFFFFFu;
+if (hy == 0u || hx >= 0x7F800000u || hy > 0x7F800000u) {
+  out[sd_i] = as_type<float>(0x7FC00000u);
+  return;
+}
+if (hx < hy) {
+  out[sd_i] = a[sd_i];
+  return;
+}
+if (hx == hy) {
+  out[sd_i] = as_type<float>(sx);
+  return;
+}
+int ix, iy;
+uint mx_sig, my_sig;
+if (hx < 0x00800000u) {
+  const int shift = static_cast<int>(metal::clz(hx)) - 8;
+  ix = -126 - shift;
+  mx_sig = hx << shift;
+} else {
+  ix = static_cast<int>(hx >> 23) - 127;
+  mx_sig = (hx & 0x007FFFFFu) | 0x00800000u;
+}
+if (hy < 0x00800000u) {
+  const int shift = static_cast<int>(metal::clz(hy)) - 8;
+  iy = -126 - shift;
+  my_sig = hy << shift;
+} else {
+  iy = static_cast<int>(hy >> 23) - 127;
+  my_sig = (hy & 0x007FFFFFu) | 0x00800000u;
+}
+for (int n = ix - iy; n > 0; --n) {
+  if (mx_sig >= my_sig) mx_sig -= my_sig;
+  mx_sig <<= 1;
+}
+if (mx_sig >= my_sig) mx_sig -= my_sig;
+if (mx_sig == 0u) {
+  out[sd_i] = as_type<float>(sx);
+  return;
+}
+while (mx_sig < 0x00800000u) {
+  mx_sig <<= 1;
+  --iy;
+}
+uint res;
+if (iy >= -126) {
+  res = (static_cast<uint>(iy + 127) << 23) | (mx_sig & 0x007FFFFFu);
+} else {
+  res = mx_sig >> (-126 - iy);
+}
+out[sd_i] = as_type<float>(res | sx);
+)";
+  } else {
+    source += a.dtype() == mx::float64 ? "out[sd_i] = ::fmod(a[sd_i], b[sd_i]);\n"
+                                       : "out[sd_i] = ::fmodf(a[sd_i], b[sd_i]);\n";
+  }
+  const mx::Shape flat{static_cast<mx::ShapeElem>(total)};
+  const std::vector<mx::array> result =
+      launch(dialect, "fmod", source, {"a", "b", "dims"},
+             {mx::reshape(shaped[0], flat, stream), mx::reshape(shaped[1], flat, stream), int64Array({total})},
+             {"out"}, {flat}, {a.dtype()}, total, stream);
+  return mx::reshape(result[0], shape, stream);
+}
+
 }  // namespace mlxregion
 }  // namespace graph
 }  // namespace sd

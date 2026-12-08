@@ -45,6 +45,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.TypicalPFilter;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.XtcFilter;
 import org.nd4j.linalg.factory.Nd4j;
 
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -382,6 +383,7 @@ class MlxTokenProgramLaneParityTest {
     @ParameterizedTest(name = "{0}/{1}")
     @MethodSource("sampledArguments")
     void mlxSampledPickMatchesNative(DataType dtype, SampleCase c) {
+        assumeFalse(dtype == DataType.DOUBLE && WholeSpaceLaneRun.mlxIsMetalGpu(), WholeSpaceLaneRun.METAL_DOUBLE_LIBM);
         assertSampleMatchesNative(dtype, c);
     }
 
@@ -682,6 +684,7 @@ class MlxTokenProgramLaneParityTest {
     @ParameterizedTest(name = "{0}/{1}")
     @MethodSource("typicalArguments")
     void mlxTypicalPFilterMatchesNative(DataType dtype, FilterCase c) {
+        assumeFalse(dtype == DataType.DOUBLE && WholeSpaceLaneRun.mlxIsMetalGpu(), WholeSpaceLaneRun.METAL_DOUBLE_LIBM);
         assertFilterMatchesNative(dtype, c);
     }
 

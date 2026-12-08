@@ -277,8 +277,10 @@ inline const char* transcendentalEvaluatorName(TranscendentalEvaluator evaluator
 }
 
 // Whether `evaluator` evaluates `op` with its own primitive: the ops a lane of that evaluator maps straight to
-// its target's library. An op the lane composes from the shared bodies, or builds in a handler of its own (the
-// MLX GPU class's sin / cos), is a different declaration (exprCompositionApproximateUlpBound) and is not listed.
+// its target's library, or builds in a mapped handler whose numeric accuracy is bounded by the policy default (such
+// as the MLX GPU class's binary32 composeSinCos<32>, ~1 ULP against host libm, registered via .map() rather than
+// .compose()). An op the lane .compose()s from the shared ExprGraph bodies is accounted for separately by
+// exprCompositionApproximateUlpBound.
 inline bool transcendentalEvaluates(TranscendentalEvaluator evaluator, ExprOp op) {
   switch (evaluator) {
     case TranscendentalEvaluator::XLA_TPU:
@@ -311,6 +313,8 @@ inline bool transcendentalEvaluates(TranscendentalEvaluator evaluator, ExprOp op
         case ExprOp::LOG1P:
         case ExprOp::SQRT:
         case ExprOp::TANH:
+        case ExprOp::SIN:
+        case ExprOp::COS:
         case ExprOp::TAN:
         case ExprOp::ASIN:
         case ExprOp::ACOS:

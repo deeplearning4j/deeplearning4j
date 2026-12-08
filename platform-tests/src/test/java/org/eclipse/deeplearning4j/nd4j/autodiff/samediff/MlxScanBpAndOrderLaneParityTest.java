@@ -394,7 +394,16 @@ class MlxScanBpAndOrderLaneParityTest {
         WholeSpaceLaneRun.MlxRegion atBound = builtByExtent.get(REGION_UNROLL_BOUND).get(0);
         WholeSpaceLaneRun.MlxRegion pastBound = builtByExtent.get(REGION_UNROLL_BOUND + 1).get(0);
         WholeSpaceLaneRun.MlxRegion longest = builtByExtent.get(4096).get(0);
-        assertEquals("UNROLL", atBound.strategy, name + ": an extent at the bound is one node per step");
+        if (dtype == DataType.DOUBLE && WholeSpaceLaneRun.mlxIsMetalGpu()) {
+            // Soft binary64 (FP64_SOFT_EXACT) on Metal GPU runs DEVICE_KERNEL at every extent rather than
+            // unrolling 16 uint64 soft-arithmetic steps into hundreds of MLX nodes.
+            assertEquals("DEVICE_KERNEL", atBound.strategy,
+                    name + ": soft binary64 on Metal GPU uses DEVICE_KERNEL at the unroll bound");
+            assertEquals(atBound.nodes, longest.nodes,
+                    name + ": soft binary64 DEVICE_KERNEL node count must not grow with extent (" + atBound + " vs " + longest + ")");
+        } else {
+            assertEquals("UNROLL", atBound.strategy, name + ": an extent at the bound is one node per step");
+        }
         assertNotEquals("UNROLL", pastBound.strategy, name + ": an extent past the bound must not unroll");
         assertEquals(pastBound.strategy, longest.strategy, name + ": the strategy follows the stream, not the extent");
         assertEquals(pastBound.nodes, longest.nodes,

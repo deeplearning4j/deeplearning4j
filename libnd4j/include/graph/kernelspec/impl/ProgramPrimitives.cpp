@@ -958,7 +958,7 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
        W,
        true,
        "",
-       {T::FILL, T::WIDEN, T::NARROW},
+       {T::FILL, T::WIDEN, T::NARROW, T::RESHAPE},
        {},
        {},
        false,
@@ -6766,7 +6766,7 @@ bool exprSourcesOfScan(const RowDispatch& d, ProgramLanePresentation presentatio
   if (!tensorized && (traits.wholeSpace || lane.count(ProgramCondition::LANE_INDEX_BRIDGE) == 0)) return true;
   const scan_stage::Plan plan = scan_stage::planOf(d, traits);
   if (!plan.schedule.ok()) return true;
-  if (tensorized && plan.geometry.axes.size() != 1) return true;
+  if (tensorized && !scan_stage::tensorized::supportedAxes(d, plan)) return true;
   for (size_t s = 0; s < plan.steps.size(); ++s) {
     const scan_stage::Step& step = plan.steps[s];
     // The stage's own dispatchLaneTypes(d, plan.schedule.stages[s]) (ScanStageHooks.h: `types` of tensorized::admit and of

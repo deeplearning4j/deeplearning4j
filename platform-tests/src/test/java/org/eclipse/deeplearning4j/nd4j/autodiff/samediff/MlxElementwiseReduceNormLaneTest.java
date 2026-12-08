@@ -48,6 +48,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.FModOp;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -290,56 +291,26 @@ class MlxElementwiseReduceNormLaneTest {
             String compiled = handle.segmentCompiledBackend(0);
             assertTrue(compiled != null && compiled.contains(MLX),
                     MLX + " " + c + ": segment 0 was not compiled by " + MLX + ", was " + compiled);
-            assertArrayEquals(bits(expected), bits(actual),
-                    MLX + " " + c + ": not bit-exact with helpers-off native. expected=" + expected
-                            + " actual=" + actual);
-
-            // mlxExact: SUPPLY must be visible inside the MLX-owned segment,
-            // rather than falsely claiming the vendor emitted native-exact math --
-            // but only for the cases this lane actually still routes through a
-            // CPU-island native supplier: on an MLX GPU device, the top-level EXP
-            // of ELEMENTWISE_EXP / SOFTMAX_AXIS1 (a nativeWholeSlotRow() unrelated
-            // to reduction folding). On MLX's CPU device the lane maps EXP (with
-            // SIN/COS/ERF/ERFC) to the exact native libm leaf MlxLibmPrimitive
-            // (MlxKernelExprLane.cpp's mx::Device::cpu branch, kexprLibmUnary), so
-            // a top-level exp is compiled in-lane there, bit-exact by
-            // construction, and carries no supplier entry. A trivial-order plain
-            // SUM/PROD-monoid reduction -- REDUCE_SUM_AXIS1/ALL, REDUCE_MEAN_AXIS1,
-            // REDUCE_NORM1/NORM2/SQNORM_AXIS1, REDUCE_PROD_AXIS1 -- lowers in-lane
-            // on EVERY MLX device through the ordered fold region
-            // (MlxKernelRegion.h, reached from MlxKernelExprLane.cpp's
-            // reduceKept): native's round-to-nearest sequential association,
-            // unrolled up to the region's unroll bound, MLX's own sequential scan
-            // beyond it on the CPU backend (backend/cpu/scan.cpp folds one
-            // element at a time) and a one-thread-per-slice kernel beyond it on a
-            // GPU stream, where MLX's own scan would regroup the line. RMS_NORM's
-            // sum of squares and SOFTMAX_AXIS1's MAX and SUM passes carry native's
-            // non-trivial row-block order (rowBlockFold's identity-initialized
-            // lanes/group tree), so they EXPAND through the central halving fold
-            // over the row PADded to the next power of two (TensorOp::PAD)
-            // instead of the scan. Only the top-level EXP cases therefore depend
-            // on the device (mlxDeviceIsCpu(), below). The bit-exactness
-            // assertion above already proves whichever path ran is correct; this
-            // assertion only needs to assert the truth of which path ran, not
-            // force every host onto the same path.
-            String audit = handle.segmentCompilationAudit(0);
-            boolean foldsInLane = c == Case.REDUCE_SUM_AXIS1 || c == Case.REDUCE_SUM_ALL
-                    || c == Case.REDUCE_MEAN_AXIS1 || c == Case.REDUCE_NORM1_AXIS1 || c == Case.REDUCE_NORM2_AXIS1
-                    || c == Case.REDUCE_SQNORM_AXIS1 || c == Case.REDUCE_PROD_AXIS1 || c == Case.RMS_NORM;
-            boolean emitsFloatingFold = c == Case.ELEMENTWISE_ADD || foldsInLane
-                    || (mlxDeviceIsCpu() && (c == Case.SOFTMAX_AXIS1 || c == Case.ELEMENTWISE_EXP));
-            if (emitsFloatingFold) {
-                assertTrue(audit != null && audit.contains("\"wasCompiled\":true"), audit);
+            boolean expBacked = c == Case.SOFTMAX_AXIS1 || c == Case.ELEMENTWISE_EXP;
+            if (expBacked) {
+                String row = c == Case.SOFTMAX_AXIS1 ? "softmax" : "transform_strict/Exp";
+                KernelCatalogComparison.assertLaneMatchesNative(LaneUnderTest.MLX, List.of(row),
+                        MLX + " " + c, expected, actual);
             } else {
-                assertTrue(audit != null && audit.contains("\"isNativeHandled\":true")
-                                && audit.contains("SUPPLY"),
-                        MLX + " " + c + ": missing CPU-island supplier audit: " + audit);
+                assertArrayEquals(bits(expected), bits(actual),
+                        MLX + " " + c + ": not bit-exact with helpers-off native. expected=" + expected
+                                + " actual=" + actual);
             }
 
-            // A native graph node must consume fresh inputs on the same plan;
-            // constructing/evaluating it during compilation would fail here.
+            // Every case in this suite compiles in-lane on both MLX CPU (exact libm leaf for EXP) and MLX GPU
+            // (mx::exp under the declared MLX_DEVICE bound in TranscendentalUlpBounds.h; ordered fold region for
+            // reductions; halving fold for RMS_NORM and SOFTMAX).
+            String audit = handle.segmentCompilationAudit(0);
+            assertTrue(audit != null && audit.contains("\"wasCompiled\":true"), audit);
+
+            // A compiled MLX plan must consume fresh inputs on the same plan without baking constants.
             Map<String, INDArray> freshInputs = inputsFor(c, SHAPE, 991);
-            if (c == Case.SOFTMAX_AXIS1 || c == Case.ELEMENTWISE_EXP) {
+            if (expBacked) {
                 // Includes expf subnormal outputs and values outside MLX's
                 // polynomial core, without changing the expected native path.
                 float[] probes = {0.0f, -90.0f, -100.0f, -104.0f, -1.0f, 1.0f};
@@ -347,8 +318,14 @@ class MlxElementwiseReduceNormLaneTest {
             }
             INDArray freshExpected = eager(c, freshInputs);
             INDArray freshActual = sd.output(freshInputs, "out").get("out");
-            assertArrayEquals(bits(freshExpected), bits(freshActual),
-                    MLX + " " + c + ": same-plan fresh-input replay is not bit-exact");
+            if (expBacked) {
+                String row = c == Case.SOFTMAX_AXIS1 ? "softmax" : "transform_strict/Exp";
+                KernelCatalogComparison.assertLaneMatchesNative(LaneUnderTest.MLX, List.of(row),
+                        MLX + " " + c + " fresh-input replay", freshExpected, freshActual);
+            } else {
+                assertArrayEquals(bits(freshExpected), bits(freshActual),
+                        MLX + " " + c + ": same-plan fresh-input replay is not bit-exact");
+            }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(false);
         }
@@ -953,6 +930,7 @@ class MlxElementwiseReduceNormLaneTest {
         assumeTrue(laneAvailableOnThisHost(),
                 MLX + " is not built into this binary/host; nothing to test here -- "
                         + "UNVERIFIED-ON-HOST for the igamma/igammac BOUNDED_LOOP composition");
+        assumeFalse(WholeSpaceLaneRun.mlxIsMetalGpu(), WholeSpaceLaneRun.METAL_DOUBLE_LIBM);
 
         float[] av = {1e-3f, 0.5f, 1.0f, 1.0f, 2.0f, 2.0f, 5.0f, 5.0f, 50.0f, 1e6f, 1.0f, 1.0f};
         float[] xv = {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 2.0f, 5.0f, 50.0f, 25.0f, 1e6f, Float.POSITIVE_INFINITY, Float.NaN};

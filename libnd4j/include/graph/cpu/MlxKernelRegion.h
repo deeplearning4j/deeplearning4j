@@ -211,6 +211,11 @@ std::string loopRegionDecline(const kernelspec::ExprGraph& body, int64_t cap, co
 mlx::core::array fusedMultiplyAdd(const mlx::core::array& a, const mlx::core::array& b, const mlx::core::array& c,
                                   const mlx::core::Stream& stream);
 
+// IEEE-754 fmod(a, b) on a GPU stream (preserving subnormals, -0.0, +-inf, NaN, and arbitrary quotients):
+// MLX's Metal mx::remainder flushes subnormal operands / breaks on subnormal divisors, so GPU streams evaluate exact
+// bit-shift IEEE binary32 fmod in Metal (and ::fmodf / ::fmod on CUDA).
+mlx::core::array exactFmod(const mlx::core::array& a, const mlx::core::array& b, const mlx::core::Stream& stream);
+
 }  // namespace mlxregion
 }  // namespace graph
 }  // namespace sd
