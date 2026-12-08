@@ -364,10 +364,9 @@ public class AclDerivedDelegationParityTest {
         // through op-timing instead, exactly as the lane's own engine-tagged PlatformHelper runs under.
         for (String op : new String[]{"batch_to_space", "space_to_batch", "depth_to_space", "space_to_depth"})
             assertNull(states.get(ACL_CENSUS + op), op + ": claimed by the LANE_COVERAGE provider, not this census: " + states);
-        // silu/gelu run through AclActivationPrimitive's SILU/GELU_SIGMOID cases; swish (the
-        // central, parameterized EpilogueActivation::SWISH) is an acl_activation_* ELEMENTWISE/1 row the
-        // same way.
-        for (String op : new String[]{"silu", "swish", "gelu"})
+        // silu runs through AclActivationPrimitive's SILU case; Swish and GELU are legacy
+        // TRANSFORM_STRICT rows whose canonical census keys are <family>/<functor> (like Exp above).
+        for (String op : new String[]{"silu", "transform_strict/Swish", "transform_strict/GELU"})
             assertEquals("DERIVED", states.get(ACL_CENSUS + op), op + ": " + states);
         // hardsigmoid (LINEAR then LU_BOUNDED_RELU), thresholded_relu (compare then select), layer_norm and
         // l2_normalize are each a chain of ACL calls for one op, so ACL has no row for them (ADR-0184): neither

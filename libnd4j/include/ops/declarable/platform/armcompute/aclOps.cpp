@@ -327,10 +327,11 @@ DeviceProfile aclDevice() {
       {AclStorageClass::FLOAT, AclStorageClass::BOOLEAN, AclStorageClass::INTEGER, AclStorageClass::MOVEMENT});
   device.apis = {{"acl.activation", 1},    {"acl.transcendental", 1}, {"acl.unary_math", 1},
                  {"acl.arithmetic", 1},    {"acl.comparison", 1},     {"acl.logical", 1},
-                 {"acl.reduce", 1},        {"acl.norm", 1},           {"acl.lrn", 1},
-                 {"acl.pool", 1},          {"acl.convolution", 1},    {"acl.contract", 1},
-                 {"acl.fill", 1},          {"acl.index_reduce", 1},   {"acl.index_read", 1},
-                 {"acl.layout", 1},        {"acl.cast", 1},           {"acl.resample", 1}};
+                 {"acl.select", 1},        {"acl.reduce", 1},         {"acl.norm", 1},
+                 {"acl.lrn", 1},           {"acl.pool", 1},           {"acl.convolution", 1},
+                 {"acl.contract", 1},      {"acl.fill", 1},           {"acl.index_reduce", 1},
+                 {"acl.index_read", 1},    {"acl.layout", 1},         {"acl.cast", 1},
+                 {"acl.resample", 1}};
   return device;
 }
 
@@ -491,9 +492,10 @@ std::vector<DelegatedOp> aclOps() {
   }
 
   // ── ELEMENTWISE_BINARY/1, IDIOM (ADR-0159 G18 part 2): squaredsubtract
-  // (NEElementwiseSquaredDiff) and prelu with an identically shaped alpha
-  // (NEPReluLayer; its x = +-0 and non-normal edges are recomputed natively by aclPreluFixup).
-  // AclStorageClass::FLOAT, FULL/FULL.
+  // (NEElementwiseSquaredDiff) and prelu (NEPReluLayer; its x = +-0 and non-normal
+  // edges are recomputed natively by aclPreluFixup). prelu registers both FULL/FULL
+  // and FULL/BROADCAST (trailing/channel broadcast via NEPReluLayer's numpy-style
+  // broadcast, mirroring acl_biasadd above).
   for (DataType storage : aclStorage(AclStorageClass::FLOAT)) {
     const OperandBinding values = bindingOf(storage);
     for (kernelspec::BinaryIdiom kind :
@@ -502,6 +504,12 @@ std::vector<DelegatedOp> aclOps() {
       ops.push_back(delegate(kernelspec::binaryIdiomMapping("acl.arithmetic", entry, 1, kind, storage, fullFull), idiom,
                              {values, values}, {values}));
     }
+    ops.push_back(delegate(
+        kernelspec::binaryIdiomMapping("acl.arithmetic", "acl_prelu_broadcast", 1, kernelspec::BinaryIdiom::PRELU,
+                                       storage,
+                                       ElementwisePlacements{kernelspec::ElementwisePlacement::FULL,
+                                                             kernelspec::ElementwisePlacement::BROADCAST}),
+        idiom, {values, values}, {values}));
   }
 
   // where ("select"): z = truth(c) ? x : y via NESelect (AclSelectPrimitive) -- AclStorageClass::FLOAT value

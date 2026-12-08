@@ -349,10 +349,47 @@ void aclBinaryMinMaxFixup(NDArray& x, NDArray& y, NDArray& z, bool isMax, Vendor
 
 // PRELU. Native (helpers/cpu/activations.cpp:158-163): x < 0 ? x * alpha : x. ACL NEPReluLayer computes
 // x > 0 ? x : alpha * x. Both agree on normal nonzero x, so the untrusted +-0 edges are recomputed natively.
+// Supports both identically shaped alpha and right-aligned trailing-broadcast alpha (both C-order packed).
 template <typename T, typename Vendor>
 void aclPreluFixup(NDArray& x, NDArray& alpha, NDArray& z, Vendor vendor) {
-  vendorfixup::fixupEdgesBinaryAliasSafe<T>(x, alpha, z, [](T v, T a) { return aclPreluTrusted<T>(v, a); },
-                                            [](T v, T a) -> T { return v < T(0) ? v * a : v; }, vendor);
+  if (x.isSameShape(&alpha)) {
+    vendorfixup::fixupEdgesBinaryAliasSafe<T>(x, alpha, z, [](T v, T a) { return aclPreluTrusted<T>(v, a); },
+                                              [](T v, T a) -> T { return v < T(0) ? v * a : v; }, vendor);
+    return;
+  }
+  const int rank = x.rankOf();
+  const int aRank = alpha.rankOf();
+  const int pad = rank - aRank;
+  std::vector<LongType> xShape(static_cast<size_t>(rank));
+  std::vector<LongType> aBcastStrides(static_cast<size_t>(rank), 0);
+  for (int d = 0; d < rank; ++d) {
+    xShape[static_cast<size_t>(d)] = x.sizeAt(d);
+    if (d >= pad) {
+      const int ad = d - pad;
+      aBcastStrides[static_cast<size_t>(d)] = alpha.sizeAt(ad) == 1 ? 0 : alpha.strideAt(ad);
+    }
+  }
+  const T* xp = x.bufferAsT<T>();
+  const T* ap = alpha.bufferAsT<T>();
+  auto alphaAt = [&](LongType flatIdx) -> T {
+    LongType rem = flatIdx;
+    LongType aOff = 0;
+    for (int d = rank - 1; d >= 0; --d) {
+      const LongType dim = xShape[static_cast<size_t>(d)];
+      const LongType coord = rem % dim;
+      rem /= dim;
+      aOff += coord * aBcastStrides[static_cast<size_t>(d)];
+    }
+    return ap[aOff];
+  };
+  vendorfixup::fixupIndexed<T>(
+      x.lengthOf(), z.bufferAsT<T>(), x.buffer() == z.buffer() || alpha.buffer() == z.buffer(),
+      [&](LongType i) { return aclPreluTrusted<T>(xp[i], alphaAt(i)); },
+      [&](LongType i) -> T {
+        const T v = xp[i];
+        return v < T(0) ? v * alphaAt(i) : v;
+      },
+      vendor);
 }
 
 // ── Structural edges of the delegated NEON transcendentals ──
@@ -897,16 +934,38 @@ std::string AclIdiomPrimitive::capability(const ResolvedProgramCall& call, const
   if (!region.ok()) return region.reason;
   if (inputs.size() != 2 || outputs.size() != 1) return "ACL ELEMENTWISE_BINARY/1 (idiom) needs two inputs and one output";
   using kernelspec::ElementwisePlacement;
-  if (region.placements.a != ElementwisePlacement::FULL || region.placements.b != ElementwisePlacement::FULL)
-    return "ACL ELEMENTWISE_BINARY/1 (idiom) is bound for identically shaped operands only";
+  const bool isBroadcastPrelu = region.idiom == kernelspec::BinaryIdiom::PRELU &&
+                                region.placements.a == ElementwisePlacement::FULL &&
+                                region.placements.b == ElementwisePlacement::BROADCAST;
+  if (!isBroadcastPrelu &&
+      (region.placements.a != ElementwisePlacement::FULL || region.placements.b != ElementwisePlacement::FULL))
+    return "ACL ELEMENTWISE_BINARY/1 (idiom) is bound for identically shaped operands (or broadcast PRELU alpha) only";
   NDArray* a = inputs[0];
   NDArray* b = inputs[1];
   NDArray* out = outputs[0];
   if (a->isEmpty() || b->isEmpty() || out->isEmpty()) return "ACL ELEMENTWISE_BINARY/1 (idiom) declines an empty operand";
-  if (!kernelspec::packedOperandsDisjointOrIdentical(a, out) || !kernelspec::packedOperandsDisjointOrIdentical(b, out))
+  if (!kernelspec::packedOperandsDisjointOrIdentical(a, out))
     return "ACL ELEMENTWISE_BINARY/1 (idiom) needs packed, same-shape, same-order operands with no partial overlap";
-  if (a->rankOf() == 0 || !a->isSameShape(out) || !b->isSameShape(out))
+  if (a->rankOf() == 0 || !a->isSameShape(out))
     return "ACL ELEMENTWISE_BINARY/1 (idiom) needs rank > 0 operands shaped like the result";
+  if (isBroadcastPrelu) {
+    if (a->ordering() != 'c' || b->ordering() != 'c' || !shape::strideDescendingCAscendingF(b->shapeInfo()))
+      return "ACL PRELU broadcast needs C-order contiguous x and alpha";
+    if (b->dataBuffer() == out->dataBuffer())
+      return "ACL PRELU broadcast declines alpha aliasing output";
+    if (b->rankOf() <= 0 || b->rankOf() > a->rankOf() ||
+        region.alignedShape1.size() != static_cast<size_t>(a->rankOf()))
+      return "ACL PRELU broadcast requires right-aligned alpha rank <= x rank";
+    const int pad = a->rankOf() - b->rankOf();
+    for (int d = 0; d < a->rankOf(); ++d) {
+      const LongType expected = d < pad ? 1 : b->sizeAt(d - pad);
+      if (region.alignedShape1[static_cast<size_t>(d)] != expected)
+        return "ACL PRELU broadcast requires right-aligned trailing broadcast matching NEPReluLayer";
+    }
+  } else {
+    if (!kernelspec::packedOperandsDisjointOrIdentical(b, out) || !b->isSameShape(out))
+      return "ACL ELEMENTWISE_BINARY/1 (idiom) needs packed, same-shape, same-order operands with no partial overlap";
+  }
   auto aInfo = getArmTensorInfo(*a, Arm_DataLayout::UNKNOWN);
   auto bInfo = getArmTensorInfo(*b, Arm_DataLayout::UNKNOWN);
   auto outInfo = getArmTensorInfo(*out, Arm_DataLayout::UNKNOWN);
@@ -1140,8 +1199,17 @@ std::string AclSelectPrimitive::capability(const ResolvedProgramCall& call, cons
     return "ACL TERNARY_SELECT/1 is bound for identically shaped operands only";
   // A non-BOOL condition is bound denseAs(BOOL) (aclOps.cpp), so run()
   // receives the BOOL condition it copies into the U8 tensor.
-  if (!condition->isSameShape(z) || !x->isSameShape(z) || !y->isSameShape(z))
-    return "ACL TERNARY_SELECT/1 needs every operand shaped like the result";
+  if (z->rankOf() <= 0 || !condition->isSameShape(z) || !x->isSameShape(z) || !y->isSameShape(z))
+    return "ACL TERNARY_SELECT/1 needs rank > 0 operands shaped like the result";
+  Arm_TensorShape conditionShape;
+  conditionShape.set_num_dimensions(condition->rankOf());
+  for (int i = 0; i < condition->rankOf(); i++) conditionShape[condition->rankOf() - 1 - i] = condition->sizeAt(i);
+  Arm_TensorInfo cInfo(conditionShape, 1, arm_compute::DataType::U8);
+  Arm_TensorInfo xInfo = getArmTensorInfo(*x, Arm_DataLayout::UNKNOWN);
+  Arm_TensorInfo yInfo = getArmTensorInfo(*y, Arm_DataLayout::UNKNOWN);
+  Arm_TensorInfo zInfo = getArmTensorInfo(*z, Arm_DataLayout::UNKNOWN);
+  if (!static_cast<bool>(arm_compute::NESelect::validate(&cInfo, &xInfo, &yInfo, &zInfo)))
+    return "NESelect::validate declined this call";
   return "";
 }
 
