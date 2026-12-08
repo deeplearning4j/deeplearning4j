@@ -256,6 +256,24 @@ arm_compute::TensorShape toArmShape(const std::vector<LongType>& shape) {
 // lane ever runs, via its existing getOrCreateTensor / getExternalTensor)
 // are backed by NDArray memory and re-imported per execution.
 std::shared_ptr<arm_compute::Tensor> aclFreshTensor(arm_compute::DataType type, const std::vector<LongType>& shape) {
+  if (type == arm_compute::DataType::UNKNOWN) {
+    THROW_EXCEPTION("aclFreshTensor: cannot allocate arm_compute::Tensor with UNKNOWN DataType");
+  }
+  if (shape.size() > arm_compute::MAX_DIMS) {
+    std::string msg = "aclFreshTensor: tensor rank " + std::to_string(shape.size()) +
+                      " exceeds arm_compute::MAX_DIMS (" + std::to_string(arm_compute::MAX_DIMS) + ") for shape [";
+    for (size_t d = 0; d < shape.size(); ++d) {
+      if (d > 0) msg += ", ";
+      msg += std::to_string(shape[d]);
+    }
+    msg += "]";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  for (LongType extent : shape) {
+    if (extent < 0) {
+      THROW_EXCEPTION(("aclFreshTensor: negative tensor extent " + std::to_string(extent)).c_str());
+    }
+  }
   auto tensor = std::make_shared<arm_compute::Tensor>();
   arm_compute::TensorInfo info(toArmShape(shape), 1, type);
   tensor->allocator()->init(info);
@@ -676,7 +694,9 @@ bool aclPermute(const AclKernelExprContext& ctx, const AclValue& src, const arm_
 // transpose.cpp's general formula for this specific case) is correct
 // regardless of which space it is read in.
 bool aclTransposeReverse(const AclKernelExprContext& ctx, const AclValue& src, AclValue* out) {
+  if (!src.valid || !src.tensor) return false;
   const int rank = static_cast<int>(src.shape.size());
+  if (rank > static_cast<int>(arm_compute::MAX_DIMS)) return false;
   arm_compute::PermutationVector perm;
   for (int i = 0; i < rank; ++i) perm.set(static_cast<size_t>(i), static_cast<unsigned int>(rank - 1 - i));
   const std::vector<LongType> newShape(src.shape.rbegin(), src.shape.rend());
@@ -689,8 +709,9 @@ bool aclTransposeReverse(const AclKernelExprContext& ctx, const AclValue& src, A
 // axis as identity, regardless of rank -- so this needs no general reversal,
 // only a 2-entry swap in ACL's own axis numbering.
 bool aclSwapLastTwo(const AclKernelExprContext& ctx, const AclValue& src, AclValue* out) {
+  if (!src.valid || !src.tensor) return false;
   const int rank = static_cast<int>(src.shape.size());
-  if (rank < 2) return false;
+  if (rank < 2 || rank > static_cast<int>(arm_compute::MAX_DIMS)) return false;
   arm_compute::PermutationVector perm;
   perm.set(0, 1);
   perm.set(1, 0);
@@ -945,6 +966,10 @@ AclValue kexprConstant(AclExprLane& lane, const AclExprArgs& args) {
 
 // Direct vendor translation of the scalar NEG primitive.
 AclValue kexprNeg(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   auto dst = aclFreshTensor(lane.computeType, args.a->shape);
   auto fn = std::make_unique<arm_compute::NENegLayer>();
   fn->configure(args.a->tensor.get(), dst.get());
@@ -956,6 +981,10 @@ AclValue kexprNeg(AclExprLane& lane, const AclExprArgs& args) {
 }
 
 AclValue kexprActivation(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   arm_compute::ActivationLayerInfo::ActivationFunction fn;
   switch (args.node.op) {
     case ExprOp::ABS:
@@ -1007,6 +1036,10 @@ AclValue kexprActivation(AclExprLane& lane, const AclExprArgs& args) {
 // native's own sd_exp/sd_log/sd_sin (templatemath.h). Declined by default:
 // the slot runs on another lane.
 AclValue kexprTranscendental(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   auto dst = aclFreshTensor(lane.computeType, args.a->shape);
   std::unique_ptr<arm_compute::IFunction> fn;
   arm_compute::Status status;
@@ -1049,6 +1082,10 @@ AclValue kexprTranscendental(AclExprLane& lane, const AclExprArgs& args) {
 }
 
 AclValue kexprNot(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   auto dst = aclFreshTensor(arm_compute::DataType::U8, args.a->shape);
   auto fn = std::make_unique<arm_compute::NELogicalNot>();
   fn->configure(args.a->tensor.get(), dst.get());
@@ -1060,6 +1097,10 @@ AclValue kexprNot(AclExprLane& lane, const AclExprArgs& args) {
 }
 
 AclValue kexprArith(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor || !args.b || !args.b->valid || !args.b->tensor) {
+    lane.failed = true;
+    return {};
+  }
   auto dst = aclFreshTensor(lane.computeType, lane.shape);
   std::unique_ptr<arm_compute::IFunction> fn;
   switch (args.node.op) {
@@ -1117,6 +1158,10 @@ AclValue kexprArith(AclExprLane& lane, const AclExprArgs& args) {
 // enforces that a predicateInputs operand is consumed by TRUTH and nothing
 // else -- so both operands here always share lane.computeType.
 AclValue kexprCompare(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor || !args.b || !args.b->valid || !args.b->tensor) {
+    lane.failed = true;
+    return {};
+  }
   arm_compute::ComparisonOperation op;
   switch (args.node.op) {
     case ExprOp::CMP_LT:
@@ -1169,6 +1214,10 @@ AclValue kexprCompare(AclExprLane& lane, const AclExprArgs& args) {
 // NotEqual result is canonicalized to 0/1 bytes the same way kexprCompare's
 // own comparisons are.
 AclValue kexprTruth(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   AclValue zero;
   if (!aclConstantFill(lane.ctx, args.a->armType, args.a->shape, 0.0, &zero)) {
     lane.failed = true;
@@ -1191,6 +1240,10 @@ AclValue kexprTruth(AclExprLane& lane, const AclExprArgs& args) {
 }
 
 AclValue kexprLogical(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor || !args.b || !args.b->valid || !args.b->tensor) {
+    lane.failed = true;
+    return {};
+  }
   auto dst = aclFreshTensor(arm_compute::DataType::U8, lane.shape);
   std::unique_ptr<arm_compute::IFunction> fn;
   if (args.node.op == ExprOp::AND) {
@@ -1210,6 +1263,11 @@ AclValue kexprLogical(AclExprLane& lane, const AclExprArgs& args) {
 }
 
 AclValue kexprSelect(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor || !args.b || !args.b->valid || !args.b->tensor ||
+      !args.c || !args.c->valid || !args.c->tensor) {
+    lane.failed = true;
+    return {};
+  }
   AclValue cond, ifTrue, ifFalse;
   if (!aclBroadcastTo(lane.ctx, *args.a, lane.shape, &cond) ||
       !aclBroadcastTo(lane.ctx, *args.b, lane.shape, &ifTrue) ||
@@ -1231,6 +1289,10 @@ AclValue kexprSelect(AclExprLane& lane, const AclExprArgs& args) {
 // std::floor, cpu::kernels::CpuFloorKernel), not an approximation, so no
 // correction pass is needed either.
 AclValue kexprFloor(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   auto dst = aclFreshTensor(lane.computeType, args.a->shape);
   auto op = std::make_unique<arm_compute::NEFloor>();
   op->configure(args.a->tensor.get(), dst.get());
@@ -1248,6 +1310,10 @@ AclValue kexprFloor(AclExprLane& lane, const AclExprArgs& args) {
 // (composeSaturatingFloatToInt), not a direct aclCastConvert, for the same
 // WRAP-vs-SATURATE reason tokenNarrow below does.
 AclValue kexprStorageRound(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   if (lane.storageType == lane.computeType) return *args.a;
   const bool narrowSaturates =
       lane.computeType == arm_compute::DataType::F32 && lane.storageType == arm_compute::DataType::S32;
@@ -1280,6 +1346,10 @@ AclValue kexprStorageRound(AclExprLane& lane, const AclExprArgs& args) {
 // (aclCarrierHolds), not from what the operand records over it (a position's INT64). The result holds the
 // CONVERT's target.
 AclValue kexprConvert(AclExprLane& lane, const AclExprArgs& args) {
+  if (lane.failed || !args.a || !args.a->valid || !args.a->tensor) {
+    lane.failed = true;
+    return {};
+  }
   const AclValue& x = *args.a;
   const DataType from = aclCarrierHolds(x.armType);
   if (from == DataType::UNKNOWN) {
@@ -1595,7 +1665,9 @@ AclValue kexprReduceOrdinal(AclExprLane& lane, const AclExprArgs&) {
   const std::vector<int>& axes = lane.reduceFoldAxes;
   if (axes.empty()) THROW_EXCEPTION("AclKernelExprLane: REDUCE_POSITION reached with no reduced axes bound");
   std::vector<LongType> fullStride(shape.size(), 1);
-  for (size_t d = shape.size() - 1; d-- > 0;) fullStride[d] = fullStride[d + 1] * shape[d + 1];
+  if (!shape.empty()) {
+    for (size_t d = shape.size() - 1; d-- > 0;) fullStride[d] = fullStride[d + 1] * shape[d + 1];
+  }
   std::vector<LongType> reducedStride(axes.size(), 1);
   for (size_t ri = 1; ri < axes.size(); ++ri) {
     const size_t i = axes.size() - 1 - ri;

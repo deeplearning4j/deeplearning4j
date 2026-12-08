@@ -351,6 +351,16 @@ std::string armOperandRejection(std::initializer_list<NDArray*> operands, AclSto
 inline Arm_TensorShape armReversedTensorShape(const std::vector<LongType>& shape) {
   Arm_TensorShape out;
   const size_t rank = shape.size();
+  if (rank > arm_compute::MAX_DIMS) {
+    std::string msg = "armReversedTensorShape: tensor rank " + std::to_string(rank) +
+                      " exceeds arm_compute::MAX_DIMS (" + std::to_string(arm_compute::MAX_DIMS) + ") for shape [";
+    for (size_t d = 0; d < rank; ++d) {
+      if (d > 0) msg += ", ";
+      msg += std::to_string(shape[d]);
+    }
+    msg += "]";
+    THROW_EXCEPTION(msg.c_str());
+  }
   if (rank == 0) {
     out.set(0, 1);
     return out;
