@@ -969,7 +969,7 @@ public class AclDerivedDelegationParityTest {
     }
 
     /**
-     * MASKED_BEGIN_END_STRIDE, negative stride (begin=4, end=-1, stride=-1 over a size-6 axis -- reverses
+     * MASKED_BEGIN_END_STRIDE, negative stride (begin=4, end_mask=1, stride=-1 over a size-6 axis -- reverses
      * indices 4,3,2,1,0): routes through arm_compute::NEStridedSlice (AclSliceSpec::simple is false whenever
      * any stride != 1), the path armcompute/strided_slice.cpp's own armStridedSliceSpec existed for.
      */
@@ -978,10 +978,10 @@ public class AclDerivedDelegationParityTest {
         assumeTrue(Nd4j.getEnvironment().isCPU());
         INDArray x = input(DataType.FLOAT, new long[]{6}, "strided_slice");
         int[] begin = {4}, end = {-1}, strides = {-1};
-        INDArray nativeOut = stridedSliceExec(false, x, 0, 0, 0, 0, 0, begin, end, strides);
+        INDArray nativeOut = stridedSliceExec(false, x, 0, 0, 0b1, 0, 0, begin, end, strides);
         INDArray[] helperOut = new INDArray[1];
         boolean ran = helperRan("strided_slice",
-                () -> helperOut[0] = stridedSliceExec(true, x, 0, 0, 0, 0, 0, begin, end, strides));
+                () -> helperOut[0] = stridedSliceExec(true, x, 0, 0, 0b1, 0, 0, begin, end, strides));
         if (aclCompiledIn()) assertTrue(ran, "negative-stride strided_slice: the ACL row did not run");
         assertCensusDerived("strided_slice");
         assertBitExactAllowingUnbackedViews(nativeOut, helperOut[0],
@@ -2593,10 +2593,9 @@ public class AclDerivedDelegationParityTest {
                     .addInputs(x.dup(), y.dup()).build()));
             helperOut[0] = out[0].dup();
         });
-        // Only FLOAT32 is reachable today: assign's row has no integer/bool signature (see the
-        // proposed widening above). BOOL/INT32/INT64 must still fall back to a correct native
-        // result -- the derivation framework declines rather than mis-executing.
-        boolean expectAclRan = aclCompiledIn() && type == DataType.FLOAT;
+        // assign's KernelSpec row covers FLOAT, BOOL, INT and LONG (AclStorageClass::MOVEMENT), so
+        // derived ACL CAST/1 (acl_cast_identity / NECopy) runs and matches native bit-exact on all four.
+        boolean expectAclRan = aclCompiledIn();
         assertEquals(expectAclRan, ran, "assign " + type + ": derived ACL CAST/1 "
                 + (expectAclRan ? "never ran" : "ran") + " (HAVE_ARMCOMPUTE=" + aclCompiledIn() + ")");
         assertEquals(nativeOut.dataType(), helperOut[0].dataType(), "assign " + type + ": dtype mismatch");

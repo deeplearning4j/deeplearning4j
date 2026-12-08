@@ -179,8 +179,17 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
     }
   }
 
-  StridedSliceSparseSpec sparse_spec = {(int)strides.size(), 0,        &begin,        &end,          &strides,
-                                        begin_mask,          end_mask, ellipsis_mask, new_axis_mask, shrink_axis_mask};
+  // Snapshot the sparse control vectors before dense_spec writes into begin/end/strides by
+  // reference: when an ellipsis expands across >= 2 axes, writing dense_spec.begin[full_index]
+  // would otherwise overwrite unread sparse_spec entries at later indices with 0.
+  std::vector<sd::LongType> sparse_begin(begin);
+  std::vector<sd::LongType> sparse_end(end);
+  std::vector<sd::LongType> sparse_strides(strides);
+  StridedSliceSparseSpec sparse_spec = {(int)sparse_strides.size(), 0,
+                                        &sparse_begin,              &sparse_end,
+                                        &sparse_strides,            begin_mask,
+                                        end_mask,                   ellipsis_mask,
+                                        new_axis_mask,              shrink_axis_mask};
 
   for (int i = 0; i < sparse_spec.dims; i++) {
     if (ellipsis_seen && ((1 << i) & new_axis_mask) != 0) {

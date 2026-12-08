@@ -2285,7 +2285,9 @@ Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* i
   NDArray* wSrc = weights;
   if (!perm4d.empty()) {
     NDArray* wView = weights->permute(perm4d, /*copyToNewBuff=*/false, /*resetStrides=*/false);
-    wOwned = new NDArray(wView->dup('c'));
+    // dup('c') already heap-allocates and populates an owned NDArray*; wrapping it in
+    // new NDArray(NDArray*) invokes the shape-only zero-filled constructor and leaks the dup.
+    wOwned = wView->dup('c');
     delete wView;
     wSrc = wOwned;
   }

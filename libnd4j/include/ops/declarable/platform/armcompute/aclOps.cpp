@@ -443,11 +443,12 @@ std::vector<DelegatedOp> aclOps() {
   // classifyUnaryMathDispatch's kDirectUnary set (RowDispatch.cpp, ADR-0159
   // Section 5 G18) already reports logical_not's bare ExprOp::NOT body under
   // this same ELEMENTWISE/1 UNARY_MATH shape -- correctly rounded, never
-  // approximate.
+  // approximate. predicateSignature(1, KDT_BOOL) uses NATIVE_FLOAT compute
+  // (doubleOrFloat32Accumulator(BOOL) == FLOAT32), matching normAccumulator(storage).
   for (DataType storage : aclStorage(AclStorageClass::BOOLEAN))
     ops.push_back(delegateUniform(
-        kernelspec::unaryElementwiseMapping("acl.unary_math", "acl_not", 1, ExprOp::NOT, storage, storage,
-                                            /*approximateTranscendental=*/false),
+        kernelspec::unaryElementwiseMapping("acl.unary_math", "acl_not", 1, ExprOp::NOT, storage,
+                                            normAccumulator(storage), /*approximateTranscendental=*/false),
         unaryMath, bindingOf(storage)));
 
   // ── ELEMENTWISE_BINARY/1, arithmetic (add.cpp, subtract.cpp, multiply.cpp,
@@ -548,12 +549,14 @@ std::vector<DelegatedOp> aclOps() {
   }
 
   // ── ELEMENTWISE_BINARY/1, logical (logical_and.cpp -> "boolean_and",
-  // logical_or.cpp -> "boolean_or" -- both deleted). AclStorageClass::BOOLEAN storage throughout.
+  // logical_or.cpp -> "boolean_or" -- both deleted). AclStorageClass::BOOLEAN storage throughout,
+  // with NATIVE_FLOAT compute (normAccumulator(BOOL) == FLOAT32) matching binaryPredicateRow's predicateSignature.
   for (DataType storage : aclStorage(AclStorageClass::BOOLEAN)) {
     const OperandBinding values = bindingOf(storage);
     auto logicalRow = [&](const char* entry, ExprOp op) {
       ops.push_back(delegate(
-          kernelspec::binaryElementwiseMapping("acl.logical", entry, 1, op, storage, storage, storage, fullFull),
+          kernelspec::binaryElementwiseMapping("acl.logical", entry, 1, op, storage, normAccumulator(storage), storage,
+                                               fullFull),
           logical, {values, values}, {values}));
     };
     logicalRow("acl_logical_and", ExprOp::AND);
