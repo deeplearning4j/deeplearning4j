@@ -466,28 +466,13 @@
             <version>${opencv.version}-${javacpp-presets.version}</version>
             <classifier>${javacpp.platform}</classifier>
         </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>hdf5</artifactId>
-            <version>${hdf5.version}-1.5.10</version>
-            <classifier>${javacpp.platform}</classifier>
-        </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>tensorflow</artifactId>
-            <version>${tensorflow.javacpp.version}</version>
-            <classifier>${javacpp.platform}</classifier>
-        </dependency>
+        <!-- hdf5, tensorflow, and tvm native classifiers are x86_64-only on Maven Central;
+             they are declared in the amd64 / x86-64 / x86_64 profiles below so macosx-arm64
+             and linux-arm64 test builds resolve cleanly. -->
         <dependency>
             <groupId>org.bytedeco</groupId>
             <artifactId>tensorflow-lite</artifactId>
             <version>2.20.0-${javacpp.version}</version>
-            <classifier>${javacpp.platform}</classifier>
-        </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>tvm</artifactId>
-            <version>0.18.0-1.5.11</version>
             <classifier>${javacpp.platform}</classifier>
         </dependency>
         <dependency>
@@ -772,12 +757,8 @@
             <artifactId>nd4j-sdx</artifactId>
             <version>${dl4j.version}</version>
         </dependency>
-        <dependency>
-            <groupId>org.eclipse.deeplearning4j</groupId>
-            <artifactId>nd4j-sdx</artifactId>
-            <version>${dl4j.version}</version>
-            <classifier>${javacpp.platform}</classifier>
-        </dependency>
+        <!-- nd4j-sdx native classifier JARs are published for x86_64 and macosx-arm64 (not linux-arm64);
+             declared in the amd64 / x86-64 / x86_64 / nd4j-sdx-native-macosx-arm64 profiles below. -->
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
             <artifactId>nd4j-sdx-litertlm</artifactId>
@@ -1088,6 +1069,32 @@
             <properties>
                 <os.arch>x86_64</os.arch>
             </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>hdf5</artifactId>
+                    <version>${hdf5.version}-1.5.10</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tensorflow</artifactId>
+                    <version>${tensorflow.javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tvm</artifactId>
+                    <version>0.18.0-1.5.11</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-sdx</artifactId>
+                    <version>${dl4j.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
         </profile>
         <profile>
             <id>x86-64</id>
@@ -1099,6 +1106,86 @@
             <properties>
                 <os.arch>x86_64</os.arch>
             </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>hdf5</artifactId>
+                    <version>${hdf5.version}-1.5.10</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tensorflow</artifactId>
+                    <version>${tensorflow.javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tvm</artifactId>
+                    <version>0.18.0-1.5.11</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-sdx</artifactId>
+                    <version>${dl4j.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>x86_64</id>
+            <activation>
+                <os>
+                    <arch>x86_64</arch>
+                </os>
+            </activation>
+            <properties>
+                <os.arch>x86_64</os.arch>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>hdf5</artifactId>
+                    <version>${hdf5.version}-1.5.10</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tensorflow</artifactId>
+                    <version>${tensorflow.javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>tvm</artifactId>
+                    <version>0.18.0-1.5.11</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-sdx</artifactId>
+                    <version>${dl4j.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>nd4j-sdx-native-macosx-arm64</id>
+            <activation>
+                <os>
+                    <name>mac os x</name>
+                    <arch>aarch64</arch>
+                </os>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.eclipse.deeplearning4j</groupId>
+                    <artifactId>nd4j-sdx</artifactId>
+                    <version>${dl4j.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                </dependency>
+            </dependencies>
         </profile>
 
         <profile>
