@@ -696,6 +696,7 @@ class MlxTokenProgramLaneParityTest {
     @ParameterizedTest(name = "{0}/{1}")
     @MethodSource("xtcArguments")
     void mlxXtcFilterMatchesNative(DataType dtype, FilterCase c) {
+        assumeFalse(dtype == DataType.DOUBLE && WholeSpaceLaneRun.mlxIsMetalGpu(), WholeSpaceLaneRun.METAL_DOUBLE_LIBM);
         assertFilterMatchesNative(dtype, c);
     }
 }

@@ -1751,6 +1751,17 @@ DispatchProgramMetadata dispatchProgramMetadata(const RowDispatch& d) {
                            reals("value", {d.scalarFill.value})};
       break;
     case RowProgramKind::COMPACTION:
+      // in_top_k routes to COMPACTION for streamed lanes, and projects ORDER/1
+      // for whole-space lanes (MLX, StableHLO) that register inTopKRegionMapping.
+      if (d.compaction.kind == KernelSpec::CompactionKind::IN_TOP_K) {
+        RowDispatch orderView = d;
+        orderView.order = describeOrderContract(d.slot);
+        if (!projectOrderRegion(orderView, result)) return result;
+        const DataType keyCompute =
+            floatAccumulatorOf(orderView.order.inputType, FloatAccumulatorPolicy::WIDEN_HALF_BF16);
+        result.attributes.push_back(ints(kTailComputeType, {static_cast<LongType>(keyCompute)}));
+        break;
+      }
       // Only the three-input element selection (Where) has a central API
       // projection: TERNARY_SELECT/1 (TernarySelectRegion.h, ADR-0159 G18).
       if (!projectCompactionSelectRegion(d, result)) return result;
@@ -1856,7 +1867,12 @@ bool resolveProgramMapping(const RowDispatch& d, const std::vector<ProgramApiMap
                                     d.slot.inputs, d.slot.outputs, mappings, call, calibratedRejection))
       return true;
   }
-  if (resolveProgramRegionMapping(dispatchProgramMetadata(d), d.compute, d.storage, device, d.slot.inputs,
+  const DataType regionCompute =
+      d.kind == RowProgramKind::COMPACTION && d.compaction.kind == KernelSpec::CompactionKind::IN_TOP_K &&
+              !d.compaction.inputTypes.empty()
+          ? floatAccumulatorOf(d.compaction.inputTypes[0], FloatAccumulatorPolicy::WIDEN_HALF_BF16)
+          : d.compute;
+  if (resolveProgramRegionMapping(dispatchProgramMetadata(d), regionCompute, d.storage, device, d.slot.inputs,
                                   d.slot.outputs, mappings, call, rejection))
     return true;
   if (!calibratedRejection.empty())

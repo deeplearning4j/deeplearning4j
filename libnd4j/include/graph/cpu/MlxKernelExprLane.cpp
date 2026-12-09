@@ -811,7 +811,42 @@ MlxExprLane::Value kexprDirect(MlxExprLane& lane, const MlxExprArgs& args) {
     case ExprOp::CEIL: return mx::ceil(x, stream);
     case ExprOp::SQRT: return mx::sqrt(x, stream);
     case ExprOp::LOG: return mx::log(x, stream);
-    case ExprOp::EXP: return mx::exp(x, stream);
+    case ExprOp::EXP: {
+      if (!mlxregion::streamIsHost(stream) && x.dtype() == mx::float32) {
+        // Metal's expf flushes subnormal outputs (x < -87.3365f, e.g. sdExp's -88.0f clamp -> 6.0546e-39f)
+        // to 0.0f. Shift subnormal-range inputs up by 25*ln(2) so mx::exp computes a normal float, then
+        // scale down by exact 2^-25 in IEEE binary32 integer bits (round-to-nearest-even) so subnormals
+        // are preserved regardless of device flush-to-zero behavior.
+        const mx::array normal = mx::exp(x, stream);
+        const mx::array shifted = mx::exp(mx::add(x, mx::array(17.328679513998633f, mx::float32), stream), stream);
+        const mx::array bits = mlxBitcast(shifted, mx::uint32, stream);
+        const mx::array u0 = mx::array(0u, mx::uint32);
+        const mx::array u1 = mx::array(1u, mx::uint32);
+        const mx::array u23 = mx::array(23u, mx::uint32);
+        const mx::array u26 = mx::array(26u, mx::uint32);
+        const mx::array expField = mx::right_shift(bits, u23, stream);
+        const mx::array isNormalOut = mx::greater_equal(expField, u26, stream);
+        const mx::array isSubnormalOut =
+            mx::logical_and(mx::greater(expField, u1, stream), mx::less(expField, u26, stream), stream);
+        const mx::array normalBits = mx::subtract(bits, mx::array(25u << 23, mx::uint32), stream);
+        const mx::array sig = mx::bitwise_or(mx::bitwise_and(bits, mx::array(0x007FFFFFu, mx::uint32), stream),
+                                             mx::array(0x00800000u, mx::uint32), stream);
+        const mx::array r = mx::where(isSubnormalOut, mx::subtract(u26, expField, stream), u1, stream);
+        const mx::array q = mx::right_shift(sig, r, stream);
+        const mx::array half = mx::left_shift(u1, mx::subtract(r, u1, stream), stream);
+        const mx::array rem = mx::bitwise_and(sig, mx::subtract(mx::left_shift(u1, r, stream), u1, stream), stream);
+        const mx::array lsb = mx::bitwise_and(q, u1, stream);
+        const mx::array roundUp =
+            mx::logical_or(mx::greater(rem, half, stream),
+                           mx::logical_and(mx::equal(rem, half, stream), mx::not_equal(lsb, u0, stream), stream),
+                           stream);
+        const mx::array subBits = mx::where(roundUp, mx::add(q, u1, stream), q, stream);
+        const mx::array scaledBits = mx::where(isNormalOut, normalBits, mx::where(isSubnormalOut, subBits, u0, stream), stream);
+        const mx::array subnormal = mlxBitcast(scaledBits, mx::float32, stream);
+        return mx::where(mx::less(x, mx::array(-87.0f, mx::float32), stream), subnormal, normal, stream);
+      }
+      return mx::exp(x, stream);
+    }
     case ExprOp::EXPM1: return mx::expm1(x, stream);
     case ExprOp::LOG1P: return mx::log1p(x, stream);
     case ExprOp::TANH: return mx::tanh(x, stream);
