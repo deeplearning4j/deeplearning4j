@@ -814,11 +814,16 @@ MlxExprLane::Value kexprDirect(MlxExprLane& lane, const MlxExprArgs& args) {
     case ExprOp::EXP: {
       if (!mlxregion::streamIsHost(stream) && x.dtype() == mx::float32) {
         // Metal's expf flushes subnormal outputs (x < -87.3365f, e.g. sdExp's -88.0f clamp -> 6.0546e-39f)
-        // to 0.0f. Shift subnormal-range inputs up by 25*ln(2) so mx::exp computes a normal float, then
-        // scale down by exact 2^-25 in IEEE binary32 integer bits (round-to-nearest-even) so subnormals
-        // are preserved regardless of device flush-to-zero behavior.
+        // to 0.0f. Shift subnormal-range inputs up by 25*ln(2) using an exact hi+lo split so x + hi has
+        // zero rounding error for every float32 in [-104, -87] (ULP = 2^-17; hi = 2271305 * 2^-17 =
+        // 17.32868194580078125f, lo = 25*ln(2) - hi = -2.431802148514569e-6, exp(lo) = 0.9999975682008083f),
+        // then scale down by exact 2^-25 in IEEE binary32 integer bits (round-to-nearest-even) so
+        // subnormals are preserved accurately regardless of device flush-to-zero behavior.
         const mx::array normal = mx::exp(x, stream);
-        const mx::array shifted = mx::exp(mx::add(x, mx::array(17.328679513998633f, mx::float32), stream), stream);
+        const mx::array shifted = mx::multiply(
+            mx::exp(mx::add(x, mx::array(17.32868194580078125f, mx::float32), stream), stream),
+            mx::array(0.9999975682008083f, mx::float32),
+            stream);
         const mx::array bits = mlxBitcast(shifted, mx::uint32, stream);
         const mx::array u0 = mx::array(0u, mx::uint32);
         const mx::array u1 = mx::array(1u, mx::uint32);
