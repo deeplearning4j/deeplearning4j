@@ -660,10 +660,11 @@ std::pair<Value, Value> composeSinCos(Lane& m, Value x) {
   const Value magnitude = m.iand(m.bits(x), m.cu(wide ? 0x7FFFFFFFFFFFFFFFull : 0x7FFFFFFFu));
   const Value t = m.fromBits(magnitude);
   const Value finite = m.iult(magnitude, m.cu(wide ? 0x7FF0000000000000ull : 0x7F800000u));
-  const Value near = m.iult(magnitude, m.cu(wide ? 0x413921FC00000000ull : 0x3F490FDBu));
-  const Value farArgument = m.select(near, m.c(1.0), m.select(finite, t, m.c(1.0)));
+  // Not named `near`: the Windows SDK defines `near` and `far` as empty macros (minwindef.h).
+  const Value isNear = m.iult(magnitude, m.cu(wide ? 0x413921FC00000000ull : 0x3F490FDBu));
+  const Value farArgument = m.select(isNear, m.c(1.0), m.select(finite, t, m.c(1.0)));
   const TrigReduction<Value> reduced = m.branch(
-      near,
+      isNear,
       [&]() -> TrigReduction<Value> {
         if constexpr (wide) return composeCodyWaiteMedium(m, t);
         else return {t, m.c(0.0), zero};

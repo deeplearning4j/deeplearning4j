@@ -125,11 +125,12 @@ inline Expr keysCubicWeightExpr(ExprGraph& g, Expr x) {
   constexpr double a = -0.5;
   const Expr s = abs(x);
   const Expr nearV = storageRound(storageRound(g.c(a + 2.0) * s) - g.c(a + 3.0));
-  const Expr near = storageRound(storageRound(storageRound(nearV * s) * s) + g.c(1.0));
+  // Not named `near`: the Windows SDK defines `near` and `far` as empty macros (minwindef.h).
+  const Expr nearWeight = storageRound(storageRound(storageRound(nearV * s) * s) + g.c(1.0));
   const Expr midU = storageRound(storageRound(g.c(a) * s) - g.c(5.0 * a));
   const Expr midV = storageRound(storageRound(midU * s) + g.c(8.0 * a));
   const Expr mid = storageRound(storageRound(midV * s) - g.c(4.0 * a));
-  return select(s >= g.c(2.0), g.c(0.0), select(s >= g.c(1.0), mid, near));
+  return select(s >= g.c(2.0), g.c(0.0), select(s >= g.c(1.0), mid, nearWeight));
 }
 
 // sdResolvePaddedIndex's per-axis resolution, minus the Gather callback it guards (the caller wraps
