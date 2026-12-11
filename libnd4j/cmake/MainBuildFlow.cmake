@@ -2720,6 +2720,15 @@ if(TARGET ${SD_LIBRARY_NAME} AND EXISTS "${SDX_RUNTIME_HEADER}")
         list(APPEND _sdx_sdk_shared_runtime_files
             "$<TARGET_FILE:${_sdx_runtime_dependency_target}>")
     endforeach()
+    # configure_cpu_linking() publishes the oneTBB runtime an OpenVINO-enabled
+    # CPU library links (libtbb.so.12, libtbbmalloc.so.2). The SDK library has
+    # the same DT_NEEDED entries, so the SDK carries that runtime as well.
+    get_property(_sdx_sdk_openvino_runtimes GLOBAL PROPERTY
+        SD_CPU_OPENVINO_SHARED_RUNTIMES)
+    if(_sdx_sdk_openvino_runtimes)
+        list(APPEND _sdx_sdk_shared_runtime_files
+            ${_sdx_sdk_openvino_runtimes})
+    endif()
     list(JOIN _sdx_sdk_shared_runtime_files "|"
         _sdx_sdk_shared_runtime_files_pipe)
 
@@ -2946,11 +2955,20 @@ if(TARGET ${SD_LIBRARY_NAME} AND EXISTS "${SDX_RUNTIME_HEADER}")
         set(_sdx_strip_tool "${CMAKE_STRIP}")
     endif()
 
+    # The shared runtimes staged into the SDK are packaged from that staging
+    # directory, under the loader names its manifest records. A target or link
+    # path can be spelled differently from the name the runtime library asks
+    # the loader for (libLLVM.so for libLLVM.so.23.0git, libtbb.so for
+    # libtbb.so.12), and a package that carries the link spelling cannot load.
+    set(_sdx_staged_runtime_dir "")
+    if(_sdx_sdk_shared_runtime_files)
+        set(_sdx_staged_runtime_dir "${_sdx_sdk_lib_dir}")
+    endif()
+
     # Keep mobile SDKs self-contained when the runtime links or dlopens
     # separately distributed native dependencies. Pass resolved files, not
     # linker tokens, so packaging fails before an incomplete AAR is published.
-    set(_sdx_runtime_dependency_files
-        ${_sdx_sdk_shared_runtime_files})
+    set(_sdx_runtime_dependency_files "")
     if(_sdx_enable_android_aar)
         # Host BLAS is valid only for the Android CPU/reference runtime. Device
         # variants must never acquire a host execution path through packaging.
@@ -3128,6 +3146,7 @@ if(TARGET ${SD_LIBRARY_NAME} AND EXISTS "${SDX_RUNTIME_HEADER}")
                 "-DSDX_HEADER_FILE=${SDX_RUNTIME_HEADER}"
                 "-DSDX_TOKENIZER_HEADER_FILE=${SDX_TOKENIZER_HEADER_FILE}"
                 "-DSDX_TOKENIZER_LIBRARY_FILE=${SDX_TOKENIZER_LIBRARY_FILE}"
+                "-DSDX_STAGED_RUNTIME_DIR=${_sdx_staged_runtime_dir}"
                 "-DSDX_RUNTIME_DEPENDENCY_FILES=${_sdx_runtime_dependency_files_encoded}"
                 "-DSDX_README_FILE=${SDX_RUNTIME_README}"
                 "-DSDX_SCHEMA_FILE=${SDX_RUNTIME_SCHEMA}"

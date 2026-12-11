@@ -62,6 +62,39 @@ if(DEFINED SDX_RUNTIME_DEPENDENCY_FILE AND
    NOT "${SDX_RUNTIME_DEPENDENCY_FILE}" STREQUAL "")
   list(APPEND _runtime_dependency_files "${SDX_RUNTIME_DEPENDENCY_FILE}")
 endif()
+# SDX_STAGED_RUNTIME_DIR is the directory StageSharedRuntime.cmake staged the
+# runtime library's shared dependencies into. Its manifest names each one as
+# the loader asks for it (libLLVM.so.23.0git, libtbb.so.12), which a link path
+# such as libLLVM.so or libtbb.so does not, so the package takes those files
+# from the staging directory rather than from the paths the link used.
+set(_staged_runtime_resource_files "")
+if(DEFINED SDX_STAGED_RUNTIME_DIR AND
+   NOT "${SDX_STAGED_RUNTIME_DIR}" STREQUAL "")
+  set(_staged_runtime_manifest
+      "${SDX_STAGED_RUNTIME_DIR}/shared-runtime-manifest.txt")
+  if(NOT EXISTS "${_staged_runtime_manifest}")
+    message(FATAL_ERROR
+        "SdxRuntimePackage: staged runtime manifest does not exist: ${_staged_runtime_manifest}")
+  endif()
+  file(STRINGS "${_staged_runtime_manifest}" _staged_runtime_entries)
+  foreach(_staged_runtime_entry IN LISTS _staged_runtime_entries)
+    if(_staged_runtime_entry MATCHES "^# resource=([^/\\\\]+)$")
+      list(APPEND _staged_runtime_resource_files
+          "${SDX_STAGED_RUNTIME_DIR}/${CMAKE_MATCH_1}")
+    elseif(NOT _staged_runtime_entry STREQUAL "" AND
+           NOT _staged_runtime_entry MATCHES "^#" AND
+           NOT _staged_runtime_entry MATCHES "[/\\\\]")
+      list(APPEND _runtime_dependency_files
+          "${SDX_STAGED_RUNTIME_DIR}/${_staged_runtime_entry}")
+    endif()
+  endforeach()
+  foreach(_staged_runtime_resource_file IN LISTS _staged_runtime_resource_files)
+    if(NOT EXISTS "${_staged_runtime_resource_file}")
+      message(FATAL_ERROR
+          "SdxRuntimePackage: staged runtime resource does not exist: ${_staged_runtime_resource_file}")
+    endif()
+  endforeach()
+endif()
 list(REMOVE_DUPLICATES _runtime_dependency_files)
 foreach(_runtime_dependency_file IN LISTS _runtime_dependency_files)
   if(NOT EXISTS "${_runtime_dependency_file}")
@@ -102,7 +135,8 @@ if(_tokenizer_available)
   _sdx_copy_if_exists(SDX_TOKENIZER_HEADER_FILE "${_binding_tokenizer_include_dir}")
   _sdx_copy_if_exists(SDX_TOKENIZER_LIBRARY_FILE "${_binding_lib_dir}")
 endif()
-foreach(_runtime_dependency_file IN LISTS _runtime_dependency_files)
+foreach(_runtime_dependency_file IN LISTS
+        _runtime_dependency_files _staged_runtime_resource_files)
   _sdx_copy_if_exists(_runtime_dependency_file "${_binding_lib_dir}")
 endforeach()
 
@@ -422,7 +456,8 @@ if(DEFINED SDX_ENABLE_ANDROID_AAR AND
     _sdx_copy_if_exists(SDX_TOKENIZER_LIBRARY_FILE "${_aar_jni_dir}")
     _sdx_copy_if_exists(SDX_TOKENIZER_LIBRARY_FILE "${_prefab_tokenizer_abi_dir}")
   endif()
-  foreach(_runtime_dependency_file IN LISTS _runtime_dependency_files)
+  foreach(_runtime_dependency_file IN LISTS
+          _runtime_dependency_files _staged_runtime_resource_files)
     _sdx_copy_if_exists(_runtime_dependency_file "${_aar_jni_dir}")
   endforeach()
   _sdx_copy_if_exists(SDX_SCHEMA_FILE "${_aar_assets_dir}")

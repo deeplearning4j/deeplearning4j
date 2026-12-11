@@ -744,6 +744,17 @@ if(SD_BUILD_TESTS)
             "-DTEST_READELF=${CMAKE_READELF}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/RocmKpackRuntimeContractTest.cmake")
     add_test(
+        NAME sdx_feature_auto_selection_contract
+        COMMAND ${CMAKE_COMMAND}
+            "-DSDX_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/SdxFeatureAutoSelectionContractTest.cmake")
+    add_test(
+        NAME sdx_staged_runtime_package_contract
+        COMMAND ${CMAKE_COMMAND}
+            "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/SdxStagedRuntimePackageContractTest.cmake")
+    add_test(
         NAME cublas_lazy_solver_contract
         COMMAND ${CMAKE_COMMAND}
             "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"

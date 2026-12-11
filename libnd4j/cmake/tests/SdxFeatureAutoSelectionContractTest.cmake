@@ -68,9 +68,16 @@ set(_sdx_packaging_contract_fragments
     [=[list(JOIN _sdx_sdk_shared_runtime_files "|"]=]
     [=[RUNTIME_LIBRARIES_PIPE=${_sdx_sdk_shared_runtime_files_pipe}]=]
     [=[${_sdx_shared_runtime_stage_cmds}]=]
-    [=[set(_sdx_runtime_dependency_files
-        ${_sdx_sdk_shared_runtime_files})]=]
-    [=[SDX_RUNTIME_DEPENDENCY_FILES=${_sdx_runtime_dependency_files_encoded}]=])
+    # Each binding takes the staged closure from the SDK staging directory, by
+    # the loader names in its manifest (SdxStagedRuntimePackageContractTest).
+    [=[set(_sdx_staged_runtime_dir "${_sdx_sdk_lib_dir}")]=]
+    [=[SDX_STAGED_RUNTIME_DIR=${_sdx_staged_runtime_dir}]=]
+    [=[SDX_RUNTIME_DEPENDENCY_FILES=${_sdx_runtime_dependency_files_encoded}]=]
+    # The SDK library links the OpenVINO oneTBB runtime nd4jcpu links, so the
+    # SDK staging pass carries it.
+    [=[get_property(_sdx_sdk_openvino_runtimes GLOBAL PROPERTY]=]
+    [=[list(APPEND _sdx_sdk_shared_runtime_files
+            ${_sdx_sdk_openvino_runtimes})]=])
 foreach(_sdx_packaging_contract_fragment IN LISTS
         _sdx_packaging_contract_fragments)
     string(FIND "${_sdx_main_build_flow}"
