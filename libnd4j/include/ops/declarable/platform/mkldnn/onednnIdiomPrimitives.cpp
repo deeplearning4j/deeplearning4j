@@ -452,6 +452,16 @@ bool castElementAdmitted(DataType type, bool source) {
 bool castSourceAdmitted(DataType type) { return castElementAdmitted(type, true); }
 bool castResultAdmitted(DataType type) { return castElementAdmitted(type, false); }
 
+// Whether every integer f32 rounds lies beyond `to`'s finite range. f32 holds every integer of at most
+// mantissaBits + 1 = 24 bits, so the integers it rounds have a magnitude above 2^24; `to`'s largest
+// finite magnitude is below 2^(emax + 1), emax + 1 = 2^(exponentBits - 1). When that bound is at most
+// 2^24, such an integer and the f32 it rounds to (itself at least 2^24) convert into `to` alike.
+bool f32RoundedIntegersOverflow(DataType to) {
+  const kernelspec::ElementTypeInfo& result = kernelspec::elementTypeInfo(to);
+  const kernelspec::ElementTypeInfo& f32 = kernelspec::elementTypeInfo(DataType::FLOAT32);
+  return result.isFloat() && (1 << (result.exponentBits - 1)) <= f32.mantissaBits + 1;
+}
+
 // "" when a reorder serves the (from, to) cast, otherwise why not. This is the ONE rule for which pairs
 // the primitive takes: onednnOps.cpp registers a CAST row for exactly the candidate pairs
 // OneDnnCastPrimitive::capability admits (it asks with a call that carries no operands, which
@@ -481,13 +491,23 @@ bool castResultAdmitted(DataType type) { return castElementAdmitted(type, false)
 //     subnormal (FLOAT32 into BFLOAT16 shares the exponent field), oneDNN's conversion may flush it to
 //     zero (src/common/bfloat16.cpp:27-33) where native keeps it (types/bfloat16.h:238-242): the
 //     vendor's convention, a reported difference, never a decline (user ruling 2026-11-25); or
-//   * an integer (or BOOL) into a float that does not hold every value: native's static_cast and the
-//     reorder's vcvtdq2ps both round once to nearest even.
+//   * an integer f32 does not hold (INT32) into FLOAT32: native's static_cast and the reorder's
+//     vcvtdq2ps both round once to nearest even; or
+//   * that integer into a float whose finite range ends below 2^24 (HALF). The reorder still converts
+//     to f32 first and rounds a second time into the destination, but the only integers f32 rounds are
+//     above 2^24, and both they and their f32 neighbours are far past the destination's range: both
+//     steps overflow alike (f32RoundedIntegersOverflow above). Native's float16(int) is the same
+//     static_cast<float> followed by one rounding (types/float16.h:289-303).
 // Every other pair is declined: those conversions are different functions, not one function with a
 // different edge. A float into an integer: native truncates toward zero, maps NaN to 0 and clamps
 // (types/saturating_cast.h:24-28) where the reorder rounds to nearest and saturates (vcvtps2dq and the
 // saturating pack, jit_uni_reorder.cpp:436-460). An integer that narrows or changes signedness:
-// native's static_cast wraps, the reorder saturates.
+// native's static_cast wraps, the reorder saturates. INT32 into BFLOAT16: bfloat16 shares f32's range,
+// so an integer above 2^24 is in range and the two sides round differently. Native rounds it ONCE: to
+// odd into f32, then to nearest even into bfloat16 (floatForNarrowing, types/round_to_odd.h:75-89;
+// bfloat16(int), types/bfloat16.h:117-132). The reorder rounds it TWICE to nearest even (vcvtdq2ps at 24
+// bits, then vcvtneps2bf16 at 8), which lands on the other bfloat16 value whenever the first rounding
+// produces a bfloat16 midpoint: 2^25 + 2^17 + 1 is 0x4c01 natively and 0x4c00 through the reorder.
 std::string castPairRejection(DataType from, DataType to) {
   if (from == to) return "oneDNN reorder cast: an identity cast has no conversion to make";
   if (!castSourceAdmitted(from))
@@ -495,9 +515,16 @@ std::string castPairRejection(DataType from, DataType to) {
   if (!castResultAdmitted(to))
     return "oneDNN reorder cast: " + DataTypeUtils::asString(to) + " is not a result the CPU reorder converts here";
   if (kernelspec::conversionIsExact(from, to)) return "";
-  // Into a float: a float narrowing, or an integer / BOOL the float does not hold exactly; both round once to
-  // nearest even on both sides.
-  if (kernelspec::elementTypeInfo(to).isFloat()) return "";
+  if (kernelspec::elementTypeInfo(to).isFloat()) {
+    // The reorder converts the source to f32, then f32 into the destination. That is one rounding when f32
+    // holds the source (a float narrowing) or is itself the destination.
+    if (to == DataType::FLOAT32 || kernelspec::conversionIsExact(from, DataType::FLOAT32)) return "";
+    // The source is an integer f32 rounds, and the reorder rounds again into the destination. The second
+    // rounding is unobservable only when everything the first one touched is out of the destination's range.
+    if (f32RoundedIntegersOverflow(to)) return "";
+    return "oneDNN reorder cast: " + DataTypeUtils::asString(from) + " -> " + DataTypeUtils::asString(to) +
+           " rounds twice in the reorder (into f32, then into the result) where native rounds once";
+  }
   return "oneDNN reorder cast: " + DataTypeUtils::asString(from) + " -> " + DataTypeUtils::asString(to) +
          " truncates or wraps natively where the reorder rounds or saturates";
 }

@@ -1098,9 +1098,10 @@ std::vector<DelegatedOp> oneDnnOps() {
   // primitive's own capability() admits when asked with a call carrying only the pair (no operands).
   // The pair rule, castPairRejection, is written once in that file and is the same one every
   // executing call is held to, so no registered row is a pair the primitive declines. It admits the
-  // exact conversions and every conversion into a float (one rounding to nearest even on both sides),
-  // and its comment states why each other pair is left to native (float -> integer truncation,
-  // integer wrap: different functions; DOUBLE and FLOAT8, which the CPU reorder does not convert).
+  // exact conversions and the conversions into a float that round once on both sides, and its comment
+  // states why each other pair is left to native (float -> integer truncation, integer wrap: different
+  // functions; INT32 -> BFLOAT16, which the reorder rounds twice; DOUBLE and FLOAT8, which the CPU
+  // reorder does not convert).
   // The 16-bit float pairs are present where this host's ISA computes the type.
   for (int fromKind = 1; fromKind < kernelspec::kElementKindCount; ++fromKind)
     for (int toKind = 1; toKind < kernelspec::kElementKindCount; ++toKind) {

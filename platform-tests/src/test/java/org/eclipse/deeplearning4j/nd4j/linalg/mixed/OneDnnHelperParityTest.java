@@ -2571,11 +2571,12 @@ public class OneDnnHelperParityTest {
     // ------------------------------------------------------------------------------------------------------------
     // cast (CAST/1, onednnIdiomPrimitives.cpp OneDnnCastPrimitive::castPairRejection). The oneDNN reorder serves a
     // (from, to) pair only when the conversion is exact (BOOL, UINT8 and INT8 into a wider integer or a float that
-    // holds them; HALF and BFLOAT16 into FLOAT) or a float narrowing that rounds once, to nearest even, on both sides
-    // (FLOAT into HALF, BFLOAT16 into HALF, HALF into BFLOAT16). Every other pair is native's: float into an integer
-    // (native truncates and clamps, the reorder rounds and saturates), integer narrowing and sign changes, INT32 into
-    // a float, anything into BOOL, the 16- and 64-bit integers, DOUBLE, the FP8 formats, and FLOAT into BFLOAT16
-    // (oneDNN flushes f32 subnormals, native keeps them as bfloat16 subnormals). The 16-bit float pairs are
+    // holds them; HALF and BFLOAT16 into FLOAT), a float narrowing that rounds once, to nearest even, on both sides
+    // (FLOAT into HALF or BFLOAT16, BFLOAT16 into HALF, HALF into BFLOAT16), or INT32 into FLOAT or HALF (one
+    // rounding into FLOAT; every integer FLOAT rounds is past HALF's range). Every other pair is native's: float into
+    // an integer (native truncates and clamps, the reorder rounds and saturates), integer narrowing and sign changes,
+    // anything into BOOL, the 16- and 64-bit integers, DOUBLE, the FP8 formats, and INT32 into BFLOAT16 (the reorder
+    // rounds twice, into FLOAT and then into BFLOAT16, where native rounds once). The 16-bit float pairs are
     // registered only where the host's ISA computes the type, so they may run or decline; the integer and FLOAT
     // pairs run on every host.
     //
@@ -2673,13 +2674,14 @@ public class OneDnnHelperParityTest {
     }
 
     /**
-     * The pairs it serves only where the host's ISA computes the 16-bit float involved: every source the reorder
-     * reads into HALF / BFLOAT16 (castPairRejection: a conversion into a float rounds once to nearest even on both
-     * sides), and HALF / BFLOAT16 out to FLOAT or to each other.
+     * The pairs it serves only where the host's ISA computes the 16-bit float involved: BOOL, UINT8 and INT8 into
+     * HALF / BFLOAT16 (exact), INT32 into HALF (every integer FLOAT rounds is past HALF's range), FLOAT into HALF /
+     * BFLOAT16 (one rounding to nearest even on both sides), and HALF / BFLOAT16 out to FLOAT or to each other.
+     * INT32 into BFLOAT16 is not among them: the reorder rounds it twice, so castPairRejection leaves it to native.
      */
     private static boolean castServedWhereIsaComputes(DataType from, DataType to) {
-        if (from == DataType.BOOL || from == DataType.UINT8 || from == DataType.INT8 || from == DataType.INT32)
-            return isHalfFloat(to);
+        if (from == DataType.BOOL || from == DataType.UINT8 || from == DataType.INT8) return isHalfFloat(to);
+        if (from == DataType.INT32) return to == DataType.HALF;
         if (from == DataType.HALF) return to == DataType.FLOAT || to == DataType.BFLOAT16;
         if (from == DataType.BFLOAT16) return to == DataType.FLOAT || to == DataType.HALF;
         return from == DataType.FLOAT && isHalfFloat(to);
@@ -2756,8 +2758,38 @@ public class OneDnnHelperParityTest {
         }
         if (!castServedOnEveryHost(from, to) && !castServedWhereIsaComputes(from, to)) {
             assertFalse(ran, () -> what + ": oneDNN served a pair castPairRejection leaves to native (float -> "
-                    + "integer truncation or integer wrap)");
+                    + "integer truncation, integer wrap, or INT32 -> BFLOAT16, which the reorder rounds twice)");
         }
         assertCastMatches(castExec(false, source, to), helperOut[0], to, what);
+    }
+
+    /**
+     * INT32 into BFLOAT16 with helpers on carries the integer's own rounding, on every host. BFLOAT16 has 8
+     * significant bits, so at 2^25 its values are 2^18 apart and the midpoints are odd multiples of 2^17. An integer
+     * one away from such a midpoint rounds to the midpoint itself in FLOAT (24 significant bits), and a second
+     * rounding to nearest even then picks the wrong side. Native rounds once (round to odd into FLOAT, then to
+     * nearest even); the oneDNN reorder rounds twice, so castPairRejection leaves the pair to native. The expected
+     * values are derived by hand, not read back from a cast:
+     * <ul>
+     *   <li>2^25 + 2^17 + 1 is above the midpoint of 2^25 and 2^25 + 2^18: it rounds up (0x4c01). Twice-rounded it
+     *       is the tie and goes to the even 2^25 (0x4c00).</li>
+     *   <li>2^25 + 3 * 2^17 - 1 is below the midpoint of 2^25 + 2^18 and 2^25 + 2^19: it rounds down. Twice-rounded
+     *       it is the tie and goes to the even 2^25 + 2^19.</li>
+     *   <li>2^25 + 2^17 is the tie itself and goes to the even 2^25 either way; 2^24 + 1 rounds to 2^24.</li>
+     * </ul>
+     */
+    @Test
+    void castInt32ToBfloat16RoundsOnce() {
+        assumeTrue(Nd4j.getEnvironment().isCPU());
+        int upper = (1 << 25) + (1 << 18);
+        int[] values = {(1 << 25) + (1 << 17) + 1, -((1 << 25) + (1 << 17) + 1), (1 << 25) + 3 * (1 << 17) - 1,
+                (1 << 25) + (1 << 17), (1 << 24) + 1};
+        double[] expected = {upper, -upper, upper, 1 << 25, 1 << 24};
+        INDArray source = withHelpers(false, () -> Nd4j.createFromArray(values));
+        INDArray[] helperOut = new INDArray[1];
+        boolean ran = helperRan("cast", () -> helperOut[0] = castExec(true, source, DataType.BFLOAT16));
+        assertArrayEquals(expected, castValues(helperOut[0]), 0.0,
+                "cast INT32 to BFLOAT16 with helpers on rounded an integer twice");
+        assertFalse(ran, "oneDNN served INT32 -> BFLOAT16, which its reorder rounds twice");
     }
 }
