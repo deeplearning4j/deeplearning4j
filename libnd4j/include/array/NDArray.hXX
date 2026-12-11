@@ -54,7 +54,6 @@
 #include "system/buffer.h"
 #include <helpers/reshapeNoCopy.h>
 #include <helpers/reshapeCopy.h>
-#include <array/NDArrayHelpers.hXX>
 #include "ArrayOptions.hXX"
 
 #if defined(SD_GCC_FUNCTRACE)
@@ -66,7 +65,30 @@
 #include <memory/cuda/CudaMemoryPool.h>
 #endif
 
+// Compile units. A BUILD_DOUBLE_TEMPLATE or BUILD_DOUBLE_SELECTOR over SD_COMMON_TYPES_ALL x SD_COMMON_TYPES_ALL
+// costs the compiler about 0.7 GB wherever it is expanded, and this file expands five. A backend can therefore
+// compile this file as several translation units, each of which defines SD_NDARRAY_UNIT before including it:
+//   undefined or 0   the whole implementation in one translation unit (CUDA, Vulkan)
+//   1                everything the other units do not hold
+//   2                the templatedSet(buffer, offset, value) instantiations
+//   3                the templatedSet(buffer, offset, dtype, value) instantiations and p(i, scalar)
+//   4                the templatedDoubleAssign instantiations and p(i, j, k, l, scalar)
+//   any other value  the template definitions below only
+// The definitions of templatedSet, templatedDoubleAssign, the FP8 element helpers and the typed buffer
+// accessors are compiled in every unit, so every unit inlines them as the single translation unit does.
+// array/cpu/NDArray.cpp is the CPU arrangement.
+#ifndef SD_NDARRAY_UNIT
+#define SD_NDARRAY_UNIT 0
+#endif
+#define SD_NDARRAY_UNIT_IS(unit) (SD_NDARRAY_UNIT == 0 || SD_NDARRAY_UNIT == (unit))
+
+#if SD_NDARRAY_UNIT_IS(1)
+#include <array/NDArrayHelpers.hXX>
+#endif
+
 namespace sd {
+
+#if SD_NDARRAY_UNIT_IS(1)
 
 // Helper method to format creation trace as string
 std::string NDArray::getCreationTraceAsString() const {
@@ -307,7 +329,6 @@ std::u16string NDArray::e(sd::LongType i)  {
 SD_INLINE void prepareUse(const std::vector<NDArray *> &writeList, const std::vector<NDArray *> &readList,
                           bool synchronizeWritables = false) {
   NDArray::prepareSpecialUse(writeList, readList, synchronizeWritables);
-#endif
 }
 
 SD_INLINE void registerUse(const std::vector<NDArray *> &writeList,
@@ -2843,10 +2864,14 @@ bool NDArray::isFinite() {
 
 //////////////////////////////////////////////////////////////////////////
 
+#endif  // SD_NDARRAY_UNIT_IS(1)
 
+#if SD_NDARRAY_UNIT_IS(2)
 BUILD_DOUBLE_TEMPLATE(void NDArray::templatedSet,
                        (void *buffer,  sd::LongType offset,  void *value), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+#endif  // SD_NDARRAY_UNIT_IS(2)
 
+#if SD_NDARRAY_UNIT_IS(1)
 
 template <typename T, typename Y, typename>
 void NDArray::templatedSetString(void *buffer, LongType offset, void *value) {
@@ -4297,34 +4322,37 @@ bool NDArray::isUnitary() {
 //////////////////////////////////////////////////////////////////////////
 
 
+#endif  // SD_NDARRAY_UNIT_IS(1)
+
+// The typed buffer accessors are compiled in every unit: units use them with types outside the instantiated
+// lists (bufferAsT<char>), which only a visible definition can instantiate.
 template <typename T>
 T *NDArray::specialBufferasTWithOffset(LongType offset) {
   return reinterpret_cast<T *>(specialBufferWithOffset(offset));
 }
-
-BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, *NDArray::specialBufferasTWithOffset(LongType), SD_COMMON_TYPES_ALL);
-
 
 template <typename T>
 T *NDArray::specialBufferasT() {
   return specialBufferasTWithOffset<T>(0);
 }
 
-BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, *NDArray::specialBufferasT(), SD_COMMON_TYPES_ALL);
-
-
 template <typename T>
 T *NDArray::bufferAsT() {
   return bufferasTWithOffset<T>(0);
 }
-
-BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, *NDArray::bufferAsT(), SD_COMMON_TYPES_ALL);
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 T *NDArray::bufferasTWithOffset(sd::LongType offset) {
   return reinterpret_cast<T *>(bufferWithOffset(offset));
 }
+
+#if SD_NDARRAY_UNIT_IS(1)
+BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, *NDArray::specialBufferasTWithOffset(LongType), SD_COMMON_TYPES_ALL);
+
+BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, *NDArray::specialBufferasT(), SD_COMMON_TYPES_ALL);
+
+BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, *NDArray::bufferAsT(), SD_COMMON_TYPES_ALL);
 
 BUILD_SINGLE_UNCHAINED_TEMPLATE(  SD_LIB_EXPORT, * NDArray::bufferasTWithOffset(sd::LongType),
                                   SD_COMMON_TYPES_ALL);
@@ -5479,6 +5507,8 @@ void NDArray::nullify() {
     _buffer->setToZeroBuffers();
 }
 
+#endif  // SD_NDARRAY_UNIT_IS(1)
+
 ////////////////////////////////////////////////////////////////////////
 
 // FLOAT8 and FLOAT8_E5M2 are outside SD_COMMON_TYPES_ALL (types/types.h), so the element selectors of this file
@@ -5515,10 +5545,13 @@ void NDArray::templatedSet(void *buffer, LongType xOffset, DataType dtype, void 
   }
   BUILD_SINGLE_PARTIAL_SELECTOR(dtype, templatedSet<, T>(buffer, xOffset, value), SD_COMMON_TYPES_ALL);
 }
+#if SD_NDARRAY_UNIT_IS(3)
 BUILD_DOUBLE_TEMPLATE(  void NDArray::templatedSet,
                         (void *buffer, LongType xOffset, DataType dtype, void *value),
                         SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+#endif  // SD_NDARRAY_UNIT_IS(3)
 
+#if SD_NDARRAY_UNIT_IS(1)
 ////////////////////////////////////////////////////////////////////////
 void NDArray::applyPairwiseTransform(pairwise::Ops op, NDArray *other, NDArray *target,
                                      ExtraArguments *extraParams)  {
@@ -5586,6 +5619,7 @@ void NDArray::applyPairwiseTransform(pairwise::IntOps op, NDArray *other, NDArra
 void NDArray::applyPairwiseTransform(pairwise::Ops op, NDArray *other, ExtraArguments *extraParams) {
   applyPairwiseTransform(op, other, this, extraParams);
 }
+#endif  // SD_NDARRAY_UNIT_IS(1)
 
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
@@ -5603,10 +5637,13 @@ void NDArray::templatedDoubleAssign(void *xBuffer,  sd::LongType xOffset,  void 
   x[xOffset] = sd::sd_cast<Y, X>(y[yOffset]);
 
 }
+#if SD_NDARRAY_UNIT_IS(4)
 BUILD_DOUBLE_TEMPLATE(void NDArray::templatedDoubleAssign,
                        (void *xBuffer,  sd::LongType xOffset,  void *yBuffer,  sd::LongType yOffset),
                        SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
+#endif  // SD_NDARRAY_UNIT_IS(4)
 
+#if SD_NDARRAY_UNIT_IS(1)
 ////////////////////////////////////////////////////////////////////////
 void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, const bool biasCorrected,
                                      const std::vector<LongType> *dimensions)  {
@@ -7149,7 +7186,9 @@ template SD_LIB_EXPORT void NDArray::p(const sd::LongType i, const sd::LongType 
 
 ////////////////////////////////////////////////////////////////////////
 
+#endif  // SD_NDARRAY_UNIT_IS(1)
 
+#if SD_NDARRAY_UNIT_IS(3)
 void NDArray::p(const sd::LongType i, NDArray *scalar) {
   // If this array is empty, nothing to set - just return
   if (_length == 0) {
@@ -7217,6 +7256,7 @@ void NDArray::p(const sd::LongType i, NDArray *scalar) {
   NDArray::registerPrimaryUse({this}, {scalar});
   syncToDevice();
 }
+#endif  // SD_NDARRAY_UNIT_IS(3)
 
 template <typename T, typename Y, typename>
 void NDArray::templatedSet(void *buffer, LongType offset, void *value) {
@@ -7242,6 +7282,7 @@ void NDArray::templatedSet(void *buffer, LongType offset, void *value) {
   t[offset] = sd::sd_cast<Y, T>(y[0]);
 }
 
+#if SD_NDARRAY_UNIT_IS(1)
 template<typename T>
 typename std::enable_if<DataTypeUtils::scalarTypesForNDarray<T>::value, void>::type
 NDArray::p(const sd::LongType i, const T value) {  // Note: value not NDArray reference
@@ -7362,6 +7403,9 @@ template SD_LIB_EXPORT void NDArray::p<std::u32string>(const sd::LongType i, con
 #endif
 
 #endif
+#endif  // SD_NDARRAY_UNIT_IS(1)
+
+#if SD_NDARRAY_UNIT_IS(4)
 ////////////////////////////////////////////////////////////////////////
 void NDArray::p(const sd::LongType i, const sd::LongType j, const sd::LongType k, const sd::LongType l, NDArray *scalar) {
   if (!scalar->isScalar()) THROW_EXCEPTION("NDArray::p method: input array must be scalar!");
@@ -7413,6 +7457,9 @@ void NDArray::p(const sd::LongType i, const sd::LongType j, const sd::LongType k
   NDArray::registerPrimaryUse({this}, {scalar});
   syncToDevice();
 }
+#endif  // SD_NDARRAY_UNIT_IS(4)
+
+#if SD_NDARRAY_UNIT_IS(1)
 //////////////////////////////////////////////////////////////////////////
 void NDArray::addRowVector(NDArray *row, NDArray *target)  {
   if (isS()) THROW_EXCEPTION("NDArray::addRowVector: you can't use this method on String array!");
@@ -8164,4 +8211,8 @@ void NDArray::setShapeInfo(const ConstantShapeBuffer *shapeBuffer) {
 
 }
 
-}
+#endif  // SD_NDARRAY_UNIT_IS(1)
+
+}  // namespace sd
+
+#endif  // __NDARRAY__HPP__

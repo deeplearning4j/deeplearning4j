@@ -18,6 +18,19 @@
 
 #ifndef NDARRAY_CPP
 #define NDARRAY_CPP
+
+// The CPU NDArray implementation is compiled as several translation units: one unit holding all of it needs
+// more than 5 GB of compiler memory, most of it for the BUILD_DOUBLE_TEMPLATE and BUILD_DOUBLE_SELECTOR
+// expansions. Each NDArray_*.cpp beside this file defines SD_NDARRAY_UNIT and includes this file; compiled on
+// its own, this file is unit 1.
+//   1 to 4   the parts of array/NDArray.hXX, described there
+//   5        tile and its helpers
+//   6        repeat and the other CPU members
+//   7        the lambda members (NDArrayLambda.hpp)
+#ifndef SD_NDARRAY_UNIT
+#define SD_NDARRAY_UNIT 1
+#endif
+
 #include <array/NDArray.h>
 
 #include <helpers/ArrayUtils.h>
@@ -40,6 +53,7 @@
 #include <system/selective_rendering.h>
 namespace sd {
 
+#if SD_NDARRAY_UNIT == 6
 
 // NDArray implementation for .cpp file
 void NDArray::printBufferDebug(const char* msg, sd::LongType offset, sd::LongType limit) {
@@ -308,6 +322,9 @@ void* NDArray::specialBuffer() {
 }
 
 
+#endif  // SD_NDARRAY_UNIT == 6
+
+#if SD_NDARRAY_UNIT == 5
 //////////////////////////////////////////////////////////////////////////
 // change an array by repeating it the number of times given by reps.
 NDArray NDArray::tile(const std::vector<sd::LongType>& reps)  {
@@ -444,6 +461,9 @@ void NDArray::tile(NDArray& target)  {
                         SD_COMMON_TYPES);
 }
 
+#endif  // SD_NDARRAY_UNIT == 5
+
+#if SD_NDARRAY_UNIT == 6
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z>
 static void repeat_(NDArray& input, NDArray& output, const std::vector<LongType>& repeats, const LongType axis) {
@@ -521,12 +541,15 @@ void NDArray::repeat(const int axis, const std::vector<LongType>& repeats, NDArr
   BUILD_DOUBLE_SELECTOR(dataType(), target.dataType(), repeat_, (*this, target, repeats, axis), SD_COMMON_TYPES,
                         SD_COMMON_TYPES);
 }
+#endif  // SD_NDARRAY_UNIT == 6
 
 //////////////////////////////////////////////////////////////////////////
+#if SD_NDARRAY_UNIT == 7
 #ifndef __JAVACPP_HACK__
 #include "NDArrayLambda.hpp"
 
 #endif
+#endif  // SD_NDARRAY_UNIT == 7
 
 
 }  // namespace sd

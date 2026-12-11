@@ -1657,6 +1657,14 @@ function(create_and_link_library)
                         SKIP_UNITY_BUILD_INCLUSION ON)
                 endif()
             endif()
+            # array/cpu/NDArray.cpp is compiled as several units: each NDArray_*.cpp beside
+            # it defines SD_NDARRAY_UNIT and includes it. A unity batch would put several of
+            # them in one translation unit, where only the first selection takes effect.
+            if(SD_UNITY_BUILD AND
+               _src MATCHES "/include/array/cpu/NDArray(_[A-Za-z]+)?[.]cpp$")
+                set_source_files_properties(${_src} PROPERTIES
+                    SKIP_UNITY_BUILD_INCLUSION ON)
+            endif()
         endforeach()
 
         # =========================================================================
