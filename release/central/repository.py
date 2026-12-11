@@ -10,6 +10,7 @@ import html
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -30,6 +31,12 @@ MAX_BUNDLE_BYTES = 1_000_000_000
 MAVEN_METADATA_NAMESPACE = "http://maven.apache.org/METADATA/1.1.0"
 MAVEN_METADATA_SCHEMA = "https://maven.apache.org/xsd/repository-metadata-1.1.0.xsd"
 XML_SCHEMA_INSTANCE_NAMESPACE = "http://www.w3.org/2001/XMLSchema-instance"
+SNAPSHOT_ARTIFACT_SUFFIXES = (".aar", ".jar", ".war")
+# Components that several platform lanes publish one classifier at a time. Central rebuilds a
+# snapshot index from the newest timestamped build only, so each of their deployments re-attaches
+# the classifiers the other lanes published. Every entry costs a download and an upload of those
+# files on each publication.
+SNAPSHOT_CARRY_FORWARD = ("libtokenizers", "tokenizers-native-preset", "tokenizers-native")
 
 
 def digest(path: Path, algorithm: str = "sha256") -> str:
@@ -714,25 +721,124 @@ def sign_bundle(repository: Path, output: Path, gpg_executable: str = "gpg") -> 
         raise ValueError("Central bundle is 1 GB or larger; it cannot be uploaded as one deployment")
 
 
+def read_remote(url: str) -> bytes | None:
+    """Return a remote file's content, or None when the repository does not have it."""
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response:  # nosec: repository URL from the caller
+            return response.read()
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+
+
+def download_remote(url: str, destination: Path) -> str:
+    """Stream a remote file to disk and return its SHA-1."""
+    result = hashlib.sha1()  # nosec: the checksum Maven repositories publish beside each file
+    with urllib.request.urlopen(url, timeout=120) as response, destination.open("wb") as stream:  # nosec: repository URL from the caller
+        for chunk in iter(lambda: response.read(1024 * 1024), b""):
+            result.update(chunk)
+            stream.write(chunk)
+    return result.hexdigest()
+
+
+def advertised_snapshot_files(metadata: bytes, version: str) -> list[tuple[str, str, str]]:
+    """List (classifier, extension, timestamped version) for every file a snapshot index names."""
+    release = version[: -len("-SNAPSHOT")]
+    timestamped = re.compile(re.escape(release) + r"-[0-9]{8}\.[0-9]{6}-[1-9][0-9]*")
+    entries: list[tuple[str, str, str]] = []
+    for element in ET.fromstring(metadata).iter():
+        if element.tag.rsplit("}", 1)[-1] != "snapshotVersion":
+            continue
+        fields = {child.tag.rsplit("}", 1)[-1]: (child.text or "").strip() for child in element}
+        classifier = fields.get("classifier", "")
+        extension = fields.get("extension", "")
+        value = fields.get("value", "")
+        if classifier and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", classifier):
+            raise ValueError(f"snapshot index names an invalid classifier: {classifier!r}")
+        if not re.fullmatch(r"[a-z][a-z0-9]*", extension) or not timestamped.fullmatch(value):
+            raise ValueError(f"snapshot index entry is malformed: {fields}")
+        entries.append((classifier, extension, value))
+    return entries
+
+
+def carry_forward_snapshot_attachments(
+    repository: Path,
+    version: str,
+    url: str,
+    artifact_ids: Iterable[str],
+    destination: Path,
+) -> dict[str, list[tuple[Path, str, str]]]:
+    """Fetch the published files of each named component that this repository does not hold.
+
+    A deployment that attaches them puts every classifier of the component into the build it
+    creates, so the component's index stays complete when it is rebuilt from that build alone.
+    A component this repository does not deploy is left alone.
+    """
+    carried: dict[str, list[tuple[Path, str, str]]] = {}
+    for artifact_id in sorted(set(artifact_ids)):
+        poms = [
+            pom for pom in repository.rglob(f"{artifact_id}-{version}.pom")
+            if pom.parent.name == version and pom.parent.parent.name == artifact_id
+        ]
+        if not poms:
+            continue
+        if len(poms) > 1:
+            raise ValueError(f"snapshot component {artifact_id} is staged under more than one group")
+        version_dir = poms[0].parent
+        remote_dir = url.rstrip("/") + "/" + version_dir.relative_to(repository).as_posix()
+        metadata = read_remote(f"{remote_dir}/maven-metadata.xml")
+        if metadata is None:
+            continue
+        base = f"{artifact_id}-{version}"
+        holds_main = any((version_dir / f"{base}{suffix}").is_file() for suffix in SNAPSHOT_ARTIFACT_SUFFIXES)
+        files: list[tuple[Path, str, str]] = []
+        for classifier, extension, value in advertised_snapshot_files(metadata, version):
+            if f".{extension}" not in SNAPSHOT_ARTIFACT_SUFFIXES:
+                continue
+            local_name = f"{base}-{classifier}.{extension}" if classifier else f"{base}.{extension}"
+            if (holds_main and not classifier) or (version_dir / local_name).is_file():
+                continue
+            remote_name = f"{artifact_id}-{value}" + (f"-{classifier}" if classifier else "") + f".{extension}"
+            expected = read_remote(f"{remote_dir}/{remote_name}.sha1")
+            if expected is None:
+                raise ValueError(f"the snapshot index lists {remote_name} but the repository has no checksum for it")
+            target = destination / artifact_id / local_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            actual = download_remote(f"{remote_dir}/{remote_name}", target)
+            if actual != expected.decode("ascii").split()[0].lower():
+                raise ValueError(f"carried snapshot file {remote_name} does not match its published SHA-1")
+            files.append((target, classifier, extension))
+        if files:
+            carried[artifact_id] = files
+    return carried
+
+
 def snapshot_deploy_commands(
     repository: Path,
     version: str,
     repository_id: str,
     url: str,
     maven_executable: str = "mvn",
+    carried: dict[str, list[tuple[Path, str, str]]] | None = None,
 ) -> list[list[str]]:
-    """Create deploy-file commands for a prebuilt snapshot repository without rebuilding it."""
+    """Create deploy-file commands for a prebuilt snapshot repository without rebuilding it.
+
+    carried holds, per component, files from carry_forward_snapshot_attachments to attach as well.
+    """
     if not version.endswith("-SNAPSHOT"):
         raise ValueError(f"snapshot publication requires a -SNAPSHOT version: {version}")
     commands: list[list[str]] = []
-    supported = {".jar", ".aar", ".war"}
+    supported = set(SNAPSHOT_ARTIFACT_SUFFIXES)
     for pom in sorted(repository.rglob(f"*-{version}.pom")):
         if pom.parent.name != version:
             continue
         artifact_id = pom.parent.parent.name
         base = f"{artifact_id}-{version}"
+        carried_files = (carried or {}).get(artifact_id, [])
+        carried_main = next((path for path, classifier, _ in carried_files if not classifier), None)
         main_files = [pom.parent / f"{base}{suffix}" for suffix in sorted(supported)]
-        main = next((path for path in main_files if path.is_file()), pom)
+        main = next((path for path in main_files if path.is_file()), carried_main or pom)
         packaging = main.suffix.lstrip(".") if main != pom else "pom"
         attachments: list[tuple[Path, str, str]] = []
         unsupported = []
@@ -753,6 +859,11 @@ def snapshot_deploy_commands(
             attachments.append((path, classifier, suffix.lstrip(".")))
         if unsupported:
             raise ValueError(f"snapshot component {artifact_id} has unsupported prebuilt files: {unsupported}")
+        staged = {(classifier, extension) for _, classifier, extension in attachments}
+        attachments.extend(sorted(
+            (item for item in carried_files if item[1] and (item[1], item[2]) not in staged),
+            key=lambda item: (item[1], item[2]),
+        ))
         command = [
             maven_executable, "--batch-mode",
             "org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file",
@@ -782,13 +893,29 @@ def resolve_maven_command(maven_executable: str, os_name: str | None = None) -> 
     return [resolved]
 
 
-def deploy_snapshot(repository: Path, version: str, repository_id: str, url: str, maven_executable: str = "mvn") -> None:
-    commands = snapshot_deploy_commands(repository, version, repository_id, url, maven_executable)
-    maven_command = resolve_maven_command(maven_executable)
-    for index, command in enumerate(commands, start=1):
-        command = [*maven_command, *command[1:]]
-        print(json.dumps({"snapshotComponent": index, "command": command}), flush=True)
-        subprocess.run(command, check=True)
+def deploy_snapshot(
+    repository: Path,
+    version: str,
+    repository_id: str,
+    url: str,
+    maven_executable: str = "mvn",
+    carry_forward: Iterable[str] = (),
+) -> None:
+    """Deploy a prebuilt snapshot repository; carry_forward names the components whose other
+    published classifiers are re-attached (see carry_forward_snapshot_attachments)."""
+    with tempfile.TemporaryDirectory(prefix="snapshot-carry-forward-") as temporary:
+        carried = carry_forward_snapshot_attachments(repository, version, url, carry_forward, Path(temporary))
+        for artifact_id, files in sorted(carried.items()):
+            print(json.dumps({
+                "snapshotCarriedForward": artifact_id,
+                "files": [path.name for path, _, _ in files],
+            }), flush=True)
+        commands = snapshot_deploy_commands(repository, version, repository_id, url, maven_executable, carried)
+        maven_command = resolve_maven_command(maven_executable)
+        for index, command in enumerate(commands, start=1):
+            command = [*maven_command, *command[1:]]
+            print(json.dumps({"snapshotComponent": index, "command": command}), flush=True)
+            subprocess.run(command, check=True)
 
 
 def authorization(username: str, password: str) -> str:
@@ -877,6 +1004,13 @@ def parse_args() -> argparse.Namespace:
     snapshot_cmd.add_argument("--repository-id", default="central-portal-snapshots")
     snapshot_cmd.add_argument("--url", default="https://central.sonatype.com/repository/maven-snapshots/")
     snapshot_cmd.add_argument("--maven-executable", default="mvn")
+    snapshot_cmd.add_argument(
+        "--carry-forward",
+        action="append",
+        metavar="ARTIFACT_ID",
+        help="Component whose other published classifiers are re-attached to this deployment; "
+             f"repeatable, default {', '.join(SNAPSHOT_CARRY_FORWARD)}",
+    )
     return parser.parse_args()
 
 
@@ -912,7 +1046,14 @@ def main() -> None:
     elif args.command == "deploy-snapshot":
         if not os.environ.get("CENTRAL_SONATYPE_TOKEN_USERNAME") or not os.environ.get("CENTRAL_SONATYPE_TOKEN_PASSWORD"):
             raise SystemExit("CENTRAL_SONATYPE_TOKEN_USERNAME and CENTRAL_SONATYPE_TOKEN_PASSWORD are required")
-        deploy_snapshot(args.repository, args.release_version, args.repository_id, args.url, args.maven_executable)
+        deploy_snapshot(
+            args.repository,
+            args.release_version,
+            args.repository_id,
+            args.url,
+            args.maven_executable,
+            SNAPSHOT_CARRY_FORWARD if args.carry_forward is None else args.carry_forward,
+        )
 
 
 if __name__ == "__main__":

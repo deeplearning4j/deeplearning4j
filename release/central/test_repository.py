@@ -462,5 +462,232 @@ class MavenExecutableTests(unittest.TestCase):
             )
 
 
+class SnapshotCarryForwardTests(unittest.TestCase):
+    VERSION = "1.0.0-SNAPSHOT"
+    URL = "https://example.invalid/snapshots/"
+    GROUP = "org/eclipse/deeplearning4j"
+
+    def stage(self, root: Path, artifact_id: str, classifiers, *, main: bool = True) -> Path:
+        version_dir = root / self.GROUP / artifact_id / self.VERSION
+        version_dir.mkdir(parents=True)
+        base = f"{artifact_id}-{self.VERSION}"
+        (version_dir / f"{base}.pom").write_text(
+            "<project><modelVersion>4.0.0</modelVersion></project>\n", encoding="utf-8"
+        )
+        if main:
+            (version_dir / f"{base}.jar").write_bytes(b"local-main")
+        for classifier in classifiers:
+            (version_dir / f"{base}-{classifier}.jar").write_bytes(b"local-" + classifier.encode())
+        return version_dir
+
+    def index(self, artifact_id: str, entries) -> bytes:
+        rows = "".join(
+            "<snapshotVersion>"
+            + (f"<classifier>{classifier}</classifier>" if classifier else "")
+            + f"<extension>{extension}</extension><value>{value}</value><updated>20261211131735</updated>"
+            + "</snapshotVersion>"
+            for classifier, extension, value in entries
+        )
+        return (
+            '<metadata modelVersion="1.1.0"><groupId>org.eclipse.deeplearning4j</groupId>'
+            f"<artifactId>{artifact_id}</artifactId><versioning><snapshotVersions>{rows}"
+            f"</snapshotVersions></versioning><version>{self.VERSION}</version></metadata>"
+        ).encode()
+
+    def remote(self, artifact_id: str, entries, *, corrupt: str | None = None, missing: str | None = None):
+        """Serve one component's index, files and checksums; record what is requested."""
+        directory = f"{self.URL}{self.GROUP}/{artifact_id}/{self.VERSION}/"
+        content = {}
+        for classifier, extension, value in entries:
+            name = f"{artifact_id}-{value}" + (f"-{classifier}" if classifier else "") + f".{extension}"
+            content[directory + name] = b"remote-" + (classifier or "main").encode()
+        requested: list[str] = []
+
+        def read_remote(url: str):
+            requested.append(url)
+            if url == directory + "maven-metadata.xml":
+                return self.index(artifact_id, entries)
+            if url.endswith(".sha1") and url[:-5] in content:
+                name = url[:-5].rsplit("/", 1)[-1]
+                if missing and missing in name:
+                    return None
+                data = b"other" if corrupt and corrupt in name else content[url[:-5]]
+                return repository.hashlib.sha1(data).hexdigest().encode()
+            return None
+
+        def download_remote(url: str, destination: Path) -> str:
+            requested.append(url)
+            destination.write_bytes(content[url])
+            return repository.hashlib.sha1(content[url]).hexdigest()
+
+        patches = (
+            mock.patch.object(repository, "read_remote", side_effect=read_remote),
+            mock.patch.object(repository, "download_remote", side_effect=download_remote),
+        )
+        return requested, patches
+
+    def test_deployment_attaches_the_classifiers_other_lanes_published(self):
+        published = [
+            ("", "jar", "1.0.0-20261211.131735-194"),
+            ("", "pom", "1.0.0-20261211.131735-194"),
+            ("linux-arm64", "jar", "1.0.0-20261211.131735-194"),
+            ("linux-x86_64", "jar", "1.0.0-20261211.131735-194"),
+            ("macosx-arm64", "jar", "1.0.0-20261211.131735-194"),
+            ("sources", "jar", "1.0.0-20261211.131735-194"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "tokenizers-native", ["linux-arm64"])
+            requested, patches = self.remote("tokenizers-native", published)
+            with (
+                patches[0],
+                patches[1],
+                mock.patch.object(repository, "resolve_maven_command", return_value=["mvn"]),
+                mock.patch.object(repository.subprocess, "run") as run,
+            ):
+                repository.deploy_snapshot(
+                    root, self.VERSION, "central-portal-snapshots", self.URL,
+                    carry_forward=repository.SNAPSHOT_CARRY_FORWARD,
+                )
+
+            run.assert_called_once()
+            command = run.call_args.args[0]
+            self.assertIn("-Dclassifiers=linux-arm64,linux-x86_64,macosx-arm64,sources", command)
+            self.assertIn("-Dtypes=jar,jar,jar,jar", command)
+            files = next(item for item in command if item.startswith("-Dfiles=")).split("=", 1)[1].split(",")
+            self.assertEqual(
+                [
+                    "tokenizers-native-1.0.0-SNAPSHOT-linux-arm64.jar",
+                    "tokenizers-native-1.0.0-SNAPSHOT-linux-x86_64.jar",
+                    "tokenizers-native-1.0.0-SNAPSHOT-macosx-arm64.jar",
+                    "tokenizers-native-1.0.0-SNAPSHOT-sources.jar",
+                ],
+                [Path(item).name for item in files],
+            )
+            # The staged classifier and the staged main JAR are deployed from this build.
+            self.assertTrue(files[0].startswith(str(root)))
+            self.assertIn(
+                f"-Dfile={root / self.GROUP / 'tokenizers-native' / self.VERSION / 'tokenizers-native-1.0.0-SNAPSHOT.jar'}",
+                command,
+            )
+            downloaded = [url.rsplit("/", 1)[-1] for url in requested if url.endswith(".jar")]
+            self.assertEqual(
+                [
+                    "tokenizers-native-1.0.0-20261211.131735-194-linux-x86_64.jar",
+                    "tokenizers-native-1.0.0-20261211.131735-194-macosx-arm64.jar",
+                    "tokenizers-native-1.0.0-20261211.131735-194-sources.jar",
+                ],
+                downloaded,
+            )
+
+    def test_only_named_components_that_are_staged_are_read(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "nd4j-native", ["linux-arm64"])
+            requested, patches = self.remote("nd4j-native", [("windows-x86_64", "jar", "1.0.0-20261211.082659-757")])
+            with patches[0], patches[1]:
+                carried = repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, repository.SNAPSHOT_CARRY_FORWARD, root / "carried"
+                )
+            self.assertEqual({}, carried)
+            self.assertEqual([], requested)
+
+    def test_component_without_a_published_index_carries_nothing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "libtokenizers", ["linux-x86_64"])
+            with (
+                mock.patch.object(repository, "read_remote", return_value=None),
+                mock.patch.object(repository, "download_remote") as download,
+            ):
+                carried = repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, ["libtokenizers"], root / "carried"
+                )
+            self.assertEqual({}, carried)
+            download.assert_not_called()
+
+    def test_stage_without_a_main_artifact_carries_the_published_one(self):
+        published = [
+            ("", "jar", "1.0.0-20261211.111242-758"),
+            ("", "pom", "1.0.0-20261211.111242-758"),
+            ("linux-x86_64", "jar", "1.0.0-20261211.111242-758"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "nd4j-native", ["linux-x86_64-compat"], main=False)
+            _, patches = self.remote("nd4j-native", published)
+            with patches[0], patches[1]:
+                carried = repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, ["nd4j-native"], root / "carried"
+                )
+            commands = repository.snapshot_deploy_commands(
+                root, self.VERSION, "central-portal-snapshots", self.URL, carried=carried
+            )
+            self.assertEqual(1, len(commands))
+            command = commands[0]
+            self.assertIn(f"-Dfile={root / 'carried' / 'nd4j-native' / 'nd4j-native-1.0.0-SNAPSHOT.jar'}", command)
+            self.assertIn("-Dpackaging=jar", command)
+            self.assertIn("-Dclassifiers=linux-x86_64-compat,linux-x86_64", command)
+
+    def test_checksum_mismatch_stops_the_publication(self):
+        published = [("macosx-arm64", "jar", "1.0.0-20261211.131735-194")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "tokenizers-native", ["linux-arm64"])
+            _, patches = self.remote("tokenizers-native", published, corrupt="macosx-arm64")
+            with patches[0], patches[1], self.assertRaisesRegex(ValueError, "does not match its published SHA-1"):
+                repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, ["tokenizers-native"], root / "carried"
+                )
+
+    def test_listed_file_without_a_checksum_stops_the_publication(self):
+        published = [("macosx-arm64", "jar", "1.0.0-20261211.131735-194")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "tokenizers-native", ["linux-arm64"])
+            _, patches = self.remote("tokenizers-native", published, missing="macosx-arm64")
+            with patches[0], patches[1], self.assertRaisesRegex(ValueError, "has no checksum for it"):
+                repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, ["tokenizers-native"], root / "carried"
+                )
+
+    def test_malformed_index_entries_are_rejected(self):
+        for classifier, extension, value in (
+            ("../escape", "jar", "1.0.0-20261211.131735-194"),
+            ("linux-arm64", "jar", "1.0.0-SNAPSHOT"),
+            ("linux-arm64", "jar", "2.0.0-20261211.131735-194"),
+            ("linux-arm64", "", "1.0.0-20261211.131735-194"),
+        ):
+            with self.subTest(classifier=classifier, extension=extension, value=value):
+                with self.assertRaises(ValueError):
+                    repository.advertised_snapshot_files(
+                        self.index("tokenizers-native", [(classifier, extension, value)]), self.VERSION
+                    )
+
+    def test_command_line_default_names_the_tokenizer_components(self):
+        self.assertEqual(
+            ("libtokenizers", "tokenizers-native-preset", "tokenizers-native"),
+            repository.SNAPSHOT_CARRY_FORWARD,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            arguments = ["repository.py", "deploy-snapshot", "--repository", temporary,
+                         "--release-version", self.VERSION]
+            environment = {"CENTRAL_SONATYPE_TOKEN_USERNAME": "user", "CENTRAL_SONATYPE_TOKEN_PASSWORD": "token"}
+            with (
+                mock.patch.object(sys, "argv", arguments),
+                mock.patch.dict(repository.os.environ, environment),
+                mock.patch.object(repository, "deploy_snapshot") as deploy,
+            ):
+                repository.main()
+            self.assertEqual(repository.SNAPSHOT_CARRY_FORWARD, deploy.call_args.args[5])
+            with (
+                mock.patch.object(sys, "argv", [*arguments, "--carry-forward", "nd4j-native"]),
+                mock.patch.dict(repository.os.environ, environment),
+                mock.patch.object(repository, "deploy_snapshot") as deploy,
+            ):
+                repository.main()
+            self.assertEqual(["nd4j-native"], deploy.call_args.args[5])
+
+
 if __name__ == "__main__":
     unittest.main()
