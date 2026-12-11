@@ -71,6 +71,7 @@ void ValueTextWriter::operand(const SlotOperand& operand) {
   for (LongType stride : operand.strides) integer(stride);
   integer(static_cast<long long>(operand.order));
   integer(static_cast<long long>(operand.quantFormat));
+  flag(operand.flaggedEmpty);
   flag(operand.valuesKnown);
   flag(operand.valuesKeyed);
   flag(operand.valuesPending);
@@ -300,6 +301,7 @@ SlotOperand ValueTextReader::operand() {
   for (LongType& stride : result.strides) stride = static_cast<LongType>(integer());
   result.order = static_cast<char>(integer());
   result.quantFormat = static_cast<QuantFormat>(integer());
+  result.flaggedEmpty = flag();
   result.valuesKnown = flag();
   result.valuesKeyed = flag();
   result.valuesPending = flag();

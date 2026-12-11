@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <list>
 #include <string>
@@ -1351,17 +1352,56 @@ int VulkanPipelineCache::invalidateNamed(const std::string& opNamePrefix) {
       cache->retireNamedLocked(opNamePrefix, retiredKeys, artifactKeys);
     }
   }
-  // Tier-1, outside every cache lock: the entries the retired pipelines name, then every other cache-directory entry
-  // recorded under a matching name (one a previous process stored), each removed once.
+  // Tier-1, outside every cache lock: single directory pass over layout.cacheDir so evicting
+  // thousands of matching entries is O(N) instead of O(N^2) directory re-scans.
   const KernelArtifactLayout layout = VulkanSpirvDiskCache::layout();
-  for (const std::string& key : artifactKeys) KernelArtifactStore::evict(layout, key);
   int diskOnly = 0;
-  std::unordered_set<std::string> seen;
-  const DiskCacheTier tier = KernelArtifactStore::collectTier(layout);
-  for (const DiskCacheEntry& entry : tier.entries) {
-    if (!pipelineNameMatches(entry.opName, opNamePrefix) || artifactKeys.count(entry.key) != 0) continue;
-    if (!seen.insert(entry.key).second) continue;
-    if (KernelArtifactStore::evict(layout, entry.key) > 0) ++diskOnly;
+  if (!layout.cacheDir.empty()) {
+    std::string cacheDir = layout.cacheDir;
+    while (cacheDir.size() > 1 && (cacheDir.back() == '/' || cacheDir.back() == '\\')) cacheDir.pop_back();
+    std::error_code dirEc;
+    if (std::filesystem::is_directory(cacheDir, dirEc) && !dirEc) {
+      std::unordered_map<std::string, std::vector<std::string>> filesByKey;
+      std::filesystem::directory_iterator it(cacheDir, dirEc);
+      const std::filesystem::directory_iterator end;
+      for (; !dirEc && it != end; it.increment(dirEc)) {
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc) || fileEc) continue;
+        const std::string name = it->path().filename().string();
+        if (name.size() <= layout.filePrefix.size() ||
+            name.compare(0, layout.filePrefix.size(), layout.filePrefix) != 0) {
+          continue;
+        }
+        const size_t begin = layout.filePrefix.size();
+        size_t keyEnd = begin;
+        while (keyEnd < name.size() &&
+               ((name[keyEnd] >= '0' && name[keyEnd] <= '9') || (name[keyEnd] >= 'a' && name[keyEnd] <= 'f'))) {
+          ++keyEnd;
+        }
+        if (keyEnd - begin < 8 || keyEnd >= name.size() || name[keyEnd] != '.') continue;
+        filesByKey[name.substr(begin, keyEnd - begin)].push_back(it->path().string());
+      }
+      for (const auto& kv : filesByKey) {
+        const std::string& key = kv.first;
+        const bool alreadyRetired = artifactKeys.count(key) != 0;
+        bool shouldRemove = alreadyRetired;
+        if (!shouldRemove) {
+          const std::string metaPath = KernelArtifactStore::basePath(layout, cacheDir, key) + ".meta";
+          const KernelArtifactFields fields = KernelArtifactStore::readFields(metaPath);
+          const auto opIt = fields.find(layout.opNameField);
+          if (opIt != fields.end() && pipelineNameMatches(opIt->second, opNamePrefix)) {
+            shouldRemove = true;
+          }
+        }
+        if (!shouldRemove) continue;
+        bool removedAny = false;
+        for (const std::string& path : kv.second) {
+          std::error_code rmEc;
+          if (std::filesystem::remove(path, rmEc) && !rmEc) removedAny = true;
+        }
+        if (removedAny && !alreadyRetired) ++diskOnly;
+      }
+    }
   }
   DSP_DIAG(COMPILE, "VulkanPipelineCache: invalidated %zu pipelines named '%s' (+%d Tier-1 entries on disk only)",
            retiredKeys.size(), opNamePrefix.c_str(), diskOnly);

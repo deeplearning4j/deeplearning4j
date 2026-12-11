@@ -102,7 +102,12 @@ CUSTOM_OP_IMPL(dot_product_attention, 3, -1, false, 0, 2) {
     // operator-(scalar, NDArray&) returns a new owned array: take it as is. NDArray(NDArray*) would make an
     // uninitialized array of the same shape instead, and the mask would read garbage.
     NDArray* maskComplement = 1.0 - *reshapedMask;
-    *maskComplement *= 3.4028235e+38f;
+    const double maskPenalty = maskComplement->dataType() == DataType::HALF
+                                   ? 65504.0
+                                   : (maskComplement->dataType() == DataType::BFLOAT16
+                                          ? 3.3895313892515355e+38
+                                          : static_cast<double>(3.4028235e+38f));
+    *maskComplement *= maskPenalty;
     weights->applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, weights, false);
     // The broadcast reads maskComplement (and, through it, the reshaped mask) asynchronously on the op's stream:
     // retire them behind it instead of handing their storage back to the pool with a plain delete.
@@ -222,7 +227,12 @@ CUSTOM_OP_IMPL(dot_product_attention_bp, 4, 3, false, 0, 1) {
     // 1e9 is insufficient and leaks residual signal through softmax.
     // operator-(scalar, NDArray&) returns a new owned array (see the forward op)
     NDArray* maskComplement = 1.0 - *reshapedMask;
-    *maskComplement *= 3.4028235e+38f;
+    const double maskPenalty = maskComplement->dataType() == DataType::HALF
+                                   ? 65504.0
+                                   : (maskComplement->dataType() == DataType::BFLOAT16
+                                          ? 3.3895313892515355e+38
+                                          : static_cast<double>(3.4028235e+38f));
+    *maskComplement *= maskPenalty;
     preSoftmax->applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, preSoftmax, false);
     MmulHelper::deleteTemporary(maskComplement);
   }

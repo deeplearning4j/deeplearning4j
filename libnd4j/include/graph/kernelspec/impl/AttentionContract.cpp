@@ -364,13 +364,10 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
       if (lenOf(binding.positionInput) != 1 || !isIntegerScalarType(resolveDtype(src(binding.positionInput))))
         return reject("cache position is not one integer element");
       if (seqK != seqQ) return reject("current K/V window differs from the query rows");
-      // The cache form attends keys [0, min(P + seqQ, C)) for every query row: native caps every in-place
-      // call at the written prefix whether or not it is causal (FlashAttentionHelper.cpp:172-175,
-      // :264-267), and masks causally per row on top of that, which is the same key range when
-      // seqQ == 1. The rows past the written prefix are never read, so the bias does not have to mask them.
-      if (c.causal && seqQ != 1) {
-        return reject("causal KV-cache attention over " + std::to_string(seqQ) + " query rows");
-      }
+      // The cache form attends keys [0, min(P + seqQ, C)) for every query row (FlashAttentionHelper.cpp:172-175,
+      // :264-267), and masks causally per row (key <= P + qi) on top of that when causal. Every attention emitter
+      // (AttentionStageHooks.cpp::attentionCacheExclusion/Inclusion and VulkanFusedDecodeAttentionToSpirv) enforces
+      // both the written-prefix cap and the per-row causal diagonal, while the host row kernel gates seqQ == 1 itself.
       c.gguf = true;
       c.keyCacheSrc = src(binding.keyCacheInput);
       c.valueCacheSrc = src(binding.valueCacheInput);

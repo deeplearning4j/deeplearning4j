@@ -996,7 +996,7 @@ class RandomScheduleBuilder {
 
 RandomGenerationSchedule describeRandomGenerationSchedule(const KernelSpec* row,
     const std::vector<std::vector<int64_t>>& inputShapes, const std::vector<double>& arguments,
-    const std::vector<int64_t>& outputShape, DataType storage) {
+    const std::vector<int64_t>& outputShape, DataType storage, bool legacyPerElementParams) {
   auto lengthOfShape = [](const std::vector<int64_t>& shape) {
     int64_t n = 1;
     for (auto d : shape) n *= d;
@@ -1036,9 +1036,13 @@ RandomGenerationSchedule describeRandomGenerationSchedule(const KernelSpec* row,
   //    :209-233, truncated :234-257, poisson :258-277, gamma :278-301) takes input 0 as its shape and reads its n
   //    parameters as scalar inputs 1..n when it has more than n inputs (arg->e<T>(0)), else as tArgs.
   const bool choiceKind = program.kind == ConstantGenRngKind::CHOICE;
-  const int count = legacyIdentity ? (choiceKind ? inputCount : (legacyPerElementProb ? 1 : 0))
+  const bool legacyPerElement =
+      legacyIdentity && !choiceKind && !legacyPerElementProb && legacyPerElementParams &&
+      (program.kind == ConstantGenRngKind::POISSON || program.kind == ConstantGenRngKind::GAMMA) &&
+      inputCount >= 1 && inputCount <= operands->extraArguments;
+  const int count = legacyIdentity ? (choiceKind ? inputCount : (legacyPerElementProb ? 1 : (legacyPerElement ? inputCount : 0)))
                                    : (operands->parametersMayComeFromTensors ? inputCount - 1 : 0);
-  const bool scalarTensors = legacyIdentity && !choiceKind && inputCount > operands->extraArguments;
+  const bool scalarTensors = legacyIdentity && !choiceKind && !legacyPerElement && inputCount > operands->extraArguments;
   if (count < operands->requiredInputs || count > int(operands->readsX) + int(operands->readsY))
     return fail("random schedule operand ABI mismatch");
   if (scalarTensors)

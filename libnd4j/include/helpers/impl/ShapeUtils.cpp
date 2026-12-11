@@ -130,9 +130,11 @@ std::vector<LongType> ShapeUtils::evalShapeForTensorDot( LongType* aShapeInfo,  
     if (permutBt[i2] != i2) break;
   if (i2 == bRank) permutBt = {};
 
+  LongType n1 = 1;
+  for (LongType ax : list_A) n1 *= aShapeInfo[ax + 1];
   LongType n2 = 1;
   for (LongType i = 0; i < axeAsize; i++) n2 *= aShapeInfo[axesA[i] + 1];
-  shapeAt = {shape::length(aShapeInfo) / n2, n2};
+  shapeAt = {n1, n2};
 
   std::vector<LongType> oldShapeA;
   oldShapeA.resize(list_A.size());
@@ -140,7 +142,9 @@ std::vector<LongType> ShapeUtils::evalShapeForTensorDot( LongType* aShapeInfo,  
 
   LongType n3 = 1;
   for (LongType i = 0; i < axeBsize; i++) n3 *= bShapeInfo[axesB[i] + 1];
-  shapeBt = {n3, shape::length(bShapeInfo) / n3};
+  LongType n4 = 1;
+  for (LongType ax : list_B) n4 *= bShapeInfo[ax + 1];
+  shapeBt = {n3, n4};
 
   std::vector<LongType> oldShapeB;
   oldShapeB.resize(list_B.size());

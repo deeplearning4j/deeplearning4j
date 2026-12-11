@@ -150,16 +150,16 @@ Expr composeAsin(ExprGraph& g, Expr x, Expr, int) {
   const Expr principal = g.unary(ExprOp::ATAN, x / sqrt((one - x) * (one + x)));
   const Expr halfPi = select(x < g.c(0.0), g.c(-0.5 * kPiF64), g.c(0.5 * kPiF64));
   const Expr invalid = logicalOr(ax > one, ne(x, x));
-  return select(invalid, g.c(std::numeric_limits<double>::quiet_NaN()),
-                select(eq(ax, one), halfPi, select(eq(x, g.c(0.0)), x, principal)));
+  const Expr nan = g.c(0.0) / g.c(0.0);
+  return select(invalid, nan, select(eq(ax, one), halfPi, select(eq(x, g.c(0.0)), x, principal)));
 }
 
 Expr composeAcos(ExprGraph& g, Expr x, Expr, int) {
   const Expr one = g.c(1.0);
   const Expr principal = g.c(2.0) * g.unary(ExprOp::ATAN, sqrt((one - x) / (one + x)));
   const Expr invalid = logicalOr(abs(x) > one, ne(x, x));
-  return select(invalid, g.c(std::numeric_limits<double>::quiet_NaN()),
-                select(eq(x, g.c(-1.0)), g.c(kPiF64), principal));
+  const Expr nan = g.c(0.0) / g.c(0.0);
+  return select(invalid, nan, select(eq(x, g.c(-1.0)), g.c(kPiF64), principal));
 }
 
 // IEEE atan2, including both signed zeros, both infinities and NaN in either
@@ -1724,7 +1724,9 @@ Expr erfTail(ExprGraph& g, const ErfPolyTable& t, Expr ax, double split, int zBi
   // (OpenVinoKernelExprLane.cpp) is a delegation lane (ADR-0184) and never
   // composes this tail: it states ERF/ERFC as rejected with the vendor's
   // reason, so an erf/erfc slot declines there and runs where it is admitted.
-  const Expr tail = exp(hi + loPart) / ax;
+  // Split exp(hi) * exp(loPart) matches fdlibm s_erf.c: summing hi = -(z^2 + 0.5625) and loPart
+  // before exp() loses ~10-12 low bits of loPart at |x| >= 6 (23+ ulp error in binary64 erfc).
+  const Expr tail = (exp(hi) * exp(loPart)) / ax;
   return select(ax >= g.c(t.tailLimit), g.c(0.0), tail);
 }
 

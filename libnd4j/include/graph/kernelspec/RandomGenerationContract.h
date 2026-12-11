@@ -281,7 +281,7 @@ struct RandomGenerationSchedule {
 // pass them separately.
 RandomGenerationSchedule describeRandomGenerationSchedule(const KernelSpec* row,
     const std::vector<std::vector<int64_t>>& inputShapes, const std::vector<double>& arguments,
-    const std::vector<int64_t>& outputShape, DataType storage);
+    const std::vector<int64_t>& outputShape, DataType storage, bool legacyPerElementParams = false);
 
 template <typename V>
 struct RandomGenerationScheduleLane {

@@ -239,9 +239,14 @@ inline AttentionBpMath attentionBpMathOf(const AttentionBpContract& c, Attention
       math.operandMaps.resize(2);
       math.operandMapBeforeCast = {false, c.legacy};
       math.operandMaps[1] = exprGraphOf([&](ExprGraph& g) {
-        if (c.legacy)
-          return storageRound(storageRound(g.c(1.0) - g.input(0)) *
-                              storageRound(g.c(static_cast<double>(3.4028235e+38f))));
+        if (c.legacy) {
+          const DataType maskType = c.inputs.at(static_cast<size_t>(c.valueMaskInput)).type;
+          const double legacyPenalty =
+              maskType == DataType::HALF
+                  ? 65504.0
+                  : (maskType == DataType::BFLOAT16 ? 3.3895313892515355e+38 : static_cast<double>(3.4028235e+38f));
+          return storageRound(storageRound(g.c(1.0) - g.input(0)) * storageRound(g.c(legacyPenalty)));
+        }
         // A float storage narrower than FLOAT32 (HALF/BFLOAT16) uses the finite native
         // max-pool/max-reduction seed (ReduceContract.h's nativeMaxSeed) instead of true -inf,
         // matching WindowProgram.h's and TokenPrograms.h's derivation of the same

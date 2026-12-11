@@ -532,8 +532,12 @@ RandomFamilyPlan& drawPlan(const RowDispatch& d, RandomFamilyPlan& plan) {
   } else {
     std::vector<std::vector<int64_t>> inputShapes;
     for (const SlotOperand& input : s.inputs) inputShapes.push_back(extentsOf(input.shape));
-    plan.schedule =
-        describeRandomGenerationSchedule(d.row, inputShapes, s.tArgs, extentsOf(plan.shape), plan.drawStorage);
+    const bool legacyPerElementParams =
+        d.row->identity == KernelIdentityKind::LEGACY &&
+        (program.kind == ConstantGenRngKind::POISSON || program.kind == ConstantGenRngKind::GAMMA) &&
+        !s.inputs.empty() && DataTypeUtils::isR(operandLiveType(s.inputs[0]));
+    plan.schedule = describeRandomGenerationSchedule(d.row, inputShapes, s.tArgs, extentsOf(plan.shape),
+                                                     plan.drawStorage, legacyPerElementParams);
     if (!plan.schedule.ok())
       return refuse(plan, "single-draw program: " + plan.map.reason + "; scheduled program: " + plan.schedule.reason);
     const ScheduleFacts facts(plan.schedule, plan.elements);
