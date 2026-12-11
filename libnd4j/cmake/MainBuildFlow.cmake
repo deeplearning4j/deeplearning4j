@@ -1371,6 +1371,12 @@ function(configure_cpu_linking main_target_name)
                 "${CMAKE_BINARY_DIR}/libtbbmalloc.so")
         endif()
     endif()
+    # The standalone SDX target stages after this one into the same classifier
+    # directory, and each staging pass first removes the files the previous
+    # manifest recorded. Publish the oneTBB runtime so BuildSDX.cmake restages
+    # it; otherwise the SDX pass deletes libtbb.so.12 and libtbbmalloc.so.2.
+    set_property(GLOBAL PROPERTY SD_CPU_OPENVINO_SHARED_RUNTIMES
+        "${_cpu_openvino_runtimes}")
 
     # NCCL (Multi-GPU Collective Communications)
     if(HAVE_NCCL AND DEFINED NCCL_LIB)

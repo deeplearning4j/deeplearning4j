@@ -118,6 +118,26 @@ foreach(_sdx_runtime_argv_contract_fragment IN LISTS
     endif()
 endforeach()
 
+# nd4jcpu and the CPU SDX target stage into one classifier directory, and each
+# staging pass removes the files the previous manifest recorded. The later SDX
+# pass must restage the OpenVINO oneTBB runtime nd4jcpu staged, or the
+# classifier ships libnd4jcpu.so without libtbb.so.12.
+foreach(_sdx_openvino_runtime_contract IN ITEMS
+        "_sdx_main_build_flow|set_property(GLOBAL PROPERTY SD_CPU_OPENVINO_SHARED_RUNTIMES"
+        "_sdx_build_contract|get_property(_sdx_openvino_runtimes GLOBAL PROPERTY SD_CPU_OPENVINO_SHARED_RUNTIMES)"
+        "_sdx_build_contract|list(APPEND _sdx_shared_runtimes \${_sdx_openvino_runtimes})")
+    string(REPLACE "|" ";" _sdx_openvino_runtime_contract_parts
+        "${_sdx_openvino_runtime_contract}")
+    list(GET _sdx_openvino_runtime_contract_parts 0 _sdx_openvino_contract_source)
+    list(GET _sdx_openvino_runtime_contract_parts 1 _sdx_openvino_contract_fragment)
+    string(FIND "${${_sdx_openvino_contract_source}}"
+        "${_sdx_openvino_contract_fragment}" _sdx_openvino_contract_position)
+    if(_sdx_openvino_contract_position EQUAL -1)
+        message(FATAL_ERROR
+            "SDX staging does not restage the OpenVINO oneTBB runtime: ${_sdx_openvino_contract_fragment}")
+    endif()
+endforeach()
+
 set(_sdx_unencoded_runtime_argv [=[RUNTIME_LIBRARIES_PIPE=$<JOIN:]=])
 foreach(_sdx_contract_source IN ITEMS _sdx_build_contract _sdx_main_build_flow)
     string(FIND "${${_sdx_contract_source}}"

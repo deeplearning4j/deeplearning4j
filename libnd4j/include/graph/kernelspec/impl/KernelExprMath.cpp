@@ -1561,12 +1561,13 @@ Expr composeExpm1Fdlibm(ExprGraph& g, Expr x, Expr, int width) {
       select(r < g.c(-0.25), g.c(-2.0) * (ek - (r + g.c(0.5))), g.c(1.0) + g.c(2.0) * (r - ek));
   const Expr twoK = pow2FromExponent(g, k, 7);
   const Expr twoNegK = g.c(1.0) / twoK;
-  const Expr far = (g.c(1.0) - (ek - r)) * twoK - g.c(1.0);
+  // Named farScale, not far: the Windows SDK defines near and far as empty macros.
+  const Expr farScale = (g.c(1.0) - (ek - r)) * twoK - g.c(1.0);
   const Expr nearScale = ((g.c(1.0) - twoNegK) - (ek - r)) * twoK;
   const Expr midScale = ((r - (ek + twoNegK)) + g.c(1.0)) * twoK;
   Expr result = select(k < g.c(wide ? 20.0 : 23.0), nearScale, midScale);
-  result = select(k > g.c(56.0), far, result);
-  result = select(k <= g.c(-2.0), far, result);
+  result = select(k > g.c(56.0), farScale, result);
+  result = select(k <= g.c(-2.0), farScale, result);
   result = select(eq(k, g.c(1.0)), kOne, result);
   result = select(eq(k, g.c(-1.0)), kMinusOne, result);
   result = select(eq(k, g.c(0.0)), kZero, result);

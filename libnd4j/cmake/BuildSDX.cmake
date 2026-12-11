@@ -201,6 +201,14 @@ function(configure_sdx_triton_linking main_target_name)
        NOT (ANDROID OR SD_ANDROID_BUILD OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
         list(APPEND _sdx_shared_runtimes ${ARMCOMPUTE_SHARED_LIBRARIES})
     endif()
+    # configure_cpu_linking() publishes the oneTBB runtime nd4jcpu staged for
+    # OpenVINO. This pass runs after nd4jcpu's in the same classifier directory
+    # and removes every file the previous manifest recorded, so it must restage
+    # oneTBB: both libnd4jcpu.so and this target need libtbb.so.12 at load time.
+    get_property(_sdx_openvino_runtimes GLOBAL PROPERTY SD_CPU_OPENVINO_SHARED_RUNTIMES)
+    if(_sdx_openvino_runtimes)
+        list(APPEND _sdx_shared_runtimes ${_sdx_openvino_runtimes})
+    endif()
 
     if(SD_ZLUDA)
         if(NOT ZLUDA_RUNTIME_LIBRARIES OR
