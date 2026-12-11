@@ -239,9 +239,16 @@ record_test_ledger() {
   # The emitter (ops), translator (delegation-grid) and primitive (primitives) tallies read this
   # batch's case evidence now, not at the next gate. A batch reads only its own result store and
   # tests entries (--run-dir), never a concurrent batch's.
+  # Only a gate run records a catalog. A ledger without one gives ops and delegation-grid nothing to
+  # join this batch's evidence to; that is not a recorder failure (--allow-no-catalog). The
+  # primitives tally needs no catalog.
   local tally
+  local -a tally_args
   for tally in ops delegation-grid primitives; do
-    if ! python3 "$WORKFLOW_DIR/coverage_ledger.py" "$tally" --tag "$TAG" "${WORKFLOW_RESULTS_RUN_ARGS[@]}"; then
+    tally_args=()
+    if [[ $tally != primitives ]]; then tally_args=(--allow-no-catalog); fi
+    if ! python3 "$WORKFLOW_DIR/coverage_ledger.py" "$tally" --tag "$TAG" "${tally_args[@]}" \
+        "${WORKFLOW_RESULTS_RUN_ARGS[@]}"; then
       printf 'workflow: %s tally recording failed after %s (exiting 3)\n' "$tally" "$log" >&2
       return 3
     fi

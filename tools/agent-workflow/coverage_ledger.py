@@ -2881,14 +2881,28 @@ def select_results_paths(args):
     return results_paths
 
 
+def without_catalog(args, tally):
+    """Exit status of a catalog tally run on a ledger that holds no catalog entry.
+
+    Only a gate run records a catalog (`record`). A test batch that ran no gate has nothing to join
+    its case evidence to, which is a statement about the ledger and not a recorder failure, so
+    run_test_batch.sh passes --allow-no-catalog: nothing is appended and the status is 0. Every
+    other caller keeps the error."""
+    if args.allow_no_catalog:
+        print(f"NOT_RECORDED {tally}: the ledger holds no catalog entry, so there is nothing to tally "
+              f"against; a gate run records one (run_test_batch.sh --gate)")
+        return 0
+    print("FAIL: no catalog entries in ledger; run `record` first", file=sys.stderr)
+    return 2
+
+
 def cmd_ops(args):
     ledger_dir = Path(args.ledger_dir)
     ledger_path = ledger_dir / "ledger.jsonl"
     entries = LedgerView(ledger_path)
     backends = args.backend or catalog_backends(entries)
     if not backends:
-        print("FAIL: no catalog entries in ledger; run `record` first", file=sys.stderr)
-        return 2
+        return without_catalog(args, "ops")
     catalog_by_backend = {}
     for backend in backends:
         latest = previous_entry(entries, "catalog", backend)
@@ -2965,8 +2979,7 @@ def cmd_delegation_grid(args):
     entries = LedgerView(ledger_path)
     backends = args.backend or catalog_backends(entries)
     if not backends:
-        print("FAIL: no catalog entries in ledger; run `record` first", file=sys.stderr)
-        return 2
+        return without_catalog(args, "delegation-grid")
     catalog_by_backend = {}
     for backend in backends:
         latest = previous_entry(entries, "catalog", backend)
@@ -3428,6 +3441,9 @@ def build_parser():
     ops.add_argument("--results-file", action="append", default=[],
                       help="repeatable explicit JSONL file; given at least once, replaces --results-dir scanning")
     ops.add_argument("--tag", default="adhoc")
+    ops.add_argument("--allow-no-catalog", action="store_true",
+                      help="a ledger that holds no catalog entry is not an error: print NOT_RECORDED, append "
+                           "nothing and exit 0 (a test batch that ran no gate; see without_catalog)")
     ops.add_argument("--ledger-dir", default=str(DEFAULT_LEDGER_DIR))
     ops.set_defaults(func=cmd_ops)
 
@@ -3448,6 +3464,9 @@ def build_parser():
     delegation_grid.add_argument("--results-file", action="append", default=[],
                       help="repeatable explicit JSONL file; given at least once, replaces --results-dir scanning")
     delegation_grid.add_argument("--tag", default="adhoc")
+    delegation_grid.add_argument("--allow-no-catalog", action="store_true",
+                                  help="a ledger that holds no catalog entry is not an error: print NOT_RECORDED, "
+                                       "append nothing and exit 0 (see without_catalog)")
     delegation_grid.add_argument("--ledger-dir", default=str(DEFAULT_LEDGER_DIR))
     delegation_grid.set_defaults(func=cmd_delegation_grid)
 

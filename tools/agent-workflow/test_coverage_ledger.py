@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -680,6 +681,43 @@ o.n.c.t.BaseND4JTest - ImageResize.last: 1 ms, threadCount: (1->1)
                 self.assertEqual(ledger.main(["record", "--backend", "nd4j-native", "--report", root + "/absent",
                                               "--ledger-dir", root]), 2)
             self.assertFalse((Path(root) / "ledger.jsonl").exists())
+
+    def test_catalog_tallies_on_a_ledger_without_a_catalog(self):
+        # Only a gate run records a catalog. A test batch that ran no gate passes --allow-no-catalog:
+        # the tally appends nothing and exits 0. Every other caller keeps the error.
+        for tally in ("ops", "delegation-grid"):
+            with self.subTest(tally=tally), tempfile.TemporaryDirectory(prefix="ledger-nocat-", dir="/tmp") as root:
+                path = Path(root) / "ledger.jsonl"
+                ledger.append_entry(path, {"kind": "tests", "timestamp": "1", "tag": "batch",
+                                           "backend": "nd4j-native", "log": root + "/run/01-correctness.log"})
+                before = path.read_bytes()
+                command = [tally, "--run-dir", root + "/run", "--tag", "batch", "--ledger-dir", root]
+                failure = io.StringIO()
+                with contextlib.redirect_stderr(failure):
+                    self.assertEqual(2, ledger.main(command))
+                self.assertIn("no catalog entries in ledger", failure.getvalue())
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(0, ledger.main(command + ["--allow-no-catalog"]))
+                self.assertIn(f"NOT_RECORDED {tally}:", output.getvalue())
+                self.assertEqual(before, path.read_bytes())
+        # The primitives tally needs no catalog, so it has no such switch.
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ledger.build_parser().parse_args(["primitives", "--allow-no-catalog"])
+
+    def test_batch_tallies_tolerate_a_ledger_without_a_catalog(self):
+        # run_test_batch.sh records every stage; without this, each batch that ran no gate exited 3.
+        # The wrapper's own recorder function runs here, with python3 replaced by a command recorder.
+        script = (Path(ledger.__file__).parent / "run_test_batch.sh").read_text()
+        recorder = "record_test_ledger() {" + script.split("record_test_ledger() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        harness = ('python3() { shift; printf "%s\\n" "$*"; }\n'
+                   "WORKFLOW_DIR=/workflow WORKFLOW_BACKEND=nd4j-native TAG=batch\n"
+                   "WORKFLOW_RESULTS_RUN_ARGS=(--run-dir /run)\n" + recorder + "record_test_ledger /run/01-correctness.log\n")
+        calls = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(["tests --log /run/01-correctness.log --backend nd4j-native --tag batch",
+                          "ops --tag batch --allow-no-catalog --run-dir /run",
+                          "delegation-grid --tag batch --allow-no-catalog --run-dir /run",
+                          "primitives --tag batch --run-dir /run"], calls)
 
     def test_grad_observation_history_including_older_backfill(self):
         old = {"kind": "grad", "timestamp": "1", "id": "old", "class_status": {"Fixed": "THROWING"}}
@@ -1621,7 +1659,9 @@ o.n.c.t.BaseND4JTest - ImageResize.last: 1 ms, threadCount: (1->1)
         # the leaf beside OUTPUT_COORD). 84: ExprOp::LOG10 and ExprOp::LOG2 (ADR-0196's base-10 / base-2 logarithm
         # compositions) and ExprOp::INPUT_LAST_AXIS_AT appended after OUTPUT_EXTENT. 87: ExprOp::INPUT_EXTENT,
         # ExprOp::ARG_PARAM and ExprOp::SCALAR_INTEGRAL appended after INPUT_LAST_AXIS_AT (P1+P2 stage 1, ruling 9d592b03).
-        self.assertEqual(87, len(universe["EXPR"]))
+        # 89: ExprOp::WORDS_TO_64 and ExprOp::HIGH_WORD_64 appended after SCALAR_INTEGRAL (the 64-bit word pair).
+        self.assertEqual(89, len(universe["EXPR"]))
+        self.assertIn("high_word_64", universe["EXPR"])  # last enumerator, no trailing comma in source
         # 22: TensorOp::PAD appended after IOTA (KernelTemplates.h; the optional token an
         # expanded REDUCE pads a non-power-of-two presented last axis with). 27: the U26 unit 2 whole-space norm
         # primitives WINDOW, TREE_FOLD, GATHER_ROW, CLASS_POSITION (ADR-0184's addendum) and HALVING_LOOP appended after

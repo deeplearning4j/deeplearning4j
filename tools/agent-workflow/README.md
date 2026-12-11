@@ -678,6 +678,11 @@ store, which does not say which batch wrote a line, plus the newest `tests` entr
 below the run dir. A concurrent batch's evidence cannot enter, and its tallies describe that batch (an explicit
 `--results-file` still wins). A batch's tally is therefore narrower than the cumulative one by design.
 
+**A ledger without a catalog.** Only a gate run records a catalog entry (`record`), and `ops` and `delegation-grid`
+join case evidence to it. `run_test_batch.sh` therefore passes them `--allow-no-catalog`: on a ledger that holds no
+catalog entry they print `NOT_RECORDED`, append nothing and exit 0, and the batch still records its `tests` entry and
+its `primitives` tally (which needs no catalog). Without the switch the same state is an error (exit 2), as before.
+
 **Speed.** Recorders ask only for the newest entry of a kind and backend. `LedgerView` finds it with one raw pass over
 `ledger.jsonl` (no decoding) and parses only candidate lines, newest first, instead of parsing the whole file (about 20 s
 and 5.6 GB RSS on a 1 GB ledger). A line that is not a JSON object with a known `kind` still fails the read with
