@@ -32,14 +32,15 @@
 // carries its complete recurrent state and outputs in its while tuple instead.
 
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/kernelspec/DenseRecurrenceTemplates.h>
 #include <graph/kernelspec/EinsumTemplates.h>
 #include <graph/kernelspec/LinalgTemplates.h>
 #include <graph/kernelspec/LinearSolveTemplates.h>
 #include <graph/kernelspec/ScanTemplates.h>
+#include <graph/kernelspec/RuntimeOracles.h>
 #include <execution/Threads.h>
-#include <ops/declarable/helpers/value_input_stage.h>  // valueInputJoinType: sru's output type (its shape function's rule)
 #include <system/env_functions.h>
 
 #include <algorithm>
@@ -355,7 +356,7 @@ std::string denseRecurrenceReason(const RowDispatch& d) {
                                         d.slot.inputs.at(static_cast<size_t>(s.bias)).type,
                                         d.slot.inputs.at(static_cast<size_t>(s.cInit)).type};
     if (d.denseRecurrence.maskSrc >= 0) valueTypes.push_back(d.slot.inputs.at(static_cast<size_t>(s.mask)).type);
-    const DataType joined = ops::helpers::valueInputJoinType(valueTypes);
+    const DataType joined = valueInputFloatingJoinType(valueTypes);
     if (hOutput.type != joined || cOutput.type != joined)
       return std::string("sru h and c outputs must be the value inputs' floating join ") + DataTypeUtils::asString(joined) +
              " (native's output type), got " + DataTypeUtils::asString(hOutput.type) + " and " +
@@ -558,10 +559,14 @@ void familyLaneTypes(FamilyTag<RowProgramKind::DENSE_RECURRENCE>, const RowDispa
                      LaneTypes& types) {
   // The gate sums compute in the program's accumulator type (native's
   // AggregateType under ACCUMULATOR policy), state stores materialize the
-  // output storage.
+  // output storage — except under native FP8 WIDEN_COMPUTE legalization, where
+  // the entire recurrence runs in FLOAT32 storage and narrows to FP8 once at
+  // the final output store (scatterOutput / fullOutput read operand.type).
   if (stage.part <= 0 && d.denseRecurrence.program.ok()) {
+    const DataType outType = d.denseRecurrence.program.outputType;
+    const bool fp8Widen = isFp8StorageType(outType) && slotFp8CallMode(d.slot) == kFp8ModeWidenCompute;
     types.compute = d.denseRecurrence.program.accumulatorType;
-    types.storage = d.denseRecurrence.program.outputType;
+    types.storage = fp8Widen ? d.denseRecurrence.program.accumulatorType : outType;
     types.scalars.clear();
   }
 }

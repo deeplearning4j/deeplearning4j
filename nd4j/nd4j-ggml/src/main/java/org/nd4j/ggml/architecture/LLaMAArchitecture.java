@@ -538,7 +538,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable meanSquared = squared.mean(true, -1);
         SDVariable rms = sd.math.sqrt(meanSquared.add(config.getLayerNormEpsilon()));
         SDVariable normalized = computeInput.div(rms);
-        if (multiplyNormInFloat()) {
+        if (multiplyNormInFloat() || gamma.dataType() != storageType) {
             SDVariable gammaAccum = GGMLDTypePolicy.castForAccumulation(gamma, outputName + "_gamma_accum");
             SDVariable scaled = normalized.mul(outputName + "_scaled", gammaAccum);
             SDVariable result = GGMLDTypePolicy.castTo(scaled, outputName, storageType);
@@ -568,7 +568,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable meanSquared = squared.mean(true, -1);
         SDVariable rms = sd.math.sqrt(meanSquared.add(eps));
         SDVariable normalized = computeInput.div(rms);
-        if (multiplyNormInFloat()) {
+        if (multiplyNormInFloat() || gamma.dataType() != storageType) {
             SDVariable gammaAccum = GGMLDTypePolicy.castForAccumulation(gamma, outputName + "_gamma_accum");
             SDVariable scaled = normalized.mul(outputName + "_scaled", gammaAccum);
             SDVariable result = GGMLDTypePolicy.castTo(scaled, outputName, storageType);

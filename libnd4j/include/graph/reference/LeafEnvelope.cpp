@@ -20,11 +20,14 @@
 #include <array/NDArray.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/kernelspec/ApproximateLeaves.h>
+#include <graph/kernelspec/DenseRecurrenceContract.h>
 #include <graph/kernelspec/EmissionIdentity.h>
 #include <graph/dispatch/EagerDispatch.h>
 #include <graph/kernelspec/KernelExpr.h>
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/LossReductionContract.h>
+#include <graph/kernelspec/NormContract.h>
+#include <graph/kernelspec/RecurrentScanContract.h>
 #include <graph/kernelspec/ReduceContract.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/reference/LeafDisplacement.h>
@@ -38,6 +41,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -563,12 +567,48 @@ struct RadiusValue {
 // times an exact weight is a special value the comparison holds exactly, not an infinite radius.
 double scaledRadius(double magnitude, double radius) { return radius == 0.0 ? 0.0 : std::fabs(magnitude) * radius; }
 
+// Spacing between adjacent representable numbers of `type` at `value` (0 for non-finite values).
+double latticeSpacing(double value, DataType type) {
+  if (!std::isfinite(value)) return 0.0;
+  switch (type) {
+    case DataType::FLOAT32: {
+      const float f = static_cast<float>(value);
+      return std::fabs(static_cast<double>(std::nextafter(f, std::numeric_limits<float>::infinity())) -
+                       static_cast<double>(f));
+    }
+    case DataType::DOUBLE:
+      return std::fabs(std::nextafter(value, std::numeric_limits<double>::infinity()) - value);
+    case DataType::HALF: {
+      const double a = std::fabs(value);
+      const double minNormal = std::ldexp(1.0, -14);
+      const double unit = std::ldexp(1.0, -10);
+      if (a < minNormal) return std::ldexp(1.0, -24);
+      int exp = 0;
+      std::frexp(a, &exp);
+      return std::ldexp(unit, exp - 1);
+    }
+    case DataType::BFLOAT16: {
+      const double a = std::fabs(value);
+      const double minNormal = std::ldexp(1.0, -126);
+      const double unit = std::ldexp(1.0, -7);
+      if (a < minNormal) return std::ldexp(1.0, -133);
+      int exp = 0;
+      std::frexp(a, &exp);
+      return std::ldexp(unit, exp - 1);
+    }
+    default:
+      return 0.0;
+  }
+}
+
 // `graph`'s root as an RadiusValue over `inputs` (INPUT(i)) and `scalars` (SCALAR_PARAM(i)): every node the root reads
 // carries the first-order-exact bound of how far its value moves when its operands move within their radii. A node
 // with no rule, a perturbed value that reaches a decision, or a divisor whose radius reaches zero is rejected by name.
-// A node's own rounding is the comparison's flat share, never added here.
+// A node's own rounding is the comparison's flat share, never added here. When `leafUlp` is non-null, a declared-
+// approximate transcendental leaf node `i` adds `(*leafUlp)[i] * latticeSpacing(value, storage)` to its own radius.
 std::string intervalOf(const ExprGraph& graph, const std::vector<RadiusValue>& inputs, const std::vector<double>& scalars,
-                       const char* what, RadiusValue& result) {
+                       const char* what, RadiusValue& result, const std::vector<double>* leafUlp = nullptr,
+                       DataType storage = DataType::FLOAT32) {
   const std::vector<ExprNode>& nodes = graph.nodes();
   const int32_t root = graph.rootIndex();
   if (root < 0 || static_cast<size_t>(root) >= nodes.size()) return std::string(what) + " has no root";
@@ -587,6 +627,7 @@ std::string intervalOf(const ExprGraph& graph, const std::vector<RadiusValue>& i
     const RadiusValue b = node.b >= 0 ? at[static_cast<size_t>(node.b)] : RadiusValue{};
     const RadiusValue c = node.c >= 0 ? at[static_cast<size_t>(node.c)] : RadiusValue{};
     const std::string where = std::string(what) + " node " + std::to_string(i) + " (" + exprOpName(node.op) + ")";
+    const double ownUlp = (leafUlp != nullptr && i < leafUlp->size()) ? (*leafUlp)[i] : 0.0;
     RadiusValue& r = at[i];
     switch (node.op) {
       case ExprOp::INPUT:
@@ -603,11 +644,54 @@ std::string intervalOf(const ExprGraph& graph, const std::vector<RadiusValue>& i
         r = RadiusValue{node.f, 0.0};
         break;
       case ExprOp::NEG:
-        r = RadiusValue{-a.value, a.radius};
+        r = RadiusValue{-a.value, std::isfinite(a.value) ? a.radius : 0.0};
         break;
       case ExprOp::ABS:
-        r = RadiusValue{std::fabs(a.value), a.radius};
+        r = RadiusValue{std::fabs(a.value), std::isfinite(a.value) ? a.radius : 0.0};
         break;
+      case ExprOp::FLOOR:
+        if (a.radius != 0.0) return where + ": a perturbed value reaches floor";
+        r = RadiusValue{std::floor(a.value), 0.0};
+        break;
+      case ExprOp::CEIL:
+        if (a.radius != 0.0) return where + ": a perturbed value reaches ceil";
+        r = RadiusValue{std::ceil(a.value), 0.0};
+        break;
+      case ExprOp::EXP: {
+        const double val = std::exp(a.value);
+        if (!std::isfinite(val) || (val == 0.0 && a.radius < 1.0)) {
+          r = RadiusValue{val, 0.0};
+        } else {
+          const double propagated = a.radius > 0.0 ? val * std::expm1(a.radius) : 0.0;
+          const double leaf = ownUlp > 0.0 ? ownUlp * latticeSpacing(val, storage) : 0.0;
+          r = RadiusValue{val, propagated + leaf};
+        }
+        break;
+      }
+      case ExprOp::TANH: {
+        const double val = std::tanh(a.value);
+        if (!std::isfinite(val)) {
+          r = RadiusValue{val, 0.0};
+        } else {
+          // |tanh'(x)| = sech^2(x) <= 1, so |tanh(x + d) - tanh(x)| <= |d|.
+          const double propagated = a.radius;
+          const double leaf = ownUlp > 0.0 ? ownUlp * latticeSpacing(val, storage) : 0.0;
+          r = RadiusValue{val, propagated + leaf};
+        }
+        break;
+      }
+      case ExprOp::LOG: {
+        const double val = std::log(a.value);
+        if (!std::isfinite(val)) {
+          r = RadiusValue{val, 0.0};
+        } else {
+          if (a.radius != 0.0 && !(a.value > a.radius)) return where + ": log operand radius reaches zero";
+          const double propagated = a.radius > 0.0 ? a.radius / (a.value - a.radius) : 0.0;
+          const double leaf = ownUlp > 0.0 ? ownUlp * latticeSpacing(val, storage) : 0.0;
+          r = RadiusValue{val, propagated + leaf};
+        }
+        break;
+      }
       case ExprOp::STORAGE_ROUND:
         r = a;
         break;
@@ -616,28 +700,49 @@ std::string intervalOf(const ExprGraph& graph, const std::vector<RadiusValue>& i
           return where + ": a perturbed value reaches a conversion to an integral type";
         r = a;
         break;
-      case ExprOp::ADD:
-        r = RadiusValue{a.value + b.value, a.radius + b.radius};
+      case ExprOp::ADD: {
+        const double val = a.value + b.value;
+        r = RadiusValue{val, std::isfinite(val) ? (a.radius + b.radius) : 0.0};
         break;
-      case ExprOp::SUB:
-        r = RadiusValue{a.value - b.value, a.radius + b.radius};
+      }
+      case ExprOp::SUB: {
+        const double val = a.value - b.value;
+        r = RadiusValue{val, std::isfinite(val) ? (a.radius + b.radius) : 0.0};
         break;
-      case ExprOp::MUL:
-        r = RadiusValue{a.value * b.value,
-                     scaledRadius(a.value, b.radius) + scaledRadius(b.value, a.radius) + a.radius * b.radius};
+      }
+      case ExprOp::MUL: {
+        const double val = a.value * b.value;
+        r = RadiusValue{val, std::isfinite(val)
+                                 ? (scaledRadius(a.value, b.radius) + scaledRadius(b.value, a.radius) +
+                                    a.radius * b.radius)
+                                 : 0.0};
         break;
+      }
       case ExprOp::DIV: {
+        const double val = a.value / b.value;
+        if (!std::isfinite(val) && b.radius == 0.0) {
+          r = RadiusValue{val, 0.0};
+          break;
+        }
         const double divisor = std::fabs(b.value);
         if (b.radius != 0.0 && !(divisor > b.radius)) return where + ": the divisor's radius reaches zero";
         const double spread = scaledRadius(a.value, b.radius) + divisor * a.radius;
-        r = RadiusValue{a.value / b.value, spread == 0.0 ? 0.0 : spread / (divisor * (divisor - b.radius))};
+        r = RadiusValue{val, (!std::isfinite(val) || spread == 0.0) ? 0.0 : spread / (divisor * (divisor - b.radius))};
         break;
       }
       case ExprOp::MIN:
-        r = RadiusValue{std::min(a.value, b.value), std::max(a.radius, b.radius)};
+        if (std::isnan(a.value) || std::isnan(b.value)) {
+          r = RadiusValue{std::numeric_limits<double>::quiet_NaN(), 0.0};
+        } else {
+          r = RadiusValue{std::min(a.value, b.value), std::max(a.radius, b.radius)};
+        }
         break;
       case ExprOp::MAX:
-        r = RadiusValue{std::max(a.value, b.value), std::max(a.radius, b.radius)};
+        if (std::isnan(a.value) || std::isnan(b.value)) {
+          r = RadiusValue{std::numeric_limits<double>::quiet_NaN(), 0.0};
+        } else {
+          r = RadiusValue{std::max(a.value, b.value), std::max(a.radius, b.radius)};
+        }
         break;
       case ExprOp::CMP_LT:
       case ExprOp::CMP_LE:
@@ -648,18 +753,46 @@ std::string intervalOf(const ExprGraph& graph, const std::vector<RadiusValue>& i
       case ExprOp::AND:
       case ExprOp::OR:
       case ExprOp::NOT: {
-        if (a.radius != 0.0 || b.radius != 0.0) return where + ": a perturbed value reaches a decision";
         bool truth = false;
-        switch (node.op) {
-          case ExprOp::CMP_LT: truth = a.value < b.value; break;
-          case ExprOp::CMP_LE: truth = a.value <= b.value; break;
-          case ExprOp::CMP_GT: truth = a.value > b.value; break;
-          case ExprOp::CMP_GE: truth = a.value >= b.value; break;
-          case ExprOp::CMP_EQ: truth = a.value == b.value; break;
-          case ExprOp::CMP_NE: truth = a.value != b.value; break;
-          case ExprOp::AND: truth = a.value != 0.0 && b.value != 0.0; break;
-          case ExprOp::OR: truth = a.value != 0.0 || b.value != 0.0; break;
-          default: truth = a.value == 0.0; break;
+        if (a.radius == 0.0 && b.radius == 0.0) {
+          switch (node.op) {
+            case ExprOp::CMP_LT: truth = a.value < b.value; break;
+            case ExprOp::CMP_LE: truth = a.value <= b.value; break;
+            case ExprOp::CMP_GT: truth = a.value > b.value; break;
+            case ExprOp::CMP_GE: truth = a.value >= b.value; break;
+            case ExprOp::CMP_EQ: truth = a.value == b.value; break;
+            case ExprOp::CMP_NE: truth = a.value != b.value; break;
+            case ExprOp::AND: truth = a.value != 0.0 && b.value != 0.0; break;
+            case ExprOp::OR: truth = a.value != 0.0 || b.value != 0.0; break;
+            default: truth = a.value == 0.0; break;
+          }
+        } else {
+          // Interval-determined comparison: safe when every point in [a-ra, a+ra] x [b-rb, b+rb] yields one truth value.
+          bool decided = false;
+          if (std::isfinite(a.value) && std::isfinite(b.value) && std::isfinite(a.radius) && std::isfinite(b.radius)) {
+            const double aLo = a.value - a.radius;
+            const double aHi = a.value + a.radius;
+            const double bLo = b.value - b.radius;
+            const double bHi = b.value + b.radius;
+            if (node.op == ExprOp::CMP_GT) {
+              if (aLo > bHi) { truth = true; decided = true; }
+              else if (aHi <= bLo) { truth = false; decided = true; }
+            } else if (node.op == ExprOp::CMP_GE) {
+              if (aLo >= bHi) { truth = true; decided = true; }
+              else if (aHi < bLo) { truth = false; decided = true; }
+            } else if (node.op == ExprOp::CMP_LT) {
+              if (aHi < bLo) { truth = true; decided = true; }
+              else if (aLo >= bHi) { truth = false; decided = true; }
+            } else if (node.op == ExprOp::CMP_LE) {
+              if (aHi <= bLo) { truth = true; decided = true; }
+              else if (aLo > bHi) { truth = false; decided = true; }
+            } else if (node.op == ExprOp::CMP_EQ) {
+              if (aHi < bLo || bHi < aLo) { truth = false; decided = true; }
+            } else if (node.op == ExprOp::CMP_NE) {
+              if (aHi < bLo || bHi < aLo) { truth = true; decided = true; }
+            }
+          }
+          if (!decided) return where + ": a perturbed value reaches a decision";
         }
         r = RadiusValue{truth ? 1.0 : 0.0, 0.0};
         break;
@@ -818,6 +951,665 @@ std::string lossRowEnvelope(const EagerInvocation& call, const KernelSpec& row, 
   return "";
 }
 
+// Build per-node declared-approximate leaf ULP table for `graph` on `lane` at `storage`.
+std::vector<double> leafUlpTableFor(const ExprGraph& graph, const RegisteredLaneTables* lane, DataType storage,
+                                    size_t& leafCount) {
+  std::vector<double> table(graph.nodes().size(), 0.0);
+  const std::vector<ApproximateLeaf> leaves = declaredApproximateLeaves(graph, lane, storage);
+  for (const ApproximateLeaf& leaf : leaves) {
+    if (leaf.node >= 0 && static_cast<size_t>(leaf.node) < table.size() && leaf.ulpBound > 0.0) {
+      table[static_cast<size_t>(leaf.node)] = std::max(table[static_cast<size_t>(leaf.node)], leaf.ulpBound);
+      ++leafCount;
+    }
+  }
+  return table;
+}
+
+void readArrayCOrder(NDArray* array, std::vector<double>& out) {
+  if (array->ordering() == 'c' && array->isActualOnHostSide() && array->rankOf() <= 1) {
+    readOutput(array, out);
+    return;
+  }
+  NDArray* copy = array->dup('c');
+  readOutput(copy, out);
+  delete copy;
+}
+
+// Per-element leaf envelope for a non-windowed last-axis NormProgram row with declared-approximate leaves
+// (e.g. distillation_kl_loss_grad), propagating exact first-order radii through passes and epilogue / direct
+// parameter gradient so cancelling terms (ps - pt, (lpt - lps) - rowKl) are bounded at their true term scale.
+std::string normRowEnvelope(const EagerInvocation& call, const KernelSpec& row, const char* laneEngine,
+                            int outputIndex, NDArray* output, double* envelope, LongType length) {
+  const std::string alias = aliasDecline(call);
+  if (!alias.empty()) return decline(&row, laneEngine, outputIndex, alias);
+  const SlotDescriptor described = describeEager(DeviceProfile{}, call);
+  const NormContract contract = describeNormContract(described);
+  if (!contract.supported())
+    return decline(&row, laneEngine, outputIndex, "the norm contract does not cover the call (" + contract.reason + ")");
+  const NormProgram program = normProgramOf(row, static_cast<int>(contract.params.size()));
+  if (!program.error.empty())
+    return decline(&row, laneEngine, outputIndex, "the norm program: " + program.error);
+  if (program.windowed || program.hasRowFolds() || !program.prologue.empty())
+    return decline(&row, laneEngine, outputIndex, "normRowEnvelope handles non-windowed per-element row programs");
+  if (contract.axes.size() != 1 || contract.axes[0] != static_cast<int>(contract.inputShape.size()) - 1)
+    return decline(&row, laneEngine, outputIndex, "normRowEnvelope handles last-axis row programs");
+
+  const ExprGraph* targetGraph = nullptr;
+  if (outputIndex == 0) {
+    if (program.epilogue.empty())
+      return decline(&row, laneEngine, outputIndex, "the norm program has no epilogue");
+    targetGraph = &program.epilogue;
+  } else {
+    const size_t paramIdx = static_cast<size_t>(outputIndex - 1);
+    if (paramIdx >= program.paramOutputs.size() || !program.paramOutputs[paramIdx].direct ||
+        program.paramOutputs[paramIdx].term.empty())
+      return decline(&row, laneEngine, outputIndex, "the norm program has no direct parameter output at this index");
+    targetGraph = &program.paramOutputs[paramIdx].term;
+  }
+
+  const DataType storage = output->dataType();
+  if (!DataTypeUtils::isR(storage))
+    return decline(&row, laneEngine, outputIndex, "the output is not floating point");
+
+  RegisteredLaneTables tables;
+  const RegisteredLaneTables* lane = nullptr;
+  if (laneEngine != nullptr) {
+    if (!findLaneTables(laneEngine, tables))
+      return decline(&row, laneEngine, outputIndex,
+                     std::string("lane ") + laneEngine + " registers no KernelLane tables");
+    lane = &tables;
+  }
+
+  size_t totalLeaves = 0;
+  std::vector<std::vector<double>> mapLeafUlps(program.passes.size());
+  std::vector<std::vector<double>> finLeafUlps(program.passes.size());
+  for (size_t q = 0; q < program.passes.size(); ++q) {
+    mapLeafUlps[q] = leafUlpTableFor(program.passes[q].map, lane, storage, totalLeaves);
+    finLeafUlps[q] = leafUlpTableFor(program.passes[q].finalize, lane, storage, totalLeaves);
+  }
+  const std::vector<double> outLeafUlps = leafUlpTableFor(*targetGraph, lane, storage, totalLeaves);
+  if (totalLeaves == 0) return decline(&row, laneEngine, outputIndex, "no declared-approximate leaf");
+
+  const LongType cols = contract.count;
+  if (cols <= 0 || length <= 0 || length % cols != 0)
+    return decline(&row, laneEngine, outputIndex, "normRowEnvelope output length does not divide by row length");
+  const size_t rows = static_cast<size_t>(length / cols);
+  const size_t colCount = static_cast<size_t>(cols);
+  const size_t total = static_cast<size_t>(length);
+
+  if (contract.dataSrc < 0 || static_cast<size_t>(contract.dataSrc) >= call.inputs.size() ||
+      call.inputs[static_cast<size_t>(contract.dataSrc)] == nullptr)
+    return decline(&row, laneEngine, outputIndex, "the call binds no data operand");
+  std::vector<double> dataVals;
+  readArrayCOrder(call.inputs[static_cast<size_t>(contract.dataSrc)], dataVals);
+  if (dataVals.size() != total)
+    return decline(&row, laneEngine, outputIndex, "data operand length differs from output length");
+
+  std::vector<std::vector<double>> paramVals(contract.params.size());
+  for (size_t p = 0; p < contract.params.size(); ++p) {
+    const int src = contract.params[p].src;
+    if (src < 0 || static_cast<size_t>(src) >= call.inputs.size() || call.inputs[static_cast<size_t>(src)] == nullptr)
+      return decline(&row, laneEngine, outputIndex, "a norm parameter operand is unbound");
+    readArrayCOrder(call.inputs[static_cast<size_t>(src)], paramVals[p]);
+  }
+  const auto paramAt = [&](size_t p, size_t r, size_t c, double& outVal) -> bool {
+    const std::vector<double>& v = paramVals[p];
+    if (v.size() == total) {
+      outVal = v[r * colCount + c];
+      return true;
+    }
+    if (v.size() == rows) {
+      outVal = v[r];
+      return true;
+    }
+    if (v.size() == colCount) {
+      outVal = v[c];
+      return true;
+    }
+    if (v.size() == 1) {
+      outVal = v[0];
+      return true;
+    }
+    return false;
+  };
+
+  const size_t numPasses = program.passes.size();
+  const int streams = std::max(1, program.streams);
+  std::vector<double> radius(total, 0.0);
+  for (size_t r = 0; r < rows; ++r) {
+    std::vector<RadiusValue> passValues(numPasses);
+    for (size_t q = 0; q < numPasses; ++q) {
+      const ReducePass& pass = program.passes[q];
+      if (pass.monoid != ReduceMonoid::SUM && pass.monoid != ReduceMonoid::MAX)
+        return decline(&row, laneEngine, outputIndex, "normRowEnvelope supports SUM and MAX passes only");
+      RadiusValue acc{pass.start, 0.0};
+      std::vector<RadiusValue> mapInputs(static_cast<size_t>(streams) + q);
+      for (size_t prev = 0; prev < q; ++prev) mapInputs[static_cast<size_t>(streams) + prev] = passValues[prev];
+      for (size_t c = 0; c < colCount; ++c) {
+        mapInputs[0] = RadiusValue{dataVals[r * colCount + c], 0.0};
+        for (int s = 1; s < streams; ++s) {
+          double pv = 0.0;
+          if (static_cast<size_t>(s - 1) >= paramVals.size() || !paramAt(static_cast<size_t>(s - 1), r, c, pv))
+            return decline(&row, laneEngine, outputIndex, "normRowEnvelope could not index stream parameter");
+          mapInputs[static_cast<size_t>(s)] = RadiusValue{pv, 0.0};
+        }
+        RadiusValue term;
+        const std::string why =
+            intervalOf(pass.map, mapInputs, contract.scalars, "a norm pass map", term, &mapLeafUlps[q], storage);
+        if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+        if (pass.monoid == ReduceMonoid::SUM) {
+          acc.value += term.value;
+          if (std::isfinite(term.value) && std::isfinite(acc.value))
+            acc.radius += term.radius;
+          else if (!std::isfinite(acc.value))
+            acc.radius = 0.0;
+        } else {
+          if (std::isnan(term.value) || std::isnan(acc.value)) {
+            acc = RadiusValue{std::numeric_limits<double>::quiet_NaN(), 0.0};
+          } else if (term.value > acc.value) {
+            acc = term;
+          } else if (term.value == acc.value) {
+            acc.radius = std::max(acc.radius, term.radius);
+          }
+        }
+      }
+      if (pass.finalize.empty()) {
+        passValues[q] = acc;
+      } else {
+        std::vector<RadiusValue> finInputs(1 + q);
+        finInputs[0] = acc;
+        for (size_t prev = 0; prev < q; ++prev) finInputs[1 + prev] = passValues[prev];
+        RadiusValue finalized;
+        const std::string why = intervalOf(pass.finalize, finInputs, contract.scalars, "a norm pass finalize",
+                                           finalized, &finLeafUlps[q], storage);
+        if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+        passValues[q] = finalized;
+      }
+    }
+
+    const size_t epilogueInputCount =
+        1 + numPasses + contract.params.size() + (program.positionInput ? static_cast<size_t>(1) : 0);
+    std::vector<RadiusValue> outInputs(epilogueInputCount);
+    for (size_t q = 0; q < numPasses; ++q) outInputs[1 + q] = passValues[q];
+    for (size_t c = 0; c < colCount; ++c) {
+      outInputs[0] = RadiusValue{dataVals[r * colCount + c], 0.0};
+      for (size_t p = 0; p < contract.params.size(); ++p) {
+        double pv = 0.0;
+        if (!paramAt(p, r, c, pv))
+          return decline(&row, laneEngine, outputIndex, "normRowEnvelope could not index epilogue parameter");
+        outInputs[1 + numPasses + p] = RadiusValue{pv, 0.0};
+      }
+      if (program.positionInput) outInputs[1 + numPasses + contract.params.size()] = RadiusValue{static_cast<double>(c), 0.0};
+      RadiusValue rv;
+      const std::string why =
+          intervalOf(*targetGraph, outInputs, contract.scalars, "the norm output epilogue", rv, &outLeafUlps, storage);
+      if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+      radius[r * colCount + c] = std::isfinite(rv.value) && std::isfinite(rv.radius) ? rv.radius : 0.0;
+    }
+  }
+
+  const std::string verdict = evaluateEagerCallOnReferenceLane(call);
+  if (!verdict.empty()) return decline(&row, laneEngine, outputIndex, verdict);
+  std::copy(radius.begin(), radius.end(), envelope);
+  return "";
+}
+
+// Per-element leaf envelope for RECURRENT_SCAN (mamba2_ssm) when the lane's transcendental evaluator
+// (e.g. OpenVINO OPENVINO_JIT exp) introduces a declared per-step ULP deviation that propagates through
+// the sequential state recurrence and cancels in the output dot product.
+std::string recurrentScanRowEnvelope(const EagerInvocation& call, const KernelSpec& row, const char* laneEngine,
+                                     int outputIndex, NDArray* output, double* envelope, LongType length) {
+  const std::string alias = aliasDecline(call);
+  if (!alias.empty()) return decline(&row, laneEngine, outputIndex, alias);
+  const DataType storage = output->dataType();
+  if (!DataTypeUtils::isR(storage)) return decline(&row, laneEngine, outputIndex, "the output is not floating point");
+  if (row.recurrentScanExpansion != RecurrentScanExpansion::MAMBA2_SSM)
+    return decline(&row, laneEngine, outputIndex, "recurrentScanRowEnvelope handles mamba2_ssm");
+  if (outputIndex < 0 || outputIndex > 1)
+    return decline(&row, laneEngine, outputIndex, "mamba2_ssm has outputs 0 (y) and 1 (stateOut)");
+
+  RegisteredLaneTables tables;
+  const RegisteredLaneTables* lane = nullptr;
+  if (laneEngine != nullptr) {
+    if (!findLaneTables(laneEngine, tables))
+      return decline(&row, laneEngine, outputIndex, std::string("lane ") + laneEngine + " registers no KernelLane tables");
+    lane = &tables;
+  }
+  const SlotDescriptor described = describeEager(DeviceProfile{}, call);
+  const RecurrentScanContract contract = describeRecurrentScanContract(described);
+  if (!contract.reason.empty())
+    return decline(&row, laneEngine, outputIndex, "the recurrent scan contract: " + contract.reason);
+  const DataType accType = recurrentScanComputeType(recurrentScanProgramOf(row), storage);
+  const RecurrentScanProgram program = recurrentScanProgramOf(row, accType);
+  if (!program.ok()) return decline(&row, laneEngine, outputIndex, "the recurrent scan program: " + program.error);
+
+  size_t leafCount = 0;
+  const std::vector<double> decayUlps = leafUlpTableFor(program.decay, lane, storage, leafCount);
+  if (leafCount == 0) return decline(&row, laneEngine, outputIndex, "no declared-approximate leaf");
+
+  const LongType B = contract.batch, H = contract.heads, L = contract.seqLen, N = contract.r, P = contract.c;
+  const LongType D = H * P;
+  auto readOpt = [&](int src, std::vector<double>& dst) -> bool {
+    if (src < 0 || static_cast<size_t>(src) >= call.inputs.size() || call.inputs[static_cast<size_t>(src)] == nullptr)
+      return false;
+    readArrayCOrder(call.inputs[static_cast<size_t>(src)], dst);
+    return true;
+  };
+  std::vector<double> xVals, aVals, bVals, cVals, dtVals, skipVals, stateInVals;
+  if (!readOpt(contract.colSrc, xVals) || !readOpt(contract.decaySrc, aVals) ||
+      !readOpt(contract.rowSrc, bVals) || !readOpt(contract.outWeightSrc, cVals) ||
+      !readOpt(contract.decayScaleSrc, dtVals))
+    return decline(&row, laneEngine, outputIndex, "missing mamba2_ssm operand");
+  const bool hasSkip = contract.hasSkip && readOpt(contract.skipSrc, skipVals);
+  const bool hasStateIn = contract.hasStateIn && readOpt(contract.stateInSrc, stateInVals);
+
+  const std::vector<double> noScalars;
+  auto addPerturbed = [&](const RadiusValue& lhs, const RadiusValue& rhs) -> RadiusValue {
+    const double val = lhs.value + rhs.value;
+    if (!std::isfinite(val)) return RadiusValue{val, 0.0};
+    const double rad = lhs.radius + rhs.radius;
+    return RadiusValue{val, rad > 0.0 ? rad + 0.5 * latticeSpacing(val, accType) : 0.0};
+  };
+  auto mulPerturbed = [&](const RadiusValue& lhs, const RadiusValue& rhs) -> RadiusValue {
+    const double val = lhs.value * rhs.value;
+    if (!std::isfinite(val)) return RadiusValue{val, 0.0};
+    const double rad = scaledRadius(lhs.value, rhs.radius) + scaledRadius(rhs.value, lhs.radius) +
+                       lhs.radius * rhs.radius;
+    return RadiusValue{val, rad > 0.0 ? rad + 0.5 * latticeSpacing(val, accType) : 0.0};
+  };
+
+  std::vector<double> yRad(static_cast<size_t>(B * L * D), 0.0);
+  std::vector<double> stateRad(static_cast<size_t>(B * H * N * P), 0.0);
+  std::vector<RadiusValue> state(static_cast<size_t>(N * P));
+  for (LongType b = 0; b < B; ++b) {
+    for (LongType h = 0; h < H; ++h) {
+      for (LongType n = 0; n < N; ++n) {
+        for (LongType p = 0; p < P; ++p) {
+          const double init = hasStateIn ? stateInVals[static_cast<size_t>((((b * H + h) * N + n) * P + p))] : 0.0;
+          state[static_cast<size_t>(n * P + p)] = RadiusValue{init, 0.0};
+        }
+      }
+      for (LongType t = 0; t < L; ++t) {
+        const double aVal = aVals[static_cast<size_t>(h)];
+        const double dtVal = dtVals[static_cast<size_t>((b * L + t) * H + h)];
+        RadiusValue decay;
+        const std::string why = intervalOf(program.decay, {RadiusValue{aVal, 0.0}, RadiusValue{dtVal, 0.0}}, noScalars,
+                                           "mamba2_ssm decay", decay, &decayUlps, storage);
+        if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+        for (LongType n = 0; n < N; ++n) {
+          const double bVal = bVals[static_cast<size_t>((b * L + t) * N + n)];
+          const RadiusValue rowV{bVal * dtVal, 0.0};
+          for (LongType p = 0; p < P; ++p) {
+            const double xVal = xVals[static_cast<size_t>((b * L + t) * D + h * P + p)];
+            RadiusValue& st = state[static_cast<size_t>(n * P + p)];
+            st = addPerturbed(mulPerturbed(decay, st), RadiusValue{rowV.value * xVal, 0.0});
+          }
+        }
+        for (LongType p = 0; p < P; ++p) {
+          RadiusValue acc{0.0, 0.0};
+          for (LongType n = 0; n < N; ++n) {
+            const double cVal = cVals[static_cast<size_t>((b * L + t) * N + n)];
+            acc = addPerturbed(acc, mulPerturbed(RadiusValue{cVal, 0.0}, state[static_cast<size_t>(n * P + p)]));
+          }
+          if (hasSkip) {
+            const double xVal = xVals[static_cast<size_t>((b * L + t) * D + h * P + p)];
+            acc = addPerturbed(acc, RadiusValue{skipVals[static_cast<size_t>(h)] * xVal, 0.0});
+          }
+          yRad[static_cast<size_t>((b * L + t) * D + h * P + p)] =
+              std::isfinite(acc.value) && std::isfinite(acc.radius) ? acc.radius : 0.0;
+        }
+      }
+      for (LongType n = 0; n < N; ++n) {
+        for (LongType p = 0; p < P; ++p) {
+          const RadiusValue& st = state[static_cast<size_t>(n * P + p)];
+          stateRad[static_cast<size_t>((((b * H + h) * N + n) * P + p))] =
+              std::isfinite(st.value) && std::isfinite(st.radius) ? st.radius : 0.0;
+        }
+      }
+    }
+  }
+  const std::vector<double>& chosen = outputIndex == 0 ? yRad : stateRad;
+  if (static_cast<LongType>(chosen.size()) != length)
+    return decline(&row, laneEngine, outputIndex, "mamba2_ssm envelope length mismatch");
+  const std::string verdict = evaluateEagerCallOnReferenceLane(call);
+  if (!verdict.empty()) return decline(&row, laneEngine, outputIndex, verdict);
+  std::copy(chosen.begin(), chosen.end(), envelope);
+  return "";
+}
+
+// Per-element leaf envelope for DENSE_RECURRENCE (static_rnn, dynamic_rnn, gru, lstmLayer) when a lane's
+// transcendental evaluator (e.g. OpenVINO OPENVINO_JIT exp/tanh) introduces declared per-step activation
+// deviations that propagate through the recurrent weight matrix and cancel across timesteps.
+std::string denseRecurrenceRowEnvelope(const EagerInvocation& call, const KernelSpec& row, const char* laneEngine,
+                                       int outputIndex, NDArray* output, double* envelope, LongType length) {
+  const std::string alias = aliasDecline(call);
+  if (!alias.empty()) return decline(&row, laneEngine, outputIndex, alias);
+  const DataType storage = output->dataType();
+  if (!DataTypeUtils::isR(storage)) return decline(&row, laneEngine, outputIndex, "the output is not floating point");
+
+  RegisteredLaneTables tables;
+  const RegisteredLaneTables* lane = nullptr;
+  if (laneEngine != nullptr) {
+    if (!findLaneTables(laneEngine, tables))
+      return decline(&row, laneEngine, outputIndex, std::string("lane ") + laneEngine + " registers no KernelLane tables");
+    lane = &tables;
+  }
+  const SlotDescriptor described = describeEager(DeviceProfile{}, call);
+  const DenseRecurrenceContract contract = describeDenseRecurrenceContract(described);
+  if (!contract.supported())
+    return decline(&row, laneEngine, outputIndex, "the dense recurrence contract: " + contract.reason);
+  const DenseRecurrenceProgram& program = contract.program;
+  if (program.kind != DenseRecurrenceOpKind::ELMAN_RNN && program.kind != DenseRecurrenceOpKind::GRU &&
+      program.kind != DenseRecurrenceOpKind::LSTM_LAYER)
+    return decline(&row, laneEngine, outputIndex, "denseRecurrenceRowEnvelope handles ELMAN_RNN, GRU and LSTM_LAYER");
+  if (program.inputProjectionTransposeB)
+    return decline(&row, laneEngine, outputIndex, "denseRecurrenceRowEnvelope expects untransposed Wx");
+
+  size_t leafCount = 0;
+  const std::vector<double> gateUlps =
+      program.gateActivation.empty() ? std::vector<double>{}
+                                     : leafUlpTableFor(program.gateActivation, lane, storage, leafCount);
+  const std::vector<double> cellUlps =
+      program.cellActivation.empty() ? std::vector<double>{}
+                                     : leafUlpTableFor(program.cellActivation, lane, storage, leafCount);
+  const std::vector<double> outUlps =
+      !program.hasOutActivation || program.outActivation.empty()
+          ? std::vector<double>{}
+          : leafUlpTableFor(program.outActivation, lane, storage, leafCount);
+  if (leafCount == 0) return decline(&row, laneEngine, outputIndex, "no declared-approximate leaf");
+
+  auto getInput = [&](int src) -> NDArray* {
+    if (src < 0 || static_cast<size_t>(src) >= call.inputs.size()) return nullptr;
+    return call.inputs[static_cast<size_t>(src)];
+  };
+  NDArray* xArr = getInput(contract.xSrc);
+  NDArray* wxArr = getInput(contract.wxSrc);
+  NDArray* whArr = getInput(contract.whSrc);
+  if (xArr == nullptr || wxArr == nullptr || whArr == nullptr || xArr->rankOf() != 3)
+    return decline(&row, laneEngine, outputIndex, "missing dense recurrence operands");
+
+  const bool bidirectional = contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_SUM ||
+                             contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_CONCAT ||
+                             contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_EXTRA_DIM;
+  const bool backward = contract.direction == DenseRecurrenceDirection::BACKWARD;
+  const int passCount = bidirectional ? 2 : 1;
+
+  LongType T = 0, B = 0, In = 0;
+  if (contract.dataFormat == DenseRecurrenceDataFormat::NTS) {
+    B = xArr->sizeAt(0);
+    T = xArr->sizeAt(1);
+    In = xArr->sizeAt(2);
+  } else if (contract.dataFormat == DenseRecurrenceDataFormat::NST) {
+    B = xArr->sizeAt(0);
+    In = xArr->sizeAt(1);
+    T = xArr->sizeAt(2);
+  } else {
+    T = xArr->sizeAt(0);
+    B = xArr->sizeAt(1);
+    In = xArr->sizeAt(2);
+  }
+  const LongType H = whArr->sizeAt(bidirectional ? 1 : 0);
+  const int G = program.numGates;
+  const DataType accType = program.accumulatorType != DataType::UNKNOWN ? program.accumulatorType : storage;
+
+  std::vector<double> xVals, wxVals, whVals, bVals, bRcVals, wpVals, hInitVals, cInitVals, seqLenVals;
+  readArrayCOrder(xArr, xVals);
+  readArrayCOrder(wxArr, wxVals);
+  readArrayCOrder(whArr, whVals);
+  const bool hasBias = getInput(contract.bSrc) != nullptr;
+  if (hasBias) readArrayCOrder(getInput(contract.bSrc), bVals);
+  const bool hasBRc = getInput(contract.bRcSrc) != nullptr;
+  if (hasBRc) readArrayCOrder(getInput(contract.bRcSrc), bRcVals);
+  const bool hasWp = program.hasPeephole && getInput(contract.wpSrc) != nullptr;
+  if (hasWp) readArrayCOrder(getInput(contract.wpSrc), wpVals);
+  const bool hasHInit = getInput(contract.hISrc) != nullptr;
+  if (hasHInit) readArrayCOrder(getInput(contract.hISrc), hInitVals);
+  const bool hasCInit = getInput(contract.cISrc) != nullptr;
+  if (hasCInit) readArrayCOrder(getInput(contract.cISrc), cInitVals);
+  const bool hasSeqLen = getInput(contract.seqLenMaskSrc) != nullptr;
+  if (hasSeqLen) readArrayCOrder(getInput(contract.seqLenMaskSrc), seqLenVals);
+
+  const bool lstm = program.kind == DenseRecurrenceOpKind::LSTM_LAYER;
+  const bool gru = program.kind == DenseRecurrenceOpKind::GRU;
+  const std::vector<double> noScalars;
+
+  auto xAt = [&](LongType t, LongType b, LongType k) -> double {
+    if (contract.dataFormat == DenseRecurrenceDataFormat::NTS) return xVals[static_cast<size_t>((b * T + t) * In + k)];
+    if (contract.dataFormat == DenseRecurrenceDataFormat::NST) return xVals[static_cast<size_t>((b * In + k) * T + t)];
+    return xVals[static_cast<size_t>((t * B + b) * In + k)];
+  };
+  auto wxAt = [&](int pass, LongType k, int gate, LongType u) -> double {
+    const LongType col = gate * H + u;
+    const LongType stride = In * G * H;
+    return wxVals[static_cast<size_t>(pass * stride + k * (G * H) + col)];
+  };
+  auto whAt = [&](int pass, LongType k, int gate, LongType u) -> double {
+    const LongType col = gate * H + u;
+    const LongType stride = H * G * H;
+    return whVals[static_cast<size_t>(pass * stride + k * (G * H) + col)];
+  };
+  auto biasAt = [&](int pass, int rowIdx, LongType u) -> double {
+    if (!hasBias) return 0.0;
+    const LongType width = contract.splitBias ? 2 * H : G * H;
+    return bVals[static_cast<size_t>(pass * width + rowIdx * H + u)];
+  };
+  auto bRcAt = [&](int pass, LongType u) -> double {
+    return hasBRc ? bRcVals[static_cast<size_t>(pass * H + u)] : 0.0;
+  };
+  auto wpAt = [&](int pass, int wpGate, LongType u) -> double {
+    return hasWp ? wpVals[static_cast<size_t>(pass * (3 * H) + wpGate * H + u)] : 0.0;
+  };
+  auto addR = [&](const RadiusValue& lhs, const RadiusValue& rhs) -> RadiusValue {
+    const double val = lhs.value + rhs.value;
+    if (!std::isfinite(val)) return RadiusValue{val, 0.0};
+    const double rad = lhs.radius + rhs.radius;
+    return RadiusValue{val, rad > 0.0 ? rad + 0.5 * latticeSpacing(val, accType) : 0.0};
+  };
+  auto mulR = [&](const RadiusValue& lhs, const RadiusValue& rhs) -> RadiusValue {
+    const double val = lhs.value * rhs.value;
+    if (!std::isfinite(val)) return RadiusValue{val, 0.0};
+    const double rad = scaledRadius(lhs.value, rhs.radius) + scaledRadius(rhs.value, lhs.radius) +
+                       lhs.radius * rhs.radius;
+    return RadiusValue{val, rad > 0.0 ? rad + 0.5 * latticeSpacing(val, accType) : 0.0};
+  };
+
+  // Output buffers: full sequence h, lastH, lastC.
+  const LongType hOutWidth =
+      (bidirectional && contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_CONCAT) ? 2 * H : H;
+  const LongType hSeqLen =
+      (bidirectional && contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_EXTRA_DIM) ? T * 2 * B * H
+                                                                                                : T * B * hOutWidth;
+  std::vector<RadiusValue> hSeq(static_cast<size_t>(hSeqLen), RadiusValue{0.0, 0.0});
+  std::vector<RadiusValue> hLast(static_cast<size_t>(passCount * B * H), RadiusValue{0.0, 0.0});
+  std::vector<RadiusValue> cLast(static_cast<size_t>(passCount * B * H), RadiusValue{0.0, 0.0});
+
+  auto hSeqIndex = [&](LongType t, int pass, LongType b, LongType u) -> size_t {
+    if (bidirectional && contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_EXTRA_DIM)
+      return static_cast<size_t>(((t * 2 + pass) * B + b) * H + u);
+    const LongType col =
+        (bidirectional && contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_CONCAT && pass == 1) ? H + u : u;
+    if (contract.dataFormat == DenseRecurrenceDataFormat::NTS)
+      return static_cast<size_t>((b * T + t) * hOutWidth + col);
+    if (contract.dataFormat == DenseRecurrenceDataFormat::NST)
+      return static_cast<size_t>((b * hOutWidth + col) * T + t);
+    return static_cast<size_t>((t * B + b) * hOutWidth + col);
+  };
+
+  for (int pass = 0; pass < passCount; ++pass) {
+    const bool passBackward = backward || (bidirectional && pass == 1);
+    std::vector<RadiusValue> hCur(static_cast<size_t>(B * H), RadiusValue{0.0, 0.0});
+    std::vector<RadiusValue> cCur(static_cast<size_t>(B * H), RadiusValue{0.0, 0.0});
+    for (LongType b = 0; b < B; ++b) {
+      for (LongType u = 0; u < H; ++u) {
+        const size_t idx = static_cast<size_t>(b * H + u);
+        if (hasHInit) hCur[idx] = RadiusValue{hInitVals[static_cast<size_t>((pass * B + b) * H + u)], 0.0};
+        if (lstm && hasCInit) cCur[idx] = RadiusValue{cInitVals[static_cast<size_t>((pass * B + b) * H + u)], 0.0};
+      }
+    }
+
+    for (LongType t = 0; t < T; ++t) {
+      std::vector<RadiusValue> hNext = hCur;
+      std::vector<RadiusValue> cNext = cCur;
+      for (LongType b = 0; b < B; ++b) {
+        const LongType limit = hasSeqLen ? static_cast<LongType>(seqLenVals[static_cast<size_t>(b)]) : T;
+        const bool live = !hasSeqLen || t < limit;
+        LongType time = t;
+        if (passBackward) {
+          time = (bidirectional && hasSeqLen) ? (live ? (limit - 1 - t) : t) : (T - 1 - t);
+        }
+        if (!live) {
+          if (bidirectional && contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_SUM && pass == 1) {
+            // pass 1 adds 0, leaving pass 0 untouched
+          } else {
+            for (LongType u = 0; u < H; ++u) hSeq[hSeqIndex(time, pass, b, u)] = RadiusValue{0.0, 0.0};
+          }
+          continue;
+        }
+
+        // x-side sums per gate
+        std::vector<RadiusValue> xSum(static_cast<size_t>(G * H), RadiusValue{0.0, 0.0});
+        for (int gIdx = 0; gIdx < G; ++gIdx) {
+          for (LongType u = 0; u < H; ++u) {
+            double s = 0.0;
+            for (LongType k = 0; k < In; ++k) s += xAt(time, b, k) * wxAt(pass, k, gIdx, u);
+            if (!lstm && hasBias) s += biasAt(pass, gIdx, u);
+            xSum[static_cast<size_t>(gIdx * H + u)] = RadiusValue{s, 0.0};
+          }
+        }
+
+        auto computeHSum = [&](const std::vector<RadiusValue>& vec, int gIdx, LongType u) -> RadiusValue {
+          RadiusValue acc{0.0, 0.0};
+          for (LongType k = 0; k < H; ++k) {
+            acc = addR(acc, mulR(vec[static_cast<size_t>(k)], RadiusValue{whAt(pass, k, gIdx, u), 0.0}));
+          }
+          return acc;
+        };
+
+        std::vector<RadiusValue> hRow(static_cast<size_t>(H));
+        for (LongType k = 0; k < H; ++k) hRow[static_cast<size_t>(k)] = hCur[static_cast<size_t>(b * H + k)];
+
+        if (lstm) {
+          for (LongType u = 0; u < H; ++u) {
+            const size_t idx = static_cast<size_t>(b * H + u);
+            RadiusValue pre[4];
+            for (int gIdx = 0; gIdx < 4; ++gIdx) {
+              pre[gIdx] = addR(xSum[static_cast<size_t>(gIdx * H + u)], computeHSum(hRow, gIdx, u));
+              if (hasBias) pre[gIdx] = addR(pre[gIdx], RadiusValue{biasAt(pass, gIdx, u), 0.0});
+            }
+            if (hasWp) {
+              pre[0] = addR(pre[0], mulR(cCur[idx], RadiusValue{wpAt(pass, 0, u), 0.0}));
+              pre[1] = addR(pre[1], mulR(cCur[idx], RadiusValue{wpAt(pass, 1, u), 0.0}));
+            }
+            RadiusValue ig, fg, cg, cSt, og, actC, outV;
+            std::string why = intervalOf(program.gateActivation, {pre[0]}, program.gateScalars, "lstm i", ig, &gateUlps, storage);
+            if (why.empty()) why = intervalOf(program.gateActivation, {pre[1]}, program.gateScalars, "lstm f", fg, &gateUlps, storage);
+            if (why.empty()) why = intervalOf(program.cellActivation, {pre[2]}, program.cellScalars, "lstm g", cg, &cellUlps, storage);
+            if (why.empty()) why = intervalOf(program.stateCombine, {ig, fg, cg, cCur[idx]}, program.stateScalars, "lstm c", cSt, nullptr, storage);
+            if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+            if (hasWp) pre[3] = addR(pre[3], mulR(cSt, RadiusValue{wpAt(pass, 2, u), 0.0}));
+            why = intervalOf(program.gateActivation, {pre[3]}, program.gateScalars, "lstm o", og, &gateUlps, storage);
+            if (why.empty()) {
+              if (program.hasOutActivation)
+                why = intervalOf(program.outActivation, {cSt}, program.outScalars, "lstm outAct", actC, &outUlps, storage);
+              else
+                actC = cSt;
+            }
+            if (why.empty()) {
+              if (program.hasOutputCombine)
+                why = intervalOf(program.outputCombine, {og, actC}, noScalars, "lstm h", outV, nullptr, storage);
+              else
+                outV = actC;
+            }
+            if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+            cNext[idx] = cSt;
+            hNext[idx] = outV;
+            const size_t seqIdx = hSeqIndex(time, pass, b, u);
+            hSeq[seqIdx] = (bidirectional && contract.direction == DenseRecurrenceDirection::BIDIRECTIONAL_SUM && pass == 1)
+                               ? addR(hSeq[seqIdx], outV)
+                               : outV;
+          }
+        } else if (gru) {
+          std::vector<RadiusValue> rGate(static_cast<size_t>(H)), uGate(static_cast<size_t>(H));
+          for (LongType u = 0; u < H; ++u) {
+            const RadiusValue preR = addR(xSum[static_cast<size_t>(0 * H + u)], computeHSum(hRow, 0, u));
+            const RadiusValue preU = addR(xSum[static_cast<size_t>(1 * H + u)], computeHSum(hRow, 1, u));
+            std::string why = intervalOf(program.gateActivation, {preR}, program.gateScalars, "gru r", rGate[static_cast<size_t>(u)], &gateUlps, storage);
+            if (why.empty()) why = intervalOf(program.gateActivation, {preU}, program.gateScalars, "gru u", uGate[static_cast<size_t>(u)], &gateUlps, storage);
+            if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+          }
+          std::vector<RadiusValue> gatedPrev;
+          if (program.hasCandidateRecurrentProjection) {
+            gatedPrev.resize(static_cast<size_t>(H));
+            for (LongType k = 0; k < H; ++k) gatedPrev[static_cast<size_t>(k)] = mulR(hRow[static_cast<size_t>(k)], rGate[static_cast<size_t>(k)]);
+          }
+          for (LongType u = 0; u < H; ++u) {
+            const size_t idx = static_cast<size_t>(b * H + u);
+            RadiusValue cand, hSt;
+            std::string why;
+            if (program.hasCandidateRecurrentProjection) {
+              const RadiusValue gh = computeHSum(gatedPrev, 2, u);
+              std::vector<RadiusValue> cIn{xSum[static_cast<size_t>(2 * H + u)], gh};
+              if (hasBRc) cIn.push_back(RadiusValue{bRcAt(pass, u), 0.0});
+              why = intervalOf(program.cellActivation, cIn, program.cellScalars, "gru c", cand, &cellUlps, storage);
+            } else {
+              RadiusValue rh = computeHSum(hRow, 2, u);
+              if (hasBRc) rh = addR(rh, RadiusValue{bRcAt(pass, u), 0.0});
+              why = intervalOf(program.cellActivation, {xSum[static_cast<size_t>(2 * H + u)], rh, rGate[static_cast<size_t>(u)]},
+                               program.cellScalars, "gru c", cand, &cellUlps, storage);
+            }
+            if (why.empty()) why = intervalOf(program.stateCombine, {uGate[static_cast<size_t>(u)], cand, hCur[idx]}, program.stateScalars, "gru h", hSt, nullptr, storage);
+            if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+            hNext[idx] = hSt;
+            hSeq[hSeqIndex(time, pass, b, u)] = hSt;
+          }
+        } else {
+          // ELMAN_RNN
+          for (LongType u = 0; u < H; ++u) {
+            const size_t idx = static_cast<size_t>(b * H + u);
+            const RadiusValue rh = computeHSum(hRow, 0, u);
+            std::vector<RadiusValue> cIn{xSum[static_cast<size_t>(u)], rh};
+            if (hasBias) cIn.push_back(RadiusValue{biasAt(pass, 1, u), 0.0});
+            RadiusValue ht;
+            const std::string why = intervalOf(program.cellActivation, cIn, program.cellScalars, "elman h", ht, &cellUlps, storage);
+            if (!why.empty()) return decline(&row, laneEngine, outputIndex, why);
+            hNext[idx] = ht;
+            hSeq[hSeqIndex(time, pass, b, u)] = ht;
+          }
+        }
+      }
+      hCur.swap(hNext);
+      if (lstm) cCur.swap(cNext);
+    }
+
+    for (LongType b = 0; b < B; ++b) {
+      const bool nonEmpty = !hasSeqLen || static_cast<LongType>(seqLenVals[static_cast<size_t>(b)]) > 0;
+      for (LongType u = 0; u < H; ++u) {
+        const size_t srcIdx = static_cast<size_t>(b * H + u);
+        const size_t dstIdx = static_cast<size_t>((pass * B + b) * H + u);
+        hLast[dstIdx] = (lstm && !nonEmpty) ? RadiusValue{0.0, 0.0} : hCur[srcIdx];
+        if (lstm) cLast[dstIdx] = !nonEmpty ? RadiusValue{0.0, 0.0} : cCur[srcIdx];
+      }
+    }
+  }
+
+  const std::vector<RadiusValue>* target = nullptr;
+  const int numInputs = static_cast<int>(described.inputs.size());
+  const int outSlotId = numInputs + outputIndex;
+  if (outSlotId == contract.outSlot) target = &hSeq;
+  else if (contract.hasLastH && outSlotId == contract.lastHSlot) target = &hLast;
+  else if (contract.hasLastC && outSlotId == contract.lastCSlot) target = &cLast;
+  if (target == nullptr || static_cast<LongType>(target->size()) != length)
+    return decline(&row, laneEngine, outputIndex, "denseRecurrenceRowEnvelope output slot mismatch");
+
+  const std::string verdict = evaluateEagerCallOnReferenceLane(call);
+  if (!verdict.empty()) return decline(&row, laneEngine, outputIndex, verdict);
+  for (LongType i = 0; i < length; ++i) {
+    const RadiusValue& rv = (*target)[static_cast<size_t>(i)];
+    envelope[i] = (std::isfinite(rv.value) && std::isfinite(rv.radius)) ? rv.radius : 0.0;
+  }
+  return "";
+}
+
 }  // namespace
 
 std::string evaluateLeafEnvelopeOnReferenceLane(const EagerInvocation& call, const char* laneEngine, int outputIndex,
@@ -842,6 +1634,12 @@ std::string evaluateLeafEnvelopeOnReferenceLane(const EagerInvocation& call, con
   // row's own weighting and reduction (lossRowEnvelope).
   if (row->lossReductionAuthored.present())
     return lossRowEnvelope(call, *row, laneEngine, outputIndex, output, envelope, length);
+  if (!row->hasBody && (row->normAuthored.present() || row->normExpansion != NormExpansion::NONE))
+    return normRowEnvelope(call, *row, laneEngine, outputIndex, output, envelope, length);
+  if (!row->hasBody && row->recurrentScanExpansion != RecurrentScanExpansion::NONE)
+    return recurrentScanRowEnvelope(call, *row, laneEngine, outputIndex, output, envelope, length);
+  if (!row->hasBody && row->denseRecurrenceExpansion != DenseRecurrenceExpansion::NONE)
+    return denseRecurrenceRowEnvelope(call, *row, laneEngine, outputIndex, output, envelope, length);
   if (!row->hasBody) return decline(row, laneEngine, outputIndex, "the row has no expression body");
 
   RegisteredLaneTables tables;

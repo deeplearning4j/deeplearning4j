@@ -804,9 +804,17 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         }
 
 
-        // Copy results from the temporary contiguous array back to the original view.
+        // Copy results from the temporary contiguous array back to the original view and restore
+        // op/context bindings so callers (e.g. Transforms.exp(view, false)) receive the original view.
         if (viewInPlace && originalView != null) {
             originalView.assign(z);
+            if (oc != null) {
+                oc.setInputArray(0, originalView);
+                oc.setOutputArray(0, originalView);
+            } else {
+                op.setX(originalView);
+                op.setZ(originalView);
+            }
         }
 
         profilingConfigurableHookOut(op, oc, st);
@@ -947,9 +955,6 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
                     "You should use one of NativeRandom classes for NativeOperations execution. Op class: " + op.getClass().getName());
 
 
-
-        if(z != null)
-            Preconditions.checkArgument(z.isR(), "Op.Z must have one of floating point types");
 
         long st = profilingConfigurableHookIn(op, oc);
         // ADR-0203 §7: the random wrapper through DeclarableOp::execute (which also records the call in the

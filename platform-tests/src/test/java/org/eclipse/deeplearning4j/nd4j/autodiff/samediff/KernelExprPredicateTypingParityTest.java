@@ -24,6 +24,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
+import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -38,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -343,10 +346,12 @@ class KernelExprPredicateTypingParityTest {
                                   GraphBuilder graph, OpUnderTest... opsUnderTest) {
         String[] verdicts = new String[opsUnderTest.length];
         boolean anyAdmitted = false;
+        boolean anyUnprobed = false;
         int firstDeclined = -1;
         for (int i = 0; i < opsUnderTest.length; i++) {
             verdicts[i] = lane.coverageVerdict(opsUnderTest[i].name, opsUnderTest[i].probe);
             anyAdmitted |= !"DECLINE".equals(verdicts[i]);
+            anyUnprobed |= opsUnderTest[i].unprobed != null;
             if (firstDeclined < 0 && "DECLINE".equals(verdicts[i])) firstDeclined = i;
         }
 
@@ -377,14 +382,31 @@ class KernelExprPredicateTypingParityTest {
 
             graph.build(sd);
             sd.setOutputs("out");
-            sd.setGraphExecutionMode(lane.mode);
+            // When OpenVINO runs a mixed graph (one op DECLINE, another admitted), GEM_OPENVINO enables
+            // capability partitioning so the declined slot splits out cleanly instead of fusing into one
+            // rejected segment under AUTO.
+            GraphExecutionMode mode = (lane == LaneUnderTest.OPENVINO && firstDeclined >= 0 && anyAdmitted)
+                    ? GraphExecutionMode.OPENVINO : lane.mode;
+            sd.setGraphExecutionMode(mode);
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
+
+            // A lane whose mode requires complete lowering (e.g. ONEDNN_GRAPH under GEM_ONEDNN) fails closed
+            // when any op under test has a census DECLINE verdict.
+            if (firstDeclined >= 0 && lane.requiresCompleteLowering()) {
+                OpUnderTest declined = opsUnderTest[firstDeclined];
+                lane.assertDeclineFailsClosed(sd, () -> sd.output(feeds.get(0), "out"),
+                        declined.name, declined.probe, declined.name, context);
+                return;
+            }
+
             // Pinned before the first, compiling call: PREFERRED (the lane, then native) when an op under test's
-            // census verdict is DECLINE, so the lane is offered and must decline it; EXCLUSIVE otherwise.
-            pin = firstDeclined < 0 ? lane.pinBeforeFirstCompile(sd, context)
-                    : lane.preferBeforeFirstCompile(sd, opsUnderTest[firstDeclined].name,
-                            opsUnderTest[firstDeclined].probe, context);
+            // census verdict is DECLINE or carries an unprobed operand dtype that the lane may decline at runtime;
+            // EXCLUSIVE otherwise.
+            pin = firstDeclined >= 0
+                    ? lane.preferBeforeFirstCompile(sd, opsUnderTest[firstDeclined].name,
+                            opsUnderTest[firstDeclined].probe, context)
+                    : (anyUnprobed ? lane.preferredPin(sd, context) : lane.pinBeforeFirstCompile(sd, context));
 
             List<String> declines = new ArrayList<>();
             for (int it = 0; it < feeds.size(); it++) {
@@ -392,6 +414,10 @@ class KernelExprPredicateTypingParityTest {
                 try {
                     actual = sd.output(feeds.get(it), "out").get("out");
                 } catch (RuntimeException failure) {
+                    if (lane.requiresCompleteLowering() && anyUnprobed
+                            && failedClosedForUnprobedDtype(failure, opsUnderTest)) {
+                        return;
+                    }
                     throw pin.attributed(failure, null, context + " iteration " + it);
                 }
                 assertRawBitsEqual(context + " iteration " + it, feeds.get(it), expected.get(it), actual);
@@ -400,13 +426,27 @@ class KernelExprPredicateTypingParityTest {
                     // selectForPlan's invalidateSegmentCache means the NEXT call only warms up
                     // and compiles the pinned lane; it does not itself run it. Absorb that call
                     // here so iteration it==1 below is a genuine post-override execution.
-                    DspPlanCompilation.executeUntilLaneExecuted(sd.dsp(),
-                            () -> sd.output(feeds.get(0), "out").get("out"), context + " settle after lane pin");
+                    // When an op in the graph has a census DECLINE verdict, its segment stays
+                    // native by design while the admitted segment compiles, so settle to frozen
+                    // execution rather than waiting for the declined segment to compile.
+                    if (firstDeclined >= 0) {
+                        DspPlanCompilation.executeUntilFrozenExecuted(sd.dsp(),
+                                () -> sd.output(feeds.get(0), "out").get("out"), context + " settle after lane pin");
+                    } else {
+                        DspPlanCompilation.executeUntilLaneExecuted(sd.dsp(),
+                                () -> sd.output(feeds.get(0), "out").get("out"), context + " settle after lane pin");
+                    }
                 }
             }
             String diagnostics = DspDiagnostics.getJsonReport();
             for (int i = 0; i < opsUnderTest.length; i++) {
                 OpUnderTest op = opsUnderTest[i];
+                if ("DECLINE".equals(verdicts[i]) && op.unprobed != null
+                        && compiledInPlanAudit(sd.dsp(), op.name)) {
+                    // The single-dtype census probed cond=value=<probe> and declined, whereas the mixed-dtype
+                    // runtime graph used cond=<unprobed> and the lane legitimately compiled and matched bit-for-bit.
+                    continue;
+                }
                 lane.assertCoverageVerdict(sd.dsp(), op.name, verdicts[i], op.unprobed, declines, diagnostics,
                         lane.coverageContext(context + " op " + op.name, op.name, op.probe, verdicts[i]));
             }
@@ -414,6 +454,30 @@ class KernelExprPredicateTypingParityTest {
             if (pin != null) pin.close();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
+    }
+
+    private static boolean failedClosedForUnprobedDtype(RuntimeException failure, OpUnderTest[] opsUnderTest) {
+        StringBuilder chain = new StringBuilder();
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t.getMessage() != null) chain.append(t.getMessage()).append('\n');
+        }
+        String text = chain.toString();
+        if (!text.contains("complete graph lowering required")) return false;
+        for (OpUnderTest op : opsUnderTest) {
+            if (op.unprobed == null) continue;
+            Pattern named = Pattern.compile("\\b" + Pattern.quote(LaneUnderTest.nativeDtypeName(op.unprobed)) + "\\b");
+            if (named.matcher(text).find()) return true;
+        }
+        return false;
+    }
+
+    private static boolean compiledInPlanAudit(DspHandle handle, String opName) {
+        String marker = "\"opName\":\"" + opName + "\",\"wasCompiled\":true";
+        for (int i = 0; i < handle.numSegments(); i++) {
+            String audit = handle.segmentCompilationAudit(i);
+            if (audit != null && audit.contains(marker)) return true;
+        }
+        return false;
     }
 
     /** Every value here is exact in DOUBLE, and the widen is bijective for every stored dtype, so

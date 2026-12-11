@@ -108,6 +108,9 @@ class IsMaxCompositeLaneParityTest {
                 }
             };
             if (c.dims.length > 0) graphOp.addIArgument(c.dims);
+            // outType reaches the plan through the dtype dArg (ismax.cpp DECLARE_SHAPE_FN reads it);
+            // the calculateOutputDataTypes override above only declares the SameDiff variable's type.
+            graphOp.addDArgument(outType);
             final String name = graphOp.outputVariables()[0].name();
             sd.setGraphExecutionMode(lane.mode);
             sd.setDspAutoCompileEnabled(true);

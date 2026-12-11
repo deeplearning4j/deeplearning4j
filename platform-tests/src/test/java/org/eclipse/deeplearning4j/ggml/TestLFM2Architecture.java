@@ -551,33 +551,33 @@ class TestLFM2Architecture {
     void testLayerTypeDetectionByTensorKeys() {
         // Build weights with actual GGUF tensor names (no layer_types metadata)
         Map<String, INDArray> weights = new HashMap<>();
-        weights.put("token_embd.weight", Nd4j.rand(DataType.FLOAT, VOCAB_SIZE, HIDDEN_SIZE));
+        weights.put("token_embd.weight", Nd4j.randn(DataType.FLOAT, VOCAB_SIZE, HIDDEN_SIZE).muli(0.02));
         weights.put("token_embd_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN_SIZE));
 
         // Layer 0: short-conv (detected by shortconv.conv.weight key)
         String p0 = "blk.0";
-        weights.put(p0 + ".shortconv.in_proj.weight", Nd4j.rand(DataType.FLOAT, 3 * HIDDEN_SIZE, HIDDEN_SIZE));
-        weights.put(p0 + ".shortconv.out_proj.weight", Nd4j.rand(DataType.FLOAT, HIDDEN_SIZE, HIDDEN_SIZE));
-        weights.put(p0 + ".shortconv.conv.weight", Nd4j.rand(DataType.FLOAT, HIDDEN_SIZE, CONV_KERNEL_SIZE));
+        weights.put(p0 + ".shortconv.in_proj.weight", Nd4j.randn(DataType.FLOAT, 3 * HIDDEN_SIZE, HIDDEN_SIZE).muli(0.02));
+        weights.put(p0 + ".shortconv.out_proj.weight", Nd4j.randn(DataType.FLOAT, HIDDEN_SIZE, HIDDEN_SIZE).muli(0.02));
+        weights.put(p0 + ".shortconv.conv.weight", Nd4j.randn(DataType.FLOAT, HIDDEN_SIZE, CONV_KERNEL_SIZE).muli(0.02));
         weights.put(p0 + ".attn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN_SIZE));
         weights.put(p0 + ".ffn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN_SIZE));
-        weights.put(p0 + ".ffn_gate.weight", Nd4j.rand(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE));
-        weights.put(p0 + ".ffn_up.weight", Nd4j.rand(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE));
-        weights.put(p0 + ".ffn_down.weight", Nd4j.rand(DataType.FLOAT, HIDDEN_SIZE, INTERMEDIATE_SIZE));
+        weights.put(p0 + ".ffn_gate.weight", Nd4j.randn(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE).muli(0.02));
+        weights.put(p0 + ".ffn_up.weight", Nd4j.randn(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE).muli(0.02));
+        weights.put(p0 + ".ffn_down.weight", Nd4j.randn(DataType.FLOAT, HIDDEN_SIZE, INTERMEDIATE_SIZE).muli(0.02));
 
         // Layer 1: attention (detected by attn_q.weight key)
         String p1 = "blk.1";
-        weights.put(p1 + ".attn_q.weight", Nd4j.rand(DataType.FLOAT, NUM_HEADS * HEAD_DIM, HIDDEN_SIZE));
-        weights.put(p1 + ".attn_k.weight", Nd4j.rand(DataType.FLOAT, NUM_KV_HEADS * HEAD_DIM, HIDDEN_SIZE));
-        weights.put(p1 + ".attn_v.weight", Nd4j.rand(DataType.FLOAT, NUM_KV_HEADS * HEAD_DIM, HIDDEN_SIZE));
-        weights.put(p1 + ".attn_output.weight", Nd4j.rand(DataType.FLOAT, HIDDEN_SIZE, NUM_HEADS * HEAD_DIM));
+        weights.put(p1 + ".attn_q.weight", Nd4j.randn(DataType.FLOAT, NUM_HEADS * HEAD_DIM, HIDDEN_SIZE).muli(0.02));
+        weights.put(p1 + ".attn_k.weight", Nd4j.randn(DataType.FLOAT, NUM_KV_HEADS * HEAD_DIM, HIDDEN_SIZE).muli(0.02));
+        weights.put(p1 + ".attn_v.weight", Nd4j.randn(DataType.FLOAT, NUM_KV_HEADS * HEAD_DIM, HIDDEN_SIZE).muli(0.02));
+        weights.put(p1 + ".attn_output.weight", Nd4j.randn(DataType.FLOAT, HIDDEN_SIZE, NUM_HEADS * HEAD_DIM).muli(0.02));
         weights.put(p1 + ".attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, HEAD_DIM));
         weights.put(p1 + ".attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, HEAD_DIM));
         weights.put(p1 + ".attn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN_SIZE));
         weights.put(p1 + ".ffn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN_SIZE));
-        weights.put(p1 + ".ffn_gate.weight", Nd4j.rand(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE));
-        weights.put(p1 + ".ffn_up.weight", Nd4j.rand(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE));
-        weights.put(p1 + ".ffn_down.weight", Nd4j.rand(DataType.FLOAT, HIDDEN_SIZE, INTERMEDIATE_SIZE));
+        weights.put(p1 + ".ffn_gate.weight", Nd4j.randn(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE).muli(0.02));
+        weights.put(p1 + ".ffn_up.weight", Nd4j.randn(DataType.FLOAT, INTERMEDIATE_SIZE, HIDDEN_SIZE).muli(0.02));
+        weights.put(p1 + ".ffn_down.weight", Nd4j.randn(DataType.FLOAT, HIDDEN_SIZE, INTERMEDIATE_SIZE).muli(0.02));
 
         // Build with NO layer_types metadata — detection must use tensor key probing
         GGMLMetadata metadata = GGMLMetadata.builder()
@@ -862,7 +862,7 @@ class TestLFM2Architecture {
 
         // Generate enough tokens to properly evaluate output quality
         int maxTokens = 32;
-        String prompt = "<|im_start|>user\nWhat is machine learning?<|im_end|>\n<|im_start|>assistant\n";
+        String prompt = "What is machine learning?";
 
         GenerationPipelineConfig pipelineConfig = GenerationPipelineConfig.builder()
                 .decoder(model)
@@ -1207,15 +1207,15 @@ class TestLFM2Architecture {
                 + ". Set -Dlfm2.tokenizer.path to provide it.");
         Tokenizer tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.getAbsolutePath());
 
-        // 4. Generate with a factual prompt — enough tokens to detect garbage
+        // 4. Generate with a factual prompt — GenerationPipeline applies the model's chat template
         int maxTokens = 32;
-        String prompt = "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n";
+        String prompt = "What is the capital of France?";
 
         try (GenerationPipeline pipeline = GenerationPipeline.create(
                 GenerationPipelineConfig.builder()
                         .decoder(sd)
                         .tokenizer(tokenizer)
-                        .samplingConfig(SamplingConfig.defaultConfig())
+                        .samplingConfig(SamplingConfig.greedy())
                         .graphOptimizerEnabled(false)
                         .maxNewTokens(maxTokens)
                         .build())) {

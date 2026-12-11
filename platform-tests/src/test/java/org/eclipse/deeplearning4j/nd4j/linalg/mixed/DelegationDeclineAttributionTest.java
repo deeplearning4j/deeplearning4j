@@ -94,7 +94,12 @@ class DelegationDeclineAttributionTest {
         // HALF, the storage types oneDNN's eltwise computes; it has no DOUBLE eltwise, so DOUBLE declines.
         withHelpersOn(() -> {
             INDArray x = Nd4j.create(DataType.DOUBLE, 3, 4);
-            Transforms.relu(x, false);
+            INDArray out = Nd4j.create(DataType.DOUBLE, 3, 4);
+            Nd4j.exec(DynamicCustomOp.builder("relu")
+                    .addInputs(x)
+                    .addOutputs(out)
+                    .addFloatingPointArguments(0.0)
+                    .build());
         });
         String report = Nd4j.getNativeOps().kernelSpecDelegationCensusReport();
         String reason = oneDnnDeclineReason(report, "relu");
@@ -176,10 +181,15 @@ class DelegationDeclineAttributionTest {
     void reshapeDeclineCitesAReorderReshapeMappingNotUnstack() {
         assumeTrue(Nd4j.getEnvironment().isCPU(), "oneDNN delegation is CPU-only");
         // oneDNN's RESHAPE-expansion LAYOUT/1 mappings (onednnOps.cpp's reorder_squeeze/reorder_flatten/
-        // reorder_flatten_2d) are FLOAT32-only; UINT64 declines.
+        // reorder_flatten_2d) require copy_order 'c'; Fortran-order ('f', -102) declines.
         withHelpersOn(() -> {
             INDArray x = Nd4j.create(DataType.UINT64, 3, 4);
-            x.reshape(2, 6);
+            INDArray out = Nd4j.create(DataType.UINT64, 2, 6);
+            Nd4j.exec(DynamicCustomOp.builder("reshape")
+                    .addInputs(x)
+                    .addOutputs(out)
+                    .addIntegerArguments(-102, 2, 6)
+                    .build());
         });
         String report = Nd4j.getNativeOps().kernelSpecDelegationCensusReport();
         String reason = oneDnnDeclineReason(report, "reshape");

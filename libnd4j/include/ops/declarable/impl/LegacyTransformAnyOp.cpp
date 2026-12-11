@@ -31,7 +31,7 @@ LegacyTransformAnyOp::LegacyTransformAnyOp() : LegacyOp(1) {
   this->getOpDescriptor()->allowInplace(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_IDENTITY | OP_TRAIT_UNARY_ELEMENTWISE |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_STRUCTURAL_MOVE);
   // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
   this->getOpDescriptor()->setShapeValueInputs({});
 }
@@ -40,7 +40,7 @@ LegacyTransformAnyOp::LegacyTransformAnyOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->allowInplace(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_IDENTITY | OP_TRAIT_UNARY_ELEMENTWISE |
-      OP_TRAIT_FULLY_WRITING);
+      OP_TRAIT_FULLY_WRITING | OP_TRAIT_STRUCTURAL_MOVE);
   // Shape fn copies input(0)'s shapeInfo; no tensor value is ever read for the shape.
   this->getOpDescriptor()->setShapeValueInputs({});
 }

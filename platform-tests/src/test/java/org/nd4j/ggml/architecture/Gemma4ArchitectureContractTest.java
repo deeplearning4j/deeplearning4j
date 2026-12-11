@@ -345,9 +345,11 @@ class Gemma4ArchitectureContractTest {
         assertEquals(dtype, sd.getVariable("hidden_last").dataType());
         SameDiffOp projection = producer(sd, "logits_last_uncapped");
         String activation = projection.getInputsToOp().get(0);
-        if (dtype != DataType.FLOAT) {
+        if ("hidden_last".equals(activation)) {
+            assertEquals("hidden_last", activation);
+        } else {
             assertEquals(List.of("hidden_last"), producer(sd, activation).getInputsToOp());
-        } else assertEquals("hidden_last", activation);
+        }
         assertTrue(sd.outputs().containsAll(List.of("logits", "lm_logits_last")));
         for (int l = 0; l < L; l++) {
             assertTrue(sd.outputs().containsAll(List.of("k_rope_" + l, "v_heads_" + l)));

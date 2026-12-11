@@ -230,8 +230,15 @@ public class RegressionEvaluation extends BaseEvaluation<RegressionEvaluation> {
         INDArray predictions = p.getSecond();
         INDArray maskArray = p.getThird();
 
-        if(labels.dataType() != predictions.dataType())
-            labels = labels.castTo(predictions.dataType());
+        if (labels.dataType() != DataType.DOUBLE) {
+            labels = labels.castTo(DataType.DOUBLE);
+        }
+        if (predictions.dataType() != DataType.DOUBLE) {
+            predictions = predictions.castTo(DataType.DOUBLE);
+        }
+        if (maskArray != null && maskArray.dataType() != DataType.DOUBLE) {
+            maskArray = maskArray.castTo(DataType.DOUBLE);
+        }
 
         if (!initialized) {
             initialize((int) labels.size(1));

@@ -87,18 +87,15 @@ public class ComputationGraphConfigurationDeserializer
             endLocation = jp.getCurrentLocation();
             charOffsetEnd = endLocation.getCharOffset();
             Object sourceRef = endLocation.getSourceRef();
-            String s;
+            String s = null;
             if (sourceRef instanceof StringReader) {
                 //Workaround: sometimes sourceRef is a String, sometimes a StringReader
                 ((StringReader) sourceRef).reset();
                 s = IOUtils.toString((StringReader)sourceRef);
             } else if (sourceRef != null) {
                 s = sourceRef.toString();
-            } else {
-                //sourceRef can be null when parsing from byte streams (e.g. ParallelInference replica init)
-                //Skip legacy handling — config was already deserialized by defaultDeserializer
-                return conf;
             }
+            if (s != null) {
             jsonSubString = s.substring((int) charOffsetStart - 1, charOffsetEnd.intValue());
 
             ObjectMapper om = NeuralNetConfiguration.mapper();
@@ -157,14 +154,20 @@ public class ComputationGraphConfigurationDeserializer
                     }
                     layerIdx++;
                 } else if("org.deeplearning4j.nn.conf.graph.LayerVertex".equals(cls)){
-                    if(requiresLegacyWeightInitHandling && layers[layerIdx] instanceof BaseLayer && ((BaseLayer)layers[layerIdx]).getWeightInitFn() == null) {
-                        //Post JSON format change for subclasses, but before WeightInit was made a class
-                        confNode = (ObjectNode) next.get("layerConf");
-                        next = confNode.get("layer");
-                        handleWeightInitBackwardCompatibility((BaseLayer) layers[layerIdx], (ObjectNode) next);
+                    confNode = (ObjectNode) next.get("layerConf");
+                    if (confNode != null && confNode.has("layer")) {
+                        JsonNode layerNode = confNode.get("layer");
+                        if (requireLegacyRegularizationHandling && layers[layerIdx] instanceof BaseLayer && ((BaseLayer) layers[layerIdx]).getRegularization() == null) {
+                            handleL1L2BackwardCompatibility((BaseLayer) layers[layerIdx], (ObjectNode) layerNode);
+                        }
+                        if (requiresLegacyWeightInitHandling && layers[layerIdx] instanceof BaseLayer && ((BaseLayer) layers[layerIdx]).getWeightInitFn() == null) {
+                            //Post JSON format change for subclasses, but before WeightInit was made a class
+                            handleWeightInitBackwardCompatibility((BaseLayer) layers[layerIdx], (ObjectNode) layerNode);
+                        }
                     }
                     layerIdx++;
                 }
+            }
             }
         }
 

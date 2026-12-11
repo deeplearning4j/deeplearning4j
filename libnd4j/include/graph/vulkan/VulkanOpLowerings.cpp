@@ -5106,7 +5106,23 @@ constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v43";
 }  // namespace
 
 kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescriptor& slot) {
-  kernelspec::SlotDescriptor carried = kernelspec::compilationSlotDescriptor(kernelspec::dispatchSlot(slot));
+  const kernelspec::RowDispatch dispatched = kernelspec::dispatchSlot(slot);
+  kernelspec::SlotDescriptor carried = kernelspec::compilationSlotDescriptor(dispatched);
+  // Token sampler and filter ops read only iArgs/tArgs and operand shapes/dtypes
+  // at compile time, never host input values. Clear SOURCE_CONSTANT eager input
+  // snapshots so varying logits/history/mask data shares one compiled pipeline.
+  if (dispatched.kind == kernelspec::RowProgramKind::TOKEN_SAMPLER ||
+      dispatched.kind == kernelspec::RowProgramKind::TOKEN_FILTER) {
+    for (kernelspec::SlotOperand& operand : carried.inputs) {
+      operand.values.clear();
+      operand.valuesKnown = false;
+      operand.valuesKeyed = false;
+      operand.valuesPending = false;
+      operand.keyedRangeKnown = false;
+      operand.keyedMin = 0.0;
+      operand.keyedMax = 0.0;
+    }
+  }
   // Canonicalizing wiring must not erase semantic input aliasing.
   for (size_t i = 0; i < carried.inputs.size(); ++i) {
     if (carried.inputs[i].id == kernelspec::SlotOperand::kUnwiredOperand) continue;

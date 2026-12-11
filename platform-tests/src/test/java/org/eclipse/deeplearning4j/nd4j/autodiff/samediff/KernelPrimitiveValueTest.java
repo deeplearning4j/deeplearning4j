@@ -69,11 +69,17 @@ import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.BaseIndexAccumulation;
+import org.nd4j.linalg.api.ops.BaseOp;
+import org.nd4j.linalg.api.ops.BaseReduceOp;
 import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.Op;
+import org.nd4j.linalg.api.ops.ScalarOp;
 import org.nd4j.linalg.api.ops.contract.KernelSpecContract;
 import org.nd4j.linalg.api.ops.custom.Tri;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.linalg.api.ops.random.custom.DistributionUniform;
 import org.nd4j.linalg.api.ops.impl.audio.AWeighting;
 import org.nd4j.linalg.api.ops.impl.image.AffineGrid;
 import org.nd4j.linalg.api.ops.impl.image.GridSample;
@@ -226,6 +232,7 @@ public class KernelPrimitiveValueTest {
     rows.put("atan2", "tf_atan2");
     rows.put("where", "Where");
     rows.put("random_uniform", "random/UniformDistribution");
+    rows.put("random_bernoulli", "random/BernoulliDistribution");
     rows.put("first_index", "indexreduce/FirstIndex");
     rows.put("range_args", "range");
     return Collections.unmodifiableMap(rows);
@@ -1117,7 +1124,9 @@ public class KernelPrimitiveValueTest {
     // (wideIntegerRandomUniformProgram); a span past 2^53 exercises the rounded span. HIGH_WORD_64: the same with
     // tensor bounds, whose words are read from the LONG inputs. The expectation is native's own output.
     c.add(new Case("EXPR", "words_to_64", "randomuniform", DataType.LONG, new DataType[0], new long[0][],
-        new double[0][], DataType.LONG, null, (sd, x) -> sd.random().uniform(-5.0, 1.0e17, DataType.LONG, 16)));
+        new double[0][], DataType.LONG, null,
+        (sd, x) -> new DistributionUniform(sd, sd.constant(Nd4j.createFromArray(16L)), -5.0, 1.0e17, DataType.LONG)
+            .outputVariable()));
     c.add(new Case("EXPR", "high_word_64", "randomuniform", DataType.LONG, new DataType[] {DataType.LONG, DataType.LONG},
         new long[][] {{1}, {1}}, new double[][] {{-7}, {3.0e12}}, DataType.LONG, null,
         (sd, x) -> new TensorBoundUniform(sd, sd.constant(Nd4j.createFromArray(16L)), x[0], x[1], DataType.LONG)
@@ -1811,25 +1820,90 @@ public class KernelPrimitiveValueTest {
       DataType[] types = new DataType[args.length];
       long[][] shapes = new long[args.length][];
       long[][] values = new long[args.length][];
+      List<String> unresolvedOperands = new ArrayList<>();
       for (int i = 0; i < args.length; i++) {
         types[i] = args[i].dataType();
         shapes[i] = args[i].getShape();
-        assertNotNull(shapes[i], c.label("") + ": operand " + i + " (" + args[i].name() + ") of " + call.opName()
-            + " has no shape before execution, and the census cell of a call is decided from its operands");
-        if (!literals.contains(i)) continue;
-        int fed = placeholderIndex(args[i].name());
-        if (fed >= 0) {
-          values[i] = new long[c.inputs[fed].length];
-          for (int k = 0; k < values[i].length; k++) values[i][k] = (long) c.inputs[fed][k];
-        } else {
-          INDArray constant = args[i].getArr();
-          assertNotNull(constant, c.label("") + ": literal operand " + i + " (" + args[i].name() + ") of "
-              + call.opName() + " is neither a placeholder nor a constant");
-          values[i] = constant.toLongVector();
+        if (shapes[i] == null) unresolvedOperands.add(args[i].name());
+      }
+      if (!unresolvedOperands.isEmpty()) {
+        Environment env = Nd4j.getEnvironment();
+        boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        boolean previousHelpers = env.helpersAllowed();
+        try {
+          InferenceSession.setDynamicShapePlanEnabled(false);
+          env.allowHelpers(false);
+          Map<String, INDArray> resolved = sd.output(feeds(c), unresolvedOperands);
+          for (int i = 0; i < args.length; i++) {
+            if (shapes[i] == null) {
+              INDArray arr = resolved.get(args[i].name());
+              if (arr != null) shapes[i] = arr.shape();
+            }
+          }
+          for (INDArray arr : resolved.values()) {
+            if (arr != null) arr.close();
+          }
+        } finally {
+          InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+          env.allowHelpers(previousHelpers);
         }
       }
-      double[] tArgs = call instanceof CustomOp ? ((CustomOp) call).tArgs() : new double[0];
-      long[] iArgs = call instanceof CustomOp ? ((CustomOp) call).iArgs() : new long[0];
+      for (int i = 0; i < args.length; i++) {
+        assertNotNull(shapes[i], c.label("") + ": operand " + i + " (" + args[i].name() + ") of " + call.opName()
+            + " has no shape before execution, and the census cell of a call is decided from its operands");
+        if (literals.contains(i)) {
+          int fed = placeholderIndex(args[i].name());
+          if (fed >= 0) {
+            values[i] = new long[c.inputs[fed].length];
+            for (int k = 0; k < values[i].length; k++) values[i][k] = (long) c.inputs[fed][k];
+          } else {
+            INDArray constant = args[i].getArr();
+            assertNotNull(constant, c.label("") + ": literal operand " + i + " (" + args[i].name() + ") of "
+                + call.opName() + " is neither a placeholder nor a constant");
+            values[i] = constant.toLongVector();
+          }
+        } else if (args[i].getArr() != null && args[i].dataType().isIntType()) {
+          values[i] = args[i].getArr().toLongVector();
+        }
+      }
+      double[] tArgs;
+      if (call instanceof CustomOp) {
+        double[] rawT = ((CustomOp) call).tArgs();
+        tArgs = rawT != null ? rawT : new double[0];
+      } else if (call instanceof ScalarOp && ((ScalarOp) call).scalar() != null) {
+        double scalar = ((ScalarOp) call).scalar().getDouble(0);
+        Object[] extras = (call instanceof BaseOp && ((BaseOp) call).extraArgsAreConditionParams())
+            ? ((BaseOp) call).extraArgs()
+            : null;
+        if (extras == null || extras.length == 0) {
+          tArgs = new double[] {scalar};
+        } else {
+          tArgs = new double[extras.length + 1];
+          tArgs[0] = scalar;
+          for (int i = 0; i < extras.length; i++) {
+            tArgs[i + 1] = extras[i] instanceof Number ? ((Number) extras[i]).doubleValue() : 0.0;
+          }
+        }
+      } else if (call instanceof Op && ((Op) call).extraArgs() != null && ((Op) call).extraArgs().length > 0) {
+        Object[] extras = ((Op) call).extraArgs();
+        tArgs = new double[extras.length];
+        for (int i = 0; i < extras.length; i++) {
+          tArgs[i] = extras[i] instanceof Number ? ((Number) extras[i]).doubleValue() : 0.0;
+        }
+      } else {
+        tArgs = new double[0];
+      }
+      long[] iArgs;
+      if (call instanceof CustomOp) {
+        long[] rawI = ((CustomOp) call).iArgs();
+        iArgs = rawI != null ? rawI : new long[0];
+      } else if (call instanceof BaseReduceOp && ((BaseReduceOp) call).dimensionsArr() != null) {
+        iArgs = ((BaseReduceOp) call).dimensionsArr();
+      } else if (call instanceof BaseIndexAccumulation && ((BaseIndexAccumulation) call).dimensionsArr() != null) {
+        iArgs = ((BaseIndexAccumulation) call).dimensionsArr();
+      } else {
+        iArgs = new long[0];
+      }
       SDVariable[] outs = call.outputVariables();
       DataType[] outputTypes = new DataType[outs.length];
       for (int k = 0; k < outs.length; k++) outputTypes[k] = outs[k].dataType();
@@ -2250,11 +2324,21 @@ public class KernelPrimitiveValueTest {
    * names, which stay the bare placeholder. The ONE construction both share, so the admission the
    * census is compared with is attempted on the graph the value test runs.
    */
+  private static boolean hasZeroExtent(long[] shape) {
+    if (shape == null) return false;
+    for (long extent : shape) {
+      if (extent == 0) return true;
+    }
+    return false;
+  }
+
   private static SDVariable[] padOperands(LaneUnderTest lane, Case c, SDVariable[] raw) {
     List<Integer> hostRead = hostReadInputs(c);
     SDVariable[] operands = new SDVariable[raw.length];
-    for (int i = 0; i < raw.length; i++)
-      operands[i] = hostRead.contains(i) ? raw[i] : identityPad(lane, raw[i], c.inputTypes[i]);
+    for (int i = 0; i < raw.length; i++) {
+      boolean skipPad = hostRead.contains(i) || hasZeroExtent(c.shapes[i]);
+      operands[i] = skipPad ? raw[i] : identityPad(lane, raw[i], c.inputTypes[i]);
+    }
     return operands;
   }
 
@@ -2863,8 +2947,14 @@ public class KernelPrimitiveValueTest {
    * rest ({@code x.sum(1)} of a {@code [3, n]} operand folds axis 1). FAILS for a result that is neither, since the case
    * then states no folded axes this harness can read.
    */
-  private static long[] foldedAxesOf(String context, INDArray operand, INDArray result) {
+  private static long[] foldedAxesOf(String context, Case c, INDArray operand, INDArray result) {
     long[] in = operand.shape();
+    long[] explicit = realCallOf(c).getIArgs();
+    if (explicit != null && explicit.length > 0) {
+      long[] dims = new long[explicit.length];
+      for (int i = 0; i < explicit.length; i++) dims[i] = explicit[i] < 0 ? explicit[i] + in.length : explicit[i];
+      return dims;
+    }
     long[] out = result.shape();
     int kept;
     if (result.length() == 1) {
@@ -2880,6 +2970,35 @@ public class KernelPrimitiveValueTest {
     long[] dims = new long[in.length - kept];
     for (int d = kept; d < in.length; d++) dims[d - kept] = d;
     return dims;
+  }
+
+  private static DynamicCustomOp eagerOpOf(Case c) {
+    if (c.memberRows().size() != 1) return null;
+    try (SameDiff sd = SameDiff.create()) {
+      SDVariable out = c.build.apply(sd, placeholders(sd, c));
+      DifferentialFunction fn = sd.getVariableOutputOp(out.name());
+      if (!(fn instanceof DynamicCustomOp)) return null;
+      DynamicCustomOp src = (DynamicCustomOp) fn;
+      SDVariable[] args = src.args();
+      INDArray[] fed = operandsOf(c);
+      INDArray[] inputs = new INDArray[args.length];
+      for (int i = 0; i < args.length; i++) {
+        int idx = placeholderIndex(args[i].name());
+        if (idx >= 0 && idx < fed.length) {
+          inputs[i] = fed[idx];
+        } else {
+          INDArray constant = args[i].getArr();
+          if (constant == null) return null;
+          inputs[i] = constant;
+        }
+      }
+      DynamicCustomOp op = DynamicCustomOp.builder(src.opName()).addInputs(inputs).build();
+      if (src.iArgs() != null && src.iArgs().length > 0) op.addIArgument(src.iArgs());
+      if (src.tArgs() != null && src.tArgs().length > 0) op.addTArgument(src.tArgs());
+      if (src.bArgs() != null && src.bArgs().length > 0) op.addBArgument(src.bArgs());
+      if (src.dArgs() != null && src.dArgs().length > 0) op.addDArgument(src.dArgs());
+      return op;
+    }
   }
 
   /** The real operand arrays {@code c} feeds its op, in declared order, at {@code c}'s own layout
@@ -2936,11 +3055,20 @@ public class KernelPrimitiveValueTest {
         if (c.expected == null && c.memberRows().size() == 1
             && KernelCatalogComparison.isLaneReductionFold(lane.coverageEngineName, c.row(), outputType)) {
           INDArray operand = operandsOf(c)[0];
-          KernelCatalogComparison.assertLaneReductionFold(lane.coverageEngineName, c.row(), context, operand,
-              foldedAxesOf(context, operand, actual), expectedArr, actual);
+          if (!operand.isEmpty()) {
+            KernelCatalogComparison.assertLaneReductionFold(lane.coverageEngineName, c.row(), context, operand,
+                foldedAxesOf(context, c, operand, actual), expectedArr, actual);
+            return;
+          }
+        }
+        if (c.expected == null && c.memberRows().size() == 1
+            && KernelCatalogComparison.isLaneSoftmaxFold(lane.coverageEngineName, c.row(), outputType)) {
+          INDArray operand = operandsOf(c)[0];
+          KernelCatalogComparison.assertLaneSoftmaxFold(lane.coverageEngineName, context, operand, expectedArr, actual);
           return;
         }
-        if (KernelCatalogComparison.assertWithinDeclaredLaneBound(lane, c.memberRows(), context, expectedArr, actual))
+        if (KernelCatalogComparison.assertWithinDeclaredLaneBound(lane, c.memberRows(), context, expectedArr, actual,
+            () -> eagerOpOf(c)))
           return;
       }
     }

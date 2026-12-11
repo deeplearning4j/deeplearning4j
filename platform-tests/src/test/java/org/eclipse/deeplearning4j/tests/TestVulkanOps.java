@@ -399,7 +399,7 @@ public class TestVulkanOps {
 
         SDVariable sizeVar = ta.size(afterWrite1);
         SDVariable readBack0 = ta.read(afterWrite1, sd.constant(0));
-        SDVariable stacked = ta.concat(afterWrite1);
+        SDVariable stacked = ta.stack(afterWrite1);
         SDVariable gathered = ta.gather(afterWrite1, 0, 1);
         SDVariable deleted = ta.remove(afterWrite1);
 
@@ -421,7 +421,7 @@ public class TestVulkanOps {
 
         SDVariable values = sd.constant(Nd4j.create(new float[][]{{1f, 1f}, {2f, 2f}}));
         SDVariable afterScatter = ta.scatter(flow, values, 0, 1);
-        SDVariable stacked = ta.concat(afterScatter);
+        SDVariable stacked = ta.stack(afterScatter);
 
         assertEquals(Nd4j.create(new float[][]{{1f, 1f}, {2f, 2f}}), stacked.eval().dup(),
                 "scatter_list(0,1) must place rows at the requested indices");
@@ -453,7 +453,7 @@ public class TestVulkanOps {
         SDVariable flow = ta.write(ta.getVar(), 0, sd.constant(Nd4j.create(new float[]{5f, 6f})));
         CloneList cloneOp = new CloneList(sd, flow);
         SDVariable clonedFlow = cloneOp.outputVariable();
-        SDVariable clonedStack = ta.concat(clonedFlow);
+        SDVariable clonedStack = ta.stack(clonedFlow);
         assertEquals(Nd4j.create(new float[][]{{5f, 6f}}), clonedStack.eval().dup(),
                 "clone_list must preserve the source list's written entries");
 
@@ -463,7 +463,7 @@ public class TestVulkanOps {
         flow2 = ta2.write(flow2, 1, sd.constant(Nd4j.create(new float[]{9f, 10f})));
         SDVariable pickIndices = sd.constant(Nd4j.createFromArray(new int[]{1}));
         PickList pickOp = new PickList(sd, flow2, pickIndices);
-        assertEquals(Nd4j.create(new float[]{9f, 10f}), pickOp.outputVariable().eval().dup(),
+        assertEquals(Nd4j.create(new float[][]{{9f, 10f}}), pickOp.outputVariable().eval().dup(),
                 "pick_list([1]) must return the entry written at index 1");
     }
 

@@ -204,11 +204,7 @@ class DspOpenVinoCastSegmentPerfGateTest {
                     "DspOpenVinoCastSegmentPerfGateTest %-24s disposition=%-7s ovMedianMs=%10.5f nativeMedianMs=%10.5f ratio=%.3f%n",
                     ctx, mapped ? "MAP" : "DECLINED", dspMedian, eagerMedian, ratio);
 
-            if (pair.src == DataType.LONG) {
-                assertFalse(mapped, ctx + ": OpenVINO compiled a cast from an INT64 placeholder, which its CPU "
-                        + "plugin narrows to INT32 at the graph input; that convert is not exact for every "
-                        + "value the placeholder can hold");
-            } else if (mapped) {
+            if (mapped) {
                 DspPlanAssertions.assertSegmentCount(dsp, 1,
                         ctx + ": the cast chain must stay inside one segment");
                 String owner = handle.segmentCompiledBackend(0);
@@ -219,8 +215,8 @@ class DspOpenVinoCastSegmentPerfGateTest {
                                 + "x): " + dspMedian + "ms vs " + eagerMedian + "ms");
             } else {
                 // castProgram/ovCastStorage claim an exact NARROW program for every
-                // destination from a FLOAT or UINT32 source, so a DECLINED verdict is a
-                // feature gap in the OV lane.
+                // destination from a FLOAT, UINT32, or limb-exact LONG source, so a DECLINED
+                // verdict is a feature gap in the OV lane.
                 fail(ctx + ": OpenVINO declined this cast instead of compiling an exact convert. "
                         + "Native reference timing: " + dspMedian + "ms vs " + eagerMedian + "ms. Plan: "
                         + planAudits(handle));
@@ -263,7 +259,8 @@ class DspOpenVinoCastSegmentPerfGateTest {
         Map<String, INDArray> inputs = new LinkedHashMap<>();
         INDArray x;
         if (pair.src == DataType.LONG) {
-            x = Nd4j.rand(DataType.DOUBLE, shape.dims).subi(0.5).muli(2.0e9).castTo(DataType.LONG);
+            // [-5e11, 5e11): exercises values well beyond INT32 range to prove 16-bit limb exactness.
+            x = Nd4j.rand(DataType.DOUBLE, shape.dims).subi(0.5).muli(1.0e12).castTo(DataType.LONG);
         } else if (pair.src == DataType.UINT32) {
             // [0, 4e9): half the values sit at or above 2^31.
             x = Nd4j.rand(DataType.DOUBLE, shape.dims).muli(4.0e9).castTo(DataType.UINT32);

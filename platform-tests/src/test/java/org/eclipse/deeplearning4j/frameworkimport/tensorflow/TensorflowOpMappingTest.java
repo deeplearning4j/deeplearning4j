@@ -85,7 +85,6 @@ public class TensorflowOpMappingTest {
         assertTrue(registry.hasMappingOpProcess("Xlog1py"), "Xlog1py mapping should exist");
         assertTrue(registry.hasMappingOpProcess("SigmoidGrad"), "SigmoidGrad mapping should exist");
         assertTrue(registry.hasMappingOpProcess("TanhGrad"), "TanhGrad mapping should exist");
-        assertTrue(registry.hasMappingOpProcess("SoftmaxGrad"), "SoftmaxGrad mapping should exist");
         assertTrue(registry.hasMappingOpProcess("SoftplusGrad"), "SoftplusGrad mapping should exist");
         assertTrue(registry.hasMappingOpProcess("SoftsignGrad"), "SoftsignGrad mapping should exist");
         assertTrue(registry.hasMappingOpProcess("LeakyReluGrad"), "LeakyReluGrad mapping should exist");

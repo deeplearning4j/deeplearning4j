@@ -537,8 +537,15 @@ void hostElementsAsDouble(NDArray* array, std::vector<double>& out) {
 // The elements of a host-current array (no device read-back: an array whose
 // host copy is stale is described without values).
 void readHostValues(NDArray* array, SlotOperand& operand, bool declaredShapeValue = false) {
+  if (array == nullptr) return;
+  const LongType length = array->isEmpty() ? 0 : array->lengthOf();
+  if (length == 0) {
+    // An empty array has zero elements; all zero of them are trivially known without a backing host buffer.
+    operand.values.clear();
+    operand.valuesKnown = true;
+    return;
+  }
   if (!hostCurrentValues(array)) return;
-  const LongType length = array->lengthOf();
   if ((!declaredShapeValue && length > kMaxDescribedValues) || DataTypeUtils::isS(array->dataType())) return;
   hostElementsAsDouble(array, operand.values);
   operand.valuesKnown = true;
@@ -770,6 +777,10 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     SlotOperand operand = operandOfShapeInfo(info);
     operand.id = src;
     operand.inputRole = declaredInputRole(slot, i, slot.wiring.numInputs);
+    NDArray* liveArray = nullptr;
+    if (src >= 0 && outputSlots != nullptr && src < totalOutputSlots) liveArray = outputSlots[src];
+    if (src < 0 && externalInputs != nullptr && -(src + 1) < numExternalInputs) liveArray = externalInputs[-(src + 1)];
+    if (liveArray != nullptr) operand.offset = liveArray->offset();
     // A constant source's values are fixed for the artifact, as are declared
     // shape controls after the shape pre-pass. Read only host-current arrays.
     const bool constantSource = isConstantSourceAdmitted(slots, slotIdx, i);
@@ -784,13 +795,10 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     // description decides.
     const bool keyed = constantSource || shapeValue || graph::dsp::isExternalShapeControlInput(slot, i);
     if (keyed) {
-      NDArray* array = nullptr;
-      if (src >= 0 && outputSlots != nullptr && src < totalOutputSlots) array = outputSlots[src];
-      if (src < 0 && externalInputs != nullptr && -(src + 1) < numExternalInputs) array = externalInputs[-(src + 1)];
-      if (constantSource || shapeValue) readHostValues(array, operand, shapeValue);
+      if (constantSource || shapeValue) readHostValues(liveArray, operand, shapeValue);
       operand.valuesKeyed = true;
-      operand.valuesPending = array == nullptr;
-      readKeyedRange(array, operand);
+      operand.valuesPending = liveArray == nullptr;
+      readKeyedRange(liveArray, operand);
     }
     d.inputs.push_back(std::move(operand));
   }
@@ -842,6 +850,8 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     }
     SlotOperand operand = operandOfShapeInfo(info);
     operand.id = flat;
+    if (flat >= 0 && outputSlots != nullptr && flat < totalOutputSlots && outputSlots[flat] != nullptr)
+      operand.offset = outputSlots[flat]->offset();
     d.outputs.push_back(std::move(operand));
   }
   if (slot.wiring.optionalOutputMask != nullptr)
@@ -899,6 +909,7 @@ static SlotDescriptor describeBoundOperands(const DeviceProfile& device, const g
       return d;
     }
     SlotOperand operand = operandOfShapeInfo(inputs[i]->shapeInfo());
+    operand.offset = inputs[i]->offset();
     operand.inputRole = declaredInputRole(slot, i, numInputs);
     // An eager invocation owns its operands. Capture small host-current values
     // and complete declared controls, matching the plan-side shape-value identity.
@@ -937,9 +948,15 @@ static SlotDescriptor describeBoundOperands(const DeviceProfile& device, const g
 
 SlotDescriptor describeBoundSlot(const DeviceProfile& device, const graph::NativeSlot& slot, NDArray* const* inputs,
                                  int numInputs, NDArray* const* outputs, int numOutputs) {
-  return describeBoundOperands(device, slot, inputs, numInputs, numOutputs, [&](int k) -> const LongType* {
+  SlotDescriptor d = describeBoundOperands(device, slot, inputs, numInputs, numOutputs, [&](int k) -> const LongType* {
     return outputs == nullptr || outputs[k] == nullptr ? nullptr : outputs[k]->shapeInfo();
   });
+  if (outputs != nullptr && d.rejection.empty()) {
+    for (int k = 0; k < numOutputs && static_cast<size_t>(k) < d.outputs.size(); ++k) {
+      if (outputs[k] != nullptr) d.outputs[static_cast<size_t>(k)].offset = outputs[k]->offset();
+    }
+  }
+  return d;
 }
 
 RowSampleInstance::~RowSampleInstance() {
@@ -1709,7 +1726,13 @@ static std::string buildNativeSampleCall(const KernelSpec& row, DataType dtype, 
       outputs.push_back(new NDArray(info, shape.first, false, launch, true));
     }
   }
-  instance.slot.wiring.numOutputs = static_cast<int>(outputShapes.size());
+  const int newNumOutputs = static_cast<int>(outputShapes.size());
+  if (instance.slot.wiring.outputSlotIndices == nullptr || instance.slot.wiring.numOutputs != newNumOutputs) {
+    delete[] instance.slot.wiring.outputSlotIndices;
+    instance.slot.wiring.outputSlotIndices = newNumOutputs > 0 ? new int[newNumOutputs] : nullptr;
+    for (int k = 0; k < newNumOutputs; ++k) instance.slot.wiring.outputSlotIndices[k] = k;
+  }
+  instance.slot.wiring.numOutputs = newNumOutputs;
   return rejection;
 }
 

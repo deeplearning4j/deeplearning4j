@@ -250,7 +250,27 @@ DECLARE_SHAPE_FN(Where) {
  }
 }
 
+// FP8 legalization policy (OpDescriptor.h Fp8LegalizationFn: a function of the call's dtypes only). In the 3-input
+// form, x and y reach the output without being read as numbers, so a call with a non-FP8 condition whose x, y and
+// output share one dtype is a bit-exact storage copy (mirroring select.cpp's selectFp8Legalization). The 1-input form
+// and any FP8 condition read truth values (-0 is the nonzero byte 0x80), so they widen FP8 to FLOAT32.
+static Fp8Legalization whereFp8Legalization(const std::vector<DataType>& inputTypes,
+                                            const std::vector<DataType>& outputTypes,
+                                            const std::vector<LongType>& iArgs, const std::vector<double>& tArgs,
+                                            const std::vector<bool>& bArgs) {
+ if (inputTypes.size() < 3) return Fp8Legalization::WIDEN_COMPUTE;
+ const DataType condition = inputTypes[0];
+ if (condition == DataType::FLOAT8 || condition == DataType::FLOAT8_E5M2) return Fp8Legalization::WIDEN_COMPUTE;
+ const DataType value = inputTypes[1];
+ if (inputTypes[2] != value) return Fp8Legalization::WIDEN_COMPUTE;
+ for (DataType type : outputTypes)
+   if (type != value) return Fp8Legalization::WIDEN_COMPUTE;
+ return Fp8Legalization::STORAGE_COPY;
+}
+
 DECLARE_TYPES(Where) {
+ getOpDescriptor()->setFp8LegalizationFn({Fp8Legalization::STORAGE_COPY, Fp8Legalization::WIDEN_COMPUTE},
+                                         whereFp8Legalization);
  getOpDescriptor()
      ->setAllowedInputTypes(0, ANY)  // bool
      ->setAllowedInputTypes(1, ANY)

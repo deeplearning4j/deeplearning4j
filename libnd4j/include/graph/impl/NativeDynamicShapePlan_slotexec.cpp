@@ -344,6 +344,31 @@ static void completePendingEpilogueActivation(NativeSlot* slots, int numSlots, i
     return;
   }
 
+  const int oldLtType = producerSlot.flags.ltEpilogueType;
+  std::vector<int> prefixMembers;
+  if (oldLtType > 0) {
+    int chain = producerIdx;
+    while (true) {
+      const NativeSlot& chainSlot = slots[chain];
+      int next = -1;
+      for (int s = chain + 1; s < numSlots && next < 0; ++s) {
+        const NativeSlot& candidate = slots[s];
+        if (candidate.flags.ltEpilogueType != oldLtType || candidate.flags.ltEpilogueMember <= 0) continue;
+        const int source = candidate.inPlaceSourceSlot();
+        if (source < 0) continue;
+        for (int o = 0; o < chainSlot.wiring.numOutputs; ++o) {
+          if (chainSlot.wiring.outputSlotIndices[o] == source) {
+            next = s;
+            break;
+          }
+        }
+      }
+      if (next < 0) break;
+      prefixMembers.push_back(next);
+      chain = next;
+    }
+  }
+
   kernelspec::EpiloguePlanRecord record = kernelspec::epiloguePlanRecord(d);
   record.producer = producerKind;  // activationPending/*Slot fields stay at their defaults: this record is final.
 
@@ -355,6 +380,7 @@ static void completePendingEpilogueActivation(NativeSlot* slots, int numSlots, i
     s.flags.ltEpilogueResidualSourceIdx = residualSourceIdx;
   };
   mark(producerSlot, 0);
+  for (int prefixSlot : prefixMembers) mark(slots[prefixSlot], slots[prefixSlot].flags.ltEpilogueMember);
   mark(member, kernelspec::epilogueMemberOrdinal(d, kernelspec::EpilogueMember::ACTIVATION));
   if (residualAdmitted) mark(slots[residualIdx], kernelspec::epilogueMemberOrdinal(d, kernelspec::EpilogueMember::RESIDUAL));
 
@@ -2753,6 +2779,18 @@ LongType NativeDynamicShapePlan::computeShapeKey(
     // Include ARRAY_EMPTY flag — an input transitioning from empty to
     // non-empty with the same dimensions must produce a different key.
     mix(static_cast<LongType>(inputs[i]->isEmpty() ? 1 : 0));
+    // View-capable ops (expand_dims, squeeze, reshape, permute, strided_slice, ...)
+    // derive their output view strides/order directly from input[0]'s layout.
+    // Mixing input[0]'s order and strides prevents a false shape-cache hit when an
+    // upstream producer changes layout (e.g., F-order in shapePrePass -> C-order in
+    // fusedElementwiseChain), which otherwise reinterprets the buffer with stale strides.
+    if (i == 0 && slot.isViewCapableOp() && !inputs[i]->isEmpty()) {
+      mix(static_cast<LongType>(shape::order(si)));
+      const LongType* strides = shape::stride(si);
+      for (int d = 0; d < rank; d++) {
+        mix(strides[d]);
+      }
+    }
   }
 
   // Mix literal values ONLY for value-dependent slots (ops whose output
@@ -3202,6 +3240,14 @@ Status NativeDynamicShapePlan::executeSlot(
           slot.frozenContextReady() ? 1 : 0,
           executeCount_, syncOverrideDepth_,
           slot.isViewCapableOp() ? 1 : 0);
+    }
+
+    if (slot.ident.opName == "assign" && slot.wiring.numInputs >= 2 &&
+        slot.wiring.inputSourceIndices != nullptr && slot.wiring.inputSourceIndices[0] >= 0 &&
+        slot.wiring.inputSourceIndices[0] < totalOutputSlots_ &&
+        outputSlots_[slot.wiring.inputSourceIndices[0]] != nullptr &&
+        outputSlots_[slot.wiring.inputSourceIndices[0]]->isView()) {
+      break;
     }
 
     // Skip frozen fast-path for slots that DIRECTLY read from variable ext inputs.
@@ -4150,7 +4196,9 @@ Status NativeDynamicShapePlan::executeSlot(
             : ConstantShapeHelper::getInstance().createShapeInfo(primaryInput->dataType(), 'c', outputDims);
     auto matchesChainOutput = [&](NDArray* array) {
       return array->isEmpty() == outputEmpty && shape::shapeEquals(array->shapeInfo(), outputShapeInfo) &&
-             array->dataType() == primaryInput->dataType();
+             array->dataType() == primaryInput->dataType() &&
+             (outputEmpty || (array->ordering() == shape::order(outputShapeInfo) &&
+                              shape::strideEquals(array->shapeInfo(), outputShapeInfo)));
     };
 
     // 4. Allocate/reuse output for the LAST chain slot
@@ -6373,6 +6421,21 @@ Status NativeDynamicShapePlan::executeSlot(
         outputs[0] = inPlaceBuffer;
         int slotIdx = slot.wiring.outputSlotIndices[0];
         if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {
+          NDArray* prevOut = outputSlots_[slotIdx];
+          if (prevOut != nullptr && prevOut != inPlaceBuffer) {
+            bool hasDynamicUpstream = hasTransitiveDynamicUpstream(slots_, numSlots_, stepIdx);
+            if (executeCount_ <= 1 || hasDynamicUpstream || inShapeChangeWarmup_) {
+              // Upstream dynamic-shape op reassigned its output (e.g., to empty on a zeroed
+              // input frame); retire this slot's stale alias before publishing the new buffer
+              // so writeOutputSlot does not misclassify the follow-through as a frozen violation.
+              invalidateSnapshotForSlot(slotIdx);
+              discardCachedSlotArray(slotIdx, prevOut, "in-place-fused-reassign");
+              slot.slotPhase.reset();
+              if (hasDynamicUpstream && slot.markDynamicShape()) {
+                refreshDynamicSegmentBoundaryAnalysis();
+              }
+            }
+          }
           writeOutputSlot(slotIdx, inPlaceBuffer, "in-place-fused");
           DSP_DIAG_SLOT_WRITE(slotIdx, slot.ident.opName.c_str(),
                               inPlaceBuffer != nullptr && inPlaceBuffer->dataBuffer() != nullptr
@@ -6435,6 +6498,24 @@ Status NativeDynamicShapePlan::executeSlot(
         outputsReady = true;
       }
     }
+  }
+
+  // ── In-place view assign: assign(viewTarget, src) writes into input 0's view ──
+  // Matches InferenceSession.java:4017 & :6919: SDVariable.put assigns each slice
+  // through a create_view of the target array; allocating a fresh output slot would
+  // leave the target array untouched. Never mutates a caller-owned external input.
+  if (!outputsReady && slot.ident.opName == "assign" && slot.wiring.numInputs >= 2 &&
+      numActualOutputs >= 1 && slot.wiring.inputSourceIndices[0] >= 0 &&
+      inputs[0] != nullptr && inputs[0]->isView() &&
+      outputShapes[0] != nullptr &&
+      ArrayOptions::dataType(outputShapes[0]) == inputs[0]->dataType() &&
+      shape::shapeEquals(inputs[0]->shapeInfo(), outputShapes[0])) {
+    int si = slot.wiring.outputSlotIndices[0];
+    outputs[0] = inputs[0];
+    if (si >= 0 && si < totalOutputSlots_) {
+      outputSlots_[si] = outputs[0];
+    }
+    outputsReady = true;
   }
 
   // ── View-capable ops: share input 0's DataBuffer for output 0 ──────────
@@ -8001,7 +8082,12 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
   // the view aliases data produced by its input and this branch launches no kernel.
   // The first executeSlotGapFast call goes through execute() which establishes
   // the view; all subsequent calls hit this fast path.
-  if (slot.isViewCapableOp() && slot.wiring.numInputs >= 1 && slot.wiring.numOutputs >= 1) {
+  if (slot.ident.opName == "assign" && slot.wiring.numInputs >= 2 &&
+      slot.wiring.inputSourceIndices != nullptr && slot.wiring.inputSourceIndices[0] >= 0 &&
+      fpIn[0] != nullptr && fpIn[0]->isView()) {
+    return fallbackToExecuteSlot();
+  }
+  if (slot.isViewCapableOp() && !slot.hasValueDependentShape() && slot.wiring.numInputs >= 1 && slot.wiring.numOutputs >= 1) {
     NDArray* input0 = fpIn[0];
     int outSi = slot.wiring.outputSlotIndices[0];
     if (input0 != nullptr && outSi >= 0 && outSi < totalOutputSlots_) {

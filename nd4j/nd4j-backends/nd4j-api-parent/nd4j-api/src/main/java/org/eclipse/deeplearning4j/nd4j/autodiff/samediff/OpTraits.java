@@ -49,6 +49,12 @@ public final class OpTraits {
     /** Observes or mutates implicit execution state, such as the random generator: never constant-fold. */
     public static final long STATEFUL = 1L << 32;
     /**
+     * The op updates its outputs instead of producing them: it reads what an output already holds and writes only
+     * the elements it has something to record (e.g. {@code kv_scatter_dynamic}'s status record). The output must be
+     * zero when the framework allocates it. Native {@code OP_TRAIT_RETAINED_OUTPUT}.
+     */
+    public static final long RETAINED_OUTPUT = 1L << 46;
+    /**
      * A spectral / signal transform (dft, stft, the mel and MFCC spectrograms, griffin_lim, audio_resample): each
      * output element folds a whole frame or kernel window of the input, so it is none of a per-element map, an
      * axis reduction or a normalization. A category only; it implies no layout or shape contract.

@@ -10,7 +10,6 @@
 #include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
 #include <ops/declarable/helpers/per_token_quant.h>
-#include <ops/declarable/helpers/value_input_stage.h>
 
 #include <algorithm>
 #include <cmath>
@@ -3388,7 +3387,8 @@ struct CtcLossGraphBuilder {
     const int sumIsZero = emit("equals", {RowValue::node(sum), RowValue::node(zeroT)});
     const int guarded = emit("Where", {RowValue::node(sumIsZero), RowValue::node(eps), RowValue::node(sum)});
     const int logged = emit("log", {RowValue::node(guarded)});
-    return emit("add", {RowValue::node(logged), RowValue::node(top0)});
+    const int sumPlusTop = emit("add", {RowValue::node(logged), RowValue::node(top0)});
+    return emit("Where", {RowValue::node(topIsNegInf), RowValue::node(negInf), RowValue::node(sumPlusTop)});
   }
   // x - y as a node (the lse3 helper's per-term subtract).
   int subtractFrom(int x, int y) { return emit("subtract", {RowValue::node(x), RowValue::node(y)}); }
@@ -3493,9 +3493,16 @@ struct CtcLossGraphBuilder {
     extendedS = gatherFlat(extended, bFlat);
     // The blank index as a tensor: fill's own arg-value form with node(one)
     // (a [1]-element INT64 tensor) as the shape descriptor and the call's own
-    // blank iArg (the PARENT_IARG binding) as the value.
+    // blank iArg (the PARENT_IARG binding) as the value, normalized by the
+    // single blank rule (CtcContract.h normalizeCtcBlankIndex: an out-of-range
+    // blank index maps to K - 1).
     const int blankFill = emit("fill", {RowValue::node(one)}, {ArgBinding::parentIArg(0, 0)});
-    blankConst = emit("cast", {RowValue::node(blankFill)}, {int64Type});
+    const int blankRaw = emit("cast", {RowValue::node(blankFill)}, {int64Type});
+    const int blankGe0 = emit("greater_equal", {RowValue::node(blankRaw), RowValue::node(zero)});
+    const int blankLtK = emit("less", {RowValue::node(blankRaw), RowValue::node(kAt)});
+    const int blankInRange = emit("boolean_and", {RowValue::node(blankGe0), RowValue::node(blankLtK)});
+    const int kM1 = emit("subtract", {RowValue::node(kAt), RowValue::node(one)});
+    blankConst = emit("Where", {RowValue::node(blankInRange), RowValue::node(blankRaw), RowValue::node(kM1)});
     // ── The row predicates over [B*R] (the region's state-row predicates,
     // :727-735 and :780-788): the label-index chains (the extended state's real
     // label, s / 2 clamped into [0, S), with the delta for the previous state),
@@ -3662,7 +3669,8 @@ static RowGraph ctcForwardLossLoopBody() {
     const int sumZero = emit("equals", {nd(sum), in(zeroT)});
     const int guarded = emit("Where", {nd(sumZero), in(eps), nd(sum)});
     const int logged = emit("log", {nd(guarded)});
-    return emit("add", {nd(logged), nd(top0)});
+    const int sumPlusTop = emit("add", {nd(logged), nd(top0)});
+    return emit("Where", {nd(topNegInf), in(negInf), nd(sumPlusTop)});
   };
   // The frame t = ordinal + 1, and the flat logits index of (b, t, cur):
   // (b*T + t)*K + cur = b*T*K + t*K + cur = bFlat*tK + tTens*kAt + cur.
@@ -16664,7 +16672,7 @@ bool bindDtypeBinding(ArgBinding& binding, const std::vector<DataType>& inputTyp
     for (const DataType t : named)
       if (t == DataType::DOUBLE) type = DataType::DOUBLE;
   } else if (binding.typeFloatingJoin) {
-    type = ops::helpers::valueInputJoinType(named);
+    type = valueInputFloatingJoinType(named);
   } else if (named.size() != 1) {
     return false;
   }
@@ -16765,6 +16773,39 @@ RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, cons
   RowGraph bound;
   const RowGraph& typed = rowGraphBindOperandTypes(graph, inputTypes, outputTypes, bound) ? bound : graph;
   const ValueInputConversion conversion = rowGraphValueInputConversion(typed, call, inputTypes, outputType);
+  // Mirror DeclarableOp.cpp ValueInputDtypeGuard: when VALUE inputs widen to a floating compute type
+  // `conversion.type`, any strictly narrower floating output is staged at `conversion.type` and rounded
+  // once back to its declared storage type (so a NORM / MAP part never narrows the widened inputs back
+  // down to the output's narrower type via NormContract's inputViaOutput).
+  if (conversion.type != DataType::UNKNOWN && DataTypeUtils::isR(conversion.type)) {
+    bool stagesAnyOutput = false;
+    std::vector<DataType> carriedOutputs = outputTypes;
+    std::vector<DataType> outputCastTargets(outputTypes.size(), DataType::UNKNOWN);
+    for (size_t k = 0; k < outputTypes.size(); ++k) {
+      const DataType outType = outputTypes[k];
+      if (DataTypeUtils::isR(outType) && outType != conversion.type &&
+          DataTypeUtils::resultType(outType, conversion.type) == conversion.type &&
+          !graphHasStoreAtForOutput(graph, static_cast<int>(k))) {
+        carriedOutputs[k] = conversion.type;
+        outputCastTargets[k] = outType;
+        stagesAnyOutput = true;
+      }
+    }
+    if (stagesAnyOutput) {
+      std::vector<DataType> carriedInputs = inputTypes;
+      std::vector<DataType> inputCastTargets(inputTypes.size(), DataType::UNKNOWN);
+      for (size_t i = 0; i < inputTypes.size() && i < conversion.converted.size(); ++i) {
+        if (conversion.converted[i] && inputTypes[i] != conversion.type) {
+          carriedInputs[i] = conversion.type;
+          inputCastTargets[i] = conversion.type;
+        }
+      }
+      RowGraph stagedBound;
+      const RowGraph& stagedTyped =
+          rowGraphBindOperandTypes(graph, carriedInputs, carriedOutputs, stagedBound) ? stagedBound : graph;
+      return rowGraphWithTypeCasts(stagedTyped, call, inputCastTargets, outputCastTargets);
+    }
+  }
   return rowGraphWithInputCasts(typed, call, conversion.converted, conversion.type);
 }
 

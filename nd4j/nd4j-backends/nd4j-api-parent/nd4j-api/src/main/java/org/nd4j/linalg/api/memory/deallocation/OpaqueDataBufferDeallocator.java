@@ -186,6 +186,11 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
         innerDeallocator.markDeallocated();
     }
 
+    /** Updates the tracked device after a cross-device buffer migration so cleanup credits the new device. */
+    public void updateAllocationDevice(DeviceDescriptor nextDevice) {
+        innerDeallocator.updateAllocationDevice(nextDevice);
+    }
+
     /** Raw-address facade with no Java reference back to the registered public buffer. */
     private static final class DetachedCleanupBuffer extends OpaqueDataBuffer {
         private DetachedCleanupBuffer(OpaqueDataBuffer source, NativeBufferOwner owner,
@@ -209,7 +214,7 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
         private final long uniqueId;
         private final long allocationBytes;
         private final NativeBufferOwner owner;
-        private final DeviceDescriptor allocationDevice;
+        private volatile DeviceDescriptor allocationDevice;
         private final DeallocatorService service;
         private final Pointer ownedHostPointer;
         private volatile Object retainedHostBacking;
@@ -385,6 +390,12 @@ public class OpaqueDataBufferDeallocator implements Deallocatable {
                 this.buffer = null;
                 this.deallocated.set(true);
                 service.getReferenceMap().remove(uniqueId);
+            }
+        }
+
+        void updateAllocationDevice(DeviceDescriptor nextDevice) {
+            if (nextDevice != null) {
+                this.allocationDevice = nextDevice;
             }
         }
     }

@@ -66,6 +66,21 @@ public class ResizeNearestNeighbor extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (iArguments.size() >= 2) {
+            this.height = iArguments.get(0).intValue();
+            this.width = iArguments.get(1).intValue();
+        }
+        if (!bArguments.isEmpty()) {
+            this.alignCorners = bArguments.get(0);
+        }
+        if (bArguments.size() > 1) {
+            this.halfPixelCenters = bArguments.get(1);
+        }
+    }
+
+    @Override
     public String opName() {
         return "resize_nearest_neighbor";
     }
@@ -82,6 +97,7 @@ public class ResizeNearestNeighbor extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
+        configureFromArguments();
         // resize_nearest_neighbor (libnd4j/include/ops/declarable/generic/images/resize_neighbor.cpp,
         // helpers/image_resize.h resizeNearestAxisIndex): nearestMode = alignCorners ? ROUND_PREFER_CEIL
         // : FLOOR; coorMode = halfPixelCenters ? HALF_PIXEL_NN : ASYMMETRIC. All 4 combinations reduce to

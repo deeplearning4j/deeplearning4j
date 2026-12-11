@@ -370,6 +370,7 @@ void emitDenseRecurrenceTensorizedCellProgram(Region& g, const DenseRecurrencePr
   const auto outputCoordsOf = [&](const Index& t, int pass) -> Indices {
     if (bidirectional && s.direction == DenseRecurrenceDirection::BIDIRECTIONAL_CONCAT) {
       const Index column2 = pass == 0 ? unit : g.add(unit, at(H));
+      if (s.dataFormat == DenseRecurrenceDataFormat::NTS) return Indices{batch, t, column2};
       if (s.dataFormat == DenseRecurrenceDataFormat::NST) return Indices{batch, column2, t};
       return Indices{t, batch, column2};
     }
@@ -674,6 +675,7 @@ void emitDenseRecurrenceScalarProgram(Region& g, const DenseRecurrenceProgram& p
   // split exactly (dataFormat picks which axis carries the feature columns).
   const auto concatSeq = [&](const Index& t, const Index& feature, int pass) -> Indices {
     const Index column2 = pass == 0 ? feature : g.add(feature, at(H));
+    if (s.dataFormat == DenseRecurrenceDataFormat::NTS) return Indices{batch, t, column2};
     if (s.dataFormat == DenseRecurrenceDataFormat::NST) return Indices{batch, column2, t};
     return Indices{t, batch, column2};
   };

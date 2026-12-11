@@ -81,11 +81,19 @@ class SteadyStatePlanApiCoverageTest {
         assertTrue(mappings.contains("new Info(\"executeSteadyStatePlan\").javaText("), name);
         assertFalse(mappings.contains("new Info(\"executeSteadyStatePlan\").objectify().annotations("), name);
         assertTrue(mappings.contains(STEADY_STATE_DECLARATION.replace("\"", "\\\"")), name);
-        assertTrue(mappings.contains("new Info(\"OpaqueContext\").pointerTypes(\"org.nd4j.nativeblas.OpaqueContext\")"), name);
+        assertTrue(mappings.contains("new Info(\"OpaqueContext\").pointerTypes(\"org.nd4j.nativeblas.OpaqueContext\")")
+                || (mappings.contains("\"OpaqueContext\"")
+                        && mappings.contains("new Info(handle).pointerTypes(\"org.nd4j.nativeblas.\" + handle)")), name);
         assertTrue(mappings.contains("new Info(\"sd::Pointer\").cast().valueTypes(\"Pointer\")"), name);
         String helper = source(BACKENDS + "nd4j-" + module
                 + "-preset/src/main/java/org/nd4j/presets/" + pkg + "/Nd4j" + name + "Helper.java");
-        assertTrue(helper.contains("implements NativeOps"), name);
+        boolean implementsNativeOps = helper.contains("implements NativeOps");
+        if (!implementsNativeOps && name.equals("Vulkan") && helper.contains("implements VulkanNativeOps")) {
+            String vulkanOps = source(
+                    "nd4j/nd4j-backends/nd4j-api-parent/nd4j-api/src/main/java/org/nd4j/nativeblas/VulkanNativeOps.java");
+            implementsNativeOps = vulkanOps.contains("interface VulkanNativeOps extends NativeOps");
+        }
+        assertTrue(implementsNativeOps, name);
         String nativeSource = source("libnd4j/include/legacy/" + owner);
         assertTrue(nativeSource.contains("int executeSteadyStatePlan("), owner);
         assertTrue(nativeSource.contains("return executePlanContext(planHandle, opContext, stream, true);"), owner);

@@ -531,8 +531,18 @@ public class GradCheckUtil {
         //TODO also check that all inputs are non-zero (otherwise: consider out = sum(x * y) with all x and y being 0
         // in this case, gradients of x and y are all 0 too
 
-        //Collect names of variables to get gradients for - i.e., the names of the GRADIENT variables for the specified activations
-        sd.createGradFunction();
+        //Collect names of variables to get gradients for - i.e., the names of the GRADIENT variables for the specified activations.
+        //Include FP VARIABLE/PLACEHOLDER leaves plus the requested activation names so placeholder-only graphs
+        //(no VARIABLE parameters) do not have their placeholders pruned before computing activation gradients.
+        Set<String> requestedGradTargets = new HashSet<>(actGrads);
+        for (Variable v : sd.getVariables().values()) {
+            VariableType type = v.getVariable().getVariableType();
+            if (v.getVariable().dataType().isFPType()
+                    && (type == VariableType.VARIABLE || type == VariableType.PLACEHOLDER)) {
+                requestedGradTargets.add(v.getName());
+            }
+        }
+        sd.createGradFunction(requestedGradTargets.toArray(new String[0]));
         Set<String> varsRequiringGrads = new HashSet<>();
         for(String s : actGrads){
             SDVariable grad = sd.getVariable(s).gradient();

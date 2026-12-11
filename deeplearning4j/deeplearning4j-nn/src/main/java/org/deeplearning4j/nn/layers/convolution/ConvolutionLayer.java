@@ -115,7 +115,7 @@ public class ConvolutionLayer extends BaseLayer<org.deeplearning4j.nn.conf.layer
                         .sW((int) strides[1])
                         .pH(layerConf().getPadding()[0])
                         .pW(layerConf().getPadding()[1])
-                        .weightsFormat(ConvolutionUtils.getWeightFormat(format))
+                        .weightsFormat(ConvolutionUtils.getWeightFormat(layerConf()))
                         .paddingMode(ConvolutionUtils.paddingModeForConvolutionMode(layerConf().getConvolutionMode()))
                         .dataFormat(ConvolutionUtils.getFormatForLayer(layerConf()).name())
                         .build())
@@ -238,7 +238,7 @@ public class ConvolutionLayer extends BaseLayer<org.deeplearning4j.nn.conf.layer
                 .sW(layerConf().getStride()[1])
                 .pH(layerConf().getPadding()[0])
                 .pW(layerConf().getPadding()[1])
-                .weightsFormat(ConvolutionUtils.getWeightFormat(format))
+                .weightsFormat(ConvolutionUtils.getWeightFormat(layerConf()))
                 .paddingMode(ConvolutionUtils.paddingModeForConvolutionMode(layerConf().getConvolutionMode()))
                 .dataFormat(format.name())
                 .build();

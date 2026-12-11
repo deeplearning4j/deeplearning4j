@@ -77,6 +77,10 @@ struct ScatterIndexOperands {
 // Output elements times index rows above this are not run owner-computes:
 // every output element reads every index row.
 constexpr LongType kScatterIndexOwnerWork = LongType{1} << 28;
+// A small constant number of scatter index rows keeps owner-computes strictly
+// linear in the output pass (e.g. wide-index scatter_nd over >2^31 elements
+// with a handful of updated rows) rather than quadratic in rows * outputs.
+constexpr LongType kScatterIndexLinearRows = 8;
 
 // The stage parts of a SCATTER_INDEX plan (IndexedWriteStageHooks.cpp
 // familyStages): the value stage writes z; a row-shaped GRADIENT's second
@@ -972,7 +976,7 @@ inline ScatterIndexProgram scatterIndexProgramOf(const IndexMovement& m, const S
   if (updates != p.rows * p.sliceLen)
     return reject("scatter updates hold " + std::to_string(updates) + " elements, not one slice of " +
                   std::to_string(p.sliceLen) + " per index row (" + std::to_string(p.rows) + ")");
-  if (outputs > kScatterIndexOwnerWork / p.rows)
+  if (p.rows > kScatterIndexLinearRows && outputs > kScatterIndexOwnerWork / p.rows)
     return reject("the owner-computes scatter reads all " + std::to_string(p.rows) + " index rows for each of " +
                   std::to_string(outputs) + " output elements, past its bound of " +
                   std::to_string(kScatterIndexOwnerWork) + " element-rows");

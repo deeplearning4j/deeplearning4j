@@ -55,9 +55,9 @@ public final class JoinedFloatingOutputType {
             if (type.isFPType())
                 joined = joined == null ? type : joined.resultType(type);
         }
-        if (joined != null && !isFp8(joined))
+        if (joined != null)
             return joined;
-        return isFp8(operandTypes.get(0)) ? DataType.HALF : Nd4j.defaultFloatingPointType();
+        return Nd4j.defaultFloatingPointType();
     }
 
     /**

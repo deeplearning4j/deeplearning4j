@@ -62,7 +62,8 @@ void pullIndexedElements(NDArray* source, NDArray* destination,
                          const NDArray* indexes, sd::LongType count) {
   const auto* sourceBuffer = source->bufferAsT<T>();
   auto* destinationBuffer = destination->bufferAsT<T>();
-  const auto* indexBuffer = const_cast<NDArray*>(indexes)->bufferAsT<sd::LongType>();
+  auto* mutableIndexes = const_cast<NDArray*>(indexes);
+  const auto* indexBuffer = mutableIndexes->bufferAsT<sd::LongType>();
   const auto* sourceShapeInfo = source->shapeInfo();
   const auto* destinationShapeInfo = destination->shapeInfo();
   const auto* sourceShape = shape::shapeOf(sourceShapeInfo);
@@ -70,15 +71,23 @@ void pullIndexedElements(NDArray* source, NDArray* destination,
   const auto* sourceStride = shape::stride(sourceShapeInfo);
   const auto* destinationStride = shape::stride(destinationShapeInfo);
   const auto sourceLength = shape::length(sourceShapeInfo);
+  const auto indexRank = mutableIndexes->rankOf();
+  const auto* indexShapeInfo = mutableIndexes->shapeInfo();
+  const auto* indexShape = shape::shapeOf(indexShapeInfo);
+  const auto* indexStride = shape::stride(indexShapeInfo);
 
   for (sd::LongType pullIndex = 0; pullIndex < count; ++pullIndex) {
+    sd::LongType indexCoordinates[SD_MAX_RANK];
     sd::LongType sourceCoordinates[SD_MAX_RANK];
     sd::LongType destinationCoordinates[SD_MAX_RANK];
+    sd::LongType indexOffset;
     sd::LongType sourceOffset;
     sd::LongType destinationOffset;
 
+    INDEX2COORDS(pullIndex, indexRank, indexShape, indexCoordinates);
+    COORDS2INDEX(indexRank, indexStride, indexCoordinates, indexOffset);
     const auto sourceElement =
-        clampLegacyPullIndex(indexBuffer[pullIndex], sourceLength);
+        clampLegacyPullIndex(indexBuffer[indexOffset], sourceLength);
     INDEX2COORDS(sourceElement, 1, sourceShape, sourceCoordinates);
     COORDS2INDEX(1, sourceStride, sourceCoordinates, sourceOffset);
     INDEX2COORDS(pullIndex, 1, destinationShape,
@@ -96,7 +105,12 @@ void pullIndexedTads(
     const std::shared_ptr<sd::TadPack>& destinationTads) {
   const auto* sourceBuffer = source->bufferAsT<T>();
   auto* destinationBuffer = destination->bufferAsT<T>();
-  const auto* indexBuffer = const_cast<NDArray*>(indexes)->bufferAsT<sd::LongType>();
+  auto* mutableIndexes = const_cast<NDArray*>(indexes);
+  const auto* indexBuffer = mutableIndexes->bufferAsT<sd::LongType>();
+  const auto indexRank = mutableIndexes->rankOf();
+  const auto* indexShapeInfo = mutableIndexes->shapeInfo();
+  const auto* indexShape = shape::shapeOf(indexShapeInfo);
+  const auto* indexStride = shape::stride(indexShapeInfo);
 
   const auto* sourceTadShapeInfo = sourceTads->primaryShapeInfo();
   const auto* destinationTadShapeInfo = destinationTads->primaryShapeInfo();
@@ -113,8 +127,12 @@ void pullIndexedTads(
   const auto sourceTadCount = sourceTads->numberOfTads();
 
   for (sd::LongType pullIndex = 0; pullIndex < count; ++pullIndex) {
+    sd::LongType indexCoordinates[SD_MAX_RANK];
+    sd::LongType indexOffset;
+    INDEX2COORDS(pullIndex, indexRank, indexShape, indexCoordinates);
+    COORDS2INDEX(indexRank, indexStride, indexCoordinates, indexOffset);
     const auto sourceTad =
-        clampLegacyPullIndex(indexBuffer[pullIndex], sourceTadCount);
+        clampLegacyPullIndex(indexBuffer[indexOffset], sourceTadCount);
     const auto sourceBase = sourceTadOffsets[sourceTad];
     const auto destinationBase = destinationTadOffsets[pullIndex];
 

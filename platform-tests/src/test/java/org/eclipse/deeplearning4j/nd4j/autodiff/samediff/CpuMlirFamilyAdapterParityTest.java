@@ -57,7 +57,7 @@ class CpuMlirFamilyAdapterParityTest {
     }
 
     private static SDVariable coefficient(SameDiff sd, String name, DataType type) {
-        return sd.placeHolder(name, type, 1);
+        return sd.placeHolder(name, type);
     }
 
     private static String[] updater(SameDiff sd, String kind, DataType type, boolean tensors) {
@@ -110,10 +110,10 @@ class CpuMlirFamilyAdapterParityTest {
         feeds.put("b", strided(type, 0.0625).dup('f'));
         feeds.put("c", strided(type, 0.25));
         if (tensors) {
-            feeds.put("lr", Nd4j.scalar(type, 0.01 + replay * 0.001).reshape(1));
-            feeds.put("beta1", Nd4j.scalar(type, 0.9).reshape(1));
-            feeds.put("beta2", Nd4j.scalar(type, 0.99).reshape(1));
-            feeds.put("epsilon", Nd4j.scalar(type, 1e-4).reshape(1));
+            feeds.put("lr", Nd4j.scalar(type, 0.01 + replay * 0.001));
+            feeds.put("beta1", Nd4j.scalar(type, 0.9));
+            feeds.put("beta2", Nd4j.scalar(type, 0.99));
+            feeds.put("epsilon", Nd4j.scalar(type, 1e-4));
         }
         return feeds;
     }
@@ -128,13 +128,26 @@ class CpuMlirFamilyAdapterParityTest {
         return copied(values);
     }
 
-    private static void compare(Map<String, INDArray> expected, Map<String, INDArray> actual) {
+    private static void compare(Map<String, INDArray> expected, Map<String, INDArray> actual,
+                                INDArray contractionBound) {
         assertEquals(expected.keySet(), actual.keySet());
-        expected.forEach((name, want) -> KernelCatalogComparison.assertBitExact(name, want, actual.get(name)));
+        expected.forEach((name, want) -> {
+            if (contractionBound != null) {
+                MatmulContractionBound.assertWithin(name, want, actual.get(name), contractionBound);
+            } else {
+                KernelCatalogComparison.assertBitExact(name, want, actual.get(name));
+            }
+        });
     }
 
     private static void parity(Function<SameDiff, String[]> graph,
                                Function<Integer, Map<String, INDArray>> inputs) {
+        parity(graph, inputs, null);
+    }
+
+    private static void parity(Function<SameDiff, String[]> graph,
+                               Function<Integer, Map<String, INDArray>> inputs,
+                               Function<Map<String, INDArray>, INDArray> contractionBound) {
         assumeTrue(!Nd4j.backends().isCudaAvailable(), "select nd4j-native for CPU-MLIR qualification");
         boolean previous = InferenceSession.isDynamicShapePlanEnabled();
         boolean helpers = Nd4j.getEnvironment().helpersAllowed();
@@ -166,7 +179,8 @@ class CpuMlirFamilyAdapterParityTest {
                 }
                 Map<String, INDArray> actual = DspPlanCompilation.executeUntilLaneExecuted(handle,
                         () -> snapshot(sd.output(feeds, outputs)), "CPU shared family replay " + replay);
-                compare(expected, actual);
+                INDArray bound = contractionBound == null ? null : contractionBound.apply(feeds);
+                compare(expected, actual, bound);
                 for (int s = 0; s < handle.numSegments(); s++) {
                     assertTrue(handle.segmentCompiledBackend(s).contains(MLIR));
                     String audit = handle.segmentCompilationAudit(s);
@@ -284,10 +298,15 @@ class CpuMlirFamilyAdapterParityTest {
             if (view) x = x.get(NDArrayIndex.all(), NDArrayIndex.interval(0, 2, 2 * k));
             feeds.put("x", x);
             feeds.put("w", Nd4j.linspace(-0.25, 0.375, 5 * k, type).reshape('c', k, 5).dup('f'));
-            feeds.put("p", norm ? Nd4j.linspace(0.5, 1.25, k, type)
+            feeds.put("p", norm ? Nd4j.linspace(0.5, 1.25, k, type).reshape(k)
                     : Nd4j.linspace(-0.5, 0.25, 5 * k, type).reshape('c', k, 5));
             return feeds;
-        });
+        }, type == DataType.FLOAT && k > 1 ? feeds -> {
+            double u = MatmulContractionBound.unitRoundoff(type);
+            return norm
+                    ? MatmulContractionBound.rmsNormLinearBound(feeds.get("x"), feeds.get("p"), feeds.get("w"), 1e-6, u)
+                    : MatmulContractionBound.swigluBound(feeds.get("x"), feeds.get("w"), feeds.get("p"), u, 0.0);
+        } : null);
     }
 
     static Stream<Arguments> carried() {

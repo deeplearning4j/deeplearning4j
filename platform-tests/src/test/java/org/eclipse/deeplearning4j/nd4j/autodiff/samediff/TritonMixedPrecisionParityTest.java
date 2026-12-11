@@ -26,6 +26,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -529,6 +530,7 @@ class TritonMixedPrecisionParityTest {
 
         NativeOps nativeOps = Nd4j.getNativeOps();
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        final boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
         final boolean previousSectionFusion = Nd4j.getEnvironment().tritonSectionFusion();
         final boolean previousFusionScoring = Nd4j.getEnvironment().tritonFusionScoring();
         final boolean previousTf32 = Nd4j.getEnvironment().tritonTf32Enabled();
@@ -537,6 +539,9 @@ class TritonMixedPrecisionParityTest {
         final int previousLevel = nativeOps.dspDiagGetLevel();
         try (SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
+            // Disable platform helpers (e.g. oneDNN polynomial softmax / unclamped exp) so both
+            // warmup iteration 0 and eager references run the exact native kernels.
+            Nd4j.getEnvironment().allowHelpers(false);
             // The ops under test are outside Triton's default (per-element) compile scope.
             Nd4j.getEnvironment().setTritonCompileAll(true);
             Nd4j.getEnvironment().setTritonSectionFusion(true);
@@ -550,6 +555,7 @@ class TritonMixedPrecisionParityTest {
 
             String output = graph.apply(sd);
             sd.setOutputs(output);
+            sd.setGraphExecutionMode(GraphExecutionMode.TRITON);
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
 
@@ -564,6 +570,7 @@ class TritonMixedPrecisionParityTest {
             Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
             Nd4j.getEnvironment().setTritonFusionScoring(previousFusionScoring);
             Nd4j.getEnvironment().setTritonSectionFusion(previousSectionFusion);
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }

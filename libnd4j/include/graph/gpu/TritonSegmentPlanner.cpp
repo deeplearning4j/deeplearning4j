@@ -36,6 +36,7 @@
 #include <graph/gpu/TritonKernelExprLane.h>
 #include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
 #include <graph/kernelspec/MetaOpTable.h>
 #include <graph/dispatch/LaneSegmentAdmission.h>
 
@@ -687,9 +688,64 @@ std::string dispatchAndAdmitSlots(const kernelspec::DeviceProfile& device, const
   // still-admitted slots and of live array metadata, so it runs over the whole
   // range after every slot's own scope decision and before any runtime state is
   // bound -- a slot demoted to native here must never have been bound.
-  if (!scopeLiftedByPin)
+  if (!scopeLiftedByPin) {
     tritonDemoteShapeControlRuns(scopePolicy, slots, first, last, out.dispatches, out.rejections, compileSlots,
                                  totalOutputSlots, externalInputs, numExternalInputs);
+#if defined(SD_CUDA)
+    // On CUDA, a native MATMUL producer carrying a FusionPass epilogue offer
+    // (ltEpilogueType > 0, ltEpilogueMember == 0) fuses its bias/activation chain
+    // into one cuBLASLt call during warmup, capture, and replay — but only when
+    // every member executes natively so epilogueMembersRunNatively() admits the
+    // offer. Compiling the chain's trailing elementwise members in Triton steals
+    // them from cuBLASLt, forces an extra kernel launch, and breaks warmup-vs-replay
+    // bit identity. Keep those members native unless explicitly pinned by routing policy.
+    for (int p = first; p <= last; ++p) {
+      const NativeSlot& producer = slots[p];
+      if (producer.flags.ltEpilogueType <= 0 || producer.flags.ltEpilogueMember != 0) continue;
+      if (producer.flags.ltEpilogue.producer != static_cast<uint8_t>(kernelspec::EpilogueProducer::MATMUL)) continue;
+      if (out.rejections[static_cast<size_t>(p - first)].empty()) continue;
+      int chain = p;
+      std::vector<int> chainMembers;
+      bool canDemoteAll = true;
+      while (true) {
+        const NativeSlot& chainSlot = slots[chain];
+        int next = -1;
+        for (int s = chain + 1; s <= last && next < 0; ++s) {
+          const NativeSlot& candidate = slots[s];
+          if (candidate.flags.ltEpilogueType != producer.flags.ltEpilogueType ||
+              candidate.flags.ltEpilogueMember <= 0)
+            continue;
+          const int source = candidate.inPlaceSourceSlot();
+          if (source < 0) continue;
+          for (int o = 0; o < chainSlot.wiring.numOutputs; ++o) {
+            if (chainSlot.wiring.outputSlotIndices[o] == source) {
+              next = s;
+              break;
+            }
+          }
+        }
+        if (next < 0) break;
+        if (tritonSlotLiftedByRoutingPolicy(slots[next], compileSlots, totalOutputSlots)) {
+          canDemoteAll = false;
+          break;
+        }
+        chainMembers.push_back(next);
+        chain = next;
+      }
+      if (canDemoteAll && !chainMembers.empty()) {
+        for (int memberSlot : chainMembers) {
+          const size_t mAt = static_cast<size_t>(memberSlot - first);
+          if (out.rejections[mAt].empty()) {
+            out.rejections[mAt] =
+                "producer epilogue member stays native for upstream fused matmul epilogue";
+            DSP_DIAG(COMPILE, "TritonSegmentPlanner: slot %d '%s' %s", memberSlot,
+                     slots[memberSlot].ident.opName.c_str(), out.rejections[mAt].c_str());
+          }
+        }
+      }
+    }
+#endif
+  }
   for (int s = first; s <= last; ++s) {
     const size_t at = static_cast<size_t>(s - first);
     if (!out.rejections[at].empty()) continue;
@@ -1192,8 +1248,19 @@ std::string rebaseScratchAndBindRuntimeState(const std::vector<kernelspec::RowDi
 
 std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBackendRequest& request,
                                         NativeSlot* slots, int start, int end) {
-  if (start >= end || request.explicitSegmentOverride) {
+  if (start >= end) {
     return backend.laneSegmentRejection(request, slots, start, end, request.totalSlots);
+  }
+  if (request.explicitSegmentOverride) {
+    // Triton partitions multi-slot segments into per-range kernels inside planCompileSegment
+    // (e.g. a LAYOUT slot followed by a MAP slot). A pinned override requires every slot in
+    // [start, end] to be admitted on the lane (no native substitution), not that the entire
+    // multi-slot range collapse into one fused kernel.
+    for (int s = start; s <= end; ++s) {
+      const std::string slotWhy = backend.laneSegmentRejection(request, slots, s, s, request.totalSlots);
+      if (!slotWhy.empty()) return slotWhy;
+    }
+    return "";
   }
   // Every member on the device profile of slots[start], as the central range
   // admission requires (laneSegmentAdmission): one segment runs on one device.

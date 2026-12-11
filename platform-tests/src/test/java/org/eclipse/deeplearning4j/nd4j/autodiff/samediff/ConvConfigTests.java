@@ -53,20 +53,9 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testDeConv2D(Nd4jBackend backend){
         DeConv2DConfig.builder().kH(2).kW(4).build();
-
-        try{
-            DeConv2DConfig.builder().kW(4).kH(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel height"));
-        }
-
-        try{
-            DeConv2DConfig.builder().kH(4).kW(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel width"));
-        }
+        // kH/kW <= 0 is the documented sentinel for "derive kernel size from weights" (ConvConfigUtil.validate2D).
+        DeConv2DConfig.builder().kW(4).kH(0).build();
+        DeConv2DConfig.builder().kH(4).kW(0).build();
 
         try{
             DeConv2DConfig.builder().kH(4).kW(3).sH(-2).build();
@@ -115,20 +104,9 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testConv2D(Nd4jBackend backend) {
         Conv2DConfig.builder().kH(2).kW(4).build();
-
-        try{
-            Conv2DConfig.builder().kW(4).kH(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel height"));
-        }
-
-        try{
-            Conv2DConfig.builder().kH(4).kW(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel width"));
-        }
+        // kH/kW <= 0 is the documented sentinel for "derive kernel size from weights" (ConvConfigUtil.validate2D).
+        Conv2DConfig.builder().kW(4).kH(0).build();
+        Conv2DConfig.builder().kH(4).kW(0).build();
 
         try{
             Conv2DConfig.builder().kH(4).kW(3).sH(-2).build();
@@ -177,20 +155,9 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testPooling2D(Nd4jBackend backend){
         Pooling2DConfig.builder().kH(2).kW(4).build();
-
-        try{
-            Pooling2DConfig.builder().kW(4).kH(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel height"));
-        }
-
-        try{
-            Pooling2DConfig.builder().kH(4).kW(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel width"));
-        }
+        // ConvConfigUtil.validate2D admits kH/kW <= 0 (Pooling2DConfig defaults kH/kW to -1).
+        Pooling2DConfig.builder().kW(4).kH(0).build();
+        Pooling2DConfig.builder().kH(4).kW(0).build();
 
         try{
             Pooling2DConfig.builder().kH(4).kW(3).sH(-2).build();
@@ -239,27 +206,10 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testDeConv3D(Nd4jBackend backend){
         DeConv3DConfig.builder().kH(2).kW(4).kD(3).build();
-
-        try{
-            DeConv3DConfig.builder().kW(4).kD(3).kH(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel height"));
-        }
-
-        try{
-            DeConv3DConfig.builder().kH(4).kD(3).kW(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel width"));
-        }
-
-        try{
-            DeConv3DConfig.builder().kH(4).kW(3).kD(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel depth"));
-        }
+        // kH/kW/kD <= 0 is the documented sentinel for "derive kernel size from weights" (ConvConfigUtil.validate3D).
+        DeConv3DConfig.builder().kW(4).kD(3).kH(0).build();
+        DeConv3DConfig.builder().kH(4).kD(3).kW(0).build();
+        DeConv3DConfig.builder().kH(4).kW(3).kD(0).build();
 
         try{
             DeConv3DConfig.builder().kH(4).kW(3).kD(3).sH(-2).build();
@@ -329,27 +279,10 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testConv3D(Nd4jBackend backend){
         Conv3DConfig.builder().kH(2).kW(4).kD(3).build();
-
-        try{
-            Conv3DConfig.builder().kW(4).kD(3).kH(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel height"));
-        }
-
-        try{
-            Conv3DConfig.builder().kH(4).kD(3).kW(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel width"));
-        }
-
-        try{
-            Conv3DConfig.builder().kH(4).kW(3).kD(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel depth"));
-        }
+        // kH/kW/kD <= 0 is the documented sentinel for "derive kernel size from weights" (ConvConfigUtil.validate3D).
+        Conv3DConfig.builder().kW(4).kD(3).kH(0).build();
+        Conv3DConfig.builder().kH(4).kD(3).kW(0).build();
+        Conv3DConfig.builder().kH(4).kW(3).kD(0).build();
 
         try{
             Conv3DConfig.builder().kH(4).kW(3).kD(3).sH(-2).build();
@@ -421,27 +354,10 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testPooling3D(Nd4jBackend backend){
         Pooling3DConfig.builder().kH(2).kW(4).kD(3).build();
-
-        try{
-            Pooling3DConfig.builder().kW(4).kD(3).kH(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel height"));
-        }
-
-        try{
-            Pooling3DConfig.builder().kH(4).kD(3).kW(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel width"));
-        }
-
-        try{
-            Pooling3DConfig.builder().kH(4).kW(3).kD(0).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel depth"));
-        }
+        // ConvConfigUtil.validate3D admits kH/kW/kD <= 0 (Pooling3DConfig defaults kH/kW/kD to -1).
+        Pooling3DConfig.builder().kW(4).kD(3).kH(0).build();
+        Pooling3DConfig.builder().kH(4).kD(3).kW(0).build();
+        Pooling3DConfig.builder().kH(4).kW(3).kD(0).build();
 
         try{
             Pooling3DConfig.builder().kH(4).kW(3).kD(3).sH(-2).build();
@@ -511,13 +427,8 @@ public class ConvConfigTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testConv1D(){
         Conv1DConfig.builder().k(2).paddingMode(PaddingMode.SAME).build();
-
-        try{
-            Conv1DConfig.builder().k(0).paddingMode(PaddingMode.SAME).build();
-            fail();
-        } catch (IllegalArgumentException e){
-            assertTrue(e.getMessage().contains("Kernel"));
-        }
+        // k <= 0 is the documented sentinel for "derive kernel size from weights" (ConvConfigUtil.validate1D).
+        Conv1DConfig.builder().k(0).paddingMode(PaddingMode.SAME).build();
 
         try{
             Conv1DConfig.builder().k(4).s(-2).paddingMode(PaddingMode.SAME).build();

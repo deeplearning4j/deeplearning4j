@@ -173,7 +173,7 @@ DECLARE_TYPES(assign) {
 DECLARE_TYPES(assign_bp) {
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_INTS,ALL_FLOATS,ALL_STRINGS});
   // Same-position gradients of x (zero) and y (the incoming gradient, summed over y's broadcast axes).
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 CUSTOM_OP_IMPL(assign_bp, 3, 2, false, 0, 0) {

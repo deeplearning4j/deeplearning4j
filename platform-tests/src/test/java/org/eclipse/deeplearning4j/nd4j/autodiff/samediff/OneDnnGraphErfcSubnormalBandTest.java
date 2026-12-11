@@ -123,11 +123,13 @@ class OneDnnGraphErfcSubnormalBandTest {
 
         try (SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getEnvironment().allowHelpers(false);
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
             sd.setGraphExecutionMode(GraphExecutionMode.ONEDNN);
             stage.build(sd);
             sd.setOutputs("out");
+            sd.output(stage.feed(), "out");
             final INDArray actual = sd.output(stage.feed(), "out").get("out");
             final String context = "ONEDNN_GRAPH " + stage + " x=" + Arrays.toString(stage.x)
                     + (stage.y == null ? "" : " y=" + Arrays.toString(stage.y));
@@ -138,6 +140,7 @@ class OneDnnGraphErfcSubnormalBandTest {
                         expected, actual);
             }
         } finally {
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }

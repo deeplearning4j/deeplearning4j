@@ -266,6 +266,7 @@ DECLARE_TYPES(causal_conv1d_with_prefix) {
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
+    getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
 }
 
 DECLARE_SHAPE_FN(causal_conv1d_with_prefix) {

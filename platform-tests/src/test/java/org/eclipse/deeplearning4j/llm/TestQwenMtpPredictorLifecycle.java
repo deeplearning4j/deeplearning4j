@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.nd4j.linalg.indexing.NDArrayIndex.all;
 import static org.nd4j.linalg.indexing.NDArrayIndex.interval;
 
@@ -77,6 +78,9 @@ public class TestQwenMtpPredictorLifecycle {
 
     @Test void actualPredictorNaturalLifecycle() throws Exception {
         assertTrue(Nd4j.backends().isCudaAvailable(), "CUDA probe, not a skipped CPU result");
+        File cachedConfig = new File(new File(System.getProperty("user.home"), ".cache/dl4j-llm-models"),
+                PREFIX + "config.json");
+        assumeTrue(cachedConfig.isFile(), "Cache-only Qwen3.6-27B-NVFP4 predictor config not cached: " + cachedConfig);
         List<String> failures = new ArrayList<>();
         int mask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
         int level = Nd4j.getNativeOps().dspDiagGetLevel();

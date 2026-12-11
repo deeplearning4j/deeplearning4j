@@ -310,17 +310,7 @@ static void reduceExec31(const X* x, const LongType* xShapeInfo, Z* z, const Lon
 
       auto s = reduceStart<OpType>(x0);
 
-      if (xStrd1 == 1)
-        for (LongType i2 = 0; i2 < xAxis2; ++i2)
-          for (LongType i1 = 0; i1 < xAxis1; ++i1) {
-#if defined(PRINT_INDICES)
-            shape::printShapeInfo(xShapeInfo);
-            shape::printShapeInfo(zShapeInfo);
-            printf("Index i0,i1,i2 is %lld,%lld,%lld reduceExec31\n", i0,i1,i2);
-#endif
-            s = reduceStepAt<OpType>(s, x0[i1 + i2 * xStrd2], i1 * lStrd1 + i2, compatibleExtraParams);
-          }
-      else if (xStrd2 == 1)
+      if (xStrd2 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2) {
 #if defined(PRINT_INDICES)
@@ -440,30 +430,7 @@ SD_LIB_HIDDEN void reduceExec41(const X* x,
 
       auto s = reduceStart<OpType>(x0);
 
-      if (xStrd1 == 1)
-        for (LongType i3 = 0; i3 < xAxis3; ++i3)
-          for (LongType i2 = 0; i2 < xAxis2; ++i2)
-            for (LongType i1 = 0; i1 < xAxis1; ++i1) {
-#if defined(PRINT_INDICES)
-              shape::printShapeInfo(xShapeInfo);
-              shape::printShapeInfo(zShapeInfo);
-              printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset is %lld reduceExec41\n", i0,i1,i2,i3,i1 + i2 * xStrd2 + i3 * xStrd3);
-#endif
-              s = reduceStepAt<OpType>(s, x0[i1 + i2 * xStrd2 + i3 * xStrd3], i1 * lStrd1 + i2 * lStrd2 + i3, compatibleExtraParams);
-            }
-      else if (xStrd2 == 1)
-        for (LongType i1 = 0; i1 < xAxis1; ++i1)
-          for (LongType i3 = 0; i3 < xAxis3; ++i3)
-            for (LongType i2 = 0; i2 < xAxis2; ++i2) {
-#if defined(PRINT_INDICES)
-              shape::printShapeInfo(xShapeInfo);
-              shape::printShapeInfo(zShapeInfo);
-              printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld offset is %lld reduceExec41\n", i0,i1,i2,i3,i1 * xStrd1 + i2 + i3 * xStrd3);
-#endif
-              s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 + i3 * xStrd3], i1 * lStrd1 + i2 * lStrd2 + i3, compatibleExtraParams);
-            }
-
-      else if (xStrd3 == 1)
+      if (xStrd3 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
             for (LongType i3 = 0; i3 < xAxis3; ++i3) {
@@ -525,17 +492,7 @@ SD_LIB_HIDDEN void reduceExec42(const X* x, const LongType* xShapeInfo, Z* z, co
 
         auto s = reduceStart<OpType>(x1);
 
-        if (xStrd2 == 1)
-          for (LongType i3 = 0; i3 < xAxis3; ++i3)
-            for (LongType i2 = 0; i2 < xAxis2; ++i2) {
-#if defined(PRINT_INDICES)
-              shape::printShapeInfo(xShapeInfo);
-              shape::printShapeInfo(zShapeInfo);
-              printf("Index i0,i1,i2,i3 is %lld,%lld,%lld,%lld reduceExec42\n", i0,i1,i2,i3);
-#endif
-              s = reduceStepAt<OpType>(s, x1[i2 + i3 * xStrd3], i2 * lStrd2 + i3, compatibleExtraParams);
-            }
-        else if (xStrd3 == 1)
+        if (xStrd3 == 1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
             for (LongType i3 = 0; i3 < xAxis3; ++i3) {
 #if defined(PRINT_INDICES)
@@ -660,41 +617,7 @@ SD_LIB_HIDDEN void reduceExec51(const X* x, const LongType* xShapeInfo, Z* z, co
 
       auto s = reduceStart<OpType>(x0);
 
-      if (xStrd1 == 1)
-        for (LongType i4 = 0; i4 < xAxis4; ++i4)
-          for (LongType i3 = 0; i3 < xAxis3; ++i3)
-            for (LongType i2 = 0; i2 < xAxis2; ++i2)
-              for (LongType i1 = 0; i1 < xAxis1; ++i1) {
-#if defined(PRINT_INDICES)
-                shape::printShapeInfo(xShapeInfo);
-                shape::printShapeInfo(zShapeInfo);
-                printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld reduceExec51\n", i0,i1,i2,i3,i4);
-#endif
-                s = reduceStepAt<OpType>(s, x0[i1 + i2 * xStrd2 + i3 * xStrd3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
-              }
-      else if (xStrd2 == 1)
-        for (LongType i4 = 0; i4 < xAxis4; ++i4)
-          for (LongType i3 = 0; i3 < xAxis3; ++i3)
-            for (LongType i1 = 0; i1 < xAxis1; ++i1)
-              for (LongType i2 = 0; i2 < xAxis2; ++i2) {
-#if defined(PRINT_INDICES)
-                shape::printShapeInfo(xShapeInfo);
-                shape::printShapeInfo(zShapeInfo);
-                printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld  offset %lldreduceExec51\n", i0,i1,i2,i3,i4,i1 * xStrd1 + i2 + i3 * xStrd3 + i4 * xStrd4);
-#endif
-                s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 + i3 * xStrd3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
-              }
-      else if (xStrd3 == 1)
-        for (LongType i1 = 0; i1 < xAxis1; ++i1)
-          for (LongType i2 = 0; i2 < xAxis2; ++i2)
-            for (LongType i4 = 0; i4 < xAxis4; ++i4)
-              for (LongType i3 = 0; i3 < xAxis3; ++i3) {
-#if defined(PRINT_INDICES)
-                printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld  offset %lld reduceExec51\n", i0,i1,i2,i3,i4,i1 * xStrd1 + i2 * xStrd2 + i3 + i4 * xStrd4);
-#endif
-                s = reduceStepAt<OpType>(s, x0[i1 * xStrd1 + i2 * xStrd2 + i3 + i4 * xStrd4], i1 * lStrd1 + i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
-              }
-      else if (xStrd4 == 1)
+      if (xStrd4 == 1)
         for (LongType i1 = 0; i1 < xAxis1; ++i1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
             for (LongType i3 = 0; i3 < xAxis3; ++i3)
@@ -758,29 +681,7 @@ SD_LIB_HIDDEN void reduceExec52(const X* x, const LongType* xShapeInfo, Z* z, co
 
         auto s = reduceStart<OpType>(x1);
 
-        if (xStrd2 == 1)
-          for (LongType i4 = 0; i4 < xAxis4; ++i4)
-            for (LongType i3 = 0; i3 < xAxis3; ++i3)
-              for (LongType i2 = 0; i2 < xAxis2; ++i2) {
-#if defined(PRINT_INDICES)
-                shape::printShapeInfo(xShapeInfo);
-                shape::printShapeInfo(zShapeInfo);
-                printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec52\n", i0,i1,i2,i3,i4,i2 + i3 * xStrd3 + i4 * xStrd4);
-#endif
-                s = reduceStepAt<OpType>(s, x1[i2 + i3 * xStrd3 + i4 * xStrd4], i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
-              }
-        else if (xStrd3 == 1)
-          for (LongType i2 = 0; i2 < xAxis2; ++i2)
-            for (LongType i4 = 0; i4 < xAxis4; ++i4)
-              for (LongType i3 = 0; i3 < xAxis3; ++i3) {
-#if defined(PRINT_INDICES)
-                shape::printShapeInfo(xShapeInfo);
-                shape::printShapeInfo(zShapeInfo);
-                printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec52\n", i0,i1,i2,i3,i4,i2 + i3 * xStrd3 + i4 * xStrd4);
-#endif
-                s = reduceStepAt<OpType>(s, x1[i2 * xStrd2 + i3 + i4 * xStrd4], i2 * lStrd2 + i3 * lStrd3 + i4, compatibleExtraParams);
-              }
-        else if (xStrd4 == 1)
+        if (xStrd4 == 1)
           for (LongType i2 = 0; i2 < xAxis2; ++i2)
             for (LongType i3 = 0; i3 < xAxis3; ++i3)
               for (LongType i4 = 0; i4 < xAxis4; ++i4) {
@@ -847,17 +748,7 @@ SD_LIB_HIDDEN void reduceExec53(const X* x, const LongType* xShapeInfo, Z* z, co
 
           auto s = reduceStart<OpType>(x2);
 
-          if (xStrd3 == 1)
-            for (LongType i4 = 0; i4 < xAxis4; ++i4)
-              for (LongType i3 = 0; i3 < xAxis3; ++i3) {
-#if defined(PRINT_INDICES)
-                shape::printShapeInfo(xShapeInfo);
-                shape::printShapeInfo(zShapeInfo);
-                printf("Index i0,i1,i2,i3,i4 is %lld,%lld,%lld,%lld,%lld offset %lld reduceExec53\n", i0,i1,i2,i3,i4,i3 + i4 * xStrd4);
-#endif
-                s = reduceStepAt<OpType>(s, x2[i3 + i4 * xStrd4], i3 * lStrd3 + i4, compatibleExtraParams);
-              }
-          else if (xStrd4 == 1)
+          if (xStrd4 == 1)
             for (LongType i3 = 0; i3 < xAxis3; ++i3)
               for (LongType i4 = 0; i4 < xAxis4; ++i4) {
 #if defined(PRINT_INDICES)

@@ -70,25 +70,23 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
                 inputs.put("unchanged", unchanged);
                 Map<String, INDArray> output = materialize(session, inputs);
                 copies.add(output.get("a"));
-                copies.add(output.get("b"));
                 assertSame(caller, inputs.get("a"));
                 assertSame(view, inputs.get("b"));
                 assertSame(unchanged, output.get("unchanged"));
                 assertNotSame(caller, output.get("a"));
-                assertNotSame(view, output.get("b"));
+                // Same-dtype views are preserved without copying so shared layout lowering owns their addressing.
+                assertSame(view, output.get("b"));
                 assertEquals(DataType.FLOAT, output.get("a").dataType());
-                assertFalse(output.get("b").isView());
+                assertTrue(output.get("b").isView());
                 assertFalse(output.get("a").isAttached());
                 assertFalse(output.get("b").isAttached());
-                assertEquals(2, owned(session).size(), "Copies must be registered inside the helper");
+                assertEquals(1, owned(session).size(), "Cast copies must be registered inside the helper");
                 assertTrue(owns(session, output.get("a")));
-                assertTrue(owns(session, output.get("b")));
+                assertFalse(owns(session, output.get("b")));
                 assertFalse(owns(session, unchanged));
                 DataBuffer castBuffer = output.get("a").data();
-                DataBuffer viewBuffer = output.get("b").data();
                 session.closePooledResources();
                 assertTrue(castBuffer.wasClosed());
-                assertTrue(viewBuffer.wasClosed());
                 assertTrue(owned(session).isEmpty());
                 assertFalse(caller.data().wasClosed());
                 assertFalse(root.data().wasClosed());
@@ -112,27 +110,27 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
                     WorkspaceConfiguration.builder().initialSize(1024 * 1024).build(),
                     "placeholder-materialization-" + training);
             try {
+                INDArray view;
                 try (MemoryWorkspace ignored = workspace.notifyScopeEntered()) {
-                    Map<String, INDArray> output = materialize(session,
-                            inputs(caller, root.get(NDArrayIndex.interval(0, 2, 8))));
+                    view = root.get(NDArrayIndex.interval(0, 2, 8));
+                    Map<String, INDArray> output = materialize(session, inputs(caller, view));
                     copies.add(output.get("a"));
-                    copies.add(output.get("b"));
                     assertSame(workspace, Nd4j.getMemoryManager().getCurrentWorkspace(),
                             "Materialization must restore the caller's active workspace");
                     for (INDArray copy : copies) {
                         assertFalse(copy.isAttached(), "A pinned handle may outlive this workspace");
                         assertTrue(owns(session, copy));
                     }
+                    assertSame(view, output.get("b"));
+                    assertFalse(owns(session, view));
                 }
                 assertSame(previous, Nd4j.getMemoryManager().getCurrentWorkspace());
                 for (INDArray copy : copies) {
                     assertEquals(4.0, copy.sumNumber().doubleValue(), 0.0);
                 }
                 DataBuffer castBuffer = copies.get(0).data();
-                DataBuffer viewBuffer = copies.get(1).data();
                 session.closePooledResources();
                 assertTrue(castBuffer.wasClosed());
-                assertTrue(viewBuffer.wasClosed());
                 assertFalse(caller.data().wasClosed());
                 assertFalse(root.data().wasClosed());
             } finally {
@@ -180,7 +178,9 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
              INDArray newCopy = Nd4j.ones(DataType.FLOAT, 4)) {
             InferenceSession session = session(sd, training);
             try {
-                materialize(session, Map.of("a", interceptCastTo(caller, () -> olderCopy)));
+                // Materialize an earlier call on a distinct placeholder so the second call's "a"
+                // allocates a fresh copy rather than reusing "a"'s live staging buffer in place.
+                materialize(session, Map.of("unchanged", interceptCastTo(caller, () -> olderCopy)));
                 IllegalStateException allocationFailure = new IllegalStateException("second cast failed");
                 INDArray first = interceptCastTo(caller, () -> newCopy);
                 INDArray second = interceptCastTo(caller, () -> { throw allocationFailure; });

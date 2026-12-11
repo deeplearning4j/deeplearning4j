@@ -313,7 +313,6 @@ public class TritonGridProgramsReduceParityTest {
                     referencePlaceholders.put("input", contiguousInput);
                     expected = reference.output(referencePlaceholders, "out").get("out").dup();
                 }
-                env.allowHelpers(previousHelpers);
                 InferenceSession.setDynamicShapePlanEnabled(true);
                 try (INDArray actual = candidate.output(placeholders, "out").get("out").dup()) {
                     assertEquals(expected.dataType(), actual.dataType(), lane + "/" + c + " output dtype");

@@ -163,10 +163,15 @@ class JitLanePerfGateTest {
                     sd.setGraphExecutionMode(mode);
                     sd.setDspAutoCompileEnabled(true);
                     sd.setDspNativeAutoCompileEnabled(true);
+                    INDArray primeIn = input(op, PRIME_ROWS, PRIME_COLS);
                     Map<String, INDArray> in = new HashMap<>();
-                    in.put("x", input(op, PRIME_ROWS, PRIME_COLS));
-                    for (int i = 0; i < PRIMING_ITERATIONS; i++) {
-                        sd.output(in, "out");
+                    in.put("x", primeIn);
+                    try {
+                        for (int i = 0; i < PRIMING_ITERATIONS; i++) {
+                            sd.output(in, "out");
+                        }
+                    } finally {
+                        primeIn.close();
                     }
                 } finally {
                     InferenceSession.setDynamicShapePlanEnabled(priorEnabled);
@@ -201,7 +206,10 @@ class JitLanePerfGateTest {
             // Compile + freeze + capture happen inside sd.output(); replay() (below) requires
             // a plan to already exist, so warmup always goes through output(), never replay().
             for (int i = 0; i < WARMUP_ITERATIONS; i++) {
-                sd.output(in, "out");
+                Map<String, INDArray> warmOut = sd.output(in, "out");
+                if (!dspEnabled) {
+                    closeOutputs(warmOut);
+                }
             }
             Nd4j.getExecutioner().commit();
 
@@ -218,16 +226,20 @@ class JitLanePerfGateTest {
             double[] samplesMs = new double[TIMED_ITERATIONS];
             for (int i = 0; i < TIMED_ITERATIONS; i++) {
                 long t0 = System.nanoTime();
+                Map<String, INDArray> eagerOut = null;
                 if (handle != null) {
                     // Same executor primitive as sd.output(), minus InferenceSession
                     // bookkeeping -- see DspHandle.replay()'s javadoc.
                     handle.replay(in);
                 } else {
                     // Eager has no compiled plan to replay; sd.output() is the only path.
-                    sd.output(in, "out");
+                    eagerOut = sd.output(in, "out");
                 }
                 Nd4j.getExecutioner().commit();
                 samplesMs[i] = (System.nanoTime() - t0) / 1e6;
+                if (eagerOut != null) {
+                    closeOutputs(eagerOut);
+                }
             }
             double medianMs = median(samplesMs);
             // One N-element FLOAT32 read (x) plus one N-element FLOAT32 write (out).
@@ -236,6 +248,17 @@ class JitLanePerfGateTest {
             return new Timing(medianMs, gbPerSec);
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(priorEnabled);
+        }
+    }
+
+    private static void closeOutputs(Map<String, INDArray> outputs) {
+        if (outputs == null) {
+            return;
+        }
+        for (INDArray arr : outputs.values()) {
+            if (arr != null && arr.closeable() && !arr.wasClosed()) {
+                arr.close();
+            }
         }
     }
 
@@ -248,6 +271,7 @@ class JitLanePerfGateTest {
             inputs.put(op, input(op, ROWS, COLS));
         }
 
+        try {
         primeJitCaches();
 
         // Independent rotations per lane: no op is first for every lane, so a one-time
@@ -308,5 +332,12 @@ class JitLanePerfGateTest {
         System.out.println(report);
         assertTrue(failures.length() == 0,
                 "PTX throughput regression vs NVRTC/eager at 16M elements:\n" + report + failures);
+        } finally {
+            for (INDArray arr : inputs.values()) {
+                if (arr != null && arr.closeable() && !arr.wasClosed()) {
+                    arr.close();
+                }
+            }
+        }
     }
 }

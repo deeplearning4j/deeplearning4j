@@ -1647,12 +1647,17 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
   }
   requireNoStorageExactSelect(model, modelLabel != nullptr ? modelLabel : "model");
   const OpenVinoCompileConfig config = openVinoCompileConfig(precision);
-  const ov::AnyMap options = openVinoCompileOptions(config);
+  ov::AnyMap options = openVinoCompileOptions(config);
   // The configuration is part of the model's identity (ADR-0115 OpenVINO section): the plugin keys none of a
   // compile's options, so it is stamped into rt_info, which forEachModelIdentityPart reads. Stamped before the key.
   model->get_results().front()->get_rt_info()["dl4j_ov_compile_config"] = openVinoCompileFingerprint(config);
   const std::string key = modelArtifactKey(model, precision);
   const std::string modelName = modelLabel != nullptr ? modelLabel : "model";
+  const bool enableNodeProfiling =
+      DSP_DIAG_ENABLED(TIMING) && DspDiagnostics::getInstance().getLevel() >= DSP_LEVEL_FULL && modelName == "island";
+  if (enableNodeProfiling) {
+    options[ov::enable_profiling.name()] = true;
+  }
   dumpOpenVinoModelForDiagnostics(model, modelName, key, precision);
 
   // The cache tier lives under the DSP persistent root, which the request names when it carries one (as NNAPI's
@@ -1684,7 +1689,7 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
   // and re-JIT a model that is never executed wastes ~20-60 ms per probe (~2+ s on Vision Frame 0).
   const bool isProbeOnly = (modelName == "probe" || modelName == "probe-bisect");
   bool probeVerified = false;
-  if (!key.empty()) {
+  if (!key.empty() && !enableNodeProfiling) {
     KernelArtifactFields found;
     if (!bundleDir.empty() &&
         KernelArtifactStore::loadFromDirectory(layout, bundleDir, key, KernelArtifactGate::CACHED, blob, found)) {
@@ -1738,7 +1743,7 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
   }
   if (!compiled && !probeVerified) {
     compiled = core_.compile_model(model, "CPU", options);
-    if (!key.empty()) {
+    if (!key.empty() && !enableNodeProfiling) {
       try {
         std::ostringstream out;
         compiled->export_model(out);
@@ -4802,7 +4807,7 @@ Status OpenVinoGraphBackend::executeSegment(
       } else if (hasCachedStaticShape && !outputIsEmpty) {
         const size_t modelElements = portMeta->outputStaticElements[i];
         const size_t arrElements = static_cast<size_t>(arr->lengthOf());
-        const size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
+        const size_t bufBytes = arr->getDataBuffer() != nullptr ? arr->getDataBuffer()->getLenInBytes() : 0;
         const size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
         const size_t arrOffset = static_cast<size_t>(arr->offset());
         const size_t bufCapacityElements = elemSize > 0 ? (bufBytes / elemSize) - arrOffset : 0;
@@ -4823,7 +4828,7 @@ Status OpenVinoGraphBackend::executeSegment(
           size_t modelElements = 1;
           for (auto d : modelShape) modelElements *= d;
           size_t arrElements = static_cast<size_t>(arr->lengthOf());
-          size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
+          size_t bufBytes = arr->getDataBuffer() != nullptr ? arr->getDataBuffer()->getLenInBytes() : 0;
           size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
           size_t arrOffset = static_cast<size_t>(arr->offset());
           size_t bufCapacityElements = elemSize > 0 ? (bufBytes / elemSize) - arrOffset : 0;
@@ -4988,6 +4993,23 @@ Status OpenVinoGraphBackend::executeSegment(
       if (profileTiming) {
         const auto tInfer1 = std::chrono::steady_clock::now();
         profTotalInferMs += std::chrono::duration<double, std::milli>(tInfer1 - tInfer0).count();
+        if (DspDiagnostics::getInstance().getLevel() >= DSP_LEVEL_FULL) {
+          auto infos = request.get_profiling_info();
+          std::sort(infos.begin(), infos.end(), [](const ov::ProfilingInfo& a, const ov::ProfilingInfo& b) {
+            return a.real_time > b.real_time;
+          });
+          long long totalRealUs = 0;
+          for (const auto& info : infos) totalRealUs += info.real_time.count();
+          DSP_DIAG(TIMING, "ov_node_profile_summary total_real_us=%lld nodes=%zu", totalRealUs, infos.size());
+          for (size_t idx = 0; idx < infos.size() && idx < 30; ++idx) {
+            const auto& info = infos[idx];
+            if (info.real_time.count() == 0 && info.cpu_time.count() == 0) continue;
+            DSP_DIAG(TIMING, "ov_node_profile [%zu] real_us=%lld cpu_us=%lld type=%s exec=%s name=%s",
+                     idx, static_cast<long long>(info.real_time.count()),
+                     static_cast<long long>(info.cpu_time.count()), info.node_type.c_str(),
+                     info.exec_type.c_str(), info.node_name.c_str());
+          }
+        }
       }
     } catch (const std::exception& e) {
       DSP_DIAG(EXECUTE, "OpenVINO: infer() failed: %s", e.what());
@@ -5173,10 +5195,10 @@ Status OpenVinoGraphBackend::executeSegment(
         continue;
       }
 
-      // A legitimately empty output (zero-length reduced axis, see the
-      // dummy-buffer handling above) has no DataBuffer to size — there is
-      // nothing to overrun because actualElements is 0 for it too.
-      if (actualElements == 0 && (arr->isEmpty() || arr->lengthOf() == 0)) {
+      // A legitimately empty output (zero-length reduced axis or empty rank-0
+      // array whose ov::Shape{} has shape_size == 1, see the dummy-buffer
+      // handling above) has no DataBuffer to size or validate.
+      if (arr->isEmpty() || arr->lengthOf() == 0) {
         continue;
       }
       if (i < island.outputIsBandWideStorage.size() && island.outputIsBandWideStorage[i]) {
@@ -5184,7 +5206,7 @@ Status OpenVinoGraphBackend::executeSegment(
         // elements (4 bytes each) per original 8-byte DOUBLE/INT64/UINT64
         // element -- so validate against the array's true byte capacity
         // rather than comparing element counts directly.
-        size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
+        size_t bufBytes = arr->getDataBuffer() != nullptr ? arr->getDataBuffer()->getLenInBytes() : 0;
         size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
         size_t arrOffset = static_cast<size_t>(arr->offset());
         size_t bufCapacityBytes = elemSize > 0 ? bufBytes - arrOffset * elemSize : 0;
@@ -5208,7 +5230,7 @@ Status OpenVinoGraphBackend::executeSegment(
         }
         continue;
       }
-      size_t bufBytes = arr->getDataBuffer()->getLenInBytes();
+      size_t bufBytes = arr->getDataBuffer() != nullptr ? arr->getDataBuffer()->getLenInBytes() : 0;
       size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
       size_t arrOffset = static_cast<size_t>(arr->offset());
       size_t bufCapacity = elemSize > 0 ? (bufBytes / elemSize) - arrOffset : 0;
@@ -5233,6 +5255,9 @@ Status OpenVinoGraphBackend::executeSegment(
         continue;
       }
       NDArray* arr = outputSlots[island.outputSlotMap[i]];
+      if (arr == nullptr || arr->isEmpty() || arr->lengthOf() == 0) {
+        continue;
+      }
       if (i < island.outputIsBandWideStorage.size() && island.outputIsBandWideStorage[i] && !sharesEarlierResult(i)) {
         // Byte-reinterpret, never a numeric Convert -- ovUnstageOutput's
         // stagedType parameter feeds NDArray::assign, which casts values;

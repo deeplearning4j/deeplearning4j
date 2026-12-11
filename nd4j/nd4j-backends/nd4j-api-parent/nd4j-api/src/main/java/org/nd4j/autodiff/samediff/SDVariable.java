@@ -1818,6 +1818,17 @@ public class SDVariable implements Serializable {
         int shrink_axis = binArrToInt(shrink_axis_mask_arr);
 
         if(variableIndices) {
+            for (int i = 0; i < beginParts.length; i++) {
+                if (beginParts[i].dataType() != DataType.INT64) {
+                    beginParts[i] = beginParts[i].castTo(DataType.INT64);
+                }
+                if (endParts[i].dataType() != DataType.INT64) {
+                    endParts[i] = endParts[i].castTo(DataType.INT64);
+                }
+                if (stridesParts[i].dataType() != DataType.INT64) {
+                    stridesParts[i] = stridesParts[i].castTo(DataType.INT64);
+                }
+            }
             // Stack the parts to create complete begin/end/stride tensors
             SDVariable beginVar = sameDiff.concat(0, beginParts);
             SDVariable endVar = sameDiff.concat(0, endParts);

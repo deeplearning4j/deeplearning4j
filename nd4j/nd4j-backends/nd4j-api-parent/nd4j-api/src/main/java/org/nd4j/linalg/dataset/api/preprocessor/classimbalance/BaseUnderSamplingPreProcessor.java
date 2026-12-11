@@ -106,25 +106,27 @@ public abstract class BaseUnderSamplingPreProcessor {
     */
     private INDArray calculateBernoulli(INDArray minorityLabels, INDArray labelMask, double targetMinorityDist) {
 
-        INDArray minorityClass = minorityLabels.castTo(DataType.FLOAT).mul(labelMask);
-        INDArray majorityClass = minorityLabels.castTo(DataType.FLOAT).rsub(1.0f).mul(labelMask);
+        INDArray labelMaskFloat = labelMask.castTo(DataType.FLOAT);
+        INDArray minorityClass = minorityLabels.castTo(DataType.FLOAT).mul(labelMaskFloat);
+        INDArray majorityClass = minorityLabels.castTo(DataType.FLOAT).rsub(1.0f).mul(labelMaskFloat);
 
         //all minorityLabel class, keep masks as is
         //presence of minority class and donotmask minority windows set to true return label as is
         if (majorityClass.sumNumber().intValue() == 0
                         || (minorityClass.sumNumber().intValue() > 0 && donotMaskMinorityWindows))
-            return labelMask.castTo(DataType.FLOAT).dup();
+            return labelMaskFloat.dup();
         //all majority class and set to not mask all majority windows sample majority class by 1-targetMinorityDist
         if (minorityClass.sumNumber().intValue() == 0 && !maskAllMajorityWindows)
-            return labelMask.castTo(DataType.FLOAT).mul(1 - targetMinorityDist);
+            return labelMaskFloat.mul((float) (1.0 - targetMinorityDist));
 
         //Probabilities to be used for bernoulli sampling
         INDArray minoritymajorityRatio = minorityClass.sum(1).div(majorityClass.sum(1));
-        INDArray majorityBernoulliP = minoritymajorityRatio.mul(1 - targetMinorityDist).div(targetMinorityDist);
+        INDArray majorityBernoulliP = minoritymajorityRatio.mul((float) (1.0 - targetMinorityDist))
+                        .div((float) targetMinorityDist);
         BooleanIndexing.replaceWhere(majorityBernoulliP, 1.0, Conditions.greaterThan(1.0)); //if minority ratio is already met round down to 1.0
         // Clamp to [0, 1] to ensure valid Bernoulli probabilities
         BooleanIndexing.replaceWhere(majorityBernoulliP, 0.0, Conditions.lessThan(0.0));
-        return majorityClass.castTo(DataType.FLOAT).muliColumnVector(majorityBernoulliP).addi(minorityClass);
+        return majorityClass.muliColumnVector(majorityBernoulliP).addi(minorityClass);
     }
 
     private void validateData(INDArray label, INDArray labelMask) {
@@ -139,8 +141,8 @@ public abstract class BaseUnderSamplingPreProcessor {
         }
         if (label.size(1) == 2) {
             //check if label is of size one hot
-            INDArray sum1 = label.sum(1).mul(labelMask);
             INDArray floatMask = labelMask.castTo(label.dataType());
+            INDArray sum1 = label.sum(1).mul(floatMask);
             if (!sum1.equals(floatMask)) {
                 throw new IllegalArgumentException("Labels of size minibatchx2xtimesteps are expected to be one hot."
                                 + label.toString() + "\n is not one-hot");

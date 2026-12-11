@@ -130,4 +130,12 @@ public class RoPE extends DynamicCustomOp {
     public int getNumOutputs() {
         return 1;
     }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        configureFromArguments();
+        return Collections.singletonList(
+                new RoPEBp(sameDiff, arg(0), gradients.get(0), mode, nPast, nDims, freqBase, freqScale)
+                        .outputVariable());
+    }
 }

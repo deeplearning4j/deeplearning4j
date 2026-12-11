@@ -124,7 +124,8 @@ class OpenVinoPlatformExactNamesSourceTest {
         Matcher compiles = compileCall.matcher(backend);
         assertTrue(compiles.find(), "the backend compiles through ov::Core::compile_model");
         assertFalse(compiles.find(), "exactly one compile_model call site in OpenVinoGraphBackend.cpp");
-        assertTrue(backend.contains("core_.compile_model(model, \"CPU\", openVinoCompileOptions(config))"));
+        assertTrue(backend.contains("ov::AnyMap options = openVinoCompileOptions(config);"));
+        assertTrue(backend.contains("core_.compile_model(model, \"CPU\", options)"));
         for (String file : List.of("OpenVinoKernelExprLane.cpp", "OpenVinoKernelExprLane.h", "OpenVinoGraphBackend.h")) {
             String text = source(lanePath + file).replaceAll("(?s)/\\*.*?\\*/|//[^\\n]*", "");
             assertFalse(compileCall.matcher(text).find(), file + " compiles no model of its own");
@@ -164,7 +165,7 @@ class OpenVinoPlatformExactNamesSourceTest {
         String cpp = source("libnd4j/include/graph/cpu/OneDnnGraphBackend.cpp");
         assertTrue(cpp.contains("outputProducer.find(slots[s].wiring.inputSourceIndices[input])"));
         assertFalse(cpp.contains("const int producerSlot = slots[s].wiring.inputSourceIndices[input]"));
-        assertTrue(cpp.contains("THROW_EXCEPTION(contractViolation.c_str())"));
+        assertTrue(cpp.contains("THROW_EXCEPTION(\"oneDNN ordered operand names an input the slot's wiring does not hold\")"));
         // oneDnnWindowContract/describeConvolutionContract moved out of this file: window/convolution
         // geometry is decoded once, centrally, by kernelspec::decodeWindowRegion (ConvolutionContract.cpp's
         // describeConvolutionContract, through WindowInvocation.h) -- OneDnnGraphKernelExprLane.cpp calls

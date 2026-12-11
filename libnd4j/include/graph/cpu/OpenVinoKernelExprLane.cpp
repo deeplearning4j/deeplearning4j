@@ -299,11 +299,132 @@ class StorageBitcastOp : public ov::op::Op {
   bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override {
     outputs.at(0).set_shape(inputs.at(0).get_shape());
     const size_t bytes = inputs.at(0).get_byte_size();
-    if (bytes != 0) std::memcpy(outputs.at(0).data(), inputs.at(0).data(), bytes);
+    if (bytes == 0) return true;
+    const auto* src = static_cast<const uint8_t*>(inputs.at(0).data());
+    auto* dst = static_cast<uint8_t*>(outputs.at(0).data());
+    if (bytes < (size_t{1} << 18)) {
+      std::memcpy(dst, src, bytes);
+    } else {
+      const size_t chunks = std::min<size_t>(16, bytes / (size_t{1} << 16));
+      const size_t per = bytes / chunks;
+      samediff::Threads::parallel_for(
+          [src, dst, bytes, chunks, per](uint64_t /*threadId*/, int64_t start, int64_t stop, int64_t /*inc*/) {
+            for (int64_t c = start; c < stop; ++c) {
+              const size_t off = static_cast<size_t>(c) * per;
+              const size_t len = (static_cast<size_t>(c) + 1 == chunks) ? (bytes - off) : per;
+              std::memcpy(dst + off, src + off, len);
+            }
+            },
+            0, static_cast<int64_t>(chunks), 1);
+      }
+      return true;
+    }
+ private:
+  ov::element::Type target_ = ov::element::dynamic;
+};
+
+// Exact scalar dtype-carrier conversion where OpenVINO CPU 2026.0.0 lacks a native exact Convert
+// (mode 0: f32->bf16 IEEE RNE on non-BF16 AVX2 hosts where ov::intel_cpu::bfloat16_t drops +0x7FFF
+// and jit_uni_vcvtneps2bf16 is null; mode 1: u32-bits-in-i32 -> f32; mode 2: f32 -> saturating u32-bits-in-i32).
+class StorageConvertOp : public ov::op::Op {
+ public:
+  OPENVINO_OP("StorageConvert", "dl4j_expr");
+  StorageConvertOp() = default;
+  StorageConvertOp(const OvValue& value, ov::element::Type target, int64_t mode)
+      : ov::op::Op({value}), target_(target), mode_(mode) {
+    if (target_ == ov::element::bf16 || target_ == ov::element::f16) {
+      get_rt_info()[ov::StorageExact::get_type_info_static()] = ov::StorageExact{};
+    }
+    constructor_validate_and_infer_types();
+  }
+  void validate_and_infer_types() override {
+    set_output_type(0, target_, get_input_partial_shape(0));
+  }
+  bool visit_attributes(ov::AttributeVisitor& visitor) override {
+    visitor.on_attribute("target", target_);
+    visitor.on_attribute("mode", mode_);
     return true;
+  }
+  ov::NodeVector::value_type clone_with_new_inputs(const ov::OutputVector& values) const override {
+    return std::make_shared<StorageConvertOp>(values.at(0), target_, mode_);
+  }
+  bool can_constant_fold(const ov::OutputVector&) const override {
+    return target_ != ov::element::bf16 && target_ != ov::element::f16;
+  }
+  bool has_evaluate() const override { return true; }
+  bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override {
+    const ov::Shape shape = inputs.at(0).get_shape();
+    outputs.at(0).set_shape(shape);
+    const size_t n = ov::shape_size(shape);
+    if (n == 0) return true;
+    const auto runRange = [&](auto&& fn) {
+      if (n < (size_t{1} << 16)) {
+        fn(size_t{0}, n);
+      } else {
+        const size_t chunks = std::min<size_t>(32, n / (size_t{1} << 14));
+        const size_t per = n / chunks;
+        samediff::Threads::parallel_for(
+            [&](uint64_t /*threadId*/, int64_t start, int64_t stop, int64_t /*inc*/) {
+              for (int64_t c = start; c < stop; ++c) {
+                const size_t i0 = static_cast<size_t>(c) * per;
+                const size_t i1 = (static_cast<size_t>(c) + 1 == chunks) ? n : (i0 + per);
+                fn(i0, i1);
+              }
+            },
+            0, static_cast<int64_t>(chunks), 1);
+      }
+    };
+    if (mode_ == 0) {
+      // Exact IEEE-754 RNE f32 -> bf16 with canonical NaN 0x7FC0.
+      const auto* src = static_cast<const uint32_t*>(inputs.at(0).data());
+      auto* dst = static_cast<uint16_t*>(outputs.at(0).data());
+      runRange([src, dst](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+          const uint32_t b = src[i];
+          if ((b & 0x7FFFFFFFu) > 0x7F800000u) {
+            dst[i] = 0x7FC0u;
+          } else {
+            const uint32_t lsb = (b >> 16) & 1u;
+            dst[i] = static_cast<uint16_t>((b + 0x7FFFu + lsb) >> 16);
+          }
+        }
+      });
+      return true;
+    }
+    if (mode_ == 1) {
+      // Exact u32 (carried as i32 bits) -> f32.
+      const auto* src = static_cast<const uint32_t*>(inputs.at(0).data());
+      auto* dst = static_cast<float*>(outputs.at(0).data());
+      runRange([src, dst](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+          dst[i] = static_cast<float>(src[i]);
+        }
+      });
+      return true;
+    }
+    if (mode_ == 2) {
+      // Exact saturating f32 -> u32 (carried as i32 bits).
+      const auto* src = static_cast<const float*>(inputs.at(0).data());
+      auto* dst = static_cast<uint32_t*>(outputs.at(0).data());
+      runRange([src, dst](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+          const float v = src[i];
+          if (!(v > 0.0f)) {
+            dst[i] = 0u;
+          } else if (v >= 4294967296.0f) {
+            dst[i] = 0xFFFFFFFFu;
+          } else {
+            dst[i] = static_cast<uint32_t>(v);
+          }
+        }
+      });
+      return true;
+    }
+    return false;
   }
  private:
   ov::element::Type target_ = ov::element::dynamic;
+  int64_t mode_ = 0;
 };
 
 struct OpenVinoExprLane {
@@ -351,6 +472,29 @@ struct OpenVinoExprLane {
   std::vector<LongType> reduceFoldShape;
   std::vector<int> reduceFoldAxes;
   bool reduceFoldBound = false;
+  // Per-model cache of row-tree v1::Split nodes so multi-pass normalizations (layer_norm mean + variance)
+  // reuse the same split of a shared input tensor instead of copying the full tensor twice.
+  struct RowSplitKey {
+    const ov::Node* node = nullptr;
+    size_t outputIndex = 0;
+    int64_t axis = 0;
+    LongType rows = 0;
+    LongType width = 0;
+    bool operator==(const RowSplitKey& o) const {
+      return node == o.node && outputIndex == o.outputIndex && axis == o.axis && rows == o.rows && width == o.width;
+    }
+  };
+  struct RowSplitKeyHash {
+    size_t operator()(const RowSplitKey& k) const {
+      size_t h = std::hash<const ov::Node*>{}(k.node);
+      h ^= std::hash<size_t>{}(k.outputIndex) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= std::hash<int64_t>{}(k.axis) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= std::hash<LongType>{}(k.rows) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= std::hash<LongType>{}(k.width) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  std::unordered_map<RowSplitKey, std::shared_ptr<ov::op::v1::Split>, RowSplitKeyHash> rowSplitCache;
   // KernelTemplates.h's foldStep also instantiates over this lane (ConvolutionGemmTemplates.h's
   // GEMM-scheduled CONVOLUTION rows reduce their accumulation through emitStreamedContract, which
   // reaches foldStep the same way a per-element EXPAND lane does) even though this lane's own
@@ -654,6 +798,10 @@ struct OpenVinoExprLane {
   kernelspec::RouteVerdict wholeSpaceCoordinatesReason(const kernelspec::CoordinateCompactionContract& contract);
   std::vector<Value> wholeSpaceCoordinates(const Value& condition,
                                            const kernelspec::CoordinateCompactionContract& contract);
+
+  // ADR-0141 storage views across scratch (HasScratchRetype; DispatchIO::retypeScratchEdge):
+  // delegates directly to openVinoStorageRetype (StorageBitcastOp).
+  Value retypeScratch(const Value& value, DataType to);
 };
 
 using OvExprArgs = kernelspec::ExprStatementArgs<OpenVinoExprLane::Value>;
@@ -812,12 +960,26 @@ const OvValue& operand(const OpenVinoExprLane::Value* value) { return *value; }
 // narrows to i32 everywhere else (tensorizedScatterUnique's note). A value
 // read back from a scatter is therefore held through the scatter's own
 // operands: holdStorageOperand's walk stops at the unmarked ScatterUpdate.
+// Nor is a v1::Reshape marked: Reshape is type-preserving (it inherits its
+// element type from input 0), whereas OpenVINO's ReshapeSequenceFusion fuses
+// consecutive Reshapes into a new Reshape with an i64 target-shape Constant
+// and OR-merges StorageExact onto it; ConvertPrecision then skips the fused
+// Reshape and leaves the i64 shape constant, which oneDNN rejects ("CPU plugin
+// does not support i64 for use with oneDNN", measured on sparse_mul_mat and
+// vision_encode_patches at F16/BF16). Holding input 0 keeps the data producer
+// exact while leaving Reshape's shape constant subject to ConvertPrecision.
+void holdStorageOperand(const OvValue& value);
+
 void markStorageExactIfNarrow(const OvValue& value) {
   const ov::element::Type type = value.get_element_type();
   if (type != ov::element::f16 && type != ov::element::bf16 && type != ov::element::f64 &&
       type != ov::element::i64 && type != ov::element::u64)
     return;
   const std::shared_ptr<ov::Node> producer = value.get_node_shared_ptr();
+  if (ov::is_type<ov::op::v1::Reshape>(producer)) {
+    holdStorageOperand(producer->input_value(0));
+    return;
+  }
   if (ov::is_type<ov::op::v1::Select>(producer) || ov::is_type<ov::op::v3::ScatterUpdate>(producer)) return;
   producer->get_rt_info()[ov::StorageExact::get_type_info_static()] = ov::StorageExact{};
 }
@@ -1645,7 +1807,7 @@ OvValue carrierSelect(DataType type, const OvValue& cond, const OvValue& t, cons
 void holdStorageOperandVisited(const OvValue& value, std::unordered_set<const ov::Node*>& visited) {
   const std::shared_ptr<ov::Node> node = value.get_node_shared_ptr();
   if (!node || !visited.insert(node.get()).second) return;
-  markStorageExactIfNarrow(value);
+  if (!ov::is_type<ov::op::v1::Reshape>(node)) markStorageExactIfNarrow(value);
   if (ov::is_type<ov::op::v3::Broadcast>(node) || ov::is_type<ov::op::v1::Broadcast>(node) ||
       ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v1::Transpose>(node) ||
       ov::is_type<ov::op::v8::Gather>(node) || ov::is_type<ov::op::v7::Gather>(node) ||
@@ -1983,6 +2145,25 @@ OvValue storageWordsOf(const OvValue& x) {
       return moved->output(0);
     }
   }
+  if (const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(node);
+      gather && gather->get_batch_dims() == 0 && isEightByteStorage(gather->get_input_element_type(0)) &&
+      gather->get_input_partial_shape(0).rank().is_static() &&
+      gather->get_input_partial_shape(0).rank().get_length() > 0) {
+    if (const auto axisConst = ov::as_type_ptr<ov::op::v0::Constant>(gather->input_value(2).get_node_shared_ptr())) {
+      const auto axisVals = axisConst->cast_vector<int64_t>();
+      const int64_t rank = gather->get_input_partial_shape(0).rank().get_length();
+      if (axisVals.size() == 1) {
+        const int64_t normAxis = axisVals[0] < 0 ? rank + axisVals[0] : axisVals[0];
+        if (normAxis >= 0 && normAxis < rank) {
+          const OvValue words = storageWordsOf(gather->input_value(0));
+          const auto axisNode = ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(normAxis)});
+          const auto moved = std::make_shared<ov::op::v8::Gather>(words, gather->input_value(1), axisNode->output(0), 0);
+          if (ov::pass::constant_folding_is_disabled(gather)) ov::pass::disable_constant_folding(moved);
+          return moved->output(0);
+        }
+      }
+    }
+  }
   if (const auto joined = ov::as_type_ptr<StorageWordsOp>(node);
       joined && isEightByteStorage(joined->get_output_element_type(0)) &&
       joined->get_input_element_type(0) == ov::element::i32) {
@@ -1992,6 +2173,22 @@ OvValue storageWordsOf(const OvValue& x) {
       cast && isEightByteStorage(cast->get_input_element_type(0)) &&
       isEightByteStorage(cast->get_output_element_type(0))) {
     return storageWordsOf(cast->input_value(0));
+  }
+  if (x.get_element_type() == ov::element::i64 && node &&
+      node->get_rt_info().count(ov::StorageExact::get_type_info_static()) == 0 &&
+      (ov::is_type<ov::op::v1::Add>(node) || ov::is_type<ov::op::v1::Multiply>(node) ||
+       (ov::is_type<ov::op::v0::Convert>(node) && node->input_value(0).get_element_type() == ov::element::i32))) {
+    const OvValue low = std::make_shared<ov::op::v0::Convert>(x, ov::element::i32)->output(0);
+    const OvValue zero = ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(0)})->output(0);
+    const OvValue negOne = ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(-1)})->output(0);
+    const OvValue neg = std::make_shared<ov::op::v1::Less>(low, zero)->output(0);
+    const OvValue high = std::make_shared<ov::op::v1::Select>(neg, negOne, zero)->output(0);
+    const OvValue axis = ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(-1)})->output(0);
+    return std::make_shared<ov::op::v0::Concat>(
+               ov::OutputVector{std::make_shared<ov::op::v0::Unsqueeze>(low, axis)->output(0),
+                                std::make_shared<ov::op::v0::Unsqueeze>(high, axis)->output(0)},
+               -1)
+        ->output(0);
   }
   return std::make_shared<StorageWordsOp>(x, ov::element::i32)->output(0);
 }
@@ -3442,6 +3639,9 @@ struct OpenVinoRealConversionLane {
     // bitcast reads at the storage boundary, atStorage.
     if (to == DataType::BFLOAT16 && !openVinoIsaComputes(DataType::BFLOAT16)) {
       const ov::element::Type target = kernelspec::openVinoStorageElements()(to);
+      if (from == DataType::FLOAT32 && x.get_element_type() == ov::element::f32) {
+        return holdStorage(std::make_shared<StorageConvertOp>(x, target, 0)->output(0));
+      }
       const Value bits = atStorage(kernelspec::composeFloatToBfloat16Bits(*this, x), DataType::UINT16);
       return holdStorage(std::make_shared<StorageBitcastOp>(bits, target)->output(0));
     }
@@ -3844,15 +4044,52 @@ OpenVinoExprLane::Value OpenVinoExprLane::tensorizedIndexConstant(const std::vec
 }
 OpenVinoExprLane::Value OpenVinoExprLane::tensorizedIndexBroadcast(const Value& scalar, const std::vector<LongType>& shape) const {
   if (shape.empty()) return scalar;
-  const auto shapeConst = ov::op::v0::Constant::create(ov::element::i64, {shape.size()}, shape);
-  return std::make_shared<ov::op::v3::Broadcast>(scalar, shapeConst->output(0))->output(0);
+  for (LongType d : shape) {
+    if (d == 0) {
+      const ov::Shape ovShape(shape.begin(), shape.end());
+      return ov::op::v0::Constant::create(scalar.get_element_type(), ovShape, std::vector<int64_t>{})->output(0);
+    }
+  }
+  // OpenVINO's CPU plugin Broadcast node maps its data port through oneDNN
+  // (tile_broadcast_utils.cpp), which rejects i64 ("CPU plugin does not support
+  // i64 for use with oneDNN"). Index-domain coordinates are bounded by
+  // kOpenVinoIndexDomainLimit (INT32_MAX), so broadcast in i32 and widen back
+  // to the unheld i64 index domain.
+  const OvValue narrowed = scalar.get_element_type() == ov::element::i32
+                               ? scalar
+                               : std::make_shared<ov::op::v0::Convert>(scalar, ov::element::i32)->output(0);
+  const auto shapeConst = ov::op::v0::Constant::create(ov::element::i32, {shape.size()},
+                                                       std::vector<int32_t>(shape.begin(), shape.end()));
+  const OvValue broadcast = std::make_shared<ov::op::v3::Broadcast>(narrowed, shapeConst->output(0))->output(0);
+  return scalar.get_element_type() == ov::element::i32
+             ? broadcast
+             : std::make_shared<ov::op::v0::Convert>(broadcast, ov::element::i64)->output(0);
 }
+namespace {
+bool needsIndexDomainJoin(const OvValue& value) {
+  if (value.get_element_type() != ov::element::i64) return true;
+  const auto node = value.get_node_shared_ptr();
+  if (!node) return false;
+  if (ov::is_type<ov::op::v0::Constant>(node))
+    return node->get_rt_info().count(ov::StorageExact::get_type_info_static()) != 0;
+  if (ov::is_type<ov::op::v0::Convert>(node) &&
+      node->get_rt_info().count(ov::StorageExact::get_type_info_static()) == 0 &&
+      node->input_value(0).get_element_type() == ov::element::i32) {
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
 OpenVinoExprLane::Value OpenVinoExprLane::tensorizedIndexAdd(const Value& left, const Value& right) const {
-  return std::make_shared<ov::op::v1::Add>(left, right)->output(0);
+  const OvValue lhs = needsIndexDomainJoin(left) ? indexDomainCoordinate(left) : left;
+  const OvValue rhs = needsIndexDomainJoin(right) ? indexDomainCoordinate(right) : right;
+  return std::make_shared<ov::op::v1::Add>(lhs, rhs)->output(0);
 }
 OpenVinoExprLane::Value OpenVinoExprLane::tensorizedIndexScale(const Value& value, LongType scale) const {
+  const OvValue v = needsIndexDomainJoin(value) ? indexDomainCoordinate(value) : value;
   const auto scaleConst = ov::op::v0::Constant::create(ov::element::i64, {}, std::vector<int64_t>{scale});
-  return std::make_shared<ov::op::v1::Multiply>(value, scaleConst->output(0))->output(0);
+  return std::make_shared<ov::op::v1::Multiply>(v, scaleConst->output(0))->output(0);
 }
 OpenVinoExprLane::Value OpenVinoExprLane::tensorizedEmptyValue(const std::vector<LongType>& shape, DataType type) const {
   ov::element::Type elementType;
@@ -3921,6 +4158,12 @@ OpenVinoExprLane::Value OpenVinoExprLane::tensorizedCoordinate(const std::vector
                                                                size_t axis) const {
   if (axis >= iterationShape.size())
     THROW_EXCEPTION("OpenVinoKernelExprLane: tensorized coordinate axis is outside the iteration shape");
+  for (LongType d : iterationShape) {
+    if (d == 0) {
+      const ov::Shape ovShape(iterationShape.begin(), iterationShape.end());
+      return ov::op::v0::Constant::create(ov::element::i64, ovShape, std::vector<int64_t>{})->output(0);
+    }
+  }
   const size_t extent = static_cast<size_t>(iterationShape[axis]);
   std::vector<int64_t> positions(extent);
   for (size_t position = 0; position < extent; ++position) positions[position] = static_cast<int64_t>(position);
@@ -7290,8 +7533,8 @@ bool openVinoFloatComparisonOfIntegers(const kernelspec::ExprGraph& graph, const
   const auto at = [&nodes](int32_t i) -> const ExprNode* {
     return i >= 0 && static_cast<size_t>(i) < nodes.size() ? &nodes[static_cast<size_t>(i)] : nullptr;
   };
-  const auto floatType = [](DataType type) {
-    return type != DataType::UNKNOWN && kernelspec::elementTypeInfo(type).isFloat();
+  const auto floatType = [](DataType dt) {
+    return dt != DataType::UNKNOWN && kernelspec::elementTypeInfo(dt).isFloat();
   };
   for (const int32_t operand : {node.a, node.b}) {
     const ExprNode* convert = at(operand);
@@ -7818,6 +8061,12 @@ OvValue kexprOutputCoord(OpenVinoExprLane& lane, const OvExprArgs& args) {
       std::make_shared<ov::op::v1::Reshape>(line, broadcastableShapeConst->output(0), false);
   ov::pass::disable_constant_folding(placed);
   const std::vector<int64_t> dims(lane.shape.begin(), lane.shape.end());
+  for (int64_t d : dims) {
+    if (d == 0) {
+      const ov::Shape ovShape(dims.begin(), dims.end());
+      return ov::op::v0::Constant::create(line.get_element_type(), ovShape, std::vector<int64_t>{})->output(0);
+    }
+  }
   const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
   return std::make_shared<ov::op::v3::Broadcast>(placed->output(0), targetShapeConst->output(0),
                                                   ov::op::BroadcastType::NUMPY)
@@ -7844,6 +8093,12 @@ OvValue kexprOutputExtent(OpenVinoExprLane& lane, const OvExprArgs& args) {
           : literalValue(lane, kernelspec::resolveExprLiteral(static_cast<double>(axisExtent), lane.boundCompute(),
                                                               lane.integerWidth() != 0));
   const std::vector<int64_t> dims(lane.shape.begin(), lane.shape.end());
+  for (int64_t d : dims) {
+    if (d == 0) {
+      const ov::Shape ovShape(dims.begin(), dims.end());
+      return ov::op::v0::Constant::create(extent.get_element_type(), ovShape, std::vector<int64_t>{})->output(0);
+    }
+  }
   const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
   const auto whole = std::make_shared<ov::op::v3::Broadcast>(extent, targetShapeConst->output(0),
                                                              ov::op::BroadcastType::NUMPY);
@@ -7875,6 +8130,12 @@ OvValue kexprReduceOrdinal(OpenVinoExprLane& lane, const OvExprArgs& args) {
     strides[i] = strides[i + 1] * static_cast<int64_t>(shape[static_cast<size_t>(axes[i + 1])]);
   }
   const std::vector<int64_t> dims(shape.begin(), shape.end());
+  for (int64_t d : dims) {
+    if (d == 0) {
+      const ov::Shape emptyShape(dims.begin(), dims.end());
+      return ov::op::v0::Constant::create(ov::element::i64, emptyShape, std::vector<int64_t>{})->output(0);
+    }
+  }
   const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
   auto axisCoord = [&](int axis) {
     const LongType extent = shape[static_cast<size_t>(axis)];
@@ -7989,7 +8250,10 @@ OvValue kexprPositionWord(OpenVinoExprLane& lane, const OvExprArgs& args) {
   // and OpenVinoExprLane::bind unwraps it back to a 4-byte scalar 0 for elementwise consumers.
   if (word == 1 && !totalOverflow && totalElements <= (uint64_t{1} << 32)) {
     OvValue wordValue = i32Constant(0);
-    if (!broadcastIsIdentity(wordValue, shape)) {
+    if (totalElements == 0) {
+      const ov::Shape emptyShape(shape.begin(), shape.end());
+      wordValue = ov::op::v0::Constant::create(ov::element::i32, emptyShape, std::vector<int32_t>{})->output(0);
+    } else if (!broadcastIsIdentity(wordValue, shape)) {
       const std::vector<int64_t> dims(shape.begin(), shape.end());
       const auto targetShapeConst = ov::op::v0::Constant::create(ov::element::i64, {dims.size()}, dims);
       const auto whole =
@@ -8539,9 +8803,20 @@ bool broadcastIsIdentity(const OvValue& value, const std::vector<LongType>& targ
 // target that could validate wrong at a replay with a different dynamic
 // extent.
 OvValue reshapeTo(const OvValue& value, const std::vector<LongType>& shape) {
-  if (shape.size() == 1 && shape[0] == -1)
-    return std::make_shared<ov::op::v1::Reshape>(value, i32VectorConstant(std::vector<int32_t>{-1}), false)->output(0);
-  const ov::PartialShape& live = value.get_partial_shape();
+  // Collapse consecutive plain static Reshapes (and any Reshape before a flat {-1})
+  // so OpenVINO's ReshapeSequenceFusion does not fuse them into a Reshape with an i64
+  // target-shape Constant that oneDNN rejects on F16/BF16 ("CPU plugin does not support
+  // i64 for use with oneDNN", measured on sparse_mul_mat and vision_encode_patches).
+  OvValue source = value;
+  const bool flattenAll = shape.size() == 1 && shape[0] == -1;
+  while (auto prev = ov::as_type_ptr<ov::op::v1::Reshape>(source.get_node_shared_ptr())) {
+    if (!prev->get_rt_info().empty()) break;
+    if (!flattenAll && !source.get_partial_shape().is_static()) break;
+    source = prev->input_value(0);
+  }
+  if (flattenAll)
+    return std::make_shared<ov::op::v1::Reshape>(source, i32VectorConstant(std::vector<int32_t>{-1}), false)->output(0);
+  const ov::PartialShape& live = source.get_partial_shape();
   const bool sameRank = live.rank().is_static() && static_cast<size_t>(live.rank().get_length()) == shape.size();
   if (!sameRank) {
     // A rank-changing reshape (axis merge/split) always targets `shape`
@@ -8551,22 +8826,46 @@ OvValue reshapeTo(const OvValue& value, const std::vector<LongType>& shape) {
     // always a build-time-static fact of the kernel's own math (a fixed
     // head/tile count, never the dynamic KV-length axis itself, same doc
     // comment). That target Constant is therefore already fully known
-    // without ever reading `value`'s own shape; `value`'s own shape is read
-    // only for the no-op short-circuit below ("value already is `shape`"), a
+    // without ever reading `source`'s own shape; `source`'s own shape is read
+    // only for the no-op short-circuit below ("source already is `shape`"), a
     // pure optimization, never a correctness requirement. OpenVINO's
     // v1::Reshape natively accepts a dynamic-shaped input against a fully
     // static target shape -- it only needs the live element count to match
     // `shape`'s product at replay, which the kernel's own math already
-    // guarantees -- so `value` is never required to be static here: a
+    // guarantees -- so `source` is never required to be static here: a
     // rank-changing reshape whose operand carries a decode-time dynamic axis
     // elsewhere in its rank (measured: DspLifecycleValidationTest's
     // static-KV decode lifecycle tests) still emits the literal-target
-    // Reshape below. The static no-op fast path is taken only when `value`
+    // Reshape below. The static no-op fast path is taken only when `source`
     // IS fully static; otherwise the literal-target Reshape is always
     // emitted, built directly from the kernel's own declared target shape,
-    // never from `value`'s own shape.
-    if (live.is_static() && frameworkShape(value) == shape) return value;
-    return std::make_shared<ov::op::v1::Reshape>(value, i32VectorConstant(shape), false)->output(0);
+    // never from `source`'s own shape.
+    if (live.is_static() && frameworkShape(source) == shape) return source;
+    if (shape.empty()) {
+      // OpenVINO Snippets' tokenize_reshape_around_softmax matches v1::Reshape after MatMul and
+      // segfaults on a 0-D scalar output shape (rank 0). Squeezing all unit axes with v0::Squeeze
+      // produces the exact 0-D scalar view without entering that v1::Reshape pattern; for a
+      // dynamic-rank fallback, fence the v1::Reshape out of Snippets tokenization.
+      if (live.is_static()) {
+        std::vector<int32_t> axes;
+        axes.reserve(static_cast<size_t>(live.rank().get_length()));
+        bool allUnit = true;
+        for (int64_t a = 0; a < live.rank().get_length(); ++a) {
+          if (live[a].get_length() != 1) {
+            allUnit = false;
+            break;
+          }
+          axes.push_back(static_cast<int32_t>(a));
+        }
+        if (allUnit && !axes.empty()) {
+          return std::make_shared<ov::op::v0::Squeeze>(source, i32VectorConstant(axes))->output(0);
+        }
+      }
+      const auto scalarReshape = std::make_shared<ov::op::v1::Reshape>(source, i32VectorConstant(shape), false);
+      ov::mark_snippets_fusion_boundary(scalarReshape);
+      return scalarReshape->output(0);
+    }
+    return std::make_shared<ov::op::v1::Reshape>(source, i32VectorConstant(shape), false)->output(0);
   }
   std::vector<int64_t> dims;
   dims.reserve(shape.size());
@@ -8583,8 +8882,43 @@ OvValue reshapeTo(const OvValue& value, const std::vector<LongType>& shape) {
       allIdentity = false;
     }
   }
-  if (allIdentity) return value;
-  return std::make_shared<ov::op::v1::Reshape>(value, i32VectorConstant(dims), /*special_zero=*/anyZero)->output(0);
+  if (allIdentity) return source;
+  return std::make_shared<ov::op::v1::Reshape>(source, i32VectorConstant(dims), /*special_zero=*/anyZero)->output(0);
+}
+
+// Emit a permutation as a Reshape (collapsing with any preceding Reshape via reshapeTo)
+// whenever `value` has a static shape and every non-unit axis stays in strictly increasing
+// order under `order` (pure size-1 axis shuffle). Otherwise OpenVINO's NopElimination turns
+// the no-op Transpose into a Reshape right next to an adjacent Reshape, and
+// ReshapeSequenceFusion synthesizes an i64 shape Constant that oneDNN rejects on F16/BF16
+// (measured on decoder_masked_mha).
+OvValue transposeTo(const OvValue& value, const std::vector<int64_t>& order) {
+  if (order.empty()) return value;
+  const ov::PartialShape& ps = value.get_partial_shape();
+  if (ps.is_static() && static_cast<size_t>(ps.rank().get_length()) == order.size()) {
+    const ov::Shape inShape = ps.to_shape();
+    bool preservesOrder = true;
+    int64_t lastNonUnit = -1;
+    std::vector<LongType> outShape(order.size());
+    bool identity = true;
+    for (size_t i = 0; i < order.size(); ++i) {
+      const int64_t srcAxis = order[i];
+      if (srcAxis < 0 || static_cast<size_t>(srcAxis) >= inShape.size()) {
+        preservesOrder = false;
+        break;
+      }
+      if (srcAxis != static_cast<int64_t>(i)) identity = false;
+      const LongType dim = static_cast<LongType>(inShape[static_cast<size_t>(srcAxis)]);
+      outShape[i] = dim;
+      if (dim != 1) {
+        if (srcAxis < lastNonUnit) preservesOrder = false;
+        lastNonUnit = srcAxis;
+      }
+    }
+    if (identity) return value;
+    if (preservesOrder) return reshapeTo(value, outShape);
+  }
+  return std::make_shared<ov::op::v1::Transpose>(value, i32VectorConstant(order))->output(0);
 }
 
 }  // namespace
@@ -8599,8 +8933,9 @@ std::vector<std::shared_ptr<void>> openVinoLaneOpExtensions() {
   // selection and truth of a held value): data movement and bit tests only,
   // no framework op runs in any of them.
   const std::vector<std::shared_ptr<ov::Extension>> extensions = {
-      std::make_shared<ov::OpExtension<StorageBitcastOp>>(), std::make_shared<ov::OpExtension<StorageSelectOp>>(),
-      std::make_shared<ov::OpExtension<StorageTruthOp>>(), std::make_shared<ov::OpExtension<StorageWordsOp>>()};
+      std::make_shared<ov::OpExtension<StorageBitcastOp>>(), std::make_shared<ov::OpExtension<StorageConvertOp>>(),
+      std::make_shared<ov::OpExtension<StorageSelectOp>>(), std::make_shared<ov::OpExtension<StorageTruthOp>>(),
+      std::make_shared<ov::OpExtension<StorageWordsOp>>()};
   return std::vector<std::shared_ptr<void>>(extensions.begin(), extensions.end());
 }
 
@@ -8781,6 +9116,13 @@ OvValue narrowRealDeviceNan(const OvValue& x, const ov::element::Type& target) {
   // Every other pair but FLOAT_NARROW has no NaN to pin, but still holds narrow/wide storage types (StorageExact)
   // so inference_precision(f32) does not erase an intentional rounding boundary (e.g. integer -> HALF / BFLOAT16).
   if (rule != kernelspec::ConversionRule::FLOAT_NARROW) return OpenVinoRealConversionLane::holdStorage(convertTo(x, target));
+  // On non-BF16 hosts, adapter.convert(FLOAT32 -> BFLOAT16) runs composeFloatToBfloat16Bits,
+  // which already performs IEEE RNE rounding, overflow-to-infinity, and canonical NaN (0x7FC0)
+  // in one pass. Calling composeNarrowFloat + the overflow select on top would emit 26 redundant
+  // full-tensor passes.
+  if (from == DataType::FLOAT32 && to == DataType::BFLOAT16 && !openVinoIsaComputes(DataType::BFLOAT16)) {
+    return adapter.convert(x, from, to);
+  }
   const OvValue narrowed = kernelspec::composeNarrowFloat(adapter, x, from, to);
   // composeNarrowFloat's own rounding step is this lane's plugin Convert, which
   // does not reproduce IEEE-754 overflow-to-infinity on a float->float narrow:
@@ -9034,14 +9376,7 @@ OvValue realOf(const OpenVinoExprLane& lane, const OvValue& x, const ov::element
   }
   if (!u32Bits) return narrowRealDeviceNan(x, target);
   const OvValue bits = convertTo(x, ov::element::i32);
-  const OvValue lo = bitAnd(bits, i32Constant(0xFFFF));
-  const OvValue hi =
-      convertTo(std::make_shared<ov::op::v1::Subtract>(bits, lo)->output(0), ov::element::f32);
-  const OvValue negative = std::make_shared<ov::op::v1::Less>(hi, scalarConstant<double>(ov::element::f32, 0.0));
-  const OvValue lifted = std::make_shared<ov::op::v1::Add>(hi, scalarConstant<double>(ov::element::f32, 4294967296.0));
-  const OvValue hiUnsigned = std::make_shared<ov::op::v1::Select>(negative, lifted, hi)->output(0);
-  const OvValue sum =
-      std::make_shared<ov::op::v1::Add>(hiUnsigned, convertTo(lo, ov::element::f32))->output(0);
+  const OvValue sum = std::make_shared<StorageConvertOp>(bits, ov::element::f32, 1)->output(0);
   return target == ov::element::f32 ? sum : narrowRealDeviceNan(sum, target);
 }
 
@@ -9074,6 +9409,36 @@ OvValue exactFloatToInt(const OvValue& x, const ov::element::Type& target) {
   if (from == DataType::UNKNOWN || to == DataType::UNKNOWN)
     THROW_EXCEPTION("OpenVinoKernelExprLane: exactFloatToInt has no DataType for this element type");
   OpenVinoRealConversionLane adapter;
+  // Snippets-fusable saturating FLOAT32 -> 8/16/32-bit integer path:
+  // uses v0::Clamp (1 op instead of 4) and for INT32/UINT32 replaces the 7-op bitwise
+  // blend(boolMask(saturates), maxBits, result) with exact i32 Add(result, saturates * delta)
+  // (INT32: 2147483520 + 127 = INT32_MAX; UINT32: -256 + 255 = -1 = UINT32_MAX).
+  const kernelspec::SaturatingConversionPlan plan = kernelspec::saturatingConversionPlan(from, to);
+  if (plan.valid && plan.floatType == DataType::FLOAT32 &&
+      (from == DataType::FLOAT32 || from == DataType::HALF || from == DataType::BFLOAT16) &&
+      (to == DataType::INT8 || to == DataType::UINT8 || to == DataType::INT16 || to == DataType::UINT16 ||
+       to == DataType::INT32 || to == DataType::UINT32)) {
+    const OvValue v = from == DataType::FLOAT32 ? x : adapter.convert(x, from, DataType::FLOAT32);
+    if (to == DataType::UINT32) {
+      return atStorage(std::make_shared<StorageConvertOp>(v, ov::element::i32, 2)->output(0), DataType::UINT32);
+    }
+    const OvValue isNan = std::make_shared<ov::op::v1::NotEqual>(v, v)->output(0);
+    const OvValue safe =
+        std::make_shared<ov::op::v1::Select>(isNan, scalarConstant<float>(ov::element::f32, 0.0f), v)->output(0);
+    const OvValue clamped = std::make_shared<ov::op::v0::Clamp>(safe, plan.lower, plan.clampHigh)->output(0);
+    OvValue result = adapter.convert(clamped, DataType::FLOAT32, to);
+    if (plan.patchMax) {
+      const OvValue saturates =
+          std::make_shared<ov::op::v1::GreaterEqual>(v, scalarConstant<double>(ov::element::f32, plan.upperExclusive))
+              ->output(0);
+      const int32_t maxDelta = (to == DataType::INT32) ? 127 : 255;
+      const OvValue delta =
+          std::make_shared<ov::op::v1::Multiply>(convertTo(saturates, ov::element::i32), i32Constant(maxDelta))
+              ->output(0);
+      result = std::make_shared<ov::op::v1::Add>(result, delta)->output(0);
+    }
+    return atStorage(result, to);
+  }
   // The composition's result of an 8/16/32-bit target is on the i32 carrier; it leaves as the
   // node of the target's own element type (the storage boundary).
   return atStorage(kernelspec::composeSaturatingFloatToInt(adapter, x, from, to), to);
@@ -9264,7 +9629,7 @@ std::vector<OpenVinoExprLane::Value> tokenPermute(OpenVinoExprLane& lane, const 
       for (size_t i = 0; i < rank; ++i) order.push_back(static_cast<int64_t>(rank - 1 - i));
   }
   if (order.empty()) return tokenValue(value);
-  return tokenValue(std::make_shared<ov::op::v1::Transpose>(value, i32VectorConstant(order))->output(0));
+  return tokenValue(transposeTo(value, order));
 }
 
 std::vector<OpenVinoExprLane::Value> tokenPrefix(OpenVinoExprLane&, const OvTokenArgs& args) {
@@ -9403,6 +9768,13 @@ std::vector<OpenVinoExprLane::Value> tokenBroadcast(OpenVinoExprLane& lane, cons
   // FILL positions read the live extent, so its Gather result is
   // OpenVINO-dynamic and a static-shape test alone would keep the Broadcast.
   if (broadcastIsIdentity(value, targetDims)) return tokenValue(value);
+  for (LongType d : targetDims) {
+    if (d == 0) {
+      const ov::Shape emptyShape(targetDims.begin(), targetDims.end());
+      return tokenValue(
+          ov::op::v0::Constant::create(value.get_element_type(), emptyShape, std::vector<int64_t>{})->output(0));
+    }
+  }
   // A broadcast that does change the shape meets the same refusal at an
   // 8-byte integer: the census reports compile_model's "CPU plugin does not
   // support i64 | u64 for use with oneDNN" on assign's BROADCAST row, scalar
@@ -9508,7 +9880,16 @@ struct OpenVinoRegion {
     auto found = clones.find(node.get());
     if (found == clones.end()) {
       ov::OutputVector inputs;
-      for (const auto& input : node->input_values()) inputs.push_back(close(input));
+      const bool unheldIndexI64 =
+          node->get_output_element_type(0) == ov::element::i64 &&
+          node->get_rt_info().count(ov::StorageExact::get_type_info_static()) == 0 &&
+          (ov::is_type<ov::op::v1::Add>(node) || ov::is_type<ov::op::v1::Multiply>(node) ||
+           ov::is_type<ov::op::v1::Subtract>(node));
+      for (const auto& input : node->input_values()) {
+        OvValue closed = close(input);
+        if (unheldIndexI64 && needsIndexDomainJoin(closed)) closed = indexDomainCoordinate(closed);
+        inputs.push_back(closed);
+      }
       auto clone = node->clone_with_new_inputs(inputs);
       cloneRuntimeInfo(node, clone);
       found = clones.emplace(node.get(), std::move(clone)).first;
@@ -9814,11 +10195,17 @@ ReducedLast reducedLast(const OvValue& value, const std::vector<int>& axes, cons
   const OvValue flatTarget =
       std::make_shared<ov::op::v0::Concat>(ov::OutputVector{keptExtents, mergedCount}, 0)->output(0);
 
+  bool identityOrder = order.size() == rank;
+  for (size_t d = 0; identityOrder && d < rank; ++d) {
+    if (order[d] != static_cast<int64_t>(d)) identityOrder = false;
+  }
   const OvValue transposed =
-      std::make_shared<ov::op::v1::Transpose>(value, i32VectorConstant(order))->output(0);
+      identityOrder ? value : std::make_shared<ov::op::v1::Transpose>(value, i32VectorConstant(order))->output(0);
 
   ReducedLast result;
-  result.merged = std::make_shared<ov::op::v1::Reshape>(transposed, flatTarget, false)->output(0);
+  result.merged = (identityOrder && axes.size() == 1)
+                      ? transposed
+                      : std::make_shared<ov::op::v1::Reshape>(transposed, flatTarget, false)->output(0);
   result.axis = static_cast<int64_t>(keptAxes.size());
   // The reshape-back target restores the value's own rank with every reduced axis collapsed to 1 (the
   // keepdims shape every reduceKept case produces), reading the same liveShape the flatten above computed
@@ -9883,14 +10270,30 @@ OvValue keptThen(int64_t kept, std::initializer_list<LongType> trailing) {
   return i32VectorConstant(pattern);
 }
 
-// The halving merge of the `span` (a power of two) positions of `value` along `axis`: position i of the
+// Depth-first exact binary halving tree over `count` (a power of two) slices in `leaves`,
+// pairing i with i + count/2 at each level while bounding live vector registers to log2(count) + 1.
+OvValue halvingCombine(const std::vector<OvValue>& leaves, size_t base, size_t count, size_t step) {
+  if (count == 1) return leaves[base];
+  const size_t half = count / 2;
+  const OvValue lo = halvingCombine(leaves, base, half, step * 2);
+  const OvValue hi = halvingCombine(leaves, base + step, half, step * 2);
+  return std::make_shared<ov::op::v1::Add>(lo, hi)->output(0);
+}
+
+// The halving merge of the `span` (a power of two) positions of `value` along axis 0: position i of the
 // lower half adds position i of the upper half, until one position remains (the shuffle-down tree).
-OvValue halvingMerge(OvValue value, int64_t axis, int64_t span) {
+// Merging along axis 0 makes every v1::Split zero-copy in OpenVINO's CPU plugin, and folding up to 8
+// slices at a time (within Snippets' 14-GPR x86_64 port budget) fuses 3 binary-tree levels into a single
+// Snippets Subgraph while preserving the exact IEEE-754 halving tree.
+OvValue halvingMergeAxis0(OvValue value, int64_t span) {
+  const OvValue zeroAxis = i32Constant(0);
   while (span > 1) {
-    const int64_t half = span / 2;
-    value = std::make_shared<ov::op::v1::Add>(sliceAlong(value, axis, 0, half), sliceAlong(value, axis, half, span))
-                ->output(0);
-    span = half;
+    const int64_t radix = std::min<int64_t>(span, 8);
+    const auto split = std::make_shared<ov::op::v1::Split>(value, zeroAxis, static_cast<size_t>(radix));
+    std::vector<OvValue> leaves(static_cast<size_t>(radix));
+    for (int64_t i = 0; i < radix; ++i) leaves[static_cast<size_t>(i)] = split->output(static_cast<size_t>(i));
+    value = halvingCombine(leaves, 0, static_cast<size_t>(radix), 1);
+    span /= radix;
   }
   return value;
 }
@@ -9914,8 +10317,123 @@ OvValue halvingMerge(OvValue value, int64_t axis, int64_t span) {
 //     in order from +0 (KernelTemplates.h foldStart/expandedPass). Runs of min(group, W) partials merge by
 //     halving, then the runs merge by halving. Positions past the count add +0, which leaves a +0-started
 //     partial unchanged.
+std::shared_ptr<ov::op::v1::Split> getOrCreateRowSplit(OpenVinoExprLane* lane, const OvValue& src, int64_t axis,
+                                                       LongType rows, LongType width) {
+  if (lane != nullptr) {
+    const OpenVinoExprLane::RowSplitKey key{src.get_node(), src.get_index(), axis, rows, width};
+    const auto it = lane->rowSplitCache.find(key);
+    if (it != lane->rowSplitCache.end()) return it->second;
+    const OvValue reshaped =
+        std::make_shared<ov::op::v1::Reshape>(src, keptThen(axis, {rows, width}), true)->output(0);
+    auto split = std::make_shared<ov::op::v1::Split>(reshaped, i32Constant(static_cast<int32_t>(axis)),
+                                                     static_cast<size_t>(rows));
+    lane->rowSplitCache.emplace(key, split);
+    return split;
+  }
+  const OvValue reshaped =
+      std::make_shared<ov::op::v1::Reshape>(src, keptThen(axis, {rows, width}), true)->output(0);
+  return std::make_shared<ov::op::v1::Split>(reshaped, i32Constant(static_cast<int32_t>(axis)),
+                                             static_cast<size_t>(rows));
+}
+
+// Sinks a small exact f32 arithmetic DAG (Add/Subtract/Multiply over a single full-row source plus
+// row-invariant scalars/broadcasts, e.g. x*x in rms_norm or (x-mean)^2 in layer_norm) underneath
+// the row-tree v1::Split. This avoids materializing a full-tensor intermediate before Split and lets
+// multi-pass norms (layer_norm mean + variance) reuse the exact same Split of x via lane->rowSplitCache,
+// while evaluating identical IEEE-754 operations in identical order.
+bool trySinkRowSplit(OpenVinoExprLane* lane, const OvValue& expr, int64_t axis, LongType rows, LongType width,
+                     std::vector<OvValue>& sliceOutputs) {
+  if (expr.get_element_type() != ov::element::f32) return false;
+  const auto exprShape = expr.get_partial_shape();
+  if (!exprShape.rank().is_static() || exprShape.rank().get_length() != axis + 1) return false;
+
+  auto tryMakeRowInvariant = [&](const OvValue& v, OvValue& out) -> bool {
+    OvValue base = v;
+    if (const auto bcast = ov::as_type_ptr<ov::op::v3::Broadcast>(v.get_node_shared_ptr())) {
+      const auto mode = bcast->get_broadcast_spec().m_type;
+      if (mode == ov::op::BroadcastType::NUMPY || mode == ov::op::BroadcastType::BIDIRECTIONAL) {
+        base = bcast->input_value(0);
+      }
+    }
+    if (base.get_element_type() != ov::element::f32) return false;
+    const auto pshape = base.get_partial_shape();
+    if (!pshape.rank().is_static()) return false;
+    const int64_t rnk = pshape.rank().get_length();
+    if (rnk == 0 || (rnk == 1 && pshape[0].is_static() && pshape[0].get_length() == 1)) {
+      out = base;
+      return true;
+    }
+    if (rnk == axis + 1 && pshape[axis].is_static() && pshape[axis].get_length() == 1) {
+      out = std::make_shared<ov::op::v1::Reshape>(base, keptThen(axis, {1, 1}), true)->output(0);
+      return true;
+    }
+    return false;
+  };
+
+  auto isSinkableOp = [](const std::shared_ptr<ov::Node>& node) -> bool {
+    if (!node || node->get_input_size() != 2 || node->get_output_size() != 1) return false;
+    if (!ov::is_type<ov::op::v1::Add>(node) && !ov::is_type<ov::op::v1::Subtract>(node) &&
+        !ov::is_type<ov::op::v1::Multiply>(node)) {
+      return false;
+    }
+    return node->get_output_element_type(0) == ov::element::f32 &&
+           node->get_input_element_type(0) == ov::element::f32 &&
+           node->get_input_element_type(1) == ov::element::f32;
+  };
+
+  OvValue singleLeaf;
+  int sinkableCount = 0;
+  std::unordered_map<const ov::Node*, OvValue> invariantCache;
+
+  std::function<bool(const OvValue&, int)> analyze = [&](const OvValue& v, int depth) -> bool {
+    if (depth > 4) return false;
+    OvValue inv;
+    if (tryMakeRowInvariant(v, inv)) {
+      invariantCache.emplace(v.get_node(), inv);
+      return true;
+    }
+    const auto node = v.get_node_shared_ptr();
+    if (isSinkableOp(node)) {
+      ++sinkableCount;
+      return analyze(node->input_value(0), depth + 1) && analyze(node->input_value(1), depth + 1);
+    }
+    if (v.get_element_type() != ov::element::f32 || v.get_partial_shape() != exprShape) return false;
+    if (!singleLeaf.get_node_shared_ptr()) {
+      singleLeaf = v;
+      return true;
+    }
+    return singleLeaf.get_node() == v.get_node() && singleLeaf.get_index() == v.get_index();
+  };
+
+  if (!analyze(expr, 0) || sinkableCount == 0 || !singleLeaf.get_node_shared_ptr()) return false;
+
+  const auto split = getOrCreateRowSplit(lane, singleLeaf, axis, rows, width);
+  sliceOutputs.resize(static_cast<size_t>(rows));
+  for (LongType rIdx = 0; rIdx < rows; ++rIdx) {
+    const OvValue leafSlice = split->output(static_cast<size_t>(rIdx));
+    std::unordered_map<const ov::Node*, OvValue> memo;
+    std::function<OvValue(const OvValue&)> emitSlice = [&](const OvValue& v) -> OvValue {
+      if (v.get_node() == singleLeaf.get_node() && v.get_index() == singleLeaf.get_index()) return leafSlice;
+      const auto invIt = invariantCache.find(v.get_node());
+      if (invIt != invariantCache.end()) return invIt->second;
+      const auto memoIt = memo.find(v.get_node());
+      if (memoIt != memo.end()) return memoIt->second;
+      const auto node = v.get_node_shared_ptr();
+      const OvValue lhs = emitSlice(node->input_value(0));
+      const OvValue rhs = emitSlice(node->input_value(1));
+      auto cloned = node->clone_with_new_inputs({lhs, rhs});
+      cloneRuntimeInfo(node, cloned);
+      const OvValue out = cloned->output(0);
+      memo.emplace(v.get_node(), out);
+      return out;
+    };
+    sliceOutputs[static_cast<size_t>(rIdx)] = emitSlice(expr);
+  }
+  return true;
+}
+
 OvValue nativeOrderFloatSum(const OvValue& mapped, const std::vector<int>& axes, const kernelspec::ReduceOrder& order,
-                            const std::vector<LongType>& shape) {
+                            const std::vector<LongType>& shape, OpenVinoExprLane* lane = nullptr) {
   const ov::element::Type storage = mapped.get_element_type();
   if (storage != ov::element::f32 && storage != ov::element::f16 && storage != ov::element::bf16)
     THROW_EXCEPTION("OpenVinoKernelExprLane: a native-order floating SUM reached the lowering in a type it does not fold");
@@ -9972,15 +10490,58 @@ OvValue nativeOrderFloatSum(const OvValue& mapped, const std::vector<int>& axes,
                    ->output(0);
     }
     // [kept..., rows, W]: column t holds lane t's positions t, t+W, ...; each column folds in order from +0.
-    const OvValue lanes =
-        std::make_shared<ov::op::v1::Reshape>(padded, keptThen(r.axis, {rows, width}), true)->output(0);
-    const OvValue partials = inOrderSum(lanes, r.axis);  // [kept..., 1, W]
-    const OvValue runs =
-        std::make_shared<ov::op::v1::Reshape>(partials, keptThen(r.axis, {width / run, run}), true)->output(0);
-    const OvValue runSums = halvingMerge(runs, r.axis + 1, run);  // [kept..., W/run, 1]
-    const OvValue across =
-        std::make_shared<ov::op::v1::Reshape>(runSums, keptThen(r.axis, {width / run}), true)->output(0);
-    sum = halvingMerge(across, r.axis, width / run);  // [kept..., 1]
+    auto addPosZero = [](const OvValue& x) -> OvValue {
+      // OpenVINO's EliminateAdd pass deletes Add(+0.0, x), which violates IEEE-754 (+0.0) + (-0.0) == +0.0
+      // on all-negative-zero rows. Select(Equal(x, +0.0), +0.0, x) produces identical IEEE-754 bits for
+      // every float value (-0.0 -> +0.0; finite, +-Inf, subnormals, and NaN unchanged) and is preserved.
+      const OvValue posZero = scalarConstant<double>(ov::element::f32, 0.0);
+      const OvValue isZero = std::make_shared<ov::op::v1::Equal>(x, posZero)->output(0);
+      return std::make_shared<ov::op::v1::Select>(isZero, posZero, x)->output(0);
+    };
+    OvValue partials;
+    if (rows > 1 && rows <= 32) {
+      // Exact IEEE-754 left-associated fold ((+0 + row_0) + row_1) + ... + row_{rows-1} via SIMD Add,
+      // avoiding Pad + scalar CumSum + Slice full-tensor allocations for small row-tree depths.
+      std::vector<OvValue> rowSlices;
+      const bool sank = (rows * width == count) && trySinkRowSplit(lane, r.merged, r.axis, rows, width, rowSlices);
+      if (!sank) {
+        const auto split = getOrCreateRowSplit(lane, padded, r.axis, rows, width);
+        rowSlices.resize(static_cast<size_t>(rows));
+        for (LongType rIdx = 0; rIdx < rows; ++rIdx) {
+          rowSlices[static_cast<size_t>(rIdx)] = split->output(static_cast<size_t>(rIdx));
+        }
+      }
+      partials = addPosZero(rowSlices[0]);
+      for (LongType rIdx = 1; rIdx < rows; ++rIdx) {
+        partials = std::make_shared<ov::op::v1::Add>(partials, rowSlices[static_cast<size_t>(rIdx)])->output(0);
+      }
+    } else {
+      const OvValue lanes =
+          std::make_shared<ov::op::v1::Reshape>(padded, keptThen(r.axis, {rows, width}), true)->output(0);
+      if (rows == 1) {
+        partials = addPosZero(lanes);
+      } else {
+        partials = inOrderSum(lanes, r.axis);  // [kept..., 1, W]
+      }
+    }
+    if (width == 1) {
+      sum = partials;
+    } else {
+      const LongType groups = width / run;
+      // Transpose [M, groups, run] -> [run, groups, M] once so both halving merges run along axis 0
+      // (zero-copy Split + contiguous SIMD Add over M). Final [1, M] has the same row-major order as [kept..., 1].
+      const OvValue runs =
+          std::make_shared<ov::op::v1::Reshape>(partials, i32VectorConstant(std::vector<int64_t>{-1, groups, run}),
+                                                false)
+              ->output(0);
+      const OvValue runsFirst =
+          std::make_shared<ov::op::v1::Transpose>(runs, i32VectorConstant(std::vector<int64_t>{2, 1, 0}))->output(0);
+      const OvValue runSums = halvingMergeAxis0(runsFirst, run);  // [1, groups, M]
+      const OvValue across =
+          std::make_shared<ov::op::v1::Reshape>(runSums, i32VectorConstant(std::vector<int64_t>{groups, -1}), false)
+              ->output(0);
+      sum = halvingMergeAxis0(across, groups);  // [1, M]
+    }
   } else {
     sum = inOrderSum(r.merged, r.axis);
   }
@@ -10052,6 +10613,56 @@ OvValue nanFirstExtremePosition(const OvValue& flat, int64_t lastAxis, bool argm
 // result reshapes back to the keepdims shape.
 OvValue nanFirstExtremeValue(const OvValue& mapped, const std::vector<int>& axes, bool max) {
   const ReducedLast r = reducedLast(mapped, axes, "reduceKept (MAX/MIN)");
+  // Fast bit-exact path for large static FLOAT32 tensors: when no element is NaN or +-0.0,
+  // hardware-accelerated ReduceMax/ReduceMin is 100% bit-exact (no NaN payload or signed-zero tie),
+  // avoiding two TopK passes + GatherElements.
+  if (r.merged.get_element_type() == ov::element::f32 && r.merged.get_partial_shape().is_static()) {
+    const ov::Shape mShape = r.merged.get_shape();
+    uint64_t totalElems = 1;
+    bool overflow = false;
+    for (size_t d : mShape) {
+      if (d == 0) {
+        totalElems = 0;
+        break;
+      }
+      if (totalElems > std::numeric_limits<uint64_t>::max() / d) {
+        overflow = true;
+        break;
+      }
+      totalElems *= d;
+    }
+    if (!overflow && totalElems >= 4096) {
+      const OvValue zeroF32 = scalarConstant<double>(ov::element::f32, 0.0);
+      const OvValue isNanElem = std::make_shared<ov::op::v1::NotEqual>(r.merged, r.merged)->output(0);
+      const OvValue isZeroElem = std::make_shared<ov::op::v1::Equal>(r.merged, zeroF32)->output(0);
+      const OvValue specialElem = std::make_shared<ov::op::v1::LogicalOr>(isNanElem, isZeroElem)->output(0);
+      std::vector<int32_t> allAxes(mShape.size());
+      for (size_t a = 0; a < mShape.size(); ++a) allAxes[a] = static_cast<int32_t>(a);
+      const OvValue hasSpecial =
+          std::make_shared<ov::op::v1::ReduceLogicalOr>(specialElem, i32VectorConstant(allAxes), false)->output(0);
+
+      auto pThen = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, mShape);
+      const OvValue thenPos = nanFirstExtremePosition(pThen->output(0), r.axis, max);
+      const OvValue thenPicked =
+          std::make_shared<ov::op::v6::GatherElements>(pThen->output(0), thenPos, r.axis)->output(0);
+      auto thenBody = std::make_shared<ov::Model>(ov::OutputVector{thenPicked}, ov::ParameterVector{pThen});
+
+      auto pElse = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, mShape);
+      const OvValue redAxis = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{r.axis});
+      const OvValue elsePicked =
+          max ? std::make_shared<ov::op::v1::ReduceMax>(pElse->output(0), redAxis, true)->output(0)
+              : std::make_shared<ov::op::v1::ReduceMin>(pElse->output(0), redAxis, true)->output(0);
+      auto elseBody = std::make_shared<ov::Model>(ov::OutputVector{elsePicked}, ov::ParameterVector{pElse});
+
+      auto branch = std::make_shared<ov::op::v8::If>(reshapeTo(hasSpecial, {}));
+      branch->set_then_body(thenBody);
+      branch->set_else_body(elseBody);
+      branch->set_input(r.merged, pThen, pElse);
+      const OvValue picked = branch->set_output(thenBody->get_results()[0], elseBody->get_results()[0]);
+      branch->validate_and_infer_types();
+      return std::make_shared<ov::op::v1::Reshape>(picked, r.backTarget, false)->output(0);
+    }
+  }
   const OvValue position = nanFirstExtremePosition(r.merged, r.axis, max);
   const OvValue picked = std::make_shared<ov::op::v6::GatherElements>(r.merged, position, r.axis)->output(0);
   return std::make_shared<ov::op::v1::Reshape>(picked, r.backTarget, false)->output(0);
@@ -10090,6 +10701,25 @@ void checkWholeStatement(const OvValue& value, const std::vector<LongType>& shap
 // compose through GatherElements. The result is a permutation, so a statement that gathers through it moves the
 // elements whole (a NaN keeps its payload, a -0 stays a -0) and never rounds one. An integer line has no NaN and
 // takes the first sort alone.
+// `value` permuted along `axis` by `order`, every element moved whole: one GatherElements, or one per word of an
+// 8-byte element (`i64`, `u64`, `f64`), joined back (the CPU plugin refuses 8-byte `inputData` on GatherElements).
+OvValue permuted(const OvValue& value, const OvValue& order, int64_t axis) {
+  const ov::element::Type elemType = value.get_element_type();
+  if (!isEightByteStorage(elemType))
+    return std::make_shared<ov::op::v6::GatherElements>(value, order, axis)->output(0);
+  const OvValue wordTensor = storage64WordsOf(value);
+  const OvValue wordAxis = i32Constant(-1);
+  const OvValue low = std::make_shared<ov::op::v8::Gather>(wordTensor, i32Constant(0), wordAxis)->output(0);
+  const OvValue high = std::make_shared<ov::op::v8::Gather>(wordTensor, i32Constant(1), wordAxis)->output(0);
+  const ov::element::Type packType = elemType == ov::element::f64 ? ov::element::i64 : elemType;
+  const OvValue packed = storage64OfWords(
+      std::make_shared<ov::op::v6::GatherElements>(low, order, axis)->output(0),
+      std::make_shared<ov::op::v6::GatherElements>(high, order, axis)->output(0), packType);
+  return elemType == ov::element::f64
+             ? std::make_shared<StorageBitcastOp>(packed, ov::element::f64)->output(0)
+             : packed;
+}
+
 OvValue sortedOrder(const OvValue& keys, int64_t axis, int64_t extent, bool descending) {
   const double inf = std::numeric_limits<double>::infinity();
   const bool real = keys.get_element_type().is_real();
@@ -10103,17 +10733,19 @@ OvValue sortedOrder(const OvValue& keys, int64_t axis, int64_t extent, bool desc
     nan = isNan(keys);
     masked = std::make_shared<ov::op::v1::Select>(nan, end, keys)->output(0);
   }
+  const ov::element::Type indexType =
+      extent <= std::numeric_limits<int32_t>::max() ? ov::element::i32 : ov::element::i64;
   const auto sorted = std::make_shared<ov::op::v11::TopK>(masked, count->output(0), axis, mode,
-                                                          ov::op::v11::TopK::SortType::SORT_VALUES, ov::element::i64,
+                                                          ov::op::v11::TopK::SortType::SORT_VALUES, indexType,
                                                           true);
   const OvValue order = sorted->output(1);
   if (!real) return order;
   const OvValue flagged =
       std::make_shared<ov::op::v6::GatherElements>(convertTo(nan, ov::element::i32), order, axis)->output(0);
   const auto grouped = std::make_shared<ov::op::v11::TopK>(flagged, count->output(0), axis, mode,
-                                                           ov::op::v11::TopK::SortType::SORT_VALUES, ov::element::i64,
+                                                           ov::op::v11::TopK::SortType::SORT_VALUES, indexType,
                                                            true);
-  return std::make_shared<ov::op::v6::GatherElements>(order, grouped->output(1), axis)->output(0);
+  return permuted(order, grouped->output(1), axis);
 }
 
 // The order of every line of the 64-bit integers whose words are `words` ({low, high}, i32: wordsOfStorage64), with
@@ -10132,24 +10764,13 @@ OvValue sortedOrder64(const std::array<OvValue, 2>& words, bool unsignedValue, i
   const OvValue high = unsignedValue ? flipped(words[1]) : words[1];
   const OvValue highByLow = std::make_shared<ov::op::v6::GatherElements>(high, byLow, axis)->output(0);
   const OvValue byHigh = sortedOrder(highByLow, axis, extent, descending);
-  return std::make_shared<ov::op::v6::GatherElements>(byLow, byHigh, axis)->output(0);
+  return permuted(byLow, byHigh, axis);
 }
 
 // The order of every line of `keys` along `axis`: sortedOrder, or sortedOrder64 over a 64-bit integer's words.
 OvValue lineOrder(const OvValue& keys, int64_t axis, int64_t extent, bool descending) {
   if (!isWideInteger(keys.get_element_type())) return sortedOrder(keys, axis, extent, descending);
   return sortedOrder64(wordsOfStorage64(keys), keys.get_element_type() == ov::element::u64, axis, extent, descending);
-}
-
-// `value` permuted along `axis` by `order`, every element moved whole: one GatherElements, or one per word of a 64-bit
-// integer, joined back (the plugin would move an 8-byte element through its 4-byte paths).
-OvValue permuted(const OvValue& value, const OvValue& order, int64_t axis) {
-  if (!isWideInteger(value.get_element_type()))
-    return std::make_shared<ov::op::v6::GatherElements>(value, order, axis)->output(0);
-  const std::array<OvValue, 2> words = wordsOfStorage64(value);
-  return storage64OfWords(std::make_shared<ov::op::v6::GatherElements>(words[0], order, axis)->output(0),
-                          std::make_shared<ov::op::v6::GatherElements>(words[1], order, axis)->output(0),
-                          value.get_element_type());
 }
 
 // The two i32 words of a 64-bit integer value's pad scalar: its own words, or an integral Constant's exact bits.
@@ -10172,6 +10793,26 @@ std::array<OvValue, 2> padWords64(const OvValue& padValue) {
 static OvValue padLine(const OvValue& value, const std::vector<LongType>& shape, size_t axis, LongType low,
                        LongType high, const OvValue& padValue) {
   const LongType extent = shape[axis];
+  const LongType outExtent = extent + low + high;
+  bool inputEmpty = false;
+  for (LongType d : shape)
+    if (d == 0) inputEmpty = true;
+  if (inputEmpty) {
+    std::vector<LongType> outShape = shape;
+    outShape[axis] = outExtent;
+    bool outEmpty = false;
+    for (LongType d : outShape)
+      if (d == 0) outEmpty = true;
+    const OvValue convertedPad = convertTo(padValue, value.get_element_type());
+    if (outEmpty) {
+      const ov::Shape emptyShape(outShape.begin(), outShape.end());
+      return ov::op::v0::Constant::create(convertedPad.get_element_type(), emptyShape, std::vector<int64_t>{})
+          ->output(0);
+    }
+    const auto shapeConst = ov::op::v0::Constant::create(ov::element::i64, {outShape.size()}, outShape);
+    return std::make_shared<ov::op::v3::Broadcast>(convertedPad, shapeConst->output(0), ov::op::BroadcastType::NUMPY)
+        ->output(0);
+  }
   OvValue result = value;
   if (low < 0 || high < 0)
     result = sliceAlong(result, static_cast<int64_t>(axis), low < 0 ? -low : 0, extent - (high < 0 ? -high : 0));
@@ -10299,7 +10940,36 @@ static_assert(kernelspec::token_tensor::HasTokenRegion<OpenVinoExprLane>::value,
 // `shape` are the dispatcher's resolved host order and the
 // operand extents it partitions (TensorTokenArgs::reduceOrder / reduceShape), read by a floating SUM.
 OvValue reduceKept(ReduceMonoid monoid, const OvValue& mapped, const std::vector<int>& axes,
-                   const kernelspec::ReduceOrder& order, const std::vector<LongType>& shape) {
+                   const kernelspec::ReduceOrder& order, const std::vector<LongType>& shape,
+                   OpenVinoExprLane* lane = nullptr) {
+  if (mapped.get_partial_shape().is_static()) {
+    ov::Shape outShape = mapped.get_shape();
+    for (int axis : axes) {
+      const int normAxis = axis < 0 ? axis + static_cast<int>(outShape.size()) : axis;
+      if (normAxis >= 0 && static_cast<size_t>(normAxis) < outShape.size()) {
+        outShape[static_cast<size_t>(normAxis)] = 1;
+      }
+    }
+    if (ov::shape_size(outShape) == 0) {
+      // A kept axis has extent 0 so the reduction output holds zero elements. Emit an empty
+      // Constant directly rather than feeding a 0-element tensor through Pad/CumSum/Slice/TopK,
+      // where OpenVINO's constant folder and CPU StaticMemoryBlock reject 0-sized intermediates.
+      static const uint64_t emptyDummy = 0;
+      if (monoid == ReduceMonoid::ARGMAX || monoid == ReduceMonoid::ARGMIN) {
+        kernelspec::noteEmittedExprOp(kernelspec::ExprOp::REDUCE_POSITION, false);
+        return std::make_shared<ov::op::v0::Constant>(ov::element::i32, outShape,
+                                                      static_cast<const void*>(&emptyDummy))
+            ->output(0);
+      }
+      const ov::element::Type outElem = mapped.get_element_type();
+      OvValue emptyOut =
+          std::make_shared<ov::op::v0::Constant>(outElem, outShape, static_cast<const void*>(&emptyDummy))->output(0);
+      if (outElem == ov::element::f16 || outElem == ov::element::bf16) {
+        emptyOut = OpenVinoRealConversionLane::holdStorage(emptyOut);
+      }
+      return emptyOut;
+    }
+  }
   std::vector<int64_t> axesVec(axes.begin(), axes.end());
   const auto axesConst = ov::op::v0::Constant::create(ov::element::i64, {axesVec.size()}, axesVec);
   switch (monoid) {
@@ -10308,7 +10978,7 @@ OvValue reduceKept(ReduceMonoid monoid, const OvValue& mapped, const std::vector
       // in native's association (nativeOrderFloatSum, NATIVE_ORDER). BOOL never reaches here:
       // reduceProgramOf resolves a BOOL accumulator's SUM to MAX.
       if (mapped.get_element_type().is_integral_number()) return exactIntegerSum(mapped, axes);
-      if (mapped.get_element_type().is_real()) return nativeOrderFloatSum(mapped, axes, order, shape);
+      if (mapped.get_element_type().is_real()) return nativeOrderFloatSum(mapped, axes, order, shape, lane);
       return std::make_shared<ov::op::v1::ReduceSum>(mapped, axesConst->output(0), true)->output(0);
     case ReduceMonoid::PROD: return std::make_shared<ov::op::v1::ReduceProd>(mapped, axesConst->output(0), true)->output(0);
     case ReduceMonoid::MAX: {
@@ -10365,7 +11035,7 @@ OvValue reduceKept(ReduceMonoid monoid, const OvValue& mapped, const std::vector
 
 std::vector<OpenVinoExprLane::Value> tokenReduce(OpenVinoExprLane& lane, const OvTokenArgs& args) {
   const OvValue reduced =
-      reduceKept(args.monoid, operand(&args.operands[0]), args.axes, args.reduceOrder, args.reduceShape);
+      reduceKept(args.monoid, operand(&args.operands[0]), args.axes, args.reduceOrder, args.reduceShape, &lane);
   // An ARGMAX / ARGMIN fold's result is a position (positionNodes): a store reads it as the INT64 it is.
   if (args.monoid == ReduceMonoid::ARGMAX || args.monoid == ReduceMonoid::ARGMIN) lane.recordPosition(reduced);
   return tokenValue(reduced);
@@ -10706,14 +11376,23 @@ std::vector<OvValue> openVinoStaticView(const kernelspec::ResolvedProgramCall& c
   OvValue result;
   if (call.entry == "Transpose") {
     if (axes.size() != view.inputShape.size()) THROW_EXCEPTION("OpenVINO transpose has an incomplete central permutation");
-    result = std::make_shared<ov::op::v1::Transpose>(values[0], i32VectorConstant(axes))->output(0);
+    std::vector<int64_t> permOrder(axes.begin(), axes.end());
+    result = transposeTo(values[0], permOrder);
   } else if (call.entry == "Reshape") {
     if (!axes.empty()) THROW_EXCEPTION("OpenVINO reshape received an unconsumed central permutation");
     result = reshapeTo(values[0], target);
   } else if (call.entry == "Broadcast") {
     if (!axes.empty()) THROW_EXCEPTION("OpenVINO broadcast received an unconsumed central permutation");
-    result = std::make_shared<ov::op::v3::Broadcast>(values[0], i32VectorConstant(target), ov::op::BroadcastType::NUMPY)
-                 ->output(0);
+    bool emptyTarget = false;
+    for (LongType d : target)
+      if (d == 0) emptyTarget = true;
+    if (emptyTarget) {
+      result = ov::op::v0::Constant::create(values[0].get_element_type(), ovShape(target), std::vector<int64_t>{})
+                   ->output(0);
+    } else {
+      result = std::make_shared<ov::op::v3::Broadcast>(values[0], i32VectorConstant(target), ov::op::BroadcastType::NUMPY)
+                   ->output(0);
+    }
   } else {
     THROW_EXCEPTION("OpenVINO static-view ABI entry is not registered");
   }
@@ -10986,7 +11665,96 @@ std::vector<OvValue> openVinoWindowRegion(const kernelspec::ResolvedProgramCall&
   // A max pool folds in the operand's own layout and storage (no transpose: the plugin has no 8-byte Transpose).
   if (maxPool) {
     if (values.size() != 1) THROW_EXCEPTION("OpenVINO pooling region arity differs from its primitive");
-    const OvValue folded = openVinoWindowMaxFold(region, call.operands[0].type, values[0]);
+    const DataType storage = call.operands[0].type;
+    OvValue folded;
+    bool usedFastMaxPool = false;
+    if (storage == DataType::FLOAT32 && region.maxPolicy == kernelspec::kWindowMaxNanFirstPolicy &&
+        spatial >= 1 && spatial <= 3 && values[0].get_partial_shape().is_static()) {
+      const ov::Shape inShape = values[0].get_shape();
+      const size_t firstSpatial = channelsFirst ? 2 : 1;
+      bool allNonEmpty = inShape.size() == static_cast<size_t>(spatial + 2);
+      for (size_t dim : inShape) {
+        if (dim == 0) allNonEmpty = false;
+      }
+      for (int d = 0; allNonEmpty && d < spatial; ++d) {
+        const LongType inExtent = static_cast<LongType>(inShape[firstSpatial + static_cast<size_t>(d)]);
+        const LongType outExtent = region.spatialOutput[static_cast<size_t>(d)];
+        if (outExtent <= 0) {
+          allNonEmpty = false;
+          break;
+        }
+        for (LongType outPos = 0; outPos < outExtent; ++outPos) {
+          bool anyTap = false;
+          for (LongType k = 0; k < kernel[static_cast<size_t>(d)]; ++k) {
+            const LongType inPos = outPos * strides[static_cast<size_t>(d)] -
+                                   padsBegin[static_cast<size_t>(d)] + k * dilations[static_cast<size_t>(d)];
+            if (inPos >= 0 && inPos < inExtent) {
+              anyTap = true;
+              break;
+            }
+          }
+          if (!anyTap) {
+            allNonEmpty = false;
+            break;
+          }
+        }
+      }
+      if (allNonEmpty) {
+        const auto transposeMax = [](const OvValue& x, const std::vector<int64_t>& order) -> OvValue {
+          const auto permutation = ov::op::v0::Constant::create(ov::element::i64, {order.size()}, order);
+          return std::make_shared<ov::op::v1::Transpose>(x, permutation)->output(0);
+        };
+        std::vector<int64_t> toChSecond{0, spatial + 1}, toChLast{0};
+        for (int d = 0; d < spatial; ++d) {
+          toChSecond.push_back(d + 1);
+          toChLast.push_back(d + 2);
+        }
+        toChLast.push_back(1);
+        const ov::Strides mpStride(strides.begin(), strides.end());
+        const ov::Strides mpDilation(dilations.begin(), dilations.end());
+        const ov::Shape mpWindow(kernel.begin(), kernel.end());
+        const ov::Shape mpBegin(padsBegin.begin(), padsBegin.end());
+        const ov::Shape mpEnd(padsEnd.begin(), padsEnd.end());
+
+        auto pElse = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inShape);
+        const OvValue mpIn = channelsFirst ? pElse->output(0) : transposeMax(pElse->output(0), toChSecond);
+        const OvValue mpRaw =
+            std::make_shared<ov::op::v8::MaxPool>(mpIn, mpStride, mpDilation, mpBegin, mpEnd, mpWindow,
+                                                  ov::op::RoundingType::FLOOR, ov::op::PadType::EXPLICIT)
+                ->output(0);
+        const OvValue mpOut = channelsFirst ? mpRaw : transposeMax(mpRaw, toChLast);
+        if (mpOut.get_element_type() == tokenStorage(output.type) &&
+            mpOut.get_partial_shape().compatible(ov::PartialShape(ovShape(output.shape)))) {
+          // Exact bit-parity guard: hardware MaxPool is bit-exact with native NaN-first / signed-zero-first
+          // pooling whenever the input has no NaN and no +-0.0. Inputs containing NaN or +-0.0 branch to
+          // openVinoWindowMaxFold for exact NaN payload & signed-zero preservation (INC-513fe7ccf87b).
+          const OvValue x = values[0];
+          const OvValue isNan = std::make_shared<ov::op::v1::NotEqual>(x, x)->output(0);
+          const OvValue isZero =
+              std::make_shared<ov::op::v1::Equal>(x, scalarConstant<double>(ov::element::f32, 0.0))->output(0);
+          const OvValue special = std::make_shared<ov::op::v1::LogicalOr>(isNan, isZero)->output(0);
+          std::vector<int32_t> allAxes(inShape.size());
+          for (size_t a = 0; a < inShape.size(); ++a) allAxes[a] = static_cast<int32_t>(a);
+          const OvValue hasSpecial =
+              std::make_shared<ov::op::v1::ReduceLogicalOr>(special, i32VectorConstant(allAxes), false)->output(0);
+
+          auto pThen = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inShape);
+          const OvValue exactOut = openVinoWindowMaxFold(region, storage, pThen->output(0));
+          auto thenBody = std::make_shared<ov::Model>(ov::OutputVector{exactOut}, ov::ParameterVector{pThen});
+          auto elseBody = std::make_shared<ov::Model>(ov::OutputVector{mpOut}, ov::ParameterVector{pElse});
+          auto branch = std::make_shared<ov::op::v8::If>(reshapeTo(hasSpecial, {}));
+          branch->set_then_body(thenBody);
+          branch->set_else_body(elseBody);
+          branch->set_input(x, pThen, pElse);
+          folded = branch->set_output(thenBody->get_results()[0], elseBody->get_results()[0]);
+          branch->validate_and_infer_types();
+          usedFastMaxPool = true;
+        }
+      }
+    }
+    if (!usedFastMaxPool) {
+      folded = openVinoWindowMaxFold(region, storage, values[0]);
+    }
     if (folded.get_element_type() != tokenStorage(output.type) ||
         !folded.get_partial_shape().compatible(ov::PartialShape(ovShape(output.shape))))
       THROW_EXCEPTION("OpenVINO max-pooling fold result differs from the central result descriptor");
@@ -11114,16 +11882,23 @@ std::vector<OvValue> openVinoOrderRegion(const kernelspec::ResolvedProgramCall& 
     if (region.k < 1 || region.k > width || region.secondOutput < 0 ||
         static_cast<size_t>(region.secondOutput) >= call.results.size())
       THROW_EXCEPTION("OpenVINO ORDER/1 TOP_K k must be in [1, input.sizeAt(-1)] and name an index result");
-    OvValue top = sliceAlong(sortedOrder(key, axis, width, /*descending=*/true), axis, 0, region.k);
+    OvValue top = sliceAlong(lineOrder(key, axis, width, /*descending=*/true), axis, 0, region.k);
     if (!region.sorted) {
       const auto count = ov::op::v0::Constant::create(ov::element::i64, {}, std::vector<int64_t>{region.k});
+      const ov::element::Type topIdxType =
+          region.k <= std::numeric_limits<int32_t>::max() ? ov::element::i32 : ov::element::i64;
       top = std::make_shared<ov::op::v11::TopK>(convertTo(top, ov::element::i32), count->output(0), axis,
                                                 ov::op::v11::TopK::Mode::MIN, ov::op::v11::TopK::SortType::SORT_VALUES,
-                                                ov::element::i64, true)
+                                                topIdxType, true)
                 ->output(0);
     }
-    results.push_back(std::make_shared<ov::op::v6::GatherElements>(key, top, axis)->output(0));
-    results.push_back(convertTo(top, tokenStorage(call.results[static_cast<size_t>(region.secondOutput)].type)));
+    results.push_back(permuted(key, top, axis));
+    const ov::element::Type outIndexType = tokenStorage(call.results[static_cast<size_t>(region.secondOutput)].type);
+    if (isWideInteger(outIndexType) && top.get_element_type() == ov::element::i32) {
+      results.push_back(storage64OfWords(top, bitAnd(top, i32Constant(0)), outIndexType));
+    } else {
+      results.push_back(convertTo(top, outIndexType));
+    }
     return results;
   }
   const bool wholeLine = region.kind == OK::FULL_SORT || region.kind == OK::PAIR_SORT;
@@ -11174,19 +11949,17 @@ std::vector<OvValue> openVinoOrderRegion(const kernelspec::ResolvedProgramCall& 
   const auto prepare = [&](const OvValue& value) -> OvValue {
     if (flattenAll) return reshapeTo(value, flatDims);
     if (!permuteTad) return value;
-    const auto perm = ov::op::v0::Constant::create(ov::element::i32, {forwardPerm.size()}, forwardPerm);
-    return reshapeTo(std::make_shared<ov::op::v1::Transpose>(value, perm->output(0))->output(0), mergedDims);
+    return reshapeTo(transposeTo(value, std::vector<int64_t>(forwardPerm.begin(), forwardPerm.end())), mergedDims);
   };
   const auto restored = [&](const OvValue& value) -> OvValue {
     if (flattenAll) return reshapeTo(value, keyDims);
     if (!permuteTad) return value;
-    const auto perm = ov::op::v0::Constant::create(ov::element::i32, {inversePerm.size()}, inversePerm);
-    return std::make_shared<ov::op::v1::Transpose>(reshapeTo(value, transposedDims), perm->output(0))->output(0);
+    return transposeTo(reshapeTo(value, transposedDims), std::vector<int64_t>(inversePerm.begin(), inversePerm.end()));
   };
   const OvValue flatKey = prepare(key);
   const int64_t extent = static_cast<int64_t>(flatKey.get_shape()[static_cast<size_t>(axis)]);
-  const OvValue order = sortedOrder(flatKey, axis, extent, region.descending);
-  results.push_back(restored(std::make_shared<ov::op::v6::GatherElements>(flatKey, order, axis)->output(0)));
+  const OvValue order = lineOrder(flatKey, axis, extent, region.descending);
+  results.push_back(restored(permuted(flatKey, order, axis)));
   if (paired) {
     if (region.pairInput < 0 || static_cast<size_t>(region.pairInput) >= values.size())
       THROW_EXCEPTION("OpenVINO ORDER/1 paired sort names no companion operand");
@@ -11246,8 +12019,7 @@ std::vector<OvValue> openVinoPermuteLayout(const kernelspec::ResolvedProgramCall
   }
   if (permutation.size() != inDesc.shape.size())
     THROW_EXCEPTION("OpenVINO LAYOUT/1 Transpose permutation rank differs from input rank");
-  const OvValue result =
-      std::make_shared<ov::op::v1::Transpose>(operands[0], i32VectorConstant(permutation))->output(0);
+  const OvValue result = transposeTo(operands[0], std::vector<int64_t>(permutation.begin(), permutation.end()));
   if (result.get_element_type() != tokenStorage(outDesc.type) ||
       !result.get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
     THROW_EXCEPTION("OpenVINO LAYOUT/1 Transpose result differs from its central descriptor");
@@ -11280,7 +12052,16 @@ std::vector<OvValue> openVinoConcatLayout(const kernelspec::ResolvedProgramCall&
   }
   if (!foundAxis || axis < 0 || axis >= static_cast<LongType>(outDesc.shape.size()))
     THROW_EXCEPTION("OpenVINO LAYOUT/1 Concat has a missing or out-of-range central axis");
-  ov::OutputVector ovInputs(operands.begin(), operands.end());
+  ov::OutputVector ovInputs;
+  ovInputs.reserve(operands.size());
+  for (size_t i = 0; i < operands.size(); ++i) {
+    // concat.cpp / LayoutContract.cpp: a rank-0 scalar input joins a rank-1 concat as a length-1 vector.
+    if (call.operands[i].shape.empty() && outDesc.shape.size() == 1) {
+      ovInputs.push_back(reshapeTo(operands[i], {1}));
+    } else {
+      ovInputs.push_back(operands[i]);
+    }
+  }
   const OvValue result = std::make_shared<ov::op::v0::Concat>(ovInputs, static_cast<int64_t>(axis))->output(0);
   if (result.get_element_type() != tokenStorage(outDesc.type) ||
       !result.get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
@@ -11417,6 +12198,8 @@ const kernelspec::KernelLane<OpenVinoExprLane>& openVinoKernelLane() {
           // it holds. Whether the region's walk is then admitted here is the walk's
           // own expression admission (no 8-byte Eltwise), not this binding.
           .withIndexRegionTypes({DataType::INT32, DataType::INT64})
+          // emitDispatch expands KernelStages::loops via stageLaunchOrder with wholeSpaceScratch rebind.
+          .runningStageLoops()
           // EXP's leaf runs jit_exp_emitter between expf's special points (kexprExpLeaf), and TANH runs oneDNN's
           // tanh_compute_vector_fwd (measured maxUlp=2 at FLOAT, 0 at HALF/BFLOAT16, 0 special-value diffs): both are
           // declared under OPENVINO_JIT in TranscendentalUlpBounds.h.
@@ -11553,8 +12336,7 @@ OvValue emitOpenVinoSdpa(const kernelspec::RowDispatch& dispatch, const std::vec
   // [B, S, H*D] -> [B, S, H, D] -> [B, H, S, D].
   const auto toBHSD = [&](const OvValue& bshd, LongType heads, LongType seq, LongType features) -> OvValue {
     const OvValue bshd4 = reshapeTo(bshd, {batch, seq, heads, features});
-    const auto order = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 2, 1, 3});
-    return std::make_shared<ov::op::v1::Transpose>(bshd4, order->output(0))->output(0);
+    return transposeTo(bshd4, {0, 2, 1, 3});
   };
   const OvValue qBHSD = toBHSD(qFlat, qHeads, seqQ, headDim);
   const OvValue kBHSD = toBHSD(kFlat, kvHeads, seqK, headDim);
@@ -11597,8 +12379,7 @@ OvValue emitOpenVinoSdpa(const kernelspec::RowDispatch& dispatch, const std::vec
   if (group != 1) result = reshapeTo(sdpa, {batch, qHeads, seqQ, valueDim});
   // [B,Hq,L,D] -> [B,L,Hq,D] -> [B,L,Hq*D]: the inverse of toBHSD, matching the
   // output's own BSHD-flattened storage convention.
-  const auto outOrder = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 2, 1, 3});
-  const OvValue outBSHD = std::make_shared<ov::op::v1::Transpose>(result, outOrder->output(0))->output(0);
+  const OvValue outBSHD = transposeTo(result, {0, 2, 1, 3});
   return reshapeTo(outBSHD, {batch, seqQ, qHeads * valueDim});
 }
 
@@ -11966,6 +12747,181 @@ bool tryEmitChunkedRandomLoop(OpenVinoExprLane& lane, const kernelspec::KernelLa
   return true;
 }
 
+bool tryEmitAxisGather(OpenVinoExprLane& lane, const kernelspec::RowDispatch& dispatch) {
+  if (dispatch.kind != kernelspec::RowProgramKind::MAP || !dispatch.map.indexRead.present) return false;
+  if (dispatch.slot.opName != "gather") return false;
+  const kernelspec::KernelExprIndexRead& read = dispatch.map.indexRead;
+  if (read.allZero || read.statusCode != 0 || read.tableStreams.size() != 1 || read.idStream < 0 ||
+      read.idScales.size() != 1)
+    return false;
+  if (dispatch.slot.inputs.size() != 2 || dispatch.slot.outputs.size() != 1 || dispatch.map.outputs.size() != 1)
+    return false;
+  if (dispatch.map.outputs[0].summed || dispatch.map.outputs[0].boolean) return false;
+  if (dispatch.map.invocation.spec != nullptr && !dispatch.map.invocation.spec->outputs.empty() &&
+      dispatch.map.invocation.spec->outputs[0].epilogue.outputCount() != 0)
+    return false;
+  if (read.tableStorage != dispatch.slot.outputs[0].type) return false;
+  const bool fastTableType =
+      read.tableStorage == DataType::FLOAT32 || read.tableStorage == DataType::HALF ||
+      read.tableStorage == DataType::BFLOAT16 || read.tableStorage == DataType::INT32 ||
+      read.tableStorage == DataType::INT16 || read.tableStorage == DataType::INT8 ||
+      read.tableStorage == DataType::UINT8 || read.tableStorage == DataType::UINT16;
+  if (!fastTableType || read.idStorage != DataType::INT32) return false;
+  const size_t tableStream = static_cast<size_t>(read.tableStreams[0]);
+  const size_t idStream = static_cast<size_t>(read.idStream);
+  if (tableStream >= lane.streams.size() || idStream >= lane.streams.size()) return false;
+  const OvValue& table = lane.streams[tableStream];
+  const OvValue& rawIds = lane.streams[idStream];
+  if (!table.get_partial_shape().is_static() || !rawIds.get_partial_shape().is_static()) return false;
+  const ov::Shape tableShape = table.get_shape();
+  const ov::Shape idShape = rawIds.get_shape();
+  if (tableShape.empty()) return false;
+  LongType axis = dispatch.slot.iArgs.empty() ? 0 : dispatch.slot.iArgs[0];
+  if (axis < 0) axis += static_cast<LongType>(tableShape.size());
+  if (axis < 0 || static_cast<size_t>(axis) >= tableShape.size()) return false;
+  const size_t axisIdx = static_cast<size_t>(axis);
+  const size_t axisExtent = tableShape[axisIdx];
+  if (axisExtent == 0 || axisExtent > static_cast<size_t>(std::numeric_limits<int32_t>::max())) return false;
+  const std::vector<LongType>& outShape = dispatch.map.space;
+  if (outShape.size() != tableShape.size() - 1 + idShape.size()) return false;
+  for (size_t d = 0; d < axisIdx; ++d)
+    if (outShape[d] != static_cast<LongType>(tableShape[d])) return false;
+  for (size_t d = 0; d < idShape.size(); ++d)
+    if (outShape[axisIdx + d] != static_cast<LongType>(idShape[d])) return false;
+  LongType innerElems = 1;
+  for (size_t d = axisIdx + 1; d < tableShape.size(); ++d) {
+    if (outShape[idShape.size() + d - 1] != static_cast<LongType>(tableShape[d])) return false;
+    innerElems *= static_cast<LongType>(tableShape[d]);
+  }
+  if (innerElems <= 1) return false;
+  LongType tableElems = 1;
+  for (size_t d : tableShape) {
+    if (d == 0) return false;
+    if (tableElems > kOpenVinoIndexDomainLimit / static_cast<LongType>(d)) return false;
+    tableElems *= static_cast<LongType>(d);
+  }
+  LongType idElems = 1;
+  for (size_t d : idShape) {
+    if (d == 0) return false;
+    idElems *= static_cast<LongType>(d);
+  }
+  if (idElems <= 0) return false;
+
+  const OvValue ids32 = rawIds.get_element_type() == ov::element::i32 ? rawIds : convertTo(rawIds, ov::element::i32);
+  const OvValue zero32 = i32Constant(0);
+  const OvValue limit32 = i32Constant(static_cast<int32_t>(axisExtent));
+  const OvValue maxIdx32 = i32Constant(static_cast<int32_t>(axisExtent - 1));
+  const OvValue belowZero = maskIsSet(signedBelowMask(ids32, zero32));
+  const OvValue belowLimit = maskIsSet(signedBelowMask(ids32, limit32));
+  const OvValue inRange =
+      std::make_shared<ov::op::v1::LogicalAnd>(std::make_shared<ov::op::v1::LogicalNot>(belowZero)->output(0),
+                                               belowLimit)
+          ->output(0);
+  const OvValue clamped = laneSelect(belowZero, zero32, laneSelect(belowLimit, ids32, maxIdx32));
+  const OvValue gathered =
+      std::make_shared<ov::op::v8::Gather>(table, clamped, i32Constant(static_cast<int32_t>(axis)))->output(0);
+  if (read.clamp) {
+    lane.kernelOutputs = {gathered};
+    return true;
+  }
+
+  OvValue allInRange = inRange;
+  if (!idShape.empty()) {
+    std::vector<int32_t> idAxes(idShape.size());
+    for (size_t a = 0; a < idShape.size(); ++a) idAxes[a] = static_cast<int32_t>(a);
+    allInRange =
+        std::make_shared<ov::op::v1::ReduceLogicalAnd>(inRange, i32VectorConstant(idAxes), false)->output(0);
+  }
+  const ov::Shape outOvShape = ovShape(outShape);
+  const ov::element::Type outElemType = gathered.get_element_type();
+  auto pThenG = std::make_shared<ov::op::v0::Parameter>(outElemType, outOvShape);
+  auto thenBody = std::make_shared<ov::Model>(ov::OutputVector{pThenG->output(0)}, ov::ParameterVector{pThenG});
+
+  auto pElseG = std::make_shared<ov::op::v0::Parameter>(outElemType, outOvShape);
+  auto pElseMask = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, idShape);
+  std::vector<LongType> maskBcastShape(outShape.size(), 1);
+  for (size_t d = 0; d < idShape.size(); ++d) maskBcastShape[axisIdx + d] = static_cast<LongType>(idShape[d]);
+  const OvValue maskReshaped = reshapeTo(pElseMask->output(0), maskBcastShape);
+  const OvValue zeroOut = OpenVinoRealConversionLane::holdStorage(scalarConstant<double>(outElemType, 0.0));
+  const OvValue masked = laneSelect(maskReshaped, pElseG->output(0), zeroOut);
+  auto elseBody = std::make_shared<ov::Model>(ov::OutputVector{masked}, ov::ParameterVector{pElseG, pElseMask});
+
+  auto branch = std::make_shared<ov::op::v8::If>(reshapeTo(allInRange, {}));
+  branch->set_then_body(thenBody);
+  branch->set_else_body(elseBody);
+  branch->set_input(gathered, pThenG, pElseG);
+  branch->set_input(inRange, nullptr, pElseMask);
+  const OvValue result = branch->set_output(thenBody->get_results()[0], elseBody->get_results()[0]);
+  branch->validate_and_infer_types();
+  lane.kernelOutputs = {result};
+  return true;
+}
+
+bool tryEmitFastSoftmax(OpenVinoExprLane& lane, const kernelspec::KernelLane<OpenVinoExprLane>& tables,
+                        const kernelspec::RowDispatch& dispatch) {
+  if (dispatch.kind != kernelspec::RowProgramKind::NORM || dispatch.slot.opName != "softmax") return false;
+  if (dispatch.norm.row == nullptr || dispatch.norm.row->normExpansion != kernelspec::NormExpansion::SOFTMAX)
+    return false;
+  if (!dispatch.norm.params.empty() || dispatch.norm.axes.size() != 1) return false;
+  if (dispatch.norm.inputType != DataType::FLOAT32 || dispatch.norm.outputType != DataType::FLOAT32) return false;
+  if (dispatch.slot.inputs.size() != 1 || dispatch.slot.outputs.size() != 1 || lane.streams.size() != 1) return false;
+  if (kernelspec::slotOutputElided(dispatch.slot, 0) || lane.hasLiveShapeReference || lane.chunkAxis0Rows > 0)
+    return false;
+  const OvValue& x = lane.streams[0];
+  if (x.get_element_type() != ov::element::f32 || !x.get_partial_shape().is_static()) return false;
+  const ov::Shape xShape = x.get_shape();
+  uint64_t totalElems = 1;
+  for (size_t d : xShape) {
+    if (d == 0) return false;
+    if (totalElems > std::numeric_limits<uint64_t>::max() / d) return false;
+    totalElems *= d;
+  }
+  if (totalElems < 4096) return false;
+
+  // Guard: when every element is strictly in (-40.0f, 40.0f) (false for NaN, +-inf, |x| >= 40),
+  // x - rowMax lies strictly in (-80.0f, 0.0f], inside kexprExpLeaf's normal interior; route to
+  // OpenVINO's fused oneDNN v8::Softmax kernel while keeping the exact composition for all edge cases.
+  const OvValue gtNeg =
+      std::make_shared<ov::op::v1::Greater>(x, scalarConstant<float>(ov::element::f32, -40.0f))->output(0);
+  const OvValue ltPos =
+      std::make_shared<ov::op::v1::Less>(x, scalarConstant<float>(ov::element::f32, 40.0f))->output(0);
+  const OvValue slowElem =
+      std::make_shared<ov::op::v1::LogicalNot>(std::make_shared<ov::op::v1::LogicalAnd>(gtNeg, ltPos)->output(0))
+          ->output(0);
+  std::vector<int32_t> allAxes(xShape.size());
+  for (size_t a = 0; a < xShape.size(); ++a) allAxes[a] = static_cast<int32_t>(a);
+  const OvValue needsSlow =
+      std::make_shared<ov::op::v1::ReduceLogicalOr>(slowElem, i32VectorConstant(allAxes), false)->output(0);
+
+  // Slow path: exact full central composition.
+  auto pThen = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, xShape);
+  OpenVinoExprLane thenLane;
+  thenLane.streams = {pThen->output(0)};
+  {
+    OvConstnessScope constness;
+    kernelspec::emitDispatch(thenLane, tables, dispatch);
+  }
+  if (thenLane.kernelOutputs.size() != 1 || !thenLane.kernelOutputs[0].get_node_shared_ptr()) return false;
+  auto thenBody =
+      std::make_shared<ov::Model>(ov::OutputVector{thenLane.kernelOutputs[0]}, ov::ParameterVector{pThen});
+
+  // Fast path: hardware-accelerated fused ov::op::v8::Softmax.
+  auto pElse = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, xShape);
+  const OvValue fastOut =
+      std::make_shared<ov::op::v8::Softmax>(pElse->output(0), static_cast<int64_t>(dispatch.norm.axes[0]))
+          ->output(0);
+  auto elseBody = std::make_shared<ov::Model>(ov::OutputVector{fastOut}, ov::ParameterVector{pElse});
+
+  auto branch = std::make_shared<ov::op::v8::If>(reshapeTo(needsSlow, {}));
+  branch->set_then_body(thenBody);
+  branch->set_else_body(elseBody);
+  branch->set_input(x, pThen, pElse);
+  const OvValue result = branch->set_output(thenBody->get_results()[0], elseBody->get_results()[0]);
+  branch->validate_and_infer_types();
+  lane.kernelOutputs = {result};
+  return true;
+}
+
 EmittedOpenVinoSlot emitOpenVinoKernel(OpenVinoExprLane& lane, const kernelspec::KernelLane<OpenVinoExprLane>& tables,
                                        const kernelspec::RowDispatch& dispatch) {
   // A reduction's kept-shape fills hold the reduced axes at 1; only the axes
@@ -11979,7 +12935,8 @@ EmittedOpenVinoSlot emitOpenVinoKernel(OpenVinoExprLane& lane, const kernelspec:
                                lane.collapsedAxes.end());
     }
   }
-  if (!tryEmitChunkedRandomLoop(lane, tables, dispatch)) {
+  if (!tryEmitAxisGather(lane, dispatch) && !tryEmitFastSoftmax(lane, tables, dispatch) &&
+      !tryEmitChunkedRandomLoop(lane, tables, dispatch)) {
     OvConstnessScope constness;
     kernelspec::emitDispatch(lane, tables, dispatch);
   }
@@ -12269,6 +13226,24 @@ std::shared_ptr<void> openVinoStorageRetype(const std::shared_ptr<void>& value, 
     if (beneath != held.get_node_shared_ptr()) ov::pass::disable_constant_folding(beneath);
   }
   return holdValue(retyped);
+}
+
+OpenVinoExprLane::Value OpenVinoExprLane::retypeScratch(const Value& value, DataType to) {
+  // FP8 storage views (FLOAT8 / FLOAT8_E5M2) carry no native OpenVINO element type;
+  // OpenVINO binds them as their 8-bit integer storage-view carrier (INT8), matching
+  // OpenVinoGraphBackend's view binding so FP8 <-> INT8 scratch edges preserve exact bits.
+  const DataType effectiveTarget =
+      (to == DataType::FLOAT8 || to == DataType::FLOAT8_E5M2) ? DataType::INT8 : to;
+  std::string reason;
+  const std::shared_ptr<void> retyped =
+      openVinoStorageRetype(std::make_shared<OvValue>(value), effectiveTarget, reason);
+  if (!retyped) {
+    const std::string message =
+        "OpenVinoKernelExprLane: scratch retype -> " + DataTypeUtils::asString(to) + ": " + reason;
+    THROW_EXCEPTION(message.c_str());
+    return {};
+  }
+  return *static_cast<const OvValue*>(retyped.get());
 }
 
 namespace {
@@ -12941,14 +13916,48 @@ kernelspec::ProbeResult OpenVinoExprLane::probeEmission(const kernelspec::Kernel
         result.rejection = std::string("OpenVINO's compile_model refused the emitted model under inference precision ") +
                            precision.get_type_name() + ": " +
                            OpenVinoGraphBackend::withoutProcessNodeCounters(refusal);
+        while (!result.rejection.empty() &&
+               (result.rejection.back() == '\n' || result.rejection.back() == '\r' ||
+                result.rejection.back() == ' ' || result.rejection.back() == '\t')) {
+          result.rejection.pop_back();
+        }
         break;
       }
     }
   } catch (const std::exception& e) {
     // The probe's rejections go out free of process-global node counters (OpenVinoGraphBackend.h); the memo and the
     // COMPILE diagnostics (diagRefusedProbeModel) keep the raw text.
+    if (DSP_DIAG_ENABLED(COMPILE)) {
+      std::string opCtx = "op=" + dispatch.slot.opName + " inputs=[";
+      for (size_t i = 0; i < dispatch.slot.inputs.size(); ++i) {
+        if (i) opCtx += ",";
+        opCtx += DataTypeUtils::asString(dispatch.slot.inputs[i].type) + "{";
+        for (size_t d = 0; d < dispatch.slot.inputs[i].shape.size(); ++d) {
+          if (d) opCtx += ",";
+          opCtx += std::to_string(dispatch.slot.inputs[i].shape[d]);
+        }
+        opCtx += "}";
+      }
+      opCtx += "] outputs=[";
+      for (size_t i = 0; i < dispatch.slot.outputs.size(); ++i) {
+        if (i) opCtx += ",";
+        opCtx += DataTypeUtils::asString(dispatch.slot.outputs[i].type) + "{";
+        for (size_t d = 0; d < dispatch.slot.outputs[i].shape.size(); ++d) {
+          if (d) opCtx += ",";
+          opCtx += std::to_string(dispatch.slot.outputs[i].shape[d]);
+        }
+        opCtx += "}";
+      }
+      opCtx += "]";
+      DSP_DIAG(COMPILE, "OPENVINO_PROBE_THROW %s: %s", opCtx.c_str(), e.what());
+    }
     result.rejection =
         std::string("real emission threw: ") + OpenVinoGraphBackend::withoutProcessNodeCounters(e.what());
+    while (!result.rejection.empty() &&
+           (result.rejection.back() == '\n' || result.rejection.back() == '\r' ||
+            result.rejection.back() == ' ' || result.rejection.back() == '\t')) {
+      result.rejection.pop_back();
+    }
   } catch (...) {
     result.rejection = "real emission threw an unknown exception";
   }

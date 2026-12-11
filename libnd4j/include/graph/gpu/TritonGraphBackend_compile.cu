@@ -483,6 +483,36 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
           : kernelspec::ArtifactLookupProgram());
   witnessMemoryLookup(false, kernelspec::currentArtifactLookupProgram(), nullptr);
 
+#ifdef SD_CUDA
+  if (seg.def.startSlot == seg.def.endSlot && admission.dispatches.size() == 1 &&
+      admission.dispatches[0].hasProgram() &&
+      admission.dispatches[0].kind == kernelspec::RowProgramKind::LAYOUT &&
+      admission.dispatches[0].layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES) {
+    CompiledSegment rawSeg;
+    rawSeg.rawBufferCopy = true;
+    rawSeg.rawBufferReinterpret =
+        admission.dispatches[0].row != nullptr && admission.dispatches[0].row->layoutReinterpret;
+    rawSeg.segInternalDtypeHash = cacheDtypeHash;
+    CompilationAuditEntry auditEntry;
+    auditEntry.slotIndex = seg.def.startSlot;
+    auditEntry.opName = slots[seg.def.startSlot].ident.opName;
+    auditEntry.wasCompiled = true;
+    auditEntry.isNativeHandled = false;
+    rawSeg.audit.push_back(auditEntry);
+    {
+      std::lock_guard<std::mutex> lock(cacheMtx_);
+      failedCache_.erase(key);
+      cache_[key] = std::move(rawSeg);
+      gpuArtifactCompiled(cache_[key].evidence, kernelspec::kEngineTriton, admission.dispatches);
+      noteBindingsChanged();
+      dtypeIndex_[DtypeIndexKey{seg.def.startSlot, seg.def.endSlot, shapeKey, compileDevice, &seg}] = cacheDtypeHash;
+    }
+    lastCompilationAudit_ = {auditEntry};
+    seg.compilationAudit = lastCompilationAudit_;
+    return true;
+  }
+#endif
+
   // -- Step 2: ranges. Consecutive admitted slots extend a range while the
   // dispatcher chains them, Triton translates every member, their storage
   // is independent and (with fusion scoring on) the merge scores at least
@@ -539,13 +569,33 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
     compiledSeg.segInternalDtypeHash = cacheDtypeHash;
     {
       std::lock_guard<std::mutex> lock(cacheMtx_);
-      failedCache_.erase(key);
-      cache_[key] = std::move(compiledSeg);
-      noteBindingsChanged();
-      // Populate secondary dtype index so lookup sites without outputSlots can
-      // find the right dtype hash for this live segment instance.
-      dtypeIndex_[DtypeIndexKey{seg.def.startSlot, seg.def.endSlot, shapeKey,
-                                compileDevice, &seg}] = cacheDtypeHash;
+      bool reusedExistingEntry = false;
+      for (auto it = cache_.begin(); it != cache_.end(); ++it) {
+        if (it->first.segmentInstance != &seg ||
+            it->first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
+        if (it->first.deviceId == key.deviceId &&
+            it->first.segInternalDtypeHash == key.segInternalDtypeHash) {
+          DSP_DIAG(COMPILE,
+                   "SINGLE_RESOLUTION: reusing existing native-only cache entry for segment instance %p "
+                   "shapeKey=%lld seg[%d-%d] (env fields differed but instance identity wins)",
+                   (const void*)&seg, (long long)seg.def.shapeKeyState.compiledShapeKey,
+                   seg.def.startSlot, seg.def.endSlot);
+          lastCompilationAudit_ = it->second.audit;
+          seg.compilationAudit = lastCompilationAudit_;
+          totalCacheHits_++;
+          reusedExistingEntry = true;
+          break;
+        }
+      }
+      if (!reusedExistingEntry) {
+        failedCache_.erase(key);
+        cache_[key] = std::move(compiledSeg);
+        noteBindingsChanged();
+        // Populate secondary dtype index so lookup sites without outputSlots can
+        // find the right dtype hash for this live segment instance.
+        dtypeIndex_[DtypeIndexKey{seg.def.startSlot, seg.def.endSlot, shapeKey,
+                                  compileDevice, &seg}] = cacheDtypeHash;
+      }
     }
     return true;
   }

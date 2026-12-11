@@ -163,9 +163,27 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
             else op2.addInputArgument(x);
             op2.addOutputArgument(z);
             INDArray[] result = executioner.exec(op2);
+        } else if (oc.numInputArguments() == 1) {
+            INDArray x = oc.getInputArray(0);
+            INDArray z = oc.getOutputArray(0);
+            if (x != null && z != null && x.length() == z.length() && x.rank() != z.rank()) {
+                x = x.reshape(z.shape());
+            }
+            OpContext assignCtx = executioner.buildContext();
+            try {
+                assignCtx.setBArguments(x != null && x.isView());
+                assignCtx.setInputArrays(x, x);
+                assignCtx.setOutputArrays(z);
+                executioner.exec(op2, assignCtx);
+            } finally {
+                try {
+                    assignCtx.close();
+                } catch (Exception e) {
+                    log.warn("Failed to close assign OpContext", e);
+                }
+            }
         } else {
             executioner.exec(op2, oc);
-
         }
 
     }

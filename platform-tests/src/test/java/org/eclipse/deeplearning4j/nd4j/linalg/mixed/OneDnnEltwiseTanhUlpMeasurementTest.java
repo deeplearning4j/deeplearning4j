@@ -231,8 +231,11 @@ class OneDnnEltwiseTanhUlpMeasurementTest {
         final INDArray x = array(new double[] {Double.NaN}, dtype);
         final INDArray gradient = array(new double[] {1.0}, dtype);
         final INDArray[] out = new INDArray[1];
-        final boolean ran = withHelpers(true, () -> HelperEngineTiming.observe(direction.opName,
-                () -> out[0] = direction.exec(x.dup(), gradient.dup())).ranOn(HelperEngineTiming.ONEDNN));
+        final boolean ran = withHelpers(true, () -> direction == Direction.FORWARD
+                ? HelperEngineTiming.legacyHelperRanOn(HelperEngineTiming.ONEDNN,
+                        () -> out[0] = direction.exec(x.dup(), gradient.dup()))
+                : HelperEngineTiming.observe(direction.opName,
+                        () -> out[0] = direction.exec(x.dup(), gradient.dup())).ranOn(HelperEngineTiming.ONEDNN));
         assumeTrue(ran, direction + "/" + dtype + ": the oneDNN helper does not run this row on this host, so there "
                 + "is no vendor product to measure");
         final double sentinel = out[0].castTo(DataType.FLOAT).getDouble(0);
@@ -305,9 +308,12 @@ class OneDnnEltwiseTanhUlpMeasurementTest {
     /** The vendor path's result; the oneDNN helper must have run the call. */
     private static INDArray vendorRun(Direction direction, INDArray x, INDArray gradient, String context) {
         final INDArray[] out = new INDArray[1];
-        final boolean ran = withHelpers(true, () -> HelperEngineTiming.observe(direction.opName,
-                () -> out[0] = direction.exec(x.dup(), gradient == null ? null : gradient.dup()))
-                .ranOn(HelperEngineTiming.ONEDNN));
+        final boolean ran = withHelpers(true, () -> direction == Direction.FORWARD
+                ? HelperEngineTiming.legacyHelperRanOn(HelperEngineTiming.ONEDNN,
+                        () -> out[0] = direction.exec(x.dup(), gradient == null ? null : gradient.dup()))
+                : HelperEngineTiming.observe(direction.opName,
+                        () -> out[0] = direction.exec(x.dup(), gradient == null ? null : gradient.dup()))
+                        .ranOn(HelperEngineTiming.ONEDNN));
         assertTrue(ran, context + ": the oneDNN helper did not run " + direction.opName
                 + " after it ran the mode sentinel; the measurement would compare native with native");
         return out[0];

@@ -603,7 +603,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   
   // Setup FlashAttentionHelper config
   FlashAttentionHelper::Config config;
-  config.scale = static_cast<float>(scale);
+  config.scale = scale;
   // In-place cache mode has a device-resident logical sequence length. Keep the physical
   // cache shape fixed for capture/replay, but make the fused attention kernel stop at
   // cache_position + currentSeq instead of scanning the entire padded envelope.
@@ -769,6 +769,8 @@ DECLARE_TYPES(onnx_multi_head_attention) {
       // writesCallerOwnedAttentionState's cross-device-homing exclusion
       // (AttentionWriteContract.cpp) -- see OpDescriptor::addCallerOwnedStateWrite.
       ->addCallerOwnedStateWrite(7, {4, 5})
+      // Shape fn reads only input shapes and INT_ARG(0), never any tensor values (e.g. device-resident cache_position).
+      ->setShapeValueInputs({})
       ;
 }
 

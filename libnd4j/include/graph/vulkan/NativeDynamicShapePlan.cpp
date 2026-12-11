@@ -928,11 +928,29 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     return;
   }
 
+  auto hasDeadOrUnpopulatedInternalInput = [&](const GraphSegment& candidate) -> bool {
+    if (!hasControlFlow_) return false;
+    for (int s = candidate.def.startSlot; s <= candidate.def.endSlot; ++s) {
+      const NativeSlot& slot = slots_[s];
+      if (slot.wiring.inputSourceIndices == nullptr) continue;
+      for (int i = 0; i < slot.wiring.numInputs; ++i) {
+        const int src = slot.wiring.inputSourceIndices[i];
+        if (src < 0) continue;
+        if ((slotIsDead_ != nullptr && src < slotIsDeadSize_ && slotIsDead_[src]) ||
+            outputSlots_ == nullptr || src >= totalOutputSlots_ || outputSlots_[src] == nullptr) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   for (auto& seg : segments_) {
     if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
         seg.resolvedGraphBackend != nullptr ||
         !seg.def.isCapturable || seg.exec.compilationFailed ||
-        seg.def.allFrozenConstants || seg.exec.executionCount == 0) {
+        (seg.def.allFrozenConstants && !seg.exec.compiledByBackend.empty()) ||
+        seg.exec.executionCount == 0 ||
+        hasDeadOrUnpopulatedInternalInput(seg)) {
       continue;
     }
 

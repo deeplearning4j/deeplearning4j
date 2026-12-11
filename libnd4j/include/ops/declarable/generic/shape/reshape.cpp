@@ -362,21 +362,21 @@ DECLARE_SHAPE_FN(reshape) {
       }
     }
 
+    if (!handleOptionalOrder(reshapeArgs, orderNew)) {
+      THROW_EXCEPTION(
+          "reshape:: Value passed in must be -99 or -102 for the ordering if "
+          "an int array is present. -99 represents c ordering and -102 "
+          "represents f ordering. This number is negative for the long array "
+          "case to flag the difference between an ordering and a dimension "
+          "being specified.");
+    }
+
     if (block.numI() > 0) {
       // Note here that the ordering for this case can not be negative.
       // Negative is used in the long array case to be used as a flag to
       // differentiate between a 99 or 102 shaped array and
       // the ordering. You can't have a -99 or -102 shaped array.
       char potentialOrdering = (char)I_ARG(0);
-      if (!handleOptionalOrder(reshapeArgs, orderNew)) {
-        THROW_EXCEPTION(
-            "reshape:: Value passed in must be -99 or -102 for the ordering if "
-            "an int array is present. -99 represents c ordering and -102 "
-            "represents f ordering. This number is negative for the long array "
-            "case to flag the difference between an ordering and a dimension "
-            "being specified.");
-      };
-
       orderNew = -potentialOrdering;
     }
   }

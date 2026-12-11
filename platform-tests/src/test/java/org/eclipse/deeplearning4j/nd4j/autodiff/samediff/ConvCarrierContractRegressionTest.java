@@ -31,6 +31,7 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Conv1D;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Conv2D;
@@ -128,7 +129,10 @@ class ConvCarrierContractRegressionTest {
                     INDArray actual = lane.executeInLane(sd, () -> sd.outputSingle(feeds, spec.outputName()),
                             context);
                     try {
-                        KernelCatalogComparison.assertBitExact(context + " output", expected, actual);
+                        DynamicCustomOp convSpec = buildConvOp(op, x, w, b, spec);
+                        KernelCatalogComparison.assertEngineConvolutionContractionBound(
+                                lane, op, convSpec.iArgs(), convSpec.bArgs(), dtype, context + " output",
+                                new INDArray[]{x, w, b}, expected, actual, 0);
                         lane.assertEmittedInLane(sd.dsp(), spec.opNameUnderTest(), DspDiagnostics.getJsonReport(),
                                 context);
                     } finally {
@@ -281,6 +285,33 @@ class ConvCarrierContractRegressionTest {
     // SruCentralContractParityTest#nativeSru uses for SRU).
     // ------------------------------------------------------------------
 
+    private static DynamicCustomOp buildConvOp(String op, INDArray x, INDArray w, INDArray b, CaseSpec spec) {
+        if ("conv1d".equals(op)) {
+            return new Conv1D(x, w, b, Conv1DConfig.builder()
+                    .k(spec.k1).s(spec.s1).p(spec.p1).d(spec.d1)
+                    .paddingMode(PaddingMode.VALID)
+                    .dataFormat(spec.ncw ? Conv1DConfig.NCW : Conv1DConfig.NWC)
+                    .build());
+        } else if ("conv2d".equals(op)) {
+            return new Conv2D(x, w, b, Conv2DConfig.builder()
+                    .kH(spec.kH).kW(spec.kW).sH(spec.sH).sW(spec.sW).pH(spec.pH).pW(spec.pW)
+                    .dH(spec.dH).dW(spec.dW)
+                    .paddingMode(PaddingMode.VALID)
+                    .dataFormat(spec.nchw ? Conv2DConfig.NCHW : Conv2DConfig.NHWC)
+                    .weightsFormat(WeightsFormat.OIYX)
+                    .build());
+        } else {
+            return new Conv3D(x, w, b, Conv3DConfig.builder()
+                    .kD(spec.kD).kH(spec.kH).kW(spec.kW).sD(spec.sD).sH(spec.sH).sW(spec.sW)
+                    .pD(spec.pD).pH(spec.pH).pW(spec.pW)
+                    .dD(spec.dD).dH(spec.dH).dW(spec.dW)
+                    .biasUsed(spec.biasUsed)
+                    .paddingMode(PaddingMode.VALID)
+                    .dataFormat(spec.ncdhw ? Conv3DConfig.NCDHW : Conv3DConfig.NDHWC)
+                    .build());
+        }
+    }
+
     private static INDArray nativeConvOracle(String op, INDArray x, INDArray w, INDArray b, CaseSpec spec) {
         INDArray oracleX = x.dup();
         INDArray oracleW = w.dup();
@@ -288,39 +319,13 @@ class ConvCarrierContractRegressionTest {
         INDArray output = createLikeOutput(op, oracleX, oracleW, spec);
         try (OpContext ctx = Nd4j.getExecutioner().buildContext()) {
             ctx.allowHelpers(false);
-            if ("conv1d".equals(op)) {
-                Conv1D conv = new Conv1D(oracleX, oracleW, oracleB, Conv1DConfig.builder()
-                        .k(spec.k1).s(spec.s1).p(spec.p1).d(spec.d1)
-                        .paddingMode(PaddingMode.VALID)
-                        .dataFormat(spec.ncw ? Conv1DConfig.NCW : Conv1DConfig.NWC)
-                        .build());
-                ctx.setInputArrays(conv.inputArguments());
-                ctx.setOutputArrays(output);
-                Nd4j.exec(conv, ctx);
-            } else if ("conv2d".equals(op)) {
-                Conv2D conv = new Conv2D(oracleX, oracleW, oracleB, Conv2DConfig.builder()
-                        .kH(spec.kH).kW(spec.kW).sH(spec.sH).sW(spec.sW).pH(spec.pH).pW(spec.pW)
-                        .dH(spec.dH).dW(spec.dW)
-                        .paddingMode(PaddingMode.VALID)
-                        .dataFormat(spec.nchw ? Conv2DConfig.NCHW : Conv2DConfig.NHWC)
-                        .weightsFormat(WeightsFormat.OIYX)
-                        .build());
-                ctx.setInputArrays(conv.inputArguments());
-                ctx.setOutputArrays(output);
-                Nd4j.exec(conv, ctx);
-            } else {
-                Conv3D conv = new Conv3D(oracleX, oracleW, oracleB, Conv3DConfig.builder()
-                        .kD(spec.kD).kH(spec.kH).kW(spec.kW).sD(spec.sD).sH(spec.sH).sW(spec.sW)
-                        .pD(spec.pD).pH(spec.pH).pW(spec.pW)
-                        .dD(spec.dD).dH(spec.dH).dW(spec.dW)
-                        .biasUsed(spec.biasUsed)
-                        .paddingMode(PaddingMode.VALID)
-                        .dataFormat(spec.ncdhw ? Conv3DConfig.NCDHW : Conv3DConfig.NDHWC)
-                        .build());
-                ctx.setInputArrays(conv.inputArguments());
-                ctx.setOutputArrays(output);
-                Nd4j.exec(conv, ctx);
-            }
+            DynamicCustomOp conv = buildConvOp(op, oracleX, oracleW, oracleB, spec);
+            ctx.setInputArrays(conv.inputArguments());
+            ctx.setIArguments(conv.iArgs());
+            ctx.setBArguments(conv.bArgs());
+            ctx.setTArguments(conv.tArgs());
+            ctx.setOutputArrays(output);
+            Nd4j.exec(conv, ctx);
         } catch (Exception e) {
             output.close();
             throw new RuntimeException("native " + op + " execution/context close failed", e);

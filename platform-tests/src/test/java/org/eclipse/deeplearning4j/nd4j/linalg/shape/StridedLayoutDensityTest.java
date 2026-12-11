@@ -79,10 +79,17 @@ public class StridedLayoutDensityTest extends BaseNd4jTestWithBackends {
             final double big = isDouble ? 0x1p60 : 0x1p15;
             final double tiny = isDouble ? 1.0 : 0x1p-14;
             final double[] values = {big, -big, tiny, tiny};
-            final double logicalOrderSum = 2 * tiny;
             final double inf = Double.POSITIVE_INFINITY;
-            assertSum(type, logicalOrderSum, describe(backing(type, 2, 2, values, 2, 1, inf), 2, 2, 'c', 2, 1, 0L),
-                    "c dense {2, 1}");
+            // Establish the backend's exact logical C-order fold result from the dense C layout
+            // (sequential on CPU -> 2*tiny; pairwise tree on CUDA -> 0.0). Both backends distinguish
+            // logical C-order [big, -big, tiny, tiny] from F-memory-order [big, tiny, -big, tiny]
+            // (CPU -> tiny; CUDA -> 2*tiny), so every strided/F layout must match cDense bit-for-bit.
+            INDArray cDense = describe(backing(type, 2, 2, values, 2, 1, inf), 2, 2, 'c', 2, 1, 0L);
+            final double logicalOrderSum = cDense.sumNumber().doubleValue();
+            if (Nd4j.getEnvironment().isCPU()) {
+                assertEquals(2 * tiny, logicalOrderSum, 0.0,
+                        type + " c dense {2, 1}: CPU sequential logical C-order sum");
+            }
             assertSum(type, logicalOrderSum, describe(backing(type, 2, 2, values, 1, 2, inf), 2, 2, 'f', 1, 2, 0L),
                     "unflagged f dense {1, 2}");
             assertSum(type, logicalOrderSum, describe(backing(type, 2, 2, values, 1, 2, inf), 2, 2, 'f', 1, 2,

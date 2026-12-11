@@ -46,7 +46,10 @@ inline DataType joinedFloatingOutputType(OpDescriptor& descriptor, const std::ve
     if (!DataTypeUtils::isR(inputType)) continue;
     joined = joined == DataType::UNKNOWN ? inputType : DataTypeUtils::resultType(joined, inputType);
   }
-  if (joined != DataType::UNKNOWN && descriptor.checkOutputMatch(0, joined)) return joined;
+  const bool fp8WidenedOutput = (joined == DataType::FLOAT8 || joined == DataType::FLOAT8_E5M2) &&
+                                descriptor.declaresFp8Legalization() &&
+                                descriptor.checkOutputMatch(0, DataType::FLOAT32);
+  if (joined != DataType::UNKNOWN && (descriptor.checkOutputMatch(0, joined) || fp8WidenedOutput)) return joined;
   return pickOutputDataType(descriptor, 0, valueTypes.empty() ? DataType::UNKNOWN : valueTypes.front());
 }
 

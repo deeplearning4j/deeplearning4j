@@ -517,7 +517,7 @@ RecurrentScanProgram recurrentScanProgramOf(const KernelSpec& row, DataType accu
 // No program uses NATIVE_STORAGE today: mamba2_ssm, rwkv_wkv6 and rwkv_wkv7 carry their
 // state in the accumulator exactly like gated_delta_rule.
 DataType recurrentScanComputeType(const RecurrentScanProgram&, DataType storage) {
-  return floatAccumulatorOf(storage, FloatAccumulatorPolicy::WIDEN_HALF_BF16);
+  return doubleOrFloat32Accumulator(storage);
 }
 
 // ─────────────────────────────────────────────────────────────────────────

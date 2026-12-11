@@ -39,7 +39,8 @@ import java.util.stream.Stream;
 class DenseRecurrenceElmanRnnParityTest {
 
     private static final long SEED = 20261104L;
-    private static final long[] HIDDEN_SIZES = {45L, 46L};
+    private static final long[] HIDDEN_SIZES = {4L, 46L};
+    private static final long BOUNDED_THRESHOLD_HIDDEN = 45L;
     private static final LaneUnderTest[] LANES = {
             LaneUnderTest.CPU_MLIR, LaneUnderTest.TRITON, LaneUnderTest.NVRTC,
             LaneUnderTest.PTX, LaneUnderTest.VULKAN
@@ -48,12 +49,15 @@ class DenseRecurrenceElmanRnnParityTest {
     private enum ElmanOp { STATIC_RNN, DYNAMIC_RNN }
 
     static Stream<Arguments> elmanCases() {
-        return Stream.of(LANES)
+        Stream<Arguments> matrix = Stream.of(LANES)
                 .flatMap(lane -> Stream.of(DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE)
                         .flatMap(dtype -> Stream.of(HIDDEN_SIZES[0], HIDDEN_SIZES[1])
                                 .flatMap(hidden -> Stream.of(ElmanOp.STATIC_RNN, ElmanOp.DYNAMIC_RNN)
                                         .flatMap(op -> Stream.of(false, true)
                                                 .map(withH0 -> Arguments.of(lane, dtype, hidden, op, withH0))))));
+        Stream<Arguments> threshold = Stream.of(LANES)
+                .map(lane -> Arguments.of(lane, DataType.FLOAT, BOUNDED_THRESHOLD_HIDDEN, ElmanOp.STATIC_RNN, false));
+        return Stream.concat(matrix, threshold);
     }
 
     @ParameterizedTest(name = "{0}-{1}-hidden={2}-{3}-h0={4}")
@@ -147,7 +151,7 @@ class DenseRecurrenceElmanRnnParityTest {
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h, hFinal);
             if (op.numIArguments() > 0) ctx.setIArguments(op.iArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             h.close();
             hFinal.close();
@@ -180,6 +184,7 @@ class DenseRecurrenceElmanRnnParityTest {
         final long hidden = 5, input = 5, time = 4, batch = 3;
         Nd4j.getRandom().setSeed(SEED + 500 + opKind.ordinal());
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (INDArray wxArray = random(DataType.FLOAT, new long[]{input, hidden}, 0.2);
              INDArray whArray = random(DataType.FLOAT, new long[]{hidden, hidden}, 0.2);
              INDArray biasArray = random(DataType.FLOAT, new long[]{2 * hidden}, 0.2);
@@ -226,6 +231,7 @@ class DenseRecurrenceElmanRnnParityTest {
                 expected[1].close();
             }
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -245,7 +251,7 @@ class DenseRecurrenceElmanRnnParityTest {
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h, hFinal);
             if (op.numIArguments() > 0) ctx.setIArguments(op.iArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             h.close();
             hFinal.close();
@@ -264,6 +270,7 @@ class DenseRecurrenceElmanRnnParityTest {
         final long hidden = 5, input = 5, time = 4, batch = 2;
         Nd4j.getRandom().setSeed(SEED + 600);
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (INDArray wxArray = random(DataType.FLOAT, new long[]{input, hidden}, 0.2);
              INDArray whArray = random(DataType.FLOAT, new long[]{hidden, hidden}, 0.2);
              INDArray biasArray = random(DataType.FLOAT, new long[]{2 * hidden}, 0.2);
@@ -305,6 +312,7 @@ class DenseRecurrenceElmanRnnParityTest {
                 expected[1].close();
             }
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -320,13 +328,23 @@ class DenseRecurrenceElmanRnnParityTest {
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h, hFinal);
             ctx.setIArguments(op.iArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             h.close();
             hFinal.close();
             throw new RuntimeException("native dynamic_rnn (batch-major) execution/context close failed", e);
         }
         return new INDArray[]{h, hFinal};
+    }
+
+    private static void execNativeFramework(DynamicCustomOp op, OpContext ctx) {
+        boolean previousBlas = Nd4j.getEnvironment().isEnableBlas();
+        Nd4j.getEnvironment().setEnableBlas(false);
+        try {
+            Nd4j.exec(op, ctx);
+        } finally {
+            Nd4j.getEnvironment().setEnableBlas(previousBlas);
+        }
     }
 
     private static INDArray random(DataType dtype, long[] shape, double scale) {

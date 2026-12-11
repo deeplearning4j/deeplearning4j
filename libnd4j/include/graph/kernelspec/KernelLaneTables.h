@@ -819,6 +819,8 @@ struct TensorTokenArgs {
   bool publish = false;
   std::vector<int> axes;
   double constant = 0.0;
+  bool hasIntegerConstant = false;
+  LongType integerConstant = 0;
   // FILL: `constant` resolved against the bound compute type (Emitter::apply,
   // resolveExprLiteral), the one form a lane materializes.
   ExprLiteral literal;
@@ -3806,8 +3808,11 @@ inline void appendFoldStages(KernelStages& plan, int part, LongType rows, const 
   std::vector<int> scratch;
   for (const ReducePass& pass : passes) {
     scratch.push_back(static_cast<int>(plan.scratch.size()));
+    const DataType scratchType =
+        pass.needsReducePosition ? DataType::INT64
+                                 : (pass.accumulator != DataType::UNKNOWN ? pass.accumulator : accumulator);
     plan.scratch.push_back(KernelScratch{
-        static_cast<LongType>(order.blocks) * static_cast<LongType>(1 + pass.extras.size()), accumulator});
+        static_cast<LongType>(order.blocks) * static_cast<LongType>(1 + pass.extras.size()), scratchType});
   }
   for (size_t p = 0; p <= passes.size(); ++p) {
     plan.stages.push_back(

@@ -58,7 +58,8 @@ DECLARE_TYPES(ismax) {
 
 DECLARE_SHAPE_FN(ismax) {
   auto inShapeInfo = inputShape->at(0);
-  auto outShapeInfo = ShapeBuilders::copyShapeInfoAndType(inShapeInfo, DataType::BOOL, false, block.getWorkspace());
+  const DataType outType = block.numD() > 0 ? D_ARG(0) : DataType::BOOL;
+  auto outShapeInfo = ShapeBuilders::copyShapeInfoAndType(inShapeInfo, outType, false, block.getWorkspace());
   auto result = CONSTANT(outShapeInfo);
   delete[] outShapeInfo;
   return SHAPELIST(result);

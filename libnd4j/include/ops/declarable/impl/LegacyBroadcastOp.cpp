@@ -43,6 +43,8 @@ Status LegacyBroadcastOp::validateAndExecute(Context &block) {
   if (dims.size() == 0 && block.width() > 2) {
     auto axis = INPUT_VARIABLE(2);
     helpers::adjustAxis(x->rankOf(), axis, dims);
+  } else if (!dims.empty()) {
+    helpers::adjustAxis(x->rankOf(), dims);
   }
   if (dims.size() > 0) std::sort(dims.begin(), dims.end());
 

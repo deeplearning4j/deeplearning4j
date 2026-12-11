@@ -348,7 +348,8 @@ class GatherCentralLaneParityTest {
         long[] shape = expected.shape();
         long[] padded = shape.clone();
         padded[padded.length - 1] *= 2;
-        INDArray parent = Nd4j.valueArrayOf(padded, 7, type);
+        int sentinel = type == DataType.BOOL ? 1 : 7;
+        INDArray parent = Nd4j.valueArrayOf(padded, sentinel, type);
         INDArrayIndex[] selection = new INDArrayIndex[shape.length];
         for (int j = 0; j < selection.length; ++j) selection[j] = NDArrayIndex.all();
         selection[selection.length - 1] = NDArrayIndex.interval(0, 2, padded[padded.length - 1]);
@@ -360,6 +361,6 @@ class GatherCentralLaneParityTest {
         exact(expected, actual[0], "caller-provided output " + type + " " + index);
         selection[selection.length - 1] = NDArrayIndex.interval(1, 2, padded[padded.length - 1]);
         INDArray sentinels = parent.get(selection);
-        exact(Nd4j.valueArrayOf(shape, 7, type), sentinels, "untouched output sentinel " + type);
+        exact(Nd4j.valueArrayOf(shape, sentinel, type), sentinels, "untouched output sentinel " + type);
     }
 }

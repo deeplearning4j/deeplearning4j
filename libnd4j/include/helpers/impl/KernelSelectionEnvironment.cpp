@@ -36,6 +36,9 @@
 #include <sstream>
 
 namespace sd {
+namespace kernelspec {
+bool hasDelegationResolutionCapture();
+}  // namespace kernelspec
 namespace ops {
 namespace platforms {
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
@@ -502,6 +505,7 @@ std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp*
   // delegates FP32 plain M=1 straight to MmulHelper::matmul's 0-ULP AVX2+FMA short-spin pool.
   if (!KernelSelectionEnvironment::hasForcedEngine() &&
       !KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) &&
+      !sd::kernelspec::hasDelegationResolutionCapture() &&
       context.engine() == samediff::ENGINE_ANY &&
       !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::EAGER_HELPER) &&
       !sd::kernelspec::anyEpilogueOffered() && context.isFastPath()) {

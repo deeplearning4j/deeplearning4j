@@ -635,12 +635,57 @@ public class FlatBuffersMapper {
             // Arity separates TRANSFORM_SAME pairwise numbers from unary ones; 0 means not recorded.
             int numInputs = Math.max(input.length, inputPaired.length);
             Class<?> c = legacyOpClass(opType, (int) opNum, fn.opName(), numInputs == 0 ? -1 : numInputs);
-            Op op;
+            DifferentialFunction dfInstance;
             try {
-                op = (Op) c.newInstance();
+                dfInstance = (DifferentialFunction) c.newInstance();
             } catch (IllegalAccessException | InstantiationException e) {
-                throw new RuntimeException("Error creating differential function (Op) instance of type " + c);
+                throw new RuntimeException("Error creating differential function instance of type " + c, e);
             }
+            if (!(dfInstance instanceof Op)) {
+                // Legacy-serialized op whose Java class was migrated to DynamicCustomOp/CustomOp
+                // (e.g. TRANSFORM_STRICT Sigmoid in older .sdz archives): restore as a CustomOp.
+                dfInstance.setOwnName(name);
+                if (dfInstance instanceof CustomOp) {
+                    CustomOp customOp = (CustomOp) dfInstance;
+                    if (extraInteger != null && extraInteger.length > 0) {
+                        customOp.addIArgument(extraInteger);
+                    } else if (dimensions != null && dimensions.length > 0) {
+                        customOp.addIArgument(dimensions);
+                    }
+                    if (extraParams != null && extraParams.length > 0) {
+                        customOp.addTArgument(extraParams);
+                    }
+                    if (extraBools != null && extraBools.length > 0) {
+                        customOp.addBArgument(extraBools);
+                    }
+                    if (extraDTypes != null && extraDTypes.length > 0) {
+                        customOp.addDArgument(extraDTypes);
+                    }
+                    if (extraStrings != null && extraStrings.length > 0) {
+                        customOp.addSArgument(extraStrings);
+                    }
+                    if (propertiesAreFields(dfInstance)) {
+                        Map<String, Field> fields = DifferentialFunctionClassHolder.getInstance().getFieldsForFunction(dfInstance);
+                        Map<String, Object> nonFieldProperties = new LinkedHashMap<>();
+                        for (Map.Entry<String, Object> property : props.entrySet()) {
+                            Field field = fields.get(property.getKey());
+                            if (field != null) {
+                                dfInstance.setValueFor(field, property.getValue());
+                            } else {
+                                nonFieldProperties.put(property.getKey(), property.getValue());
+                            }
+                        }
+                        if (!nonFieldProperties.isEmpty()) dfInstance.setPropertiesForFunction(nonFieldProperties);
+                    } else {
+                        dfInstance.setPropertiesForFunction(props);
+                    }
+                    customOp.configureFromArguments();
+                } else {
+                    dfInstance.setPropertiesForFunction(props);
+                }
+                return dfInstance;
+            }
+            Op op = (Op) dfInstance;
 
             if (extraParams.length > 0) {
                 //Assume that extraParams length 0 means extraArgs was originally null, NOT originally length 0

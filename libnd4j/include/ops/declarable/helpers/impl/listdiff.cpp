@@ -32,7 +32,6 @@
 namespace sd {
 namespace ops {
 namespace helpers {
-template <typename T>
 static sd::LongType listDiffCount_(NDArray* values, NDArray* keep) {
   sd::LongType saved = 0L;
   for (sd::LongType e = 0; e < values->lengthOf(); e++) {
@@ -44,22 +43,17 @@ static sd::LongType listDiffCount_(NDArray* values, NDArray* keep) {
     delete idx;
   }
 
-
   return saved;
 }
 
 sd::LongType listDiffCount(sd::LaunchContext* context, NDArray* values, NDArray* keep) {
-  auto xType = values->dataType();
-
   NDArray::preparePrimaryUse({}, {values, keep});
 
-  BUILD_SINGLE_SELECTOR(xType, return listDiffCount_, (values, keep), SD_COMMON_TYPES);
+  const sd::LongType saved = listDiffCount_(values, keep);
 
   NDArray::registerPrimaryUse({}, {values, keep});
-  return 0;
+  return saved;
 }
-
-BUILD_SINGLE_TEMPLATE( sd::LongType listDiffCount_, (NDArray * values, NDArray* keep);, SD_COMMON_TYPES);
 
 template <typename T>
 static sd::Status listDiffFunctor_(NDArray* values, NDArray* keep, NDArray* output1, NDArray* output2) {

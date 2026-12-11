@@ -23,6 +23,7 @@ import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.ops.random.custom.RandomNormal as Nd4jRandomNormal
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -79,12 +80,11 @@ class RandomNormalLike : PreImportHook {
             input.dataType()
         }
 
-        // Get shape of input - for RandomNormalLike we need a static shape
-        // Since sd.random.normal expects long... shape, we'll use the input's static shape
-        val inputShapeArr = input.shape ?: throw IllegalStateException("RandomNormalLike requires static input shape")
+        // Compute target shape dynamically from input
+        val inputShape = sd.shape(input)
 
-        // Generate normal distribution with specified mean and scale (stddev)
-        val output = sd.random.normal("${opName}_normal", mean, scale, dtype, *inputShapeArr)
+        // Generate normal distribution using custom declarable randomnormal op
+        val output = Nd4jRandomNormal(sd, inputShape, mean, scale, dtype).outputVariable()
         output.rename(outputNames[0])
 
         return mapOf(outputNames[0] to listOf(output))

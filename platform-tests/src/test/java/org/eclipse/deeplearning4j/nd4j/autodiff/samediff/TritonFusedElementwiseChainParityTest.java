@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -121,6 +122,7 @@ class TritonFusedElementwiseChainParityTest {
 
         NativeOps nativeOps = Nd4j.getNativeOps();
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        final boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
         final boolean previousSectionFusion = Nd4j.getEnvironment().tritonSectionFusion();
         final boolean previousFusionScoring = Nd4j.getEnvironment().tritonFusionScoring();
         final boolean previousTf32 = Nd4j.getEnvironment().tritonTf32Enabled();
@@ -135,6 +137,7 @@ class TritonFusedElementwiseChainParityTest {
             buildChain(reference, refX, dtype);
 
             InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getEnvironment().allowHelpers(false);
             Nd4j.getEnvironment().setTritonSectionFusion(true);
             Nd4j.getEnvironment().setTritonFusionScoring(false);
             Nd4j.getEnvironment().setTritonTf32Enabled(false);
@@ -145,6 +148,7 @@ class TritonFusedElementwiseChainParityTest {
             SDVariable x = sd.placeHolder("x", dtype, ROWS, COLS);
             buildChain(sd, x, dtype);
             sd.setOutputs("out");
+            sd.setGraphExecutionMode(GraphExecutionMode.TRITON);
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
 
@@ -172,6 +176,7 @@ class TritonFusedElementwiseChainParityTest {
             Nd4j.getEnvironment().setTritonTf32Enabled(previousTf32);
             Nd4j.getEnvironment().setTritonFusionScoring(previousFusionScoring);
             Nd4j.getEnvironment().setTritonSectionFusion(previousSectionFusion);
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }

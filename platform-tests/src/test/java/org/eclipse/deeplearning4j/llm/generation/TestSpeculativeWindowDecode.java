@@ -88,6 +88,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 public class TestSpeculativeWindowDecode {
 
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
     /** Speculative draft tokens per step. Width W_max = speculativeK + 1. */
     private static final int SPEC_K = 4;
 
@@ -96,7 +98,7 @@ public class TestSpeculativeWindowDecode {
      * {@link ND4JSystemProperties#BENCH_MAX_TOKENS} for the 250-token measurement gate.
      */
     private static final int ORACLE_TOKENS =
-            Integer.getInteger(ND4JSystemProperties.BENCH_MAX_TOKENS, 60);
+            Integer.getInteger(ND4JSystemProperties.BENCH_MAX_TOKENS, USE_REAL_MODEL ? 60 : 28);
 
     /** Repetitive prompt that forces n-gram table hits. */
     private static final String REPETITIVE_PROMPT =
@@ -116,12 +118,29 @@ public class TestSpeculativeWindowDecode {
         if (System.getProperty(ND4JSystemProperties.OPTIMIZER_ENABLED) == null) {
             System.setProperty(ND4JSystemProperties.OPTIMIZER_ENABLED, "true");
         }
-        String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
-        String quantStr  = System.getProperty("qwen.quant",      "Q4_K_M");
+        SameDiff rawModel;
+        if (!USE_REAL_MODEL) {
+            rawModel = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+        } else {
+            String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
+            String quantStr  = System.getProperty("qwen.quant",      "Q4_K_M");
 
-        DownloadResult dl = LLMModelDownloader.download(
-                LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        SameDiff rawModel = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+            DownloadResult dl = LLMModelDownloader.download(
+                    LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            rawModel = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel
+                        + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(
+                        tokUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
+        }
 
         // Run GraphOptimizer exactly once (same pattern as TestInt8KvLiveDecode).
         List<String> outputs = rawModel.outputs() != null
@@ -139,17 +158,6 @@ public class TestSpeculativeWindowDecode {
             } catch (Exception e) {
                 log.warn("[setup] Error closing raw model: {}", e.getMessage());
             }
-        }
-
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
-        } else {
-            String tokUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel
-                    + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(
-                    tokUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
         }
     }
 
@@ -213,8 +221,8 @@ public class TestSpeculativeWindowDecode {
                 .samplingConfig(SamplingConfig.speculative())
                 .maxNewTokens(ORACLE_TOKENS)
                 .maxSpeculativeTokens(SPEC_K)       // n-gram NGRAM proposer
-                .maxPrefillLength(64)               // fixed buffers → plan+buffer reuse
-                .maxKvCacheLength(Math.max(192, ORACLE_TOKENS + 64))
+                .maxPrefillLength(USE_REAL_MODEL ? 64 : 160) // fixed buffers → plan+buffer reuse
+                .maxKvCacheLength(Math.max(USE_REAL_MODEL ? 192 : 256, ORACLE_TOKENS + (USE_REAL_MODEL ? 64 : 160)))
                 .kvCacheStrategy(KvCacheStrategy.STATIC)
                 .graphOptimizerEnabled(false)
                 .dspEnabled(true)

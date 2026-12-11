@@ -113,6 +113,8 @@ public final class KernelCatalogConstruction {
             "^COVERAGE_EXTENT_SAMPLE_ARITY (\\S+) (\\d+)$", Pattern.MULTILINE);
     private static final Pattern COVERAGE_EXTENT_SAMPLE_TARGS_ROW = Pattern.compile(
             "^COVERAGE_EXTENT_SAMPLE_TARGS (\\S+) (\\d+)((?: \\S+)*)$", Pattern.MULTILINE);
+    private static final Pattern COVERAGE_EXTENT_SAMPLE_BARGS_ROW = Pattern.compile(
+            "^COVERAGE_EXTENT_SAMPLE_BARGS (\\S+) (\\d+)((?: [01])*)$", Pattern.MULTILINE);
     private static final Pattern COVERAGE_EXTENT_SAMPLE_LITERAL_INT_ROW = Pattern.compile(
             "^COVERAGE_EXTENT_SAMPLE_LITERAL_INT (\\S+) (\\d+) (\\d+) (\\S+) (.*)$", Pattern.MULTILINE);
     private static final Pattern COVERAGE_BUILD_LITERAL_INT_ROW = Pattern.compile(
@@ -951,6 +953,14 @@ public final class KernelCatalogConstruction {
             for (int i = 0; i < values.length; i++) tArgs[i] = parseDefault(values[i]);
             extentSample(map, m.group(1), m.group()).callTArgs = tArgs;
         }
+        m = COVERAGE_EXTENT_SAMPLE_BARGS_ROW.matcher(report);
+        while (m.find()) {
+            String[] values = m.group(3).trim().isEmpty() ? new String[0] : m.group(3).trim().split(" ");
+            assertEquals(Integer.parseInt(m.group(2)), values.length, "COVERAGE_EXTENT_SAMPLE_BARGS count: " + m.group());
+            boolean[] bArgs = new boolean[values.length];
+            for (int i = 0; i < values.length; i++) bArgs[i] = "1".equals(values[i]);
+            extentSample(map, m.group(1), m.group()).bArgs = bArgs;
+        }
         return map;
     }
 
@@ -1124,6 +1134,7 @@ public final class KernelCatalogConstruction {
         // its row's arity leaves out (norm's axes tensor, fused_qk_norm_rope's position) is part of its call.
         if (c.sample != null && c.sample.callNumInputs >= 0) return c.sample.callNumInputs;
         if ("fill".equals(c.build.opName)) return 2;
+        if ("tri".equals(c.build.opName)) return 0;
         // NATIVE_FUSED: the exact input count this row's own FusedBindingProfile declares (see
         // fusedMemberConstructionFromReason), never this row's own (meaningless, always 0)
         // c.build.numInputs -- a NATIVE_FUSED row has no OpDescriptor of its own to read a floor

@@ -859,7 +859,8 @@ public final class MatmulContractionBound {
                 scale, unitRoundoff, vendorExpUlp), w, unitRoundoff);
 
         final double u = unitRoundoff;
-        final double gammaKeys = keys * u / (1.0 - keys * u);
+        final double accumulatorRoundoff = Math.min(u, FLOAT_UNIT_ROUNDOFF);
+        final double gammaKeys = keys * accumulatorRoundoff / (1.0 - keys * accumulatorRoundoff);
         final int outputCount = batch * heads * rows * valueDim;
         final double[] valueMagnitude = new double[outputCount];
         final double[] weighted = new double[outputCount];
@@ -983,7 +984,8 @@ public final class MatmulContractionBound {
         final double[] logitBound = logits[1];
 
         final double u = unitRoundoff;
-        final double gammaKeys = keys * u / (1.0 - keys * u);
+        final double accumulatorRoundoff = Math.min(u, FLOAT_UNIT_ROUNDOFF);
+        final double gammaKeys = keys * accumulatorRoundoff / (1.0 - keys * accumulatorRoundoff);
         final double exponentRelative = vendorExpUlp * 2.0 * u;
         final double[] relative = new double[batch * heads * rows];
         for (int row = 0; row < relative.length; row++) {

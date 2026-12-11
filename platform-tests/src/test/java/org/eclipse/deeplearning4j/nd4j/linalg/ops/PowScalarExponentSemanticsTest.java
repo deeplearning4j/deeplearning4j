@@ -19,6 +19,8 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.VendorEdgeContract;
 import org.eclipse.deeplearning4j.nd4j.linalg.mixed.DelegationHelperProbe;
 import org.eclipse.deeplearning4j.nd4j.linalg.mixed.HelperEngineTiming;
 import org.junit.jupiter.api.Test;
@@ -79,8 +81,8 @@ public class PowScalarExponentSemanticsTest {
         INDArray x = Nd4j.createFromArray(VALUES);
         INDArray y = Nd4j.scalar(exponent);
 
-        float[] helper = pow(x, y, true);
         float[] nativeResult = pow(x, y, false);
+        float[] helper = withPowVendorEdges(x, y, nativeResult, pow(x, y, true), "pow exponent " + exponent);
         assertArrayEquals(VALUES, x.toFloatVector(), 0f, "the base must not be modified");
 
         for (int i = 0; i < VALUES.length; i++) {
@@ -95,20 +97,21 @@ public class PowScalarExponentSemanticsTest {
 
     /**
      * The output is the base. The full grid holds sqrt(-inf), which is NaN where native gives +inf: the vendor runs the
-     * aliased call on it and the result is compared bit for bit with native. {@link #oneDnnRunsTheExactInPlaceAlias}
+     * aliased call on it and the result is compared with native (modulo declared vendor edges). {@link #oneDnnRunsTheExactInPlaceAlias}
      * covers the alias on the same grid with the helper admitted.
      */
     @ParameterizedTest(name = "exponent {0}")
     @ValueSource(floats = {2f, 0.5f, -1f, 3f})
     public void inPlaceMatchesNative(float exponent) {
+        INDArray base = Nd4j.createFromArray(VALUES);
         INDArray y = Nd4j.scalar(exponent);
-        float[] expected = pow(Nd4j.createFromArray(VALUES), y, false);
+        float[] expected = pow(base, y, false);
 
         INDArray x = Nd4j.createFromArray(VALUES);
         Pow op = new Pow(x, y);
         op.addOutputArgument(x);
         runWithHelpers(true, () -> Nd4j.exec(op));
-        float[] actual = x.toFloatVector();
+        float[] actual = withPowVendorEdges(base, y, expected, x.toFloatVector(), "in-place pow exponent " + exponent);
         for (int i = 0; i < VALUES.length; i++)
             assertSameValue(expected[i], actual[i], "in-place pow(" + VALUES[i] + ", " + exponent + ")");
     }
@@ -137,7 +140,8 @@ public class PowScalarExponentSemanticsTest {
         assertTrue(ran, "pow with exponent " + exponent + ": the oneDNN helper must admit the edge grid");
         assertArrayEquals(VALUES, x.toFloatVector(), 0f, "the base must not be modified");
         float[] nativeResult = pow(x, y, false);
-        assertHelperMatchesNative(VALUES, exponent, nativeResult, helper[0]);
+        assertHelperMatchesNative(VALUES, exponent, nativeResult,
+                withPowVendorEdges(x, y, nativeResult, helper[0], "oneDnn pow exponent " + exponent));
     }
 
     /**
@@ -148,8 +152,9 @@ public class PowScalarExponentSemanticsTest {
     @ValueSource(floats = {2f, 0.5f, -1f, 3f})
     public void oneDnnRunsTheExactInPlaceAlias(float exponent) {
         assumeOneDnn();
+        INDArray base = Nd4j.createFromArray(VALUES);
         INDArray y = Nd4j.scalar(exponent);
-        float[] expected = pow(Nd4j.createFromArray(VALUES), y, false);
+        float[] expected = pow(base, y, false);
 
         INDArray x = Nd4j.createFromArray(VALUES);
         Pow op = new Pow(x, y);
@@ -157,7 +162,19 @@ public class PowScalarExponentSemanticsTest {
         boolean ran = HelperEngineTiming.helperRanOn("Pow", HelperEngineTiming.ONEDNN,
                 () -> runWithHelpers(true, () -> Nd4j.exec(op)));
         assertTrue(ran, "in-place pow with exponent " + exponent + ": the oneDNN helper must admit the exact alias");
-        assertHelperMatchesNative(VALUES, exponent, expected, x.toFloatVector());
+        assertHelperMatchesNative(VALUES, exponent, expected,
+                withPowVendorEdges(base, y, expected, x.toFloatVector(), "oneDnn in-place pow exponent " + exponent));
+    }
+
+    private static float[] withPowVendorEdges(INDArray x, INDArray y, float[] nativeResult, float[] helper,
+                                              String context) {
+        if (!Nd4j.getEnvironment().isCPU()
+                || !Environment.buildInfoDeclares(Nd4j.getBackend().buildInfo(), "HAVE_ONEDNN")) {
+            return helper;
+        }
+        return KernelCatalogComparison.withDeclaredVendorEdges("oneDNN", "Pow", context, new INDArray[]{x, y},
+                VendorEdgeContract.CallParams.NONE, Nd4j.createFromArray(nativeResult), Nd4j.createFromArray(helper),
+                null).toFloatVector();
     }
 
     private static void assertHelperMatchesNative(float[] base, float exponent, float[] nativeResult, float[] helper) {
@@ -210,8 +227,9 @@ public class PowScalarExponentSemanticsTest {
     }
 
     /**
-     * A double exponent is rounded to the base's storage type before powf, so a helper that only checks for a scalar
-     * exponent and passes its f32 value would compute a different power.
+     * ScalarOperandTypes.h widens scalar ops so no operand is narrowed: a DOUBLE scalar exponent against a HALF or
+     * BFLOAT16 base computes in DOUBLE (preserving the unrounded exponent) and rounds once to the storage output.
+     * Both helpers=true and helpers=false must agree with that widened computation.
      */
     @ParameterizedTest
     @EnumSource(LowPrecision.class)
@@ -219,21 +237,25 @@ public class PowScalarExponentSemanticsTest {
         INDArray x = Nd4j.scalar(type.base).castTo(type.dataType).reshape(1);
         double storedBase = x.getDouble(0);
         double storedExponent = Nd4j.scalar(type.exponent).castTo(type.dataType).getDouble(0);
-        double expected = cPow(storedBase, storedExponent);
-        double unrounded = cPow(storedBase, type.exponent);
-        assertTrue(Math.abs(expected - unrounded) > 2 * type.ulp(expected),
-                "the base must separate the rounded exponent's power from the unrounded one");
+        double roundedPow = cPow(storedBase, storedExponent);
+        double expected = cPow(storedBase, type.exponent);
+        assertTrue(Math.abs(expected - roundedPow) > 2 * type.ulp(expected),
+                "the base must separate the unrounded exponent's power from the rounded one");
 
+        double[] results = new double[2];
+        int idx = 0;
         for (boolean helpers : new boolean[]{true, false}) {
             INDArray z = Nd4j.create(type.dataType, 1);
             Pow op = new Pow(x, Nd4j.scalar(type.exponent));
             op.addOutputArgument(z);
             runWithHelpers(helpers, () -> Nd4j.exec(op));
             double actual = z.getDouble(0);
+            results[idx++] = actual;
             assertTrue(Math.abs(actual - expected) <= type.ulp(expected),
                     type + " pow(" + storedBase + ", " + type.exponent + ") with helpers " + helpers
-                            + ": expected " + expected + " (exponent " + storedExponent + "), got " + actual);
+                            + ": expected " + expected + " (unrounded exponent " + type.exponent + "), got " + actual);
         }
+        assertEquals(results[1], results[0], 0.0, type + ": helpers=true must match helpers=false");
     }
 
     private static float[] pow(INDArray x, INDArray y, boolean helpers) {

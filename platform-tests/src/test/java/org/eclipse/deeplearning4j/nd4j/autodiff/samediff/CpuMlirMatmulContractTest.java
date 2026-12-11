@@ -80,7 +80,9 @@ class CpuMlirMatmulContractTest {
         assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR qualification uses nd4j-native");
         boolean dsp = InferenceSession.isDynamicShapePlanEnabled();
         boolean helpers = Nd4j.getEnvironment().helpersAllowed();
+        boolean blas = Nd4j.getEnvironment().isEnableBlas();
         Nd4j.getEnvironment().allowHelpers(false);
+        Nd4j.getEnvironment().setEnableBlas(false);
         InferenceSession.setDynamicShapePlanEnabled(true);
         try (SameDiff sd = factory.get()) {
             sd.setDspAutoCompileEnabled(true);
@@ -109,6 +111,7 @@ class CpuMlirMatmulContractTest {
                 if (!fixedInputs) feeds.get("x").addi(0.03125);
             }
         } finally {
+            Nd4j.getEnvironment().setEnableBlas(blas);
             Nd4j.getEnvironment().allowHelpers(helpers);
             InferenceSession.setDynamicShapePlanEnabled(dsp);
         }
@@ -264,8 +267,10 @@ class CpuMlirMatmulContractTest {
         feeds.put("y", Nd4j.valueArrayOf(new long[]{k, 1}, 0.001, type));
 
         boolean helpers = Nd4j.getEnvironment().helpersAllowed();
+        boolean blas = Nd4j.getEnvironment().isEnableBlas();
         boolean dsp = InferenceSession.isDynamicShapePlanEnabled();
         Nd4j.getEnvironment().allowHelpers(false);
+        Nd4j.getEnvironment().setEnableBlas(false);
         try {
             Supplier<SameDiff> factory =
                     () -> gemm(type, new long[]{1, k}, new long[]{k, 1}, false, false, false, false, 1, 0);
@@ -295,6 +300,7 @@ class CpuMlirMatmulContractTest {
                 }
             }
         } finally {
+            Nd4j.getEnvironment().setEnableBlas(blas);
             Nd4j.getEnvironment().allowHelpers(helpers);
             InferenceSession.setDynamicShapePlanEnabled(dsp);
         }

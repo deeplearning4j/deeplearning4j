@@ -906,10 +906,44 @@ public final class SdxRuntime implements AutoCloseable {
                 "org.nd4j.linalg.factory.Nd4j";
         private static final String INDARRAY_CLASS_NAME =
                 "org.nd4j.linalg.api.ndarray.INDArray";
+        private static final String AFFINITY_LOCATION_CLASS_NAME =
+                "org.nd4j.linalg.api.concurrency.AffinityManager$Location";
 
         private static final Class<?> ND4J_CLASS = loadClass(ND4J_CLASS_NAME);
         private static final Class<?> INDARRAY_CLASS =
                 loadClass(INDARRAY_CLASS_NAME);
+        private static final Class<?> AFFINITY_LOCATION_CLASS =
+                loadClass(AFFINITY_LOCATION_CLASS_NAME);
+        private static final Object LOCATION_HOST = loadHostLocation();
+
+        private static Object loadHostLocation() {
+            try {
+                return AFFINITY_LOCATION_CLASS.getField("HOST").get(null);
+            } catch (NoSuchFieldException | IllegalAccessException e) {
+                throw new IllegalStateException(
+                        "ND4J API mismatch: missing AffinityManager.Location.HOST", e);
+            }
+        }
+
+        private static Object affinityManager() {
+            try {
+                return method(ND4J_CLASS, "getAffinityManager").invoke(null);
+            } catch (IllegalAccessException | InvocationTargetException e) {
+                throw new IllegalStateException("Failed to call Nd4j.getAffinityManager", e);
+            }
+        }
+
+        private static void ensureHostLocation(Object array) {
+            invoke(affinityManager(), "ensureLocation",
+                    new Class<?>[]{INDARRAY_CLASS, AFFINITY_LOCATION_CLASS},
+                    array, LOCATION_HOST);
+        }
+
+        private static void tagHostLocation(Object array) {
+            invoke(affinityManager(), "tagLocation",
+                    new Class<?>[]{INDARRAY_CLASS, AFFINITY_LOCATION_CLASS},
+                    array, LOCATION_HOST);
+        }
 
         private Nd4jInterop() {
         }
@@ -990,6 +1024,9 @@ public final class SdxRuntime implements AutoCloseable {
                 copyBack = output;
             }
 
+            if (!output) {
+                ensureHostLocation(working);
+            }
             Object dataBuffer = invokeNoArgs(working, "data");
             Object dataType = invokeNoArgs(working, "dataType");
             int dtypeCode = ((Number) invoke(
@@ -1029,6 +1066,7 @@ public final class SdxRuntime implements AutoCloseable {
         private static void copyBackOutputs(
                 Nd4jArrayLease[] outputLeases) {
             for (Nd4jArrayLease lease : outputLeases) {
+                tagHostLocation(lease.working);
                 if (lease.copyBack) {
                     invoke(
                             lease.original,

@@ -675,6 +675,9 @@ std::string stageWidening(const ResolvedProgramCall& call, const std::vector<NDA
   for (size_t p = 0; p < apiInputs.size(); ++p) {
     if (widening.inputTypes[p] == DataType::UNKNOWN) continue;
     NDArray* staged = stage(apiInputs[p], widening.inputTypes[p]);
+    // Scalar/1-element staged operands (e.g., clipbyvalue clamp bounds) may be read by capabilityRejection
+    // before executeWithCompletions runs, so populate them now instead of exposing zero-initialized scratch.
+    if (!apiInputs[p]->isEmpty() && apiInputs[p]->lengthOf() == 1) staged->assign(apiInputs[p]);
     scratch.stagedInputs.emplace_back(apiInputs[p], staged);
     apiInputs[p] = staged;
   }
@@ -1253,6 +1256,8 @@ DelegationResolutionCapture::DelegationResolutionCapture(DelegationResolution& r
 }
 
 DelegationResolutionCapture::~DelegationResolutionCapture() { tl_resolutionSink = _previous; }
+
+bool hasDelegationResolutionCapture() { return tl_resolutionSink != nullptr || tl_censusDeclineSink != nullptr; }
 
 void recordDelegationDecline(const DeviceProfile& device, samediff::Engine engine, const std::string& op,
                              const std::string& reason) {
@@ -1851,10 +1856,10 @@ bool sampleResolvesMapping(const KernelSpec& row, const DeviceProfile& device,
 // that never calls recordDelegationDecline -- NO entry is pushed: a synthesized generic string would
 // make DelegationCatalogParityTest's "every missing dtype carries a recorded decline" check vacuous,
 // so the dtype must stay unexplained and be reported as such.
-std::vector<std::string> admittedDelegationDtypeNames(const KernelSpec& row, const DeviceProfile& device,
-                                                       ops::platforms::PlatformHelper* helper,
-                                                       std::vector<std::pair<std::string, std::string>>* declined = nullptr) {
-  std::vector<std::string> names;
+std::vector<std::pair<std::string, std::string>> admittedDelegationDtypeNames(
+    const KernelSpec& row, const DeviceProfile& device, ops::platforms::PlatformHelper* helper,
+    std::vector<std::pair<std::string, std::string>>* declined = nullptr) {
+  std::vector<std::pair<std::string, std::string>> names;
   if (helper == nullptr) return names;
   const graph::RegistrationProbeDiagnosticsScope registrationProbeDiagnostics;
   AdmissionDeviceScope scope(device);
@@ -1908,14 +1913,16 @@ std::vector<std::string> admittedDelegationDtypeNames(const KernelSpec& row, con
     // A dtype is admitted when the helper takes it at any placement the registration probes; one it
     // takes at none is explained by its default sample's reason.
     bool usable = false;
+    std::string winningForm;
     std::string defaultReason;
     for (size_t f = 0; f < forms.size() && !usable; ++f) {
       std::string reason;
       usable = usableAt(type, forms[f], reason);
+      if (usable && f > 0) winningForm = forms[f].name;
       if (f == 0) defaultReason = reason;
     }
     if (usable)
-      names.push_back(bit.second);
+      names.push_back({bit.second, std::move(winningForm)});
     else if (declined != nullptr && !defaultReason.empty())
       declined->push_back({bit.second, defaultReason});
   }
@@ -2434,8 +2441,8 @@ std::vector<DelegationCensusDtypeEntry> derivedDelegationCensusDtypes(const std:
   // alike.
   std::vector<DelegationCensusDtypeEntry> out;
   for (const CensusProbe& probe : censusProbesOf(rows))
-    for (const std::string& dtype : admittedDelegationDtypeNames(*probe.row, probe.device, probe.helper))
-      out.push_back({probe.device.engine, probe.engine, probe.row->name, dtype});
+    for (const auto& entry : admittedDelegationDtypeNames(*probe.row, probe.device, probe.helper))
+      out.push_back({probe.device.engine, probe.engine, probe.row->name, entry.first, entry.second});
   return out;
 }
 

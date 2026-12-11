@@ -2498,10 +2498,20 @@ void splitStorageEpilogue(DispatchProgramMetadata& view, std::vector<SlotOperand
 // bias, which is only fused when its epilogue is not storage-rounded) at the offered accumulator type.
 void widenContractView(DispatchProgramMetadata& view, std::vector<SlotOperand>& inputs,
                        std::vector<SlotOperand>& outputs, const ContractSignature& offered) {
-  widenRegionOperand(view.attributes, inputs, view.inputs[0], 0, false, offered.left);
-  widenRegionOperand(view.attributes, inputs, view.inputs[1], 1, false, offered.right);
-  if (view.inputs.size() == 3) widenRegionOperand(view.attributes, inputs, view.inputs[2], 2, false, offered.result);
-  widenRegionOperand(view.attributes, outputs, view.outputs[0], 0, true, offered.result);
+  // Only operands whose type actually changes are staged as dense C copies by stageWidening
+  // (finishWideningAdapter sets inputTypes/outputTypes to UNKNOWN when the type already matches,
+  // except for split outputs which splitStorageEpilogue already retyped to dense C). Leaving
+  // un-staged operands' real order/strides intact prevents DelegationArtifactCache key collisions
+  // across distinct layouts (e.g. C vs F vs strided) of an un-widened operand.
+  const auto widenIfNeeded = [&](std::vector<SlotOperand>& operands, int slot, size_t position, bool output,
+                                 DataType target) {
+    if (slot >= 0 && operands.at(static_cast<size_t>(slot)).type != target)
+      widenRegionOperand(view.attributes, operands, slot, position, output, target);
+  };
+  widenIfNeeded(inputs, view.inputs[0], 0, false, offered.left);
+  widenIfNeeded(inputs, view.inputs[1], 1, false, offered.right);
+  if (view.inputs.size() == 3) widenIfNeeded(inputs, view.inputs[2], 2, false, offered.result);
+  widenIfNeeded(outputs, view.outputs[0], 0, true, offered.result);
   ContractSignature& tuple = view.contracts.front();
   tuple.left = offered.left;
   tuple.right = offered.right;
@@ -2575,7 +2585,10 @@ void finishWideningAdapter(ResolvedProgramCall::WideningAdapter& adapter, Resolv
          DataTypeUtils::asString(outputs.at(static_cast<size_t>(call.outputs[p])).type) + " narrowed once");
   }
   if (!adapter.storageEpilogue.empty()) note("storage-precision epilogue after the vendor contraction");
-  if (wide != storage) note(DataTypeUtils::asString(storage) + " served via " + DataTypeUtils::asString(wide));
+  if (wide != storage) {
+    note(DataTypeUtils::asString(storage) + " served via " + DataTypeUtils::asString(wide));
+    call.attributes.push_back(programInts("original_storage_type", {static_cast<LongType>(storage)}));
+  }
   adapter.servedBoundary = served;
   call.fingerprint += ";widening:" + served + ';';
   for (DataType type : adapter.inputTypes) call.fingerprint += std::to_string(static_cast<int>(type)) + ',';
@@ -2652,7 +2665,14 @@ bool resolveProgramRegionMapping(const DispatchProgramMetadata& region, DataType
     adapter.compute = viewCompute;
     if (nanPassthroughRegionInput >= 0) {
       // The API position binding that region input: the vendor reads it, and the commit restores its bits.
+      // pairwise::ReplaceNans copies unconverted bits from source to result, so both must share dtype and shape.
       const int slot = view.inputs.at(static_cast<size_t>(nanPassthroughRegionInput));
+      if (slot < 0 || static_cast<size_t>(slot) >= inputs.size() || outputs.empty() ||
+          inputs.at(static_cast<size_t>(slot)).type != outputs.front().type ||
+          inputs.at(static_cast<size_t>(slot)).shape != outputs.front().shape) {
+        widenRejection = "the NaN-passthrough input is not of the result's own dtype and shape";
+        return false;
+      }
       const auto bound = std::find(candidate.inputs.begin(), candidate.inputs.end(), slot);
       if (bound == candidate.inputs.end()) {
         widenRejection = "the mapping binds no API input to the region's NaN-passthrough input " +
@@ -2671,7 +2691,12 @@ bool resolveProgramRegionMapping(const DispatchProgramMetadata& region, DataType
   for (const auto& mapping : mappings) {
     if (mapping.semantic != baseView.semantic) continue;
     if (contraction) {
+      const DataType requestedResult = baseView.contracts.front().result;
       for (const auto& offered : mapping.contracts) {
+        // A vendor-ordered floating contraction cannot guarantee bit-exact integer truncation into an
+        // integral/bool result, and FP8 inputs legalized to FLOAT before helper dispatch would otherwise
+        // disagree with pre-legalization admission.
+        if (elementTypeInfo(offered.accumulator).isFloat() && !elementTypeInfo(requestedResult).isFloat()) continue;
         if (!contractServedByExactWidening(offered, baseView.contracts.front())) continue;
         if (std::find(triedTuples.begin(), triedTuples.end(), offered) != triedTuples.end()) continue;
         triedTuples.push_back(offered);
@@ -3167,6 +3192,10 @@ PositionProgram positionProgramOf(const RowDispatch& d, size_t output) {
   Expr value = position;
   switch (d.kind) {
     case RowProgramKind::EYE: {
+      if (kernel_templates::elementsOf(p.shape) == 0) {
+        value = lane.constant(0);
+        break;
+      }
       const auto coords = layoutDecomposeLinear(p.shape, position, false, lane);
       value = lane.select(lane.equal(coords.at(coords.size() - 2), coords.back()), lane.constant(1), lane.constant(0));
       break;

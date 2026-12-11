@@ -489,10 +489,8 @@ class Gemma4OptimizerParityIT {
 
     @Test
     void rawDspSmallIntegerCastsMatchNativeIntTruncation() {
-        // CUDA's native small-integer conversion truncates to int, then keeps low bits.
-        // Check that behavior independently, rather than trusting an eager cast oracle.
-        // All values are finite and in int range; out-of-range floating-to-small-int
-        // conversion is not a portable C++ guarantee, so this is a CUDA parity contract.
+        // Shared saturating float -> integer rule (types/saturating_cast.h): truncate toward zero
+        // and clamp to [min(target), max(target)] across CPU, CUDA, Vulkan, and all DSP lanes.
         for (DataType sourceType : new DataType[]{DataType.DOUBLE, DataType.FLOAT}) {
             for (DataType targetType : new DataType[]{DataType.BYTE, DataType.SHORT,
                     DataType.UBYTE, DataType.UINT16}) {
@@ -504,12 +502,12 @@ class Gemma4OptimizerParityIT {
                     double[] original = input.data().asDouble();
                     double[] expected = new double[original.length];
                     for (int i = 0; i < original.length; i++) {
-                        int truncated = (int) original[i];
+                        long truncated = (long) original[i];
                         switch (targetType) {
-                            case BYTE: expected[i] = (byte) truncated; break;
-                            case SHORT: expected[i] = (short) truncated; break;
-                            case UBYTE: expected[i] = truncated & 0xff; break;
-                            case UINT16: expected[i] = truncated & 0xffff; break;
+                            case BYTE: expected[i] = Math.max(-128L, Math.min(127L, truncated)); break;
+                            case SHORT: expected[i] = Math.max(-32768L, Math.min(32767L, truncated)); break;
+                            case UBYTE: expected[i] = Math.max(0L, Math.min(255L, truncated)); break;
+                            case UINT16: expected[i] = Math.max(0L, Math.min(65535L, truncated)); break;
                             default: throw new AssertionError(targetType);
                         }
                     }

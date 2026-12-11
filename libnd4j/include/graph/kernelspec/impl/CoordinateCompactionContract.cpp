@@ -67,7 +67,7 @@ CoordinateCompactionContract describeCompactionContract(const SlotDescriptor& sl
         if (extent < 0 || (extent > 0 && length > std::numeric_limits<LongType>::max() / extent)) return false;
         length *= extent;
       }
-      described.push_back(CompactionOperand{operand.shape, length, operandLiveType(operand)});
+      described.push_back(CompactionOperand{operand.shape, length, operand.type});
     }
     return true;
   };
@@ -98,12 +98,22 @@ CoordinateCompactionContract describeCompactionContractFor(const KernelSpec* row
   auto commonStorage = [](DataType type) {
     // Every dtype the element table knows (ElementTypeTable.h) except the two
     // FP8 formats: compaction ops (Where/InTopK/ListDiff/...) have no native
-    // FP8 instantiation.
+    // FP8 instantiation, except 3-input Where/where_np selection which moves
+    // x/y/output storage bytes verbatim without FP8 arithmetic.
     const ElementTypeInfo& info = elementTypeInfo(type);
     return info.known() && !(info.isFloat() && info.storageBits == 8);
   };
-  for (DataType type : c.inputTypes) if (!commonStorage(type)) return reject("compaction input has no common native storage type");
-  for (DataType type : c.outputTypes) if (!commonStorage(type)) return reject("compaction output has no common native storage type");
+  const bool threeInputSelect =
+      (c.kind == Kind::WHERE_COORDINATES || c.kind == Kind::WHERE_NP) && inputs.size() == 3;
+  for (size_t i = 0; i < c.inputTypes.size(); ++i) {
+    const DataType type = c.inputTypes[i];
+    const bool ok = (threeInputSelect && i > 0) ? elementTypeInfo(type).known() : commonStorage(type);
+    if (!ok) return reject("compaction input has no common native storage type");
+  }
+  for (DataType type : c.outputTypes) {
+    const bool ok = threeInputSelect ? elementTypeInfo(type).known() : commonStorage(type);
+    if (!ok) return reject("compaction output has no common native storage type");
+  }
   c.rank = static_cast<int>(c.inputShapes[0].size());
   c.conditionShape = c.inputShapes[0];
   c.conditionLength = c.inputLengths[0];

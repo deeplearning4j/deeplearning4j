@@ -52,34 +52,24 @@ CUSTOM_OP_IMPL(compat_string_split, 2, 2, false, 0, 0) {
   sd::LongType inputRank = input->rankOf();
   sd::LongType *inputShape = shape::shapeOf(input->shapeInfo());
 
-  // loop through each string within tensor
+  // loop through each string within tensor, emitting sparse indices and split values together
+  std::vector<std::string> strings;
   for (LongType e = 0L; e < len; e++) {
-    // now we should map substring to indices
     auto s = input->e<std::string>(e);
 
     // getting base index
     INDEX2COORDS(e, inputRank, inputShape, icoords.data());
 
-    // getting number of substrings
-    auto cnt = StringUtils::countSubarrays(s.c_str(), s.length(), d.c_str(), d.length());
-    // filling output indices
-    for (LongType f = 0; f < cnt; f++) {
+    auto split = StringUtils::split(s, d);
+    for (LongType f = 0; f < static_cast<LongType>(split.size()); f++) {
       for (auto v : icoords) {
         indices->p(ic++, v);
       }
 
       // last index
       indices->p(ic++, f);
+      strings.emplace_back(split[f]);
     }
-
-  }
-
-  // process strings now
-  std::vector<std::string> strings;
-  for (auto e = 0L; e < input->lengthOf(); e++) {
-    auto split = StringUtils::split(input->e<std::string>(e), d);
-
-    for (const auto& s : split) strings.emplace_back(s);
   }
 
   // now once we have all strings in single vector time to fill
@@ -113,16 +103,13 @@ DECLARE_SHAPE_FN(compat_string_split) {
 
   auto d = delim->e<std::string>(0);
 
-  // count number of delimiter substrings in all strings within input tensor
+  // count total split tokens across all strings within input tensor
   LongType cnt = 0;
-  int len = input->isScalar() ? 1 : input->lengthOf();
-  for (auto e = 0L; e < len; e++) {
+  LongType len = input->isScalar() ? 1 : input->lengthOf();
+  for (LongType e = 0L; e < len; e++) {
     auto s = input->e<std::string>(e);
-
-    // each substring we see in haystack, splits string in two parts. so we should add 1 to the number of subarrays
-    cnt += StringUtils::countSubarrays(s.c_str(), s.length(), d.c_str(), d.length());
+    cnt += static_cast<LongType>(StringUtils::split(s, d).size());
   }
-  cnt++;
 
   // shape calculations
   // virtual tensor rank will be N+1, for N rank input array, where data will be located at the biggest dimension

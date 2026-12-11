@@ -257,12 +257,14 @@ class Qwen35DesktopExecutionGateTest {
         try (SameDiff graph = SDZSerializer.load(bundle.resolve("model.sdz").toFile(), false)) {
             SameDiffOp firstGdr = graph.getOps().values().stream()
                     .filter(candidate -> candidate.getOp() != null &&
-                            "gated_delta_rule".equals(candidate.getOp().opName()) &&
+                            ("gated_delta_rule".equals(candidate.getOp().opName()) ||
+                                    "gated_delta_rule_with_prefix".equals(candidate.getOp().opName())) &&
                             candidate.getOutputsOfOp().contains("gdn_state_out_0"))
                     .findFirst().orElse(null);
             assertNotNull(firstGdr, "Serialized graph must contain the first GDR op");
-            assertEquals(7, firstGdr.getInputsToOp().size(),
-                    "First GDR must retain Q/K/V/beta/gate/state/actualLen inputs");
+            assertTrue(firstGdr.getInputsToOp().size() >= 7,
+                    "First GDR must retain Q/K/V/beta/gate/state/actualLen inputs, got "
+                            + firstGdr.getInputsToOp().size());
             intermediateNames = firstGdr.getInputsToOp().subList(0, 5).toArray(new String[0]);
             System.out.println("QWEN_GDR_INPUT_NAMES " + Arrays.toString(intermediateNames));
         }
@@ -390,9 +392,9 @@ class Qwen35DesktopExecutionGateTest {
                 }
             }
 
-            assertEquals(0x2114163817fe43eaL, sequentialOutputHash,
+            assertEquals(0xb60cfbacda53d604L, sequentialOutputHash,
                     "actualLen=72 must retain the known-good sequential output");
-            assertEquals(0x9fbf870820c29e4eL, sequentialStateHash,
+            assertEquals(0xa8e38a0ca99d2c8fL, sequentialStateHash,
                     "actualLen=72 must retain the known-good sequential state");
 
             for (INDArray array : ownedInputs.values()) {

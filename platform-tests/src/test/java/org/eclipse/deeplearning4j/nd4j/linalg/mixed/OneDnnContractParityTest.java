@@ -192,8 +192,8 @@ public class OneDnnContractParityTest {
         for (DataType type : new DataType[]{DataType.FLOAT, DataType.HALF, DataType.BFLOAT16}) {
             INDArray x = sequence(type, left);
             INDArray y = sequence(type, right);
-            // Eager oneDNN matmul checks platform::has_data_type_support only, hence DATA_TYPE.
-            assertParityAdmittedIff(OneDnnIsa.computes(type, OneDnnIsa.TypeCheck.DATA_TYPE), "matmul",
+            // ADR-0159 §3w exact widening serves HALF and BFLOAT16 through FLOAT32 on CPUs without native ISA support.
+            assertParityAdmittedIff(true, "matmul",
                     new INDArray[]{x, y},
                     new long[]{transX, transY, 0}, Nd4j.create(type, out), "matmul " + name + " " + type);
         }
@@ -227,16 +227,17 @@ public class OneDnnContractParityTest {
         assumeTrue(cpuWithOnednn());
         long[] iArgs = {transX, transY, 0};
         for (DataType half : new DataType[]{DataType.HALF, DataType.BFLOAT16}) {
-            assertParityAdmittedIff(OneDnnIsa.computes(half, OneDnnIsa.TypeCheck.DATA_TYPE), "matmul",
+            assertParityAdmittedIff(true, "matmul",
                     new INDArray[]{sequence(half, left), sequence(half, right)}, iArgs,
                     Nd4j.create(DataType.FLOAT, out), "matmul " + name + " " + half + " -> FLOAT");
         }
         for (DataType quantized : new DataType[]{DataType.BYTE, DataType.UBYTE}) {
-            assertParityAdmittedIff(OneDnnIsa.int8ProductExact(), true, "matmul",
+            // ADR-0159 §3w exact widening serves BYTE/UBYTE -> FLOAT through FLOAT32 even without VNNI.
+            assertParityAdmittedIff(true, true, "matmul",
                     new INDArray[]{integers(quantized, quantized == DataType.UBYTE, left),
                             integers(DataType.BYTE, false, right)},
                     iArgs, Nd4j.create(DataType.FLOAT, out), "matmul " + name + " " + quantized + " x BYTE -> FLOAT");
-            assertParityAdmittedIff(OneDnnIsa.int8ProductExact(), true, "matmul",
+            assertParityAdmittedIff(true, true, "matmul",
                     new INDArray[]{rangeEnds(quantized, left), rangeEnds(DataType.BYTE, right)},
                     iArgs, Nd4j.create(DataType.FLOAT, out),
                     "matmul " + name + " " + quantized + " x BYTE -> FLOAT at the range ends");

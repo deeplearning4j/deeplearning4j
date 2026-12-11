@@ -130,6 +130,14 @@ std::string oneDnnEpilogueFactsExceptPickRule(const EpilogueDescriptor& offered,
 
 // A scalar parameter of a oneDNN eltwise call (a value-baked clamp bound, a POW exponent) as the native op
 // uses it: rounded to the operand's storage type, then widened to the float the vendor primitive takes.
+static DataType unwidenedStorageType(const ResolvedProgramCall& call, DataType fallback) {
+  if (call.widening.active) {
+    const auto& orig = kernelspec::callInts(call, "original_storage_type");
+    if (!orig.empty()) return static_cast<DataType>(orig[0]);
+  }
+  return fallback;
+}
+
 static float storageRoundedParameter(DataType storage, double value) {
   float rounded = static_cast<float>(value);
   vendorfixup::dispatchFloatStorage(storage, [&](auto tag) {
@@ -879,9 +887,10 @@ class OneDnnEltwisePrimitive final : public kernelspec::StatefulVendorPrimitive 
       EpilogueDescriptor resolved = region.offered;
       const std::string unresolved = kernelspec::resolveValueBakedClamp(inputs, resolved);
       if (!unresolved.empty()) throw std::runtime_error("oneDNN ELEMENTWISE CLAMP run: " + unresolved);
-      // The bounds as native compares them: rounded to x's storage type.
-      resolved.clampLow = storageRoundedParameter(x->dataType(), resolved.clampLow);
-      resolved.clampHigh = storageRoundedParameter(x->dataType(), resolved.clampHigh);
+      // The bounds as native compares them: rounded to x's original storage type.
+      const DataType clampStorage = unwidenedStorageType(call, x->dataType());
+      resolved.clampLow = storageRoundedParameter(clampStorage, resolved.clampLow);
+      resolved.clampHigh = storageRoundedParameter(clampStorage, resolved.clampHigh);
       const onednnUtils::OnednnEltwiseAlgorithm algorithm =
           onednnUtils::onednnActivationAlgorithm(resolved, "ONEDNN ELEMENTWISE");
       const std::string suffix = kernelspec::valueBakedCacheKeySuffix(call, inputs);
@@ -973,11 +982,30 @@ class OneDnnEltwisePrimitive final : public kernelspec::StatefulVendorPrimitive 
     NDArray* x = inputs[0];
     NDArray* y = inputs[1];
     NDArray* z = outputs[0];
-    // The exponent as native uses it: rounded to x's storage type.
-    const float exponent = storageRoundedParameter(x->dataType(), y->e<double>(0));
+    // The exponent as native uses it: rounded to x's original storage type.
+    const float exponent = storageRoundedParameter(unwidenedStorageType(call, x->dataType()), y->e<double>(0));
     const std::string suffix = kernelspec::valueBakedCacheKeySuffix(call, inputs);
     EltwiseForwardArtifact& artifact = _forward.getOrBuild(
         call, suffix, [&]() { return buildEltwiseForward(x, z, dnnl::algorithm::eltwise_pow, 1.f, exponent); });
+    if (exponent == 0.5f) {
+      // oneDNN lowers eltwise_pow(1, 0.5) to sqrt(x), where sqrt(-0.0) = -0.0 and sqrt(-inf) = NaN,
+      // while IEEE/C pow(-0.0, 0.5) = +0.0 and pow(-inf, 0.5) = +inf.
+      vendorfixup::dispatchFloatStorage(x->dataType(), [&](auto tag) {
+        using T = decltype(tag);
+        fixupEdgesAliasSafe<T>(
+            *x, *z,
+            [](T v) {
+              const float f = static_cast<float>(v);
+              return !((f == 0.f && std::signbit(f)) || (std::isinf(f) && f < 0.f));
+            },
+            [](T v) -> T {
+              const float f = static_cast<float>(v);
+              return (f == 0.f) ? static_cast<T>(0.f) : static_cast<T>(std::numeric_limits<float>::infinity());
+            },
+            [&]() { runEltwiseForward(artifact, x, z); });
+      });
+      return Status::OK;
+    }
     runEltwiseForward(artifact, x, z);
     return Status::OK;
   }
@@ -2414,12 +2442,22 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser, artifact.pd.src_desc(), args[DNNL_ARG_SRC]);
     onednnUtils::loadDataToMklStream(*y, engine, stream, artifact.yUser, artifact.pd.weights_desc(),
                                      args[DNNL_ARG_WEIGHTS]);
-    auto zMem =
-        onednnUtils::loadDataToMklStream(*z, engine, stream, artifact.zUser, artifact.pd.dst_desc(), args[DNNL_ARG_DST]);
+    const bool inPlaceAlias =
+        (z->dataBuffer() == x->dataBuffer() || z->dataBuffer() == y->dataBuffer());
+    dnnl::memory zMem;
+    if (inPlaceAlias) {
+      // dnnl::matmul does not support in-place execution when DST aliases SRC or WEIGHTS;
+      // write into a scratch dst memory and copy back to z after the matmul completes.
+      zMem = dnnl::memory(artifact.zUser, engine, z->buffer());
+      args[DNNL_ARG_DST] = dnnl::memory(artifact.pd.dst_desc(), engine);
+    } else {
+      zMem = onednnUtils::loadDataToMklStream(*z, engine, stream, artifact.zUser, artifact.pd.dst_desc(),
+                                              args[DNNL_ARG_DST]);
+    }
     if (artifact.hasBias) args[DNNL_ARG_BIAS] = dnnl::memory(artifact.pd.bias_desc(), engine, epilogue.bias->buffer());
 
     artifact.primitive.execute(stream, args);
-    if (artifact.pd.dst_desc() != zMem.get_desc())
+    if (inPlaceAlias || artifact.pd.dst_desc() != zMem.get_desc())
       dnnl::reorder(args[DNNL_ARG_DST], zMem, kernelspec::oneDnnStrictAttr())
           .execute(stream, args[DNNL_ARG_DST], zMem);
     stream.wait();

@@ -451,10 +451,24 @@ void registerAll() {
   // Both forms are generated only from this row and the legacy row: no lane has a
   // clip-specific lowering, recipe or op-table row.
 #if NOT_EXCLUDED(OP_clipbyvalue)
-  // The integer instantiation (native clips every SD_COMMON_TYPES T): its tensor form's bounds share x's type,
-  // compared and returned exactly in T (clip_bound_words.h); its tArg form reads exact integer words.
+  // Float instantiation: bounds may hold any float dtype (e.g. HALF x with FLOAT bound tensors);
+  // OUTPUT converts differing bound tensors to x's float type (matching native's e<T>(0) read)
+  // while same-type bounds and tArg BOUND_WORDS pass through unchanged.
+  KernelTypeSignature clipFloatSignature = builtinNativeFloatSignature(3);
+  clipFloatSignature.sameInputTypes = false;
+  clipFloatSignature.outputRule = KernelOutputRule::ANY_IN_MASK;
+  clipFloatSignature.compute = KernelComputeType::OUTPUT;
+  clipFloatSignature.note = "float x with float bound tensors converted to x's float type";
+  // Integer instantiation (native clips every SD_COMMON_TYPES T): bounds may share x's integer type
+  // or carry floating bound tensors (e.g. INT64 x with DOUBLE bound tensors); OUTPUT converts
+  // differing bound tensors into x's integer type before exact integer comparison.
   KernelTypeSignature clipIntegerSignature = builtinIntegerSignature(3);
-  clipIntegerSignature.sameInputTypes = true;
+  clipIntegerSignature.inputs = {KDT_INTEGER_TYPES, KDT_INTEGER_TYPES | KDT_FLOAT_TYPES,
+                                 KDT_INTEGER_TYPES | KDT_FLOAT_TYPES};
+  clipIntegerSignature.sameInputTypes = false;
+  clipIntegerSignature.outputRule = KernelOutputRule::ANY_IN_MASK;
+  clipIntegerSignature.compute = KernelComputeType::OUTPUT;
+  clipIntegerSignature.note = "integer x with integer or float bound tensors converted to x's integer type";
   require(KernelSpecBuilder("clipbyvalue")
               .category(KernelCategory::UNARY_ELEMENTWISE)
               // category(UNARY_ELEMENTWISE) defaults numInputs to 1 (defaultInputsFor,
@@ -465,7 +479,7 @@ void registerAll() {
               .inputs(3)
               .traits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING)
               .dtypes(kFloatTypes | KDT_INTEGER_TYPES)
-              .signature(builtinNativeFloatSignature(3))
+              .signature(clipFloatSignature)
               .signature(clipIntegerSignature)
               // Input ordinals 1 and 2 (min, max) are read as a single
               // element-0 scalar rather than a per-lane broadcast operand

@@ -144,6 +144,7 @@ DECLARE_TYPES(csr_spgemm_bp) {
       ->setAllowedInputTypes(8, {ALL_FLOATS})   // gradCValues
       ->setAllowedOutputTypes(0, {ALL_FLOATS})  // dAValues
       ->setAllowedOutputTypes(1, {ALL_FLOATS}); // dBValues
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

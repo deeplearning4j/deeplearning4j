@@ -513,11 +513,40 @@ bool sampleFromLogits(
   const LongType vocabulary = logits->sizeAt(rank - 1);
   if (token < 0 || token >= vocabulary) {
     if (error != nullptr) {
+      std::string diag;
+      if (token == vocabulary && logitsForSample != nullptr && logitsForSample->lengthOf() > 0) {
+        logitsForSample->syncToHost();
+        LongType nanCount = 0, negInfCount = 0, posInfCount = 0, finiteCount = 0;
+        double minFin = std::numeric_limits<double>::infinity();
+        double maxFin = -std::numeric_limits<double>::infinity();
+        const LongType sampleLen = logitsForSample->lengthOf();
+        for (LongType i = 0; i < sampleLen; ++i) {
+          const double v = logitsForSample->e<double>(i);
+          if (std::isnan(v)) ++nanCount;
+          else if (std::isinf(v)) {
+            if (v < 0) ++negInfCount;
+            else ++posInfCount;
+          } else {
+            ++finiteCount;
+            if (v < minFin) minFin = v;
+            if (v > maxFin) maxFin = v;
+          }
+        }
+        diag = " [logits dtype=" + sd::DataTypeUtils::asString(logitsForSample->dataType()) +
+               " len=" + std::to_string(sampleLen) +
+               " nan=" + std::to_string(nanCount) +
+               " -inf=" + std::to_string(negInfCount) +
+               " +inf=" + std::to_string(posInfCount) +
+               " finite=" + std::to_string(finiteCount) +
+               " min=" + std::to_string(minFin) +
+               " max=" + std::to_string(maxFin) +
+               " stopCount=" + std::to_string(config.stopTokenCount) + "]";
+      }
       *error = "token_sample returned token " + std::to_string(token) +
                ", outside [0," + std::to_string(vocabulary) + "). " +
                (token == vocabulary
                     ? "Every logit in the row is masked (stop suppression or filters "
-                      "left no valid candidate); generation cannot continue."
+                      "left no valid candidate); generation cannot continue." + diag
                     : "The sampler produced an invalid token id.");
     }
     return false;
@@ -992,6 +1021,64 @@ sdx_status_t executeFixedStep(
             logits, 0, session->history, *policy, session->metadata,
             session->totalGenerated, session->samplerCompilationPolicy,
             sampledToken, error)) {
+      if (error != nullptr) {
+        const auto* plan = sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+        if (plan != nullptr && plan->getSlots() != nullptr) {
+          const auto* slots = plan->getSlots();
+          const int numSlots = plan->getNumSlots();
+          const auto& segments = plan->getSegments();
+          std::string firstNanInfo = " [pos=" + std::to_string(position) + " numSlots=" + std::to_string(numSlots) +
+                                     " numSegs=" + std::to_string(segments.size());
+          int foundSlot = -1;
+          int foundOut = -1;
+          LongType foundNanCount = 0;
+          LongType foundLen = 0;
+          std::string foundOp;
+          std::string foundDtype;
+          std::string foundSegInfo = "no-seg";
+          for (int s = 0; s < numSlots && foundSlot < 0; ++s) {
+            const auto& slot = slots[s];
+            for (int o = 0; o < slot.wiring.numOutputs && foundSlot < 0; ++o) {
+              const int outIdx = slot.wiring.outputSlotIndices != nullptr ? slot.wiring.outputSlotIndices[o] : -1;
+              if (outIdx < 0 || !plan->ownsSlotArray(outIdx)) continue;
+              NDArray* arr = plan->getSlotOutputArray(outIdx);
+              if (arr == nullptr || !sd::DataTypeUtils::isR(arr->dataType()) || arr->lengthOf() <= 0) continue;
+              arr->syncToHost();
+              const LongType len = arr->lengthOf();
+              LongType nans = 0;
+              for (LongType i = 0; i < len; ++i) {
+                if (std::isnan(arr->e<double>(i))) ++nans;
+              }
+              if (nans > 0) {
+                foundSlot = s;
+                foundOut = o;
+                foundNanCount = nans;
+                foundLen = len;
+                foundOp = slot.ident.opName;
+                foundDtype = sd::DataTypeUtils::asString(arr->dataType());
+                for (size_t segIdx = 0; segIdx < segments.size(); ++segIdx) {
+                  const auto& seg = segments[segIdx];
+                  if (s >= seg.def.startSlot && s <= seg.def.endSlot) {
+                    foundSegInfo = "seg#" + std::to_string(segIdx) + "[" + std::to_string(seg.def.startSlot) + ".." +
+                                   std::to_string(seg.def.endSlot) + "] backend=" +
+                                   (seg.executedByBackend.empty() ? "<native>" : seg.executedByBackend);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (foundSlot >= 0) {
+            firstNanInfo += " firstNan=slot#" + std::to_string(foundSlot) + "(" + foundOp + ":out" +
+                            std::to_string(foundOut) + " " + foundDtype + " " + std::to_string(foundNanCount) + "/" +
+                            std::to_string(foundLen) + " " + foundSegInfo + ")";
+          } else {
+            firstNanInfo += " firstNan=none-in-owned-slots";
+          }
+          firstNanInfo += "]";
+          *error += firstNanInfo;
+        }
+      }
       return SDX_STATUS_EXECUTION_FAILED;
     }
   }

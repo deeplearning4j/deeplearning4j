@@ -33,6 +33,7 @@ import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.device.StubDeviceDescriptor;
 import org.nd4j.linalg.api.ops.executioner.DefaultBackendRoutingStrategy;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,6 +69,9 @@ public class DeviceRoutingTest {
     @BeforeAll
     static void setupClass() {
         MultiBackendNativeOpsHolder.enableMultiBackend();
+        // Force Nd4j/BackendManager static initialization once before @BeforeEach clears devices,
+        // so first setMemoryCap() -> Nd4j.getEnvironment() does not register GPU devices mid-test.
+        Nd4j.getEnvironment();
     }
 
     @BeforeEach
@@ -305,7 +309,13 @@ public class DeviceRoutingTest {
         memoryManager.registerDevice(cpu);
         memoryManager.registerDevice(cuda);
 
-        // CUDA has small cap, CPU has large cap
+        // Cap every registered GPU below the requested allocation so PREFER_GPU must fall back to CPU
+        // even on multi-GPU hosts where auto-discovery registered additional GPUs.
+        for (DeviceDescriptor registered : memoryManager.getRegisteredDevices()) {
+            if (registered.getDeviceType().isGpu()) {
+                memoryManager.setMemoryCap(registered, 100);
+            }
+        }
         memoryManager.setMemoryCap(cuda, 100);
         memoryManager.setMemoryCap(cpu, 10000);
 

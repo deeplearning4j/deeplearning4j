@@ -473,18 +473,6 @@ Status shrinkDataDependentOutputs(const char* engine, int deviceOrdinal, graph::
     // read, so neither the readback preconditions below nor a reader apply to
     // it: a lane without a count reader runs host-shaped slots.
     if (hostShapesDataDependentExtent(slots[s])) continue;
-    // Fail closed before touching the reader at all: a caller that has not
-    // proven this call is outside any captured/replayed region, or a lane
-    // whose count readback is unavailable (DynamicExtentCountReader::
-    // available() == false), must never reach a device readback attempt here.
-    if (!provenNonCaptured) {
-      failReason = "shrinkDataDependentOutputs called without provenNonCaptured";
-      return Status::KERNEL_FAILURE;
-    }
-    if (!reader.available()) {
-      failReason = "data-dependent-extent count reader is not available on this lane";
-      return Status::KERNEL_FAILURE;
-    }
     CoordinateCompactionContract contract;
     std::string reason;
     // Re-resolving after the grow phase is safe: the dispatcher's compaction
@@ -498,6 +486,19 @@ Status shrinkDataDependentOutputs(const char* engine, int deviceOrdinal, graph::
     bool anyDataDependent = false;
     for (bool dd : contract.outputIsDataDependentLength) anyDataDependent = anyDataDependent || dd;
     if (!anyDataDependent) continue;
+
+    // Fail closed before touching the reader at all: a caller that has not
+    // proven this call is outside any captured/replayed region, or a lane
+    // whose count readback is unavailable (DynamicExtentCountReader::
+    // available() == false), must never reach a device readback attempt here.
+    if (!provenNonCaptured) {
+      failReason = "shrinkDataDependentOutputs called without provenNonCaptured";
+      return Status::KERNEL_FAILURE;
+    }
+    if (!reader.available()) {
+      failReason = "data-dependent-extent count reader is not available on this lane";
+      return Status::KERNEL_FAILURE;
+    }
 
     LongType trueCount = 0;
     std::string readReason;

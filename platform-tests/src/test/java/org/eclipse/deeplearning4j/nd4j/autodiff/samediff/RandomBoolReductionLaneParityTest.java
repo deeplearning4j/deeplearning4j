@@ -390,7 +390,7 @@ class RandomBoolReductionLaneParityTest {
             SDVariable out = sample.outputVariable();
             sd.setOutputs(out.name());
             Supplier<INDArray> call = () -> sd.outputSingle(Collections.emptyMap(), out.name());
-            execute(lane, sd, row, row, dtype, call, context);
+            if (execute(lane, sd, row, row, dtype, call, context) == null) return;  // failed closed: nothing ran
             for (int replay = 0; replay < 4; replay++) {
                 Nd4j.getRandom().setSeed(2468013L + replay);
                 long beforeRoot = Nd4j.getRandom().rootState();
@@ -532,7 +532,8 @@ class RandomBoolReductionLaneParityTest {
             SDVariable out = op.outputVariable();
             sd.setOutputs(out.name());
             Supplier<INDArray> run = () -> sd.outputSingle(Collections.emptyMap(), out.name());
-            execute(lane, sd, row, call.name, dtype, run, context);
+            INDArray first = execute(lane, sd, row, call.name, dtype, run, context);
+            if (first == null) return;  // failed closed: nothing ran
             for (int replay = 0; replay < 4; replay++) {
                 Nd4j.getRandom().setSeed(7654321L + replay);
                 long beforeRoot = Nd4j.getRandom().rootState();
@@ -543,7 +544,8 @@ class RandomBoolReductionLaneParityTest {
                 long expectedRoot = Nd4j.getRandom().rootState();
                 long expectedNode = Nd4j.getRandom().nodeState();
                 Nd4j.getRandom().setStates(beforeRoot, beforeNode);
-                sameBits(expected, run.get(), context + " replay=" + replay);
+                KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(row),
+                        context + " replay=" + replay, expected, run.get());
                 assertEquals(expectedRoot, Nd4j.getRandom().rootState(), context + ": root");
                 assertEquals(expectedNode, Nd4j.getRandom().nodeState(), context + ": node");
             }

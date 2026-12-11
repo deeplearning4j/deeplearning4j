@@ -404,9 +404,9 @@ public class DspOpenVinoIntegerPrecisionTest {
         inputs.put("y", fromLongBits(new long[]{20, 20}, DataType.LONG));
 
         Map<String, INDArray> expected = runEager(sd, inputs, "z");
-        PinnedRun run = runDspPinned("testInt64AddCrossing2pow31", sd, inputs, "z");
-        assertOutputsExactInteger("testInt64AddCrossing2pow31", expected, run.output);
-        assertDeclinedByOpenVino("testInt64AddCrossing2pow31", run, sd.dsp(), "add");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "z");
+        assertOutputsExactInteger("testInt64AddCrossing2pow31", expected, actual);
+        assertRanInOpenVino("testInt64AddCrossing2pow31", sd.dsp());
         assertTrue(expected.get("z").getLong(0) >= (1L << 31),
                 "test did not actually exercise a value >= 2^31");
     }
@@ -663,9 +663,9 @@ public class DspOpenVinoIntegerPrecisionTest {
         }));
 
         Map<String, INDArray> expected = runEager(sd, inputs, "z");
-        PinnedRun run = runDspPinned("testFloatToInt64SpecialValuesCast", sd, inputs, "z");
-        assertOutputsExactInteger("testFloatToInt64SpecialValuesCast", expected, run.output);
-        assertDeclinedByOpenVino("testFloatToInt64SpecialValuesCast", run, sd.dsp(), "cast");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "z");
+        assertOutputsExactInteger("testFloatToInt64SpecialValuesCast", expected, actual);
+        assertRanInOpenVino("testFloatToInt64SpecialValuesCast", sd.dsp());
         assertEquals(0L, expected.get("z").getLong(0), "NaN must cast to 0");
         assertEquals(Long.MAX_VALUE, expected.get("z").getLong(1), "+inf must saturate to INT64_MAX");
         assertEquals(Long.MIN_VALUE, expected.get("z").getLong(2), "-inf must saturate to INT64_MIN");
@@ -853,9 +853,9 @@ public class DspOpenVinoIntegerPrecisionTest {
         inputs.put("y", Nd4j.createFromArray(new double[]{2.0000000987654321, 987654321.987654321}));
 
         Map<String, INDArray> expected = runEager(sd, inputs, "z");
-        Map<String, INDArray> actual = runDsp(sd, inputs, "z");
-        assertOutputsExactDouble("testDoubleAddNotDownCastToFloat32", expected, actual);
-        assertRanInOpenVino("testDoubleAddNotDownCastToFloat32", sd.dsp());
+        PinnedRun run = runDspPinned("testDoubleAddNotDownCastToFloat32", sd, inputs, "z");
+        assertOutputsExactDouble("testDoubleAddNotDownCastToFloat32", expected, run.output);
+        assertDeclinedByOpenVino("testDoubleAddNotDownCastToFloat32", run, sd.dsp(), "add");
     }
 
     /**

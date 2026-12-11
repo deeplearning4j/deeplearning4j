@@ -56,7 +56,7 @@ DECLARE_TYPES(reversedivide_bp) {
   getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 static DataType reverseDivideBpGradientType(DataType xType, DataType yType, DataType epsType) {

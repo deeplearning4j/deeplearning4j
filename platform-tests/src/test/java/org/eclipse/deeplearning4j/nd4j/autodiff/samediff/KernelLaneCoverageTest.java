@@ -2171,20 +2171,38 @@ public class KernelLaneCoverageTest {
                         assertEquals(identity.getValue().size(), actualCellCounts.getOrDefault(key, 0),
                                 "an unkeyed identity must emit one cell per native dtype for " + lane + "/" + id);
                     } else {
-                        // A keyed identity: every non-refused base must carry the SAME key-target set, read
-                        // from the export. A base missing one of its targets (e.g. 3 of 4 floats) fails.
-                        Set<String> reference = null;
-                        String referenceBase = null;
+                        // A keyed identity: every non-refused base within each domain (string vs
+                        // numeric/BOOL — cast splits cleanly between string-to-string and
+                        // numeric/BOOL-to-numeric/BOOL per cast.cpp:127) must carry the SAME
+                        // key-target set, read from the export. A base missing one of its targets
+                        // (e.g. 3 of 4 floats or 2 of 3 string encodings) fails.
+                        Set<String> numericRef = null;
+                        String numericRefBase = null;
+                        Set<String> stringRef = null;
+                        String stringRefBase = null;
                         for (String base : identity.getValue()) {
                             Set<String> targets = targetsByBase.get(key + " " + base);
                             assertTrue(targets != null && !targets.isEmpty(),
                                     "a keyed identity base with no target cell must not disappear for " + key + "/" + base);
-                            if (reference == null) {
-                                reference = targets;
-                                referenceBase = base;
+                            boolean isStringBase = "UTF8".equals(base) || "UTF16".equals(base) || "UTF32".equals(base);
+                            if (isStringBase) {
+                                if (stringRef == null) {
+                                    stringRef = targets;
+                                    stringRefBase = base;
+                                } else {
+                                    assertEquals(stringRef, targets, "keyed identity " + key + " base " + base
+                                            + " carries key targets " + targets + " but base " + stringRefBase
+                                            + " carries " + stringRef);
+                                }
                             } else {
-                                assertEquals(reference, targets, "keyed identity " + key + " base " + base
-                                        + " carries key targets " + targets + " but base " + referenceBase + " carries " + reference);
+                                if (numericRef == null) {
+                                    numericRef = targets;
+                                    numericRefBase = base;
+                                } else {
+                                    assertEquals(numericRef, targets, "keyed identity " + key + " base " + base
+                                            + " carries key targets " + targets + " but base " + numericRefBase
+                                            + " carries " + numericRef);
+                                }
                             }
                         }
                     }

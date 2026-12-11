@@ -510,7 +510,7 @@ public class KernelSpecControlRowTest {
     final String identity = "declarable/" + row;
     final String quoted = Pattern.quote(row);
     final Pattern nativeIdentity = Pattern.compile(
-        "^COVERAGE_NATIVE " + Pattern.quote(identity) + " DECLARABLE " + quoted + " \\S+ \\S+ (\\S+) (\\S+)$");
+        "^COVERAGE_NATIVE " + Pattern.quote(identity) + " (?:DECLARABLE|LOGIC) " + quoted + " \\S+ \\S+ (\\S+) (\\S+)$");
     final Pattern nativeLane = Pattern.compile(
         "^COVERAGE_NATIVE_LANE (\\S+) " + Pattern.quote(identity) + " (\\S+) (\\d) (\\d) (\\d) (\\d) (\\S+) (\\S+) (.*)$");
 

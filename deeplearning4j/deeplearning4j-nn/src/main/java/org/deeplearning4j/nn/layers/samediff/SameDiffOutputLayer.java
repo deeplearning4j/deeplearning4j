@@ -139,7 +139,8 @@ public class SameDiffOutputLayer extends AbstractLayer<org.deeplearning4j.nn.con
 
         //Edge case: vertex is just an Identity function, for example
         //TODO there may be a cleaner way to do this...
-        if(!actScopedOut && !out.data().getParentWorkspace().getId().equals(wsNameOutput)){
+        MemoryWorkspace parentWs = out.data().getParentWorkspace();
+        if(!actScopedOut && (parentWs == null || !parentWs.getId().equals(wsNameOutput))){
             out = workspaceMgr.dup(ArrayType.ACTIVATIONS, out);
         } else if(actScopedOut && out.isAttached()){
             out = out.detach();
@@ -215,7 +216,8 @@ public class SameDiffOutputLayer extends AbstractLayer<org.deeplearning4j.nn.con
         sameDiff.clearOpInputs();
 
         //TODO there may be a cleaner way to do this...
-        if(!actGradScopedOut && !dLdIn.data().getParentWorkspace().getId().equals(wsNameActGrad)){
+        MemoryWorkspace gradWs = dLdIn.data().getParentWorkspace();
+        if(!actGradScopedOut && (gradWs == null || !gradWs.getId().equals(wsNameActGrad))){
             dLdIn = workspaceMgr.dup(ArrayType.ACTIVATION_GRAD, dLdIn);
         } else if(actGradScopedOut && dLdIn.isAttached()){
             dLdIn = dLdIn.detach();

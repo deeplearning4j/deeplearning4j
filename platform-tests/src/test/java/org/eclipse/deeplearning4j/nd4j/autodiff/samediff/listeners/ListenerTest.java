@@ -88,17 +88,17 @@ public class ListenerTest extends BaseNd4jTestWithBackends {
         SDVariable label = sd.placeHolder("label", DataType.FLOAT, -1, 3);
 
         SDVariable w0 = sd.var("w0", new XavierInitScheme('c', 4, 10), DataType.FLOAT, 4, 10);
-        SDVariable b0 = sd.zero("b0", DataType.FLOAT, 1, 10);
+        SDVariable b0 = sd.var("b0", Nd4j.zeros(DataType.FLOAT, 1, 10));
 
         SDVariable w1 = sd.var("w1", new XavierInitScheme('c', 10, 3), DataType.FLOAT, 10, 3);
-        SDVariable b1 = sd.zero("b1", DataType.FLOAT, 1, 3);
+        SDVariable b1 = sd.var("b1", Nd4j.zeros(DataType.FLOAT, 1, 3));
 
         SDVariable z0 = in.mmul(w0).add(b0);
         SDVariable a0 = sd.nn().relu(z0, 0);
         SDVariable z1 = a0.mmul(w1).add(b1);
         SDVariable predictions = sd.nn().softmax("predictions", z1, 1);
 
-        SDVariable loss = sd.loss.softmaxCrossEntropy("loss", label, predictions, null);
+        SDVariable loss = sd.loss.softmaxCrossEntropy("loss", label, z1, null);
 
         sd.setLossVariables("loss");
 

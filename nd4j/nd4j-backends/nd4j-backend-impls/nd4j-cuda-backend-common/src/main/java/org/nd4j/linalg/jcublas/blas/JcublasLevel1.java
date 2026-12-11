@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.blas.impl.BaseLevel1;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.ops.executioner.OpExecutionerUtil;
 import org.nd4j.linalg.api.ops.impl.reduce.same.ASum;
 import org.nd4j.linalg.api.ops.impl.reduce3.Dot;
@@ -87,11 +88,40 @@ public class JcublasLevel1 extends BaseLevel1 {
         return ret;
     }
 
+    private static boolean isSafeForBlas(long N, INDArray arr, int inc) {
+        if (inc <= 0 || N <= 0 || arr == null || arr.data() == null) {
+            return false;
+        }
+        // A 1D BLAS stride only traverses all N elements correctly when arr is 1D/vector
+        // or contiguous with default strides for its shape (never a multi-dim strided slice).
+        if (arr.rank() > 1 && !arr.isVector() && !Shape.hasDefaultStridesForShape(arr)) {
+            return false;
+        }
+        long maxIndex = arr.offset() + (N - 1) * (long) inc;
+        return maxIndex < arr.data().length();
+    }
+
+    private static boolean isSafePairForBlas(long N, INDArray X, int incX, INDArray Y, int incY) {
+        if (!isSafeForBlas(N, X, incX) || !isSafeForBlas(N, Y, incY)) {
+            return false;
+        }
+        if (X.rank() > 1 && !X.isVector() && X.ordering() != Y.ordering()) {
+            return false;
+        }
+        return true;
+    }
+
     @Override
     protected float sdot(long N, INDArray X, int incX, INDArray Y, int incY) {
         Preconditions.checkArgument(X.dataType() == DataType.FLOAT, "Float dtype expected");
 
         DataTypeValidation.assertSameDataType(X, Y);
+
+        if (!isSafePairForBlas(N, X, incX, Y, incY)) {
+            val dot = new Dot(X, Y);
+            Nd4j.getExecutioner().exec(dot);
+            return dot.getFinalResult().floatValue();
+        }
 
         Nd4j.getExecutioner().push();
 
@@ -142,6 +172,12 @@ public class JcublasLevel1 extends BaseLevel1 {
     @Override
     protected double ddot(long N, INDArray X, int incX, INDArray Y, int incY) {
         Preconditions.checkArgument(X.dataType() == DataType.DOUBLE, "Double dtype expected");
+
+        if (!isSafePairForBlas(N, X, incX, Y, incY)) {
+            val dot = new Dot(X, Y);
+            Nd4j.getExecutioner().exec(dot);
+            return dot.getFinalResult().doubleValue();
+        }
 
         Nd4j.getExecutioner().push();
 

@@ -444,6 +444,7 @@ class CtcLatticeLaneParityTest {
         + ":" + call.name + ":blank=" + call.blank;
     final INDArray expected = nativeOutput(row, call, logitType, labelType, lengthType);
     final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+    final Runnable restoreEnvironment = lane.applyEnvironment();
     try (SameDiff sd = SameDiff.create();
          DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
              DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
@@ -461,6 +462,7 @@ class CtcLatticeLaneParityTest {
           actual.get(OUT));
       lane.assertEmittedInLane(sd.dsp(), row, DspDiagnostics.getJsonReport(), context);
     } finally {
+      restoreEnvironment.run();
       InferenceSession.setDynamicShapePlanEnabled(previousDsp);
     }
   }
@@ -478,7 +480,7 @@ class CtcLatticeLaneParityTest {
    */
   private static final List<String> TYPE_FACT_CAUSES = Arrays.asList("SUPPLY_PRECISION", "PRIMITIVE_DTYPE",
       "PRIMITIVE_DEVICE", "DTYPE_DOMAIN", "CENTRAL_COMPUTE_TYPE", "LANE_COMPUTE_TYPE", "LANE_TABLE_WIDEN",
-      "LANE_TABLE_NARROW", "LANE_ROUNDING_HELD_WIDE", "CONVOLUTION_DTYPE", "DEVICE_LIMIT");
+      "LANE_TABLE_NARROW", "LANE_ROUNDING_HELD_WIDE", "CONVOLUTION_DTYPE", "DEVICE_LIMIT", "LIBRARY_LIMIT");
 
   /** True when the lane does not take the cell and its stated cause is a typed type fact (TYPE_FACT_CAUSES). */
   private static boolean declinedForATypeFact(LaneUnderTest lane, String row, DataType dtype) {
@@ -579,7 +581,10 @@ class CtcLatticeLaneParityTest {
       final boolean taken = lane.takes(row, dtype);
       System.out.println("CTC_LANE_CELL " + lane + " " + row + " " + dtype + " " + lane.coverageVerdict(row, dtype)
           + " evaluator=" + evaluator + " cause=" + lane.coverageCause(row, dtype));
-      if (taken && !"EXACT".equals(evaluator)) {
+      // On CUDA, CUDA_LIBDEVICE IS native CUDA's own transcendental evaluator (and allowed by 2026-11-28 Ruling C).
+      final boolean allowedEvaluator = "EXACT".equals(evaluator)
+          || (Nd4j.backends().isCudaAvailable() && "CUDA_LIBDEVICE".equals(evaluator));
+      if (taken && !allowedEvaluator) {
         defects.add(lane + "/" + row + "/" + dtype + " is taken under the " + evaluator + " evaluator");
       }
     }
@@ -800,6 +805,7 @@ class CtcLatticeLaneParityTest {
     requireTaken(lane, LOSS, DataType.FLOAT);
     final Call first = oneSampleCall(PLAN_FRAME_COUNTS[0]);
     final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+    final Runnable restoreEnvironment = lane.applyEnvironment();
     try (SameDiff sd = SameDiff.create();
          DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
              DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
@@ -827,6 +833,7 @@ class CtcLatticeLaneParityTest {
       }
       lane.assertEmittedInLane(sd.dsp(), LOSS, DspDiagnostics.getJsonReport(), lane + ":" + LOSS + ":one plan");
     } finally {
+      restoreEnvironment.run();
       InferenceSession.setDynamicShapePlanEnabled(previousDsp);
     }
   }
@@ -919,6 +926,7 @@ class CtcLatticeLaneParityTest {
     final String context = lane + ":reduction:" + dtype + ":empty=" + withEmpty;
     final String[] names = {"loss", "sum", "mean"};
     final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+    final Runnable restoreEnvironment = lane.applyEnvironment();
     try (SameDiff reference = buildReduced(call, dtype, DataType.INT32, DataType.INT32);
          SameDiff sd = buildReduced(call, dtype, DataType.INT32, DataType.INT32);
          DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
@@ -946,6 +954,7 @@ class CtcLatticeLaneParityTest {
           expected.get("mean"), actual.get("mean"));
       lane.assertEmittedInLane(sd.dsp(), LOSS, DspDiagnostics.getJsonReport(), context);
     } finally {
+      restoreEnvironment.run();
       InferenceSession.setDynamicShapePlanEnabled(previousDsp);
     }
   }

@@ -48,7 +48,7 @@ file(READ "${LIBND4J_SOURCE_DIR}/cmake/BuildSDX.cmake" _build_sdx)
 # second occurrence of it to the one-definition count in CmakeScriptContractTest.
 string(CONCAT _environment_read "$" "ENV{DL4J_ZLUDA_PATCHELF}")
 foreach(_forbidden IN ITEMS
-        "find_program(" "dl4j_resolve_patchelf(" "dl4j_patchelf_download("
+        "dl4j_resolve_patchelf(" "dl4j_patchelf_download("
         "${_environment_read}" "file(DOWNLOAD")
     string(FIND "${_build_sdx}" "${_forbidden}" _forbidden_position)
     if(NOT _forbidden_position EQUAL -1)
@@ -57,6 +57,10 @@ foreach(_forbidden IN ITEMS
             "itself; found '${_forbidden}'")
     endif()
 endforeach()
+if(_build_sdx MATCHES "find_program\\([^)]*[pP][aA][tT][cC][hH][eE][lL][fF]")
+    message(FATAL_ERROR
+        "BuildSDX.cmake must use the patchelf setup_zluda() resolved, not call find_program() for patchelf")
+endif()
 foreach(_required IN ITEMS
         [=[set(_sdx_patchelf_executable "${ZLUDA_PATCHELF}")]=]
         [=["-DPATCHELF_EXECUTABLE=${_sdx_patchelf_executable}"]=])

@@ -41,6 +41,7 @@ CUSTOM_OP_IMPL(distillation_kl_loss, 2, 1, false, 0, 0) {
                "DISTILLATION_KL_LOSS OP: teacher logits length %lld must equal student logits length %lld",
                (long long)teacherLogits->lengthOf(), (long long)studentLogits->lengthOf());
   const sd::LongType rows = studentLogits->lengthOf() / studentLogits->sizeAt(rank - 1);
+  REQUIRE_TRUE(rows > 0, 0, "DISTILLATION_KL_LOSS OP: row count must be > 0, got %lld", (long long)rows);
   REQUIRE_TRUE(hardLabels == nullptr || alpha >= 1.0 || hardLabels->lengthOf() >= rows, 0,
                "DISTILLATION_KL_LOSS OP: hard labels hold %lld entries but the logits have %lld rows "
                "(rank-3 logits [B, S, V] need [B, S] labels)",
@@ -85,6 +86,7 @@ CUSTOM_OP_IMPL(distillation_kl_loss_grad, 2, 2, false, 0, 0) {
                0, "DISTILLATION_KL_LOSS_GRAD OP: gradient outputs must have the logits length %lld",
                (long long)studentLogits->lengthOf());
   const sd::LongType rows = studentLogits->lengthOf() / studentLogits->sizeAt(rank - 1);
+  REQUIRE_TRUE(rows > 0, 0, "DISTILLATION_KL_LOSS_GRAD OP: row count must be > 0, got %lld", (long long)rows);
   REQUIRE_TRUE(hardLabels == nullptr || alpha >= 1.0 || hardLabels->lengthOf() >= rows, 0,
                "DISTILLATION_KL_LOSS_GRAD OP: hard labels hold %lld entries but the logits have %lld rows "
                "(rank-3 logits [B, S, V] need [B, S] labels)",

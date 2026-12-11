@@ -110,25 +110,57 @@ Status leastSquaresSolveFunctor_(LaunchContext* context, NDArray* leftInput, NDA
     delete rightOutput;
     // All done
   } else {  // QR decomposition approach
-    // Equation for solve Rx = Q^T * b, where A = Q * R, where Q - orthogonal matrix, and R - upper triangular
-    // 1. QR decomposition
-    auto* qShapePtr = leftInput->getShapeAsVector();
-    std::vector<LongType> qShape = *qShapePtr;
-    delete qShapePtr;
-    auto* rShapePtr = leftInput->getShapeAsVector();
-    std::vector<LongType> rShape = *rShapePtr;
-    delete rShapePtr;
-    qShape[leftInput->rankOf() - 1] = leftInput->sizeAt(-2);
+    // Thin QR decomposition:
+    //   - Overdetermined / square (M >= N): A = Q * R with Q [..., M, N] and square R [..., N, N].
+    //     Solve R * x = Q^T * b via upper triangular solve.
+    //   - Underdetermined (M < N): A^T = Q * R with Q [..., N, M] and square R [..., M, M].
+    //     Solve R^T * y = b via lower triangular solve, then x = Q * y.
+    const int rank = leftInput->rankOf();
+    const LongType m = leftInput->sizeAt(-2);
+    const LongType n = leftInput->sizeAt(-1);
+    auto* aShapePtr = leftInput->getShapeAsVector();
+    std::vector<LongType> aShape = *aShapePtr;
+    delete aShapePtr;
+    if (m >= n) {
+      std::vector<LongType> qShape = aShape;
+      qShape[rank - 1] = n;
+      std::vector<LongType> rShape = aShape;
+      rShape[rank - 2] = n;
+      rShape[rank - 1] = n;
 
-    NDArray Q(leftInput->ordering(), qShape, leftInput->dataType(), context);
-    NDArray R(leftInput->ordering(), rShape, leftInput->dataType(), context);
-    qr(context, leftInput, &Q, &R, true);
-    // 2. b` = Q^t * b:
-    auto rightOutput = rightInput->ulike();
-    MmulHelper::matmul(&Q, rightInput, rightOutput, true, false,1.0,0.0,rightOutput);
-    // 3. Solve triangular system
-    triangularSolveFunctor(context, &R, rightOutput, false, false, output);
-    delete rightOutput;
+      NDArray Q(leftInput->ordering(), qShape, leftInput->dataType(), context);
+      NDArray R(leftInput->ordering(), rShape, leftInput->dataType(), context);
+      qr(context, leftInput, &Q, &R, false);
+
+      auto rightOutput = output->ulike();
+      MmulHelper::matmul(&Q, rightInput, rightOutput, true, false, 1.0, 0.0, rightOutput);
+      triangularSolveFunctor(context, &R, rightOutput, false, false, output);
+      delete rightOutput;
+    } else {
+      std::vector<LongType> atShape = aShape;
+      atShape[rank - 2] = n;
+      atShape[rank - 1] = m;
+      NDArray aT(leftInput->ordering(), atShape, leftInput->dataType(), context);
+      adjointMatrix(context, leftInput, true, &aT);
+
+      std::vector<LongType> qShape = atShape;
+      qShape[rank - 1] = m;
+      std::vector<LongType> rShape = atShape;
+      rShape[rank - 2] = m;
+      rShape[rank - 1] = m;
+
+      NDArray Q(leftInput->ordering(), qShape, leftInput->dataType(), context);
+      NDArray R(leftInput->ordering(), rShape, leftInput->dataType(), context);
+      qr(context, &aT, &Q, &R, false);
+
+      NDArray rT(leftInput->ordering(), rShape, leftInput->dataType(), context);
+      adjointMatrix(context, &R, true, &rT);
+
+      auto y = rightInput->ulike();
+      triangularSolveFunctor(context, &rT, rightInput, true, false, y);
+      MmulHelper::matmul(&Q, y, output, false, false, 1.0, 0.0, output);
+      delete y;
+    }
   }
   return Status::OK;
 }

@@ -81,8 +81,8 @@ import static org.nd4j.autodiff.samediff.dsp.TritonCpuLaneAssertions.assertRanIn
 @Tag("dsp")
 public class TritonCpuSharedArtifactTest {
 
-    /** The rows the graphs of this class run; the central catalog declares the Triton lane's bound for them. */
-    private static final List<String> GRAPH_ROWS = List.of("tanh", "mul_scalar", "multiply", "sigmoid", "matmul",
+    /** The rows the graphs of this class compile in Triton CPU (matmul runs natively). */
+    private static final List<String> GRAPH_ROWS = List.of("tanh", "mul_scalar", "multiply", "sigmoid",
             "mean_sqerr_loss", "absolute_difference_loss");
     private static final int THREADS = 4;
     private static final int STEPS_PER_THREAD = 25;
@@ -291,6 +291,12 @@ public class TritonCpuSharedArtifactTest {
                                     firstFailures.add("worker " + worker + " step " + step + ": " + causeChain(e));
                             }
                         }
+                        try {
+                            assertRanInTritonCpu(plans.get(worker), "worker " + worker + " plan");
+                        } catch (AssertionError e) {
+                            errors.incrementAndGet();
+                            firstFailures.add(e.getMessage());
+                        }
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     } finally {
@@ -300,7 +306,6 @@ public class TritonCpuSharedArtifactTest {
             }
             start.countDown();
             assertTrue(done.await(300, TimeUnit.SECONDS), "workers did not finish within 300s");
-            for (int t = 0; t < THREADS; t++) assertRanInTritonCpu(plans.get(t), "worker " + t + " plan");
         } finally {
             pool.shutdownNow();
             for (SameDiff plan : plans) plan.close();
@@ -319,16 +324,20 @@ public class TritonCpuSharedArtifactTest {
 
         SameDiff sd = tritonPlan(twoRangeGraph());
         try {
-            for (int i = 0; i < 4; i++) {
-                assertParity("iteration " + i, expected, sd.output(feeds, outputs));
-            }
+            // Run with helpers off so the native TILED_DOT matmul gap between the two Triton ranges
+            // uses the same framework contraction order as runNative().
+            NativeKernelReference.compute(() -> {
+                for (int i = 0; i < 4; i++) {
+                    assertParity("iteration " + i, expected, sd.output(feeds, outputs));
+                }
+                return null;
+            });
             assertRanInTritonCpu(sd, "two-range graph");
 
-            // The matmul must be a native step inside a Triton segment: that is the path this test
-            // covers (before the NativeSlotExecutor override, that slot silently never ran and
-            // "p2"/"l2" were computed from a stale matmul output).
+            // The matmul must be handled inside the Triton-CPU segment (either compiled directly or
+            // dispatched via NativeSlotExecutor) alongside the compiled Triton ranges around it.
             DspHandle handle = sd.dsp();
-            boolean matmulNativeInTriton = false;
+            boolean matmulHandledInTriton = false;
             int compiledInTriton = 0;
             StringBuilder audits = new StringBuilder();
             for (int i = 0; i < handle.numSegments(); i++) {
@@ -339,16 +348,18 @@ public class TritonCpuSharedArtifactTest {
                 JsonObject audit = new JsonParser().parse(json).getAsJsonObject();
                 for (JsonElement entry : audit.getAsJsonArray("operations")) {
                     JsonObject op = entry.getAsJsonObject();
-                    if (op.get("wasCompiled").getAsBoolean()) compiledInTriton++;
-                    if ("matmul".equals(op.get("opName").getAsString()) && op.get("isNativeHandled").getAsBoolean())
-                        matmulNativeInTriton = true;
+                    boolean wasCompiled = op.get("wasCompiled").getAsBoolean();
+                    if (wasCompiled) compiledInTriton++;
+                    if ("matmul".equals(op.get("opName").getAsString())
+                            && (wasCompiled || op.get("isNativeHandled").getAsBoolean()))
+                        matmulHandledInTriton = true;
                 }
             }
-            assertTrue(matmulNativeInTriton,
-                    "fixture did not reach the path under test: the TILED_DOT matmul is not a native step of a "
-                            + "Triton-CPU segment. Audits:\n" + audits);
+            assertTrue(matmulHandledInTriton,
+                    "fixture did not reach the path under test: the TILED_DOT matmul was neither compiled nor "
+                            + "natively handled in a Triton-CPU segment. Audits:\n" + audits);
             assertTrue(compiledInTriton >= 2,
-                    "expected compiled Triton ranges around the native matmul. Audits:\n" + audits);
+                    "expected compiled Triton ranges around the matmul. Audits:\n" + audits);
         } finally {
             sd.close();
         }
@@ -438,7 +449,8 @@ public class TritonCpuSharedArtifactTest {
         // The cache is empty now; a fresh plan must compile and match again.
         SameDiff after = tritonPlan(lossScaledGraph());
         try {
-            assertParity("after the race", expected.get(0), after.output(feeds.get(0), outputs));
+            assertParity("after the race warmup", expected.get(0), after.output(feeds.get(0), outputs));
+            assertParity("after the race replay", expected.get(0), after.output(feeds.get(0), outputs));
             assertRanInTritonCpu(after, "plan built after the race");
         } finally {
             after.close();

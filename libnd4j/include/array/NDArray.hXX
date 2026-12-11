@@ -1482,6 +1482,44 @@ NDArray::NDArray(const std::u32string &u32string, sd::DataType dtype, sd::Launch
 
 #ifdef HAS_UTF8
 /////////////////////////////////////////////////////////////////////////
+// Proper UTF-8 byte-sequence validation (RFC 3629): unicode::isStringValidU8
+// contains a stale byte-by-byte pre-loop (`current++`) that rejects every
+// multi-byte UTF-8 sequence on its first continuation byte.
+static bool isValidUtf8Bytes(const char *start, const char *stop) {
+  const auto *cur = reinterpret_cast<const uint8_t *>(start);
+  const auto *end = reinterpret_cast<const uint8_t *>(stop);
+  while (cur < end) {
+    const uint8_t b0 = *cur;
+    if (b0 <= 0x7F) {
+      ++cur;
+    } else if ((b0 & 0xE0) == 0xC0) {
+      if (cur + 2 > end) return false;
+      const uint8_t b1 = cur[1];
+      if ((b1 & 0xC0) != 0x80) return false;
+      const uint32_t cp = ((b0 & 0x1FU) << 6) | (b1 & 0x3FU);
+      if (cp < 0x80U) return false;  // overlong
+      cur += 2;
+    } else if ((b0 & 0xF0) == 0xE0) {
+      if (cur + 3 > end) return false;
+      const uint8_t b1 = cur[1], b2 = cur[2];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+      const uint32_t cp = ((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU);
+      if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;  // overlong or surrogate
+      cur += 3;
+    } else if ((b0 & 0xF8) == 0xF0) {
+      if (cur + 4 > end) return false;
+      const uint8_t b1 = cur[1], b2 = cur[2], b3 = cur[3];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+      const uint32_t cp = ((b0 & 0x07U) << 18) | ((b1 & 0x3FU) << 12) | ((b2 & 0x3FU) << 6) | (b3 & 0x3FU);
+      if (cp < 0x10000U || cp > 0x10FFFFU) return false;  // overlong or out of range
+      cur += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 // u8 string constructors
 NDArray::NDArray(const std::string &str, sd::DataType dtype, sd::LaunchContext *context) {
   if(Environment::getInstance().isLogNativeNDArrayCreation()) {
@@ -1494,7 +1532,7 @@ NDArray::NDArray(const std::string &str, sd::DataType dtype, sd::LaunchContext *
     THROW_EXCEPTION("NDArray::NDArray: invalid DataType, only string dataTypes have to be used");
   }
 
-  if (!unicode::isStringValidU8(str.data(), str.data() + str.size())) {
+  if (!isValidUtf8Bytes(str.data(), str.data() + str.size())) {
     THROW_EXCEPTION("NDArray::NDArray: invalid character in input string");
   }
 
@@ -1565,7 +1603,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char *> &
     THROW_EXCEPTION(errorMessage.c_str());
   }
   for (const auto &str : strings) {
-    if (!unicode::isStringValidU8(str, str + std::char_traits<char>::length(str))) {
+    if (!isValidUtf8Bytes(str, str + std::char_traits<char>::length(str))) {
       std::string errorMessage;
       errorMessage += "NDArray::NDArray: invalid character in input string: ";
       errorMessage += str;
@@ -1641,7 +1679,7 @@ NDArray::NDArray(std::vector<sd::LongType> &shape, const std::vector<std::string
     THROW_EXCEPTION("NDArray::NDArray: Number of strings should match length of array");
 
   for (const auto &str : string) {
-    if (!unicode::isStringValidU8(str.data(), str.data() + str.size())) {
+    if (!isValidUtf8Bytes(str.data(), str.data() + str.size())) {
       THROW_EXCEPTION("NDArray::NDArray: invalid character in input string");
     }
   }
@@ -1732,7 +1770,6 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<std::u16string>
   _ownsBuffer = true;
 
   _context = context;
-  sd::LongType len = isScalar() ? 1 : lengthOf();
   auto desc = ShapeBuilders::createShapeInfo(dtype, 'c', shape);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
   delete[] desc;
@@ -1757,6 +1794,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<std::u16string>
       }
     }
   };
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   samediff::Threads::parallel_for(func, 0, len, 1);
 
   tickWriteHost();
@@ -1784,7 +1822,6 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char16_t 
     }
   }
 
-  sd::LongType len = isScalar() ? 1 : lengthOf();
   sd::LongType headerLength = ShapeUtils::stringBufferHeaderRequirements(strings.size());
 
   std::vector<sd::LongType> offsets(strings.size() + 1);
@@ -1830,6 +1867,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char16_t 
       }
     }
   };
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   samediff::Threads::parallel_for(func, 0, len, 1);
 
   tickWriteHost();
@@ -1856,7 +1894,6 @@ NDArray::NDArray(std::vector<sd::LongType> &shape, const std::vector<std::u32str
       THROW_EXCEPTION("NDArray::NDArray: invalid character in input string");
     }
   }
-  sd::LongType len = isScalar() ? 1 : lengthOf();
   sd::LongType headerLength = ShapeUtils::stringBufferHeaderRequirements(string.size());
 
   std::vector<sd::LongType> offsets(string.size() + 1);
@@ -1900,6 +1937,7 @@ NDArray::NDArray(std::vector<sd::LongType> &shape, const std::vector<std::u32str
       }
     }
   };
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   samediff::Threads::parallel_for(func, 0, len, 1);
 
   tickWriteHost();
@@ -1915,7 +1953,6 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char32_t 
   }
 
 
-  sd::LongType len = isScalar() ? 1 : lengthOf();
   if (!DataTypeUtils::isS(dtype)) THROW_EXCEPTION("NDArray::NDArray: invalid DataType used");
 
   if (static_cast<size_t>(shape::prodLong(shape.data(), shape.size())) != strings.size())
@@ -1973,6 +2010,7 @@ NDArray::NDArray(std::vector<LongType> &shape, const std::vector<const char32_t 
       }
     }
   };
+  sd::LongType len = isScalar() ? 1 : lengthOf();
   samediff::Threads::parallel_for(func, 0, len, 1);
 
   tickWriteHost();
@@ -3723,7 +3761,12 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
     // Fix: use the device scalar-copy path instead so the captured node reads the
     // device value at replay time rather than a baked-in pinned-workspace zero.
 #if defined(SD_CUDA)
-    const bool useDevicePath = tl_graphExecutionActive;
+    // Use the device path during CUDA graph capture AND whenever the source is
+    // device-actual and not host-actual (e.g., copying a 1-element view out of a
+    // device-resident logits row: calling other->p(0, thisArray) would force
+    // syncToPrimary on the entire backing DataBuffer).
+    const bool useDevicePath = tl_graphExecutionActive ||
+        (thisArray->isActualOnDeviceSide() && !thisArray->isActualOnHostSide());
 #else
     const bool useDevicePath = true;
 #endif
@@ -3733,10 +3776,8 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
         // The CUDA scalar kernel reads the scalar operand as the destination type, so a
         // mixed-dtype CopyPws copies raw bytes; a cast copy converts on the device instead.
         NativeOpExecutioner::execTransformAny(thisArray->getContext(), transform::AnyOps::Assign,
-                                              thisArray->buffer(), thisArray->shapeInfo(),
-                                              thisArray->specialBuffer(), thisArray->specialShapeInfo(),
-                                              other->buffer(), other->shapeInfo(),
-                                              other->specialBuffer(), other->specialShapeInfo(),
+                                              LegacyTensorArg::fromArray(thisArray),
+                                              LegacyTensorArg::fromArray(other),
                                               nullptr, false);
       } else {
         NativeOpExecutioner::execScalar(thisArray->getContext(), scalar::CopyPws,

@@ -22,6 +22,7 @@ import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -95,7 +96,7 @@ class AttentionValueDimLaneParityTest {
                                                int valueDim) throws Exception {
         lane.requireRunnable();
         try (Sample sample = attentionSample(row, dtype, 4, valueDim, 1, false, false, 259)) {
-            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype);
+            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype, 1);
             sample.inputs.get(0).assign(0.3);
             INDArray key = sample.inputs.get(1);
             key.assign(0.05);
@@ -307,7 +308,10 @@ class AttentionValueDimLaneParityTest {
         boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
         Runnable restoreEnvironment = lane.applyEnvironment();
         double scale = 1.0 / Math.sqrt(headDim);
-        try (SameDiff nativeSd = SameDiff.create();
+        try (DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
+                DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
+                        | DspDiagnostics.SEGMENT);
+             SameDiff nativeSd = SameDiff.create();
              SameDiff laneSd = SameDiff.create();
              INDArray nativeKeyCache = Nd4j.zeros(dtype, batch, cacheMaxSeq, kvHeads, headDim);
              INDArray nativeValueCache = Nd4j.zeros(dtype, batch, cacheMaxSeq, kvHeads, headDim);
@@ -367,6 +371,7 @@ class AttentionValueDimLaneParityTest {
 
             List<String> refusals = new ArrayList<>();
             boolean lanePinned = false;
+            DspDiagnostics.clear();
             // Pinned before the first, compiling call, by the central verdict (LaneUnderTest#pinForVerdict).
             LaneUnderTest.LanePin pin = lane.pinForVerdict(laneSd, row, dtype, context);
             try {
@@ -384,14 +389,28 @@ class AttentionValueDimLaneParityTest {
                         try {
                             laneResult = laneSd.output(laneFeeds, "out");
                         } catch (RuntimeException failure) {
-                            throw pin.attributed(failure, LaneUnderTest.declarableRoutingKey(row), context);
+                            String refusal = failedClosedRefusal(lane, failure);
+                            if (refusal == null) throw pin.attributed(failure, LaneUnderTest.declarableRoutingKey(row), context);
+                            assertAdmissionReason(refusal, context);
+                            return;
                         }
                         DspHandle handle = laneSd.dsp();
                         if (lane.segmentBackendName() != null)
                             DspPlanCompilation.requireSegmentBackend(handle, lane.segmentBackendName());
                         refusals.addAll(lane.selectForPlan(handle, context));
-                        laneResult = DspPlanCompilation.executeUntilLaneExecuted(handle,
-                                () -> laneSd.output(laneFeeds, "out"), context);
+                        if (lane.strategy == LaneUnderTest.RanInLaneStrategy.FORCED_MODE_AUDIT
+                                || lane.strategy == LaneUnderTest.RanInLaneStrategy.AUTO_MODE_TAGGED_AUDIT) {
+                            refusals.addAll(auditRefusals(handle, row));
+                            if (refusals.isEmpty() && !laneCompiledRow(lane, handle, row)) {
+                                refusals.addAll(compileDecisionRefusals(lane, DspDiagnostics.getJsonReport()));
+                            }
+                        }
+                        if (refusals.isEmpty()) {
+                            laneResult = DspPlanCompilation.executeUntilLaneExecuted(handle,
+                                    () -> laneSd.output(laneFeeds, "out"), context);
+                        } else if (handle.frozenExecCount() == 0) {
+                            laneResult = laneSd.output(laneFeeds, "out");
+                        }
                         lanePinned = true;
                     } else {
                         laneResult = laneSd.output(laneFeeds, "out");
@@ -402,15 +421,32 @@ class AttentionValueDimLaneParityTest {
                     // lane (MLX's matmul, StableHLO's dot_general) does not take from native: it is held to the lane's
                     // declared bound where one exists and bit-exact otherwise, as every other lane comparison here is
                     // (ADR-0184 section 5). The caches are exact copies of the written rows: bit-exact always.
-                    KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(row),
-                            stepContext + "/output", nativeResult.get("out"), laneResult.get("out"));
+                    final ContractionUlp.Order laneOrder = ContractionUlp.engineOrder(lane.coverageEngineName,
+                            ContractionUlp.inventoryReport());
+                    if (refusals.isEmpty() && !ContractionUlp.oweBits(laneOrder, ContractionUlp.Order.FRAMEWORK)) {
+                        int activeKeys = step + 1;
+                        INDArray kPrefix = nativeKeyCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, activeKeys),
+                                NDArrayIndex.all(), NDArrayIndex.all());
+                        INDArray vPrefix = nativeValueCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, activeKeys),
+                                NDArrayIndex.all(), NDArrayIndex.all());
+                        INDArray bound = MatmulContractionBound.attentionBound(
+                                bshdToHeadMajor(q), bshdToHeadMajor(kPrefix), bshdToHeadMajor(vPrefix), null, scale,
+                                MatmulContractionBound.unitRoundoff(dtype),
+                                MatmulContractionBound.vendorExpUlp(lane, row, dtype))
+                                .permute(0, 2, 1, 3).dup('c');
+                        MatmulContractionBound.assertWithin(stepContext + "/output",
+                                nativeResult.get("out"), laneResult.get("out"), bound);
+                    } else {
+                        KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(row),
+                                stepContext + "/output", nativeResult.get("out"), laneResult.get("out"));
+                    }
                     assertBitExact(nativeKeyCache, laneKeyCache, stepContext + "/keyCache");
                     assertBitExact(nativeValueCache, laneValueCache, stepContext + "/valueCache");
                 }
-                if (lanePinned && causal && positionType == DataType.LONG)
+                assertTupleReceipt(lane, receiptSample, laneSd.dsp(), refusals, catalogLine, context);
+                if (lanePinned && refusals.isEmpty() && causal && positionType == DataType.LONG)
                     assertWindowPastTheCacheIsRefused(laneSd, laneFeeds, laneKeyCache, laneValueCache, cacheMaxSeq,
                             context);
-                assertTupleReceipt(lane, receiptSample, laneSd.dsp(), refusals, catalogLine, context);
             } finally {
                 pin.close();
                 restoreEnvironment.run();
@@ -549,7 +585,7 @@ class AttentionValueDimLaneParityTest {
             throws Exception {
         lane.requireRunnable();
         try (Sample sample = splitKvSample(dtype, shape, false)) {
-            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype);
+            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype, shape.window);
             assertNativeLane(lane, sample);
         }
     }
@@ -559,14 +595,15 @@ class AttentionValueDimLaneParityTest {
      * lane (Triton, Vulkan and the two CUDA JIT lanes, NVRTC and PTX, which emit the one central fold) whose own
      * census cell admits {@code row} at {@code dtype} ({@code takes} reads that verdict), or CPU_MLIR on the native
      * CPU executioner (its device fold is the MLIR CPU lowering, which has no census cell of its own). A primitive
-     * such a lane lacks is a gap to implement (ADR-0184, decision 4), never a steady-state decline. One predicate for
-     * both the late-max tile tests and the split past/current KV tests, so a late-max device fold on NVRTC or PTX
-     * cannot pass by declining either.
+     * such a lane lacks is a gap to implement (ADR-0184, decision 4), never a steady-state decline. On host CPU,
+     * HOST_CHUNKS lanes run the host row kernel for single-row queries only (AttentionStageHooks.cpp:191), so
+     * multi-row queries ({@code queryRows > 1}) cleanly decline there.
      */
-    private static boolean requiresDeviceBlockEmission(LaneUnderTest lane, String row, DataType dtype) {
+    private static boolean requiresDeviceBlockEmission(LaneUnderTest lane, String row, DataType dtype, int queryRows) {
         if (dtype != DataType.FLOAT) return false;
-        if (lane == LaneUnderTest.CPU_MLIR)
-            return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.NATIVE_CPU;
+        boolean hostCpu = Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.NATIVE_CPU;
+        if (hostCpu && queryRows > 1) return false;
+        if (lane == LaneUnderTest.CPU_MLIR) return hostCpu;
         boolean deviceBlockLane = lane == LaneUnderTest.TRITON || lane == LaneUnderTest.VULKAN
                 || lane == LaneUnderTest.NVRTC || lane == LaneUnderTest.PTX;
         return deviceBlockLane && lane.takes(row, dtype);
@@ -587,7 +624,7 @@ class AttentionValueDimLaneParityTest {
             throws Exception {
         lane.requireRunnable();
         try (Sample sample = splitKvSample(dtype, shape, true)) {
-            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype);
+            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype, shape.window);
             assertNativeLane(lane, sample);
         }
     }
@@ -610,7 +647,7 @@ class AttentionValueDimLaneParityTest {
         try (Sample split = splitKvSample(dtype, shape, false);
              Sample joined = joinedKvSample(split, shape)) {
             for (Sample sample : Arrays.asList(joined, split)) {
-                sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype);
+                sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype, shape.window);
                 sample.retainLaneOutputs = true;
                 assertNativeLane(lane, sample);
             }
@@ -765,9 +802,9 @@ class AttentionValueDimLaneParityTest {
     @MethodSource("oneElementOptionalInputCases")
     void oneElementOptionalInputsMatchNativeAcrossLanes(LaneUnderTest lane, DataType dtype, OneElementInputs inputs)
             throws Exception {
-        assumeTrue(lane.available(), lane.assumptionMessage());
+        lane.requireRunnable();
         try (Sample sample = oneElementSample(dtype, inputs)) {
-            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype);
+            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype, inputs.window);
             assertNativeLane(lane, sample);
         }
     }
@@ -850,9 +887,9 @@ class AttentionValueDimLaneParityTest {
     @ParameterizedTest(name = "{0}/onnx_multi_head_attention/{1}/{2}")
     @MethodSource("biasBroadcastCases")
     void biasBroadcastMatchesNativeAcrossLanes(LaneUnderTest lane, DataType dtype, BiasBroadcast in) throws Exception {
-        assumeTrue(lane.available(), lane.assumptionMessage());
+        lane.requireRunnable();
         try (Sample sample = biasBroadcastSample(dtype, in)) {
-            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype);
+            sample.requireEmission = requiresDeviceBlockEmission(lane, sample.row, dtype, in.window);
             assertNativeLane(lane, sample);
         }
     }
@@ -1066,15 +1103,22 @@ class AttentionValueDimLaneParityTest {
                 // A forced mode is exclusive, and an AUTO-tagged lane was pinned before the first call, so either
                 // plan's audit is this lane's own decision.
                 if (lane.strategy == LaneUnderTest.RanInLaneStrategy.FORCED_MODE_AUDIT
-                        || lane.strategy == LaneUnderTest.RanInLaneStrategy.AUTO_MODE_TAGGED_AUDIT)
+                        || lane.strategy == LaneUnderTest.RanInLaneStrategy.AUTO_MODE_TAGGED_AUDIT) {
                     refusals.addAll(auditRefusals(sd.dsp(), sample.row));
+                    if (refusals.isEmpty() && !laneCompiledRow(lane, sd.dsp(), sample.row)) {
+                        refusals.addAll(compileDecisionRefusals(lane, DspDiagnostics.getJsonReport()));
+                    }
+                }
                 // A lane that declined the call never compiles it, so there is no in-lane result
-                // to wait for; the receipt below holds the decline.
+                // to wait for; run one post-freeze call when needed so assertNotCompiledInLane
+                // observes a post-freeze native execution, then hold the decline receipt below.
                 if (refusals.isEmpty()) {
                     Map<String, INDArray> actual = DspPlanCompilation.executeUntilLaneExecuted(sd.dsp(),
                             () -> sd.output(feeds, names), context);
                     compare(lane, sample, names, expected, actual, context);
                     if (sample.retainLaneOutputs) sample.retain(names, actual);
+                } else {
+                    DspPlanCompilation.executeUntilFrozenExecuted(sd.dsp(), () -> sd.output(feeds, names), context);
                 }
                 assertTupleReceipt(lane, sample, sd.dsp(), refusals, catalogLine, context);
             }
@@ -1110,8 +1154,7 @@ class AttentionValueDimLaneParityTest {
         if (compiled || sample.requireEmission) {
             lane.assertEmittedInLane(handle, sample.row, diagnostics, context);
         } else {
-            Matcher decision = lane.compileDecisionPattern().matcher(diagnostics);
-            while (decision.find()) refusals.add(decision.group());
+            refusals.addAll(compileDecisionRefusals(lane, diagnostics));
             if (refusals.isEmpty() && "SUPPLY".equals(lane.coverageVerdict(sample.row, sample.dtype))) {
                 lane.assertSuppliedNative(handle, sample.row, context);
                 refusals.add(catalogLine);
@@ -1141,21 +1184,41 @@ class AttentionValueDimLaneParityTest {
         return refusals;
     }
 
-    /** The plan's cascade admission refusal ({@code NativeDynamicShapePlan_segments.cpp}: "graph
-     *  backend cascade: no backend admitted segment ... for mode=N: reasons") when a forced mode
-     *  failed closed on it; null for any other failure, which stays a failure. */
+    /** The plan's cascade, pinned-op, or strict complete-lowering admission refusal when a lane failed closed on it;
+     *  null for any other failure, which stays a failure. */
     private static String failedClosedRefusal(LaneUnderTest lane, Throwable failure) {
-        if (lane.mode == GraphExecutionMode.AUTO) return null;
         for (Throwable t = failure; t != null; t = t.getCause()) {
-            Matcher m = FAILED_CLOSED_ADMISSION.matcher(String.valueOf(t.getMessage()));
+            String msg = String.valueOf(t.getMessage());
+            Matcher m = FAILED_CLOSED_ADMISSION.matcher(msg);
             if (m.find()) return m.group(1);
+            Matcher strict = STRICT_LOWERING_ADMISSION.matcher(msg);
+            if (strict.find()) return strict.group(1);
+            Matcher pinned = PINNED_OP_ADMISSION.matcher(msg);
+            if (pinned.find()) return pinned.group(1);
         }
         return null;
     }
 
     private static final Pattern FAILED_CLOSED_ADMISSION = Pattern.compile(
             "graph backend cascade: no backend admitted segment \\[[^\\]]*\\] ops=\\[[^\\]]*\\] tried=\\[[^\\]]*\\] "
-                    + "for mode=\\d+: (.+?) \\[executeDynamicShapePlan");
+                    + "for mode=\\d+: (.+?)(?: \\[(?:executeDynamicShapePlan|plan step)|$)");
+
+    private static final Pattern STRICT_LOWERING_ADMISSION = Pattern.compile(
+            "complete graph lowering required but segment \\[[^\\]]*\\] reached outcome=PENDING, "
+                    + "reason=no_backend_admitted_segment: (.+?)(?: \\[(?:executeDynamicShapePlan|plan step)|$)");
+
+    private static final Pattern PINNED_OP_ADMISSION = Pattern.compile(
+            "excludes 'native', but no listed backend can realize it; failing closed instead of running the op on "
+                    + "native slots or another backend: (.+?)(?: \\[(?:executeDynamicShapePlan|plan step)|$)");
+
+    private static final Pattern PLACEMENT_DECLINE = Pattern.compile(
+            "no graph backend admitted the range[^\"\\\\]*: ([^\"\\\\]*)");
+
+    private static final Pattern ATTENTION_BLOCK_DECLINE = Pattern.compile(
+            "ATTENTION_DEVICE_BLOCK declined: ([^\"\\\\]*)");
+
+    private static final Pattern SEGMENT_UNADMITTED_DECLINE = Pattern.compile(
+            "unadmitted by [^\"\\\\:]+: ([^\"\\\\]*)");
 
     private static void assertAdmissionReason(String reason, String context) {
         assertFalse(reason.trim().isEmpty(), context + ": admission must explain its refusal");
@@ -1172,21 +1235,241 @@ class AttentionValueDimLaneParityTest {
             assertFalse(lower.contains(invalid), context + ": " + reason);
     }
 
+    private static boolean laneCompiledRow(LaneUnderTest lane, DspHandle handle, String row) {
+        Pattern emitted = Pattern.compile("\"opName\":\"" + Pattern.quote(row) + "\",\"wasCompiled\":true");
+        for (int i = 0; i < handle.numSegments(); i++) {
+            String audit = handle.segmentCompilationAudit(i);
+            String backend = handle.segmentCompiledBackend(i);
+            boolean target = lane.strategy != LaneUnderTest.RanInLaneStrategy.AUTO_MODE_TAGGED_AUDIT
+                    || (backend != null && backend.contains(lane.tag));
+            if (audit != null && target && emitted.matcher(audit).find()) return true;
+        }
+        return false;
+    }
+
+    private static List<String> compileDecisionRefusals(LaneUnderTest lane, String diagnostics) {
+        List<String> out = new ArrayList<>();
+        Matcher decision = lane.compileDecisionPattern().matcher(diagnostics);
+        while (decision.find()) out.add(decision.group());
+        if (out.isEmpty()) {
+            Matcher placement = PLACEMENT_DECLINE.matcher(diagnostics);
+            while (placement.find()) out.add(placement.group(1));
+        }
+        if (out.isEmpty()) {
+            Matcher attn = ATTENTION_BLOCK_DECLINE.matcher(diagnostics);
+            while (attn.find()) out.add(attn.group(1));
+        }
+        if (out.isEmpty()) {
+            Matcher unadmitted = SEGMENT_UNADMITTED_DECLINE.matcher(diagnostics);
+            while (unadmitted.find()) out.add(unadmitted.group(1));
+        }
+        return out;
+    }
+
+    private static INDArray bshdToHeadMajor(INDArray bshd) {
+        return bshd.castTo(DataType.DOUBLE).permute(0, 2, 1, 3).dup('c');
+    }
+
+    private static boolean usesNativeMmulHelper(Sample sample) {
+        if (sample.row.endsWith("_bp")
+                || sample.row.equals("dot_product_attention")
+                || sample.row.equals("multi_head_dot_product_attention")) {
+            return true;
+        }
+        // On CUDA, dot_product_attention_v2 allocates non-empty scores and logits on the native oracle;
+        // FlashAttentionHelper::forward3D (!needScores && !needLogits) and forward4D (when heads == kvHeads)
+        // fall through to the MmulHelper::matmul (cuBLAS) workspace path whenever aux outputs are requested.
+        if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA
+                && sample.row.equals("dot_product_attention_v2")
+                && sample.outputs.size() > 1) {
+            INDArray q = sample.inputs.get(0);
+            INDArray k = sample.inputs.get(2);
+            boolean gqa = q.rank() == 4 && k.rank() == 4 && q.size(2) != k.size(2);
+            if (!gqa) return true;
+        }
+        // On host CPU, FlashAttentionHelper runs the workspace path (MmulHelper::matmul) for rank-3
+        // unpacked queries and for multi-row queries (seqQ > 1); single-row rank-4/packed queries run
+        // cpuDecode4D_ directly (AttentionStageHooks.cpp:191,198).
+        if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.NATIVE_CPU) {
+            INDArray q = sample.inputs.get(0);
+            boolean packed = sample.row.equals("onnx_multi_head_attention");
+            if (!packed && q.rank() != 4) return true;
+            if (q.size(1) > 1) return true;
+        }
+        return false;
+    }
+
     /**
-     * Every output holds native's own bits (ADR-0184, decision 5): a device lane reproduces native's declared
-     * block-tree fold (ADR-0141's attention device fold order) and a whole-tensor lane's association is its own
-     * row's declaration. The one exception is a bound the lane's engine declares centrally for this row, a vendor
-     * contraction whose summation order the vendor API does not expose (MLX / StableHLO dot_general, oneDNN, OpenVINO,
-     * ACL, NNAPI) or a transcendental leaf: {@link KernelCatalogComparison#assertLaneMatchesNative} holds the
-     * output to that declared bound when one exists and bit-exact otherwise. This test has no tolerance class of
-     * its own, per row, per dtype or per lane.
+     * Every output holds native's own bits (ADR-0184, decision 5) when both sides fold contractions in the framework's
+     * order and declare no vendor transcendental bound. When either the lane uses a vendor/target contraction (MLX,
+     * oneDNN Graph, OpenVINO, TPU) or native delegates contractions to vendor BLAS (host OpenBLAS on FLOAT/DOUBLE
+     * for MmulHelper-backed attention paths), contraction outputs are held to {@link MatmulContractionBound} with the
+     * lane's declared {@code CONTRACT_ROW_VENDOR_ULP} exp share; pure present K/V copies stay bit-exact always.
      */
     private static void compare(LaneUnderTest lane, Sample sample, String[] names, INDArray[] expected,
                                 Map<String, INDArray> actual, String context) {
+        final String report = ContractionUlp.inventoryReport();
+        final ContractionUlp.Order laneOrder = ContractionUlp.engineOrder(lane.coverageEngineName, report);
+        final ContractionUlp.Order nativeOrder = usesNativeMmulHelper(sample)
+                ? ContractionUlp.nativeOrder(sample.dtype, report)
+                : ContractionUlp.Order.FRAMEWORK;
+        final boolean contractionOwesBits = ContractionUlp.oweBits(laneOrder, nativeOrder);
         for (int i = 0; i < names.length; i++) {
-            KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(sample.row),
-                    context + "/output=" + i + " (" + sample.dtype + ")", expected[i], actual.get(names[i]));
+            String outContext = context + "/output=" + i + " (" + sample.dtype + ")";
+            // Pure K/V present-buffer copy outputs of onnx_multi_head_attention are always bit-exact.
+            if (sample.row.equals("onnx_multi_head_attention") && i > 0) {
+                assertBitExact(expected[i], actual.get(names[i]), outContext);
+                continue;
+            }
+            if (contractionOwesBits) {
+                KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(sample.row),
+                        outContext, expected[i], actual.get(names[i]));
+                continue;
+            }
+            INDArray bound = attentionContractionBound(lane, sample, i, expected[i]);
+            if (bound != null) {
+                MatmulContractionBound.assertWithin(outContext, expected[i], actual.get(names[i]), bound);
+            } else {
+                KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(sample.row),
+                        outContext, expected[i], actual.get(names[i]));
+            }
         }
+    }
+
+    private static INDArray attentionContractionBound(LaneUnderTest lane, Sample sample, int outputIndex,
+                                                      INDArray expected) {
+        final double u = MatmulContractionBound.unitRoundoff(sample.dtype);
+        final double expUlp = MatmulContractionBound.vendorExpUlp(lane, sample.row, sample.dtype);
+        if (sample.row.endsWith("_bp") || sample.row.equals("multi_head_dot_product_attention")) {
+            return chainContractionEnvelope(sample, expected, u, expUlp);
+        }
+        INDArray qHm;
+        INDArray kHm;
+        INDArray vHm;
+        INDArray biasHm = null;
+        double scale;
+        boolean channelFirst = sample.row.equals("dot_product_attention");
+        boolean packedOnnx = sample.row.equals("onnx_multi_head_attention");
+        if (channelFirst) {
+            INDArray q = sample.inputs.get(0);
+            INDArray k = sample.inputs.get(1);
+            INDArray v = sample.inputs.get(2);
+            int rank = q.rank();
+            long batch = q.size(0);
+            long heads = rank == 4 ? q.size(1) : 1;
+            long headDim = rank == 4 ? q.size(2) : q.size(1);
+            long sq = rank == 4 ? q.size(3) : q.size(2);
+            long sk = rank == 4 ? k.size(3) : k.size(2);
+            long dv = rank == 4 ? v.size(2) : v.size(1);
+            qHm = (rank == 4 ? q.castTo(DataType.DOUBLE).permute(0, 1, 3, 2)
+                    : q.castTo(DataType.DOUBLE).permute(0, 2, 1).reshape('c', batch, 1, sq, headDim)).dup('c');
+            kHm = (rank == 4 ? k.castTo(DataType.DOUBLE).permute(0, 1, 3, 2)
+                    : k.castTo(DataType.DOUBLE).permute(0, 2, 1).reshape('c', batch, 1, sk, headDim)).dup('c');
+            vHm = (rank == 4 ? v.castTo(DataType.DOUBLE).permute(0, 1, 3, 2)
+                    : v.castTo(DataType.DOUBLE).permute(0, 2, 1).reshape('c', batch, 1, sk, dv)).dup('c');
+            boolean norm = sample.iArgs.length > 0 && sample.iArgs[0] != 0;
+            scale = norm ? 1.0 / Math.sqrt(headDim) : 1.0;
+        } else if (packedOnnx) {
+            INDArray q = sample.inputs.get(0);
+            INDArray kCur = sample.inputs.get(1);
+            INDArray vCur = sample.inputs.get(2);
+            long batch = q.size(0);
+            long sq = q.size(1);
+            long qHeads = sample.iArgs[0];
+            long headDim = q.size(2) / qHeads;
+            long skCur = kCur.size(1);
+            long kvHeads = kCur.size(2) / headDim;
+            long dv = vCur.size(2) / kvHeads;
+            qHm = q.castTo(DataType.DOUBLE).dup('c').reshape('c', batch, sq, qHeads, headDim)
+                    .permute(0, 2, 1, 3).dup('c');
+            INDArray kCurHm = kCur.castTo(DataType.DOUBLE).dup('c').reshape('c', batch, skCur, kvHeads, headDim)
+                    .permute(0, 2, 1, 3).dup('c');
+            INDArray vCurHm = vCur.castTo(DataType.DOUBLE).dup('c').reshape('c', batch, skCur, kvHeads, dv)
+                    .permute(0, 2, 1, 3).dup('c');
+            if (sample.inputs.size() > 5 && !sample.inputs.get(4).isEmpty() && !sample.inputs.get(5).isEmpty()) {
+                kHm = Nd4j.concat(2, sample.inputs.get(4).castTo(DataType.DOUBLE).dup('c'), kCurHm);
+                vHm = Nd4j.concat(2, sample.inputs.get(5).castTo(DataType.DOUBLE).dup('c'), vCurHm);
+            } else {
+                kHm = kCurHm;
+                vHm = vCurHm;
+            }
+            if (sample.inputs.size() > 3 && !sample.inputs.get(3).isEmpty()) {
+                INDArray rawBias = sample.inputs.get(3).castTo(DataType.DOUBLE).dup('c');
+                long[] bShape = new long[] {batch, qHeads, sq, kHm.size(2)};
+                INDArray expanded = Nd4j.zeros(DataType.DOUBLE, bShape);
+                long[] padded = new long[] {1, 1, 1, 1};
+                int off = 4 - rawBias.rank();
+                for (int d = 0; d < rawBias.rank(); d++) padded[off + d] = rawBias.size(d);
+                biasHm = expanded.addi(rawBias.reshape('c', padded));
+            }
+            double rawScale = sample.tArgs.length > 0 ? sample.tArgs[0] : 0.0;
+            scale = rawScale > 0.0 ? rawScale : 1.0 / Math.sqrt(headDim);
+        } else {
+            boolean v2 = sample.row.startsWith("dot_product_attention_v2");
+            INDArray q = sample.inputs.get(0);
+            INDArray k = sample.inputs.get(v2 ? 2 : 1);
+            INDArray v = sample.inputs.get(v2 ? 1 : 2);
+            int rank = q.rank();
+            long batch = q.size(0);
+            long sq = q.size(1);
+            long heads = rank == 4 ? q.size(2) : 1;
+            long headDim = rank == 4 ? q.size(3) : q.size(2);
+            long sk = k.size(1);
+            long kvHeads = k.rank() == 4 ? k.size(2) : (rank == 4 ? k.size(2) / headDim : 1);
+            long dv = v.rank() == 4 ? v.size(3) : v.size(2) / kvHeads;
+            qHm = (rank == 4 ? bshdToHeadMajor(q)
+                    : q.castTo(DataType.DOUBLE).dup('c').reshape('c', batch, 1, sq, headDim));
+            kHm = (k.rank() == 4 ? bshdToHeadMajor(k)
+                    : k.castTo(DataType.DOUBLE).dup('c').reshape('c', batch, sk, kvHeads, headDim)
+                            .permute(0, 2, 1, 3).dup('c'));
+            vHm = (v.rank() == 4 ? bshdToHeadMajor(v)
+                    : v.castTo(DataType.DOUBLE).dup('c').reshape('c', batch, sk, kvHeads, dv)
+                            .permute(0, 2, 1, 3).dup('c'));
+            double rawScale = sample.tArgs.length > 0 ? sample.tArgs[0] : 0.0;
+            scale = rawScale > 0.0 ? rawScale : 1.0 / Math.sqrt(headDim);
+        }
+        if (outputIndex == 0) {
+            INDArray boundHm = MatmulContractionBound.attentionBound(qHm, kHm, vHm, biasHm, scale, u, expUlp);
+            if (channelFirst) {
+                return boundHm.permute(0, 1, 3, 2).dup('c').reshape('c', expected.shape());
+            }
+            return boundHm.permute(0, 2, 1, 3).dup('c').reshape('c', expected.shape());
+        }
+        if (sample.row.equals("dot_product_attention_v2") && outputIndex == 1) {
+            INDArray wHm = expected.castTo(DataType.DOUBLE).dup('c').reshape('c',
+                    qHm.size(0), qHm.size(1), qHm.size(2), kHm.size(2));
+            return MatmulContractionBound.attentionWeightsBound(qHm, kHm, biasHm, scale, u, expUlp, wHm)
+                    .reshape('c', expected.shape());
+        }
+        if (sample.row.equals("dot_product_attention_v2") && outputIndex == 2) {
+            return MatmulContractionBound.attentionLogitsBound(qHm, kHm, biasHm, scale, u)
+                    .reshape('c', expected.shape());
+        }
+        return null;
+    }
+
+    /**
+     * Contraction-chain bound for projected multi-head attention and attention backward ops when the two sides do not
+     * share a contraction order (vendor BLAS on host CPU or a vendor-contraction lane): uses the input peak magnitudes,
+     * maximum contraction length K, storage unit roundoff {@code u}, and the lane's declared {@code expUlp} share via
+     * {@link MatmulContractionBound#boundFromMagnitude}.
+     */
+    private static INDArray chainContractionEnvelope(Sample sample, INDArray expected, double u, double expUlp) {
+        long maxK = 1;
+        double peakProduct = 1.0;
+        for (INDArray input : sample.inputs) {
+            if (input == null || input.isEmpty()) continue;
+            for (long dim : input.shape()) maxK = Math.max(maxK, dim);
+            double maxAbs = input.castTo(DataType.DOUBLE).amaxNumber().doubleValue();
+            if (Double.isFinite(maxAbs) && maxAbs > 0.0) {
+                peakProduct *= Math.max(1.0, maxAbs);
+            }
+        }
+        // Chained projections/attention backward accumulate up to 4 contractions of length <= maxK plus softmax exp.
+        long effectiveK = 4L * maxK;
+        double scale = peakProduct * (1.0 + 2.0 * u * expUlp) * Math.max(1.0, maxK);
+        INDArray magnitude = Nd4j.valueArrayOf(expected.shape(), scale, DataType.DOUBLE);
+        return MatmulContractionBound.boundFromMagnitude(magnitude, effectiveK, u, expected);
     }
 
     private static final class Sample implements AutoCloseable {

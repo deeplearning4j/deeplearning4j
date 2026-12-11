@@ -376,12 +376,13 @@ typename Lane::Value emitPoolingStage(Lane& lane, const PoolingProgram& p, int p
       valid = e.both(valid, e.eq(tap, winner));
     }
     V gradient = e.cast(lane.take(1, position, valid, p.gradientType), type);
+    V addend = e.cast(gradient, gradSumType);
     if (p.pnorm()) {
       // A gather owns one input-gradient element and visits its covering
       // windows in native order. The same ordered scan supplies their power
       // sums; no atomic accumulation or independent lane recipe is involved.
-      // native: valO *= T(pnormPoolScale<AccT>(sum, p, eps)) -- the guard and the pow in AccT, one
-      // cast to T; the product chain below stays in T.
+      // Keep scale and per-tap product in AccT with an explicit zero-tap guard so
+      // small-epsilon p-norm scales never overflow HALF to +Inf and produce NaN on zero taps.
       const DataType acc = p.sumType();
       const V sum = pooling_templates::scan(lane, p, output, valid)[2];
       const V accZero = e.number(0, acc);
@@ -390,17 +391,16 @@ typename Lane::Value emitPoolingStage(Lane& lane, const PoolingProgram& p, int p
       const V isZero = e.eq(guarded, accZero);
       const V base = e.choose(isZero, e.number(1, acc), guarded);
       const V exponent = e.div(e.sub(e.number(1, acc), e.number(c.pnorm, acc)), e.number(c.pnorm, acc));
-      const V scale = e.cast(e.choose(isZero, accZero, e.binary(ExprOp::POW, base, exponent)), type);
-      const V value = e.cast(lane.take(0, item, valid, c.inputType), type);
-      gradient = e.mul(e.mul(e.mul(gradient, scale),
+      const V scale = e.choose(isZero, accZero, e.binary(ExprOp::POW, base, exponent));
+      const V value = e.cast(lane.take(0, item, valid, c.inputType), acc);
+      const V zeroTap = e.eq(value, accZero);
+      const V tapProd = e.mul(e.mul(e.mul(e.cast(gradient, acc), scale),
           e.binary(ExprOp::POW, e.unary(ExprOp::ABS, value),
-                   e.sub(e.number(c.pnorm, type), e.number(1, type)))),
-          e.choose(e.gt(value, zero), e.number(1, type),
-                   e.choose(e.lt(value, zero), e.number(-1, type), zero)));
+                   e.sub(e.number(c.pnorm, acc), e.number(1, acc)))),
+          e.choose(e.gt(value, accZero), e.number(1, acc),
+                   e.choose(e.lt(value, accZero), e.number(-1, acc), accZero)));
+      addend = e.choose(zeroTap, accZero, tapProd);
     }
-    // The addend is formed in sumType: AccT(gradO) / AccT(divisor) for an average (native: convolutions_pooling2d/3dBP.cpp
-    // and the CUDA gathers), the exact widening of the T-typed max / p-norm gradient otherwise.
-    V addend = e.cast(gradient, gradSumType);
     if (p.average() && c.avgPoolDivides) {
       const V divisor = c.avgPoolIncludePad ? e.integer(p.taps()) : pooling_templates::validCount(lane, p, output);
       addend = e.div(addend, e.cast(divisor, gradSumType));

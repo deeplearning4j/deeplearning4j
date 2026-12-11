@@ -97,6 +97,7 @@ DECLARE_TYPES(token_sample_probabilities) {
   getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
   getOpDescriptor()->setAllowedInputTypes(1, {INT32});
   getOpDescriptor()->setAllowedOutputTypes({FLOAT32});
+  getOpDescriptor()->setShapeValueInputs({});
   // No generator read and no advance: the distribution is a pure function of the logits,
   // the mask and the parameters (the draw's uniforms belong to the sampling ops). DATA_MOVEMENT
   // like token_sample: the row composes the decode family's token-program stages.

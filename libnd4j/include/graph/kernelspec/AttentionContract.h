@@ -162,6 +162,14 @@ struct AttentionContract {
   // in the values' storage. -1 when absent. Both are stages of the staged native-mirror program
   // (dispatchAttentionFwdStages, AttentionStageHooks.cpp), which every channel-first row runs.
   int keyMaskSrc = -1, weightsSlot = -1;
+  // dot_product_attention_v2's optional query and value masks (AttentionArgSpec::
+  // queryMaskInput / valueMaskInput, FlashAttentionHelper::forwardMasked):
+  // - valueMaskSrc (rank 1..4 ending in seqK, broadcasting to [batch, qHeads, seqQ, seqK]):
+  //   0 -> -inf, non-zero -> 0, added to logits before causal exclusion and softmax;
+  // - queryMaskSrc (rank <= 2 after stripping leading/trailing 1s, broadcasting to [batch, seqQ]):
+  //   multiplies the attended output after P@V; weights and logits are NOT query-masked.
+  // -1 when absent or empty/rank-0 (native ignores empty and rank-0 masks).
+  int queryMaskSrc = -1, valueMaskSrc = -1;
   // Every operand source the op reads or writes, for a lane's addressing checks.
   std::vector<int> buffers;
   bool supported() const { return reason.empty(); }

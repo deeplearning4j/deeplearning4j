@@ -139,7 +139,6 @@ set(SD_LOWERING_FILES
     include/helpers/DirectShapeTrie.h
     include/helpers/IntegerScalar.h
     include/helpers/ManualBatchedGemmAlpha.h
-    include/helpers/MmulHelper.h
     include/helpers/ReshapeOrder.h
     include/helpers/ShapeBufferCreator.h
     include/helpers/ShapeBufferCreatorHelper.h
@@ -198,7 +197,6 @@ set(SD_LOWERING_FILES
     include/ops/declarable/helpers/symmetric_grid_bound.h
     include/ops/declarable/helpers/token_sample.h
     include/ops/declarable/helpers/token_sample_semantics.h
-    include/ops/declarable/helpers/value_input_stage.h
     include/ops/declarable/platform/miopen/miopenBridge.h
     include/ops/op_types.h
     include/system/BackendNamespace.h

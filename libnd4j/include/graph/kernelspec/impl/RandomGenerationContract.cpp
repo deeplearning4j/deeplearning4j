@@ -1021,20 +1021,22 @@ RandomGenerationSchedule describeRandomGenerationSchedule(const KernelSpec* row,
     return fail("higher-order random schedule requires native floating storage");
   if (outputLength < 0) return fail("random output length is unresolved");
   const bool legacyIdentity = row->identity == KernelIdentityKind::LEGACY;
-  const int firstData = legacyIdentity ? 0 : 1;
   const int inputCount = static_cast<int>(inputLengths.size());
+  const bool legacyPerElementProb = legacyIdentity && program.probabilityPerElement && inputCount == 2;
+  const int firstData = (legacyIdentity && !legacyPerElementProb) ? 0 : 1;
   if (inputCount < firstData) return fail("random shape operand missing");
   const auto operands = describeRandomGenerationOperands(program.nativeAbi);
   if (!operands) return fail("random schedule operand ABI mismatch");
   // The tensors each native body reads in its graph-execution ABI (never execRandom's eager x / y):
   //  - choice (LegacyRandomOp::validateAndExecute) reads its source and probabilities, inputs 0 and 1;
+  //  - BinomialDistributionEx with 2 inputs reads template input 0 and per-element probabilities input 1;
   //  - random_gamma / random_poisson (gamma.cpp:34-42, poisson.cpp:34-35) read element tensors from input 1 on;
   //  - random_normal (normal.cpp:35) reads tArgs 0 and 1 alone, whatever else it is handed;
   //  - a legacy generator (LegacyRandomOp.cpp: gaussian :130-155, bernoulli-family binomial :178-208, lognormal
   //    :209-233, truncated :234-257, poisson :258-277, gamma :278-301) takes input 0 as its shape and reads its n
   //    parameters as scalar inputs 1..n when it has more than n inputs (arg->e<T>(0)), else as tArgs.
   const bool choiceKind = program.kind == ConstantGenRngKind::CHOICE;
-  const int count = legacyIdentity ? (choiceKind ? inputCount : 0)
+  const int count = legacyIdentity ? (choiceKind ? inputCount : (legacyPerElementProb ? 1 : 0))
                                    : (operands->parametersMayComeFromTensors ? inputCount - 1 : 0);
   const bool scalarTensors = legacyIdentity && !choiceKind && inputCount > operands->extraArguments;
   if (count < operands->requiredInputs || count > int(operands->readsX) + int(operands->readsY))

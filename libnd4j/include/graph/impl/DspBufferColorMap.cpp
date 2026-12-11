@@ -344,9 +344,11 @@ void DspBufferColorMap::compute(
 
   liveness.validate();
 
-  // First-pass colors already have physical storage. Preserve them while their
-  // publications still match; ordinary shape replacement can dissolve a group.
-  if (incremental_) {
+  // First-pass colors already have physical storage when warmup actually shared
+  // at least one buffer (applied_). Preserve them while their publications still
+  // match; if incremental warmup shared nothing (applied_ == false), fall through
+  // to full post-warmup interval graph coloring.
+  if (incremental_ && applied_) {
     bool intact = true;
     for (int i = 0; i < totalOutputSlots_ && intact; ++i) {
       int c = colorOf_[i];

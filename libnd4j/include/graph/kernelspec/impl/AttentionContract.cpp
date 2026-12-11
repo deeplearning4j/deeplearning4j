@@ -292,10 +292,6 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     // decline admission on the probability alone.
     const bool trainingFlag = slot.bArgs.size() > 1 && slot.bArgs[1] != 0;
     if (trainingFlag && slot.tArgs.size() > 1 && slot.tArgs[1] != 0.0) return reject("dropout");
-    // Native ignores empty and rank-0 masks.
-    if ((lenOf(binding.queryMaskInput) > 0 && rankOf(binding.queryMaskInput) > 0) || (lenOf(binding.valueMaskInput) > 0 && rankOf(binding.valueMaskInput) > 0)) {
-      return reject("query/value mask");
-    }
     // Quantised (INT8-stored: INT8 / FP8 / INT4) KV caches are the native op's own route for ANY window length W >= 1
     // (dot_product_attention_v2's in-place quantised write + fused quantised decode, multi-row with the in-window
     // causal mask): the compiled lanes carry no quantised-cache reader, so this admission declines the whole form
@@ -303,7 +299,7 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     if (lenOf(binding.keyScaleInput) > 0 || lenOf(binding.valueScaleInput) > 0) return reject("INT8 KV scale caches");
     if (lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) >= 2 && resolveDtype(src(binding.keyCacheInput)) == INT8) return reject("INT8 KV cache");
     c.causal = !slot.bArgs.empty() && slot.bArgs[0] != 0;
-    scale = !slot.tArgs.empty() ? static_cast<float>(slot.tArgs[0]) : 1.0;
+    scale = !slot.tArgs.empty() ? slot.tArgs[0] : 1.0;
 
     // Native promotes a rank-3 K/V [B, S, kvH * D] beside a rank-4 Q.
     if (qDims.size() == 4) {
@@ -314,6 +310,41 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     }
     const std::string why = takeHeads();
     if (!why.empty()) return reject(why);
+
+    // Native ignores empty and rank-0 masks (dot_product_attention_v2.cpp:632-637,
+    // FlashAttentionHelper::forwardMasked). Validate non-empty masks against native's exact broadcast rules.
+    if (lenOf(binding.valueMaskInput) > 0 && rankOf(binding.valueMaskInput) > 0) {
+      const auto vm = dimsOf(binding.valueMaskInput);
+      const LongType vmSeqK =
+          (lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) >= 2 &&
+           lenOf(binding.valueCacheInput) > 0 && rankOf(binding.valueCacheInput) >= 2 &&
+           lenOf(binding.positionInput) > 0)
+              ? dimsOf(binding.keyCacheInput)[1]
+              : seqK;
+      if (vm.empty() || vm.size() > 4 || vm.back() != vmSeqK)
+        return reject("value mask " + dimsStr(vm) + " must be rank 1-4 ending in key length " + std::to_string(vmSeqK));
+      std::vector<LongType> vm4 = {1, 1, 1, vmSeqK};
+      if (vm.size() == 4) vm4 = vm;
+      else if (vm.size() == 3) vm4 = {vm[0], 1, vm[1], vm[2]};
+      else if (vm.size() == 2) vm4 = {vm[0], 1, 1, vm[1]};
+      const std::vector<LongType> target4 = {batch, qHeads, seqQ, vmSeqK};
+      for (size_t ax = 0; ax < 4; ++ax) {
+        if (vm4[ax] != 1 && vm4[ax] != target4[ax])
+          return reject("value mask " + dimsStr(vm) + " does not broadcast over [B, H, Sq, Sk]");
+      }
+      c.valueMaskSrc = src(binding.valueMaskInput);
+    }
+    if (lenOf(binding.queryMaskInput) > 0 && rankOf(binding.queryMaskInput) > 0) {
+      std::vector<LongType> qm = dimsOf(binding.queryMaskInput);
+      while (qm.size() > 2 && qm.back() == 1) qm.pop_back();
+      while (qm.size() > 2 && qm.front() == 1) qm.erase(qm.begin());
+      if (qm.size() > 2) return reject("query mask " + dimsStr(dimsOf(binding.queryMaskInput)) + " is not [B, Sq] or [Sq]");
+      const LongType qmB = qm.size() == 2 ? qm[0] : 1;
+      const LongType qmS = qm.size() == 2 ? qm[1] : (qm.size() == 1 ? qm[0] : 1);
+      if ((qmB != 1 && qmB != batch) || (qmS != 1 && qmS != seqQ))
+        return reject("query mask " + dimsStr(dimsOf(binding.queryMaskInput)) + " does not broadcast over [B, Sq]");
+      c.queryMaskSrc = src(binding.queryMaskInput);
+    }
 
     // Inputs 5 and 6 are the key and value caches when both are present. With
     // a cache position (input 7) the op writes the current K/V into them and
@@ -466,7 +497,7 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     if (qDims.size() != kDims.size()) return reject("Q, K and V ranks differ");
     const std::string why = takeHeads();
     if (!why.empty()) return reject(why);
-    scale = !slot.tArgs.empty() ? static_cast<float>(slot.tArgs[0]) : 0.0;
+    scale = !slot.tArgs.empty() ? slot.tArgs[0] : 0.0;
     if (binding.channelFirst) {
       scale = !slot.iArgs.empty() && slot.iArgs[0] != 0
           ? 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim)) : 1.0;
@@ -607,6 +638,8 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
   // The key mask keeps its own storage (native forms its complement in it), so it is never in
   // `operands`' Q-dtype parity check.
   if (c.keyMaskSrc >= 0) c.buffers.push_back(c.keyMaskSrc);
+  if (c.queryMaskSrc >= 0) c.buffers.push_back(c.queryMaskSrc);
+  if (c.valueMaskSrc >= 0) c.buffers.push_back(c.valueMaskSrc);
   if (c.hasBias) c.buffers.push_back(c.biasSrc);
   // cachePosSrc shares no dtype with Q (INT64 vs. a float type), so it is never pushed into
   // `operands` above (which the dtype-parity loop over `operands` checks against qType) -- only
@@ -630,8 +663,6 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
   c.curSeq = static_cast<int>(curSeq);
   c.cacheMaxSeq = c.gguf ? c.seqK : 0;
   c.scale = scale > 0.0 ? scale : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
-  // ONNX and v2 assign their resolved scales to Config::scale before forward4D.
-  if (binding.packedHeads || binding.cacheWrite) c.scale = static_cast<float>(c.scale);
   return c;
 }
 
@@ -848,9 +879,8 @@ AttentionBpContract describeAttentionBpContract(AttentionBpKind kind, const Slot
     c.scale = 1.0 / c.normalizationDivisor;
   } else {
     const double argument = !slot.tArgs.empty() ? slot.tArgs[0] : v2 ? 1.0 : 0.0;
-    const float configured = argument > 0.0 ? static_cast<float>(argument) : 0.0f;
-    c.scale = configured > 0.0f ? static_cast<double>(configured)
-                               : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(a.headDim));
+    c.scale = argument > 0.0 ? argument
+                             : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(a.headDim));
     a.causal = !slot.bArgs.empty() ? slot.bArgs[0] != 0 : !v2;
   }
   // Backward4D keeps its resolved scale in double. In particular automatic

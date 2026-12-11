@@ -37,6 +37,7 @@ import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.GRUWeights;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.LSTMLayerWeights;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.LSTMWeights;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.SRUWeights;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
 import java.util.Arrays;
@@ -288,16 +289,17 @@ public class RecurrentOpDataTypeInferenceTest extends BaseNd4jTestWithBackends {
     }
 
     /**
-     * No floating input at all: native's value-input stage (value_input_stage.h) and lstmLayer's own shape function
-     * (lstmLayer.cpp: if (isR(x)) type = x; else type = FLOAT32) declare FLOAT32 -- the one rule, whatever the JVM's
-     * default floating point type is. The gradient cases key on their forward input's type and are the reviewer's
-     * uncovered row: native evidence names the value-input ops, so they stay out of this assertion's scope.
+     * No floating input at all: native's value-input stage (value_input_stage.h) uses
+     * {@code Environment::defaultFloatDataType()} (synced with {@link Nd4j#defaultFloatingPointType()}), while
+     * {@code lstmLayer}'s own shape function ({@code lstmLayer.cpp}: {@code if (isR(x)) type = x; else type = FLOAT32})
+     * declares FLOAT32. The gradient cases key on their forward input's type and stay out of this assertion's scope.
      */
     @ParameterizedTest(name = "{1}")
     @MethodSource("mixedTypeCases")
     void noFloatingInputTypesTheOutputsAsNativeDoes(Nd4jBackend backend, String name, OpCase c) {
         SameDiff sd = SameDiff.create();
-        assertOutputs(c.build.build(sd, DataType.INT32, DataType.INT64, DataType.INT64), c.outputs, DataType.FLOAT,
+        DataType expected = c.rule == Rule.TYPE_OF_X ? DataType.FLOAT : Nd4j.defaultFloatingPointType();
+        assertOutputs(c.build.build(sd, DataType.INT32, DataType.INT64, DataType.INT64), c.outputs, expected,
                 name + " with no floating input");
     }
 }

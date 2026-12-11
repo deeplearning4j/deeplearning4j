@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDiag;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDiagPart;
 
 import java.util.Arrays;
 import java.util.List;
@@ -107,8 +108,12 @@ public class Eig extends DynamicCustomOp {
         SDVariable vT = sameDiff.transpose(V);
 
         SDVariable g = vT.mmul(vGrad);
+        // Unit-norm columns of V (||v_j||_2 = 1) constrain dC_{j,j} = -sum_{k!=j} (V^T V)_{j,k} dC_{k,j},
+        // contributing -(V^T V) @ diag(diag(g)) off-diagonal whenever V is non-orthogonal.
+        SDVariable diagG = new MatrixDiagPart(sameDiff, g, false).outputs().get(0);
+        SDVariable gNorm = g.sub(vT.mmul(V).mmul(new MatrixDiag(sameDiff, diagG, false).outputs().get(0)));
         SDVariable diagLambdaBar = new MatrixDiag(sameDiff, lambdaGrad, false).outputs().get(0);
-        SDVariable mBar = diagLambdaBar.add(F.mul(g));
+        SDVariable mBar = diagLambdaBar.add(F.mul(gNorm));
         SDVariable aBar = vInvT.mmul(mBar).mmul(vT);
         return Arrays.asList(aBar);
     }

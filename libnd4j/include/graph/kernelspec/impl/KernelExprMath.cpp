@@ -685,17 +685,37 @@ Expr composeDigammaAsymptotic(ExprGraph& g, Expr x) {
   return select(x >= g.c(1e16), log(x), series);
 }
 
-// diGammaScalar<T>'s x < 5 recurrence, psi(x) = psi(x+1) - 1/x
-// (gammaMathFunc.h). For any x > 0 the recursion depth to reach x + k >= 5 is
-// bounded by ceil(5 - x) < 5, so a fixed 5-level C++-recursion (graph-build
-// time, not runtime) always reaches the x >= 5 base case; depth == 5 forces
-// the asymptotic base case directly, matching the mathematical bound exactly
-// rather than approximating it.
-Expr composeDigammaPositive(ExprGraph& g, Expr x, int depth) {
-  const Expr asymp = composeDigammaAsymptotic(g, x);
-  if (depth >= 5) return asymp;
-  const Expr recursed = composeDigammaPositive(g, x + 1.0, depth + 1) - g.c(1.0) / x;
-  return select(x >= g.c(5.0), asymp, recursed);
+// Exact range-reduced cot(pi * x) matching gammaMathFunc.h's cotPiReduced<double>:
+// reduces x = n/2 + r with |r| <= 1/4 so |pi * r| <= pi/4 and exact half-integers
+// yield exact -0.0 with no cancellation.
+Expr composeCotPiReduced(ExprGraph& g, Expr x) {
+  const Expr n = g.unary(ExprOp::RINT, x * 2.0);
+  const Expr r = x - n * 0.5;
+  const Expr quadrant = n - floor(n * 0.25) * 4.0;
+  const Expr angle = r * g.c(kPiF64);
+  const Expr sinA = g.unary(ExprOp::SIN, angle);
+  const Expr cosA = g.unary(ExprOp::COS, angle);
+  const Expr isEvenQuad = logicalOr(eq(quadrant, g.c(0.0)), eq(quadrant, g.c(2.0)));
+  const Expr cotVal = select(isEvenQuad, cosA / sinA, -sinA / cosA);
+  return select(abs(x) < g.c(4503599627370496.0), cotVal, x - x);
+}
+
+// diGammaScalar<T>'s x < 10 recurrence, psi(x) = psi(x+1) - 1/x (gammaMathFunc.h).
+// Shifts x up to >= 10 in at most 10 steps, evaluates composeDigammaAsymptotic once
+// at the shifted argument, and subtracts 1/xs[k] right-to-left to match native
+// bit for bit with O(1) asymptotic subgraphs.
+Expr composeDigammaPositive(ExprGraph& g, Expr x, int) {
+  Expr xk = x;
+  Expr xs[10];
+  for (int k = 0; k < 10; ++k) {
+    xs[k] = xk;
+    xk = select(xk < g.c(10.0), xk + g.c(1.0), xk);
+  }
+  Expr result = composeDigammaAsymptotic(g, xk);
+  for (int k = 9; k >= 0; --k) {
+    result = select(xs[k] < g.c(10.0), result - g.c(1.0) / xs[k], result);
+  }
+  return result;
 }
 
 // diGammaScalar<T>'s positive-domain special cases (gammaMathFunc.h): the
@@ -732,60 +752,30 @@ Expr composeDigammaPositiveWithSpecialCases(ExprGraph& g, Expr x) {
 
 // diGammaScalar<T> (gammaMathFunc.h), full function over all real x: x <= 0
 // is either +infinity (exact integer, including 0) or one reflection
-// (psi(x) = psi(1-x) - pi*cot(pi*x), with cot built as cos/... no -- native
-// uses pi / tan(pi*x) directly) into the x > 0 path (1 - x > 0 whenever
-// x <= 0, so no further recursion); x > 0 goes through the special-cases
-// helper above. isInt here uses floor(x) == x, which (unlike native's
-// truncation-toward-zero (int)x cast) is exact for integer-ness testing at
-// every sign -- floor(x) == x iff x is an exact integer regardless of sign,
-// the only property this check needs.
-Expr composeDigammaCore(ExprGraph& g, Expr x) {
-  // `x - x` is exactly 0 for every finite x, but NaN for x = NaN and for
-  // x = +-infinity (inf - inf is NaN by IEEE 754), so `eq(x - x, 0)` is a
-  // finiteness test built only from primitives already used elsewhere in
-  // this same composition (the same self-difference idiom KernelSpecOpTable.cpp's
-  // isFinite/isInfinite use, replicated locally here since those are file-local
-  // to that table and not declared for cross-file reuse). isIntAny must exclude
-  // non-finite x: floor(x) == x is trivially true for both +infinity and
-  // -infinity (floor of an infinity is that same infinity), which would
-  // otherwise misroute both signs of infinity into the pole branch below.
-  // gammaMathFunc.h's diGammaScalarAcc (the native reference) agrees: it now
-  // requires sd_isfin(x) before treating x as a pole for exactly this reason.
-  // The two infinities are NOT symmetric here: +infinity legitimately falls
-  // through to the positive branch beyond this function (psi(x) ~ log(x)
-  // converges to +infinity, correctly handled by composeDigammaPositiveWithSpecialCases'
-  // own x >= 1e8-style asymptote), whereas -infinity falls into the `reflected`
-  // branch below exactly like native's reflection formula, whose
-  // tan(pi * -infinity) term is NaN by the same libm convention native relies
-  // on -- digamma has no limit as x -> -infinity (it oscillates through
-  // infinitely many poles), so NaN is the mathematically correct answer there,
-  // not a defect to paper over.
+// (psi(x) = psi(1-x) - pi*cot(pi*x), with exact range-reduced cotPiReduced)
+// into the x > 0 path (1 - x > 0 whenever x <= 0, so no further recursion);
+// x > 0 goes through the special-cases helper above.
+Expr composeDigammaBody(ExprGraph& g, Expr x) {
   const Expr isFiniteX = eq(x - x, g.c(0.0));
   const Expr isIntAny = logicalAnd(eq(x, floor(x)), isFiniteX);
-  // gammaMathFunc.h's infOrMax<T>() pole value, made NaN-safe by construction
-  // (see below) rather than a bare NaN-independent constant.
   const Expr infinityBase = g.c(1.0) / g.c(0.0);
-  // `infinityBase + (x - x)` is `infinityBase` unchanged for every finite x
-  // (x - x is exactly 0), but becomes NaN whenever x itself is NaN (NaN - NaN
-  // is NaN, and infinity + NaN is NaN), so the pole branch carries a NaN
-  // element through arithmetic alone rather than through the comparisons
-  // above.
   const Expr infinity = infinityBase + (x - x);
-  // native's reflection (diGammaScalarAcc<AccT>, gammaMathFunc.h) is
-  // `psi(1 - x) - pi / sd_tan<AccT, AccT>(pi * x)` with pi = static_cast<AccT>(M_PI):
-  // the product, tan, the quotient and the difference all evaluate in AccT --
-  // float for HALF/BFLOAT16/FLOAT, double for DOUBLE (AggregateType<T>) --
-  // which is this body's compute type (KernelComputeType::NATIVE_FLOAT). The
-  // nodes below therefore carry no precision policy of their own, and every
-  // lane, f32-only ones included, composes the reflection. Native rounds
-  // nothing to the storage type T here, and applies no argument reduction
-  // (unlike composeLgammaCore's composeSinPiReduced).
   const Expr pi = g.c(kPiF64);
-  const Expr piCotTerm = pi / g.unary(ExprOp::TAN, pi * x);
+  const Expr piCotTerm = pi * composeCotPiReduced(g, x);
   const Expr reflected = composeDigammaPositiveWithSpecialCases(g, g.c(1.0) - x) - piCotTerm;
   const Expr nonPositiveResult = select(isIntAny, infinity, reflected);
   const Expr positiveResult = composeDigammaPositiveWithSpecialCases(g, x);
   return select(x <= g.c(0.0), nonPositiveResult, positiveResult);
+}
+
+// diGammaScalar evaluates every branch in double and rounds once, to its result
+// type, on return -- for every storage dtype, mirroring composeLgammaCore.
+Expr composeDigammaCore(ExprGraph& g, Expr x) {
+  const size_t first = g.nodes().size();
+  const Expr result = composeDigammaBody(g, x);
+  for (size_t j = first; j < g.nodes().size(); ++j)
+    g.setNodePolicy(Expr(&g, static_cast<int32_t>(j)), DataType::DOUBLE, g.nodes()[j].noContraction);
+  return result;
 }
 
 Expr composeDigamma(ExprGraph& g, Expr x, Expr, int) { return composeDigammaCore(g, x); }

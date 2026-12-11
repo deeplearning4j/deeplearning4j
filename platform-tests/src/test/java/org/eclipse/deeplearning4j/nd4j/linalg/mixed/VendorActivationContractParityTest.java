@@ -19,6 +19,7 @@
 package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.VendorEdgeContract;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -27,6 +28,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -101,6 +103,13 @@ public class VendorActivationContractParityTest {
 
     private static INDArray activation(String op, boolean helpers, INDArray input, double... floatingPointArguments) {
         return withHelpers(helpers, () -> {
+            if ("swish".equals(op)) {
+                INDArray out = input.ulike();
+                Swish swish = floatingPointArguments.length > 0
+                        ? new Swish(input.dup(), out, floatingPointArguments[0])
+                        : new Swish(input.dup(), out);
+                return Nd4j.exec(swish).dup();
+            }
             DynamicCustomOp.DynamicCustomOpsBuilder builder = DynamicCustomOp.builder(op).addInputs(input);
             if (floatingPointArguments.length > 0) {
                 Double[] boxed = new Double[floatingPointArguments.length];
@@ -122,6 +131,9 @@ public class VendorActivationContractParityTest {
     }
 
     private static boolean helperRanOn(Vendor vendor, String op, Runnable body) {
+        if ("swish".equals(op)) {
+            return HelperEngineTiming.legacyHelperRanOn(vendor.engine, body);
+        }
         return HelperEngineTiming.helperRanOn(op, vendor.engine, body);
     }
 
@@ -163,8 +175,9 @@ public class VendorActivationContractParityTest {
         assertEquals(type, helperOutput[0].dataType(), vendor + " SWISH helper output dtype");
         // The vendor evaluates the sigmoid tail itself, so the row is held to its one declared delegation bound
         // and to the bit where the catalog declares none.
-        KernelCatalogComparison.assertDelegationMatchesNative(vendor.delegationDevice(), "swish",
-                vendor + " SWISH beta=" + beta, nativeOutput, helperOutput[0]);
+        KernelCatalogComparison.assertDelegationMatchesNative(vendor.delegationDevice(), "transform_strict/Swish",
+                vendor + " SWISH beta=" + beta, new INDArray[]{input}, VendorEdgeContract.CallParams.alpha(beta),
+                nativeOutput, helperOutput[0]);
     }
 
     /**
@@ -200,7 +213,8 @@ public class VendorActivationContractParityTest {
             boolean ran = helperRanOn(vendor, "swish",
                     () -> vendorOutput[0] = activation("swish", true, input, beta));
             assertTrue(ran, what + ": the vendor did not run the call");
-            KernelCatalogComparison.assertDelegationMatchesNative(vendor.delegationDevice(), "swish", what,
+            KernelCatalogComparison.assertDelegationMatchesNative(vendor.delegationDevice(), "transform_strict/Swish",
+                    what, new INDArray[]{input}, VendorEdgeContract.CallParams.alpha(beta),
                     nativeOutput, vendorOutput[0]);
         }
     }

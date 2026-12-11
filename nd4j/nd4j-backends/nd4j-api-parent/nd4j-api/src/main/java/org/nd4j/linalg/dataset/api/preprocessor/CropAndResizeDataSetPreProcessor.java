@@ -70,9 +70,9 @@ public class CropAndResizeDataSetPreProcessor implements DataSetPreProcessor {
                 (float)(cropYStart + resizedHeight) / (float)originalHeight,
                 (float)(cropXStart + resizedWidth) / (float)originalWidth
             }, new long[] { 1, 4 }, DataType.FLOAT);
-        indices = Nd4j.create(new int[] { 0 }, new long[] { 1, 1 }, DataType.INT);
+        indices = Nd4j.create(new int[] { 0 }, new long[] { 1 }, DataType.INT);
 
-        resize = Nd4j.create(new int[] { resizedHeight, resizedWidth }, new long[] { 1, 2 }, DataType.INT);
+        resize = Nd4j.create(new int[] { resizedHeight, resizedWidth }, new long[] { 2 }, DataType.INT);
         method = resizeMethod == ResizeMethod.Bilinear ? 0 : 1;
     }
 

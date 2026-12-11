@@ -46,11 +46,18 @@ struct CompilationIArgRule {
   // Each keeps only its ordinal (0, 1: still the ascending pair the row's tArg form requires), so the bounds
   // never enter a compiled program's identity while every other tArg does. 0: none.
   int boundTArgs = 0;
+  // TOKEN_PARAMS: runtime-staged token sampler/filter parameters.
+  // tokenTopKIArg (>= 0): topK IArg ordinal; normalized to class 1 when 0 < topK < tokenTopKVocab, else 0.
+  int tokenTopKIArg = -1;
+  LongType tokenTopKVocab = 0;
+  // 0=none, 1=TOKEN_SAMPLER(SAMPLE), 2=TOKEN_FILTER(PENALTIES), 3=TOKEN_FILTER(TYPICAL_P), 4=TOKEN_FILTER(XTC).
+  uint8_t tokenTArgClass = 0;
+  bool tokenAccIsDouble = false;
 
   // No IArg or tArg is a runtime value: the projection is the identity.
   bool identity() const {
     return seedIArg < 0 && generatedOffsetIArg < 0 && shapeTableIArgs.empty() && valueIArgs.empty() &&
-           boundTArgs == 0;
+           boundTArgs == 0 && tokenTopKIArg < 0 && tokenTArgClass == 0;
   }
   // `iArgs` in place: every runtime-value ordinal replaced by its class (RowDispatchRuntimeState.cpp).
   void apply(std::vector<LongType>& iArgs) const;

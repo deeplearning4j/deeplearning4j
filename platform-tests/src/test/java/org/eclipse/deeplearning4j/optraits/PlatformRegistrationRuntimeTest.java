@@ -6,6 +6,7 @@
  ******************************************************************************/
 package org.eclipse.deeplearning4j.optraits;
 
+import org.eclipse.deeplearning4j.nd4j.NativeKernelReference;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
@@ -165,7 +166,14 @@ public class PlatformRegistrationRuntimeTest extends BaseNd4jTestWithBackends {
         for (DataType dtype : List.of(DataType.FLOAT, DataType.DOUBLE)) {
             INDArray x = Nd4j.create(new double[]{-100, 100, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}, new long[]{5}, dtype);
             INDArray z = Nd4j.create(dtype, 5);
-            Nd4j.getExecutioner().exec(new Exp(x, z));
+            final INDArray expX = x;
+            final INDArray expZ = z;
+            // Native Exp itself (helpers off): with helpers on, nd4j-native serves FLOAT32 Exp with oneDNN's
+            // eltwise_exp which declares vendor edges (FLUSH_TO_ZERO below -86, OVERFLOW_CAP, NAN_NOT_PROPAGATED).
+            NativeKernelReference.compute(() -> {
+                Nd4j.getExecutioner().exec(new Exp(expX, expZ));
+                return null;
+            });
             assertEquals(Math.exp(-88), z.getDouble(0), Math.exp(-88) * 1e-5);
             assertEquals(Math.exp(88), z.getDouble(1), Math.exp(88) * 1e-5);
             assertTrue(Double.isNaN(z.getDouble(2)));
@@ -190,7 +198,7 @@ public class PlatformRegistrationRuntimeTest extends BaseNd4jTestWithBackends {
         SameDiff graph = SameDiff.create();
         graph.math().sqrt("sqrt", graph.var("integer", integer));
         INDArray graphOutput = graph.outputSingle(Map.of(), "sqrt");
-        assertEquals(DataType.FLOAT, graphOutput.dataType());
+        assertEquals(Nd4j.defaultFloatingPointType(), graphOutput.dataType());
         assertArrayEquals(new float[]{1, 2, 3, 4}, graphOutput.toFloatVector(), 0);
         integer = Nd4j.createFromArray(-3, 2, -1, 0);
         INDArray same = Nd4j.create(DataType.INT, 4);

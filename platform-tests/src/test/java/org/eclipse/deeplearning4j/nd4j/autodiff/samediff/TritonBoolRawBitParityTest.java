@@ -414,9 +414,13 @@ public class TritonBoolRawBitParityTest {
         }
 
         INDArray input() {
-            if (floats != null) return Nd4j.createFromArray(floats.clone()).castTo(source);
+            if (floats != null) {
+                try (INDArray wide = Nd4j.createFromArray(floats.clone())) {
+                    return wide.dataType() == source ? wide.dup() : wide.castTo(source);
+                }
+            }
             try (INDArray wide = Nd4j.createFromArray(integers.clone())) {
-                return wide.castTo(source);
+                return wide.dataType() == source ? wide.dup() : wide.castTo(source);
             }
         }
 
@@ -568,14 +572,29 @@ public class TritonBoolRawBitParityTest {
      *  graph end to end while the row went through the ADR-0141 "supply" (native) path. */
     private static void assertActuallyCompiledInTriton(String label, SameDiff tritonGraph, String opName) {
         DspDebugger.PlanReport report = DspDebugger.attach(tritonGraph).analyzePlan();
-        int islands = 0;
-        for (int seg = 0; seg < report.numSegments; seg++) {
-            islands += DspPlanAssertions.getSegmentIslandUnitCount(tritonGraph, seg);
+        String expectedTritonBackend = Nd4j.getEnvironment().isCPU() ? "Triton CPU" : "Triton GPU";
+        if (Nd4j.getEnvironment().isCPU()) {
+            boolean compiledOp = false;
+            String needle = "\"opName\":\"" + opName + "\",\"wasCompiled\":true";
+            for (int seg = 0; seg < report.numSegments; seg++) {
+                String audit = tritonGraph.dsp().segmentCompilationAudit(seg);
+                if (audit != null && audit.contains(needle)) {
+                    compiledOp = true;
+                    break;
+                }
+            }
+            assertTrue(compiledOp, label + ": op " + opName + " has no wasCompiled=true entry across "
+                    + report.numSegments + " Triton CPU segment(s), so the raw-bit comparison exercised native only");
+        } else {
+            int islands = 0;
+            for (int seg = 0; seg < report.numSegments; seg++) {
+                islands += DspPlanAssertions.getSegmentIslandUnitCount(tritonGraph, seg);
+            }
+            assertTrue(islands > 0, label + ": no Triton island compiled across " + report.numSegments
+                    + " segment(s) for op " + opName + ", so the raw-bit comparison exercised native only");
         }
-        assertTrue(islands > 0, label + ": no Triton island compiled across " + report.numSegments
-                + " segment(s) for op " + opName + ", so the raw-bit comparison exercised native only");
         DspPlanAssertions.assertOpPresentInPlan(tritonGraph, opName, label);
-        DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "Triton GPU", label);
+        DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, expectedTritonBackend, label);
         DspPlanAssertions.assertPhaseReached(tritonGraph, PlanPhase.SHAPES_FROZEN, label);
         DspPlanAssertions.assertNoPhaseContractViolations(tritonGraph, label);
     }

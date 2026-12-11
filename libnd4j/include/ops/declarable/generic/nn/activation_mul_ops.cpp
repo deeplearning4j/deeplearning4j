@@ -65,6 +65,10 @@ DECLARE_TYPES(silu_and_mul) {
 
 DECLARE_SHAPE_FN(silu_and_mul) {
     auto inShape = inputShape->at(0);
+    if (block.numD() > 0) {
+        return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+            D_ARG(0), shape::order(inShape), shape::rank(inShape), shape::shapeOf(inShape), -1));
+    }
     return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inShape)->primary());
 }
 
@@ -122,6 +126,10 @@ DECLARE_TYPES(gelu_and_mul) {
 
 DECLARE_SHAPE_FN(gelu_and_mul) {
     auto inShape = inputShape->at(0);
+    if (block.numD() > 0) {
+        return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+            D_ARG(0), shape::order(inShape), shape::rank(inShape), shape::shapeOf(inShape), -1));
+    }
     return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inShape)->primary());
 }
 

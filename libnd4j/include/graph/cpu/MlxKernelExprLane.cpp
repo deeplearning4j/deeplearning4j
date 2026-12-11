@@ -3803,6 +3803,8 @@ const kernelspec::KernelLane<MlxExprLane>& mlxKernelLane() {
           // computes in every integer width (integralComputeDtype) over any
           // storage it holds.
           .withIndexRegionTypes({DataType::INT32, DataType::INT64})
+          // emitDispatch expands KernelStages::loops via stageLaunchOrder with wholeSpaceScratch rebind.
+          .runningStageLoops()
           // ADR-0202 CWU-4.2 / ADR-0201 D2: admission is compositional and the emission probe is retired
           // (LaneTableTraits::emissionProbeRetired): MLX's EMISSION_DEFECT count is 0 and its emissionDefectRegression
           // cells pass. MlxExprLane implements no probeEmission (the static_assert after mlxHasStorageType); an

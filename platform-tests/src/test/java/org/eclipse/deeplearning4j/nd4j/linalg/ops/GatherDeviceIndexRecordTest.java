@@ -87,7 +87,7 @@ public class GatherDeviceIndexRecordTest extends BaseNd4jTestWithBackends {
     }
 
     private static INDArray input() {
-        return Nd4j.linspace(DataType.FLOAT, 1, 1, ROWS * COLS).reshape(ROWS, COLS);
+        return Nd4j.linspace(DataType.FLOAT, 1.0, 1.0, ROWS * COLS).reshape(ROWS, COLS);
     }
 
     /** [1, 7]: written by a device op on CUDA, so the host copy is stale; plain host memory on CPU. */

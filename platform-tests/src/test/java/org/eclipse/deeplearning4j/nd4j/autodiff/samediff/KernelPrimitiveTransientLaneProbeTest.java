@@ -363,8 +363,22 @@ public class KernelPrimitiveTransientLaneProbeTest {
       }
       matched += laneMatches;
       if (laneMatches > 0) continue;
+      boolean namedLeaf = false;
+      boolean onlyUnavailable = !declines.isEmpty();
       for (String verdict : declines.keySet()) {
-        if (verdict.equals(LANE_NOT_AVAILABLE) || verdict.toLowerCase(Locale.ROOT).contains("output_extent")) continue;
+        if (!verdict.equals(LANE_NOT_AVAILABLE)) onlyUnavailable = false;
+        if (verdict.toLowerCase(Locale.ROOT).contains("output_extent")) namedLeaf = true;
+      }
+      if (onlyUnavailable) continue;
+      if (!namedLeaf) {
+        failures.add(engine + "/EXPR/output_extent: no cell matched and no decline names the leaf: " + declines.keySet());
+        continue;
+      }
+      for (String verdict : declines.keySet()) {
+        if (verdict.equals(LANE_NOT_AVAILABLE)
+            || verdict.toLowerCase(Locale.ROOT).contains("output_extent")
+            || verdict.contains("LANE_COMPUTE_TYPE:")
+            || verdict.contains("DEVICE_LIMIT:")) continue;
         failures.add(engine + "/EXPR/output_extent: no cell matched and a decline does not name the leaf: " + verdict);
       }
     }

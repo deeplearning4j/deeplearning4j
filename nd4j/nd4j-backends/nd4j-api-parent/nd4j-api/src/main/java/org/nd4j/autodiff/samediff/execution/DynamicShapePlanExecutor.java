@@ -3903,17 +3903,42 @@ public class DynamicShapePlanExecutor implements Closeable {
                     " placeholders=" + phPtrs.size() +
                     " hexDump:" + hex);
             }
+            boolean leaseRotated = false;
             if (leaseAlreadyHeld && leasedHandleAddress.longValue() != newHandle.address()) {
-                throw new IllegalStateException("Native plan cache returned handle 0x"
-                        + Long.toHexString(newHandle.address()) + " for an existing lease identity "
-                        + "owned by handle 0x" + Long.toHexString(leasedHandleAddress)
-                        + " (shapeHash=" + dispatchShapeHash + ", mode=" + modeForDispatch + ")");
-            }
-
-            // Track each lease exactly once per executor/shape/mode. Frozen multi-plan
-            // switches intentionally retain both handles until the executor is reset or
-            // capacity-based ejection removes an inactive lease.
-            if (newBorrower != 0) {
+                // NativePlanCache::Key also includes threadId and ADR-0168 dispatchFingerprint
+                // (routing policy, numerics permissions, helper config, Triton scope). When a
+                // configuration change (e.g. BenchmarkConfigApplier) or thread change rotates
+                // the native key for the same (shapeHash, mode), adopt the new handle and
+                // retire the superseded inactive lease.
+                leaseRotated = true;
+                long oldAddr = leasedHandleAddress.longValue();
+                log.info("redispatchForCurrentShapes: native cache rotated lease for (shapeHash={}, mode={}) "
+                                + "from 0x{} to 0x{} (dispatch epoch or thread changed)",
+                        dispatchShapeHash, modeForDispatch,
+                        Long.toHexString(oldAddr), Long.toHexString(newHandle.address()));
+                if (!pinnedPlanHandles.containsKey(newHandle.address())) {
+                    pinnedPlanHandles.put(newHandle.address(), newHandle);
+                }
+                pinnedPlanHandlesByIdentity.put(leaseIdentity, newHandle.address());
+                pinnedLeaseLastUseNanos.put(leaseIdentity, System.nanoTime());
+                pinnedLeaseEstimatedBytes.put(leaseIdentity, estimateLeaseCostBytes());
+                boolean oldIsActiveNative = nativePlanHandle != null && !nativePlanHandle.isNull()
+                        && nativePlanHandle.address() == oldAddr;
+                if (!oldIsActiveNative && !hasNativeBinding(oldAddr)
+                        && !pinnedPlanHandlesByIdentity.containsValue(oldAddr)) {
+                    Pointer oldHandle = pinnedPlanHandles.remove(oldAddr);
+                    if (oldHandle != null) {
+                        prepareMutableReplicaRelease(nativeOps, oldHandle);
+                        nativeOps.unpinNativePlan(cache, oldHandle);
+                    }
+                    retainedExternalInputsByPlanHandle.remove(oldAddr);
+                    configuredHandleAddresses.remove(oldAddr);
+                    mutableExternalInputsConfiguredHandleAddresses.remove(oldAddr);
+                }
+            } else if (newBorrower != 0) {
+                // Track each lease exactly once per executor/shape/mode. Frozen multi-plan
+                // switches intentionally retain both handles until the executor is reset or
+                // capacity-based ejection removes an inactive lease.
                 if (pinnedPlanHandles.containsKey(newHandle.address())) {
                     // The executor already holds this handle's lease without this identity (a
                     // restored parked plan adopts its park-time lease). One lease per handle:
@@ -3943,7 +3968,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                     long currentShapeHash = computePlaceholderShapeHash(placeholderArrays);
                     boolean isShapeChange = (lastDispatchedShapeHash != 0 && currentShapeHash != lastDispatchedShapeHash);
 
-                    if (leaseAlreadyHeld && (isShapesFrozen() || frozenCallCount > 2) && !isShapeChange) {
+                    if (leaseAlreadyHeld && !leaseRotated && (isShapesFrozen() || frozenCallCount > 2) && !isShapeChange) {
                         // HARD ERROR: plan swapped for the SAME shapes after frozen state —
                         // the cache is returning different plans for identical shapes. This means
                         // every decode step creates a new plan, destroying all replay/capture
@@ -4018,7 +4043,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                         applySettingsIfNewHandle(nativeOps, nativePlanHandle);
                         // Freeze the new plan handle too — it needs frozen C++ state for replay
                         nativeOps.setPlanShapesFrozen(nativePlanHandle, true);
-                    } else if (leaseAlreadyHeld && hadFrozenPlan && !isShapeChange) {
+                    } else if (leaseAlreadyHeld && !leaseRotated && hadFrozenPlan && !isShapeChange) {
                         // PLAN SWAP SUPPRESSION: same shapes but different handle after freeze.
                         // This is a cache key instability bug. Suppress the swap to prevent
                         // cascading performance loss.
@@ -4060,6 +4085,10 @@ public class DynamicShapePlanExecutor implements Closeable {
                                 nativePlanHandle.address(), newHandle.address());
                         frozenOutputsInitialized = false;
                         frozenCallCount = 0;
+                        frozenExtInputsWorkingCopy = null;
+                        frozenExtBufferSnapshot = null;
+                        frozenExtShapeSnapshot = null;
+                        cachedVariableTypeIndices = null;
                         closeZeroCopyOutputCache();
                         // Clear cached input arrays: the new plan may have different
                         // external input mappings or slot assignments. cachedOpContext survives the
@@ -5445,17 +5474,27 @@ public class DynamicShapePlanExecutor implements Closeable {
                 if (arr == null) {
                     SDVariable missing = resolveExternalVariable(plan, varName);
                     if (missing != null && missing.getVariableType() == VariableType.PLACEHOLDER) {
-                        // The caller's mistake, reported as the non-DSP path reports it.
-                        throw new IllegalArgumentException("No array was provided for required placeholder variable \""
-                                + varName + "\"");
+                        if (isSwitchGatedExternalInput(plan, i)) {
+                            // Control-flow Switch data placeholder omitted on an untaken branch
+                            // (e.g., ONNX If past_key_values when use_cache_branch=false): pass an
+                            // empty sentinel matching its declared dtype so Switch routes the live
+                            // arm without reading the inactive branch.
+                            DataType dt = missing.dataType() != null ? missing.dataType() : DataType.FLOAT;
+                            arr = Nd4j.empty(dt);
+                        } else {
+                            // The caller's mistake, reported as the non-DSP path reports it.
+                            throw new IllegalArgumentException("No array was provided for required placeholder variable \""
+                                    + varName + "\"");
+                        }
+                    } else {
+                        throw new RuntimeException("Native executor: missing external input '" + varName +
+                                "' (index " + i + "/" + extKeys.length + "). " +
+                                "All external inputs must be resolved. No fallback permitted." +
+                                " | extKeys=" + Arrays.toString(extKeys) +
+                                " planOutputs=" + (currentPlan != null ? currentPlan.getRequestedOutputs() : null) +
+                                " planId=" + System.identityHashCode(currentPlan) +
+                                " sdVars=" + (sd != null ? sd.variableMap().keySet() : null));
                     }
-                    throw new RuntimeException("Native executor: missing external input '" + varName +
-                            "' (index " + i + "/" + extKeys.length + "). " +
-                            "All external inputs must be resolved. No fallback permitted." +
-                            " | extKeys=" + Arrays.toString(extKeys) +
-                            " planOutputs=" + (currentPlan != null ? currentPlan.getRequestedOutputs() : null) +
-                            " planId=" + System.identityHashCode(currentPlan) +
-                            " sdVars=" + (sd != null ? sd.variableMap().keySet() : null));
                 }
                 extInputs[i] = arr;
             }
@@ -6726,6 +6765,12 @@ public class DynamicShapePlanExecutor implements Closeable {
 
                 OpaqueNDArray opaqueOut = getOwnedOutput(opContext, i);
                 if (opaqueOut == null || opaqueOut.isNull()) {
+                    if (plan.hasControlFlowOps()) {
+                        // Legitimately dead/untaken control-flow branch output (e.g., Switch dead
+                        // arm on whileLoop exit when sd.outputAll() requests every variable): omit
+                        // from the results map, matching InferenceSession's standard path.
+                        continue;
+                    }
                     throw new RuntimeException("Native executor: null output at index " + i + " for '" + outputName + "'");
                 }
 
@@ -6990,6 +7035,33 @@ public class DynamicShapePlanExecutor implements Closeable {
             // device after execution, we ensure the decode loop's allocations land on
             // the device where they'll be consumed.
         }
+    }
+
+    /**
+     * Returns true iff external input {@code extIdx} in a control-flow plan is exclusively
+     * consumed as the data input (index 0) of {@code CF_SWITCH} slots — never as a predicate or
+     * by any unconditional op. Such placeholders (e.g., ONNX {@code If} {@code past_key_values.*}
+     * when {@code use_cache_branch=false}) are legitimately omitted when their branch is untaken.
+     */
+    private static boolean isSwitchGatedExternalInput(DynamicShapePlan plan, int extIdx) {
+        if (plan == null || !plan.hasControlFlowOps()) {
+            return false;
+        }
+        int targetSrc = -(extIdx + 1);
+        boolean sawConsumer = false;
+        for (DynamicShapeSlot slot : plan.getSlots()) {
+            int[] srcs = slot.getInputSourceIndices();
+            if (srcs == null) continue;
+            for (int k = 0; k < srcs.length; k++) {
+                if (srcs[k] == targetSrc) {
+                    sawConsumer = true;
+                    if (slot.getControlFlowType() != DynamicShapeSlot.CF_SWITCH || k != 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return sawConsumer;
     }
 
     /**

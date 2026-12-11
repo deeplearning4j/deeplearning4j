@@ -21,8 +21,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.ops.contract.KernelSpecContract;
@@ -48,6 +51,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  */
 @Tag(TagNames.FULL_CI)
 @Tag("dsp")
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 public class KernelSpecCatalogConsistencyTest {
 
     /** Why the second render's determinism check does not run in a consumer JVM of the batch-shared report. */
@@ -135,7 +139,7 @@ public class KernelSpecCatalogConsistencyTest {
             "^spec name=\"([^\"]+)\" hash=(-?\\d+) category=([A-Z_]+) legacy=(-?\\d+):(-?\\d+)"
                     + " scalars=(\\[[^\\r\\n]*?\\]) acc=([^ ]+) nameResolved=([01])"
                     + " hashResolved=([01]|n/a) legacyResolved=([01]|n/a) aliasesResolved=([01])"
-                    + " identity=([A-Z_]+) authority=" + QUOTED + " dtypes=([A-Z0-9|]+)"
+                    + " identity=([A-Z_]+) authority=" + QUOTED + " dtypes=([A-Z0-9_|]+)"
                     + " signatures=\\[([^\\r\\n]*)\\] alignments=\\[([A-Z_;]*)\\] outputs=\\[([^\\r\\n]*)\\]"
                     + " reduce=(n/a|\\{[^}\\r\\n]*\\}) norm=(n/a|\\{[^}\\r\\n]*\\}) order=(n/a|\\{[^}\\r\\n]*\\})"
                     // Group 21: real INPUT ordinals this row reads as a single element-0 scalar
@@ -153,11 +157,11 @@ public class KernelSpecCatalogConsistencyTest {
                     + " indexSpaceInput=(-?\\d+) outputEpilogues=\\[([^\\r\\n]*)\\]$",
             Pattern.MULTILINE);
     private static final Pattern SIGNATURE = Pattern.compile(
-            "\\{in=\\[[A-Z0-9|;]*\\] sameInputs=[01] out=[A-Z0-9|]+ rule=[A-Z0-9_]+ compute=[A-Z_]+"
+            "\\{in=\\[[A-Z0-9_|;]*\\] sameInputs=[01] out=[A-Z0-9_|]+ rule=[A-Z0-9_]+ compute=[A-Z_]+"
                     + " body=[01] note=" + QUOTED + "\\}");
     private static final Pattern FUSED_ROW = Pattern.compile(
             "^fused code=(\\d+) member=\"([^\"]+)\" target=\"([^\"]+)\" resolved=([01])"
-                    + " inputs=(\\[[^\\]\\r\\n]*\\]) scalars=(\\[[^\\]\\r\\n]*\\]) storage=([A-Z0-9|]+)"
+                    + " inputs=(\\[[^\\]\\r\\n]*\\]) scalars=(\\[[^\\]\\r\\n]*\\]) storage=([A-Z0-9_|]+)"
                     + " authority=" + QUOTED + "$",
             Pattern.MULTILINE);
     private static final Pattern DESCRIPTOR_ALIAS = Pattern.compile(
@@ -309,6 +313,7 @@ public class KernelSpecCatalogConsistencyTest {
     }
 
     @Test
+    @Order(1)
     public void kernelSpecsMatchOpTable() throws IOException {
         NativeOps nativeOps = Nd4j.getNativeOps();
         int issues = nativeOps.kernelSpecCatalogIssueCount();
@@ -555,12 +560,13 @@ public class KernelSpecCatalogConsistencyTest {
                 assertEquals("n/a", specs.group(9), report);
                 assertEquals("LEGACY".equals(identity) ? "1" : "n/a", specs.group(10), report);
             }
-            // Every REDUCTION expression row is either a fold that states its REDUCE program, or a
+            // Every REDUCTION expression row is either a fold that states its REDUCE program, a
             // gradient MAP (KernelSpec.cpp isGradientMap: a body over input indexSpaceInput's full
-            // shape, the sum over broadcast axes carried by its output specs) that has none. No
-            // other row has a REDUCE program.
+            // shape, the sum over broadcast axes carried by its output specs), or a multi-pass
+            // row-statistics loss (distillation_kl_loss, NormExpansion::DISTILLATION_KL) whose
+            // reduction program is carried by norm={...}. No other row has a REDUCE program.
             if ("REDUCTION".equals(specs.group(3))) {
-                if (Integer.parseInt(specs.group(23)) >= 0) {
+                if (Integer.parseInt(specs.group(23)) >= 0 || !"n/a".equals(specs.group(19))) {
                     assertEquals("n/a", specs.group(7), report);
                     assertEquals("n/a", specs.group(18), report);
                 } else {
@@ -572,10 +578,15 @@ public class KernelSpecCatalogConsistencyTest {
                 assertEquals("n/a", specs.group(7), report);
                 assertEquals("n/a", specs.group(18), report);
             }
-            // Every NORMALIZATION expression row states its norm program; no other row has one.
+            // Every NORMALIZATION expression row states its norm program; the only non-NORMALIZATION
+            // rows that carry a row-statistics norm program are distillation_kl_loss (REDUCTION) and
+            // distillation_kl_loss_grad (FUSED_LLM), admitted by KernelSpec::validate
+            // (normExpansionIsRowStatistics).
             if ("NORMALIZATION".equals(specs.group(3))) {
                 assertTrue(!"n/a".equals(specs.group(19)), report);
                 ++normalizations;
+            } else if ("distillation_kl_loss".equals(name) || "distillation_kl_loss_grad".equals(name)) {
+                assertTrue(!"n/a".equals(specs.group(19)), report);
             } else {
                 assertEquals("n/a", specs.group(19), report);
             }
@@ -630,7 +641,7 @@ public class KernelSpecCatalogConsistencyTest {
         // plus the reduce_same absolute triple (ASum/AMax/AMin) and the fused/layer rms
         // backward's gradient-sum rows (layer_norm_bp/fused_layer_norm_bp also reduce the
         // broadcast gain's gradient; rms_norm_bp folds gain*gain*x*x).
-        assertEquals(56, reductions, report);
+        assertEquals(66, reductions, report);
         // ADR-0141 M3's prior 6 (softmax, log_softmax, layer_norm, fused_layer_norm, rms_norm and
         // skip_rms_norm) plus softmax_bp, whose gradient is itself a normalization program over the
         // forward softmax output, and the family wave's three backward rows (layer_norm_bp/
@@ -736,11 +747,9 @@ public class KernelSpecCatalogConsistencyTest {
         expectedAliases.put(legacyTuple(BROADCAST, 31), "divide_no_nan");
         expectedAliases.put(legacyTuple(BROADCAST, 32), "igamma");
         expectedAliases.put(legacyTuple(BROADCAST, 33), "igammac");
-        // igamma/igammac's other three legacy-family aliases (KernelSpecOpTable.cpp:5514-5517):
-        // SCALAR, PAIRWISE_TRANSFORM and BROADCAST_FLOAT family 15 all reuse the same BROADCAST
-        // positional convention, so the same opNums appear per family.
-        expectedAliases.put(legacyTuple(SCALAR_FAMILY, 47), "igamma");
-        expectedAliases.put(legacyTuple(SCALAR_FAMILY, 48), "igammac");
+        // igamma/igammac's PAIRWISE_TRANSFORM and BROADCAST_FLOAT legacy aliases
+        // (KernelSpecOpTable.cpp); SCALAR 47/48 (scalar/IGamma, scalar/IGammac) are dedicated
+        // legacyScalarRow specs so tArg 0 binds as input 1.
         expectedAliases.put(legacyTuple(PAIRWISE, 39), "igamma");
         expectedAliases.put(legacyTuple(PAIRWISE, 40), "igammac");
         expectedAliases.put(legacyTuple(15, 32), "igamma");
@@ -776,10 +785,8 @@ public class KernelSpecCatalogConsistencyTest {
             assertEquals("1", aliases.group(4), report);
             ++aliasRows;
         }
-        // 83 alias rows: the prior 73 plus PAIRWISE 0-9 (the PairwiseTransform absolute/basic
-        // arithmetic family whose tuples the inventory lacked) and the igamma/igammac
-        // legacy-family aliases (SCALAR 47/48, PAIRWISE 39/40, BROADCAST_FLOAT 32/33).
-        assertEquals(83, aliasRows, report);
+        // 81 alias rows: the prior 83 minus SCALAR 47/48 (now dedicated legacyScalarRow rows).
+        assertEquals(81, aliasRows, report);
         assertTrue(expectedAliases.isEmpty(), report);
 
         // Every row's scalars=[...] field (ScalarParamSpec/tArg-backed entries only) is pinned by
@@ -1571,6 +1578,7 @@ public class KernelSpecCatalogConsistencyTest {
      * cell) as well.
      */
     @Test
+    @Order(2)
     public void operandDtypeCensusRendersAndAccountsForEveryLaneCell() throws IOException {
         NativeOps nativeOps = Nd4j.getNativeOps();
         assertFalse(SharedCatalogReport.catalogSectionReport(SharedCatalogReport.FULL).contains("OPERAND_DTYPE_CENSUS_TOTAL"),

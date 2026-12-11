@@ -60,14 +60,18 @@ public class Fp8BroadcastableBackpropProbeTest extends BaseNd4jTestWithBackends 
     private static final DataType[] FP8 = {DataType.FLOAT8, DataType.FLOAT8_E5M2};
 
     private enum BpOp {
-        ADD(true), SUB(true), MUL(true), DIV(true), RSUB(true), RDIV(true), SQUARED_DIFFERENCE(true), FLOOR_DIV(true),
-        FLOOR_MOD(false), MOD(false), MAXIMUM(true), MINIMUM(true);
+        ADD(true, false), SUB(true, false), MUL(true, false), DIV(true, false), RSUB(true, true), RDIV(true, false),
+        SQUARED_DIFFERENCE(true, true), FLOOR_DIV(true, true), FLOOR_MOD(false, false), MOD(false, false),
+        MAXIMUM(true, true), MINIMUM(true, true);
 
         /** Whether the descriptor admits an FP8 eps (floormod_bp and mod_bp take eps ALL_FLOATS only). */
         final boolean fp8Eps;
+        /** Whether the op's shape fn preserves each operand's own floating dtype (widenedOperandGradientShapes). */
+        final boolean preservesOperandFloatType;
 
-        BpOp(boolean fp8Eps) {
+        BpOp(boolean fp8Eps, boolean preservesOperandFloatType) {
             this.fp8Eps = fp8Eps;
+            this.preservesOperandFloatType = preservesOperandFloatType;
         }
     }
 
@@ -128,14 +132,15 @@ public class Fp8BroadcastableBackpropProbeTest extends BaseNd4jTestWithBackends 
             return;
         }
         for (int o = 0; o < expected.length; o++) {
-            if (actual[o].dataType() != expected[o].dataType() || !actual[o].equalShapes(expected[o])) {
+            INDArray expectedOut = op.preservesOperandFloatType ? expected[o].castTo(type) : expected[o];
+            if (actual[o].dataType() != expectedOut.dataType() || !actual[o].equalShapes(expectedOut)) {
                 failures.add(String.format("%s output %d: %s%s, the FLOAT widening gives %s%s", context, o,
-                        actual[o].dataType(), Arrays.toString(actual[o].shape()), expected[o].dataType(),
-                        Arrays.toString(expected[o].shape())));
+                        actual[o].dataType(), Arrays.toString(actual[o].shape()), expectedOut.dataType(),
+                        Arrays.toString(expectedOut.shape())));
                 continue;
             }
             float[] a = actual[o].castTo(DataType.FLOAT).reshape(actual[o].length()).toFloatVector();
-            float[] e = expected[o].castTo(DataType.FLOAT).reshape(expected[o].length()).toFloatVector();
+            float[] e = expectedOut.castTo(DataType.FLOAT).reshape(expectedOut.length()).toFloatVector();
             for (int i = 0; i < e.length; i++) {
                 if (Float.floatToRawIntBits(a[i]) != Float.floatToRawIntBits(e[i])) {
                     failures.add(String.format("%s output %d [%d]: %s, the FLOAT widening gives %s", context, o, i,

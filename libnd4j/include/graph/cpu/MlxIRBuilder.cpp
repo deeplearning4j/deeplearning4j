@@ -129,6 +129,16 @@ Array runtimeStateArray(const std::vector<uint8_t>& bytes, const SlotOperand& op
     return value;
   };
   const size_t count = width == 0 ? 0 : bytes.size() / width;
+  if (width == 1) {
+    std::vector<uint8_t> words(count);
+    for (size_t e = 0; e < count; ++e) words[e] = static_cast<uint8_t>(word(e));
+    return wrap(mx::view(mx::array(words.data(), dims(operand.shape), mx::uint8), dtype(operand.type), stream));
+  }
+  if (width == 2) {
+    std::vector<uint16_t> words(count);
+    for (size_t e = 0; e < count; ++e) words[e] = static_cast<uint16_t>(word(e));
+    return wrap(mx::view(mx::array(words.data(), dims(operand.shape), mx::uint16), dtype(operand.type), stream));
+  }
   if (width == 4) {
     std::vector<uint32_t> words(count);
     for (size_t e = 0; e < count; ++e) words[e] = static_cast<uint32_t>(word(e));
@@ -139,7 +149,7 @@ Array runtimeStateArray(const std::vector<uint8_t>& bytes, const SlotOperand& op
     for (size_t e = 0; e < count; ++e) words[e] = word(e);
     return wrap(mx::view(mx::array(words.data(), dims(operand.shape), mx::uint64), dtype(operand.type), stream));
   }
-  THROW_EXCEPTION("MLX holds runtime state only in 32- or 64-bit words");
+  THROW_EXCEPTION("MLX holds runtime state only in 8-, 16-, 32-, or 64-bit words");
   return nullptr;
 }
 }  // namespace

@@ -53,7 +53,9 @@ CUSTOM_OP_IMPL(svd, 1, -1, false, 0, 3) {
 DECLARE_TYPES(svd) {
 
   getOpDescriptor()->setAllowedInputTypes(0, {FLOAT32, DOUBLE, HALF})->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // cuSOLVER Jacobi SVD (svdJcb) performs host-side convergence checks / stream syncs
+  // that fail with CUSOLVER_STATUS_EXECUTION_FAILED (6) inside CUDA graph capture.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_HOST_READBACK);
 }
 
 DECLARE_SHAPE_FN(svd) {

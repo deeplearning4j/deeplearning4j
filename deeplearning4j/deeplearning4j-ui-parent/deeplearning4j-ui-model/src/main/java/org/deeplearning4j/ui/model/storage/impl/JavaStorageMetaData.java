@@ -27,6 +27,7 @@ import org.deeplearning4j.ui.model.stats.impl.SbeUtil;
 
 import java.io.*;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 
 @Data
@@ -109,6 +110,9 @@ public class JavaStorageMetaData implements StorageMetaData {
 
         Field[] fields = JavaStorageMetaData.class.getDeclaredFields();
         for (Field f : fields) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
             f.setAccessible(true);
             try {
                 f.set(this, f.get(r));

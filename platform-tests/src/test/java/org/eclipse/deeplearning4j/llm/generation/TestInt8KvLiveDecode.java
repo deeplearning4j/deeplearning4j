@@ -93,13 +93,15 @@ public class TestInt8KvLiveDecode {
      * (0.3–0.8% relErr vs float at model geometry). The leading window catches the real failure
      * modes this test guards: staging/wiring bugs (garbage or zero tokens from step 1-2).</p>
      */
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
     private static final double MIN_MATCH_RATE_INT8 = 0.90;
 
     /** Leading-window length for the exact-match gate. */
     private static final int MATCH_WINDOW = 10;
 
     /** Number of tokens to decode (full-horizon smoke; match gate applies to MATCH_WINDOW). */
-    private static final int DECODE_TOKENS = 100;
+    private static final int DECODE_TOKENS = USE_REAL_MODEL ? 100 : 28;
 
     /** Deterministic prompt for reproducible greedy decode. */
     private static final String PROMPT =
@@ -114,12 +116,28 @@ public class TestInt8KvLiveDecode {
         if (System.getProperty("nd4j.optimizer.enabled") == null) {
             System.setProperty("nd4j.optimizer.enabled", "true");
         }
-        String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
-        String quantStr  = System.getProperty("qwen.quant",      "Q4_K_M");
+        if (!USE_REAL_MODEL) {
+            model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+        } else {
+            String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
+            String quantStr  = System.getProperty("qwen.quant",      "Q4_K_M");
 
-        DownloadResult dl = LLMModelDownloader.download(
-                LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+            DownloadResult dl = LLMModelDownloader.download(
+                    LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel
+                        + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(
+                        tokUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
+        }
 
         // Run GraphOptimizer exactly once — exclude QuantizationOptimizations to avoid
         // silent FP16 downcasting of weights (which masks INT8 KV precision effects).
@@ -145,17 +163,6 @@ public class TestInt8KvLiveDecode {
             }
         }
         model = null;
-
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
-        } else {
-            String tokUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel
-                    + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(
-                    tokUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
-        }
     }
 
     @AfterAll

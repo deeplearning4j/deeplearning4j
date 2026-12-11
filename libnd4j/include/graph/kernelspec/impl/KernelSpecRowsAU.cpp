@@ -403,11 +403,11 @@ bool registerAURows(std::string* err) {
   {
     // aWeighting_ (helpers/cpu/audio.cpp, aWeightingKernel in helpers/cuda/audio.cu: one contract) evaluates in
     // DOUBLE whatever the storage: the frequency widens once, and the result narrows once to the output type.
-    KernelTypeSignature doubleCompute;
-    doubleCompute.inputs.assign(1, KDT_FLOAT_TYPES);
-    doubleCompute.output = KDT_FLOAT_TYPES;
-    doubleCompute.compute = KernelComputeType::DOUBLE;
-    doubleCompute.bodyDescribes = true;
+    KernelTypeSignature doubleSignature;
+    doubleSignature.inputs.assign(1, KDT_FLOAT_TYPES);
+    doubleSignature.output = KDT_FLOAT_TYPES;
+    doubleSignature.compute = KernelComputeType::DOUBLE;
+    doubleSignature.bodyDescribes = true;
     require(KernelSpecBuilder("a_weighting")
                 .category(KernelCategory::UNARY_ELEMENTWISE)
                 // DECLARE_TYPES(a_weighting)'s own addTraits(): out[i] is a function of frequencies[i] alone.
@@ -415,7 +415,7 @@ bool registerAURows(std::string* err) {
                 // Any rank >= 1: every element is independent, so no body is pinned to one rank.
                 .dtypes(KDT_FLOAT_TYPES)
                 .inputs(1)
-                .signature(doubleCompute)
+                .signature(doubleSignature)
                 // Frequencies on both sides of every pole of the filter, and a value with den <= 1e-30 (0), so the
                 // guarded branches and the log10 all run.
                 .sampleInputShapes(std::vector<std::vector<int64_t>>{{3, 17}})

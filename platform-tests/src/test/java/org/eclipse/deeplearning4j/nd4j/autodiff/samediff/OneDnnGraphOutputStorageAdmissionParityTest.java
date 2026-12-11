@@ -250,13 +250,7 @@ class OneDnnGraphOutputStorageAdmissionParityTest {
                             + "must decline a segment it cannot actually build; placement must move to the "
                             + "next backend instead of a 0-partition oneDNN \"win\"). Audit: " + auditJson);
         }
-        if (dtype == DataType.HALF || dtype == DataType.BFLOAT16) {
-            assertFalse(oneDnnClaimedSegment,
-                    context + ": the oneDNN Graph backend claimed a " + dtype + "-output segment, but "
-                            + "OneDnnGraphKernelExprLane.cpp's oneDnnDtype() has no probe-proven-exact NARROW "
-                            + "form for " + dtype + " output storage (see that function's own comment) -- "
-                            + "canFuseSegment must decline this segment so placement moves to the next "
-                            + "backend, not win it.");
-        }
+        assertTrue(oneDnnClaimedSegment,
+                context + ": oneDNN Graph must claim and compile at least one real partition for " + dtype);
     }
 }

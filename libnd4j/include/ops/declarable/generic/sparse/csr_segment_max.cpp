@@ -86,6 +86,7 @@ DECLARE_TYPES(csr_segment_max) {
       ->setAllowedInputTypes(1, {ALL_INTS})    // rowPtr
       ->setAllowedInputTypes(2, {ALL_FLOATS})  // X
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

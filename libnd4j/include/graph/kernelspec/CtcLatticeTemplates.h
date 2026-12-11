@@ -130,19 +130,21 @@ inline Expr logSumExp2(ExprGraph& g, Expr a, Expr b, bool log1pInDouble) {
                 storageRound(b + log1pOfExp(g, storageRound(a - b), log1pInDouble)));
 }
 
-// ctcLogSumExp3<T>(a, b, c): top = max(a, b, c) (a > b ? a : b, then > c ? : c), 0 when it is -infinity;
-// p_log<T>((e^(a-top) + e^(b-top)) + e^(c-top)) + top, p_log substituting SD_EPSILON (as a T) for a zero.
+// ctcLogSumExp3<T>(a, b, c): top = max(a, b, c) (a > b ? a : b, then > c ? : c); when top is -infinity
+// all three inputs are -infinity and the log-sum-exp is -infinity (matching CtcContract.h ctcLogSumExp3).
 inline Expr logSumExp3(ExprGraph& g, Expr a, Expr b, Expr c) {
-  Expr top = sdMax(a, b);
-  top = sdMax(top, c);
-  top = select(eq(top, negativeInfinity(g)), g.c(0.0), top);
+  const Expr negInf = negativeInfinity(g);
+  Expr topRaw = sdMax(a, b);
+  topRaw = sdMax(topRaw, c);
+  const Expr allNegInf = eq(topRaw, negInf);
+  const Expr top = select(allNegInf, g.c(0.0), topRaw);
   const Expr ea = storageRound(exp(storageRound(a - top)));
   const Expr eb = storageRound(exp(storageRound(b - top)));
   const Expr ec = storageRound(exp(storageRound(c - top)));
   const Expr sum = storageRound(storageRound(ea + eb) + ec);
   const Expr logged =
       storageRound(log(select(eq(sum, g.c(0.0)), storageRound(g.c(static_cast<double>(SD_EPSILON))), sum)));
-  return storageRound(logged + top);
+  return select(allNegInf, negInf, storageRound(logged + top));
 }
 
 // sd_exp<T, T>, rounded to T: exp of the exponent clamped to [-88, 88]; the HALF specialization caps its result at

@@ -151,7 +151,7 @@ class SD_LIB_EXPORT FlashAttentionHelper {
    * Configuration for flash attention computation
    */
   struct Config {
-    float scale = 0.0f;         // Attention scale (0 = auto: 1/sqrt(head_dim or dim))
+    double scale = 0.0;         // Attention scale (0 = auto: 1/sqrt(head_dim or dim)); double preserves DOUBLE precision
     bool isCausal = true;       // Apply causal mask
     // DROP probability p of the attention weights (the op's T_ARG(1), Java "dropoutProbability"):
     // a weight is kept with probability 1 - p and a kept weight is scaled by 1 / (1 - p). Only

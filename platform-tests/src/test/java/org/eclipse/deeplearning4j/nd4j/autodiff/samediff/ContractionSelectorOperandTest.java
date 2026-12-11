@@ -56,11 +56,13 @@ public class ContractionSelectorOperandTest extends BaseNd4jTestWithBackends {
     @Test
     public void selectorOperandsAreReadOffTheRowsOwnDeclarations() {
         // The vendor-ordered contractions whose RowGraph reads a real input only at index positions: moe's
-        // expertIndices through onehot, multi-LoRA's adapterIds through gather (and scatter_add in the backward).
+        // expertIndices through onehot, multi-LoRA's adapterIds through gather (and scatter_add in the backward),
+        // and sparse_mul_mat's expert indices through gather.
         Map<String, String> expected = new TreeMap<>();
         expected.put("moe_expert_ffn", "3");
         expected.put("multi_lora_matmul", "4");
         expected.put("multi_lora_matmul_bp", "4");
+        expected.put("sparse_mul_mat", "2");
 
         String report = Nd4j.getNativeOps().kernelSpecCatalogInventoryReport();
         Matcher line = CONTRACT_ROW.matcher(report);

@@ -671,6 +671,33 @@ public class OnnxGruImportTest {
         return cursor;
     }
 
+    /**
+     * ONNX Runtime's CPU RNN activation table (rnn_helpers.cc NameToArgDefaultsMap) omits
+     * Affine, ScaledTanh, and ThresholdedRelu, silently defaulting their omitted alpha/beta
+     * parameters to 0.0f instead of the ONNX operator spec default 1.0f. SameDiff is still
+     * checked against the ONNX equation oracle above; skip only the ORT cross-check when
+     * those activations rely on omitted defaults.
+     */
+    private static boolean usesOrtMissingActivationDefaults(GruCase c) {
+        if (c.activations == null) return false;
+        for (int i = 0; i < c.activations.length; i++) {
+            String name = c.activations[i];
+            if ("Affine".equals(name) || "ScaledTanh".equals(name)) {
+                int ai = activationParameterIndex(c, i, true);
+                int bi = activationParameterIndex(c, i, false);
+                if (c.alphas == null || ai >= c.alphas.length || c.betas == null || bi >= c.betas.length) {
+                    return true;
+                }
+            } else if ("ThresholdedRelu".equals(name)) {
+                int ai = activationParameterIndex(c, i, true);
+                if (c.alphas == null || ai >= c.alphas.length) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** x[t, b, :] . W[d, row, :] */
     private static double inputTerm(float[] x, float[] w, int d, int t, int bi, int row) {
         double sum = 0.0;
@@ -711,6 +738,7 @@ public class OnnxGruImportTest {
         assertEquals(DataType.FLOAT, actual.get("Y").dataType());
         assertEquals(DataType.FLOAT, actual.get("Y_h").dataType());
         if (c.clip != null && c.clip == 0.0f) return; // Unsupported by ORT (requires clip > 0).
+        if (usesOrtMissingActivationDefaults(c)) return; // ORT rnn_helpers.cc defaults Affine/ScaledTanh/ThresholdedRelu to 0.0f instead of ONNX spec 1.0f.
 
         // ONNX Runtime's CPU GRU kernel only takes layout 0: a batch-major case runs ORT on the same GRU in layout 0
         // (the identical recurrence over the transposed X / initial_h) and transposes its outputs back.

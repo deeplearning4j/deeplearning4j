@@ -93,7 +93,6 @@ public class ConvDataFormatTests extends BaseDL4JTest {
                 Nd4j.getRandom().setSeed(12345);
                 String msg = " + cm + " + cm;
                 System.out.println(" --- " + msg + " ---");
-                Nd4j.getEnvironment().setFuncTracePrintJavaOnly(true);
                 INDArray inNCHW = Nd4j.rand(dataType, 2, 3, 12, 12);
                 INDArray labels = TestUtils.randomOneHot(2, 10);
 
@@ -875,14 +874,6 @@ public class ConvDataFormatTests extends BaseDL4JTest {
     }
 
     public static void testHelper(TestCase tc) {
-        Nd4j.getExecutioner().enableVerboseMode(true);
-        Nd4j.getExecutioner().enableDebugMode(true);
-        Nd4j.getExecutioner().setProfilingConfig(ProfilerConfig.builder()
-                .checkForNAN(true)
-                .checkForINF(true)
-                .checkLocality(true)
-                .stackTrace(true)
-                .build());
         tc.net2.params().assign(tc.net1.params());
         tc.net3.params().assign(tc.net1.params());
         tc.net4.params().assign(tc.net1.params());

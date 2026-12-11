@@ -212,6 +212,8 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             long quantizedBytes = 0;
             String modeName = modeName(targetType);
 
+            List<INDArray> replaced = new ArrayList<>();
+
             for (String name : new ArrayList<>(constantArrays.arrayNames())) {
                 INDArray arr = constantArrays.getArray(name);
                 if (!protectedInputs.contains(name) && arr != null && arr.dataType() == DataType.FLOAT) {
@@ -220,6 +222,9 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                         INDArray quantizedArr = arr.castTo(targetType);
                         constantArrays.removeArray(name);
                         constantArrays.setArray(name, quantizedArr);
+                        if (quantizedArr != arr) {
+                            replaced.add(arr);
+                        }
                         quantizedBytes += arr.length() * targetType.width();
                         quantizedCount++;
                     } else {
@@ -236,6 +241,9 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                         INDArray quantizedArr = arr.castTo(targetType);
                         variableArrays.removeArray(name);
                         variableArrays.setArray(name, quantizedArr);
+                        if (quantizedArr != arr) {
+                            replaced.add(arr);
+                        }
                         quantizedBytes += arr.length() * targetType.width();
                         quantizedCount++;
                     } else {
@@ -244,7 +252,11 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 }
             }
 
+            releaseReplacedArrays(sd, replaced);
+
             if (quantizedCount > 0) {
+                ensureGatedDeltaRuleFp32Inputs(sd);
+                ensureMtpHiddenCarryDtypeContract(sd);
                 log.info("{} quantization: {} arrays quantized ({}MB -> {}MB, {}x reduction), {} small kept FP32",
                     modeName, quantizedCount, fp32Bytes / (1024 * 1024), quantizedBytes / (1024 * 1024),
                     String.format("%.1f", (double) fp32Bytes / Math.max(1, quantizedBytes)),
@@ -252,6 +264,181 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             }
 
             return quantizedCount;
+        }
+
+        /**
+         * Post-build weight quantization can lower target_hidden_states and mtp_hidden_states
+         * to HALF/BF16 while the mtp_target_hidden_states placeholder remains FP32, causing a
+         * carry dtype mismatch in autoregressive_decode. Wrap the producer inputs of
+         * target_hidden_states and mtp_hidden_states in a Cast to mtp_target_hidden_states's
+         * dtype while preserving their exact output variable names.
+         */
+        private static void ensureMtpHiddenCarryDtypeContract(SameDiff sd) {
+            SDVariable mtpInput = sd.getVariable("mtp_target_hidden_states");
+            if (mtpInput == null || mtpInput.dataType() == null || !mtpInput.dataType().isFPType()) {
+                return;
+            }
+            DataType targetDtype = mtpInput.dataType();
+            for (String carryOutName : new String[]{"target_hidden_states", "mtp_hidden_states"}) {
+                Variable outInternal = sd.getVariables().get(carryOutName);
+                if (outInternal == null || outInternal.getOutputOfOp() == null) {
+                    continue;
+                }
+                SameDiffOp producerOp = sd.getOps().get(outInternal.getOutputOfOp());
+                if (producerOp == null || producerOp.getInputsToOp() == null || producerOp.getInputsToOp().size() != 1) {
+                    continue;
+                }
+                String origInputName = producerOp.getInputsToOp().get(0);
+                SDVariable origInputVar = sd.getVariable(origInputName);
+                if (origInputVar == null) {
+                    continue;
+                }
+                Variable origInternal = sd.getVariables().get(origInputName);
+                if (origInternal != null && origInternal.getOutputOfOp() != null) {
+                    SameDiffOp upstream = sd.getOps().get(origInternal.getOutputOfOp());
+                    if (upstream != null && upstream.getOp() instanceof Cast) {
+                        long[] uIArgs = ((Cast) upstream.getOp()).iArgs();
+                        if (uIArgs != null && uIArgs.length > 0
+                                && FlatBuffersMapper.getDataTypeFromByte((byte) uIArgs[0]) == targetDtype) {
+                            continue;
+                        }
+                    }
+                }
+                String castName = carryOutName + "_mtp_fp32_cast";
+                int suffix = 0;
+                while (sd.hasVariable(castName)) {
+                    castName = carryOutName + "_mtp_fp32_cast_" + (++suffix);
+                }
+                SDVariable castVar = origInputVar.castTo(castName, targetDtype);
+                List<String> newInputs = new ArrayList<>(producerOp.getInputsToOp());
+                newInputs.set(0, castVar.name());
+                producerOp.setInputsToOp(newInputs);
+                if (origInternal != null && origInternal.getInputsForOp() != null) {
+                    origInternal.getInputsForOp().remove(producerOp.getName());
+                }
+                Variable castInternal = sd.getVariables().get(castVar.name());
+                if (castInternal != null) {
+                    if (castInternal.getInputsForOp() == null) {
+                        castInternal.setInputsForOp(new ArrayList<>());
+                    }
+                    if (!castInternal.getInputsForOp().contains(producerOp.getName())) {
+                        castInternal.getInputsForOp().add(producerOp.getName());
+                    }
+                }
+            }
+        }
+
+        /**
+         * Post-build weight quantization can lower Q/K/V producers to HALF/BF16 while recurrent
+         * state placeholders (past_gdn_state.*) and 1D gate parameters (ssm_a, dt.bias) remain
+         * FP32. Ensure gated_delta_rule / gated_delta_rule_with_prefix receive uniform FP32
+         * Q, K, V, beta, and gate inputs matching their FP32 state placeholder.
+         */
+        private static void ensureGatedDeltaRuleFp32Inputs(SameDiff sd) {
+            List<SameDiffOp> gdnOps = new ArrayList<>();
+            for (SameDiffOp op : sd.getOps().values()) {
+                String opName = op.getOp() != null ? op.getOp().opName() : null;
+                if ("gated_delta_rule".equals(opName) || "gated_delta_rule_with_prefix".equals(opName)) {
+                    gdnOps.add(op);
+                }
+            }
+            if (gdnOps.isEmpty()) {
+                return;
+            }
+            for (SameDiffOp op : gdnOps) {
+                List<String> inputs = op.getInputsToOp();
+                if (inputs == null || inputs.size() < 5) {
+                    continue;
+                }
+                DataType targetDtype = DataType.FLOAT;
+                for (int i = 5; i < inputs.size(); i++) {
+                    SDVariable extra = sd.getVariable(inputs.get(i));
+                    if (extra != null && extra.dataType() != null && extra.dataType().isFPType()) {
+                        targetDtype = extra.dataType();
+                        break;
+                    }
+                }
+                List<String> updatedInputs = new ArrayList<>(inputs);
+                boolean changed = false;
+                for (int i = 0; i < 5; i++) {
+                    String origName = updatedInputs.get(i);
+                    SDVariable origVar = sd.getVariable(origName);
+                    if (origVar == null) {
+                        continue;
+                    }
+                    Variable origInternal = sd.getVariables().get(origName);
+                    if (origInternal != null && origInternal.getOutputOfOp() != null) {
+                        SameDiffOp producer = sd.getOps().get(origInternal.getOutputOfOp());
+                        if (producer != null && producer.getOp() instanceof Cast) {
+                            long[] pIArgs = ((Cast) producer.getOp()).iArgs();
+                            if (pIArgs != null && pIArgs.length > 0
+                                    && FlatBuffersMapper.getDataTypeFromByte((byte) pIArgs[0]) == targetDtype) {
+                                continue;
+                            }
+                        }
+                    }
+                    String castName = origName + "_gdn_fp32_cast_" + i;
+                    int suffix = 0;
+                    while (sd.hasVariable(castName)) {
+                        castName = origName + "_gdn_fp32_cast_" + i + "_" + (++suffix);
+                    }
+                    SDVariable castVar = origVar.castTo(castName, targetDtype);
+                    updatedInputs.set(i, castVar.name());
+                    if (origInternal != null && origInternal.getInputsForOp() != null) {
+                        origInternal.getInputsForOp().remove(op.getName());
+                    }
+                    Variable castInternal = sd.getVariables().get(castVar.name());
+                    if (castInternal != null) {
+                        if (castInternal.getInputsForOp() == null) {
+                            castInternal.setInputsForOp(new ArrayList<>());
+                        }
+                        if (!castInternal.getInputsForOp().contains(op.getName())) {
+                            castInternal.getInputsForOp().add(op.getName());
+                        }
+                    }
+                    changed = true;
+                }
+                if (changed) {
+                    op.setInputsToOp(updatedInputs);
+                }
+            }
+        }
+
+        private static void releaseReplacedArrays(SameDiff sd, List<INDArray> replaced) {
+            if (replaced.isEmpty()) {
+                return;
+            }
+            Set<INDArray> retainedArrays = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<Object> retainedBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (ArrayHolder holder : new ArrayHolder[]{sd.getConstantArrays(), sd.getVariablesArrays()}) {
+                if (holder == null) continue;
+                for (String n : holder.arrayNames()) {
+                    INDArray live = holder.getArray(n);
+                    if (live != null) {
+                        retainedArrays.add(live);
+                        if (live.data() != null) {
+                            retainedBuffers.add(live.data());
+                        }
+                    }
+                }
+            }
+            Set<INDArray> closed = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (INDArray oldArr : replaced) {
+                if (oldArr == null || !closed.add(oldArr) || retainedArrays.contains(oldArr)) {
+                    continue;
+                }
+                if (oldArr.data() != null && retainedBuffers.contains(oldArr.data())) {
+                    continue;
+                }
+                if (!oldArr.wasClosed()) {
+                    try {
+                        oldArr.setCloseable(true);
+                        oldArr.close();
+                    } catch (Exception e) {
+                        log.debug("Could not close superseded FP32 weight array: {}", e.getMessage());
+                    }
+                }
+            }
         }
 
     }
@@ -527,6 +714,23 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 if (graphOutputs != null && graphOutputs.contains(outputVar)) {
                     log.debug("Skipping identity cast removal for {} — output is a graph output", outputVar);
                     return false;
+                }
+                // Keep casts feeding gated_delta_rule* ops or MTP hidden carry outputs:
+                // post-build weight quantization can lower upstream runtime tensors to HALF/BF16
+                // while SDVariable metadata still reports FLOAT.
+                if (outputVar.contains("_gdn_fp32_cast") || outputVar.contains("_mtp_fp32_cast")) {
+                    return false;
+                }
+                Variable outInternal = sd.getVariables().get(outputVar);
+                if (outInternal != null && outInternal.getInputsForOp() != null) {
+                    for (String consumerName : outInternal.getInputsForOp()) {
+                        SameDiffOp consumerOp = sd.getOps().get(consumerName);
+                        String cName = consumerOp != null && consumerOp.getOp() != null
+                                ? consumerOp.getOp().opName() : null;
+                        if ("gated_delta_rule".equals(cName) || "gated_delta_rule_with_prefix".equals(cName)) {
+                            return false;
+                        }
+                    }
                 }
                 OptimizationUtils.replaceOpInputsWith(sd, helper, outputVar, inputVar);
                 OptimizationUtils.removeOp(sd, helper, op.getName());

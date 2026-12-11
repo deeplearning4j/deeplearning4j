@@ -61,6 +61,64 @@ namespace graph {
 
 using namespace triton_internal;
 
+#ifdef SD_CUDA
+namespace {
+struct RawBitcastDims {
+  int rank = 0;
+  int width = 1;
+  LongType offset = 0;
+  LongType shape[SD_MAX_RANK] = {};
+  LongType strides[SD_MAX_RANK] = {};
+};
+
+SD_KERNEL void tritonRawBitcastCopyKernel(const uint8_t* srcBase, uint8_t* dstBase, LongType totalBytes,
+                                          RawBitcastDims srcDims, RawBitcastDims dstDims) {
+  const LongType idx = static_cast<LongType>(blockIdx.x) * static_cast<LongType>(blockDim.x) +
+                       static_cast<LongType>(threadIdx.x);
+  const LongType stride = static_cast<LongType>(gridDim.x) * static_cast<LongType>(blockDim.x);
+  for (LongType byteIdx = idx; byteIdx < totalBytes; byteIdx += stride) {
+    const LongType srcElemIdx = byteIdx / srcDims.width;
+    const LongType srcByteInElem = byteIdx % srcDims.width;
+    LongType srcOff = srcDims.offset;
+    LongType rem = srcElemIdx;
+    for (int d = srcDims.rank - 1; d >= 0; --d) {
+      const LongType dim = srcDims.shape[d];
+      const LongType coord = dim > 1 ? (rem % dim) : 0;
+      if (dim > 1) rem /= dim;
+      srcOff += coord * srcDims.strides[d];
+    }
+    const uint8_t value = srcBase[srcOff * srcDims.width + srcByteInElem];
+
+    const LongType dstElemIdx = byteIdx / dstDims.width;
+    const LongType dstByteInElem = byteIdx % dstDims.width;
+    LongType dstOff = dstDims.offset;
+    rem = dstElemIdx;
+    for (int d = dstDims.rank - 1; d >= 0; --d) {
+      const LongType dim = dstDims.shape[d];
+      const LongType coord = dim > 1 ? (rem % dim) : 0;
+      if (dim > 1) rem /= dim;
+      dstOff += coord * dstDims.strides[d];
+    }
+    dstBase[dstOff * dstDims.width + dstByteInElem] = value;
+  }
+}
+
+RawBitcastDims makeRawBitcastDims(NDArray* arr, int width) {
+  RawBitcastDims dims;
+  dims.rank = arr->rankOf();
+  dims.width = width;
+  dims.offset = arr->offset();
+  const LongType* shape = arr->shapeOf();
+  const LongType* strides = arr->stridesOf();
+  for (int d = 0; d < dims.rank && d < SD_MAX_RANK; ++d) {
+    dims.shape[d] = shape[d];
+    dims.strides[d] = strides[d];
+  }
+  return dims;
+}
+}  // namespace
+#endif
+
 // Central stages exchange segment-owned scratch, never module-owned or
 // per-op workspaces. Call after retiring every kernel's outstanding use.
 template <typename Segment, typename RecordFree>
@@ -628,6 +686,89 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   }
 
 #ifdef SD_CUDA
+  if (compiledSeg->rawBufferCopy) {
+    const NativeSlot& slot = slots[seg.def.startSlot];
+    if (slot.wiring.numInputs < 1 || slot.wiring.inputSourceIndices == nullptr ||
+        slot.wiring.numOutputs < 1 || slot.wiring.outputSlotIndices == nullptr) {
+      return failSegment("raw-buffer layout slot is missing source or destination wiring");
+    }
+    const int srcIdx = slot.wiring.inputSourceIndices[0];
+    const int dstIdx = slot.wiring.outputSlotIndices[0];
+    NDArray* src = nullptr;
+    if (srcIdx >= 0 && outputSlots != nullptr && srcIdx < totalOutputSlots) src = outputSlots[srcIdx];
+    else if (srcIdx < 0 && externalInputs != nullptr && -(srcIdx + 1) < numExternalInputs)
+      src = externalInputs[-(srcIdx + 1)];
+    NDArray* dst =
+        (dstIdx >= 0 && outputSlots != nullptr && dstIdx < totalOutputSlots) ? outputSlots[dstIdx] : nullptr;
+    if (src == nullptr || dst == nullptr) {
+      return failSegment("raw-buffer layout slot has null source or destination array");
+    }
+    auto cudaStream = reinterpret_cast<cudaStream_t>(actualStream);
+    if (!compiledSeg->rawBufferReinterpret) {
+      // linear_copy raw-byte transport: matches native DataBuffer::memcpy(dst, src, 0, 0).
+      if (src->dataBuffer() != dst->dataBuffer()) {
+        const LongType bytes = std::min(src->dataBuffer()->getLenInBytes(), dst->dataBuffer()->getLenInBytes());
+        if (bytes > 0) {
+          if (!streamCaptureActive) {
+            src->syncToDevice();
+            dst->dataBuffer()->allocateSpecial();
+          }
+          const void* srcPtr = src->dataBuffer()->special();
+          void* dstPtr = dst->dataBuffer()->special();
+          if (srcPtr == nullptr || dstPtr == nullptr) {
+            return failSegment("linear_copy raw-buffer device pointer is null");
+          }
+          cudaError_t err = cudaMemcpyAsync(dstPtr, srcPtr, static_cast<size_t>(bytes),
+                                            cudaMemcpyDeviceToDevice, cudaStream);
+          if (err != cudaSuccess) {
+            return failSegment(std::string("linear_copy raw-buffer cudaMemcpyAsync failed: ") +
+                               cudaGetErrorString(err));
+          }
+          dst->tickWriteDevice();
+        }
+      }
+    } else {
+      // bitcast equal/unequal-width reinterpretation in logical element order.
+      if (src->isEmpty()) {
+        if (!dst->isEmpty()) return failSegment("bitcast input is empty while output is non-empty");
+      } else {
+        const LongType inLen = src->lengthOf();
+        const LongType outLen = dst->lengthOf();
+        const size_t inWidth = DataTypeUtils::sizeOfElement(src->dataType());
+        const size_t outWidth = DataTypeUtils::sizeOfElement(dst->dataType());
+        if (inWidth == 0 || outWidth == 0 ||
+            static_cast<size_t>(inLen) * inWidth != static_cast<size_t>(outLen) * outWidth) {
+          return failSegment("bitcast raw-buffer byte count mismatch between input and output");
+        }
+        if (src->rankOf() > SD_MAX_RANK || dst->rankOf() > SD_MAX_RANK) {
+          return failSegment("bitcast raw-buffer rank exceeds SD_MAX_RANK");
+        }
+        if (!streamCaptureActive) {
+          src->syncToDevice();
+          dst->dataBuffer()->allocateSpecial();
+        }
+        const auto* srcBase = static_cast<const uint8_t*>(src->dataBuffer()->special());
+        auto* dstBase = static_cast<uint8_t*>(dst->dataBuffer()->special());
+        if (srcBase == nullptr || dstBase == nullptr) {
+          return failSegment("bitcast raw-buffer device pointer is null");
+        }
+        const LongType totalBytes = static_cast<LongType>(static_cast<size_t>(inLen) * inWidth);
+        const RawBitcastDims srcDims = makeRawBitcastDims(src, static_cast<int>(inWidth));
+        const RawBitcastDims dstDims = makeRawBitcastDims(dst, static_cast<int>(outWidth));
+        const int threads = 256;
+        const int blocks = static_cast<int>(std::min<LongType>((totalBytes + threads - 1) / threads, 65535));
+        tritonRawBitcastCopyKernel<<<blocks, threads, 0, cudaStream>>>(srcBase, dstBase, totalBytes, srcDims, dstDims);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+          return failSegment(std::string("bitcast raw-buffer kernel launch failed: ") + cudaGetErrorString(err));
+        }
+        dst->tickWriteDevice();
+      }
+    }
+    gpuArtifactLaunched(compiledSeg->evidence, actualStream);
+    return Status::OK;
+  }
+
   if (compiledSeg->preallocReadyEvent != nullptr && !streamCaptureActive) {
     auto waitErr = cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(actualStream),
                                        reinterpret_cast<cudaEvent_t>(compiledSeg->preallocReadyEvent), 0);
@@ -1865,6 +2006,9 @@ std::unordered_set<int> TritonGraphBackend::getGapSlots(
     for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
       gapSlots.insert(s);
     }
+    return gapSlots;
+  }
+  if (gapCompiledSeg->rawBufferCopy) {
     return gapSlots;
   }
 

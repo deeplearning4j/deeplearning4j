@@ -23,6 +23,8 @@ package org.nd4j.rng;
 import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.Pointer;
 import org.bytedeco.javacpp.PointerPointer;
+import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.random.impl.GaussianDistribution;
 import org.nd4j.linalg.api.ops.random.impl.UniformDistribution;
@@ -83,15 +85,16 @@ public abstract class NativeRandom implements Random {
 
     @Override
     public int nextInt(int to) {
-        // Mask to non-negative 31-bit value, matching java.util.Random.next(31).
-        // The native RNG's nextInt() can return any 32-bit value including negatives.
-        // Both the power-of-2 fast path and the rejection loop require non-negative input.
-        int r = nextInt() >>> 1;
+        // nextInt() draws from native RandomGenerator::relativeInt, which already returns a
+        // non-negative 31-bit value in [0, Integer.MAX_VALUE]. Mask (do NOT shift right) so we
+        // preserve all 31 bits; shifting by 1 would leave 30 bits and halve the range of power-of-2
+        // bounds ((to * (long) r) >> 31 would only ever reach [0, to / 2)).
+        int r = nextInt() & Integer.MAX_VALUE;
         int m = to - 1;
         if ((to & m) == 0) // i.e., bound is a power of 2
             r = (int) ((to * (long) r) >> 31);
         else {
-            for (int u = r; u - (r = u % to) + m < 0; u = nextInt() >>> 1);
+            for (int u = r; u - (r = u % to) + m < 0; u = nextInt() & Integer.MAX_VALUE);
         }
         return r;
     }
@@ -226,22 +229,38 @@ public abstract class NativeRandom implements Random {
 
     @Override
     public INDArray nextInt(int[] shape) {
-        throw new UnsupportedOperationException();
+        return nextInt(ArrayUtil.toLongArray(shape));
     }
 
     @Override
     public INDArray nextInt(long[] shape) {
-        throw new UnsupportedOperationException();
+        long length = ArrayUtil.prodLong(shape);
+        if (length == 0) {
+            return Nd4j.create(DataType.INT32, shape);
+        }
+        int[] values = new int[(int) length];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = nextInt();
+        }
+        return Nd4j.createFromArray(values).reshape(shape);
     }
 
     @Override
     public INDArray nextInt(int n, int[] shape) {
-        throw new UnsupportedOperationException();
+        return nextInt(n, ArrayUtil.toLongArray(shape));
     }
 
     @Override
     public INDArray nextInt(int n, long[] shape) {
-        throw new UnsupportedOperationException();
+        long length = ArrayUtil.prodLong(shape);
+        if (length == 0) {
+            return Nd4j.create(DataType.INT32, shape);
+        }
+        int[] values = new int[(int) length];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = nextInt(n);
+        }
+        return Nd4j.createFromArray(values).reshape(shape);
     }
 
     /**

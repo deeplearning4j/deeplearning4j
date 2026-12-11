@@ -209,12 +209,18 @@ inline ExprGraph oneHotDigitsGraph(LongType suffixSize, LongType axisExtent) {
   return g;
 }
 
-inline ExprGraph oneHotBodyGraph(double onValue, double offValue) {
+inline ExprGraph oneHotMatchGraph() {
   ExprGraph g;
   const Expr axisCoord = g.input(0);
   const Expr indicesValue = g.input(1);
-  g.setRoot(select(eq(axisCoord, indicesValue), g.c(onValue), g.c(offValue)));
+  g.setRoot(eq(axisCoord, indicesValue));
   return g;
+}
+
+inline DataType oneHotValueComputeTypeOf(DataType outputType) {
+  return DataTypeUtils::isR(outputType)
+             ? floatAccumulatorOf(outputType, FloatAccumulatorPolicy::DOUBLE_OR_FLOAT32)
+             : outputType;
 }
 
 // The one place ONE_HOT's derived parameters are computed: admitOneHot,
@@ -275,7 +281,12 @@ RouteVerdict admitOneHot(Lane& lane, const KernelLane<Lane>& tables, const RowDi
   if (why.empty()) why = admitFlatOffset(lane, tables, outputShape, addrType);
   if (why.empty()) why = kernel_templates::admitGraph(lane, tables.exprs, oneHotDigitsGraph(suffixSize, c.depth), 1);
   if (why.empty()) why = bindLaneTypes(lane, rebind(d, stage, cmpType));
-  if (why.empty()) why = kernel_templates::admitGraph(lane, tables.exprs, oneHotBodyGraph(c.onValue, c.offValue), 2);
+  if (why.empty()) why = kernel_templates::admitGraph(lane, tables.exprs, oneHotMatchGraph(), 2, /*predicate=*/true);
+  const DataType outputType = d.slot.outputs.at(0).type;
+  const DataType valueCompute = oneHotValueComputeTypeOf(outputType);
+  if (why.empty()) why = bindLaneTypes(lane, rebind(d, stage, valueCompute));
+  if (why.empty() && valueCompute != outputType)
+    why = tables.tensors.conversionRejection(TensorOp::NARROW, valueCompute, outputType);
   const RouteVerdict restore = bindLaneTypes(lane, dispatchLaneTypes(d, stage));
   return !why.empty() ? why : restore;
 }
@@ -290,6 +301,7 @@ void emitOneHot(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d
   const LongType suffixSize = oneHotSuffixSizeOf(c.axis, outputShape);
   const DataType addrType = shapeAddressIndexType(outputShape);
   const DataType cmpType = oneHotCompareTypeOf(addrType, c.indicesType);
+  const DataType valueCompute = oneHotValueComputeTypeOf(outputType);
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindInputStreams(lane, io, d);
@@ -302,8 +314,13 @@ void emitOneHot(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d
   bindTypesOrThrow(lane, rebind(d, stage, cmpType));
   const Value axisCoordCmp = e.narrow(digits.at(0), cmpType, addrType);
   const Value indicesCmp = e.narrow(indicesRaw, cmpType, c.indicesType);
-  const Value mapped = e.map(oneHotBodyGraph(c.onValue, c.offValue), {axisCoordCmp, indicesCmp}, outputShape);
-  const Value result = e.narrow(mapped, outputType, cmpType);
+  const Value match = e.map(oneHotMatchGraph(), {axisCoordCmp, indicesCmp}, outputShape);
+  bindTypesOrThrow(lane, rebind(d, stage, valueCompute));
+  const std::vector<LongType> fillShape = LaneWholeSpace<Lane>::value ? outputShape : std::vector<LongType>{};
+  const Value onVal = e.fill(fillShape, c.onValue);
+  const Value offVal = e.fill(fillShape, c.offValue);
+  const Value selected = e.select(match, onVal, offVal);
+  const Value result = valueCompute != outputType ? e.narrow(selected, outputType, valueCompute) : selected;
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {

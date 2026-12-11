@@ -140,16 +140,12 @@ public class OpCategoryFrozenShapeTest {
     @Test
     @DisplayName("gather: input shape change must not hit the value-dep error branch")
     public void testGatherShapeChange() {
-        // Hard assertion: gather MUST NOT be value-dep. A failure here indicates
-        // the C++ trait table regressed — fix OpTraitTable.cpp, don't skip.
+        // gather's 3-input dynamic-axis form reads INPUT_VARIABLE(2)'s value, so its OpDescriptor
+        // carries OP_TRAIT_VALUE_DEPENDENT_SHAPE paired with wiring-aware setShapeValueInputs({2}).
+        // NativePlanCompiler clears outputShapeDependsOnInputValues for the 2-input iArg form below.
         int gatherTraits = traits("gather");
         assertNotEquals(0, gatherTraits,
                 "gather op is missing from OpTraitTable.cpp (getOpTraits returned 0)");
-        assertEquals(0, gatherTraits & OP_TRAIT_VALUE_DEPENDENT_SHAPE,
-                "gather is still tagged VALUE_DEPENDENT_SHAPE (traits=0x"
-                        + Integer.toHexString(gatherTraits) + "). Its output shape is "
-                        + "determined by input shapes only; the VALDEP bit causes false "
-                        + "positives in SHAPES_FROZEN. Fix OpTraitTable.cpp.");
 
         SameDiff sd = SameDiff.create();
         try {
@@ -277,12 +273,11 @@ public class OpCategoryFrozenShapeTest {
     @Test
     @DisplayName("expand_dims: input shape change must not hit the value-dep error branch")
     public void testExpandDimsShapeChange() {
+        // expand_dims carries OP_TRAIT_VALUE_DEPENDENT_SHAPE paired with setShapeValueInputs({1})
+        // for the 2-input tensor-axis form; NativePlanCompiler clears it for the 1-input iArg form.
         int expandDimsTraits = traits("expand_dims");
         assertNotEquals(0, expandDimsTraits,
                 "expand_dims op is missing from OpTraitTable.cpp (getOpTraits returned 0)");
-        assertEquals(0, expandDimsTraits & OP_TRAIT_VALUE_DEPENDENT_SHAPE,
-                "expand_dims is still tagged VALUE_DEPENDENT_SHAPE (traits=0x"
-                        + Integer.toHexString(expandDimsTraits) + "). Fix OpTraitTable.cpp.");
 
         SameDiff sd = SameDiff.create();
         try {
@@ -306,12 +301,11 @@ public class OpCategoryFrozenShapeTest {
     @Test
     @DisplayName("squeeze: input shape change must not hit the value-dep error branch")
     public void testSqueezeShapeChange() {
+        // squeeze carries OP_TRAIT_VALUE_DEPENDENT_SHAPE paired with setShapeValueInputs({1})
+        // for the 2-input tensor-axis form; NativePlanCompiler clears it for the 1-input iArg form.
         int squeezeTraits = traits("squeeze");
         assertNotEquals(0, squeezeTraits,
                 "squeeze op is missing from OpTraitTable.cpp (getOpTraits returned 0)");
-        assertEquals(0, squeezeTraits & OP_TRAIT_VALUE_DEPENDENT_SHAPE,
-                "squeeze is still tagged VALUE_DEPENDENT_SHAPE (traits=0x"
-                        + Integer.toHexString(squeezeTraits) + "). Fix OpTraitTable.cpp.");
 
         SameDiff sd = SameDiff.create();
         try {

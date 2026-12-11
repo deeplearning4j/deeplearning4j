@@ -77,6 +77,8 @@ public class TestKvPrefixReuse {
     private static final String SUFFIX_A = " Machine learning then emerged as a key subfield.";
     private static final String SUFFIX_B = " Neural networks became dominant in the 2010s.";
 
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
     private static SameDiff model;
     private static SameDiff optimizedModel;
     private static Tokenizer tokenizer;
@@ -89,8 +91,12 @@ public class TestKvPrefixReuse {
         String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
         String quantStr  = System.getProperty("qwen.quant", "Q4_K_M");
 
-        DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+        if (USE_REAL_MODEL) {
+            DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+        } else {
+            model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+        }
 
         // Run GraphOptimizer exactly once — each GenerationPipeline.create() with
         // graphOptimizerEnabled=true would otherwise graph.dup() a multi-GB CUDA-resident
@@ -114,13 +120,17 @@ public class TestKvPrefixReuse {
         }
         model = null; // optimizedModel is the sole shared instance
 
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+        if (USE_REAL_MODEL) {
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
         } else {
-            String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
         }
     }
 

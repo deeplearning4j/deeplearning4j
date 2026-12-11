@@ -67,10 +67,19 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 // ─── Triton core + TritonCPU dialect (installed headers; see
 //     install_triton.cmake's CPU-header Step 6 and the core Steps 1-2) ──────
@@ -610,8 +619,95 @@ const TritonCpuTarget::PipelineFeatures& TritonCpuTarget::pipelineFeatures() {
   return features;
 }
 
-TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::string& entryPoint,
-                                              std::vector<char>* outObjBytes) {
+namespace {
+
+// Match TritonGraphBackend_compile.cu's 64 MiB worker stack: JVM threads run
+// with a 1 MiB default stack (-Xss), which overflows inside MLIR/LLVM lowering,
+// bytecode serialization, and execution of large unrolled kernels (e.g.
+// bounded-unroll dense recurrences with ~4096 terms).
+constexpr size_t kTritonCpuCompileStackSize = 64 * 1024 * 1024;
+constexpr size_t kTritonCpuLargeStackObjThreshold = 65536;
+
+std::atomic<bool> g_hasLargeStackKernel{false};
+std::mutex g_largeStackKernelMtx;
+
+std::unordered_set<const void*>& largeStackKernelSet() {
+  static auto* set = new std::unordered_set<const void*>();
+  return *set;
+}
+
+}  // namespace
+
+void markTritonCpuLargeStackKernel(const void* fn) {
+  if (fn == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_largeStackKernelMtx);
+  largeStackKernelSet().insert(fn);
+  g_hasLargeStackKernel.store(true, std::memory_order_release);
+}
+
+bool isTritonCpuLargeStackKernel(const void* fn) {
+  if (fn == nullptr || !g_hasLargeStackKernel.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(g_largeStackKernelMtx);
+  return largeStackKernelSet().count(fn) != 0;
+}
+
+void runOnTritonCpuCompileStack(const std::function<void()>& body) {
+  struct WorkerArg {
+    const std::function<void()>* body;
+    std::exception_ptr error;
+  };
+  WorkerArg arg{&body, nullptr};
+#ifdef _WIN32
+  HANDLE handle = CreateThread(
+      nullptr, kTritonCpuCompileStackSize,
+      [](LPVOID raw) -> DWORD {
+        auto* a = static_cast<WorkerArg*>(raw);
+        try {
+          (*a->body)();
+        } catch (...) {
+          a->error = std::current_exception();
+        }
+        return 0;
+      },
+      &arg, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (handle != nullptr) {
+    WaitForSingleObject(handle, INFINITE);
+    CloseHandle(handle);
+    if (arg.error) std::rethrow_exception(arg.error);
+    return;
+  }
+  DSP_DIAG(COMPILE, "TritonCpuTarget: CreateThread failed for 64MiB compile stack (err=%lu), running inline",
+           GetLastError());
+#else
+  pthread_attr_t attributes;
+  pthread_attr_init(&attributes);
+  pthread_attr_setstacksize(&attributes, kTritonCpuCompileStackSize);
+  pthread_t thread;
+  const int rc = pthread_create(
+      &thread, &attributes,
+      [](void* raw) -> void* {
+        auto* a = static_cast<WorkerArg*>(raw);
+        try {
+          (*a->body)();
+        } catch (...) {
+          a->error = std::current_exception();
+        }
+        return nullptr;
+      },
+      &arg);
+  pthread_attr_destroy(&attributes);
+  if (rc == 0) {
+    pthread_join(thread, nullptr);
+    if (arg.error) std::rethrow_exception(arg.error);
+    return;
+  }
+  DSP_DIAG(COMPILE, "TritonCpuTarget: pthread_create failed for 64MiB compile stack (rc=%d), running inline", rc);
+#endif
+  body();
+}
+
+static TritonCpuKernel compileTritonCpuKernelWithObjOnStack(mlir::ModuleOp module, const std::string& entryPoint,
+                                                            std::vector<char>* outObjBytes) {
   if (outObjBytes != nullptr) outObjBytes->clear();
   auto& env = sd::Environment::getInstance();
   const bool verbose = env.tritonVerbose();
@@ -722,6 +818,7 @@ TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::
       std::shared_ptr<void> owner;
       void* fn = nullptr;
       if (sd::mlir_runtime::loadCpuObjectIntoJit(cachedObj, kCanonicalEntry, owner, fn)) {
+        if (cachedObj.size() >= kTritonCpuLargeStackObjThreshold) markTritonCpuLargeStackKernel(fn);
         DSP_DIAG(TIMING, "TritonCpuTarget::compile: disk cache HIT '%s' (load=%lldus, bytes=%zu)",
                  entryPoint.c_str(),
                  static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -826,6 +923,7 @@ TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::
       std::shared_ptr<void> owner;
       void* fn = nullptr;
       if (sd::mlir_runtime::loadCpuObjectIntoJit(objBytes, compileSymbol, owner, fn)) {
+        if (objBytes.size() >= kTritonCpuLargeStackObjThreshold) markTritonCpuLargeStackKernel(fn);
         DSP_DIAG(TIMING, "TritonCpuTarget::compile: materialize '%s' (emit+store+load)=%lldus bytes=%zu",
                  entryPoint.c_str(),
                  static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -871,12 +969,22 @@ TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::
 
   std::shared_ptr<mlir::ExecutionEngine> sharedEngine(std::move(engine));
   auto fn = reinterpret_cast<TritonCpuKernel::FnPtr>(*maybeFn);
+  if (bypassCache || cacheKey.size() >= kTritonCpuLargeStackObjThreshold) {
+    markTritonCpuLargeStackKernel(reinterpret_cast<const void*>(fn));
+  }
   TritonCpuKernel result(sharedEngine, fn);
   if (!cacheKey.empty() && kernelCache.size() < kMaxCachedKernels) {
     kernelCache.emplace(std::move(cacheKey), CachedTritonCpuKernel{result, nullptr});
   }
   DSP_DIAG(COMPILE, "TritonCpuTarget::compile: JIT'd '%s' successfully (cacheSize=%zu)",
            entryPoint.c_str(), kernelCache.size());
+  return result;
+}
+
+TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::string& entryPoint,
+                                              std::vector<char>* outObjBytes) {
+  TritonCpuKernel result;
+  runOnTritonCpuCompileStack([&]() { result = compileTritonCpuKernelWithObjOnStack(module, entryPoint, outObjBytes); });
   return result;
 }
 

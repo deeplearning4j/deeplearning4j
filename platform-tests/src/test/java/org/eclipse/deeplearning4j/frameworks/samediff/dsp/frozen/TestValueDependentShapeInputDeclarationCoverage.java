@@ -145,9 +145,10 @@ public class TestValueDependentShapeInputDeclarationCoverage {
      */
     private static final Set<String> PROBE_CANNOT_DISCRIMINATE = new HashSet<>(Arrays.asList(
             "eye", "bincount", "confusion_matrix", "sequence_mask",
-            "randomuniform", "random_exponential", "random_normal", "random_gamma",
+            "randomuniform", "random_exponential", "random_normal", "randomnormal", "random_gamma",
             "random_poisson", "random_bernoulli", "fill", "create", "range",
-            "gather_bp", "hann_window", "hamming_window", "blackman_window"
+            "gather_bp", "hann_window", "hamming_window", "blackman_window",
+            "conv2d_input_bp", "deconv2d_tf", "deconv3d_tf", "relative_position_bias"
     ));
 
     private static int traits(String opName) {

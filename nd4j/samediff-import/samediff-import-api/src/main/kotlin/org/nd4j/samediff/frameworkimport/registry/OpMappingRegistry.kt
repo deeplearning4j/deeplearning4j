@@ -24,7 +24,7 @@ import org.apache.commons.collections4.MultiSet
 import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 import org.apache.commons.collections4.MultiValuedMap
-import org.apache.commons.collections4.multimap.HashSetValuedHashMap
+import org.apache.commons.collections4.multimap.ArrayListValuedHashMap
 import org.apache.commons.io.FileUtils
 
 import org.nd4j.ir.MapperNamespace
@@ -54,7 +54,7 @@ class OpMappingRegistry<GRAPH_TYPE: GeneratedMessageV3,
     private val logger = LoggerFactory.getLogger(OpMappingRegistry::class.java)
 
     val registeredOps: MultiValuedMap<String, MappingProcess<GRAPH_TYPE, OP_DEF_TYPE, NODE_TYPE,
-            TENSOR_TYPE, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE_TYPE, DATA_TYPE>> = HashSetValuedHashMap()
+            TENSOR_TYPE, ATTRIBUTE_TYPE, ATTRIBUTE_VALUE_TYPE, DATA_TYPE>> = ArrayListValuedHashMap()
 
     val opDefList = HashMap<String,OP_DEF_TYPE>()
     val nd4jOpDefs = HashMap<String,OpNamespace.OpDescriptor>()
@@ -152,7 +152,9 @@ class OpMappingRegistry<GRAPH_TYPE: GeneratedMessageV3,
     }
 
     fun registerMappingProcess(inputFrameworkOpName: String, processToRegister: MappingProcess<GRAPH_TYPE,OP_DEF_TYPE,NODE_TYPE,TENSOR_TYPE,ATTRIBUTE_TYPE,ATTRIBUTE_VALUE_TYPE,DATA_TYPE>) {
-        registeredOps.put(inputFrameworkOpName,processToRegister)
+        if (!registeredOps.containsMapping(inputFrameworkOpName, processToRegister)) {
+            registeredOps.put(inputFrameworkOpName, processToRegister)
+        }
     }
 
     fun hasMappingOpProcess(inputFrameworkOpName: String): Boolean {

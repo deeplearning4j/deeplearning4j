@@ -347,18 +347,16 @@ static __attribute__((target("avx2"))) void dequantQ6_KAvx2_(const uint8_t* bloc
   }
 }
 
+// 2-accumulator AVX2+FMA dot product: matches dotF32Avx2x4_'s exact reduction order so every activation row
+// produces bit-identical results regardless of M (whether in a 4-row group or a remainder / small-M call).
 static __attribute__((target("avx2,fma"))) float dotF32Avx2_(const float* a, const float* b, int n) {
-  __m256 s0 = _mm256_setzero_ps();
-  __m256 s1 = _mm256_setzero_ps();
-  __m256 s2 = _mm256_setzero_ps();
-  __m256 s3 = _mm256_setzero_ps();
-  for (int i = 0; i < n; i += 32) {
-    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 0), _mm256_loadu_ps(b + i + 0), s0);
-    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
-    s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s2);
-    s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s3);
+  __m256 ra = _mm256_setzero_ps();
+  __m256 rb = _mm256_setzero_ps();
+  for (int i = 0; i < n; i += 16) {
+    ra = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 0), _mm256_loadu_ps(b + i + 0), ra);
+    rb = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), rb);
   }
-  return hsum256_(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+  return hsum256_(_mm256_add_ps(ra, rb));
 }
 
 // 4-row unrolled AVX2+FMA dot product: loads wBlock ONCE per 4 activation rows (4x lower wBlock L1 load traffic).

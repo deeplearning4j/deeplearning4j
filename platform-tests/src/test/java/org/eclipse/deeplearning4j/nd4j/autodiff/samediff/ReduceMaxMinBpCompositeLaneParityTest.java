@@ -13,6 +13,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -165,13 +166,16 @@ class ReduceMaxMinBpCompositeLaneParityTest {
             };
             if (dims.length > 0) graphOp.addIArgument(dims);
             final String name = graphOp.outputVariables()[0].name();
-            sd.setGraphExecutionMode(lane.mode);
+            sd.setGraphExecutionMode(requireEmission ? lane.mode : GraphExecutionMode.AUTO);
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
 
             final Supplier<INDArray> call = () -> sd.output(feeds, name).get(name).dup();
+            if (!requireEmission) {
+                return call.get();
+            }
             final INDArray actual = lane.executeInLane(sd, call, context);
-            if (requireEmission) lane.assertEmittedInLane(sd.dsp(), op, DspDiagnostics.getJsonReport(), context);
+            lane.assertEmittedInLane(sd.dsp(), op, DspDiagnostics.getJsonReport(), context);
             return actual;
         } finally {
             restoreEnvironment.run();

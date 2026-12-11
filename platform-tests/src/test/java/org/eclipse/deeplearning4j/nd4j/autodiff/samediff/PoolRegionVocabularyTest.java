@@ -92,20 +92,25 @@ public class PoolRegionVocabularyTest {
     assertTrue(report != null && !report.isEmpty(), "kernelSpecPrimitiveDeclarationReport() returned nothing");
     assertFalse(report.contains("ROWFACT_ERROR"), "row facts could not be computed:\n" + report);
 
-    final List<String> poolingRows = new ArrayList<>();
+    final Map<String, TreeSet<String>> poolingDtypeGroups = new LinkedHashMap<>();
     for (String line : report.split("\n")) {
       final Matcher fact = WINDOW_FACT_LINE.matcher(line);
-      if (fact.matches() && Arrays.asList(fact.group(3).split(",")).contains("WINDOW_POOLING")
-          && !poolingRows.contains(fact.group(1)))
-        poolingRows.add(fact.group(1));
+      if (fact.matches() && Arrays.asList(fact.group(3).split(",")).contains("WINDOW_POOLING")) {
+        poolingDtypeGroups.computeIfAbsent(fact.group(1), k -> new TreeSet<>()).add(fact.group(2));
+      }
     }
-    assertFalse(poolingRows.isEmpty(), "the report states no WINDOW_POOLING row:\n" + report);
+    assertFalse(poolingDtypeGroups.isEmpty(), "the report states no WINDOW_POOLING row:\n" + report);
 
     poolRegions = new LinkedHashMap<>();
-    for (String row : poolingRows) poolRegions.put(row, new ArrayList<>());
+    for (String row : poolingDtypeGroups.keySet()) poolRegions.put(row, new ArrayList<>());
     for (String line : report.split("\n")) {
       final Matcher region = ROWREGION_LINE.matcher(line);
-      if (region.matches() && poolRegions.containsKey(region.group(1))) poolRegions.get(region.group(1)).add(region.group(3));
+      if (region.matches()) {
+        final TreeSet<String> groups = poolingDtypeGroups.get(region.group(1));
+        if (groups != null && groups.contains(region.group(2))) {
+          poolRegions.get(region.group(1)).add(region.group(3));
+        }
+      }
     }
   }
 

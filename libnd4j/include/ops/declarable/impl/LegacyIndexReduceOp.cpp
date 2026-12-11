@@ -126,13 +126,18 @@ Status LegacyIndexReduceOp::validateAndExecute(Context &block) {
       }
       if (dims.size() > 1) std::sort(dims.begin(), dims.end());
 
-      auto tadPack = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dims);
+      // Empty x folds nothing: skip TAD creation (which throws on empty arrays)
+      // and let NativeOpExecutioner::execIndexReduce write each z slot's starting index (-1/0).
+      auto tadPack = x->isEmpty() ? nullptr : ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dims);
+      const LongType* tadShapeInfo =
+          tadPack == nullptr ? nullptr : (sd::env_isCPU() ? tadPack->primaryShapeInfo() : tadPack->specialShapeInfo());
+      const LongType* tadOffsets =
+          tadPack == nullptr ? nullptr : (sd::env_isCPU() ? tadPack->primaryOffsets() : tadPack->specialOffsets());
 
       NativeOpExecutioner::execIndexReduce(
           block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
           extras.argumentsAsT(paramStorage), sd::LegacyTensorArg::fromArray(z), dims.data(), (int)dims.size(),
-          sd::env_isCPU() ? tadPack->primaryShapeInfo() : tadPack->specialShapeInfo(),
-          sd::env_isCPU() ? tadPack->primaryOffsets() : tadPack->specialOffsets());
+          tadShapeInfo, tadOffsets);
     }
   } else {
     // TF mode
@@ -155,13 +160,16 @@ Status LegacyIndexReduceOp::validateAndExecute(Context &block) {
 
       REQUIRE_TRUE(axis.size() > 0, 0, "Some dimensions required for reduction!");
 
-      auto tadPack = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &axis);
+      auto tadPack = x->isEmpty() ? nullptr : ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &axis);
+      const LongType* tadShapeInfo =
+          tadPack == nullptr ? nullptr : (sd::env_isCPU() ? tadPack->primaryShapeInfo() : tadPack->specialShapeInfo());
+      const LongType* tadOffsets =
+          tadPack == nullptr ? nullptr : (sd::env_isCPU() ? tadPack->primaryOffsets() : tadPack->specialOffsets());
 
       NativeOpExecutioner::execIndexReduce(
           block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
           extras.argumentsAsT(paramStorage), sd::LegacyTensorArg::fromArray(z), axis.data(), (int)axis.size(),
-          sd::env_isCPU() ? tadPack->primaryShapeInfo() : tadPack->specialShapeInfo(),
-          sd::env_isCPU() ? tadPack->primaryOffsets() : tadPack->specialOffsets());
+          tadShapeInfo, tadOffsets);
     }
   }
 

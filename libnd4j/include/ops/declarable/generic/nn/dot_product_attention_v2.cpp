@@ -612,7 +612,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // Setup FlashAttentionHelper config. An auto scale (<= 0) is left to the helpers, which
   // compute 1/sqrt(dim) in double; the backward does the same, so both use the identical scale.
   FlashAttentionHelper::Config config;
-  config.scale = scaleArg > 0.0 ? static_cast<float>(scaleArg) : 0.0f;
+  config.scale = scaleArg > 0.0 ? scaleArg : 0.0;
   config.isCausal = useCausalMask;
   config.dropout = 0.0;
   if (isRank4) {
@@ -746,10 +746,14 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
       kernelspec::isNativeFloatStorage(queries->dataType()) &&
       keys->ordering() == 'c' && !keys->isView() &&
       values->ordering() == 'c' && !values->isView();
+  const LongType hostPos =
+      (canPrefixHostCast && currentKvPosition != nullptr)
+          ? *reinterpret_cast<const LongType*>(currentKvPosition)
+          : static_cast<LongType>(0);
   const LongType hostWrittenKV =
       canPrefixHostCast
           ? sd::math::sd_max<LongType>(static_cast<LongType>(0),
-                                       positionHostValue + currentKeyWindow->sizeAt(1))
+                                       hostPos + currentKeyWindow->sizeAt(1))
           : static_cast<LongType>(0);
 #endif
   if (keys->dataType() != queries->dataType()) {
@@ -882,6 +886,8 @@ DECLARE_TYPES(dot_product_attention_v2) {
       // writesCallerOwnedAttentionState's cross-device-homing exclusion
       // (AttentionWriteContract.cpp) -- see OpDescriptor::addCallerOwnedStateWrite.
       ->addCallerOwnedStateWrite(8, {5, 6, 9, 10})
+      // Shape fn reads only input shapes and args, never any tensor values (e.g. device-resident cache_position).
+      ->setShapeValueInputs({})
       ;
 }
 
@@ -1146,7 +1152,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
   FlashAttentionHelper::Config config;
   // An auto scale (<= 0) is resolved by the helper as 1/sqrt(dim) in double, exactly as the
   // forward does.
-  config.scale = scaleArg > 0.0 ? static_cast<float>(scaleArg) : 0.0f;
+  config.scale = scaleArg > 0.0 ? scaleArg : 0.0;
   config.isCausal = useCausalMask;
   config.dropout = training && dropout > 0.0 ? dropout : 0.0;
   config.numHeads = q->rankOf() == 4 ? static_cast<int>(q->sizeAt(2)) : 1;

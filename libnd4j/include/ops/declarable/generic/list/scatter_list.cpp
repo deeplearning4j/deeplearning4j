@@ -58,6 +58,15 @@ LIST_OP_IMPL(scatter_list, 1, 1, 0, -2) {
   // InferenceSession#getOutputsHelperTensorArrayOps's identical idxs.length==1 &&
   // idxs[0]==-1 branch. It bypasses the usual "one index per TAD" length check below.
   bool unstackAll = indices->lengthOf() == 1 && indices->e<int>(0) == -1;
+  if (!unstackAll && indices->lengthOf() == 0) {
+    // Zero indices to scatter (e.g. TensorArrayRemove#doDiff when the post-removal list is empty):
+    // nothing to write, just publish the list as-is.
+    if (!hasList)
+      setupResultList(list, block);
+    else
+      block.pushNDArrayListToVariableSpace(block.getNodeId(), 0, list, false);
+    return Status::OK;
+  }
   REQUIRE_TRUE(unstackAll || indices->lengthOf() == array->sizeAt(0), 0,
                "ScatterList: Indices length should be equal number of TADs along dim0, but got %i instead",
                indices->lengthOf());

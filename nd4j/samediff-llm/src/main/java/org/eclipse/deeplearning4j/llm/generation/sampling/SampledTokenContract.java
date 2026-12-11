@@ -106,9 +106,12 @@ public final class SampledTokenContract {
         final double lowest;
         switch (logitsType) {
             case FLOAT:
-            case DOUBLE:
                 highest = Float.MAX_VALUE;
                 lowest = -Float.MAX_VALUE;
+                break;
+            case DOUBLE:
+                highest = Double.MAX_VALUE;
+                lowest = -Double.MAX_VALUE;
                 break;
             case HALF:
                 highest = 65504.0;
@@ -175,12 +178,11 @@ public final class SampledTokenContract {
      * @param logitsType dtype of the device buffer the row was read from (selects the sentinel)
      */
     public static int greedyArgmax(float[] row, DataType logitsType) {
-        final double sentinel = maskSentinel(logitsType);
         int best = row.length;
         float bestVal = Float.NEGATIVE_INFINITY;
         for (int v = 0; v < row.length; v++) {
             final float val = row[v];
-            if (val <= sentinel) {
+            if (isMasked(val, logitsType)) {
                 continue;
             }
             if (best == row.length || val > bestVal) {
@@ -206,13 +208,12 @@ public final class SampledTokenContract {
      * @param u          uniform draw in {@code [0, 1)}
      */
     public static int multinomialPick(double[] row, DataType logitsType, double u) {
-        final double sentinel = maskSentinel(logitsType);
         final int vocab = row.length;
         int best = vocab;
         double rowMax = Double.NEGATIVE_INFINITY;
         for (int v = 0; v < vocab; v++) {
             final double val = row[v];
-            if (val <= sentinel) {
+            if (isMasked(val, logitsType)) {
                 continue;
             }
             if (best == vocab || val > rowMax) {
@@ -226,7 +227,7 @@ public final class SampledTokenContract {
         final double[] weight = new double[vocab];
         double keptMass = 0.0;
         for (int v = 0; v < vocab; v++) {
-            if (row[v] <= sentinel) {
+            if (isMasked(row[v], logitsType)) {
                 continue;
             }
             weight[v] = Math.exp(row[v] - rowMax);
@@ -235,7 +236,7 @@ public final class SampledTokenContract {
         final double target = u * keptMass;
         double running = 0.0;
         for (int v = 0; v < vocab; v++) {
-            if (row[v] <= sentinel) {
+            if (isMasked(row[v], logitsType)) {
                 continue;
             }
             running += weight[v];

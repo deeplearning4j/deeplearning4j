@@ -171,14 +171,51 @@ void carrierCopy(uint8_t* source, uint8_t* target, const std::vector<CarrierAxis
     merged.push_back(axis);
   }
   const bool folded = !merged.empty() && merged.back().sourceStride == 1 && merged.back().targetStride == 1;
+  // oneDNN's memory_desc_init_by_strides rejects strided descriptors whose sorted bounding boxes overlap
+  // (stride[outer] < extent[inner] * stride[inner]), even when the sampled element offsets are disjoint
+  // (e.g. slicing a length-5 innermost axis at stride 3, extent 2: offsets 0 and 3 < 5, yet 2*3 = 6 > 5).
+  auto findStrideOverlapAxis = [&](bool checkTarget) -> int {
+    const size_t n = merged.size();
+    if (n <= 1) return -1;
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    auto strideOf = [&](size_t idx) -> LongType {
+      return checkTarget ? merged[idx].targetStride : merged[idx].sourceStride;
+    };
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      const LongType sa = strideOf(a);
+      const LongType sb = strideOf(b);
+      if (sa != sb) return sa < sb;
+      return merged[a].extent < merged[b].extent;
+    });
+    for (size_t i = 1; i < n; ++i) {
+      const size_t inner = order[i - 1];
+      const size_t outer = order[i];
+      if (strideOf(outer) < merged[inner].extent * strideOf(inner)) {
+        const bool innerFolded = folded && inner == n - 1;
+        const bool outerFolded = folded && outer == n - 1;
+        if (!outerFolded && (innerFolded || merged[outer].extent <= merged[inner].extent))
+          return static_cast<int>(outer);
+        return static_cast<int>(inner);
+      }
+    }
+    return -1;
+  };
+  int peelAxis = -1;
   if (merged.size() + (folded ? 0 : 1) > static_cast<size_t>(DNNL_MAX_NDIMS)) {
     // Never the folded innermost axis: taking it out would unfold the bytes and leave the rank where it was.
     const size_t candidates = folded ? merged.size() - 1 : merged.size();
     size_t loop = 0;
     for (size_t d = 1; d < candidates; ++d)
       if (merged[d].extent < merged[loop].extent) loop = d;
-    const CarrierAxis taken = merged[loop];
-    merged.erase(merged.begin() + static_cast<std::ptrdiff_t>(loop));
+    peelAxis = static_cast<int>(loop);
+  } else {
+    peelAxis = findStrideOverlapAxis(false);
+    if (peelAxis < 0) peelAxis = findStrideOverlapAxis(true);
+  }
+  if (peelAxis >= 0) {
+    const CarrierAxis taken = merged[static_cast<size_t>(peelAxis)];
+    merged.erase(merged.begin() + static_cast<std::ptrdiff_t>(peelAxis));
     for (LongType i = 0; i < taken.extent; ++i)
       carrierCopy(source + i * taken.sourceStride * width, target + i * taken.targetStride * width, merged, width,
                   stream, form, step);

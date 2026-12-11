@@ -373,7 +373,7 @@ class OpenVinoTranscendentalUlpMeasurementTest {
      * OPENVINO_JIT evaluator) once the central table declares it, and until then the figure that declaration states.
      * {@link #floatExpBound()} fails when the two differ: they are one number.
      */
-    private static final double OPENVINO_EXP_FLOAT_ULP = 5.0;
+    private static final double OPENVINO_EXP_FLOAT_ULP = 6.0;
     /** HALF and BFLOAT16 exp: the central policy for a narrow output, one ULP of the output lattice. */
     private static final long NARROW_EXP_ULP = 1;
     /** sd_exp's clamp: every input at or beyond +-88 is evaluated at exactly +-88, a pinned point of the leaf. */

@@ -57,6 +57,7 @@ EigenValsAndVecs<T>::EigenValsAndVecs(NDArray& matrix)
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void calcEigenVals_(NDArray& schurMatrixT, NDArray& _Vals) {
+  NDArray::preparePrimaryUse({&_Vals}, {&schurMatrixT});
   const int numOfCols = schurMatrixT.sizeAt(1);
 
   // calculate eigenvalues _Vals
@@ -99,6 +100,7 @@ void calcEigenVals_(NDArray& schurMatrixT, NDArray& _Vals) {
       i += 2;
     }
   }
+  NDArray::registerPrimaryUse({&_Vals}, {&schurMatrixT});
 }
 
 template <typename T>
@@ -108,15 +110,17 @@ void EigenValsAndVecs<T>::calcEigenVals(NDArray& schurMatrixT) {
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void calcPseudoEigenVecs_(NDArray& schurMatrixT, NDArray& schurMatrixU, NDArray& _Vals) {
+  NDArray::preparePrimaryUse({&schurMatrixT, &schurMatrixU}, {&_Vals});
+  schurMatrixT.syncToHost();
+  schurMatrixU.syncToHost();
   const int numOfCols = schurMatrixU.sizeAt(1);
 
   T norm = static_cast<T>(0);
   for (int j = 0; j < numOfCols; ++j) {
-    NDArray *viewPtr = schurMatrixT({j, j + 1, math::sd_max(static_cast<LongType>(j - 1), static_cast<LongType>(0)), numOfCols});
-    auto* reduceResult = viewPtr->reduceNumber(reduce::ASum);
-    norm += reduceResult->template t<T>(0);
-    delete reduceResult;
-    delete viewPtr;
+    const int colStart = math::sd_max(j - 1, 0);
+    for (int k = colStart; k < numOfCols; ++k) {
+      norm += math::sd_abs<T, T>(schurMatrixT.t<T>(j, k));
+    }
   }
 
   if (norm == T(0)) return;
@@ -134,14 +138,11 @@ void calcPseudoEigenVecs_(NDArray& schurMatrixT, NDArray& schurMatrixU, NDArray&
 
       for (int i = n - 1; i >= 0; i--) {
         T w = schurMatrixT.t<T>(i, i) - p;
-        
-        NDArray *view1Ptr = schurMatrixT({i, i + 1, l, n + 1}, true);
-        NDArray *view2Ptr = schurMatrixT({l, n + 1, n, n + 1}, true);
-        NDArray *dotResult = mmul(*view1Ptr, *view2Ptr);
-        T r = dotResult->template t<T>(0);
-        delete view1Ptr;
-        delete view2Ptr;
-        delete dotResult;
+
+        T r = T(0);
+        for (int k = l; k <= n; ++k) {
+          r += schurMatrixT.t<T>(i, k) * schurMatrixT.t<T>(k, n);
+        }
 
         if (_Vals.t<T>(i, 1) < T(0)) {
           lastw = w;
@@ -168,9 +169,9 @@ void calcPseudoEigenVecs_(NDArray& schurMatrixT, NDArray& schurMatrixU, NDArray&
 
           T t = math::sd_abs<T,T>(schurMatrixT.t<T>(i, n));
           if ((DataTypeUtils::eps<T>() * t) * t > T(1)) {
-            NDArray *divViewPtr = schurMatrixT({schurMatrixT.sizeAt(0) - numOfCols + i, -1, n, n + 1});
-            *divViewPtr /= t;
-            delete divViewPtr;
+            for (int rIdx = schurMatrixT.sizeAt(0) - numOfCols + i; rIdx < schurMatrixT.sizeAt(0); ++rIdx) {
+              schurMatrixT.r<T>(rIdx, n) /= t;
+            }
           }
         }
       }
@@ -191,21 +192,13 @@ void calcPseudoEigenVecs_(NDArray& schurMatrixT, NDArray& schurMatrixU, NDArray&
       schurMatrixT.r<T>(n, n) = T(1);
 
       for (int i = n - 2; i >= 0; i--) {
-        NDArray *raView1Ptr = schurMatrixT({i, i + 1, l, n + 1}, true);
-        NDArray *raView2Ptr = schurMatrixT({l, n + 1, n - 1, n}, true);
-        NDArray *raDotResult = mmul(*raView1Ptr, *raView2Ptr);
-        T ra = raDotResult->template t<T>(0);
-        delete raView1Ptr;
-        delete raView2Ptr;
-        delete raDotResult;
-        
-        NDArray *saView1Ptr = schurMatrixT({i, i + 1, l, n + 1}, true);
-        NDArray *saView2Ptr = schurMatrixT({l, n + 1, n, n + 1}, true);
-        NDArray *saDotResult = mmul(*saView1Ptr, *saView2Ptr);
-        T sa = saDotResult->template t<T>(0);
-        delete saView1Ptr;
-        delete saView2Ptr;
-        delete saDotResult;
+        T ra = T(0);
+        T sa = T(0);
+        for (int k = l; k <= n; ++k) {
+          const T tik = schurMatrixT.t<T>(i, k);
+          ra += tik * schurMatrixT.t<T>(k, n - 1);
+          sa += tik * schurMatrixT.t<T>(k, n);
+        }
 
         T w = schurMatrixT.t<T>(i, i) - p;
 
@@ -245,9 +238,10 @@ void calcPseudoEigenVecs_(NDArray& schurMatrixT, NDArray& schurMatrixU, NDArray&
 
           T t = math::sd_max(math::sd_abs<T,T>(schurMatrixT.t<T>(i, n - 1)), math::sd_abs<T,T>(schurMatrixT.t<T>(i, n)));
           if ((DataTypeUtils::eps<T>() * t) * t > T(1)) {
-            NDArray *divViewPtr = schurMatrixT({i, numOfCols, n - 1, n + 1});
-            *divViewPtr /= t;
-            delete divViewPtr;
+            for (int rIdx = i; rIdx < numOfCols; ++rIdx) {
+              schurMatrixT.r<T>(rIdx, n - 1) /= t;
+              schurMatrixT.r<T>(rIdx, n) /= t;
+            }
           }
         }
       }
@@ -256,18 +250,20 @@ void calcPseudoEigenVecs_(NDArray& schurMatrixT, NDArray& schurMatrixU, NDArray&
       THROW_EXCEPTION("ops::helpers::EigenValsAndVecs::calcEigenVecs: internal bug !");
   }
 
+  std::vector<T> colBuf(static_cast<size_t>(numOfCols));
   for (int j = numOfCols - 1; j >= 0; j--) {
-    NDArray *uViewPtr = schurMatrixU({0, 0, 0, j + 1}, true);
-    NDArray *tViewPtr = schurMatrixT({0, j + 1, j, j + 1}, true);
-    NDArray *assignResult = mmul(*uViewPtr, *tViewPtr);
-    delete uViewPtr;
-    delete tViewPtr;
-    
-    NDArray *uAssignPtr = schurMatrixU({0, 0, j, j + 1}, true);
-    uAssignPtr->assign(assignResult);
-    delete uAssignPtr;
-    delete assignResult;
+    for (int rIdx = 0; rIdx < numOfCols; ++rIdx) {
+      T sum = T(0);
+      for (int k = 0; k <= j; ++k) {
+        sum += schurMatrixU.t<T>(rIdx, k) * schurMatrixT.t<T>(k, j);
+      }
+      colBuf[static_cast<size_t>(rIdx)] = sum;
+    }
+    for (int rIdx = 0; rIdx < numOfCols; ++rIdx) {
+      schurMatrixU.r<T>(rIdx, j) = colBuf[static_cast<size_t>(rIdx)];
+    }
   }
+  NDArray::registerPrimaryUse({&schurMatrixT, &schurMatrixU}, {&_Vals});
 }
 
 template <typename T>
@@ -278,6 +274,7 @@ void EigenValsAndVecs<T>::calcPseudoEigenVecs(NDArray& schurMatrixT, NDArray& sc
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void calcEigenVecs_(NDArray& schurMatrixU, NDArray& _Vals, NDArray& _Vecs) {
+  NDArray::preparePrimaryUse({&_Vecs}, {&schurMatrixU, &_Vals});
   const T precision = T(2) * DataTypeUtils::eps<T>();
 
   const int numOfCols = schurMatrixU.sizeAt(1);
@@ -285,52 +282,51 @@ void calcEigenVecs_(NDArray& schurMatrixU, NDArray& _Vals, NDArray& _Vecs) {
   for (int j = 0; j < numOfCols; ++j) {
     if (math::sd_abs<T,T>(_Vals.t<T>(j, 1)) <= math::sd_abs<T,T>(_Vals.t<T>(j, 0)) * precision ||
         j + 1 == numOfCols) {  // real
-
-      _Vecs.syncToDevice();
-      NDArray *assignPtr = schurMatrixU({0, 0, j, j + 1});
-      NDArray *vecsViewPtr = _Vecs({0, 0, j, j + 1, 0, 1});
-      vecsViewPtr->assign(assignPtr);
-      delete assignPtr;
-      delete vecsViewPtr;
-      
-      NDArray *vecsView2Ptr = _Vecs({0, 0, j, j + 1, 1, 2});
-      *vecsView2Ptr = (T)0;
-      delete vecsView2Ptr;
-
-      // normalize
-      NDArray *norm2ViewPtr = _Vecs({0, 0, j, j + 1, 0, 1});
-      auto* norm2Result = norm2ViewPtr->reduceNumber(reduce::SquaredNorm);
-      const T norm2 = norm2Result->template t<T>(0);
-      delete norm2Result;
-      if (norm2 > (T)0) *norm2ViewPtr /= math::sd_sqrt<T, T>(norm2);
-      delete norm2ViewPtr;
-    } else {  // complex
-
+      T norm2 = T(0);
       for (int i = 0; i < numOfCols; ++i) {
-        _Vecs.r<T>(i, j, 0) = _Vecs.r<T>(i, j + 1, 0) = schurMatrixU.t<T>(i, j);
-        _Vecs.r<T>(i, j, 1) = schurMatrixU.t<T>(i, j + 1);
-        _Vecs.r<T>(i, j + 1, 1) = -schurMatrixU.t<T>(i, j + 1);
+        const T v = schurMatrixU.t<T>(i, j);
+        _Vecs.r<T>(i, j, 0) = v;
+        _Vecs.r<T>(i, j, 1) = T(0);
+        norm2 += v * v;
       }
-
-      // normalize
-      NDArray *norm2View1Ptr = _Vecs({0, 0, j, j + 1, 0, 0});
-      auto* norm2Result1 = norm2View1Ptr->reduceNumber(reduce::SquaredNorm);
-      T norm2 = norm2Result1->template t<T>(0);
-      delete norm2Result1;
-      if (norm2 > (T)0) *norm2View1Ptr /= math::sd_sqrt<T, T>(norm2);
-      delete norm2View1Ptr;
-
-      // normalize
-      NDArray *norm2View2Ptr = _Vecs({0, 0, j + 1, j + 2, 0, 0});
-      auto* norm2Result2 = norm2View2Ptr->reduceNumber(reduce::SquaredNorm);
-      norm2 = norm2Result2->template t<T>(0);
-      delete norm2Result2;
-      if (norm2 > (T)0) *norm2View2Ptr /= math::sd_sqrt<T, T>(norm2);
-      delete norm2View2Ptr;
+      if (norm2 > (T)0) {
+        const T norm = math::sd_sqrt<T, T>(norm2);
+        for (int i = 0; i < numOfCols; ++i) {
+          _Vecs.r<T>(i, j, 0) /= norm;
+        }
+      }
+    } else {  // complex
+      T norm2a = T(0);
+      T norm2b = T(0);
+      for (int i = 0; i < numOfCols; ++i) {
+        const T re = schurMatrixU.t<T>(i, j);
+        const T im = schurMatrixU.t<T>(i, j + 1);
+        _Vecs.r<T>(i, j, 0) = re;
+        _Vecs.r<T>(i, j + 1, 0) = re;
+        _Vecs.r<T>(i, j, 1) = im;
+        _Vecs.r<T>(i, j + 1, 1) = -im;
+        norm2a += re * re + im * im;
+        norm2b += re * re + im * im;
+      }
+      if (norm2a > (T)0) {
+        const T normA = math::sd_sqrt<T, T>(norm2a);
+        for (int i = 0; i < numOfCols; ++i) {
+          _Vecs.r<T>(i, j, 0) /= normA;
+          _Vecs.r<T>(i, j, 1) /= normA;
+        }
+      }
+      if (norm2b > (T)0) {
+        const T normB = math::sd_sqrt<T, T>(norm2b);
+        for (int i = 0; i < numOfCols; ++i) {
+          _Vecs.r<T>(i, j + 1, 0) /= normB;
+          _Vecs.r<T>(i, j + 1, 1) /= normB;
+        }
+      }
 
       ++j;
     }
   }
+  NDArray::registerPrimaryUse({&_Vecs}, {&schurMatrixU, &_Vals});
 }
 
 template <typename T>
@@ -347,12 +343,14 @@ void eig_(NDArray& input, NDArray& vals, NDArray& vecs) {
   assert(vecs.rankOf() == 3 && vecs.sizeAt(0) == input.sizeAt(0) && vecs.sizeAt(1) == input.sizeAt(0) &&
          vecs.sizeAt(2) == 2 && "incorrect shape for the eigenvector results vecs");
 
+  NDArray::preparePrimaryUse({&vals, &vecs}, {&input});
   Schur<T> schur(input);
   NDArray* schurMatrixU = schur.u;
   NDArray* schurMatrixT = schur.t;
   calcEigenVals_<T>(*schurMatrixT, vals);
   calcPseudoEigenVecs_<T>(*schurMatrixT, *schurMatrixU, vals);
   calcEigenVecs_<T>(*schurMatrixU, vals, vecs);
+  NDArray::registerPrimaryUse({&vals, &vecs}, {&input});
 }
 
 void eig(NDArray& input, NDArray& vals, NDArray& vecs) {

@@ -922,11 +922,19 @@ public class TestMtpFamilyArchitectures {
         assertArrayEquals(cacheShape, sd.getVariable("mtp_past_key_values.0.key").getShape());
         assertArrayEquals(cacheShape, sd.getVariable("mtp_past_key_values.0.value").getShape());
         assertFalse(sd.hasVariable("past_key_values.1.key"), "the predictor layer is not a trunk layer");
-        // The family hooks default to the legacy behavior: no QK norm on plain trunk attention, no
-        // nextn embedding / head override.
-        assertFalse(sd.hasVariable("model.layers.0.self_attn.q_norm.weight"));
+        // Standard attention applies per-head QK norm whenever the GGUF ships attn_q_norm/k_norm
+        // (qwenWeights populates them on blk.0), and omits it when those tensors are absent.
+        assertTrue(sd.hasVariable("model.layers.0.self_attn.q_norm.weight"));
         assertFalse(sd.hasVariable("mtp.embed_tokens.weight"));
         assertFalse(sd.hasVariable("mtp.shared_head.head.weight"));
+
+        Map<String, INDArray> noTrunkQkNormWeights = qwenWeights();
+        noTrunkQkNormWeights.remove("blk.0.attn_q_norm.weight");
+        noTrunkQkNormWeights.remove("blk.0.attn_k_norm.weight");
+        SameDiff sdNoTrunkQkNorm = qwenArchitecture().buildGraph(
+                GGMLMetadata.builder().architecture("llama").build(), noTrunkQkNormWeights,
+                ConversionOptions.builder().targetDataType(DataType.FLOAT).lastPositionLogitsOnly(true).build());
+        assertFalse(sdNoTrunkQkNorm.hasVariable("model.layers.0.self_attn.q_norm.weight"));
 
         Map<String, INDArray> out = runMtp(sd, QWEN_HIDDEN, 0.0, new long[] {1L, 5L, 9L});
         assertArrayEquals(new long[] {1, SEQ, QWEN_VOCAB}, out.get("mtp_logits").shape());

@@ -352,6 +352,9 @@ RouteVerdict admitTokenTensorStage(Lane& lane, const KernelLane<Lane>& tables, c
         why = tables.tensors.conversionRejection(TensorOp::NARROW, indexType, DataType::UINT32);
       if (why.empty() && token_stage::sampler(d) && !token_tensor::probabilitiesRowOf(d))
         why = tables.tensors.conversionRejection(TensorOp::NARROW, indexType, d.slot.outputs.at(0).type);
+      if (why.empty() && token_stage::sampler(d) && d.tokenSampler.mode == TokenSamplerMode::SAMPLE &&
+          d.tokenSampler.topK > 0 && d.tokenSampler.topK < d.tokenSampler.vocabSize)
+        why = tables.tensors.conversionRejection(TensorOp::NARROW, d.compute, indexType);
       // speculative_verify stores its accepted count too (output 1).
       if (why.empty() && token_stage::expansion(d) == TokenSamplerExpansion::SPECULATIVE_VERIFY)
         why = tables.tensors.conversionRejection(TensorOp::NARROW, indexType, d.slot.outputs.at(1).type);
@@ -704,16 +707,26 @@ class Program {
     return firstOf(isTop);
   }
 
+  Value tokenParamAt(int k) {
+    const int index = token_stage::stateIndex(d, RuntimeStateContent::TOKEN_PARAMS);
+    if (index < 0) THROW_EXCEPTION("token tensor program has no centrally declared TOKEN_PARAMS operand");
+    const int operand = static_cast<int>(d.slot.inputs.size()) + index;
+    const auto& shape = d.runtimeState.at(static_cast<size_t>(index)).shape;
+    const Value raw = io.read(operand, {});
+    return shape.size() == 1 && shape[0] == 1 ? raw : positionAt(acc, raw, shape, 0, accType, k);
+  }
+
   // tokenSample_'s SAMPLE: temperature -> top-k -> softmax -> top-p -> inverse CDF over the kept mass.
   Value sampleRow(const Value& x) {
     const auto& c = d.tokenSampler;
-    const Value invT = broadcastOn(acc, fillOn(acc, one, c.invTemperature), rv);
+    const Value invT = broadcastOn(acc, tokenParamAt(0), rv);
     const Value tv = mapOn(acc, tokenTemperatureGraph(accType), {x, invT}, rv);
     const Value sortedTv = sorted(tv, accType, true);
     const Value maxLogit = broadcastOn(acc, columnAt(acc, sortedTv, accType, 0), rv);
     Value w = mapOn(acc, tokenWeightGraph(storage), {x, tv, maxLogit}, rv);
     if (c.topK > 0 && c.topK < V) {
-      const Value threshold = broadcastOn(acc, columnAt(acc, sortedTv, accType, c.topK - 1), rv);
+      const Value topKIdx = broadcastOn(ix, narrowOn(ix, tokenParamAt(3), indexType, accType, one), r1);
+      const Value threshold = broadcastOn(acc, valueAt(sortedTv, topKIdx), rv);
       w = mapOn(acc, topKKeepGraph(), {tv, w, threshold}, rv);
     }
     const Value sumExp = serialSum(acc, w, accType);
@@ -724,7 +737,7 @@ class Program {
       // The smallest descending prefix whose mass reaches topP; the weight that ends it is the cutoff, ties kept.
       const Value sortedP = sorted(p, accType, true);
       const Value cumulative = scan(sortedP, accType);
-      const Value goal = broadcastOn(acc, fillOn(acc, one, c.topP), rv);
+      const Value goal = broadcastOn(acc, tokenParamAt(2), rv);
       const Value reached = mapOn(acc, tokenPositiveAtLeastGraph(), {sortedP, cumulative, goal}, rv);
       const Value ending = firstOf(reached);
       const Value cutoff = valueAt(sortedP, ending);
@@ -776,13 +789,14 @@ class Program {
       const Value hit = mapOn(ix, tokenEqualGraph(), {cols(), best}, rv);
       return selectOn(acc, hit, fillOn(acc, rv, 1.0), fillOn(acc, rv, 0.0), rv);
     }
-    const Value invT = broadcastOn(acc, fillOn(acc, one, c.invTemperature), rv);
+    const Value invT = broadcastOn(acc, tokenParamAt(0), rv);
     const Value tv = mapOn(acc, tokenTemperatureGraph(accType), {x, invT}, rv);
     const Value sortedTv = sorted(tv, accType, true);
     const Value maxLogit = broadcastOn(acc, columnAt(acc, sortedTv, accType, 0), rv);
     Value w = mapOn(acc, tokenWeightGraph(storage), {x, tv, maxLogit}, rv);
     if (c.topK > 0 && c.topK < V) {
-      const Value threshold = broadcastOn(acc, columnAt(acc, sortedTv, accType, c.topK - 1), rv);
+      const Value topKIdx = broadcastOn(ix, narrowOn(ix, tokenParamAt(3), indexType, accType, one), r1);
+      const Value threshold = broadcastOn(acc, valueAt(sortedTv, topKIdx), rv);
       w = mapOn(acc, topKKeepGraph(), {tv, w, threshold}, rv);
     }
     const Value sumExp = serialSum(acc, w, accType);
@@ -791,7 +805,7 @@ class Program {
     if (topP > 0.0 && topP < 1.0) {
       const Value sortedP = sorted(p, accType, true);
       const Value cumulative = scan(sortedP, accType);
-      const Value goal = broadcastOn(acc, fillOn(acc, one, c.topP), rv);
+      const Value goal = broadcastOn(acc, tokenParamAt(2), rv);
       const Value reached = mapOn(acc, tokenPositiveAtLeastGraph(), {sortedP, cumulative, goal}, rv);
       const Value ending = firstOf(reached);
       const Value cutoff = valueAt(sortedP, ending);
@@ -990,9 +1004,9 @@ class Program {
       if (c.hasHistory && c.historyLength > 0 && c.penaltiesActive) {
         // tokenSamplePenalize then tokenSampleStorePenalized; a masked column is never lifted off the sentinel.
         const Value count = widenOn(acc, counts(), indexType, rv);
-        const Value repetition = broadcastOn(acc, fillOn(acc, one, c.repetitionPenalty), rv);
-        const Value frequency = broadcastOn(acc, fillOn(acc, one, c.frequencyPenalty), rv);
-        const Value presence = broadcastOn(acc, fillOn(acc, one, c.presencePenalty), rv);
+        const Value repetition = broadcastOn(acc, tokenParamAt(0), rv);
+        const Value frequency = broadcastOn(acc, tokenParamAt(1), rv);
+        const Value presence = broadcastOn(acc, tokenParamAt(2), rv);
         const std::vector<Value> outs =
             mapAllOn(acc, tokenPenaltyGraph(storage, accType), {x, count, repetition, frequency, presence}, rv);
         const Value lifted = widenOn(acc, outs.at(0), accType, rv);
@@ -1006,7 +1020,7 @@ class Program {
       // min-p (minPFilterKernel): its row max is over the stored row.
       const Value held = widenOn(acc, element, storage, rv);
       const Value maxValue = broadcastOn(acc, rowMax(held), rv);
-      const Value logMinP = broadcastOn(acc, fillOn(acc, one, c.logMinP), rv);
+      const Value logMinP = broadcastOn(acc, tokenParamAt(3), rv);
       const Value drop = mapOn(acc, tokenMinPDropGraph(accType), {held, maxValue, logMinP}, rv);
       return narrowOn(acc, selectOn(acc, drop, fillOn(acc, rv, sentinel), held, rv), storage, DataType::UNKNOWN, rv);
     }
@@ -1025,7 +1039,7 @@ class Program {
       ambient = rv;
       const std::pair<Value, Value> ordered = lane.sortPairsAxis(deviation, p, rv, accType, accType, 1);
       const Value cumulative = scan(ordered.second, accType);
-      const Value goal = broadcastOn(acc, fillOn(acc, one, c.typicalP), rv);
+      const Value goal = broadcastOn(acc, tokenParamAt(0), rv);
       const Value reached = mapOn(acc, tokenAtLeastGraph(), {cumulative, goal}, rv);
       const Value ending = mapOn(ix, tokenClampGraph(V), {firstOf(reached)}, r1);
       const Value cutoff = mapOn(acc, tokenTypicalCutoffGraph(), {valueAt(ordered.first, ending)}, r1);
@@ -1037,12 +1051,12 @@ class Program {
       // the threshold, every qualifier but the lowest-probability one (ties to the lower column) is dropped.
       const Value u = uniform(ops::helpers::kTokenSampleDrawXtcGate);
       const Value fires = mapOn(acc, tokenXtcFiresGraph(),
-                                {u, broadcastOn(acc, fillOn(acc, one, c.xtcProbability), r1)}, r1);
+                                {u, broadcastOn(acc, tokenParamAt(0), r1)}, r1);
       const Value maxValue = broadcastOn(acc, rowMax(x), rv);
       const Value w = mapOn(acc, tokenWeightGraph(storage), {x, x, maxValue}, rv);
       const Value sumExp = broadcastOn(acc, serialSum(acc, w, accType), rv);
       const Value p = mapOn(acc, tokenProbabilityGraph(storage), {x, maxValue, sumExp}, rv);
-      const Value threshold = broadcastOn(acc, fillOn(acc, one, c.xtcThreshold), rv);
+      const Value threshold = broadcastOn(acc, tokenParamAt(1), rv);
       const Value qualifies = mapOn(acc, tokenXtcQualifiesGraph(storage), {x, p, threshold}, rv);
       const Value ones = selectOn(ix, qualifies, fillOn(ix, rv, 1.0), fillOn(ix, rv, 0.0), rv);
       const Value qualified = columnAt(ix, scan(ones, indexType), indexType, V - 1);

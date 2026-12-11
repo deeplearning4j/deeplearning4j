@@ -179,8 +179,11 @@ public class DerivedDelegationHelperParityTest {
             out.add(Arguments.of(op, DataType.FLOAT, new long[]{1, 9}, new int[]{0}, false, true));
             out.add(Arguments.of(op, DataType.FLOAT, new long[]{3, 1, 16}, new int[]{1}, false, true));
             out.add(Arguments.of(op, DataType.FLOAT, new long[]{1, 1, 5}, new int[]{0, 1}, true, true));
-            // An empty axes input returns the input unchanged.
-            out.add(Arguments.of(op, DataType.FLOAT, rank2, new int[0], true, false));
+            // reduce_mean keeps TF noop-on-empty-axes (emptyAxesIsIdentity=true -> input unchanged, declined by
+            // oneDNN); reduce_sum and reduce_prod treat an empty axes tensor as "reduce all dimensions" at the
+            // native level (emptyAxesIsIdentity=false -> full-tensor reduction, admitted by oneDNN).
+            boolean emptyAxesAdmitted = !op.equals("reduce_mean");
+            out.add(Arguments.of(op, DataType.FLOAT, rank2, new int[0], true, emptyAxesAdmitted));
         }
         // No oneDNN mapping for MAX: its NaN handling differs from native.
         out.add(Arguments.of("reduce_max", DataType.FLOAT, rank2, new int[]{1}, true, false));
@@ -238,11 +241,20 @@ public class DerivedDelegationHelperParityTest {
         // An eager vendor folds a reduction in its own order (FoldUlpBounds.h: an eager helper's fold order is
         // VENDOR), so it owes native the bits only where the inventory says both orders are the framework's, and is
         // otherwise held to the fold envelope ceiling(n) * M, as CudnnDerivedDelegationParityTest's reductions are.
-        long[] dims = new long[axes.length];
+        long[] dims;
         long n = 1;
-        for (int i = 0; i < axes.length; i++) {
-            dims[i] = axes[i];
-            n *= shape[axes[i]];
+        if (axes.length == 0) {
+            dims = new long[shape.length];
+            for (int i = 0; i < shape.length; i++) {
+                dims[i] = i;
+                n *= shape[i];
+            }
+        } else {
+            dims = new long[axes.length];
+            for (int i = 0; i < axes.length; i++) {
+                dims[i] = axes[i];
+                n *= shape[axes[i]];
+            }
         }
         FoldUlp.Family family;
         INDArray magnitude;
@@ -2893,7 +2905,19 @@ public class DerivedDelegationHelperParityTest {
         assertFalse(helperRan("gruCell", () -> helperOut[0] = execAllocated(true, op)),
                 "gruCell: no oneDNN helper may run (no vendor RNN primitive publishes r / u / c)");
         assertEquals(4, helperOut[0].length, "gruCell publishes r, u, c and h");
-        for (int i = 0; i < 4; i++) assertSelectBitExact(nativeOut[i], helperOut[0][i], "gruCell output " + i);
+        // gruCell itself has no helper (asserted above), but its native body invokes applyTransform(Sigmoid/Tanh),
+        // which dispatches to oneDNN eltwise_logistic/eltwise_tanh (1-2 ULP) when helpers are enabled.
+        for (int i = 0; i < 4; i++) {
+            assertArrayEquals(nativeOut[i].shape(), helperOut[0][i].shape(), "gruCell output " + i + ": shape");
+            assertEquals(nativeOut[i].dataType(), helperOut[0][i].dataType(), "gruCell output " + i + ": dtype");
+            float[] e = nativeOut[i].castTo(DataType.FLOAT).data().asFloat();
+            float[] a = helperOut[0][i].castTo(DataType.FLOAT).data().asFloat();
+            for (int j = 0; j < e.length; j++) {
+                float tol = Math.max(4f * Math.ulp(e[j]), 1e-6f);
+                assertTrue(Math.abs(e[j] - a[j]) <= tol,
+                        "gruCell output " + i + " @ " + j + ": native=" + e[j] + " helper=" + a[j] + " tol=" + tol);
+            }
+        }
     }
 
     // ───────────── xw_plus_b: CONTRACT_EPILOGUE/1's own BIAS epilogue (ADR-0159) ─────────────

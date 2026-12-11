@@ -135,44 +135,42 @@ class MlirCpuReshapeTransposeParityTest {
 
             Map<String, INDArray> in = inputs();
             INDArray expected = eager(c, in);
-            INDArray warm = sd.output(in, "out").get("out").dup();
-            assertMatchesEager(c, expected, warm, "before backend override");
+            // Pin every op of this graph to MLIR CPU JIT via the ADR-0167 routing policy so
+            // all layout-keyed native plans created as input layout changes (C -> F -> stepped)
+            // inherit the MLIR CPU JIT pin instead of falling through the singleton floor to OpenVINO.
+            try (LaneUnderTest.LanePin pin = LaneUnderTest.CPU_MLIR.pinBeforeFirstCompile(sd, c.name)) {
+                INDArray warm = sd.output(in, "out").get("out").dup();
+                assertMatchesEager(c, expected, warm, "after MLIR warmup");
 
-            DspHandle handle = sd.dsp();
-            DspPlanCompilation.requireCompiled(handle, "warm-up before MLIR override");
-            DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
+                DspHandle handle = sd.dsp();
+                DspPlanCompilation.requireCompiled(handle, "warm-up under MLIR pin");
+                DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
 
-            for (int i = 0; i < handle.numSegments(); i++) {
-                BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
-                handle.invalidateSegmentCache(i);
-            }
+                // Absorb the compiling warmup call so every iteration below is a genuine compiled run.
+                DspPlanCompilation.executeUntilLaneExecuted(handle, () -> sd.output(in, "out").get("out"),
+                        c.name + " settle under MLIR pin");
 
-            // The call that first recompiles under the override only warms up and compiles
-            // the segment; it does not itself run the MLIR lane. Absorb that call here so
-            // every iteration below (including iteration 0) is a genuine post-override run.
-            DspPlanCompilation.executeUntilLaneExecuted(handle, () -> sd.output(in, "out").get("out"),
-                    c.name + " settle after MLIR override");
-
-            // All three arrays have the same extents and values but different
-            // physical layouts. Revisit each layout without invalidating the
-            // segment cache, so shape-only cache reuse cannot pass this test.
-            try (INDArray fortran = in.get("a").dup('f');
-                 INDArray backing = Nd4j.zeros(DataType.FLOAT, 2, 3, 4, 2);
-                 INDArray stepped = backing.tensorAlongDimension(1, 0, 1, 2)) {
-                stepped.assign(in.get("a"));
-                INDArray[] layouts = {in.get("a"), fortran, stepped};
-                List<String> backends = new ArrayList<>();
-                for (int iteration = 0; iteration < 9; iteration++) {
-                    Map<String, INDArray> live = Map.of("a", layouts[iteration % layouts.length]);
-                    INDArray actual = sd.output(live, "out").get("out");
-                    backends.clear();
-                    for (int i = 0; i < handle.numSegments(); i++) backends.add(i + "=" + handle.segmentCompiledBackend(i));
-                    assertMatchesEager(c, expected, actual, "at iteration " + iteration + ", segments " + backends);
-                    for (int i = 0; i < handle.numSegments(); i++) {
-                        String compiled = handle.segmentCompiledBackend(i);
-                        assertTrue(compiled != null && compiled.contains(MLIR_CPU),
-                                c.name + ": segment " + i + " was not compiled by " + MLIR_CPU
-                                        + " at iteration " + iteration + ", segments " + backends);
+                // All three arrays have the same extents and values but different
+                // physical layouts. Revisit each layout without invalidating the
+                // segment cache, so shape-only cache reuse cannot pass this test.
+                try (INDArray fortran = in.get("a").dup('f');
+                     INDArray backing = Nd4j.zeros(DataType.FLOAT, 2, 3, 4, 2);
+                     INDArray stepped = backing.tensorAlongDimension(1, 0, 1, 2)) {
+                    stepped.assign(in.get("a"));
+                    INDArray[] layouts = {in.get("a"), fortran, stepped};
+                    List<String> backends = new ArrayList<>();
+                    for (int iteration = 0; iteration < 9; iteration++) {
+                        Map<String, INDArray> live = Map.of("a", layouts[iteration % layouts.length]);
+                        INDArray actual = sd.output(live, "out").get("out");
+                        backends.clear();
+                        for (int i = 0; i < handle.numSegments(); i++) backends.add(i + "=" + handle.segmentCompiledBackend(i));
+                        assertMatchesEager(c, expected, actual, "at iteration " + iteration + ", segments " + backends);
+                        for (int i = 0; i < handle.numSegments(); i++) {
+                            String compiled = handle.segmentCompiledBackend(i);
+                            assertTrue(compiled != null && compiled.contains(MLIR_CPU),
+                                    c.name + ": segment " + i + " was not compiled by " + MLIR_CPU
+                                            + " at iteration " + iteration + ", segments " + backends);
+                        }
                     }
                 }
             }

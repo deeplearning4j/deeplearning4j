@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -361,8 +362,13 @@ class WholeLaneRecurrenceParityTest {
                         + ":mixedSeqLen=" + mixedSeqLen;
                 Map<String, INDArray> result = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), names), context);
+                Supplier<DynamicCustomOp> eagerLstm = () -> {
+                    LSTMLayerWeights w = LSTMLayerWeights.builder().iWeights(wx).irWeights(wh).iBias(b).build();
+                    return new LSTMLayer(x, null, null, seqLen, w, config);
+                };
                 for (int i = 0; i < expected.length; i++) {
-                    assertMatchesNative(expected[i], result.get(names[i]), context + " out=" + i);
+                    assertMatchesNative(lane, "lstmLayer", expected[i], result.get(names[i]), context + " out=" + i,
+                            eagerLstm, i);
                 }
                 lane.assertEmittedInLane(sd.dsp(), "lstmLayer", DspDiagnostics.getJsonReport(), context);
             } finally {
@@ -407,7 +413,7 @@ class WholeLaneRecurrenceParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             for (INDArray output : outputs) output.close();
             throw new RuntimeException("native lstmLayer execution/context close failed", e);
@@ -472,7 +478,8 @@ class WholeLaneRecurrenceParityTest {
                         + ":t=" + time;
                 INDArray actual = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), h.name()).get(h.name()), context);
-                assertMatchesNative(expected, actual, context);
+                assertMatchesNative(lane, "gru", expected, actual, context,
+                        () -> new GRU(x, hI, wx, wh, b, bRc, linearBeforeReset), 0);
                 lane.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
             } finally {
                 expected.close();
@@ -526,7 +533,9 @@ class WholeLaneRecurrenceParityTest {
                 String context = lane + ":gru:seqLen=mixed[0,2,4]";
                 INDArray actual = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), h.name()).get(h.name()), context);
-                assertMatchesNative(expected, actual, context);
+                assertMatchesNative(lane, "gru", expected, actual, context,
+                        () -> new GRU(x, hI, wx, wh, b, null, seqLen, true,
+                                2 /*sigmoid*/, 0 /*tanh*/, -1.0 /*no clip*/, 0.0, 0.0, 0.0, 0.0), 0);
                 lane.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
             } finally {
                 expected.close();
@@ -546,7 +555,7 @@ class WholeLaneRecurrenceParityTest {
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h);
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             h.close();
             throw new RuntimeException("native gru execution/context close failed", e);
@@ -567,7 +576,7 @@ class WholeLaneRecurrenceParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             h.close();
             throw new RuntimeException("native gru (seqLen) execution/context close failed", e);
@@ -630,8 +639,13 @@ class WholeLaneRecurrenceParityTest {
                 String context = lane + ":" + row + ":" + dtype + ":h0=" + withH0 + ":t=" + time;
                 Map<String, INDArray> actual = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), outputs[0].name(), outputs[1].name()), context);
-                assertMatchesNative(expected[0], actual.get(outputs[0].name()), context + " output=h");
-                assertMatchesNative(expected[1], actual.get(outputs[1].name()), context + " output=hFinal");
+                Supplier<DynamicCustomOp> eagerElman = () -> opKind == ElmanOp.STATIC_RNN
+                        ? new StaticRnn(x, wx, wh, bias, h0)
+                        : new DynamicRnn(x, wx, wh, bias, h0, true);
+                assertMatchesNative(lane, row, expected[0], actual.get(outputs[0].name()), context + " output=h",
+                        eagerElman, 0);
+                assertMatchesNative(lane, row, expected[1], actual.get(outputs[1].name()), context + " output=hFinal",
+                        eagerElman, 1);
                 lane.assertEmittedInLane(sd.dsp(), row, DspDiagnostics.getJsonReport(), context);
             } finally {
                 for (INDArray e : expected) e.close();
@@ -687,8 +701,13 @@ class WholeLaneRecurrenceParityTest {
                 String context = lane + ":" + row + ":maxTimeStep=mixed[0,2,4]";
                 Map<String, INDArray> actual = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), outputs[0].name(), outputs[1].name()), context);
-                assertMatchesNative(expected[0], actual.get(outputs[0].name()), context + " output=h");
-                assertMatchesNative(expected[1], actual.get(outputs[1].name()), context + " output=hFinal");
+                Supplier<DynamicCustomOp> eagerElman = () -> opKind == ElmanOp.STATIC_RNN
+                        ? new StaticRnn(x, wx, wh, bias, null, maxTimeStep)
+                        : new DynamicRnn(x, wx, wh, bias, null, maxTimeStep, true);
+                assertMatchesNative(lane, row, expected[0], actual.get(outputs[0].name()), context + " output=h",
+                        eagerElman, 0);
+                assertMatchesNative(lane, row, expected[1], actual.get(outputs[1].name()), context + " output=hFinal",
+                        eagerElman, 1);
                 lane.assertEmittedInLane(sd.dsp(), row, DspDiagnostics.getJsonReport(), context);
             } finally {
                 for (INDArray e : expected) e.close();
@@ -720,13 +739,24 @@ class WholeLaneRecurrenceParityTest {
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h, hFinal);
             if (op.numIArguments() > 0) ctx.setIArguments(op.iArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             h.close();
             hFinal.close();
             throw new RuntimeException("native elman rnn execution/context close failed", e);
         }
         return new INDArray[]{h, hFinal};
+    }
+
+    /** Executes native dense recurrence in framework summation order (usualGemm, not linked BLAS sgemm/dgemm). */
+    private static void execNativeFramework(DynamicCustomOp op, OpContext ctx) {
+        boolean previousBlas = Nd4j.getEnvironment().isEnableBlas();
+        Nd4j.getEnvironment().setEnableBlas(false);
+        try {
+            Nd4j.exec(op, ctx);
+        } finally {
+            Nd4j.getEnvironment().setEnableBlas(previousBlas);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -740,9 +770,16 @@ class WholeLaneRecurrenceParityTest {
         return result;
     }
 
-    /** A lane's output is native's own bits (ADR-0184, decision 5): the recurrences run the one central template, so
-     *  the fold order and the storage rounding of every step are native's. */
-    private static void assertMatchesNative(INDArray expected, INDArray actual, String context) {
-        KernelCatalogComparison.assertBitExact(context, expected, actual);
+    /** A lane's output is native's own bits, or the central catalog's declared vendor transcendental ULP bound for
+     *  {@code row} on {@code lane} (ADR-0184, decision 5; e.g. OpenVINO's JIT polynomial tanh/exp on FLOAT). */
+    private static void assertMatchesNative(LaneUnderTest lane, String row, INDArray expected, INDArray actual,
+                                            String context) {
+        assertMatchesNative(lane, row, expected, actual, context, null, 0);
+    }
+
+    private static void assertMatchesNative(LaneUnderTest lane, String row, INDArray expected, INDArray actual,
+                                            String context, Supplier<DynamicCustomOp> eagerOp, int outputIndex) {
+        KernelCatalogComparison.assertLaneMatchesNative(lane, Collections.singletonList(row), context, expected, actual,
+                eagerOp, outputIndex);
     }
 }

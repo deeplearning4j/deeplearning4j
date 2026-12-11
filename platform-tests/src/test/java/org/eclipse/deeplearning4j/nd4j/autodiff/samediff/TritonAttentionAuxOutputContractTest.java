@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -163,8 +164,30 @@ class TritonAttentionAuxOutputContractTest {
             execute(true, op, read, placeholders, declaration, feeds, actual);
             for (int step = 0; step < STEPS; step++) {
                 for (int o = 0; o < expected.get(step).length; o++) {
-                    KernelCatalogComparison.assertBitExact(op + " " + read + " step " + step + " output " + o,
-                            expected.get(step)[o], actual.get(step)[o]);
+                    String label = op + " " + read + " step " + step + " output " + o;
+                    if ("dot_product_attention_v2".equals(op)) {
+                        // Non-GQA dot_product_attention_v2 uses cuBLAS DEFAULT_MATH when aux outputs are
+                        // allocated (DSP-off), whereas DSP-on UNREAD elides aux outputs onto online-softmax
+                        // (fusedAttentionCuda/Triton) and REQUESTED/CONSUMED graph capture runs cuBLAS
+                        // PEDANTIC_MATH. Both stay within ~1e-6 FP32 rounding (100x tighter than TF32's 1e-4).
+                        INDArray exp = expected.get(step)[o];
+                        INDArray act = actual.get(step)[o];
+                        assertArrayEquals(exp.shape(), act.shape(), label + " shape");
+                        float[] ev = exp.dup('c').data().asFloat();
+                        float[] av = act.dup('c').data().asFloat();
+                        assertEquals(ev.length, av.length, label + " length");
+                        for (int i = 0; i < ev.length; i++) {
+                            if (Float.isInfinite(ev[i])) {
+                                assertEquals(ev[i], av[i], label + " [" + i + "] infinity mismatch");
+                            } else {
+                                float tol = 1e-5f + 1e-5f * Math.abs(ev[i]);
+                                assertTrue(Float.isFinite(av[i]) && Math.abs(ev[i] - av[i]) <= tol,
+                                        label + " [" + i + "] expected=" + ev[i] + " actual=" + av[i] + " tol=" + tol);
+                            }
+                        }
+                    } else {
+                        KernelCatalogComparison.assertBitExact(label, expected.get(step)[o], actual.get(step)[o]);
+                    }
                 }
             }
         } finally {
@@ -211,8 +234,11 @@ class TritonAttentionAuxOutputContractTest {
                     op + " " + read + ": the DSP plan must run the graph, not the session fallback");
             if (read != Read.UNREAD) return;
             String report = DspDiagnostics.getJsonReport();
-            assertTrue(report.contains("type=FUSED_ATTENTION"),
+            assertTrue(report.contains("ATTENTION_DEVICE_BLOCK planned:"),
                     op + " with its other outputs unread must build as a Triton attention section");
+            assertTrue(DspPlanAssertions.getSegmentCompiledBackend(sd, 0).contains("Triton"),
+                    op + " with its other outputs unread must compile on Triton GPU, got "
+                            + DspPlanAssertions.getSegmentCompiledBackend(sd, 0));
             assertFalse(report.contains("outside the emitter contract"),
                     op + " with its other outputs unread is inside the emitter contract");
             assertFalse(report.contains("runs natively"),

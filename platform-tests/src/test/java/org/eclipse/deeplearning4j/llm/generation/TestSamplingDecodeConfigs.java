@@ -54,8 +54,10 @@ import static org.junit.jupiter.api.Assertions.*;
 @Slf4j
 public class TestSamplingDecodeConfigs {
 
-    private static final String PROMPT =
-            "Once upon a time, in a land far away, there lived a curious inventor who";
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+    private static final String PROMPT = USE_REAL_MODEL
+            ? "Once upon a time, in a land far away, there lived a curious inventor who"
+            : "Once upon a time, an inventor";
     private static final int N = 16;
 
     private static SameDiff model;
@@ -67,19 +69,24 @@ public class TestSamplingDecodeConfigs {
         if (System.getProperty("nd4j.optimizer.enabled") == null) {
             System.setProperty("nd4j.optimizer.enabled", "true");
         }
-        String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
-        String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
+        if (USE_REAL_MODEL) {
+            String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
+            String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
 
-        DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+            DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
 
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
         } else {
-            String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
         }
 
         // NOTE (2026-07-06): the fixed-buffer fast path (maxPrefillLength=64 + maxKvCacheLength=128)

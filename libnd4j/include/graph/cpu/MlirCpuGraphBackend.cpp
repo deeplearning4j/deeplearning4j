@@ -33,6 +33,7 @@
 #include <graph/kernelspec/RuntimeShapeTable.h>
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
+#include <graph/dispatch/LaneSegmentAdmission.h>
 // The lane templates and, through FamilyStageHooks.h, the indexed-write stage hooks.
 #include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/dispatch/RuntimeStateStaging.h>
@@ -362,6 +363,39 @@ int MlirCpuGraphBackend::resolutionPriority(
 
 const char* MlirCpuGraphBackend::kernelLaneEngine() const { return kernelspec::kEngineCpuMlir; }
 
+bool MlirCpuGraphBackend::isCpuBufferBytesSlot(const GraphBackendRequest& request, NativeSlot* slots,
+                                               int slotIndex) const {
+  if (slots == nullptr || slotIndex < 0) return false;
+  kernelspec::DeviceProfile device;
+  if (!slotDeviceProfile(request, slots, slotIndex, device).empty()) return false;
+  const kernelspec::RowDispatch dispatch = dispatchLaneSlot(
+      device, request, slots, slotIndex, request.totalSlots,
+      const_cast<NDArray**>(request.liveOutputSlots), request.numLiveOutputSlots);
+  return dispatch.hasProgram() && dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+         dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
+}
+
+bool MlirCpuGraphBackend::canResolveSlot(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) {
+  return slotRejection(request, slots, slotIndex).empty();
+}
+
+bool MlirCpuGraphBackend::canResolveSegment(const GraphBackendRequest& request, NativeSlot* slots, int start, int end) {
+  return segmentRejection(request, slots, start, end).empty();
+}
+
+std::string MlirCpuGraphBackend::slotRejection(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) {
+  std::string rejection = laneSlotRejection(request, slots, slotIndex);
+  if (!rejection.empty() && isCpuBufferBytesSlot(request, slots, slotIndex)) return "";
+  return rejection;
+}
+
+std::string MlirCpuGraphBackend::segmentRejection(const GraphBackendRequest& request, NativeSlot* slots, int start,
+                                                  int end) {
+  std::string rejection = laneSegmentRejection(request, slots, start, end, request.totalSlots);
+  if (!rejection.empty() && start == end && isCpuBufferBytesSlot(request, slots, start)) return "";
+  return rejection;
+}
+
 BakedExtentDeclaration MlirCpuGraphBackend::bakedExtents(const GraphSegment& segment,
                                                          const std::vector<int>& crossInputBindings) const {
   if (segment.compiledGraphBackendArtifactOwner != this || !segment.compiledGraphBackendArtifact)
@@ -436,7 +470,13 @@ bool MlirCpuGraphBackend::compileSegment(const GraphBackendRequest& request, Gra
   auto prepared = CpuIRBuilder::prepareSegment(device, slots, startSlot, endSlot, totalSlots,
       externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
       requestedOutputSlotIndices, numRequestedOutputs);
-  if (!prepared.rejection.empty()) {
+  const bool isRawBufferCopy = startSlot == endSlot && prepared.members.size() == 1 &&
+                               prepared.members.front().hasProgram() &&
+                               prepared.members.front().kind == kernelspec::RowProgramKind::LAYOUT &&
+                               prepared.members.front().layout.storageAction ==
+                                   kernelspec::LayoutStorageAction::BUFFER_BYTES &&
+                               !prepared.mappings.empty();
+  if (!prepared.rejection.empty() && !isRawBufferCopy) {
     DSP_DIAG(COMPILE, "MlirCpuGraphBackend: cannot compile segment [%d-%d]: %s",
               startSlot, endSlot, prepared.rejection.c_str());
     return decline(prepared.rejection);
@@ -517,6 +557,54 @@ bool MlirCpuGraphBackend::compileSegment(const GraphBackendRequest& request, Gra
     kernelspec::witnessCpuMlirLookup(&seg, shapeKey, argMappings, binding,
                                      kernelspec::artifactLookupProgram(startSlot, endSlot, &prepared.members), false,
                                      bindings ? "no_variant_for_binding" : nullptr);
+
+  if (isRawBufferCopy) {
+    auto compiled = std::make_shared<CompiledSegment>();
+    compiled->shapeKey = shapeKey;
+    compiled->valid = true;
+    compiled->rawBufferCopy = true;
+    compiled->rawBufferReinterpret =
+        prepared.members.front().row != nullptr && prepared.members.front().row->layoutReinterpret;
+    compiled->argMappings = std::move(argMappings);
+    compiled->binding = std::move(binding);
+    compiled->totalSlots = totalSlots;
+    compiled->dispatch = std::move(prepared);
+    compiled->compilationDescriptors.reserve(compiled->dispatch.members.size());
+    for (const auto& member : compiled->dispatch.members)
+      compiled->compilationDescriptors.push_back(kernelspec::compilationSlotDescriptor(member));
+
+    static std::atomic<uint64_t> nextRawArtifact{0};
+    compiled->artifactIdentity = "mlir-cpu-jit:raw-buffer:" + std::to_string(++nextRawArtifact);
+
+    CompilationAuditEntry entry;
+    entry.slotIndex = startSlot;
+    entry.opName = slots[startSlot].ident.opName;
+    entry.wasCompiled = true;
+    compiled->compilationAudit.push_back(entry);
+
+    std::vector<CompilationAuditEntry> audit = compiled->compilationAudit;
+    if (!bindings) {
+      bindings = std::make_shared<CompiledBindings>();
+      bindings->shapeKey = shapeKey;
+      bindings->totalSlots = totalSlots;
+      if (numRequestedOutputs > 0)
+        bindings->requestedOutputs.assign(requestedOutputSlotIndices,
+                                          requestedOutputSlotIndices + numRequestedOutputs);
+      compiledArtifacts_.publish(bindings);
+    }
+    {
+      std::lock_guard<std::mutex> lock(bindings->mtx);
+      bindings->variants.push_back(compiled);
+    }
+    lastCompilationAudit_.set(audit);
+    seg.compilationAudit = std::move(audit);
+    seg.setCompiledGraphBackendArtifact(this, shapeKey, bindings);
+    seg.def.shapeKeyState.markCompiled(shapeKey);
+    for (const auto& member : compiled->dispatch.members)
+      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineCpuMlir, member,
+          kernelspec::CentralLaneEvidenceStage::COMPILED, compiled->artifactIdentity);
+    return true;
+  }
 
   // Build MLIR module
   auto& engine = sd::mlir_runtime::MLIREngine::getInstance();
@@ -719,6 +807,97 @@ Status MlirCpuGraphBackend::executeCompiledSegment(GraphSegment& seg, NativeSlot
         !lookup() || !compiled) {
       return fail("failed to compile the live MLIR CPU argument binding");
     }
+  }
+
+  if (compiled->rawBufferCopy) {
+    const NativeSlot& slot = slots[startSlot];
+    if (slot.wiring.numInputs < 1 || slot.wiring.inputSourceIndices == nullptr ||
+        slot.wiring.numOutputs < 1 || slot.wiring.outputSlotIndices == nullptr) {
+      return fail("raw-buffer layout slot is missing source or destination wiring");
+    }
+    const int srcIdx = slot.wiring.inputSourceIndices[0];
+    const int dstIdx = slot.wiring.outputSlotIndices[0];
+    NDArray* src = nullptr;
+    if (srcIdx >= 0 && outputSlots != nullptr && srcIdx < totalOutputSlots) src = outputSlots[srcIdx];
+    else if (srcIdx < 0 && externalInputs != nullptr && -(srcIdx + 1) < numExternalInputs)
+      src = externalInputs[-(srcIdx + 1)];
+    NDArray* dst = (dstIdx >= 0 && outputSlots != nullptr && dstIdx < totalOutputSlots) ? outputSlots[dstIdx] : nullptr;
+    if (src == nullptr || dst == nullptr) {
+      return fail("raw-buffer layout slot has null source or destination array");
+    }
+    if (!compiled->rawBufferReinterpret) {
+      // linear_copy raw-byte transport: matches native DataBuffer::memcpy(dst, src, 0, 0).
+      if (src->dataBuffer() != dst->dataBuffer()) {
+        const LongType bytes = std::min(src->dataBuffer()->getLenInBytes(), dst->dataBuffer()->getLenInBytes());
+        if (bytes > 0) {
+          src->syncToHost();
+          dst->syncToHost();
+          std::memcpy(dst->dataBuffer()->primary(), src->dataBuffer()->primary(), static_cast<size_t>(bytes));
+          dst->tickWriteHost();
+        }
+      }
+    } else {
+      // bitcast unequal-width reinterpretation: matches bitcast.cpp logical element order
+      // across arbitrary views (offset, negative/permuted strides, F-order).
+      if (src->isEmpty()) {
+        if (!dst->isEmpty()) return fail("bitcast input is empty while output is non-empty");
+      } else {
+        const LongType inLen = src->lengthOf();
+        const LongType outLen = dst->lengthOf();
+        const size_t inWidth = DataTypeUtils::sizeOfElement(src->dataType());
+        const size_t outWidth = DataTypeUtils::sizeOfElement(dst->dataType());
+        if (inWidth == 0 || outWidth == 0 ||
+            static_cast<size_t>(inLen) * inWidth != static_cast<size_t>(outLen) * outWidth) {
+          return fail("bitcast raw-buffer byte count mismatch between input and output");
+        }
+        src->syncToHost();
+        dst->syncToHost();
+        const auto* srcBase = static_cast<const uint8_t*>(src->dataBuffer()->primary());
+        auto* dstBase = static_cast<uint8_t*>(dst->dataBuffer()->primary());
+        if (srcBase == nullptr || dstBase == nullptr) {
+          return fail("bitcast raw-buffer host pointer is null");
+        }
+        auto logicalElementOffset = [](NDArray* arr, LongType linearIdx) -> LongType {
+          const int rank = arr->rankOf();
+          LongType off = arr->offset();
+          if (rank <= 0) return off;
+          const LongType* shape = arr->shapeOf();
+          const LongType* strides = arr->stridesOf();
+          LongType rem = linearIdx;
+          for (int d = rank - 1; d >= 0; --d) {
+            const LongType dim = shape[d];
+            const LongType coord = dim > 1 ? (rem % dim) : 0;
+            if (dim > 1) rem /= dim;
+            off += coord * strides[d];
+          }
+          return off;
+        };
+        std::vector<uint8_t> packed(static_cast<size_t>(inLen) * inWidth);
+        for (LongType i = 0; i < inLen; ++i) {
+          const LongType elemOff = logicalElementOffset(src, i);
+          std::memcpy(packed.data() + static_cast<size_t>(i) * inWidth,
+                      srcBase + static_cast<size_t>(elemOff) * inWidth, inWidth);
+        }
+        for (LongType j = 0; j < outLen; ++j) {
+          const LongType elemOff = logicalElementOffset(dst, j);
+          std::memcpy(dstBase + static_cast<size_t>(elemOff) * outWidth,
+                      packed.data() + static_cast<size_t>(j) * outWidth, outWidth);
+        }
+        dst->tickWriteHost();
+      }
+    }
+    if (!compiled->executionEvidencePublished.load(std::memory_order_relaxed) &&
+        !compiled->executionEvidencePublished.exchange(true)) {
+      for (const auto& member : compiled->dispatch.members)
+        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineCpuMlir, member,
+            kernelspec::CentralLaneEvidenceStage::EXECUTED, compiled->artifactIdentity);
+    } else if (!compiled->cacheEvidencePublished.load(std::memory_order_relaxed) &&
+               !compiled->cacheEvidencePublished.exchange(true)) {
+      for (const auto& member : compiled->dispatch.members)
+        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineCpuMlir, member,
+            kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, compiled->artifactIdentity);
+    }
+    return Status::OK;
   }
 
   if (!compiled->kernel || !compiled->kernel->isValid()) {

@@ -316,11 +316,12 @@ static std::string appendPartStages(const RowDispatch& part, const KernelStages&
     if (ordinal < 0 || static_cast<size_t>(ordinal) >= declaredPool) return "names an undeclared scratch ordinal";
   const bool flattens =
       (part.kind == RowProgramKind::CONVOLUTION && !isSeparableConvolutionWithPointwise(part)) ||
-      part.kind == RowProgramKind::WINDOW || part.kind == RowProgramKind::ORDER;
+      part.kind == RowProgramKind::WINDOW || part.kind == RowProgramKind::ORDER ||
+      (part.kind == RowProgramKind::NORM && part.normProgram.windowed);
   if ((own.stages.size() != 1 || !own.scratch.empty()) && !flattens)
     return "is a " + std::to_string(own.stages.size()) + "-stage program with " + std::to_string(own.scratch.size()) +
-           " scratch slot(s) of its own; only plain CONVOLUTION, WINDOW, and ORDER parts' stages flatten into a "
-           "composing row (appendPartStages)";
+           " scratch slot(s) of its own; only plain CONVOLUTION, WINDOW, ORDER, and windowed NORM parts' stages "
+           "flatten into a composing row (appendPartStages)";
   std::vector<int> reindex(own.scratch.size());
   for (size_t i = 0; i < own.scratch.size(); ++i) {
     reindex[i] = static_cast<int>(result.scratch.size());
@@ -347,7 +348,8 @@ static std::string appendPartStages(const RowDispatch& part, const KernelStages&
     // space's "declared output" default: matmul_bp_bp's eps-scalar vector branch writes its sums and their scaling
     // as rank-0 scratch beside two [K] real outputs (KernelLaneCoverage.cpp's ROWCALL_PART_SPACE witness).
     if (!stage.spaceIsStated() && !part.slot.outputs.empty()) {
-      if (part.kind == RowProgramKind::ORDER || (part.kind == RowProgramKind::WINDOW && stage.part == 1)) {
+      if (part.kind == RowProgramKind::ORDER || (part.kind == RowProgramKind::WINDOW && stage.part == 1) ||
+          (part.kind == RowProgramKind::NORM && part.normProgram.windowed)) {
         stage.space = {stage.rows};
         stage.spaceStated = true;
       } else {
@@ -1191,21 +1193,67 @@ bool readsAsQuantizedStorage(const RowDispatch& d, size_t input) {
 // operand as it is stored, so every quantized operand's format is asked. The translated
 // route asks it of a real input only where a consumer reads it as quantized storage
 // (readsAsQuantizedStorage).
+bool stagedPartExplicitlyReadsInput(const RowDispatch& part, size_t input) {
+  if (!part.matmulParts.empty() || !part.matmulCombines.empty()) {
+    for (const RowDispatch& nested : part.matmulParts)
+      if (stagedPartExplicitlyReadsInput(nested, input)) return true;
+    for (const MatmulScratchCombine& combine : part.matmulCombines)
+      if (combine.leftIsRealInput && combine.left == static_cast<int>(input)) return true;
+    return false;
+  }
+  if (!part.partInputRoles.empty() || part.kind == RowProgramKind::MATMUL || !part.reduceOutputs.empty())
+    return row_dispatch::stagedPartReadsInput(part, input);
+  return true;
+}
+
+bool dispatchInputIsUnreadMetadataDonor(const RowDispatch& d, size_t input) {
+  if (input >= d.slot.inputs.size()) return false;
+  switch (d.kind) {
+    case RowProgramKind::SHAPE_METADATA:
+    case RowProgramKind::FILL:
+    case RowProgramKind::BROADCAST_SHAPE:
+    case RowProgramKind::REDUCTION_SHAPE:
+    case RowProgramKind::DTYPE_LIMIT:
+    case RowProgramKind::EYE:
+      return true;
+    case RowProgramKind::SCALAR_FILL:
+      return static_cast<int>(input) != d.scalarFill.tensorValueInput;
+    default:
+      return false;
+  }
+}
+
+bool stagedOuterSkipsUnreadControlInput(const RowDispatch& d, size_t input) {
+  if (dispatchInputIsUnreadMetadataDonor(d, input)) return true;
+  if (!stagesAsMatmul(d.kind) || (d.matmulParts.empty() && d.matmulCombines.empty())) return false;
+  if (input >= d.slot.inputs.size() || !d.slot.inputs[input].valuesKnown) return false;
+  for (const RowDispatch& part : d.matmulParts)
+    if (stagedPartExplicitlyReadsInput(part, input)) return false;
+  for (const MatmulScratchCombine& combine : d.matmulCombines)
+    if (combine.leftIsRealInput && combine.left == static_cast<int>(input)) return false;
+  return true;
+}
+
 RouteVerdict operandDeviceRejection(const RowDispatch& d, const DeviceProfile& device, bool mapped,
                                     bool stagedPart = false) {
   const auto operands = [&](const std::vector<SlotOperand>& values, bool realInputs) -> RouteVerdict {
     for (size_t i = 0; i < values.size(); ++i) {
       const SlotOperand& value = values[i];
-      // rebaseStagedGemmPart (RowDispatchSelect.cpp) sparsely resizes a staged GEMM part's slot.inputs to place
-      // scratch operands at parent-numbered roles >= parent.inputs.size(), leaving unreferenced padding entries with
-      // type == UNKNOWN (skipped by RowDispatchRange.cpp, RowDispatchStages.cpp scratch scans, and
-      // KernelSpecConsistency.cpp). Only unreferenced padding slots on a staged part are skipped; every operand the
-      // part actually reads (and every real parent input on the outer call) is still held to storageHeldRejection.
-      if (realInputs && stagedPart && value.type == DataType::UNKNOWN && !row_dispatch::stagedPartReadsInput(d, i))
+      // rebaseStagedGemmPart / rebaseStagedReducePart (RowDispatchSelect.cpp) copy parent slot.inputs or sparsely
+      // resize a staged part's slot.inputs, leaving unreferenced padding or parent control slots (e.g. norm's INT64
+      // axes input) that the part explicitly does not read. Skip any input a staged part explicitly does not read;
+      // every operand the part actually reads (and every real parent input on the outer call unless skipped below)
+      // is still held to storageHeldRejection.
+      if (realInputs && stagedPart && !stagedPartExplicitlyReadsInput(d, i))
         continue;
+      // Description-time-only constant control inputs of a staged RowGraph (e.g. norm's INT64 axes input) are consumed
+      // on the host when building the lowered parts and are never read by any device stage.
+      if (realInputs && !mapped && !stagedPart && stagedOuterSkipsUnreadControlInput(d, i)) continue;
       const RouteVerdict held = storageHeldRejection(device, value.type);
       if (!held.empty()) return held;
-      if (realInputs && !mapped && !readsAsQuantizedStorage(d, i)) continue;
+      if (realInputs && !mapped &&
+          ((stagedPart && !row_dispatch::stagedPartReadsInput(d, i)) || !readsAsQuantizedStorage(d, i)))
+        continue;
       if (!device.readsQuantFormat(value.quantFormat))
         return "device " + device.deviceId + " does not read storage " + quantFormatName(value.quantFormat);
     }
@@ -1232,16 +1280,22 @@ RouteVerdict storageHeldRejection(const DeviceProfile& device, DataType type) {
 }
 
 RouteVerdict unheldOperandSupply(const RowDispatch& d, const DeviceProfile& device, const char* laneName) {
-  for (const std::vector<SlotOperand>* values : {&d.slot.inputs, &d.slot.outputs, &d.runtimeState}) {
-    for (const SlotOperand& value : *values) {
+  auto check = [&](const std::vector<SlotOperand>& values, bool realInputs) -> RouteVerdict {
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (realInputs && dispatchInputIsUnreadMetadataDonor(d, i)) continue;
+      const SlotOperand& value = values[i];
       if (value.type == DataType::UNKNOWN || device.holdsStorage(value.type)) continue;
       return RouteVerdict::supply(RouteCause::SUPPLY_PRECISION,
                                   std::string(laneName) + " supplies storage " + DataTypeUtils::asString(value.type) +
                                       " from the native kernel: " + storageNotHeldText(device, value.type) +
                                       ", and host memory holds it");
     }
-  }
-  return RouteVerdict();
+    return RouteVerdict();
+  };
+  RouteVerdict why = check(d.slot.inputs, true);
+  if (why.empty()) why = check(d.slot.outputs, false);
+  if (why.empty()) why = check(d.runtimeState, false);
+  return why;
 }
 
 RouteVerdict mappedCallDeviceRejection(const RowDispatch& d, const DeviceProfile& device) {

@@ -26,16 +26,17 @@ import org.nd4j.linalg.factory.Nd4j;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.nd4j.linalg.indexing.NDArrayIndex.interval;
 
 /**
- * Native norm_max is max(|x|) and, like max, ignores NaN.
+ * Native norm_max is max(|x|) and, per INC-513fe7ccf87b (NaN-FIRST everywhere), propagates NaN.
  *
- * A NaN element never replaces the running maximum, so the result does not depend on
- * where a NaN sits relative to thread or block partition boundaries. Per-thread and
- * per-block partials are merged with max, so a large multithreaded reduction equals
- * the true maximum rather than a sum of partial maxima. The maximum of |x| is one of
- * the stored inputs, so every comparison here is exact.
+ * Any NaN element in a reduction slice produces NaN regardless of where it sits relative to
+ * thread or block partition boundaries. Per-thread and per-block partials are merged with max
+ * (propagating NaN), so a large multithreaded finite reduction equals the true maximum rather
+ * than a sum of partial maxima. The maximum of |x| is one of the stored inputs, so every finite
+ * comparison here is exact.
  */
 public class NormMaxNanAndMergeTest {
 
@@ -65,7 +66,7 @@ public class NormMaxNanAndMergeTest {
 
     @ParameterizedTest
     @EnumSource(FloatType.class)
-    void largeFullReduceIgnoresNanAfterTheMaximum(FloatType type) {
+    void largeFullReducePropagatesNanAfterTheMaximum(FloatType type) {
         DataType dt = type.dataType;
         int n = 1 << 22;
         Nd4j.getRandom().setSeed(13);
@@ -77,13 +78,13 @@ public class NormMaxNanAndMergeTest {
         for (int i = 0; i < n; i += 100_003)
             x.putScalar(i, Double.NaN);
 
-        assertEquals(5.5, x.normmaxNumber().doubleValue(), 0.0,
-                "norm_max of a large " + dt + " array must ignore NaN wherever it sits");
+        assertTrue(Double.isNaN(x.normmaxNumber().doubleValue()),
+                "norm_max of a large " + dt + " array must propagate NaN wherever it sits");
     }
 
     @ParameterizedTest
     @EnumSource(FloatType.class)
-    void alongDimensionIgnoresNan(FloatType type) {
+    void alongDimensionPropagatesNan(FloatType type) {
         DataType dt = type.dataType;
         long rows = 64, cols = 4099;
         Nd4j.getRandom().setSeed(17);
@@ -95,12 +96,12 @@ public class NormMaxNanAndMergeTest {
 
     @ParameterizedTest
     @EnumSource(FloatType.class)
-    void steppedViewIgnoresNanAndStaysInsideTheView(FloatType type) {
+    void steppedViewPropagatesNanAndStaysInsideTheView(FloatType type) {
         DataType dt = type.dataType;
         long rows = 64, cols = 4099;
         Nd4j.getRandom().setSeed(19);
         // Everything outside the view is larger than any element inside it, so a
-        // reduction that reads outside the view cannot pass.
+        // reduction that reads outside the view cannot pass on finite slices.
         INDArray base = Nd4j.create(dt, new long[]{2 * rows, 2 * cols + 1}, 'c').assign(100.0);
         INDArray x = base.get(interval(0, 2, 2 * rows, false), interval(1, 2, 2 * cols + 1, false));
         assertArrayEquals(new long[]{rows, cols}, x.shape());
@@ -112,20 +113,25 @@ public class NormMaxNanAndMergeTest {
 
     @ParameterizedTest
     @EnumSource(FloatType.class)
-    void infinityDominatesAndNanIsIgnored(FloatType type) {
+    void nanDominatesInfinityAndFinite(FloatType type) {
         DataType dt = type.dataType;
         INDArray x = Nd4j.createFromArray(Double.NaN, -2.0, Double.NEGATIVE_INFINITY, 1.5, Double.NaN).castTo(dt);
-        assertEquals(Double.POSITIVE_INFINITY, x.normmaxNumber().doubleValue(), 0.0);
+        assertTrue(Double.isNaN(x.normmaxNumber().doubleValue()), "NaN must dominate -Infinity");
+
+        INDArray infOnly = Nd4j.createFromArray(-2.0, Double.NEGATIVE_INFINITY, 1.5).castTo(dt);
+        assertEquals(Double.POSITIVE_INFINITY, infOnly.normmaxNumber().doubleValue(), 0.0);
 
         INDArray y = Nd4j.createFromArray(Double.NaN, -2.0, 1.5, Double.NaN).castTo(dt);
-        assertEquals(2.0, y.normmaxNumber().doubleValue(), 0.0);
+        assertTrue(Double.isNaN(y.normmaxNumber().doubleValue()), "NaN must dominate finite values");
     }
 
     private static void plantNans(INDArray x) {
         long rows = x.size(0), cols = x.size(1);
+        // Plant NaNs on even rows only so odd rows and unaffected columns remain finite and exercise
+        // exact finite max(|x|) plus the stepped-view out-of-bounds canary.
         x.putScalar(0, 0, Double.NaN);
-        x.putScalar(1, cols - 1, Double.NaN);
-        for (long r = 0; r < rows; r++) {
+        x.putScalar(2, cols - 1, Double.NaN);
+        for (long r = 0; r < rows; r += 2) {
             x.putScalar(r, (r * 977) % cols, Double.NaN);
             x.putScalar(r, (r * 131 + 5) % cols, Double.NaN);
         }
@@ -141,12 +147,16 @@ public class NormMaxNanAndMergeTest {
         for (int r = 0; r < rows; r++) {
             for (int c = 0; c < cols; c++) {
                 double v = values[(int) (r * cols + c)];
-                if (Double.isNaN(v))
+                if (Double.isNaN(v)) {
+                    rowMax[r] = Double.NaN;
+                    colMax[c] = Double.NaN;
+                    all = Double.NaN;
                     continue;
+                }
                 double a = Math.abs(v);
-                rowMax[r] = Math.max(rowMax[r], a);
-                colMax[c] = Math.max(colMax[c], a);
-                all = Math.max(all, a);
+                if (!Double.isNaN(rowMax[r])) rowMax[r] = Math.max(rowMax[r], a);
+                if (!Double.isNaN(colMax[c])) colMax[c] = Math.max(colMax[c], a);
+                if (!Double.isNaN(all)) all = Math.max(all, a);
             }
         }
 
@@ -154,6 +164,7 @@ public class NormMaxNanAndMergeTest {
                 label + ": norm_max along dimension 1");
         assertArrayEquals(colMax, x.normmax(0).castTo(DataType.DOUBLE).data().asDouble(), 0.0,
                 label + ": norm_max along dimension 0");
-        assertEquals(all, x.normmaxNumber().doubleValue(), 0.0, label + ": full norm_max");
+        assertTrue(Double.isNaN(all) ? Double.isNaN(x.normmaxNumber().doubleValue())
+                : all == x.normmaxNumber().doubleValue(), label + ": full norm_max");
     }
 }

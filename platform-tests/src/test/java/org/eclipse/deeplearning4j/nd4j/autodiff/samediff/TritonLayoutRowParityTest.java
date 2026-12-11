@@ -970,6 +970,7 @@ public class TritonLayoutRowParityTest {
         }
 
         boolean alwaysCompileBefore = env.tritonAlwaysCompile();
+        Runnable restoreTritonEnv = LaneUnderTest.TRITON.applyEnvironment();
         try {
             env.setTritonAlwaysCompile(true);
             try (SameDiff tritonGraph = factory.get()) {
@@ -984,6 +985,7 @@ public class TritonLayoutRowParityTest {
             }
         } finally {
             env.setTritonAlwaysCompile(alwaysCompileBefore);
+            restoreTritonEnv.run();
         }
     }
 

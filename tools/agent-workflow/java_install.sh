@@ -27,6 +27,8 @@ for module in "${MODULES[@]}"; do
   case "$module" in
     # nd4j/pom.xml lists nd4j-common-tests (the test-result store, extensions) only under profile platform-tests.
     :nd4j-common-tests) PROFILES+=(platform-tests) ;;
+    # nd4j-backend-impls/pom.xml lists nd4j-sdx-model / nd4j-sdx-litertlm only under profile sdx.
+    :nd4j-sdx-model|:nd4j-sdx-litertlm) PROFILES+=(sdx) ;;
   esac
 done
 MVN_ARGS=(install -DskipTests)

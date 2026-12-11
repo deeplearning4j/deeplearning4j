@@ -581,7 +581,13 @@ public class KernelSpecLegacyIdentityParityTest {
             DataType dtype = dtypeFromCode(m.group(4));
             if (dtype == null) continue;
             String identity = "legacy/" + m.group(2) + "/" + m.group(3);
-            String gap = rowParityGap(lane, identityRows.get(identity), dtype, builds);
+            String rowName = identityRows.get(identity);
+            BuildRow build = rowName != null ? builds.get(rowName) : null;
+            // A legacyAlias pointing to a CANONICAL declarable row (e.g. legacy/BROADCAST/0 -> add)
+            // is intentionally owned by legacyIdentityParity because laneRowParity exercises the
+            // canonical declarable op rather than the legacy op wrapper.
+            if (build != null && "CANONICAL".equals(build.identityKind)) continue;
+            String gap = rowParityGap(lane, rowName, dtype, builds);
             if (gap != null) gaps.add(lane.name() + " " + identity + " " + dtype + " " + m.group(9) + ": " + gap);
         }
         assertTrue(gaps.isEmpty(), () -> gaps.size() + " row-backed legacy cell(s) that laneRowParity does not run "
@@ -1580,6 +1586,9 @@ public class KernelSpecLegacyIdentityParityTest {
      */
     private static Integer runLegacyEmitVariant(LegacyCase c, Class<?> opClass, LegacyVariant variant) {
         Integer registerPressureCuts = null;
+        final boolean previousPrimitiveHelpers = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
         final boolean previousDspRef = InferenceSession.isDynamicShapePlanEnabled();
         INDArray expected;
         String resolvedOpName;
@@ -1638,15 +1647,25 @@ public class KernelSpecLegacyIdentityParityTest {
                     registerPressureCuts =
                             KernelSpecLaneRowParityTest.laneRegisterPressureCuts(sd, c.lane, resolvedOpName);
                 }
+                List<INDArray> legacyInputsList = new ArrayList<>();
+                for (int idx = 0; ; idx++) {
+                    SDVariable inVar = sd.getVariable("in" + idx);
+                    if (inVar == null || inVar.getArr() == null) break;
+                    legacyInputsList.add(inVar.getArr());
+                }
+                INDArray[] legacyInputs = legacyInputsList.toArray(new INDArray[0]);
+                List<IArgRow> syntheticIArgs = variant.axisReduce
+                        ? Collections.singletonList(new IArgRow(0, "axis", 0, 1L))
+                        : Collections.emptyList();
                 // The identity's own registered row, when the census names one: the comparison reads
                 // that row's declared facts (fmaSum=, CONTRACT_ROW_ULP) on lanes whose policy asks.
                 String buildRowName = c.rowName != null ? c.rowName : "legacy/" + c.family + "/" + c.opNum;
                 BuildRow syntheticBuild = new BuildRow(buildRowName, resolvedOpName,
-                        "LEGACY", "", 0, 0, "GENERIC", false, 0, "");
+                        "LEGACY", "", legacyInputs.length, 0, "GENERIC", false, 0, "");
                 CatalogRow row = new CatalogRow(c.lane, c.dtype, syntheticBuild, Collections.emptyList(),
-                        Collections.emptyList(), Collections.emptyList(), null, Collections.emptyList(), null,
+                        syntheticIArgs, Collections.emptyList(), null, Collections.emptyList(), null,
                         SampleArgs.NONE);
-                KernelCatalogComparison.assertOutputMatches(row, context, new INDArray[0], expected, actual, 0);
+                KernelCatalogComparison.assertOutputMatches(row, context, legacyInputs, expected, actual, 0);
             } finally {
                 if (pin != null) pin.close();
                 restoreLaneEnvironment.run();
@@ -1654,6 +1673,9 @@ public class KernelSpecLegacyIdentityParityTest {
         } finally {
             if (diagScope != null) diagScope.close();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
+        }
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(previousPrimitiveHelpers);
         }
         return registerPressureCuts;
     }

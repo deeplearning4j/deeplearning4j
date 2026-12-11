@@ -95,10 +95,10 @@ public class CublasReducedPrecisionReductionDeterminismTest extends BaseNd4jTest
         }
     }
 
-    /** Seeded values in [0.5, 1.5) of {@code dtype} (no Nd4j.rand dtype+Random overload exists). */
-    private static INDArray midBinade(DataType dtype, int rows, int cols, Random rng) {
+    /** Seeded mid-binade values of {@code dtype}; scaled for large K on HALF so the exact dot stays below 65504. */
+    private static INDArray midBinade(DataType dtype, int rows, int cols, float lo, float span, Random rng) {
         final float[] values = new float[rows * cols];
-        for (int i = 0; i < values.length; i++) values[i] = 0.5f + rng.nextFloat();
+        for (int i = 0; i < values.length; i++) values[i] = lo + span * rng.nextFloat();
         return Nd4j.createFromArray(values).reshape(rows, cols).castTo(dtype);
     }
 
@@ -109,11 +109,13 @@ public class CublasReducedPrecisionReductionDeterminismTest extends BaseNd4jTest
         Assumptions.assumeTrue(isCudaBackend(), "the reduced-precision-reduction flag is a cuBLAS handle knob");
 
         final Random rng = new Random(c.seed);
-        // Values in [0.5, 1.5): every product lands mid-binade, so the 16-bit partial reduction's stall
-        // behaviour (half an ulp of the running sum absorbing the chunk sums) is exactly the regime the
-        // u-cublas-knobs margin model describes, and a FP32 accumulation stays comfortably inside the bound
-        final INDArray x = midBinade(c.dtype, c.m, c.k, rng);
-        final INDArray y = midBinade(c.dtype, c.k, c.n, rng);
+        // Values in [0.5, 1.5) (or [0.25, 0.75) for HALF K > 32768 where mean 1.0 * K = 131072 overflows FP16's
+        // 65504 max finite): every product lands mid-binade, so the 16-bit partial reduction's stall behaviour
+        // (half an ulp of the running sum absorbing the chunk sums) is exercised while FP32 accumulation stays finite.
+        final float lo = (c.dtype == DataType.HALF && c.k > 32768) ? 0.25f : 0.5f;
+        final float span = (c.dtype == DataType.HALF && c.k > 32768) ? 0.5f : 1.0f;
+        final INDArray x = midBinade(c.dtype, c.m, c.k, lo, span, rng);
+        final INDArray y = midBinade(c.dtype, c.k, c.n, lo, span, rng);
 
         // The exact reference: the same stored operands contracted in DOUBLE
         final INDArray expected = Nd4j.matmul(x.castTo(DataType.DOUBLE), y.castTo(DataType.DOUBLE));

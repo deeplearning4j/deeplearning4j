@@ -4,10 +4,12 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.factory.Nd4j;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class FileBackedTensorTest {
     @Test
     void mappedStorageSurvivesChannelCloseAndSupportsViewsAndCasts() throws Exception {
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "FileBackedTensor host mmap storage requires the CPU backend");
         assertTrue(Nd4j.getBackend().getClass().getName().contains(".cpu."));
         for (DataType type : new DataType[]{DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.BFLOAT16}) {
             try (var array = FileBackedTensor.allocate(type, new long[]{3, 5})) {

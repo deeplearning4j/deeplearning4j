@@ -20,6 +20,7 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <graph/kernelspec/EinsumContract.h>
 #include <graph/kernelspec/ElementTypeTable.h>
+#include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/MatmulContract.h>
 #include <graph/kernelspec/MatmulGemmFlags.h>
 #include <graph/kernelspec/MetaOpTable.h>
@@ -102,13 +103,12 @@ DataType gemmAccumulator(DataType a, DataType b, DataType z) {
 DataType floatAccumulatorOf(DataType storage, FloatAccumulatorPolicy policy) {
   switch (policy) {
     case FloatAccumulatorPolicy::WIDEN_HALF_BF16:
-      // narrowFloat is exactly {HALF, BFLOAT16}; held-as width otherwise
-      // leaves storage unchanged (ElementTypeTable.h). Deliberately not
-      // DataTypeUtils::accumulatorType (ADR-0166, "Named policies" section):
-      // accumulatorType also widens narrow integers to INT32/UINT32, which
-      // this policy's non-float callers (e.g. EinsumTemplates.h) require to
-      // pass through unchanged.
-      return narrowFloat(storage) ? DataType::FLOAT32 : storage;
+      // narrowFloat is {HALF, BFLOAT16} and isFp8StorageType is {FLOAT8, FLOAT8_E5M2};
+      // KernelSpec computes arithmetic in FLOAT32 over every sub-32-bit float storage
+      // (bindLaneTypes's CENTRAL_COMPUTE_TYPE rule), while leaving integers, BOOL,
+      // FLOAT32 and DOUBLE unchanged (unlike DataTypeUtils::accumulatorType, which also
+      // widens narrow integers to INT32/UINT32).
+      return (narrowFloat(storage) || isFp8StorageType(storage)) ? DataType::FLOAT32 : storage;
     case FloatAccumulatorPolicy::DOUBLE_OR_FLOAT32:
       // Deliberately not DataTypeUtils::accumulatorType (ADR-0166): this
       // policy sends every non-DOUBLE storage, including BOOL and integers,
@@ -648,11 +648,36 @@ MatmulContract describeMatmulContract(const SlotDescriptor& slot, const std::vec
       const DataType contracted = left == right ? left : DataTypeUtils::pickPairwiseResultType(left, right);
       c.accumulatorType = gemmAccumulator(contracted, contracted, outputType);
       if (c.accumulatorType == DataType::UNKNOWN) return reject("unsupported contraction compute dtype");
-      std::vector<DataType> cast{left, right};
-      if (c.biasInput >= 0) cast.push_back(inputTypes[static_cast<size_t>(c.biasInput)]);
-      for (DataType type : cast) {
+      for (DataType type : {left, right}) {
         if (!castLoadsExactly(type, contracted, c.accumulatorType))
           return reject(row.name + " casts " + typeName(type) + " to " + typeName(contracted) +
+                        " before contracting in " + typeName(c.accumulatorType) +
+                        ", a rounding its program does not state");
+      }
+      if (c.biasInput >= 0) {
+        const DataType bias = inputTypes[static_cast<size_t>(c.biasInput)];
+        // When the row's epilogue explicitly states storageRound(g.input(1)) and outputType == contracted,
+        // loading bias into the accumulator without rounding first reproduces native's cast to outputType.
+        bool epilogueRoundsBias = false;
+        if (outputType == contracted && !row.matmulEpilogue.empty()) {
+          const auto& nodes = row.matmulEpilogue.nodes();
+          for (const ExprNode& n : nodes) {
+            if (n.op == ExprOp::STORAGE_ROUND && n.a >= 0 &&
+                static_cast<size_t>(n.a) < nodes.size() &&
+                nodes[static_cast<size_t>(n.a)].op == ExprOp::INPUT &&
+                nodes[static_cast<size_t>(n.a)].index == 1) {
+              epilogueRoundsBias = true;
+              break;
+            }
+          }
+        }
+        const bool biasLoadsExactlyIntoAcc =
+            bias == c.accumulatorType ||
+            (DataTypeUtils::isR(bias) && DataTypeUtils::isR(c.accumulatorType) &&
+             DataTypeUtils::sizeOf(bias) < DataTypeUtils::sizeOf(c.accumulatorType));
+        if (!(epilogueRoundsBias && biasLoadsExactlyIntoAcc) &&
+            !castLoadsExactly(bias, contracted, c.accumulatorType))
+          return reject(row.name + " casts " + typeName(bias) + " to " + typeName(contracted) +
                         " before contracting in " + typeName(c.accumulatorType) +
                         ", a rounding its program does not state");
       }

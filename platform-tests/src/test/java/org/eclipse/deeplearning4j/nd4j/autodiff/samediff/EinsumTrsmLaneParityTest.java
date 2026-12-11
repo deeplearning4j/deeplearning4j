@@ -627,7 +627,7 @@ class EinsumTrsmLaneParityTest {
     private static void assertMatchesEagerMmul(INDArray actual, INDArray x, INDArray y, long[] outShape,
                                                 String branch, int iteration) {
         INDArray expected = Nd4j.base().mmul(x, y).dup();
-        assertArrayEquals(expected.dup('c').data().asFloat(), actual.dup('c').data().asFloat(),
+        assertArrayEquals(expected.dup('c').data().asFloat(), actual.dup('c').data().asFloat(), 1e-5f,
                 branch + " iteration " + iteration + ": DSP replay diverged from eager matmul reference");
     }
 

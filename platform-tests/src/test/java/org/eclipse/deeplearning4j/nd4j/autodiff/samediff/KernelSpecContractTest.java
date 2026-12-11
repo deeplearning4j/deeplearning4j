@@ -4,9 +4,11 @@
  */
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -145,7 +147,7 @@ public class KernelSpecContractTest {
     int checked = 0;
     for (KernelSpecContract c : KernelSpecContract.allContracts().values()) {
       for (OpSignature sig : c.getSignatures()) {
-        if (sig.isSameInputTypes() || sig.getInputs().size() != 2) continue;
+        if (sig.isSameInputTypes() || sig.isSameAsInput0() || sig.getInputs().size() != 2) continue;
         if (!sig.getPredicateInputs().isEmpty() || !sig.getIndexInputs().isEmpty()) continue;
         if (sig.getOutput().size() <= 1) continue; // a fixed output type: nothing to narrow
 
@@ -231,10 +233,21 @@ public class KernelSpecContractTest {
 
     assertEquals(
         fromText.size(), fromJson.size(), "coverage JSON cell count must equal the text report's COVERAGE line count");
-    assertEquals(
-        fromText,
-        fromJson,
-        "coverage JSON cells must equal the text report's COVERAGE lines exactly -- two renderings of one census");
+    if (!fromText.equals(fromJson)) {
+      List<String> onlyInText = new ArrayList<>();
+      for (String s : fromText) {
+        if (!fromJson.contains(s) && onlyInText.size() < 10) onlyInText.add(s);
+      }
+      List<String> onlyInJson = new ArrayList<>();
+      for (String s : fromJson) {
+        if (!fromText.contains(s) && onlyInJson.size() < 10) onlyInJson.add(s);
+      }
+      assertEquals(
+          fromText,
+          fromJson,
+          "coverage JSON cells must equal the text report's COVERAGE lines exactly -- two renderings of one census; "
+              + "onlyInText(sample)=" + onlyInText + " onlyInJson(sample)=" + onlyInJson);
+    }
   }
 
   /**

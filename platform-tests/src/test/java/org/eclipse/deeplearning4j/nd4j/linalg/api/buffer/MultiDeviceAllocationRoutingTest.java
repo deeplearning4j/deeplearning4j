@@ -50,11 +50,18 @@ public class MultiDeviceAllocationRoutingTest {
                     + " isDefault=" + d.isDefault());
         }
 
-        int gpuCount = (int) allDevices.stream()
-                .filter(d -> d.getDeviceType().isGpu()).count();
-        System.out.println("GPU count in BackendRegistry = " + gpuCount);
-        assertEquals(numDevices, gpuCount,
-                "BackendRegistry should have the same number of GPUs as NativeOps reports");
+        if (Nd4j.getEnvironment().isCPU()) {
+            long cpuCount = allDevices.stream()
+                    .filter(d -> !d.getDeviceType().isGpu()).count();
+            assertEquals(numDevices, cpuCount,
+                    "BackendRegistry should have the same number of CPU devices as NativeOps reports");
+        } else {
+            int gpuCount = (int) allDevices.stream()
+                    .filter(d -> d.getDeviceType().isGpu()).count();
+            System.out.println("GPU count in BackendRegistry = " + gpuCount);
+            assertEquals(numDevices, gpuCount,
+                    "BackendRegistry should have the same number of GPUs as NativeOps reports");
+        }
     }
 
     /**

@@ -546,7 +546,7 @@ public class OnnxRuntimeRunner implements Closeable {
      */
     public Map<String, SDValue> execValues(Map<String, SDValue> input, List<String> customOutputNames) {
         // Validate inputs first
-        if (input == null || input.isEmpty()) {
+        if (input == null || (input.isEmpty() && session.GetInputCount() > 0)) {
             throw new IllegalArgumentException("No inputs provided. Model expects the following inputs: " + 
                     getAvailableInputNames());
         }
@@ -577,10 +577,10 @@ public class OnnxRuntimeRunner implements Closeable {
         long numInputNodes = session.GetInputCount();
         long numOutputNodes = actualOutputs.size();
 
-        PointerPointer<BytePointer> inputNodeNames = new PointerPointer<>(numInputNodes);
+        PointerPointer<BytePointer> inputNodeNames = numInputNodes > 0 ? new PointerPointer<>(numInputNodes) : null;
         PointerPointer<BytePointer> outputNodeNames = new PointerPointer<>(numOutputNodes);
 
-        Value inputVal = new Value(numInputNodes);
+        Value inputVal = numInputNodes > 0 ? new Value(numInputNodes) : null;
         for (long i = 0; i < numInputNodes; i++) {
             BytePointer inputName = session.GetInputNameAllocated(i, allocator);
             inputNodeNames.put(i, inputName);
@@ -609,7 +609,9 @@ public class OnnxRuntimeRunner implements Closeable {
         }
 
         // reset position after iterating
-        inputVal.position(0);
+        if (inputVal != null) {
+            inputVal.position(0);
+        }
 
         for (int i = 0; i < numOutputNodes; i++) {
             outputNodeNames.put(i, new BytePointer(actualOutputs.get(i)));
@@ -662,7 +664,7 @@ public class OnnxRuntimeRunner implements Closeable {
      */
     public Map<String, INDArray> exec(Map<String, INDArray> input, List<String> customOutputNames) {
         // Validate inputs first
-        if (input == null || input.isEmpty()) {
+        if (input == null || (input.isEmpty() && !inputs.isEmpty())) {
             throw new IllegalArgumentException("No inputs provided. Model expects the following inputs: " + 
                     getAvailableInputNames());
         }
@@ -708,10 +710,10 @@ public class OnnxRuntimeRunner implements Closeable {
         long numInputNodes = session.GetInputCount();
         long numOutputNodes = actualOutputs.size();
 
-        PointerPointer<BytePointer> inputNodeNames = new PointerPointer<>(numInputNodes);
+        PointerPointer<BytePointer> inputNodeNames = numInputNodes > 0 ? new PointerPointer<>(numInputNodes) : null;
         PointerPointer<BytePointer> outputNodeNames = new PointerPointer<>(numOutputNodes);
 
-        Value inputVal = new Value(numInputNodes);
+        Value inputVal = numInputNodes > 0 ? new Value(numInputNodes) : null;
 
         for (int i = 0; i < numInputNodes; i++) {
             String inputName = inputs.get(i).getName();
@@ -723,7 +725,9 @@ public class OnnxRuntimeRunner implements Closeable {
         }
 
         // reset position after iterating
-        inputVal.position(0);
+        if (inputVal != null) {
+            inputVal.position(0);
+        }
 
         for (int i = 0; i < numOutputNodes; i++) {
             outputNodeNames.put(i, new BytePointer(actualOutputs.get(i)));

@@ -26,6 +26,7 @@
 
 #include <helpers/ConstantShapeHelper.h>
 #include <ops/declarable/headers/llm.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #include <ops/declarable/helpers/rwkv_wkv.h>
 
 namespace sd {
@@ -68,8 +69,9 @@ DECLARE_SHAPE_FN(rwkv_wkv6) {
     // Output 0: y, same shape as k [B,T,H,S]. Output 1: stateOut, same shape
     // as the mandatory state input [B,H,S,S] (RecurrentScanContract's
     // stateOut invariant -- ADR-0141).
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(0))->primary(),
-                      ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(5))->primary());
+    const DataType outType = joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outType, inputShape->at(0)),
+                      ConstantShapeHelper::getInstance().createShapeInfo(outType, inputShape->at(5)));
 }
 #endif
 
@@ -108,8 +110,9 @@ DECLARE_TYPES(rwkv_wkv7) {
 DECLARE_SHAPE_FN(rwkv_wkv7) {
     // Output 0: y, same shape as k (input index 2) [B,T,H,S]. Output 1:
     // stateOut, same shape as the mandatory state input (index 6) [B,H,S,S].
-    return SHAPELIST(ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(2))->primary(),
-                      ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(6))->primary());
+    const DataType outType = joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outType, inputShape->at(2)),
+                      ConstantShapeHelper::getInstance().createShapeInfo(outType, inputShape->at(6)));
 }
 #endif
 

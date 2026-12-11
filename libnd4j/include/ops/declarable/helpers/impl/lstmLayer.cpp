@@ -197,69 +197,25 @@ void lstmLayerActivationDeriv(NDArray* x, int opId, float alpha, float beta, NDA
 static void clipDeriv(const double clipVal, NDArray& c, NDArray& z0, NDArray& z1, NDArray& z2, NDArray& z3) {
   if (clipVal == 0) return;
 
-  // Direct buffer access to avoid O(n^2) sync from per-element p()/e() calls.
-  // FIX for non-contiguous sub-views: bufferAsT<T>() returns primary() + _offset*sizeof(T),
-  // while getOffset(i) returns _offset + COORDS2INDEX(i). Using both together double-counts
-  // _offset and causes a buffer overrun for gates beyond column 0 (zf/zg/zo with _offset>0).
-  // Correct: keep bufferAsT<T>() for the sync-aware host pointer, subtract NDArray offset()
-  // from getOffset(i) so only COORDS2INDEX(i) is added to the already-offset base pointer.
-  NDArray::prepareSpecialUse({&z0, &z1, &z2, &z3}, {&c});
-  const bool isDouble = c.dataType() == DataType::DOUBLE;
-  const auto cOff  = c.offset();
-  const auto z0Off = z0.offset();
-  const auto z1Off = z1.offset();
-  const auto z2Off = z2.offset();
-  const auto z3Off = z3.offset();
-  if (isDouble) {
-    auto cBuf  = c.bufferAsT<double>();
-    auto z0Buf = z0.bufferAsT<double>();
-    auto z1Buf = z1.bufferAsT<double>();
-    auto z2Buf = z2.bufferAsT<double>();
-    auto z3Buf = z3.bufferAsT<double>();
+  // Device-resident mask so device-only CUDA DSP slot buffers never dereference a null primary()
+  // buffer, all float dtypes (DOUBLE/FLOAT/HALF/BFLOAT16) stay exact, and CUDA graph capture
+  // records pure device kernels with no host sync.
+  const double absClip = clipVal < 0.0 ? -clipVal : clipVal;
+  auto* ctx = c.getContext();
+  std::vector<LongType> shape(c.shapeOf(), c.shapeOf() + c.rankOf());
+  NDArray absC(c.ordering(), shape, c.dataType(), ctx);
+  c.applyTransform(transform::Abs, &absC);
 
-    auto func = PRAGMA_THREADS_FOR {
-      for (sd::LongType i = start; i < stop; ++i) {
-        const auto val = cBuf[c.getOffset(i) - cOff];
-        if (val == -static_cast<double>(clipVal) || val == static_cast<double>(clipVal)) {
-          z0Buf[z0.getOffset(i) - z0Off] = 0.0;
-          z1Buf[z1.getOffset(i) - z1Off] = 0.0;
-          z2Buf[z2.getOffset(i) - z2Off] = 0.0;
-          z3Buf[z3.getOffset(i) - z3Off] = 0.0;
-        }
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, c.lengthOf());
-  } else {
-    auto cBuf  = c.bufferAsT<float>();
-    auto z0Buf = z0.bufferAsT<float>();
-    auto z1Buf = z1.bufferAsT<float>();
-    auto z2Buf = z2.bufferAsT<float>();
-    auto z3Buf = z3.bufferAsT<float>();
+  NDArray keepMask(c.ordering(), shape, DataType::BOOL, ctx);
+  absC.applyScalar(scalar::NotEqualTo, absClip, &keepMask);
 
-    auto func = PRAGMA_THREADS_FOR {
-      for (sd::LongType i = start; i < stop; ++i) {
-        const auto val = cBuf[c.getOffset(i) - cOff];
-        if (val == -clipVal || val == clipVal) {
-          z0Buf[z0.getOffset(i) - z0Off] = 0.f;
-          z1Buf[z1.getOffset(i) - z1Off] = 0.f;
-          z2Buf[z2.getOffset(i) - z2Off] = 0.f;
-          z3Buf[z3.getOffset(i) - z3Off] = 0.f;
-        }
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, c.lengthOf());
-  }
+  NDArray keepScale(c.ordering(), shape, c.dataType(), ctx);
+  keepScale.assign(&keepMask);
 
-  // Single sync after all writes
-  z0.tickWriteHost();
-  z0.syncToDevice();
-  z1.tickWriteHost();
-  z1.syncToDevice();
-  z2.tickWriteHost();
-  z2.syncToDevice();
-  z3.tickWriteHost();
-  z3.syncToDevice();
-  NDArray::registerSpecialUse({&z0, &z1, &z2, &z3}, {&c});
+  z0.applyPairwiseTransform(pairwise::Multiply, &keepScale, &z0);
+  z1.applyPairwiseTransform(pairwise::Multiply, &keepScale, &z1);
+  z2.applyPairwiseTransform(pairwise::Multiply, &keepScale, &z2);
+  z3.applyPairwiseTransform(pairwise::Multiply, &keepScale, &z3);
 }
 
 //////////////////////////////////////////////////////////////////////////

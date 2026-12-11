@@ -28,7 +28,11 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2D;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2D.Divisor;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2DDerivative;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling3D;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling3DDerivative;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Pooling2DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Pooling3DConfig;
@@ -121,9 +125,13 @@ public class OneDnnDerivedPoolParityTest {
      */
     private static boolean isPoolDeclined(String op, DataType type) {
         if (type == DataType.DOUBLE) return true;
-        if (!isNewIntPoolType(type)) return false;
         boolean backward = op.endsWith("_bp");
         boolean max = op.startsWith("maxpool");
+        // Pooling ADR 0181 rule 5: float MAX_POOL / MAX_POOL_BP stay native (oneDNN ignores NaN and seeds lowest()).
+        if (max && type.isFPType()) return true;
+        if (!isNewIntPoolType(type)) return false;
+        // INT32 MAX_POOL forward is declined by poolAdmissionRejection; only INT8/UINT8 MAX_POOL forward is admitted.
+        if (type == DataType.INT32) return true;
         return backward || !max;
     }
 
@@ -301,14 +309,19 @@ public class OneDnnDerivedPoolParityTest {
 
     private static INDArray pool2dGrad(boolean helpers, String fwdOp, INDArray x) {
         return withHelpers(helpers, () -> {
-            SameDiff sd = SameDiff.create();
-            SDVariable xVar = sd.var("x", x);
             Pooling2DConfig config = Pooling2DConfig.builder()
                     .kH(2).kW(2).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
                     .isNHWC(false)
                     .divisor(Divisor.EXCLUDE_PADDING)
                     .paddingMode(PaddingMode.VALID)
+                    .type(fwdOp.equals("maxpool2d") ? Pooling2D.Pooling2DType.MAX : Pooling2D.Pooling2DType.AVG)
                     .build();
+            if (x.dataType().isIntType()) {
+                INDArray gradO = Nd4j.ones(x.dataType(), 1, 2, 3, 3);
+                return Nd4j.exec(new Pooling2DDerivative(x, gradO, null, config))[0].dup();
+            }
+            SameDiff sd = SameDiff.create();
+            SDVariable xVar = sd.var("x", x);
             SDVariable out = fwdOp.equals("maxpool2d") ? sd.cnn().maxPooling2d("out", xVar, config)
                                                         : sd.cnn().avgPooling2d("out", xVar, config);
             sd.setLossVariables(sd.sum("loss", sd.math().square(out)).name());
@@ -361,12 +374,22 @@ public class OneDnnDerivedPoolParityTest {
 
     private static INDArray pool3dGrad(boolean helpers, String fwdOp, INDArray x) {
         return withHelpers(helpers, () -> {
-            SameDiff sd = SameDiff.create();
-            SDVariable xVar = sd.var("x", x);
             Pooling3DConfig config = Pooling3DConfig.builder()
                     .kD(1).kH(2).kW(2).sD(1).sH(1).sW(1).pD(0).pH(0).pW(0).dD(1).dH(1).dW(1)
                     .isNCDHW(true)
                     .build();
+            if (x.dataType().isIntType()) {
+                INDArray gradO = Nd4j.ones(x.dataType(), 1, 2, 2, 3, 3);
+                Pooling3D.Pooling3DType kind = fwdOp.equals("maxpool3dnew")
+                        ? Pooling3D.Pooling3DType.MAX : Pooling3D.Pooling3DType.AVG;
+                return Nd4j.exec(Pooling3DDerivative.derivativeBuilder()
+                        .inputArrays(new INDArray[]{x, gradO})
+                        .pooling3DConfig(config)
+                        .type(kind)
+                        .build())[0].dup();
+            }
+            SameDiff sd = SameDiff.create();
+            SDVariable xVar = sd.var("x", x);
             SDVariable out = fwdOp.equals("maxpool3dnew") ? sd.cnn().maxPooling3d("out", xVar, config)
                                                            : sd.cnn().avgPooling3d("out", xVar, config);
             sd.setLossVariables(sd.sum("loss", sd.math().square(out)).name());

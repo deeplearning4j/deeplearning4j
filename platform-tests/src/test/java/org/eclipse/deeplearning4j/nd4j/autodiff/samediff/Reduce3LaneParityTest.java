@@ -71,7 +71,7 @@ class Reduce3LaneParityTest {
 
     private enum Dims { FULL, ROW, COL }
 
-    private static final List<String> CANDIDATE_LANES = List.of("MLIR CPU JIT", "PTX", "NVRTC");
+    private static final List<String> CANDIDATE_LANES = List.of("MLIR CPU JIT", "PTX Template", "NVRTC");
 
     @FunctionalInterface
     private interface RowGraph {

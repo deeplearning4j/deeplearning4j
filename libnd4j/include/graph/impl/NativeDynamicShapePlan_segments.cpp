@@ -1605,6 +1605,8 @@ GraphBackendRequest NativeDynamicShapePlan::makeGraphBackendRequest() const {
   const size_t numRecords = lastExternalInputShapeInfoPtrs_.size();
   request.externalInputShapeInfos = numRecords > 0 ? lastExternalInputShapeInfoPtrs_.data() : nullptr;
   request.numExternalInputShapeInfos = static_cast<int>(numRecords);
+  request.externalInputOffsets =
+      (numRecords > 0 && lastExternalInputOffsets_.size() == numRecords) ? lastExternalInputOffsets_.data() : nullptr;
   // recordExternalInputs rebuilds both value tables with the shape-info table.
   const bool valuesRecorded = lastExternalInputValuePtrs_.size() == numRecords &&
                               lastExternalInputValueCounts_.size() == numRecords && numRecords > 0;
@@ -1833,6 +1835,21 @@ GraphBackendRequest NativeDynamicShapePlan::makeSegmentGraphBackendRequest(
   const bool strictSingleBackend = ModeContract::forMode(graphExecutionMode_).requiresCompilation &&
                                    graphBackendCandidatesBuilt_ && graphBackendCandidates_.size() == 1;
   request.capabilityOnly = request.explicitSegmentOverride || strictSingleBackend;
+  // Segments with value-dependent shapes, host-readback inputs, or data-dependent output extents
+  // need live output slots during admission/precompile/re-admission (e.g. repeat with computed
+  // counts from an upstream segment), matching setSegmentBackendOverride and CPU precompile.
+  if (outputSlots_ != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
+      seg.def.startSlot >= 0 && seg.def.endSlot < numSlots_) {
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+      const NativeSlot& slot = slots_[s];
+      if (slot.flags.outputShapeDependsOnInputValues || slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK) ||
+          slot.hasDynamicOutputSize()) {
+        request.liveOutputSlots = outputSlots_;
+        request.numLiveOutputSlots = totalOutputSlots_;
+        break;
+      }
+    }
+  }
   return request;
 }
 
@@ -1935,10 +1952,10 @@ IntraSegmentShapeControlViolation findIntraSegmentShapeControlProducer(
 // row is not instantiated, as there) and each backend's isResolvable / isAvailable, the answers the resolver read. It
 // makes no device call, synchronizes nothing and changes no state. (c) names no per-backend cause: GraphBackend has no
 // cause channel yet (ADR-0201 Decision 7 item 8).
-std::string describeEmptyGraphBackendChain(const GraphBackendRequest& request,
-                                           const std::vector<std::string>& backendPriority,
-                                           const std::vector<GraphBackend*>& planCandidates,
-                                           const std::string& segmentPin) {
+std::string describeEmptyGraphBackendChainImpl(const GraphBackendRequest& request,
+                                               const std::vector<std::string>& backendPriority,
+                                               const std::vector<GraphBackend*>& planCandidates,
+                                               const std::string& segmentPin) {
   const auto join = [](const std::vector<std::string>& names) {
     std::string joined;
     for (const std::string& name : names) {
@@ -1982,6 +1999,12 @@ std::string describeEmptyGraphBackendChain(const GraphBackendRequest& request,
 }
 }  // namespace
 
+std::string NativeDynamicShapePlan::describeEmptyGraphBackendChain(
+    const GraphBackendRequest& request, const std::vector<GraphBackend*>& planCandidates,
+    const std::string& segmentPin) const {
+  return describeEmptyGraphBackendChainImpl(request, backendPriority_, planCandidates, segmentPin);
+}
+
 DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     GraphSegment& seg, NDArray** externalArrays, int numExt, void* stream) {
   DSP_REQUIRE_PLAN_PHASE_AT_LEAST(PlanPhase::SLOT_BY_SLOT, "executeSegmentWithGraphBackend");
@@ -2019,7 +2042,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
   const auto chain = segmentGraphBackendCandidates(seg);
   if (chain.empty()) {
     const std::string cause = describeEmptyGraphBackendChain(
-        makeSegmentGraphBackendRequest(seg), backendPriority_, getGraphBackendCandidates(), seg.def.backendOverride);
+        makeSegmentGraphBackendRequest(seg), getGraphBackendCandidates(), seg.def.backendOverride);
     DSP_DIAG(BACKEND,
              "graph backend resolver produced no candidates for mode=%d seg[%d-%d]: %s",
              static_cast<int>(graphExecutionMode_), seg.def.startSlot,
@@ -2833,6 +2856,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                     "CPU compilation triggered during REPLAYING phase");
   }
 
+  const uint64_t previousCompiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+
   if (isRecompileDueToShapeChange) {
     DSP_SEG_EVENT(seg, RECOMPILE_TRIGGERED,
                   "dynamic boundary shape changed; refreshing segment before backend compile");
@@ -2856,10 +2881,11 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     DSP_DIAG_SEG(COMPILE, seg.def.startSlot,
                  "seg[%d-%d] needs compile: %s (execCount=%d shapeKey=%lld->%lld backend=%s)",
                  seg.def.startSlot, seg.def.endSlot,
-                 backendIdentityChanged ? "backend-identity-missing-or-changed" :
-                 (seg.exec.executionCount == 1 ? "first-compile" : "shape-key-changed"),
+                 isRecompileDueToShapeChange ? "shape-key-changed" :
+                 (backendIdentityChanged ? "backend-identity-missing-or-changed" :
+                 (seg.exec.executionCount == 1 ? "first-compile" : "shape-key-changed")),
                  seg.exec.executionCount,
-                 static_cast<long long>(seg.def.shapeKeyState.compiledShapeKey),
+                 static_cast<long long>(previousCompiledShapeKey),
                  static_cast<long long>(segShapeKey),
                  backendName);
   }
@@ -6070,15 +6096,32 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       bool needRetireCheck = (stepIdx == seg.def.startSlot) || hadDeferredReclaim;
       for (int ps = lastReclaimSyncedStep + 1; ps <= stepIdx; ++ps) {
         if (expiringHead[ps] != -1) needRetireCheck = true;
-        const auto& psSlot = slots_[ps];
-        for (int o = 0; o < psSlot.wiring.numOutputs; ++o) {
-          const int si = psSlot.wiring.outputSlotIndices[o];
+        auto trackOutputSlot = [&](int si) {
           if (si >= 0 && si < totalOutputSlots_ && outputSlots_[si] != nullptr) {
             if (slotActiveFlag[si]) {
               needRetireCheck = true;
             } else {
               slotActiveFlag[si] = 1;
               activeOutputSlots.push_back(si);
+            }
+          }
+        };
+        const auto& psSlot = slots_[ps];
+        for (int o = 0; o < psSlot.wiring.numOutputs; ++o) {
+          trackOutputSlot(psSlot.wiring.outputSlotIndices[o]);
+        }
+        // A fused chain head writes its member tail slots' outputs during the
+        // head's step; track them immediately so CPU_LAST_USE_RELEASE does not
+        // misclassify the tail output buffer as unreferenced before the tail
+        // step (FUSED_TAIL_SKIP) is reached.
+        if (psSlot.fusedChain.isFusedChainHead && psSlot.fusedChain.fusedChainLength > 0) {
+          const int chainLen = std::min(psSlot.fusedChain.fusedChainLength, MAX_FUSED_CHAIN);
+          for (int ci = 0; ci < chainLen; ++ci) {
+            const int memberStep = psSlot.fusedChain.fusedChainSlots[ci];
+            if (memberStep < 0 || memberStep >= numSlots_) continue;
+            const auto& memberSlot = slots_[memberStep];
+            for (int o = 0; o < memberSlot.wiring.numOutputs; ++o) {
+              trackOutputSlot(memberSlot.wiring.outputSlotIndices[o]);
             }
           }
         }
@@ -6301,6 +6344,22 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   if (planLifecycle_.isShapesFrozen()) {
     pinSegmentGraphBakedSlots(seg, externalArrays, numExt, /*pinOwnedOutputs=*/false);
   }
+
+#ifdef SD_CUDA
+  if (!pendingReboundWritebacks_.empty() && externalArrays == effectiveExternals_) {
+    const std::string writebackError = flushReboundWritebacks(
+        stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr,
+        seg.def.startSlot, executedEnd);
+    if (!writebackError.empty()) {
+      recordPlanFailureIfMissing(
+          Status::KERNEL_FAILURE,
+          std::string("CUDA slot-by-slot staging write-back [") +
+              std::to_string(seg.def.startSlot) + "-" + std::to_string(executedEnd) + "]: " +
+              writebackError);
+      return Status::KERNEL_FAILURE;
+    }
+  }
+#endif
 
   return Status::OK;
 }

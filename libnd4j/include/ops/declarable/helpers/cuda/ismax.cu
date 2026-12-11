@@ -51,7 +51,8 @@ static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
     /**
      * In case of vector-input for IsMax, it just turns into IndexReduce call + subsequent filler call
      */
-    auto indexMax = input->applyIndexReduce(indexreduce::IndexMax, &dimensions);
+    std::vector<LongType> emptyDims;
+    auto indexMax = input->applyIndexReduce(indexreduce::IndexMax, &emptyDims);
     auto targetIdx = indexMax->e<LongType>(0);
 
     dim3 launchDims = getLaunchDims("ismaxFill");

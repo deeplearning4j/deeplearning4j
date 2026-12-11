@@ -24,6 +24,7 @@
 #include <array/NDArray.h>
 #include <execution/LaunchContext.h>
 #include <helpers/MmulHelper.h>
+#include <system/Environment.h>
 
 #include <utility>
 #include <vector>
@@ -33,16 +34,16 @@ namespace ops {
 namespace helpers {
 
 // The compute type of an op whose value inputs each admit any type and whose outputs are floating: the type-promotion
-// join (ADR-0166, DataTypeUtils::pickPairwiseResultType) of the floating types among `types`, FLOAT32 when none of them
-// is floating. No floating input is narrowed to it, and an input that is not floating (an integer or boolean value
-// input) takes part by being converted to it. An index input (a sequence length) is not a value input: it is left out
-// of `types` and keeps its own type.
+// join (ADR-0166, DataTypeUtils::pickPairwiseResultType) of the floating types among `types`, or the runtime default
+// floating type (Environment::defaultFloatDataType) when none of them is floating. No floating input is narrowed to it,
+// and an input that is not floating (an integer or boolean value input) takes part by being converted to it. An index
+// input (a sequence length) is not a value input: it is left out of `types` and keeps its own type.
 //
 // The op's shape function gives its floating outputs this type and its body computes in it (ValueInputStage below), so
 // the two can never disagree.
 inline DataType valueInputJoinType(const std::vector<DataType>& types) {
   bool found = false;
-  DataType result = DataType::FLOAT32;
+  DataType result = Environment::getInstance().defaultFloatDataType();
   for (auto type : types) {
     if (!DataTypeUtils::isR(type)) continue;
     result = found ? DataTypeUtils::pickPairwiseResultType(result, type) : type;

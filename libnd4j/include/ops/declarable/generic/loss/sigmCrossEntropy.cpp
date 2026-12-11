@@ -209,14 +209,15 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
   auto dLdw = OUTPUT_VARIABLE(1);  // dL/dweights
   auto dLdl = OUTPUT_VARIABLE(2);  // dL/dlabels
 
-  // logits and labels are VALUE inputs (DECLARE_TYPES): they arrive in dLdp's float type, so every intermediate below,
-  // and the labelsSmoothing scalar built in the logits' type, is floating. weights are converted to that type, as
-  // mean_sqerr_loss_grad does, because the broadcast executor is not mixed-dtype safe.
+  // logits and labels are VALUE inputs (DECLARE_TYPES): they arrive in dLdp's float type, so every intermediate below
+  // is floating. weights are converted to that type, as mean_sqerr_loss_grad does, because the broadcast executor is
+  // not mixed-dtype safe.
   NDArray* const weightsIn = weights;
   if (weights->dataType() != dLdp->dataType()) weights = weights->cast(dLdp->dataType());
 
-  NDArray labelsSmoothing(logits->dataType(), block.launchContext());
-  labelsSmoothing.assign(T_ARG(0));
+  // Read labelSmoothing directly from host T_ARG(0) (just like the forward op): allocating a device NDArray and
+  // reading it back via .e<double>(0) would perform D2H during CUDA graph capture and read 0.0 instead of T_ARG(0).
+  const double labelsSmoothing = T_ARG(0);
 
   int reductionMode =
       INT_ARG(0);  // 0 - "none"; 1 - "weighted_sum";  2 - "weighted_mean";  3 - "weighted_sum_by_nonzero_weights"
@@ -261,10 +262,10 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
   // the same DataBuffer as labels). Writing smoothed values into a VIEW would corrupt the labels
   // input array, causing wrong results on repeated evaluations (e.g. gradient checks).
   auto newLabels = labels;
-  if (labelsSmoothing.e<float>(0) != 0.f) {
+  if (labelsSmoothing != 0.0) {
     newLabels = new NDArray(labels->shapeInfo(), labels->dataType(), false, block.launchContext());
     newLabels->assign(labels);
-    newLabels->applyScalar(scalar::SXELogitsSmoother, labelsSmoothing.e<float>(0), newLabels);
+    newLabels->applyScalar(scalar::SXELogitsSmoother, labelsSmoothing, newLabels);
   }
 
   auto ctx = block.launchContext();
@@ -317,7 +318,7 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 
   // dLdl = logits * (labelsSmoothing - 1) = -logits * (1 - labelsSmoothing)
   {
-    double smoothingMinus1 = labelsSmoothing.e<double>(0) - 1.0;
+    const double smoothingMinus1 = labelsSmoothing - 1.0;
     logits->applyScalar(scalar::Multiply, smoothingMinus1, dLdl);
   }
 

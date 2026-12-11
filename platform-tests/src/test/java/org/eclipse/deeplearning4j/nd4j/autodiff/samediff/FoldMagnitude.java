@@ -270,6 +270,46 @@ public final class FoldMagnitude {
     // ---- normalization rows --------------------------------------------------------------------------
 
     /**
+     * {@code |g_j| f_j^-beta + 2 alpha beta |x_j| sum_{i in M(j)} |g_i x_i| f_i^(-beta-1)} per element over the
+     * rows of the last axis: M of LRN backward ({@code lrn_bp}), where {@code f_i = bias + alpha * sum_{k in W(i)} x_k^2}
+     * and the two terms of {@code dx_j} (and the signed window sum {@code sum_i g_i x_i f_i^(-beta-1)}) can cancel.
+     */
+    public static INDArray lrnBackward(INDArray x, INDArray gradOut, long depth, double bias, double alpha,
+                                       double beta) {
+        final double[] v = x.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        final double[] g = gradOut.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        final int n = (int) x.size(x.rank() - 1);
+        final int d = (int) Math.max(0L, depth);
+        final double[] m = new double[v.length];
+        final double[] fPowNegBeta = new double[n];
+        final double[] absT = new double[n];
+        final double twoAlphaBeta = 2.0 * Math.abs(alpha * beta);
+        for (int row = 0; row < v.length / Math.max(n, 1); row++) {
+            final int base = row * n;
+            for (int j = 0; j < n; j++) {
+                double sumSq = 0.0;
+                final int lo = Math.max(0, j - d);
+                final int hi = Math.min(n - 1, j + d);
+                for (int k = lo; k <= hi; k++) {
+                    final double xk = v[base + k];
+                    sumSq += xk * xk;
+                }
+                final double f = bias + alpha * sumSq;
+                fPowNegBeta[j] = Math.pow(f, -beta);
+                absT[j] = Math.abs(g[base + j] * v[base + j]) * Math.pow(f, -beta - 1.0);
+            }
+            for (int j = 0; j < n; j++) {
+                double sumAbsT = 0.0;
+                final int lo = Math.max(0, j - d);
+                final int hi = Math.min(n - 1, j + d);
+                for (int i = lo; i <= hi; i++) sumAbsT += absT[i];
+                m[base + j] = Math.abs(g[base + j]) * fPowNegBeta[j] + twoAlphaBeta * Math.abs(v[base + j]) * sumAbsT;
+            }
+        }
+        return Nd4j.createFromArray(m).reshape(x.shape());
+    }
+
+    /**
      * {@code s_i (|g_i| + sum_j |g_j s_j|)} per element, over the rows of the last axis: M of SOFTMAX_BP, the
      * softmax output {@code softmax} and the upstream gradient {@code gradOut} shaped alike.
      */

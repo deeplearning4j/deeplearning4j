@@ -1394,7 +1394,7 @@ public class DspMixedPrecisionReplayTest {
                     "Native fused RoPE did not preserve the unrotated tail");
 
             environment.setTritonCompileAll(true);
-            environment.setTritonIncludeTypes("ELEMENTWISE");
+            environment.setTritonIncludeTypes("ELEMENTWISE,ROPE");
 
             long totalMismatches = 0;
             StringBuilder differences = new StringBuilder();
@@ -2799,7 +2799,9 @@ public class DspMixedPrecisionReplayTest {
             }
             DspPlanAssertions.assertOpPresentInPlan(tritonGraph, "dot_product_attention_v2",
                     "HALF live-cache GQA numerical contract");
-            DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "Triton GPU",
+            // On CUDA, in-place KV-cache dot_product_attention_v2 runs native forwardMasked /
+            // fusedGQADecodeKernel captured in a CUDA graph (AttentionStageHooks.cpp).
+            DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "CUDA",
                     "HALF live-cache GQA numerical contract");
             double unnormalized = Math.exp(initialKeys.getDouble(0, 0, 0, 0) / 16.0);
             double oracle = (4096.0 * unnormalized - 2048.0) / (1.0 + unnormalized);
@@ -2967,7 +2969,10 @@ public class DspMixedPrecisionReplayTest {
                 }
             }
             DspPlanAssertions.assertOpPresentInPlan(graph, "dot_product_attention_v2", "bias/cache role collision");
-            DspPlanAssertions.assertAllSegmentsCompiledWith(graph, "Triton GPU", "bias/cache role collision");
+            // On CUDA, in-place KV-cache attention runs native forwardMasked captured in a CUDA graph;
+            // non-cached attention compiles into Triton GPU (AttentionStageHooks.cpp).
+            DspPlanAssertions.assertAllSegmentsCompiledWith(graph, liveCache ? "CUDA" : "Triton GPU",
+                    "bias/cache role collision");
             DspPlanAssertions.assertTotalGraphReplaysAtLeast(graph, 1, "bias/cache role collision");
             DspPlanAssertions.assertNoCaptureFailures(graph, "bias/cache role collision");
         } finally {
@@ -3046,9 +3051,9 @@ public class DspMixedPrecisionReplayTest {
             }
             if (mode == GraphExecutionMode.TRITON) {
                 DspPlanAssertions.assertOpPresentInPlan(graph, "dot_product_attention_v2", "host-restored KV publication");
-                DspPlanAssertions.assertAllSegmentsCompiledWith(graph, "Triton GPU", "host-restored KV publication");
+                DspPlanAssertions.assertAllSegmentsCompiledWith(graph, "CUDA", "host-restored KV publication");
                 if (tritonCapture) {
-                    DspPlanAssertions.assertTotalGraphReplaysAtLeast(graph, 1, "Triton KV publication replay");
+                    DspPlanAssertions.assertTotalGraphReplaysAtLeast(graph, 1, "KV publication replay");
                 }
             } else {
                 DspPlanAssertions.assertTotalGraphReplaysAtLeast(graph, 1, "native KV publication");

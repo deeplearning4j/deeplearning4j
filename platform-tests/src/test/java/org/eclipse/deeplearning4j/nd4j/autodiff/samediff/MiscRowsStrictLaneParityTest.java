@@ -81,9 +81,14 @@ class MiscRowsStrictLaneParityTest {
             for (String row : ROWS) {
                 for (DataType dtype : TYPES) {
                     if (!declared(row, dtype)) continue; // outside the row's declared dtype domain, not a decline
-                    // The census cell of the fixture's call: bitcast's output type is its newType argument, so its
-                    // cell is the (dtype, BYTE) pair the fixture issues ("<DTYPE>>I8").
-                    String token = row.equals("bitcast") ? LaneUnderTest.coverageKeyToken(dtype, DataType.BYTE)
+                    // The census cell of the fixture's call: keyed rows (bitcast's newType=BYTE,
+                    // size_at's default output LONG, softmax_bp's same-dtype output) emit paired
+                    // "<DTYPE>><TARGET>" COVERAGE_PROFILE tokens.
+                    DataType fixtureOutput = row.equals("bitcast") ? DataType.BYTE
+                            : row.equals("size_at") ? DataType.LONG
+                            : row.equals("softmax_bp") ? dtype
+                            : null;
+                    String token = fixtureOutput != null ? LaneUnderTest.coverageKeyToken(dtype, fixtureOutput)
                             : LaneUnderTest.coverageDtypeCode(dtype);
                     Matcher m = PROFILE.matcher(report);
                     boolean found = false;

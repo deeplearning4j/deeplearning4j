@@ -23,6 +23,8 @@ import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.ops.random.custom.DistributionUniform
+import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -92,17 +94,19 @@ class Multinomial : PreImportHook {
         val logProbs = sd.math.log("${opName}_logprobs", probs.add(1e-10))
 
         // Generate Gumbel noise: -log(-log(U)) where U ~ Uniform(0, 1)
-        val inputShape = probs.shape ?: throw IllegalStateException("Multinomial requires static input shape")
-        val batchSize = inputShape[0]
-        val classSize = inputShape[1]
+        // Build [batch_size, sample_size, class_size] dynamically from probs shape
+        val probsShape = sd.shape(probs)
+        val batchDim = sd.slice("${opName}_batch", probsShape, intArrayOf(0), 1)
+        val classDim = sd.slice("${opName}_classes", probsShape, intArrayOf(1), 1)
+        val sampleDim = sd.constant("${opName}_sampleSize", Nd4j.createFromArray(sampleSize.toLong()))
+        val noiseShape = sd.concat("${opName}_noiseShape", 0, batchDim, sampleDim, classDim)
 
-        // For now, implement single sample (sample_size=1)
-        // Generate uniform random
-        val uniform = sd.random.uniform("${opName}_uniform", 1e-10, 1.0, DataType.FLOAT, batchSize, classSize)
+        val uniform = DistributionUniform(sd, noiseShape, 1e-7, 1.0, DataType.FLOAT).outputVariable()
         val gumbel = sd.math.neg(sd.math.log(sd.math.neg(sd.math.log("${opName}_log1", uniform))))
 
-        // Add gumbel noise and take argmax
-        val perturbed = sd.math.add("${opName}_perturbed", logProbs, gumbel)
+        // Broadcast logProbs [batch, 1, classes] + gumbel [batch, sample_size, classes] and argmax over classes
+        val logProbsExpanded = sd.expandDims("${opName}_logProbsExp", logProbs, 1)
+        val perturbed = sd.math.add("${opName}_perturbed", logProbsExpanded, gumbel)
         val samples = sd.argmax("${opName}_argmax", perturbed, false, -1L)
 
         val output = samples.castTo(dtype).rename(outputNames[0])

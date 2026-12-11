@@ -45,6 +45,7 @@ import java.util.regex.Pattern;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * A Triton kernel whose compiled shared-memory footprint exceeds CUDA's 48 KiB static per-block
@@ -100,28 +101,41 @@ class TritonDynamicSharedMemoryOptInTest {
 
     @Test
     void tritonKernelAbove48KiBSharedMemoryLaunchesAndMatchesNative() {
+        assumeTrue(!Nd4j.getEnvironment().isCPU(), "CUDA dynamic shared memory opt-in requires GPU");
         LaneUnderTest lane = LaneUnderTest.TRITON;
         lane.requireRunnable();
 
-        // {M, K, N}: wide output tiles and a long K axis.
+        // {M, K, N}: wide output tiles and a long K axis across FLOAT and DOUBLE.
         long[][] shapes = {{256, 1024, 256}, {512, 2048, 512}, {128, 4096, 1024}};
         List<Long> observed = new ArrayList<>();
         for (long[] shape : shapes) {
             for (Mmul.Arithmetic arithmetic : new Mmul.Arithmetic[]{Mmul.Arithmetic.LEGACY, Mmul.Arithmetic.SERIAL_FMA}) {
-                observed.addAll(runCase(lane, shape[0], shape[1], shape[2], arithmetic));
+                observed.addAll(runCase(lane, DataType.FLOAT, shape[0], shape[1], shape[2], arithmetic));
             }
+        }
+        observed.addAll(runCase(lane, DataType.DOUBLE, 128, 1024, 128, Mmul.Arithmetic.SERIAL_FMA));
+        Environment env = Nd4j.getEnvironment();
+        int previousNumStages = env.tritonNumStages();
+        try {
+            // Request 5-stage software pipelining on DOUBLE tiled matmul so Triton's compiled
+            // shared-memory allocation strictly exceeds CUDA's 48 KiB static default and exercises
+            // kernelspec::requestCudaDynamicSharedMemory + configureCudaKernelSharedMemory.
+            env.setTritonNumStages(5);
+            observed.addAll(runCase(lane, DataType.DOUBLE, 128, 1024, 128, Mmul.Arithmetic.LEGACY));
+        } finally {
+            env.setTritonNumStages(previousNumStages);
         }
         assertTrue(observed.stream().anyMatch(bytes -> bytes > STATIC_SHARED_LIMIT),
                 "no Triton binary in this run needed more than 48 KiB of shared memory, so the dynamic "
                         + "shared-memory opt-in was never exercised; observed sharedMemBytes=" + observed);
     }
 
-    private static List<Long> runCase(LaneUnderTest lane, long m, long k, long n, Mmul.Arithmetic arithmetic) {
-        String ctx = "TRITON " + arithmetic + " M=" + m + " K=" + k + " N=" + n;
+    private static List<Long> runCase(LaneUnderTest lane, DataType dtype, long m, long k, long n, Mmul.Arithmetic arithmetic) {
+        String ctx = "TRITON " + dtype + " " + arithmetic + " M=" + m + " K=" + k + " N=" + n;
         Nd4j.getRandom().setSeed(2026103001L + (ctx.hashCode() & 0x7fffffffL));
         Map<String, INDArray> inputs = new LinkedHashMap<>();
-        inputs.put("x", Nd4j.rand(DataType.FLOAT, m, k).subi(0.5));
-        inputs.put("y", Nd4j.rand(DataType.FLOAT, k, n).subi(0.5));
+        inputs.put("x", Nd4j.rand(dtype, m, k).subi(0.5));
+        inputs.put("y", Nd4j.rand(dtype, k, n).subi(0.5));
 
         DspDiagnostics.enableCategories(DspDiagnostics.COMPILE | DspDiagnostics.JIT);
         DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
@@ -132,12 +146,12 @@ class TritonDynamicSharedMemoryOptInTest {
         try {
             InferenceSession.setDynamicShapePlanEnabled(false);
             INDArray expected;
-            try (SameDiff reference = graph(arithmetic, m, k, n)) {
+            try (SameDiff reference = graph(dtype, arithmetic, m, k, n)) {
                 expected = reference.output(inputs, "out").get("out").dup();
             }
 
             InferenceSession.setDynamicShapePlanEnabled(true);
-            try (SameDiff sd = graph(arithmetic, m, k, n)) {
+            try (SameDiff sd = graph(dtype, arithmetic, m, k, n)) {
                 sd.setGraphExecutionMode(lane.mode);
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
@@ -171,18 +185,24 @@ class TritonDynamicSharedMemoryOptInTest {
         return result;
     }
 
-    private static SameDiff graph(Mmul.Arithmetic arithmetic, long m, long k, long n) {
+    private static SameDiff graph(DataType dtype, Mmul.Arithmetic arithmetic, long m, long k, long n) {
         SameDiff sd = SameDiff.create();
-        SDVariable x = sd.placeHolder("x", DataType.FLOAT, m, k);
-        SDVariable y = sd.placeHolder("y", DataType.FLOAT, k, n);
+        SDVariable x = sd.placeHolder("x", dtype, m, k);
+        SDVariable y = sd.placeHolder("y", dtype, k, n);
         new Mmul(sd, x, y, MMulTranspose.allFalse(), arithmetic).outputVariable().rename("out");
         sd.setOutputs("out");
         return sd;
     }
 
-    private static int[] bits(INDArray array) {
-        float[] values = array.dup().data().asFloat();
-        int[] result = new int[values.length];
+    private static long[] bits(INDArray array) {
+        if (array.dataType() == DataType.DOUBLE) {
+            double[] values = array.dup('c').data().asDouble();
+            long[] result = new long[values.length];
+            for (int i = 0; i < values.length; i++) result[i] = Double.doubleToRawLongBits(values[i]);
+            return result;
+        }
+        float[] values = array.dup('c').data().asFloat();
+        long[] result = new long[values.length];
         for (int i = 0; i < values.length; i++) result[i] = Float.floatToRawIntBits(values[i]);
         return result;
     }

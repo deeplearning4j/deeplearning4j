@@ -128,6 +128,8 @@ struct Graphs {
   // 2^-e binary-scaled numerator only where the unscaled result is non-finite: isfinite(unscaled) ? unscaled : scaled.
   // Empty on every other route (staged, forward3D, cpuDecode4D_).
   ExprGraph finiteFallback;
+  // dot_product_attention_v2 value mask exclusion bias: 0 -> -inf, non-zero -> 0 (cpuMaskExclusionBias_).
+  ExprGraph valueMaskExclusion;
   // The row max and the mass along the key axis, folded in `order`: attentionDeviceMassPasses in the trivial
   // sequential order cpuMaskedRowSoftmax_ folds; for a staged row its ROW_MAX and ROW_MASS steps
   // (rowSoftmaxMaxCandidate / rowSoftmaxMax, then rowSoftmaxExponential summed and floored) in their declared
@@ -175,6 +177,11 @@ inline Graphs graphsOf(const RowDispatch& d, const Plan& p) {
       const Expr unscaled = g.input(0);
       const Expr scaled = g.input(1);
       return select(eq(unscaled - unscaled, g.c(0.0)), unscaled, scaled);
+    });
+  }
+  if (p.valueMask >= 0) {
+    graphs.valueMaskExclusion = exprGraphOf([](ExprGraph& g) {
+      return select(eq(g.input(0), g.c(0.0)), g.c(-std::numeric_limits<double>::infinity()), g.c(0.0));
     });
   }
   return graphs;
@@ -355,8 +362,8 @@ RouteVerdict admit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch
   // Every storage conversion the emission runs, as the lane's conversion pairs: each operand WIDENed
   // from its own storage into the compute type, each output NARROWed back, and -- where the query's
   // storage is narrower than the compute type -- the logit rounded through that storage.
-  for (int input : {p.query, p.key, p.value, p.pastKey, p.pastValue, p.bias, p.curKey, p.curValue, p.wq, p.wk, p.wv,
-                    p.wo}) {
+  for (int input : {p.query, p.key, p.value, p.pastKey, p.pastValue, p.bias, p.queryMask, p.valueMask, p.curKey,
+                    p.curValue, p.wq, p.wk, p.wv, p.wo}) {
     if (input < 0) continue;
     why = tables.tensors.conversionRejection(TensorOp::WIDEN, d.slot.inputs.at(static_cast<size_t>(input)).type,
                                              compute);
@@ -401,6 +408,11 @@ RouteVerdict admit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch
     if (!graphs.finiteFallback.empty()) asks.push_back({"finite fallback", &graphs.finiteFallback, 2});
   }
   if (p.bias >= 0) asks.push_back({"bias", &graphs.g.biased, 2});
+  if (p.valueMask >= 0) {
+    asks.push_back({"value mask exclusion", &graphs.valueMaskExclusion, 1});
+    if (p.bias < 0) asks.push_back({"bias", &graphs.g.biased, 2});
+  }
+  if (p.queryMask >= 0 && graphs.staged) asks.push_back({"output", &graphs.g.product, 2});
   if (p.bounded) asks.push_back({"masked score", &graphs.g.masked, 2});
   if (p.dual) asks.push_back({"past / current pick", &graphs.pick, 3});
   if (p.cacheWrite) asks.push_back({"cache write pick", &graphs.pick, 3});
@@ -752,6 +764,13 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
     }
     logits = rounded(e.map(g.biased, {logits, e.broadcast(bias, p.scoresShape)}, p.scoresShape));
   }
+  if (p.valueMask >= 0) {
+    Value vm = e.widen(io.read(p.valueMask, {}), storageOf(p.valueMask));
+    if (d.slot.inputs.at(static_cast<size_t>(p.valueMask)).shape != p.valueMaskShape)
+      vm = e.reshape(vm, p.valueMaskShape);
+    const Value keyBias = e.map(graphs.valueMaskExclusion, {vm}, p.valueMaskShape);
+    logits = rounded(e.map(g.biased, {logits, e.broadcast(keyBias, p.scoresShape)}, p.scoresShape));
+  }
   if (p.bounded) {
     bind(attention_family::attentionIndexRegionTypes(ambient));
     const Value row = e.offset(p.maskShape, axisScales(2, 0), 0);
@@ -764,7 +783,12 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
     const ExprRawInputs maskedRaw{DataType::UNKNOWN, DataType::BOOL};
     logits = e.map(g.masked, {logits, e.broadcast(excluded, p.scoresShape)}, p.scoresShape, &maskedRaw);
   }
-  if (p.logits >= 0) io.write(p.logits, {}, e.narrow(logits, outputType(p.logits), compute));
+  auto writeScoresOutput = [&](int outIdx, const Value& value) {
+    const std::vector<LongType>& targetShape = d.slot.outputs.at(static_cast<size_t>(outIdx)).shape;
+    const Value shaped = targetShape != p.scoresShape ? e.reshape(value, targetShape) : value;
+    io.write(outIdx, {}, e.narrow(shaped, outputType(outIdx), compute));
+  };
+  if (p.logits >= 0) writeScoresOutput(p.logits, logits);
 
   // The row max and the mass (Graphs::passes in Graphs::order).
   kernel_templates::PassGeometry geometry;
@@ -783,7 +807,7 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
       const Value exponential = e.map(graphs.stagedExponential, {logits, rowMax}, p.scoresShape);
       const Value probability = rounded(
           e.map(graphs.stagedProbability, {exponential, e.broadcast(mass, p.scoresShape)}, p.scoresShape));
-      if (p.scores >= 0) io.write(p.scores, {}, e.narrow(probability, outputType(p.scores), compute));
+      if (p.scores >= 0) writeScoresOutput(p.scores, probability);
       return e.contract(probability, value, p.outputShape, -2, compute, tuple);
     }
     const Value weight = e.map(g.weight, {logits, rowMax}, p.scoresShape);
@@ -796,7 +820,7 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
       // contracting them in one ascending chain (MmulHelper's batchedGemm) into a buffer of the query's type.
       const Value probability =
           rounded(e.map(g.product, {weight, e.broadcast(inverseMass, p.scoresShape)}, p.scoresShape));
-      if (p.scores >= 0) io.write(p.scores, {}, e.narrow(probability, outputType(p.scores), compute));
+      if (p.scores >= 0) writeScoresOutput(p.scores, probability);
       return rounded(e.contract(probability, value, p.outputShape, -2, compute, tuple));
     }
     if (route != AttentionForwardRoute::FORWARD4D)
@@ -820,10 +844,18 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
     }
     if (p.scores >= 0) {
       const Value probability = e.map(g.product, {weight, e.broadcast(inverseMass, p.scoresShape)}, p.scoresShape);
-      io.write(p.scores, {}, e.narrow(probability, outputType(p.scores), compute));
+      writeScoresOutput(p.scores, probability);
     }
     return product;
   }();
+
+  Value attendedOut = out;
+  if (p.queryMask >= 0) {
+    Value qm = e.widen(io.read(p.queryMask, {}), storageOf(p.queryMask));
+    if (d.slot.inputs.at(static_cast<size_t>(p.queryMask)).shape != p.queryMaskShape)
+      qm = e.reshape(qm, p.queryMaskShape);
+    attendedOut = rounded(e.map(g.product, {rounded(attendedOut), e.broadcast(qm, p.outputShape)}, p.outputShape));
+  }
 
   if (p.projected) {
     // The attended values (stored in the query's type, as native's dot_product_attention output is) projected by
@@ -831,7 +863,7 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
     // step -- ONE batched CONTRACT over the flattened (head, value feature) axis in ascending order, [B, Sq, H * Dv]
     // x [H * Dv, O] -> [B, Sq, O], laid out channel-first as [B, O, Sq].
     const LongType width = p.heads * p.valueDim;
-    const Value rows = e.reshape(permute<Lane>(e, rounded(out), {0, 2, 1, 3}), {p.batch, p.seqQ, width});
+    const Value rows = e.reshape(permute<Lane>(e, rounded(attendedOut), {0, 2, 1, 3}), {p.batch, p.seqQ, width});
     const Value weights = e.broadcast(
         e.reshape(e.widen(io.read(p.wo, {}), storageOf(p.wo)), {1, width, p.outputDim}), {p.batch, width, p.outputDim});
     const Value projected = e.contract(rows, weights, {p.batch, p.seqQ, p.outputDim}, -2, compute, tuple);
@@ -845,7 +877,8 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
 
   // The output in its own layout: [B, H, Sq, Dv] -> [B, Sq, H, Dv] (packed [B, Sq, H * Dv]) or the
   // channel-first [B, H, Dv, Sq] ([B, Dv, Sq]).
-  Value laid = permute<Lane>(e, out, p.channelFirst ? std::vector<int>{0, 1, 3, 2} : std::vector<int>{0, 2, 1, 3});
+  Value laid =
+      permute<Lane>(e, attendedOut, p.channelFirst ? std::vector<int>{0, 1, 3, 2} : std::vector<int>{0, 2, 1, 3});
   const std::vector<LongType> laidShape = p.channelFirst ? std::vector<LongType>{p.batch, p.heads, p.valueDim, p.seqQ}
                                                          : std::vector<LongType>{p.batch, p.seqQ, p.heads, p.valueDim};
   if (laidShape != p.declaredOutputShape) laid = e.reshape(laid, p.declaredOutputShape);

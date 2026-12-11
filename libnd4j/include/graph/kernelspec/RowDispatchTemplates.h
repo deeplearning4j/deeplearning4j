@@ -1695,8 +1695,10 @@ WholeMatmulViewAddressing wholeMatmulViewAddressing(const KernelLane<Lane>& tabl
   result.outputDirect = outputView.direct;
   if constexpr (HasMappedCall<Lane>::value) {
     std::vector<ResolvedProgramCall> calls; std::string reason;
+    const DataType outputType = d.matmul.outputType != DataType::UNKNOWN ? d.matmul.outputType : d.storage;
+    const DataType outputStoredType = tables.tensors.laneOutputStorage(outputType);
     result.outputDirect = result.outputDirect || resolveStaticPresentation(inverseStaticPresentation(outputView.presentation),
-        d.storage, QuantFormat::NONE, admissionDevice(d), tables.mappings, calls, reason);
+        outputStoredType, QuantFormat::NONE, admissionDevice(d), tables.mappings, calls, reason);
   }
   return result;
 }
@@ -4458,10 +4460,13 @@ void emitMemberStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispat
         if (operand.type != outputType) value = e.narrow(value, outputType, operand.type);
         if (whole) value = e.broadcast(e.reshape(value, {}), out);
       } else {
-        const double constant = d.kind == RowProgramKind::FILL ? d.fill.fillValue
-                                : d.scalarFill.integerValued ? static_cast<double>(d.scalarFill.integerValue)
-                                                             : d.scalarFill.value;
-        value = e.fill(whole ? out : std::vector<LongType>{}, constant);
+        const std::vector<LongType> fillShape = whole ? out : std::vector<LongType>{};
+        if (d.kind == RowProgramKind::SCALAR_FILL && d.scalarFill.integerValued) {
+          value = e.fillInt(fillShape, d.scalarFill.integerValue);
+        } else {
+          const double constant = d.kind == RowProgramKind::FILL ? d.fill.fillValue : d.scalarFill.value;
+          value = e.fill(fillShape, constant);
+        }
         if (d.compute != outputType) value = e.narrow(value, outputType, d.compute);
       }
       if constexpr (whole) {
@@ -4637,7 +4642,9 @@ void emitMemberStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispat
       invocation.order = order;
       invocation.lanes = stage.lanes;
       io.extent = invocation.count;
-      emitNormStage(lane, tables, c, invocation, io, &accumulation);
+      const int windowScratchSlot =
+          (invocation.window >= 0 && !stage.scratch.empty()) ? io.scratchSlot(stage.scratch.at(0)) : -1;
+      emitNormStage(lane, tables, c, invocation, io, &accumulation, windowScratchSlot);
       if (epilogue) io.leader(epilogue);
       return;
       }
@@ -4731,7 +4738,7 @@ void emitMemberStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispat
         if constexpr (HasMappedCall<Lane>::value) {
           const auto inverse = inverseStaticPresentation(outputView.presentation);
           std::vector<ResolvedProgramCall> calls; std::string reason;
-          if (resolveStaticPresentation(inverse, d.storage, QuantFormat::NONE, admissionDevice(d), tables.mappings, calls, reason)) {
+          if (resolveStaticPresentation(inverse, storedType, QuantFormat::NONE, admissionDevice(d), tables.mappings, calls, reason)) {
             for (const auto& call : calls) {
               const auto values = lane.emitMappedCall(call, std::vector<Value>{value});
               if (values.size() != 1) THROW_EXCEPTION("output presentation mapping did not produce one result");
@@ -5150,8 +5157,10 @@ typename Lane::Index coordinatesInside(Lane& lane, const std::vector<LongType>& 
   if (coords.size() != shape.size())
     THROW_EXCEPTION("coordinatesInside: coords.size() must equal shape.size()");
   typename Lane::Index inside = lane.constant(1);
-  for (size_t d = 0; d < shape.size(); ++d)
+  for (size_t d = 0; d < shape.size(); ++d) {
+    inside = lane.multiply(inside, lane.less(lane.constant(-1), coords[d]));
     inside = lane.multiply(inside, lane.less(coords[d], lane.constant(shape[d])));
+  }
   return inside;
 }
 
@@ -5163,8 +5172,10 @@ typename Lane::Index coordinatesInside(Lane& lane, const SlotOperand& operand, i
       if (coords.size() != operand.shape.size())
         THROW_EXCEPTION("coordinatesInside: coords.size() must equal the operand's rank");
       typename Lane::Index inside = lane.constant(1);
-      for (size_t d = 0; d < coords.size(); ++d)
+      for (size_t d = 0; d < coords.size(); ++d) {
+        inside = lane.multiply(inside, lane.less(lane.constant(-1), coords[d]));
         inside = lane.multiply(inside, lane.less(coords[d], lane.argumentExtent(argument, static_cast<int>(d))));
+      }
       return inside;
     }
   }

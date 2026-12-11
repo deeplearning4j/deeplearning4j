@@ -1564,10 +1564,11 @@ class Fp8LegalizationGuard {
                  : "FP8 operands compute in a wide type and FP8 outputs round once");
   }
 
-  // The view or temporary that replaced an input, when `array` is that input (an output aliasing it).
+  // The view or temporary that replaced an input, when `array` is that input (an output aliasing it,
+  // including a distinct NDArray* handle over the same elements such as ARRAY_COPY_OFFSET_INPUT_0).
   NDArray* convertedInput(NDArray* array) const {
     for (const auto& swap : _inputs)
-      if (swap.original == array) return swap.converted;
+      if (sameElements(array, swap.original)) return swap.converted;
     return nullptr;
   }
 
@@ -1673,7 +1674,7 @@ class ValueInputDtypeGuard {
       if (!descriptor->isValueInput(i, bArgs)) continue;
       if (inplaceCall && i == 0 && fp8Guard != nullptr && fp8Guard->stagesInplaceInput0()) continue;
       NDArray* original = fpIn[i];
-      if (original == nullptr || original->dataType() == computeType) continue;
+      if (original == nullptr || original->isEmpty() || original->dataType() == computeType) continue;
       if (!writtenComputed) {
         // Asked on the arrays as wired, before any VALUE input below is replaced by its converted copy.
         _written = opWrittenInputs(op, block, fpIn);
@@ -2003,7 +2004,9 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     const auto& fpIn = block->fastpath_in();
     minFp8ValueCompute = fp8ValueInputJoin(
         *valueInputDescriptor, fpIn.size(),
-        [&](size_t i) { return fpIn[i] != nullptr ? fpIn[i]->dataType() : DataType::UNKNOWN; },
+        [&](size_t i) {
+          return (fpIn[i] != nullptr && !fpIn[i]->isEmpty()) ? fpIn[i]->dataType() : DataType::UNKNOWN;
+        },
         *block->getBArguments());
   }
 
@@ -2030,7 +2033,7 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
           (outType != DataType::FLOAT8 && outType != DataType::FLOAT8_E5M2);
       if (allFloatInputsMatchOut) {
         for (NDArray* input : fpIn) {
-          if (input == nullptr) continue;
+          if (input == nullptr || input->isEmpty()) continue;
           const DataType t = input->dataType();
           if (DataTypeUtils::isR(t) && t != outType) {
             allFloatInputsMatchOut = false;
@@ -2047,7 +2050,7 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
         std::vector<DataType> valueInputTypes;
         valueInputTypes.reserve(fpIn.size());
         for (NDArray* input : fpIn)
-          valueInputTypes.push_back(input != nullptr ? input->dataType() : DataType::UNKNOWN);
+          valueInputTypes.push_back((input != nullptr && !input->isEmpty()) ? input->dataType() : DataType::UNKNOWN);
         valueInputComputeType = valueInputDescriptor->valueInputComputeType(outType, valueInputTypes,
                                                                             *block->getBArguments());
       }

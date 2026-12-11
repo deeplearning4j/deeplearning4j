@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <array/NDArray.h>
 #include <math/templatemath.h>
@@ -1511,6 +1512,61 @@ void gatedDeltaRule(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                              output, stateOut, nullptr, commitFlag);
 }
 
+template <typename T>
+SD_KERNEL static void scatterStridedStateKernel(
+    const T* __restrict__ srcDense,
+    T* __restrict__ dstStrided,
+    const int32_t* __restrict__ commitFlag,
+    bool writeWhenCommitted,
+    LongType B, LongType H, LongType D_k, LongType D_v,
+    LongType s0, LongType s1, LongType s2, LongType s3) {
+    if (commitFlag != nullptr) {
+        const bool committed = (*commitFlag != 0);
+        if (committed != writeWhenCommitted) return;
+    }
+    const LongType total = B * H * D_k * D_v;
+    const LongType hd = H * D_k * D_v;
+    const LongType dkdv = D_k * D_v;
+    const LongType idx0 = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = idx0; i < total; i += stride) {
+        const LongType b = i / hd;
+        const LongType rem0 = i - b * hd;
+        const LongType h = rem0 / dkdv;
+        const LongType rem1 = rem0 - h * dkdv;
+        const LongType dk = rem1 / D_v;
+        const LongType dv = rem1 - dk * D_v;
+        dstStrided[b * s0 + h * s1 + dk * s2 + dv * s3] = srcDense[i];
+    }
+}
+
+template <typename T>
+static void scatterStridedState(LaunchContext* context, NDArray* srcDense, NDArray* dstStrided,
+                                NDArray* commitFlag, bool writeWhenCommitted) {
+    auto* stream = context->getCudaStream();
+    const dim3 dims = gdnStateCopyDims(srcDense->lengthOf());
+    const int32_t* commitFlagDevice = commitFlag != nullptr
+        ? reinterpret_cast<const int32_t*>(commitFlag->specialBuffer()) : nullptr;
+    if (commitFlag != nullptr) {
+        // Upload dstStrided first if host-actual so untouched elements remain valid when the flag skips the write.
+        NDArray::prepareSpecialUse({dstStrided}, {dstStrided, srcDense, commitFlag});
+    } else {
+        NDArray::prepareSpecialUse({dstStrided}, {srcDense});
+    }
+    scatterStridedStateKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+        reinterpret_cast<const T*>(srcDense->specialBuffer()),
+        reinterpret_cast<T*>(dstStrided->specialBuffer()),
+        commitFlagDevice, writeWhenCommitted,
+        dstStrided->sizeAt(0), dstStrided->sizeAt(1), dstStrided->sizeAt(2), dstStrided->sizeAt(3),
+        dstStrided->strideAt(0), dstStrided->strideAt(1), dstStrided->strideAt(2), dstStrided->strideAt(3));
+    DebugHelper::checkGlobalErrorCode("gatedDeltaRule strided state write-back failed");
+    if (commitFlag != nullptr) {
+        NDArray::registerSpecialUse({dstStrided}, {dstStrided, srcDense, commitFlag});
+    } else {
+        NDArray::registerSpecialUse({dstStrided}, {srcDense});
+    }
+}
+
 void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                               NDArray* beta, NDArray* gate, NDArray* stateIn,
                               NDArray* actualLen, NDArray* output, NDArray* stateOut,
@@ -1547,16 +1603,12 @@ void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, ND
         }
     }
     // stateIn / stateOut, with or without a prefix output (array/ArrayByteOverlap.h, ADR-0141): the SAME view is
-    // equal-buffer reuse (the direct-state fast path relies on it); any other sharing has no defined result. The former
-    // flat test here was skipped whenever a prefix output was present, so a partially overlapping pair passed with one.
-    // Both arrays are dense row-major (checked below), so the same view is the same pointer, as the CPU helper decides.
-    if (stateIn != nullptr && classifyArrayByteOverlap(stateIn, stateOut) == ArrayByteOverlap::MAY_OVERLAP) {
+    // equal-buffer reuse (the direct-state fast path relies on it); DISJOINT views (including interleaved columns of
+    // one buffer) are staged through dense row-major temporaries below; any partial overlap has no defined result.
+    const ArrayByteOverlap stateOverlap =
+        stateIn != nullptr ? classifyArrayByteOverlap(stateIn, stateOut) : ArrayByteOverlap::DISJOINT;
+    if (stateIn != nullptr && stateOverlap == ArrayByteOverlap::MAY_OVERLAP) {
         THROW_EXCEPTION("gatedDeltaRule: stateIn partially overlaps stateOut");
-    }
-    // Both paths address the recurrent state as dense row-major [B, H, D_k, D_v]: checked before the bracket opens.
-    if (!shape::isDenseRowMajor(stateOut->shapeInfo()) ||
-        (stateIn != nullptr && !shape::isDenseRowMajor(stateIn->shapeInfo()))) {
-        THROW_EXCEPTION("gatedDeltaRule: stateIn and stateOut must be dense row-major [B, H, D_k, D_v]");
     }
 
     // Named geometry is validated before the bracket opens; the launchers re-derive the identical dims.
@@ -1569,22 +1621,69 @@ void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, ND
     // launchGatedDeltaRule re-derives it.
     (void)gdrSplitBlockCap();
 
-    NDArray::prepareSpecialUse({output, stateOut}, {Q, K, V, beta, gate, actualLen});
+    // The CUDA kernels address recurrent state as dense row-major [B, H, D_k, D_v]. Stage strided
+    // (non-dense) stateIn / stateOut views into dense row-major temporaries and scatter results back
+    // through each view's own strides, honoring commitFlag on device without host synchronization.
+    const bool stateInNeedsStage = stateIn != nullptr && !shape::isDenseRowMajor(stateIn->shapeInfo());
+    const bool stateOutNeedsStage = !shape::isDenseRowMajor(stateOut->shapeInfo());
+    const bool sameStridedView =
+        stateInNeedsStage && stateOutNeedsStage && stateOverlap == ArrayByteOverlap::IN_PLACE;
+
+    NDArray* stateInDense = nullptr;
+    NDArray* stateOutDense = nullptr;
+    std::vector<LongType> stateShape = {stateOut->sizeAt(0), stateOut->sizeAt(1), stateOut->sizeAt(2), stateOut->sizeAt(3)};
+    if (stateInNeedsStage) {
+        stateInDense = new NDArray('c', stateShape, stateIn->dataType(), context);
+        stateInDense->assign(stateIn);
+    }
+    if (stateOutNeedsStage) {
+        if (sameStridedView) {
+            stateOutDense = stateInDense;
+        } else {
+            stateOutDense = new NDArray('c', stateShape, stateOut->dataType(), context);
+        }
+    }
+
+    NDArray* effectiveStateIn = stateInDense != nullptr ? stateInDense : stateIn;
+    NDArray* effectiveStateOut = stateOutDense != nullptr ? stateOutDense : stateOut;
+
+    NDArray::prepareSpecialUse({output, effectiveStateOut}, {Q, K, V, beta, gate, actualLen});
     // stateIn is READ (the initial state; convertStateKernel in the chunked path) and, with a commit flag, ALSO written in
     // place (the flag's value decides at run time): it is in both lists. A write-only listing never uploads a host-written state.
-    if (stateIn != nullptr && commitFlag != nullptr) NDArray::prepareSpecialUse({stateIn}, {stateIn, commitFlag});
-    else if (stateIn != nullptr) NDArray::prepareSpecialUse({}, {stateIn});
+    if (effectiveStateIn != nullptr && commitFlag != nullptr) NDArray::prepareSpecialUse({effectiveStateIn}, {effectiveStateIn, commitFlag});
+    else if (effectiveStateIn != nullptr) NDArray::prepareSpecialUse({}, {effectiveStateIn});
     if (prefixOut != nullptr) NDArray::prepareSpecialUse({prefixOut}, {});
 
     BUILD_SINGLE_SELECTOR(
         Q->dataType(), gatedDeltaRuleFromArrays,
-        (context, Q, K, V, beta, gate, stateIn, actualLen, output, stateOut, prefixOut, commitFlag),
+        (context, Q, K, V, beta, gate, effectiveStateIn, actualLen, output, effectiveStateOut, prefixOut, commitFlag),
         SD_FLOAT_TYPES);
 
-    NDArray::registerSpecialUse({output, stateOut}, {Q, K, V, beta, gate, actualLen});
-    if (stateIn != nullptr && commitFlag != nullptr) NDArray::registerSpecialUse({stateIn}, {stateIn, commitFlag});
-    else if (stateIn != nullptr) NDArray::registerSpecialUse({}, {stateIn});
+    NDArray::registerSpecialUse({output, effectiveStateOut}, {Q, K, V, beta, gate, actualLen});
+    if (effectiveStateIn != nullptr && commitFlag != nullptr) NDArray::registerSpecialUse({effectiveStateIn}, {effectiveStateIn, commitFlag});
+    else if (effectiveStateIn != nullptr) NDArray::registerSpecialUse({}, {effectiveStateIn});
     if (prefixOut != nullptr) NDArray::registerSpecialUse({prefixOut}, {});
+
+    if (sameStridedView) {
+        BUILD_SINGLE_SELECTOR(stateOut->dataType(), scatterStridedState,
+                              (context, stateInDense, stateOut, nullptr, false), SD_FLOAT_TYPES);
+    } else {
+        if (stateOutDense != nullptr) {
+            BUILD_SINGLE_SELECTOR(stateOut->dataType(), scatterStridedState,
+                                  (context, stateOutDense, stateOut, commitFlag, false), SD_FLOAT_TYPES);
+        }
+        if (stateInDense != nullptr && commitFlag != nullptr) {
+            BUILD_SINGLE_SELECTOR(stateIn->dataType(), scatterStridedState,
+                                  (context, stateInDense, stateIn, commitFlag, true), SD_FLOAT_TYPES);
+        }
+    }
+
+    if (stateOutDense != nullptr && stateOutDense != stateInDense) {
+        MmulHelper::deleteTemporary(stateOutDense);
+    }
+    if (stateInDense != nullptr) {
+        MmulHelper::deleteTemporary(stateInDense);
+    }
 }
 
 }  // namespace helpers

@@ -971,6 +971,13 @@ inline std::string nvNot(NvrtcExprLane& lane, const Args& args) {
 inline std::string nvBitcast(NvrtcExprLane&, const Args& args) {
   const DataType operand = args.operandTypeOf(0);
   switch (operand) {
+    case DataType::HALF:
+    case DataType::BFLOAT16:
+      return "((" + std::string(sd::kernelspec::cudaCElementSpelling(DataType::INT16)) + ")((" + *args.a + ").x))";
+    case DataType::INT16:
+    case DataType::UINT16:
+      return "(sd_half{(" + std::string(sd::kernelspec::cudaCElementSpelling(DataType::UINT16)) + ")(" + *args.a +
+             ")})";
     case DataType::FLOAT32: return nvFloatAsInt(*args.a);
     case DataType::DOUBLE: return nvDoubleAsLonglong(*args.a);
     case DataType::INT32:
@@ -982,7 +989,7 @@ inline std::string nvBitcast(NvrtcExprLane&, const Args& args) {
       return nvLonglongAsDouble("(" + std::string(sd::kernelspec::cudaCElementSpelling(DataType::INT64)) + ")(" +
                                 *args.a + ")");
     default:
-      THROW_EXCEPTION(("NvrtcExprLane: BITCAST needs a 32- or 64-bit float or integer operand, not " +
+      THROW_EXCEPTION(("NvrtcExprLane: BITCAST needs a 16-, 32- or 64-bit float or integer operand, not " +
                        DataTypeUtils::asString(operand))
                           .c_str());
       return {};
@@ -1320,12 +1327,16 @@ inline std::string nvPositionWord(NvrtcExprLane& lane, const Args& args) {
 // A negative `index` counts from the end (exprOutputCoordAxis resolves it against output 0's own rank,
 // which the module binds with its arguments), so outputCoord(-1) reads the last axis at any rank.
 inline std::string nvOutputCoord(NvrtcExprLane& lane, const Args& args) {
-  if (lane.module->outputs.empty()) THROW_EXCEPTION("NvrtcExprLane: OUTPUT_COORD in a kernel that writes no output");
-  const std::vector<LongType>& shape = lane.module->outputs.front().shape;
+  const auto& stage = lane.module->stage;
+  const bool stated = stage.spaceIsStated();
+  if (!stated && lane.module->outputs.empty()) THROW_EXCEPTION("NvrtcExprLane: OUTPUT_COORD in a kernel that writes no output");
+  const bool namedOutput = !stated && stage.part >= 0 && static_cast<size_t>(stage.part) < lane.module->outputs.size();
+  const size_t outIdx = namedOutput ? static_cast<size_t>(stage.part) : 0;
+  const std::vector<LongType>& shape = stated ? stage.space : lane.module->outputs[outIdx].shape;
   const int axis = sd::kernelspec::exprOutputCoordAxis(args.node.index, shape.size());
   if (axis < 0) THROW_EXCEPTION("NvrtcExprLane: OUTPUT_COORD axis is outside the output's own rank");
-  const int outputArgument = static_cast<int>(lane.module->inputs.size());  // output 0
-  const bool dynamic = lane.runtimeExtents(outputArgument);
+  const int outputArgument = static_cast<int>(lane.module->inputs.size() + outIdx);
+  const bool dynamic = !stated && lane.runtimeExtents(outputArgument);
   auto axisExtent = [&](size_t d) -> std::string {
     return dynamic ? lane.argumentExtent(outputArgument, static_cast<int>(d)) : lane.constant(shape[d]);
   };
@@ -1353,8 +1364,12 @@ inline std::string nvOutputCoord(NvrtcExprLane& lane, const Args& args) {
 // bounds every computed-coordinate access with. Typed like OUTPUT_COORD: the integral lanes read it as
 // the Index value, the float lanes as that value converted to the float compute type.
 inline std::string nvOutputExtent(NvrtcExprLane& lane, const Args& args) {
-  if (lane.module->outputs.empty()) THROW_EXCEPTION("NvrtcExprLane: OUTPUT_EXTENT in a kernel that writes no output");
-  const std::vector<LongType>& shape = lane.module->outputs.front().shape;
+  const auto& stage = lane.module->stage;
+  const bool stated = stage.spaceIsStated();
+  if (!stated && lane.module->outputs.empty()) THROW_EXCEPTION("NvrtcExprLane: OUTPUT_EXTENT in a kernel that writes no output");
+  const bool namedOutput = !stated && stage.part >= 0 && static_cast<size_t>(stage.part) < lane.module->outputs.size();
+  const size_t outIdx = namedOutput ? static_cast<size_t>(stage.part) : 0;
+  const std::vector<LongType>& shape = stated ? stage.space : lane.module->outputs[outIdx].shape;
   const int axis = sd::kernelspec::exprOutputCoordAxis(args.node.index, shape.size());
   if (axis < 0) THROW_EXCEPTION("NvrtcExprLane: OUTPUT_EXTENT axis is outside the output's own rank");
   const std::string extent = lane.constant(shape[static_cast<size_t>(axis)]);

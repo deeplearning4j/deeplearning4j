@@ -374,7 +374,8 @@ quarter_e5m2 SD_INLINE SD_HOST_DEVICE cpu_float2e5m2_rn_satfinite(float f) {
 // ============================================================================
 
 struct float8_e4m3 {
-  constexpr float8_e4m3(const float8_e4m3&) = default;
+  SD_INLINE SD_HOST_DEVICE constexpr float8_e4m3(const float8_e4m3&) = default;
+  SD_INLINE SD_HOST_DEVICE float8_e4m3& operator=(const float8_e4m3&) = default;
 
   quarter_e4m3 data;
 
@@ -461,7 +462,9 @@ static_assert(sizeof(float8_e4m3) == 1, "float8_e4m3 must be 1 byte");
 // step: one that float rounds is above 2^24, beyond either FP8 range.
 template <class T>
 SD_INLINE SD_HOST_DEVICE float8_e4m3::float8_e4m3(const T& rhs) {
-  if constexpr (std::is_same<T, double>::value)
+  if constexpr (std::is_same<T, float8_e4m3>::value)
+    data = rhs.data;
+  else if constexpr (std::is_same<T, double>::value)
     assign(floatRoundedToOdd(rhs));
   else
     assign(static_cast<float>(rhs));
@@ -469,7 +472,9 @@ SD_INLINE SD_HOST_DEVICE float8_e4m3::float8_e4m3(const T& rhs) {
 
 template <class T>
 SD_INLINE SD_HOST_DEVICE float8_e4m3& float8_e4m3::operator=(const T& rhs) {
-  if constexpr (std::is_same<T, double>::value)
+  if constexpr (std::is_same<T, float8_e4m3>::value)
+    data = rhs.data;
+  else if constexpr (std::is_same<T, double>::value)
     assign(floatRoundedToOdd(rhs));
   else
     assign(static_cast<float>(rhs));
@@ -549,7 +554,8 @@ SD_INLINE SD_HOST_DEVICE void float8_e4m3::to_half2(const float8_e4m3* in, float
 // ============================================================================
 
 struct float8_e5m2 {
-  constexpr float8_e5m2(const float8_e5m2&) = default;
+  SD_INLINE SD_HOST_DEVICE constexpr float8_e5m2(const float8_e5m2&) = default;
+  SD_INLINE SD_HOST_DEVICE float8_e5m2& operator=(const float8_e5m2&) = default;
 
   quarter_e5m2 data;
 
@@ -640,7 +646,9 @@ static_assert(sizeof(float8_e5m2) == 1, "float8_e5m2 must be 1 byte");
 
 template <class T>
 SD_INLINE SD_HOST_DEVICE float8_e5m2::float8_e5m2(const T& rhs) {
-  if constexpr (std::is_same<T, double>::value)
+  if constexpr (std::is_same<T, float8_e5m2>::value)
+    data = rhs.data;
+  else if constexpr (std::is_same<T, double>::value)
     assign(floatRoundedToOdd(rhs));
   else
     assign(static_cast<float>(rhs));
@@ -648,7 +656,9 @@ SD_INLINE SD_HOST_DEVICE float8_e5m2::float8_e5m2(const T& rhs) {
 
 template <class T>
 SD_INLINE SD_HOST_DEVICE float8_e5m2& float8_e5m2::operator=(const T& rhs) {
-  if constexpr (std::is_same<T, double>::value)
+  if constexpr (std::is_same<T, float8_e5m2>::value)
+    data = rhs.data;
+  else if constexpr (std::is_same<T, double>::value)
     assign(floatRoundedToOdd(rhs));
   else
     assign(static_cast<float>(rhs));

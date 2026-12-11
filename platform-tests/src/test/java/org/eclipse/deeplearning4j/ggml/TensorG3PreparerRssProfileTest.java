@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryUsage;
 import java.nio.file.Files;
@@ -116,6 +118,7 @@ public class TensorG3PreparerRssProfileTest {
 
     @Test
     public void profileFullPreparation() throws Exception {
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "Tensor G3 Q4 calibration uses file-backed CPU SDZ loading");
         Files.createDirectories(Paths.get(CACHE_DIR));
         int trimAtSeconds = Integer.getInteger("tensor.g3.preparer.trimOnceSeconds", 0);
         final NativeOps trimOps;

@@ -42,7 +42,7 @@ class GpuLaneCompileOptionsSourceTest {
     private static final String PTX_LIBM_CU = "graph/gpu/PtxLibmModule.cu";
     private static final String JIT_SIMT_LANE_H = "graph/gpu/JitSimtLane.h";
     private static final String TRITON_LANE_CPP = "graph/gpu/TritonKernelExprLane.cpp";
-    private static final String CMAKE = "CudaConfiguration.cmake";
+    private static final String CMAKE = "libnd4j/cmake/CudaConfiguration.cmake";
 
     private static Path root() {
         Path path = Path.of("").toAbsolutePath();
@@ -53,13 +53,16 @@ class GpuLaneCompileOptionsSourceTest {
         throw new AssertionError("Run from the DL4J checkout/platform-tests");
     }
 
-    /** One source file, comment-free code, relative to libnd4j/include (or the repo root for the CMake file). */
-    private static String source(String relative) throws IOException {
+    /** Raw text of one source file, relative to libnd4j/include (or the repo root for the CMake file). */
+    private static String rawSource(String relative) throws IOException {
         Path path = relative.endsWith(".cmake") ? root().resolve(relative)
                 : root().resolve("libnd4j/include").resolve(relative);
-        String text = new String(Files.readAllBytes(path), StandardCharsets.ISO_8859_1);
-        return text.replaceAll("//[^\n]*", "").replaceAll("/\\*.*?\\*/", " ")
-                .replaceAll("\"[^\n\"]*\"", "\"\"");
+        return new String(Files.readAllBytes(path), StandardCharsets.ISO_8859_1);
+    }
+
+    /** One source file, comment-free code, relative to libnd4j/include (or the repo root for the CMake file). */
+    private static String source(String relative) throws IOException {
+        return rawSource(relative).replaceAll("//[^\n]*", "").replaceAll("/\\*.*?\\*/", " ");
     }
 
     /** Every non-empty occurrence of {@code pattern} in the compacted code. */
@@ -74,7 +77,7 @@ class GpuLaneCompileOptionsSourceTest {
     @Test
     void theCentralIeeeOptionListIsNativesFlagSet() throws IOException {
         String code = source(JIT_COMMON_CU);
-        assertTrue(code.contains("voidjitAppendIeeeCompileOptions"),
+        assertTrue(code.contains("void jitAppendIeeeCompileOptions"),
                 JIT_COMMON_CU + " declares jitAppendIeeeCompileOptions");
         assertTrue(code.contains("--ftz=false"), "no denormal flushing");
         assertTrue(code.contains("--prec-div=true"), "IEEE-precise division");
@@ -131,7 +134,7 @@ class GpuLaneCompileOptionsSourceTest {
      *  the pipeline is built. */
     @Test
     void tritonStatesItsFtzPosture() throws IOException {
-        String triton = source(TRITON_LANE_CPP);
+        String triton = rawSource(TRITON_LANE_CPP);
         assertTrue(triton.contains("nvvm-reflect-ftz") || triton.contains("reflect-ftz"),
                 TRITON_LANE_CPP + " states its ftz posture (no nvvm-reflect-ftz: ex2.approx.f32 flushes nothing)");
     }

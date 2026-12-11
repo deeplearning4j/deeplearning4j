@@ -988,6 +988,7 @@ class CpuMlirConstantGenerationParityTest {
                 // An explicit "MLIR CPU JIT" pin must fail closed at admission time with the exact
                 // capability reason -- never silently succeed only to throw later from
                 // DspPlanCompilation#executeUntilLaneExecuted's "rejected the concrete lowering" path.
+                handle.setBackendPriority(MLIR_CPU);
                 for (int i = 0; i < handle.numSegments(); i++) {
                     final int segment = i;
                     IllegalStateException declined = assertThrows(IllegalStateException.class,

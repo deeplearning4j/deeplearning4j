@@ -351,7 +351,9 @@ BlasHelper::ThreadDelegationOff::ThreadDelegationOff() : _previous(threadDelegat
 
 BlasHelper::ThreadDelegationOff::~ThreadDelegationOff() { threadDelegationOff() = _previous; }
 
-bool BlasHelper::delegationOff() { return sd::env_blasFallback() || threadDelegationOff(); }
+bool BlasHelper::delegationOff() {
+  return sd::env_blasFallback() || threadDelegationOff() || !sd::env_isEnableBlas();
+}
 
 bool blasDelegationOff() { return BlasHelper::delegationOff(); }
 

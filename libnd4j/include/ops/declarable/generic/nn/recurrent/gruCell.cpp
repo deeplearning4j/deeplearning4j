@@ -123,6 +123,7 @@ DECLARE_TYPES(gruCell) {
   getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   // every input is a value input of any type (see the body); the outputs are floating
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_SHAPE_FN(gruCell) {
@@ -262,6 +263,7 @@ CUSTOM_OP_IMPL(gruCell_bp, 10, 6, false, 0, 0) {
 DECLARE_TYPES(gruCell_bp) {
   // An FP8 input 0 (the only ANY input) computes in FLOAT32 (ADR-0166): the helper selects no FP8 type.
   getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedInputTypes(1, {ALL_FLOATS})

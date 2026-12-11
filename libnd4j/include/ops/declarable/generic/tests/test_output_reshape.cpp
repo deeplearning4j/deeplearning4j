@@ -38,7 +38,10 @@ OP_IMPL(test_output_reshape, 1, 1, true) {
   return Status::OK;
 }
 
-DECLARE_TYPES(test_output_reshape) { getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+DECLARE_TYPES(test_output_reshape) {
+  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
+  getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING);
+}
 }  // namespace ops
 }  // namespace sd
 

@@ -467,6 +467,26 @@ static std::vector<::sd::cuda::CaptureOutputCoverage> classifyZeroNodeOutputs(
         if (!observed) result[o] = Coverage::ELIDED_FUSED_INTERMEDIATE;
         if (result[o] != Coverage::UNVERIFIED) break;
       }
+    } else if (slot.flags.ltEpilogueType > 0 && slot.flags.ltEpilogueMember > 0 && slot.isInPlaceFused()) {
+      // Epilogue-elided chain member (EPILOGUE_ELIDED_SKIP): the upstream producer's
+      // captured vendor kernel (e.g. cuBLASLt) already applied this member in place
+      // and this slot aliased the producer's output buffer. Verify that a prior
+      // captured producer in the same epilogue chain wrote the aliased buffer.
+      for (const auto& entry : priorAudit) {
+        if (entry.nodesContributed == 0 || entry.slotIndex < 0 || entry.slotIndex >= numSlots) continue;
+        const NativeSlot& producer = slots[entry.slotIndex];
+        if (producer.flags.ltEpilogueType != slot.flags.ltEpilogueType ||
+            producer.flags.ltEpilogueMember != 0)
+          continue;
+        for (int written : entry.deviceWrittenOutputSlots) {
+          if (written >= 0 && written < totalOutputSlots &&
+              capturedDeviceAliasIsValid(out, outputSlots[written])) {
+            result[o] = Coverage::FUSED_PRODUCER;
+            break;
+          }
+        }
+        if (result[o] != Coverage::UNVERIFIED) break;
+      }
     }
   }
   return result;
@@ -516,12 +536,15 @@ static bool slotSkipsPostReplayFixup(const NativeSlot& slot) {
   // register) ≈ 2.3s per 250-token decode (38.5 vs ~53 tok/s), with the ops
   // themselves costing ~3ms total.
   return slot.frozenConstantSlot() || slot.fusedChain.isFusedChainTail ||
-         slot.isViewCapableOp();
+         slot.isViewCapableOp() ||
+         (slot.flags.ltEpilogueType > 0 && slot.flags.ltEpilogueMember > 0 && slot.isInPlaceFused());
 }
 
 static const char* postReplayFixupSkipReason(const NativeSlot& slot) {
   if (slot.frozenConstantSlot()) return "frozen constant output is stable";
   if (slot.fusedChain.isFusedChainTail) return "fused-chain tail output is produced by the chain head";
+  if (slot.flags.ltEpilogueType > 0 && slot.flags.ltEpilogueMember > 0 && slot.isInPlaceFused())
+    return "epilogue-elided member output is produced by the fused upstream producer";
   if (slot.isViewCapableOp()) return "view/alias output — actuality follows the source buffer";
   return "output is stable by construction";
 }
@@ -917,6 +940,9 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
               seg, externalArrays, numExt, stream,
               "monolithic_slot_addr_drift");
         }
+        if (replayStatus == Status::BAD_PARAMS) {
+          return replayStatus;
+        }
         if (replayStatus != Status::OK) {
           clearGraphStreamError(cudaStr);
           DSP_THROW_SEG(EXECUTE, seg.def.startSlot,
@@ -1153,35 +1179,37 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
 
   // ── CAPTURE-HEADROOM ADMISSION (shared with every CUDA graph capture path) ──
   // Capture has not begun: no replay handle, cuBLAS capture workspace, or slot
-  // phase has been touched for this attempt. A refusal defers the capture with
-  // the same bounded retry bookkeeping as the Triton paths and delivers this
-  // invocation by the segment's warmup execution contract. A rehome transaction
-  // has already staged this segment on its target device and cannot be deferred.
+  // phase has been touched for this attempt. A rehome transaction has already
+  // staged this segment on its target device and cannot be deferred. On a
+  // multi-GPU source device, record a headroom shortfall here so the
+  // capture-rehome preflight below can admit a candidate GPU first; if no
+  // candidate takes the segment, defer here with the same bounded retry
+  // bookkeeping as the Triton paths.
+  bool headroomRefused = false;
+  std::string headroomRefusedDetail;
   {
     const CudaGraphCaptureHeadroom headroom = admitCudaGraphCaptureHeadroom(
         "cuda_graph_monolithic", seg.def.startSlot, seg.def.endSlot, 0, true);
     if (!headroom.admitted) {
-      const std::string headroomDetail = describeCudaGraphCaptureHeadroom(headroom);
+      headroomRefusedDetail = describeCudaGraphCaptureHeadroom(headroom);
       if (seg.exec.captureRehomePending) {
         return cudaGraphFailure(
             "CUDA capture rehome target lacks capture headroom for seg[%d-%d]: %s",
-            seg.def.startSlot, seg.def.endSlot, headroomDetail.c_str());
+            seg.def.startSlot, seg.def.endSlot, headroomRefusedDetail.c_str());
       }
-      if (!deferCudaGraphCaptureForHeadroom(seg, "CUDA GRAPH HEADROOM GATE",
-                                            headroomDetail.c_str())) {
-        // Retry budget exhausted: the segment is already marked FAILED by
-        // deferCudaGraphCaptureForHeadroom. Capture has not begun at this call
-        // site (see comment above), so there is nothing left to clean up —
-        // fail closed instead of running slot-by-slot forever without ever
-        // landing a compiled graph.
-        DSP_THROW_SEG(MEMORY, seg.def.startSlot,
-                      "CUDA GRAPH HEADROOM GATE: capture retry budget exhausted for "
-                      "seg[%d-%d] (%s, retries=%d/%d)",
-                      seg.def.startSlot, seg.def.endSlot, headroomDetail.c_str(),
-                      seg.exec.captureOomRetries, GraphSegment::maxOomRetries());
+      if (AffinityManager::numberOfDevices() <= 1 || seg.exec.replayHandle != nullptr) {
+        if (!deferCudaGraphCaptureForHeadroom(seg, "CUDA GRAPH HEADROOM GATE",
+                                              headroomRefusedDetail.c_str())) {
+          DSP_THROW_SEG(MEMORY, seg.def.startSlot,
+                        "CUDA GRAPH HEADROOM GATE: capture retry budget exhausted for "
+                        "seg[%d-%d] (%s, retries=%d/%d)",
+                        seg.def.startSlot, seg.def.endSlot, headroomRefusedDetail.c_str(),
+                        seg.exec.captureOomRetries, GraphSegment::maxOomRetries());
+        }
+        SyncOverride deferredCaptureSync(*this, "capture_headroom_deferred_sbs");
+        return executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
       }
-      SyncOverride deferredCaptureSync(*this, "capture_headroom_deferred_sbs");
-      return executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+      headroomRefused = true;
     }
   }
 
@@ -1306,7 +1334,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
                    poolUsedBeforeTrim / (1024 * 1024), poolUsedAfterTrim / (1024 * 1024),
                    poolReservedBeforeTrim / (1024 * 1024), poolReservedAfterTrim / (1024 * 1024));
     }
-    if (captureAdmissionBytes > gpuFree && seg.exec.replayHandle == nullptr &&
+    if ((captureAdmissionBytes > gpuFree || headroomRefused) && seg.exec.replayHandle == nullptr &&
         !seg.exec.captureRehomePending) {
       std::unordered_set<int> segmentOutputSlots;
       std::unordered_set<DataBuffer*> segmentOutputBuffers;
@@ -1409,6 +1437,34 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           }
           const bool fusedAlias = slot.fusedChain.fusedChainLength > 1 ||
               slot.fusedChain.isFusedChainHead || slot.fusedChain.isFusedChainTail;
+          bool supportedInternalFusedChain = false;
+          if (fusedAlias) {
+            int headStep = -1;
+            if (slot.fusedChain.isFusedChainHead && slot.fusedChain.fusedChainLength > 1) {
+              headStep = s;
+            } else if (slot.fusedChain.isFusedChainTail) {
+              for (int h = seg.def.startSlot; h < s && headStep < 0; h++) {
+                if (slots_[h].fusedChain.isFusedChainHead && slots_[h].fusedChain.fusedChainLength > 1) {
+                  for (int k = 0; k < slots_[h].fusedChain.fusedChainLength; k++) {
+                    if (slots_[h].fusedChain.fusedChainSlots[k] == s) {
+                      headStep = h;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (headStep >= seg.def.startSlot && headStep <= seg.def.endSlot) {
+              const auto& chain = slots_[headStep].fusedChain;
+              supportedInternalFusedChain = chain.isFusedChainHead && chain.fusedChainLength > 1;
+              for (int k = 0; k < chain.fusedChainLength && supportedInternalFusedChain; k++) {
+                const int memberStep = chain.fusedChainSlots[k];
+                if (memberStep < seg.def.startSlot || memberStep > seg.def.endSlot) {
+                  supportedInternalFusedChain = false;
+                }
+              }
+            }
+          }
           const bool ownershipAlias = slotOwnership_ != nullptr &&
               (slotOwnership_[outputSlot].ownership == BufferOwnership::VIEW_OF_SLOT ||
                slotOwnership_[outputSlot].ownership == BufferOwnership::VIEW_OF_WEIGHT);
@@ -1439,7 +1495,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
             outputReasonFlags |= 0x004;
           if (slot.isInPlaceFused() && !supportedInternalInPlace)
             outputReasonFlags |= 0x008;
-          if (fusedAlias) outputReasonFlags |= 0x010;
+          if (fusedAlias && !supportedInternalFusedChain) outputReasonFlags |= 0x010;
           if (output != nullptr && output->isView() && !supportedInternalView)
             outputReasonFlags |= 0x020;
           if (ownershipAlias && !supportedInternalView && !supportedInternalInPlace)
@@ -1633,10 +1689,14 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
             }
             return;
           }
-          if (managedExternal) {
-            // Device-managed weights/state remain caller-owned. They may be
-            // consumed by the target graph only when unified memory or a
+          if (managedExternal && isExternalInputWrittenInPlace(externalIndex)) {
+            // In-place written device-managed state must remain caller-owned; it
+            // may be consumed by the target graph only when unified memory or a
             // supported peer mapping makes the existing pointer addressable.
+            // Read-only device-managed weights/variables (both device-resident
+            // non-peer and host-current) fall through to the staging-copy estimate
+            // below so migrateSlotInputsToTargetDevice can replicate them onto
+            // candidate without peer access or mutating the caller's buffer.
             if (managed || sourceDevice == candidate) return;
             if (sourceDevice < 0) {
               eligible = false;
@@ -1857,6 +1917,18 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
                      bestRemainingBytes, requiredFree, bestCandidateCublasNeed);
         return Status::MAYBE;
       }
+    }
+    if (headroomRefused) {
+      if (!deferCudaGraphCaptureForHeadroom(seg, "CUDA GRAPH HEADROOM GATE",
+                                            headroomRefusedDetail.c_str())) {
+        DSP_THROW_SEG(MEMORY, seg.def.startSlot,
+                      "CUDA GRAPH HEADROOM GATE: capture retry budget exhausted for "
+                      "seg[%d-%d] (%s, retries=%d/%d)",
+                      seg.def.startSlot, seg.def.endSlot, headroomRefusedDetail.c_str(),
+                      seg.exec.captureOomRetries, GraphSegment::maxOomRetries());
+      }
+      SyncOverride deferredCaptureSync(*this, "capture_headroom_deferred_sbs");
+      return executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
     }
     if (captureAdmissionBytes > gpuFree) {
       const size_t currentPlanOwnedBytes = estimatedOwnedBytes();
@@ -4109,6 +4181,21 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
 // execution), and publishing clears the mark.
 // ═══════════════════════════════════════════════════════════════════════════
 bool NativeDynamicShapePlan::reboundBakedAddressCurrent(const PendingReboundWriteback& entry) const {
+  if (entry.isStagingCopy) {
+    NDArray* staging = nullptr;
+    if (entry.device == 0) {
+      if (placeholderStagingBuffers_ != nullptr && entry.extIdx >= 0 && entry.extIdx < numExternalInputs_) {
+        staging = placeholderStagingBuffers_[entry.extIdx];
+      }
+    } else {
+      auto it = deviceStagingBuffers_.find(entry.device);
+      if (it != deviceStagingBuffers_.end() && entry.extIdx >= 0 &&
+          entry.extIdx < static_cast<int>(it->second.size())) {
+        staging = it->second[entry.extIdx];
+      }
+    }
+    return staging != nullptr && residentDeviceAddress(staging) == entry.bakedAddr;
+  }
   // A capture during this call re-baked the live address: the graph wrote
   // the live buffer directly and the old captured copy is stale.
   auto deviceBaked = managedExtBakedAddrs_.find(entry.device);
@@ -4857,9 +4944,34 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   }
   // A new staging pass for this device starts a new set of drifted in-place
   // externals; entries for other devices stay until their replays flush them.
+  // When performPreReplaySync is re-entered within the SAME execution with
+  // already-staged replicas (isOwnStagingReplica), keep their staging-copy
+  // writebacks intact because the caller's live array is stored in entry.ext
+  // and the loop below skips re-queueing own staging replicas.
+  auto existingStagingFor = [&](int extIdx) -> NDArray* {
+    if (extIdx < 0 || extIdx >= numExt) return nullptr;
+    if (currentDevice == 0) {
+      return placeholderStagingBuffers_ != nullptr ? placeholderStagingBuffers_[extIdx] : nullptr;
+    }
+    auto it = deviceStagingBuffers_.find(currentDevice);
+    if (it == deviceStagingBuffers_.end() || extIdx >= static_cast<int>(it->second.size())) return nullptr;
+    return it->second[extIdx];
+  };
   pendingReboundWritebacks_.erase(
       std::remove_if(pendingReboundWritebacks_.begin(), pendingReboundWritebacks_.end(),
-                     [&](const PendingReboundWriteback& entry) { return entry.device == currentDevice; }),
+                     [&](const PendingReboundWriteback& entry) {
+                       if (entry.device != currentDevice) return false;
+                       if (stagedThisExecOnEntry && entry.isStagingCopy && entry.extIdx >= 0 && entry.extIdx < numExt) {
+                         NDArray* existingStaging = existingStagingFor(entry.extIdx);
+                         NDArray* incoming = externalArrays[entry.extIdx];
+                         if (existingStaging != nullptr && incoming != nullptr &&
+                             existingStaging->dataBuffer() != nullptr &&
+                             existingStaging->dataBuffer() == incoming->dataBuffer()) {
+                           return false;
+                         }
+                       }
+                       return true;
+                     }),
       pendingReboundWritebacks_.end());
 
   // The external table belongs to the whole plan, not this device. Preparing
@@ -5198,12 +5310,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // copy at bakedAddr, so queue a stream-ordered write-back into the live
   // buffer (flushReboundWritebacks, after the replay is enqueued). Read-only
   // inputs (no in-place-writer op per OpDescriptor metadata) need nothing.
-  auto queueReboundWriteback = [&](int i, NDArray* ext, void* bakedAddr) {
+  auto queueReboundWriteback = [&](int i, NDArray* ext, void* bakedAddr, bool isStagingCopy = false) {
     if (!isExternalInputWrittenInPlace(i) || ext == nullptr || bakedAddr == nullptr) return;
     for (auto& entry : pendingReboundWritebacks_) {
       if (entry.extIdx == i && entry.device == currentDevice) {
         entry.ext = ext;
         entry.bakedAddr = bakedAddr;
+        entry.isStagingCopy = isStagingCopy;
         return;
       }
     }
@@ -5212,7 +5325,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     entry.ext = ext;
     entry.bakedAddr = bakedAddr;
     entry.device = currentDevice;
+    entry.isStagingCopy = isStagingCopy;
     pendingReboundWritebacks_.push_back(entry);
+  };
+  auto queueStagingInPlaceWriteback = [&](int i, NDArray* ext, NDArray* staging) {
+    if (!publishesInPlaceWrites(i, ext) || staging == nullptr) return;
+    void* stagingAddr = residentDeviceAddress(staging);
+    if (stagingAddr != nullptr) queueReboundWriteback(i, ext, stagingAddr, /*isStagingCopy=*/true);
   };
 
   // A baked baseline describes a LIVE capture on this device. Capture
@@ -5407,6 +5526,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           return fail(DspStagingSyncStatus::TRANSFER_FAILED, cudaErrorInvalidValue, reason);
         }
         copiedCount++;
+        queueStagingInPlaceWriteback(i, ext, staging);
         effectiveExternals_[i] = staging;
         continue;
       }
@@ -5418,6 +5538,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         deviceWritePending_[i] = false;
         skippedJniWrite++;
         staging->dataBuffer()->writeSpecial();
+        queueStagingInPlaceWriteback(i, ext, staging);
         effectiveExternals_[i] = staging;
         DSP_DIAG(MEMORY,
                  "STAGING_D2D[%d]: SKIPPED — JNI direct write pending (deviceWritePending), "
@@ -5549,6 +5670,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         }
       }
 
+      queueStagingInPlaceWriteback(i, ext, staging);
       effectiveExternals_[i] = staging;
     }
 
@@ -5729,6 +5851,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       if (const char* reason = restageLogicalElements(i, staging, ext)) {
         return fail(DspStagingSyncStatus::TRANSFER_FAILED, cudaErrorInvalidValue, reason);
       }
+      queueStagingInPlaceWriteback(i, ext, staging);
       effectiveExternals_[i] = staging;
       continue;
     }
@@ -5829,6 +5952,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       }
     }
 
+    queueStagingInPlaceWriteback(i, ext, staging);
     effectiveExternals_[i] = staging;
   }
 

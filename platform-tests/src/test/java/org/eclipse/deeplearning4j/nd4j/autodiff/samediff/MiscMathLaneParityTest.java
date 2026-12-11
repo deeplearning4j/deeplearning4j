@@ -271,8 +271,6 @@ class MiscMathLaneParityTest {
         String report = catalogReport();
         // (a) legacyAlias tuples: reuse an existing, already-proven canonical row.
         String[][] aliasTuples = {
-                {"47", "igamma"},     // LEGACY_SCALAR IGamma
-                {"48", "igammac"},    // LEGACY_SCALAR IGammac
                 {"39", "igamma"},     // LEGACY_PAIRWISE_TRANSFORM IGamma
                 {"40", "igammac"},    // LEGACY_PAIRWISE_TRANSFORM IGammac
                 {"1", "assign"},      // LEGACY_PAIRWISE_TRANSFORM CopyPws
@@ -285,8 +283,10 @@ class MiscMathLaneParityTest {
                     "expected a resolved legacyAlias row for opNum=" + tuple[0] + " -> \"" + tuple[1]
                             + "\":\n" + report);
         }
-        // (b) brand-new rows: a "spec name=..." row carrying the legacy tuple directly.
+        // (b) brand-new rows: a "spec name=..." row carrying the legacy tuple directly
+        // (including SCALAR 47/48 IGamma/IGammac which register as dedicated legacyScalarRow specs).
         String[] newRowNames = {
+                "scalar/IGamma", "scalar/IGammac",
                 "pairwise/Pow", "pairwise/TruncateMod", "pairwise/LogicalOr", "pairwise/LogicalXor",
                 "pairwise/LogicalAnd", "random/Linspace"
         };
@@ -702,12 +702,10 @@ class MiscMathLaneParityTest {
         INDArray b = Nd4j.createFromArray(new float[]{3f, Float.NaN, Float.NaN});
         INDArray out = Nd4j.exec(new MergeMax(a, b))[0];
         float[] result = out.dup('c').data().asFloat();
-        assertEquals(3f, result[0], "NaN vs 3 must return 3");
-        assertEquals(5f, result[1], "5 vs NaN must return 5");
-        // both-NaN: acc starts at input(0) == NaN, and isnan(acc) is true, so the second NaN
-        // operand "wins" too (acc stays NaN either way) -- the accumulator is NaN all the way
-        // through and the result is NaN, matching the row's KernelExpr body exactly (no
-        // divergence, unlike before the fix).
+        // ADR-0182 (sd_mergeMaxWins = sd_nanFirstMaxReplaces): NaN-first rule — a NaN winner is never
+        // displaced, and a NaN candidate displaces a non-NaN winner.
+        assertTrue(Float.isNaN(result[0]), "NaN vs 3 must return NaN (ADR-0182 NaN-first)");
+        assertTrue(Float.isNaN(result[1]), "5 vs NaN must return NaN (ADR-0182 NaN-first)");
         assertTrue(Float.isNaN(result[2]), "both-NaN mergemax must return NaN on the eager/native path too");
     }
 

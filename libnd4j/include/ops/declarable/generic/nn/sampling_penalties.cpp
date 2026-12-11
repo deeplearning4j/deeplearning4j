@@ -144,6 +144,7 @@ DECLARE_TYPES(sampling_penalties) {
   // A row program (history counts, row max), not elementwise: the token-filter
   // KernelSpec row (TokenFilterContract) is DATA_MOVEMENT like token_sample's.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
+    getOpDescriptor()->setShapeValueInputs({});
     getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
     getOpDescriptor()->setAllowedInputTypes(1, {INT64, INT32});
     getOpDescriptor()->setAllowedInputTypes(2, {INT32});
@@ -186,6 +187,7 @@ CUSTOM_OP_IMPL(typical_p_filter, 1, 1, false, 1, 0) {
 
 DECLARE_TYPES(typical_p_filter) {
     getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING);
+    getOpDescriptor()->setShapeValueInputs({});
     getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
     getOpDescriptor()->setAllowedInputTypes(1, {INT32});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
@@ -237,6 +239,7 @@ DECLARE_TYPES(xtc_filter) {
     // xtcProbability (T-argument 0) is > 0.
     getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING |
                                  OP_TRAIT_STATEFUL);
+    getOpDescriptor()->setShapeValueInputs({});
     getOpDescriptor()->setRandomStateArgumentGate(0, -1);
     getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
     getOpDescriptor()->setAllowedInputTypes(1, {INT32});

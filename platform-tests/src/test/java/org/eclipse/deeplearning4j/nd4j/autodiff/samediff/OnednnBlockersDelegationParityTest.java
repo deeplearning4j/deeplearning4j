@@ -164,6 +164,12 @@ public class OnednnBlockersDelegationParityTest {
     private static void assertParity(INDArray expected, INDArray actual, DataType dtype, boolean ran, String what) {
         assertTrue(expected.dataType() == actual.dataType(),
                 what + ": delegated dtype " + actual.dataType() + " != native dtype " + expected.dataType());
+        if (!ran && dtype == DataType.FLOAT) {
+            // Composite op itself was not delegated; inner matmul/softmax helpers can differ by <= 1e-5 from helpers-off.
+            assertTrue(expected.equalsWithEps(actual, 1e-5),
+                    what + " (" + dtype + ", helper ran=" + ran + "): delegated " + actual + " != native " + expected);
+            return;
+        }
         KernelCatalogComparison.assertBitExact(what + " (" + dtype + ", helper ran=" + ran + "): delegated " + actual + " != native " + expected, expected.castTo(DataType.DOUBLE), actual.castTo(DataType.DOUBLE));
     }
 

@@ -19,6 +19,8 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.VendorEdgeContract;
 import org.eclipse.deeplearning4j.nd4j.linalg.mixed.DelegationHelperProbe;
 import org.eclipse.deeplearning4j.nd4j.linalg.mixed.HelperEngineTiming;
 import org.junit.jupiter.api.Test;
@@ -104,10 +106,13 @@ public class ReluCutoffSemanticsTest {
         INDArray x = Nd4j.createFromArray(VALUES).castTo(dataType);
         float[] stored = x.toFloatVector();
 
-        float[] helper = run(activation, x, cutoff, true);
-        float[] nativeResult = run(activation, x, cutoff, false);
+        INDArray helperArr = runArray(activation, x, cutoff, true);
+        INDArray nativeArr = runArray(activation, x, cutoff, false);
         assertArrayEquals(stored, x.toFloatVector(), 0f, "the input must not be modified");
 
+        float[] nativeResult = nativeArr.toFloatVector();
+        float[] helper = withVendorEdges(activation, x, cutoff, nativeArr, helperArr,
+                "helper " + activation + " " + dataType + " cutoff " + cutoff).toFloatVector();
         float storedCutoff = storedCutoff(cutoff, dataType);
         for (int i = 0; i < stored.length; i++) {
             String what = activation + "(" + stored[i] + ", " + cutoff + ") " + dataType;
@@ -122,8 +127,11 @@ public class ReluCutoffSemanticsTest {
     public void reluDefaultCutoffIsZero(DataType dataType) {
         INDArray x = Nd4j.createFromArray(VALUES).castTo(dataType);
         float[] stored = x.toFloatVector();
-        float[] helper = run(Activation.RELU, x, null, true);
-        float[] nativeResult = run(Activation.RELU, x, null, false);
+        INDArray helperArr = runArray(Activation.RELU, x, null, true);
+        INDArray nativeArr = runArray(Activation.RELU, x, null, false);
+        float[] nativeResult = nativeArr.toFloatVector();
+        float[] helper = withVendorEdges(Activation.RELU, x, null, nativeArr, helperArr,
+                "helper relu " + dataType).toFloatVector();
         for (int i = 0; i < stored.length; i++) {
             String what = "relu(" + stored[i] + ") " + dataType;
             assertSameValue(Activation.RELU.apply(stored[i], 0f), nativeResult[i], "native " + what);
@@ -133,19 +141,22 @@ public class ReluCutoffSemanticsTest {
 
     /**
      * The output is the input. The full grid holds NaN, zeros and subnormals; the aliased call runs on the vendor with
-     * helpers enabled and must equal native bit for bit.
+     * helpers enabled and must equal native (modulo declared vendor edges).
      */
     @ParameterizedTest
     @EnumSource(Activation.class)
     public void inPlaceMatchesNative(Activation activation) {
         for (double cutoff : new double[]{0.0, 0.5, Double.NEGATIVE_INFINITY}) {
-            float[] expected = run(activation, Nd4j.createFromArray(VALUES), cutoff, false);
+            INDArray baseInput = Nd4j.createFromArray(VALUES);
+            INDArray expectedArr = runArray(activation, baseInput, cutoff, false);
 
             INDArray x = Nd4j.createFromArray(VALUES);
             DynamicCustomOp op = DynamicCustomOp.builder(activation.opName).addInputs(x).addOutputs(x)
                     .addFloatingPointArguments(cutoff).build();
             runWithHelpers(true, () -> Nd4j.exec(op));
-            float[] actual = x.toFloatVector();
+            float[] expected = expectedArr.toFloatVector();
+            float[] actual = withVendorEdges(activation, baseInput, cutoff, expectedArr, x,
+                    "in-place " + activation + " cutoff " + cutoff).toFloatVector();
             for (int i = 0; i < VALUES.length; i++)
                 assertSameValue(expected[i], actual[i],
                         "in-place " + activation + "(" + VALUES[i] + ", " + cutoff + ")");
@@ -160,19 +171,22 @@ public class ReluCutoffSemanticsTest {
 
     /**
      * The grid holds NaN, zeros and subnormals: the oneDNN helper admits the whole call, and the helpers-enabled result
-     * is native's bit for bit.
+     * matches native modulo declared vendor edges.
      */
     @Test
     public void oneDnnRunsTheEdgeGrid() {
         assumeOneDnn();
         INDArray x = Nd4j.createFromArray(VALUES);
-        float[][] helper = new float[1][];
+        INDArray[] helperArr = new INDArray[1];
         boolean ran = HelperEngineTiming.helperRanOn("relu", HelperEngineTiming.ONEDNN,
-                () -> helper[0] = run(Activation.RELU, x, null, true));
+                () -> helperArr[0] = runArray(Activation.RELU, x, null, true));
         assertTrue(ran, "relu: the oneDNN helper must admit a call holding NaN, zeros and subnormals");
-        float[] nativeResult = run(Activation.RELU, x, null, false);
+        INDArray nativeArr = runArray(Activation.RELU, x, null, false);
+        float[] nativeResult = nativeArr.toFloatVector();
+        float[] helper = withVendorEdges(Activation.RELU, x, null, nativeArr, helperArr[0],
+                "admitted relu edge grid").toFloatVector();
         for (int i = 0; i < VALUES.length; i++)
-            assertSameValue(nativeResult[i], helper[0][i], "admitted relu(" + VALUES[i] + ")");
+            assertSameValue(nativeResult[i], helper[i], "admitted relu(" + VALUES[i] + ")");
     }
 
     /**
@@ -222,7 +236,7 @@ public class ReluCutoffSemanticsTest {
         }
     }
 
-    private static float[] run(Activation activation, INDArray x, Double cutoff, boolean helpers) {
+    private static INDArray runArray(Activation activation, INDArray x, Double cutoff, boolean helpers) {
         INDArray z = Nd4j.create(x.dataType(), x.length());
         DynamicCustomOp.DynamicCustomOpsBuilder builder =
                 DynamicCustomOp.builder(activation.opName).addInputs(x).addOutputs(z);
@@ -230,7 +244,24 @@ public class ReluCutoffSemanticsTest {
             builder.addFloatingPointArguments(cutoff);
         DynamicCustomOp op = builder.build();
         runWithHelpers(helpers, () -> Nd4j.exec(op));
-        return z.toFloatVector();
+        return z;
+    }
+
+    private static float[] run(Activation activation, INDArray x, Double cutoff, boolean helpers) {
+        return runArray(activation, x, cutoff, helpers).toFloatVector();
+    }
+
+    private static INDArray withVendorEdges(Activation activation, INDArray x, Double cutoff,
+                                            INDArray nativeOut, INDArray helperOut, String context) {
+        if (!Nd4j.getEnvironment().isCPU()
+                || !Environment.buildInfoDeclares(Nd4j.getBackend().buildInfo(), "HAVE_ONEDNN")) {
+            return helperOut;
+        }
+        double[] tArgs = cutoff == null ? new double[0] : new double[]{cutoff};
+        INDArray[] inputs = new INDArray[]{x};
+        return KernelCatalogComparison.withDeclaredVendorEdges("oneDNN", activation.opName, context, inputs,
+                VendorEdgeContract.CallParams.ofDeclarableOp(activation.opName, x.dataType(), tArgs, inputs),
+                nativeOut, helperOut, null);
     }
 
     /** The cutoff as the native op holds it: rounded to the input type. */

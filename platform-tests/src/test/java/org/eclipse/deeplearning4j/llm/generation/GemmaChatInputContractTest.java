@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Header/tokenizer only: never imports weights, initializes ND4J or runs inference. */
 class GemmaChatInputContractTest {
@@ -112,9 +113,9 @@ class GemmaChatInputContractTest {
     @Test
     void deployedExternalTemplateBosMetadataDiscrimination() throws Exception {
         String directory = System.getProperty("gemma.assets");
-        assertNotNull(directory, "Supply -Dgemma.assets for the deployed-template BOS diagnostic");
+        assumeTrue(directory != null, "Supply -Dgemma.assets for the deployed-template BOS diagnostic");
         String templateFile = System.getProperty("gemma.externalTemplate");
-        assertNotNull(templateFile, "Supply -Dgemma.externalTemplate for the deployed-template BOS diagnostic");
+        assumeTrue(templateFile != null, "Supply -Dgemma.externalTemplate for the deployed-template BOS diagnostic");
         File root = new File(directory);
         String template = Files.readString(Path.of(templateFile));
         GGMLMetadata.TokenizerInfo info;
@@ -156,7 +157,7 @@ class GemmaChatInputContractTest {
     @Test
     void localGgufVocabularyAndRenderedPromptAgree() throws Exception {
         String directory = System.getProperty("gemma.assets");
-        assertNotNull(directory, "Supply -Dgemma.assets for the real weights-free contract gate");
+        assumeTrue(directory != null, "Supply -Dgemma.assets for the real weights-free contract gate");
         File root = new File(directory);
         File gguf = new File(root, "gemma-4-E2B-it-Q4_K_M.gguf");
         GGMLMetadata.TokenizerInfo info;

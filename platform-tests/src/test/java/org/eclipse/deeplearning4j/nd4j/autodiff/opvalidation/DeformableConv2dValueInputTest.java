@@ -38,11 +38,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 /**
- * deformable_conv2d's operands are value inputs (ADR-0131): each input admits ALL_FLOATS on its own, so a call may
- * mix float types, and every operand is converted to the output's type (input 0's) before the helper reads it at
- * that type. A mixed-type call must therefore produce exactly the bits of the same call with every operand cast to
- * input 0's type first. Without the conversion the helper reads a narrower or wider operand's buffer at the wrong
- * element width.
+ * deformable_conv2d's operands are value inputs (ADR-0131 / ADR-0166): each input admits ALL_FLOATS on its own, so a
+ * call may mix float types, every non-empty operand is widened to the ADR-0166 floating join of output 0 (input 0's
+ * type) and all floating value inputs, and the output (if narrower) is staged in that compute type and rounded once to
+ * input 0's type. A mixed-type call must therefore produce exactly the bits of running the op with every operand
+ * widened to that compute type and casting the result once to input 0's type.
  */
 public class DeformableConv2dValueInputTest {
 
@@ -88,6 +88,21 @@ public class DeformableConv2dValueInputTest {
         return bytes;
     }
 
+    private static DataType widenedFloatJoin(DataType a, DataType b) {
+        if (a == b) return a;
+        if (a == DataType.DOUBLE || b == DataType.DOUBLE) return DataType.DOUBLE;
+        return DataType.FLOAT;
+    }
+
+    private static DataType computeType(DataType xType, DataType wType, DataType offsetType,
+                                        DataType biasType, boolean withBias,
+                                        DataType maskType, boolean withMask) {
+        DataType joined = widenedFloatJoin(widenedFloatJoin(xType, wType), offsetType);
+        if (withBias) joined = widenedFloatJoin(joined, biasType);
+        if (withMask) joined = widenedFloatJoin(joined, maskType);
+        return joined;
+    }
+
     @ParameterizedTest(name = "x={0} w={1} offsets={2} bias={3}:{5} mask={4}:{6}")
     @MethodSource("cases")
     void mixedFloatOperandsAreComputedInTheOutputType(DataType xType, DataType wType, DataType offsetType,
@@ -102,14 +117,18 @@ public class DeformableConv2dValueInputTest {
         INDArray mask = withMask ? values(new long[]{BATCH, K * K * OFFSET_GROUPS, H, W}, 7, 11, 0.1, 0.0, maskType)
                 : null;
 
+        DataType compType = computeType(xType, wType, offsetType, biasType, withBias, maskType, withMask);
         INDArray mixed = run(x, w, offsets, bias, mask);
-        INDArray uniform = run(x, w.castTo(xType), offsets.castTo(xType), castOrNull(bias, xType),
-                castOrNull(mask, xType));
+        INDArray uniform = run(x.castTo(compType), w.castTo(compType), offsets.castTo(compType),
+                castOrNull(bias, compType), castOrNull(mask, compType));
+        if (compType != xType) {
+            uniform = uniform.castTo(xType);
+        }
 
         assertEquals(xType, mixed.dataType(), "the output takes input 0's type");
         assertArrayEquals(uniform.shape(), mixed.shape(), "output shape");
         assertArrayEquals(raw(uniform), raw(mixed),
-                "a mixed-type call must equal the call with every operand cast to input 0's type");
+                "a mixed-type call must equal the widened ADR-0166 compute-type call rounded once to input 0's type");
     }
 
     /**

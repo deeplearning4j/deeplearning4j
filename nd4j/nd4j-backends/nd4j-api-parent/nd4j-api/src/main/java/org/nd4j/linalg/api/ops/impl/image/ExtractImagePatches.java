@@ -113,7 +113,21 @@ public class ExtractImagePatches extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (iArguments.size() >= 7) {
+            this.kSizes = new int[]{iArguments.get(0).intValue(), iArguments.get(1).intValue()};
+            this.strides = new int[]{iArguments.get(2).intValue(), iArguments.get(3).intValue()};
+            this.rates = new int[]{iArguments.get(4).intValue(), iArguments.get(5).intValue()};
+            this.isSameMode = iArguments.get(6) != 0;
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
+        if (kSizes == null) {
+            configureFromArguments();
+        }
         // extract_image_patches (libnd4j/include/ops/declarable/helpers/cpu/extract_patches.cpp) is a
         // strided, dilated patch extraction (im2col in NHWC): output[b,i,j,kh,kw,c] =
         // input[b, i*sH+kh*rH, j*sW+kw*rW, c], with (kh,kw,c) flattened kh-major into the last axis. This

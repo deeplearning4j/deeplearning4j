@@ -2299,13 +2299,15 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
     // AVX2+FMA single-CCD decode kernel handle it instead of waking OpenBLAS's 32-thread GEMM pool.
     const bool preferSmallMCpuDecode =
         isFloat && !transX && M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
-        x->buffer() != z->buffer() && y->buffer() != z->buffer();
+        x->buffer() != z->buffer() && y->buffer() != z->buffer() &&
+        sd::env_isEnableBlas() && sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff();
 
     // The inline BLAS call is no matmul-epilogue consumer: an offered DSP
     // epilogue (kernelspec/MatmulEpilogueBinding.h) stays unclaimed and its
     // chain members execute as their own ops.
     if (!preferSmallMCpuDecode && sameTypes && (isFloat || isDouble) && xRowMajor && yRowMajor && zRowMajor &&
-        BlasHelper::getInstance().hasGEMM(xType)) {
+        x->dataBuffer() != z->dataBuffer() && y->dataBuffer() != z->dataBuffer() &&
+        sd::env_isEnableBlas() && BlasHelper::getInstance().hasGEMM(xType)) {
 
       bool usedOneDnnSgemm = false;
 #if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
@@ -2390,7 +2392,7 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
 
     if (dimsMatch && !preferSmallMCpuDecode && sameTypes && (isFloat || isDouble) &&
         x->buffer() != z->buffer() && y->buffer() != z->buffer() &&
-        BlasHelper::getInstance().hasGEMM(xType)) {
+        sd::env_isEnableBlas() && BlasHelper::getInstance().hasGEMM(xType)) {
       const LongType ldA64 = (BM == 1) ? K : x->strideAt(1);
       const LongType yRows = transY ? N : K;
       const LongType yCols = transY ? K : N;

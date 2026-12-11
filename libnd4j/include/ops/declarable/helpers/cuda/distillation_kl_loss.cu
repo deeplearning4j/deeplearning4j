@@ -81,7 +81,7 @@ SD_KERNEL void kdLabelKernel(const L* labels, const LongType* labelsInfo, LongTy
 // barrier, so the shared scratch is safe to reuse across reductions and rows. `ce` is a kernel-uniform
 // argument, so every barrier is reached by the whole block.
 template <typename X, typename Y>
-SD_KERNEL void kdRowStatsKernel(const X* student, const LongType* studentInfo, const Y* teacher,
+SD_KERNEL __launch_bounds__(1024) void kdRowStatsKernel(const X* student, const LongType* studentInfo, const Y* teacher,
                                 const LongType* teacherInfo, const LongType* rowLabel,
                                 KdAccT<X, Y>* stats, LongType rows, LongType classes,
                                 double temperature, bool ce) {

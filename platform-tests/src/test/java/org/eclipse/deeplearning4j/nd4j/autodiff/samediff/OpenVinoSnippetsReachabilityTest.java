@@ -66,6 +66,9 @@ class OpenVinoSnippetsReachabilityTest {
     private static final Pattern SUBGRAPH = Pattern.compile(
             "island \\[(\\d+)-(\\d+)\\] runtime node name=(\\S*) layerType=Subgraph runtimePrecision=\\S* "
                     + "originalLayers=([^\"\\\\]*)");
+    private static final Pattern STANDALONE_F32_ELTWISE = Pattern.compile(
+            "island \\[(\\d+)-(\\d+)\\] runtime node name=(\\S*) layerType=Eltwise runtimePrecision=f32 "
+                    + "originalLayers=([^\"\\\\]*)");
 
     private boolean previousDsp;
 
@@ -179,9 +182,15 @@ class OpenVinoSnippetsReachabilityTest {
             while (m.find()) subgraphs.put(m.group(1) + "-" + m.group(2) + "/" + m.group(3), m.group(4));
             assertEquals(2, subgraphs.size(), "each copy's c and n must form one Subgraph (the order proxy left "
                     + "3: it refused copy A's merge); runtime Subgraphs: " + subgraphs);
-            for (Map.Entry<String, String> e : subgraphs.entrySet())
-                assertTrue(e.getValue().contains(","), "Subgraph " + e.getKey() + " fused a single layer ("
-                        + e.getValue() + "); runtime Subgraphs: " + subgraphs);
+            assertTrue(report.contains("island tokenizer replay builds 2 Snippets Subgraphs"),
+                    "tokenizer replay must build exactly 2 Snippets Subgraphs; runtime Subgraphs: " + subgraphs);
+            Map<String, String> standaloneF32 = new TreeMap<>();
+            Matcher elt = STANDALONE_F32_ELTWISE.matcher(report);
+            while (elt.find()) standaloneF32.put(elt.group(1) + "-" + elt.group(2) + "/" + elt.group(3), elt.group(4));
+            assertTrue(standaloneF32.isEmpty(),
+                    "every f32 op (c, n, and saturating cast prefixes) must fuse into the 2 Subgraphs, "
+                            + "not escape as standalone f32 Eltwise nodes: " + standaloneF32
+                            + "; runtime Subgraphs: " + subgraphs);
         }
     }
 }

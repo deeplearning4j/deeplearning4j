@@ -77,6 +77,10 @@
         <nd4j.kernelspec.report.budgetMs>870000</nd4j.kernelspec.report.budgetMs>
         <!-- KernelPrimitiveConformanceTest declaration-report row filter (csv); empty = every row. -->
         <nd4j.kernelspec.report.rows></nd4j.kernelspec.report.rows>
+        <kernelspec.laneTier.rows></kernelspec.laneTier.rows>
+        <kernelspec.laneTier.primitives></kernelspec.laneTier.primitives>
+        <kernelspec.laneTier.lanes></kernelspec.laneTier.lanes>
+        <kernelspec.laneTier.dtypes></kernelspec.laneTier.dtypes>
         <dl4j.version>1.0.0-SNAPSHOT</dl4j.version>
         <!-- Kept in sync with the nd4j-cuda artifact family by change-cuda-versions.sh. -->
         <cuda.version>12.9</cuda.version>
@@ -175,10 +179,13 @@
              -Dnd4j.dsp.frozenConstantFolding=false dispatches every segment on every call. -->
         <nd4j.dsp.frozenConstantFolding></nd4j.dsp.frozenConstantFolding>
         <!-- Per-invocation case selection (CaseFilterExtension). test.cases.fromLog = comma-separated
-             tee logs whose failed/errored invocations rerun; test.cases.match = display-name regex.
-             Empty = no filtering. -->
+             tee logs whose failed/errored invocations rerun; test.cases.match = display-name regex;
+             test.cases.shard = 0-based i/N deterministic shard; test.cases.resumeFile = checkpoint file
+             that skips previously passed cases and appends newly passed ones. Empty = no filtering. -->
         <test.cases.fromLog></test.cases.fromLog>
         <test.cases.match></test.cases.match>
+        <test.cases.shard></test.cases.shard>
+        <test.cases.resumeFile></test.cases.resumeFile>
         <!-- CoverageKeyBaselineTest (ADR-0202 CWU-1.2 baseline). test.coverageKeys.capture = the capture's file name,
              resolved under the batch log directory (an absolute path is used as given; empty = coverage-keys.txt);
              test.coverageKeys.baseline = an earlier capture to compare against (empty = capture only). -->
@@ -458,6 +465,18 @@
             <groupId>org.bytedeco</groupId>
             <artifactId>onnxruntime</artifactId>
             <version>1.24.1-${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>dnnl</artifactId>
+            <version>3.11-${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>opencl</artifactId>
+            <version>3.0-${javacpp.version}</version>
             <classifier>${javacpp.platform}</classifier>
         </dependency>
         <dependency>
@@ -2473,6 +2492,10 @@
                         <nd4j.kernelspec.goldenUpdate>${nd4j.kernelspec.goldenUpdate}</nd4j.kernelspec.goldenUpdate>
                         <nd4j.kernelspec.report.budgetMs>${nd4j.kernelspec.report.budgetMs}</nd4j.kernelspec.report.budgetMs>
                         <nd4j.kernelspec.report.rows>${nd4j.kernelspec.report.rows}</nd4j.kernelspec.report.rows>
+                        <kernelspec.laneTier.rows>${kernelspec.laneTier.rows}</kernelspec.laneTier.rows>
+                        <kernelspec.laneTier.primitives>${kernelspec.laneTier.primitives}</kernelspec.laneTier.primitives>
+                        <kernelspec.laneTier.lanes>${kernelspec.laneTier.lanes}</kernelspec.laneTier.lanes>
+                        <kernelspec.laneTier.dtypes>${kernelspec.laneTier.dtypes}</kernelspec.laneTier.dtypes>
                         <nd4j.dsp.native.dumpOutputs>${nd4j.dsp.native.dumpOutputs}</nd4j.dsp.native.dumpOutputs>
                         <nd4j.dsp.java.dumpOutputs>${nd4j.dsp.java.dumpOutputs}</nd4j.dsp.java.dumpOutputs>
                         <!-- DSP shape-only dry-run mode: skips op kernel execution, measures dispatch overhead -->
@@ -2503,6 +2526,8 @@
                         <dsp.matrix.config>${dsp.matrix.config}</dsp.matrix.config>
                         <test.cases.fromLog>${test.cases.fromLog}</test.cases.fromLog>
                         <test.cases.match>${test.cases.match}</test.cases.match>
+                        <test.cases.shard>${test.cases.shard}</test.cases.shard>
+                        <test.cases.resumeFile>${test.cases.resumeFile}</test.cases.resumeFile>
                         <test.coverageKeys.capture>${test.coverageKeys.capture}</test.coverageKeys.capture>
                         <test.coverageKeys.baseline>${test.coverageKeys.baseline}</test.coverageKeys.baseline>
                         <!-- PJRT CPU oracle plugin (ADR 0072); JTpuBackend applies it before the PJRT client exists. -->

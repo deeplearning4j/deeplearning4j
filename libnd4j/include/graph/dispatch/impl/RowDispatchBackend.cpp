@@ -110,7 +110,7 @@ thread_local BuildSegmentsAdmissionMemo gBuildSegmentsMemo;
 std::string buildSegmentsSlotKeyPrefix(const char* engine, const kernelspec::DeviceProfile& device,
                                        const GraphBackendRequest& request, int readableTotal) {
   std::string key;
-  key.reserve(64);
+  key.reserve(72);
   if (engine != nullptr) key.append(engine);
   key.push_back('|');
   key.append(device.profileKey());
@@ -118,6 +118,12 @@ std::string buildSegmentsSlotKeyPrefix(const char* engine, const kernelspec::Dev
   key.append(std::to_string(static_cast<int>(request.executionMode)));
   key.push_back('|');
   key.push_back(request.runtimeCompilationAllowed ? '1' : '0');
+  key.push_back('|');
+  key.push_back(request.liveOutputSlots != nullptr ? '1' : '0');
+  key.push_back('|');
+  key.push_back(request.explicitSegmentOverride ? '1' : '0');
+  key.push_back('|');
+  key.push_back(request.capabilityOnly ? '1' : '0');
   key.push_back('|');
   key.append(std::to_string(readableTotal));
   key.push_back('|');
@@ -1123,6 +1129,14 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
                                request.externalInputShapeInfos, request.numExternalInputShapeInfos);
   // The plan's artifact policy reaches every admission described here, the emission probe included.
   described.compilation = request.compilationPolicy();
+  if (request.externalInputOffsets != nullptr) {
+    for (kernelspec::SlotOperand& operand : described.inputs) {
+      if (operand.id < 0) {
+        const LongType ext = -(operand.id + 1);
+        if (ext < request.numExternalInputShapeInfos) operand.offset = request.externalInputOffsets[ext];
+      }
+    }
+  }
   if (request.externalInputValues == nullptr || request.externalInputValueCounts == nullptr) return described;
   // A keyed external operand takes the plan's record of the call before any array
   // describeSlot read. The record was taken at execute entry, while the caller's host
@@ -1138,8 +1152,12 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
     if (ext >= request.numExternalInputShapeInfos) continue;
     const double* values = request.externalInputValues[ext];
     const LongType count = request.externalInputValueCounts[ext];
-    if (values == nullptr || count < 0 || count != operand.elements()) continue;
-    operand.values.assign(values, values + count);
+    const LongType expected = operand.empty() ? 0 : operand.elements();
+    if (count < 0 || count != expected || (count > 0 && values == nullptr)) continue;
+    if (count > 0)
+      operand.values.assign(values, values + count);
+    else
+      operand.values.clear();
     operand.valuesKnown = true;
     operand.valuesPending = false;
     if (DataTypeUtils::isZ(operand.type)) {
@@ -1192,6 +1210,24 @@ kernelspec::RouteVerdict admitSlotMemberOnRegisteredLane(const std::string& engi
 }
 
 namespace {
+bool rangeInputIsUnread_(const std::vector<kernelspec::RowDispatch>& members,
+                         const kernelspec::DispatchRangePlan& plan, size_t kernelInputIdx) {
+  if (members.empty() || members.size() != plan.inputs.size()) return false;
+  for (size_t m = 0; m < members.size(); ++m) {
+    const kernelspec::RowDispatch& d = members[m];
+    const size_t nSlotInputs = d.slot.inputs.size();
+    for (size_t mi = 0; mi < nSlotInputs && mi < plan.inputs[m].size(); ++mi) {
+      const kernelspec::RangeSource& src = plan.inputs[m][mi];
+      if (src.internal() || src.argument != static_cast<int>(kernelInputIdx)) continue;
+      if (d.kind != kernelspec::RowProgramKind::CAST) return false;
+      for (const auto& pair : d.castPairs) {
+        if (pair.source == static_cast<int>(mi)) return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool rangeInputIsLaneLocal_(const std::vector<kernelspec::RowDispatch>& members,
                             const kernelspec::DispatchRangePlan& plan, size_t kernelInputIdx, size_t kernelOutputIdx) {
   if (plan.producer >= 0 || members.empty() || members.size() != plan.inputs.size()) return false;
@@ -1201,10 +1237,37 @@ bool rangeInputIsLaneLocal_(const std::vector<kernelspec::RowDispatch>& members,
     const kernelspec::RowDispatch& d = members[m];
     if (d.kind == kernelspec::RowProgramKind::CAST) {
       if (d.layout.storageAction != kernelspec::LayoutStorageAction::LOGICAL || d.castPairs.size() != 1 ||
-          d.slot.inputs.size() != 1 || d.slot.outputs.size() != 1 || d.castPairs[0].source != 0 ||
-          d.slot.inputs[0].shape != d.slot.outputs[0].shape || d.slot.outputs[0].shape != outShape ||
-          d.slot.outputs[0].elements() <= 0) {
+          d.slot.outputs.size() != 1 || d.slot.outputs[0].shape != outShape || d.slot.outputs[0].elements() <= 0) {
         return false;
+      }
+      const int castSource = d.castPairs[0].source;
+      const size_t nSlotInputs = d.slot.inputs.size();
+      if (castSource < 0 || static_cast<size_t>(castSource) >= nSlotInputs ||
+          d.slot.inputs[static_cast<size_t>(castSource)].shape != outShape) {
+        return false;
+      }
+      // Only inputs actually read by the CAST (castSource) participate in the lane-local check.
+      // Two-input ops like assign(x, y) copy y (input 1) into output 0 and never read x (input 0),
+      // so output 0 aliasing input 0 is not a storage hazard.
+      for (size_t mi = 0; mi < nSlotInputs && mi < plan.inputs[m].size(); ++mi) {
+        const kernelspec::RangeSource& src = plan.inputs[m][mi];
+        if (src.internal() || src.argument != static_cast<int>(kernelInputIdx)) continue;
+        if (static_cast<int>(mi) != castSource) continue;
+        if (d.slot.inputs[mi].shape != outShape) return false;
+      }
+      continue;
+    }
+    if (d.kind == kernelspec::RowProgramKind::COMPACTION) {
+      if (!(d.compaction.broadcastSelection || d.compaction.rowSelection) ||
+          d.compaction.outputShapes.size() != 1 || d.compaction.outputShapes[0] != outShape) {
+        return false;
+      }
+      const size_t nSlotInputs = d.slot.inputs.size();
+      for (size_t mi = 0; mi < nSlotInputs && mi < plan.inputs[m].size(); ++mi) {
+        const kernelspec::RangeSource& src = plan.inputs[m][mi];
+        if (src.internal() || src.argument != static_cast<int>(kernelInputIdx)) continue;
+        if (d.slot.inputs[mi].shape != outShape) return false;
+        if (mi == 0 && d.compaction.rowSelection) return false;
       }
       continue;
     }
@@ -1298,6 +1361,7 @@ std::string rangeStorageHazard(const kernelspec::DispatchRangePlan& plan, NDArra
     for (size_t i = 0; i < nIn; ++i) {
       if (!inValid[i] || !overlaps(stored, inSpans[i])) continue;
       if (provablyDisjointInHostSpace(stored, inSpans[i], outputs[k], inputs[i])) continue;
+      if (members != nullptr && rangeInputIsUnread_(*members, plan, i)) continue;
       const bool laneLocal = plan.producer < 0 && stored.dense && inSpans[i].dense && stored.lo == inSpans[i].lo &&
                              stored.hi == inSpans[i].hi && sameLayout(outputs[k], inputs[i]) &&
                              (members == nullptr || rangeInputIsLaneLocal_(*members, plan, i, k));

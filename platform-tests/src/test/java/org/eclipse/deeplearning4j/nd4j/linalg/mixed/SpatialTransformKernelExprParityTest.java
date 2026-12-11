@@ -143,8 +143,18 @@ public class SpatialTransformKernelExprParityTest {
         SameDiff sd = track(SameDiff.create());
         SDVariable thetaVar = sd.placeHolder("theta", theta.dataType(), theta.shape());
         SDVariable sizeVar = sd.constant("size", Nd4j.createFromArray(size));
-        SDVariable outVar = sd.image().affineGrid(thetaVar, sizeVar, alignCorners != 0);
-        INDArray out = sd.output(Collections.singletonMap("theta", theta), outVar.name()).get(outVar.name()).dup();
+        SDVariable gridVar = sd.image().affineGrid(thetaVar, sizeVar, alignCorners != 0);
+        // ADR-0142 requires at least 2 ops for a host lane in AUTO mode; affine_grid's DOUBLE coordinate
+        // scope declines OpenVINO/oneDNN Graph on CPU and compiles on Triton CPU once paired in a 2-op range.
+        long[] outShape = size.length == 4
+                ? new long[]{size[0], size[2], size[3], 2}
+                : new long[]{size[0], size[2], size[3], size[4], 3};
+        SDVariable zeroVar = sd.placeHolder("zero", theta.dataType(), outShape);
+        SDVariable outVar = gridVar.add("out", zeroVar);
+        Map<String, INDArray> feeds = new HashMap<>();
+        feeds.put("theta", theta);
+        feeds.put("zero", Nd4j.zeros(theta.dataType(), outShape));
+        INDArray out = sd.output(feeds, outVar.name()).get(outVar.name()).dup();
         assertRanOnCompiledLane(sd, "affine_grid");
         return out;
     }

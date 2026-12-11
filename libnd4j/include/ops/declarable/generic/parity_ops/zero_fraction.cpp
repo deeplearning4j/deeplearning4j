@@ -23,6 +23,7 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_zero_fraction)
 
+#include <array/NDArrayFactory.h>
 #include <ops/declarable/headers/parity_ops.h>
 
 namespace sd {
@@ -34,14 +35,25 @@ CUSTOM_OP_IMPL(zero_fraction, 1, 1, false, 0, 0) {
   REQUIRE_TRUE(output->isScalar(), 0, "Rank output should be scalar");
 
   if (input->isEmpty()) {
-    output->p<double>(0, std::numeric_limits<double>::quiet_NaN());
+    double nanVal = std::numeric_limits<double>::quiet_NaN();
+    output->assign(nanVal);
     return Status::OK;
   }
 
-
+  // Compute on-device without host sync (e<LongType>(0) / p<double>(0, ...)) so zero_fraction
+  // is safe under CUDA graph capture and replay.
   auto countZero = input->reduceNumber(reduce::CountZero);
-  output->p<double>(0, countZero->e<LongType>(0) / double(input->lengthOf()));
+#ifdef HAS_DOUBLE
+  auto countFloat = NDArrayFactory::create<double>(0.0, block.launchContext());
+#else
+  auto countFloat = NDArrayFactory::create<float>(0.0f, block.launchContext());
+#endif
+  countFloat->assign(countZero);
   delete countZero;
+  double totalElems = static_cast<double>(input->lengthOf());
+  countFloat->applyScalar(scalar::Divide, totalElems, countFloat);
+  output->assign(countFloat);
+  delete countFloat;
   return Status::OK;
 }
 DECLARE_SHAPE_FN(zero_fraction) {

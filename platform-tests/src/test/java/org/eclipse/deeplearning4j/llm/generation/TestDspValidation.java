@@ -1100,6 +1100,8 @@ public class TestDspValidation {
     @Test
     @DisplayName("Staging buffer introspection: verify D2D copies during graph replay")
     public void testStagingBufferReplayIntrospection() throws Exception {
+        assumeTrue(Nd4j.backends().isCudaAvailable(),
+                "Staging-buffer D2D introspection requires CUDA graph capture + replay");
         assumeTrue(TritonCacheManager.isTritonAvailable(),
                 () -> "Staging-buffer D2D introspection runs the Triton OPTIMAL config's graph capture + replay,"
                         + " which needs Triton kernels" + noTritonOn());
@@ -2212,6 +2214,8 @@ public class TestDspValidation {
     @Test
     @DisplayName("D2D Copy Integrity — assert D2D copies fire and pointers are stable")
     void testD2DCopyIntegrity() throws Exception {
+        assumeTrue(Nd4j.backends().isCudaAvailable(),
+                "D2D staging-copy integrity requires CUDA graph capture + replay");
         assumeTrue(TritonCacheManager.isTritonAvailable(),
                 () -> "D2D staging-copy integrity runs the Triton OPTIMAL config's graph capture + replay,"
                         + " which needs Triton kernels" + noTritonOn());

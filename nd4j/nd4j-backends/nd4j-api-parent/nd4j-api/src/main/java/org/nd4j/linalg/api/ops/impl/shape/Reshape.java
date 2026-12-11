@@ -70,7 +70,8 @@ public class Reshape extends DynamicCustomOp {
         if(iArguments.isEmpty())
             addIArgument(C_ORDER);
         addIArgument(shape);
-        this.reshapeWithViewPossible = org.nd4j.linalg.api.shape.Shape.ableToReshapeWithView(i_v.getArr(), iArguments.get(0) == F_ORDER, Longs.toArray(iArguments.subList(1,iArguments.size())));
+        INDArray inputArr = sameDiff != null && i_v != null ? sameDiff.peekArrForVarName(i_v.name()) : null;
+        this.reshapeWithViewPossible = Shape.ableToReshapeWithView(inputArr, iArguments.get(0) == F_ORDER, Longs.toArray(iArguments.subList(1,iArguments.size())));
     }
 
     public Reshape(SameDiff sameDiff, SDVariable i_v, long[] shape,char c) {

@@ -240,6 +240,21 @@ public class SkipGram<T extends SequenceElement> implements ElementsLearningAlgo
         }
     }
 
+    @Override
+    public void synchronizeDevices(long[] deviceSequenceCounts) {
+        if (!(lookupTable instanceof InMemoryLookupTable)) {
+            return;
+        }
+        InMemoryLookupTable<T> inMemTable = (InMemoryLookupTable<T>) lookupTable;
+        ElementsLearningAlgorithm.synchronizeDeviceLocalArray(syn0, inMemTable.getSyn0(), deviceSequenceCounts);
+        if (configuration != null && configuration.isUseHierarchicSoftmax()) {
+            ElementsLearningAlgorithm.synchronizeDeviceLocalArray(syn1, inMemTable.getSyn1(), deviceSequenceCounts);
+        }
+        if (negative > 0) {
+            ElementsLearningAlgorithm.synchronizeDeviceLocalArray(syn1Neg, inMemTable.getSyn1Neg(), deviceSequenceCounts);
+        }
+    }
+
     /**
      * SkipGram has no reasons for early termination ever.
      *

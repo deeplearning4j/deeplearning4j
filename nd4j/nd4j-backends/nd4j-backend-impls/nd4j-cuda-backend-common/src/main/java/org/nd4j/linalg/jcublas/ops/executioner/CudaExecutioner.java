@@ -67,6 +67,8 @@ import org.nd4j.linalg.jcublas.bindings.Nd4jCuda;
 import org.nd4j.linalg.jcublas.buffer.AddressRetriever;
 import org.nd4j.linalg.jcublas.buffer.BaseCudaDataBuffer;
 import org.nd4j.linalg.jcublas.buffer.CudaLongDataBuffer;
+import org.nd4j.linalg.jcublas.buffer.CudaUtf16Buffer;
+import org.nd4j.linalg.jcublas.buffer.CudaUtf32Buffer;
 import org.nd4j.linalg.jcublas.buffer.CudaUtf8Buffer;
 import org.nd4j.linalg.jcublas.context.CudaContext;
 import org.nd4j.common.primitives.AtomicBoolean;
@@ -627,6 +629,8 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             // Assign result back to the original view if we duped for in-place broadcast
             if (viewInPlace && originalView != null) {
                 originalView.assign(op.z());
+                op.setX(originalView);
+                op.setZ(originalView);
                 return originalView;
             }
 
@@ -808,8 +812,8 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 retShape = Shape.reductionShape(op.y() == null ? op.x() : op.x().length() > op.y().length() ? op.x() : op.y(), dimension, true, op.isKeepDims());
             }
 
-            if (op.x().isVector() && op.x().length() == ArrayUtil.prod(retShape) && ArrayUtil.prodLong(retShape) > 1 && op.y() == null)
-                return op.noOp();
+            // Match NativeOpExecutioner: do not short-circuit vector reductions via op.noOp(), which
+            // preserves x's rank/dtype instead of retShape/op.resultType() (e.g. [1,4] axis 0 -> [4]).
 
             val dtype = op.resultType();
             INDArray ret = null;
@@ -1465,9 +1469,17 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         }
         actualizeLegacyOperands(x, y, z);
 
-        // Copy results from the temporary contiguous array back to the original view.
+        // Copy results from the temporary contiguous array back to the original view and restore
+        // op/context bindings so callers (e.g. Transforms.exp(view, false)) receive the original view.
         if (viewInPlace && originalView != null) {
             originalView.assign(z);
+            if (oc != null) {
+                oc.setInputArray(0, originalView);
+                oc.setOutputArray(0, originalView);
+            } else {
+                op.setX(originalView);
+                op.setZ(originalView);
+            }
         }
 
         profilingConfigurableHookOut(op, oc, st);
@@ -1739,12 +1751,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
     @Override
     public String getString(DataBuffer buffer, long index) {
-        Preconditions.checkArgument(buffer instanceof CudaUtf8Buffer, "Expected Utf8Buffer");
-
-        val addr = ((LongIndexer) buffer.indexer()).get(index);
-        val ptr = new PagedPointer(addr);
-        val str = new Nd4jCuda.utf8string(ptr);
-        return str._buffer().capacity(str._length()).getString();
+        if (buffer instanceof CudaUtf8Buffer)
+            return ((CudaUtf8Buffer) buffer).getString(index);
+        if (buffer instanceof CudaUtf16Buffer)
+            return ((CudaUtf16Buffer) buffer).getString(index);
+        if (buffer instanceof CudaUtf32Buffer)
+            return ((CudaUtf32Buffer) buffer).getString(index);
+        throw new IllegalArgumentException("getString takes a CUDA string buffer (UTF8, UTF16 or UTF32), got "
+                + buffer.getClass().getSimpleName() + " of " + buffer.dataType());
     }
 
     @Override
@@ -1804,9 +1818,13 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 }
             }
 
+            Nd4j.getNativeOps().clearLastError();
             val status = Nd4j.getNativeOps().execCustomOp2(null, op.opHash(), context.contextPointer());
-            if (Nd4j.getNativeOps().lastErrorCode() != 0)
-                throw ND4JOpExceptionUtils.opExecutionException(op, Nd4j.getNativeOps().lastErrorMessage(), null);
+            if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+                String msg = Nd4j.getNativeOps().lastErrorMessage();
+                Nd4j.getNativeOps().clearLastError();
+                throw ND4JOpExceptionUtils.opExecutionException(op, msg, null);
+            }
 
             if (status != 0)
                 throw ND4JOpExceptionUtils.opExecutionException(op, "Status code: " + status, null);
@@ -1868,10 +1886,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 ctx.getBufferSpecial());
 
 
+        Nd4j.getNativeOps().clearLastError();
         Nd4j.getNativeOps().inspectArray(extras, AtomicAllocator.getInstance().getHostPointer(array), (LongPointer) AtomicAllocator.getInstance().getHostPointer(array.shapeInfoDataBuffer()), AtomicAllocator.getInstance().getPointer(array, ctx), (LongPointer) AtomicAllocator.getInstance().getPointer(array.shapeInfoDataBuffer()), debugInfo);
 
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
+        if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+            String msg = Nd4j.getNativeOps().lastErrorMessage();
+            Nd4j.getNativeOps().clearLastError();
+            throw new RuntimeException(msg);
+        }
 
         return INDArrayStatistics.builder()
                 .minValue(debugInfo._minValue())
@@ -1889,18 +1911,12 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
     @Override
     public DataBuffer createShapeInfo(long[] shape, long[] stride, long elementWiseStride, char order, DataType dtype, boolean empty) {
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
         long extras = ArrayOptionsHelper.composeTypicalChecks(empty, dtype, false, false, false, false, false);
         return createShapeInfo(shape, stride, elementWiseStride, order, dtype, extras);
     }
 
     @Override
     public DataBuffer createShapeInfo(long[] shape, long[] stride, long elementWiseStride, char order, DataType dtype, boolean empty, boolean isView) {
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
         long extras = ArrayOptionsHelper.composeTypicalChecks(empty, dtype, false, false, isView, false, false);
         return createShapeInfo(shape, stride, elementWiseStride, order, dtype, extras);
     }
@@ -1909,9 +1925,13 @@ public class CudaExecutioner extends DefaultOpExecutioner {
     public DataBuffer createShapeInfo(long[] shape, long[] stride, long elementWiseStride, char order, DataType dtype, long extras) {
         LongPointer shapePointer = new LongPointer(shape);
         LongPointer stridePointer = new LongPointer(stride);
+        Nd4j.getNativeOps().clearLastError();
         OpaqueConstantShapeBuffer dbf = Nd4j.getNativeOps().shapeBufferEx(shape.length, shapePointer, stridePointer, dtype.toInt(), order, elementWiseStride, extras);
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
+        if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+            String msg = Nd4j.getNativeOps().lastErrorMessage();
+            Nd4j.getNativeOps().clearLastError();
+            throw new RuntimeException(msg);
+        }
 
         dbf.retainReference();
 
@@ -1926,17 +1946,18 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
     @Override
     public TadPack tadShapeInfoAndOffsets(INDArray array, long[] dimension) {
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
+        Nd4j.getNativeOps().clearLastError();
         OpaqueTadPack pack;
         // tadForDimensions copies the axes, so the pointer can be freed right after the call
         try (LongPointer dims = new LongPointer(ArrayUtil.toLongArray(dimension))) {
             pack = Nd4j.getNativeOps().tadOnlyShapeInfo(array.shapeInfoDataBuffer().opaqueBuffer(), dims, dimension.length);
         }
 
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
+        if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+            String msg = Nd4j.getNativeOps().lastErrorMessage();
+            Nd4j.getNativeOps().clearLastError();
+            throw new RuntimeException(msg);
+        }
         if (pack == null || pack.isNull())
             throw new IllegalStateException("tadOnlyShapeInfo returned no TAD pack for dimensions " + Arrays.toString(dimension));
 
@@ -1971,13 +1992,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
     @Override
     public DataBuffer createConstantBuffer(long[] values, DataType desiredType) {
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
+        Nd4j.getNativeOps().clearLastError();
         val dbf = Nd4j.getNativeOps().constantBufferLong(desiredType.toInt(), new LongPointer(values), values.length);
+        if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+            String msg = Nd4j.getNativeOps().lastErrorMessage();
+            Nd4j.getNativeOps().clearLastError();
+            throw new RuntimeException(msg);
+        }
         dbf.retainReference();
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
 
         val buffer = Nd4j.createBuffer(Nd4j.getNativeOps().getConstantDataBufferPrimary(dbf), Nd4j.getNativeOps().getConstantDataBufferSpecial(dbf), values.length, desiredType);
         buffer.setConstant(true);
@@ -1987,13 +2009,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
 
     @Override
     public DataBuffer createConstantBuffer(double[] values, DataType desiredType)  {
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
-
+        Nd4j.getNativeOps().clearLastError();
         val dbf = Nd4j.getNativeOps().constantBufferDouble(desiredType.toInt(), new DoublePointer(values), values.length);
+        if (Nd4j.getNativeOps().lastErrorCode() != 0) {
+            String msg = Nd4j.getNativeOps().lastErrorMessage();
+            Nd4j.getNativeOps().clearLastError();
+            throw new RuntimeException(msg);
+        }
         dbf.retainReference();
-        if (Nd4j.getNativeOps().lastErrorCode() != 0)
-            throw new RuntimeException(Nd4j.getNativeOps().lastErrorMessage());
 
         val buffer = Nd4j.createBuffer(Nd4j.getNativeOps().getConstantDataBufferPrimary(dbf), Nd4j.getNativeOps().getConstantDataBufferSpecial(dbf), values.length, desiredType);
         buffer.setConstant(true);

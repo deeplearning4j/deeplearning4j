@@ -457,33 +457,11 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     }
     elements *= static_cast<size_t>(dim);
   }
-  const size_t elementSize = DataTypeUtils::sizeOfElement(dtype);
-  if (elementSize == 0 ||
-      elements > std::numeric_limits<size_t>::max() / elementSize) {
-    return nullptr;
-  }
-  const size_t bytesNeeded = elements * elementSize;
-  // A payload that is not this array's layout (payloadLayout) is copied, never borrowed; the callers of
-  // loadFlatArray put the copy into the array's layout (toArrayLayout).
-  const bool reorderPayload = payloadLayout(flatGraph_, fa).reorders();
-
   auto recordHeapCopy = [&](size_t bytes) {
     if (heapOwnedBytes != nullptr) *heapOwnedBytes += bytes;
     if (largeHeapOwnedBytes != nullptr && bytes >= kLargeTensorBytes) {
       *largeHeapOwnedBytes += bytes;
     }
-  };
-  auto borrowedArray = [&](const uint8_t* bytes, size_t available) -> NDArray* {
-    if (!allowBorrowed || reorderPayload || !fileBacked_ || !backingOwner_ ||
-        available < bytesNeeded || bytes == nullptr) {
-      return nullptr;
-    }
-    if (fileBackedBytes != nullptr) *fileBackedBytes += bytesNeeded;
-    return new NDArray(const_cast<uint8_t*>(bytes), 'c', shape, dtype,
-                       LaunchContext::defaultContext(), false);
-  };
-  auto strictCopyRejected = [&]() {
-    return requireFileBacked && bytesNeeded >= kLargeTensorBytes;
   };
   // Appended offsets in Java SDNB metadata are relative to the beginning of
   // the raw-data section. Offset zero is valid and identifies its first tensor.
@@ -501,8 +479,8 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
   };
 
   // A string array's storage is an offset header plus a variable-length
-  // payload, never elements * width, so it is rebuilt element by element (never
-  // borrowed from the mapping) from whichever storage carries it.
+  // payload, never elements * width (DataTypeUtils::sizeOfElement returns 0
+  // for UTF8/UTF16/UTF32), so handle string types before fixed-width sizing.
   if (flat_string_storage::isStringType(dtype)) {
     const int8_t* storage = nullptr;
     size_t storageBytes = 0;
@@ -538,6 +516,29 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     recordHeapCopy(storageBytes);
     return strings;
   }
+
+  const size_t elementSize = DataTypeUtils::sizeOfElement(dtype);
+  if (elementSize == 0 ||
+      elements > std::numeric_limits<size_t>::max() / elementSize) {
+    return nullptr;
+  }
+  const size_t bytesNeeded = elements * elementSize;
+  // A payload that is not this array's layout (payloadLayout) is copied, never borrowed; the callers of
+  // loadFlatArray put the copy into the array's layout (toArrayLayout).
+  const bool reorderPayload = payloadLayout(flatGraph_, fa).reorders();
+
+  auto borrowedArray = [&](const uint8_t* bytes, size_t available) -> NDArray* {
+    if (!allowBorrowed || reorderPayload || !fileBacked_ || !backingOwner_ ||
+        available < bytesNeeded || bytes == nullptr) {
+      return nullptr;
+    }
+    if (fileBackedBytes != nullptr) *fileBackedBytes += bytesNeeded;
+    return new NDArray(const_cast<uint8_t*>(bytes), 'c', shape, dtype,
+                       LaunchContext::defaultContext(), false);
+  };
+  auto strictCopyRejected = [&]() {
+    return requireFileBacked && bytesNeeded >= kLargeTensorBytes;
+  };
 
   // Check for inline buffer data
   auto* buffer = fa->buffer();

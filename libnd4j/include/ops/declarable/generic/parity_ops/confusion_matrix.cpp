@@ -113,8 +113,10 @@ DECLARE_TYPES(confusion_matrix) {
   // needs this; the iArg-supplied call is simply never cached, which costs nothing it needed.
   getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
   getOpDescriptor()
-      ->setAllowedInputTypes({ALL_INDICES})
-      ->setAllowedOutputTypes({ALL_INDICES});
+      ->setAllowedInputTypes(0, {ALL_INDICES})
+      ->setAllowedInputTypes(1, {ALL_INDICES})
+      ->setAllowedInputTypes(2, {ALL_INTS, ALL_FLOATS})
+      ->setAllowedOutputTypes(0, {ALL_INTS, ALL_FLOATS});
   // Shape fn reads max(labels)/max(predictions) values from INPUT_VARIABLE(0,1) when no iArg
   // supplies numClasses directly.
   getOpDescriptor()->setShapeValueInputs({0, 1});

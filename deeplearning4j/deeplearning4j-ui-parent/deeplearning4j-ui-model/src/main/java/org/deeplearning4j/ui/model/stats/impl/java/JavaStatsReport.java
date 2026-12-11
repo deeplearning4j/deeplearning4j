@@ -33,6 +33,7 @@ import org.nd4j.common.primitives.Pair;
 
 import java.io.*;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -369,6 +370,9 @@ public class JavaStatsReport implements StatsReport {
 
         Field[] fields = JavaStatsReport.class.getDeclaredFields();
         for (Field f : fields) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
             f.setAccessible(true);
             try {
                 f.set(this, f.get(r));

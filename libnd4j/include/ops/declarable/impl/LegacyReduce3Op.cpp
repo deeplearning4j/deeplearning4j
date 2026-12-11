@@ -81,8 +81,8 @@ Status LegacyReduce3Op::validateAndExecute(Context &block) {
                                         host ? packX->primaryOffsets() : packX->specialOffsets(),
                                         host ? packY->primaryShapeInfo() : packY->specialShapeInfo(),
                                         host ? packY->primaryOffsets() : packY->specialOffsets());
-  } else if (x->isSameShape(y) && allDimsReduction) {
-    // reduce3 to scalar
+  } else if ((x->isSameShape(y) || x->lengthOf() == y->lengthOf()) && allDimsReduction) {
+    // reduce3 to scalar (also covers equal-length vectors of different rank, e.g. [1, N] vs [N])
     NativeOpExecutioner::execReduce3Scalar(
         block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
         extras.argumentsAsT(z->dataType()), sd::LegacyTensorArg::fromArray(y), sd::LegacyTensorArg::fromArray(z));

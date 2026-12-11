@@ -87,9 +87,10 @@ void SD_HOST ReduceFloatFunction<X, Z>::execScalar(const void *vx, const sd::Lon
   const auto length = shape::length(xShapeInfo);
 
   if (shape::isEmptyConst(xShapeInfo)) {
-    // numpy semantics: reducing Mean over an empty input is NaN, not the SUM identity (0).
+    // numpy semantics: reducing Mean over an empty input is NaN, not the SUM identity (0),
+    // in canonical bits (DataTypeUtils::nanOrZero: HALF 0x7FFF, matching exec() below).
     z[0] = std::is_same<OpType, simdOps::Mean<X, Z>>::value
-               ? static_cast<Z>(std::numeric_limits<Z>::quiet_NaN())
+               ? sd::DataTypeUtils::nanOrZero<Z>()
                : static_cast<Z>(OpType::startingValue(x));
     return;
   }

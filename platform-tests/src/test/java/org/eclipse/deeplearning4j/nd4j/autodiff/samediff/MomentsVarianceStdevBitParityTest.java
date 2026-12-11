@@ -33,6 +33,8 @@ import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.summarystats.StandardDeviation;
+import org.nd4j.linalg.api.ops.impl.summarystats.Variance;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -214,13 +216,15 @@ public class MomentsVarianceStdevBitParityTest {
                 placeholders.put("input", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                for (int step = 0; step < REPLAY_STEPS; step++) {
-                    INDArray actual = sd.output(placeholders, outName).get(outName);
-                    assertBitExact(label + " dtype=" + dtype + " path=" + path + " stdev=" + useStdev
-                            + " biased=" + biasCorrected + " step=" + step, oracle, actual);
+                try (Pin pin = pinCpuMlirIfHost(sd, label)) {
+                    for (int step = 0; step < REPLAY_STEPS; step++) {
+                        INDArray actual = sd.output(placeholders, outName).get(outName);
+                        assertBitExact(label + " dtype=" + dtype + " path=" + path + " stdev=" + useStdev
+                                + " biased=" + biasCorrected + " step=" + step, oracle, actual);
+                    }
+                    assertCompiledOnExpectedBackend(sd, label + " dtype=" + dtype + " path=" + path
+                            + " stdev=" + useStdev + " biased=" + biasCorrected);
                 }
-                assertCompiledOnExpectedBackend(sd, label + " dtype=" + dtype + " path=" + path
-                        + " stdev=" + useStdev + " biased=" + biasCorrected);
             }
         } finally {
             input.close();
@@ -262,14 +266,18 @@ public class MomentsVarianceStdevBitParityTest {
                 placeholders.put("input", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                INDArray actual = sd.output(placeholders, outName).get(outName);
-                assertEquals(oracle.length(), actual.length(),
-                        "dtype=" + dtype + " path=" + path + ": keepDims=true element count must match keepDims=false");
-                INDArray squeezed = actual.reshape(oracle.shape());
-                assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
-                        + " biased=" + biasCorrected + " keepDims", oracle, squeezed);
-                assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
-                        + " stdev=" + useStdev + " biased=" + biasCorrected + " keepDims");
+                try (Pin pin = pinCpuMlirIfHost(sd, "dtype=" + dtype + " path=" + path + " keepDims")) {
+                    for (int step = 0; step < REPLAY_STEPS; step++) {
+                        INDArray actual = sd.output(placeholders, outName).get(outName);
+                        assertEquals(oracle.length(), actual.length(),
+                                "dtype=" + dtype + " path=" + path + ": keepDims=true element count must match keepDims=false");
+                        INDArray squeezed = actual.reshape(oracle.shape());
+                        assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
+                                + " biased=" + biasCorrected + " keepDims step=" + step, oracle, squeezed);
+                    }
+                    assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
+                            + " stdev=" + useStdev + " biased=" + biasCorrected + " keepDims");
+                }
             }
         } finally {
             input.close();
@@ -314,13 +322,15 @@ public class MomentsVarianceStdevBitParityTest {
                 placeholders.put("input", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                for (int step = 0; step < REPLAY_STEPS; step++) {
-                    INDArray actual = sd.output(placeholders, outName).get(outName);
-                    assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
-                            + " biased=" + biasCorrected + " n=0 step=" + step, oracle, actual);
+                try (Pin pin = pinCpuMlirIfHost(sd, "dtype=" + dtype + " path=" + path + " n=0")) {
+                    for (int step = 0; step < REPLAY_STEPS; step++) {
+                        INDArray actual = sd.output(placeholders, outName).get(outName);
+                        assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
+                                + " biased=" + biasCorrected + " n=0 step=" + step, oracle, actual);
+                    }
+                    assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
+                            + " stdev=" + useStdev + " biased=" + biasCorrected + " n=0");
                 }
-                assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
-                        + " stdev=" + useStdev + " biased=" + biasCorrected + " n=0");
             }
         } finally {
             input.close();
@@ -350,13 +360,15 @@ public class MomentsVarianceStdevBitParityTest {
                 placeholders.put("input", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                for (int step = 0; step < REPLAY_STEPS; step++) {
-                    INDArray actual = sd.output(placeholders, outName).get(outName);
-                    assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
-                            + " biased=" + biasCorrected + " n=1 step=" + step, oracle, actual);
+                try (Pin pin = pinCpuMlirIfHost(sd, "dtype=" + dtype + " path=" + path + " n=1")) {
+                    for (int step = 0; step < REPLAY_STEPS; step++) {
+                        INDArray actual = sd.output(placeholders, outName).get(outName);
+                        assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
+                                + " biased=" + biasCorrected + " n=1 step=" + step, oracle, actual);
+                    }
+                    assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
+                            + " stdev=" + useStdev + " biased=" + biasCorrected + " n=1");
                 }
-                assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
-                        + " stdev=" + useStdev + " biased=" + biasCorrected + " n=1");
             }
         } finally {
             input.close();
@@ -404,13 +416,15 @@ public class MomentsVarianceStdevBitParityTest {
                 placeholders.put("input", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                for (int step = 0; step < REPLAY_STEPS; step++) {
-                    INDArray actual = sd.output(placeholders, outName).get(outName);
-                    assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
-                            + " biased=" + biasCorrected + " at=" + where + " step=" + step, oracle, actual);
+                try (Pin pin = pinCpuMlirIfHost(sd, "dtype=" + dtype + " path=" + path + " at=" + where)) {
+                    for (int step = 0; step < REPLAY_STEPS; step++) {
+                        INDArray actual = sd.output(placeholders, outName).get(outName);
+                        assertBitExact("dtype=" + dtype + " path=" + path + " stdev=" + useStdev
+                                + " biased=" + biasCorrected + " at=" + where + " step=" + step, oracle, actual);
+                    }
+                    assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
+                            + " stdev=" + useStdev + " biased=" + biasCorrected + " at=" + where);
                 }
-                assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path
-                        + " stdev=" + useStdev + " biased=" + biasCorrected + " at=" + where);
             }
         } finally {
             input.close();
@@ -481,11 +495,13 @@ public class MomentsVarianceStdevBitParityTest {
                 placeholders.put("input", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                for (int step = 0; step < REPLAY_STEPS; step++) {
-                    INDArray actual = sd.output(placeholders, outName).get(outName);
-                    assertBitExact("dtype=" + dtype + " path=" + path + " near-constant step=" + step, oracleBiased, actual);
+                try (Pin pin = pinCpuMlirIfHost(sd, "dtype=" + dtype + " path=" + path + " near-constant")) {
+                    for (int step = 0; step < REPLAY_STEPS; step++) {
+                        INDArray actual = sd.output(placeholders, outName).get(outName);
+                        assertBitExact("dtype=" + dtype + " path=" + path + " near-constant step=" + step, oracleBiased, actual);
+                    }
+                    assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path + " near-constant");
                 }
-                assertCompiledOnExpectedBackend(sd, "dtype=" + dtype + " path=" + path + " near-constant");
             }
         } finally {
             input.close();
@@ -599,9 +615,12 @@ public class MomentsVarianceStdevBitParityTest {
         SDVariable out;
         switch (path) {
             case LEGACY_IARG0:
+                // Construct Variance / StandardDeviation directly rather than via sd.variance /
+                // sd.standardDeviation so SDValidation.validateNumerical does not reject BOOL
+                // before the graph is built (same pattern as KernelReduceBoolAndAggregateParityTest).
                 out = useStdev
-                        ? sd.standardDeviation(x, biasCorrected, keepDims, axes)
-                        : sd.variance(x, biasCorrected, keepDims, axes);
+                        ? new StandardDeviation(sd, x, biasCorrected, keepDims, axes).outputVariable()
+                        : new Variance(sd, x, biasCorrected, keepDims, axes).outputVariable();
                 break;
             case DECLARABLE_BARG1: {
                 DynamicCustomOp op = new DynamicCustomOp(useStdev ? "reduce_stdev" : "reduce_variance",
@@ -693,6 +712,21 @@ public class MomentsVarianceStdevBitParityTest {
      *  trivially-bit-exact slot-by-slot native run also reaches on CPU. Call once per test
      *  case, after {@code setGraphExecutionMode(AUTO)} and before the first
      *  {@code sd.output(...)} call. */
+    private interface Pin extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    /** On CPU, "MLIR CPU JIT" is an explicit-only backend that enters AUTO's candidate chain
+     *  and bypasses the single-op profitability floor only when pinned before the first
+     *  execution (matching LaneUnderTest.CPU_MLIR.pinBeforeFirstCompile). */
+    private static Pin pinCpuMlirIfHost(SameDiff sd, String context) {
+        LaneUnderTest.LanePin lanePin = Nd4j.backends().isCudaAvailable()
+                ? LaneUnderTest.TRITON.pinOpsToBackend(sd, "Triton GPU", context)
+                : LaneUnderTest.CPU_MLIR.pinBeforeFirstCompile(sd, context);
+        return lanePin::close;
+    }
+
     private static void beginDiagnostics() {
         DspDiagnostics.clear();
         DspDiagnostics.setCategories(DspDiagnostics.COMPILE | DspDiagnostics.FALLBACK);
@@ -715,7 +749,9 @@ public class MomentsVarianceStdevBitParityTest {
                 + "back to native/slot-by-slot execution, which would make the preceding "
                 + "bit-exact check a false pass");
         boolean cuda = Nd4j.backends().isCudaAvailable();
-        String[] expectedTokens = cuda ? new String[]{"NVRTC", "PTX", "Triton"} : new String[]{"CPU-MLIR"};
+        String[] expectedTokens = cuda
+                ? new String[]{"NVRTC", "PTX", "Triton"}
+                : new String[]{"MLIR CPU JIT", "CPU-MLIR"};
         int segments = handle.numSegments();
         boolean foundExpected = false;
         StringBuilder backends = new StringBuilder();

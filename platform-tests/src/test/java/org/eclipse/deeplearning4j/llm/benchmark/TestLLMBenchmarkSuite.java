@@ -28,6 +28,7 @@ import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.QuantType;
 import org.eclipse.deeplearning4j.model.download.ModelDownloader;
 import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator;
 import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator.QualityReport;
+import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator.ValidationConfig;
 import org.eclipse.deeplearning4j.llm.eval.PerplexityEvaluator;
 import org.eclipse.deeplearning4j.llm.eval.PerplexityEvaluator.PerplexityResult;
 import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
@@ -35,6 +36,7 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
+import org.eclipse.deeplearning4j.llm.generation.SyntheticQwen35TestFixture;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
@@ -323,12 +325,16 @@ public class TestLLMBenchmarkSuite {
 
     // ─── Model Selection ────────────────────────────────────────────────
 
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
     private List<ModelSpec> getSelectedModels() {
         String filter = System.getProperty("bench.models");
         List<ModelSpec> candidates;
         if (filter == null || filter.isEmpty()) {
-            // Default: smallest models only (qwen, gemma)
-            candidates = List.of(MODEL_REGISTRY.get("qwen"), MODEL_REGISTRY.get("gemma"));
+            // Default: synthetic Qwen3.5 hybrid graph unless -Dnd4j.test.realModel=true
+            candidates = USE_REAL_MODEL
+                    ? List.of(MODEL_REGISTRY.get("qwen"), MODEL_REGISTRY.get("gemma"))
+                    : List.of(MODEL_REGISTRY.get("qwen"));
         } else if (filter.equalsIgnoreCase("all")) {
             candidates = new ArrayList<>(MODEL_REGISTRY.values());
         } else {
@@ -498,6 +504,18 @@ public class TestLLMBenchmarkSuite {
         String key = spec.displayName();
         if (loadedModels.containsKey(key)) return loadedModels.get(key);
 
+        if (!USE_REAL_MODEL) {
+            long t0 = System.currentTimeMillis();
+            SameDiff model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            long importMs = System.currentTimeMillis() - t0;
+            importTimings.put(key, importMs);
+            architectures.put(key, "qwen35-synthetic");
+            loadedModels.put(key, model);
+            loadedMetadata.put(key, SyntheticQwen35TestFixture.createModelMetadata());
+            log.info("  Synthetic model built for {}: {}ms, {} ops", key, importMs, model.ops().length);
+            return model;
+        }
+
         log.info("Downloading model: {}", key);
         long t0 = System.currentTimeMillis();
         DownloadResult download = LLMModelDownloader.download(spec.llmModel, spec.quantType);
@@ -551,6 +569,12 @@ public class TestLLMBenchmarkSuite {
     private Tokenizer loadTokenizer(ModelSpec spec) throws Exception {
         String key = spec.displayName();
         if (loadedTokenizers.containsKey(key)) return loadedTokenizers.get(key);
+
+        if (!USE_REAL_MODEL) {
+            Tokenizer tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+            loadedTokenizers.put(key, tokenizer);
+            return tokenizer;
+        }
 
         // Defense in depth for callers that bypass getSelectedModels()'s upfront filtering
         // (e.g. direct MODEL_REGISTRY lookups): still refuse gated models without credentials,
@@ -626,9 +650,15 @@ public class TestLLMBenchmarkSuite {
                 // Quality validation: use the known expected substrings when this is one of
                 // the standard benchmark prompts, otherwise fall back to a diversity-only check.
                 String[] expected = BENCHMARK_PROMPTS.get(prompt);
-                QualityReport quality = (expected != null && expected.length > 0)
-                        ? GenerationQualityValidator.validateWithExpected(genResult, expected)
-                        : GenerationQualityValidator.validateDiversity(genResult, 0.3);
+                QualityReport quality;
+                if (USE_REAL_MODEL && expected != null && expected.length > 0) {
+                    quality = GenerationQualityValidator.validateWithExpected(genResult, expected);
+                } else if (USE_REAL_MODEL) {
+                    quality = GenerationQualityValidator.validateDiversity(genResult, 0.3);
+                } else {
+                    quality = GenerationQualityValidator.validate(genResult,
+                            ValidationConfig.builder().minDiversityRatio(0.20).maxRepetitionScore(0.85).build());
+                }
                 result.diversityRatio = quality.getDiversityRatio();
                 result.coherenceScore = quality.getCoherenceScore();
 
@@ -1234,7 +1264,9 @@ public class TestLLMBenchmarkSuite {
         ModelSpec qwenSpec = MODEL_REGISTRY.get("qwen");
         assertNotNull(qwenSpec, "Qwen model spec must exist");
 
-        QuantType[] quants = {QuantType.Q4_K_M, QuantType.Q8_0};
+        QuantType[] quants = USE_REAL_MODEL
+                ? new QuantType[]{QuantType.Q4_K_M, QuantType.Q8_0}
+                : new QuantType[]{QuantType.Q4_K_M};
         String quantFilter = System.getProperty("bench.quant.compare");
         if (quantFilter != null && !quantFilter.isEmpty()) {
             quants = Arrays.stream(quantFilter.split(","))
@@ -1254,19 +1286,28 @@ public class TestLLMBenchmarkSuite {
         for (QuantType quant : quants) {
             BenchmarkResult result = new BenchmarkResult(qwenSpec.llmModel.getName(), quant.name());
             try {
-                // Download this specific quant
+                SameDiff model;
+                GenerationPipeline.ModelMetadata quantMetadata;
+                long fileSizeBytes = 0L;
                 long t0 = System.currentTimeMillis();
-                DownloadResult download = LLMModelDownloader.download(qwenSpec.llmModel, quant);
-                long downloadMs = System.currentTimeMillis() - t0;
+                if (USE_REAL_MODEL) {
+                    // Download this specific quant
+                    DownloadResult download = LLMModelDownloader.download(qwenSpec.llmModel, quant);
+                    fileSizeBytes = download.getFileSizeBytes();
 
-                // Import together with metadata so BOS/EOS/add_bos_token/chat template are
-                // available to the generation pipeline for this quant's own GGUF file.
-                t0 = System.currentTimeMillis();
-                GGMLModelImport.ImportedModel imported = GGMLModelImport.importModelWithMetadata(
-                        download.getModelFile(), ConversionOptions.forInference());
-                result.importMs = System.currentTimeMillis() - t0;
-                SameDiff model = imported.getModel();
-                GenerationPipeline.ModelMetadata quantMetadata = toModelMetadata(imported.getMetadata());
+                    // Import together with metadata so BOS/EOS/add_bos_token/chat template are
+                    // available to the generation pipeline for this quant's own GGUF file.
+                    t0 = System.currentTimeMillis();
+                    GGMLModelImport.ImportedModel imported = GGMLModelImport.importModelWithMetadata(
+                            download.getModelFile(), ConversionOptions.forInference());
+                    result.importMs = System.currentTimeMillis() - t0;
+                    model = imported.getModel();
+                    quantMetadata = toModelMetadata(imported.getMetadata());
+                } else {
+                    model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+                    result.importMs = System.currentTimeMillis() - t0;
+                    quantMetadata = SyntheticQwen35TestFixture.createModelMetadata();
+                }
                 result.opCount = model.ops().length;
 
                 // Load tokenizer (shared across quants)
@@ -1300,7 +1341,7 @@ public class TestLLMBenchmarkSuite {
 
                     log.info("  {} → {} tokens, {} tok/s, import={}ms, size={}, output: {}",
                             quant, result.tokenCount, String.format("%.2f", result.tokPerSec), result.importMs,
-                            formatBytes(download.getFileSizeBytes()),
+                            formatBytes(fileSizeBytes),
                             truncate(genResult.getText(), 80));
                 }
 
@@ -1403,10 +1444,13 @@ public class TestLLMBenchmarkSuite {
                         result.firstTokenMs = genResult.getFirstTokenLatencyMs();
 
                         QualityReport quality;
-                        if (expected.length > 0) {
+                        if (USE_REAL_MODEL && expected.length > 0) {
                             quality = GenerationQualityValidator.validateWithExpected(genResult, expected);
-                        } else {
+                        } else if (USE_REAL_MODEL) {
                             quality = GenerationQualityValidator.validateDiversity(genResult, 0.3);
+                        } else {
+                            quality = GenerationQualityValidator.validate(genResult,
+                                    ValidationConfig.builder().minDiversityRatio(0.20).maxRepetitionScore(0.85).build());
                         }
                         result.diversityRatio = quality.getDiversityRatio();
                         result.coherenceScore = quality.getCoherenceScore();

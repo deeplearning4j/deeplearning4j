@@ -92,9 +92,13 @@ class IndexCheckGuardIdentityReplayTest {
             sd.setGraphExecutionMode(lane.mode);
             DspDiagnostics.clear();
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_FULL);
-            // Pinned before the first, compiling call, by the central verdict (LaneUnderTest#pinForVerdict):
-            // EXCLUSIVE for an admitted cell, PREFERRED (the lane, then native) for a DECLINE cell.
-            pin = lane.pinForVerdict(sd, opName, DataType.FLOAT, context);
+            // Pinned before the first, compiling call: when throughIdentity=false (external placeholder indices),
+            // pinForVerdict holds the admitted op EXCLUSIVE to the lane; when throughIdentity=true (in-plan indices),
+            // ADR-0145 case (iii) intentionally declines the gather on CPU_MLIR so native validates fresh indices on
+            // every replay call, which requires a PREFERRED pin (lane, then native).
+            pin = throughIdentity
+                    ? lane.preferredPin(sd, context)
+                    : lane.pinForVerdict(sd, opName, DataType.FLOAT, context);
 
             Map<String, INDArray> goodFeed = feed(feedName, indexShape, GOOD_IDX);
             for (int run = 0; run < GOOD_RUNS; run++) {
@@ -104,10 +108,15 @@ class IndexCheckGuardIdentityReplayTest {
                     throw pin.attributed(failure, LaneUnderTest.declarableRoutingKey(opName), context);
                 }
                 if (run == 0) {
-                    // A decline on a cell the census admits is a defect (fails here); a DECLINE cell's is stated.
-                    String declineCause = lane.declineRoutingCause(opName, DataType.FLOAT,
-                            lane.selectForPlan(sd.dsp(), context), context);
-                    log.info("{}: lane decline after the first call: {}", context, declineCause);
+                    List<String> declines = lane.selectForPlan(sd.dsp(), context);
+                    if (throughIdentity) {
+                        assertTrue(declines.stream().anyMatch(d -> d.contains("ADR-0145 case (iii)")),
+                                context + ": expected ADR-0145 case (iii) decline on in-plan indices, got " + declines);
+                        log.info("{}: lane declined in-plan indices as required: {}", context, declines);
+                    } else {
+                        String declineCause = lane.declineRoutingCause(opName, DataType.FLOAT, declines, context);
+                        log.info("{}: lane decline after the first call: {}", context, declineCause);
+                    }
                 }
             }
             DspHandle handle = sd.dsp();

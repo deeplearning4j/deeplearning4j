@@ -130,6 +130,7 @@ DECLARE_SHAPE_FN(graph_disjoint_union) {
 
 DECLARE_TYPES(graph_disjoint_union) {
     getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
+    getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -188,6 +189,7 @@ DECLARE_SHAPE_FN(graph_disjoint_union_bp) {
 
 DECLARE_TYPES(graph_disjoint_union_bp) {
     getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes(ANY);
+    getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

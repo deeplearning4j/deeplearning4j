@@ -94,7 +94,10 @@ Expr denseRecurrenceActivation(ExprGraph& g, int opId, Expr x, int scalarBase) {
     case DenseRecurrenceActivationId::ELU:
       return eluEquation(x, storageRound(g.scalarParam(scalarBase)));
     case DenseRecurrenceActivationId::SOFTSIGN:
-      return softSignEquation(x);
+      // gru.cpp and lstmLayer.cpp widen HALF/BFLOAT16 pre-activations to FLOAT32 before
+      // calling transform::SoftSign and narrow once on gate store, so (1 + |x|) stays at
+      // compute precision without premature storageRound before division.
+      return x / (g.c(1.0) + abs(x));
     case DenseRecurrenceActivationId::SOFTPLUS:
       return softplus(x);
   }

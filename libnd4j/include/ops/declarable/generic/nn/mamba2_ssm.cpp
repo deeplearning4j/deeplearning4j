@@ -35,6 +35,7 @@
 #include <system/common.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #include <ops/declarable/helpers/mamba2_ssm.h>
 
 namespace sd {
@@ -130,13 +131,15 @@ DECLARE_SHAPE_FN(mamba2_ssm) {
   auto L     = shape::sizeAt(xShape, 1);
   auto D     = shape::sizeAt(xShape, 2);
 
+  const DataType outType = joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
+
   // Output 0: y [B, L, D]
   auto yShape = ConstantShapeHelper::getInstance().createShapeInfo(
-      ArrayOptions::dataType(xShape), 'c', {Batch, L, D});
+      outType, 'c', {Batch, L, D});
 
   // Output 1: state_out [B, H, N, P]
   auto stateShape = ConstantShapeHelper::getInstance().createShapeInfo(
-      ArrayOptions::dataType(xShape), 'c',
+      outType, 'c',
       {Batch, static_cast<LongType>(H), static_cast<LongType>(N), static_cast<LongType>(P)});
 
   return SHAPELIST(yShape, stateShape);

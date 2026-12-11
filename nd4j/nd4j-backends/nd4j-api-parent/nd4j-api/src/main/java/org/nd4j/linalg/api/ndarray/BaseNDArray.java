@@ -97,6 +97,7 @@ import org.nd4j.linalg.exception.*;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.*;
 import org.nd4j.linalg.indexing.conditions.Condition;
+import org.nd4j.linalg.ops.transforms.Transforms;
 import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.linalg.api.memory.MemcpyDirection;
 import org.nd4j.common.primitives.Pair;
@@ -5333,11 +5334,18 @@ public abstract class BaseNDArray implements INDArray, Iterable {
                 val val = getDouble(0);
                 val val2 = n.getDouble(0);
 
-                if (Double.isNaN(val) != Double.isNaN(val2))
+                if (Double.isNaN(val) || Double.isNaN(val2))
                     return false;
 
                 // val == val2 matches two same-signed infinities, whose difference is NaN.
-                return val == val2 || Math.abs(val - val2) < eps;
+                if (val == val2)
+                    return true;
+
+                if (!Double.isFinite(val) || !Double.isFinite(val2))
+                    return false;
+
+                double diff = Math.abs(val - val2);
+                return diff <= eps || diff <= Math.max(Math.abs(val), Math.abs(val2)) * eps;
             } else if (isB()) {
                 val val = getInt(0);
                 val val2 =  n.getInt(0);
@@ -5359,24 +5367,128 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
         // For integer and boolean types, use element-wise eq() comparison
         if (isZ() || isB()) {
-            INDArray eq = this.eq(n);
-            long matchCount = eq.castTo(DataType.LONG).sumNumber().longValue();
-            return matchCount == length();
+            INDArray eq = null;
+            INDArray eqLong = null;
+            try {
+                eq = this.eq(n);
+                eqLong = eq.castTo(DataType.LONG);
+                long matchCount = eqLong.sumNumber().longValue();
+                return matchCount == length();
+            } finally {
+                closeTransientComparisonArray(eqLong, this, n);
+                closeTransientComparisonArray(eq, this, n);
+            }
         }
 
         // For floating point types, check element-wise abs difference against eps
         // The EqualsWithEps reduce3 op has issues with multi-dimensional arrays
         if (eps == 0) {
-            INDArray eq = this.eq(n);
-            long matchCount = eq.castTo(DataType.LONG).sumNumber().longValue();
-            return matchCount == length();
+            INDArray eq = null;
+            INDArray eqLong = null;
+            try {
+                eq = this.eq(n);
+                eqLong = eq.castTo(DataType.LONG);
+                long matchCount = eqLong.sumNumber().longValue();
+                return matchCount == length();
+            } finally {
+                closeTransientComparisonArray(eqLong, this, n);
+                closeTransientComparisonArray(eq, this, n);
+            }
         }
 
         // Equal elements match too: the difference of two same-signed infinities is NaN, never within eps.
-        INDArray absDiff = Nd4j.math().abs(this.sub(n));
-        INDArray matches = Nd4j.math().or(absDiff.lt(eps), this.eq(n));
-        long matchCount = matches.castTo(DataType.LONG).sumNumber().longValue();
-        return matchCount == length();
+        // Apply Knuth tolerance (|a - b| <= eps || |a - b| <= max(|a|, |b|) * eps for finite values),
+        // matching ND4J's historical nd4j_eq contract while keeping +/-inf vs finite false.
+        // Promote narrow float types (HALF, BFLOAT16, FP8) to FLOAT so subtraction and max(|a|,|b|)*eps
+        // do not overflow or underflow.
+        INDArray a = null;
+        INDArray b = null;
+        INDArray absDiff = null;
+        INDArray absA = null;
+        INDArray absB = null;
+        INDArray maxAbs = null;
+        INDArray withinAbs = null;
+        INDArray finiteDiff = null;
+        INDArray scaledMax = null;
+        INDArray relLte = null;
+        INDArray withinRel = null;
+        INDArray or1 = null;
+        INDArray eqAb = null;
+        INDArray matches = null;
+        INDArray matchesLong = null;
+        try {
+            a = (this.dataType() == DataType.DOUBLE || this.dataType() == DataType.FLOAT)
+                    ? this : this.castTo(DataType.FLOAT);
+            b = (n.dataType() == DataType.DOUBLE || n.dataType() == DataType.FLOAT)
+                    ? n : n.castTo(DataType.FLOAT);
+            absDiff = Transforms.abs(a.sub(b), false);
+            absA = Transforms.abs(a, true);
+            absB = Transforms.abs(b, true);
+            maxAbs = Nd4j.math().max(absA, absB);
+            closeTransientComparisonArray(absA, this, n);
+            absA = null;
+            closeTransientComparisonArray(absB, this, n);
+            absB = null;
+
+            withinAbs = absDiff.lte(eps);
+            finiteDiff = Nd4j.math().isFinite(absDiff);
+            scaledMax = maxAbs.mul(eps);
+            closeTransientComparisonArray(maxAbs, this, n);
+            maxAbs = null;
+            relLte = Nd4j.base().lte(absDiff, scaledMax);
+            closeTransientComparisonArray(scaledMax, this, n);
+            scaledMax = null;
+            closeTransientComparisonArray(absDiff, this, n);
+            absDiff = null;
+
+            withinRel = Nd4j.math().and(finiteDiff, relLte);
+            closeTransientComparisonArray(finiteDiff, this, n);
+            finiteDiff = null;
+            closeTransientComparisonArray(relLte, this, n);
+            relLte = null;
+
+            or1 = Nd4j.math().or(withinAbs, withinRel);
+            closeTransientComparisonArray(withinAbs, this, n);
+            withinAbs = null;
+            closeTransientComparisonArray(withinRel, this, n);
+            withinRel = null;
+
+            eqAb = a.eq(b);
+            matches = Nd4j.math().or(or1, eqAb);
+            closeTransientComparisonArray(or1, this, n);
+            or1 = null;
+            closeTransientComparisonArray(eqAb, this, n);
+            eqAb = null;
+
+            matchesLong = matches.castTo(DataType.LONG);
+            closeTransientComparisonArray(matches, this, n);
+            matches = null;
+
+            long matchCount = matchesLong.sumNumber().longValue();
+            return matchCount == length();
+        } finally {
+            closeTransientComparisonArray(matchesLong, this, n);
+            closeTransientComparisonArray(matches, this, n);
+            closeTransientComparisonArray(eqAb, this, n);
+            closeTransientComparisonArray(or1, this, n);
+            closeTransientComparisonArray(withinRel, this, n);
+            closeTransientComparisonArray(relLte, this, n);
+            closeTransientComparisonArray(scaledMax, this, n);
+            closeTransientComparisonArray(finiteDiff, this, n);
+            closeTransientComparisonArray(withinAbs, this, n);
+            closeTransientComparisonArray(maxAbs, this, n);
+            closeTransientComparisonArray(absB, this, n);
+            closeTransientComparisonArray(absA, this, n);
+            closeTransientComparisonArray(absDiff, this, n);
+            closeTransientComparisonArray(b, this, n);
+            closeTransientComparisonArray(a, this, n);
+        }
+    }
+
+    private static void closeTransientComparisonArray(INDArray arr, INDArray inputA, INDArray inputB) {
+        if (arr != null && arr != inputA && arr != inputB && !arr.isAttached() && arr.closeable() && !arr.wasClosed()) {
+            arr.close();
+        }
     }
 
     @Override
@@ -5402,6 +5514,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
      */
     @Override
     public boolean equals(Object o) {
+        if (o == this)
+            return true;
+        if (o instanceof INDArray && (wasClosed() || ((INDArray) o).wasClosed()))
+            return false;
         return equalsWithEps(o, Nd4j.EPS_THRESHOLD);
     }
 

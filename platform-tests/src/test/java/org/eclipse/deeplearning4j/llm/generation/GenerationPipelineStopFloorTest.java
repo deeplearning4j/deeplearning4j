@@ -113,7 +113,11 @@ public class GenerationPipelineStopFloorTest extends BaseNd4jTestWithBackends {
     }
 
     private static INDArray logits(DataType type) {
-        try (INDArray floats = Nd4j.createFromArray(rawLogits())) {
+        INDArray floats = Nd4j.createFromArray(rawLogits());
+        if (type == DataType.FLOAT) {
+            return floats;
+        }
+        try (INDArray ignored = floats) {
             return floats.castTo(type);
         }
     }
@@ -131,7 +135,11 @@ public class GenerationPipelineStopFloorTest extends BaseNd4jTestWithBackends {
     }
 
     private static INDArray typedRow(float[] values, DataType type) {
-        try (INDArray floats = Nd4j.createFromArray(values.clone())) {
+        INDArray floats = Nd4j.createFromArray(values.clone());
+        if (type == DataType.FLOAT) {
+            return floats;
+        }
+        try (INDArray ignored = floats) {
             return floats.castTo(type);
         }
     }

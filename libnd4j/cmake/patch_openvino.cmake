@@ -941,24 +941,22 @@ _ov_contract_replace("${_ov_insert_convert}"
 
 # A node on a constant path is executed once, when the graph is built, and its
 # output memory is what every later inference reads. Node::canBeInPlace
-# (node.cpp) therefore refuses to run a non-constant node in place over a
-# constant parent. The Eltwise and Snippets Subgraph overrides replace that
-# rule with their own and refuse only a Type::Input parent at port 0, so a
-# constant-path node that is not itself an Input (a Broadcast of a Reshape the
-# folding passes kept) is overwritten by the first inference. Measured on
-# rgb_to_hsv / rgb_to_yiq / rgb_to_yuv / yiq_to_rgb / yuv_to_rgb at FLOAT: the
-# first inference is bit-exact and every later one reads its channel coordinate
-# (Constant -> Reshape -> Broadcast to the output shape, port 0 of the fused
-# Subgraph) from the previous output -- each wrong element took component 0
-# where the buffer held exactly 0, component 1 where it held exactly 1, and
-# component 2 elsewhere, on every later execution. Both overrides state the
-# base rule for their port-0 parent.
+# (node.cpp) refuses to run a non-constant node in place over a constant parent,
+# and even when BOTH parent and child are constant, a Reshape with
+# disable_constant_folding (neverExecute() == true) sitting between a Constant
+# (Type::Input) and a constant Subgraph/Eltwise breaks in-place resolution: the
+# child steals the Reshape -> child edge from its own uninitialized output
+# buffer while Reshape never runs to copy Constant's data, so the constant
+# Subgraph reads uninitialized heap memory (measured on pre_emphasis 1x64
+# HALF/BFLOAT16/FLOAT: Constant#18 -> Reshape#20 -> Select#29). Constant nodes
+# run once during compile_model, so refusing in-place whenever the port-0 parent
+# is constant costs zero runtime overhead and fixes both bugs.
 _ov_contract_replace("src/plugins/intel_cpu/src/nodes/eltwise.cpp"
     "bool Eltwise::canBeInPlace() const {\n    if (getParentEdgeAt(0)->getParent()->getType() == Type::Input) {"
-    "bool Eltwise::canBeInPlace() const {\n    if (getParentEdgeAt(0)->getParent()->getType() == Type::Input ||\n        (getParentEdgeAt(0)->getParent()->isConstant() && !getParentEdgeAt(0)->getChild()->isConstant())) {")
+    "bool Eltwise::canBeInPlace() const {\n    if (getParentEdgeAt(0)->getParent()->getType() == Type::Input ||\n        getParentEdgeAt(0)->getParent()->isConstant()) {")
 _ov_contract_replace("src/plugins/intel_cpu/src/nodes/subgraph.cpp"
     "    if (isDynamic || getParentEdgeAt(0)->getParent()->getType() == Type::Input) {"
-    "    if (isDynamic || getParentEdgeAt(0)->getParent()->getType() == Type::Input ||\n        (getParentEdgeAt(0)->getParent()->isConstant() && !getParentEdgeAt(0)->getChild()->isConstant())) {")
+    "    if (isDynamic || getParentEdgeAt(0)->getParent()->getType() == Type::Input ||\n        getParentEdgeAt(0)->getParent()->isConstant()) {")
 
 # ov::ICompiledModel's destructor calls malloc_trim(0) for every compiled model
 # it destroys (src/inference/src/dev/icompiled_model.cpp). malloc_trim walks

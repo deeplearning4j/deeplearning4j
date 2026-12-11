@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <string>
 #include <thread>
@@ -38,6 +39,9 @@ bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 }  // namespace detail
 namespace graph {
+
+bool isTritonCpuLargeStackKernel(const void* fn);
+void runOnTritonCpuCompileStack(const std::function<void()>& body);
 
 namespace {
 
@@ -147,6 +151,15 @@ bool CpuKernelLauncher::launch(const TritonCpuKernel& kernel, void* argumentTabl
   }
 
   TritonCpuKernel::FnPtr fn = kernel.function();
+
+  if (isTritonCpuLargeStackKernel(reinterpret_cast<const void*>(fn))) {
+    runOnTritonCpuCompileStack([&]() {
+      for (uint32_t pid = 0; pid < gridX; ++pid) {
+        fn(argumentTable, elementCount, pid, 0, 0, gridX, 1, 1);
+      }
+    });
+    return true;
+  }
 
   if (gridX == 1) {
     // Fast path: no thread-pool overhead for the single-program-id grid

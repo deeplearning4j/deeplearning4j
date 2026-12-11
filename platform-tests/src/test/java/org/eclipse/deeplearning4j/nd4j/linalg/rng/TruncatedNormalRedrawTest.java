@@ -229,11 +229,13 @@ public class TruncatedNormalRedrawTest extends BaseNd4jTestWithBackends {
         }
 
         /**
-         * RandomGenerator::relativeT&lt;float&gt;(counter): Philox4x32-10 via {@link PhiloxReference}.
-         * relativeT&lt;double&gt; is (double) of it.
+         * RandomGenerator::relativeT&lt;float&gt;(counter) for single precision,
+         * RandomGenerator::relativeT&lt;double&gt;(counter) (52-bit) for double precision.
          */
-        static float uniform(long root, long node, long counter) {
-            return PhiloxReference.uniformFloat(root, node, counter);
+        private double uniform(long counter) {
+            return single
+                    ? (double) PhiloxReference.uniformFloat(root, node, counter)
+                    : PhiloxReference.uniformDouble(root, node, counter);
         }
 
         private double round(double v) {
@@ -243,7 +245,7 @@ public class TruncatedNormalRedrawTest extends BaseNd4jTestWithBackends {
         /** relativeT&lt;T&gt;(counter, 1e-5, 1) = eps + T(t * (1 - eps)). */
         private double relative(long counter) {
             double eps = round(1e-5);
-            double t = uniform(root, node, counter);
+            double t = uniform(counter);
             return round(eps + round(t * round(1.0 - eps)));
         }
 

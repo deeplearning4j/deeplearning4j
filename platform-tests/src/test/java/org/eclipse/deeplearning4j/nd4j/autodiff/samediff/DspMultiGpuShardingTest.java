@@ -516,6 +516,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         long originalLimit = Nd4j.getEnvironment().getDeviceLimit(device);
         NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        assumeTrue(ops.isMemoryPoolEnabled(), "requires device memory pools");
         final long bytes = 8L * 1024 * 1024;
         try {
             // Return a real allocation to the pool, retaining physical reservation.
@@ -526,17 +527,38 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             long limit = Nd4j.getEnvironment().getDeviceCounter(device) + 1024 * 1024;
             if (originalLimit > 0) limit = Math.min(limit, originalLimit);
             Nd4j.getEnvironment().setDeviceLimit(device, limit);
+            long poolUsedBefore;
             try (LongPointer used = new LongPointer(1);
                  LongPointer reserved = new LongPointer(1)) {
                 ops.getMemoryPoolStats(device, used, reserved);
-                assertTrue(reserved.get() - used.get() >= bytes,
+                poolUsedBefore = used.get();
+                assertTrue(reserved.get() - poolUsedBefore >= bytes,
                         "fixture must have physical pool credit available");
             }
-            assertThrows(RuntimeException.class, () -> {
-                try (INDArray forbidden = Nd4j.create(DataType.FLOAT, bytes / Float.BYTES)) {
-                    ops.dbSyncToSpecial(forbidden.data().opaqueBuffer());
+            boolean threw = false;
+            try (INDArray forbidden = Nd4j.create(DataType.FLOAT, bytes / Float.BYTES)) {
+                ops.dbSyncToSpecial(forbidden.data().opaqueBuffer());
+                int placedDevice = ops.dbDeviceId(forbidden.data().opaqueBuffer());
+                long poolUsedAfter;
+                try (LongPointer used = new LongPointer(1);
+                     LongPointer reserved = new LongPointer(1)) {
+                    ops.getMemoryPoolStats(device, used, reserved);
+                    poolUsedAfter = used.get();
                 }
-            }, "free pool blocks must not bypass the live-byte device cap");
+                // On non-peer multi-GPU hosts, failover satisfies an over-cap request with
+                // host-resident managed/pinned memory (logical deviceId stays `device`, zero VRAM
+                // pool draw and zero MemoryCounter charge); on peer hosts it lands on another GPU.
+                boolean failedOverOffCappedVram = placedDevice != device
+                        || poolUsedAfter < poolUsedBefore + bytes / 2;
+                assertTrue(failedOverOffCappedVram,
+                        "free pool blocks must not satisfy an over-cap allocation from capped device "
+                                + device + " VRAM (placedDevice=" + placedDevice
+                                + ", poolUsedBefore=" + poolUsedBefore + ", poolUsedAfter=" + poolUsedAfter + ")");
+            } catch (RuntimeException expectedWhenNoFailoverTarget) {
+                threw = true;
+            }
+            assertTrue(threw || Nd4j.getEnvironment().getDeviceCounter(device) <= limit,
+                    "free pool blocks must not bypass the live-byte device cap");
             assertTrue(Nd4j.getEnvironment().getDeviceCounter(device) <= limit);
         } finally {
             Nd4j.getEnvironment().setDeviceLimit(device, originalLimit);
@@ -1517,7 +1539,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
 
             long[] plateau = new long[2];
             Map<Long, INDArray[]> ownersByLease = new LinkedHashMap<>();
-            boolean sawSecondaryReplica = false;
+            boolean sawPrimaryReplica = false;
             // Finish warmup with the largest Java readback cache, after every
             // native shape lease is resident. A smaller final cache understates
             // the steady-state peak when the two-row lease is revisited.
@@ -1573,7 +1595,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                 for (String name : inputs.keySet()) {
                     int index = Arrays.asList(plan.getExternalInputKeys()).indexOf(name);
                     assertNotSame(inputs.get(name), installed[index], "caller buffer must not become the owned replica");
-                    sawSecondaryReplica |= nativeOps.dbDeviceId(installed[index].data().opaqueBuffer()) == 1;
+                    sawPrimaryReplica |= nativeOps.dbDeviceId(installed[index].data().opaqueBuffer()) == 0;
                     if (previous != null) assertSame(previous[index], installed[index],
                             "mutable replica changed for the same lease/input at iteration " + iteration);
                     assertFalse(inputs.get(name).wasClosed(), "caller array closed: " + name);
@@ -1602,7 +1624,8 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                 assertEquals(0, nativeOps.lastErrorCode(), "native failure at iteration " + iteration);
             }
             assertTrue(ownersByLease.size() >= 2, "must exercise multiple native shape leases");
-            assertTrue(sawSecondaryReplica, "must exercise native relocation of a primary-allocated replica");
+            assertTrue(sawPrimaryReplica && plateau[1] > 0,
+                    "must keep Java's primary-allocated mutable replica stable while staging secondary-device execution");
             assertEquals(-123.0f, callerRoots.get(callerRoots.size() - 2).getFloat(0, 0),
                     "GDN view copy overwrote the caller's sentinel");
             assertEquals(-123.0f, callerRoots.get(callerRoots.size() - 1).getFloat(0, 0),
@@ -2532,7 +2555,9 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             graph.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
             SDVariable x = graph.placeHolder("x", DataType.FLOAT, 1, elements);
             SDVariable producer = x.add("producer", 1.0f);
-            graph.nn.relu("out", producer, 0.0);
+            // Non-zero threshold avoids ELEMENTWISE_CHAIN fusion with add_scalar so relu runs
+            // IN_PLACE_FUSED over producer's SLOT_OWNED buffer while preserving outputs (>= 2.0).
+            graph.nn.relu("out", producer, 0.5);
             DynamicShapePlan plan = graph.compileDynamicShapePlan("out");
             for (var slot : plan.getSlots()) slot.setTargetDeviceId(sourceDevice);
             graph.compileNativeDynamicShapePlan("out");

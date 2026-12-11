@@ -31,6 +31,7 @@
 #if NOT_EXCLUDED(OP_unpad_input) || NOT_EXCLUDED(OP_pad_input) || NOT_EXCLUDED(OP_pad_input_bp)
 
 #include <ops/declarable/headers/llm.h>
+#include <ops/declarable/helpers/gather.h>
 #include <helpers/ShapeUtils.h>
 #include <execution/Threads.h>
 
@@ -435,53 +436,19 @@ CUSTOM_OP_IMPL(pad_input_bp, 2, 1, false, 0, 0) {
         (long long)totalTokens);
     if (totalTokens == 0 || hiddenDim == 0) return Status::OK;
 
-    // Host implementation in every artifact that runs it eagerly (the CUDA
-    // artifact compiles this TU with the host compiler). The primary-use
-    // bracket copies only when the device copy is newer and marks the output
-    // host-written; it is a no-op on CPU.
-    NDArray::preparePrimaryUse({gradUnpadded}, {gradPadded, indices});
+    // Device-resident gather: clamp flat row indices into [0, paddedRows - 1] and gather rows
+    // from grad_padded reshaped as [paddedRows, hiddenDim] along axis 0. Keeps execution on device
+    // so CUDA graph capture records real device kernels rather than a host memcpy loop.
+    auto* ctx = block.launchContext();
+    std::vector<LongType> idxShape = {totalTokens};
+    NDArray clampedIdx('c', idxShape, DataType::INT64, ctx);
+    indices->applyScalar(scalar::MaxPairwise, static_cast<LongType>(0), &clampedIdx);
+    clampedIdx.applyScalar(scalar::MinPairwise, paddedRows - 1, &clampedIdx);
 
-    const LongType* idxPtr   = indices->bufferAsT<LongType>();
-    const LongType typeBytes = static_cast<LongType>(gradPadded->sizeOfT());
-    const LongType rowBytes  = hiddenDim * typeBytes;
-
-    // View-safe addressing: every operand is mapped through its own strides
-    // relative to its (already view-shifted) buffer.
-    const LongType indexStride   = indices->strideAt(0);
-    const LongType padStrideB    = gradPadded->strideAt(0);
-    const LongType padStrideS    = gradPadded->strideAt(1);
-    const LongType padStrideH    = gradPadded->strideAt(2);
-    const LongType unpadStrideT  = gradUnpadded->strideAt(0);
-    const LongType unpadStrideH  = gradUnpadded->strideAt(1);
-    // A row of hiddenDim elements is one contiguous span iff its stride is 1.
-    const bool contiguousRows = padStrideH == 1 && unpadStrideH == 1;
-
-    auto srcBuf = reinterpret_cast<const char*>(gradPadded->buffer());
-    auto dstBuf = reinterpret_cast<char*>(gradUnpadded->buffer());
-
-    // Gather: for each token i, copy from grad_padded at flat position indices[i]
-    auto gatherRows = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; ++i) {
-        const LongType rawRow = idxPtr[i * indexStride];  // b * maxSeq + s
-        const LongType paddedRow =
-            rawRow < 0 ? 0 : (rawRow >= paddedRows ? paddedRows - 1 : rawRow);
-        const LongType b = paddedRow / maxSeq;
-        const LongType s = paddedRow % maxSeq;
-        const char* src = srcBuf + (b * padStrideB + s * padStrideS) * typeBytes;
-        char*       dst = dstBuf + (i * unpadStrideT) * typeBytes;
-        if (contiguousRows) {
-            std::memcpy(dst, src, rowBytes);
-        } else {
-            for (LongType h = 0; h < hiddenDim; ++h) {
-                std::memcpy(dst + h * unpadStrideH * typeBytes,
-                            src + h * padStrideH * typeBytes, typeBytes);
-            }
-        }
-    }
-    };
-    samediff::Threads::parallel_tad(gatherRows, 0, totalTokens);
-
-    NDArray::registerPrimaryUse({gradUnpadded}, {gradPadded, indices});
+    std::vector<LongType> flatShape = {paddedRows, hiddenDim};
+    NDArray* flatGradPadded = gradPadded->reshape('c', flatShape, false);
+    helpers::gather(ctx, flatGradPadded, &clampedIdx, gradUnpadded, {0}, false);
+    delete flatGradPadded;
     return Status::OK;
 }
 

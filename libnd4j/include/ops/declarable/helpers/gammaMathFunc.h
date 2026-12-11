@@ -55,53 +55,37 @@ SD_LIB_HIDDEN void polyGamma(LaunchContext* context, NDArray& n, NDArray& x, NDA
 // in AccT, which is the compute type of the KernelExpr NATIVE_FLOAT contract the shared composed
 // graph (KernelExprMath.cpp, composeDigammaCore and its helpers) runs under -- so that graph
 // declares no node precision of its own, and every lane composes the same arithmetic.
+// Exact range-reduced cot(pi * x) in AccT, mirroring sinPiReduced / composeCotPiReduced:
+// reduces x = n/2 + r with |r| <= 1/4 so |pi * r| <= pi/4 and exact half-integers
+// return exact -0.0 with no cancellation. For |x| >= 2^52 (or +-inf/NaN), returns x - x (NaN).
+template <typename AccT>
+SD_HOST_DEVICE AccT cotPiReduced(AccT x) {
+  if (!(math::sd_abs<AccT, AccT>(x) < static_cast<AccT>(4503599627370496.0))) return x - x;
+  const AccT n = math::sd_rint<AccT, AccT>(x * static_cast<AccT>(2.0));
+  const AccT r = x - n * static_cast<AccT>(0.5);
+  const AccT quadrant = n - math::sd_floor<AccT, AccT>(n * static_cast<AccT>(0.25)) * static_cast<AccT>(4.0);
+  const AccT angle = r * static_cast<AccT>(math::kernel::kPi);
+  const AccT sinA = math::sd_sin<AccT, AccT>(angle);
+  const AccT cosA = math::sd_cos<AccT, AccT>(angle);
+  return (quadrant == static_cast<AccT>(0.0) || quadrant == static_cast<AccT>(2.0)) ? (cosA / sinA) : (-sinA / cosA);
+}
+
 template <typename AccT>
 SD_HOST_DEVICE AccT diGammaScalarAcc(AccT x) {
-  // negative and zero: a genuine pole (Gamma has a simple pole at every
-  // non-positive integer) is any FINITE x equal to its own floor --
-  // magnitude-safe and exact at every sign. This replaces a former
-  // `static_cast<int>(x) == x` truncating-cast test, which was undefined
-  // behavior for any |x| beyond int32's representable range (~2.1e9) and
-  // silently misclassified large-but-finite integer poles (e.g. x = -3e38,
-  // whose UB-cast xInt typically lands on INT_MIN on x86) as non-poles,
-  // routing them into the reflection formula below where M_PI * x then
-  // overflows AccT's finite range to +-infinity and the resulting
-  // tan(+-infinity) yields NaN -- the wrong answer for what is actually a
-  // genuine, well-defined pole (true infinity). x = -infinity is
-  // deliberately EXCLUDED here (sd_isfin is false there): unlike
-  // +infinity, where psi(x) ~ log(x) legitimately converges to +infinity,
-  // digamma has no limit as x -> -infinity (it oscillates through
-  // infinitely many poles on the way), so falling through to the
-  // reflection formula -- whose tan(+-infinity) term naturally yields NaN
-  // -- is the mathematically correct answer there, matching the composed
-  // graph's own finiteness-gated pole check (KernelExprMath.cpp,
-  // composeDigammaCore's isIntAny).
   if (x <= 0) {
     if (math::sd_isfin<AccT>(x) && x == math::sd_floor<AccT, AccT>(x))
       return DataTypeUtils::infinityOrMax<AccT>();
-    // reflection formula psi(1-x) = psi(x) + pi*cot(pi*x), every step in AccT
+    // reflection formula psi(1-x) = psi(x) + pi*cot(pi*x), with exact range reduction
     const AccT pi = static_cast<AccT>(math::kernel::kPi);
-    return diGammaScalarAcc<AccT>(1 - x) - pi / math::sd_tan<AccT, AccT>(pi * x);
+    return diGammaScalarAcc<AccT>(static_cast<AccT>(1) - x) - pi * cotPiReduced<AccT>(x);
   }
 
-  // positive integer / half-integer special cases below only ever match
-  // when x <= 20 (the `xInt <= 20` guards), but x itself can still be
-  // arbitrarily large here (e.g. x = 3e38 falls through every special
-  // case into the asymptotic branch far below). Gate the cast itself on a
-  // safe-for-int32 range rather than casting unconditionally: casting an
-  // out-of-int32-range float to int is undefined behavior regardless of
-  // whether the result is later discarded by the `xInt <= 20` guard. The
-  // sentinel 0 used outside that range can never falsely satisfy either
-  // special-case condition below, because `x == xInt` (x huge, xInt = 0)
-  // and `x - xInt == 0.5` both correctly evaluate false for any x this
-  // large, so the asymptotic path below is reached exactly as before.
   constexpr AccT kInt32SafeBound = static_cast<AccT>(2000000000.0);
   const int xInt = (x < kInt32SafeBound) ? static_cast<int>(x) : 0;
 
   // positive integer
   if (x == xInt &&
-      xInt <= 20) {  // psi(n) = -Euler_Mascheroni_const + sum_from_k=1_to_n-1( 1/k ), for n = 1,2,3,...inf, we use this
-                     // formula only for n <= 20 to avoid time consuming sum calculation for bigger n
+      xInt <= 20) {
     AccT result = static_cast<AccT>(math::kernel::kNegativeEulerGamma);
     for (LongType i = 1; i <= xInt - 1; ++i) {
       result += static_cast<AccT>(1) / i;
@@ -110,42 +94,45 @@ SD_HOST_DEVICE AccT diGammaScalarAcc(AccT x) {
   }
 
   // positive half-integer
-  if (x - xInt == 0.5 && xInt <= 20) {  // psi(n+0.5) = -Euler_Mascheroni_const - 2*ln(2) + sum_from_k=1_to_n( 2/(2*k-1)
-                                        // )    , for n = 1,2,3,...inf, we use this formula only for n <= 20 to avoid
-                                        // time consuming sum calculation for bigger n
-    AccT result = static_cast<AccT>(math::kernel::kNegativeEulerGamma - static_cast<AccT>(2) * math::sd_log<AccT, AccT>(static_cast<AccT>(2)));
+  if (x - xInt == 0.5 && xInt <= 20) {
+    AccT result = static_cast<AccT>(math::kernel::kNegativeEulerGamma -
+                                    static_cast<AccT>(2) * math::sd_log<AccT, AccT>(static_cast<AccT>(2)));
     for (LongType i = 1; i <= xInt; ++i) {
       result += static_cast<AccT>(2) / (2 * i - 1);
     }
     return result;
   }
 
-  // positive, smaller then 5; we should use number > 5 in order to have satisfactory accuracy in asymptotic expansion
-  if (x < 5) return diGammaScalarAcc<AccT>(1 + x) - static_cast<AccT>(1) / x;  // recurrence formula  psi(x) = psi(x+1) - 1/x.
+  // positive, smaller than 10: shift up via psi(x) = psi(x+1) - 1/x so the
+  // 7-term Bernoulli asymptotic series reaches full binary64 accuracy (~1e-16).
+  // Evaluate right-to-left to match composeDigammaPositive bit for bit.
+  AccT shiftedXs[10];
+  int steps = 0;
+  while (x < static_cast<AccT>(10) && steps < 10) {
+    shiftedXs[steps++] = x;
+    x = x + static_cast<AccT>(1);
+  }
 
-  // *** other positive **** //
+  AccT result;
+  if (x >= (sizeof(AccT) > 4 ? static_cast<AccT>(1.e16) : static_cast<AccT>(1.e8))) {
+    result = math::sd_log<AccT, AccT>(x);
+  } else {
+    constexpr auto coeffs = math::kernel::digammaCoefficients<AccT>();
+    const AccT x2Inv = static_cast<AccT>(1) / (x * x);
+    AccT poly = static_cast<AccT>(0);
+    for (int i = 6; i >= 0; --i) poly = (poly + coeffs[i]) * x2Inv;
+    result = poly + math::sd_log<AccT, AccT>(x) - static_cast<AccT>(0.5) / x;
+  }
 
-  // truncated expansion formula (from wiki)
-  // psi(x) = log(x) - 1/(2*x) - 1/(12*x^2) + 1/(120*x^4) - 1/(252*x^6) + 1/(240*x^8) - 5/(660*x^10) + 691/(32760*x^12)
-  // - 1/(12*x^14) + ...
-
-  if (x >= (sizeof(AccT) > 4 ? 1.e16 : 1.e8))  // if x is too big take into account only log(x)
-    return math::sd_log<AccT, AccT>(x);
-
-  // coefficients used in truncated asymptotic expansion formula
-  constexpr auto coeffs = math::kernel::digammaCoefficients<AccT>();
-
-  const AccT x2Inv = static_cast<AccT>(1) / (x * x);
-  AccT result = static_cast<AccT>(0);
-
-  for (int i = 6; i >= 0; --i) result = (result + coeffs[i]) * x2Inv;
-  return result + math::sd_log<AccT, AccT>(x) - static_cast<AccT>(0.5) / x;
+  for (int i = steps - 1; i >= 0; --i) {
+    result = result - static_cast<AccT>(1) / shiftedXs[i];
+  }
+  return result;
 }
 
 template <typename T>
 SD_HOST_DEVICE T diGammaScalar(T x) {
-  using AccT = typename simdOps::AggregateType<T>::type;
-  return static_cast<T>(diGammaScalarAcc<AccT>(static_cast<AccT>(x)));
+  return static_cast<T>(diGammaScalarAcc<double>(static_cast<double>(x)));
 }
 
 // polygamma(n, x) = (-1)^(n+1) * n! * zeta(n+1, x) for an integer order n >= 1, digamma for n == 0,
@@ -160,7 +147,8 @@ SD_HOST_DEVICE T polyGammaScalar(T order, T x) {
   const AccT xAcc = static_cast<AccT>(x);
   // the order test runs in AccT like the rest; AccT's NaN narrows to T's canonical NaN
   if (n != math::sd_floor<AccT, AccT>(n)) return static_cast<T>(DataTypeUtils::nanOrZero<AccT>());
-  if (n == static_cast<AccT>(0)) return static_cast<T>(diGammaScalarAcc<AccT>(xAcc));
+  if (n == static_cast<AccT>(0))
+    return static_cast<T>(static_cast<AccT>(diGammaScalarAcc<double>(static_cast<double>(xAcc))));
   AccT factorial = static_cast<AccT>(1);
   for (int k = 2; k <= n; ++k) factorial *= static_cast<AccT>(k);
   const AccT half = n * static_cast<AccT>(0.5);

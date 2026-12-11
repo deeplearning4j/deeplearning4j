@@ -211,6 +211,8 @@ class ArgIndexNarrowOutputLaneParityTest {
      */
     @Test
     void censusHasNoIndexReductionEmissionDefect() {
+        assumeTrue(LANES.stream().anyMatch(LaneUnderTest::available),
+                "none of the narrow-output index-reduction census lanes " + LANES + " is built into this backend");
         final String[] rows = {"argmax", "argmin", "argamax", "argamin"};
         final DataType[] bases = {DataType.FLOAT, DataType.HALF, DataType.BFLOAT16, DataType.DOUBLE, DataType.INT8,
                 DataType.INT16, DataType.INT32, DataType.INT64, DataType.UINT8, DataType.UINT16, DataType.UINT32,

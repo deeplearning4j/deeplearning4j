@@ -85,7 +85,7 @@ public class ScatterDeviceIndexRecordTest extends BaseNd4jTestWithBackends {
     }
 
     private static INDArray input() {
-        return Nd4j.linspace(DataType.FLOAT, 1, 1, ROWS * COLS).reshape(ROWS, COLS);
+        return Nd4j.linspace(DataType.FLOAT, 1.0, 1.0, ROWS * COLS).reshape(ROWS, COLS);
     }
 
     private static INDArray updates() {

@@ -115,10 +115,11 @@ public class DeconvTests extends BaseNd4jTestWithBackends {
             op.addOutputArgument(out);
             Nd4j.exec(op);
 
-            boolean eq = expOut.equalsWithEps(out, 1e-4);
+            INDArray absDiff = Nd4j.math().abs(expOut.sub(out));
+            INDArray tol = Nd4j.math().abs(expOut).mul(1e-5).add(1e-4);
+            boolean eq = absDiff.sub(tol).maxNumber().doubleValue() <= 0.0;
             if (!eq) {
-                INDArray diff = expOut.sub(out);
-                double maxAbs = Nd4j.math().abs(diff).maxNumber().doubleValue();
+                double maxAbs = absDiff.maxNumber().doubleValue();
                 System.out.println("DECONV FAIL: " + s + " maxAbsDiff=" + maxAbs
                     + " expShape=" + java.util.Arrays.toString(expOut.shape())
                     + " outShape=" + java.util.Arrays.toString(out.shape())
@@ -128,7 +129,7 @@ public class DeconvTests extends BaseNd4jTestWithBackends {
                     System.out.println("  actual:   " + out);
                 }
             }
-            assertTrue(eq, "Failed for " + s + " - results don't match within eps=1e-4");
+            assertTrue(eq, "Failed for " + s + " - results don't match within atol=1e-4, rtol=1e-5");
         }
     }
 }

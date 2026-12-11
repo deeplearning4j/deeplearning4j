@@ -97,6 +97,7 @@ DECLARE_TYPES(dense_to_coo_bp) {
       ->setAllowedInputTypes(0, {ALL_INTS})    // indices
       ->setAllowedInputTypes(1, {ALL_FLOATS})  // gradValues
       ->setAllowedOutputTypes(0, {ALL_FLOATS}); // dDense
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

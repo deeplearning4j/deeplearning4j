@@ -5521,7 +5521,7 @@ public class Nd4j {
         if (value < signBitValue) {
             return (long) value;
         }
-        return ((long) (value - signBitValue)) | signBitMask;
+        return ((long) (value - signBitValue)) + signBitMask;
     }
 
     /**

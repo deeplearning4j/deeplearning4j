@@ -248,7 +248,10 @@ public class DeviceMemoryManager {
                 (defaultDevice == null || defaultDevice.getDeviceType() == DeviceType.CPU)) {
             DeviceDescriptor preferred = null;
             try {
-                preferred = BackendRegistry.getInstance().getDefaultGpuDevice();
+                DeviceDescriptor registryDefault = BackendRegistry.getInstance().getDefaultGpuDevice();
+                if (registryDefault != null && registeredDevices.containsKey(registryDefault.getDeviceId())) {
+                    preferred = registryDefault;
+                }
             } catch (Exception e) {
                 log.debug("DeviceMemoryManager: unable to resolve default GPU device: {}", e.getMessage());
             }

@@ -137,7 +137,9 @@ public class ClipByAvgNormOperandFormTest extends BaseNd4jTestWithBackends {
                 compareClose(failures, label + " forward", exec("clipbyavgnorm", c.axes, xArr), z, tolerance);
 
                 Map<String, INDArray> grads = sd.calculateGradients(null, "x", "clip");
-                checkType(failures, label + " dL/dx", type, grads.get("x"));
+                // multiply_bp (loss = sum(z * w)) widens narrow-float gradients to type.accumulator() (HALF -> FLOAT,
+                // ADR-0166), and clipbyavgnorm_bp preserves its upstream gradO type; dL/dclip casts back to clip's type.
+                checkType(failures, label + " dL/dx", type.accumulator(), grads.get("x"));
                 checkType(failures, label + " dL/dclip", type, grads.get("clip"));
                 compareClose(failures, label + " dL/dx", exec("clipbyavgnorm_bp", c.axes, xArr, wArr), grads.get("x"),
                         tolerance);

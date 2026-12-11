@@ -54,17 +54,21 @@ class LargeNetTest extends BaseDL4JTest {
         // 10M classes plus 300 vector size -> 3 billion elements
         MultiLayerConfiguration conf = new NeuralNetConfiguration.Builder().list().layer(new EmbeddingLayer.Builder().nIn(10_000_000).nOut(300).build()).layer(new OutputLayer.Builder().nIn(300).nOut(10).activation(Activation.SOFTMAX).build()).build();
         MultiLayerNetwork net = new MultiLayerNetwork(conf);
-        net.init();
-        INDArray params = net.params();
-        long paramsLength = params.length();
-        long expParamsLength = 10_000_000L * 300 + 300 * 10 + 10;
-        assertEquals(expParamsLength, paramsLength);
-        long[] expW = new long[] { 10_000_000, 300 };
-        assertArrayEquals(expW, net.getParam("0_W").shape());
-        long[] expW1 = new long[] { 300, 10 };
-        assertArrayEquals(expW1, net.getParam("1_W").shape());
-        long[] expB1 = new long[] { 10 };
-        assertArrayEquals(expB1, net.getParam("1_b").shape());
+        try {
+            net.init();
+            INDArray params = net.params();
+            long paramsLength = params.length();
+            long expParamsLength = 10_000_000L * 300 + 300 * 10 + 10;
+            assertEquals(expParamsLength, paramsLength);
+            long[] expW = new long[] { 10_000_000, 300 };
+            assertArrayEquals(expW, net.getParam("0_W").shape());
+            long[] expW1 = new long[] { 300, 10 };
+            assertArrayEquals(expW1, net.getParam("1_W").shape());
+            long[] expB1 = new long[] { 10 };
+            assertArrayEquals(expB1, net.getParam("1_b").shape());
+        } finally {
+            net.close();
+        }
     }
 
     @Test
@@ -75,16 +79,20 @@ class LargeNetTest extends BaseDL4JTest {
         // 10M classes plus 300 vector size -> 3 billion elements
         ComputationGraphConfiguration conf = new NeuralNetConfiguration.Builder().graphBuilder().addInputs("in").layer("0", new EmbeddingLayer.Builder().nIn(10_000_000).nOut(300).build(), "in").layer("1", new OutputLayer.Builder().nIn(300).nOut(10).activation(Activation.SOFTMAX).build(), "0").setOutputs("1").build();
         ComputationGraph net = new ComputationGraph(conf);
-        net.init();
-        INDArray params = net.params();
-        long paramsLength = params.length();
-        long expParamsLength = 10_000_000L * 300 + 300 * 10 + 10;
-        assertEquals(expParamsLength, paramsLength);
-        long[] expW = new long[] { 10_000_000, 300 };
-        assertArrayEquals(expW, net.getParam("0_W").shape());
-        long[] expW1 = new long[] { 300, 10 };
-        assertArrayEquals(expW1, net.getParam("1_W").shape());
-        long[] expB1 = new long[] { 10 };
-        assertArrayEquals(expB1, net.getParam("1_b").shape());
+        try {
+            net.init();
+            INDArray params = net.params();
+            long paramsLength = params.length();
+            long expParamsLength = 10_000_000L * 300 + 300 * 10 + 10;
+            assertEquals(expParamsLength, paramsLength);
+            long[] expW = new long[] { 10_000_000, 300 };
+            assertArrayEquals(expW, net.getParam("0_W").shape());
+            long[] expW1 = new long[] { 300, 10 };
+            assertArrayEquals(expW1, net.getParam("1_W").shape());
+            long[] expB1 = new long[] { 10 };
+            assertArrayEquals(expB1, net.getParam("1_b").shape());
+        } finally {
+            net.close();
+        }
     }
 }

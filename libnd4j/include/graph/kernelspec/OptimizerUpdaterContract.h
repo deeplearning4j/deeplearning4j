@@ -73,12 +73,14 @@ inline const char* optimizerUpdaterHyperparameterRejection(DataType storage, Dat
   return nullptr;
 }
 
-// Native promotes T=float to double in `1.0 - x`, `T / double` and `T + 1e-32`.
+// Native promotes every storage type narrower than double (FLOAT32, HALF, BFLOAT16)
+// to double in `1.0 - x`, `T / double` and `T + 1e-32` (float16.h/bfloat16.h promote
+// mixed operations with `double` to `double`, then round once on assignment to `T`).
 // True when this update evaluates one of those steps on the device: ADA_MAX's
 // literal add, and the bias correction when the hyperparameters are tensors.
 inline bool optimizerUpdaterUsesDoubleSteps(OptimizerUpdaterKind kind, DataType storage,
                                             bool tensorHyperparameters) {
-  if (storage != DataType::FLOAT32) return false;
+  if (storage == DataType::DOUBLE) return false;
   return kind == OptimizerUpdaterKind::ADA_MAX ||
          (tensorHyperparameters && describeOptimizerUpdater(kind).iteration);
 }
@@ -338,7 +340,7 @@ struct OptimizerUpdaterValues {
   V cast(V x, DataType from, DataType to) const { return tokens.cast(x, from, to); }
   V literal(DataType type, double value) const { return tokens.literal(type, value); }
   V hold(V x) const { return cast(cast(x, compute, storage), storage, compute); }
-  bool wide() const { return storage == DataType::FLOAT32; }
+  bool wide() const { return storage != DataType::DOUBLE; }
   V constant(double value) const { return cast(literal(storage, value), storage, compute); }
   V hyper(int i) const {
     return cast(cast(readHyper(i), hyperType(i), storage), storage, compute);
@@ -374,17 +376,18 @@ struct OptimizerUpdaterValues {
   }
   V addLiteral(V x, double value) const {
     if (!wide()) return add(x, literal(compute, value));
-    return cast(tokens.add(cast(x, compute, DataType::DOUBLE), literal(DataType::DOUBLE, value)),
-                DataType::DOUBLE, compute);
+    V sum = tokens.add(cast(x, compute, DataType::DOUBLE), literal(DataType::DOUBLE, value));
+    return cast(cast(sum, DataType::DOUBLE, storage), storage, compute);
   }
   V literalMinus(double value, V x) const {
     if (!wide()) return sub(literal(compute, value), x);
     return tokens.sub(literal(DataType::DOUBLE, value), cast(x, compute, DataType::DOUBLE));
   }
-  V narrow(V x) const { return wide() ? cast(x, DataType::DOUBLE, compute) : x; }
+  V narrow(V x) const { return wide() ? cast(cast(x, DataType::DOUBLE, storage), storage, compute) : x; }
   V divideWide(V x, V divisor) const {
-    return wide() ? cast(tokens.div(cast(x, compute, DataType::DOUBLE), divisor), DataType::DOUBLE, compute)
-                  : div(x, divisor);
+    if (!wide()) return div(x, divisor);
+    V q = tokens.div(cast(x, compute, DataType::DOUBLE), divisor);
+    return cast(cast(q, DataType::DOUBLE, storage), storage, compute);
   }
 };
 

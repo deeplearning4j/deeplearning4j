@@ -22,6 +22,8 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -103,6 +105,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@code kernelspec::oneDnnIsaComputes} reads; this validation host (AVX2 + FMA) is one.
  */
 class OneDnnGraphKernelExprLaneParityTest {
+
+    private boolean previousHelpersAllowed;
+
+    @BeforeEach
+    void disableEagerHelpers() {
+        previousHelpersAllowed = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+    }
+
+    @AfterEach
+    void restoreEagerHelpers() {
+        Nd4j.getEnvironment().allowHelpers(previousHelpersAllowed);
+    }
 
     private static final int ITERATIONS = 8;
     private static final int ROWS = 4;
@@ -1844,18 +1859,21 @@ class OneDnnGraphKernelExprLaneParityTest {
         }
     }
 
-    /** Runs the same graph eagerly (no DSP plan) to produce the native CPU reference. */
+    /** Runs the same graph eagerly (no DSP plan, helpers off) to produce the native CPU reference. */
     private static void nativeReference(LaneOp op, DataType dtype, List<INDArray> xs, List<INDArray> ys,
                                         List<INDArray> expected) {
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        final boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
         try (SameDiff reference = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(false);
+            Nd4j.getEnvironment().allowHelpers(false);
             buildGraph(reference, op, dtype);
             for (int iteration = 0; iteration < ITERATIONS; iteration++) {
                 INDArray out = reference.output(inputs(xs.get(iteration), ys.get(iteration)), "out").get("out");
                 expected.add(out.dup());
             }
         } finally {
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -2483,18 +2501,24 @@ class OneDnnGraphKernelExprLaneParityTest {
         assumeOneDnnGraph();
 
         final int m = 4, k = 6, n = 4;
-        Nd4j.getRandom().setSeed(4203);
-        INDArray x = Nd4j.rand(DataType.FLOAT, m, k).subi(0.5);
-        INDArray y = Nd4j.rand(DataType.FLOAT, k, n).subi(0.5);
+        float[] xVals = new float[m * k];
+        for (int i = 0; i < xVals.length; i++) xVals[i] = ((i % 9) - 4) * 0.125f;
+        float[] yVals = new float[k * n];
+        for (int i = 0; i < yVals.length; i++) yVals[i] = (((i * 3) % 9) - 4) * 0.125f;
+        INDArray x = Nd4j.createFromArray(xVals).reshape(m, k);
+        INDArray y = Nd4j.createFromArray(yVals).reshape(k, n);
         x.putScalar(0, 0, Float.NaN);
 
         INDArray expected;
         final boolean previousDspRef = InferenceSession.isDynamicShapePlanEnabled();
+        final boolean previousHelpersRef = Nd4j.getEnvironment().helpersAllowed();
         try (SameDiff reference = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(false);
+            Nd4j.getEnvironment().allowHelpers(false);
             buildMatmulReluGraph(reference, m, k, n);
             expected = reference.output(matmulAlphaInputs(x, y), "out").get("out").dup();
         } finally {
+            Nd4j.getEnvironment().allowHelpers(previousHelpersRef);
             InferenceSession.setDynamicShapePlanEnabled(previousDspRef);
         }
 

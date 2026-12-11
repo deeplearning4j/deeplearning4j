@@ -344,12 +344,9 @@ class UpdaterScatterLaneParityTest {
     private static void runOnLane(Lane lane, Consumer<String> body) {
         String backendSubstring = requireLane(lane);
         boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
-        boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
+        Runnable restoreTritonEnv = lane == Lane.TRITON ? LaneUnderTest.TRITON.applyEnvironment() : () -> { };
         if (lane == Lane.CPU_MLIR) {
             Nd4j.getEnvironment().allowHelpers(false);
-        }
-        if (lane == Lane.TRITON) {
-            Nd4j.getEnvironment().setTritonCompileAll(true);
         }
         try {
             body.accept(backendSubstring);
@@ -357,9 +354,7 @@ class UpdaterScatterLaneParityTest {
             if (lane == Lane.CPU_MLIR) {
                 Nd4j.getEnvironment().allowHelpers(previousHelpers);
             }
-            if (lane == Lane.TRITON) {
-                Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
-            }
+            restoreTritonEnv.run();
         }
     }
 

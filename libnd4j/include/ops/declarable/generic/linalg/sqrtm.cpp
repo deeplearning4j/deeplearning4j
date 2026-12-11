@@ -48,7 +48,9 @@ CONFIGURABLE_OP_IMPL(sqrtm, 1, 1, false, 0, 0) {
 DECLARE_TYPES(sqrtm) {
 
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // helpers::sqrtm runs on host primary buffers (Schur / EigenValsAndVecs);
+  // it cannot execute inside a CUDA graph capture where host sync/allocation is suppressed.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK);
   // Numeric and BOOL inputs (plus legalized FP8 via WIDEN_COMPUTE) widen to
   // one floating compute type in helpers::sqrtm; strings are excluded.
   getOpDescriptor()->setValueInputs({0});

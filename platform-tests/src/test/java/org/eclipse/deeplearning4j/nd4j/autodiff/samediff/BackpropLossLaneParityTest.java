@@ -752,7 +752,7 @@ class BackpropLossLaneParityTest {
         assumeTrue(tritonAvailable(), "Triton: not available in this backend/JVM");
         String previousIncludeTypes = Nd4j.getEnvironment().tritonIncludeTypes();
         String includeTypes = previousIncludeTypes == null || previousIncludeTypes.isEmpty()
-                ? "SHAPE_MANIP" : previousIncludeTypes + ",SHAPE_MANIP";
+                ? "DATA_MOVEMENT" : previousIncludeTypes + ",DATA_MOVEMENT";
         Nd4j.getEnvironment().setTritonIncludeTypes(includeTypes);
         try {
             for (long[] dims : new long[][]{{0}, {1}, {0, 1}}) {

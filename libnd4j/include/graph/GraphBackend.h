@@ -90,6 +90,10 @@ struct GraphBackendRequest {
   // before any execute()), not as "zero external inputs exist".
   const LongType* const* externalInputShapeInfos = nullptr;
   int numExternalInputShapeInfos = 0;
+  // Parallel to externalInputShapeInfos: the recorded element offset of each external input
+  // (NativeDynamicShapePlan::lastExternalInputOffsets_), so admission without live arrays sees
+  // the same view offset that compile-time description reads from the live NDArray.
+  const LongType* externalInputOffsets = nullptr;
   // Parallel to externalInputShapeInfos: the recorded elements of each keyed external
   // input (a graph constant, or an external shape control whose values are part of the
   // segment identity), owned by NativeDynamicShapePlan::lastExternalInputRecords_ like

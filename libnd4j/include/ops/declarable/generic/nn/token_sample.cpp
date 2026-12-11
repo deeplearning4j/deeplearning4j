@@ -89,6 +89,8 @@ DECLARE_TYPES(token_sample) {
   getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
   getOpDescriptor()->setAllowedInputTypes(1, {INT32});
   getOpDescriptor()->setAllowedOutputTypes({INT64});
+  // Output shape depends solely on inputShape[0]; never sync logits to host during shape calc.
+  getOpDescriptor()->setShapeValueInputs({});
   // STATEFUL: an unseeded draw consumes the context generator (ADR 0126).
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL);
 }

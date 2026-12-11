@@ -1174,8 +1174,19 @@ public class OpaqueDataBuffer extends Pointer {
     }
     public void migrate() {
         NativeBufferOwner owner = requireBackendOwner();
+        DeviceDescriptor previousDevice = allocationDevice;
         owner.nativeOps().dbMigrate(this);
-        allocationDevice = resolveAllocationDevice(owner, this);
+        DeviceDescriptor nextDevice = resolveAllocationDevice(owner, this);
+        allocationDevice = nextDevice;
+        if (deallocator != null) {
+            deallocator.updateAllocationDevice(nextDevice);
+        }
+        long bytes = deallocator != null ? deallocator.getAllocationBytes() : 0L;
+        if (bytes > 0 && previousDevice != null && nextDevice != null
+                && !previousDevice.getDeviceId().equals(nextDevice.getDeviceId())) {
+            owner.recordDeallocation(previousDevice, bytes);
+            owner.recordAllocation(nextDevice, bytes);
+        }
     }
 
     /**

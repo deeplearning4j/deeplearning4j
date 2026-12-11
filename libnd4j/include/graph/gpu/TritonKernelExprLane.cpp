@@ -1216,8 +1216,28 @@ mlir::Value emitNodePolicy(TritonExprLane& lane, const TritonExprArgs& args, Tri
     const mlir::Type compute = lane.builder->getIntegerType(static_cast<unsigned>(bits));
     scoped.compute = mlir::RankedTensorType::get(lane.compute.getShape(), compute, lane.compute.getEncoding());
     scoped.storageIsCompute = scoped.storage == compute;
+    // Mirror CpuComputeScope::operand (KernelExprTyping.cpp): an integer-scoped node promotes its numeric operands
+    // into the integer type the typed plan reads them in (for example a float-walk OUTPUT_EXTENT / OUTPUT_COORD read
+    // by an INT64-scoped ADD in kv_cache_dequantize's int4CodeValue).
+    auto convert = [&](const mlir::Value* value, int slot, int32_t child) -> mlir::Value {
+      if (!value || !*value) return {};
+      if (args.rawTruthinessOf(child) != DataType::UNKNOWN) return *value;
+      const DataType to = args.operandTypeOf(slot);
+      const kernelspec::ElementTypeInfo& toInfo = kernelspec::elementTypeInfo(to);
+      if (!toInfo.isInteger()) return *value;
+      const DataType from = args.heldTypeOf(child);
+      const mlir::Type target = lane.builder->getIntegerType(static_cast<unsigned>(toInfo.valueBits));
+      if (getElementType(*value) == target || from == DataType::UNKNOWN) return *value;
+      return castTo(*lane.builder, lane.loc, *value, target, TritonCastSignedness::of(from, to));
+    };
+    const mlir::Value ca = convert(args.a, 0, args.node.a), cb = convert(args.b, 1, args.node.b),
+                      cc = convert(args.c, 2, args.node.c);
+    TritonExprArgs promoted = args;
+    promoted.a = args.a ? &ca : nullptr;
+    promoted.b = args.b ? &cb : nullptr;
+    promoted.c = args.c ? &cc : nullptr;
     mlir::Value a, b, c;
-    return original(scoped, reconcileOperands(scoped, args, a, b, c));
+    return original(scoped, reconcileOperands(scoped, promoted, a, b, c));
   }
   const bool promoteToFloatScope = lane.integral && args.node.computeType != DataType::UNKNOWN;
   if (lane.integral && !promoteToFloatScope) {
@@ -1834,6 +1854,19 @@ std::vector<mlir::Value> tokenWiden(TritonExprLane& lane, const TritonTokenArgs&
   if (lane.integral) {
     const mlir::Type element = lane.compute.getElementType();
     const mlir::Type held = tensorOf(args.operands[0]).getElementType();
+    // An FP8 code (its i8 byte) widened into an integral or BOOL compute type must decode
+    // via composeFromFp8Bits (never ExtSIOp/ExtUIOp or raw-byte != 0 on the FP8 bit pattern).
+    if (args.type == DataType::FLOAT8 || args.type == DataType::FLOAT8_E5M2) {
+      kernelspec::MlirConversionLane conv{*lane.builder, lane.loc, args.operands[0].getType(), tritonBitcast};
+      if (element.isInteger(1)) {
+        mlir::Value decoded = kernelspec::composeFromFp8Bits(conv, args.operands[0], args.type, DataType::FLOAT32);
+        return {castTo(*lane.builder, lane.loc, decoded, lane.builder->getI1Type(),
+                       TritonCastSignedness{false, true})};
+      }
+      const DataType computeDt =
+          kernelspec::integerDataType(static_cast<int>(element.getIntOrFloatBitWidth()), lane.computeSigned);
+      return {kernelspec::composeFromFp8Bits(conv, args.operands[0], args.type, computeDt)};
+    }
     if (element.isInteger(1) && !held.isInteger(1))
       return {castTo(*lane.builder, lane.loc, args.operands[0], lane.builder->getI1Type(),
                      TritonCastSignedness{!lane.computeSigned, true})};
@@ -3246,7 +3279,7 @@ TritonAccess tritonAccess(TritonExprLane& lane, mlir::Value base, TritonAddress 
     address.inside = lane.builder->create<mlir::triton::SplatOp>(
         lane.loc, tokenTensor({1}, address.inside.getType()), address.inside);
   }
-  const auto lanes = tensorOf(address.offset);
+  auto lanes = tensorOf(address.offset);
   // address.inside is coordinatesInside's Index (0 or 1, widened past i1 by
   // positionWidth inside lane.less's own unifyIndices): 0 < inside recovers
   // the i1 AndIOp below needs, through the lane's own Index arithmetic
@@ -3263,13 +3296,22 @@ TritonAccess tritonAccess(TritonExprLane& lane, mlir::Value base, TritonAddress 
       live = lane.builder->create<mlir::arith::AndIOp>(lane.loc, live, lane.mask);
     } else if (lane.predicateRegions.open()) {
       // Inside a PER_LANE WHEN every access takes the predicate: a one-lane
-      // predicate covers every lane of the access; any other lane space has
-      // no defined pairing with the access's lanes, so it is rejected rather
-      // than dropped.
-      if (!region || region.getNumElements() != 1)
+      // predicate covers every lane of the access, and a one-lane published
+      // address (tokenBroadcast's publish keeps a row-uniform [1] address
+      // unexpanded) pairs with every lane of the predicate; any other lane
+      // space has no defined pairing with the predicate's lanes, so it is
+      // rejected rather than dropped.
+      if (region && region.getNumElements() == 1) {
+        live = lane.builder->create<mlir::arith::AndIOp>(lane.loc, live,
+                                                         broadcastToShape(lane, lane.mask, lanes.getShape()));
+      } else if (region && lanes.getNumElements() == 1) {
+        address.offset = broadcastToShape(lane, address.offset, region.getShape());
+        live = lane.builder->create<mlir::arith::AndIOp>(lane.loc,
+                                                         broadcastToShape(lane, live, region.getShape()), lane.mask);
+        lanes = tensorOf(address.offset);
+      } else {
         THROW_EXCEPTION("TritonKernelExprLane: a PER_LANE WHEN access spans other lanes than its predicate");
-      live = lane.builder->create<mlir::arith::AndIOp>(lane.loc, live,
-                                                       broadcastToShape(lane, lane.mask, lanes.getShape()));
+      }
     }
   }
   const auto pointerTensor = mlir::RankedTensorType::get(lanes.getShape(), base.getType(), lanes.getEncoding());
@@ -3420,12 +3462,14 @@ std::string TritonExprLane::beginKernel(const kernelspec::DispatchKernel& opened
   if (!opening.rowExtents.empty() && geometry.tiled())
     return "a tiled stage counts its positions from its tiled space, which SHAPE_TABLE rowExtents do not describe";
   numWarps = static_cast<int>(std::max<int64_t>(1, geometry.invocations / kTritonWarpInvocations));
-  // The one index-width rule (kernelspec/IndexWidth.h): the launched
-  // positions, every operand's exact strided reach from its view-adjusted
-  // pointer (negative strides included), and every bound scratch.
+  // The one index-width rule (kernelspec/IndexWidth.h): the maximum lane index
+  // the launched grid forms (launchedPositions - 1) and the live row count
+  // compared against it (stage.rows), every operand's exact strided reach from
+  // its view-adjusted pointer (negative strides included), and every bound scratch.
+  const LongType maxIndexOrCount =
+      std::max<LongType>(stage.rows, geometry.launchedPositions() > 0 ? geometry.launchedPositions() - 1 : 0);
   std::string unaddressable;
-  wideIndex = kernelspec::dispatchKernelNeeds64BitIndex(kernel, geometry.launchedPositions(), stageScratch,
-                                                        unaddressable);
+  wideIndex = kernelspec::dispatchKernelNeeds64BitIndex(kernel, maxIndexOrCount, stageScratch, unaddressable);
   if (!unaddressable.empty()) return unaddressable;
   positionBits = wideIndex ? 64 : 32;
 
@@ -3858,7 +3902,7 @@ mlir::Value TritonExprLane::loadScratch(int scratch, Index element) {
   // there is no second axis a flat check could miss. less() already yields
   // the 0/1 Index tritonAccess's address.inside expects.
   return tritonLoad(*this, arguments.at(kernel.inputs.size() + kernel.outputs.size() + static_cast<size_t>(scratch)),
-                    TritonAddress{at, less(at, constant(bound.elements))});
+                    TritonAddress{at, logicalAnd(lessEqual(constant(0), at), less(at, constant(bound.elements)))});
 }
 
 void TritonExprLane::storeScratch(int scratch, Index element, const mlir::Value& value) {
@@ -3869,7 +3913,7 @@ void TritonExprLane::storeScratch(int scratch, Index element, const mlir::Value&
   const mlir::Value at = positionWidth(*this, element);
   // Scratch is flat: see loadScratch's comment above.
   tritonStore(*this, arguments.at(kernel.inputs.size() + kernel.outputs.size() + static_cast<size_t>(scratch)),
-              TritonAddress{at, less(at, constant(bound.elements))}, value);
+              TritonAddress{at, logicalAnd(lessEqual(constant(0), at), less(at, constant(bound.elements)))}, value);
 }
 
 // ADR-0141 storage views across scratch (DispatchIO::retypeScratchEdge): a scratch value is held at its argument's
@@ -3891,7 +3935,7 @@ mlir::Value TritonExprLane::retypeScratch(const mlir::Value& value, DataType to)
   if (heldElement == element) return held;
   if (!heldElement.isIntOrFloat() || heldElement.getIntOrFloatBitWidth() != element.getIntOrFloatBitWidth())
     THROW_EXCEPTION("TritonKernelExprLane: a scratch storage retype changes the element width");
-  return builder->create<mlir::arith::BitcastOp>(loc, shaped(element), held);
+  return builder->create<mlir::triton::BitcastOp>(loc, shaped(element), held);
 }
 
 void TritonExprLane::endKernel() {
@@ -4081,8 +4125,15 @@ const kernelspec::KernelLane<TritonExprLane>& tritonKernelLane() {
                                                                 // not (TritonKernelExprLane.cpp's
                                                                 // nvvm-reflect-ftz note). The census reports
                                                                 // this through ENGINE_TRANSCENDENTAL_EVALUATOR.
+#ifdef SD_CUDA
                                                                 .withTranscendentalEvaluator(
                                                                     kernelspec::TranscendentalEvaluator::CUDA_LIBDEVICE)
+#else
+                                                                // On CPU builds TritonKernelExprLane calls the exact
+                                                                // host libm shims (sd_expf/sd_logf), never CUDA libdevice.
+                                                                .withTranscendentalEvaluator(
+                                                                    kernelspec::TranscendentalEvaluator::EXACT)
+#endif
                                                                 // Both Triton executors (TritonGraphBackend's
                                                                 // GPU segment assembly and TritonCpuGraphBackend)
                                                                 // launch the stage kernels in
@@ -6915,7 +6966,14 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
       return b.create<mlir::func::CallOp>(loc, externFn, mlir::ValueRange{lhs}).getResult(0);
     }
     if (spec.op == CpuDirectElemwiseOp::EXP) {
-      return b.create<mlir::func::CallOp>(loc, expFn, mlir::ValueRange{lhs}).getResult(0);
+      mlir::Value clamped = clampScalar(lhs, cNeg88, cPos88);
+      mlir::Value res = b.create<mlir::func::CallOp>(loc, expFn, mlir::ValueRange{clamped}).getResult(0);
+      if (spec.outType == DataType::HALF) {
+        mlir::Value cHalfMax = cFloatScalar(math::kernel::kHalfMax);
+        mlir::Value gtMax = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, res, cHalfMax);
+        res = b.create<mlir::arith::SelectOp>(loc, gtMax, cHalfMax, res);
+      }
+      return res;
     }
     if (spec.op == CpuDirectElemwiseOp::SIGMOID) {
       mlir::Value negX = b.create<mlir::arith::NegFOp>(loc, lhs);
@@ -6955,7 +7013,14 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
       return math::kernel::composeTanhF32(m, lhs);
     }
     if (spec.op == CpuDirectElemwiseOp::EXP) {
-      return math::kernel::composeExpF32(m, lhs);
+      mlir::Value clamped = clampVec(lhs, vNeg88, vPos88);
+      mlir::Value res = math::kernel::composeExpF32(m, clamped);
+      if (spec.outType == DataType::HALF) {
+        mlir::Value vHalfMax = cFloatVec(math::kernel::kHalfMax);
+        mlir::Value gtMax = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, res, vHalfMax);
+        res = b.create<mlir::arith::SelectOp>(loc, gtMax, vHalfMax, res);
+      }
+      return res;
     }
     if (spec.op == CpuDirectElemwiseOp::SIGMOID) {
       mlir::Value negX = b.create<mlir::arith::NegFOp>(loc, lhs);
@@ -7918,9 +7983,16 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         case CpuDirectElemwiseOp::TANH:
           res = b.create<mlir::func::CallOp>(loc, tanhFn, mlir::ValueRange{a}).getResult(0);
           break;
-        case CpuDirectElemwiseOp::EXP:
-          res = b.create<mlir::func::CallOp>(loc, expFn, mlir::ValueRange{a}).getResult(0);
+        case CpuDirectElemwiseOp::EXP: {
+          mlir::Value clamped = clampScalar(a, cNeg88, cPos88);
+          res = b.create<mlir::func::CallOp>(loc, expFn, mlir::ValueRange{clamped}).getResult(0);
+          if (st.outType == DataType::HALF) {
+            mlir::Value cHalfMax = cFloatScalar(math::kernel::kHalfMax);
+            mlir::Value gtMax = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, res, cHalfMax);
+            res = b.create<mlir::arith::SelectOp>(loc, gtMax, cHalfMax, res);
+          }
           break;
+        }
         case CpuDirectElemwiseOp::SIGMOID: {
           mlir::Value negX = b.create<mlir::arith::NegFOp>(loc, a);
           mlir::Value clamped = clampScalar(negX, cNeg88, cPos88);
@@ -8040,9 +8112,16 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         case CpuDirectElemwiseOp::TANH:
           res = math::kernel::composeTanhF32(vecMath, a);
           break;
-        case CpuDirectElemwiseOp::EXP:
-          res = math::kernel::composeExpF32(vecMath, a);
+        case CpuDirectElemwiseOp::EXP: {
+          mlir::Value clamped = clampVec(a, vNeg88, vPos88);
+          res = math::kernel::composeExpF32(vecMath, clamped);
+          if (st.outType == DataType::HALF) {
+            mlir::Value vHalfMax = cFloatVec(math::kernel::kHalfMax);
+            mlir::Value gtMax = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, res, vHalfMax);
+            res = b.create<mlir::arith::SelectOp>(loc, gtMax, vHalfMax, res);
+          }
           break;
+        }
         case CpuDirectElemwiseOp::SIGMOID: {
           mlir::Value negX = b.create<mlir::arith::NegFOp>(loc, a);
           mlir::Value clamped = clampVec(negX, vNeg88, vPos88);
@@ -8316,11 +8395,18 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
   out.randomDrawCount = single ? members.front().randomDrawCount : 0;
 
   if (stages.stages.size() == 1) {
+    auto logDirectGenerated = [&]() {
+      const char* laneName = tables.tensors.laneName();
+      for (const kernelspec::RowDispatch& member : members) {
+        kernelspec::row_dispatch::logGenerated(laneName, member);
+      }
+    };
     CudaSerialMatmulSpec matmulSpec;
     const bool matched = single ? planCudaSerialMatmulSingle(members.front(), kernel, stages, matmulSpec)
                                 : planCudaSerialMatmulRange(members, rangePlan, stages, matmulSpec);
     if (matched) {
       out.stages.push_back(emitCudaSerialMatmulPtx(matmulSpec, kernel, stages, memberSlots, kernelPrefix, !single));
+      logDirectGenerated();
       return "";
     }
     CpuSerialMatmulSpec cpuSpec;
@@ -8328,23 +8414,27 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
                                    : planCpuSerialMatmulRange(members, rangePlan, stages, cpuSpec);
     if (cpuMatched) {
       out.stages.push_back(emitCpuSerialMatmulMlir(cpuSpec, kernel, stages, memberSlots, kernelPrefix, !single));
+      logDirectGenerated();
       return "";
     }
     if (single) {
       CpuDirectCastSpec castSpec;
       if (planCpuDirectCastSingle(members.front(), kernel, stages, castSpec)) {
         out.stages.push_back(emitCpuDirectCastMlir(castSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
         return "";
       }
       CpuDirectElemwiseSpec ewSpec;
       if (planCpuDirectElemwiseSingle(members.front(), kernel, stages, ewSpec)) {
         out.stages.push_back(emitCpuDirectElemwiseMlir(ewSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
         return "";
       }
     } else {
       CpuDirectElemwiseChainSpec chainSpec;
       if (planCpuDirectElemwiseChain(members, rangePlan, stages, chainSpec)) {
         out.stages.push_back(emitCpuDirectElemwiseChainMlir(chainSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
         return "";
       }
     }

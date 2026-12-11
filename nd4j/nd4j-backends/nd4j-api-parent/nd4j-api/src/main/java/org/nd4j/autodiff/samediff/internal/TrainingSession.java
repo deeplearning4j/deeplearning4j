@@ -331,8 +331,8 @@ public class TrainingSession extends InferenceSession {
             }
 
             extractDspLossValues(results);
-            fireDspListenerCallbacks(dag, results, batch, at);
-            fireDspEvalListenerCallbacks(results, batch, at);
+            Set<String> firedActivationVars = fireDspListenerCallbacks(dag, results, batch, at);
+            fireDspEvalListenerCallbacks(results, batch, at, firedActivationVars);
             applyUpdatersPostDsp(results, at);
             commitAndTrimAfterDspStep();
             manageShapeFreezing(placeholders);
@@ -414,14 +414,15 @@ public class TrainingSession extends InferenceSession {
      * post-execution to match the standard path. This mirrors InferenceSession.output()'s
      * DSP callback loop.</p>
      */
-    private void fireDspListenerCallbacks(ForwardExecutionDAG dag,
-                                          Map<String, SDValue> results,
-                                          MultiDataSet batch,
-                                          At at) {
+    private Set<String> fireDspListenerCallbacks(ForwardExecutionDAG dag,
+                                                 Map<String, SDValue> results,
+                                                 MultiDataSet batch,
+                                                 At at) {
         if (this.listeners == null || this.listeners.isEmpty()
                 || at == null || at.operation() == null) {
-            return;
+            return Collections.emptySet();
         }
+        Set<String> firedActivationVars = new HashSet<>();
         for (ExecutionNode node : dag.getExecutionOrder()) {
             if (node.getNodeType() != ExecutionNode.ExecutionNodeType.STANDARD_OP
                     && node.getNodeType() != ExecutionNode.ExecutionNodeType.CONTROL_FLOW_OP
@@ -449,13 +450,16 @@ public class TrainingSession extends InferenceSession {
                     if (outVars != null) {
                         for (int oi = 0; oi < outVars.size(); oi++) {
                             if (outputArrays[oi] != null) {
-                                l.activationAvailable(sameDiff, at, batch, sdOp, outVars.get(oi), outputArrays[oi]);
+                                String outVarName = outVars.get(oi);
+                                l.activationAvailable(sameDiff, at, batch, sdOp, outVarName, outputArrays[oi]);
+                                firedActivationVars.add(outVarName);
                             }
                         }
                     }
                 }
             }
         }
+        return firedActivationVars;
     }
 
     /**
@@ -463,17 +467,22 @@ public class TrainingSession extends InferenceSession {
      *
      * <p>The standard slot-by-slot path fires these callbacks per-op, but DSP executes
      * the entire plan natively and never enters the per-op callback loop. This ensures
-     * listeners (e.g. HistoryListener via BaseEvaluationListener) can call Evaluation.eval().</p>
+     * listeners (e.g. HistoryListener via BaseEvaluationListener) can call Evaluation.eval()
+     * for any evaluation variable that was not already delivered by {@link #fireDspListenerCallbacks}.</p>
      */
     private void fireDspEvalListenerCallbacks(Map<String, SDValue> results,
                                               MultiDataSet batch,
-                                              At at) {
+                                              At at,
+                                              Set<String> alreadyFiredVars) {
         if (this.listeners == null
                 || config.getTrainEvaluations() == null
                 || config.getTrainEvaluations().isEmpty()) {
             return;
         }
         for (String varName : config.getTrainEvaluations().keySet()) {
+            if (alreadyFiredVars != null && alreadyFiredVars.contains(varName)) {
+                continue;
+            }
             SDValue val = results.get(varName);
             if (val != null && val.getTensorValue() != null) {
                 INDArray activation = val.getTensorValue();

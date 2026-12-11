@@ -62,6 +62,7 @@ public class MultithreadedTests extends BaseNd4jTestWithBackends {
         for (int e = 0; e < Nd4j.getAffinityManager().getNumberOfDevices(); e++) {
             val t = e;
             val thread = new Thread(() -> {
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(t);
                 for (int f = 0; f < 10; f++) {
                     val array = Nd4j.create(DataType.INT32, 5, 5).assign(1);
 

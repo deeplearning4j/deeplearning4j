@@ -168,6 +168,15 @@ struct Regions {
     types.scalars.clear();
     return Region<Lane>{row_dispatch::TypedRegionEmitter<Lane>{lane, tables, types}};
   }
+  Region<Lane> atCompute(DataType compute, DataType storage) const {
+    LaneTypes types = base;
+    types.row = nullptr;
+    types.compute = compute;
+    types.storage = storage;
+    types.storageOnly = false;
+    types.scalars.clear();
+    return Region<Lane>{row_dispatch::TypedRegionEmitter<Lane>{lane, tables, types}};
+  }
   int input(int kernelInput) const { return kernelInput; }
   int scratch(int local) const { return scratchStreams + local; }
 };
@@ -217,6 +226,7 @@ RouteVerdict admitUse(Lane& lane, const KernelLane<Lane>& tables, const RowDispa
       types.row = nullptr;
       types.compute = graph.region.compute;
       types.storage = graph.region.storage;
+      types.storageOnly = false;
       types.scalars.clear();
       why = bindLaneTypes(lane, types);
       if (why.empty()) why = kernel_templates::admitGraph(lane, tables.exprs, *graph.graph, graph.inputs, graph.predicate);
@@ -642,6 +652,22 @@ bool wholeOperandSelection(const KernelLane<Lane>& tables, const CompactionProgr
   return true;
 }
 
+// The compute type used to test a whole-operand selection condition's truth:
+// orderCompareType(conditionType), or FLOAT32 when orderCompareType picks INT32
+// on a device that computes in FLOAT32 but not INT32 (e.g. oneDNN Graph) and
+// conditionType converts into FLOAT32 without rounding (BOOL, <=16-bit integer/float).
+inline DataType wholeOperandSelectionCompareType(const DeviceProfile& device, DataType conditionType) {
+  const DataType compare = orderCompareType(conditionType);
+  if (compare == DataType::INT32 && !device.computesIn(DataType::INT32) &&
+      device.computesIn(DataType::FLOAT32)) {
+    const ElementTypeInfo& info = elementTypeInfo(conditionType);
+    if (conditionType == DataType::BOOL || (info.isInteger() && info.valueBits <= 16) ||
+        (info.isFloat() && info.storageBits <= 16))
+      return DataType::FLOAT32;
+  }
+  return compare;
+}
+
 // Empty when the lane's tables run the whole-operand selection: the truth of the condition in
 // its own compare type, then SELECT under the dispatch's own (output, output) binding.
 template <typename Lane>
@@ -649,7 +675,8 @@ RouteVerdict admitWholeOperandSelection(Lane& lane, const KernelLane<Lane>& tabl
                                         const KernelStage& stage, const CompactionProgram& program) {
   const DataType conditionType = program.c.inputTypes.at(0);
   ProgramStageUse use;
-  use.graph("compaction condition truth", program.truth, 1, true, orderCompareType(conditionType), conditionType);
+  use.graph("compaction condition truth", program.truth, 1, true,
+            wholeOperandSelectionCompareType(d.slot.device, conditionType), conditionType);
   std::vector<TensorOp> tokens{TensorOp::WIDEN, TensorOp::SELECT};
   for (TensorOp op : wholeOperandSelectionTokens(program.c)) tokens.push_back(op);
   return admitUse(lane, tables, d, stage, use, tokens);
@@ -665,7 +692,7 @@ typename Lane::Value emitWholeOperandSelection(const Regions<Lane>& regions, con
   auto presented = [&](Region<Lane>& region, const Value& value, const std::vector<LongType>& held) {
     return held == shape ? value : region.broadcast(value, shape);
   };
-  auto tested = regions.at(orderCompareType(conditionType), conditionType);
+  auto tested = regions.atCompute(wholeOperandSelectionCompareType(regions.base.device, conditionType), conditionType);
   const std::vector<LongType> held = selectionConditionShape(c);
   Value flags = io.read(0, {});
   if (c.rowSelection) flags = tested.reshape(flags, held);

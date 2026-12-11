@@ -357,8 +357,25 @@ public class DynamicShapePlanCompiler {
                 String prefix = INVOKE_PREFIX_MARKER + (seq[0]++) + "$";
                 Map<String, String> inputAlias = buildInputAlias(invoke, node);
                 Map<String, String> outputAlias = buildOutputAlias(subGraphOutputNames, node);
+                // Pre-scan which sub-function variable names are actually produced by an op inside
+                // subExpanded. A pass-through output (a variable that is both an input and an output
+                // of the sub-function with no producing op inside it — e.g. loop variables in
+                // SDVariable.get()/put()) is materialized AFTER subExpanded by a synthetic identity$
+                // op below; overwriting inputAlias with outputAlias for such names caused ops inside
+                // subExpanded to forward-reference that trailing identity$ slot instead of reading
+                // the live inputAlias value.
+                Set<String> producedBySubOps = new HashSet<>();
+                for (ExecutionNode subNode : subExpanded) {
+                    if (subNode.getOperation() != null) {
+                        producedBySubOps.addAll(subNode.getOutputVariables());
+                    }
+                }
                 Map<String, String> alias = new HashMap<>(inputAlias);
-                alias.putAll(outputAlias);
+                for (Map.Entry<String, String> outEntry : outputAlias.entrySet()) {
+                    if (producedBySubOps.contains(outEntry.getKey())) {
+                        alias.put(outEntry.getKey(), outEntry.getValue());
+                    }
+                }
                 FrameInfo targetFrame = node.getFrameInfo();
 
                 Set<String> producedByOp = new HashSet<>();
@@ -1076,10 +1093,16 @@ public class DynamicShapePlanCompiler {
                         hasIntLongInputs = true;
                     }
                     if (dt == DataType.UTF8 || dt == DataType.UTF16 || dt == DataType.UTF32) {
-                        log.debug("DSP compile: op '{}' at step {} has string-type input '{}' ({}). " +
-                                "Native executor cannot handle string buffers. Falling back to standard path.",
-                                opName, stepIdx, inputVar, dt);
-                        return null;
+                        boolean shapeMetadataOnlyOp = "rank".equals(opNameLower)
+                                || "size".equals(opNameLower)
+                                || "size_at".equals(opNameLower)
+                                || "shape_of".equals(opNameLower);
+                        if (!shapeMetadataOnlyOp) {
+                            log.debug("DSP compile: op '{}' at step {} has string-type input '{}' ({}). " +
+                                    "Native executor cannot handle string buffers. Falling back to standard path.",
+                                    opName, stepIdx, inputVar, dt);
+                            return null;
+                        }
                     }
                 }
             }

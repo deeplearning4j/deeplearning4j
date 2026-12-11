@@ -202,11 +202,17 @@ public class FusedGeluLayoutTest {
     }
 
     @Test
-    void rejectsGradientDtypeMismatch() {
+    void widensMixedFloatGradientAndRejectsIntegerGradIn() {
         INDArray x = Nd4j.rand(DataType.DOUBLE, 4, 5);
         INDArray g = Nd4j.rand(DataType.FLOAT, 4, 5);
         INDArray di = Nd4j.create(DataType.DOUBLE, 4, 5);
-        assertThrows(RuntimeException.class, () -> Nd4j.exec(new FusedGELUBp(x, g, di)));
+        Nd4j.exec(new FusedGELUBp(x, g, di));
+        INDArray expected = Nd4j.create(DataType.DOUBLE, 4, 5);
+        Nd4j.exec(new FusedGELUBp(x, g.castTo(DataType.DOUBLE), expected));
+        assertEquals(expected, di);
+
+        INDArray intGradIn = Nd4j.create(DataType.INT32, 4, 5);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(new FusedGELUBp(x, g, intGradIn)));
     }
 
     @Test

@@ -52,9 +52,14 @@ void Reduce3<X, Z>::execScalar(const void *vx, const sd::LongType *xShapeInfo, v
   if (sd::ArrayOptions::arrayType(xShapeInfo) == sd::ArrayType::EMPTY ||
       sd::ArrayOptions::arrayType(yShapeInfo) == sd::ArrayType::EMPTY) {
     if (sd::ArrayOptions::arrayType(zShapeInfo) == sd::ArrayType::EMPTY) return;
-    const auto startingVal = OpType::startingValue(x);
-
-    for (sd::LongType i = 0; i < length; i++) z[i] = startingVal;
+    using InterType = typename OpType::InterType;
+    InterType extraParamsVals[3] = {(InterType)0.0f, (InterType)0.0f, (InterType)0.0f};
+    if constexpr (std::is_same_v<OpType, simdOps::EqualsWithEps<X, Z>>) {
+      if (extraParams != nullptr) extraParamsVals[2] = static_cast<InterType>(extraParams[2]);
+    }
+    const auto zLen = shape::length(zShapeInfo);
+    const Z emptyResult = OpType::postProcessInter(OpType::startingValueInter(x), 0, extraParamsVals);
+    for (sd::LongType i = 0; i < zLen; i++) z[i] = emptyResult;
     return;
   }
 

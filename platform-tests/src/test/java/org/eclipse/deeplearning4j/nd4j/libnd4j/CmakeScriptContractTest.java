@@ -218,7 +218,8 @@ class CmakeScriptContractTest {
         command.add(resolveCmake(libnd4j).toString());
         command.add("-D" + contract.sourceDirVariable() + "=" + libnd4j);
         if (contract.needsBinaryDir()) {
-            command.add("-DTEST_BINARY_DIR=" + temp);
+            Path workDir = Files.createDirectories(temp.resolve("work"));
+            command.add("-DTEST_BINARY_DIR=" + workDir);
         }
         if (contract.needsToolchain()) {
             command.add("-DTEST_CXX_COMPILER=" + resolveTool(libnd4j, "C++ compiler", CXX_PROPERTY,
@@ -455,7 +456,8 @@ class CmakeScriptContractTest {
         String sdx = Files.readString(cmakeDirectory.resolve("BuildSDX.cmake"), StandardCharsets.UTF_8);
         assertTrue(sdx.contains("set(_sdx_patchelf_executable \"${ZLUDA_PATCHELF}\")"),
                 "the SDX path forwards the value setup_zluda() left in ZLUDA_PATCHELF");
-        assertFalse(sdx.contains("dl4j_resolve_patchelf(") || sdx.contains("find_program"),
+        assertFalse(sdx.contains("dl4j_resolve_patchelf(")
+                        || Pattern.compile("find_program\\([^)]*patchelf", Pattern.CASE_INSENSITIVE).matcher(sdx).find(),
                 "BuildSDX.cmake must not resolve patchelf a second time");
     }
 

@@ -34,6 +34,15 @@ LIST_OP_IMPL(gather_list, 2, 1, 0, -2) {
   auto indices = INPUT_VARIABLE(1);
 
   REQUIRE_TRUE(indices->isVector() || indices->rankOf() == 1, 0, "Indices for Gather operation should be a vector");
+  if (indices->lengthOf() == 0) {
+    // Explicit empty index vector [0] (e.g. TensorArrayRemove#doDiff when removing the list's only element):
+    // mirrors InferenceSession's idxArrInt.length == 0 branch returning an empty [0] tensor of the list's dtype.
+    DataType outType = list->dataType() != DataType::UNKNOWN ? list->dataType() : DataType::FLOAT32;
+    std::vector<LongType> emptyShape = {0};
+    auto emptyResult = NDArrayFactory::create_('c', emptyShape, outType, block.launchContext());
+    setupResult(emptyResult, block);
+    return Status::OK;
+  }
   REQUIRE_TRUE(list->height() > 0, 0, "Number of elements in list should be positive prior to Gather call");
 
   // A leading "-1" (optionally followed by one more element, "[-1, axis]") is the
@@ -60,9 +69,15 @@ LIST_OP_IMPL(gather_list, 2, 1, 0, -2) {
       if (list->isWritten(e)) allIndices.push_back(e);
     }
   } else {
-    REQUIRE_TRUE(list->height() == indices->lengthOf(), 1,
-                 "Number of indicies should be equal to number of elements in list, but got [%i] indices instead",
+    REQUIRE_TRUE(indices->lengthOf() > 0, 1,
+                 "GatherList: indices must be non-empty, got [%i] indices",
                  indices->lengthOf());
+    for (LongType e = 0; e < indices->lengthOf(); e++) {
+      int idx = indices->e<int>(e);
+      REQUIRE_TRUE(idx >= 0 && idx < list->denseLength() && list->isWritten(idx), 1,
+                   "GatherList: index [%i] at position [%lld] is out of bounds or unwritten in list of length [%i]",
+                   idx, static_cast<long long>(e), list->denseLength());
+    }
   }
   LongType numIndices = gatherAll ? (LongType)allIndices.size() : indices->lengthOf();
   REQUIRE_TRUE(numIndices > 0, 0, "GatherList: nothing to gather (list has no written elements)");

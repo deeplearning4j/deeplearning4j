@@ -109,10 +109,30 @@ DECLARE_TYPES(fill) {
 DECLARE_SHAPE_FN(fill) {
   auto shapeArray = INPUT_VARIABLE(0);
 
+  // Determine data type first - check D_ARG (explicit dtype), then infer from value.
+  // Must run before the empty-shapeArray scalar branch so Fill(dims=[], value=T)
+  // produces a scalar of value's dtype rather than dims' integer dtype.
+  DataType dataType;
+  if (block.numD() > 0) {
+    // Explicit dtype provided via DArgument - use it
+    dataType = D_ARG(0);
+  } else if (block.width() > 1) {
+    dataType = ArrayOptions::dataType(inputShape->at(1));
+  } else if (block.numT() > 0) {
+    dataType = static_cast<sd::DataType>(sd::env_defaultFloatDataType());
+  } else if (block.numI() > 0) {
+    // Mirror range.cpp: widen to INT64 whenever the integer fill value exceeds INT32 range
+    // so 64-bit iArgs (e.g. ctc_loss blank > INT32_MAX) are never silently truncated.
+    const LongType fillVal = INT_ARG(0);
+    dataType = (fillVal < DataTypeUtils::min<int>() || fillVal > DataTypeUtils::max<int>()) ? INT64 : INT32;
+  } else if (block.numB() > 0) {
+    dataType = BOOL;
+  } else
+    THROW_EXCEPTION("Fill: missing value to fill output array with");
+
   const LongType len = shape::length(inputShape->at(0));
   if (shape::isEmpty(inputShape->at(0))) {
-    std::vector<LongType> shape = {0};
-    return SHAPELIST(ConstantShapeHelper::getInstance().scalarShapeInfo(ArrayOptions::dataType(inputShape->at(0))));
+    return SHAPELIST(ConstantShapeHelper::getInstance().scalarShapeInfo(dataType));
   }
   LongType *newShape = nullptr;
   ALLOCATE(newShape, block.getWorkspace(), shape::shapeInfoLength(len), sd::LongType);
@@ -126,21 +146,6 @@ DECLARE_SHAPE_FN(fill) {
       hasZeros = true;
     totalLen *= newShape[e + 1];
   }
-  // Determine data type - check D_ARG first (explicit dtype), then infer from value
-  DataType dataType;
-  if (block.numD() > 0) {
-    // Explicit dtype provided via DArgument - use it
-    dataType = D_ARG(0);
-  } else if (block.width() > 1) {
-    dataType = ArrayOptions::dataType(inputShape->at(1));
-  } else if (block.numT() > 0) {
-    dataType = static_cast<sd::DataType>(sd::env_defaultFloatDataType());
-  } else if (block.numI() > 0) {
-    dataType = INT32;
-  } else if (block.numB() > 0) {
-    dataType = BOOL;
-  } else
-    THROW_EXCEPTION("Fill: missing value to fill output array with");
 
   // Handle empty arrays (shape with zeros) - use the correct data type from value
   // FIX: Always use the shape from shapeArray, even if totalLen is 0.

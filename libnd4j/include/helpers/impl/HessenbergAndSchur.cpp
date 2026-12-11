@@ -140,6 +140,7 @@ Schur<T>::Schur(NDArray& matrix) {
 template <typename T>
 void Schur<T>::evalData(NDArray& matrix) {
   auto res = matrix.reduceNumber(reduce::AMax);
+  res->syncToHost();
   const T scale = res->template t<T>(0);
   delete res;
 
@@ -166,13 +167,18 @@ void Schur<T>::evalData(NDArray& matrix) {
 
   calcFromHessenberg();
 
+  t->tickWriteHost();
+  u->tickWriteHost();
   *t *= scale;
+  t->syncToHost();
+  u->syncToHost();
   delete matrixScale;
 }
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void Schur<T>::splitTwoRows(const int ind, const T shift) {
+  t->syncToHost();
   const int numCols = t->sizeAt(1);
 
   T p = (T)0.5 * (t->t<T>(ind - 1, ind - 1) - t->t<T>(ind, ind));
@@ -181,6 +187,7 @@ void Schur<T>::splitTwoRows(const int ind, const T shift) {
 
   t->r<T>(ind, ind) += shift;
   t->r<T>(ind - 1, ind - 1) += shift;
+  t->tickWriteHost();
 
   if (q >= (T)0) {
     T z = math::sd_sqrt<T, T>(math::sd_abs<T,T>(q));
@@ -209,17 +216,26 @@ void Schur<T>::splitTwoRows(const int ind, const T shift) {
 
     JacobiSVD<T>::mulRotationOnRight(ind - 1, ind, *u, rotation);
 
+    t->syncToHost();
+    u->syncToHost();
     t->r<T>(ind, ind - 1) = (T)0;
+    t->tickWriteHost();
     delete rotT;
   }
 
-  if (ind > 1) t->r<T>(ind - 1, ind - 2) = (T)0;
+  if (ind > 1) {
+    t->syncToHost();
+    t->r<T>(ind - 1, ind - 2) = (T)0;
+    t->tickWriteHost();
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void Schur<T>::calcShift(const int ind, const int iter, T& shift, NDArray& shiftVec) {
   // shiftVec has length = 3
+  t->syncToHost();
+  shiftVec.syncToHost();
 
   shiftVec.r<T>(0) = t->t<T>(ind, ind);
   shiftVec.r<T>(1) = t->t<T>(ind - 1, ind - 1);
@@ -229,6 +245,7 @@ void Schur<T>::calcShift(const int ind, const int iter, T& shift, NDArray& shift
     shift += shiftVec.t<T>(0);
 
     for (int i = 0; i <= ind; ++i) t->r<T>(i, i) -= shiftVec.t<T>(0);
+    t->tickWriteHost();
 
     T s = math::sd_abs<T,T>(t->t<T>(ind, ind - 1)) + math::sd_abs<T,T>(t->t<T>(ind - 1, ind - 2));
 
@@ -251,10 +268,13 @@ void Schur<T>::calcShift(const int ind, const int iter, T& shift, NDArray& shift
       shift += s;
 
       for (int i = 0; i <= ind; ++i) t->r<T>(i, i) -= s;
+      t->tickWriteHost();
 
       shiftVec = T(0.964);
+      shiftVec.syncToHost();
     }
   }
+  shiftVec.tickWriteHost();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -262,6 +282,9 @@ template <typename T>
 void Schur<T>::initFrancisQR(const int ind1, const int ind2, NDArray& shiftVec, int& ind3,
                              NDArray& householderVec) {
   // shiftVec has length = 3
+  t->syncToHost();
+  shiftVec.syncToHost();
+  householderVec.syncToHost();
 
   for (ind3 = ind2 - 2; ind3 >= ind1; --ind3) {
     const T mm = t->t<T>(ind3, ind3);
@@ -281,6 +304,7 @@ void Schur<T>::initFrancisQR(const int ind1, const int ind2, NDArray& shiftVec, 
 
     if (math::sd_abs<T,T>(lhs) < DataTypeUtils::eps<T>() * rhs) break;
   }
+  householderVec.tickWriteHost();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -310,10 +334,12 @@ void Schur<T>::doFrancisQR(const int ind1, const int ind2, const int ind3, NDArr
     Householder<T>::evalHHmatrixData(first, tail, coeff, normX);
 
     if (normX != T(0)) {
+      t->syncToHost();
       if (firstIter && k > ind1)
         t->r<T>(k, k - 1) = -t->t<T>(k, k - 1);
       else if (!firstIter)
         t->r<T>(k, k - 1) = normX;
+      t->tickWriteHost();
 
       NDArray *block1Ptr = tRef({k, k + 3, k, numCols}, true);
       NDArray block1 = *block1Ptr;
@@ -342,7 +368,9 @@ void Schur<T>::doFrancisQR(const int ind1, const int ind2, const int ind3, NDArr
   Householder<T>::evalHHmatrixData(first, tail, coeff, normX);
 
   if (normX != T(0)) {
+    t->syncToHost();
     t->r<T>(ind3 - 1, ind3 - 2) = normX;
+    t->tickWriteHost();
 
     NDArray *block1Ptr = tRef({ind3 - 1, ind3 + 1, ind3 - 1, numCols}, true);
     NDArray block1 = *block1Ptr;
@@ -360,10 +388,13 @@ void Schur<T>::doFrancisQR(const int ind1, const int ind2, const int ind3, NDArr
     Householder<T>::mulRight(block3, tail, coeff);
   }
 
+  t->syncToHost();
+  u->syncToHost();
   for (int i = ind2 + 2; i <= ind3; ++i) {
     t->r<T>(i, i - 2) = T(0);
     if (i > ind2 + 2) t->r<T>(i, i - 3) = T(0);
   }
+  t->tickWriteHost();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -383,6 +414,7 @@ void Schur<T>::calcFromHessenberg() {
   for (int j = 0; j < numCols; ++j) {
     NDArray *viewPtr = tRef({0, math::sd_min(numCols, j + 2), j, j + 1});
     auto sum = viewPtr->reduceNumber(reduce::ASum);
+    sum->syncToHost();
     norm += sum->template t<T>(0);
     delete viewPtr;
     delete sum;
@@ -390,11 +422,13 @@ void Schur<T>::calcFromHessenberg() {
 
   if (norm != T(0)) {
     while (iu >= 0) {
+      t->syncToHost();
       const int il = getSmallSubdiagEntry(iu);
 
       if (il == iu) {
         t->r<T>(iu, iu) = t->t<T>(iu, iu) + shift;
         if (iu > 0) t->r<T>(iu, iu - 1) = T(0);
+        t->tickWriteHost();
         iu--;
         iter = 0;
 
@@ -420,6 +454,8 @@ void Schur<T>::calcFromHessenberg() {
       }
     }
   }
+  t->syncToHost();
+  u->syncToHost();
 }
 
 BUILD_SINGLE_TEMPLATE( class Hessenberg, , SD_FLOAT_TYPES);

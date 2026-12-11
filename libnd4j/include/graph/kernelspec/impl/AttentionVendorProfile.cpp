@@ -31,6 +31,7 @@ std::string attentionProfileRejection(const RowDispatch& dispatch, const Attenti
     return "a non-BSHD operand layout is not built by this lowering yet";
   if (c.window != 0 && !profile.supportsWindow) return "sliding-window masking is not built by this lowering yet";
   if (c.hasBias && !profile.supportsBias) return "an additive logits bias is not built by this lowering yet";
+  if (c.queryMaskSrc >= 0 || c.valueMaskSrc >= 0) return "query/value mask is not built by this lowering yet";
   if (c.causal && !profile.supportsCausal)
     return "causal masking is not built by this lowering yet (see this function's doc comment)";
   if (c.kvHeads <= 0 || c.qHeads % c.kvHeads != 0) return "qHeads is not an exact multiple of kvHeads";

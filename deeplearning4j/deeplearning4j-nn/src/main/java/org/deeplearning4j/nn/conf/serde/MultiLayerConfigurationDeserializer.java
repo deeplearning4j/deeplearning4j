@@ -56,6 +56,7 @@ public class MultiLayerConfigurationDeserializer extends BaseNetConfigDeserializ
         ret.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         ret.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
         ret.configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
+        ret.configure(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION, true);
         ret.enable(SerializationFeature.INDENT_OUTPUT);
 
         SimpleModule customDeserializerModule = new SimpleModule();
@@ -98,18 +99,15 @@ public class MultiLayerConfigurationDeserializer extends BaseNetConfigDeserializ
             JsonLocation endLocation = jp.getCurrentLocation();
             long charOffsetEnd = endLocation.getCharOffset();
             Object sourceRef = endLocation.getSourceRef();
-            String s;
+            String s = null;
             if (sourceRef instanceof StringReader) {
                 //Workaround: sometimes sourceRef is a String, sometimes a StringReader
                 ((StringReader) sourceRef).reset();
                 s = IOUtils.toString((StringReader)sourceRef);
             } else if (sourceRef != null) {
                 s = sourceRef.toString();
-            } else {
-                //sourceRef can be null when parsing from byte streams (e.g. ParallelInference replica init)
-                //Skip legacy handling — config was already deserialized by defaultDeserializer
-                return conf;
             }
+            if (s != null) {
             String jsonSubString = s.substring((int) charOffsetStart - 1, (int) charOffsetEnd);
 
             ObjectMapper om = mapper;
@@ -182,6 +180,7 @@ public class MultiLayerConfigurationDeserializer extends BaseNetConfigDeserializ
                 if(requiresLegacyLossHandling && layers[i] instanceof BaseOutputLayer && ((BaseOutputLayer)layers[i]).getLossFn() == null){
                     handleLossBackwardCompatibility((BaseOutputLayer) layers[i], on);
                 }
+            }
             }
         }
 

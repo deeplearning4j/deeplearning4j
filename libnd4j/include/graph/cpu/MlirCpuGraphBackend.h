@@ -100,6 +100,15 @@ class MlirCpuGraphBackend : public GraphBackend {
   // answer this backend's admission in the central dispatcher.
   const char* kernelLaneEngine() const override;
 
+  bool canResolveSegment(const GraphBackendRequest& request,
+                         NativeSlot* slots, int start, int end) override;
+  bool canResolveSlot(const GraphBackendRequest& request,
+                      NativeSlot* slots, int slotIndex) override;
+  std::string slotRejection(const GraphBackendRequest& request,
+                            NativeSlot* slots, int slotIndex) override;
+  std::string segmentRejection(const GraphBackendRequest& request,
+                               NativeSlot* slots, int start, int end) override;
+
   // ADR-0194 R4 (M2): what the segment's own artifact bakes (CompiledSegment::binding.baked, the union over its
   // valid variants) mapped onto its cross inputs (bakedExtentsOnto). every() while the segment holds no artifact of
   // this backend, so the plan key keeps every extent until a program states which ones it reads at run time.
@@ -161,6 +170,8 @@ class MlirCpuGraphBackend : public GraphBackend {
     std::shared_ptr<sd::mlir_runtime::CompiledKernel> kernel;
     LongType shapeKey;
     bool valid;
+    bool rawBufferCopy = false;
+    bool rawBufferReinterpret = false;
 
     // ArgMapping from GraphBackendCommon.h
     std::vector<ArgMapping> argMappings;
@@ -228,6 +239,8 @@ class MlirCpuGraphBackend : public GraphBackend {
 
   CompiledSegmentRegistry<CompiledBindings> compiledArtifacts_;
   CompilationAuditStore lastCompilationAudit_;
+
+  bool isCpuBufferBytesSlot(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) const;
 
   // The real compiled-kernel invocation both executeSegment overloads share:
   // resolves/compiles the live binding, binds arguments, allocates this

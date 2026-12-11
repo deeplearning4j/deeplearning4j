@@ -45,7 +45,10 @@ OP_IMPL(testop2i2o, 2, 2, true) {
 }
 DECLARE_SYN(TestOp2i2o, testop2i2o);
 
-DECLARE_TYPES(testop2i2o) { getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+DECLARE_TYPES(testop2i2o) {
+  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+}
 }  // namespace ops
 }  // namespace sd
 

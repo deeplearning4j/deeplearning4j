@@ -277,11 +277,12 @@ public final class LegacyOpExecution {
                 context.setBArguments(NO_BOOLEANS);
                 slot.dirtyBArgs = false;
             }
+            nativeOps.clearLastError();
             int status = nativeOps.execLegacyOp(null, legacyOpType, op.opNum(), context.contextPointer(), generator);
-            // lastErrorMessage() consumes the error code: read the failure exactly once.
             if (nativeOps.lastErrorCode() != 0) {
-                throw new ND4JIllegalStateException(describe(op, legacyOpType) + " failed: "
-                        + nativeOps.lastErrorMessage());
+                String message = nativeOps.lastErrorMessage();
+                nativeOps.clearLastError();
+                throw new ND4JIllegalStateException(describe(op, legacyOpType) + " failed: " + message);
             }
             if (status != 0) {
                 throw new ND4JIllegalStateException(describe(op, legacyOpType) + " failed with status " + status);

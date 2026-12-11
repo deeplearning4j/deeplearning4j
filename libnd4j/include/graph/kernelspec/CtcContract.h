@@ -101,7 +101,9 @@ template <typename T>
 SD_HOST_DEVICE SD_INLINE T ctcLogSumExp3(T a, T b, T c) {
   T top = a > b ? a : b;
   top = top > c ? top : c;
-  if (top == ctcNegativeInfinity<T>()) top = static_cast<T>(0);
+  // All three inputs are -infinity -> log(0) = -infinity (p_log(0) substitutes SD_EPSILON, which would
+  // fabricate a finite log-probability on unreachable states of infeasible alignments).
+  if (top == ctcNegativeInfinity<T>()) return ctcNegativeInfinity<T>();
   return math::p_log<T>(math::p_exp<T>(a - top) + math::p_exp<T>(b - top) + math::p_exp<T>(c - top)) + top;
 }
 

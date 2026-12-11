@@ -453,7 +453,7 @@ public class TestImageAndSequenceOpValidation extends BaseOpValidation {
 
         for (int i = 0; i < gys.length; i++) {
             double expected = bicubic2DRef(imgData, gys[i], gxs[i], inH, inW, 0, false);
-            double actual = out.getDouble(0, 0, i);
+            double actual = out.getDouble(0, 0, 0, i);
             assertEquals(expected, actual, 1e-6, "bicubic mismatch at sample " + i);
             // The pre-fix code always produced exactly 0 for mode==2; make sure we are not
             // accidentally still asserting against that stub.
@@ -500,16 +500,16 @@ public class TestImageAndSequenceOpValidation extends BaseOpValidation {
                 double expectedZeros = bilinear2DRef(imgData, gys[i], gxs[i], inH, inW, 0, alignCorners);
                 double expectedBorder = bilinear2DRef(imgData, gys[i], gxs[i], inH, inW, 1, alignCorners);
 
-                assertEquals(expectedReflect, reflectOut.getDouble(0, 0, i), 1e-6,
+                assertEquals(expectedReflect, reflectOut.getDouble(0, 0, 0, i), 1e-6,
                         "reflection mismatch i=" + i + " alignCorners=" + alignCorners);
-                assertEquals(expectedZeros, zerosOut.getDouble(0, 0, i), 1e-6,
+                assertEquals(expectedZeros, zerosOut.getDouble(0, 0, 0, i), 1e-6,
                         "zeros mismatch i=" + i + " alignCorners=" + alignCorners);
-                assertEquals(expectedBorder, borderOut.getDouble(0, 0, i), 1e-6,
+                assertEquals(expectedBorder, borderOut.getDouble(0, 0, 0, i), 1e-6,
                         "border mismatch i=" + i + " alignCorners=" + alignCorners);
                 // For every one of these deliberately out-of-range samples, the three padding
                 // modes must disagree (this is what the broken CUDA out-of-bounds read could
                 // never guarantee): reflection must differ from zero-fill, and must stay finite.
-                assertTrue(Double.isFinite(reflectOut.getDouble(0, 0, i)),
+                assertTrue(Double.isFinite(reflectOut.getDouble(0, 0, 0, i)),
                         "reflection output must be finite (no OOB read) i=" + i);
                 assertNotEquals(expectedZeros, expectedReflect, 1e-9,
                         "reflection and zeros must disagree for an out-of-range sample i=" + i);

@@ -149,6 +149,13 @@ public class ConvolutionUtils {
         return WeightsFormat.YXIO;
     }
 
+    public static WeightsFormat getWeightFormat(ConvolutionLayer layerConf) {
+        if (layerConf != null && layerConf.getWeightsFormat() != null) {
+            return layerConf.getWeightsFormat();
+        }
+        return getWeightFormat(layerConf != null ? layerConf.getCnn2dDataFormat() : CNN2DFormat.NCHW);
+    }
+
 
     public static long[] getWeightShape1d(WeightsFormat weightsFormat, long kernelSize, long inputDepth, long outputDepth) {
         //[kW, iC, oC]

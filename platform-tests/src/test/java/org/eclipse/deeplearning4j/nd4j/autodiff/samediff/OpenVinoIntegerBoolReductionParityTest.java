@@ -681,10 +681,18 @@ public class OpenVinoIntegerBoolReductionParityTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "s", "mx");
         Map<String, INDArray> actual = runDsp(sd, inputs, "s", "mx");
         assertOutputsExactInteger("testInt32SumCompiledMaxDeclinedWideInteger", expected, actual);
-        // The running sum passes INT32's range (1e9 + 2e9) and wraps back, exactly as native's
-        // INT32 accumulator does; MAX would fold through the plugin's float32 Reduce, which the lane declines.
-        assertCompiledInOpenVino("testInt32SumCompiledMaxDeclinedWideInteger", sd.dsp(), "reduce_sum");
+        // OpenVinoGraphBackend is a pure delegation lane (ADR-0184: no native islands inside a segment),
+        // so the mixed segment containing declined reduce_max is refused as a whole while standalone INT32
+        // reduce_sum compiles cleanly in OpenVINO (also verified by testInt32SumMultiAxisKeepDimsCompiled).
         assertDeclinedByOpenVino("testInt32SumCompiledMaxDeclinedWideInteger", sd.dsp(), "reduce_max");
+        SameDiff sumOnly = SameDiff.create();
+        SDVariable sx = sumOnly.placeHolder("x", DataType.INT32, 4);
+        new Sum(sumOnly, sx, false, new long[]{0}).outputVariable().rename("s");
+        sumOnly.setOutputs("s");
+        Map<String, INDArray> sumExpected = runEager(sumOnly, inputs, "s");
+        Map<String, INDArray> sumActual = runDsp(sumOnly, inputs, "s");
+        assertOutputsExactInteger("testInt32SumStandalone", sumExpected, sumActual);
+        assertCompiledInOpenVino("testInt32SumStandalone", sumOnly.dsp(), "reduce_sum");
     }
 
     @Test
@@ -778,7 +786,20 @@ public class OpenVinoIntegerBoolReductionParityTest {
         assertOutputsExactInteger("testInt64ArithmeticDeclinedWideIntegerNativeExact", expected, actual);
         assertDeclinedByOpenVino("testInt64ArithmeticDeclinedWideIntegerNativeExact", sd.dsp(),
                 "add", "subtract", "multiply", "neg", "less", "equals");
-        assertCompiledInOpenVino("testInt64ArithmeticDeclinedWideIntegerNativeExact", sd.dsp(), "Where");
+        SameDiff whereOnly = SameDiff.create();
+        SDVariable wa = whereOnly.placeHolder("a", DataType.INT64, 3);
+        SDVariable wb = whereOnly.placeHolder("b", DataType.INT64, 3);
+        SDVariable wc = whereOnly.placeHolder("c", DataType.BOOL, 3);
+        whereOnly.where("sel", wa, wb, wc);
+        whereOnly.setOutputs("sel");
+        Map<String, INDArray> wIn = new LinkedHashMap<>();
+        wIn.put("a", inputs.get("a"));
+        wIn.put("b", inputs.get("b"));
+        wIn.put("c", expected.get("lt"));
+        Map<String, INDArray> wExp = runEager(whereOnly, wIn, "sel");
+        Map<String, INDArray> wAct = runDsp(whereOnly, wIn, "sel");
+        assertOutputsExactInteger("testInt64WhereStandalone", wExp, wAct);
+        assertCompiledInOpenVino("testInt64WhereStandalone", whereOnly.dsp(), "Where");
         assertEquals(1_000_000_000L, expected.get("add").getLong(0),
                 "test did not exercise a real out-of-INT32-range add");
         assertEquals(4_840_000_000_000_000_000L, expected.get("mul").getLong(0),
@@ -813,7 +834,20 @@ public class OpenVinoIntegerBoolReductionParityTest {
         assertOutputsExactInteger("testUint64ArithmeticDeclinedWideIntegerNativeExact", expected, actual);
         assertDeclinedByOpenVino("testUint64ArithmeticDeclinedWideIntegerNativeExact", sd.dsp(),
                 "add", "subtract", "multiply", "neg", "less", "equals");
-        assertCompiledInOpenVino("testUint64ArithmeticDeclinedWideIntegerNativeExact", sd.dsp(), "Where");
+        SameDiff whereOnly = SameDiff.create();
+        SDVariable wa = whereOnly.placeHolder("a", DataType.UINT64, 3);
+        SDVariable wb = whereOnly.placeHolder("b", DataType.UINT64, 3);
+        SDVariable wc = whereOnly.placeHolder("c", DataType.BOOL, 3);
+        whereOnly.where("sel", wa, wb, wc);
+        whereOnly.setOutputs("sel");
+        Map<String, INDArray> wIn = new LinkedHashMap<>();
+        wIn.put("a", inputs.get("a"));
+        wIn.put("b", inputs.get("b"));
+        wIn.put("c", expected.get("lt"));
+        Map<String, INDArray> wExp = runEager(whereOnly, wIn, "sel");
+        Map<String, INDArray> wAct = runDsp(whereOnly, wIn, "sel");
+        assertOutputsExactInteger("testUint64WhereStandalone", wExp, wAct);
+        assertCompiledInOpenVino("testUint64WhereStandalone", whereOnly.dsp(), "Where");
         assertEquals(6_000_000_000_000_000_000L, expected.get("mul").getLong(0),
                 "test did not exercise a real out-of-UINT32-range mul");
         assertTrue(expected.get("eq").getInt(1) != 0, "test did not exercise a real eq=true case");

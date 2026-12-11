@@ -18,6 +18,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -277,7 +278,7 @@ class CpuLaneContractAndPadParityTest {
         if (values == Values.INTEGER) {
             // Integers in [-4, 4]: with K = 37 every product and partial sum stays far below 2^24, so any
             // summation order is exact in FLOAT and DOUBLE alike.
-            return Nd4j.getRandom().nextInt(9, shape).castTo(dtype).subi(4);
+            return Transforms.floor(Nd4j.rand(DataType.FLOAT, shape).muli(9.0), false).castTo(dtype).subi(4);
         }
         return Nd4j.rand(dtype, shape).subi(0.5);
     }

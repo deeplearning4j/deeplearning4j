@@ -29,6 +29,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Raw storage parity with helpers-off native, including ties, NaNs and wide integers. */
@@ -216,6 +217,18 @@ class MlirCpuOrderParityTest {
             DspHandle handle = sd.dsp();
             DspPlanCompilation.requireCompiled(handle, c.toString());
             DspPlanCompilation.requireSegmentBackend(handle, MLIR);
+            boolean fOrderSingleSort = c.op.equals("legacy_sort") && c.layout == 1;
+            if (fOrderSingleSort) {
+                for (int i = 0; i < handle.numSegments(); ++i) {
+                    final int seg = i;
+                    IllegalStateException ex = assertThrows(IllegalStateException.class,
+                            () -> BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), seg, MLIR),
+                            c + ": F-ordered multi-axis single-operand sort must be declined by MLIR CPU JIT");
+                    assertTrue(String.valueOf(ex.getMessage()).contains("walks an F-ordered line in memory order"),
+                            c + ": unexpected decline reason: " + ex.getMessage());
+                }
+                return;
+            }
             for (int i = 0; i < handle.numSegments(); ++i) {
                 BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR);
                 handle.invalidateSegmentCache(i);

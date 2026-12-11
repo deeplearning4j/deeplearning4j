@@ -58,6 +58,13 @@ final class StrictStubTokenizer implements Tokenizer {
         return Encoding.builder().ids(promptIds).build();
     }
 
+    @Override
+    public Encoding encodePrompt(String prompt, String chatTemplateOverride,
+                                 Map<String, Object> templateArgs,
+                                 Boolean metadataAddBos, int metadataBosId) {
+        return encodePrompt(prompt, chatTemplateOverride);
+    }
+
     @Override public Encoding encode(String text, boolean addSpecialTokens) { throw unexpected("encode"); }
     @Override public Encoding encode(String text) { throw unexpected("encode"); }
     @Override public boolean addsLeadingBos() { throw unexpected("addsLeadingBos"); }
@@ -70,14 +77,32 @@ final class StrictStubTokenizer implements Tokenizer {
     @Override public Integer getTokenId(String token) { throw unexpected("getTokenId"); }
     @Override public String getToken(int id) { throw unexpected("getToken"); }
     @Override public String getChatTemplate() { throw unexpected("getChatTemplate"); }
-    @Override public String getBosToken() { throw unexpected("getBosToken"); }
-    @Override public String getEosToken() { throw unexpected("getEosToken"); }
+    @Override
+    public String getBosToken() {
+        if (promptIds == null) {
+            throw unexpected("getBosToken");
+        }
+        return "";
+    }
+    @Override
+    public String getEosToken() {
+        if (promptIds == null) {
+            throw unexpected("getEosToken");
+        }
+        return "";
+    }
     @Override public String applyChatTemplate(List<ChatTemplate.Message> messages, boolean addGenerationPrompt) { throw unexpected("applyChatTemplate"); }
     @Override public String applyChatTemplate(ChatTemplate.Request request) { throw unexpected("applyChatTemplate"); }
     @Override public String applyChatTemplate(ChatTemplate.Request request, String chatTemplateOverride) { throw unexpected("applyChatTemplate"); }
     @Override public String applyChatTemplateContext(String contextJson) { throw unexpected("applyChatTemplateContext"); }
     @Override public Map<String, Integer> getVocab() { throw unexpected("getVocab"); }
-    @Override public int getPadTokenId() { throw unexpected("getPadTokenId"); }
+    @Override
+    public int getPadTokenId() {
+        if (promptIds == null) {
+            throw unexpected("getPadTokenId");
+        }
+        return -1;
+    }
     @Override public int getBosTokenId() { throw unexpected("getBosTokenId"); }
     @Override public int getEosTokenId() { throw unexpected("getEosTokenId"); }
     @Override public int getUnkTokenId() { throw unexpected("getUnkTokenId"); }

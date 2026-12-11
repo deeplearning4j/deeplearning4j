@@ -80,8 +80,11 @@ class Tokens {
   Value cast(Value x, DataType from, DataType to) {
     if (from == to) return x;
     if (to == storage_ && storage_ != compute_) {
-      Value rounded{storageRound(x.e), storage_};
-      return scope(rounded, compute_);
+      // Unscoped STORAGE_ROUND: reads x in its held type (DOUBLE for wide steps, compute_
+      // otherwise), rounds once directly to storage_, and returns the value held in compute_
+      // (KernelExprTyping.cpp). Scoping it to compute_ would promote a DOUBLE operand to
+      // FLOAT32 first, double-rounding DOUBLE -> FLOAT32 -> HALF/BFLOAT16.
+      return Value{storageRound(x.e), storage_};
     }
     if (to == DataType::DOUBLE) return Value{x.e, DataType::DOUBLE};
     if (from == DataType::DOUBLE) return scope(Value{g_.binary(ExprOp::MUL, x.e, g_.c(1.0)), compute_}, compute_);

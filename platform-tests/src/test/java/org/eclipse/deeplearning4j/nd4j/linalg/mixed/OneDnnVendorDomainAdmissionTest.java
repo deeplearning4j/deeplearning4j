@@ -315,7 +315,17 @@ public class OneDnnVendorDomainAdmissionTest {
             boolean ran = ranOnOneDnn(c, () -> helperOut[0] = withHelpers(true, () -> c.call.run(x.dup())));
             String what = c.name + " with " + edge.name + " at element " + position;
             assertTrue(ran, what + ": the oneDNN helper must run on the vendor");
-            assertMatchesNative(c, nativeOut, helperOut[0], what);
+            // onednnPrimitives.cpp (oneDnnEpilogueFactsExceptPickRule / VendorEdgeFacts.h oneDnnReluEdges):
+            // eager oneDNN relu runs the raw vendor eltwise_relu and declares its NaN -> +0.0 and -0.0 -> +0.0 picks.
+            if ("relu".equals(c.row) && (edge == NAN || edge == NEGATIVE_ZERO)) {
+                assertEquals(0, Float.floatToRawIntBits(helperOut[0].getFloat(0, position)),
+                        what + ": oneDNN relu declared edge fact maps " + edge.name + " to +0.0");
+                INDArray expectedAdjusted = nativeOut.dup();
+                expectedAdjusted.putScalar(0, position, 0.0f);
+                assertMatchesNative(c, expectedAdjusted, helperOut[0], what);
+            } else {
+                assertMatchesNative(c, nativeOut, helperOut[0], what);
+            }
         }
     }
 }

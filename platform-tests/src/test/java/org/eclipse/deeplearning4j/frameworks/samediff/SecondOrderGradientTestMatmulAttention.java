@@ -388,11 +388,11 @@ public class SecondOrderGradientTestMatmulAttention extends BaseNd4jTestWithBack
         int n = 2;
         int k = 32;
         int rank = 1;
-        SDVariable activations = sd.var("activations", rnd(DataType.FLOAT, 80, m, k));
+        SDVariable activations = sd.var("activations", rnd(DataType.DOUBLE, 80, m, k));
         SDVariable packedWeights = sd.var("packedWeights", packedQ8_0(n, k, 81));
-        SDVariable loraA = sd.var("loraA", rnd(DataType.FLOAT, 82, rank, k));
-        SDVariable loraB = sd.var("loraB", rnd(DataType.FLOAT, 83, n, rank));
-        SDVariable gradOut = sd.var("gradOut", rnd(DataType.FLOAT, 84, m, n));
+        SDVariable loraA = sd.var("loraA", rnd(DataType.DOUBLE, 82, rank, k));
+        SDVariable loraB = sd.var("loraB", rnd(DataType.DOUBLE, 83, n, rank));
+        SDVariable gradOut = sd.var("gradOut", rnd(DataType.DOUBLE, 84, m, n));
         GgmlQMatMulLoraBp op = new GgmlQMatMulLoraBp(sd, activations, packedWeights, loraA, loraB, gradOut,
                 0.5, GgmlQMatMul.GGML_QUANT_Q8_0, n, k);
         SDVariable[] outs = op.outputVariables();
@@ -555,16 +555,16 @@ public class SecondOrderGradientTestMatmulAttention extends BaseNd4jTestWithBack
         int n = 2;
         int k = 32;
         int rank = 1;
-        SDVariable activations = av(sd, "activations", rnd(DataType.FLOAT, 80, m, k));
+        SDVariable activations = av(sd, "activations", rnd(DataType.DOUBLE, 80, m, k));
         INDArray packedWeightsArr = packedQ8_0(n, k, 81);
         SDVariable packedWeights = av(sd, "packedWeights", packedWeightsArr);
-        SDVariable loraA = av(sd, "loraA", rnd(DataType.FLOAT, 82, rank, k));
-        SDVariable loraB = av(sd, "loraB", rnd(DataType.FLOAT, 83, n, rank));
-        SDVariable gradOut = av(sd, "gradOut", rnd(DataType.FLOAT, 84, m, n));
+        SDVariable loraA = av(sd, "loraA", rnd(DataType.DOUBLE, 82, rank, k));
+        SDVariable loraB = av(sd, "loraB", rnd(DataType.DOUBLE, 83, n, rank));
+        SDVariable gradOut = av(sd, "gradOut", rnd(DataType.DOUBLE, 84, m, n));
         GgmlQMatMulLoraBp op = new GgmlQMatMulLoraBp(sd, activations, packedWeights, loraA, loraB, gradOut,
                 0.5, GgmlQMatMul.GGML_QUANT_Q8_0, n, k);
         SDVariable[] outs = op.outputVariables();
-        lossOf(sd, outs, new long[]{m, k}, new long[]{packedWeightsArr.length()}, new long[]{rank, k}, new long[]{n, rank}, new long[]{m, n});
+        lossOf(sd, outs, new long[]{m, k}, new long[]{rank, k}, new long[]{n, rank});
         return sd;
     }
 

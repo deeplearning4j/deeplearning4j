@@ -27,6 +27,7 @@ import org.nd4j.common.tests.tags.TagNames
 import org.nd4j.linalg.api.buffer.DataType
 import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.tensorflow.importer.TensorflowFrameworkImporter
+import java.io.File
 
 @Tag(TagNames.TENSORFLOW)
 class TestTensorflowImporter {
@@ -36,7 +37,12 @@ class TestTensorflowImporter {
         Nd4j.getExecutioner().enableDebugMode(true)
         Nd4j.getExecutioner().enableVerboseMode(true)
         val tfFrameworkImport = TensorflowFrameworkImporter()
-        val tfFile = ClassPathResource("lenet_frozen.pb").file
+        val classpathResource = ClassPathResource("lenet_frozen.pb")
+        val tfFile = if (classpathResource.exists()) {
+            classpathResource.file
+        } else {
+            File("../codegen/op-codegen/src/test/resources/lenet_frozen.pb").canonicalFile
+        }
          val graph  = tfFrameworkImport.runImport(
              tfFile.absolutePath,
              mapOf("input" to  Nd4j.ones(1,784).castTo(DataType.FLOAT))

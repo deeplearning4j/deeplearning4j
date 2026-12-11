@@ -4935,43 +4935,6 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
-  opName: "reverse_v2"
-  inputFrameworkOpName: "ReverseV2"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "tensor"
-    inputTensorName: "axis"
-    outputTensorName: "input"
-    outputTensorName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axis"
-    }
-    inputToOutput {
-      key: "input"
-      value: "tensor"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReverseV2"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "isLegacy"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "isLegacy"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "ReverseV2"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
   opName: "rank"
   inputFrameworkOpName: "Rank"
   rule {

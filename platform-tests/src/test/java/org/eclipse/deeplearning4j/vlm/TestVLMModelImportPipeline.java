@@ -178,7 +178,7 @@ public class TestVLMModelImportPipeline {
         log.info("Imported CLIP model with {} variables", sd.variables().size());
 
         // Verify CLIP-style preprocessing works
-        VLMImagePreprocessor preprocessor = VLMImagePreprocessor.fromModelDirectory(new File("."));
+        VLMImagePreprocessor preprocessor = createPreprocessor(model);
         INDArray testInput = createTestInput(model);
 
         assertEquals(224, testInput.shape()[2], "CLIP expects 224x224 input");
@@ -677,8 +677,12 @@ public class TestVLMModelImportPipeline {
             INDArray output = entry.getValue();
             log.info("Processing output '{}': shape={}", entry.getKey(), java.util.Arrays.toString(output.shape()));
 
-            // Flatten to get logits if needed
-            INDArray logits = output.rank() > 1 ? output.getRow(0) : output;
+            // Extract a 1D logit vector (2D: [batch, dim], 3D: [batch, seq, dim], higher: flatten)
+            INDArray logits = output.rank() == 2
+                    ? output.getRow(0)
+                    : (output.rank() == 3
+                        ? output.get(NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all())
+                        : output.reshape(-1));
 
             if (logits.length() > 1) {
                 // Compare different sampling strategies
@@ -1114,13 +1118,24 @@ public class TestVLMModelImportPipeline {
             assertNotNull(model.getName(), "Model name should not be null");
             assertNotNull(model.getUrl(), "Model URL should not be null");
             assertNotNull(model.getFormat(), "Model format should not be null");
-            assertTrue(model.getInputWidth() > 0, "Input width should be positive");
-            assertTrue(model.getInputHeight() > 0, "Input height should be positive");
+            int width = model.getInputWidth();
+            int height = model.getInputHeight();
+            assertTrue(width >= 0, "Input width should be non-negative for " + model.getName());
+            assertTrue(height >= 0, "Input height should be non-negative for " + model.getName());
+            assertTrue((width == 0 && height == 0) || (width > 0 && height > 0),
+                    "Input width/height must both be positive or both 0 (non-image/dynamic-res) for " + model.getName());
+            boolean fixedVisionOnnx = model.getFormat() == VLMModelDownloader.ModelFormat.ONNX
+                    && !model.getName().contains("embed")
+                    && !model.getName().contains("decoder");
+            if (fixedVisionOnnx) {
+                assertTrue(width > 0 && height > 0,
+                        "Vision ONNX model should declare positive input dimensions: " + model.getName());
+            }
 
             log.info("Model: {} ({}x{}, {})",
                     model.getName(),
-                    model.getInputWidth(),
-                    model.getInputHeight(),
+                    width,
+                    height,
                     model.getFormat());
         }
     }
@@ -1171,8 +1186,7 @@ public class TestVLMModelImportPipeline {
         log.info("=== Image Preprocessing Comparison: Java vs Python ===");
 
         // Load the same image used in the Python reference
-        String pdfPath = System.getProperty(PDF_PATH_PROPERTY);
-        assertNotNull(pdfPath, "Set -Dvlm.test.pdf.path to run this test");
+        Assumptions.assumeTrue(hasPdf(), "No PDF configured. Set -Dvlm.test.pdf.path=/path/to/book.pdf");
 
         File pdfFile = new File(pdfPath);
         if (!pdfFile.isAbsolute()) {
@@ -1180,8 +1194,10 @@ public class TestVLMModelImportPipeline {
         }
         assertTrue(pdfFile.exists(), "PDF not found: " + pdfFile);
 
-        int pageIndex = Integer.parseInt(System.getProperty(PDF_PAGE_PROPERTY, "10"));
-        int dpi = Integer.parseInt(System.getProperty(PDF_DPI_PROPERTY, "150"));
+        String pageStr = System.getProperty(PDF_PAGE_PROPERTY);
+        int pageIndex = (pageStr != null && !pageStr.isEmpty()) ? Integer.parseInt(pageStr) : 10;
+        String dpiStr = System.getProperty(PDF_DPI_PROPERTY);
+        int dpi = (dpiStr != null && !dpiStr.isEmpty()) ? Integer.parseInt(dpiStr) : 150;
 
         // Render PDF page to BufferedImage (same as the main pipeline)
         PDDocument doc = PDDocument.load(pdfFile);

@@ -1320,9 +1320,12 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
                              graph::VulkanExecutionStream* stream,
                              const TokenSampleConfig& config,
                              TokenSampleResult* result) {
-    // Only accelerate pure scalar GREEDY with live JIT enabled, zero offset,
-    // unit-stride [1, V] logits and no active stop-token suppression.
+    // Only accelerate pure scalar GREEDY with live JIT enabled, descriptor addressing
+    // (not physical buffer-device-address mode or explicit artifact-bundle emission),
+    // zero offset, unit-stride [1, V] logits and no active stop-token suppression.
     if (!compilationPolicy_.runtimeCompilationAllowed) return false;
+    if (graph::VulkanSegmentRecorder::bufferAddressPreference()) return false;
+    if (!compilationPolicy_.artifactOutputDirectory.empty()) return false;
     if (greedyCompileFailed_ && greedyFailedDeviceId_ == deviceId &&
         greedyFailedDtype_ == row->dataType() && greedyFailedVocabSize_ == row->sizeAt(1)) {
       return false;

@@ -2849,6 +2849,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    */
   GraphBackendRequest makeSegmentGraphBackendRequest(const GraphSegment& seg) const;
 
+  std::string describeEmptyGraphBackendChain(const GraphBackendRequest& request,
+                                             const std::vector<GraphBackend*>& planCandidates,
+                                             const std::string& segmentPin) const;
+
   /**
    * Enable/disable GPU graph capture for this plan.
    * Default: disabled (slot-by-slot execution).
@@ -3896,6 +3900,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // executes -- unlike lastExternalInputs_, which is caller-owned and only live during the
   // execute that recorded it.
   std::vector<const LongType*> lastExternalInputShapeInfoPtrs_;
+  std::vector<LongType> lastExternalInputOffsets_;
   // Record the inputs of the current call; every execute entry point calls this first.
   void recordExternalInputs(NDArray** externalInputs, int numExternalInputs);
   // Wrappers whose object lifetime the plan controls: plan-owned slot arrays, retired
@@ -5509,9 +5514,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   struct PendingReboundWriteback {
     int extIdx = -1;
     NDArray* ext = nullptr;      // caller's live array (borrowed for this call)
-    void* bakedAddr = nullptr;   // captured base address the graph wrote
+    void* bakedAddr = nullptr;   // captured/staged base address the graph wrote
     int device = -1;             // device the graph replays on
     bool dirty = false;          // replayed writes not yet copied to the live buffer
+    bool isStagingCopy = false;  // true when bakedAddr is this plan's staging replica
     cudaStream_t dirtyStream = nullptr;  // replay stream that produced them
   };
   std::vector<PendingReboundWriteback> pendingReboundWritebacks_;

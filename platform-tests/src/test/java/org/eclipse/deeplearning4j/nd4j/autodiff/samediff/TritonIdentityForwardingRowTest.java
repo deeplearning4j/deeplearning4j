@@ -61,11 +61,13 @@ class TritonIdentityForwardingRowTest {
         assumeTrue(Nd4j.getNativeOps().isTritonAvailable(), "Triton graph compilation is not available");
         Map<String, INDArray> placeholders = placeholders(kind);
         Environment environment = Nd4j.getEnvironment();
+        boolean helpersBefore = environment.helpersAllowed();
         boolean compileAllBefore = environment.tritonCompileAll();
         String includeTypesBefore = environment.tritonIncludeTypes();
         boolean sectionFusionBefore = environment.tritonSectionFusion();
         INDArray reference = null;
         try {
+            environment.allowHelpers(false);
             try (SameDiff nativeGraph = graph(kind)) {
                 nativeGraph.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
                 reference = nativeGraph.output(placeholders, "out").get("out").dup();
@@ -90,12 +92,14 @@ class TritonIdentityForwardingRowTest {
                 if (kind == ChainKind.NORM_EPILOGUE) {
                     DspPlanAssertions.assertOpPresentInPlan(tritonGraph, "rms_norm", context);
                 }
-                DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "Triton GPU", context);
+                String expectedTritonBackend = Nd4j.getEnvironment().isCPU() ? "Triton CPU" : "Triton GPU";
+                DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, expectedTritonBackend, context);
                 DspPlanAssertions.assertPhaseReached(tritonGraph, PlanPhase.SHAPES_FROZEN,
                         context + " after " + TRITON_STEPS + " steps");
                 DspPlanAssertions.assertNoPhaseContractViolations(tritonGraph, context);
             }
         } finally {
+            environment.allowHelpers(helpersBefore);
             environment.setTritonCompileAll(compileAllBefore);
             environment.setTritonIncludeTypes(includeTypesBefore);
             environment.setTritonSectionFusion(sectionFusionBefore);

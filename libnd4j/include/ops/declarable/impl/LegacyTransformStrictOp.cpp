@@ -66,6 +66,7 @@ void declareStrictTransformTypes(OpDescriptor *descriptor) {
   descriptor->setAllowedInputTypes(ANY);
   descriptor->setAllowedOutputTypes({ALL_FLOATS});
   descriptor->setValueInputs({0});
+  descriptor->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
 }
 }  // namespace
 

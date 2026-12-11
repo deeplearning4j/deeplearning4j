@@ -110,11 +110,10 @@ class CublasMathModeSourceTest {
             assertTrue(text.contains("#include <execution/ZludaRuntime.h>"),
                     caller + " calls cublasSetMathMode without including ZludaRuntime.h");
         }
-        // The helper is defined exactly once, in the capability header
+        // The helper is defined exactly once, in the capability header (which calls no cublasSetMathMode itself)
         final String zludaRuntime = Files.readString(includeRoot.resolve("execution/ZludaRuntime.h"));
-        assertEquals(1, callSites(zludaRuntime).size(),
-                "ZludaRuntime.h itself must define exactly one cublasSetMathMode-free site; the helper's"
-                        + " definition lives there once");
+        assertEquals(0, callSites(zludaRuntime).size(),
+                "ZludaRuntime.h itself must stay cublasSetMathMode-free; it defines the central helper");
         assertTrue(zludaRuntime.contains("inline cublasMath_t cublasHandleMathMode(cublasMath_t base)"),
                 "ZludaRuntime.h must define the central math-mode helper");
         assertTrue(zludaRuntime.contains("supportsCublasReducedPrecisionReductionFlag()"),

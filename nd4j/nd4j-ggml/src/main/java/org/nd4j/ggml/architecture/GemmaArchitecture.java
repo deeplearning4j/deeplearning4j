@@ -27,7 +27,6 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.api.ops.impl.transforms.custom.DualRoPE;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
@@ -187,20 +186,27 @@ public class GemmaArchitecture implements ModelArchitecture {
         SDVariable tokenEmbed = sd.var("model.embed_tokens.weight", tokenEmbedWeight);
 
         // Gather embeddings: [batch, seq_len, hidden_size]
-        SDVariable hidden = sd.gather("embedded", tokenEmbed, inputIds, 0);
+        boolean compactEmbedding = tokenEmbed.dataType() != dtype;
+        SDVariable hidden = sd.gather(
+                compactEmbedding ? "embedded_storage" : "embedded", tokenEmbed, inputIds, 0);
+        hidden = GGMLDTypePolicy.castTo(hidden, "embedded", dtype);
 
         // Gemma models scale embeddings by sqrt(hidden_size)
         double embeddingScale = Math.sqrt(hiddenSize);
-        hidden = hidden.mul("embed_scaled", embeddingScale);
+        SDVariable embedAccum = GGMLDTypePolicy.castForAccumulation(hidden, "embed_scale_accum");
+        hidden = GGMLDTypePolicy.castTo(
+                embedAccum.mul("embed_scaled_accum", embeddingScale), "embed_scaled", dtype);
 
         // Track shared K/V outputs for shared-KV layers
         SDVariable sharedKey = null;
         SDVariable sharedValue = null;
         List<String> outputNames = new ArrayList<>();
+        String archName = metadata.getArchitecture() != null
+                ? metadata.getArchitecture().toLowerCase(Locale.ROOT) : "gemma";
 
         // Build transformer layers
         for (int layer = 0; layer < numLayers; layer++) {
-            boolean isGlobalAttention = isGlobalAttentionLayer(config, layer);
+            boolean isGlobalAttention = isGlobalAttentionLayer(config, archName, layer);
             boolean isSharedKvLayer = (layer >= sharedKvStartLayer && sharedKey != null);
             boolean isSharedKvSource = (layer == sharedKvSourceLayer);
             boolean hasPerLayerEmbedding = weights.containsKey("blk." + layer + ".ple.weight");
@@ -225,7 +231,8 @@ public class GemmaArchitecture implements ModelArchitecture {
                 // the cache grows. RoPE for Q uses the shared position offset.
                 attnOut = buildSharedKvAttention(sd, normed, sharedKey, sharedValue,
                         keyCache, valueCache, cachePosition, causalMask, positionOffset,
-                        layer, config, weights, dtype, isGlobalAttention, slidingWindow);
+                        layer, config, weights, dtype, isGlobalAttention, slidingWindow,
+                        localFreqBase, globalFreqBase, localFreqScale, globalFreqScale);
             } else {
                 // Standard attention with per-layer Q/K/V
                 SDVariable[] qkv = buildQKV(sd, normed, layer, config, weights, dtype, isGlobalAttention,
@@ -259,6 +266,13 @@ public class GemmaArchitecture implements ModelArchitecture {
                 attnOut = QuantizedLinear.matMul(sd, "attn_proj_" + layer, attnOut, wo, weights, "blk." + layer + ".attn_output.weight", dtype);
             }
 
+            // Gemma 2/3 post-attention RMS normalization before residual add
+            if (weights.containsKey("blk." + layer + ".post_attention_norm.weight")) {
+                attnOut = buildRMSNorm(sd, attnOut,
+                        "model.layers." + layer + ".post_attention_norm",
+                        "blk." + layer + ".post_attention_norm", weights, config, dtype);
+            }
+
             // Register per-layer post-RoPE K/V as graph outputs for prefill extraction:
             // GenerationPipeline reads k_rope_<layer>/v_heads_<layer> to fill each layer's
             // past_key_values buffers. Shared layers emit the donor tensors under their own
@@ -274,8 +288,15 @@ public class GemmaArchitecture implements ModelArchitecture {
                     "model.layers." + layer + ".post_attention_layernorm",
                     "blk." + layer + ".ffn_norm", weights, config, dtype);
 
-            // SwiGLU FFN
+            // GeGLU FFN
             SDVariable ffnOut = buildSwiGLUFFN(sd, ffnNormed, layer, weights, dtype);
+
+            // Gemma 2/3 post-FFN RMS normalization before residual add
+            if (weights.containsKey("blk." + layer + ".post_ffw_norm.weight")) {
+                ffnOut = buildRMSNorm(sd, ffnOut,
+                        "model.layers." + layer + ".post_feedforward_layernorm",
+                        "blk." + layer + ".post_ffw_norm", weights, config, dtype);
+            }
 
             // Post-FFN residual
             hidden = postAttn.add("layer_out_" + layer, ffnOut);
@@ -285,15 +306,19 @@ public class GemmaArchitecture implements ModelArchitecture {
         hidden = buildRMSNorm(sd, hidden, "model.norm", "output_norm", weights, config, dtype);
 
         // Output projection (LM head)
-        INDArray outputWeight = weights.get("output.weight");
-        if (outputWeight == null) {
-            // Gemma ties embedding and output weights
-            outputWeight = tokenEmbedWeight;
-        }
+        String outputWeightKey = weights.containsKey("output.weight") ? "output.weight" : "token_embd.weight";
+        INDArray outputWeight = weights.get(outputWeightKey);
         SDVariable lmHead = sd.var("lm_head.weight", outputWeight);
 
-        // Logits: [batch, seq_len, vocab_size]
-        QuantizedLinear.matMul(sd, "logits", hidden, lmHead, weights, "output.weight", dtype);
+        // Logits: [batch, seq_len, vocab_size] kept in FLOAT to avoid HALF saturation
+        double finalSoftcap = getFinalLogitSoftcap(metadata);
+        if (finalSoftcap > 0.0) {
+            SDVariable rawLogits = QuantizedLinear.matMulFloatOutput(
+                    sd, "logits_uncapped", hidden, lmHead, weights, outputWeightKey, dtype);
+            sd.math.tanh(rawLogits.div(finalSoftcap)).mul("logits", finalSoftcap);
+        } else {
+            QuantizedLinear.matMulFloatOutput(sd, "logits", hidden, lmHead, weights, outputWeightKey, dtype);
+        }
         outputNames.add("logits");
 
         sd.setOutputs(outputNames);
@@ -398,16 +423,26 @@ public class GemmaArchitecture implements ModelArchitecture {
         k = sd.reshape("k_heads_" + layerIdx, k, kvShapeVar);
         v = sd.reshape("v_heads_" + layerIdx, v, kvShapeVar);
 
-        // Apply Dual RoPE (Gemma 4) or standard RoPE (earlier Gemma)
-        int attentionType = isGlobalAttention ? DualRoPE.ATTENTION_TYPE_GLOBAL : DualRoPE.ATTENTION_TYPE_LOCAL;
+        // Gemma 3 per-head QK RMSNorm before RoPE
+        INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
+        INDArray kNormWeight = weights.get(prefix + ".attn_k_norm.weight");
+        if (qNormWeight != null) {
+            q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layerIdx,
+                    qNormWeight, config.getLayerNormEpsilon());
+        }
+        if (kNormWeight != null) {
+            k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layerIdx,
+                    kNormWeight, config.getLayerNormEpsilon());
+        }
 
-        // Position offset enables DSP replay during decode: RoPE rotates by the absolute
-        // position rather than the in-graph sequence index.
-        q = sd.nn().dualRoPE("q_rope_" + layerIdx, q, positionOffset, attentionType,
-                localFreqBase, globalFreqBase, localFreqScale, globalFreqScale);
-
-        k = sd.nn().dualRoPE("k_rope_" + layerIdx, k, positionOffset, attentionType,
-                localFreqBase, globalFreqBase, localFreqScale, globalFreqScale);
+        // Gemma 1-3 use split-half RoPE (ggml NEOX, fusedRoPE ropeType=0) with per-layer
+        // local vs global frequency base and scaling.
+        double freqBase = isGlobalAttention ? globalFreqBase : localFreqBase;
+        double freqScale = isGlobalAttention ? globalFreqScale : localFreqScale;
+        q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
+                config.getRopeType(), freqBase, freqScale, config.getRopeDimensionCount());
+        k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
+                config.getRopeType(), freqBase, freqScale, config.getRopeDimensionCount());
 
         return new SDVariable[]{q, k, v};
     }
@@ -457,7 +492,9 @@ public class GemmaArchitecture implements ModelArchitecture {
                                               SDVariable positionOffset,
                                               int layerIdx, ArchitectureConfig config,
                                               Map<String, INDArray> weights, DataType dtype,
-                                              boolean isGlobalAttention, int slidingWindow) {
+                                              boolean isGlobalAttention, int slidingWindow,
+                                              double localFreqBase, double globalFreqBase,
+                                              double localFreqScale, double globalFreqScale) {
         String prefix = "blk." + layerIdx;
         int numHeads = config.getNumAttentionHeads();
         int numKvHeads = config.getNumKVHeads();
@@ -489,11 +526,18 @@ public class GemmaArchitecture implements ModelArchitecture {
                 sd.constant(Nd4j.scalar((long) headDim)));
         q = sd.reshape("q_heads_" + layerIdx, q, qShapeVar);
 
+        INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
+        if (qNormWeight != null) {
+            q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layerIdx,
+                    qNormWeight, config.getLayerNormEpsilon());
+        }
+
         // Apply RoPE to Q only (K/V already have RoPE from source layer, cached at the donor's
         // absolute positions). Position offset keeps decode correct as positions advance.
-        q = sd.nn().dualRoPE("q_rope_" + layerIdx, q, positionOffset,
-                isGlobalAttention ? DualRoPE.ATTENTION_TYPE_GLOBAL : DualRoPE.ATTENTION_TYPE_LOCAL,
-                DEFAULT_LOCAL_FREQ_BASE, DEFAULT_GLOBAL_FREQ_BASE, 1.0, 1.0);
+        double freqBase = isGlobalAttention ? globalFreqBase : localFreqBase;
+        double freqScale = isGlobalAttention ? globalFreqScale : localFreqScale;
+        q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
+                config.getRopeType(), freqBase, freqScale, config.getRopeDimensionCount());
 
         // Attend over the donor layer's cache contents, mirrored into this layer's
         // past_key_values.<layer>.* buffers by the runtime. GQA is handled by the V2 op
@@ -528,19 +572,35 @@ public class GemmaArchitecture implements ModelArchitecture {
 
         SDVariable gamma = sd.var(outputName + ".weight", normWeight);
 
-        // RMS normalization: x * rsqrt(mean(x^2) + eps) * gamma
-        SDVariable squared = input.mul(input);
+        // Accumulate RMS reduction in FP32 to prevent HALF overflow (x^2 > 65504).
+        // GGUF Gemma 1-3 norm weights already include the +1.0 offset baked in by convert_hf_to_gguf.
+        SDVariable computeInput = GGMLDTypePolicy.castForAccumulation(input, outputName + "_accum");
+        SDVariable squared = computeInput.mul(computeInput);
         SDVariable meanSquared = squared.mean(true, -1);
         SDVariable rms = sd.math.sqrt(meanSquared.add(config.getLayerNormEpsilon()));
-        SDVariable normalized = input.div(rms);
+        SDVariable normalized = computeInput.div(rms);
+        SDVariable gammaAccum = GGMLDTypePolicy.castForAccumulation(gamma, outputName + "_gamma_accum");
+        return GGMLDTypePolicy.castTo(normalized.mul(gammaAccum), outputName, input.dataType());
+    }
 
-        // Gemma adds 1.0 to the norm weights: gamma = (1 + weight)
-        SDVariable gammaOffset = gamma.add(1.0);
-        return normalized.mul(outputName, gammaOffset);
+    /**
+     * Per-head RMS normalization for Gemma 3 QK norms.
+     * Input shape: [batch, seq, numHeads, headDim].
+     */
+    private SDVariable applyHeadNorm(SameDiff sd, SDVariable input, String outputName,
+                                     INDArray normWeight, float eps) {
+        SDVariable gamma = sd.var(outputName + ".weight", normWeight);
+        SDVariable computeInput = GGMLDTypePolicy.castForAccumulation(input, outputName + "_accum");
+        SDVariable squared = computeInput.mul(computeInput);
+        SDVariable meanSquared = squared.mean(true, -1);
+        SDVariable rms = sd.math.sqrt(meanSquared.add(eps));
+        SDVariable normalized = computeInput.div(rms);
+        SDVariable gammaAccum = GGMLDTypePolicy.castForAccumulation(gamma, outputName + "_gamma_accum");
+        return GGMLDTypePolicy.castTo(normalized.mul(gammaAccum), outputName, input.dataType());
     }
 
     // ========================================================================
-    // SwiGLU FFN
+    // GeGLU FFN
     // ========================================================================
 
     private SDVariable buildSwiGLUFFN(SameDiff sd, SDVariable input, int layerIdx,
@@ -564,8 +624,11 @@ public class GemmaArchitecture implements ModelArchitecture {
         SDVariable gate = QuantizedLinear.matMul(sd, "gate_" + layerIdx, input, wGate, weights, prefix + ".ffn_gate.weight", dtype);
         SDVariable up = QuantizedLinear.matMul(sd, "up_" + layerIdx, input, wUp, weights, prefix + ".ffn_up.weight", dtype);
 
-        SDVariable silu = sd.nn.swish(gate);
-        SDVariable gelu = silu.mul("swiglu_" + layerIdx, up);
+        // Gemma 1-3 use GeGLU (tanh-approximate GELU = preciseGelu in libnd4j) accumulated in FP32
+        SDVariable gateAccum = GGMLDTypePolicy.castForAccumulation(gate, "gate_gelu_accum_" + layerIdx);
+        SDVariable upAccum = GGMLDTypePolicy.castForAccumulation(up, "up_gelu_accum_" + layerIdx);
+        SDVariable activated = sd.nn().preciseGelu(gateAccum);
+        SDVariable gelu = GGMLDTypePolicy.castTo(activated.mul(upAccum), "swiglu_" + layerIdx, dtype);
 
         return QuantizedLinear.matMul(sd, "down_" + layerIdx, gelu, wDown, weights, prefix + ".ffn_down.weight", dtype);
     }
@@ -576,12 +639,11 @@ public class GemmaArchitecture implements ModelArchitecture {
 
     /**
      * Determine if a layer uses global (full-context) attention.
-     * Gemma alternates between sliding-window and global attention layers.
-     * Even-numbered layers (0, 2, 4, ...) use sliding-window (local).
-     * Odd-numbered layers (1, 3, 5, ...) use global attention.
-     * This can be overridden by explicit layer types in metadata.
+     * Gemma 3 uses a 5:1 local:global pattern (layers 5, 11, 17, 23, ... are global).
+     * Gemma 2 alternates even=local, odd=global. Explicit layer types or
+     * fullAttentionInterval in metadata take precedence.
      */
-    private boolean isGlobalAttentionLayer(ArchitectureConfig config, int layerIdx) {
+    private boolean isGlobalAttentionLayer(ArchitectureConfig config, String archName, int layerIdx) {
         // Check explicit layer types first
         if (config.getLayerTypes() != null && layerIdx < config.getLayerTypes().size()) {
             String layerType = config.getLayerTypes().get(layerIdx);
@@ -594,7 +656,11 @@ public class GemmaArchitecture implements ModelArchitecture {
             return ((layerIdx + 1) % interval == 0);
         }
 
-        // Default Gemma pattern: odd layers are global
+        if ("gemma3".equals(archName)) {
+            return ((layerIdx + 1) % 6 == 0);
+        }
+
+        // Default Gemma 2 pattern: odd layers are global
         return (layerIdx % 2) == 1;
     }
 
@@ -603,11 +669,27 @@ public class GemmaArchitecture implements ModelArchitecture {
     // ========================================================================
 
     private int getSlidingWindowSize(GGMLMetadata metadata) {
+        String arch = metadata.getArchitecture();
+        if (arch != null) {
+            Object val = metadata.getRawMetadata().get(arch + ".attention.sliding_window");
+            if (val instanceof Number) return ((Number) val).intValue();
+        }
         Object val = metadata.getRawMetadata().get("gemma.attention.sliding_window");
         if (val instanceof Number) return ((Number) val).intValue();
         val = metadata.getRawMetadata().get("attention.sliding_window");
         if (val instanceof Number) return ((Number) val).intValue();
         return DEFAULT_SLIDING_WINDOW;
+    }
+
+    private double getFinalLogitSoftcap(GGMLMetadata metadata) {
+        String arch = metadata.getArchitecture();
+        if (arch != null) {
+            Object val = metadata.getRawMetadata().get(arch + ".final_logit_softcapping");
+            if (val instanceof Number) return ((Number) val).doubleValue();
+        }
+        Object val = metadata.getRawMetadata().get("gemma.final_logit_softcapping");
+        if (val instanceof Number) return ((Number) val).doubleValue();
+        return 0.0;
     }
 
     /**
@@ -636,14 +718,34 @@ public class GemmaArchitecture implements ModelArchitecture {
     }
 
     private double getLocalFreqBase(GGMLMetadata metadata) {
+        String arch = metadata.getArchitecture();
+        if (arch != null) {
+            Object val = metadata.getRawMetadata().get(arch + ".rope.freq_base_swa");
+            if (val instanceof Number) return ((Number) val).doubleValue();
+            val = metadata.getRawMetadata().get(arch + ".rope.local_freq_base");
+            if (val instanceof Number) return ((Number) val).doubleValue();
+        }
         Object val = metadata.getRawMetadata().get("gemma.rope.local_freq_base");
         if (val instanceof Number) return ((Number) val).doubleValue();
+        // Gemma 3 declares the GLOBAL freq_base (1,000,000) in gemma3.rope.freq_base and
+        // uses 10,000 for local sliding-window layers.
+        if ("gemma3".equalsIgnoreCase(arch)) {
+            return DEFAULT_LOCAL_FREQ_BASE;
+        }
         return metadata.getRopeFreqBase() > 0 ? metadata.getRopeFreqBase() : DEFAULT_LOCAL_FREQ_BASE;
     }
 
     private double getGlobalFreqBase(GGMLMetadata metadata) {
+        String arch = metadata.getArchitecture();
+        if (arch != null) {
+            Object val = metadata.getRawMetadata().get(arch + ".rope.global_freq_base");
+            if (val instanceof Number) return ((Number) val).doubleValue();
+        }
         Object val = metadata.getRawMetadata().get("gemma.rope.global_freq_base");
         if (val instanceof Number) return ((Number) val).doubleValue();
+        if ("gemma3".equalsIgnoreCase(arch) && metadata.getRopeFreqBase() > 0) {
+            return metadata.getRopeFreqBase();
+        }
         return DEFAULT_GLOBAL_FREQ_BASE;
     }
 

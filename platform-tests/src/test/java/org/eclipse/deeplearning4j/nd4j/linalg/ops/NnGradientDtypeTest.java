@@ -202,7 +202,7 @@ public class NnGradientDtypeTest extends BaseNd4jTestWithBackends {
                 backward("upsampling3d_bp", new long[][] {{1, 2, 2, 2, 2}, {1, 2, 4, 4, 4}}, defaultFloat,
                         (sd, in) -> new Upsampling3dBp(sd, in[0], in[1], true)).mixed(1, true),
                 backward("sru_bp", new long[][] {{2, 3, 4}, {9, 3}, {6}, {2, 3}, {2, 3, 4}, {2, 3}, {2, 3, 4}},
-                        DataType.FLOAT,
+                        defaultFloat,
                         (sd, in) -> new SRUBp(sd, in[0], in[1], in[2], in[3], in[4], in[5], in[6])).mixed(0, true),
                 new Op("lstmLayer_bp", new long[][] {{4, 2, 3}, {3, 8}, {2, 8}, {8}, {2}, {4, 2, 2}, {2, 2}, {2, 2}},
                         false, defaultFloat, 4, Nd4j.createFromArray(4L, 3L),

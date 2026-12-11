@@ -172,20 +172,32 @@ class TritonFmodLibdeviceBitExactnessTest {
             graph.setOutputs(out.name());
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            for (int iteration = 0; iteration < ITERATIONS; iteration++) {
-                INDArray xIn = toArray(c.x, c.dtype);
-                INDArray yIn = toArray(c.y, c.dtype);
-
-                INDArray eager = Nd4j.exec(new FModOp(xIn, yIn, xIn.ulike()));
+            try (INDArray xIn = toArray(c.x, c.dtype);
+                 INDArray yIn = toArray(c.y, c.dtype);
+                 INDArray eager = Nd4j.exec(new FModOp(xIn, yIn, xIn.ulike()))) {
                 double[] eagerValues = eager.castTo(DataType.DOUBLE).data().asDouble();
+                Map<String, INDArray> feeds = Map.of("x", xIn, "y", yIn);
 
-                INDArray actual = graph.output(
-                        Map.of("x", xIn, "y", yIn), out.name()).get(out.name());
-                assertArrayEquals(SHAPE, actual.shape(), c.name + ": shape at iteration " + iteration);
-                assertEquals(c.dtype, actual.dataType(), c.name + ": dtype at iteration " + iteration);
-                assertSameBits(eagerValues, actual.castTo(DataType.DOUBLE).data().asDouble(),
-                        c.name + ": Triton libdevice FMOD diverged from native FMOD at iteration " + iteration
-                                + " -- move Triton's FMOD off kexprLibdevice onto a shared exact composition");
+                INDArray actual = DspPlanCompilation.executeUntilLaneExecuted(
+                        graph.dsp(),
+                        () -> graph.output(feeds, out.name()).get(out.name()).dup(),
+                        c.name + " Triton FMOD");
+                try {
+                    assertArrayEquals(SHAPE, actual.shape(), c.name + ": shape");
+                    assertEquals(c.dtype, actual.dataType(), c.name + ": dtype");
+                    assertSameBits(eagerValues, actual.castTo(DataType.DOUBLE).data().asDouble(),
+                            c.name + ": Triton libdevice FMOD diverged from native FMOD"
+                                    + " -- move Triton's FMOD off kexprLibdevice onto a shared exact composition");
+                } finally {
+                    actual.close();
+                }
+
+                // Run one extra steady-state call on the settled Triton plan and verify bit-exactness again.
+                INDArray steady = graph.output(feeds, out.name()).get(out.name());
+                assertArrayEquals(SHAPE, steady.shape(), c.name + ": steady shape");
+                assertEquals(c.dtype, steady.dataType(), c.name + ": steady dtype");
+                assertSameBits(eagerValues, steady.castTo(DataType.DOUBLE).data().asDouble(),
+                        c.name + ": Triton libdevice FMOD diverged from native FMOD on steady-state replay");
             }
 
             DspHandle handle = graph.dsp();

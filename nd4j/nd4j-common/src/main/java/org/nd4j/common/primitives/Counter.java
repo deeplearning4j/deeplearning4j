@@ -216,12 +216,13 @@ public class Counter<T> implements Serializable {
      * @return
      */
     public T argMax() {
-        double maxCount = -Double.MAX_VALUE;
+        double maxCount = Double.NEGATIVE_INFINITY;
         T maxKey = null;
         for (Map.Entry<T, AtomicDouble> entry : map.entrySet()) {
-            if (entry.getValue().get() > maxCount || maxKey == null) {
+            double count = entry.getValue().get();
+            if (maxKey == null || (!Double.isNaN(count) && (Double.isNaN(maxCount) || count > maxCount))) {
                 maxKey = entry.getKey();
-                maxCount = entry.getValue().get();
+                maxCount = count;
             }
         }
         return maxKey;

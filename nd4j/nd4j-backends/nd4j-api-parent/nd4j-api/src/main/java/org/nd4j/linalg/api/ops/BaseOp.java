@@ -131,7 +131,10 @@ public abstract class BaseOp extends DifferentialFunction implements Op {
      * has the op, its answer is authoritative and any failure to produce it propagates.
      */
     protected List<DataBuffer> nativeOutputShape(INDArray... inputs) {
-        if (inputs == null || inputs.length == 0 || !Nd4j.getExecutioner().getCustomOperations().containsKey(opName()))
+        if (inputs == null || inputs.length == 0)
+            return null;
+        CustomOpDescriptor desc = Nd4j.getExecutioner().getCustomOperations().get(opName());
+        if (desc == null || (desc.getNumInputs() >= 0 && inputs.length < desc.getNumInputs()))
             return null;
         for (INDArray in : inputs) {
             if (in == null)

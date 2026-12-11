@@ -29,25 +29,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class GdnHeadOrderPieceTest {
 
-    /** GROUPED: the stored order already is the grouped one, at any head pair. */
+    /** Equal heads: the tiled and grouped orders coincide (identity). */
     @Test
     void groupedOrderIsTheIdentity() {
-        // 16 key / 32 value heads (qwen3next): group = 2; stored position of grouped head h is h.
-        assertArrayEquals(identity(32), LLaMAArchitecture.tiledToGroupedHeadGather(32, 16));
-        // Equal heads: the two orders coincide.
+        // Equal heads: tiled-to-grouped is the identity.
         assertArrayEquals(identity(4), LLaMAArchitecture.tiledToGroupedHeadGather(4, 4));
+        // 16 key / 32 value heads (g = 2): grouped head k*2+r reads tiled stored position k + r*16.
+        int[] expected = new int[32];
+        for (int h = 0; h < 32; h++) {
+            expected[h] = (h / 2) + (h % 2) * 16;
+        }
+        assertArrayEquals(expected, LLaMAArchitecture.tiledToGroupedHeadGather(32, 16));
     }
 
     /** TILED: stored position k + r * n_k holds grouped head k * g + r. */
     @Test
     void tiledOrderReordersIntoTheGroupedHeads() {
-        // 4 key / 8 value heads: grouped [k0r0, k0r1, k1r0, k1r1, k2r0, k2r1, k3r0, k3r1]
-        // reads stored [k0, k1, k2, k3, k0, k1, k2, k3].
-        assertArrayEquals(new int[] {0, 1, 2, 3, 0, 1, 2, 3},
+        // 4 key / 8 value heads (g = 2): grouped [k0r0, k0r1, k1r0, k1r1, k2r0, k2r1, k3r0, k3r1]
+        // reads tiled positions [0, 4, 1, 5, 2, 6, 3, 7].
+        assertArrayEquals(new int[] {0, 4, 1, 5, 2, 6, 3, 7},
                 LLaMAArchitecture.tiledToGroupedHeadGather(8, 4));
-        // 2 key / 6 value heads: grouped [k0r0, k0r1, k0r2, k1r0, k1r1, k1r2]
-        // reads stored [k0, k1, k0, k1, k0, k1].
-        assertArrayEquals(new int[] {0, 1, 0, 1, 0, 1},
+        // 2 key / 6 value heads (g = 3): grouped [k0r0, k0r1, k0r2, k1r0, k1r1, k1r2]
+        // reads tiled positions [0, 2, 4, 1, 3, 5].
+        assertArrayEquals(new int[] {0, 2, 4, 1, 3, 5},
                 LLaMAArchitecture.tiledToGroupedHeadGather(6, 2));
     }
 

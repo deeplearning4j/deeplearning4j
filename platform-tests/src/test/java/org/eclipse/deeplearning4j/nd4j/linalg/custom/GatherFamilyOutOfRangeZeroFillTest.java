@@ -619,8 +619,11 @@ class GatherFamilyOutOfRangeZeroFillTest extends BaseNd4jTestWithBackends {
         assertEquals(gatherRowsReferenceZeroFill(table, new long[]{1, 3}, 4, DataType.DOUBLE),
                 execGather(input, indexArray(new long[]{1, 3}, DataType.UBYTE, 2), 0, true),
                 "checkIndices=true, in-range UINT8 indices");
+        INDArray outOfRangeUbyte = Nd4j.create(DataType.UBYTE, 2);
+        outOfRangeUbyte.putScalar(0, 1);
+        outOfRangeUbyte.putScalar(1, 200);
         assertThrows(RuntimeException.class,
-                () -> execGather(input, indexArray(new long[]{1, 200}, DataType.UBYTE, 2), 0, true),
+                () -> execGather(input, outOfRangeUbyte, 0, true),
                 "checkIndices=true must reject UINT8 index 200 (read unsigned) on a 4-row input");
     }
 

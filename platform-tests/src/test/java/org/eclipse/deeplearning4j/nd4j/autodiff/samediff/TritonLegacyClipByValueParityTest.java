@@ -194,8 +194,10 @@ class TritonLegacyClipByValueParityTest {
         assumeTrue(isTritonAvailable(), "CUDA backend with Triton JIT unavailable on this build");
 
         final boolean previousAll = Nd4j.getEnvironment().tritonCompileAll();
+        final boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
         final boolean dspEnabled = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
+        Nd4j.getEnvironment().allowHelpers(false);
         try (SameDiff graph = SameDiff.create()) {
             Nd4j.getEnvironment().setTritonCompileAll(true);
 
@@ -241,6 +243,7 @@ class TritonLegacyClipByValueParityTest {
             assertTrue(compiledByTriton, c.name + ": the clip segment must be compiled by Triton with the "
                     + (c.legacy ? "legacy transform's" : "custom op's") + " own contract. Segments: " + backends);
         } finally {
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             Nd4j.getEnvironment().setTritonCompileAll(previousAll);
             InferenceSession.setDynamicShapePlanEnabled(dspEnabled);
         }

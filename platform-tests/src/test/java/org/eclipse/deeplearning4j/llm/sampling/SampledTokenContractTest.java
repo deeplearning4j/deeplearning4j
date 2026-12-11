@@ -115,7 +115,12 @@ public class SampledTokenContractTest {
         float[] half = {-65504f, -65504f, -65472f, -65504f};
         assertEquals(2, SampledTokenContract.greedyArgmax(half, DataType.HALF),
                 "only the column above the HALF sentinel is a candidate");
-        assertEquals(0, SampledTokenContract.greedyArgmax(half, DataType.FLOAT),
+        assertEquals(2, SampledTokenContract.greedyArgmax(half, DataType.FLOAT),
+                "-65472 is strictly greater than -65504 in FLOAT as well");
+        float[] allHalfSentinel = {-65504f, -65504f, -65504f, -65504f};
+        assertEquals(4, SampledTokenContract.greedyArgmax(allHalfSentinel, DataType.HALF),
+                "every column is at the HALF sentinel");
+        assertEquals(0, SampledTokenContract.greedyArgmax(allHalfSentinel, DataType.FLOAT),
                 "for FLOAT logits -65504 is an ordinary finite value");
     }
 

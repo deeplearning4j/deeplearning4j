@@ -128,7 +128,12 @@ static void kvScatter_(NDArray* present, NDArray* output,
 
 void kvScatter(NDArray* present, NDArray* output,
                LongType cachePos, LaunchContext* context) {
-  BUILD_SINGLE_SELECTOR(present->dataType(), kvScatter_, (present, output, cachePos, context), SD_FLOAT_TYPES);
+  const DataType dtype = present->dataType();
+  if (dtype == DataType::FLOAT8 || dtype == DataType::FLOAT8_E5M2) {
+    kvScatter_<uint8_t>(present, output, cachePos, context);
+    return;
+  }
+  BUILD_SINGLE_SELECTOR(dtype, kvScatter_, (present, output, cachePos, context), SD_FLOAT_TYPES);
 }
 
 template <typename T>
@@ -176,6 +181,10 @@ static void kvScatterBatched_(const KvScatterEntry* entries, int numEntries) {
 void kvScatterBatched(const KvScatterEntry* entries, int numEntries,
                        DataType dtype, LaunchContext* context) {
   if (numEntries == 0) return;
+  if (dtype == DataType::FLOAT8 || dtype == DataType::FLOAT8_E5M2) {
+    kvScatterBatched_<uint8_t>(entries, numEntries);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(dtype, kvScatterBatched_, (entries, numEntries), SD_FLOAT_TYPES);
 }
 

@@ -86,6 +86,7 @@ static void kvScatterCudaLauncher(const cudaStream_t* stream,
 }
 
 BUILD_SINGLE_TEMPLATE(void kvScatterCudaLauncher, (const cudaStream_t* stream, const void* vPresent, void* vOutput, LongType batch, LongType heads, LongType srcSeqLen, LongType dstSeqLen, LongType dim, LongType lastPos, LongType cachePos), SD_FLOAT_TYPES);
+template void kvScatterCudaLauncher<uint8_t>(const cudaStream_t* stream, const void* vPresent, void* vOutput, LongType batch, LongType heads, LongType srcSeqLen, LongType dstSeqLen, LongType dim, LongType lastPos, LongType cachePos);
 
 void kvScatter(NDArray* present, NDArray* output,
                LongType cachePos, LaunchContext* context) {
@@ -100,10 +101,16 @@ void kvScatter(NDArray* present, NDArray* output,
 
     NDArray::prepareSpecialUse({output}, {present});
 
-    BUILD_SINGLE_SELECTOR(present->dataType(), kvScatterCudaLauncher,
-                          (stream, present->specialBuffer(), output->specialBuffer(),
-                           batch, heads, srcSeqLen, dstSeqLen, dim, lastPos, cachePos),
-                          SD_FLOAT_TYPES);
+    const DataType dtype = present->dataType();
+    if (dtype == DataType::FLOAT8 || dtype == DataType::FLOAT8_E5M2) {
+        kvScatterCudaLauncher<uint8_t>(stream, present->specialBuffer(), output->specialBuffer(),
+                                       batch, heads, srcSeqLen, dstSeqLen, dim, lastPos, cachePos);
+    } else {
+        BUILD_SINGLE_SELECTOR(dtype, kvScatterCudaLauncher,
+                              (stream, present->specialBuffer(), output->specialBuffer(),
+                               batch, heads, srcSeqLen, dstSeqLen, dim, lastPos, cachePos),
+                              SD_FLOAT_TYPES);
+    }
 
     NDArray::registerSpecialUse({output}, {present});
 }
@@ -257,10 +264,16 @@ static void kvScatterBatchedCudaLauncher(LaunchContext* context,
 }
 
 BUILD_SINGLE_TEMPLATE(void kvScatterBatchedCudaLauncher, (LaunchContext* context, const KvScatterEntry* entries, int numEntries), SD_FLOAT_TYPES);
+template void kvScatterBatchedCudaLauncher<uint8_t>(LaunchContext* context, const KvScatterEntry* entries, int numEntries);
 
 void kvScatterBatched(const KvScatterEntry* entries, int numEntries,
                        DataType dtype, LaunchContext* context) {
     if (numEntries == 0) return;
+
+    if (dtype == DataType::FLOAT8 || dtype == DataType::FLOAT8_E5M2) {
+        kvScatterBatchedCudaLauncher<uint8_t>(context, entries, numEntries);
+        return;
+    }
 
     BUILD_SINGLE_SELECTOR(dtype, kvScatterBatchedCudaLauncher,
                           (context, entries, numEntries),

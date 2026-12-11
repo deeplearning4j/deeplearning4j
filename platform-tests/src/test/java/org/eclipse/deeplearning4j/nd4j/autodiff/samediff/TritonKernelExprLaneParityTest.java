@@ -195,6 +195,7 @@ class TritonKernelExprLaneParityTest {
 
         NativeOps nativeOps = Nd4j.getNativeOps();
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        final boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
         final boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
         final boolean previousSectionFusion = Nd4j.getEnvironment().tritonSectionFusion();
         final boolean previousFusionScoring = Nd4j.getEnvironment().tritonFusionScoring();
@@ -203,6 +204,7 @@ class TritonKernelExprLaneParityTest {
         final int previousLevel = nativeOps.dspDiagGetLevel();
         try (SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getEnvironment().allowHelpers(false);
             Nd4j.getEnvironment().setTritonCompileAll(true);
             Nd4j.getEnvironment().setTritonSectionFusion(true);
             Nd4j.getEnvironment().setTritonFusionScoring(false);
@@ -242,6 +244,7 @@ class TritonKernelExprLaneParityTest {
             Nd4j.getEnvironment().setTritonFusionScoring(previousFusionScoring);
             Nd4j.getEnvironment().setTritonSectionFusion(previousSectionFusion);
             Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }

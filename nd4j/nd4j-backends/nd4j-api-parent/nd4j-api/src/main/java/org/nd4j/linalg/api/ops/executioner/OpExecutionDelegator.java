@@ -209,10 +209,14 @@ public class OpExecutionDelegator {
         }
 
         // A pre-allocated non-in-place output z is authoritative over input-location routing
-        // (e.g. if z was spilled to CPU or placed on a specific GPU by OpaqueDataBuffer).
+        // (e.g. if z was spilled to CPU or placed on a specific GPU by OpaqueDataBuffer),
+        // unless migrating off-device inputs onto z's device would exceed its memory cap.
         if (z != null && z != x) {
             DeviceDescriptor outputDevice = getArrayDevice(z);
             if (outputDevice != null) {
+                if (bytesToMigrateTo(outputDevice, inputs) > 0) {
+                    return applyCapacitySpillover(outputDevice, inputs, 0L, config);
+                }
                 return outputDevice;
             }
         }
@@ -227,8 +231,9 @@ public class OpExecutionDelegator {
         if (config.isRouteOpsByInputLocation()) {
             DeviceDescriptor inputDevice = determineInputDevice(x, y, z);
             if (inputDevice != null) {
-                if (z == null) {
-                    return applyCapacitySpillover(inputDevice, getOutputSize(op), config);
+                long extraOutBytes = z == null ? getOutputSize(op) : 0L;
+                if (bytesToMigrateTo(inputDevice, inputs) + extraOutBytes > 0) {
+                    return applyCapacitySpillover(inputDevice, inputs, extraOutBytes, config);
                 }
                 return inputDevice;
             }
@@ -255,10 +260,14 @@ public class OpExecutionDelegator {
     private DeviceDescriptor selectTargetDevice(CustomOp op, DeviceRoutingConfiguration config) {
         String opName = op.opName();
 
-        // Get inputs
+        // Get inputs and any pre-existing outputs
         List<INDArray> inputs = op.inputArguments();
+        List<INDArray> existingOutputs = op.outputArguments();
+        List<INDArray> allOperands = new ArrayList<>();
+        if (inputs != null) allOperands.addAll(inputs);
+        if (existingOutputs != null) allOperands.addAll(existingOutputs);
         DeviceDescriptor overrideDevice = resolveDeviceOverride(opName, config);
-        DeviceDescriptor pinnedDevice = resolvePinnedDevice(inputs, opName);
+        DeviceDescriptor pinnedDevice = resolvePinnedDevice(allOperands, opName);
         if (pinnedDevice != null) {
             if (config.getCpuOnlyOps().contains(opName) && pinnedDevice.getDeviceType() != DeviceType.CPU) {
                 throw new IllegalStateException("CustomOp " + opName + " is CPU-only but inputs are pinned to "
@@ -283,21 +292,15 @@ public class OpExecutionDelegator {
 
         // A pre-existing, non-empty output (e.g. an explicit z supplied by the caller,
         // as with in-place ops or comparison ops like INDArray.equalsWithEps) is
-        // authoritative over input-location routing. Backends that enforce strict
-        // single-device locality for a dispatch (e.g. VulkanExecutioner.customOpTargetDevice)
-        // resolve their own target device from the output first, falling back to inputs
-        // only when no output exists yet. If the router picked a device from the inputs
-        // alone while a differently-placed output already existed, it would migrate the
-        // inputs to the wrong place: the backend's own output-first check would then
-        // reject an input that disagrees with the output's device, since this routing
-        // step never re-examined the output. Checking the output first, before input
-        // routing, keeps this decision in agreement with that backend authority for
-        // every input-cardinality case, not just the previously-handled no-input case
-        // (e.g. Linspace with a pre-allocated output).
-        List<INDArray> existingOutputs = op.outputArguments();
+        // authoritative over input-location routing unless migrating off-device inputs
+        // onto the output's device would exceed its memory cap (in which case we spill
+        // all operands, including the pre-existing output, to a device with headroom).
         if (existingOutputs != null && !existingOutputs.isEmpty()) {
             DeviceDescriptor outputDevice = determineInputDevice(existingOutputs);
             if (outputDevice != null) {
+                if (bytesToMigrateTo(outputDevice, allOperands) > 0) {
+                    return applyCapacitySpillover(outputDevice, allOperands, 0L, config);
+                }
                 return outputDevice;
             }
         }
@@ -314,7 +317,7 @@ public class OpExecutionDelegator {
             DeviceDescriptor inputDevice = determineInputDevice(inputs);
             if (inputDevice != null) {
                 long estimatedOutBytes = estimateMaxInputBytes(inputs);
-                return applyCapacitySpillover(inputDevice, estimatedOutBytes, config);
+                return applyCapacitySpillover(inputDevice, inputs, estimatedOutBytes, config);
             }
         }
 
@@ -393,17 +396,26 @@ public class OpExecutionDelegator {
      */
     private DeviceDescriptor applyCapacitySpillover(DeviceDescriptor preferred, long requiredBytes,
                                                     DeviceRoutingConfiguration config) {
+        return applyCapacitySpillover(preferred, Collections.emptyList(), requiredBytes, config);
+    }
+
+    private DeviceDescriptor applyCapacitySpillover(DeviceDescriptor preferred, Collection<INDArray> operands,
+                                                    long extraOutputBytes, DeviceRoutingConfiguration config) {
         if (preferred == null || !preferred.getDeviceType().isGpu()
-                || !config.isAutoFallbackEnabled() || requiredBytes <= 0L) {
+                || !config.isAutoFallbackEnabled()) {
+            return preferred;
+        }
+        long preferredRequired = bytesToMigrateTo(preferred, operands) + extraOutputBytes;
+        if (preferredRequired <= 0L) {
             return preferred;
         }
         DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
         long preferredAvail = cappedAvailableMemory(preferred, mgr);
-        if (preferredAvail < 0L || preferredAvail >= requiredBytes) {
+        if (preferredAvail < 0L || preferredAvail >= preferredRequired) {
             return preferred;
         }
 
-        // First try another GPU that has sufficient headroom
+        // First try another GPU that has sufficient headroom for all operands migrating onto it
         DeviceDescriptor bestGpu = null;
         long bestGpuAvail = -1L;
         for (DeviceDescriptor dev : mgr.getRegisteredDevices()) {
@@ -411,9 +423,10 @@ public class OpExecutionDelegator {
                     || dev.getDeviceId().equals(preferred.getDeviceId())) {
                 continue;
             }
+            long candidateRequired = bytesToMigrateTo(dev, operands) + extraOutputBytes;
             long avail = cappedAvailableMemory(dev, mgr);
             long effectiveAvail = avail < 0L ? mgr.getAvailableMemory(dev) : avail;
-            if (effectiveAvail >= requiredBytes && effectiveAvail > bestGpuAvail) {
+            if (effectiveAvail >= candidateRequired && effectiveAvail > bestGpuAvail) {
                 bestGpu = dev;
                 bestGpuAvail = effectiveAvail;
             }
@@ -421,16 +434,17 @@ public class OpExecutionDelegator {
         if (bestGpu != null) {
             if (config.isLogRoutingDecisions()) {
                 log.info("Capacity spillover: {} has {} bytes available (< {} required) -> routing op to {}",
-                        preferred.getDeviceId(), preferredAvail, requiredBytes, bestGpu.getDeviceId());
+                        preferred.getDeviceId(), preferredAvail, preferredRequired, bestGpu.getDeviceId());
             }
             return bestGpu;
         }
 
         // All GPUs lack capacity: spill to CPU when secondary CPU executioner is registered
         DeviceDescriptor cpu = DeviceDescriptor.cpu();
-        if (DeviceAwareOpExecutioner.isCpuExecutionAvailable() && mgr.canAllocate(cpu, requiredBytes)) {
+        long cpuRequired = bytesToMigrateTo(cpu, operands) + extraOutputBytes;
+        if (DeviceAwareOpExecutioner.isCpuExecutionAvailable() && mgr.canAllocate(cpu, cpuRequired)) {
             if (config.isLogRoutingDecisions()) {
-                log.info("Capacity spillover: all GPUs full for {} bytes -> spilling op to CPU", requiredBytes);
+                log.info("Capacity spillover: all GPUs full for {} bytes -> spilling op to CPU", cpuRequired);
             }
             return cpu;
         }
@@ -535,27 +549,64 @@ public class OpExecutionDelegator {
         return DeviceDescriptor.cpu();
     }
 
+    /**
+     * Sum bytes of operands that do not yet reside on {@code targetDevice} and therefore would
+     * require allocation on {@code targetDevice} during cross-device migration.
+     */
+    private long bytesToMigrateTo(DeviceDescriptor targetDevice, Collection<INDArray> arrays) {
+        if (targetDevice == null || arrays == null || arrays.isEmpty()) {
+            return 0L;
+        }
+        long bytes = 0L;
+        Map<DataBuffer, Boolean> seen = new IdentityHashMap<>();
+        for (INDArray arr : arrays) {
+            if (arr == null || arr.data() == null || arr.isEmpty()) {
+                continue;
+            }
+            DataBuffer buf = arr.data();
+            if (seen.put(buf, Boolean.TRUE) != null) {
+                continue;
+            }
+            DeviceDescriptor current = getArrayDevice(arr);
+            if (current != null && !current.getDeviceId().equals(targetDevice.getDeviceId())) {
+                long viewBytes = arr.length() * arr.dataType().width();
+                long backingLength = Math.max(buf.underlyingLength(), buf.length());
+                long backingBytes = backingLength * buf.getElementSize();
+                bytes += Math.max(viewBytes, backingBytes);
+            }
+        }
+        return bytes;
+    }
+
     // =========================================================================
     // Data Transfer
     // =========================================================================
 
     /**
-     * Transfer op inputs to the target device.
+     * Transfer op inputs (and any pre-allocated output that differs in residency) to the target device.
      */
     private void transferInputsToDevice(Op op, DeviceDescriptor targetDevice,
                                         DeviceRoutingConfiguration config) {
         transferArrayToDevice(op.x(), targetDevice, config);
         transferArrayToDevice(op.y(), targetDevice, config);
-        // Note: z (output) typically allocated fresh on target device
+        if (op.z() != null && op.z() != op.x() && op.z() != op.y()) {
+            transferArrayToDevice(op.z(), targetDevice, config);
+        }
     }
 
     /**
-     * Transfer custom op inputs to target device.
+     * Transfer custom op inputs (and any pre-allocated outputs that differ in residency) to target device.
      */
     private void transferInputsToDevice(CustomOp op, DeviceDescriptor targetDevice,
                                         DeviceRoutingConfiguration config) {
         for (INDArray input : op.inputArguments()) {
             transferArrayToDevice(input, targetDevice, config);
+        }
+        List<INDArray> outputs = op.outputArguments();
+        if (outputs != null) {
+            for (INDArray output : outputs) {
+                transferArrayToDevice(output, targetDevice, config);
+            }
         }
     }
 
@@ -651,6 +702,26 @@ public class OpExecutionDelegator {
             DataBuffer buffer = array.data();
             if (buffer != null && buffer.isHybrid()) {
                 buffer.asHybrid().prefetch(targetDevice);
+                // Native migrate() is stream-ordered against the worker thread's stream on
+                // targetDevice, not the caller thread's stream. Commit on targetDevice before
+                // handing the migrated buffer back across threads so immediate launches on the
+                // caller thread's stream cannot read partially copied bytes.
+                if (targetDevice != null && targetDevice.getDeviceType().isGpu()) {
+                    int prevDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+                    int targetIdx = targetDevice.getDeviceIndex();
+                    if (prevDevice != targetIdx) {
+                        DeviceMemoryManager.getInstance().switchDevice(
+                                targetIdx, "OpExecutionDelegator.transferAsync", "commit-target-stream");
+                    }
+                    try {
+                        Nd4j.getExecutioner().commit();
+                    } finally {
+                        if (prevDevice != targetIdx) {
+                            DeviceMemoryManager.getInstance().switchDevice(
+                                    prevDevice, "OpExecutionDelegator.transferAsync", "restore-worker-device");
+                        }
+                    }
+                }
             }
         }, transferExecutor);
 

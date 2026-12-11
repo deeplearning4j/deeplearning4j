@@ -22,8 +22,9 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
-import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMLayerConfig
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMDataFormat
+import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMDirectionMode
+import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMLayerConfig
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.LSTMLayerWeights
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
@@ -37,26 +38,10 @@ import org.nd4j.shade.protobuf.ProtocolMessageEnum
  *
  * ONNX LSTM spec: https://github.com/onnx/onnx/blob/main/docs/Operators.md#LSTM
  *
- * Computes an LSTM layer.
- *
- * Inputs:
- * - X: Input tensor [seq_length, batch_size, input_size]
- * - W: Weight tensor [num_directions, 4*hidden_size, input_size]
- * - R: Recurrence weight tensor [num_directions, 4*hidden_size, hidden_size]
- * - B: Bias tensor (optional) [num_directions, 8*hidden_size]
- * - sequence_lens: Sequence lengths (optional)
- * - initial_h: Initial hidden state (optional)
- * - initial_c: Initial cell state (optional)
- * - P: Peephole weights (optional)
- *
- * Attributes:
- * - activation_alpha: Activation alpha values
- * - activation_beta: Activation beta values
- * - activations: Activation functions (default: Sigmoid, Tanh, Tanh)
- * - clip: Gradient clipping value
- * - direction: forward, reverse, bidirectional
- * - hidden_size: Hidden state size
- * - input_forget: Couple input and forget gates
+ * ONNX packs gates in [i, o, f, c] order and stores W as [num_directions, 4*H, I],
+ * R as [num_directions, 4*H, H], B as [num_directions, 8*H] (Wb || Rb), and P as [num_directions, 3*H] ([i, o, f]).
+ * Native lstmLayer expects gate order [i, f, c, o], Wx [I, 4*H], Wr [H, 4*H], b [4*H] (Wb + Rb),
+ * and Wp [3*H] ([i, f, o]).
  *
  * @author Adam Gibson
  */
@@ -73,84 +58,121 @@ class LSTM : PreImportHook {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val opName = op.name
+        val inputs = op.inputsToOp
 
-        // Get inputs
-        val x = sd.getVariable(op.inputsToOp[0])  // [seq_length, batch_size, input_size]
-        val w = sd.getVariable(op.inputsToOp[1])  // [num_directions, 4*hidden_size, input_size]
-        val r = sd.getVariable(op.inputsToOp[2])  // [num_directions, 4*hidden_size, hidden_size]
-        val b = if (op.inputsToOp.size > 3 && op.inputsToOp[3].isNotEmpty())
-            sd.getVariable(op.inputsToOp[3]) else null
-        val seqLens = if (op.inputsToOp.size > 4 && op.inputsToOp[4].isNotEmpty())
-            sd.getVariable(op.inputsToOp[4]) else null
-        val initialH = if (op.inputsToOp.size > 5 && op.inputsToOp[5].isNotEmpty())
-            sd.getVariable(op.inputsToOp[5]) else null
-        val initialC = if (op.inputsToOp.size > 6 && op.inputsToOp[6].isNotEmpty())
-            sd.getVariable(op.inputsToOp[6]) else null
-        val peepholes = if (op.inputsToOp.size > 7 && op.inputsToOp[7].isNotEmpty())
-            sd.getVariable(op.inputsToOp[7]) else null
+        val direction = (attributes["direction"] as? String) ?: "forward"
+        val reverseFlags = when (direction) {
+            "forward" -> listOf(false)
+            "reverse" -> listOf(true)
+            "bidirectional" -> listOf(false, true)
+            else -> throw IllegalArgumentException("LSTM import ($opName): unknown direction \"$direction\"")
+        }
+        val numDirections = reverseFlags.size
+        val layout = (attributes["layout"] as? Number)?.toLong() ?: 0L
+        val clip = (attributes["clip"] as? Number)?.toDouble() ?: 0.0
 
-        // Get attributes
-        val hiddenSize = (attributes["hidden_size"] as? Number)?.toInt() ?: 0
-        val direction = attributes.getOrDefault("direction", "forward") as? String ?: "forward"
-        val inputForget = (attributes.getOrDefault("input_forget", 0L) as Number).toInt() == 1
+        val xInput = sd.getVariable(inputs[0])
+        val x = if (layout == 1L) sd.permute("${opName}_x_tns", xInput, 1, 0, 2) else xInput
+        val w = sd.getVariable(inputs[1]) // [num_directions, 4*H, I]
+        val r = sd.getVariable(inputs[2]) // [num_directions, 4*H, H]
+        val b = if (inputs.size > 3 && inputs[3].isNotEmpty()) sd.getVariable(inputs[3]) else null
+        val seqLens = if (inputs.size > 4 && inputs[4].isNotEmpty()) sd.getVariable(inputs[4]) else null
+        val initialHInput = if (inputs.size > 5 && inputs[5].isNotEmpty()) sd.getVariable(inputs[5]) else null
+        val initialCInput = if (inputs.size > 6 && inputs[6].isNotEmpty()) sd.getVariable(inputs[6]) else null
+        val peepholes = if (inputs.size > 7 && inputs[7].isNotEmpty()) sd.getVariable(inputs[7]) else null
 
-        // Determine number of directions
-        val numDirections = if (direction == "bidirectional") 2 else 1
+        val initialH = if (initialHInput != null && layout == 1L)
+            sd.permute("${opName}_init_h_dir", initialHInput, 1, 0, 2) else initialHInput
+        val initialC = if (initialCInput != null && layout == 1L)
+            sd.permute("${opName}_init_c_dir", initialCInput, 1, 0, 2) else initialCInput
 
-        // Transpose X from [seq_length, batch_size, input_size] to [batch_size, seq_length, input_size]
-        val xTransposed = sd.permute("${opName}_x_permute", x, 1, 0, 2)
+        val dirResults = reverseFlags.mapIndexed { d, reverse ->
+            val tag = "${opName}_d$d"
+            // Slice direction d -> [4*H, I], reorder gates [i, o, f, c] -> [i, f, c, o], transpose -> [I, 4*H]
+            val wDir = directionSlice(sd, w, d, numDirections, "${tag}_w_dir")
+            val wReordered = reorderGates4(sd, wDir, "${tag}_w")
+            val wx = sd.permute("${tag}_wx", wReordered, 1, 0)
 
-        // Extract weights for first direction
-        val wSlice = sd.squeeze(sd.stridedSlice("${opName}_w_slice", w,
-            longArrayOf(0), longArrayOf(1), 1L), 0)
-        val rSlice = sd.squeeze(sd.stridedSlice("${opName}_r_slice", r,
-            longArrayOf(0), longArrayOf(1), 1L), 0)
+            val rDir = directionSlice(sd, r, d, numDirections, "${tag}_r_dir")
+            val rReordered = reorderGates4(sd, rDir, "${tag}_r")
+            val wr = sd.permute("${tag}_wr", rReordered, 1, 0)
 
-        // Build LSTM configuration
-        val config = LSTMLayerConfig.builder()
-            .lstmdataformat(LSTMDataFormat.NTS)
-            .retFullSequence(true)
-            .retLastH(true)
-            .retLastC(true)
-            .build()
+            val biasDir = if (b != null) {
+                val bSlice = directionSlice(sd, b, d, numDirections, "${tag}_b_dir") // [8*H]
+                val bHalves = sd.split(bSlice, 2, 0) // Wb [4*H], Rb [4*H]
+                val bSum = bHalves[0].add("${tag}_b_sum", bHalves[1])
+                reorderGates4(sd, bSum, "${tag}_b")
+            } else null
 
-        // Build LSTM weights
-        val weights = LSTMLayerWeights.builder()
-            .weights(wSlice)
-            .rWeights(rSlice)
-            .bias(b)
-            .peepholeWeights(peepholes)
-            .build()
+            val wpDir = if (peepholes != null) {
+                val pSlice = directionSlice(sd, peepholes, d, numDirections, "${tag}_p_dir") // [3*H] [i, o, f]
+                val pGates = sd.split(pSlice, 3, 0)
+                sd.concat("${tag}_wp", 0, pGates[0], pGates[2], pGates[1]) // [i, f, o]
+            } else null
 
-        // Use SameDiff LSTM layer
-        val lstmOutputs = sd.rnn.lstmLayer(
-            xTransposed,
-            weights,
-            config
-        )
+            val h0Dir = if (initialH != null) directionSlice(sd, initialH, d, numDirections, "${tag}_h0") else null
+            val c0Dir = if (initialC != null) directionSlice(sd, initialC, d, numDirections, "${tag}_c0") else null
 
-        // Get outputs and transpose back
-        val yAll = lstmOutputs[0]  // All hidden states
-        val yH = lstmOutputs[1]    // Last hidden state
-        val yC = lstmOutputs[2]    // Last cell state
+            val config = LSTMLayerConfig.builder()
+                .lstmdataformat(LSTMDataFormat.TNS)
+                .directionMode(if (reverse) LSTMDirectionMode.BWD else LSTMDirectionMode.FWD)
+                .cellClip(clip)
+                .retFullSequence(true)
+                .retLastH(true)
+                .retLastC(true)
+                .build()
 
-        // Transpose output back to [seq_length, num_directions, batch_size, hidden_size]
-        val yPermuted = sd.permute("${opName}_y_permute", yAll, 1, 0, 2)
-        val y = sd.expandDims(outputNames[0], yPermuted, 1)
+            val weights = LSTMLayerWeights.builder()
+                .weights(wx)
+                .rWeights(wr)
+                .bias(biasDir)
+                .peepholeWeights(wpDir)
+                .build()
 
-        val resultMap = mutableMapOf<String, List<SDVariable>>()
-        resultMap[outputNames[0]] = listOf(y)
-
-        if (outputNames.size > 1) {
-            val yHOut = sd.expandDims(outputNames[1], yH, 0)
-            resultMap[outputNames[1]] = listOf(yHOut)
+            val outs = sd.rnn.lstmLayer(x, c0Dir, h0Dir, seqLens, weights, config)
+            Triple(outs[0], outs[1], outs[2])
         }
 
-        if (outputNames.size > 2) {
-            val yCOut = sd.expandDims(outputNames[2], yC, 0)
-            resultMap[outputNames[2]] = listOf(yCOut)
+        val resultMap = mutableMapOf<String, List<SDVariable>>()
+
+        val yName = outputNames.getOrNull(0)
+        if (!yName.isNullOrEmpty()) {
+            val ySeqName = if (layout == 1L) "${opName}_y_seq_major" else yName
+            val ySeqMajor = if (numDirections == 1) sd.expandDims(ySeqName, dirResults[0].first, 1)
+            else sd.stack(ySeqName, 1, *dirResults.map { it.first }.toTypedArray())
+            val y = if (layout == 1L) sd.permute(yName, ySeqMajor, 2, 0, 1, 3) else ySeqMajor
+            resultMap[yName] = listOf(y)
+        }
+
+        val yHName = outputNames.getOrNull(1)
+        if (!yHName.isNullOrEmpty()) {
+            val yHDirName = if (layout == 1L) "${opName}_yh_dir_major" else yHName
+            val yHDirMajor = if (numDirections == 1) sd.expandDims(yHDirName, dirResults[0].second, 0)
+            else sd.stack(yHDirName, 0, *dirResults.map { it.second }.toTypedArray())
+            val yH = if (layout == 1L) sd.permute(yHName, yHDirMajor, 1, 0, 2) else yHDirMajor
+            resultMap[yHName] = listOf(yH)
+        }
+
+        val yCName = outputNames.getOrNull(2)
+        if (!yCName.isNullOrEmpty()) {
+            val yCDirName = if (layout == 1L) "${opName}_yc_dir_major" else yCName
+            val yCDirMajor = if (numDirections == 1) sd.expandDims(yCDirName, dirResults[0].third, 0)
+            else sd.stack(yCDirName, 0, *dirResults.map { it.third }.toTypedArray())
+            val yC = if (layout == 1L) sd.permute(yCName, yCDirMajor, 1, 0, 2) else yCDirMajor
+            resultMap[yCName] = listOf(yC)
         }
 
         return resultMap
+    }
+
+    private fun directionSlice(sd: SameDiff, value: SDVariable, d: Int, numDirections: Int, name: String): SDVariable {
+        val slice = if (numDirections == 1) value else sd.split(value, numDirections, 0)[d]
+        return sd.squeeze(name, slice, 0)
+    }
+
+    /** ONNX gate blocks [i; o; f; c] along axis 0 -> native order [i; f; c; o]. */
+    private fun reorderGates4(sd: SameDiff, value: SDVariable, name: String): SDVariable {
+        val gates = sd.split(value, 4, 0)
+        return sd.concat("${name}_ifco", 0, gates[0], gates[2], gates[3], gates[1])
     }
 }

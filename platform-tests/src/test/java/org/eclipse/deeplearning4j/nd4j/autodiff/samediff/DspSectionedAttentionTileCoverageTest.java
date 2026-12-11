@@ -270,18 +270,29 @@ class DspSectionedAttentionTileCoverageTest {
                     String placement = "; " + plan.getDeviceAssignmentSummary() + ", q section on device "
                             + deviceOf(plan, weighted.name()) + ", attention on device " + deviceOf(plan, "attn");
                     int attentionStep = stepOf(plan, "attn");
-                    int rangeStart = compiledRangeStart(report, attentionStep);
-                    assertTrue(rangeStart >= 0, "the attention at step " + attentionStep
-                            + " must compile into a Triton range" + placement);
-                    assertEquals(attentionStep, rangeStart,
-                            "the attention must compile as its own kernel, never behind the q section "
-                                    + "(the kernel the crawl faulted in)" + placement);
+                    boolean liveKvCache = extraFeeds.containsKey("key_cache") && extraFeeds.containsKey("value_cache")
+                            && extraFeeds.containsKey("cache_position");
+                    if (liveKvCache) {
+                        // On CUDA, in-place KV-cache attention intentionally runs native forwardMasked /
+                        // fusedGQADecodeKernel (AttentionStageHooks.cpp, DeviceBlockAttentionLoweringTest)
+                        // while the preceding q section still compiles into Triton and the whole segment
+                        // replays as a captured composite graph.
+                        assertTrue(report.contains("forwardMasked"),
+                                "CUDA in-place KV-cache attention must route to native forwardMasked" + placement);
+                    } else {
+                        int rangeStart = compiledRangeStart(report, attentionStep);
+                        assertTrue(rangeStart >= 0, "the attention at step " + attentionStep
+                                + " must compile into a Triton range" + placement);
+                        assertEquals(attentionStep, rangeStart,
+                                "the attention must compile as its own kernel, never behind the q section "
+                                        + "(the kernel the crawl faulted in)" + placement);
+                        assertFalse(report.contains("runs natively"),
+                                "the Triton emitters must take this attention instead of leaving it to the native op");
+                    }
                     assertFalse(report.contains("outside the emitter contract"),
                             "the section planner must read this attention's dimensions from the emitter contract");
                     assertFalse(report.contains("buildModule EXCEPTION"),
                             "every Triton range must build, including its attention section");
-                    assertFalse(report.contains("runs natively"),
-                            "the Triton emitters must take this attention instead of leaving it to the native op");
                     DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1,
                             "the composite replay is where the crawl faulted");
                 }

@@ -54,24 +54,24 @@ public class OnnxGqaDecodeKernelBitsTest {
     private static final Map<String, String> CUDA_GOLDEN = new HashMap<>();
 
     static {
-        CUDA_GOLDEN.put("decodeInPlace_float", "a85f51c93a8ae9b4");
-        CUDA_GOLDEN.put("decodeInPlaceBias_float", "e078c4969fa693ca");
-        CUDA_GOLDEN.put("rowsInPlace_float", "e32e143b33df8fa4");
-        CUDA_GOLDEN.put("decodeConcat_float", "08afd6802c22c95a");
-        CUDA_GOLDEN.put("decodeSmall_float", "6d42264586bd2cd9");
-        CUDA_GOLDEN.put("decodeHeadDim128_float", "8d390db98fb2bc06");
-        CUDA_GOLDEN.put("decodeInPlace_half", "24604b4af5359cb4");
+        CUDA_GOLDEN.put("decodeInPlace_float", "19f2c844a1e7f920");
+        CUDA_GOLDEN.put("decodeInPlaceBias_float", "49d44be524f0d639");
+        CUDA_GOLDEN.put("rowsInPlace_float", "b5077cd6fba8ea54");
+        CUDA_GOLDEN.put("decodeConcat_float", "a195e891931a8361");
+        CUDA_GOLDEN.put("decodeSmall_float", "62557caac1fb5daf");
+        CUDA_GOLDEN.put("decodeHeadDim128_float", "a67b4ebad4b9f6d9");
+        CUDA_GOLDEN.put("decodeInPlace_half", "ac0a0327ec306ed4");
         CUDA_GOLDEN.put("decodeInPlaceBias_half", "5b0637bd3427c335");
-        CUDA_GOLDEN.put("rowsInPlace_half", "5ea55af2e0e70df7");
-        CUDA_GOLDEN.put("decodeConcat_half", "15df51931b9ac6d9");
+        CUDA_GOLDEN.put("rowsInPlace_half", "568089e17e584d0e");
+        CUDA_GOLDEN.put("decodeConcat_half", "26535322a12b9779");
         CUDA_GOLDEN.put("decodeSmall_half", "1614729b723bde22");
-        CUDA_GOLDEN.put("decodeHeadDim128_half", "21e4d5883c805480");
+        CUDA_GOLDEN.put("decodeHeadDim128_half", "5a3b56bfb4b93fc0");
         CUDA_GOLDEN.put("decodeInPlace_bfloat16", "a4873e7e8e8f5443");
         CUDA_GOLDEN.put("decodeInPlaceBias_bfloat16", "4128114e42a3410a");
-        CUDA_GOLDEN.put("rowsInPlace_bfloat16", "2a8b1626f8bd9a86");
+        CUDA_GOLDEN.put("rowsInPlace_bfloat16", "46f880ecaf8a6d48");
         CUDA_GOLDEN.put("decodeConcat_bfloat16", "408abe987adb76da");
         CUDA_GOLDEN.put("decodeSmall_bfloat16", "539e5ce3f2a8d518");
-        CUDA_GOLDEN.put("decodeHeadDim128_bfloat16", "1f2fc81a4e2bb656");
+        CUDA_GOLDEN.put("decodeHeadDim128_bfloat16", "e8fa0990dd37f3ed");
     }
 
     private static final class Case {

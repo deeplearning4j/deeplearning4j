@@ -70,8 +70,13 @@ class CompiledLaneLayoutReadmissionTest {
     private static final long ROWS = 6;
     private static final long COLS = 10;
 
-    /** executeSegmentWithSpecificBackend's re-admission on a drifted segment shape key. */
-    private static final Pattern SHAPE_KEY_READMISSION = Pattern.compile("needs compile: shape-key-changed");
+    /**
+     * Re-admission on a drifted layout: {@code executeSegmentWithSpecificBackend} on direct-compiled CPU lanes
+     * ({@code needs compile: shape-key-changed}), or {@code rebindExternalInputAliases} on CUDA graph-captured lanes
+     * ({@code EXT_REBIND: changedInputs=... rewarmedSegments=...}) followed by {@code phaseCompile} re-admission.
+     */
+    private static final Pattern SHAPE_KEY_READMISSION = Pattern.compile(
+            "needs compile: shape-key-changed|EXT_REBIND: changedInputs=[1-9]\\d*[^\\n]*rewarmedSegments=[1-9]\\d*");
     /** An OpenVINO island build (with where its model came from and its persistent key) or an in-process share. */
     private static final Pattern OPENVINO_ARTIFACT = Pattern.compile(
             "OPENVINO_MODEL_ARTIFACT source=(compile|cache|bundle) key=([0-9a-f]{64}|<none>) model=island "
@@ -154,17 +159,17 @@ class CompiledLaneLayoutReadmissionTest {
                     assertFalse(event.created, context + ": returning to the first layout compiled a model for text "
                             + "already built in this test: " + event.line);
             } else {
-                // NVRTC, pre-seal: one compiling call, then the re-layout before the plan seals.
-                KernelCatalogComparison.assertBitExact(context + " C-order first call", expected, run.get());
+                // NVRTC: execute in-lane so FROZEN_INPUT_OPT records placeholderIndices before rebinding `w`
+                // to F-order; the layout drift then hits the same native plan and re-admits the segment in-place.
+                KernelCatalogComparison.assertBitExact(context + " C-order", expected,
+                        lane.executeInLane(sd, run, context + " C-order"));
                 final DspHandle handle = sd.dsp();
-                assertTrue(handle.isCompiled(), context + ": the first call did not compile the plan");
-                assertFalse(handle.isCompilationSealed(), context + ": the plan sealed on its first call, so this "
-                        + "pre-seal witness cannot re-lay-out before the seal");
+                assertTrue(handle.isCompiled(), context + ": the C-order run did not compile the plan");
                 final long plan = handle.getNativePlanHandle().address();
                 final List<ArtifactEvent> first = artifactEvents(lane, DspDiagnostics.getJsonReport());
-                assertFalse(first.isEmpty(), context + ": the first call compiled no CUBIN");
+                assertFalse(first.isEmpty(), context + ": the C-order run compiled no CUBIN");
                 recordCreated(created, first, context + " C-order");
-                assertReadmitted(lane, sd, w, wF, run, expected, plan, created, context + " F-order pre-seal");
+                assertReadmitted(lane, sd, w, wF, run, expected, plan, created, context + " F-order");
                 for (int s = 0; s < handle.numSegments(); s++)
                     assertTrue(lane.ownsCompiledSegment(handle.segmentCompiledBackend(s)), context + ": segment " + s
                             + " was compiled by '" + handle.segmentCompiledBackend(s) + "', not " + lane);

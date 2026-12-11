@@ -137,6 +137,7 @@ DECLARE_TYPES(csr_diag_mm_bp) {
       ->setAllowedOutputTypes(0, {ALL_FLOATS})  // dAValues
       ->setAllowedOutputTypes(1, {ALL_FLOATS})  // ddl
       ->setAllowedOutputTypes(2, {ALL_FLOATS}); // ddr
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

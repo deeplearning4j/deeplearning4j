@@ -27,7 +27,7 @@ std::vector<Index> normFoldCoordinates(const NormContract& c, const std::vector<
 // denotes a broadcast coordinate (zero), never a backend-invented axis map.
 inline std::vector<int> normParameterAxes(const NormContract& c, size_t parameter) {
   const auto& param = c.params.at(parameter);
-  if (param.axis == kNormScalarParam) return std::vector<int>(c.inputShape.size(), -1);
+  if (param.axis == kNormScalarParam) return std::vector<int>(param.shape.size(), -1);
   if (param.shape.size() == c.inputShape.size() || (param.shape.empty() && param.elementwise())) {
     std::vector<int> axes(c.inputShape.size());
     for (size_t d = 0; d < axes.size(); ++d)
@@ -134,7 +134,14 @@ void emitNormRowStage(Lane& lane, const KernelLane<Lane>& tables, const NormCont
     io.bindStream(s, [&, s](Index at) {
       at = io.select(io.less(at, io.constant(c.count)), at, io.constant(std::max<LongType>(0, c.count - 1)));
       const auto coords = normFoldCoordinates(c, c.axes, io.row(), at, io);
-      return normStageInputs(lane, tables, c, program, coords, io).at(s);
+      if (s == 0 && !program.hasPrologue())
+        return normOperandValue(e, c, io.read(0, coords), c.inputType, c.inputViaOutput);
+      if (s > 0) {
+        const size_t p = static_cast<size_t>(s - 1);
+        return normOperandValue(e, c, io.read(1 + p, normParameterCoordinates(c, p, coords, io)),
+                                c.params.at(p).type, c.params.at(p).viaOutput);
+      }
+      return normStageInputs(lane, tables, c, program, coords, io).at(0);
     });
   }
   auto passes = emitStreamedNormPasses(lane, tables, c, {1}, order, accumulation);
@@ -326,7 +333,8 @@ typename Lane::Value emitNormWindowFold(Lane& lane, const KernelLane<Lane>& tabl
 // Stage `stage` of a windowed normalization (normStagesOf).
 template <typename Lane, typename IO>
 void emitNormWindowStage(Lane& lane, const KernelLane<Lane>& tables, const NormContract& c, int stage, IO& io,
-                         const kernel_templates::AccumulatorRegion* accumulation = nullptr) {
+                         const kernel_templates::AccumulatorRegion* accumulation = nullptr,
+                         int scratchSlot = -1) {
   using Value = typename Lane::Value;
   using Index = decltype(io.row());
   const auto program = normProgramOf(*c.row, static_cast<int>(c.params.size()));
@@ -337,6 +345,15 @@ void emitNormWindowStage(Lane& lane, const KernelLane<Lane>& tables, const NormC
   // The passes before the staged pass fold the element over the own window; the
   // staged pass (when there is one) folds the staged term over the mirrored one.
   const size_t own = program.hasStagedTerm() ? static_cast<size_t>(program.stagedPass) : program.passes.size();
+  const auto readWindowScratch = [&](const Index& offset) -> Value {
+    return scratchSlot >= 0 ? io.lane.loadScratch(scratchSlot, offset) : io.readScratch({offset});
+  };
+  const auto writeWindowScratch = [&](const Index& offset, const Value& value) {
+    if (scratchSlot >= 0)
+      io.lane.storeScratch(scratchSlot, offset, value);
+    else
+      io.writeScratch({offset}, value);
+  };
   if (stage == 0) {
     io.positions([&](Index at) {
       const NormWindowSpan<Index> window = normWindowSpan(c, false, at, io);
@@ -355,7 +372,7 @@ void emitNormWindowStage(Lane& lane, const KernelLane<Lane>& tables, const NormC
         values.push_back(term);
       }
       for (size_t k = 0; k < values.size(); ++k)
-        io.writeScratch({normWindowScratchAt(c, entries, static_cast<LongType>(k), at, io)}, values[k]);
+        writeWindowScratch(normWindowScratchAt(c, entries, static_cast<LongType>(k), at, io), values[k]);
     });
     return;
   }
@@ -365,12 +382,12 @@ void emitNormWindowStage(Lane& lane, const KernelLane<Lane>& tables, const NormC
     std::vector<Value> values;
     for (size_t q = 0; q < own; ++q)
       values.push_back(e.widen(
-          io.readScratch({normWindowScratchAt(c, entries, static_cast<LongType>(q), at, io)}), c.accumulatorType));
+          readWindowScratch(normWindowScratchAt(c, entries, static_cast<LongType>(q), at, io)), c.accumulatorType));
     if (program.hasStagedTerm()) {
       const NormWindowSpan<Index> window = normWindowSpan(c, true, at, io);
       io.bindStream(0, [&](Index tap) {
-        return e.widen(io.readScratch({normWindowScratchAt(c, entries, static_cast<LongType>(own),
-                                                           normWindowTapAt(c, window, tap, io), io)}),
+        return e.widen(readWindowScratch(normWindowScratchAt(c, entries, static_cast<LongType>(own),
+                                                             normWindowTapAt(c, window, tap, io), io)),
                        c.accumulatorType);
       });
       values.push_back(emitNormWindowFold(lane, tables, c, program.passes[static_cast<size_t>(program.stagedPass)],
@@ -593,12 +610,13 @@ inline NormStageInvocation normStageInvocation(const NormContract& contract, int
 template <typename Lane, typename IO>
 void emitNormStage(Lane& lane, const KernelLane<Lane>& tables, const NormContract& contract,
                    const NormStageInvocation& invocation, IO& io,
-                   const kernel_templates::AccumulatorRegion* accumulation = nullptr) {
+                   const kernel_templates::AccumulatorRegion* accumulation = nullptr,
+                   int windowScratchSlot = -1) {
   if (!invocation.ok()) THROW_EXCEPTION(invocation.rejection.c_str());
   if (invocation.rowsFold)
     emitNormRowsFoldStage(lane, tables, contract, invocation.order, io, accumulation);
   else if (invocation.window >= 0)
-    emitNormWindowStage(lane, tables, contract, invocation.window, io, accumulation);
+    emitNormWindowStage(lane, tables, contract, invocation.window, io, accumulation, windowScratchSlot);
   else if (invocation.gradient < 0)
     emitNormRowStage(lane, tables, contract, invocation.order, invocation.lanes, io, invocation.program.staged,
                      accumulation);

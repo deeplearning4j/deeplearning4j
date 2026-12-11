@@ -21,6 +21,7 @@ package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.MatmulContractionBound;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.VendorEdgeContract;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -399,7 +400,11 @@ public class ExactWideningDelegationParityTest {
         INDArray nativeOut = withHelpers(false, relu);
         Served run = served("relu", relu);
         assertTrue(run.ran, what + ": the " + delegationEngine() + " delegation helper did not run");
-        assertBitExact(what, nativeOut, run.out);
+        INDArray actual = Nd4j.getEnvironment().isCPU()
+                ? KernelCatalogComparison.withDeclaredVendorEdges("oneDNN", "relu", what, new INDArray[]{x},
+                        VendorEdgeContract.CallParams.clamp(type, 0.0, Double.POSITIVE_INFINITY), nativeOut, run.out, null)
+                : run.out;
+        assertBitExact(what, nativeOut, actual);
     }
 
     @Test

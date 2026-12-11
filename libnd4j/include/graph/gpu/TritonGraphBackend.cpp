@@ -42,6 +42,7 @@
 #include <graph/kernelspec/DeviceClassFacts.h>
 #include <graph/kernelspec/DeviceProfile.h>
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/dispatch/LaneSegmentAdmission.h>
 #include <graph/dispatch/SegmentEmissionIdentity.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
@@ -351,6 +352,35 @@ GraphBackendExecutionPolicy TritonGraphBackend::executionPolicy(
 
 const char* TritonGraphBackend::kernelLaneEngine() const { return kernelspec::kEngineTriton; }
 
+bool TritonGraphBackend::isRawBufferCopySlot(const GraphBackendRequest& request, NativeSlot* slots,
+                                             int slotIndex) const {
+#ifdef SD_CUDA
+  if (slots == nullptr || slotIndex < 0) return false;
+  kernelspec::DeviceProfile device;
+  if (!slotDeviceProfile(request, slots, slotIndex, device).empty()) return false;
+  const kernelspec::RowDispatch dispatch = dispatchLaneSlot(
+      device, request, slots, slotIndex, request.totalSlots,
+      const_cast<NDArray**>(request.liveOutputSlots), request.numLiveOutputSlots);
+  return dispatch.hasProgram() && dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+         dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
+#else
+  (void)request;
+  (void)slots;
+  (void)slotIndex;
+  return false;
+#endif
+}
+
+bool TritonGraphBackend::canResolveSlot(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) {
+  return slotRejection(request, slots, slotIndex).empty();
+}
+
+std::string TritonGraphBackend::slotRejection(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) {
+  std::string rejection = laneSlotRejection(request, slots, slotIndex);
+  if (!rejection.empty() && isRawBufferCopySlot(request, slots, slotIndex)) return "";
+  return rejection;
+}
+
 // ─── Segment admission ──────────────────────────────────────────────────────
 //
 // See the header: the shared Triton mixed-segment answer
@@ -359,7 +389,9 @@ const char* TritonGraphBackend::kernelLaneEngine() const { return kernelspec::kE
 
 std::string TritonGraphBackend::segmentRejection(const GraphBackendRequest& request, NativeSlot* slots,
                                                  int start, int end) {
-  return tritonMixedSegmentRejection(*this, request, slots, start, end);
+  std::string rejection = tritonMixedSegmentRejection(*this, request, slots, start, end);
+  if (!rejection.empty() && start == end && isRawBufferCopySlot(request, slots, start)) return "";
+  return rejection;
 }
 
 bool TritonGraphBackend::canResolveSegment(const GraphBackendRequest& request, NativeSlot* slots,

@@ -49,6 +49,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -508,6 +509,16 @@ class LinalgLaneParityTest {
             if (lane.declineFailsClosed(row.rowName, dtype)) {
                 // A complete-lowering lane (ADR-0201 7.1) cannot run the declined row native: it fails closed.
                 lane.assertDeclineFailsClosed(sd, call, row.rowName, dtype, row.rowName, context);
+                return;
+            }
+            if (lane == LaneUnderTest.TRITON && "DECLINE".equals(lane.coverageVerdict(row.rowName, dtype))) {
+                // GEM_TRITON (ModeContract case 5: requiresCompilation=true, allowsFallback=false) fails closed
+                // when a single-slot segment has zero admitted ops rather than silently falling back to native.
+                RuntimeException failure = assertThrows(RuntimeException.class, call::get,
+                        context + ": GEM_TRITON must fail closed when declining a single-op segment");
+                String msg = failure.getMessage() == null ? "" : failure.getMessage();
+                assertTrue(msg.contains("no backend admitted segment") && msg.contains(row.rowName),
+                        context + ": expected GEM_TRITON cascade decline naming " + row.rowName + ", got: " + msg);
                 return;
             }
             // The plan compiles and freezes on these calls; each is already held to the reference.

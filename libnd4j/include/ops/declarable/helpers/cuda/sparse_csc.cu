@@ -19,10 +19,14 @@
 //
 // CUDA implementations for CSC (compressed-sparse-column) ops.
 //
-// csr_to_csc:  uses cusparseCsr2cscEx2 (cuSPARSE required; throws without it).
-//              half/bfloat16 values are up-cast to float32, converted, then
-//              cast back — no host round-trip for the compute path.
-//              No raw cudaMalloc; workspace comes from CudaMemoryPool.
+// csr_to_csc:  pure on-GPU capture-safe counting-sort transpose —
+//              Phase 1: count nonzeros per column → colCounts[cols]
+//              Phase 2: portable single-block Hillis-Steele prefix-sum kernel
+//                       → cscColPtr[1..cols], set [0]=0
+//              Phase 3: scatter (binary-search row in csrRowPtr + atomicAdd cursor)
+//                       followed by per-column ascending row-index sort.
+//              Handles all SD_FLOAT_TYPES and SD_INDEXING_TYPES natively with
+//              CudaMemoryPool temporaries; 100% CUDA-graph capture-safe.
 //
 // csc_to_dense: zeros output via cudaMemsetAsync, then a __global__ scatter
 //               kernel (one thread per nonzero) writes stride-aware into dense.
@@ -38,6 +42,7 @@
 
 #include <cuda_runtime.h>
 #include <execution/cuda/LaunchDims.h>
+#include <helpers/MmulHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_csc.h>
 #include <system/op_boilerplate.h>
@@ -48,13 +53,13 @@
 #include <type_traits>
 #include <vector>
 
-#if defined(HAVE_CUSPARSE)
-#include <cusparse_v2.h>
-#endif
-
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Forward declaration of the portable chunked prefix-sum kernel shared by csr_to_csc and dense_to_csc.
+template <typename I>
+static SD_KERNEL void inclusivePrefixSumKernel(const I* __restrict__ src, I* __restrict__ dst, int n);
 
 // One thread per item: the sparse kernels do not stride, so the named grid cap must cover ceil(work / block).
 // getGridStrideLaunchDims validates every axis of the named key (environment overrides included) and throws on an
@@ -76,208 +81,191 @@ static void cscZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const cha
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Section A: csr_to_csc — cuSPARSE cusparseCsr2cscEx2
+// Section A: csr_to_csc — pure CUDA capture-safe counting-sort transpose
 // ═══════════════════════════════════════════════════════════════════════════
 
-#if defined(HAVE_CUSPARSE)
-
-// ── A.1  Error helper ────────────────────────────────────────────────────────
-
-static SD_INLINE void checkCusparseCsc(cusparseStatus_t st, const char* where) {
-  if (st != CUSPARSE_STATUS_SUCCESS) {
-    std::string msg = std::string("csr_to_csc cuSPARSE error at [") + where +
-                      "] status=" + std::to_string(static_cast<int>(st));
-    THROW_EXCEPTION(msg.c_str());
+// Phase 1: count nonzeros per column.
+template <typename I>
+static SD_KERNEL void csrCountColsKernel(const I* __restrict__ csrColIdx, LongType nnz, LongType cols,
+                                         int32_t* __restrict__ colCounts) {
+  const LongType k = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= nnz) return;
+  const int32_t c = static_cast<int32_t>(csrColIdx[k]);
+  if (c >= 0 && static_cast<LongType>(c) < cols) {
+    atomicAdd(&colCounts[c], 1);
   }
 }
 
-// ── A.2  Value-type classification ───────────────────────────────────────────
+// Phase 3a: scatter CSR entries into CSC column buckets via atomic per-column cursor.
+template <typename X, typename I>
+static SD_KERNEL void csrScatterToCscKernel(const X* __restrict__ csrValues, const I* __restrict__ csrColIdx,
+                                            const I* __restrict__ csrRowPtr, LongType rows, LongType cols,
+                                            LongType nnz, int32_t* __restrict__ colCursor,
+                                            X* __restrict__ cscValues, int32_t* __restrict__ cscRowIdx) {
+  const LongType k = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= nnz) return;
 
-// Types that cuSPARSE Csr2csc supports natively (float and double).
-template <typename X> struct Csc2cNative { static constexpr bool value = false; };
-template <> struct Csc2cNative<float>    { static constexpr bool value = true;  };
-template <> struct Csc2cNative<double>   { static constexpr bool value = true;  };
-
-// cudaDataType for float / double native path.
-template <typename T> static SD_INLINE cudaDataType cscCudaValType();
-template <> SD_INLINE cudaDataType cscCudaValType<float>()  { return CUDA_R_32F; }
-template <> SD_INLINE cudaDataType cscCudaValType<double>() { return CUDA_R_64F; }
-
-// ── A.3  Core cusparseCsr2cscEx2 execution ──────────────────────────────────
-//
-// Preconditions:
-//   • handle stream already set.
-//   • All index buffers are int32_t device pointers (cuSPARSE requirement).
-//   • cscValPtr / cscColOff32 / cscRowInd32 are the final output device buffers.
-
-static void runCsr2csc(
-    cusparseHandle_t  handle,
-    cudaStream_t      stream,
-    int               devId,
-    // CSR inputs (device, int32)
-    const void*       csrValPtr,
-    const int32_t*    csrRowOff32,
-    const int32_t*    csrColInd32,
-    int               nnz,
-    int               rows,
-    int               cols,
-    cudaDataType      valType,
-    // CSC outputs (device, int32)
-    void*             cscValPtr,
-    int32_t*          cscColOff32,
-    int32_t*          cscRowInd32) {
-
-  // ── 1. Query workspace size ─────────────────────────────────────────────
-  size_t bufSz = 0;
-  checkCusparseCsc(
-      cusparseCsr2cscEx2_bufferSize(
-          handle, rows, cols, nnz,
-          csrValPtr, csrRowOff32, csrColInd32,
-          cscValPtr, cscColOff32, cscRowInd32,
-          valType,
-          CUSPARSE_ACTION_NUMERIC,
-          CUSPARSE_INDEX_BASE_ZERO,
-          CUSPARSE_CSR2CSC_ALG_DEFAULT,
-          &bufSz),
-      "Csr2cscEx2_bufferSize");
-
-  // ── 2. Allocate workspace from pool (no raw cudaMalloc) ─────────────────
-  void* buf = nullptr;
-  if (bufSz > 0) {
-    buf = memory::CudaMemoryPool::getInstance().allocate(bufSz, devId, stream);
-    if (!buf) THROW_EXCEPTION("csr_to_csc: CudaMemoryPool failed to allocate workspace");
+  // Binary search csrRowPtr[0..rows] for row r with csrRowPtr[r] <= k < csrRowPtr[r + 1].
+  LongType lo = 0;
+  LongType hi = rows;
+  while (lo < hi) {
+    const LongType mid = lo + (hi - lo) / 2;
+    if (static_cast<LongType>(csrRowPtr[mid + 1]) <= k)
+      lo = mid + 1;
+    else
+      hi = mid;
   }
 
-  // ── 3. Execute ──────────────────────────────────────────────────────────
-  checkCusparseCsc(
-      cusparseCsr2cscEx2(
-          handle, rows, cols, nnz,
-          csrValPtr, csrRowOff32, csrColInd32,
-          cscValPtr, cscColOff32, cscRowInd32,
-          valType,
-          CUSPARSE_ACTION_NUMERIC,
-          CUSPARSE_INDEX_BASE_ZERO,
-          CUSPARSE_CSR2CSC_ALG_DEFAULT,
-          buf),
-      "Csr2cscEx2");
-
-  // ── 4. Release workspace ─────────────────────────────────────────────────
-  if (buf) memory::CudaMemoryPool::getInstance().free(buf, devId, stream);
+  const int32_t r = static_cast<int32_t>(lo);
+  const int32_t c = static_cast<int32_t>(csrColIdx[k]);
+  if (c >= 0 && static_cast<LongType>(c) < cols) {
+    const int32_t slot = atomicAdd(&colCursor[c], 1);
+    cscRowIdx[slot] = r;
+    cscValues[slot] = csrValues[k];
+  }
 }
 
-// ── A.4  Template dispatch: X (value type), I (CSR input integer type) ───────
+// Phase 3b: sort each CSC column by ascending row index (deterministic, matches CPU row-major order).
+template <typename X>
+static SD_KERNEL void sortCscColsByRowKernel(const int32_t* __restrict__ cscColPtr, X* __restrict__ cscValues,
+                                             int32_t* __restrict__ cscRowIdx, LongType cols) {
+  const LongType c = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  const int32_t start = cscColPtr[c];
+  const int32_t end = cscColPtr[c + 1];
+  const int32_t len = end - start;
+  if (len <= 1) return;
+
+  int32_t* rIdx = cscRowIdx + start;
+  X* vals = cscValues + start;
+
+  if (len <= 16) {
+    for (int32_t i = 1; i < len; ++i) {
+      const int32_t keyR = rIdx[i];
+      const X keyV = vals[i];
+      int32_t j = i - 1;
+      while (j >= 0 && rIdx[j] > keyR) {
+        rIdx[j + 1] = rIdx[j];
+        vals[j + 1] = vals[j];
+        --j;
+      }
+      rIdx[j + 1] = keyR;
+      vals[j + 1] = keyV;
+    }
+    return;
+  }
+
+  // In-place heapsort: O(len log len) worst-case, zero recursion, zero scratch memory.
+  auto siftDown = [&](int32_t root, int32_t heapSize) {
+    while (true) {
+      int32_t child = 2 * root + 1;
+      if (child >= heapSize) break;
+      if (child + 1 < heapSize && rIdx[child] < rIdx[child + 1]) ++child;
+      if (rIdx[root] >= rIdx[child]) break;
+      const int32_t tmpR = rIdx[root];
+      const X tmpV = vals[root];
+      rIdx[root] = rIdx[child];
+      vals[root] = vals[child];
+      rIdx[child] = tmpR;
+      vals[child] = tmpV;
+      root = child;
+    }
+  };
+
+  for (int32_t i = len / 2 - 1; i >= 0; --i) {
+    siftDown(i, len);
+  }
+  for (int32_t endIdx = len - 1; endIdx > 0; --endIdx) {
+    const int32_t tmpR = rIdx[0];
+    const X tmpV = vals[0];
+    rIdx[0] = rIdx[endIdx];
+    vals[0] = vals[endIdx];
+    rIdx[endIdx] = tmpR;
+    vals[endIdx] = tmpV;
+    siftDown(0, endIdx);
+  }
+}
 
 template <typename X, typename I>
 static void csrToCscCuda_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRowPtr,
                            NDArray& cscValues, NDArray& cscRowIdx, NDArray& cscColPtr,
                            LongType rows, LongType cols) {
-  auto* ctx    = cscValues.getContext();
-  auto  stream = ctx->getCudaStream();   // cudaStream_t*
-  auto* handle = reinterpret_cast<cusparseHandle_t*>(ctx->getCusparseHandle());
-
-  checkCusparseCsc(cusparseSetStream(*handle, *stream), "cusparseSetStream");
-
+  auto* ctx = cscValues.getContext();
+  auto stream = *ctx->getCudaStream();
   const int devId = ctx->getDeviceID();
-  const int nnz   = static_cast<int>(csrValues.lengthOf());
-
-  // ── Step 1: Resolve INT32 CSR index pointers ─────────────────────────────
-  //
-  // cusparseCsr2cscEx2 requires 32-bit index arrays.  If I == INT64 we cast
-  // the input index arrays on-device; no host round-trip.
-
-  std::unique_ptr<NDArray> csrColIdxI32, csrRowPtrI32;
-  const int32_t*           csrColInd32;
-  const int32_t*           csrRowOff32;
-
-  if constexpr (sizeof(I) == 4) {
-    csrColInd32 = reinterpret_cast<const int32_t*>(csrColIdx.specialBuffer());
-    csrRowOff32 = reinterpret_cast<const int32_t*>(csrRowPtr.specialBuffer());
-  } else {
-    // INT64 → INT32 on-device; include in prepareSpecialUse read-set so the
-    // device buffer is current before cuSPARSE reads specialBuffer().
-    csrColIdxI32.reset(csrColIdx.cast(sd::DataType::INT32));
-    csrRowPtrI32.reset(csrRowPtr.cast(sd::DataType::INT32));
-    NDArray::prepareSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
-    csrColInd32 = reinterpret_cast<const int32_t*>(csrColIdxI32->specialBuffer());
-    csrRowOff32 = reinterpret_cast<const int32_t*>(csrRowPtrI32->specialBuffer());
-  }
+  const LongType nnz = csrValues.lengthOf();
 
   // Output index arrays are always INT32 per op contract.
   int32_t* cscColOff32 = reinterpret_cast<int32_t*>(cscColPtr.specialBuffer());
   int32_t* cscRowInd32 = reinterpret_cast<int32_t*>(cscRowIdx.specialBuffer());
 
-  // ── Step 2: Native float/double or up-cast half/bf16 path ────────────────
-
-  if constexpr (Csc2cNative<X>::value) {
-    // ── 2a. Native path (float or double) ─────────────────────────────────
-    runCsr2csc(*handle, *stream, devId,
-               csrValues.specialBuffer(), csrRowOff32, csrColInd32,
-               nnz, static_cast<int>(rows), static_cast<int>(cols),
-               cscCudaValType<X>(),
-               cscValues.specialBuffer(), cscColOff32, cscRowInd32);
-
-  } else {
-    // ── 2b. Up-cast path: float16 or bfloat16 ─────────────────────────────
-    //
-    // cusparseCsr2cscEx2 does not support half or bfloat16 (as of CUDA 12.x).
-    // Strategy:
-    //   1. Cast csrValues (X) → FLOAT32 on-device (CUDA elementwise op).
-    //   2. Allocate a temporary FLOAT32 csc-values buffer.
-    //   3. Run cusparseCsr2cscEx2 entirely in FLOAT32.
-    //   4. Assign the FLOAT32 result back to X into cscValues.
-    // No host round-trip at any step.
-
-    std::unique_ptr<NDArray> csrValF32(csrValues.cast(sd::DataType::FLOAT32));
-
-    std::unique_ptr<NDArray> cscValF32(
-        NDArrayFactory::create('c', std::vector<sd::LongType>{static_cast<sd::LongType>(nnz)},
-                               sd::DataType::FLOAT32, ctx));
-
-    // csrValF32 is a cast output (device-written); cscValF32 will be written
-    // by runCsr2csc.  prepareSpecialUse marks csrValF32 device-current for
-    // reading and prepares cscValF32 to receive a device write.
-    NDArray::prepareSpecialUse({cscValF32.get()}, {csrValF32.get()});
-
-    runCsr2csc(*handle, *stream, devId,
-               csrValF32->specialBuffer(), csrRowOff32, csrColInd32,
-               nnz, static_cast<int>(rows), static_cast<int>(cols),
-               CUDA_R_32F,
-               cscValF32->specialBuffer(), cscColOff32, cscRowInd32);
-
-    NDArray::registerSpecialUse({cscValF32.get()}, {csrValF32.get()});
-
-    // Assign FLOAT32 csc temp back into the X-typed output.
-    cscValues.assign(cscValF32.get());
+  if (cols <= 0 || nnz <= 0) {
+    cscZeroAsync(cscColOff32, static_cast<size_t>(cols + 1) * sizeof(int32_t), stream,
+                 "csr_to_csc: zeroing cscColPtr");
+    return;
   }
 
-  // Success path only (a THROW above leaves these unregistered by design): register the INT64 -> INT32 index casts
-  // that were prepared as reads before the cuSPARSE calls consumed them.
-  if constexpr (sizeof(I) != 4) {
-    NDArray::registerSpecialUse({}, {csrColIdxI32.get(), csrRowPtrI32.get()});
+  const X* csrValBuf = reinterpret_cast<const X*>(csrValues.specialBuffer());
+  const I* csrColBuf = reinterpret_cast<const I*>(csrColIdx.specialBuffer());
+  const I* csrRowBuf = reinterpret_cast<const I*>(csrRowPtr.specialBuffer());
+  X* cscValBuf = reinterpret_cast<X*>(cscValues.specialBuffer());
+
+  // Pool-allocated temp buffer reused as colCounts (Phase 1) and colCursor (Phase 3a).
+  // Under CUDA graph capture, CudaMemoryPool carves from tl_captureWorkspace and keeps it alive for replay.
+  const size_t colCountsBytes = static_cast<size_t>(cols) * sizeof(int32_t);
+  void* colCountsMem = memory::CudaMemoryPool::getInstance().allocate(colCountsBytes, devId, stream);
+  if (!colCountsMem) THROW_EXCEPTION("csr_to_csc: CudaMemoryPool failed to allocate colCounts");
+  int32_t* colCounts = reinterpret_cast<int32_t*>(colCountsMem);
+  cscZeroAsync(colCounts, colCountsBytes, stream, "csr_to_csc: zeroing colCounts");
+
+  // Phase 1: count nonzeros per column.
+  const dim3 nnzDims = sparseItemLaunchDims("sparse_map", nnz);
+  csrCountColsKernel<I><<<nnzDims.x, nnzDims.y, nnzDims.z, stream>>>(csrColBuf, nnz, cols, colCounts);
+
+  // Phase 2: inclusive prefix sum colCounts[0..cols-1] → cscColPtr[1..cols], with cscColPtr[0] = 0.
+  cscZeroAsync(cscColOff32, sizeof(int32_t), stream, "csr_to_csc: zeroing cscColPtr[0]");
+  {
+    const dim3 scanNamed = getGridStrideLaunchDims("sparse_scan_chunked", 1);
+    const size_t derivedSmem = (static_cast<size_t>(scanNamed.y) + 1) * sizeof(int32_t);
+    const size_t scanSmem =
+        derivedSmem > static_cast<size_t>(scanNamed.z) ? derivedSmem : static_cast<size_t>(scanNamed.z);
+    inclusivePrefixSumKernel<int32_t><<<1, scanNamed.y, scanSmem, stream>>>(
+        colCounts, cscColOff32 + 1, static_cast<int>(cols));
   }
+
+  // Phase 3a: copy column start offsets into colCounts (now colCursor) and scatter entries.
+  const cudaError_t copyStatus =
+      memory::CudaMemoryPool::memcpyAsync(colCounts, cscColOff32, colCountsBytes, cudaMemcpyDeviceToDevice, stream);
+  if (copyStatus != cudaSuccess) {
+    memory::CudaMemoryPool::getInstance().free(colCountsMem, devId, stream);
+    THROW_EXCEPTION(
+        (std::string("csr_to_csc: copying column cursors failed: ") + std::string(cudaGetErrorString(copyStatus)))
+            .c_str());
+  }
+  csrScatterToCscKernel<X, I><<<nnzDims.x, nnzDims.y, nnzDims.z, stream>>>(
+      csrValBuf, csrColBuf, csrRowBuf, rows, cols, nnz, colCounts, cscValBuf, cscRowInd32);
+
+  // Phase 3b: sort row indices within each column in ascending order.
+  const dim3 colDims = sparseItemLaunchDims("sparse_map", cols);
+  sortCscColsByRowKernel<X><<<colDims.x, colDims.y, colDims.z, stream>>>(
+      cscColOff32, cscValBuf, cscRowInd32, cols);
+
+  memory::CudaMemoryPool::getInstance().free(colCountsMem, devId, stream);
 }
-
-#endif  // HAVE_CUSPARSE
 
 // ── A.5  Public csr_to_csc entry point ──────────────────────────────────────
 
 void csr_to_csc(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRowPtr,
                 NDArray& cscValues, NDArray& cscRowIdx, NDArray& cscColPtr,
                 LongType rows, LongType cols) {
+  (void)getGridStrideLaunchDims("sparse_scan_chunked", 1);
   NDArray::prepareSpecialUse({&cscValues, &cscRowIdx, &cscColPtr},
                              {&csrValues, &csrColIdx, &csrRowPtr});
 
-#if defined(HAVE_CUSPARSE)
   BUILD_DOUBLE_SELECTOR(csrValues.dataType(), csrColIdx.dataType(), csrToCscCuda_,
                         (csrValues, csrColIdx, csrRowPtr,
                          cscValues, cscRowIdx, cscColPtr, rows, cols),
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
-#else
-  THROW_EXCEPTION(
-      "csr_to_csc CUDA: cuSPARSE is required but was not compiled in "
-      "(HAVE_CUSPARSE not defined). Rebuild with -Dlibnd4j.cusparse=ON "
-      "or use the CPU backend.");
-#endif
 
   NDArray::registerSpecialUse({&cscValues, &cscRowIdx, &cscColPtr},
                               {&csrValues, &csrColIdx, &csrRowPtr});

@@ -239,8 +239,11 @@ public class CompiledLaneEmptyExtentParityTest {
             env.setTritonIncludeTypes(includeTypes);
             try (SameDiff tritonGraph = factory.get()) {
                 tritonGraph.setGraphExecutionMode(GraphExecutionMode.TRITON);
-                INDArray actual = tritonGraph.output(placeholders.get(), "out").get("out");
-                assertRawBitEqual(expected, actual, label);
+                final int tritonSteps = 4;
+                for (int step = 0; step < tritonSteps; step++) {
+                    INDArray actual = tritonGraph.output(placeholders.get(), "out").get("out");
+                    assertRawBitEqual(expected, actual, label + " step=" + step);
+                }
                 if (requireCompiledOnTriton) {
                     assertRanUnderDsp(label + " (" + opName + ")", tritonGraph, opName);
                 }
@@ -255,7 +258,8 @@ public class CompiledLaneEmptyExtentParityTest {
 
     private static void assertRanUnderDsp(String label, SameDiff tritonGraph, String opName) {
         DspPlanAssertions.assertOpPresentInPlan(tritonGraph, opName, label);
-        DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, TRITON_GPU, label);
+        String expectedBackend = Nd4j.backends().isCudaAvailable() ? TRITON_GPU : "Triton CPU";
+        DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, expectedBackend, label);
         DspPlanAssertions.assertPhaseReached(tritonGraph, PlanPhase.SHAPES_FROZEN, label);
         DspPlanAssertions.assertNoPhaseContractViolations(tritonGraph, label);
     }
@@ -395,7 +399,7 @@ public class CompiledLaneEmptyExtentParityTest {
     @Test
     void tritonPadConstantEmptyInputNonEmptyOutputIsAllPadValue() {
         assumeTritonAvailable();
-        assertTritonMatchesNative("pad CONSTANT [3,0]->[3,2]", "SHAPE_MANIP",
+        assertTritonMatchesNative("pad CONSTANT [3,0]->[3,2]", "DATA_MOVEMENT",
                 CompiledLaneEmptyExtentParityTest::padEmptyInputGraph,
                 CompiledLaneEmptyExtentParityTest::padEmptyInputFeeds, "pad", true);
     }

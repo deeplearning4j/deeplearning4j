@@ -484,7 +484,15 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
 
         // First pass: Create all external variables
         dynamicVariables.forEach { (name, ndarray) ->
-            val converted = irGraph.convertToNDArray(ndarray)
+            var converted = irGraph.convertToNDArray(ndarray)
+            // If the graph declares this input as a Placeholder with a specific dtype, cast the
+            // caller-provided array to the Placeholder's declared dtype (matching TF feed_dict semantics).
+            if (irGraph.hasNode(name) && irGraph.nodeIsPlaceHolder(name)) {
+                val declaredDt = irGraph.dataTypeForVariable(name).nd4jDataType()
+                if (declaredDt != DataType.UNKNOWN && declaredDt != converted.dataType()) {
+                    converted = converted.castTo(declaredDt)
+                }
+            }
             // An empty tensor (a zero extent) holds no trainable element: SameDiff admits it only as a constant
             // (SameDiff.var rejects empty arrays, #8209).
             if (converted.isEmpty) sd.constant(name, converted) else sd.`var`(name, converted)
@@ -702,8 +710,11 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
                         variableResolved = false
                     }
 
-                    // If we still couldn't resolve the variable, fail with diagnostic information
-                    if (!variableResolved) {
+                    // If we still couldn't resolve the variable, fail with diagnostic information.
+                    // Merge nodes in cyclic while-loops legitimately reference back-edge outputs
+                    // (e.g. NextIteration) produced later in topological order; those are deferred
+                    // into mergeOpsPostProcess below.
+                    if (!variableResolved && df !is Merge) {
                         val errorDetails = buildString {
                             appendLine("FATAL: Variable '$inName' required by node '$nodeName' does not exist and could not be resolved!")
                             appendLine("Diagnostic Information:")
@@ -851,10 +862,17 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
 
             // Process pre-hooks and initialize operation
             val attributes = mappingContext!!.nodeAttributesAsMap()
+            // Pass resolved graph output variable names (node.outputAt(i)) rather than OpDef schema
+            // parameter names (TensorflowIRNode.outputs() returns OpDef output arg names like ["output"]).
+            val hookOutputNames = if (node.numOutputs() > 0) {
+                (0 until node.numOutputs()).map { node.outputAt(it) }
+            } else {
+                node.outputs()
+            }
             var proceedWithInit = true
             mappingContext.relevantPrehookRules().forEach { rule ->
                 proceedWithInit = proceedWithInit && rule.preProcess(
-                    op, sd, attributes, importInfoForNode.second, node.outputs(), false,
+                    op, sd, attributes, importInfoForNode.second, hookOutputNames, false,
                     opMappingRegistry as OpMappingRegistry<GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, ProtocolMessageEnum, GeneratedMessageV3, GeneratedMessageV3>,
                     this as ImportGraph<GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, ProtocolMessageEnum>,
                     dynamicVariables as Map<String,GeneratedMessageV3>
@@ -869,7 +887,7 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
 
             // Process post-hooks
             mappingContext.relevantPosthookRules().forEach { rule ->
-                rule.postProcess(op, sd, attributes, importInfoForNode.second,node.outputs())
+                rule.postProcess(op, sd, attributes, importInfoForNode.second, hookOutputNames)
             }
 
             // Create output variables

@@ -3996,6 +3996,7 @@ void registerOpTableKernelSpecs() {
               .matmulArgs({-1, false, true})
               .iArgDefault("transA", 0, 0).iArgDefault("transB", 1, 0)
               .sampleInputShapes({{1}, {1}, {8, 16}, {16, 6}})
+              .sampleInputValues({{1.0}, {0.0}, {}, {}})
               .matmulEpilogue([](ExprGraph& g) {
                 auto scaled = g.scalarParam(0) * g.input(0);
                 return select(eq(g.scalarParam(1), g.c(0.0)), scaled,
@@ -4008,7 +4009,7 @@ void registerOpTableKernelSpecs() {
   // the add, which rounds again at the store.
   require(categoryRow({"xw_plus_b", MATMUL, 3, MatmulExpansion::GEMM})
               .matmulArgs({2, false, false})
-              .matmulEpilogue([](ExprGraph& g) { return storageRound(g.input(0)) + g.input(1); })
+              .matmulEpilogue([](ExprGraph& g) { return storageRound(g.input(0)) + storageRound(g.input(1)); })
               .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_xw_plus_b)
@@ -4389,7 +4390,11 @@ void registerOpTableKernelSpecs() {
 #endif
 #if NOT_EXCLUDED(OP_digamma)
   require(strictExpressionRow("digamma", kUnaryTraits)
-              .body([](ExprGraph& g) { return g.unary(ExprOp::DIGAMMA, g.input(0)); })
+              .body([](ExprGraph& g) {
+                Expr result = g.unary(ExprOp::DIGAMMA, g.input(0));
+                g.setNodePolicy(result, DataType::DOUBLE, false);
+                return result;
+              })
               .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_polygamma)
@@ -5265,7 +5270,7 @@ void registerOpTableKernelSpecs() {
   // describeDenseRecurrenceContract, never by an op-name check in a lane.
   // All three admit any input dtype and produce a floating output (their
   // DECLARE_TYPES: setAllowedInputTypes(ANY), setAllowedOutputTypes({ALL_FLOATS}))
-  // and run the recurrence in one floating type -- gruComputeType in gru.cpp,
+  // and run the recurrence in one floating type -- helpers::valueInputJoinType in gru.cpp,
   // helpers::ValueInputStage in sru.cpp, the OpDescriptor value-input
   // conversion (lstmLayerValueInputs) in lstmLayer.cpp -- hence
   // KDT_FLOAT_TYPES, matching every recurrent-scan row above.
@@ -5294,7 +5299,7 @@ void registerOpTableKernelSpecs() {
               .sampleBArgs({false, false, false, false, false, true, false, false})
               .sampleInputShapes({{3, 2, 4}, {4, 20}, {5, 20}})
               // ADR-0194 6f: the calls with biases [4*nOut], and with biases and the initial states hI / cI [bS, nOut],
-              // each operand present only under its BArg (lstmLayer.cpp:162-166, :211-214).
+              // each operand present only under its BArg (CUSTOM_OP_IMPL(lstmLayer) in generic/nn/recurrent/lstmLayer.cpp).
               .alternativeSampleCall({{3, 2, 4}, {4, 20}, {5, 20}, {20}}, {},
                                      {true, false, false, false, false, true, false, false})
               .alternativeSampleCall({{3, 2, 4}, {4, 20}, {5, 20}, {20}, {2, 5}, {2, 5}}, {},
@@ -5314,13 +5319,13 @@ void registerOpTableKernelSpecs() {
               .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
               .inputs(5)
               .sampleInputShapes({{3, 2, 4}, {2, 5}, {4, 15}, {5, 15}, {15}})
-              // ADR-0194 6e: the call with its recurrent cell bias bRc [nOut] at input 5 (gru.cpp:82-86).
+              // ADR-0194 6e: the call with its recurrent cell bias bRc [nOut] at input 5 (CUSTOM_OP_IMPL(gru) in generic/nn/recurrent/gru.cpp).
               .alternativeSampleInputShapes({{3, 2, 4}, {2, 5}, {4, 15}, {5, 15}, {15}, {5}})
               .denseRecurrenceExpansion(DenseRecurrenceExpansion::GRU)
               .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_gruCell)
-  // CUSTOM_OP_IMPL(gruCell, 6, 4, false, 0, 0) (generic/nn/recurrent/gruCell.cpp:48):
+  // CUSTOM_OP_IMPL(gruCell, 6, 4, false, 0, 0) (generic/nn/recurrent/gruCell.cpp):
   // one time step, no iArgs/tArgs/bArgs. DenseRecurrenceExpansion::GRU is the
   // time-looped rank-3 expansion, so the single-step cell states its math as the
   // D2 composite kGruCellGraph (RowGraph.cpp) with four real outputs r, u, c, h.
@@ -5330,7 +5335,7 @@ void registerOpTableKernelSpecs() {
               .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_sruCell)
-  // CUSTOM_OP_IMPL(sruCell, 4, 2, false, 0, 0) (generic/nn/recurrent/sruCell.cpp:47):
+  // CUSTOM_OP_IMPL(sruCell, 4, 2, false, 0, 0) (generic/nn/recurrent/sruCell.cpp):
   // one time step, no iArgs/tArgs/bArgs. The single-step cell states its math as
   // the composite kSruCellGraph (RowGraph.cpp); DenseRecurrenceExpansion::SRU is
   // the time-looped sru row below.
@@ -9576,8 +9581,24 @@ void registerOpTableKernelSpecs() {
   // array (x()), operand 1 = the second operand (scalar()/y()), the exact
   // same positional convention BROADCAST's own working alias already relies
   // on, so none of the three families swaps a and x.
-  require(legacyAlias(graph::LEGACY_SCALAR, scalar::IGamma, "igamma"));
-  require(legacyAlias(graph::LEGACY_SCALAR, scalar::IGammac, "igammac"));
+  // SCALAR (47/48) IGamma/IGammac take 1 tensor (a) + 1 scalar tArg (x), so they register as
+  // dedicated legacyScalarRow rows (carrying legacyFamily=LEGACY_SCALAR so kernelExprTArgInputCount
+  // and bindKernelExprTArgInputs bind tArg 0 as input 1), rather than aliasing the 2-tensor canonical
+  // "igamma"/"igammac" rows.
+  require(legacyScalarRow("IGamma", scalar::IGamma, false)
+              .body([](ExprGraph& g) {
+                Expr result = g.binary(ExprOp::IGAMMA, g.input(0), g.input(1));
+                g.setNodePolicy(result, DataType::DOUBLE, false);
+                return result;
+              })
+              .registerSpec(&err));
+  require(legacyScalarRow("IGammac", scalar::IGammac, false)
+              .body([](ExprGraph& g) {
+                Expr result = g.binary(ExprOp::IGAMMAC, g.input(0), g.input(1));
+                g.setNodePolicy(result, DataType::DOUBLE, false);
+                return result;
+              })
+              .registerSpec(&err));
   require(legacyAlias(graph::LEGACY_PAIRWISE_TRANSFORM, pairwise::IGamma, "igamma"));
   require(legacyAlias(graph::LEGACY_PAIRWISE_TRANSFORM, pairwise::IGammac, "igammac"));
 

@@ -116,6 +116,7 @@ constexpr const char* kOracleEnvironmentVariable = "env.variable";
 constexpr const char* kOracleFp16Compute = "env.fp16Compute";
 constexpr const char* kOracleTf32 = "env.tf32";
 constexpr const char* kOracleFusionScoring = "env.fusionScoring";
+constexpr const char* kOracleDefaultFloatDataType = "env.defaultFloatDataType";
 constexpr const char* kOracleBlasDelegationOff = "blas.delegationOff";
 constexpr const char* kOracleHostBlasGemm = "blas.hostGemm";
 constexpr const char* kOracleFusedGqaDecodeThreads = "launch.fusedGqaDecode";
@@ -197,6 +198,11 @@ SD_LIB_EXPORT bool fp16ComputePermitted();
 SD_LIB_EXPORT bool tf32Permitted();
 // Environment.tritonFusionScoring.
 SD_LIB_EXPORT bool fusionScoringEnabled();
+// Environment.defaultFloatDataType: the process default floating type used when a floating-join op has no floating input.
+SD_LIB_EXPORT DataType defaultFloatDataType();
+// Floating type-promotion join of `types` (matching ops::helpers::valueInputJoinType): the widest floating type among
+// `types`, or defaultFloatDataType() when none is floating.
+SD_LIB_EXPORT DataType valueInputFloatingJoinType(const std::vector<DataType>& types);
 // BlasHelper::delegationOff on the calling thread: SD_BLAS_FALLBACK, or a ThreadDelegationOff scope.
 SD_LIB_EXPORT bool blasDelegationOff();
 // Whether a host build's mmul hands a `type` GEMM to the linked BLAS (helpers/cpu/MmulHelper.cpp's sgemm/dgemm

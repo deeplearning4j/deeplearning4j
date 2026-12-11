@@ -69,7 +69,10 @@ DECLARE_SYN(if, Switch);
 // Switch moves its signal (input 0) into the taken branch's output and reads its condition (input 1) as a number. It
 // is not same-mode: that rule compared output 1 with the condition's type, refusing a FLOAT32 signal under a BOOL
 // condition. Every type set stays empty (any array); a string condition is refused by its kind (DataTypeAdmission.h).
-DECLARE_TYPES(Switch) { getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 2, 2); }
+DECLARE_TYPES(Switch) {
+  getOpDescriptor()->addInputRole(InputRole::CONTROL, {1}, 2, 2);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
+}
 #endif
 
 #if NOT_EXCLUDED(OP_While)

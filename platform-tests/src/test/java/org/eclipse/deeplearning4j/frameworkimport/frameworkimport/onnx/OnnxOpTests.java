@@ -26,10 +26,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -2049,6 +2051,18 @@ public class OnnxOpTests {
                 opDir,
                 1e-4, 1e-6,
                 1, "com.microsoft");
+        if (result.onnxRuntimeError != null && result.onnxRuntimeError.getMessage() != null
+                && result.onnxRuntimeError.getMessage().contains("Could not find an implementation for BiasAdd")) {
+            // ORT only registers com.microsoft::BiasAdd on CUDA EP, not CPU EP; verify SameDiff import directly.
+            Map<String, INDArray> inputMap = Map.of("A", input);
+            OnnxFrameworkImporter importer = new OnnxFrameworkImporter();
+            SameDiff sd = importer.runImport(
+                    result.modelFile.getAbsolutePath(), inputMap, false, false);
+            Map<String, INDArray> sdOutputs = sd.outputAll(inputMap);
+            INDArray expected = input.addRowVector(bias).add(skip);
+            compareOutputs(Map.of("D", expected), sdOutputs, 1e-4, 1e-6);
+            return;
+        }
         assertOpResult(result);
     }
 
@@ -2318,7 +2332,8 @@ public class OnnxOpTests {
                 modelFile.getAbsolutePath(), inputMap, false, false);
         Map<String, INDArray> sdOutputs = sd.outputAll(inputMap);
         assertNotNull(sdOutputs);
-        INDArray sdOutput = sdOutputs.values().iterator().next();
+        INDArray sdOutput = sdOutputs.get("Y");
+        assertNotNull(sdOutput, "Expected output Y in SameDiff outputs: " + sdOutputs.keySet());
         assertArrayEquals(new long[]{2, 3}, sdOutput.shape(), "SameDiff shape mismatch");
     }
 
@@ -2368,7 +2383,8 @@ public class OnnxOpTests {
         org.nd4j.autodiff.samediff.SameDiff sd = importer.runImport(
                 modelFile.getAbsolutePath(), inputMap, false, false);
         Map<String, INDArray> sdOutputs = sd.outputAll(inputMap);
-        INDArray sdOutput = sdOutputs.values().iterator().next();
+        INDArray sdOutput = sdOutputs.get("Y");
+        assertNotNull(sdOutput, "Expected output Y in SameDiff outputs: " + sdOutputs.keySet());
         assertArrayEquals(new long[]{2, 3}, sdOutput.shape());
     }
 

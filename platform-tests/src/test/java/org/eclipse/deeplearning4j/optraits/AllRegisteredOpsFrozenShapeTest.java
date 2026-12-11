@@ -128,11 +128,13 @@ public class AllRegisteredOpsFrozenShapeTest {
     // (outputShapeDependsOnInputValues &&= hasShapeValueInputs(numInputs, numIArgs))
     // and exercised end-to-end in TestValueDependentShapeClassification.
     private static final Set<String> MUST_NOT_BE_VALDEP = Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(
-            "gather_nd", "concat", "stack", "split", "split_v",
+            "gather_nd", "concat", "stack",
             "flatten", "flatten_2d",
-            "repeat"
-            // `reshape_no_copy` reads a shape tensor, while `tile` also accepts tensor
-            // multiples, so their local descriptors conservatively declare VALDEP.
+            "per_layer_embedding"
+            // `reshape_no_copy`, `tile`, `split`, `split_v`, and `repeat` accept tensor-wired
+            // shape/size/axis/repeat controls (declared via setShapeValueInputs/addShapeValueInputs),
+            // so their op-level descriptors carry VALUE_DEPENDENT_SHAPE and per-wiring resolution
+            // clears it for fixed-arity iArgs-only calls.
     )));
 
     // ── Ops whose output shape IS legitimately value-dependent ──────────────
@@ -149,6 +151,7 @@ public class AllRegisteredOpsFrozenShapeTest {
             "strided_slice",
             "tile",
             "range",
+            "split", "split_v", "repeat",
             // Optional tensor-wired control input (see MUST_NOT_BE_VALDEP comment above
             // for why these are op-level VALDEP despite also having a NOT-value-dependent
             // fixed-arity wiring).

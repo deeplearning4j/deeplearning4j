@@ -1539,13 +1539,21 @@ std::vector<CpuExprLane::Value> kexprWiden(CpuExprLane& lane, const CpuTensorArg
   // `index` none of them accepts: castStorage's int->float composition emitted arith.sitofp on `index`, which
   // mlir::verify rejects.
   if (value.getType().isIndex()) value = cpuIndexAsInteger(lane, value, mlirStorageType(*lane.builder, args.type), "WIDEN");
-  if (value.getType() == lane.compute) return {value};
+  const bool sourceFp8 = args.type == DataType::FLOAT8 || args.type == DataType::FLOAT8_E5M2;
+  if (!sourceFp8 && value.getType() == lane.compute) return {value};
   if (mlir::isa<mlir::FloatType>(mlir::getElementTypeOrSelf(value.getType())) &&
       mlir::isa<mlir::FloatType>(lane.compute))
     return {convertFloat(*lane.builder, lane.loc, value, lane.compute)};
   // A BOOL compute (i1) widens like NARROW's BOOL destination below; castStorage would hand
-  // back its one-byte BOOL element instead.
-  if (lane.compute.isInteger(1)) return {cpuLaneTruthy(lane, value)};
+  // back its one-byte BOOL element instead. Decode an FP8 byte code to FLOAT32 first so -0.0
+  // (0x80) tests false rather than treating the raw byte as non-zero.
+  if (lane.compute.isInteger(1)) {
+    if (sourceFp8) {
+      value = CpuIRBuilder::castStorage(*lane.builder, lane.loc, value, args.type, DataType::FLOAT32,
+                                        lane.builder->getContext());
+    }
+    return {cpuLaneTruthy(lane, value)};
+  }
   // Every remaining case -- an integer storage widening to a wider integer
   // compute, or a float storage widening to an integer compute (e.g. a
   // count/match-count reduction's per-element select(cond, 1.0, 0.0)
@@ -1567,17 +1575,23 @@ std::vector<CpuExprLane::Value> kexprNarrow(CpuExprLane& lane, const CpuTensorAr
   const mlir::Type valueElement = mlir::getElementTypeOrSelf(value.getType());
   const mlir::Type targetElement = mlirStorageType(*lane.builder, args.type);
   mlir::Type target = kernelspec::kspecWithElementType(value.getType(), targetElement);
-  if (value.getType() == target) return {value};
-  if (args.type == DataType::BOOL) return {cpuLaneTruthy(lane, value)};
   // FLOAT8 / FLOAT8_E5M2, on either side, is a UINT8 code indistinguishable
-  // from a plain i8 by MLIR type alone: caught here, before the int<->int
-  // branch below would treat a cross-format pair (E4M3FN -> E5M2) as a
-  // same-width no-op, and before the int<->int / float<->float branches
-  // would treat an integer source into FP8 as a plain truncation instead of
-  // the central FP8_NARROW composition (ConversionCompositions.h, ADR-0154).
+  // from a plain i8 by MLIR type alone: caught here, before the same-type
+  // shortcut or int<->int branch below would treat FP8 <-> i8 / E4M3FN <-> E5M2
+  // as a no-op, and before the int<->int / float<->float branches would treat
+  // an integer source into FP8 as a plain truncation instead of the central
+  // FP8_NARROW composition (ConversionCompositions.h, ADR-0154).
   const bool targetFp8 = args.type == DataType::FLOAT8 || args.type == DataType::FLOAT8_E5M2;
   const bool sourceFp8 = args.from == DataType::FLOAT8 || args.from == DataType::FLOAT8_E5M2;
+  if (args.type == DataType::BOOL) {
+    if (sourceFp8) {
+      value = CpuIRBuilder::castStorage(*lane.builder, lane.loc, value, args.from, DataType::FLOAT32,
+                                        lane.builder->getContext());
+    }
+    return {cpuLaneTruthy(lane, value)};
+  }
   if (targetFp8 || sourceFp8) {
+    if (targetFp8 && sourceFp8 && args.type == args.from) return {value};
     DataType sourceType;
     if (sourceFp8) {
       sourceType = args.from;
@@ -1592,6 +1606,7 @@ std::vector<CpuExprLane::Value> kexprNarrow(CpuExprLane& lane, const CpuTensorAr
     return {CpuIRBuilder::castStorage(*lane.builder, lane.loc, value, sourceType, args.type,
                                        lane.builder->getContext())};
   }
+  if (value.getType() == target) return {value};
   if (mlir::isa<mlir::FloatType>(valueElement) && mlir::isa<mlir::FloatType>(targetElement))
     return {convertFloat(*lane.builder, lane.loc, value, target)};
   if (mlir::isa<mlir::IntegerType>(valueElement) && mlir::isa<mlir::IntegerType>(targetElement)) {
@@ -1847,27 +1862,68 @@ struct CpuMapChunkPrimitives {
 // C order). A streamed CONTRACT's left operand is stream 0 and each
 // right/weight operand stream 1 + j; REDUCE / NORM read stream 0.
 std::vector<CpuExprLane::Value> kexprChunk(CpuExprLane& lane, const CpuTensorArgs& args) {
-  if (numelOf(args.shape) > 1) {
+  const LongType numel = numelOf(args.shape);
+  if (numel > 1) {
     // Gather the stream's independently addressed storage values into a real
-    // vector tile.
+    // vector tile via one runtime scf.for loop over a stack-saved stack buffer.
+    // Keeping IR size O(1) independent of numel avoids exploding MLIR
+    // Canonicalizer on wide reduction/norm tiles (e.g. 512-1024 lanes); using
+    // flat LLVM::StackSaveOp / StackRestoreOp (instead of memref.alloca_scope)
+    // avoids multi-block region verification failures after SCF->CF lowering
+    // while keeping stack usage bounded in loops and capture-free in parallelChunks.
+    mlir::OpBuilder& b = lane.ir();
+    const mlir::Location loc = lane.loc;
     const mlir::Value base = materializeAffineI64(lane, args);
-    std::vector<mlir::Value> elements;
-    for (LongType i = 0; i < numelOf(args.shape); ++i) {
-      mlir::Value at = lane.ir().create<mlir::arith::AddIOp>(lane.loc, base,
-          lane.ir().create<mlir::arith::ConstantIntOp>(lane.loc, i, 64));
-      at = lane.ir().create<mlir::arith::IndexCastOp>(lane.loc, lane.ir().getIndexType(), at);
+    const auto ptrType = mlir::LLVM::LLVMPointerType::get(b.getContext());
+    const mlir::Value savedStack = b.create<mlir::LLVM::StackSaveOp>(loc, ptrType);
+    const mlir::Value c0 = b.create<mlir::arith::ConstantIndexOp>(loc, 0);
+    const mlir::Value cNumel = b.create<mlir::arith::ConstantIndexOp>(loc, numel);
+    const mlir::Value c1 = b.create<mlir::arith::ConstantIndexOp>(loc, 1);
+    auto forOp = b.create<mlir::scf::ForOp>(loc, c0, cNumel, c1);
+    mlir::Type elemType;
+    mlir::Type storeType;
+    mlir::Value toStore;
+    bool isBool = false;
+    {
+      mlir::OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPoint(forOp.getBody()->getTerminator());
+      const mlir::Value iv = forOp.getInductionVar();
+      const mlir::Value iv64 = b.create<mlir::arith::IndexCastOp>(loc, b.getI64Type(), iv);
+      mlir::Value at = b.create<mlir::arith::AddIOp>(loc, base, iv64);
+      at = b.create<mlir::arith::IndexCastOp>(loc, b.getIndexType(), at);
       if (args.read.present())
-        at = kernelspec::kspecReadPosition(lane.ir(), lane.loc, at, args.read.space, args.read.scales);
+        at = kernelspec::kspecReadPosition(b, loc, at, args.read.space, args.read.scales);
       mlir::Value element = lane.stream(args.stream)(at, args.read.present() ? args.read.order : 'c');
       // bf16 is raw 16-bit storage in this pipeline (BFloat16Storage.h): only a
       // scalar may carry it. Each element widens exactly to f32 before it
       // joins a tile; the template's WIDEN to the compute type follows.
       if (mlir::isa<mlir::BFloat16Type>(element.getType()))
-        element = convertFloat(lane.ir(), lane.loc, element, lane.ir().getF32Type());
-      elements.push_back(element);
+        element = convertFloat(b, loc, element, b.getF32Type());
+      elemType = element.getType();
+      isBool = elemType.isInteger(1);
+      storeType = isBool ? b.getI8Type() : elemType;
+      toStore = isBool ? b.create<mlir::arith::ExtUIOp>(loc, storeType, element).getResult() : element;
     }
-    const auto tile = mlir::VectorType::get(args.shape, elements.front().getType());
-    return {lane.ir().create<mlir::vector::FromElementsOp>(lane.loc, tile, elements)};
+    mlir::Value buf;
+    {
+      mlir::OpBuilder::InsertionGuard allocGuard(b);
+      b.setInsertionPoint(forOp);
+      const auto bufType = mlir::MemRefType::get({numel}, storeType);
+      buf = b.create<mlir::memref::AllocaOp>(loc, bufType);
+    }
+    {
+      mlir::OpBuilder::InsertionGuard storeGuard(b);
+      b.setInsertionPoint(forOp.getBody()->getTerminator());
+      b.create<mlir::memref::StoreOp>(loc, toStore, buf, mlir::ValueRange{forOp.getInductionVar()});
+    }
+    const auto flatVecType = mlir::VectorType::get({numel}, storeType);
+    mlir::Value loaded = b.create<mlir::vector::LoadOp>(loc, flatVecType, buf, mlir::ValueRange{c0});
+    b.create<mlir::LLVM::StackRestoreOp>(loc, savedStack);
+    if (isBool)
+      loaded = b.create<mlir::arith::TruncIOp>(loc, mlir::VectorType::get({numel}, elemType), loaded);
+    if (args.shape.size() != 1)
+      loaded = b.create<mlir::vector::ShapeCastOp>(loc, mlir::VectorType::get(args.shape, elemType), loaded);
+    return {loaded};
   }
   requireScalarShape(args.shape, "CHUNK");
   if (args.read.present()) {

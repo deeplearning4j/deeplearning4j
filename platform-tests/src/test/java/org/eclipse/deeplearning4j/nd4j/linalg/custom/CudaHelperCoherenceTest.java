@@ -357,7 +357,7 @@ public class CudaHelperCoherenceTest extends BaseNd4jTestWithBackends {
                 coords[d] = rest % shape[d];
                 rest /= shape[d];
             }
-            array.putScalar(coords, values[k]);
+            array.putScalar(coords, type == DataType.BOOL ? (values[k] != 0.0 ? 1.0 : 0.0) : values[k]);
         }
         return array;
     }

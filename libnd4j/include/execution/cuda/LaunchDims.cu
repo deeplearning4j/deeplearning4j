@@ -838,7 +838,7 @@ dim3 getReduceAllDims(sd::LongType xLength) {
   // length; this function only ever hands back a constant dim3.
   auto blockWidth = 256;
   auto numBlocks = SD_CUDA_BLOCK_SIZE / 2;
-  dim3 launchDims(numBlocks == 0 ? 1 : numBlocks, blockWidth, 8192);
+  dim3 launchDims(numBlocks == 0 ? 1 : numBlocks, blockWidth, 0);
   return launchDims;
 }
 
@@ -1684,16 +1684,17 @@ dim3 digammaDims(sd::LongType length) {
 
 
 dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen) {
-  // Threads stride over one row: 256, or 512/1024 for longer rows, shrunk to the row length in
-  // whole warps. The block max reductions need full warps, so any BLOCK override is clamped to
-  // [32, 1024] and rounded down to a warp multiple before it caps the threads.
-  int threadsPerBlock = rowLen > 512 ? 1024 : rowLen > 256 ? 512 : 256;
+  // Threads stride over one row: cap at 256 so the quantize kernel stays within the
+  // per-block register budget (65536 regs/block) across all dtypes/formats, shrunk to
+  // the row length in whole warps. The block max reductions need full warps, so any
+  // BLOCK override is clamped to [32, 256] and rounded down to a warp multiple.
+  int threadsPerBlock = 256;
   if (rowLen < threadsPerBlock) {
     threadsPerBlock = static_cast<int>(((rowLen + 31) / 32) * 32);
     if (threadsPerBlock < 32) threadsPerBlock = 32;
   }
   int maxThreads = BLOCK_SIZE_KV_CACHE_QUANTIZE;
-  maxThreads = std::max(32, std::min(1024, maxThreads));
+  maxThreads = std::max(32, std::min(256, maxThreads));
   maxThreads = (maxThreads / 32) * 32;
   threadsPerBlock = std::min(threadsPerBlock, maxThreads);
 

@@ -86,6 +86,9 @@ class TritonGraphBackend : public GraphBackend {
   // tritonKernelLane registered for this engine and the device profiles the
   // constructor registered.
   const char* kernelLaneEngine() const override;
+  bool isRawBufferCopySlot(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) const;
+  bool canResolveSlot(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) override;
+  std::string slotRejection(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) override;
 
   // Segment admission: compileSegment builds a mixed segment (compiled ranges
   // with native ordered ranges between them), so a multi-slot range is
@@ -628,6 +631,9 @@ class TritonGraphBackend : public GraphBackend {
     // Lets lookup sites that don't have outputSlots (e.g. copyConsolidatedArgTableToDevice,
     // getGapSlots) reconstruct the exact SegmentCacheKey without recomputing.
     size_t segInternalDtypeHash = 0;
+    // Raw-buffer layout transport (LayoutStorageAction::BUFFER_BYTES: linear_copy, bitcast).
+    bool rawBufferCopy = false;
+    bool rawBufferReinterpret = false;
 
     // The scratch the stages of the segment's dispatches exchange through:
     // every dispatch's TritonStagedDispatch::scratch, appended in plan order

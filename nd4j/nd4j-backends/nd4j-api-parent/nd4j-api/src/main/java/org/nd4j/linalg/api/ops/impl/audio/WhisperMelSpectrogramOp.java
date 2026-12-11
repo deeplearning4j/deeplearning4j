@@ -89,30 +89,25 @@ public class WhisperMelSpectrogramOp extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (iArguments.size() >= 5) {
+            this.sampleRate = iArguments.get(0).intValue();
+            this.fftSize = iArguments.get(1).intValue();
+            this.hopLength = iArguments.get(2).intValue();
+            this.numMelBins = iArguments.get(3).intValue();
+            this.targetFrames = iArguments.get(4).intValue();
+        }
+        if (tArguments.size() >= 2) {
+            this.lowerEdgeHz = tArguments.get(0);
+            this.upperEdgeHz = tArguments.get(1);
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        // whisper_mel_spectrogram (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp,
-        // whisperMelSpectrogram_) computes a power=2 mel spectrogram via melSpectrogram_ (identical
-        // pipeline to MelSpectrogram), pads/trims the frame axis to targetFrames, then applies
-        // log10(max(.,1e-10)), clamps below at (globalMax-8) (globalMax = the per-batch max over the
-        // whole padded/trimmed array), and an affine (x+4)/4. The clamp and globalMax are both
-        // data-dependent "route gradient to the winning side/argmax" reductions (same convention as
-        // AudioNormalize's peak-mode gradient, ties split equally); chaining those through log10 and
-        // the mel_spectrogram adjoint gives the full gradient. The 1e-10 floor inside log10 is not
-        // reproduced (unreachable for generic positive-energy test input).
-        // Only the RANK (1 vs 2) is a graph-topology choice that must be known here, not a size value --
-        // see STFT.doDiff's comment for why frame extraction/overlap-add are a gatherNd/scatterNdAdd pair
-        // sharing one index tensor rather than a Java loop over rawNumFrames. targetFrames stays static
-        // Java config (Whisper always pads/trims to a fixed frame count, independent of input length,
-        // unlike rawNumFrames); the pad-vs-trim choice below is no longer a Java `if` on rawNumFrames
-        // (itself now dynamic) -- it is unified into one gather+mask expression that produces the right
-        // answer in both cases uniformly (see the comment at melSumPadded below).
+        configureFromArguments();
         SDVariable signal = arg(0);
-        long[] sigShape = signal.getShape();
-        Preconditions.checkState(sigShape != null,
-                "WhisperMelSpectrogramOp gradient requires a statically known signal RANK");
-        int sigRank = sigShape.length;
-        Preconditions.checkState(sigRank == 1 || sigRank == 2,
-                "WhisperMelSpectrogramOp gradient supports rank 1 or 2 signal, got rank %s", sigRank);
         int numFreqBins = fftSize / 2 + 1;
 
         double[] hann = new double[fftSize];
@@ -139,7 +134,8 @@ public class WhisperMelSpectrogramOp extends DynamicCustomOp {
         SDVariable melConst = sameDiff.constant(Nd4j.createFromArray(melFb)
                 .reshape(1, 1, numMelBins, numFreqBins).castTo(signal.dataType()));
 
-        SDVariable sig2d = sigRank == 1 ? sameDiff.expandDims(signal, 0) : signal;
+        SDVariable sig2d = signal.reshape(sameDiff.stack(0, sameDiff.constant(-1L),
+                sameDiff.sizeAt(signal, -1).castTo(DataType.INT64)));
 
         SDVariable batchV = sameDiff.sizeAt(sig2d, 0).castTo(DataType.INT64);
         SDVariable numSamplesF = sameDiff.sizeAt(sig2d, 1).castTo(DataType.DOUBLE);
@@ -179,7 +175,10 @@ public class WhisperMelSpectrogramOp extends DynamicCustomOp {
         SDVariable validMaskBroadcast = validMaskVec.reshape(1, 1, targetFrames);
         SDVariable melSumPadded = sameDiff.gather(melSum, idxClamped, 2).mul(validMaskBroadcast);
 
-        SDVariable u = sameDiff.math().log(melSumPadded).div(Math.log(10.0)); // [batch,numMelBins,targetFrames]
+        SDVariable floorVal = sameDiff.constant(1e-10).castTo(melSumPadded.dataType());
+        SDVariable melSafe = sameDiff.math().max(melSumPadded, floorVal);
+        SDVariable aboveFloor = sameDiff.gt(melSumPadded, floorVal).castTo(melSumPadded.dataType());
+        SDVariable u = sameDiff.math().log(melSafe).div(Math.log(10.0)); // [batch,numMelBins,targetFrames]
         SDVariable globalMax = sameDiff.max(u, true, 1, 2); // [batch,1,1]
         SDVariable clampMin = globalMax.sub(8.0);
         SDVariable maskPass = sameDiff.gte(u, clampMin).castTo(u.dataType());
@@ -190,7 +189,7 @@ public class WhisperMelSpectrogramOp extends DynamicCustomOp {
         SDVariable dOut = grad.get(0); // [batch, numMelBins, targetFrames]
         SDVariable sFloor = sameDiff.sum(dOut.mul(maskFloor), true, 1, 2).div(4.0); // [batch,1,1]
         SDVariable dU = dOut.mul(maskPass).div(4.0).add(sFloor.mul(argmaxMask).div(tieCount));
-        SDVariable dMelSumPadded = dU.div(melSumPadded).div(Math.log(10.0));
+        SDVariable dMelSumPadded = dU.mul(aboveFloor).div(melSafe).div(Math.log(10.0));
 
         // Backward of the unified forward gather+mask: scatter the (masked) incoming gradient back
         // through the same idxClamped index vector via GatherBp, reusing melSum's own dynamic shape
@@ -213,7 +212,7 @@ public class WhisperMelSpectrogramOp extends DynamicCustomOp {
         // unfold -- scatterNdAdd sums contributions from every frame that reads a given sample,
         // mirroring the forward gather's many-to-one read pattern (same technique as STFT/MelSpectrogram).
         SDVariable dSignal2d = sameDiff.scatterNdAdd(sameDiff.zerosLike(sig2d), indices, dFrames);
-        SDVariable dSignal = sigRank == 1 ? sameDiff.squeeze(dSignal2d, 0) : dSignal2d;
+        SDVariable dSignal = dSignal2d.reshape(sameDiff.shape(signal));
         return Collections.singletonList(dSignal);
     }
 

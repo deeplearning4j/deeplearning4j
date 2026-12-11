@@ -85,6 +85,22 @@ public class MelSpectrogram extends DynamicCustomOp {
         addTArgument(power);
     }
 
+    @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (iArguments.size() >= 4) {
+            this.sampleRate = iArguments.get(0).intValue();
+            this.fftSize = iArguments.get(1).intValue();
+            this.hopLength = iArguments.get(2).intValue();
+            this.numMelBins = iArguments.get(3).intValue();
+        }
+        if (tArguments.size() >= 3) {
+            this.lowerEdgeHz = tArguments.get(0);
+            this.upperEdgeHz = tArguments.get(1);
+            this.power = tArguments.get(2);
+        }
+    }
+
     static double hzToMel(double hz) {
         return 2595.0 * Math.log10(1.0 + hz / 700.0);
     }
@@ -121,6 +137,7 @@ public class MelSpectrogram extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
+        configureFromArguments();
         // mel_spectrogram (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, melSpectrogram_)
         // extracts overlapping Hann-windowed frames (stride hopLength, length fftSize), computes a real
         // DFT (same re/im convention as stft: Yre=sum frame*cos, Yim=-sum frame*sin), a power spectrum
@@ -131,17 +148,7 @@ public class MelSpectrogram extends DynamicCustomOp {
         Preconditions.checkState(power == 2.0,
                 "MelSpectrogram gradient currently supports only the default power=2.0 (power spectrum); got %s",
                 power);
-        // Only the RANK (1 vs 2) is a graph-topology choice that must be known here, not a size value --
-        // see STFT.doDiff's comment for why a Java loop over numFrames cannot be made numFrames-dynamic,
-        // and why frame extraction/overlap-add are a gatherNd/scatterNdAdd pair sharing one index tensor
-        // instead. The mel-filterbank/DFT/Hann matrices below stay static Java constants: they depend only
-        // on fftSize/sampleRate/numMelBins/lowerEdgeHz/upperEdgeHz, which are op config, never signal size.
         SDVariable signal = arg(0);
-        long[] sigShape = signal.getShape();
-        Preconditions.checkState(sigShape != null, "MelSpectrogram gradient requires a statically known signal RANK");
-        int sigRank = sigShape.length;
-        Preconditions.checkState(sigRank == 1 || sigRank == 2,
-                "MelSpectrogram gradient supports rank 1 or 2 signal, got rank %s", sigRank);
         int numFreqBins = fftSize / 2 + 1;
 
         double[] hann = new double[fftSize];
@@ -168,7 +175,8 @@ public class MelSpectrogram extends DynamicCustomOp {
         SDVariable melConst = sameDiff.constant(Nd4j.createFromArray(melFb)
                 .reshape(1, 1, numMelBins, numFreqBins).castTo(signal.dataType()));
 
-        SDVariable sig2d = sigRank == 1 ? sameDiff.expandDims(signal, 0) : signal;
+        SDVariable sig2d = signal.reshape(sameDiff.stack(0, sameDiff.constant(-1L),
+                sameDiff.sizeAt(signal, -1).castTo(DataType.INT64)));
 
         SDVariable batchV = sameDiff.sizeAt(sig2d, 0).castTo(DataType.INT64);
         SDVariable numSamplesF = sameDiff.sizeAt(sig2d, 1).castTo(DataType.DOUBLE);
@@ -204,7 +212,7 @@ public class MelSpectrogram extends DynamicCustomOp {
         SDVariable dFrames = dFramesWindowed.mul(hannConst);
 
         SDVariable dSignal2d = sameDiff.scatterNdAdd(sameDiff.zerosLike(sig2d), indices, dFrames);
-        SDVariable dSignal = sigRank == 1 ? sameDiff.squeeze(dSignal2d, 0) : dSignal2d;
+        SDVariable dSignal = dSignal2d.reshape(sameDiff.shape(signal));
         return Collections.singletonList(dSignal);
     }
 

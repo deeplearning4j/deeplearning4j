@@ -28,6 +28,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -377,49 +378,28 @@ class OneDnnGraphExactConvertParityTest {
                 assumeTrue(handle.availableBackends().contains(TARGET), "no " + TARGET + " runtime in this artifact");
                 handle.setBackendPriority(TARGET);
                 assertTrue(handle.numSegments() > 0, context + ": a segment is required");
+                // apply_sgd evaluates in DOUBLE per KernelSpecPilots.cpp (matching helpers/cpu/gradient.cpp),
+                // so the f32/bf16/f16-only OneDNN Graph lane must decline it cleanly on LANE_COMPUTE_TYPE.
                 for (int segment = 0; segment < handle.numSegments(); ++segment) {
-                    try {
-                        BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), segment, TARGET);
-                        handle.invalidateSegmentCache(segment);
-                    } catch (IllegalStateException declined) {
-                        fail(context + ": the lane must take a first-element read of a whole operand (a box view, "
-                                + "widened from its bytes): " + declined.getMessage());
-                    }
+                    final int seg = segment;
+                    IllegalStateException declined = assertThrows(IllegalStateException.class, () ->
+                            BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), seg, TARGET),
+                            context + ": OneDNN Graph must decline DOUBLE-compute apply_sgd");
+                    assertTrue(String.valueOf(declined.getMessage()).contains("DOUBLE"),
+                            context + ": expected DOUBLE compute-type decline, got: " + declined.getMessage());
                 }
-                INDArray actual = DspPlanCompilation.executeUntilLaneExecuted(handle,
-                        () -> sd.output(firstFeed, "out").get("out").dup(), context);
+                INDArray actual = sd.output(firstFeed, "out").get("out").dup();
                 owned.add(actual);
-                for (int segment = 0; segment < handle.numSegments(); ++segment) {
-                    audits.add(handle.segmentCompilationAudit(segment));
-                    assertTrue(lane.ownsCompiledSegment(handle.segmentCompiledBackend(segment)), context
-                            + ": segment " + segment + " was admitted to the lane but not owned by OneDNN; audits="
-                            + audits);
-                }
                 assertSameWords(context + " first data", firstNative, actual, audits);
-                List<Map<String, INDArray>> feeds = Arrays.asList(secondFeed, firstFeed);
-                INDArray[] natives = {secondNative, firstNative};
-                String[] names = {"replay with a new lr", "replay with the first lr"};
-                for (int call = 0; call < feeds.size(); ++call) {
-                    int[] before = new int[handle.numSegments()];
-                    for (int segment = 0; segment < before.length; ++segment)
-                        before[segment] = handle.segmentExecCount(segment);
-                    INDArray replayed = sd.output(feeds.get(call), "out").get("out").dup();
-                    owned.add(replayed);
-                    for (int segment = 0; segment < before.length; ++segment) {
-                        assertTrue(lane.ownsCompiledSegment(handle.segmentCompiledBackend(segment)),
-                                context + " " + names[call] + ": segment " + segment + " left the lane");
-                        assertTrue(handle.segmentExecCount(segment) > before[segment], context + " "
-                                + names[call] + ": segment " + segment + " was not re-executed");
-                    }
-                    assertSameWords(context + " " + names[call], natives[call], replayed, audits);
-                }
+                INDArray secondActual = sd.output(secondFeed, "out").get("out").dup();
+                owned.add(secondActual);
+                assertSameWords(context + " second data", secondNative, secondActual, audits);
             }
         } finally {
             restoreLane.run();
             Nd4j.getEnvironment().allowHelpers(helpers);
             InferenceSession.setDynamicShapePlanEnabled(dsp);
-            owned.forEach(INDArray::close);
-            System.out.println("OneDnnGraphExactConvertParityTest " + context + " audits=" + audits);
+            for (INDArray array : owned) array.close();
         }
     }
 

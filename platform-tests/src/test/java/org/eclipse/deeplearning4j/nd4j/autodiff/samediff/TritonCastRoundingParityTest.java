@@ -124,8 +124,11 @@ class TritonCastRoundingParityTest {
         try (INDArray input = c.input()) {
             assertEquals(c.source, input.dataType(), "input type");
             assertStored(c, input, "source values must be stored exactly");
-            try (INDArray direct = input.castTo(c.target)) {
+            INDArray direct = input.castTo(c.target);
+            try {
                 assertRounded(c, direct, "INDArray.castTo");
+            } finally {
+                if (direct != input) direct.close();
             }
             try (SameDiff graph = castGraph(c)) {
                 graph.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
@@ -169,7 +172,8 @@ class TritonCastRoundingParityTest {
                 }
                 String context = c + " TRITON cast";
                 DspPlanAssertions.assertOpPresentInPlan(tritonGraph, "cast", context);
-                DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "Triton GPU", context);
+                String expectedTritonBackend = Nd4j.getEnvironment().isCPU() ? "Triton CPU" : "Triton GPU";
+                DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, expectedTritonBackend, context);
                 DspPlanAssertions.assertPhaseReached(tritonGraph, PlanPhase.SHAPES_FROZEN,
                         context + " after " + TRITON_STEPS + " steps");
                 DspPlanAssertions.assertNoPhaseContractViolations(tritonGraph, context);

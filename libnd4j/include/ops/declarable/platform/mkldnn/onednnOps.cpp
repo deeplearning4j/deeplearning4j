@@ -208,8 +208,9 @@ std::vector<VendorEdgeFact> oneDnnClampEdges(VendorEdgeOperand operand) {
       vendorEdgeOn(operand, vendorEdgeFigureFrom(VendorEdgeParam::CLAMP_LOW,
                                                  vendorEdge(VendorEdgeKind::CLAMP_NAN_PICK,
                                                             "onednn-clip-maxps-nan-gives-the-low-bound"))),
-      vendorEdgeOn(operand, vendorEdge(VendorEdgeKind::SIGNED_ZERO, 0.0, true, 0.0, true, 0.0, false,
-                                       "onednn-clip-maxps-minps-zero-tie-gives-the-bound")),
+      vendorEdgeOn(VendorEdgeOperand::NATIVE_OUTPUT,
+                   vendorEdge(VendorEdgeKind::SIGNED_ZERO, 0.0, true, 0.0, true, 0.0, false,
+                              "onednn-clip-maxps-minps-zero-tie-gives-the-bound")),
       oneDnnBf16StoreFlush(operand)};
   if (operand == VendorEdgeOperand::NATIVE_OUTPUT)
     facts.push_back(vendorEdgeOn(VendorEdgeOperand::PRE_ACTIVATION,
@@ -1350,20 +1351,26 @@ std::vector<DelegatedOp> oneDnnOps() {
   // mode of its own (searched: no fpmath_mode / set_rnn_tparams / denormal / FTZ / DAZ / fesetenv
   // call anywhere under ops/declarable/platform/mkldnn/) -- this is oneDNN's own internal RNN JIT
   // behavior, not something our invocation enables or can disable.
-  ops.push_back(kernelspec::delegate(
-      kernelspec::denseRecurrenceRegionMapping(kDenseRecurrenceApi, "onednn_lstm_layer", 1,
-                                               kOneDnnDenseRecurrenceUniformStorage,
-                                               kernelspec::DenseRecurrenceOpKind::LSTM_LAYER,
-                                               /*approximateTranscendental=*/true,
-                                               /*preservesSubnormals=*/false),
-      oneDnnLstmLayerPrimitive()));
-  ops.push_back(kernelspec::delegate(
-      kernelspec::denseRecurrenceRegionMapping(kDenseRecurrenceApi, "onednn_gru", 1,
-                                               kOneDnnDenseRecurrenceUniformStorage,
-                                               kernelspec::DenseRecurrenceOpKind::GRU,
-                                               /*approximateTranscendental=*/true,
-                                               /*preservesSubnormals=*/false),
-      oneDnnGruPrimitive()));
+  const VendorEdgeFact rnnSubnormalFlush = vendorEdgeOn(
+      VendorEdgeOperand::NATIVE_OUTPUT,
+      vendorEdgeFor(DataType::FLOAT32,
+                    vendorEdge(VendorEdgeKind::FLUSH_TO_ZERO, -kEdgeUnbounded, true, kEdgeUnbounded, true,
+                               static_cast<double>(std::numeric_limits<float>::min()), false,
+                               "onednn-rnn-postgemm-jit-eltwise-flushes-subnormals")));
+  auto lstmMapping = kernelspec::denseRecurrenceRegionMapping(
+      kDenseRecurrenceApi, "onednn_lstm_layer", 1, kOneDnnDenseRecurrenceUniformStorage,
+      kernelspec::DenseRecurrenceOpKind::LSTM_LAYER,
+      /*approximateTranscendental=*/true,
+      /*preservesSubnormals=*/false);
+  lstmMapping.vendorEdges.push_back(rnnSubnormalFlush);
+  ops.push_back(kernelspec::delegate(std::move(lstmMapping), oneDnnLstmLayerPrimitive()));
+  auto gruMapping = kernelspec::denseRecurrenceRegionMapping(
+      kDenseRecurrenceApi, "onednn_gru", 1, kOneDnnDenseRecurrenceUniformStorage,
+      kernelspec::DenseRecurrenceOpKind::GRU,
+      /*approximateTranscendental=*/true,
+      /*preservesSubnormals=*/false);
+  gruMapping.vendorEdges.push_back(rnnSubnormalFlush);
+  ops.push_back(kernelspec::delegate(std::move(gruMapping), oneDnnGruPrimitive()));
 
   return ops;
 }

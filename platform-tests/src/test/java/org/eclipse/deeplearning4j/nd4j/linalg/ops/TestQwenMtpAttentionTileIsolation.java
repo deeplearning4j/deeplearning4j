@@ -18,6 +18,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Standalone reproduction of the Qwen MTP predictor decode-attention tile:
@@ -48,7 +49,7 @@ public class TestQwenMtpAttentionTileIsolation {
 
     @Test
     public void decodeAttentionTileMatchesReferenceAcrossMtpPositions() {
-        assertTrue(Nd4j.backends().isCudaAvailable(), "CUDA-only tile isolation (failure only reproduces there)");
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA-only tile isolation (failure only reproduces there)");
         double scale = 1.0 / Math.sqrt(HEAD_DIM);
 
         SameDiff sd = SameDiff.create();

@@ -26,6 +26,7 @@ import org.deeplearning4j.ui.model.stats.api.StatsInitializationReport;
 
 import java.io.*;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.util.Map;
 
@@ -172,6 +173,9 @@ public class JavaStatsInitializationReport implements StatsInitializationReport 
 
         Field[] fields = JavaStatsInitializationReport.class.getDeclaredFields();
         for (Field f : fields) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
             f.setAccessible(true);
             try {
                 f.set(this, f.get(r));

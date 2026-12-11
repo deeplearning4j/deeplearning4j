@@ -1256,8 +1256,19 @@ struct Emitter {
     if (enter) enter();
     // After `enter`: a position rebind changes the binding the constant
     // resolves against.
-    if (args.op == TensorOp::FILL || args.op == TensorOp::PAD)
-      args.literal = resolveExprLiteral(args.constant, lane.boundCompute(), lane.integerWidth() != 0);
+    if (args.op == TensorOp::FILL || args.op == TensorOp::PAD) {
+      if (args.hasIntegerConstant && lane.integerWidth() != 0) {
+        args.literal.present = true;
+        args.literal.integral = true;
+        args.literal.type = lane.boundCompute();
+        const int width = lane.integerWidth();
+        const uint64_t raw = static_cast<uint64_t>(args.integerConstant);
+        args.literal.bits = width >= 64 ? raw : (raw & ((uint64_t{1} << width) - 1));
+        args.literal.value = static_cast<double>(args.integerConstant);
+      } else {
+        args.literal = resolveExprLiteral(args.constant, lane.boundCompute(), lane.integerWidth() != 0);
+      }
+    }
     const ProgramPresentation& presentation = activeProgramPresentation();
     args.perPosition = heldPerPosition(presentation, args.shape);
     args.publish = args.op == TensorOp::BROADCAST && publishesRowValue(presentation, args.shape);
@@ -1308,6 +1319,16 @@ struct Emitter {
     args.op = TensorOp::FILL;
     args.shape = shape;
     args.constant = constant;
+    return one(std::move(args));
+  }
+
+  Value fillInt(const std::vector<LongType>& shape, LongType integerConstant) const {
+    TensorTokenArgs<Value> args;
+    args.op = TensorOp::FILL;
+    args.shape = shape;
+    args.constant = static_cast<double>(integerConstant);
+    args.hasIntegerConstant = true;
+    args.integerConstant = integerConstant;
     return one(std::move(args));
   }
 
@@ -1976,7 +1997,12 @@ template <typename Lane>
 typename Lane::Value positionCarrierFoldValue(const Emitter<Lane>& e, const ReducePass& pass, double value,
                                               const std::vector<LongType>& shape) {
   if (!pass.needsReducePosition) return e.fill(shape, value);
-  return e.positionRegion().map(positionCarrierGraph(value), {}, shape);
+  const Emitter<Lane> r = e.positionRegion();
+  const typename Lane::Value mapped = r.map(positionCarrierGraph(value), {}, shape);
+  LongType elements = 1;
+  for (LongType extent : shape) elements *= extent;
+  if (elements > 1 && e.tables.tensors.mode(TensorOp::RESHAPE) == TensorTokenMode::EMIT) return r.reshape(mapped, shape);
+  return mapped;
 }
 
 // The finalize of a value pass over its accumulator (kept shape) and its
@@ -1988,6 +2014,25 @@ typename Lane::Value finalizePass(const Emitter<Lane>& e, const ReducePass& pass
                                   const std::vector<typename Lane::Value>& extraAccumulators,
                                   const std::vector<typename Lane::Value>& earlier) {
   const Emitter<Lane> r = pass.needsReducePosition ? e.positionRegion() : e;
+  // Empty-slice reduce_mean (sum / 0): native CUDA/CPU reduce_float explicitly writes canonical
+  // quiet NaN (DataTypeUtils::nanOrZero<Z>(): 0x7fc00000 for FLOAT32, 0x7ff8000000000000 for DOUBLE,
+  // 0x7fff for HALF), whereas runtime GPU 0.0 / 0.0 evaluates to hardware NaN bits (0x7fffffff /
+  // 0xfff8000000000000). Emit canonical quiet_NaN() directly when g.count == 0.
+  if (g.count == 0 && pass.monoid == ReduceMonoid::SUM && pass.extras.empty() && !pass.finalize.empty()) {
+    const int rootIdx = pass.finalize.rootIndex();
+    const auto& nodes = pass.finalize.nodes();
+    if (rootIdx >= 0 && static_cast<size_t>(rootIdx) < nodes.size()) {
+      const ExprNode& root = nodes[static_cast<size_t>(rootIdx)];
+      if (root.op == ExprOp::DIV && root.a >= 0 && root.b >= 0 &&
+          static_cast<size_t>(root.a) < nodes.size() && static_cast<size_t>(root.b) < nodes.size()) {
+        const ExprNode& num = nodes[static_cast<size_t>(root.a)];
+        const ExprNode& den = nodes[static_cast<size_t>(root.b)];
+        if (num.op == ExprOp::INPUT && num.index == 0 && den.op == ExprOp::INPUT && den.index == 1) {
+          return r.fill(g.kept, std::numeric_limits<double>::quiet_NaN());
+        }
+      }
+    }
+  }
   std::vector<typename Lane::Value> inputs{accumulator, r.fill(g.kept, static_cast<double>(g.count))};
   inputs.insert(inputs.end(), extraAccumulators.begin(), extraAccumulators.end());
   inputs.insert(inputs.end(), earlier.begin(), earlier.end());
@@ -3506,8 +3551,22 @@ RouteVerdict admitReduce(Lane& lane, const KernelLane<Lane>& tables, const Reduc
   if (reduceMonoidIsIndex(last) && !indexPickOf(last).noneUnlessPositive && contract.count == 0 &&
       kernel_templates::elementsOf(contract.outputShape) != 0)
     return "an empty reduction has no position";
+  // A whole-array reduction over a multi-rank tensor (axes = {0, 1, ..., rank - 1}) folds every element
+  // in C-order into a single output, so when the fold expands (e.g. nativeCpuReduceOrder chunks > 1)
+  // it presents identically as a 1D [count] tensor reduced over its sole last axis {0} via RESHAPE.
+  auto wholeExpandedAllAxes = [&]() -> bool {
+    if (!kernel_templates::reduceExpands(tables, order) || axes.size() != shape.size() || shape.size() <= 1 ||
+        contract.count != kernel_templates::elementsOf(shape))
+      return false;
+    for (size_t i = 0; i < axes.size(); ++i)
+      if (axes[i] != static_cast<int>(i)) return false;
+    return true;
+  };
+  const bool flattenWholeExpanded = wholeExpandedAllAxes();
+  const std::vector<LongType> flatShape = flattenWholeExpanded ? std::vector<LongType>{contract.count} : shape;
+  const std::vector<int> flatAxes = flattenWholeExpanded ? std::vector<int>{0} : axes;
   kernel_templates::PassGeometry geometry;
-  illegal = kernel_templates::admitGeometry(lane, tables, program.passes, shape, axes, contract.count, order,
+  illegal = kernel_templates::admitGeometry(lane, tables, program.passes, flatShape, flatAxes, contract.count, order,
                                             geometry, position);
   if (!illegal.empty()) return contract.row->name + ": " + illegal;
   illegal = kernel_templates::requireTokens(tables.tensors, {TensorOp::WIDEN, TensorOp::NARROW, TensorOp::RESHAPE});
@@ -3545,11 +3604,25 @@ typename Lane::Value emitReduce(Lane& lane, const KernelLane<Lane>& tables, cons
   }
   if (contract.identity) return data[0];
   const ReduceProgram program = reduceProgramOf(contract);
+  auto wholeExpandedAllAxes = [&]() -> bool {
+    if (!kernel_templates::reduceExpands(tables, order) || axes.size() != shape.size() || shape.size() <= 1 ||
+        contract.count != kernel_templates::elementsOf(shape))
+      return false;
+    for (size_t i = 0; i < axes.size(); ++i)
+      if (axes[i] != static_cast<int>(i)) return false;
+    return true;
+  };
+  const bool flattenWholeExpanded = wholeExpandedAllAxes();
+  const std::vector<LongType> flatShape = flattenWholeExpanded ? std::vector<LongType>{contract.count} : shape;
+  const std::vector<int> flatAxes = flattenWholeExpanded ? std::vector<int>{0} : axes;
   kernel_templates::PassGeometry geometry;
-  kernel_templates::admitGeometry(tables.tensors, program.passes, shape, axes, contract.count, order, geometry);
+  kernel_templates::admitGeometry(tables.tensors, program.passes, flatShape, flatAxes, contract.count, order, geometry);
   const kernel_templates::Emitter<Lane> e = kernel_templates::reduceEmitter(lane, tables, program, position);
   std::vector<typename Lane::Value> x;
-  for (const typename Lane::Value& d : data) x.push_back(reduceElementValue(e, contract, d));
+  for (const typename Lane::Value& d : data) {
+    typename Lane::Value v = reduceElementValue(e, contract, d);
+    x.push_back(flattenWholeExpanded ? e.reshape(v, flatShape) : v);
+  }
   const auto values = kernel_templates::runPasses(e, program.passes, geometry, order, x);
   // A position is the lane's signed 64-bit position, whatever the compute type.
   const DataType from = reduceResultHeldType(program);
@@ -4337,7 +4410,7 @@ std::vector<typename Lane::Value> emitNorm(Lane& lane, const KernelLane<Lane>& t
       if (!sumAxes.empty()) {
         const ReduceOrder* paramOrder = paramOrders != nullptr && k < paramOrders->size() ? &(*paramOrders)[k] : nullptr;
         gradient = e.reduce(gradient, shape, sumAxes, ReduceMonoid::SUM, paramOrder);
-      } else {
+      } else if (!output.direct) {
         gradient = e.map(kernel_templates::oneTermSumGraph(), {gradient}, shape);
       }
       gradient = e.reshape(gradient, contract.paramOutputShapes[k]);
@@ -4363,7 +4436,7 @@ std::vector<typename Lane::Value> emitNorm(Lane& lane, const KernelLane<Lane>& t
     if (!sumAxes.empty()) {
       const ReduceOrder* paramOrder = paramOrders != nullptr && k < paramOrders->size() ? &(*paramOrders)[k] : nullptr;
       gradient = e.reduce(gradient, shape, sumAxes, ReduceMonoid::SUM, paramOrder);
-    } else {
+    } else if (!output.direct) {
       gradient = e.map(kernel_templates::oneTermSumGraph(), {gradient}, shape);
     }
     gradient = e.reshape(gradient, contract.paramOutputShapes[k]);

@@ -92,6 +92,7 @@ DECLARE_TYPES(csr_edge_aggregate) {
       ->setAllowedInputTypes(0, {ALL_INTS})    // rowPtr
       ->setAllowedInputTypes(1, {ALL_FLOATS})  // edgeMsg
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

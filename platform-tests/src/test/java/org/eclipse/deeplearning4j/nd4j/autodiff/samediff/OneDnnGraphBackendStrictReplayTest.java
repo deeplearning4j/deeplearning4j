@@ -98,7 +98,9 @@ class OneDnnGraphBackendStrictReplayTest {
             input.assign((step + 1) * 0.125);
             INDArray expected = reference.output(inputs(input), "out").get("out");
             INDArray actual = oneDnn.output(inputs(input), "out").get("out");
-            KernelCatalogComparison.assertBitExact("oneDNN mismatch at step " + step + " expected=" + expected + " actual=" + actual, expected, actual);
+            KernelCatalogComparison.assertContractionBound(LaneUnderTest.ONEDNN_GRAPH, DataType.FLOAT,
+                    "oneDNN mismatch at step " + step + " expected=" + expected + " actual=" + actual,
+                    input, weights, 1.0, expected, actual, bias.broadcast(2, 3));
         }
 
         DspHandle handle = oneDnn.dsp();

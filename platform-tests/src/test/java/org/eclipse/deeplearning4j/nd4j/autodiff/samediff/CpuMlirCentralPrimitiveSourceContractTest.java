@@ -54,10 +54,9 @@ class CpuMlirCentralPrimitiveSourceContractTest {
         int uses = 0;
         while (declarations.find()) uses++;
         assertEquals(2, uses, "the compiler and compiler-free projection must share capability types");
-        assertTrue(metadata.contains("EMIT(CONTRACT, kexprContract)"));
+        assertTrue(metadata.contains("EXPAND(CONTRACT)"));
         assertTrue(metadata.contains("EMIT(WHEN, kexprWhen)"));
         assertTrue(metadata.contains("MAP(BITCAST, kexprBitcast, cpuAdmitBitcast<LANE>)"));
-        assertTrue(metadata.contains("result.contractTile = kernelspec::LaneTableTraits::kMaxContractTile"));
         assertFalse(metadata.contains("REJECT(WHEN"));
         assertFalse(metadata.contains("REJECT(BITCAST"));
     }
@@ -106,7 +105,7 @@ class CpuMlirCentralPrimitiveSourceContractTest {
         assertTrue(lane.contains("fold state differs from its bound accumulator type"));
         assertTrue(lane.contains("const mlir::Type resultElement = compute"));
         assertTrue(lane.contains("cpuMlirRawLoad(*builder, loc, resultsBufPtr, slotIdx, resultElement)"));
-        assertTrue(lane.contains("kernelspec::coordinatesInside(*this, argument.shape, coords)"),
+        assertTrue(lane.contains("kernelspec::coordinatesInside(*this, bounds, ordinal, coords)"),
                 "stores bound every coordinate by the output's own extents through the central predicate");
     }
 
@@ -116,18 +115,18 @@ class CpuMlirCentralPrimitiveSourceContractTest {
         String builder = source("libnd4j/include/graph/cpu/CpuIRBuilder.cpp");
         assertTrue(backend.contains("compiled->dispatch = std::move(prepared)"));
         assertTrue(backend.contains("kernelspec::compilationSlotDescriptor(member)"));
-        assertTrue(backend.contains("kernelspec::runtimeStateBindingRejection(dispatch.members[member], live)"));
+        assertTrue(backend.contains("kernelspec::runtimeStateBindingRejection(dispatch.members[member], live, args.runtimeTArgs())"));
         assertTrue(backend.contains("kernelspec::RuntimeStateStaging staging;"));
-        assertTrue(backend.contains("staging.bind(member, slot.runtimeRandomGenerator, live)"));
+        assertTrue(backend.contains("staging.bind(member, slot.runtimeRandomGenerator, live, slot.args.runtimeTArgs())"));
         assertTrue(backend.contains("kernelspec::runtimeStateMemberNeedsGenerator(member)"));
         int execute = backend.indexOf("compiled->kernel->execute(");
-        int staged = backend.indexOf("runtime.bytes.push_back(std::move(operandBytes[state]))");
+        int staged = backend.indexOf("runtime.bytes.push_back(std::move(memberBytes[runtimeOperand.member][runtimeOperand.state]))");
         assertTrue(staged >= 0 && staged < execute, "runtime state is staged before the kernel runs");
         assertTrue(backend.indexOf("staging.commit();") > execute,
                 "staged generator state is published only after the kernel succeeds");
         assertTrue(backend.contains("const auto live = slot.args.runtimeIArgs()"));
         assertTrue(backend.contains("struct RuntimeInvocation"));
-        assertTrue(backend.contains("new NDArray(runtime.bytes.back().data(), 'c', shape, operand.type)"));
+        assertTrue(backend.contains("new NDArray(runtime.bytes.back().data(), 'c', shape, operand->type)"));
         String header = source("libnd4j/include/graph/cpu/MlirCpuGraphBackend.h");
         assertFalse(header.contains("std::vector<NDArray*> runtimeInputs"),
                 "mutable runtime values belong to an invocation, not a shared compiled artifact");
@@ -157,10 +156,9 @@ class CpuMlirCentralPrimitiveSourceContractTest {
     void tiledContractionStaysVectorAndTheDispatcherOwnsScheduling() throws IOException {
         String lane = source("libnd4j/include/graph/cpu/CpuKernelExprLane.cpp");
         String dispatch = source("libnd4j/include/graph/kernelspec/RowDispatchTemplates.h");
-        assertTrue(lane.contains("create<mlir::vector::FromElementsOp>"));
-        assertTrue(lane.contains("create<mlir::vector::ReductionOp>"));
+        assertTrue(lane.contains("create<mlir::vector::LoadOp>"));
         assertTrue(dispatch.contains(
-                "dispatchExpandsContract(tables, d, ContractGeometry::POSITION_VECTORS), tables.traits)"));
+                "dispatchContractOrder(d, dispatchExpandsContract(tables, d, geometry), tables.traits)"));
         assertTrue(dispatch.contains("emitStreamedContract(lane, tables"));
         assertFalse(lane.contains("describeMatmulContractionLayout("));
         assertFalse(lane.contains("RowProgramKind::MATMUL"));

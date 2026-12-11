@@ -74,7 +74,7 @@ class AclEagerRoutingContractTest {
         assertFalse(source.contains("result.size() != 1"));
         // Host-buffer coherence goes through the framework's one prepare/register pair, never a direct tick.
         assertFalse(source.contains("tickWriteHost"));
-        String binder = source("libnd4j/include/graph/kernelspec/impl/EagerDispatch.cpp");
+        String binder = source("libnd4j/include/graph/dispatch/impl/EagerDispatch.cpp");
         assertTrue(binder.contains("slot.wiring.numOutputs = numOutputs;"));
         assertTrue(binder.contains("for (int k = 0; k < numOutputs; ++k) slot.wiring.outputSlotIndices[k] = k;"));
         assertTrue(binder.contains("slot.args.sArgs = ownedArguments(block.getSArguments(), slot.args.numSArgs);"));
@@ -105,7 +105,7 @@ class AclEagerRoutingContractTest {
         // The dispatch is described from THIS call's Context in ArmBoundExpr::bind (an eager call has no replay and
         // no cache), so its slot arguments are the current Context's values.
         assertTrue(run.contains("const auto& liveIArgs = dispatch.slot.iArgs;"));
-        assertTrue(run.contains("runtimeStateBindingRejection(dispatch, liveIArgs)"));
+        assertTrue(run.contains("runtimeStateBindingRejection(dispatch, liveIArgs, liveTArgs)"));
         assertTrue(run.contains("kernelspec::runtimeStateMemberNeedsGenerator(dispatch) ? &block.randomGenerator() : nullptr, liveIArgs"));
         // Every eager artifact is real emitted evidence of the vendor functions that ran; the generator state is
         // published by the staging commit only after the vendor run and copy-back succeeded.

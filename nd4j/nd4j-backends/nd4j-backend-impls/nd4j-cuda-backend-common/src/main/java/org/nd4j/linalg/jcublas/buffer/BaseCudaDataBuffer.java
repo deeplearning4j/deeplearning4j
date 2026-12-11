@@ -200,8 +200,10 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         }
 
         // allocating interop buffer: special only, since the caller's pointer becomes the primary (a host primary
-        // allocated here was replaced right away and never freed)
-        this.ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, false);
+        // allocated here was replaced right away and never freed). String buffers store raw bytes (StringStorage),
+        // matching BaseCpuDataBuffer so native byte capacity equals length * 1 rather than length * sizeof(UTF8).
+        this.ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(
+                length, StringStorage.isStringType(type) ? DataType.INT8 : type, false);
         // passing existing pointer to native holder
         this.ptrDataBuffer.setPrimaryBuffer(pointer, length);
 
@@ -400,7 +402,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
         // Allocate both host and device buffers (or host-only if CPU spillover engaged).
         // The native C++ layer (CudaMemoryPool) handles device selection and OOM failover.
-        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, true);
+        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(
+                length, StringStorage.isStringType(type) ? DataType.INT8 : type, true);
         // elementSize, as the other initPointers variants use: type.width() is -1 for the string types.
         this.allocationPoint = new AllocationPoint(ptrDataBuffer, length * elementSize);
 
@@ -472,7 +475,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         this.underlyingLength = length;
 
         // Allocate both host and device memory so we can copy data to host
-        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, true);
+        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(
+                length, StringStorage.isStringType(type) ? DataType.INT8 : type, true);
         this.allocationPoint = new AllocationPoint(ptrDataBuffer, length * elementSize);
 
         // Mark CPU as valid, GPU as invalid (deferred)
@@ -1818,7 +1822,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         type = currentType;
 
         if (ptrDataBuffer == null) {
-            ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length(), type, true);
+            ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(
+                    length(), StringStorage.isStringType(type) ? DataType.INT8 : type, true);
             this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
                 ptrDataBuffer.getDeallocator().getUniqueId() : -1;
         }

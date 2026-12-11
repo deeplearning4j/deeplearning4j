@@ -62,7 +62,7 @@ public class VulkanCompiledKernelStatusRecordTest extends BaseNd4jTestWithBacken
     private static final long BAD_INDEX = 7;
 
     private static INDArray input() {
-        return Nd4j.linspace(DataType.FLOAT, 1, 1, ROWS * COLS).reshape(ROWS, COLS);
+        return Nd4j.linspace(DataType.FLOAT, 1.0, 1.0, ROWS * COLS).reshape(ROWS, COLS);
     }
 
     /** [1, 2] written on the host (host-actual). */

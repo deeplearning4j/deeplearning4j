@@ -586,13 +586,12 @@ public class TestReproducibleMmul extends BaseNd4jTestWithBackends {
                 }
             }
         }
-        // Existing matmul semantics mark the inferred result empty for K=0; do not
-        // invent a nonempty zero-filled output contract for this source batch.
+        // K=0 matmul produces a nonempty zero-filled [M, N] output (matching matmul.cpp).
         try (INDArray a = Nd4j.create(dtype, 2, 0); INDArray b = Nd4j.create(dtype, 0, 3)) {
             DynamicCustomOp op = DynamicCustomOp.builder("matmul").addInputs(a, b).addIntegerArguments(0, 0, 0, 1).build();
             long[] shapeInfo = op.calculateOutputShape().get(0).asLong();
             assertArrayEquals(new long[]{2, 3}, Shape.shape(shapeInfo));
-            assertTrue(Shape.isEmpty(shapeInfo));
+            assertFalse(Shape.isEmpty(shapeInfo));
         }
     }
 

@@ -4496,15 +4496,18 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 // op's real per-element kernel instead, then restore it: the op is still
                 // logically an empty-axes reduction for every other caller/field read.
                 boolean savedEmptyReduce = ((BaseReduceOp) op).isEmptyReduce();
+                boolean savedKeepDims = ((BaseReduceOp) op).isKeepDims();
                 try {
                     opContext.setInputArray(0, inputView);
                     ((DifferentialFunction) op).setDimensions(new long[]{rank});
                     ((BaseReduceOp) op).setEmptyReduce(false);
+                    ((BaseReduceOp) op).setKeepDims(false);
                     Nd4j.exec(op, opContext);
                 } finally {
                     opContext.setInputArray(0, savedInput0);
                     ((DifferentialFunction) op).setDimensions(savedDimensions);
                     ((BaseReduceOp) op).setEmptyReduce(savedEmptyReduce);
+                    ((BaseReduceOp) op).setKeepDims(savedKeepDims);
                 }
             } else {
                 // Same/Float: cast-free passthrough IS the correct ONNX noop contract --

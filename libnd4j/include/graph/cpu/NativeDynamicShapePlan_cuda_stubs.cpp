@@ -367,7 +367,18 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     seg.def.shapeKeyState.recordComputed(segShapeKey);
     const auto segT1 = profilePrecompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    const GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
+    GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
+    if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+        const NativeSlot& slot = slots_[s];
+        if (slot.flags.outputShapeDependsOnInputValues || slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK) ||
+            slot.hasDynamicOutputSize()) {
+          segmentRequest.liveOutputSlots = outputSlots_;
+          segmentRequest.numLiveOutputSlots = totalOutputSlots_;
+          break;
+        }
+      }
+    }
     const auto lowering = GraphBackendResolver::lowerSegment(
         segmentRequest, segmentGraphBackendCandidates(seg), seg.resolvedGraphBackend, seg, slots_,
         seg.def.startSlot, seg.def.endSlot, externalInputs, numExternalInputs,
@@ -443,6 +454,11 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
           if (!reasons.empty()) reasons += "; ";
           reasons += "slot " + std::to_string(entry.slotIndex) + " " + entry.opName + ": " + entry.reason;
         }
+      }
+      if (reasons.empty()) {
+        reasons = GraphBackendResolver::segmentRejection(
+            segmentRequest, segmentGraphBackendCandidates(seg), slots_,
+            seg.def.startSlot, seg.def.endSlot);
       }
       // The pin is the caller's segment override or an ADR-0167 routing-policy rule; name which. A
       // plain string throw, not DSP_THROW: its 512-byte buffer would truncate the per-slot reasons.

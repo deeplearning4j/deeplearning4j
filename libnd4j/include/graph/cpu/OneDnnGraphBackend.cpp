@@ -763,9 +763,48 @@ OneDnnGraphBackend::CompiledSegment OneDnnGraphBackend::buildGraph(
             recordSlotRejection(s, "central dispatch operands do not match the slot's wiring");
             return result;
           }
+          const auto partReadsInput = [](const kernelspec::RowDispatch& part, int role, auto&& self) -> bool {
+            if (!part.matmulParts.empty() || !part.matmulCombines.empty()) {
+              for (const auto& nested : part.matmulParts)
+                if (self(nested, role, self)) return true;
+              for (const auto& combine : part.matmulCombines)
+                if (combine.leftIsRealInput && combine.left == role) return true;
+              return false;
+            }
+            const auto holds = [role](const std::vector<int>& roles) {
+              return std::find(roles.begin(), roles.end(), role) != roles.end();
+            };
+            if (!part.partInputRoles.empty()) return holds(part.partInputRoles);
+            if (part.kind == kernelspec::RowProgramKind::MATMUL) {
+              const auto& a = part.matmulAddressing;
+              return a.leftInput == role || holds(a.rightInputs) || holds(a.paramInputs);
+            }
+            if (!part.reduceOutputs.empty()) {
+              for (const auto& r : part.reduceOutputs)
+                if (holds(r.dataSrcs)) return true;
+              return false;
+            }
+            return true;
+          };
+          const auto unreadControlInput = [&](int inputIdx) -> bool {
+            if (!kernelspec::stagesAsMatmul(dispatch.kind) ||
+                (dispatch.matmulParts.empty() && dispatch.matmulCombines.empty()))
+              return false;
+            const auto idx = static_cast<size_t>(inputIdx);
+            if (idx >= dispatch.slot.inputs.size() || !dispatch.slot.inputs[idx].valuesKnown) return false;
+            for (const auto& part : dispatch.matmulParts)
+              if (partReadsInput(part, inputIdx, partReadsInput)) return false;
+            for (const auto& combine : dispatch.matmulCombines)
+              if (combine.leftIsRealInput && combine.left == inputIdx) return false;
+            return true;
+          };
           std::vector<dg::logical_tensor> laneInputs;
           bool resolvedAllOperands = true;
           for (int input = 0; input < slot.wiring.numInputs; ++input) {
+            if (unreadControlInput(input)) {
+              laneInputs.push_back(dg::logical_tensor());
+              continue;
+            }
             const int srcIdx = slot.wiring.inputSourceIndices[input];
             NDArray* arr = resolveWiringArray(srcIdx);
             if (arr == nullptr) {
@@ -1655,7 +1694,9 @@ Status OneDnnGraphBackend::executeCompiledSegment(
   // intermediate.
   auto intermediateBuffer = [&](size_t tensorId) -> float* {
     auto it = compiled->intermediateBuffers.find(tensorId);
-    return it == compiled->intermediateBuffers.end() ? nullptr : it->second.data();
+    if (it == compiled->intermediateBuffers.end()) return nullptr;
+    static float kEmptyIntermediateScratch = 0.0f;
+    return it->second.empty() ? &kEmptyIntermediateScratch : it->second.data();
   };
 
   // A lane tensor view (CompiledSegment::tensorAliases) binds the storage at the end of its view chain
@@ -1697,7 +1738,12 @@ Status OneDnnGraphBackend::executeCompiledSegment(
     const auto mapping = compiled->tensorIdToSlotMap.find(storageId);
     if (mapping == compiled->tensorIdToSlotMap.end()) return nullptr;
     NDArray* array = resolveArray(mapping->second);
-    return array == nullptr ? nullptr : array->buffer();
+    if (array == nullptr) return nullptr;
+    if (array->buffer() == nullptr && array->isEmpty()) {
+      static float kEmptySlotScratch = 0.0f;
+      return &kEmptySlotScratch;
+    }
+    return array->buffer();
   };
 
   // Validate every oneDNN boundary before the schedule starts. Returning

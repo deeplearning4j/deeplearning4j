@@ -86,6 +86,7 @@ DECLARE_TYPES(csr_row_softmax_bp) {
       ->setAllowedInputTypes(1, {ALL_INTS})    // rowPtr
       ->setAllowedInputTypes(2, {ALL_FLOATS})  // gradOut
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

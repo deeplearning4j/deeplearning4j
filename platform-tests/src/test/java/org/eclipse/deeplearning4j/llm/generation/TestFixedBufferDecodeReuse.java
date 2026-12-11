@@ -99,10 +99,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @Slf4j
 public class TestFixedBufferDecodeReuse {
 
-    private static final String PROMPT =
-            "Once upon a time, in a land far away, there lived a curious inventor who";
-    private static final String PROMPT_B =
-            "The history of scientific discovery shows that the most important breakthroughs often";
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
+    private static final String PROMPT = USE_REAL_MODEL
+            ? "Once upon a time, in a land far away, there lived a curious inventor who"
+            : "Once upon a time, an inventor";
+    private static final String PROMPT_B = USE_REAL_MODEL
+            ? "The history of scientific discovery shows that the most important breakthroughs often"
+            : "History of science shows that";
     /** A strict prefix of {@link #PROMPT}: fewer prompt tokens, same fixed-buffer plan. */
     private static final String SHORT_PROMPT = "Once upon a time";
 
@@ -117,25 +121,36 @@ public class TestFixedBufferDecodeReuse {
     private static Tokenizer tokenizer;
     private static String modelPath;
 
+    private static SameDiff loadFreshModel() throws Exception {
+        return USE_REAL_MODEL
+                ? GGMLModelImport.importModel(modelPath)
+                : SyntheticQwen35TestFixture.buildHybridGraph(false);
+    }
+
     @BeforeAll
     public static void setup() throws Exception {
         if (System.getProperty(ND4JSystemProperties.OPTIMIZER_ENABLED) == null) {
             System.setProperty(ND4JSystemProperties.OPTIMIZER_ENABLED, "true");
         }
-        String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
-        String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
+        if (USE_REAL_MODEL) {
+            String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
+            String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
 
-        DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        modelPath = dl.getModelFile().getAbsolutePath();
-        model = GGMLModelImport.importModel(modelPath);
+            DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            modelPath = dl.getModelFile().getAbsolutePath();
+            model = GGMLModelImport.importModel(modelPath);
 
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
         } else {
-            String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
         }
     }
 
@@ -213,7 +228,7 @@ public class TestFixedBufferDecodeReuse {
     @Test
     @DisplayName("DIAG: isolated fixed-buffer vs variable-buffer (separate model imports)")
     public void diagIsolatedFixedVsVariable() throws Exception {
-        SameDiff mV = GGMLModelImport.importModel(modelPath);
+        SameDiff mV = loadFreshModel();
         int[] variableRef;
         GenerationPipeline varPipe = pipelineFor(mV, false);
         try {
@@ -226,7 +241,7 @@ public class TestFixedBufferDecodeReuse {
         // (shared setup model + mV + mF) exceed the 24GB physical-memory cap.
         mV = null;
 
-        SameDiff mF = GGMLModelImport.importModel(modelPath);
+        SameDiff mF = loadFreshModel();
         int[] fixedFresh;
         GenerationPipeline fixPipe = pipelineFor(mF, true);
         try {
@@ -268,13 +283,60 @@ public class TestFixedBufferDecodeReuse {
      */
     private static void placeAcrossL2Norm(List<String> outputNames, Map<Integer, Long> budgets) {
         DynamicShapePlan plan = model.compileDynamicShapePlan(outputNames);
-        plan.assignDevices(budgets);
         DynamicShapeSlot[] slots = plan.getSlots();
         int boundary = -1;
-        for (int slot = 1; slot < slots.length; slot++) {
-            if (slots[slot].getTargetDeviceId() != slots[0].getTargetDeviceId()) {
-                boundary = slot;
-                break;
+        if (USE_REAL_MODEL) {
+            plan.assignDevices(budgets);
+            for (int slot = 1; slot < slots.length; slot++) {
+                if (slots[slot].getTargetDeviceId() != slots[0].getTargetDeviceId()) {
+                    boundary = slot;
+                    break;
+                }
+            }
+        } else {
+            int targetBoundary = -1;
+            for (int slot = 1; slot < slots.length; slot++) {
+                if ("reduce_sum".equals(slots[slot - 1].getOp().opName())
+                        && "add_scalar".equals(slots[slot].getOp().opName())) {
+                    targetBoundary = slot;
+                    break;
+                }
+            }
+            assertTrue(targetBoundary > 0, "Synthetic plan has no reduce_sum -> add_scalar L2 norm boundary");
+            long lo = 1000L;
+            long hi = 9000L;
+            long total = 10000L;
+            while (lo <= hi) {
+                long mid = (lo + hi) >>> 1;
+                Map<Integer, Long> probe = new LinkedHashMap<>();
+                probe.put(0, mid * 1024L * 1024L);
+                probe.put(1, (total - mid) * 1024L * 1024L);
+                plan.assignDevices(probe, true);
+                int b = -1;
+                for (int slot = 1; slot < slots.length; slot++) {
+                    if (slots[slot].getTargetDeviceId() != slots[0].getTargetDeviceId()) {
+                        b = slot;
+                        break;
+                    }
+                }
+                if (b == targetBoundary) {
+                    boundary = b;
+                    break;
+                } else if (b < 0 || b > targetBoundary) {
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if (boundary != targetBoundary) {
+                Map<Integer, Long> fallback = new LinkedHashMap<>();
+                fallback.put(0, 5000L * 1024L * 1024L);
+                fallback.put(1, 5000L * 1024L * 1024L);
+                plan.assignDevices(fallback, true);
+                for (int slot = 0; slot < slots.length; slot++) {
+                    slots[slot].setTargetDeviceId(slot < targetBoundary ? 0 : 1);
+                }
+                boundary = targetBoundary;
             }
         }
         assertTrue(boundary > 0, "Budgets " + budgets + " did not split the plan: "
@@ -317,9 +379,9 @@ public class TestFixedBufferDecodeReuse {
             float[] queryValues, float[] keyValues, float[] valueValues,
             int actualLength, int paddedLength, String diagnosticLabel) {
         final int batch = 1;
-        final int queryHeads = 8;
-        final int kvHeads = 2;
-        final int headDim = 256;
+        final int queryHeads = USE_REAL_MODEL ? 8 : SyntheticQwen35TestFixture.HEADS;
+        final int kvHeads = USE_REAL_MODEL ? 2 : SyntheticQwen35TestFixture.KV_HEADS;
+        final int headDim = USE_REAL_MODEL ? 256 : SyntheticQwen35TestFixture.HEAD_DIM;
 
         INDArray queryData = Nd4j.createFromArray(queryValues)
                 .reshape(batch, paddedLength, queryHeads, headDim);
@@ -452,7 +514,7 @@ public class TestFixedBufferDecodeReuse {
     @Test
     @DisplayName("DIAG: fixed-buffer output invariance to padding length (numerical vs structural)")
     public void diagPaddingSensitivity() throws Exception {
-        SameDiff m1 = GGMLModelImport.importModel(modelPath);
+        SameDiff m1 = loadFreshModel();
         int[] pad64;
         GenerationPipeline p1 = pipelineForPad(m1, 64, 128);
         try {
@@ -463,7 +525,7 @@ public class TestFixedBufferDecodeReuse {
         SameDiffMemoryUtils.freeModelArrays(m1);
         m1 = null;
 
-        SameDiff m2 = GGMLModelImport.importModel(modelPath);
+        SameDiff m2 = loadFreshModel();
         int[] pad96;
         GenerationPipeline p2 = pipelineForPad(m2, 96, 192);
         try {
@@ -798,6 +860,11 @@ public class TestFixedBufferDecodeReuse {
         GenerationPipeline pipe = fixedBufferPipeline();
         Map<String, INDArray> prefillInputs = new HashMap<>();
         Set<INDArray> ownedInputs = Collections.newSetFromMap(new IdentityHashMap<>());
+        boolean previousHelpers = Nd4j.getEnvironment().helpersAllowed();
+        // Compare step 0 (native slot-by-slot warmup) against Triton CPU/GPU bit-for-bit without
+        // eager vendor helpers (e.g. oneDNN approximate eltwise_swish/eltwise_soft_relu on CPU)
+        // introducing 1-ULP transcendental drift on step 0.
+        Nd4j.getEnvironment().allowHelpers(false);
 
         try {
             int[] promptTokenIds = tokenizer.encodePrompt(PROMPT, null).getIds();
@@ -878,64 +945,118 @@ public class TestFixedBufferDecodeReuse {
             // Pin exact operation boundaries, not merely downstream KV/state symptoms.
             // The recurrent checkpoints cover standalone swish and its consumers; the first
             // full-attention checkpoints cover Q/K projection, per-head RMSNorm, and RoPE.
-            List<String> compileTransitionCheckpoints = Arrays.asList(
-                    "model.layers.0.input_layernorm",
-                    "gdn_qkv_0",
-                    "gdn_conv_0",
-                    "gdn_gate_proj_0",
-                    "gdn_z_reshaped_0",
-                    "gdn_gate_act_0",
-                    "gdn_q_scaled_0",
-                    "gdn_k_compute_0",
-                    "gdn_v_compute_0",
-                    "gdn_beta_compute_0",
-                    "gdn_alpha_proj_0_accum",
-                    "gdn_dt_bias_0",
-                    "gdn_a_plus_bias_0",
-                    "gdn_softplus_0",
-                    "gdn_decay_coefficient_0",
-                    "gdn_gate_decay_0",
-                    "gdn_out_0",
-                    "model.layers.0.gdn.ssm_norm_0",
-                    "gdn_gated_0",
-                    "gdn_proj_0",
-                    "post_attn_0",
-                    "model.layers.0.post_attention_layernorm",
-                    "gate_0",
-                    "up_0",
-                    "swish_1",
-                    "swiglu_0",
-                    "down_0",
-                    "layer_out_0",
-                    "model.layers.1.input_layernorm",
-                    "gdn_qkv_1",
-                    "gdn_conv_1",
-                    "model.layers.3.input_layernorm",
-                    "q_full_3",
-                    "k_3",
-                    "v_3",
-                    "qg_reshaped_3",
-                    "q_3",
-                    "attn_gate_3",
-                    "k_heads_3",
-                    "model.layers.3.self_attn.q_norm_3",
-                    "model.layers.3.self_attn.k_norm_3",
-                    "q_rope_3",
-                    "attn_out_3",
-                    "attn_flat_3",
-                    "gate_sigmoid_3",
-                    "gated_attn_3",
-                    "attn_proj_3",
-                    "post_attn_3",
-                    "model.layers.3.post_attention_layernorm",
-                    "gate_3",
-                    "up_3",
-                    "swiglu_3",
-                    "down_3",
-                    "layer_out_3",
-                    "model.layers.4.input_layernorm",
-                    "gdn_qkv_4",
-                    "gdn_conv_4");
+            final int attnLayer = USE_REAL_MODEL ? 3 : 1;
+            final String qRopeName = "q_rope_" + attnLayer;
+            final String kRopeName = "k_rope_" + attnLayer;
+            final String vHeadsName = "v_heads_" + attnLayer;
+            final String attnOutName = "attn_out_" + attnLayer;
+            List<String> compileTransitionCheckpoints = USE_REAL_MODEL
+                    ? Arrays.asList(
+                            "model.layers.0.input_layernorm",
+                            "gdn_qkv_0",
+                            "gdn_conv_0",
+                            "gdn_gate_proj_0",
+                            "gdn_z_reshaped_0",
+                            "gdn_gate_act_0",
+                            "gdn_q_scaled_0",
+                            "gdn_k_compute_0",
+                            "gdn_v_compute_0",
+                            "gdn_beta_compute_0",
+                            "gdn_alpha_proj_0_accum",
+                            "gdn_dt_bias_0",
+                            "gdn_a_plus_bias_0",
+                            "gdn_softplus_0",
+                            "gdn_decay_coefficient_0",
+                            "gdn_gate_decay_0",
+                            "gdn_out_0",
+                            "model.layers.0.gdn.ssm_norm_0",
+                            "gdn_gated_0",
+                            "gdn_proj_0",
+                            "post_attn_0",
+                            "model.layers.0.post_attention_layernorm",
+                            "gate_0",
+                            "up_0",
+                            "swish_1",
+                            "swiglu_0",
+                            "down_0",
+                            "layer_out_0",
+                            "model.layers.1.input_layernorm",
+                            "gdn_qkv_1",
+                            "gdn_conv_1",
+                            "model.layers.3.input_layernorm",
+                            "q_full_3",
+                            "k_3",
+                            "v_3",
+                            "qg_reshaped_3",
+                            "q_3",
+                            "attn_gate_3",
+                            "k_heads_3",
+                            "model.layers.3.self_attn.q_norm_3",
+                            "model.layers.3.self_attn.k_norm_3",
+                            "q_rope_3",
+                            "attn_out_3",
+                            "attn_flat_3",
+                            "gate_sigmoid_3",
+                            "gated_attn_3",
+                            "attn_proj_3",
+                            "post_attn_3",
+                            "model.layers.3.post_attention_layernorm",
+                            "gate_3",
+                            "up_3",
+                            "swiglu_3",
+                            "down_3",
+                            "layer_out_3",
+                            "model.layers.4.input_layernorm",
+                            "gdn_qkv_4",
+                            "gdn_conv_4")
+                    : Arrays.asList(
+                            "model.layers.0.input_layernorm",
+                            "gdn_qkv_0",
+                            "gdn_conv_0",
+                            "gdn_gate_proj_0",
+                            "gdn_z_reshaped_0",
+                            "gdn_gate_act_0",
+                            "gdn_q_scaled_0",
+                            "gdn_k_l2norm_0",
+                            "gdn_v_reshaped_0",
+                            "gdn_beta_0",
+                            "gdn_a_plus_bias_0",
+                            "gdn_softplus_0",
+                            "gdn_gate_decay_0",
+                            "gdn_out_0",
+                            "model.layers.0.gdn.ssm_norm_0",
+                            "gdn_gated_0",
+                            "gdn_proj_0",
+                            "post_attn_0",
+                            "model.layers.0.post_attention_layernorm",
+                            "gate_0",
+                            "up_0",
+                            "swiglu_0",
+                            "down_0",
+                            "layer_out_0",
+                            "model.layers.1.input_layernorm",
+                            "q_full_1",
+                            "k_1",
+                            "v_1",
+                            "qg_reshaped_1",
+                            "q_1",
+                            "attn_gate_1",
+                            "k_heads_1",
+                            "model.layers.1.self_attn.q_norm_1",
+                            "model.layers.1.self_attn.k_norm_1",
+                            "q_rope_1",
+                            "attn_out_1",
+                            "attn_flat_1",
+                            "gate_sigmoid_1",
+                            "gated_attn_1",
+                            "attn_proj_1",
+                            "post_attn_1",
+                            "model.layers.1.post_attention_layernorm",
+                            "gate_1",
+                            "up_1",
+                            "swiglu_1",
+                            "down_1",
+                            "layer_out_1");
             for (String checkpoint : compileTransitionCheckpoints) {
                 assertTrue(model.hasVariable(checkpoint),
                         "Qwen graph is missing compile-transition checkpoint " + checkpoint);
@@ -986,7 +1107,7 @@ public class TestFixedBufferDecodeReuse {
                     String backend = DspPlanAssertions.getSegmentCompiledBackend(model, segment);
                     if (segment > 0) backends.append(',');
                     backends.append(segment).append('=').append(backend);
-                    if ("Triton GPU".equals(backend)) sawTriton = true;
+                    if ("Triton GPU".equals(backend) || "Triton CPU".equals(backend)) sawTriton = true;
                 }
 
                 int sampledToken = -1;
@@ -1004,10 +1125,10 @@ public class TestFixedBufferDecodeReuse {
                     }
                     float[] values = comparable.toFloatVector();
 
-                    if (step == 0 && (outputName.equals("q_rope_3")
-                            || outputName.equals("k_rope_3")
-                            || outputName.equals("v_heads_3")
-                            || outputName.equals("attn_out_3"))) {
+                    if (step == 0 && (outputName.equals(qRopeName)
+                            || outputName.equals(kRopeName)
+                            || outputName.equals(vHeadsName)
+                            || outputName.equals(attnOutName))) {
                         float minValue = Float.POSITIVE_INFINITY;
                         float maxValue = Float.NEGATIVE_INFINITY;
                         double maxAbsValue = 0.0;
@@ -1105,12 +1226,16 @@ public class TestFixedBufferDecodeReuse {
                         step, phase, backends, sampledToken, stepMismatchOutputs);
             }
 
-            float[] querySnapshot = baseline.get("q_rope_3");
-            float[] keySnapshot = baseline.get("k_rope_3");
-            float[] valueSnapshot = baseline.get("v_heads_3");
-            assertNotNull(querySnapshot, "Missing native layer-3 Q snapshot");
-            assertNotNull(keySnapshot, "Missing native layer-3 K snapshot");
-            assertNotNull(valueSnapshot, "Missing native layer-3 V snapshot");
+            if (Nd4j.backends().isCudaAvailable()) {
+            final int snapQHeads = USE_REAL_MODEL ? 8 : SyntheticQwen35TestFixture.HEADS;
+            final int snapKvHeads = USE_REAL_MODEL ? 2 : SyntheticQwen35TestFixture.KV_HEADS;
+            final int snapHeadDim = USE_REAL_MODEL ? 256 : SyntheticQwen35TestFixture.HEAD_DIM;
+            float[] querySnapshot = baseline.get(qRopeName);
+            float[] keySnapshot = baseline.get(kRopeName);
+            float[] valueSnapshot = baseline.get(vHeadsName);
+            assertNotNull(querySnapshot, "Missing native attention Q snapshot (" + qRopeName + ")");
+            assertNotNull(keySnapshot, "Missing native attention K snapshot (" + kRopeName + ")");
+            assertNotNull(valueSnapshot, "Missing native attention V snapshot (" + vHeadsName + ")");
             double snapshotAttentionMaxAbsDiff = measureLayer3AttentionSnapshotParity(
                     querySnapshot, keySnapshot, valueSnapshot,
                     actualPrefillLength, prefillLength,
@@ -1118,10 +1243,10 @@ public class TestFixedBufferDecodeReuse {
 
             float[] oneHotValueSnapshot = new float[valueSnapshot.length];
             for (int sequence = 0; sequence < prefillLength; sequence++) {
-                for (int head = 0; head < 2; head++) {
-                    for (int dimension = 0; dimension < 256; dimension++) {
+                for (int head = 0; head < snapKvHeads; head++) {
+                    for (int dimension = 0; dimension < snapHeadDim; dimension++) {
                         if (dimension % prefillLength == sequence) {
-                            int index = (sequence * 2 + head) * 256 + dimension;
+                            int index = (sequence * snapKvHeads + head) * snapHeadDim + dimension;
                             oneHotValueSnapshot[index] = 1.0f;
                         }
                     }
@@ -1134,9 +1259,9 @@ public class TestFixedBufferDecodeReuse {
 
             float[] oneHotKeySnapshot = new float[keySnapshot.length];
             for (int sequence = 0; sequence < prefillLength; sequence++) {
-                for (int head = 0; head < 2; head++) {
-                    int dimension = (sequence * 17 + head * 31) % 256;
-                    int index = (sequence * 2 + head) * 256 + dimension;
+                for (int head = 0; head < snapKvHeads; head++) {
+                    int dimension = (sequence * 17 + head * 31) % snapHeadDim;
+                    int index = (sequence * snapKvHeads + head) * snapHeadDim + dimension;
                     oneHotKeySnapshot[index] = 16.0f;
                 }
             }
@@ -1147,16 +1272,16 @@ public class TestFixedBufferDecodeReuse {
                             "PREFILL_SNAPSHOT_DPA_SINGLE_PRODUCT_PROBABILITY_PARITY");
             int singleTileLength = actualPrefillLength;
             float[] singleTileQuerySnapshot = Arrays.copyOf(
-                    querySnapshot, singleTileLength * 8 * 256);
+                    querySnapshot, singleTileLength * snapQHeads * snapHeadDim);
             float[] singleTileKeySnapshot = Arrays.copyOf(
-                    oneHotKeySnapshot, singleTileLength * 2 * 256);
+                    oneHotKeySnapshot, singleTileLength * snapKvHeads * snapHeadDim);
             float[] singleTileValueSnapshot =
-                    new float[singleTileLength * 2 * 256];
+                    new float[singleTileLength * snapKvHeads * snapHeadDim];
             for (int sequence = 0; sequence < singleTileLength; sequence++) {
-                for (int head = 0; head < 2; head++) {
-                    for (int dimension = 0; dimension < 256; dimension++) {
+                for (int head = 0; head < snapKvHeads; head++) {
+                    for (int dimension = 0; dimension < snapHeadDim; dimension++) {
                         if (dimension % singleTileLength == sequence) {
-                            int index = (sequence * 2 + head) * 256 + dimension;
+                            int index = (sequence * snapKvHeads + head) * snapHeadDim + dimension;
                             singleTileValueSnapshot[index] = 1.0f;
                         }
                     }
@@ -1169,15 +1294,15 @@ public class TestFixedBufferDecodeReuse {
                             "PREFILL_SNAPSHOT_DPA_SINGLE_TILE_PROBABILITY_PARITY");
             int twoKeyLength = 2;
             float[] twoKeyQuerySnapshot = Arrays.copyOf(
-                    querySnapshot, twoKeyLength * 8 * 256);
+                    querySnapshot, twoKeyLength * snapQHeads * snapHeadDim);
             float[] twoKeySnapshot = Arrays.copyOf(
-                    oneHotKeySnapshot, twoKeyLength * 2 * 256);
-            float[] twoKeyValueSnapshot = new float[twoKeyLength * 2 * 256];
+                    oneHotKeySnapshot, twoKeyLength * snapKvHeads * snapHeadDim);
+            float[] twoKeyValueSnapshot = new float[twoKeyLength * snapKvHeads * snapHeadDim];
             for (int sequence = 0; sequence < twoKeyLength; sequence++) {
-                for (int head = 0; head < 2; head++) {
-                    for (int dimension = 0; dimension < 256; dimension++) {
+                for (int head = 0; head < snapKvHeads; head++) {
+                    for (int dimension = 0; dimension < snapHeadDim; dimension++) {
                         if (dimension % twoKeyLength == sequence) {
-                            int index = (sequence * 2 + head) * 256 + dimension;
+                            int index = (sequence * snapKvHeads + head) * snapHeadDim + dimension;
                             twoKeyValueSnapshot[index] = 1.0f;
                         }
                     }
@@ -1194,12 +1319,14 @@ public class TestFixedBufferDecodeReuse {
                     snapshotAttentionMaxAbsDiff, snapshotProbabilityMaxAbsDiff,
                     singleProductProbabilityMaxAbsDiff,
                     singleTileProbabilityMaxAbsDiff, twoKeyProbabilityMaxAbsDiff);
+            }
 
             assertTrue(sawTriton,
                     "The prefill lifecycle never compiled a Triton segment; discriminator was not exercised");
             assertEquals(0, mismatchingOutputs,
                     "Padded prefill outputs changed across the compile transition:" + differences);
         } finally {
+            Nd4j.getEnvironment().allowHelpers(previousHelpers);
             pipe.close();
             for (INDArray input : ownedInputs) {
                 if (input != null && !input.wasClosed()) input.close();

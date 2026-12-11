@@ -224,20 +224,46 @@ class CpuMlirCastExactnessTest {
             INDArray laneContiguous = DspPlanCompilation.executeUntilLaneExecuted(handle,
                     () -> sd.output(inputs(sourceContiguous), "out").get("out"), c + " contiguous");
             assertBitExactInts(c, "contiguous", boundaries, nativeContiguous, laneContiguous);
+            if (hasCompiledMlirSegment(handle)) {
+                anyLaneGenerated = true;
+            }
 
-            INDArray laneStrided = sd.output(inputs(sourceStrided), "out").get("out");
+            INDArray laneStrided = executeStridedOnMlir(sd, sourceStrided, c + " strided");
             assertBitExactInts(c, "strided", boundaries, nativeContiguous, laneStrided);
-
-            for (int i = 0; i < handle.numSegments(); i++) {
-                String backend = handle.segmentCompiledBackend(i);
-                if (backend != null && backend.contains("MLIR")) {
-                    anyLaneGenerated = true;
-                    break;
-                }
+            if (hasCompiledMlirSegment(sd.dsp())) {
+                anyLaneGenerated = true;
             }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
+    }
+
+    private static boolean hasCompiledMlirSegment(DspHandle handle) {
+        for (int i = 0; i < handle.numSegments(); i++) {
+            String backend = handle.segmentCompiledBackend(i);
+            if (backend != null && backend.contains("MLIR")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Passing a strided view after a contiguous array switches DSP to a distinct stride-keyed
+     * native plan handle (redispatchForCurrentShapes), so pin MLIR_CPU on that active handle too
+     * and settle until the strided view genuinely executes through the CPU-MLIR lane.
+     */
+    private static INDArray executeStridedOnMlir(SameDiff sd, INDArray sourceStrided, String context) {
+        sd.output(inputs(sourceStrided), "out");
+        DspHandle handle = sd.dsp();
+        DspPlanCompilation.requireCompiled(handle, context + " warm-up before MLIR override");
+        DspPlanCompilation.requireSegmentBackend(handle, MLIR_CPU);
+        for (int i = 0; i < handle.numSegments(); i++) {
+            BackendPlanManager.setSegmentBackendOverride(handle.getNativePlanHandle(), i, MLIR_CPU);
+            handle.invalidateSegmentCache(i);
+        }
+        return DspPlanCompilation.executeUntilLaneExecuted(handle,
+                () -> sd.output(inputs(sourceStrided), "out").get("out"), context);
     }
 
     /**
@@ -480,16 +506,14 @@ class CpuMlirCastExactnessTest {
             INDArray laneContiguous = DspPlanCompilation.executeUntilLaneExecuted(handle,
                     () -> sd.output(inputs(sourceContiguous), "out").get("out"), c + " contiguous");
             assertBitExactInts(c, "contiguous", boundaries, nativeContiguous, laneContiguous);
+            if (hasCompiledMlirSegment(handle)) {
+                anyNarrowFloatLaneGenerated = true;
+            }
 
-            INDArray laneStrided = sd.output(inputs(sourceStrided), "out").get("out");
+            INDArray laneStrided = executeStridedOnMlir(sd, sourceStrided, c + " strided");
             assertBitExactInts(c, "strided", boundaries, nativeContiguous, laneStrided);
-
-            for (int i = 0; i < handle.numSegments(); i++) {
-                String backend = handle.segmentCompiledBackend(i);
-                if (backend != null && backend.contains("MLIR")) {
-                    anyNarrowFloatLaneGenerated = true;
-                    break;
-                }
+            if (hasCompiledMlirSegment(sd.dsp())) {
+                anyNarrowFloatLaneGenerated = true;
             }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
@@ -588,7 +612,7 @@ class CpuMlirCastExactnessTest {
         long[] boundaries = boundaryLongs();
         int n = boundaries.length;
 
-        INDArray sourceContiguous = Nd4j.create(boundaries).reshape(n).castTo(c.source);
+        INDArray sourceContiguous = Nd4j.createFromArray(boundaries).reshape(n).castTo(c.source);
 
         long[] wide = new long[2 * n];
         for (int i = 0; i < n; i++) {
@@ -596,7 +620,7 @@ class CpuMlirCastExactnessTest {
             wide[2 * i + 1] = 0L;
         }
         INDArray sourceStrided =
-                Nd4j.create(wide).reshape(2 * n).castTo(c.source).get(NDArrayIndex.interval(0, 2, 2 * n));
+                Nd4j.createFromArray(wide).reshape(2 * n).castTo(c.source).get(NDArrayIndex.interval(0, 2, 2 * n));
         assertEquals(2, sourceStrided.stride(0),
                 c + ": test harness bug -- expected a genuine stride-2 view from NDArrayIndex.interval, "
                         + "not a collapsed/copied stride-1 array.");
@@ -625,16 +649,14 @@ class CpuMlirCastExactnessTest {
             INDArray laneContiguous = DspPlanCompilation.executeUntilLaneExecuted(handle,
                     () -> sd.output(inputs(sourceContiguous), "out").get("out"), c + " contiguous");
             assertBitExactInts(c, "contiguous", boundariesForReport, nativeContiguous, laneContiguous);
+            if (hasCompiledMlirSegment(handle)) {
+                anyIntWrapLaneGenerated = true;
+            }
 
-            INDArray laneStrided = sd.output(inputs(sourceStrided), "out").get("out");
+            INDArray laneStrided = executeStridedOnMlir(sd, sourceStrided, c + " strided");
             assertBitExactInts(c, "strided", boundariesForReport, nativeContiguous, laneStrided);
-
-            for (int i = 0; i < handle.numSegments(); i++) {
-                String backend = handle.segmentCompiledBackend(i);
-                if (backend != null && backend.contains("MLIR")) {
-                    anyIntWrapLaneGenerated = true;
-                    break;
-                }
+            if (hasCompiledMlirSegment(sd.dsp())) {
+                anyIntWrapLaneGenerated = true;
             }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
@@ -732,16 +754,14 @@ class CpuMlirCastExactnessTest {
             INDArray laneContiguous = DspPlanCompilation.executeUntilLaneExecuted(handle,
                     () -> sd.output(inputs(sourceContiguous), "out").get("out"), c + " contiguous");
             assertBitExactInts(c, "contiguous", boundaries, nativeContiguous, laneContiguous);
+            if (hasCompiledMlirSegment(handle)) {
+                anyBoolDestLaneGenerated = true;
+            }
 
-            INDArray laneStrided = sd.output(inputs(sourceStrided), "out").get("out");
+            INDArray laneStrided = executeStridedOnMlir(sd, sourceStrided, c + " strided");
             assertBitExactInts(c, "strided", boundaries, nativeContiguous, laneStrided);
-
-            for (int i = 0; i < handle.numSegments(); i++) {
-                String backend = handle.segmentCompiledBackend(i);
-                if (backend != null && backend.contains("MLIR")) {
-                    anyBoolDestLaneGenerated = true;
-                    break;
-                }
+            if (hasCompiledMlirSegment(sd.dsp())) {
+                anyBoolDestLaneGenerated = true;
             }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
@@ -825,16 +845,14 @@ class CpuMlirCastExactnessTest {
             INDArray laneContiguous = DspPlanCompilation.executeUntilLaneExecuted(handle,
                     () -> sd.output(inputs(sourceContiguous), "out").get("out"), c + " contiguous");
             assertBitExactInts(c, "contiguous", boundariesForReport, nativeContiguous, laneContiguous);
+            if (hasCompiledMlirSegment(handle)) {
+                anyBoolSourceLaneGenerated = true;
+            }
 
-            INDArray laneStrided = sd.output(inputs(sourceStrided), "out").get("out");
+            INDArray laneStrided = executeStridedOnMlir(sd, sourceStrided, c + " strided");
             assertBitExactInts(c, "strided", boundariesForReport, nativeContiguous, laneStrided);
-
-            for (int i = 0; i < handle.numSegments(); i++) {
-                String backend = handle.segmentCompiledBackend(i);
-                if (backend != null && backend.contains("MLIR")) {
-                    anyBoolSourceLaneGenerated = true;
-                    break;
-                }
+            if (hasCompiledMlirSegment(sd.dsp())) {
+                anyBoolSourceLaneGenerated = true;
             }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);

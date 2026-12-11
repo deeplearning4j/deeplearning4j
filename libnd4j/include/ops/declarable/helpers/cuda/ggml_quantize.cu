@@ -61,8 +61,8 @@ SD_KERNEL void quantizeQ4_0Kernel(const float* __restrict__ x, uint8_t* __restri
     reinterpret_cast<half*>(ob)[0] = hd;
     uint8_t* qs = ob + 2;
     for (int j = 0; j < QK / 2; j++) {
-        const float x0 = xb[j * 2] * id;
-        const float x1 = xb[j * 2 + 1] * id;
+        const float x0 = xb[j] * id;
+        const float x1 = xb[j + QK / 2] * id;
         int xi0 = sd::sd_cast<float, int>(x0 + 8.5f);
         int xi1 = sd::sd_cast<float, int>(x1 + 8.5f);
         xi0 = min(15, max(0, xi0));

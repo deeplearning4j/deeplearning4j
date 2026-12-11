@@ -52,6 +52,13 @@ std::unordered_set<kernelspec::KernelCategory> parseTritonIncludeTypes(const std
     const size_t end = token.find_last_not_of(" \t");
     if (start == std::string::npos) continue;
     token = token.substr(start, end - start + 1);
+    if (token == "ELEMENTWISE") {
+      for (int i = 0; i < kernelspec::kKernelCategoryCount; ++i) {
+        const auto c = static_cast<kernelspec::KernelCategory>(i);
+        if (kernelspec::isPerElementCategory(c)) included.insert(c);
+      }
+      continue;
+    }
     // A current category name or a pre-ADR-0141 section type real configs still write: the category vocabulary
     // is read in one place (KernelCategoryTokens.h), so this lane keeps no table of its own.
     const std::optional<kernelspec::KernelCategory> category = kernelspec::resolveKernelCategoryToken(token);
@@ -118,7 +125,8 @@ static bool tritonStatefulProgramRow(const kernelspec::KernelSpec* row) {
   return (row->category == kernelspec::KernelCategory::CONSTANT_GENERATION &&
           row->constantGenExpansion == kernelspec::ConstantGenExpansion::RNG) ||
          (row->category == kernelspec::KernelCategory::DATA_MOVEMENT &&
-          row->tokenSamplerExpansion != kernelspec::TokenSamplerExpansion::NONE);
+          (row->tokenSamplerExpansion != kernelspec::TokenSamplerExpansion::NONE ||
+           row->spatialTransformOp != kernelspec::SpatialTransformerKind::NONE));
 }
 
 std::string tritonCompileScopeRejection(const kernelspec::KernelSpec* row, const TritonScopePolicy& policy,

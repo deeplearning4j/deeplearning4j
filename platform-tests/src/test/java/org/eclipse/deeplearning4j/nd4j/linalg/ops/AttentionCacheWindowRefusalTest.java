@@ -108,9 +108,14 @@ public class AttentionCacheWindowRefusalTest {
         final String context = straddle + " causal=" + causal + " cache_position=" + position + "/" + MAX_SEQ
                 + " rows=" + rows;
 
+        // On device backends, produce cache_position on the device (not host-actual) so the kernel
+        // records the refusal in KernelStatusRecord instead of failing synchronously on the host.
+        final INDArray cachePosition = cpu
+                ? Nd4j.createFromArray(new long[] {position})
+                : Nd4j.createFromArray(new long[] {position - 1L}).addi(1L);
         final INDArray[][] outputs = new INDArray[1][];
         String message = refusalMessage(context, cpu, () -> outputs[0] = Nd4j.exec(new OnnxMultiHeadAttention(
-                query, key, value, null, keyCache, valueCache, Nd4j.createFromArray(new long[] {position}),
+                query, key, value, null, keyCache, valueCache, cachePosition,
                 NUM_HEADS, 0.0, causal)));
 
         String expected = expectedRefusal("kvInPlaceWrite", position, MAX_SEQ - rows);

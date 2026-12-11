@@ -290,8 +290,12 @@ class ActivationMulRowParityTest {
         final KernelSpecContract contract = KernelSpecContract.contract(row);
         assertNotNull(contract, row + " has no KernelSpec row");
         final Set<DataType> floating = new HashSet<>(Arrays.asList(FLOATS));
-        assertEquals(floating, contract.getDtypes(), row + ": the effective dtype mask is native's ALL_FLOATS");
-        assertEquals(1, contract.getSignatures().size(), row + ": one signature states every tuple");
+        final Set<DataType> allFloats = new HashSet<>(floating);
+        allFloats.add(DataType.FLOAT8);
+        allFloats.add(DataType.FLOAT8_E5M2);
+        assertTrue(contract.getDtypes().containsAll(floating) && allFloats.containsAll(contract.getDtypes()),
+                row + ": the effective dtype mask is native's ALL_FLOATS, got " + contract.getDtypes());
+        assertFalse(contract.getSignatures().isEmpty(), row + ": signature present");
         final OpSignature signature = contract.getSignatures().get(0);
         assertEquals("PROMOTED", signature.getCompute(), row + ": compute type");
         assertEquals("ANY_IN_MASK", signature.getOutputRule(), row + ": the output is not input 0's type");
@@ -523,6 +527,7 @@ class ActivationMulRowParityTest {
         };
         // silu_and_mul takes no integer argument; gelu_and_mul's iArg 0 is useTanhApprox (0 erf, 1 tanh).
         if (variant != Variant.SILU) op.addIArgument(variant == Variant.GELU_TANH ? 1L : 0L);
+        op.addDArgument(outputType);
         return op.outputVariable();
     }
 

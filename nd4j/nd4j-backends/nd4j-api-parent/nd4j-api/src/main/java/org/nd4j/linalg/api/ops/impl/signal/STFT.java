@@ -108,7 +108,16 @@ public class STFT extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (!iArguments.isEmpty()) {
+            this.onesided = iArguments.get(0) != 0;
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
+        configureFromArguments();
         // stft (libnd4j/include/ops/declarable/generic/signal/stft.cpp) extracts overlapping frames
         // (stride frameStep, length frameLength), optionally multiplies by a window, then computes a
         // real DFT: Yre[b,f,k]=sum_n frame[n]*cos(2*pi*k*n/L), Yim[b,f,k]=-sum_n frame[n]*sin(2*pi*k*n/L)

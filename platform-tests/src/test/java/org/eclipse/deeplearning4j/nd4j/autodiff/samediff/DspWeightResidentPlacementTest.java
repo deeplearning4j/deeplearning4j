@@ -276,48 +276,49 @@ public class DspWeightResidentPlacementTest extends BaseND4JTest {
             // activations do not fit, so the move below is the first execution's capacity placement.
             long cap = env.getDeviceCounter(weightDevice) + 256 * MiB;
             env.setDeviceLimit(weightDevice, cap);
+            Map<String, INDArray> out;
             try {
                 Map<String, INDArray> feed = new HashMap<>();
                 feed.put("x", x);
-                Map<String, INDArray> out = sd.output(feed, "out");
-                try {
-                    INDArray expected = x;
-                    for (INDArray w : weights) {
-                        INDArray next = expected.mmul(w).addi(1.0);
-                        if (expected != x) expected.close();
-                        expected = next;
-                    }
-                    expected.muli(2.0);
-                    try {
-                        assertTrue(out.get("out").equalsWithEps(expected, 1e-2),
-                                "the sharded plan must compute the single-device result");
-                    } finally {
-                        expected.close();
-                    }
-                } finally {
-                    out.values().forEach(INDArray::close);
-                }
-
-                Pointer handle = sd.getOrCreateSession().getDynamicShapePlanExecutor().getNativePlanHandle();
-                assertTrue(handle != null && !handle.isNull(), "precondition: the graph ran through a native DSP plan");
-                DynamicShapeSlot[] javaSlots = sd.getOrCreateSession().getDynamicShapePlanExecutor()
-                        .getCurrentPlan().getSlots();
-                NativeOps nativeOps = Nd4j.getNativeOps();
-                int[] perDevice = new int[devices];
-                int movedOff = 0;
-                for (int s = 0; s < javaSlots.length; s++) {
-                    int device = nativeOps.getPlanSlotTargetDevice(handle, s);
-                    if (device >= 0 && device < devices) perDevice[device]++;
-                    if (javaSlots[s].getTargetDeviceId() == weightDevice && device == otherDevice) movedOff++;
-                }
-                log.info("cap {} MiB on device {}; slots per device {}; moved off by capacity placement {}",
-                        cap / MiB, weightDevice, Arrays.toString(perDevice), movedOff);
-                assertTrue(movedOff > 0, "slots that do not fit under device " + weightDevice + "'s "
-                        + cap / MiB + " MiB cap must move to device " + otherDevice + "; per device: "
-                        + Arrays.toString(perDevice));
+                out = sd.output(feed, "out");
             } finally {
                 env.setDeviceLimit(weightDevice, previousLimit);
             }
+            try {
+                INDArray expected = x;
+                for (INDArray w : weights) {
+                    INDArray next = expected.mmul(w).addi(1.0);
+                    if (expected != x) expected.close();
+                    expected = next;
+                }
+                expected.muli(2.0);
+                try {
+                    assertTrue(out.get("out").equalsWithEps(expected, 1e-2),
+                            "the sharded plan must compute the single-device result");
+                } finally {
+                    expected.close();
+                }
+            } finally {
+                out.values().forEach(INDArray::close);
+            }
+
+            Pointer handle = sd.getOrCreateSession().getDynamicShapePlanExecutor().getNativePlanHandle();
+            assertTrue(handle != null && !handle.isNull(), "precondition: the graph ran through a native DSP plan");
+            DynamicShapeSlot[] javaSlots = sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                    .getCurrentPlan().getSlots();
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            int[] perDevice = new int[devices];
+            int movedOff = 0;
+            for (int s = 0; s < javaSlots.length; s++) {
+                int device = nativeOps.getPlanSlotTargetDevice(handle, s);
+                if (device >= 0 && device < devices) perDevice[device]++;
+                if (javaSlots[s].getTargetDeviceId() == weightDevice && device == otherDevice) movedOff++;
+            }
+            log.info("cap {} MiB on device {}; slots per device {}; moved off by capacity placement {}",
+                    cap / MiB, weightDevice, Arrays.toString(perDevice), movedOff);
+            assertTrue(movedOff > 0, "slots that do not fit under device " + weightDevice + "'s "
+                    + cap / MiB + " MiB cap must move to device " + otherDevice + "; per device: "
+                    + Arrays.toString(perDevice));
 
             // DeviceMemoryManager writes its cap through to the native limit.
             manager.setMemoryCap(capped, cap);

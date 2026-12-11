@@ -77,9 +77,6 @@ public class TestLastTimeStepLayer extends BaseDL4JTest {
     @ParameterizedTest
     @MethodSource("params")
     public void testLastTimeStepVertex(RNNFormat rnnDataFormat,Nd4jBackend backend) {
-
-        Nd4j.getExecutioner().enableDebugMode(true);
-        Nd4j.getExecutioner().enableVerboseMode(true);
         ComputationGraphConfiguration conf = new NeuralNetConfiguration.Builder().graphBuilder().addInputs("in")
                 .addLayer("lastTS", new LastTimeStep(new SimpleRnn.Builder()
                         .nIn(5).nOut(6).dataFormat(rnnDataFormat).build()), "in")

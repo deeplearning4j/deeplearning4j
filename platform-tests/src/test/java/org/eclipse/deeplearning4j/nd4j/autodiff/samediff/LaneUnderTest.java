@@ -884,7 +884,16 @@ public enum LaneUnderTest {
     LanePin pinBeforeFirstCompile(SameDiff sd, String context) {
         if (strategy != RanInLaneStrategy.AUTO_MODE_TAGGED_AUDIT)
             return new LanePin(this, new ArrayList<>(), () -> { }, true);
-        String backend = segmentBackendName();
+        return pinOpsToBackend(sd, segmentBackendName(), context);
+    }
+
+    /**
+     * Pins every op in {@code sd} to {@code backend} via ADR-0167 {@code nd4j.dsp.opBackendPriority} and
+     * {@link DspHandle#setBackendPriority} while staying in {@link GraphExecutionMode#AUTO}. Useful for
+     * AUTO-mode parity tests that need a backend's default compile-scope floor lifted without forcing a
+     * non-AUTO execution mode.
+     */
+    LanePin pinOpsToBackend(SameDiff sd, String backend, String context) {
         Set<String> keys = new LinkedHashSet<>();
         for (DifferentialFunction op : sd.ops()) keys.add(routingKeyOf(op, context));
         assertFalse(keys.isEmpty(), context + ": lane " + name() + " has no op to pin");

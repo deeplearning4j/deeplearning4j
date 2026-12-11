@@ -438,11 +438,9 @@ public class ConvExplicitPaddingParityTest {
                 new long[]{kH, kW, iC, multiplier});
         INDArray bias = Nd4j.createFromArray(0.1f, -0.2f, 0.15f, -0.05f);
 
-        // mC (channel multiplier) == 2 here, which both the cuDNN and oneDNN depthwise_conv2d PLATFORM_CHECK
-        // require to equal 1 (mkl/cuDNN grouped-conv trick needs groupCount == iC, mC == 1) -- contractAdmitted
-        // is false independent of whether either helper happens to be compiled into this build, so the helper
-        // must never execute here on any backend.
-        INDArray helperOut = assertHelperUsage("depthwise_conv2d", false,
+        // mC (channel multiplier) == 2 here: derived OneDnnConvolutionPrimitive handles mC > 1 via
+        // [groups, mC, 1, kernel...] goihw weights on CPU (onednnConvolution.cpp), while cuDNN declines mC != 1.
+        INDArray helperOut = assertHelperUsage("depthwise_conv2d", Nd4j.getEnvironment().isCPU(),
                 () -> depthwiseConv2dFwd(true, x, dw, bias, dataFormat, kH, kW, sH, sW, pH, pW, dH, dW));
         INDArray nativeOut = depthwiseConv2dFwd(false, x, dw, bias, dataFormat, kH, kW, sH, sW, pH, pW, dH, dW);
         assertParity(nativeOut, helperOut,

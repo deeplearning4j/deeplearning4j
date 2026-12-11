@@ -564,6 +564,8 @@ bool liveTf32() {
 
 bool liveFusionScoring() { return Environment::getInstance().tritonFusionScoring(); }
 
+DataType liveDefaultFloatDataType() { return Environment::getInstance().defaultFloatDataType(); }
+
 bool liveBlasDelegationOff() { return BlasHelper::delegationOff(); }
 
 bool liveHostBlasGemm(DataType type) { return sd::env_isEnableBlas() && BlasHelper::getInstance().hasGEMM(type); }
@@ -804,6 +806,9 @@ std::string replayEnvironmentVariable(ValueTextReader& q) {
 std::string replayFp16Compute(ValueTextReader&) { return flagText(liveFp16Compute()); }
 std::string replayTf32(ValueTextReader&) { return flagText(liveTf32()); }
 std::string replayFusionScoring(ValueTextReader&) { return flagText(liveFusionScoring()); }
+std::string replayDefaultFloatDataType(ValueTextReader&) {
+  return std::to_string(static_cast<int>(liveDefaultFloatDataType()));
+}
 std::string replayBlasDelegationOff(ValueTextReader&) { return flagText(liveBlasDelegationOff()); }
 std::string replayHostBlasGemm(ValueTextReader& q) {
   return flagText(liveHostBlasGemm(static_cast<DataType>(q.integer())));
@@ -845,6 +850,7 @@ const std::map<std::string, Evaluator>& evaluators() {
       {kOracleFp16Compute, &replayFp16Compute},
       {kOracleTf32, &replayTf32},
       {kOracleFusionScoring, &replayFusionScoring},
+      {kOracleDefaultFloatDataType, &replayDefaultFloatDataType},
       {kOracleBlasDelegationOff, &replayBlasDelegationOff},
       {kOracleHostBlasGemm, &replayHostBlasGemm},
       {kOracleFusedGqaDecodeThreads, &replayFusedGqaDecodeThreads},
@@ -1038,6 +1044,23 @@ bool fusionScoringEnabled() {
   return value;
 }
 
+DataType defaultFloatDataType() {
+  const DataType value = liveDefaultFloatDataType();
+  recordEmissionOracle(kOracleDefaultFloatDataType, std::string(), std::to_string(static_cast<int>(value)));
+  return value;
+}
+
+DataType valueInputFloatingJoinType(const std::vector<DataType>& types) {
+  bool found = false;
+  DataType result = DataType::UNKNOWN;
+  for (DataType type : types) {
+    if (!DataTypeUtils::isR(type)) continue;
+    result = found ? DataTypeUtils::pickPairwiseResultType(result, type) : type;
+    found = true;
+  }
+  return found ? result : defaultFloatDataType();
+}
+
 bool blasDelegationOff() {
   const bool value = liveBlasDelegationOff();
   recordEmissionOracle(kOracleBlasDelegationOff, std::string(), flagText(value));
@@ -1093,6 +1116,7 @@ uint64_t emissionOracleStamp() {
   mix(liveFp16Compute());
   mix(liveTf32());
   mix(liveFusionScoring());
+  mix(static_cast<uint64_t>(liveDefaultFloatDataType()));
   mix(liveBlasDelegationOff());
   mix(sd::env_helpersAllowed());
   mix(sd::env_isEnableBlas());

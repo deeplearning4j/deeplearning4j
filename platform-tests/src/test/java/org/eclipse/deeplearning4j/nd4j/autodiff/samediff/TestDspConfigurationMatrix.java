@@ -511,6 +511,22 @@ public class TestDspConfigurationMatrix {
      */
     private static void assertTritonIslandsCompiled(String configName, SameDiff sd) {
         DspDebugger.PlanReport report = DspDebugger.attach(sd).analyzePlan();
+        if (Nd4j.getEnvironment().isCPU()) {
+            int compiledSegments = 0;
+            for (int seg = 0; seg < report.numSegments; seg++) {
+                String backend = sd.dsp().segmentCompiledBackend(seg);
+                String audit = sd.dsp().segmentCompilationAudit(seg);
+                if (backend != null && backend.contains("Triton")
+                        && audit != null && audit.contains("\"wasCompiled\":true")) {
+                    compiledSegments++;
+                }
+            }
+            assertTrue(compiledSegments > 0, configName + ": no Triton CPU segment compiled across "
+                    + report.numSegments + " segment(s) — every slot ran natively, so this config did not exercise Triton");
+            log.info("[{}] Triton CPU compiled segments: {} across {} segment(s)",
+                    configName, compiledSegments, report.numSegments);
+            return;
+        }
         int islands = 0;
         for (int seg = 0; seg < report.numSegments; seg++) {
             islands += DspPlanAssertions.getSegmentIslandUnitCount(sd, seg);

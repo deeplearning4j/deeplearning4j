@@ -75,17 +75,25 @@ DECLARE_SHAPE_FN(dense_to_csc) {
   // For threshold>0:  MatchCondition mode=7 counts entries where |x|>threshold;
   //   extraParams layout expected by MatchCondition::op: [compare, eps, mode].
   LongType nnz = 0;
+  NDArray* denseFp32 = nullptr;
+#ifdef HAS_FLOAT8
+  if (dense->dataType() == DataType::FLOAT8 || dense->dataType() == DataType::FLOAT8_E5M2) {
+    denseFp32 = dense->cast(DataType::FLOAT32);
+  }
+#endif
+  NDArray* countInput = denseFp32 != nullptr ? denseFp32 : dense;
   if (threshold == 0.0) {
-    NDArray* cnt = dense->reduceNumber(reduce::CountNonZero);
+    NDArray* cnt = countInput->reduceNumber(reduce::CountNonZero);
     nnz = cnt->e<LongType>(0);
     delete cnt;
   } else {
     ExtraArguments args({threshold, 0.0, 7.0});
-    NDArray* cnt = dense->reduceNumber(reduce::MatchCondition,
-                                       args.argumentsAsT(dense->dataType()));
+    NDArray* cnt = countInput->reduceNumber(reduce::MatchCondition,
+                                            args.argumentsAsT(countInput->dataType()));
     nnz = cnt->e<LongType>(0);
     delete cnt;
   }
+  delete denseFp32;
 
   auto dtype   = dense->dataType();
   auto idxType = sd::DataType::INT32;

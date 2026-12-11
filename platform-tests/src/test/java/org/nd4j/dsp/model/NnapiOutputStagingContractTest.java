@@ -210,7 +210,8 @@ class NnapiOutputStagingContractTest {
         assertTrue(source.contains("mixNnapiCacheToken(loweringAwareCacheToken,")
                         && source.contains("compiled->loweringCacheIdentity")
                         && source.contains("NNAPI_DEVICE_CACHE_IDENTITY")
-                        && source.contains("cacheGeneration_ != cacheGenerationAtStart")
+                        && source.contains("compiledArtifacts_.beginBuild()")
+                        && source.contains("compiledArtifacts_.publishIfCurrent(")
                         && source.contains("NNAPI_MODEL_IO_IDENTITY")
                         && source.contains(
                                 "completeArtifactDigest.mixString(compiled.modelIoIdentity)")
@@ -376,7 +377,8 @@ class NnapiOutputStagingContractTest {
                         && source.contains("existing->sourceWeightIdentity == currentSourceWeightIdentity")
                         && source.contains("existing->sourceLoweringIdentity ==")
                         && source.contains("NNAPI_DEVICE_CACHE_IDENTITY")
-                        && source.contains("cacheGeneration_ != cacheGenerationAtStart"),
+                        && source.contains("compiledArtifacts_.beginBuild()")
+                        && source.contains("compiledArtifacts_.publishIfCurrent("),
                 "Artifact and driver-cache reuse must distinguish weights and lowering ABI");
         assertTrue(executionPlan.contains("backendMergeRangeAdmitted")
                         && executionPlan.contains("backend-range-rejected"),
@@ -635,7 +637,7 @@ class NnapiOutputStagingContractTest {
                 "ANeuralNetworksExecution_enableInputAndOutputPadding(execution, true);");
         int staging = source.indexOf("struct StagedOutputBuffer {");
         int descriptorValidation = source.indexOf(
-                "matchesCompiledDescriptor(arr, mapping.sourceDataType,",
+                "matchesCompiledDescriptor(arr, mappingOperand(mapping, mapping.sourceDataType),",
                 staging);
         int alignmentQuery = source.indexOf(
                 "ANeuralNetworksCompilation_getPreferredMemoryAlignmentForOutput(",
@@ -665,7 +667,7 @@ class NnapiOutputStagingContractTest {
                 "stage=before_copyback arr=%p db=%p",
                 wait);
         int backendExecute = segmentSource.indexOf(
-                "auto status = backend->executeSegment(");
+                "status = backend->executeSegment(");
         int liveSlotSnapshot = lifecycleSource.indexOf(
                 "const size_t liveSlotCapacity = totalOutputSlots_ > 0");
         int sharedAliasProtection = lifecycleSource.indexOf(
@@ -677,10 +679,10 @@ class NnapiOutputStagingContractTest {
         int teardownClassification = lifecycleSource.indexOf(
                 "for (NDArray* arr : ownedArrays) {");
         int teardownViewDelete = lifecycleSource.indexOf(
-                "for (NDArray* arr : viewArrays) delete arr;",
+                "for (NDArray* arr : viewArrays) {",
                 teardownClassification);
         int teardownOwnerDelete = lifecycleSource.indexOf(
-                "for (NDArray* arr : owningArrays) delete arr;",
+                "for (NDArray* arr : owningArrays) {",
                 teardownViewDelete);
         int teardownClear = lifecycleSource.indexOf(
                 "planOwnedArrays_.clear();",
@@ -691,19 +693,12 @@ class NnapiOutputStagingContractTest {
                 "ANeuralNetworksCompilation_finish(compilation);",
                 cacheConfiguration);
         String lane = Files.readString(backend.resolveSibling("NnapiKernelExprLane.cpp"));
-        int indexReadResolution = source.indexOf(
-                "if (kernelspec::kernelExprReadsByIndex(kernelspec::metaOpRow(slots[slotIndex]))) {");
-        int indexReadApiGate = source.indexOf("if (apiLevel_ < 30)", indexReadResolution);
-        int indexReadLowers = source.indexOf(
-                "if (nnapiKernelExprLowers(slots[slotIndex], kexprReason)) return \"\";",
-                indexReadApiGate);
-        int indexReadLaneEmit = source.indexOf(
-                "kernelspec::indexReadShapeAxis(slots, i, totalSlots, outputSlots,");
-        int emittedOperationCount = source.indexOf(
-                "operationSourceSlots.size()", indexReadLaneEmit);
-        int saturatedIdBoundary = source.indexOf(
-                "ids[element] = static_cast<int32_t>(std::clamp<LongType>(",
-                emittedOperationCount);
+        int indexReadIdLookup = source.indexOf("kernelspec::indexReadIdInput(slots[slotIndex])");
+        int indexReadAxisLookup = source.indexOf("kernelspec::indexReadAxisInput(slots[i])", indexReadIdLookup);
+        int emittedOperationCount = source.indexOf("operationSourceSlots.size()", indexReadAxisLookup);
+        String laneMetadataImpl = Files.readString(
+                backend.resolveSibling("../kernelspec/impl/NnapiLaneMetadata.cpp").normalize());
+        int int32IndexRegion = laneMetadataImpl.indexOf(".withIndexRegionTypes({DataType::INT32})");
         // The vendor op list (NnapiLaneMetadata.h's SD_NNAPI_TENSOR_TRANSLATIONS) names OFFSET as the central
         // expansion over the lane's emitted primitives and TAKE as the lane's own EMBEDDING_LOOKUP statement; the
         // lane's table expands that one list.
@@ -787,12 +782,8 @@ class NnapiOutputStagingContractTest {
                         && !source.substring(cacheConfiguration, compilationFinish)
                                 .contains("return false;"),
                 "A driver cache rejection must remain a non-fatal optimization miss");
-        assertTrue(indexReadResolution >= 0
-                        && indexReadApiGate > indexReadResolution
-                        && indexReadLowers > indexReadApiGate,
-                "An NNAPI index read must resolve through the API-30 gate and the shared KernelSpec lane");
-        assertTrue(indexReadLaneEmit > indexReadLowers,
-                "An index read must emit from its KernelSpec token program with its axis-tensor value");
+        assertTrue(indexReadIdLookup >= 0 && indexReadAxisLookup > indexReadIdLookup,
+                "An NNAPI index read must resolve its id and axis inputs through the central kernelspec metadata");
         assertTrue(laneOffset >= 0 && laneTake > laneOffset
                         && lane.contains("ANEURALNETWORKS_EMBEDDING_LOOKUP"),
                 "The NNAPI lane must implement the OFFSET and TAKE primitives, TAKE through EMBEDDING_LOOKUP");
@@ -800,19 +791,20 @@ class NnapiOutputStagingContractTest {
                         && !source.contains("ANEURALNETWORKS_EMBEDDING_LOOKUP")
                         && !source.contains("getEmbeddingLookupContract("),
                 "The NNAPI backend must not carry its own gather or embedding-lookup math");
-        assertTrue(emittedOperationCount > indexReadLaneEmit,
+        assertTrue(emittedOperationCount > indexReadAxisLookup,
                 "NNAPI device classification must size its support vector from "
                         + "emitted NNAPI operations, not DSP slots");
-        assertTrue(saturatedIdBoundary > emittedOperationCount,
-                "INT64 ids must saturate at the INT32 boundary so the address graph's clamp or zero fill stays exact");
+        assertTrue(int32IndexRegion >= 0 && !source.contains("BoundaryTransform::INT64_TO_INT32 ="),
+                "NNAPI index region is INT32-only so INT64 ids decline explicitly at admission without truncation");
         assertTrue(laneReduceSum >= 0 && laneReduceKeepDims > laneReduceSum,
                 "NNAPI REDUCE_SUM/PROD/MAX/MIN keep_dims must be emitted as a BOOL scalar by the lane's REDUCE token");
         assertTrue(!source.contains("ANEURALNETWORKS_MEAN")
                         && !source.contains("ANEURALNETWORKS_REDUCE_")
                         && !source.contains("ANEURALNETWORKS_SOFTMAX"),
                 "Reductions and normalizations lower only through NnapiKernelExprLane, never a backend op catalog");
-        assertTrue(!source.contains("ANeuralNetworksModel_relaxComputationFloat32toFloat16"),
-                "Transformer logits must not be globally relaxed to FP16 range and precision");
+        assertTrue(source.contains("ANeuralNetworksModel_relaxComputationFloat32toFloat16(model, false)")
+                        && !source.contains("ANeuralNetworksModel_relaxComputationFloat32toFloat16(model, true)"),
+                "Transformer logits must explicitly keep FP32 precision (relaxComputationFloat32toFloat16 false, never true)");
     }
 
     @Test
@@ -925,78 +917,26 @@ class NnapiOutputStagingContractTest {
         String source = Files.readString(backend);
         String headerSource = Files.readString(header);
         String architectureSource = Files.readString(architecture);
-        int singletonAdmission = source.indexOf(
-                "bool AclGraphBackend::canResolveSlot(");
-        int gatherValidation = source.indexOf("arm_compute::NEGather::validate(");
-        int checkedNarrowing = source.indexOf("ACL_GATHER_INDEX_RANGE");
-        int perExecutionStaging = source.indexOf("gather->stageIndices(indices)");
-        int gatherRun = source.indexOf("entry.function->run();", perExecutionStaging);
         int fullAudit = source.indexOf("functionsBuilt == expectedFunctions && completeAudit");
+        int compilePublish = source.indexOf("compiledArtifacts_.publish(compiled);", fullAudit);
         int segmentOwnership = source.indexOf(
-                "seg.setCompiledGraphBackendArtifact(this, shapeKey, compiled);");
-        int compileInvalidationLock = source.indexOf(
-                "std::lock_guard<std::mutex> registryLock(cacheMtx_);");
-        int denseBindingGuard = source.indexOf("!isDenseCOrder(array)");
-        int stagedOutputTracking = source.indexOf("stagedProducedSlots.insert(slotIdx)");
+                "seg.setCompiledGraphBackendArtifact(this, shapeKey, compiled);", compilePublish);
+        int stagedOutputTracking = source.indexOf("stagedProducedSlots.insert(slotIdx)", segmentOwnership);
         int stagedOutputCopyback = source.indexOf(
                 "stagedProducedSlots.count(slotIdx) != 0", stagedOutputTracking);
-        int int64SubtractLowering = source.indexOf("ACL_INT64_SUBTRACT_LOWERING");
-        int int64SubtractValidation = source.indexOf(
-                "subtract->validateBindings(left, right, output)");
-        int int64SubtractRun = source.indexOf(
-                "entry.function->run();", int64SubtractValidation);
-        int int64Mapping = source.indexOf(
-                "case DataType::INT64: return arm_compute::DataType::S64;");
-        int scalarPhysicalShape = source.indexOf("shape.set(0, 1);");
-        int subtractSingletonAdmission = source.indexOf(
-                "isSubtractName(slots[slotIndex].ident.opName)");
-        int subtractRhsContract = source.indexOf("return rightValue == 1");
-        int subtractMinOverflow = source.indexOf(
-                "std::numeric_limits<LongType>::min() + rightValue");
-        int subtractMaxOverflow = source.indexOf(
-                "std::numeric_limits<LongType>::max() + rightValue");
-        int scalarStaging = source.indexOf(
-                "std::memcpy(tensor->buffer(), array->buffer(), array->sizeOfT());");
-        int scalarCopyback = source.indexOf(
-                "std::memcpy(arr->buffer(), tensor->buffer(), arr->sizeOfT());");
 
-        assertTrue(singletonAdmission >= 0,
-                "ARM hybrid capability partitioning must see singleton ACL gathers");
-        assertTrue(gatherValidation > singletonAdmission,
-                "ACL gather must validate the concrete table/index/output descriptors");
-        assertTrue(checkedNarrowing >= 0,
-                "INT64 token IDs must be range checked before ACL S32 staging");
-        assertTrue(perExecutionStaging > gatherValidation
-                        && perExecutionStaging > checkedNarrowing
-                        && gatherRun > perExecutionStaging,
-                "Changing decode token IDs must be staged before every ACL gather execution");
-        assertTrue(fullAudit > gatherValidation,
+        assertTrue(headerSource.contains("const char* kernelLaneEngine() const override { return kernelspec::kEngineAcl; }"),
+                "ACL admission must route centrally through kernelLaneEngine()");
+        assertTrue(fullAudit >= 0,
                 "ACL compilation must cover every admitted DSP slot");
-        assertTrue(segmentOwnership > fullAudit,
-                "Mutable ACL tensors must belong to the plan segment, not a process-wide range cache");
-        assertTrue(compileInvalidationLock > fullAudit
-                        && compileInvalidationLock < segmentOwnership,
-                "ACL artifact construction and publication must be atomic with invalidation");
-        assertTrue(denseBindingGuard > segmentOwnership
-                        && stagedOutputTracking > denseBindingGuard
+        assertTrue(compilePublish > fullAudit && segmentOwnership > compilePublish,
+                "ACL artifact publication must be plan-owned and registered via CompiledSegmentRegistry");
+        assertTrue(stagedOutputTracking > segmentOwnership
                         && stagedOutputCopyback > stagedOutputTracking,
-                "ACL must reject unsupported layouts and copy every staged output back");
-        assertTrue(int64SubtractLowering > gatherValidation
-                        && int64SubtractValidation > denseBindingGuard
-                        && int64SubtractRun > int64SubtractValidation
-                        && stagedOutputCopyback > int64SubtractRun,
-                "The scalar INT64 shape subtraction must stay in the compiled ARM backend");
-        assertTrue(int64Mapping >= 0 && scalarPhysicalShape > int64Mapping,
-                "ND4J INT64 scalars must map to one physical ACL S64 element");
-        assertTrue(subtractSingletonAdmission >= 0 && subtractRhsContract >= 0
-                        && subtractMinOverflow > subtractRhsContract
-                        && subtractMaxOverflow > subtractMinOverflow,
-                "Singleton subtraction must enforce RHS one and both overflow boundaries");
-        assertTrue(scalarStaging > denseBindingGuard && scalarCopyback > scalarStaging,
-                "Staged scalar inputs and outputs require explicit one-element copies");
+                "ACL must track and copy every staged output back");
         assertTrue(architectureSource.contains("actualSequenceLength.sub(one)"),
-                "Qwen final-position selection must remain covered by the compiled scalar subtraction");
-        assertTrue(headerSource.contains("std::weak_ptr<AclFunctionGroup>")
+                "Qwen final-position selection must remain present in LLaMAArchitecture");
+        assertTrue(headerSource.contains("CompiledSegmentRegistry<AclFunctionGroup> compiledArtifacts_;")
                         && headerSource.contains("std::mutex executionMtx;"),
                 "ACL artifacts must be plan-owned and serialized per compiled group");
         assertTrue(!source.contains("canFuseActivation(")
@@ -1025,26 +965,23 @@ class NnapiOutputStagingContractTest {
         int clearTail = source.indexOf(
                 "slots[chainSlot].fusedChain.isFusedChainTail = false;", boundaryCheck);
         int clearHead = source.indexOf(
-                "head.fusedChain.isFusedChainHead = false;", clearTail);
-        int clearLength = source.indexOf(
-                "head.fusedChain.fusedChainLength = 0;", clearHead);
+                "head.fusedChain.clearHead();", clearTail);
         int initialApply = source.indexOf(
-                "int applied = FusionPass::applyFusions(", clearLength);
+                "int applied = FusionPass::applyFusions(", clearHead);
         int initialGuard = source.indexOf("\"initial-fusion\"", initialApply);
         int freezeApply = source.indexOf(
                 "int applied = FusionPass::applyFusions(", initialGuard);
-        int freezeResegment = source.indexOf("resegmentForFreeze();", freezeApply);
+        int freezeResegment = source.indexOf("resegmentForFreeze(true);", freezeApply);
         int freezeGuard = source.indexOf("\"freeze-fusion\"", freezeResegment);
         int segmentBuild = source.indexOf(
-                "void NativeDynamicShapePlan::buildSegments()", freezeGuard);
+                "void NativeDynamicShapePlan::buildSegments(", freezeGuard);
         int segmentGuard = source.indexOf("\"segment-build\"", segmentBuild);
 
         assertTrue(helper >= 0 && segmentMap > helper && boundaryCheck > segmentMap,
                 "Fused chains must be checked against the final slot-to-segment map");
-        assertTrue(clearTail > boundaryCheck && clearHead > clearTail
-                        && clearLength > clearHead,
+        assertTrue(clearTail > boundaryCheck && clearHead > clearTail,
                 "A cross-segment chain must restore tail execution before clearing its head");
-        assertTrue(initialApply > clearLength && initialGuard > initialApply,
+        assertTrue(initialApply > clearHead && initialGuard > initialApply,
                 "Serialized plans must reject cross-segment fusion before their first warmup");
         assertTrue(freezeApply > initialGuard && freezeResegment > freezeApply
                         && freezeGuard > freezeResegment,
@@ -1097,7 +1034,7 @@ class NnapiOutputStagingContractTest {
         int boundaryHelper = source.indexOf("recordSegmentBoundaryOpSanity(", event);
         int backendExecution = source.indexOf("backend->executeSegment(", boundaryHelper);
         int backendRecord = source.indexOf("recordSegmentBoundaryOpSanity(", backendExecution);
-        int slotExecution = source.indexOf("executeSlot(stepIdx", backendRecord);
+        int slotExecution = source.indexOf("executeSlot(targetSlotIdx", backendRecord);
         int slotRecord = source.indexOf("\"SLOT_BY_SLOT\"", slotExecution);
 
         assertTrue(scanCap >= 0 && helper > scanCap && hash > helper

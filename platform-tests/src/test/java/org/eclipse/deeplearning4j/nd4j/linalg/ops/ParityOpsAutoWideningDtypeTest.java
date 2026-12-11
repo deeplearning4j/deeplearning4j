@@ -47,12 +47,14 @@ public class ParityOpsAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
     public void parityOpsWidenIntegerAndMixedFloatInputs(Nd4jBackend backend) {
         List<String> failures = new ArrayList<>();
 
+        DataType defaultFloat = Nd4j.defaultFloatingPointType();
+
         // 1. fake_quant_with_min_max_vars: 1-input (TArgs) INT32, 3-input INT32, and mixed-float (HALF, FLOAT, FLOAT)
         INDArray intX = Nd4j.createFromArray(new int[][] {{-2, 0, 1}, {2, 3, -1}});
         checkOp("fake_quant_with_min_max_vars",
                 new INDArray[] {intX},
                 new long[] {8}, new Double[] {-3.0, 3.0},
-                DataType.FLOAT, DataType.FLOAT, failures);
+                defaultFloat, defaultFloat, failures);
         checkOp("fake_quant_with_min_max_vars",
                 new INDArray[] {
                         intX,
@@ -60,7 +62,7 @@ public class ParityOpsAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.scalar(DataType.INT, 3)
                 },
                 new long[] {8}, new Double[0],
-                DataType.FLOAT, DataType.FLOAT, failures);
+                defaultFloat, defaultFloat, failures);
         checkOp("fake_quant_with_min_max_vars",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{-1.5f, 0.25f, 1.0f}, {2.0f, 2.5f, -0.5f}}).castTo(DataType.HALF),
@@ -78,7 +80,7 @@ public class ParityOpsAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[] {3, 4, 4})
                 },
                 new long[] {8}, new Double[0],
-                DataType.FLOAT, DataType.FLOAT, failures);
+                defaultFloat, defaultFloat, failures);
         checkOp("fake_quant_with_min_max_vars_per_channel",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{-1.5f, 0.25f, 1.0f}, {2.0f, 2.5f, -0.5f}}).castTo(DataType.HALF),
@@ -96,7 +98,7 @@ public class ParityOpsAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[] {2, 1, 3})
                 },
                 new long[0], new Double[0],
-                DataType.FLOAT, DataType.FLOAT, failures);
+                defaultFloat, defaultFloat, failures);
         checkOp("weighted_cross_entropy_with_logits",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 1.0f}}).castTo(DataType.HALF),

@@ -126,67 +126,78 @@ class DenseRecurrenceLstmLayerLaneParityTest {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     void testDenseRecurrenceLstmLayerAboveCapWidenedPathMatchesNative(Nd4jBackend backend) {
         long seqLen = 4, batchSize = 2, inputSize = 5;
-        for (long hiddenSize : new long[]{32, 64, 65, 96, 256}) {
-            Nd4j.getRandom().setSeed(SEED + hiddenSize);
-            INDArray xArr = Nd4j.rand(DataType.FLOAT, seqLen, batchSize, inputSize);
-            INDArray wxArr = Nd4j.rand(DataType.FLOAT, inputSize, 4 * hiddenSize);
-            INDArray whArr = Nd4j.rand(DataType.FLOAT, hiddenSize, 4 * hiddenSize);
-            INDArray bArr = Nd4j.rand(DataType.FLOAT, 4 * hiddenSize);
+        boolean prevCompileAll = Nd4j.getEnvironment().tritonCompileAll();
+        boolean prevBlas = Nd4j.getEnvironment().isEnableBlas();
+        Nd4j.getEnvironment().setTritonCompileAll(true);
+        Nd4j.getEnvironment().setEnableBlas(false);
+        try {
+            for (long hiddenSize : new long[]{32, 64, 65, 96, 256}) {
+                Nd4j.getRandom().setSeed(SEED + hiddenSize);
+                INDArray xArr = Nd4j.rand(DataType.FLOAT, seqLen, batchSize, inputSize);
+                INDArray wxArr = Nd4j.rand(DataType.FLOAT, inputSize, 4 * hiddenSize);
+                INDArray whArr = Nd4j.rand(DataType.FLOAT, hiddenSize, 4 * hiddenSize);
+                INDArray bArr = Nd4j.rand(DataType.FLOAT, 4 * hiddenSize);
 
-            INDArray[] expected = nativeLstmLayerFullSeqAndLastC(xArr, wxArr, whArr, bArr, hiddenSize);
-            INDArray expectedSeq = expected[0];
-            INDArray expectedLastC = expected[1];
+                INDArray[] expected = nativeLstmLayerFullSeqAndLastC(xArr, wxArr, whArr, bArr, hiddenSize);
+                INDArray expectedSeq = expected[0];
+                INDArray expectedLastC = expected[1];
 
-            try (SameDiff sd = SameDiff.create()) {
-                SDVariable x = sd.var("x", xArr);
-                SDVariable wx = sd.var("wx", wxArr);
-                SDVariable wh = sd.var("wh", whArr);
-                SDVariable b = sd.var("b", bArr);
-                LSTMLayerWeights weights = LSTMLayerWeights.builder().weights(wx).rWeights(wh).bias(b).build();
-                LSTMLayerConfig config = LSTMLayerConfig.builder()
-                        .lstmdataformat(LSTMDataFormat.TNS)
-                        .directionMode(LSTMDirectionMode.FWD)
-                        .gateAct(LSTMActivations.SIGMOID)
-                        .cellAct(LSTMActivations.TANH)
-                        .outAct(LSTMActivations.TANH)
-                        .retFullSequence(true)
-                        .retLastH(false)
-                        .retLastC(true)
-                        .cellClip(0)
-                        .build();
-                SDVariable[] out = sd.rnn().lstmLayer(x, weights, config);
-                String seqOutName = out[0].name();
-                String lastCName = out[1].name();
+                try (SameDiff sd = SameDiff.create()) {
+                    SDVariable x = sd.var("x", xArr);
+                    SDVariable wx = sd.var("wx", wxArr);
+                    SDVariable wh = sd.var("wh", whArr);
+                    SDVariable b = sd.var("b", bArr);
+                    LSTMLayerWeights weights = LSTMLayerWeights.builder().weights(wx).rWeights(wh).bias(b).build();
+                    LSTMLayerConfig config = LSTMLayerConfig.builder()
+                            .lstmdataformat(LSTMDataFormat.TNS)
+                            .directionMode(LSTMDirectionMode.FWD)
+                            .gateAct(LSTMActivations.SIGMOID)
+                            .cellAct(LSTMActivations.TANH)
+                            .outAct(LSTMActivations.TANH)
+                            .retFullSequence(true)
+                            .retLastH(false)
+                            .retLastC(true)
+                            .cellClip(0)
+                            .build();
+                    SDVariable[] out = sd.rnn().lstmLayer(x, weights, config);
+                    String seqOutName = out[0].name();
+                    String lastCName = out[1].name();
+                    sd.setDspAutoCompileEnabled(true);
+                    sd.setDspNativeAutoCompileEnabled(true);
 
-                for (int run = 0; run < LANE_RUNS; run++) {
-                    Map<String, INDArray> result = sd.output(Collections.emptyMap(), seqOutName, lastCName);
-                    INDArray actualSeq = result.get(seqOutName);
-                    INDArray actualLastC = result.get(lastCName);
-                    String info = backend + " hiddenSize=" + hiddenSize + " run=" + run;
-                    assertLstmParity(sd, info + " seq", expectedSeq, actualSeq);
-                    assertLstmParity(sd, info + " lastC", expectedLastC, actualLastC);
-                }
+                    for (int run = 0; run < LANE_RUNS; run++) {
+                        Map<String, INDArray> result = sd.output(Collections.emptyMap(), seqOutName, lastCName);
+                        INDArray actualSeq = result.get(seqOutName);
+                        INDArray actualLastC = result.get(lastCName);
+                        String info = backend + " hiddenSize=" + hiddenSize + " run=" + run;
+                        assertLstmParity(sd, info + " seq", expectedSeq, actualSeq);
+                        assertLstmParity(sd, info + " lastC", expectedLastC, actualLastC);
+                    }
 
-                // lstmLayer's 4 gates * hiddenSize * (inputSize + hiddenSize) unrolled MAC terms
-                // (denseRecurrenceUnrolledTermCount, DenseRecurrenceContract.h) crossing the 4096
-                // budget -- not a flat hiddenSize cap -- is what selects the runtime-loop schedule;
-                // every entry in this sweep (32/64/65/96/256) is already above it at inputSize=5.
-                if (4 * hiddenSize * (inputSize + hiddenSize) > 4096 && Nd4j.getNativeOps().isTritonAvailable()) {
-                    String compiledBackend = DspPlanAssertions.getSegmentCompiledBackend(sd, 0);
-                    if (Nd4j.backends().isCudaAvailable()) {
-                        assertEquals("Triton GPU", compiledBackend,
-                                backend + " hiddenSize=" + hiddenSize + ": above-cap retLastC+retFullSequence"
-                                        + " LSTM_LAYER row must compile through the runtime-loop Triton path, not"
-                                        + " silently decline to native (ADR-0141)");
-                    } else {
-                        assertNotNull(compiledBackend,
-                                backend + " hiddenSize=" + hiddenSize + ": above-cap LSTM_LAYER must compile");
-                        assertFalse("Native".equalsIgnoreCase(compiledBackend),
-                                backend + " hiddenSize=" + hiddenSize
-                                        + ": above-cap LSTM_LAYER must compile through a CPU lane (OpenVINO/Triton CPU/MLIR), not native");
+                    // lstmLayer's 4 gates * hiddenSize * (inputSize + hiddenSize) unrolled MAC terms
+                    // (denseRecurrenceUnrolledTermCount, DenseRecurrenceContract.h) crossing the 4096
+                    // budget -- not a flat hiddenSize cap -- is what selects the runtime-loop schedule;
+                    // every entry in this sweep (32/64/65/96/256) is already above it at inputSize=5.
+                    if (4 * hiddenSize * (inputSize + hiddenSize) > 4096 && Nd4j.getNativeOps().isTritonAvailable()) {
+                        String compiledBackend = DspPlanAssertions.getSegmentCompiledBackend(sd, 0);
+                        if (Nd4j.backends().isCudaAvailable()) {
+                            assertEquals("Triton GPU", compiledBackend,
+                                    backend + " hiddenSize=" + hiddenSize + ": above-cap retLastC+retFullSequence"
+                                            + " LSTM_LAYER row must compile through the runtime-loop Triton path, not"
+                                            + " silently decline to native (ADR-0141)");
+                        } else {
+                            assertNotNull(compiledBackend,
+                                    backend + " hiddenSize=" + hiddenSize + ": above-cap LSTM_LAYER must compile");
+                            assertFalse("Native".equalsIgnoreCase(compiledBackend),
+                                    backend + " hiddenSize=" + hiddenSize
+                                            + ": above-cap LSTM_LAYER must compile through a CPU lane (OpenVINO/Triton CPU/MLIR), not native");
+                        }
                     }
                 }
             }
+        } finally {
+            Nd4j.getEnvironment().setEnableBlas(prevBlas);
+            Nd4j.getEnvironment().setTritonCompileAll(prevCompileAll);
         }
     }
 

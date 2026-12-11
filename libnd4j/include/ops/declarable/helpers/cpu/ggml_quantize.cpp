@@ -137,7 +137,7 @@ __attribute__((target("avx2"))) void quantizeQ4_0BlockAvx2_(const float* xb, flo
     _mm256_store_si256(reinterpret_cast<__m256i*>(tmp + g), q);
   }
   for (int j = 0; j < 16; ++j) {
-    qs[j] = static_cast<uint8_t>(tmp[j * 2] | (tmp[j * 2 + 1] << 4));
+    qs[j] = static_cast<uint8_t>(tmp[j] | (tmp[j + 16] << 4));
   }
 }
 #endif
@@ -152,8 +152,8 @@ static SD_INLINE void writeFp16(uint8_t* dst, float v) {
     std::memcpy(dst, &h, 2);
 }
 
-// Q4_0: d = max/-8; qs[j] packs elements 2j (low nibble) and 2j+1 (high nibble)
-// — adjacent packing matching dequantize_q4_0 in ggml_dequantize.cpp.
+// Q4_0: d = max/-8; qs[j] packs elements j (low nibble) and j+16 (high nibble)
+// — GGML split-half packing matching GgmlBlockDecodeTemplates.h and ggml_dequantize.cpp.
 static void quantizeQ4_0(const float* x, uint8_t* out, LongType numElements) {
     const LongType nb = numElements / QK;
 #if defined(SD_GGML_QUANT_X86_AVX2)
@@ -184,8 +184,8 @@ static void quantizeQ4_0(const float* x, uint8_t* out, LongType numElements) {
             }
 #endif
             for (int j = 0; j < QK / 2; j++) {
-                const float x0 = xb[j * 2] * id;
-                const float x1 = xb[j * 2 + 1] * id;
+                const float x0 = xb[j] * id;
+                const float x1 = xb[j + QK / 2] * id;
                 int xi0 = sd::sd_cast<float, int>(x0 + 8.5f);
                 int xi1 = sd::sd_cast<float, int>(x1 + 8.5f);
                 if (xi0 < 0) xi0 = 0; else if (xi0 > 15) xi0 = 15;

@@ -85,15 +85,14 @@ class DenseCSize1OddStrideParityTest {
         assertEquals(3, oddStrideView.size(1), "view axis 1");
         assertEquals(4, oddStrideView.size(2), "view axis 2");
 
-        INDArray rhs = Nd4j.linspace(DataType.FLOAT, 0, 20, 1).reshape(4, 5);
+        INDArray rhs = Nd4j.linspace(DataType.FLOAT, 0, 20, 1).reshape(1, 4, 5);
 
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
         try (SameDiff sd = SameDiff.create()) {
             SDVariable lhs = sd.placeHolder("lhs", DataType.FLOAT, 1, 3, 4);
-            SDVariable rhsVar = sd.placeHolder("rhs", DataType.FLOAT, 4, 5);
-            SDVariable reshaped = sd.reshape("reshaped", lhs, 3L, 4L);
-            reshaped.mmul("out", rhsVar);
+            SDVariable rhsVar = sd.placeHolder("rhs", DataType.FLOAT, 1, 4, 5);
+            lhs.mmul("out", rhsVar);
             sd.setOutputs("out");
             sd.setGraphExecutionMode(GraphExecutionMode.ONEDNN);
             sd.setDspAutoCompileEnabled(true);
@@ -101,7 +100,7 @@ class DenseCSize1OddStrideParityTest {
 
             Map<String, INDArray> placeholders = new HashMap<>();
             INDArray expected;
-            try (INDArray densified = oddStrideView.dup().reshape(3, 4)) {
+            try (INDArray densified = oddStrideView.dup()) {
                 expected = densified.mmul(rhs);
             }
             try {

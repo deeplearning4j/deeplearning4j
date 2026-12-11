@@ -397,7 +397,7 @@ DECLARE_SHAPE_FN(concat) {
       // Check both the ARRAY_EMPTY flag AND length == 0 (arrays like [0] are effectively empty)
       const bool isEmpty = shape::isEmptyConst(currentShapeInfo) || shape::length(currentShapeInfo) == 0;
       const bool isScalar = shape::isScalar(currentShapeInfo);
-      const int len = isScalar ? 1 : shape::length(currentShapeInfo);
+      const LongType len = isScalar ? 1 : shape::length(currentShapeInfo);
       newDim += len;
 
       if (isEmpty) {

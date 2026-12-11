@@ -106,8 +106,9 @@ public class CudaAllocationReadinessTest {
                  FloatPointer output = new FloatPointer(ELEMENTS)) {
                 FloatIndexer indexer = FloatIndexer.create(input);
                 try (DataBuffer buffer = Nd4j.createBuffer(input, DataType.FLOAT, ELEMENTS, indexer)) {
-                    // Match FloatDataBufferTest.testPointerCreation, but verify device
-                    // contents rather than merely reading the original primary pointer.
+                    // Pointer-backed buffers defer H2D upload until synced to special; sync first
+                    // so the device copy reflects the wrapped host pointer before reading it back.
+                    ops.dbSyncToSpecial(buffer.opaqueBuffer());
                     assertEquals(1, ops.memcpySync(output, ops.dbSpecialBuffer(buffer.opaqueBuffer()),
                             BYTES, 2, null));
                     float[] actual = new float[ELEMENTS];

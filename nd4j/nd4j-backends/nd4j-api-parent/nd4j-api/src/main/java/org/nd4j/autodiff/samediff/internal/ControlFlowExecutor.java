@@ -71,7 +71,6 @@ public class ControlFlowExecutor {
     }
 
     public void executeSwitchNode(ExecutionNode node, Map<String, SDValue> variableValues, DifferentialFunction op) {
-        Switch switchOp = (Switch) op;
         List<String> inputs = node.getInputVariables();
         List<String> outputs = node.getOutputVariables();
 

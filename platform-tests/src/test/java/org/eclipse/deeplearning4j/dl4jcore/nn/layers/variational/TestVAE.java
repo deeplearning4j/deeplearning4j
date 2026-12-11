@@ -315,9 +315,6 @@ public class TestVAE extends BaseDL4JTest {
 
     @Test
     public void testReconstructionDistributionsSimple() {
-
-        Nd4j.getExecutioner().enableVerboseMode(true);
-        Nd4j.getExecutioner().enableDebugMode(true);
         int inOutSize = 6;
 
         Nd4j.getExecutioner().setProfilingConfig(ProfilerConfig.builder().checkForNAN(true).checkForINF(true).build());

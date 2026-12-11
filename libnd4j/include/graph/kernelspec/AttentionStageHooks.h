@@ -198,6 +198,14 @@ struct AttentionHostRowGraphs {
 
 AttentionHostRowGraphs attentionHostRowGraphs(const AttentionContract& contract);
 
+// Value-mask exclusion bias: 0 -> -inf, non-zero -> 0 (matching AttentionWholeTemplates.h and
+// dot_product_attention_v2 forwardMasked).
+inline ExprGraph attentionValueMaskExclusionGraph() {
+  return exprGraphOf([](ExprGraph& g) {
+    return select(eq(g.input(0), g.c(0.0)), g.c(-std::numeric_limits<double>::infinity()), g.c(0.0));
+  });
+}
+
 // The causal/window key exclusion, an integral predicate over [query row,
 // key], evaluated in the INT64 coordinate region (never rounding positions
 // through a float type), as attentionBpBoundsOf is for the backward. With Q
@@ -365,6 +373,11 @@ ReducePass attentionDevicePass(LongType features, bool normalized);
 // 4), run by kernel_templates::runStreamedPasses, each pass finalized as its own
 // accumulator. No pairwise (max, mass) merge, which native never evaluates.
 std::vector<ReducePass> attentionDeviceMassPasses();
+
+// Scalar online-softmax frame and tile-blend graphs mirroring fusedGQADecodeKernel
+// Steps 3 and 4 when seqK exceeds kAttentionDeviceDecodeTileKV (256).
+ExprGraph attentionOnlineSoftmaxFrameGraph();
+ExprGraph attentionOnlineSoftmaxTileBlendGraph();
 
 // True exactly where the device fold's P@V accumulation must run as native's
 // own two-phase-per-tile association (FlashAttentionHelper.cu's
@@ -790,6 +803,41 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
     const Value fromPastCache = read(past, {position.batch, position.kvHead, at.pastRow, feature});
     return e.map(pickGraph, {fromPastCache, fromCurrent, at.fromPast}, {}, &pickRaw);
   };
+  const int valueMaskInput = c.valueMaskSrc >= 0 ? dispatchInputOf(d, c.valueMaskSrc) : -1;
+  const int queryMaskInput = c.queryMaskSrc >= 0 ? dispatchInputOf(d, c.queryMaskSrc) : -1;
+  if ((c.valueMaskSrc >= 0 && valueMaskInput < 0) || (c.queryMaskSrc >= 0 && queryMaskInput < 0))
+    THROW_EXCEPTION("RowDispatch: attention query/value mask is not one of the slot's own operands");
+  const ExprGraph valueMaskExclusion = attentionValueMaskExclusionGraph();
+  auto valueMaskCoordinates = [&](const Index& key) -> std::vector<Index> {
+    const auto& shape = d.slot.inputs.at(static_cast<size_t>(valueMaskInput)).shape;
+    const Index zero = io.constant(0);
+    auto axis = [&](size_t a, const Index& v) { return shape[a] == 1 ? zero : v; };
+    const Index column = axis(shape.size() - 1, key);
+    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, posRow), column};
+    if (shape.size() == 3) return {axis(0, posBatch), axis(1, posRow), column};
+    if (shape.size() == 2) return {axis(0, posBatch), column};
+    return {column};
+  };
+  Value queryMaskVal;
+  if (queryMaskInput >= 0) {
+    const auto& shape = d.slot.inputs.at(static_cast<size_t>(queryMaskInput)).shape;
+    const Index zero = io.constant(0);
+    size_t first = 0, last = shape.size();
+    while (last - first > 2 && shape[last - 1] == 1) --last;
+    while (last - first > 2 && shape[first] == 1) ++first;
+    std::vector<Index> coords(shape.size(), zero);
+    if (last - first == 2) {
+      if (shape[first] != 1) coords[first] = posBatch;
+      if (shape[first + 1] != 1) coords[first + 1] = posRow;
+    } else if (last - first == 1) {
+      if (shape[first] != 1) coords[first] = posRow;
+    }
+    const DataType qmType = d.slot.inputs.at(static_cast<size_t>(queryMaskInput)).type;
+    queryMaskVal = e.widen(io.read(queryMaskInput, coords), qmType);
+  }
+  auto applyQueryMask = [&](const Value& val) -> Value {
+    return queryMaskInput >= 0 ? e.map(g.product, {val, queryMaskVal}, {}) : val;
+  };
   // The identical scaled/biased logit emitHostRows' own logitAt computes for
   // key `key`, evaluated once per key per walk (CHUNK stream 0) and shared by
   // max, mass and every P@V accumulator of the walk; `source` masks it.
@@ -803,6 +851,12 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
     });
     Value logit = e.map(g.scaled, {dot}, {});
     if (operands.bias >= 0) logit = e.map(g.biased, {logit, readBias(biasCoordinates(key))}, {});
+    if (valueMaskInput >= 0) {
+      const DataType vmType = d.slot.inputs.at(static_cast<size_t>(valueMaskInput)).type;
+      const Value vm = e.widen(io.read(valueMaskInput, valueMaskCoordinates(key)), vmType);
+      const Value keyBias = e.map(valueMaskExclusion, {vm}, {});
+      logit = e.map(g.biased, {logit, keyBias}, {});
+    }
     return logit;
   };
   const ReduceOrder order = attentionDeviceFoldOrderFor(d, T);
@@ -987,7 +1041,7 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
             io.write(operands.output,
                      attentionBshdIndices(io, operands.queryRank, c.qHeads, DV, posBatch, posRow, posHead,
                                           io.constant(t), c.channelFirst),
-                     e.narrow(e.reshape(normalizedOutputs[static_cast<size_t>(t)], {}), T));
+                     e.narrow(applyQueryMask(e.reshape(normalizedOutputs[static_cast<size_t>(t)], {})), T));
           }
         }, epilogue);
         const RouteVerdict restoreDevice = bindLaneTypes(lane, dispatchLaneTypes(d, stage));
@@ -1068,7 +1122,7 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
             io.write(operands.output,
                      attentionBshdIndices(io, operands.queryRank, c.qHeads, DV, posBatch, posRow, posHead,
                                           feature, c.channelFirst),
-                     e.narrow(e.reshape(results[static_cast<size_t>(t)], {}), T));
+                     e.narrow(applyQueryMask(e.reshape(results[static_cast<size_t>(t)], {})), T));
           }
         }, {});
       };
@@ -1091,6 +1145,142 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
       return;
     }
 #else
+    if (c.seqK > kAttentionDeviceDecodeTileKV) {
+      // Multi-tile CUDA decode attention (seqK > GQA_DECODE_TILE_SIZE_KV == 256):
+      // mirror FlashAttentionHelper.cu's fusedGQADecodeKernel Steps 1-5 tile by tile
+      // (full 256-key tiles in a runtime LOOP plus optional tail tile) so online-softmax
+      // rescaling across tiles is bit-identical to native CUDA while emitted IR stays O(1)
+      // in both seqK and valueDim.
+      const ExprGraph slot0Map = exprGraphOf([](ExprGraph& eg) { return eg.input(0); });
+      const ReducePass maxPass =
+          reducePass(ReduceMonoid::MAX, -std::numeric_limits<double>::infinity(), slot0Map, slot0Map);
+      const ReducePass sumPass = reducePass(ReduceMonoid::SUM, 0.0, slot0Map, slot0Map);
+      const ExprGraph frameGraph = attentionOnlineSoftmaxFrameGraph();
+      const ExprGraph blendGraph = attentionOnlineSoftmaxTileBlendGraph();
+      const ExprGraph addIdxGraph = exprGraphOf([](ExprGraph& eg) { return eg.input(0) + eg.input(1); });
+      auto emitTiledSeqTile = [&](const Index& tileBase, LongType count) {
+        auto runKvTile = [&](const Index& kvStart, LongType tileLen,
+                             const std::vector<Value>& cur) -> std::vector<Value> {
+          const auto tileGeom = kernel_templates::streamedGeometry(std::vector<LongType>{1}, tileLen, order);
+          lane.bindStream(0, [&, kvStart](Index at, char) -> Value {
+            const Index key = row_dispatch::clampBelow(io.add(kvStart, at), c.seqK, io);
+            return scoreAt(key, addressOf(key));
+          });
+          auto tileScoreAt = [&](const kernel_templates::Affine<Value>& at,
+                                 const std::vector<LongType>& shape) -> Value {
+            const Value score = e.chunk(at, shape, 0);
+            if (!bounded) return score;
+            const RouteVerdict toIndex = bindLaneTypes(lane, indexTypes);
+            if (!toIndex.empty()) THROW_EXCEPTION(toIndex.c_str());
+            const Value queryRow = queryRowForShape(shape);
+            const Value kvStartVal = e.broadcast(LaneIndexBridge<Lane>::value(lane, kvStart), shape);
+            const Value keyPos = e.map(addIdxGraph, {kvStartVal, e.positions(at, shape)}, shape);
+            const Value excluded = e.map(excludedGraph, {queryRow, keyPos}, shape);
+            const RouteVerdict toAmbient = bindLaneTypes(lane, ambientTypes);
+            if (!toAmbient.empty()) THROW_EXCEPTION(toAmbient.c_str());
+            const ExprRawInputs maskedRaw{DataType::UNKNOWN, DataType::BOOL};
+            return e.map(g.masked, {score, excluded}, shape, &maskedRaw);
+          };
+          const kernel_templates::StreamElements<Lane> tileScoreSource =
+              [&](const kernel_templates::Affine<Value>& at, const std::vector<LongType>& shape) {
+                return std::vector<Value>{tileScoreAt(at, shape)};
+              };
+          const Value tileMax = e.reshape(
+              kernel_templates::runStreamedPassSlots(e, maxPass, {slot0Map}, tileGeom, order, T, /*numStreams=*/1,
+                                                     &tileScoreSource)
+                  .front(),
+              {});
+          std::vector<uint8_t> frameBool;
+          const std::vector<Value> frameOut = e.mapAll(frameGraph, {cur.at(0), cur.at(1), tileMax}, {}, frameBool);
+          const Value newMax = frameOut.at(0);
+          const Value rescaledMass = frameOut.at(1);
+          const Value newMaxLane = e.broadcast(newMax, tileGeom.shape);
+          const kernel_templates::StreamElements<Lane> tileWeightSource =
+              [&](const kernel_templates::Affine<Value>& at, const std::vector<LongType>& shape) {
+                return std::vector<Value>{e.map(g.weight, {tileScoreAt(at, shape), newMaxLane}, shape)};
+              };
+          const Value tileMass = e.reshape(
+              kernel_templates::runStreamedPassSlots(e, sumPass, {slot0Map}, tileGeom, order, T, /*numStreams=*/1,
+                                                     &tileWeightSource)
+                  .front(),
+              {});
+          std::vector<uint8_t> blendBool;
+          const std::vector<Value> blendOut = e.mapAll(blendGraph, {rescaledMass, tileMass, tileMax}, {}, blendBool);
+          const Value newMass = blendOut.at(0);
+          const Value tileOldWeight = blendOut.at(1);
+          const Value tileInvLNew = blendOut.at(2);
+          std::vector<Value> tileAcc(static_cast<size_t>(count), e.fill({}, 0.0));
+          tileAcc = e.loop(tileLen, std::move(tileAcc), [&](const std::vector<Value>& inner, const Value& round) {
+            const Index key = io.add(kvStart, LaneIndexBridge<Lane>::index(lane, round));
+            const KeyAddress address = addressOf(key);
+            const Value score = maskedScoreAt(key, address);
+            const Value weight = e.map(g.weight, {score, newMax}, {});
+            const Value scaledWeight = e.map(g.product, {weight, tileInvLNew}, {});
+            std::vector<Value> next(inner.size());
+            for (LongType t = 0; t < count; ++t) {
+              const Index feature = t == 0 ? tileBase : io.add(tileBase, io.constant(t));
+              const Value v = keyedRead(operands.value, operands.pastValue, DV, address, feature);
+              next[static_cast<size_t>(t)] = e.map(g.dotStep, {scaledWeight, v, inner[static_cast<size_t>(t)]}, {});
+            }
+            return next;
+          });
+          std::vector<Value> nextState;
+          nextState.reserve(cur.size());
+          nextState.push_back(newMax);
+          nextState.push_back(newMass);
+          for (LongType t = 0; t < count; ++t) {
+            nextState.push_back(
+                e.map(g.dotStep, {cur[static_cast<size_t>(2 + t)], tileOldWeight, tileAcc[static_cast<size_t>(t)]}, {}));
+          }
+          return nextState;
+        };
+        std::vector<Value> state;
+        state.reserve(static_cast<size_t>(2 + count));
+        state.push_back(e.fill({}, -std::numeric_limits<double>::infinity()));
+        state.push_back(e.fill({}, 0.0));
+        for (LongType t = 0; t < count; ++t) state.push_back(e.fill({}, 0.0));
+        const LongType fullKvTiles = c.seqK / kAttentionDeviceDecodeTileKV;
+        const LongType remKv = c.seqK % kAttentionDeviceDecodeTileKV;
+        if (fullKvTiles == 1) {
+          state = runKvTile(io.constant(0), kAttentionDeviceDecodeTileKV, state);
+        } else if (fullKvTiles > 1) {
+          state = e.loop(fullKvTiles, std::move(state), [&](const std::vector<Value>& cur, const Value& kvRound) {
+            const Index kvStart =
+                io.multiply(LaneIndexBridge<Lane>::index(lane, kvRound), io.constant(kAttentionDeviceDecodeTileKV));
+            return runKvTile(kvStart, kAttentionDeviceDecodeTileKV, cur);
+          });
+        }
+        if (remKv > 0) {
+          state = runKvTile(io.constant(fullKvTiles * kAttentionDeviceDecodeTileKV), remKv, state);
+        }
+        row_dispatch::storeMemberRegion(stage, io, [&]() {
+          for (LongType t = 0; t < count; ++t) {
+            const Index feature = t == 0 ? tileBase : io.add(tileBase, io.constant(t));
+            io.write(operands.output,
+                     attentionBshdIndices(io, operands.queryRank, c.qHeads, DV, posBatch, posRow, posHead,
+                                          feature, c.channelFirst),
+                     e.narrow(applyQueryMask(state[static_cast<size_t>(2 + t)]), T));
+          }
+        }, {});
+      };
+      constexpr LongType kSeqTile = 16;
+      const LongType fullTiles = DV / kSeqTile;
+      const LongType rem = DV % kSeqTile;
+      if (fullTiles == 1) {
+        emitTiledSeqTile(io.constant(0), kSeqTile);
+      } else if (fullTiles > 1) {
+        e.loop(fullTiles, {}, [&](const std::vector<Value>&, const Value& tileRound) {
+          const Index tileBase = io.multiply(LaneIndexBridge<Lane>::index(lane, tileRound), io.constant(kSeqTile));
+          emitTiledSeqTile(tileBase, kSeqTile);
+          return std::vector<Value>{};
+        });
+      }
+      if (rem > 0) emitTiledSeqTile(io.constant(fullTiles * kSeqTile), rem);
+      if (epilogue) row_dispatch::storeMemberRegion(stage, io, []() {}, epilogue);
+      const RouteVerdict restoreDevice = bindLaneTypes(lane, dispatchLaneTypes(d, stage));
+      if (!restoreDevice.empty()) THROW_EXCEPTION(restoreDevice.c_str());
+      return;
+    }
     const std::vector<Value> massResults = kernel_templates::runStreamedPasses(
         e, attentionDeviceMassPasses(), geometry, order, T, /*numStreams=*/1, &massSource);
     const Value finalMax = e.reshape(massResults.at(0), {});
@@ -1121,7 +1311,7 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
         io.write(operands.output,
                  attentionBshdIndices(io, operands.queryRank, c.qHeads, DV, posBatch, posRow, posHead,
                                       feature, c.channelFirst),
-                 e.narrow(pvAcc[static_cast<size_t>(t)], T));
+                 e.narrow(applyQueryMask(pvAcc[static_cast<size_t>(t)]), T));
       }
     };
     row_dispatch::storeMemberRegion(stage, io, [&]() {
@@ -1175,7 +1365,8 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
     const std::vector<Value> results = kernel_templates::runStreamedPassSlots(
         e, pass, finalizes, geometry, order, T, static_cast<int>(1 + tileFeatures), &source);
     for (LongType t = 0; t < tileFeatures; ++t)
-      outputs[static_cast<size_t>(tileStart + t)] = e.narrow(e.reshape(results[static_cast<size_t>(t)], {}), T);
+      outputs[static_cast<size_t>(tileStart + t)] =
+          e.narrow(applyQueryMask(e.reshape(results[static_cast<size_t>(t)], {})), T);
   }
   row_dispatch::storeMemberRegion(stage, io, [&]() {
     for (LongType f = 0; f < DV; ++f)
@@ -1248,10 +1439,14 @@ RouteVerdict admitAttentionScoresStage(Lane& lane, const KernelLane<Lane>& table
       {"probability", {&g.product, 2}},      {"masked", {&g.masked, 2}}};
   const bool bounded = c.causal || c.window > 0 || c.gguf;
   for (const auto& graph : graphs) {
-    if (graph.second.first == &g.biased && !c.hasBias) continue;
+    if (graph.second.first == &g.biased && !c.hasBias && c.valueMaskSrc < 0) continue;
     if (graph.second.first == &g.masked && !bounded) continue;
     why = kernel_templates::admitGraph(lane, tables.exprs, *graph.second.first, graph.second.second);
     if (!why.empty()) return std::string("attention scores/logits ") + graph.first + ": " + why;
+  }
+  if (c.valueMaskSrc >= 0) {
+    why = kernel_templates::admitGraph(lane, tables.exprs, attentionValueMaskExclusionGraph(), 1);
+    if (!why.empty()) return "attention scores/logits value mask: " + why;
   }
   if (bounded) {
     why = admitGraphsInIndexRegion(lane, tables, dispatchLaneTypes(dispatch, stage),
@@ -1577,6 +1772,20 @@ void emitAttentionScoresRows(Lane& lane, const KernelLane<Lane>& tables, const R
   };
 
   const LaneTypes indexTypes = attentionIndexRegionTypes(ambientTypes);
+  const int valueMaskInput = c.valueMaskSrc >= 0 ? dispatchInputOf(d, c.valueMaskSrc) : -1;
+  if (c.valueMaskSrc >= 0 && valueMaskInput < 0)
+    THROW_EXCEPTION("RowDispatch: attention scores/logits value mask is not one of the slot's own operands");
+  const ExprGraph valueMaskExclusion = attentionValueMaskExclusionGraph();
+  auto valueMaskCoordinates = [&](const Index& key) -> std::vector<Index> {
+    const auto& shape = d.slot.inputs.at(static_cast<size_t>(valueMaskInput)).shape;
+    const Index zero = io.constant(0);
+    auto axis = [&](size_t a, const Index& v) { return shape[a] == 1 ? zero : v; };
+    const Index column = axis(shape.size() - 1, key);
+    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, posRow), column};
+    if (shape.size() == 3) return {axis(0, posBatch), axis(1, posRow), column};
+    if (shape.size() == 2) return {axis(0, posBatch), column};
+    return {column};
+  };
 
   // The masked scaled/biased logit at key `key`: emitHostRows' own logitAt, with a causal/
   // window-excluded key written as -inf (g.masked + attentionKeyExcludedGraph) instead of being
@@ -1593,6 +1802,12 @@ void emitAttentionScoresRows(Lane& lane, const KernelLane<Lane>& tables, const R
     });
     Value logit = e.map(g.scaled, {dot}, {});
     if (operands.bias >= 0) logit = e.map(g.biased, {logit, readBias(biasCoordinates(key))}, {});
+    if (valueMaskInput >= 0) {
+      const DataType vmType = d.slot.inputs.at(static_cast<size_t>(valueMaskInput)).type;
+      const Value vm = e.widen(io.read(valueMaskInput, valueMaskCoordinates(key)), vmType);
+      const Value keyBias = e.map(valueMaskExclusion, {vm}, {});
+      logit = e.map(g.biased, {logit, keyBias}, {});
+    }
     if (!bounded) return logit;
     const RouteVerdict toIndex = bindLaneTypes(lane, indexTypes);
     if (!toIndex.empty()) THROW_EXCEPTION(toIndex.c_str());
@@ -2081,6 +2296,7 @@ struct Plan {
   bool ok() const { return reason.empty(); }
   // Member-local operand / output ordinals (-1: absent).
   int query = -1, key = -1, value = -1, pastKey = -1, pastValue = -1, bias = -1;
+  int queryMask = -1, valueMask = -1;
   int output = -1, presentKey = -1, presentValue = -1, scores = -1, logits = -1;
   int queryRank = 0, keyRank = 0, valueRank = 0, biasRank = 0;
   // The query's storage type: the type native stores the scaled (and biased) logit in.
@@ -2109,6 +2325,7 @@ struct Plan {
   // the additive bias as rank 4 (broadcast over the logits; its declared columns), the same with exactly the seqK
   // columns that apply, the output operand's declared shape.
   std::vector<LongType> scoresShape, keptShape, outputShape, maskShape, biasShape, biasSliceShape, declaredOutputShape;
+  std::vector<LongType> queryMaskShape, valueMaskShape;
 };
 
 Plan planOf(const RowDispatch& dispatch);
@@ -2251,10 +2468,18 @@ RouteVerdict admitFamilyStage(FamilyTag<RowProgramKind::ATTENTION>, Lane& lane, 
         {"dot step", {&g.dotStep, 3}}, {"dot join", {&g.dotJoin, g.dotLanes}},
         {"scaled dot", {&g.scaled, 1}}, {"bias", {&g.biased, 2}}, {"masked score", {&g.masked, 2}}};
     for (const auto& graph : graphs) {
-      if (graph.second.first == &g.biased && !dispatch.attention.hasBias) continue;
+      if (graph.second.first == &g.biased && !dispatch.attention.hasBias && dispatch.attention.valueMaskSrc < 0) continue;
       if (graph.second.first == &g.masked && !bounded) continue;
       why = kernel_templates::admitGraph(lane, tables.exprs, *graph.second.first, graph.second.second);
       if (!why.empty()) return std::string("attention ") + graph.first + ": " + why;
+    }
+    if (dispatch.attention.valueMaskSrc >= 0) {
+      why = kernel_templates::admitGraph(lane, tables.exprs, attention_family::attentionValueMaskExclusionGraph(), 1);
+      if (!why.empty()) return "attention value mask: " + why;
+    }
+    if (dispatch.attention.queryMaskSrc >= 0 && !sequential) {
+      why = kernel_templates::admitGraph(lane, tables.exprs, g.product, 2);
+      if (!why.empty()) return "attention query mask: " + why;
     }
     if (sequential) {
       // The sequential P@V walk's own graphs: weight(score, max), the one
@@ -2265,6 +2490,14 @@ RouteVerdict admitFamilyStage(FamilyTag<RowProgramKind::ATTENTION>, Lane& lane, 
       for (const auto& graph : pvGraphs) {
         why = kernel_templates::admitGraph(lane, tables.exprs, *graph.second.first, graph.second.second);
         if (!why.empty()) return std::string("attention ") + graph.first + ": " + why;
+      }
+      if (dispatch.attention.seqK > kAttentionDeviceDecodeTileKV) {
+        const ExprGraph frameGraph = attention_family::attentionOnlineSoftmaxFrameGraph();
+        why = kernel_templates::admitGraph(lane, tables.exprs, frameGraph, 3);
+        if (!why.empty()) return std::string("attention tile frame: ") + why;
+        const ExprGraph blendGraph = attention_family::attentionOnlineSoftmaxTileBlendGraph();
+        why = kernel_templates::admitGraph(lane, tables.exprs, blendGraph, 3);
+        if (!why.empty()) return std::string("attention tile blend: ") + why;
       }
     }
     if (bounded) {

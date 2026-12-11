@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -1137,6 +1138,59 @@ public final class KernelCatalogComparison {
             assertLayerNormBackwardFold(c, engine, family, context, inputs, expected, actual, outputIndex);
             return;
         }
+        if (family == FoldUlp.Family.SOFTMAX || family == FoldUlp.Family.LOG_SOFTMAX) {
+            final long axis = iArgOr(c, 0, -1);
+            final int resolved = (int) (axis < 0 ? inputs[0].rank() + axis : axis);
+            final long n = resolved >= 0 && resolved < inputs[0].rank() ? inputs[0].size(resolved) : rowLength;
+            final INDArray magnitude = family == FoldUlp.Family.SOFTMAX
+                    ? FoldMagnitude.magnitudeOfResult(expected)
+                    : FoldMagnitude.onePlusMagnitudeOfResult(expected);
+            assertFoldMatchesNative(engine, family, context, expected, actual, magnitude, n, 0.0);
+            return;
+        }
+        if (family == FoldUlp.Family.LRN) {
+            // lrn / lrn_bp: depth is I_ARG(0) (default 5 -> window 2*depth+1),
+            // bias is T_ARG(0) (default 1.0), alpha is T_ARG(1) (default 1.0), beta is T_ARG(2) (default 0.75).
+            final long depth = iArgOr(c, 0, 5);
+            final double bias = tArgOr(c, 0, 1.0);
+            final double alpha = tArgOr(c, 1, 1.0);
+            final double beta = tArgOr(c, 2, 0.75);
+            final INDArray magnitude = "lrn_bp".equals(c.build.row) && inputs.length >= 2
+                    ? FoldMagnitude.lrnBackward(inputs[0], inputs[1], depth, bias, alpha, beta)
+                    : FoldMagnitude.magnitudeOfResult(expected);
+            assertFoldMatchesNative(engine, family, context, expected, actual, magnitude, 2.0 * depth + 1.0, beta);
+            return;
+        }
+        if (family == FoldUlp.Family.RECURRENCE && inputs.length >= 3) {
+            final INDArray x = inputs[0];
+            final boolean isGru = "gru".equals(c.build.row);
+            final INDArray wx = isGru && inputs.length >= 4 ? inputs[2] : inputs[1];
+            final INDArray wr = isGru && inputs.length >= 4 ? inputs[3] : inputs[2];
+            final INDArray b = isGru ? (inputs.length > 4 ? inputs[4] : null)
+                    : (inputs.length > 3 ? inputs[3] : null);
+            if (wx != null && wr != null && wx.rank() >= 2 && wr.rank() >= 2) {
+                final double step;
+                final long k;
+                if (wr.rank() == 3) {
+                    double maxStep = 0.0;
+                    for (int d = 0; d < wr.size(0); d++) {
+                        maxStep = Math.max(maxStep, FoldMagnitude.recurrenceStep(
+                                wr.slice(d).transpose(), wx.slice(d).transpose(), x,
+                                b == null ? null : b.slice(d)));
+                    }
+                    step = maxStep;
+                    k = wx.size(1) + wr.size(1);
+                } else {
+                    step = FoldMagnitude.recurrenceStep(wr.transpose(), wx.transpose(), x, b);
+                    k = wx.size(0) + wr.size(0);
+                }
+                final boolean isNts = !isGru && iArgOr(c, 0, 0) == 1;
+                final long seqLen = isNts && x.rank() >= 2 ? x.size(1) : x.size(0);
+                final INDArray magnitude = Nd4j.zeros(DataType.DOUBLE, expected.shape()).addi(step);
+                assertFoldMatchesNative(engine, family, context, expected, actual, magnitude, k, seqLen);
+                return;
+            }
+        }
         try {
             assertRawBitExact(context, expected, actual, side.label(), side.actualLabel(), side.nativeSuffix(expected));
         } catch (AssertionError notBitExact) {
@@ -1228,6 +1282,13 @@ public final class KernelCatalogComparison {
     private static double tArgOr(CatalogRow c, int index, double fallback) {
         final double[] tArgs = KernelCatalogConstruction.tArgDefaultsFor(c);
         return tArgs.length > index ? tArgs[index] : fallback;
+    }
+
+    /** The row's I_ARG({@code index}) as the call passes it ({@link KernelCatalogConstruction#iArgValuesFor}), or
+     *  {@code fallback}, the op's own default, when the row passes none there. */
+    private static long iArgOr(CatalogRow c, int index, long fallback) {
+        final long[] iArgs = KernelCatalogConstruction.iArgValuesFor(c);
+        return iArgs.length > index ? iArgs[index] : fallback;
     }
 
     /**
@@ -1414,6 +1475,21 @@ public final class KernelCatalogComparison {
         }
         assertFoldMatchesNative(engine, family, context, expected, actual,
                 reductionFoldMagnitude(family, operand, dims), foldLength(operand, dims), 0.0);
+    }
+
+    static boolean isLaneSoftmaxFold(String engine, String row, DataType dtype) {
+        if (engine == null) return false;
+        final String report = catalogInventory();
+        final FoldUlp.Family family = FoldUlp.familyOfRow(row, report);
+        return family == FoldUlp.Family.SOFTMAX && ContractionUlp.hasDeclaredDtype(dtype)
+                && !FoldUlp.oweBits(engine, family, dtype, report);
+    }
+
+    static void assertLaneSoftmaxFold(String engine, String context, INDArray operand,
+                                      INDArray expected, INDArray actual) {
+        final long rowLength = operand.size(operand.rank() - 1);
+        assertFoldMatchesNative(engine, FoldUlp.Family.SOFTMAX, context, expected, actual,
+                FoldMagnitude.magnitudeOfResult(expected), rowLength, 0.0);
     }
 
     /** The table's engine of an eager vendor named by its {@code DeviceProfile::engine} string; FAILS when the
@@ -1708,7 +1784,20 @@ public final class KernelCatalogComparison {
      */
     static boolean assertWithinDeclaredLaneBound(LaneUnderTest lane, List<String> rows, String context,
                                                  INDArray expected, INDArray actual) {
-        return assertWithinDeclaredEngineBound(lane.coverageEngineName, rows, context, expected, actual);
+        return assertWithinDeclaredEngineBound(lane.coverageEngineName, rows, context, expected, actual, null);
+    }
+
+    static boolean assertWithinDeclaredLaneBound(LaneUnderTest lane, List<String> rows, String context,
+                                                 INDArray expected, INDArray actual,
+                                                 Supplier<DynamicCustomOp> eagerOp) {
+        return assertWithinDeclaredEngineBound(lane.coverageEngineName, rows, context, expected, actual, eagerOp, 0);
+    }
+
+    static boolean assertWithinDeclaredLaneBound(LaneUnderTest lane, List<String> rows, String context,
+                                                 INDArray expected, INDArray actual,
+                                                 Supplier<DynamicCustomOp> eagerOp, int outputIndex) {
+        return assertWithinDeclaredEngineBound(lane.coverageEngineName, rows, context, expected, actual, eagerOp,
+                outputIndex);
     }
 
     /**
@@ -1723,6 +1812,21 @@ public final class KernelCatalogComparison {
     public static void assertLaneMatchesNative(LaneUnderTest lane, List<String> rows, String context,
                                                INDArray expected, INDArray actual) {
         assertLaneMatchesNative(lane, rows, context, expected, actual, null, 0L);
+    }
+
+    /**
+     * {@link #assertLaneMatchesNative(LaneUnderTest, List, String, INDArray, INDArray)} with an eager op supplier
+     * and {@code outputIndex} so composite/looping rows with declared vendor transcendentals fall back to the
+     * reference-lane leaf/composite error envelope ({@link #leafEnvelopeForOp}) when the flat single-op bound
+     * rejects an element.
+     */
+    public static void assertLaneMatchesNative(LaneUnderTest lane, List<String> rows, String context,
+                                               INDArray expected, INDArray actual,
+                                               Supplier<DynamicCustomOp> eagerOp, int outputIndex) {
+        if (assertContractionDeclared(lane.coverageEngineName, rows, context, expected, actual, null, 0L)) return;
+        if (!assertWithinDeclaredLaneBound(lane, rows, context, expected, actual, eagerOp, outputIndex)) {
+            assertBitExact(context, expected, actual);
+        }
     }
 
     /**
@@ -1983,6 +2087,18 @@ public final class KernelCatalogComparison {
      */
     public static boolean assertWithinDeclaredEngineBound(String engine, List<String> rows, String context,
                                                           INDArray expected, INDArray actual) {
+        return assertWithinDeclaredEngineBound(engine, rows, context, expected, actual, null);
+    }
+
+    public static boolean assertWithinDeclaredEngineBound(String engine, List<String> rows, String context,
+                                                          INDArray expected, INDArray actual,
+                                                          Supplier<DynamicCustomOp> eagerOp) {
+        return assertWithinDeclaredEngineBound(engine, rows, context, expected, actual, eagerOp, 0);
+    }
+
+    public static boolean assertWithinDeclaredEngineBound(String engine, List<String> rows, String context,
+                                                          INDArray expected, INDArray actual,
+                                                          Supplier<DynamicCustomOp> eagerOp, int outputIndex) {
         final String report = catalogInventory();
         double composed = 0.0;
         double vendor = 0.0;
@@ -2007,7 +2123,17 @@ public final class KernelCatalogComparison {
             TranscendentalUlp.assertWithin(context + " [" + engine + " vendor-evaluated transcendental]", expected,
                     actual, vendor, i -> "");
         } else {
-            assertNotSignificantBound(context, expected, actual, composed + vendor, 0.0, null);
+            final String flatFailure = notSignificantFailure(context, expected, actual, composed + vendor, 0.0, null,
+                    "native", i -> "");
+            if (flatFailure != null) {
+                final DynamicCustomOp op = eagerOp != null ? eagerOp.get() : null;
+                final double[] leafAllowance =
+                        op != null ? leafEnvelopeForOp(engine, op, expected, outputIndex, context) : null;
+                if (leafAllowance == null) fail(flatFailure);
+                final String envelopeFailure = notSignificantFailure(context, expected, actual, composed + vendor, 0.0,
+                        leafAllowance, "native", i -> "");
+                if (envelopeFailure != null) fail(envelopeFailure);
+            }
         }
         return true;
     }
@@ -2236,10 +2362,15 @@ public final class KernelCatalogComparison {
      * reference oracle takes, never a fall back to the flat bound.
      */
     private static double[] leafEnvelope(CatalogRow c, INDArray[] inputs, INDArray expected, int outputIndex) {
-        final long length = expected.length();
-        if (length == 0) return null;
+        if (expected.length() == 0) return null;
         final String laneEngine = c instanceof DelegationCatalogRow ? null : c.lane.coverageEngineName;
-        DynamicCustomOp op = buildEagerOp(c, inputs);
+        return leafEnvelopeForOp(laneEngine, buildEagerOp(c, inputs), expected, outputIndex, String.valueOf(c));
+    }
+
+    private static double[] leafEnvelopeForOp(String laneEngine, DynamicCustomOp op, INDArray expected,
+                                              int outputIndex, String label) {
+        final long length = expected.length();
+        if (length == 0 || op == null) return null;
         // OpContext#close() declares `throws Exception`; close explicitly in a finally, as
         // KernelSpecLaneRowParityTest's reference-lane oracle does.
         OpContext context = KernelCatalogConstruction.eagerContextWithOutputs(op);
@@ -2249,7 +2380,7 @@ public final class KernelCatalogComparison {
                         null, op.opHash(), context.contextPointer(), laneEngine, outputIndex, envelope, length);
                 if (isLeafEnvelopeDecline(verdict)) return null;
                 if (!verdict.isEmpty()) {
-                    fail(c + ": the leaf envelope failed with a verdict that is no decline (" + verdict
+                    fail(label + ": the leaf envelope failed with a verdict that is no decline (" + verdict
                             + ") -- the reference lane disagrees with itself (whole vs streamed), violated its "
                             + "contract or threw; this is a graph/reference/ defect to triage, never a reason to "
                             + "fall back to the flat bound.");
@@ -2267,7 +2398,7 @@ public final class KernelCatalogComparison {
             try {
                 context.close();
             } catch (Exception e) {
-                throw new RuntimeException(c + ": failed to close the leaf-envelope OpContext", e);
+                throw new RuntimeException(label + ": failed to close the leaf-envelope OpContext", e);
             }
         }
     }

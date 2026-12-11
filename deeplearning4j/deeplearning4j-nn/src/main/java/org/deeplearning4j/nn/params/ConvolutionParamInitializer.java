@@ -209,8 +209,8 @@ public class ConvolutionParamInitializer implements ParamInitializer {
             double fanIn = inputDepth * kernel[0] * kernel[1];
             double fanOut = outputDepth * kernel[0] * kernel[1] / ((double) stride[0] * stride[1]);
             val weightsShape = layerConf instanceof  Convolution1DLayer ? ConvolutionUtils.
-                    getWeightShape1d(ConvolutionUtils.getWeightFormat(layerConf.getCnn2dDataFormat()),kernel[0], inputDepth, outputDepth)
-                    : ConvolutionUtils.getWeightShape(ConvolutionUtils.getWeightFormat(layerConf.getCnn2dDataFormat()), new long[]{kernel[0], kernel[1]},
+                    getWeightShape1d(ConvolutionUtils.getWeightFormat(layerConf),kernel[0], inputDepth, outputDepth)
+                    : ConvolutionUtils.getWeightShape(ConvolutionUtils.getWeightFormat(layerConf), new long[]{kernel[0], kernel[1]},
                     inputDepth, outputDepth);
 
             return layerConf.getWeightInitFn().init(fanIn, fanOut, weightsShape, 'c', weightView);
@@ -222,8 +222,8 @@ public class ConvolutionParamInitializer implements ParamInitializer {
             val inputDepth = layerConf.getNIn();
             val outputDepth = layerConf.getNOut();
             val weightsShape = layerConf instanceof  Convolution1DLayer ? ConvolutionUtils.
-                    getWeightShape1d(ConvolutionUtils.getWeightFormat(layerConf.getCnn2dDataFormat()),kernel[0], inputDepth, outputDepth)
-                    : ConvolutionUtils.getWeightShape(ConvolutionUtils.getWeightFormat(layerConf.getCnn2dDataFormat()), new long[]{kernel[0], kernel[1]},
+                    getWeightShape1d(ConvolutionUtils.getWeightFormat(layerConf),kernel[0], inputDepth, outputDepth)
+                    : ConvolutionUtils.getWeightShape(ConvolutionUtils.getWeightFormat(layerConf), new long[]{kernel[0], kernel[1]},
                     inputDepth, outputDepth);
 
 

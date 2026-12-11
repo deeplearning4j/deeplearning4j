@@ -31,6 +31,78 @@
 namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+
+namespace {
+bool isFp8InputType(DataType dt) {
+#ifdef HAS_FLOAT8
+  return dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2;
+#else
+  (void)dt;
+  return false;
+#endif
+}
+
+// Widens FP8 inputs to FLOAT32 for BooleanOp::verify / BooleanOp::execute (ADR-0203 section 7:
+// BooleanOp bypasses DeclarableOp::execute's Fp8LegalizationGuard, while native boolean helpers
+// like compare_elem select over SD_COMMON_TYPES without FP8). Restores original pointers and
+// frees temporary casts on scope exit.
+class BooleanFp8InputGuard {
+ public:
+  BooleanFp8InputGuard(OpDescriptor *descriptor, Context &block) : _block(block) {
+    if (descriptor == nullptr || !descriptor->declaresFp8Legalization()) return;
+    if (block.isFastPath()) {
+      auto &fpIn = block.fastpath_in();
+      for (size_t i = 0; i < fpIn.size(); ++i) {
+        NDArray *orig = fpIn[i];
+        if (orig == nullptr || !isFp8InputType(orig->dataType())) continue;
+        NDArray *casted = orig->cast(DataType::FLOAT32);
+        block.setInputArray(static_cast<int>(i), casted, false);
+        _fastSwaps.push_back({static_cast<int>(i), orig, casted});
+      }
+    } else if (block.inputs() != nullptr) {
+      for (auto &p : *(block.inputs())) {
+        auto *var = block.variable(p);
+        if (var == nullptr || !var->hasNDArray()) continue;
+        NDArray *orig = var->getNDArray();
+        if (orig == nullptr || !isFp8InputType(orig->dataType())) continue;
+        NDArray *casted = orig->cast(DataType::FLOAT32);
+        var->setNDArray(casted);
+        _varSwaps.push_back({var, orig, casted});
+      }
+    }
+  }
+
+  ~BooleanFp8InputGuard() {
+    for (auto it = _fastSwaps.rbegin(); it != _fastSwaps.rend(); ++it) {
+      _block.setInputArray(it->index, it->original, false);
+      delete it->casted;
+    }
+    for (auto it = _varSwaps.rbegin(); it != _varSwaps.rend(); ++it) {
+      it->var->setNDArray(it->original);
+      delete it->casted;
+    }
+  }
+
+  BooleanFp8InputGuard(const BooleanFp8InputGuard &) = delete;
+  BooleanFp8InputGuard &operator=(const BooleanFp8InputGuard &) = delete;
+
+ private:
+  struct FastSwap {
+    int index;
+    NDArray *original;
+    NDArray *casted;
+  };
+  struct VarSwap {
+    Variable *var;
+    NDArray *original;
+    NDArray *casted;
+  };
+  Context &_block;
+  std::vector<FastSwap> _fastSwaps;
+  std::vector<VarSwap> _varSwaps;
+};
+}  // namespace
+
 BooleanOp::BooleanOp(const char *name, int numInputs, bool scalar)
     : DeclarableOp(name, numInputs, scalar) {
   // BooleanOp::execute evaluates BOOLEAN_OP_IMPL on the host (reading scalar
@@ -64,7 +136,10 @@ bool BooleanOp::verify(Context &block) {
   // validateAndExecute() here is always this op's real, directly-defined
   // body -- never a throwing placeholder that would need a catalog/executor
   // detour first.
-  status = this->validateAndExecute(block);
+  {
+    BooleanFp8InputGuard fp8Guard(this->getOpDescriptor(), block);
+    status = this->validateAndExecute(block);
+  }
   if (status == Status::EQ_TRUE)
     return true;
   else if (status == Status::EQ_FALSE)
@@ -116,7 +191,11 @@ Status BooleanOp::execute(Context *block) {
   // See the comment in BooleanOp::verify() above: BOOLEAN_OP_IMPL always
   // compiles the real validateAndExecute() body on every backend, so this
   // unconditional call needs no Vulkan-specific catalog/executor detour.
-  Status status = this->validateAndExecute(*block);
+  Status status;
+  {
+    BooleanFp8InputGuard fp8Guard(this->getOpDescriptor(), *block);
+    status = this->validateAndExecute(*block);
+  }
 
   auto timeEnd = std::chrono::system_clock::now();
   auto outerTime = std::chrono::duration_cast<std::chrono::nanoseconds>(timeEnd - timeStart).count();

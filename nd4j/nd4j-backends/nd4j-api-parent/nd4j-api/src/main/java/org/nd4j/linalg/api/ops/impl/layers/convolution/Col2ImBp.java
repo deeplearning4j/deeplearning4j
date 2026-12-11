@@ -26,6 +26,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -57,8 +58,29 @@ public class Col2ImBp extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (conv2DConfig == null && iArguments.size() >= 9) {
+            this.conv2DConfig = Conv2DConfig.builder()
+                    .sH(iArguments.get(0))
+                    .sW(iArguments.get(1))
+                    .pH(iArguments.get(2))
+                    .pW(iArguments.get(3))
+                    .kH(iArguments.get(4))
+                    .kW(iArguments.get(5))
+                    .dH(iArguments.get(6))
+                    .dW(iArguments.get(7))
+                    .paddingMode(PaddingMode.fromNumber(iArguments.get(8).intValue()))
+                    .build();
+        }
+    }
+
+    @Override
     public Map<String, Object> propertiesForFunction() {
-        return conv2DConfig.toProperties();
+        if (conv2DConfig == null) {
+            configureFromArguments();
+        }
+        return conv2DConfig != null ? conv2DConfig.toProperties() : Collections.emptyMap();
     }
 
     @Override
@@ -68,6 +90,9 @@ public class Col2ImBp extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
+        if (conv2DConfig == null) {
+            configureFromArguments();
+        }
         // col2im_bp(columns, gradAtImage) = im2col(gradAtImage) with the patch kernel size read from
         // columns' own runtime shape (see ops/declarable/generic/nn/convo/col2im.cpp CUSTOM_OP_IMPL(col2im_bp)).
         // columns (input 0) is read only for its shape, never its values, so it is a dead input, same as

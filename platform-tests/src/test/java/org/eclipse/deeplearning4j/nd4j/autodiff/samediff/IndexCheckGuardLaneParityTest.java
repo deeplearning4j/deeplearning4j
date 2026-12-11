@@ -210,9 +210,9 @@ public class IndexCheckGuardLaneParityTest {
      * and is not in {@link #OPS}.
      */
     private static boolean laneAdmitsGatherScatterCategory(LaneUnderTest lane, OpDescriptor desc) {
-        if (lane == LaneUnderTest.TRITON || lane == LaneUnderTest.VULKAN) return true;
-        if (lane != LaneUnderTest.CPU_MLIR) return false;
-        return !desc.gatherDirection;
+        return lane == LaneUnderTest.TRITON || lane == LaneUnderTest.VULKAN
+                || lane == LaneUnderTest.CPU_MLIR
+                || lane == LaneUnderTest.NVRTC || lane == LaneUnderTest.PTX;
     }
 
     /**
@@ -230,8 +230,10 @@ public class IndexCheckGuardLaneParityTest {
      * for an unrelated, source-independent reason -- callers must not look for this guard's
      * specific decline-reason text there.
      */
-    private static boolean laneDeclinesDeviceProduced(LaneUnderTest lane) {
+    private static boolean laneDeclinesDeviceProduced(LaneUnderTest lane, OpDescriptor desc) {
+        if (desc.gatherDirection && lane != LaneUnderTest.CPU_MLIR) return false;
         return lane == LaneUnderTest.TRITON || lane == LaneUnderTest.VULKAN
+                || lane == LaneUnderTest.CPU_MLIR
                 || lane == LaneUnderTest.NVRTC || lane == LaneUnderTest.PTX;
     }
 
@@ -609,8 +611,11 @@ public class IndexCheckGuardLaneParityTest {
             String outName = buildGraphOp(sd, desc, source, valid, dataType);
             sd.setGraphExecutionMode(lane.mode);
             // Pinned before the first, compiling call -- the expected-fail call on the invalid path -- by the
-            // central verdict (LaneUnderTest#pinForVerdict). A forced-mode lane's pin is a no-op.
-            pin = lane.pinForVerdict(sd, desc.name, dataType, context);
+            // central verdict (LaneUnderTest#pinForVerdict), except when ADR-0145 case (iii) intentionally
+            // declines DEVICE_PRODUCED indices to native (where an exclusive pin would forbid fallback).
+            pin = (source == IndexSource.DEVICE_PRODUCED && laneDeclinesDeviceProduced(lane, desc))
+                    ? lane.preferredPin(sd, context)
+                    : lane.pinForVerdict(sd, desc.name, dataType, context);
             DspDiagnostics.clear();
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
 
@@ -623,24 +628,18 @@ public class IndexCheckGuardLaneParityTest {
                         context + ": lane-forced first call did not raise native's checkIndices message:\n"
                                 + throwableText(thrown));
 
-                if (source == IndexSource.DEVICE_PRODUCED && laneDeclinesDeviceProduced(lane)
-                        && (lane == LaneUnderTest.TRITON || lane == LaneUnderTest.VULKAN)) {
-                    // Case (iii): Triton and Vulkan must each decline this slot/segment with the
-                    // device-produced guard's own stated reason, not a generic catch-all (for the
-                    // SCATTER direction, TritonIRBuilder_module.cpp's
-                    // general-scatter admission path reports this guard rather than the unrelated
-                    // "is not a scatter the section emitter supports" message; the GATHER direction
-                    // and Vulkan's own recordOp already carry the specific text on both directions).
-                    // Checked via a raw JSON substring, not LaneUnderTest#segmentDeclinedPattern:
-                    // that pattern requires the literal word "segment", but Triton's decline is
-                    // logged by TritonGraphBackend_compile.cu as "TritonGraphBackend: range [X-Y]
-                    // declined: ..." (range, not segment) -- a wording difference
-                    // unrelated to this guard. Vulkan's decline is logged by
-                    // VulkanSegmentRecorder::recordOp under the GRAPH_REPLAY category ("recordOp
-                    // failed: ...") and carries the same reason text verbatim.
+                // On Vulkan, compilation runs before the first call and records the ADR-0145 case (iii)
+                // decline reason immediately; on CUDA Triton, phaseCompile is deferred while executeCount == 0
+                // (shapes not yet populated), so SLOT_BY_SLOT native execution throws the checkIndices error
+                // before Triton ever attempts compilation. The valid=true path below proves Triton declines
+                // the op once compilation runs.
+                boolean precompilesBeforeFirstCall = lane == LaneUnderTest.VULKAN;
+                if (source == IndexSource.DEVICE_PRODUCED && laneDeclinesDeviceProduced(lane, desc)
+                        && precompilesBeforeFirstCall) {
                     String diag = DspDiagnostics.getJsonReport();
                     assertTrue(diag != null
-                                    && diag.contains("checkIndices on a device-produced index operand is not replay-safe"),
+                                    && (diag.contains("index operand is produced in-plan; no host check is possible")
+                                            || diag.contains("checkIndices on a device-produced index operand is not replay-safe")),
                             context + ": " + lane + " must decline with the device-produced guard's own reason:\n"
                                     + diag);
                 }
@@ -658,7 +657,7 @@ public class IndexCheckGuardLaneParityTest {
             // this particular source, or does it decline/never-admit (in which case the DSP's
             // native per-op fallback executes it instead -- still correct, just not "in lane").
             boolean laneCompilesThisCase = laneAdmitsGatherScatterCategory(lane, desc)
-                    && !(source == IndexSource.DEVICE_PRODUCED && laneDeclinesDeviceProduced(lane));
+                    && !(source == IndexSource.DEVICE_PRODUCED && laneDeclinesDeviceProduced(lane, desc));
             INDArray lastResult = null;
             for (int run = 0; run < LANE_RUNS; run++) {
                 INDArray result;
@@ -708,12 +707,40 @@ public class IndexCheckGuardLaneParityTest {
             // compiled plan (frozen-constant cannot, by construction).
             if (source != IndexSource.FROZEN_CONSTANT) {
                 Map<String, INDArray> badFeed = fullFeed(desc, source, false, dataType);
-                Throwable thrown = assertThrows(Throwable.class, () -> sd.output(badFeed, outName),
-                        context + ": replay with a newly-bad " + source + " value must fail closed, "
-                                + "not silently write");
-                assertTrue(throwableText(thrown).contains(expectedMessage),
-                        context + ": replay fail-closed call did not raise native's checkIndices message:\n"
-                                + throwableText(thrown));
+                if (source == IndexSource.DEVICE_PRODUCED && !Nd4j.getEnvironment().isCPU()) {
+                    String surfaced = null;
+                    boolean fromNextOp = false;
+                    try {
+                        sd.output(badFeed, outName);
+                        Nd4j.getExecutioner().commit();
+                    } catch (Throwable atTheCall) {
+                        surfaced = throwableText(atTheCall);
+                    }
+                    if (surfaced == null) {
+                        try {
+                            nextDeviceOp();
+                        } catch (Throwable atTheNextOp) {
+                            surfaced = throwableText(atTheNextOp);
+                            fromNextOp = true;
+                        }
+                    }
+                    assertNotNull(surfaced, context + ": replay with a newly-bad " + source
+                            + " value must fail closed, not silently write");
+                    String expectedRec = expectedRecord(desc);
+                    assertTrue(surfaced.contains(expectedMessage) || surfaced.contains(expectedRec),
+                            context + ": replay fail-closed call did not raise native's checkIndices or device record"
+                                    + " message:\n" + surfaced);
+                    if (fromNextOp) {
+                        nextDeviceOp();
+                    }
+                } else {
+                    Throwable thrown = assertThrows(Throwable.class, () -> sd.output(badFeed, outName),
+                            context + ": replay with a newly-bad " + source + " value must fail closed, "
+                                    + "not silently write");
+                    assertTrue(throwableText(thrown).contains(expectedMessage),
+                            context + ": replay fail-closed call did not raise native's checkIndices message:\n"
+                                    + throwableText(thrown));
+                }
             }
         } finally {
             if (pin != null) pin.close();

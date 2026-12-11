@@ -207,8 +207,9 @@ public class TestInt8AttnIsolation {
     // Contract: with INT8 caches the op equals the FLOAT in-place route run on the DEQUANTIZED caches
     // (the current window rows come from the float window in both): value mask = keys excluded with
     // -inf (weight 0, a fully masked row gives zero weights and a zero output, never NaN), query
-    // mask scales only the returned weights, training dropout p gives a binary keep mask M (output 3)
-    // with returned weights P * M / (1 - p) and output = those weights times the attended values.
+    // mask multiplies the output as Keras does (output = (Pd V) * qMask[..., None]; the returned
+    // weights stay unmasked), training dropout p gives a binary keep mask M (output 3) with
+    // returned weights P * M / (1 - p) and output = those weights times the attended values.
 
     private static final int MB = 2, MQH = 4, MKVH = 2, MHD = 8, MS = 6, MPOS = MS - 1;
     private static final double MSCALE = 1.0 / Math.sqrt(MHD);
@@ -240,7 +241,7 @@ public class TestInt8AttnIsolation {
             assertAllZero(quant[0].get(NDArrayIndex.point(1)), layout + " fully masked batch output");
             assertAllZero(quant[1].get(NDArrayIndex.point(1)), layout + " fully masked batch weights");
             INDArray[] qMasked = f.execQuant(qMask, null, 0.0, false);
-            assertAllZero(qMasked[1].get(NDArrayIndex.point(1)), layout + " query-masked weights");
+            assertAllZero(qMasked[0].get(NDArrayIndex.point(1)), layout + " query-masked output");
         }
     }
 

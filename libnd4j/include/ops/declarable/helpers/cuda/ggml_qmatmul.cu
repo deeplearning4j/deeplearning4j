@@ -96,11 +96,13 @@ SD_KERNEL static void ggmlQMatMulQ8_0Kernel(
                 static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, GGML_QUANT_Q8_0, laneId)));
             long long kIdx = b * 32 + laneId;
             const AccT av = (kIdx < K) ? static_cast<AccT>(aRow[kIdx]) : static_cast<AccT>(0);
-            acc += av * weight;
+            const AccT prod = av * weight;
+            // Accumulate the 32 decoded products in exact ascending K order (matching CPU / ReferenceLane).
+            for (int l = 0; l < 32; ++l) {
+                const AccT laneProd = __shfl_sync(0xffffffffu, prod, l);
+                if (laneId == 0) acc += laneProd;
+            }
         }
-
-        // Warp reduction (one warp per output element)
-        acc = sd::device::warpReduceSum<AccT>(acc);
 
         if (laneId == 0) {
             long long outIdx = m * N + n;
@@ -135,14 +137,13 @@ SD_KERNEL static void ggmlQMatMulQ4KKernel(
     const uint8_t* wRow = wBytes + n * numBlocks * 144;
     int tid   = threadIdx.x;                // 0..blockDim.x-1
     int nThreads = blockDim.x;
-    __shared__ AccT warpBuf[32];
+    __shared__ AccT blockProd[256];
 
     // The rows m stride by gridDim.y (grid.y = min(M, maxGridDimY)); the trip count depends on blockIdx.y alone, so
     // every thread of the block runs the same iterations and reaches each barrier.
     for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
         const ActT* aRow = act + m * K;
 
-        // Each thread accumulates its share
         AccT acc = 0;
 
         for (long long b = 0; b < numBlocks; ++b) {
@@ -150,26 +151,25 @@ SD_KERNEL static void ggmlQMatMulQ4KKernel(
             kernelspec::ggml::ScalarAccess access{block};
             long long kBase = b * 256;
 
-            // Iterate over 4 chunks of 64 elements (2 sub-blocks per chunk: low/high nibbles)
-            // Total: 4 chunks × 32 nibble-bytes × 2 nibbles = 256 elements
-            // Distribute 256 elements across threads in strided fashion
+            // Parallel coalesced load + decode across threads; fold in exact ascending K order on tid == 0.
             for (int e = tid; e < 256; e += nThreads) {
                 const AccT wVal =
                     static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, GGML_QUANT_Q4_K, e)));
                 long long kIdx = kBase + e;
-                if (kIdx < K) {
-                    acc += static_cast<AccT>(aRow[kIdx]) * wVal;
+                blockProd[e] = (kIdx < K) ? (static_cast<AccT>(aRow[kIdx]) * wVal) : static_cast<AccT>(0);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                for (int e = 0; e < 256; ++e) {
+                    acc += blockProd[e];
                 }
             }
+            __syncthreads();
         }
 
-        // Block reduction (result on thread 0)
-        AccT total = sd::device::blockReduceSum<AccT>(acc, warpBuf);
         if (tid == 0) {
-            out[m * N + n] = static_cast<OutT>(total);
+            out[m * N + n] = static_cast<OutT>(acc);
         }
-        // The next row's reduction rewrites warpBuf: every thread has read this row's partials first.
-        __syncthreads();
     }
 }
 
@@ -194,7 +194,7 @@ SD_KERNEL static void ggmlQMatMulQ6KKernel(
     const uint8_t* wRow = wBytes + n * numBlocks * 210;
     int tid     = threadIdx.x;
     int nThreads = blockDim.x;
-    __shared__ AccT warpBuf[32];
+    __shared__ AccT blockProd[256];
 
     // The rows m stride by gridDim.y (grid.y = min(M, maxGridDimY)); the trip count depends on blockIdx.y alone, so
     // every thread of the block runs the same iterations and reaches each barrier.
@@ -209,24 +209,25 @@ SD_KERNEL static void ggmlQMatMulQ6KKernel(
 
             long long kBase = b * 256;
 
-            // 256 elements distributed across threads
+            // Parallel coalesced load + decode across threads; fold in exact ascending K order on tid == 0.
             for (int e = tid; e < 256; e += nThreads) {
                 const AccT wVal =
                     static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, GGML_QUANT_Q6_K, e)));
                 long long kIdx = kBase + e;
-                if (kIdx < K) {
-                    acc += static_cast<AccT>(aRow[kIdx]) * wVal;
+                blockProd[e] = (kIdx < K) ? (static_cast<AccT>(aRow[kIdx]) * wVal) : static_cast<AccT>(0);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                for (int e = 0; e < 256; ++e) {
+                    acc += blockProd[e];
                 }
             }
+            __syncthreads();
         }
 
-        // Block reduction (result on thread 0)
-        AccT total = sd::device::blockReduceSum<AccT>(acc, warpBuf);
         if (tid == 0) {
-            out[m * N + n] = static_cast<OutT>(total);
+            out[m * N + n] = static_cast<OutT>(acc);
         }
-        // The next row's reduction rewrites warpBuf: every thread has read this row's partials first.
-        __syncthreads();
     }
 }
 
@@ -271,10 +272,13 @@ SD_KERNEL static void ggmlQMatMulWarpKernel(
             kernelspec::ggml::ScalarAccess access{wRow + b * bytesPerBlock};
             const AccT weight =
                 static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, format, laneId)));
-            acc += static_cast<AccT>(aRow[b * 32 + laneId]) * weight;
+            const AccT prod = static_cast<AccT>(aRow[b * 32 + laneId]) * weight;
+            for (int l = 0; l < 32; ++l) {
+                const AccT laneProd = __shfl_sync(0xffffffffu, prod, l);
+                if (laneId == 0) acc += laneProd;
+            }
         }
 
-        acc = sd::device::warpReduceSum<AccT>(acc);
         if (laneId == 0) {
             out[m * N + n] = static_cast<OutT>(acc);
         }
@@ -302,7 +306,7 @@ SD_KERNEL static void ggmlQMatMulBlockKernel(
     const uint8_t* wRow = wBytes + n * numBlocks * bytesPerBlock;
     int tid      = threadIdx.x;
     int nThreads = blockDim.x;
-    __shared__ AccT warpBuf[32];
+    __shared__ AccT blockProd[256];
 
     // The trip count depends on blockIdx.y alone, so every thread of the block reaches each barrier.
     for (long long m = (long long)blockIdx.y; m < M; m += gridDim.y) {
@@ -312,18 +316,26 @@ SD_KERNEL static void ggmlQMatMulBlockKernel(
         for (long long b = 0; b < numBlocks; ++b) {
             kernelspec::ggml::ScalarAccess access{wRow + b * bytesPerBlock};
             long long kBase = b * elementsPerBlock;
-            for (int e = tid; e < elementsPerBlock; e += nThreads) {
-                const AccT wVal = static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, format, e)));
-                acc += static_cast<AccT>(aRow[kBase + e]) * wVal;
+            for (int chunkBase = 0; chunkBase < elementsPerBlock; chunkBase += 256) {
+                const int chunkLen = (elementsPerBlock - chunkBase) < 256 ? (elementsPerBlock - chunkBase) : 256;
+                for (int e = tid; e < chunkLen; e += nThreads) {
+                    const int elem = chunkBase + e;
+                    const AccT wVal = static_cast<AccT>(static_cast<float>(kernelspec::ggml::decode(access, format, elem)));
+                    blockProd[e] = static_cast<AccT>(aRow[kBase + elem]) * wVal;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    for (int e = 0; e < chunkLen; ++e) {
+                        acc += blockProd[e];
+                    }
+                }
+                __syncthreads();
             }
         }
 
-        AccT total = sd::device::blockReduceSum<AccT>(acc, warpBuf);
         if (tid == 0) {
-            out[m * N + n] = static_cast<OutT>(total);
+            out[m * N + n] = static_cast<OutT>(acc);
         }
-        // The next row's reduction rewrites warpBuf: every thread has read this row's partials first.
-        __syncthreads();
     }
 }
 

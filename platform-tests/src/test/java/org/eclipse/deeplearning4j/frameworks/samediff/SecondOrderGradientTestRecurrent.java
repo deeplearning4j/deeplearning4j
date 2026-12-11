@@ -154,7 +154,7 @@ public class SecondOrderGradientTestRecurrent extends BaseNd4jTestWithBackends {
         SDVariable Wci = var(sd, "Wci", 0.05, -0.01, 2);
         SDVariable Wcf = var(sd, "Wcf", -0.04, 0.012, 2);
         SDVariable Wco = var(sd, "Wco", 0.06, 0.015, 2);
-        SDVariable b = var(sd, "b", 0.05, 0.01, 1, 8);
+        SDVariable b = var(sd, "b", 0.05, 0.01, 8);
         LSTMWeights weights = LSTMWeights.builder().weights(W).inputPeepholeWeights(Wci)
                 .forgetPeepholeWeights(Wcf).outputPeepholeWeights(Wco).bias(b).build();
         LSTMConfiguration config = LSTMConfiguration.builder().peepHole(true).forgetBias(1.0)
@@ -967,7 +967,7 @@ public class SecondOrderGradientTestRecurrent extends BaseNd4jTestWithBackends {
         SDVariable Wci = var(sd, "Wci", 0.05, -0.01, 2);
         SDVariable Wcf = var(sd, "Wcf", -0.04, 0.012, 2);
         SDVariable Wco = var(sd, "Wco", 0.06, 0.015, 2);
-        SDVariable b = var(sd, "b", 0.05, 0.01, 1, 8);
+        SDVariable b = var(sd, "b", 0.05, 0.01, 8);
         LSTMWeights weights = LSTMWeights.builder().weights(W).inputPeepholeWeights(Wci)
                 .forgetPeepholeWeights(Wcf).outputPeepholeWeights(Wco).bias(b).build();
         LSTMConfiguration config = LSTMConfiguration.builder().peepHole(true).forgetBias(1.0)
@@ -1019,7 +1019,7 @@ public class SecondOrderGradientTestRecurrent extends BaseNd4jTestWithBackends {
         SDVariable Wci = var(sd, "Wci", 0.05, -0.01, nOut);
         SDVariable Wcf = var(sd, "Wcf", -0.04, 0.012, nOut);
         SDVariable Wco = var(sd, "Wco", 0.06, 0.015, nOut);
-        SDVariable b = var(sd, "b", 0.05, 0.01, 1, 4 * nOut);
+        SDVariable b = var(sd, "b", 0.05, 0.01, 4 * nOut);
         LSTMWeights weights = LSTMWeights.builder().weights(W).inputPeepholeWeights(Wci)
                 .forgetPeepholeWeights(Wcf).outputPeepholeWeights(Wco).bias(b).build();
         LSTMConfiguration config = LSTMConfiguration.builder().peepHole(true).forgetBias(1.0)
@@ -1058,7 +1058,7 @@ public class SecondOrderGradientTestRecurrent extends BaseNd4jTestWithBackends {
         SDVariable Wci = var(sd, "Wci", 0.05, -0.01, 2);
         SDVariable Wcf = var(sd, "Wcf", -0.04, 0.012, 2);
         SDVariable Wco = var(sd, "Wco", 0.06, 0.015, 2);
-        SDVariable b = var(sd, "b", 0.05, 0.01, 1, 8);
+        SDVariable b = var(sd, "b", 0.05, 0.01, 8);
         LSTMWeights weights = LSTMWeights.builder().weights(W).inputPeepholeWeights(Wci)
                 .forgetPeepholeWeights(Wcf).outputPeepholeWeights(Wco).bias(b).build();
         LSTMConfiguration config = LSTMConfiguration.builder().peepHole(true).forgetBias(1.0)
@@ -1094,7 +1094,7 @@ public class SecondOrderGradientTestRecurrent extends BaseNd4jTestWithBackends {
         SDVariable WciLeaf = var(sd, "WciLeaf", 0.05, -0.01, 2);
         SDVariable WcfLeaf = var(sd, "WcfLeaf", -0.04, 0.012, 2);
         SDVariable WcoLeaf = var(sd, "WcoLeaf", 0.06, 0.015, 2);
-        SDVariable bLeaf = var(sd, "bLeaf", 0.05, 0.01, 1, 8);
+        SDVariable bLeaf = var(sd, "bLeaf", 0.05, 0.01, 8);
         SDVariable W = WLeaf.mul(1.0);
         SDVariable Wci = WciLeaf.mul(1.0);
         SDVariable Wcf = WcfLeaf.mul(1.0);
@@ -1132,7 +1132,7 @@ public class SecondOrderGradientTestRecurrent extends BaseNd4jTestWithBackends {
         SDVariable Wci = var(sd, "Wci", 0.05, -0.01, 2);
         SDVariable Wcf = var(sd, "Wcf", -0.04, 0.012, 2);
         SDVariable Wco = var(sd, "Wco", 0.06, 0.015, 2);
-        SDVariable b = var(sd, "b", 0.05, 0.01, 1, 8);
+        SDVariable b = var(sd, "b", 0.05, 0.01, 8);
         LSTMWeights weights = LSTMWeights.builder().weights(W).inputPeepholeWeights(Wci)
                 .forgetPeepholeWeights(Wcf).outputPeepholeWeights(Wco).bias(b).build();
         LSTMConfiguration config = LSTMConfiguration.builder().peepHole(peephole).forgetBias(1.0)

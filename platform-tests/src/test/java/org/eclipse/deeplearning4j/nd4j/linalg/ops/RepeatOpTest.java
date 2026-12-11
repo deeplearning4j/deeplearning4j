@@ -33,6 +33,8 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.factory.ops.NDBase;
 
+import java.util.Collections;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -88,13 +90,17 @@ public class RepeatOpTest extends BaseNd4jTestWithBackends {
         assertArrayEquals(new double[]{1, 1, 2, 3, 3, 4, 4, 5, 6, 6}, logical(out.eval()), 0.0);
     }
 
-    /** The counts become integer arguments, so a count only known when the graph runs cannot be used. */
+    /** Counts remain a runtime tensor input, so a placeholder can supply them at execution time (and omitting it fails). */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    public void samediffRefusesCountsWithoutAValue(Nd4jBackend backend) {
+    public void samediffRepeatsByPlaceholderCounts(Nd4jBackend backend) {
         SameDiff sd = SameDiff.create();
         SDVariable input = sd.constant("input", Nd4j.createFromArray(1.0, 2.0, 3.0));
-        SDVariable counts = sd.placeHolder("counts", DataType.INT64, 1);
-        assertThrows(IllegalStateException.class, () -> sd.repeat(input, counts, 0));
+        SDVariable counts = sd.placeHolder("counts", DataType.INT64, 3);
+        SDVariable out = sd.repeat("out", input, counts, 0);
+        INDArray result = sd.outputSingle(
+                Collections.singletonMap("counts", Nd4j.createFromArray(2L, 1L, 3L)), out.name());
+        assertArrayEquals(new double[]{1, 1, 2, 3, 3, 3}, logical(result), 0.0);
+        assertThrows(RuntimeException.class, out::eval);
     }
 }

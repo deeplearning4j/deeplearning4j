@@ -72,6 +72,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @Slf4j
 public class TestQwen35MtpDecode {
 
+    private static final boolean USE_REAL_MODEL =
+            Boolean.getBoolean("nd4j.test.realModel")
+                    || System.getProperty("mtp.reference.gguf") != null;
     private static final String MODEL_URL =
             "https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/resolve/main/"
                     + "Qwen3.5-0.8B-Q4_K_M.gguf";
@@ -79,11 +82,12 @@ public class TestQwen35MtpDecode {
     private static final String TOKENIZER_URL =
             "https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/main/tokenizer.json";
     private static final String TOKENIZER_FILE = "qwen35-0.8B-tokenizer.json";
-    private static final String PROMPT =
-            "The quick brown fox jumps over the lazy dog. Explain why this sentence is useful.";
+    private static final String PROMPT = USE_REAL_MODEL
+            ? "The quick brown fox jumps over the lazy dog. Explain why this sentence is useful."
+            : "The quick brown fox";
     private static final int SPEC_K = 4;
     private static final int TOKENS =
-            Integer.getInteger(ND4JSystemProperties.BENCH_MAX_TOKENS, 60);
+            Integer.getInteger(ND4JSystemProperties.BENCH_MAX_TOKENS, USE_REAL_MODEL ? 60 : 24);
 
     private static SameDiff model;
     private static Tokenizer tokenizer;
@@ -97,8 +101,16 @@ public class TestQwen35MtpDecode {
             System.setProperty(ND4JSystemProperties.OPTIMIZER_ENABLED, "true");
         }
 
-        File modelFile = LLMModelDownloader.downloadCustom(MODEL_URL, MODEL_FILE);
-        SameDiff rawModel = GGMLModelImport.importModel(modelFile.getAbsolutePath());
+        SameDiff rawModel;
+        if (!USE_REAL_MODEL) {
+            rawModel = SyntheticQwen35TestFixture.buildHybridGraph(true);
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+        } else {
+            File modelFile = LLMModelDownloader.downloadCustom(MODEL_URL, MODEL_FILE);
+            rawModel = GGMLModelImport.importModel(modelFile.getAbsolutePath());
+            File tokenizerFile = LLMModelDownloader.downloadCustom(TOKENIZER_URL, TOKENIZER_FILE);
+            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.getAbsolutePath());
+        }
         assertNotNull(rawModel.getVariable("target_hidden_states"),
                 "Target graph must export the pre-final-norm hidden state needed by MTP");
         assertNotNull(rawModel.getVariable("mtp_logits"),
@@ -108,9 +120,10 @@ public class TestQwen35MtpDecode {
 
         ModelIOConfig.KVCacheNames targetKvNames = ModelIOConfig.findKVCacheInputNames(rawModel);
         assertNotNull(targetKvNames, "Target decoder KV cache inputs must be discoverable");
-        assertEquals(6, targetKvNames.keyNames.size(),
+        int expectedKvLayers = USE_REAL_MODEL ? 6 : 1;
+        assertEquals(expectedKvLayers, targetKvNames.keyNames.size(),
                 "MTP-local key cache must not be classified as a target decoder cache");
-        assertEquals(6, targetKvNames.valueNames.size(),
+        assertEquals(expectedKvLayers, targetKvNames.valueNames.size(),
                 "MTP-local value cache must not be classified as a target decoder cache");
         assertTrue(targetKvNames.keyNames.stream().noneMatch(name -> name.startsWith("mtp_"))
                         && targetKvNames.valueNames.stream().noneMatch(name -> name.startsWith("mtp_")),
@@ -138,9 +151,6 @@ public class TestQwen35MtpDecode {
             SameDiffMemoryUtils.freeModelArrays(rawModel);
             rawModel.close();
         }
-
-        File tokenizerFile = LLMModelDownloader.downloadCustom(TOKENIZER_URL, TOKENIZER_FILE);
-        tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.getAbsolutePath());
     }
 
     @AfterAll
@@ -1004,34 +1014,32 @@ public class TestQwen35MtpDecode {
                 "This replay requires multi-row commit. Run with -Dnd4j.mtp.multiRowCommit=1.");
         final int window = 2;
         final int maxKvLength = 256;
-        final int pos35 = 35;
-        final int pos36 = 36;
-        // Token/position ledger, asserted against B's recorded
-        // output array from the production reproducer, NOT reconstructed from
-        // prose. N=17 prompt positions (0..16). B's emitted tokens:
-        //   e[0]=271  e[1]=248068  e[2]=271  e[3]=248069  e[4]=271
-        //   e[5]=760  e[6]=11316  e[7]=369  e[8]=5222    e[9]=1521
-        //   e[10]=424 e[11]=5529  e[12]=264 e[13]=2972  e[14]=7187
-        //   e[15]=11  e[16]=13769 e[17]=3010 e[18]=314
-        //   e[19]=264  e[20]=3050 ...
-        // This ledger matches the greedy trajectory under the Triton attention
-        // KV-head and fused-kernel alias behavior, and is identical across
-        // uninterrupted/split runs.
-        // Warmup consumes e[0] at position 17 (prefillLength=17).
-        // Continuation consumes e[i] at target position 17+i for i=1..17.
-        // At basePos=35: positions 0..34 consumed, e[0..17] consumed,
-        //   pending = e[18]=314 (NOT yet consumed).
-        // At basePos=36: e[18] consumed at position 35, pending = e[19]=264,
-        //   next prediction corresponds to e[20]=3050.
-        final int promptLen = 17;                 // asserted below against tokenizer
-        final int[] emitted = {
-                271, 248068, 271, 248069, 271, 760, 11316, 369, 5222, 1521,
-                424, 5529, 264, 2972, 7187, 11, 13769, 3010, 314,
-                264, 3050};
-        final int tok18 = emitted[18];            // 314: pending at pos 35
-        final int tok19 = emitted[19];            // 264: consumed at pos 36
-        final int tok20 = emitted[20];            // 3050: prediction at pos 36
-        final int cDraft = 1057;
+        final int[] promptTokenIdsInit = tokenizer.encodePrompt(PROMPT, null).getIds();
+        final int promptLen = USE_REAL_MODEL ? 17 : promptTokenIdsInit.length;
+        final int pos35 = promptLen + 18;
+        final int pos36 = promptLen + 19;
+        final int[] emitted;
+        if (USE_REAL_MODEL) {
+            emitted = new int[] {
+                    271, 248068, 271, 248069, 271, 760, 11316, 369, 5222, 1521,
+                    424, 5529, 264, 2972, 7187, 11, 13769, 3010, 314,
+                    264, 3050};
+        } else {
+            GenerationPipelineConfig refCfg = GenerationPipelineConfig.builder()
+                    .decoder(model).tokenizer(tokenizer)
+                    .samplingConfig(SamplingConfig.greedy().toBuilder().minNewTokens(21).build())
+                    .maxNewTokens(21).maxPrefillLength(64).maxKvCacheLength(maxKvLength)
+                    .kvCacheStrategy(KvCacheStrategy.STATIC)
+                    .graphOptimizerEnabled(false).dspEnabled(true).build();
+            try (GenerationPipeline refPipe = GenerationPipeline.create(refCfg)) {
+                emitted = refPipe.generate(PROMPT, 21).getTokenIds();
+            }
+            assertTrue(emitted.length >= 21, "Synthetic greedy trajectory must emit 21 tokens, got " + emitted.length);
+        }
+        final int tok18 = emitted[18];            // pending at pos35
+        final int tok19 = emitted[19];            // consumed at pos36
+        final int tok20 = emitted[20];            // prediction at pos36
+        final int cDraft = USE_REAL_MODEL ? 1057 : ((tok19 + 1) % tokenizer.getVocabSize());
         List<INDArray> owned = new ArrayList<>();
         try {
             ModelIOConfig io = ModelIOConfig.discover(model);
@@ -1094,8 +1102,8 @@ public class TestQwen35MtpDecode {
             try (GenerationPipeline pipeline = GenerationPipeline.create(baseSeamConfig(promptLen + 19));
                  GenerationSession session = pipeline.startSession(PROMPT, promptLen + 19)) {
                 session.setSpeculativeDepth(1);
-                GenerationResult r = session.generate(promptLen + 2); // emits e[0..18]; e[18] pending
-                assertEquals(promptLen + 2, r.getTokenIds().length,
+                GenerationResult r = session.generate(19); // emits e[0..18]; e[18] pending
+                assertEquals(19, r.getTokenIds().length,
                         "capture leg must emit 19 tokens (e[0..18])");
                 InGraphKvState s = session.retainedStateForInspection();
                 // Full-prefix terminal-token check: the terminal
@@ -1310,8 +1318,8 @@ public class TestQwen35MtpDecode {
                      GenerationSession sessionLive = pipelineLive.startSession(
                              PROMPT, promptLen + 19)) {
                     sessionLive.setSpeculativeDepth(1);
-                    GenerationResult rLive = sessionLive.generate(promptLen + 2);
-                    assertEquals(promptLen + 2, rLive.getTokenIds().length,
+                    GenerationResult rLive = sessionLive.generate(19);
+                    assertEquals(19, rLive.getTokenIds().length,
                             "R2 live leg must emit exactly 19 tokens e[0..18]");
                     int[] liveEmitted = rLive.getTokenIds();
                     boolean fullPrefixMatch = Arrays.equals(
@@ -2064,12 +2072,16 @@ public class TestQwen35MtpDecode {
 
             // Prefill-boundary comparison against the production pipeline's [GGUF-KV]
             // logs (kRoped min/max per layer) and committed token ids.
-            INDArray prefillKRope3 = prefillOutputs.get("k_rope_3");
+            final int firstKvLayer = extractLayerIndex(kvNames.keyNames.get(0));
+            final String firstKRopeName = "k_rope_" + firstKvLayer;
+            final String firstVHeadsName = "v_heads_" + firstKvLayer;
+            final String firstQRopeName = "q_rope_" + firstKvLayer;
+            INDArray prefillKRopeFirst = prefillOutputs.get(firstKRopeName);
             log.info("[MTP-TARGET-PARITY] JAVA-TRUTH prefill: len={} padded={} firstToken={} "
-                            + "k_rope_3 shape={} min={} max={}",
-                    prefillLength, prefillSeqLen, firstToken,
-                    Arrays.toString(prefillKRope3.shape()),
-                    prefillKRope3.minNumber(), prefillKRope3.maxNumber());
+                            + "{} shape={} min={} max={}",
+                    prefillLength, prefillSeqLen, firstToken, firstKRopeName,
+                    Arrays.toString(prefillKRopeFirst.shape()),
+                    prefillKRopeFirst.minNumber(), prefillKRopeFirst.maxNumber());
 
             // Match GenerationPipeline's normal warmup: physical W=2, only row 0 active.
             Map<String, INDArray> warmupInputs = newStableDecodeInputs(
@@ -2120,30 +2132,30 @@ public class TestQwen35MtpDecode {
                     "swish_1",
                     "swiglu_0",
                     "down_0",
-                    "model.layers.3.input_layernorm",
-                    "q_full_3",
-                    "k_3",
-                    "v_3",
-                    "qg_reshaped_3",
-                    "q_3",
-                    "attn_gate_3",
-                    "k_heads_3",
-                    "v_heads_3",
-                    "model.layers.3.self_attn.q_norm_3",
-                    "model.layers.3.self_attn.k_norm_3",
-                    "q_rope_3",
-                    "k_rope_3",
-                    "attn_out_3",
-                    "attn_flat_3",
-                    "gate_sigmoid_3",
-                    "gated_attn_3",
-                    "attn_proj_3",
-                    "post_attn_3",
-                    "model.layers.3.post_attention_layernorm",
-                    "gate_3",
-                    "up_3",
-                    "swiglu_3",
-                    "down_3"));
+                    "model.layers." + firstKvLayer + ".input_layernorm",
+                    "q_full_" + firstKvLayer,
+                    "k_" + firstKvLayer,
+                    "v_" + firstKvLayer,
+                    "qg_reshaped_" + firstKvLayer,
+                    "q_" + firstKvLayer,
+                    "attn_gate_" + firstKvLayer,
+                    "k_heads_" + firstKvLayer,
+                    firstVHeadsName,
+                    "model.layers." + firstKvLayer + ".self_attn.q_norm_" + firstKvLayer,
+                    "model.layers." + firstKvLayer + ".self_attn.k_norm_" + firstKvLayer,
+                    firstQRopeName,
+                    firstKRopeName,
+                    "attn_out_" + firstKvLayer,
+                    "attn_flat_" + firstKvLayer,
+                    "gate_sigmoid_" + firstKvLayer,
+                    "gated_attn_" + firstKvLayer,
+                    "attn_proj_" + firstKvLayer,
+                    "post_attn_" + firstKvLayer,
+                    "model.layers." + firstKvLayer + ".post_attention_layernorm",
+                    "gate_" + firstKvLayer,
+                    "up_" + firstKvLayer,
+                    "swiglu_" + firstKvLayer,
+                    "down_" + firstKvLayer));
             LinkedHashSet<String> comparableNames = new LinkedHashSet<>();
             for (String name : detailedCandidates) {
                 if (model.hasVariable(name)) {
@@ -2152,7 +2164,8 @@ public class TestQwen35MtpDecode {
                     log.info("[MTP-TARGET-PARITY] Optimizer removed detailed checkpoint {}", name);
                 }
             }
-            for (int layer = 0; layer < 24; layer++) {
+            int targetLayerCount = USE_REAL_MODEL ? 24 : 2;
+            for (int layer = 0; layer < targetLayerCount; layer++) {
                 String layerOutput = "layer_out_" + layer;
                 assertTrue(model.hasVariable(layerOutput), "Missing target layer boundary " + layerOutput);
                 comparableNames.add(layerOutput);
@@ -2436,24 +2449,24 @@ public class TestQwen35MtpDecode {
                     firstPartialStateDivergence, firstPartialStateMax, firstPartialStateL1);
 
             String layer3KeyCacheName = kvNames.keyNames.stream()
-                    .filter(name -> extractLayerIndex(name) == 3)
+                    .filter(name -> extractLayerIndex(name) == firstKvLayer)
                     .findFirst()
-                    .orElseThrow(() -> new AssertionError("Missing layer-3 key cache"));
+                    .orElseThrow(() -> new AssertionError("Missing layer-" + firstKvLayer + " key cache"));
             logKeyCacheMutation("window", postWarmupKv.get(layer3KeyCacheName),
                     windowKvSnapshot.get(layer3KeyCacheName),
-                    sequenceRow(windowSnapshot.get("k_rope_3"), 0));
+                    sequenceRow(windowSnapshot.get(firstKRopeName), 0));
             logKeyCacheMutation("scalar", postWarmupKv.get(layer3KeyCacheName),
                     scalarKvSnapshot.get(layer3KeyCacheName),
-                    sequenceRow(scalarFirstSnapshot.get("k_rope_3"), 0));
+                    sequenceRow(scalarFirstSnapshot.get(firstKRopeName), 0));
             double[] windowKeyVsCache = difference(
-                    sequenceRow(windowSnapshot.get("k_rope_3"), 0),
+                    sequenceRow(windowSnapshot.get(firstKRopeName), 0),
                     sequenceRow(windowKvSnapshot.get(layer3KeyCacheName), prefillLength + 1));
             double[] scalarKeyVsCache = difference(
-                    sequenceRow(scalarFirstSnapshot.get("k_rope_3"), 0),
+                    sequenceRow(scalarFirstSnapshot.get(firstKRopeName), 0),
                     sequenceRow(scalarKvSnapshot.get(layer3KeyCacheName), prefillLength + 1));
             double[] windowVsScalarKey = difference(
-                    sequenceRow(windowSnapshot.get("k_rope_3"), 0),
-                    sequenceRow(scalarFirstSnapshot.get("k_rope_3"), 0));
+                    sequenceRow(windowSnapshot.get(firstKRopeName), 0),
+                    sequenceRow(scalarFirstSnapshot.get(firstKRopeName), 0));
             log.info("[MTP-TARGET-PARITY] discriminator=keyPersistence "
                             + "windowKeyVsCacheMax={} windowKeyVsCacheL1={} "
                             + "scalarKeyVsCacheMax={} scalarKeyVsCacheL1={} "
@@ -2461,14 +2474,10 @@ public class TestQwen35MtpDecode {
                     windowKeyVsCache[0], windowKeyVsCache[1],
                     scalarKeyVsCache[0], scalarKeyVsCache[1],
                     windowVsScalarKey[0], windowVsScalarKey[1]);
-            // Ground-truth arbitration against the native decode-loop KV_ROW_SLICE dumps:
-            // raw layer-3 key/value cache components at rows 18..21 (h=0, d=0..1), same
-            // slice the production probes print. Row 18's value is the alignment
-            // fingerprint between the two position conventions.
             String layer3ValueCacheName = kvNames.valueNames.stream()
-                    .filter(name -> extractLayerIndex(name) == 3)
+                    .filter(name -> extractLayerIndex(name) == firstKvLayer)
                     .findFirst()
-                    .orElseThrow(() -> new AssertionError("Missing layer-3 value cache"));
+                    .orElseThrow(() -> new AssertionError("Missing layer-" + firstKvLayer + " value cache"));
             for (Map.Entry<String, Map<String, INDArray>> snap : Map.of(
                     "window", windowKvSnapshot, "scalar", scalarKvSnapshot).entrySet()) {
                 INDArray kc = snap.getValue().get(layer3KeyCacheName);
@@ -2479,24 +2488,26 @@ public class TestQwen35MtpDecode {
                             r, kc.getDouble(0, r, 0, 0), kc.getDouble(0, r, 0, 1),
                             r, vc.getDouble(0, r, 0, 0), vc.getDouble(0, r, 0, 1)));
                 }
-                log.info("[MTP-TARGET-PARITY] JAVA-TRUTH {} layer3 cache rows18..21:{}",
-                        snap.getKey(), sb);
+                log.info("[MTP-TARGET-PARITY] JAVA-TRUTH {} layer{} cache rows18..21:{}",
+                        snap.getKey(), firstKvLayer, sb);
             }
-            INDArray kRopeWin = windowSnapshot.get("k_rope_3");
-            INDArray vHeadsWin = windowSnapshot.get("v_heads_3");
-            log.info("[MTP-TARGET-PARITY] JAVA-TRUTH window k_rope_3 row0=[{},{}] row1=[{},{}] "
-                            + "v_heads_3 row0=[{},{}] row1=[{},{}]",
+            INDArray kRopeWin = windowSnapshot.get(firstKRopeName);
+            INDArray vHeadsWin = windowSnapshot.get(firstVHeadsName);
+            log.info("[MTP-TARGET-PARITY] JAVA-TRUTH window {} row0=[{},{}] row1=[{},{}] "
+                            + "{} row0=[{},{}] row1=[{},{}]",
+                    firstKRopeName,
                     kRopeWin.getDouble(0, 0, 0, 0), kRopeWin.getDouble(0, 0, 0, 1),
                     kRopeWin.getDouble(0, 1, 0, 0), kRopeWin.getDouble(0, 1, 0, 1),
+                    firstVHeadsName,
                     vHeadsWin.getDouble(0, 0, 0, 0), vHeadsWin.getDouble(0, 0, 0, 1),
                     vHeadsWin.getDouble(0, 1, 0, 0), vHeadsWin.getDouble(0, 1, 0, 1));
             if (requestAttentionAux) {
                 logAttentionKeyReference(
-                        windowSnapshot.get("q_rope_3"), 1,
-                        scalarSecondSnapshot.get("q_rope_3"), 0,
+                        windowSnapshot.get(firstQRopeName), 1,
+                        scalarSecondSnapshot.get(firstQRopeName), 0,
                         windowKvSnapshot.get(layer3KeyCacheName),
                         postWarmupKv.get(layer3KeyCacheName),
-                        windowSnapshot.get("k_rope_3"),
+                        windowSnapshot.get(firstKRopeName),
                         windowMaskSnapshot, 1,
                         scalarSecondMaskSnapshot, 0,
                         windowAttentionLogits, 1,

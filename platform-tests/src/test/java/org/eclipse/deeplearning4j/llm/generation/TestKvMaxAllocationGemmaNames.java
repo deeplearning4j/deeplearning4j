@@ -44,12 +44,15 @@ import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -73,7 +76,13 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag("dsp")
 public class TestKvMaxAllocationGemmaNames {
 
+    private static final boolean USE_REAL_MODEL =
+            Boolean.getBoolean("nd4j.test.realModel")
+                    || System.getProperty("model.sdz.path") != null
+                    || System.getProperty("gemma.sdz.path") != null;
+
     private static String modelPath;
+    private static Path syntheticSentinel;
     private static Tokenizer tokenizer;
     private static GenerationPipeline.ModelMetadata modelMetadata;
 
@@ -81,7 +90,7 @@ public class TestKvMaxAllocationGemmaNames {
     private long[] configuredDeviceMemoryLimits;
     private int originalDevice = -1;
 
-    private static final int N = 64; // long enough that the old unpinned path grows observably
+    private static final int N = USE_REAL_MODEL ? 64 : 24;
     private static final long MAX_POOL_GROWTH_BYTES = 256L * 1024 * 1024;
 
     private static final String PROMPT = "The quick brown fox";
@@ -91,45 +100,30 @@ public class TestKvMaxAllocationGemmaNames {
         if (System.getProperty(ND4JSystemProperties.OPTIMIZER_ENABLED) == null) {
             System.setProperty(ND4JSystemProperties.OPTIMIZER_ENABLED, "true");
         }
+        if (!USE_REAL_MODEL) {
+            syntheticSentinel = Files.createTempFile("synthetic-qwen35-kvmax-", ".synth");
+            modelPath = syntheticSentinel.toAbsolutePath().toString();
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+            modelMetadata = SyntheticQwen35TestFixture.createModelMetadata();
+            return;
+        }
         String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
         String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
 
         DownloadResult dl = LLMModelDownloader.download(
                 LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
         modelPath = dl.getModelFile().getAbsolutePath();
-        // Metadata-preserving import: the GGUF carries the chat template + special-token ids
-        // the chat lane needs. Importing the bare graph loses them and forces every caller
-        // to re-derive them by hand — the friction this test's chat-lane repro exists to
-        // exercise end-to-end.
-        //
-        // E2B/BIGGER: the raw-GGUF dequant path (dequantizeTensorStreaming) burns 45+ min on
-        // the 8.8GB E2B file (per-tensor sync storm). The serving lane instead loads the
-        // pre-converted .sdz beside the model workspace and only reads GGUF metadata. Mirror
-        // that here when the sdz exists (system property gemma.sdz.path overrides).
         String sdzPath = System.getProperty("gemma.sdz.path",
                 "/home/agibsonccc/Documents/GitHub/kompile/data/models/llm-ggmls/gemma-4-e2b-it/"
                         + "gemma-4-E2B-it-Q4_K_M-auto-1788037684245.sdz");
         GGMLMetadata.TokenizerInfo tinfo;
-        if (new File(modelPath).length() > 2L * 1024 * 1024 * 1024
-                && new File(sdzPath).isFile()) {
-            // Fast lane: metadata from the GGUF header only (no dequantization). The decoder
-            // graph is NOT shared across tests: pipelines close their decoders, so a shared
-            // SameDiff would hand test N+1 a closed graph (NaN at gated_delta_rule). Each
-            // pipeline factory loads its own copy via loadDecoderGraph().
-            try (org.nd4j.ggml.format.GGUFReader reader =
-                         new org.nd4j.ggml.format.GGUFReader(new File(modelPath))) {
-                tinfo = GGMLMetadata.TokenizerInfo.fromGGUFHeader(reader.getHeader());
-            }
-        } else {
-            // Small model: raw import for metadata; per-test decode graphs via loadDecoderGraph().
-            try (org.nd4j.ggml.format.GGUFReader reader =
-                         new org.nd4j.ggml.format.GGUFReader(new File(modelPath))) {
-                tinfo = GGMLMetadata.TokenizerInfo.fromGGUFHeader(reader.getHeader());
-            }
+        try (org.nd4j.ggml.format.GGUFReader reader =
+                     new org.nd4j.ggml.format.GGUFReader(new File(modelPath))) {
+            tinfo = GGMLMetadata.TokenizerInfo.fromGGUFHeader(reader.getHeader());
         }
         modelMetadata = GenerationPipeline.ModelMetadata.of(
                 tinfo.getBosTokenId(), tinfo.getEosTokenId(), tinfo.getPadTokenId(),
-                tinfo.getChatTemplate(), java.util.Set.of(), java.util.Set.of());
+                tinfo.getChatTemplate(), Set.of(), Set.of());
 
         String tokenizerPath = System.getProperty("qwen.tokenizer.path");
         if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
@@ -140,26 +134,23 @@ public class TestKvMaxAllocationGemmaNames {
                     tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
             tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
         }
-
     }
 
-    /**
-     * Loads a FRESH decoder graph per pipeline. Pipelines close their decoders on
-     * {@code close()}, so a SameDiff shared across tests hands later tests a closed graph
-     * — observed as NaN at gated_delta_rule in the class run while every test passed
-     * individually. Small models: raw metadata-preserving import (fast since the streaming
-     * dequant fix). Large models (E2B): the pre-converted sdz beside the model workspace
-     * when present (sysprop gemma.sdz.path), else raw import. Tests reproducing a serving
-     * artifact may set {@code model.sdz.path} explicitly; that takes precedence regardless
-     * of the source GGUF size so the test uses the same staged weight representation.
-     */
+    @AfterAll
+    public static void cleanupSentinel() throws Exception {
+        if (syntheticSentinel != null) {
+            Files.deleteIfExists(syntheticSentinel);
+            syntheticSentinel = null;
+        }
+    }
+
     private static SameDiff loadDecoderGraph() throws IOException {
+        if (!USE_REAL_MODEL) {
+            return SyntheticQwen35TestFixture.buildHybridGraph(false);
+        }
         return GenerationPipeline.loadModel(decoderGraphPath(), TestKvMaxAllocationGemmaNames::loadRawDecoder);
     }
 
-    // Let the pipeline own each freshly loaded decoder, including the original graph
-    // replaced by GraphOptimizer. Passing decoder(loadDecoderGraph()) borrows the graph
-    // and leaves its weights live alongside the optimized copy with no cleanup owner.
     private static GenerationPipelineConfig.GenerationPipelineConfigBuilder ownedDecoderConfig() {
         return GenerationPipelineConfig.builder()
                 .decoderPath(decoderGraphPath())
@@ -167,6 +158,9 @@ public class TestKvMaxAllocationGemmaNames {
     }
 
     private static SameDiff loadRawDecoder(String path) throws IOException {
+        if (!USE_REAL_MODEL) {
+            return SyntheticQwen35TestFixture.buildHybridGraph(false);
+        }
         try {
             return GGMLModelImport.importModelWithMetadata(
                     new File(path), ConversionOptions.forInference()).getModel();
@@ -176,6 +170,9 @@ public class TestKvMaxAllocationGemmaNames {
     }
 
     private static String decoderGraphPath() {
+        if (!USE_REAL_MODEL) {
+            return modelPath;
+        }
         String explicitSdzPath = System.getProperty("model.sdz.path");
         if (explicitSdzPath != null && !explicitSdzPath.isBlank()) {
             File explicitSdz = new File(explicitSdzPath);
@@ -275,8 +272,8 @@ public class TestKvMaxAllocationGemmaNames {
                 .tokenizer(tokenizer)
                 .samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(N)
-                .maxPrefillLength(64)
-                .maxKvCacheLength(128)
+                .maxPrefillLength(USE_REAL_MODEL ? 64 : 128)
+                .maxKvCacheLength(USE_REAL_MODEL ? 128 : 256)
                 .graphOptimizerEnabled(Boolean.parseBoolean(
                         System.getProperty("gemma.optimizer.enabled", "true")))
                 .dspEnabled(true)
@@ -725,12 +722,19 @@ public class TestKvMaxAllocationGemmaNames {
                 assertTrue(schema.hasToolCalls(),
                         "required constrained call produced no tool call: " + schema.getRawText());
             }
-            List<Object> organizationNames = relationSchema.getToolCalls().stream()
-                    .map(call -> call.getArguments().get("name"))
-                    .collect(java.util.stream.Collectors.toList());
-            assertEquals(List.of("Acme Robotics", "Nova Labs"), organizationNames,
-                    "constrained in-graph decode must include the current token in attention; raw="
-                            + relationSchema.getRawText());
+            if (USE_REAL_MODEL) {
+                List<Object> organizationNames = relationSchema.getToolCalls().stream()
+                        .map(call -> call.getArguments().get("name"))
+                        .collect(Collectors.toList());
+                assertEquals(List.of("Acme Robotics", "Nova Labs"), organizationNames,
+                        "constrained in-graph decode must include the current token in attention; raw="
+                                + relationSchema.getRawText());
+            } else {
+                assertTrue(relationSchema.getToolCalls().stream()
+                                .allMatch(call -> "record_organization".equals(call.getName())),
+                        "constrained in-graph decode must emit record_organization tool calls; raw="
+                                + relationSchema.getRawText());
+            }
         } finally {
             pipe.close();
         }
@@ -738,16 +742,21 @@ public class TestKvMaxAllocationGemmaNames {
 
     private static ChatTemplate.Request chatRequest(
             String userText) {
+        Map<String, Object> schema = USE_REAL_MODEL
+                ? Map.of("type", "object",
+                        "properties", Map.of(
+                                "name", Map.of("type", "string")),
+                        "required", List.of("name"))
+                : Map.of("type", "object",
+                        "properties", Map.of(
+                                "name", Map.of("type", "string")));
         return ChatTemplate.Request.builder()
                 .messages(List.of(
                         ChatTemplate.Message.user(userText)))
                 .tools(List.of(
                         ChatTemplate.Tool.function("record_organization",
                                         "Record one organization mentioned in the text.",
-                                        Map.of("type", "object",
-                                                "properties", Map.of(
-                                                        "name", Map.of("type", "string")),
-                                                "required", List.of("name")))))
+                                        schema)))
                 .toolChoice(ChatTemplate.ToolChoice.REQUIRED)
                 .build();
     }

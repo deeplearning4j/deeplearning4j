@@ -149,7 +149,7 @@ class ZludaRocblasKnobsSourceTest {
         assertTrue(text.contains("NOT_SUPPORTED stub") && text.contains("#1459")
                         && text.contains("ROCBLAS_DEFAULT_ATOMICS_MODE"),
                 path + " names the knob state with its evidence");
-        assertTrue(text.contains("if (graph::dspIsCudaBuild()) return ContractionOrder::VENDOR;"),
+        assertTrue(text.contains("if (kCudaArtifact) return ContractionOrder::VENDOR;"),
                 path + " keeps the CUDA-family GEMM (ZLUDA's rocBLAS included) VENDOR-ordered -- never an "
                         + "assumed-deterministic order");
     }

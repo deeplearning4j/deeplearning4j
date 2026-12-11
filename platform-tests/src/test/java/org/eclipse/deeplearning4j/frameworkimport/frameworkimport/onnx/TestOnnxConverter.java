@@ -64,7 +64,7 @@ public class TestOnnxConverter {
                 SameDiff sameDiff = onnxFrameworkImporter.runImport(classPathResource.getFile().getAbsolutePath(), arr,
                                 true,
                                 true);
-                SDVariable labels = sameDiff.placeHolder("labels", DataType.FLOAT);
+                SDVariable labels = sameDiff.placeHolder("labels", DataType.FLOAT, -1, 10);
                 sameDiff.setEagerMode(false);
                 SDVariable sdVariable = sameDiff.loss().softmaxCrossEntropy(labels, sameDiff.getVariable("22"),
                                 sameDiff.constant(1.0f));

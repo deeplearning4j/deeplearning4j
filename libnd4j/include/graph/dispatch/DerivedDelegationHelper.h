@@ -214,6 +214,7 @@ struct DelegationCensusDtypeEntry {
   int engine = 0;       // samediff::Engine the helper registers on
   std::string row;
   std::string dtype;    // one kernelDTypeBitNames() spelling, e.g. "F32"
+  std::string form;     // winning ProbeExtents::name when non-default (empty for the row's default sample)
 };
 
 // Every (device, engine, row, dtype) admission, after all deferred helper providers have run. One

@@ -53,7 +53,9 @@ CUSTOM_OP_IMPL(eig, 1, 2, false, 0, 0) {
 
 DECLARE_TYPES(eig) {
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // helpers::eig runs on host primary buffers (EigenValsAndVecs / HessenbergAndSchur);
+  // it cannot execute inside a CUDA graph capture where host sync/allocation is suppressed.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_HOST_READBACK);
 }
 
 //////////////////////////////////////////////////////////////////////////

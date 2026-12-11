@@ -13,6 +13,8 @@ import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.CustomOp;
+import org.nd4j.linalg.api.ops.contract.KernelSpecContract;
 import org.nd4j.linalg.api.ops.custom.TriangularSolve;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Im2colBp;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
@@ -135,14 +137,35 @@ class TritonAdmissionBuildParityTest {
     // ------------------------------------------------------------------
 
     private static final long[] ATTENTION_SHAPE = {1, 8, 4, 16};
+    private static final long[] CPU_SINGLE_ROW_ATTENTION_SHAPE = {1, 1, 4, 16};
 
     /** BSHD FLOAT flash attention, held to the central coverage verdict for its row. */
     @Test
     void floatFlashAttentionIsEmittedAndMatchesEager() {
         // ATTENTION on a device lane folds in native's block-tree order (ADR-0141): bit equality, no tolerance.
-        run("flash_attention", LANE.coverageVerdict("flash_attention", DataType.FLOAT),
-                attentionFeed(DataType.FLOAT),
-                sd -> flashAttention(sd, DataType.FLOAT), "flash_attention FLOAT");
+        // On CPU, FlashAttentionHelper uses MmulHelper::matmul for multi-row queries; the host row kernel runs
+        // single-row queries (seqLen == 1), which matches the central census sample.
+        long[] shape = Nd4j.getEnvironment().isCPU() ? CPU_SINGLE_ROW_ATTENTION_SHAPE : ATTENTION_SHAPE;
+        String verdict;
+        if (Nd4j.getEnvironment().isCPU()) {
+            try (SameDiff probe = SameDiff.create()) {
+                SDVariable out = flashAttention(probe, DataType.FLOAT, shape);
+                CustomOp op = (CustomOp) probe.getVariableOutputOp(out.name());
+                KernelSpecContract.RowCall call = new KernelSpecContract.RowCall(
+                        new DataType[]{DataType.FLOAT, DataType.FLOAT, DataType.FLOAT},
+                        new long[][]{shape, shape, shape},
+                        new long[3][],
+                        op.tArgs() != null ? op.tArgs() : new double[0],
+                        op.iArgs() != null ? op.iArgs() : new long[0],
+                        new DataType[]{DataType.FLOAT});
+                verdict = LANE.coverageOfCall("flash_attention", call).getVerdict();
+            }
+        } else {
+            verdict = LANE.coverageVerdict("flash_attention", DataType.FLOAT);
+        }
+        run("flash_attention", verdict,
+                attentionFeed(DataType.FLOAT, shape),
+                sd -> flashAttention(sd, DataType.FLOAT, shape), "flash_attention FLOAT");
     }
 
     /** DOUBLE flash attention, held to the central coverage verdict for its row at DOUBLE. */
@@ -236,18 +259,26 @@ class TritonAdmissionBuildParityTest {
     }
 
     private static SDVariable flashAttention(SameDiff sd, DataType dtype) {
-        SDVariable q = sd.placeHolder("q", dtype, ATTENTION_SHAPE);
-        SDVariable k = sd.placeHolder("k", dtype, ATTENTION_SHAPE);
-        SDVariable v = sd.placeHolder("v", dtype, ATTENTION_SHAPE);
-        int heads = (int) ATTENTION_SHAPE[2];
+        return flashAttention(sd, dtype, ATTENTION_SHAPE);
+    }
+
+    private static SDVariable flashAttention(SameDiff sd, DataType dtype, long[] shape) {
+        SDVariable q = sd.placeHolder("q", dtype, shape);
+        SDVariable k = sd.placeHolder("k", dtype, shape);
+        SDVariable v = sd.placeHolder("v", dtype, shape);
+        int heads = (int) shape[2];
         return new FlashAttention(sd, q, k, v, 0.25, true, heads, heads).outputVariable();
     }
 
     private static Map<String, INDArray> attentionFeed(DataType dtype) {
+        return attentionFeed(dtype, ATTENTION_SHAPE);
+    }
+
+    private static Map<String, INDArray> attentionFeed(DataType dtype, long[] shape) {
         Map<String, INDArray> feed = new HashMap<>();
-        feed.put("q", random(dtype, ATTENTION_SHAPE, 3L));
-        feed.put("k", random(dtype, ATTENTION_SHAPE, 5L));
-        feed.put("v", random(dtype, ATTENTION_SHAPE, 7L));
+        feed.put("q", random(dtype, shape, 3L));
+        feed.put("k", random(dtype, shape, 5L));
+        feed.put("v", random(dtype, shape, 7L));
         return feed;
     }
 

@@ -26,6 +26,8 @@
 #include <cmath>
 #include <math/templatemath.h>
 #include <ops/declarable/headers/loss.h>
+#include <ops/declarable/helpers/activations.h>
+#include <ops/declarable/helpers/one_hot.h>
 #include <ops/declarable/generic/helpers/ScatterHelper.h>
 
 namespace sd {
@@ -62,32 +64,24 @@ CUSTOM_OP_IMPL(sparse_softmax_cross_entropy_loss_with_logits, 2, 1, false, 0, 0)
       "logits shape with last dimension excluded, however got labels_shape = %s and logits_shape = %s instead !",
       ShapeUtils::shapeAsString(labelsShape).c_str(), ShapeUtils::shapeAsString(logitsShape).c_str());
 
-  // Compute sparse softmax cross-entropy via a simple per-example scalar loop.
-  // loss[i] = log(sum_c exp(logits[i,c])) - logits[i, labels[i]]
-  // Numerically stable: subtract per-row max before computing exp and log-sum-exp.
-  const LongType batch = labels->lengthOf();
+  // Device-resident sparse softmax cross-entropy: works on any rank >= 1 and is CUDA-graph capturable.
+  // loss = -sum_c (log_softmax(logits)_c * one_hot(labels)_c)
+  auto* ctx = block.launchContext();
   const LongType numClasses = logits->sizeAt(logitsRank - 1);
+  std::vector<LongType> fullLogitsShape(logits->shapeOf(), logits->shapeOf() + logitsRank);
 
-  for (LongType i = 0; i < batch; i++) {
-    // Compute per-row max for numerical stability
-    double maxVal = logits->e<double>(i, 0);
-    for (LongType c = 1; c < numClasses; c++) {
-      double v = logits->e<double>(i, c);
-      if (v > maxVal) maxVal = v;
-    }
-    // Compute sum(exp(logits[i,c] - maxVal)) for all c
-    double sumE = 0.0;
-    for (LongType c = 0; c < numClasses; c++) {
-      sumE += sd::math::sd_exp<double, double>(logits->e<double>(i, c) - maxVal);
-    }
-    // log-partition function (shifted): log(sumE)
-    double logSumExp = sd::math::sd_log<double, double>(sumE);
-    // Gather shifted logit at label position
-    LongType label = labels->e<LongType>(i);
-    double logitAtLabel = logits->e<double>(i, label) - maxVal;
-    // loss[i] = logSumExp - logitAtLabel
-    output->p(i, logSumExp - logitAtLabel);
-  }
+  NDArray logProbs(logits->ordering(), fullLogitsShape, logits->dataType(), ctx);
+  helpers::logSoftmax(ctx, logits, &logProbs, logitsRank - 1);
+
+  NDArray oneHot(logits->ordering(), fullLogitsShape, logits->dataType(), ctx);
+  helpers::onehot(ctx, labels, &oneHot, logitsRank - 1, numClasses, 1.0, 0.0);
+
+  NDArray masked(logits->ordering(), fullLogitsShape, logits->dataType(), ctx);
+  logProbs.applyPairwiseTransform(pairwise::Multiply, &oneHot, &masked);
+
+  std::vector<LongType> reduceAxis = {logitsRank - 1};
+  masked.reduceAlongDimension(reduce::Sum, output, &reduceAxis, false);
+  output->applyTransform(transform::Neg, output);
 
   return Status::OK;
 }
@@ -162,32 +156,17 @@ CUSTOM_OP_IMPL(sparse_softmax_cross_entropy_loss_with_logits_grad, 2, 1, false, 
                "logits_shape = %s instead !",
                ShapeUtils::shapeAsString(labelsShape).c_str(), ShapeUtils::shapeAsString(logitsShape).c_str());
 
-  // dEdp = softmax(logits) - one_hot(labels)
-  // Compute per-example softmax via scalar loop for numerical stability.
-  // dLdp[i, c] = exp(logits[i,c] - max_i) / sum_c exp(logits[i,c] - max_i) - 1{c == labels[i]}
-  const LongType batchGrad = labels->lengthOf();
+  // Device-resident dEdp = softmax(logits) - one_hot(labels): works on any rank >= 1 and is CUDA-graph capturable.
+  auto* ctx = block.launchContext();
   const LongType numClassesGrad = logits->sizeAt(logitsRank - 1);
+  std::vector<LongType> fullLogitsShape(logits->shapeOf(), logits->shapeOf() + logitsRank);
 
-  for (LongType i = 0; i < batchGrad; i++) {
-    // per-row max for numerical stability
-    double maxValGrad = logits->e<double>(i, 0);
-    for (LongType c = 1; c < numClassesGrad; c++) {
-      double v = logits->e<double>(i, c);
-      if (v > maxValGrad) maxValGrad = v;
-    }
-    // sum of shifted exp
-    double sumEGrad = 0.0;
-    for (LongType c = 0; c < numClassesGrad; c++) {
-      sumEGrad += sd::math::sd_exp<double, double>(logits->e<double>(i, c) - maxValGrad);
-    }
-    // write softmax(logits)[i,c] - one_hot(labels[i])[c]
-    LongType labelGrad = labels->e<LongType>(i);
-    for (LongType c = 0; c < numClassesGrad; c++) {
-      double sm = sd::math::sd_exp<double, double>(logits->e<double>(i, c) - maxValGrad) / sumEGrad;
-      double grad = sm - (c == labelGrad ? 1.0 : 0.0);
-      dLdp->p(i, c, grad);
-    }
-  }
+  helpers::softmax(ctx, logits, dLdp, logitsRank - 1);
+
+  NDArray oneHot(logits->ordering(), fullLogitsShape, logits->dataType(), ctx);
+  helpers::onehot(ctx, labels, &oneHot, logitsRank - 1, numClassesGrad, 1.0, 0.0);
+
+  dLdp->applyPairwiseTransform(pairwise::Subtract, &oneHot, dLdp);
 
   return Status::OK;
 }

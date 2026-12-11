@@ -314,6 +314,9 @@ class GraphBackendResolver {
           segment.compilationAudit;
       if (!succeeded) {
         segment.clearCompiledGraphBackendArtifact();
+        // Publish the failed attempt's sanitized audit on the segment before throwing so callers inspecting
+        // segment.compilationAudit observe the failure record (wasCompiled=false, isNativeHandled=false).
+        segment.compilationAudit = auditSnapshot;
       }
       LoweringAttempt attempt;
       attempt.backend = backend;

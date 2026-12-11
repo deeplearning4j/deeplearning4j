@@ -1066,7 +1066,17 @@ static constexpr LongType kLtDecodeClassRows = 16;
 static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType rows, LongType columns,
                                      LongType depth, cudaDataType operandType, cudaDataType outputType,
                                      const float* xScale, const float* wScale) {
-  cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, kLtComputeType, CUDA_R_32F);
+  // cuBLASLt FP8 tensor-core kernels require CUBLAS_COMPUTE_32F (CUBLAS_COMPUTE_32F_PEDANTIC is
+  // rejected with CUBLAS_STATUS_NOT_SUPPORTED for CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2 operands).
+  // Explicitly disable fast-accum on FP8 so cuBLASLt performs full FP32 promotion between MMA tiles.
+  const bool isFp8Operand = (operandType == CUDA_R_8F_E4M3 || operandType == CUDA_R_8F_E5M2);
+  const cublasComputeType_t computeType = isFp8Operand ? CUBLAS_COMPUTE_32F : kLtComputeType;
+  cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, computeType, CUDA_R_32F);
+  if (status == CUBLAS_STATUS_SUCCESS && isFp8Operand) {
+    const int8_t fastAccum = 0;
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fastAccum,
+                                            sizeof(fastAccum));
+  }
   const cublasOperation_t transposeW = CUBLAS_OP_T;
   const cublasOperation_t noTranspose = CUBLAS_OP_N;
   if (status == CUBLAS_STATUS_SUCCESS)
@@ -1857,7 +1867,10 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
  // and FP8 inputs on SM89+ (Ada Lovelace).
  // Skipped for the K == 1, beta == 0 zero-seeded outer product (see above) so that case always
  // reaches the in-house kernel instead of CUTLASS's own K == 1 epilogue path.
- if (!needsZeroSeededOuterProduct && vendorGemm) {
+ // Also skipped when a DSP MATMUL epilogue is offered for C (same guard as mixedGemvAdmitted),
+ // because CUTLASS does not consume DSP matmul epilogues and would preempt cuBLASLt fusion.
+ if (!needsZeroSeededOuterProduct && vendorGemm &&
+     !kernelspec::epilogueOffered(kernelspec::EpilogueProducer::MATMUL, C)) {
    int smVersion = CutlassHelper::getSmVersion(AffinityManager::currentDeviceId());
    if (CutlassGemmHelper::shouldUseCutlass(M, N, K, A->dataType(), B->dataType(), smVersion)) {
      if (CutlassGemmHelper::gemm(A, B, C, alpha, beta)) {
@@ -2120,7 +2133,46 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      toDelete.push_back(pB);
      bKcont = true;
    }
-   if (!cMcont) {
+
+   // When C is row-major (!cMcont, C->strideAt(1) == 1, C->strideAt(0) >= N), compute
+   // C^T = alpha * B^T * A^T + beta * C^T directly in column-major cuBLAS instead of
+   // copying C to F-order (pC = C->dup('f')) and assigning back. This avoids O(M*N)
+   // temporary allocations per matmul (e.g. 478 MB across 210 prefill matmuls during
+   // CUDA graph capture, exhausting tl_captureWorkspace) and eliminates the transpose copy.
+   bool useRowMajorGemm = false;
+   cublasOperation_t rowOpB = CUBLAS_OP_N;
+   cublasOperation_t rowOpA = CUBLAS_OP_N;
+   int rowLdb = 0;
+   int rowLda = 0;
+   int rowLdc = 0;
+   if (!cMcont && (N == 1 || C->strideAt(1) == 1) && C->strideAt(0) >= N) {
+     bool bRowOk = false;
+     if ((N == 1 || pB->strideAt(1) == 1) && (K == 1 || pB->strideAt(0) >= N)) {
+       rowOpB = CUBLAS_OP_N;
+       rowLdb = static_cast<int>(K == 1 ? N : pB->strideAt(0));
+       bRowOk = true;
+     } else if ((K == 1 || pB->strideAt(0) == 1) && (N == 1 || pB->strideAt(1) >= K)) {
+       rowOpB = CUBLAS_OP_T;
+       rowLdb = static_cast<int>(N == 1 ? K : pB->strideAt(1));
+       bRowOk = true;
+     }
+     bool aRowOk = false;
+     if ((K == 1 || pA->strideAt(1) == 1) && (M == 1 || pA->strideAt(0) >= K)) {
+       rowOpA = CUBLAS_OP_N;
+       rowLda = static_cast<int>(M == 1 ? K : pA->strideAt(0));
+       aRowOk = true;
+     } else if ((M == 1 || pA->strideAt(0) == 1) && (K == 1 || pA->strideAt(1) >= M)) {
+       rowOpA = CUBLAS_OP_T;
+       rowLda = static_cast<int>(K == 1 ? M : pA->strideAt(1));
+       aRowOk = true;
+     }
+     if (bRowOk && aRowOk) {
+       useRowMajorGemm = true;
+       rowLdc = static_cast<int>(C->strideAt(0));
+     }
+   }
+
+   if (!cMcont && !useRowMajorGemm) {
      pC = C->dup('f');
      toDelete.push_back(pC);
      cMcont = true;
@@ -2140,8 +2192,9 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
 
    // cuBLAS Lt for the operands above (a copy where one was dense neither way):
    // the decoder logits projection [1,K] x [K,N] -> [1,N] fast path, or an
-   // epilogue claim. Skipped when the row-major attempt already ran for them.
-   if (!rowMajorLt && launchLt(pA, pB, pC, transA, transB)) {
+   // epilogue claim. Skipped when the row-major attempt already ran for them,
+   // or when pC is row-major (direct row-major cublasGemmEx handles it below).
+   if (!rowMajorLt && !useRowMajorGemm && launchLt(pA, pB, pC, transA, transB)) {
      NDArray::registerSpecialUse({pC}, {pA, pB});
      if (C != pC) C->assign(pC);
      for (int i = toDelete.size() - 1; i >= 0; --i) deleteTemporary(toDelete[i]);
@@ -2158,8 +2211,18 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    const bool aContiguous = shape::strideDescendingCAscendingF(pA->shapeInfo());
    const bool cContiguous = shape::strideDescendingCAscendingF(pC->shapeInfo());
    const bool rowVectorFastPath =
-       M == 1 && !transA && transB &&
+       !useRowMajorGemm && M == 1 && !transA && transB &&
        aContiguous && pB->strideAt(1) == 1 && cContiguous;
+
+   const int gemmM = useRowMajorGemm ? N : M;
+   const int gemmN = useRowMajorGemm ? M : N;
+   NDArray* gemmA = useRowMajorGemm ? pB : pA;
+   NDArray* gemmB = useRowMajorGemm ? pA : pB;
+   const cublasOperation_t gemmTransA = useRowMajorGemm ? rowOpB : transAblas;
+   const cublasOperation_t gemmTransB = useRowMajorGemm ? rowOpA : transBblas;
+   const int gemmLda = useRowMajorGemm ? rowLdb : lda;
+   const int gemmLdb = useRowMajorGemm ? rowLda : ldb;
+   const int gemmLdc = useRowMajorGemm ? rowLdc : ldc;
 
    // When tl_cublasLtDisabled is true (deterministic cuBLAS for DSP modes),
    // use CUBLAS_GEMM_DEFAULT — under CUBLAS_PEDANTIC_MATH (set by
@@ -2220,18 +2283,18 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    } else if (typeDouble) {
      getCublasScalars()->alphaD = alpha;
      getCublasScalars()->betaD  = beta;
-     status = cublasGemmEx(*handle, transAblas, transBblas, M, N, K, &getCublasScalars()->alphaD,
-                          pA->specialBuffer(), CUDA_R_64F, lda,
-                          pB->specialBuffer(), CUDA_R_64F, ldb,
-                          &getCublasScalars()->betaD, pC->specialBuffer(), CUDA_R_64F, ldc,
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaD,
+                          gemmA->specialBuffer(), CUDA_R_64F, gemmLda,
+                          gemmB->specialBuffer(), CUDA_R_64F, gemmLdb,
+                          &getCublasScalars()->betaD, pC->specialBuffer(), CUDA_R_64F, gemmLdc,
                           CUBLAS_COMPUTE_64F, gemmAlgo);
    } else if (typeFloat) {
      getCublasScalars()->alphaF = static_cast<float>(alpha);
      getCublasScalars()->betaF  = static_cast<float>(beta);
-     status = cublasGemmEx(*handle, transAblas, transBblas, M, N, K, &getCublasScalars()->alphaF,
-                          pA->specialBuffer(), CUDA_R_32F, lda,
-                          pB->specialBuffer(), CUDA_R_32F, ldb,
-                          &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, ldc,
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
+                          gemmA->specialBuffer(), CUDA_R_32F, gemmLda,
+                          gemmB->specialBuffer(), CUDA_R_32F, gemmLdb,
+                          &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, gemmLdc,
                           CUBLAS_COMPUTE_32F, gemmAlgo);
    } else if (typeHalf) {
      // Use GemmEx with FP32 accumulation instead of cublasHgemm (FP16 accumulation).
@@ -2239,35 +2302,35 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      // for large K (e.g., K=1024 in transformer matmuls). FP32 accumulation matches CPU.
      getCublasScalars()->alphaF = static_cast<float>(alpha);
      getCublasScalars()->betaF  = static_cast<float>(beta);
-     status = cublasGemmEx(*handle, transAblas, transBblas, M, N, K, &getCublasScalars()->alphaF,
-                           pA->specialBuffer(), CUDA_R_16F, lda,
-                           pB->specialBuffer(), CUDA_R_16F, ldb,
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
+                           gemmA->specialBuffer(), CUDA_R_16F, gemmLda,
+                           gemmB->specialBuffer(), CUDA_R_16F, gemmLdb,
                            &getCublasScalars()->betaF,
-                           pC->specialBuffer(), CUDA_R_16F, ldc,
+                           pC->specialBuffer(), CUDA_R_16F, gemmLdc,
                            CUBLAS_COMPUTE_32F, gemmAlgo);
    } else if (typeBfloat) {
      getCublasScalars()->alphaF = static_cast<float>(alpha);
      getCublasScalars()->betaF = static_cast<float>(beta);
-     status = cublasGemmEx(*handle, transAblas, transBblas, M, N, K, &getCublasScalars()->alphaF,
-                          pA->specialBuffer(), CUDA_R_16BF, lda,
-                          pB->specialBuffer(), CUDA_R_16BF, ldb,
-                          &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_16BF, ldc,
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
+                          gemmA->specialBuffer(), CUDA_R_16BF, gemmLda,
+                          gemmB->specialBuffer(), CUDA_R_16BF, gemmLdb,
+                          &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_16BF, gemmLdc,
                           CUBLAS_COMPUTE_32F, gemmAlgo);
    } else if (typeIntFloat) {
      getCublasScalars()->alphaF = static_cast<float>(alpha);
      getCublasScalars()->betaF  = static_cast<float>(beta);
-     status = cublasGemmEx(*handle, transAblas, transBblas, M, N, K, &getCublasScalars()->alphaF,
-                           pA->specialBuffer(), CUDA_R_8I, lda,
-                           pB->specialBuffer(), CUDA_R_8I, ldb,
-                           &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, ldc,
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
+                           gemmA->specialBuffer(), CUDA_R_8I, gemmLda,
+                           gemmB->specialBuffer(), CUDA_R_8I, gemmLdb,
+                           &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, gemmLdc,
                            CUBLAS_COMPUTE_32F, gemmAlgo);
    } else if (typeHalfFloat) {
      getCublasScalars()->alphaF = static_cast<float>(alpha);
      getCublasScalars()->betaF  = static_cast<float>(beta);
-     status = cublasGemmEx(*handle, transAblas, transBblas, M, N, K, &getCublasScalars()->alphaF,
-                           pA->specialBuffer(), CUDA_R_16F, lda,
-                           pB->specialBuffer(), CUDA_R_16F, ldb,
-                           &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, ldc,
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
+                           gemmA->specialBuffer(), CUDA_R_16F, gemmLda,
+                           gemmB->specialBuffer(), CUDA_R_16F, gemmLdb,
+                           &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, gemmLdc,
                            CUBLAS_COMPUTE_32F, gemmAlgo);
    }
 

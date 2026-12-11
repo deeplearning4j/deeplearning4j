@@ -123,10 +123,10 @@ class OpenVinoSequenceMaskLengthsTest {
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
-                // Pinned before the first, compiling call: EXCLUSIVE for INT32 lengths, which the lane admits;
-                // PREFERRED (OpenVINO, then native) for wide lengths, whose census cell declines them.
-                pin = wide ? LaneUnderTest.OPENVINO.preferBeforeFirstCompile(sd, "sequence_mask", lengthsDtype, context)
-                        : LaneUnderTest.OPENVINO.pinBeforeFirstCompile(sd, context);
+                // Pinned exclusively before the first, compiling call: OpenVINO handles INT32 natively and
+                // INT64/UINT64 comparisons exactly via 16-bit limbs (openVinoWideIntegerOnLimbs / limbsCompare),
+                // so every lengths dtype compiles into OpenVINO and stays bit-exact against native.
+                pin = LaneUnderTest.OPENVINO.pinBeforeFirstCompile(sd, context);
                 try {
                     sd.output(placeholders, "out");
                 } catch (RuntimeException failure) {
@@ -137,8 +137,6 @@ class OpenVinoSequenceMaskLengthsTest {
                 assertTrue(handle.numSegments() > 0, context + ": no DSP segment was compiled");
                 assertTrue(handle.availableBackends().contains(OPENVINO),
                         context + ": OpenVINO lane unavailable: " + handle.availableBackends());
-                // The lane's own refusal of every slot range it does not admit; such a segment runs native (its
-                // PREFERRED pin's second choice).
                 List<String> declines = LaneUnderTest.OPENVINO.selectForPlan(handle, context);
                 INDArray actual = null;
                 for (int i = 0; i < RUNS; i++) {
@@ -146,21 +144,11 @@ class OpenVinoSequenceMaskLengthsTest {
                     assertBitExact(expected, actual, context + " run " + i);
                 }
 
-                if (wide) {
-                    assertFalse(declines.isEmpty(), context + ": OpenVINO pinned a runtime wide lengths comparison, "
-                            + "which the CPU plugin cannot execute exactly in 64 bits");
-                    for (String decline : declines) assertTrue(decline.contains(PIN_REFUSAL), decline);
-                    assertTrue(declines.stream().anyMatch(decline -> decline.contains(NO_EXACT_OP)),
-                            context + ": no refusal states that the plugin has no exact op at 64 bits: " + declines);
-                    assertSequenceMaskIsNotInTheLane(handle, context);
-                } else {
-                    assertTrue(declines.isEmpty(), context + ": OpenVINO declined a segment of INT32 lengths: "
-                            + declines);
-                    Matcher audit = findSequenceMaskAudit(handle, context);
-                    boolean compiled = Boolean.parseBoolean(audit.group(1));
-                    String reason = audit.group(2) == null ? "" : audit.group(2);
-                    assertTrue(compiled, context + ": INT32 lengths must compile into OpenVINO, reason=" + reason);
-                }
+                assertTrue(declines.isEmpty(), context + ": OpenVINO declined sequence_mask segment: " + declines);
+                Matcher audit = findSequenceMaskAudit(handle, context);
+                boolean compiled = Boolean.parseBoolean(audit.group(1));
+                String reason = audit.group(2) == null ? "" : audit.group(2);
+                assertTrue(compiled, context + ": " + lengthsDtype + " lengths must compile into OpenVINO, reason=" + reason);
             } finally {
                 if (pin != null) pin.close();
                 expected.close();

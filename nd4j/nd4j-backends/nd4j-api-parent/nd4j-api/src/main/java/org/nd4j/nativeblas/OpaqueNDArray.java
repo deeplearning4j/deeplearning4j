@@ -698,8 +698,6 @@ public class OpaqueNDArray extends Pointer {
                     + " is not empty but has no buffer (released or never allocated)");
         }
 
-        long offset = opaqueArray.getOffset();
-
         long length = opaqueArray.length();
 
         // Extract shape information
@@ -709,19 +707,35 @@ public class OpaqueNDArray extends Pointer {
         long ews = Shape.elementWiseStride(shapeInfoPtr);
         long extras = Shape.extras(shapeInfoPtr);
 
-        // Create LongShapeDescriptor
+        // opaqueArray.buffer() / specialBuffer() return NDArray::buffer() / specialBuffer(), which are
+        // already shifted by the native view's element offset. Relative to those pointers the wrapped
+        // view starts at offset 0, and its DataBuffer length must cover the full strided span rather
+        // than only the logical element count (otherwise strided views fail the view-span contract).
+        DataType dataType = ArrayOptionsHelper.dataType(extras);
+        long bufferLength = length;
+        boolean isString = dataType == DataType.UTF8 || dataType == DataType.UTF16 || dataType == DataType.UTF32;
+        if (length > 0 && !isString) {
+            long maxReach = 0;
+            for (int d = 0; d < shape.length; d++) {
+                if (shape[d] > 1 && stride[d] > 0) {
+                    maxReach += (shape[d] - 1) * stride[d];
+                }
+            }
+            bufferLength = Math.max(length, maxReach + 1);
+        }
+
+        // Create LongShapeDescriptor (offset 0 because bufferPtr/specialBufferPtr are already offset-adjusted)
         LongShapeDescriptor descriptor = LongShapeDescriptor.builder()
                 .shape(shape)
                 .stride(stride)
-                .offset(offset)
+                .offset(0)
                 .ews(ews)
                 .order(order)
                 .extras(extras)
                 .build();
 
         // Create DataBuffer from the OpaqueNDArray's buffer
-        DataType dataType = ArrayOptionsHelper.dataType(extras);
-        DataBuffer buffer = Nd4j.createBuffer(bufferPtr, specialBufferPtr, length, dataType);
+        DataBuffer buffer = Nd4j.createBuffer(bufferPtr, specialBufferPtr, bufferLength, dataType);
         
         // Create INDArray using the descriptor and buffer
         return Nd4j.create(buffer, descriptor);

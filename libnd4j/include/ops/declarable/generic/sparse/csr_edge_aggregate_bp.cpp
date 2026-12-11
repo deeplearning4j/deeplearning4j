@@ -101,6 +101,7 @@ DECLARE_TYPES(csr_edge_aggregate_bp) {
       ->setAllowedInputTypes(1, {ALL_FLOATS})  // edgeMsg
       ->setAllowedInputTypes(2, {ALL_FLOATS})  // gradOut
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

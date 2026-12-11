@@ -70,7 +70,11 @@ public class OnnxModelImportRetainedMemoryTest {
         for (int i = 0; i < models.length; i++) {
             File onnx = VLMModelDownloader.download(models[i]).getModelFile();
             Path link = cacheDir.resolve(onnx.getName());
-            Files.createLink(link, onnx.toPath());
+            try {
+                Files.createLink(link, onnx.toPath());
+            } catch (IOException crossDevice) {
+                Files.createSymbolicLink(link, onnx.toPath());
+            }
             onnxPaths[i] = link.toString();
         }
 

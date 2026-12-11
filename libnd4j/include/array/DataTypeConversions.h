@@ -48,10 +48,10 @@ class SD_LIB_EXPORT DataTypeConversions {
       auto tmp = new T2[length];
       ops::safe_copy(tmp, static_cast<const T2*>(src), static_cast<size_t>(length));
 
-      // If any conversion from T2 to T is required, perform it here.
-      // For example, if T can be constructed from T2, you might do:
+      // Convert from source endianness (T2) to host endianness BEFORE widening/casting to T.
        for (LongType i = 0; i < length; ++i) {
-           buffer[i] = static_cast<T>(tmp[i]);
+           const T2 v = canKeep ? tmp[i] : BitwiseUtils::swap_bytes<T2>(tmp[i]);
+           buffer[i] = static_cast<T>(v);
        }
 
       // Free the temporary storage.
@@ -117,7 +117,7 @@ class SD_LIB_EXPORT DataTypeConversions {
 #if __GNUC__ <= 4
           if (!canKeep) {
             for (sd::LongType e = 0; e < length; e++)
-              buffer[e] = BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+              buffer[e] = static_cast<T>(BitwiseUtils::swap_bytes<float>(tmp[e]));
           } else {
             TypeCast::convertGeneric<float, T>(nullptr, tmp, length, buffer);
           }
@@ -126,7 +126,7 @@ class SD_LIB_EXPORT DataTypeConversions {
             for (auto e = start; e < stop; e++)
               buffer[e] = canKeep
                               ? static_cast<T>(tmp[e])
-                              : BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+                              : static_cast<T>(BitwiseUtils::swap_bytes<float>(tmp[e]));
           };
           samediff::Threads::parallel_for(func, 0, length);
 #endif
@@ -146,7 +146,7 @@ class SD_LIB_EXPORT DataTypeConversions {
 #if __GNUC__ <= 4
           if (!canKeep) {
             for (sd::LongType e = 0; e < length; e++)
-              buffer[e] = BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+              buffer[e] = static_cast<T>(BitwiseUtils::swap_bytes<double>(tmp[e]));
           } else {
             TypeCast::convertGeneric<double, T>(nullptr, tmp, length, buffer);
           }
@@ -155,7 +155,7 @@ class SD_LIB_EXPORT DataTypeConversions {
             for (auto e = start; e < stop; e++)
               buffer[e] = canKeep
                               ? static_cast<T>(tmp[e])
-                              : BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+                              : static_cast<T>(BitwiseUtils::swap_bytes<double>(tmp[e]));
           };
           samediff::Threads::parallel_for(func, 0, length);
 #endif
@@ -175,7 +175,7 @@ class SD_LIB_EXPORT DataTypeConversions {
 #if __GNUC__ <= 4
           if (!canKeep) {
             for (sd::LongType e = 0; e < length; e++)
-              buffer[e] = BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+              buffer[e] = static_cast<T>(BitwiseUtils::swap_bytes<float16>(tmp[e]));
           } else {
             TypeCast::convertGeneric<float16, T>(nullptr, tmp, length, buffer);
           }
@@ -184,7 +184,7 @@ class SD_LIB_EXPORT DataTypeConversions {
             for (auto e = start; e < stop; e++)
               buffer[e] = canKeep
                               ? static_cast<T>(tmp[e])
-                              : BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+                              : static_cast<T>(BitwiseUtils::swap_bytes<float16>(tmp[e]));
           };
           samediff::Threads::parallel_for(func, 0, length);
 #endif
@@ -204,7 +204,7 @@ class SD_LIB_EXPORT DataTypeConversions {
 #if __GNUC__ <= 4
           if (!canKeep) {
             for (sd::LongType e = 0; e < length; e++)
-              buffer[e] = BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+              buffer[e] = static_cast<T>(BitwiseUtils::swap_bytes<bfloat16>(tmp[e]));
           } else {
             TypeCast::convertGeneric<bfloat16, T>(nullptr, tmp, length, buffer);
           }
@@ -213,7 +213,7 @@ class SD_LIB_EXPORT DataTypeConversions {
             for (auto e = start; e < stop; e++)
               buffer[e] = canKeep
                               ? static_cast<T>(tmp[e])
-                              : BitwiseUtils::swap_bytes<T>(static_cast<T>(tmp[e]));
+                              : static_cast<T>(BitwiseUtils::swap_bytes<bfloat16>(tmp[e]));
           };
           samediff::Threads::parallel_for(func, 0, length);
 #endif

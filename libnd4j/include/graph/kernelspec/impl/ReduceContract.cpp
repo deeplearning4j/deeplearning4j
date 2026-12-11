@@ -274,9 +274,14 @@ uint64_t integralConstantBits(double value, DataType type) {
   }
   if (std::isinf(value)) return value < 0.0 ? integralMinBits(info) : integralMaxBits(info);
   if (info.isBool()) return value != 0.0 ? 1 : 0;
-  // A double at or above 2^63 does not convert to int64_t directly; native
-  // reaches its bits through uint64_t (KernelSpec::validate bounds a body's
-  // constants to values every input type holds).
+  if (info.isSigned()) {
+    // static_cast<double>(INT64_MAX) rounds up to 2^63 (9223372036854775808.0); clamp to
+    // INT64_MAX instead of wrapping through uint64_t into INT64_MIN.
+    if (value >= 9223372036854775808.0) return integralMaxBits(info);
+    if (value <= -9223372036854775808.0) return integralMinBits(info);
+    return static_cast<uint64_t>(static_cast<int64_t>(value)) & widthMask(info.valueBits);
+  }
+  if (value >= 18446744073709551616.0) return integralMaxBits(info);
   const uint64_t bits = value >= 9223372036854775808.0 ? static_cast<uint64_t>(value)
                                                        : static_cast<uint64_t>(static_cast<int64_t>(value));
   return bits & widthMask(info.valueBits);
@@ -493,25 +498,28 @@ ReduceProgram momentsVarianceProgram(bool standardDeviation) {
   return program;
 }
 
-// reduce_logsumexp: the shift m = max(x), replaced by 0 when it is not finite
-// (an all -inf slice, a +inf element, no element); then
-// log(sum(sd_exp(x - m))) + m, each step a T as the native op stores it. A
-// slice with no element sums no exponential: log(0) = -inf.
+// reduce_logsumexp: pass 1 computes the raw NaN-first max m = max(x) (starting at -inf);
+// pass 2 shifts by finite m (or 0 when m is non-finite) for expEquation(x - shift), then
+// returns m directly whenever m is non-finite (-inf -> -inf, +inf -> +inf, NaN -> NaN) and
+// log(sum(sd_exp(x - m))) + m when m is finite. An empty slice (count == 0) returns -inf.
 ReduceProgram logSumExpProgram() {
   ReduceProgram program;
   const double inf = std::numeric_limits<double>::infinity();
   program.passes.push_back(reducePass(ReduceMonoid::MAX, -inf, exprGraphOf([](ExprGraph& g) { return g.input(0); }),
-                                exprGraphOf([inf](ExprGraph& g) {
-                                  auto m = g.input(0);
-                                  return select(abs(m) < inf, m, g.c(0.0));
-                                })));
+                                exprGraphOf([](ExprGraph& g) { return g.input(0); })));
   // The native op calls reduce::Max, which is NaN-first under ADR-0182: the shift pass folds the same way.
   program.passes.back().nanFirst = true;
   program.passes.push_back(reducePass(ReduceMonoid::SUM, 0.0,
-                                exprGraphOf([](ExprGraph& g) { return expEquation(storageRound(g.input(0) - g.input(1))); }),
                                 exprGraphOf([inf](ExprGraph& g) {
+                                  auto m = g.input(1);
+                                  auto shift = select(abs(m) < inf, m, g.c(0.0));
+                                  return expEquation(storageRound(g.input(0) - shift));
+                                }),
+                                exprGraphOf([inf](ExprGraph& g) {
+                                  auto m = g.input(2);
                                   auto logSum = storageRound(logEquation(storageRound(g.input(0))));
-                                  return select(g.input(1) < 0.5, g.c(-inf), storageRound(logSum + g.input(2)));
+                                  auto finiteRes = storageRound(logSum + m);
+                                  return select(g.input(1) < 0.5, g.c(-inf), select(abs(m) < inf, finiteRes, m));
                                 })));
   return program;
 }

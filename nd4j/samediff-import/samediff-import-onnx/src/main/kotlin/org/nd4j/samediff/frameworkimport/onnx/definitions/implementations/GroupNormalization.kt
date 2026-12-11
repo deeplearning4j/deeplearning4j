@@ -22,6 +22,7 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -76,80 +77,42 @@ class GroupNormalization : PreImportHook {
         val numGroups = (attributes["num_groups"] as? Number)?.toInt()
             ?: throw IllegalArgumentException("GroupNormalization requires 'num_groups' attribute")
 
-        // Get input shape dynamically
+        // Get input shape dynamically: [N, C, spatial...]
         val inputShape = sd.shape(input)
-
-        // For a 4D input [N, C, H, W], we reshape to [N, G, C/G, H, W]
-        // then normalize over [C/G, H, W] and reshape back.
-        //
-        // The general algorithm for any spatial dimensions:
-        // 1. Reshape [N, C, *spatial] -> [N*G, C/G, *spatial]
-        // 2. Apply instance norm (normalize over all but batch dim)
-        // 3. Reshape back [N*G, C/G, *spatial] -> [N, C, *spatial]
-        // 4. Apply scale and bias
-
-        // Get N and C
-        val n = sd.gather("${opName}_n", inputShape, sd.constant(0L), 0)
-        val c = sd.gather("${opName}_c", inputShape, sd.constant(1L), 0)
-
-        // Calculate channels per group
         val numGroupsVal = numGroups.toLong()
-        val channelsPerGroup = sd.math.div("${opName}_cpg", c, sd.constant(numGroupsVal))
+        val n = sd.slice("${opName}_n", inputShape, intArrayOf(0), 1)
+        val negOne = sd.constant("${opName}_neg1", Nd4j.createFromArray(-1L))
+        val numGroupsVec = sd.constant("${opName}_numGroups", Nd4j.createFromArray(numGroupsVal))
 
-        // Create new batch dimension: N * num_groups
-        val newBatch = sd.math.mul("${opName}_newBatch", n, sd.constant(numGroupsVal))
+        // Reshape to [N, G, -1] so normalization always reduces over axis 2 for any input rank >= 2
+        val groupShape = sd.concat("${opName}_groupShape", 0, n, numGroupsVec, negOne)
+        val reshaped = sd.reshape("${opName}_reshaped", input, groupShape)
 
-        // Build new shape: [N*G, C/G, spatial_dims...]
-        // We need to extract spatial dimensions (indices 2 onwards)
-        val inputRank = sd.rank(input)
-        val spatialStart = sd.constant(2L)
-        val spatialDimIndices = sd.range("${opName}_spatialIndices", spatialStart,
-            inputRank.castTo(org.nd4j.linalg.api.buffer.DataType.INT64),
-            sd.constant(1L),
-            org.nd4j.linalg.api.buffer.DataType.INT64)
-
-        // Gather spatial dimensions from input shape
-        val spatialShapeExpanded = sd.expandDims("${opName}_spatialIndicesExp", spatialDimIndices, 1)
-        val spatialShape = sd.gatherNd("${opName}_spatialShape", inputShape, spatialShapeExpanded)
-
-        // Build reshaped dimensions: [N*G, C/G, spatial...]
-        val reshapedPrefix = sd.stack("${opName}_reshapePrefix", 0, newBatch, channelsPerGroup)
-        val reshapedShape = sd.concat("${opName}_reshapedShape", 0, reshapedPrefix, spatialShape)
-
-        // Reshape input
-        val reshaped = sd.reshape("${opName}_reshaped", input, reshapedShape)
-
-        // Compute mean and variance over all dimensions except the first (batch*groups)
-        // For reshaped tensor of shape [N*G, C/G, H, W], we normalize over dims 1, 2, 3
-        val reshapedRank = sd.rank(reshaped)
-
-        // Compute mean over dims 1 onwards, keeping dims for broadcasting
-        val mean = sd.mean("${opName}_mean", reshaped, true, 1, 2, 3)
-        val variance = sd.variance("${opName}_var", reshaped, false, true, 1, 2, 3)
+        // Compute mean and variance per (N, G) group over axis 2
+        val mean = sd.mean("${opName}_mean", reshaped, true, 2)
+        val variance = sd.variance("${opName}_var", reshaped, false, true, 2)
 
         // Normalize: (x - mean) / sqrt(variance + epsilon)
         val centered = sd.math.sub("${opName}_centered", reshaped, mean)
         val stddev = sd.math.sqrt("${opName}_std", variance.add(epsilon))
         val normalized = sd.math.div("${opName}_normalized", centered, stddev)
 
-        // Reshape back to original shape
-        val ungrouped = sd.reshape("${opName}_ungrouped", normalized, inputShape)
+        // Apply scale and bias: supports both ONNX opset 18 ([G]) and opset 21 ([C])
+        // by reshaping normalized to [N, len(scale), -1] and scale/bias to [1, len(scale), 1]
+        val scaleLen = sd.shape(scale)
+        val affineShape = sd.concat("${opName}_affineShape", 0, n, scaleLen, negOne)
+        val normForAffine = sd.reshape("${opName}_normAffine", normalized, affineShape)
 
-        // Apply scale and bias
-        // Scale and bias are [C], need to reshape to [1, C, 1, 1, ...] for broadcasting
-        // Build broadcast shape based on input rank
-        val onesVec = sd.onesLike("${opName}_onesVec", inputShape)
-        val cIndex = sd.constant("${opName}_cIdx", 1L)
-        val cValue = sd.expandDims("${opName}_cVal", c, 0)
-        val broadcastShape = sd.scatterNdUpdate("${opName}_bcastShape", onesVec,
-            sd.expandDims(cIndex, 1), cValue)
+        val oneVec = sd.constant("${opName}_one", Nd4j.createFromArray(1L))
+        val paramBcastShape = sd.concat("${opName}_paramBcastShape", 0, oneVec, scaleLen, oneVec)
+        val scaleBroadcast = sd.reshape("${opName}_scaleBcast", scale, paramBcastShape)
+        val biasBroadcast = sd.reshape("${opName}_biasBcast", bias, paramBcastShape)
 
-        val scaleBroadcast = sd.reshape("${opName}_scaleBcast", scale, broadcastShape)
-        val biasBroadcast = sd.reshape("${opName}_biasBcast", bias, broadcastShape)
+        val scaled = sd.math.mul("${opName}_scaled", normForAffine, scaleBroadcast)
+        val shifted = sd.math.add("${opName}_shifted", scaled, biasBroadcast)
 
-        // y = scale * normalized + bias
-        val scaled = sd.math.mul("${opName}_scaled", ungrouped, scaleBroadcast)
-        val output = sd.math.add(outputNames[0], scaled, biasBroadcast)
+        // Reshape back to original input shape
+        val output = sd.reshape(outputNames[0], shifted, inputShape)
 
         return mapOf(outputNames[0] to listOf(output))
     }

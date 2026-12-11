@@ -412,40 +412,44 @@ void gather(sd::LaunchContext* context, NDArray* input, NDArray* indices, NDArra
       return;
     }
 
-    if (is1DFlatGather) {
-      // Special case: 1D input with axis=0 - treat as flat array gather
-      // Use direct buffer access for better performance
+    const bool out1DOrContigC =
+        output->rankOf() == 1 || (output->ordering() == 'c' && isTadContiguous(output->shapeInfo()));
+    if (is1DFlatGather && out1DOrContigC) {
+      // Special case: 1D input with axis=0 - honor input/output offsets and strides
+      // so strided 1D views (e.g., matrix columns passed to random_shuffle) never read adjacent elements.
       const auto inputType = input->dataType();
       const auto outputType = output->dataType();
+      const sd::LongType inStride = input->strideAt(0);
+      const sd::LongType outStride = output->rankOf() == 1 ? output->strideAt(0) : 1;
 
       // Fast path for common type combinations
       if (inputType == outputType && inputType == sd::DataType::FLOAT32) {
-        auto inBuff = input->bufferAsT<float>();
-        auto outBuff = output->bufferAsT<float>();
+        const auto* inBuff = reinterpret_cast<const float*>(input->bufferWithOffset(0));
+        auto* outBuff = reinterpret_cast<float*>(output->bufferWithOffset(0));
         auto func = PRAGMA_THREADS_FOR {
           for (auto i = start; i < stop; i++) {
             const auto idx = indicesPtr[i];
-            outBuff[i] = idx >= 0 && idx < limit ? inBuff[idx] : 0;
+            outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : 0.0f;
           }
         };
         samediff::Threads::parallel_for(func, 0, numIndices);
       } else if (inputType == outputType && inputType == sd::DataType::DOUBLE) {
-        auto inBuff = input->bufferAsT<double>();
-        auto outBuff = output->bufferAsT<double>();
+        const auto* inBuff = reinterpret_cast<const double*>(input->bufferWithOffset(0));
+        auto* outBuff = reinterpret_cast<double*>(output->bufferWithOffset(0));
         auto func = PRAGMA_THREADS_FOR {
           for (auto i = start; i < stop; i++) {
             const auto idx = indicesPtr[i];
-            outBuff[i] = idx >= 0 && idx < limit ? inBuff[idx] : 0;
+            outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : 0.0;
           }
         };
         samediff::Threads::parallel_for(func, 0, numIndices);
       } else if (inputType == outputType && inputType == sd::DataType::INT64) {
-        auto inBuff = input->bufferAsT<sd::LongType>();
-        auto outBuff = output->bufferAsT<sd::LongType>();
+        const auto* inBuff = reinterpret_cast<const sd::LongType*>(input->bufferWithOffset(0));
+        auto* outBuff = reinterpret_cast<sd::LongType*>(output->bufferWithOffset(0));
         auto func = PRAGMA_THREADS_FOR {
           for (auto i = start; i < stop; i++) {
             const auto idx = indicesPtr[i];
-            outBuff[i] = idx >= 0 && idx < limit ? inBuff[idx] : 0;
+            outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : 0;
           }
         };
         samediff::Threads::parallel_for(func, 0, numIndices);

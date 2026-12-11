@@ -272,7 +272,7 @@ struct ModelOptQuantizer {
     quantizer.lower = reproducible::multiply<AccT>(reciprocal, one - margin);
     quantizer.upper = reproducible::multiply<AccT>(reciprocal, one + margin);
     quantizer.bracketing =
-        quantizer.lower >= DataTypeUtils::min<AccT>() && quantizer.upper <= DataTypeUtils::max<AccT>();
+        quantizer.lower >= std::numeric_limits<AccT>::min() && quantizer.upper <= std::numeric_limits<AccT>::max();
     return quantizer;
   }
 

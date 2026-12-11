@@ -111,7 +111,8 @@ class TritonUnsignedSemanticsTest {
                 }
                 String context = c.name + " TRITON";
                 if (requireTriton) {
-                    DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, "Triton GPU", context);
+                    String expectedTritonBackend = Nd4j.getEnvironment().isCPU() ? "Triton CPU" : "Triton GPU";
+                    DspPlanAssertions.assertAllSegmentsCompiledWith(tritonGraph, expectedTritonBackend, context);
                 }
                 DspPlanAssertions.assertPhaseReached(tritonGraph, PlanPhase.SHAPES_FROZEN,
                         context + " after " + STEPS + " steps");

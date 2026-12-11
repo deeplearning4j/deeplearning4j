@@ -210,6 +210,7 @@ bool layoutDenseInOrder(const SlotOperand& operand, char order) {
 // dtype -- stays a BUFFER_BYTES transport, which no logical program reproduces.
 bool rawCopyIsLogicalSequence(const SlotOperand& input, const SlotOperand& output) {
   if (input.empty() || output.empty()) return false;
+  if (input.offset != 0 || output.offset != 0) return false;
   if (operandLiveType(input) != operandLiveType(output) || input.elements() != output.elements()) return false;
   const char order = input.order;
   if ((order != 'c' && order != 'f') || output.order != order) return false;
@@ -824,11 +825,6 @@ LayoutContract describeLayoutContract(const SlotDescriptor& slot) {
         } else {
           if (!readFixedValues(1, begins) || !readFixedValues(2, ends) || begins.size() != ends.size())
             return reject("slice begin/end controls are unavailable or differ in length");
-          // The native tensor-control path handles negative end values before preprocessing.
-          for (size_t d = 0; d < ends.size(); ++d) {
-            if (ends[d] < 0 && d < inShape.size())
-              ends[d] = ends[d] == -1 ? inShape[d] : ends[d] + inShape[d];
-          }
           if (wiredInputs > 3) {
             if (!readFixedValues(3, strides) || strides.size() != begins.size())
               return reject("slice stride control is unavailable or has a different length");

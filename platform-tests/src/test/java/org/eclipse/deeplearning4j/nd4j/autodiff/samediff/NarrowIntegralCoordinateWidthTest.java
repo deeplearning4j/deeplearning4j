@@ -115,6 +115,18 @@ public class NarrowIntegralCoordinateWidthTest {
       assumeTrue(false, label + ": " + verdict);
       return;
     }
+    if ("onednn_graph".equals(engine) && verdict.startsWith("DECLINED:")
+        && verdict.contains("oneDNN Graph computes f32")) {
+      assumeTrue(false, label + ": float-only delegation lane declines INTEGRAL compute: " + verdict);
+      return;
+    }
+    if ("add_coord_lt".equals(widthCase) && ("I32".equals(dtype) || "U32".equals(dtype))
+        && NARROW_POSITION_CARRIER_ENGINES.contains(engine)) {
+      if (!verdict.startsWith("DECLINED:") || !verdict.contains(DERIVED_POSITION_DECLINE))
+        fail(label + ": a narrow 32-bit position carrier must decline coord + " + dtype + " at admission, got "
+            + verdict);
+      return;
+    }
     if (!verdict.startsWith("MATCH")) fail(label + ": " + verdict);
   }
 
@@ -166,6 +178,11 @@ public class NarrowIntegralCoordinateWidthTest {
       fail(label + ": the native DERIVED family built no such cell -- native/Java drifted out of sync");
     if (verdict.startsWith("DECLINED:lane-not-available-on-this-host")) {
       assumeTrue(false, label + ": " + verdict);
+      return;
+    }
+    if ("onednn_graph".equals(engine) && verdict.startsWith("DECLINED:")
+        && verdict.contains("oneDNN Graph computes f32")) {
+      assumeTrue(false, label + ": float-only delegation lane declines INTEGRAL compute: " + verdict);
       return;
     }
     if ("exceeds".equals(derivedCase) && NARROW_POSITION_CARRIER_ENGINES.contains(engine)) {

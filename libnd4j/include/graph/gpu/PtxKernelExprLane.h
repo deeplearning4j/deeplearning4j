@@ -1150,11 +1150,15 @@ inline std::string ptxLiteralValue(PtxExprLane& lane, const kernelspec::ExprLite
   const char* suffix = nullptr;
   if (literal.integral) {
     const kernelspec::IntegralHolding holding = kernelspec::integralHoldingOf(literal.type, false);
-    const std::string r =
-        ptxAllocTyped(*lane.ra, sd::kernelspec::integerDataType(holding.bits, holding.isSigned), suffix);
+    const DataType heldType = sd::kernelspec::integerDataType(holding.bits, holding.isSigned);
+    const std::string r = ptxAllocTyped(*lane.ra, heldType, suffix);
     *lane.out << "    mov." << suffix << " " << r << ", " << ptxIntLiteral(holding.bits, holding.isSigned, literal.bits)
               << ";\n";
-    if (literal.type != lane.boundType) lane.ra->storageTypes[r] = literal.type;
+    // Record the actual integer register class (UINT8/.b16 for BOOL, never DataType::BOOL which
+    // ptxCastStorage treats as an .f32 register), and mark BOOL literals in truthValues so
+    // exprValueType still reports BOOL.
+    lane.ra->storageTypes[r] = heldType;
+    if (literal.type == DataType::BOOL) lane.ra->truthValues.insert(r);
     return r;
   }
   const std::string r = ptxAllocTyped(*lane.ra, lane.floatCompute, suffix);
@@ -1751,12 +1755,16 @@ inline DataType ptxCountLeafType(const PtxExprLane& lane, const Args& args) {
 inline std::string ptxIndexRegister(PtxExprLane& lane, const std::string& index);
 
 inline std::string ptxOutputCoord(PtxExprLane& lane, const Args& args) {
-  if (lane.module->outputs.empty()) THROW_EXCEPTION("PtxExprLane: OUTPUT_COORD in a kernel that writes no output");
-  const std::vector<LongType>& shape = lane.module->outputs.front().shape;
+  const auto& stage = lane.module->stage;
+  const bool stated = stage.spaceIsStated();
+  if (!stated && lane.module->outputs.empty()) THROW_EXCEPTION("PtxExprLane: OUTPUT_COORD in a kernel that writes no output");
+  const bool namedOutput = !stated && stage.part >= 0 && static_cast<size_t>(stage.part) < lane.module->outputs.size();
+  const size_t outIdx = namedOutput ? static_cast<size_t>(stage.part) : 0;
+  const std::vector<LongType>& shape = stated ? stage.space : lane.module->outputs[outIdx].shape;
   const int axis = sd::kernelspec::exprOutputCoordAxis(args.node.index, shape.size());
   if (axis < 0) THROW_EXCEPTION("PtxExprLane: OUTPUT_COORD axis is outside the output's own rank");
-  const int outputArgument = static_cast<int>(lane.module->inputs.size());  // output 0
-  const bool dynamic = lane.runtimeExtents(outputArgument);
+  const int outputArgument = static_cast<int>(lane.module->inputs.size() + outIdx);
+  const bool dynamic = !stated && lane.runtimeExtents(outputArgument);
   auto axisExtent = [&](size_t d) -> std::string {
     return dynamic ? lane.argumentExtent(outputArgument, static_cast<int>(d)) : lane.constant(shape[d]);
   };
@@ -1794,8 +1802,12 @@ inline std::string ptxOutputCoord(PtxExprLane& lane, const Args& args) {
 // (ptxIntLiteral's canonical form, the one ptxFinishInt leaves every computed value in), a float in the
 // current compute width -- a typed register, never an immediate.
 inline std::string ptxOutputExtent(PtxExprLane& lane, const Args& args) {
-  if (lane.module->outputs.empty()) THROW_EXCEPTION("PtxExprLane: OUTPUT_EXTENT in a kernel that writes no output");
-  const std::vector<LongType>& shape = lane.module->outputs.front().shape;
+  const auto& stage = lane.module->stage;
+  const bool stated = stage.spaceIsStated();
+  if (!stated && lane.module->outputs.empty()) THROW_EXCEPTION("PtxExprLane: OUTPUT_EXTENT in a kernel that writes no output");
+  const bool namedOutput = !stated && stage.part >= 0 && static_cast<size_t>(stage.part) < lane.module->outputs.size();
+  const size_t outIdx = namedOutput ? static_cast<size_t>(stage.part) : 0;
+  const std::vector<LongType>& shape = stated ? stage.space : lane.module->outputs[outIdx].shape;
   const int axis = sd::kernelspec::exprOutputCoordAxis(args.node.index, shape.size());
   if (axis < 0) THROW_EXCEPTION("PtxExprLane: OUTPUT_EXTENT axis is outside the output's own rank");
   const DataType compute = lane.integral ? ptxCountLeafType(lane, args) : lane.floatCompute;
@@ -2014,10 +2026,16 @@ inline std::vector<std::string> ptxWiden(PtxExprLane& lane, const TensorArgs& ar
               << args.operands[0] << ";\n";
     return {r};
   }
-  // DOUBLE storage maps to DOUBLE compute only (nativeFloatCompute's rule),
-  // so a DOUBLE operand is already a .f64 register at compute width -- a
-  // plain pass-through, bypassing the f32-only promotion step below.
-  if (args.type == DataType::DOUBLE) return {args.operands[0]};
+  // DOUBLE storage passes through when the lane computes in DOUBLE; when a
+  // mixed-dtype signature computes in FLOAT32 (e.g. quantize_q4_0 DOUBLE -> UINT8),
+  // convert to .f32 with round-to-nearest-even so downstream .f32 ops never see a .f64 reg.
+  if (args.type == DataType::DOUBLE) {
+    if (lane.computesDouble()) return {args.operands[0]};
+    const std::string f = lane.ra->allocFloat();
+    *lane.out << "    cvt.rn.f32.f64 " << f << ", " << args.operands[0] << ";\n";
+    lane.ra->storageTypes[f] = DataType::FLOAT32;
+    return {f};
+  }
   // INT8..UINT64 storage under FLOAT/DOUBLE compute (ADR-0141
   // integer-admission widening): round-to-nearest-
   // even, via cvt.rn.f32/f64.{s,u}{16,32,64} -- PTX's documented rounding
@@ -2062,8 +2080,18 @@ inline std::vector<std::string> ptxWiden(PtxExprLane& lane, const TensorArgs& ar
   std::string widened;
   switch (args.type) {
     case DataType::FLOAT32:
-    case DataType::BOOL:
       widened = args.operands[0];
+      break;
+    case DataType::BOOL:
+      if (lane.ra->truthValues.count(args.operands[0]) != 0) {
+        // Detach from truthValues so downstream exprValueType() reads this widened
+        // value as FLOAT32 rather than BOOL (CastFeatureChecklistAcrossLanesTest).
+        const std::string f = lane.ra->allocFloat();
+        *lane.out << "    mov.f32 " << f << ", " << args.operands[0] << ";\n";
+        widened = f;
+      } else {
+        widened = args.operands[0];
+      }
       break;
     case DataType::HALF: {
       const std::string f = lane.ra->allocFloat();
@@ -2525,7 +2553,21 @@ inline std::vector<std::string> ptxNarrow(PtxExprLane& lane, const TensorArgs& a
   // that pair: rounded once (a DOUBLE source reaches HALF/BFLOAT16 through
   // floatForNarrowing's f32 rounded to odd, never through a plain f32 cvt).
   if (args.from != DataType::UNKNOWN) {
-    if (args.from == args.type) return {args.operands[0]};
+    if (args.from == args.type) {
+      if (args.type == DataType::BOOL && lane.recordedType(args.operands[0]) != DataType::FLOAT32) {
+        std::string reason;
+        const DataType source = lane.recordedType(args.operands[0]);
+        std::string converted = ptxCastStorage(*lane.out, *lane.ra, args.operands[0],
+                                               source != DataType::UNKNOWN ? source : DataType::UINT8,
+                                               DataType::BOOL, reason);
+        if (!reason.empty()) {
+          THROW_EXCEPTION(("PtxExprLane: NARROW of a BOOL value: " + reason).c_str());
+          return {};
+        }
+        return {converted};
+      }
+      return {args.operands[0]};
+    }
     std::string reason;
     std::string converted = ptxCastStorage(*lane.out, *lane.ra, args.operands[0], args.from, args.type, reason);
     if (!reason.empty()) {
@@ -2657,25 +2699,23 @@ inline std::string ptxInputGather(PtxExprLane& lane, const Args& args) {
   return lane.loadTensor(args.gatherInput, coords);
 }
 
-// The numeric 0/1 (or 1/0 when `negated`) of predicate `p`, in the compute
-// type, recorded against the predicate it was selected from (truthOf).
+// The numeric 0/1 (or 1/0 when `negated`) of predicate `p`, always held in this
+// lane's single BOOL register class (.f32 / FLOAT32) and recorded against the
+// predicate it was selected from (truthOf) and in truthValues. Holding every
+// boolean in .f32 regardless of whether the producing region is integral or
+// float keeps cross-domain boolean carries (e.g. speculative_verify's INT64
+// yes/no combined with FLOAT32 accept in one LOOP slot) on one register class.
 inline std::string ptxPredicateValue(PtxExprLane& lane, const std::string& p, bool negated = false) {
   std::string truth = p;
   if (negated) {
     truth = lane.ra->allocPred();
     *lane.out << "    not.pred " << truth << ", " << p << ";\n";
   }
-  const char* suffix = nullptr;
-  const DataType type = ptxComputeType(lane);
-  const std::string r = ptxAllocTyped(*lane.ra, type, suffix);
-  const char* one = lane.integral ? "1" : lane.computesDouble() ? kOne64 : kOne;
-  const char* zero = lane.integral ? "0" : lane.computesDouble() ? kZero64 : kZero;
-  *lane.out << "    selp." << suffix << " " << r << ", " << one << ", " << zero << ", " << truth << ";\n";
+  const std::string r = lane.ra->allocFloat();
+  *lane.out << "    selp.f32 " << r << ", " << kOne << ", " << kZero << ", " << truth << ";\n";
   lane.ra->truthOf[r] = truth;
-  // Record the type it was selected in: a consumer bound to a different
-  // region (an INTEGRAL compare feeding a FLOAT32 select) would otherwise read
-  // an integer register as its own compute type and skip the conversion.
-  lane.ra->storageTypes[r] = type == DataType::BOOL ? DataType::FLOAT32 : type;
+  lane.ra->truthValues.insert(r);
+  lane.ra->storageTypes[r] = DataType::FLOAT32;
   return r;
 }
 
@@ -2798,8 +2838,8 @@ inline std::string ptxBitcast(PtxExprLane& lane, const Args& args) {
   const DataType held = args.operandTypeOf(0);
   const DataType result = sd::kernelspec::kspecBitcastResultType(held);
   const sd::kernelspec::ElementTypeInfo& source = sd::kernelspec::elementTypeInfo(held);
-  if (result == DataType::UNKNOWN || (source.storageBits != 32 && source.storageBits != 64)) {
-    THROW_EXCEPTION(("PtxExprLane: BITCAST needs a 32- or 64-bit float or integer operand, not " +
+  if (result == DataType::UNKNOWN || !sd::kernelspec::kspecBitcastWidthOk(source.storageBits)) {
+    THROW_EXCEPTION(("PtxExprLane: BITCAST needs a 16-, 32- or 64-bit float or integer operand, not " +
                      DataTypeUtils::asString(held))
                         .c_str());
     return {};
@@ -2807,8 +2847,10 @@ inline std::string ptxBitcast(PtxExprLane& lane, const Args& args) {
   const int bits = source.storageBits;
   ptxRequireOperandClass(*args.a, "b" + std::to_string(bits), "mov");
   const bool toFloat = source.isInteger();
-  const std::string r = toFloat ? (bits == 64 ? lane.ra->allocDouble() : lane.ra->allocFloat())
-                                : (bits == 64 ? lane.ra->allocRaw64() : lane.ra->allocRaw32());
+  const std::string r = bits == 16
+                            ? lane.ra->allocRaw16()
+                            : (toFloat ? (bits == 64 ? lane.ra->allocDouble() : lane.ra->allocFloat())
+                                       : (bits == 64 ? lane.ra->allocRaw64() : lane.ra->allocRaw32()));
   ptxEmitBitcast(*lane.out, r, bits, *args.a);
   lane.ra->storageTypes[r] = result;
   return r;
@@ -3111,7 +3153,14 @@ inline std::string ptxNodePolicy(PtxExprLane& lane, const Args& args, PtxExprTab
     THROW_EXCEPTION(("PtxExprLane: a node scoped to " + DataTypeUtils::asString(args.node.computeType) +
                      " reached emission, but the generated PTX scopes a node in .f32, .f64 or an integer type")
                         .c_str());
-  const bool integralScope = ptxIntegralScope(args.node.computeType);
+  const DataType integralTarget =
+      ptxIntegralScope(args.node.computeType)
+          ? args.node.computeType
+          : (lane.integral && args.node.computeType == DataType::UNKNOWN &&
+                     ptxIntegralScope(args.held) && args.held != ptxComputeType(lane)
+                 ? args.held
+                 : DataType::UNKNOWN);
+  const bool integralScope = integralTarget != DataType::UNKNOWN;
   const bool promoteToFloatScope = lane.integral && args.node.computeType != DataType::UNKNOWN && !integralScope;
   // Copy the args whole and replace only a/b/c: a brace rebuild would drop
   // the raw-truthiness and loop fields the wrapped statement reads.
@@ -3131,7 +3180,7 @@ inline std::string ptxNodePolicy(PtxExprLane& lane, const Args& args, PtxExprTab
   if (lane.integral && !promoteToFloatScope && !integralScope) return ptxHeld(lane, args, original(lane, typed));
   PtxExprLane scoped = lane;
   if (integralScope) {
-    ptxScopeIntegral(scoped, args.node.computeType);
+    ptxScopeIntegral(scoped, integralTarget);
     return ptxHeld(lane, args, original(scoped, typed));
   }
   if (promoteToFloatScope) scoped.integral = false;
@@ -3342,6 +3391,8 @@ inline std::vector<std::string> ptxSelectTensor(PtxExprLane& lane, const TensorA
   const std::string r = ptxAllocTyped(*lane.ra, type, suffix);
   *lane.out << "    selp." << suffix << " " << r << ", " << x << ", " << y << ", " << p << ";\n";
   lane.ra->storageTypes[r] = type;
+  if (lane.ra->truthValues.count(args.operands[1]) != 0 && lane.ra->truthValues.count(args.operands[2]) != 0)
+    lane.ra->truthValues.insert(r);
   return {r};
 }
 
@@ -4220,7 +4271,9 @@ struct PtxSimtText : PtxExprLane {
     if (type == DataType::BOOL) type = DataType::FLOAT32;
     for (auto& v : values) {
       if (ptx_text::isImmediate(v)) v = ptxMaterialize(*this, v, type);
-      ra->storageTypes[v] = type;
+      if (args.op != TensorOp::FILL || ra->storageTypes.find(v) == ra->storageTypes.end()) {
+        ra->storageTypes[v] = type;
+      }
     }
     return values;
   }

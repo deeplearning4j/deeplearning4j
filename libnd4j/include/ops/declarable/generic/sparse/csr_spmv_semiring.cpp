@@ -96,6 +96,7 @@ DECLARE_TYPES(csr_spmv_semiring) {
       ->setAllowedInputTypes(2, {ALL_INTS})    // rowPtr
       ->setAllowedInputTypes(3, {ALL_FLOATS})  // x
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

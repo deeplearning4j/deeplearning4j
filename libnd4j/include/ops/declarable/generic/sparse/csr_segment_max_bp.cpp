@@ -100,6 +100,7 @@ DECLARE_TYPES(csr_segment_max_bp) {
       ->setAllowedInputTypes(2, {ALL_FLOATS})  // X
       ->setAllowedInputTypes(3, {ALL_FLOATS})  // gradOut
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.nd4j.linalg.api;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -202,17 +203,15 @@ public class MultiBackendDiscoveryTest {
     @DisplayName("Should get ops for device descriptor")
     void testGetOpsForDeviceDescriptor() {
         MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
+        Assumptions.assumeTrue(holder.isBackendAvailable(DeviceType.CPU),
+                "CPU backend is not on the classpath in this backend configuration");
 
         DeviceDescriptor cpu = DeviceDescriptor.cpu();
         NativeOps opsForCpu = holder.getOpsForDevice(cpu);
 
         assertNotNull(opsForCpu, "Should return ops for CPU device");
-
-        // If CPU backend is available, should return CPU ops
-        if (holder.isBackendAvailable(DeviceType.CPU)) {
-            assertSame(holder.getCpuOps(), opsForCpu,
-                "CPU device should return CPU ops when available");
-        }
+        assertSame(holder.getCpuOps(), opsForCpu,
+            "CPU device should return CPU ops when available");
     }
 
     @Test

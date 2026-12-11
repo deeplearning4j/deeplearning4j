@@ -114,6 +114,7 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
     protected AtomicBoolean isBorrowed = new AtomicBoolean(false);
 
     protected AtomicInteger tagScope = new AtomicInteger(0);
+    protected int borrowedTagScope = 0;
 
     protected AtomicBoolean isDebug = new AtomicBoolean(false);
     protected AtomicInteger externalCount = new AtomicInteger(0);
@@ -666,6 +667,7 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
             throw new ND4JIllegalStateException("Workspace [" + id + "]: Can't borrow from borrowed workspace");
 
         borrowingWorkspace = Nd4j.getMemoryManager().getCurrentWorkspace();
+        borrowedTagScope = tagScope.get();
         isBorrowed.set(true);
 
         Nd4j.getMemoryManager().setCurrentWorkspace(this);
@@ -684,8 +686,8 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
         }
         // first we check if this workspace was borrowed. if yes - just close without reset.
         if (isBorrowed.get()) {
-            if (tagScope.get() > 0) {
-                if (tagScope.decrementAndGet() == 0) {
+            if (tagScope.get() > borrowedTagScope) {
+                if (tagScope.decrementAndGet() == borrowedTagScope) {
                     Nd4j.getMemoryManager().setCurrentWorkspace(this);
                 }
 
@@ -695,6 +697,7 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
             }
 
             isBorrowed.set(false);
+            borrowedTagScope = 0;
             Nd4j.getMemoryManager().setCurrentWorkspace(borrowingWorkspace);
             return;
         }

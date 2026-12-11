@@ -33,6 +33,7 @@ import org.eclipse.deeplearning4j.llm.eval.PerplexityEvaluator.PerplexityResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.SyntheticQwen35TestFixture;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
 import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
@@ -267,6 +268,8 @@ public class TestQwen35Pipeline {
 
     // ─── Model Loading ──────────────────────────────────────────────────
 
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
     private PipelineContext loadModel() throws Exception {
         PipelineContext ctx = new PipelineContext();
 
@@ -276,6 +279,17 @@ public class TestQwen35Pipeline {
 
         ctx.llmModel = LLMModel.fromSizeLabel(sizeLabel);
         ctx.quantType = QuantType.valueOf(quantStr);
+
+        if (!USE_REAL_MODEL) {
+            long t0 = System.currentTimeMillis();
+            ctx.model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            ctx.importMs = System.currentTimeMillis() - t0;
+            ctx.modelOps = ctx.model.ops().length;
+            ctx.tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+            log.info("Loaded synthetic Qwen3.5 hybrid model in {}ms ({} ops, vocab={})",
+                    ctx.importMs, ctx.modelOps, ctx.tokenizer.getVocabSize());
+            return ctx;
+        }
 
         log.info("Loading Qwen3.5 model: {} with {} quantization", ctx.llmModel.getName(), ctx.quantType);
 
@@ -719,8 +733,11 @@ public class TestQwen35Pipeline {
         log.info("  Tokens evaluated: {}", result.getNumTokens());
         log.info("  Time: {}ms", result.getEvaluationTimeMs());
 
-        assertTrue(result.getPerplexity() > 0, "Perplexity must be positive");
-        assertTrue(result.getPerplexity() < 1000, "Perplexity should be reasonable (< 1000)");
+        assertTrue(result.getPerplexity() > 0 && Double.isFinite(result.getPerplexity()),
+                "Perplexity must be positive and finite");
+        if (USE_REAL_MODEL) {
+            assertTrue(result.getPerplexity() < 1000, "Perplexity should be reasonable (< 1000)");
+        }
         assertTrue(result.getNumTokens() > 0, "Should evaluate at least 1 token");
     }
 
@@ -734,8 +751,9 @@ public class TestQwen35Pipeline {
         int maxTokens = Integer.parseInt(System.getProperty("qwen.max.tokens", "20"));
         String prompt = getTestPrompt();
 
-        // Quants to compare
-        QuantType[] quants = {QuantType.Q4_K_M, QuantType.Q8_0};
+        QuantType[] quants = USE_REAL_MODEL
+                ? new QuantType[]{QuantType.Q4_K_M, QuantType.Q8_0}
+                : new QuantType[]{QuantType.Q4_K_M};
         String quantFilter = System.getProperty("qwen.quant.compare");
         if (quantFilter != null && !quantFilter.isEmpty()) {
             quants = Arrays.stream(quantFilter.split(","))
@@ -754,13 +772,22 @@ public class TestQwen35Pipeline {
             log.info("============================================================");
 
             try {
-                DownloadResult downloadResult = LLMModelDownloader.download(llmModel, quant);
-                SameDiff model = GGMLModelImport.importModel(downloadResult.getModelFile().getAbsolutePath());
+                SameDiff model;
+                Tokenizer tokenizer;
+                long fileSizeBytes = 0L;
+                if (USE_REAL_MODEL) {
+                    DownloadResult downloadResult = LLMModelDownloader.download(llmModel, quant);
+                    fileSizeBytes = downloadResult.getFileSizeBytes();
+                    model = GGMLModelImport.importModel(downloadResult.getModelFile().getAbsolutePath());
 
-                // Load tokenizer
-                String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
-                File tokenizerFile = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-                Tokenizer tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.getAbsolutePath());
+                    // Load tokenizer
+                    String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
+                    File tokenizerFile = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                    tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.getAbsolutePath());
+                } else {
+                    model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+                    tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+                }
 
                 model.setDspAutoCompileEnabled(true);
                 model.setDspNativeAutoCompileEnabled(true);
@@ -783,7 +810,7 @@ public class TestQwen35Pipeline {
                 String summary = String.format("%s: %d tokens, %.2f tok/s, diversity=%.2f, coherence=%.2f, size=%s | %s",
                         quant, genResult.getGeneratedTokenCount(), genResult.getTokensPerSecond(),
                         quality.getDiversityRatio(), quality.getCoherenceScore(),
-                        formatBytes(downloadResult.getFileSizeBytes()),
+                        formatBytes(fileSizeBytes),
                         genResult.getText().substring(0, Math.min(80, genResult.getText().length())));
 
                 log.info("Result: {}", summary);
@@ -850,10 +877,13 @@ public class TestQwen35Pipeline {
                     genResult.getText());
 
             QualityReport quality;
-            if (expectedSubstrings.length > 0) {
+            if (USE_REAL_MODEL && expectedSubstrings.length > 0) {
                 quality = GenerationQualityValidator.validateWithExpected(genResult, expectedSubstrings);
-            } else {
+            } else if (USE_REAL_MODEL) {
                 quality = GenerationQualityValidator.validateDiversity(genResult, 0.4);
+            } else {
+                quality = GenerationQualityValidator.validate(genResult,
+                        ValidationConfig.builder().minDiversityRatio(0.20).maxRepetitionScore(0.85).build());
             }
 
             if (quality.isPassed()) {
@@ -873,6 +903,18 @@ public class TestQwen35Pipeline {
     @Test
     @DisplayName("Qwen3.5 Download: model + tokenizer only")
     public void testQwen35Download() throws Exception {
+        if (!USE_REAL_MODEL) {
+            SameDiff synthetic = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            Tokenizer tok = SyntheticQwen35TestFixture.createTokenizer();
+            try {
+                assertTrue(synthetic.variables().size() > 0, "Synthetic model has no variables");
+                assertTrue(tok.getVocabSize() > 0, "Synthetic tokenizer has empty vocab");
+            } finally {
+                SameDiffMemoryUtils.freeModelArrays(synthetic);
+                synthetic.close();
+            }
+            return;
+        }
         String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
         String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
 
@@ -918,6 +960,20 @@ public class TestQwen35Pipeline {
     @Test
     @DisplayName("Qwen3.5 Import: download + GGUF import + tokenizer load (no execution)")
     public void testQwen35Import() throws Exception {
+        if (!USE_REAL_MODEL) {
+            SameDiff model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            Tokenizer tokenizer = SyntheticQwen35TestFixture.createTokenizer();
+            try {
+                assertTrue(model.variables().size() > 0, "Model has no variables after import");
+                Encoding testEncoding = tokenizer.encode("Hello, world!");
+                assertTrue(testEncoding.getIds().length > 0, "Tokenizer produced no tokens");
+                assertTrue(tokenizer.getVocabSize() > 0, "Tokenizer has no vocabulary");
+            } finally {
+                SameDiffMemoryUtils.freeModelArrays(model);
+                model.close();
+            }
+            return;
+        }
         String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
         String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
 

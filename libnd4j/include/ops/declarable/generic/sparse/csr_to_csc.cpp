@@ -112,6 +112,7 @@ DECLARE_TYPES(csr_to_csc) {
       ->setAllowedOutputTypes(0, {ALL_FLOATS})  // cscValues
       ->setAllowedOutputTypes(1, {ALL_INTS})    // cscRowIdx
       ->setAllowedOutputTypes(2, {ALL_INTS});   // cscColPtr
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

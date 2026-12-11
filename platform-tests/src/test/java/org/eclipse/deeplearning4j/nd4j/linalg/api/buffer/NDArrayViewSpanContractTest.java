@@ -178,7 +178,7 @@ public class NDArrayViewSpanContractTest {
         // [2] with stride 2 would mean elements 0 and 2, but string reads index the header by
         // logical position and would silently return elements 0 and 1.
         assertRejected(layout(new long[]{2}, new long[]{2}, DataType.UTF8), strings.data(), 0,
-                "string elements are read by logical index, so a string layout is dense");
+                "string view has stride 2 on axis 0 where its dense 'c' layout has 1");
     }
 
     @Test

@@ -19,6 +19,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -265,9 +266,9 @@ public class CudaModifiedOpIsolationTest {
     public void testBooleanNotOp() {
         log.info("Testing BooleanNot op (modified on branch)");
         INDArray input = Nd4j.create(new float[]{1, 0, 1, 0, 1}).castTo(DataType.BOOL);
-        // Boolean not via 1 - x
-        INDArray result = Nd4j.ones(DataType.BOOL, 5).sub(input);
+        INDArray result = Transforms.not(input);
         assertNotNull(result);
+        assertEquals(DataType.BOOL, result.dataType());
         log.info("BooleanNot: {}", result);
     }
 

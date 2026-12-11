@@ -66,56 +66,65 @@ public class CloseNetworkTests extends BaseDL4JTest {
 
     @Test
     public void testCloseMLN() {
+        boolean prevDeleteSpecial = Nd4j.getEnvironment().isDeleteSpecial();
+        boolean prevDeletePrimary = Nd4j.getEnvironment().isDeletePrimary();
         Nd4j.getEnvironment().setDeleteSpecial(false);
         Nd4j.getEnvironment().setDeletePrimary(false);
-        for (boolean train : new boolean[]{false, true}) {
-            for (boolean test : new boolean[]{false, true}) {
-                MultiLayerNetwork net = getTestNet();
+        try {
+            for (boolean train : new boolean[]{false, true}) {
+                for (boolean test : new boolean[]{false, true}) {
+                    MultiLayerNetwork net = getTestNet();
 
-                INDArray f = Nd4j.rand(DataType.FLOAT, 16, 1, 28, 28);
-                INDArray l = TestUtils.randomOneHot(16, 10);
+                    INDArray f = Nd4j.rand(DataType.FLOAT, 16, 1, 28, 28);
+                    INDArray l = TestUtils.randomOneHot(16, 10);
 
-                if (train) {
-                    for (int i = 0; i < 3; i++) {
-                        net.fit(f, l);
+                    if (train) {
+                        for (int i = 0; i < 3; i++) {
+                            net.fit(f, l);
+                        }
                     }
-                }
 
-                if (test) {
-                    for (int i = 0; i < 3; i++) {
+                    if (test) {
+                        for (int i = 0; i < 3; i++) {
+                            net.output(f);
+                        }
+                    }
+
+                    net.close();
+                    //Make sure we don't get crashes etc when trying to use after closing
+                    try {
+                        assertTrue(net.params().wasClosed());
+                        if(train) {
+                            assertTrue(net.getGradientsViewArray().wasClosed());
+                            Updater u = net.getUpdater(false);
+                            assertTrue(u.getStateViewArray().wasClosed());
+                        }
+
+
                         net.output(f);
-                    }
-                }
-
-                net.close();
-                //Make sure we don't get crashes etc when trying to use after closing
-                try {
-                    assertTrue(net.params().wasClosed());
-                    if(train) {
-                        assertTrue(net.getGradientsViewArray().wasClosed());
-                        Updater u = net.getUpdater(false);
-                        assertTrue(u.getStateViewArray().wasClosed());
+                    } catch (IllegalStateException e) {
+                        String msg = e.getMessage();
+                        assertTrue(msg != null && (msg.toLowerCase().contains("released") || msg.toLowerCase().contains("closed")), msg);
                     }
 
+                    catch (IllegalArgumentException e) {
+                        String msg = e.getMessage();
+                        assertTrue(msg != null && (msg.toLowerCase().contains("closed") || msg.toLowerCase().contains("released")), msg);
+                    }
 
-                    net.output(f);
-                } catch (IllegalStateException e) {
-                    String msg = e.getMessage();
-                    assertTrue(msg.contains("released"),msg);
-                }
-
-                catch (IllegalArgumentException e) {
-                    String msg = e.getMessage();
-                    assertTrue(msg.contains("closed"),msg);
-                }
-
-                try {
-                    net.fit(f, l);
-                } catch (Exception e) {
-                    String msg = e.getMessage();
-                    assertTrue( msg.contains("released") || msg.contains("closed") || e.getCause().getMessage().contains("closed") || e.getCause().getMessage().contains("released"),msg);
+                    try {
+                        net.fit(f, l);
+                    } catch (Exception e) {
+                        String msg = e.getMessage();
+                        String causeMsg = e.getCause() != null ? e.getCause().getMessage() : null;
+                        assertTrue((msg != null && (msg.toLowerCase().contains("released") || msg.toLowerCase().contains("closed")))
+                                || (causeMsg != null && (causeMsg.toLowerCase().contains("closed") || causeMsg.toLowerCase().contains("released"))), msg);
+                    }
                 }
             }
+        } finally {
+            Nd4j.getEnvironment().setDeleteSpecial(prevDeleteSpecial);
+            Nd4j.getEnvironment().setDeletePrimary(prevDeletePrimary);
         }
     }
 
@@ -154,14 +163,16 @@ public class CloseNetworkTests extends BaseDL4JTest {
                     net.output(f);
                 } catch (Exception e) {
                     String msg = e.getMessage();
-                    assertTrue( msg.contains("released") || msg.contains("closed"),msg);
+                    assertTrue(msg != null && (msg.toLowerCase().contains("released") || msg.toLowerCase().contains("closed")), msg);
                 }
 
                 try {
                     net.fit(new INDArray[]{f}, new INDArray[]{l});
                 } catch (Exception e) {
                     String msg = e.getMessage();
-                    assertTrue( msg.contains("released") || msg.contains("closed") || e.getCause().getMessage().contains("closed") || e.getCause().getMessage().contains("released"),msg);
+                    String causeMsg = e.getCause() != null ? e.getCause().getMessage() : null;
+                    assertTrue((msg != null && (msg.toLowerCase().contains("released") || msg.toLowerCase().contains("closed")))
+                            || (causeMsg != null && (causeMsg.toLowerCase().contains("closed") || causeMsg.toLowerCase().contains("released"))), msg);
                 }
             }
         }

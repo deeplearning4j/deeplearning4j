@@ -183,6 +183,8 @@ class HexagonAotIdentityContractTest {
      */
     @Test
     void hexagonExportRoundTripsToTheRecordedIdentity() throws Exception {
+        assumeTrue(Nd4j.getEnvironment().isCPU(),
+                "Hexagon AOT host export lanes are compiled only into CPU builds (HexagonLaneTables.cpp)");
         String summary = summaryOnLane(null);
         JsonArray summarySegments = new JsonParser().parse(summary).getAsJsonArray();
         List<JsonObject> exported = exportIdentities(summary, EXPORT_DEVICE);
@@ -237,6 +239,8 @@ class HexagonAotIdentityContractTest {
      */
     @Test
     void loweringContractSeparatesRangesThatDifferOnlyInTheirLowering() {
+        assumeTrue(Nd4j.getEnvironment().isCPU(),
+                "Host lowering-contract export target admission requires the CPU build");
         Map<String, String> cOrder = reshapeRangeContracts('c');
         Map<String, String> cOrderAgain = reshapeRangeContracts('c');
         Map<String, String> fOrder = reshapeRangeContracts('f');
@@ -253,6 +257,8 @@ class HexagonAotIdentityContractTest {
      */
     @Test
     void loweringContractSeparatesDispatchesThatDifferOnlyInTheirMatmulEpilogue() {
+        assumeTrue(Nd4j.getEnvironment().isCPU(),
+                "Host lowering-contract export target admission requires the CPU build");
         Map<String, INDArray> forwardInputs = new TreeMap<>();
         forwardInputs.put("x", Nd4j.linspace(-1.0, 1.0, 12, DataType.FLOAT).reshape(3, 4));
         forwardInputs.put("w", Nd4j.linspace(-0.5, 0.5, 20, DataType.FLOAT).reshape(4, 5));
@@ -346,8 +352,7 @@ class HexagonAotIdentityContractTest {
             for (JsonElement element : new JsonParser().parse(summary).getAsJsonArray()) {
                 JsonObject segment = element.getAsJsonObject();
                 if (!segment.has("ops") || !segment.getAsJsonObject("ops").has(op)) continue;
-                String range = segment.get("startSlot").getAsInt() + "-" + segment.get("endSlot").getAsInt() + " "
-                        + String.format("%016x", segment.get("shapeKey").getAsLong());
+                String range = segment.get("startSlot").getAsInt() + "-" + segment.get("endSlot").getAsInt();
                 if (segment.has("engine") && !segment.has("admission"))
                     putContract(contracts, segment.get("engine").getAsString() + "@own", range, segment);
                 if (segment.has("exportTargets")) {

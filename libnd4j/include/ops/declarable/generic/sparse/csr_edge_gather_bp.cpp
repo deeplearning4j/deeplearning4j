@@ -103,6 +103,7 @@ DECLARE_TYPES(csr_edge_gather_bp) {
       ->setAllowedInputTypes(1, {ALL_FLOATS})  // X (shape source)
       ->setAllowedInputTypes(2, {ALL_FLOATS})  // gradEdge
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

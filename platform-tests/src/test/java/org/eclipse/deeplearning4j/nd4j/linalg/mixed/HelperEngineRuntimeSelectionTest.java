@@ -111,6 +111,11 @@ public class HelperEngineRuntimeSelectionTest {
         INDArray axes = Nd4j.createFromArray(0, 1);
         INDArray reduceOut = Nd4j.createUninitialized(DataType.FLOAT, new long[]{}, 'c');
         Nd4j.exec(DynamicCustomOp.builder("reduce_mean").addInputs(r, axes).addOutputs(reduceOut).build());
+
+        // SPD matrix for cholesky (exercises cuSOLVER ENGINE_CUDA even when HAVE_CUDNN=OFF).
+        INDArray spd = Nd4j.eye(4).castTo(DataType.FLOAT).muli(4.0f).addi(1.0f);
+        INDArray cholOut = Nd4j.createUninitialized(DataType.FLOAT, new long[]{4, 4}, 'c');
+        Nd4j.exec(DynamicCustomOp.builder("cholesky").addInputs(spd).addOutputs(cholOut).build());
     }
 
     @Test

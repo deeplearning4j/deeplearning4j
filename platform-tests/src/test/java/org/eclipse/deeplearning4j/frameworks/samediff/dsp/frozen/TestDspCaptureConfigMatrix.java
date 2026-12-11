@@ -437,9 +437,14 @@ public class TestDspCaptureConfigMatrix {
                     INDArray actual = sd.output(inputs, "out").get("out");
                     double expectedMin = step + 1.5 + rows * (columns - 1.0) / 2.0;
                     double expectedMax = expectedMin + rows - 1.0;
-                    assertEquals(expectedMin, actual.aminNumber().doubleValue(), 1e-4,
+                    // Summing 768 FLOAT32 values around ~393k reaches ~3e8 where 1 FLOAT32 ULP is 32,
+                    // so sequential FLOAT32 reduction differs from the exact double mean by ~1.0 while
+                    // staying strictly monotonic (+1.0 per step) and well within 1e-4 relative error.
+                    double tolMin = Math.max(1e-4, Math.abs(expectedMin) * 1e-5);
+                    double tolMax = Math.max(1e-4, Math.abs(expectedMax) * 1e-5);
+                    assertEquals(expectedMin, actual.aminNumber().doubleValue(), tolMin,
                             "minimum diverged at replay step " + step);
-                    assertEquals(expectedMax, actual.amaxNumber().doubleValue(), 1e-4,
+                    assertEquals(expectedMax, actual.amaxNumber().doubleValue(), tolMax,
                             "maximum diverged at replay step " + step);
                 } finally {
                     maskInput.close();
@@ -484,9 +489,11 @@ public class TestDspCaptureConfigMatrix {
                         .get(out.name());
                 double expectedMin = step + 1.0 + (columns - 1.0) / 2.0;
                 double expectedMax = expectedMin + (rows - 1.0) * columns;
-                assertEquals(expectedMin, actual.aminNumber().doubleValue(), 1e-4,
+                double tolMin = Math.max(1e-4, Math.abs(expectedMin) * 1e-5);
+                double tolMax = Math.max(1e-4, Math.abs(expectedMax) * 1e-5);
+                assertEquals(expectedMin, actual.aminNumber().doubleValue(), tolMin,
                         "minimum diverged at compiled reduction step " + step);
-                assertEquals(expectedMax, actual.amaxNumber().doubleValue(), 1e-4,
+                assertEquals(expectedMax, actual.amaxNumber().doubleValue(), tolMax,
                         "maximum diverged at compiled reduction step " + step);
             }
         } finally {

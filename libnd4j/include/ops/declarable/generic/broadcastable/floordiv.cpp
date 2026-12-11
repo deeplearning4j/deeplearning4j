@@ -98,7 +98,7 @@ DECLARE_TYPES(floordiv) {
 DECLARE_TYPES(floordiv_bp) {
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
-  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 CUSTOM_OP_IMPL(floordiv_bp, 3, 2, false, 0, 0) {

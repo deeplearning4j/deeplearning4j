@@ -115,6 +115,7 @@ DECLARE_TYPES(coo_to_csr_bp) {
       ->setAllowedInputTypes(2, {ALL_INTS})    // csrRowPtr
       ->setAllowedInputTypes(3, {ALL_FLOATS})  // gradCsrValues
       ->setAllowedOutputTypes(0, {ALL_FLOATS}); // dCooValues
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

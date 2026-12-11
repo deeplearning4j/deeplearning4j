@@ -423,7 +423,7 @@ public class GpuBroadcastOpValidationTests {
     @Test
     public void testBroadcastZeroVector() {
         INDArray arr = Nd4j.create(new double[][] {{1, 2, 3}, {4, 5, 6}});
-        INDArray vec = Nd4j.zeros(3);
+        INDArray vec = Nd4j.zeros(DataType.DOUBLE, 3);
 
         INDArray result = arr.addRowVector(vec);
 

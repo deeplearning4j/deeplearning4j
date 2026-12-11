@@ -2365,10 +2365,16 @@ public class GenerationPipeline implements AutoCloseable {
         // The effective logits output name for prefill: either "lm_logits_last" or the full one.
         String effectiveLogitsName = usePrefillLastPos ? LAST_POS_LOGITS_NAME : logitsName;
 
-        // Request outputs: logits + per-layer KV outputs + recurrent state outputs
+        // Request outputs: logits + per-layer KV outputs + recurrent state outputs.
+        // Preserve target_hidden_states when reusing a fixed-buffer state whose frozen
+        // prefill/decode plans were compiled with it (mirroring frozenDecodeWindow / ADR-0106),
+        // so switching from speculative MTP to greedy at runtime reuses the SAME frozen plans.
+        boolean includeTargetHidden = useNativeMtp
+                || (reuseState != null && reuseState.decodeOutputNames != null
+                        && reuseState.decodeOutputNames.contains(TARGET_HIDDEN_STATES_NAME));
         List<String> prefillOutputNames = new ArrayList<>();
         prefillOutputNames.add(effectiveLogitsName);
-        if (useNativeMtp) prefillOutputNames.add(TARGET_HIDDEN_STATES_NAME);
+        if (includeTargetHidden) prefillOutputNames.add(TARGET_HIDDEN_STATES_NAME);
         for (int i = 0; i < numLayers; i++) {
             int layerIdx = extractLayerIndex(kvInputNames.keyNames.get(i));
             prefillOutputNames.add("k_rope_" + layerIdx);
@@ -2397,6 +2403,12 @@ public class GenerationPipeline implements AutoCloseable {
             System.err.printf("[DSP-TRACE] prefill-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
         }
         INDArray targetPrefillHidden = useNativeMtp ? prefillOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
+        if (!useNativeMtp && includeTargetHidden) {
+            INDArray unusedPrefillHidden = prefillOutputs.get(TARGET_HIDDEN_STATES_NAME);
+            if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
+                unusedPrefillHidden.close();
+            }
+        }
         if (useNativeMtp && targetPrefillHidden == null) {
             throw new IllegalStateException("Bundled MTP graph did not return " + TARGET_HIDDEN_STATES_NAME
                     + " during target prefill");
@@ -2925,7 +2937,7 @@ public class GenerationPipeline implements AutoCloseable {
         warmupDecodeOutputNames.set(0, logitsName);
         List<String> decodeOutputNames = new ArrayList<>();
         decodeOutputNames.add(logitsName);
-        if (useNativeMtp) decodeOutputNames.add(TARGET_HIDDEN_STATES_NAME);
+        if (includeTargetHidden) decodeOutputNames.add(TARGET_HIDDEN_STATES_NAME);
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             decodeOutputNames.add(pair.outputName);
         }
@@ -2966,6 +2978,12 @@ public class GenerationPipeline implements AutoCloseable {
                 decoder.output(decodeInputMap, warmupDecodeOutputNames.toArray(new String[0]));
 
         INDArray targetWarmupHidden = useNativeMtp ? decodeOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
+        if (!useNativeMtp && includeTargetHidden) {
+            INDArray unusedWarmupHidden = decodeOutputs.get(TARGET_HIDDEN_STATES_NAME);
+            if (unusedWarmupHidden != null && !unusedWarmupHidden.wasClosed()) {
+                unusedWarmupHidden.close();
+            }
+        }
         if (useNativeMtp && targetWarmupHidden == null) {
             throw new IllegalStateException("Bundled MTP graph did not return " + TARGET_HIDDEN_STATES_NAME
                     + " during target warmup");

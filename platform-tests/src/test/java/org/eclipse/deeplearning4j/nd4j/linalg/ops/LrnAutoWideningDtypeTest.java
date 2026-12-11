@@ -49,13 +49,15 @@ public class LrnAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
     public void lrnAndLrnBpWidenIntegerAndMixedFloatInputs(Nd4jBackend backend) {
         List<String> failures = new ArrayList<>();
 
-        // lrn on INT32 input -> FLOAT32 output matching oracle on castTo(FLOAT)
+        DataType defaultFloat = Nd4j.defaultFloatingPointType();
+
+        // lrn on INT32 input -> default floating output matching oracle on castTo(defaultFloat)
         INDArray intInput = Nd4j.createFromArray(new int[][][][] {{{{1, 2, 3, 4}, {-1, 0, 2, -2}}}});
-        checkOp("lrn", new INDArray[] {intInput}, DataType.FLOAT, DataType.FLOAT, failures);
+        checkOp("lrn", new INDArray[] {intInput}, defaultFloat, defaultFloat, failures);
 
         // lrn_bp on (INT32, INT32), (INT32, FLOAT), (FLOAT, INT32), (HALF, DOUBLE)
         INDArray intGradO = Nd4j.createFromArray(new int[][][][] {{{{1, -1, 2, 0}, {2, 1, -1, 3}}}});
-        checkOp("lrn_bp", new INDArray[] {intInput, intGradO}, DataType.FLOAT, DataType.FLOAT, failures);
+        checkOp("lrn_bp", new INDArray[] {intInput, intGradO}, defaultFloat, defaultFloat, failures);
         checkOp("lrn_bp", new INDArray[] {intInput, intGradO.castTo(DataType.FLOAT)},
                 DataType.FLOAT, DataType.FLOAT, failures);
         checkOp("lrn_bp", new INDArray[] {intInput.castTo(DataType.FLOAT), intGradO},

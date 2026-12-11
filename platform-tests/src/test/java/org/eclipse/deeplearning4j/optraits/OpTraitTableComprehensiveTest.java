@@ -590,7 +590,7 @@ public class OpTraitTableComprehensiveTest {
                 // decoding packed GGML blocks is a data movement whose output extents come from iArgs, so it is
                 // not a same-position map of its (byte) input; the descriptor declares FULLY_WRITING | DATA_MOVEMENT
                 Arguments.of("ggml_dequantize", DATA_MOVE),
-                Arguments.of("per_layer_embedding", DATA_MOVE_VALDEP)
+                Arguments.of("per_layer_embedding", DATA_MOVE)
         );
     }
 
@@ -618,8 +618,8 @@ public class OpTraitTableComprehensiveTest {
                 // gather_nd has no optional tensor-wired control input (indices alone
                 // determine output rank via indices.shape, never a VALUE read) — stays
                 // NOT value-dependent even after the gather/permute generalization below.
-                "gather_nd", "repeat",
-                "concat", "stack", "split", "split_v",
+                "gather_nd", "per_layer_embedding",
+                "concat", "stack",
                 "fill_as", "fill_like", "filllike",
                 "flatten", "flatten_2d",
                 // in-place KV writes whose output is a view of an input — shape
@@ -689,13 +689,12 @@ public class OpTraitTableComprehensiveTest {
                 "pad", "reshape", "reshape_no_copy", "strided_slice",
                 "create",
                 "slice", "tile",
-                "per_layer_embedding",
                 // Op-level trait only — each also supports a fixed-arity (iArgs-only)
                 // wiring that is NOT value-dependent; the per-wiring answer is resolved
                 // by setShapeValueInputs()'s numInputs-aware gating (see
                 // TestValueDependentShapeClassification for the wiring-aware assertions).
                 "gather", "permute", "transpose", "top_k",
-                "expand_dims", "squeeze");
+                "expand_dims", "squeeze", "repeat", "split", "split_v");
     }
 
     @ParameterizedTest(name = "{0} IS value-dependent")
@@ -987,7 +986,7 @@ public class OpTraitTableComprehensiveTest {
     @Test
     @DisplayName("VIEW_SHAPE_DEP ops carry VIEW_PRODUCING but NOT VALUE_DEPENDENT_SHAPE")
     public void testShapeDepViewsDoNotCarryValdep() {
-        for (String op : new String[]{"expand_dims", "squeeze", "flatten_2d", "permute"}) {
+        for (String op : new String[]{"flatten_2d"}) {
             int t = traits(op);
             assertTrue(has(t, OP_TRAIT_VIEW_PRODUCING),
                     op + " should have VIEW_PRODUCING");

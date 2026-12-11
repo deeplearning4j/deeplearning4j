@@ -90,6 +90,10 @@ void ExtraArguments::convertAndCopy(Pointer pointer, LongType offset) {
 }
 BUILD_SINGLE_TEMPLATE(void ExtraArguments::convertAndCopy,
                       (sd::Pointer pointer, sd::LongType offset), SD_COMMON_TYPES);
+#ifdef HAS_FLOAT8
+template void ExtraArguments::convertAndCopy<sd::float8_e4m3>(sd::Pointer pointer, sd::LongType offset);
+template void ExtraArguments::convertAndCopy<sd::float8_e5m2>(sd::Pointer pointer, sd::LongType offset);
+#endif
 
 void *ExtraArguments::allocate(size_t length, size_t elementSize) {
   auto ptr = extra_args_detail::extraArgsAllocDevice(length * elementSize);
@@ -112,6 +116,10 @@ void *ExtraArguments::argumentsAsT(LongType offset) {
 }
 BUILD_SINGLE_TEMPLATE(void *ExtraArguments::argumentsAsT, (sd::LongType offset),
                       SD_COMMON_TYPES);
+#ifdef HAS_FLOAT8
+template void *ExtraArguments::argumentsAsT<sd::float8_e4m3>(sd::LongType offset);
+template void *ExtraArguments::argumentsAsT<sd::float8_e5m2>(sd::LongType offset);
+#endif
 
 void *ExtraArguments::argumentsAsT(DataType dataType, LongType offset) {
   if (_fpArgs.empty() && _intArgs.empty()) return nullptr;
@@ -120,7 +128,16 @@ void *ExtraArguments::argumentsAsT(DataType dataType, LongType offset) {
   auto ptr = allocate(length() - offset, DataTypeUtils::sizeOf(dataType));
 
   // fill it with data
-  BUILD_SINGLE_SELECTOR(dataType, convertAndCopy, (ptr, offset), SD_COMMON_TYPES);
+#ifdef HAS_FLOAT8
+  if (dataType == DataType::FLOAT8) {
+    convertAndCopy<sd::float8_e4m3>(ptr, offset);
+  } else if (dataType == DataType::FLOAT8_E5M2) {
+    convertAndCopy<sd::float8_e5m2>(ptr, offset);
+  } else
+#endif
+  {
+    BUILD_SINGLE_SELECTOR(dataType, convertAndCopy, (ptr, offset), SD_COMMON_TYPES);
+  }
 
   // store it internally for future release
   _pointers.emplace_back(ptr);

@@ -119,7 +119,7 @@ class TritonWideIndexFusedElementwiseTest {
         boolean previousAll = Nd4j.getEnvironment().tritonCompileAll();
         String previousTypes = Nd4j.getEnvironment().tritonIncludeTypes();
         DspDiagnostics.clear();
-        try (DspDiagnostics.Scope diagScope = DspDiagnostics.scope(DspDiagnostics.EXECUTE);
+        try (DspDiagnostics.Scope diagScope = DspDiagnostics.scope(DspDiagnostics.COMPILE | DspDiagnostics.EXECUTE);
              INDArray input = Nd4j.createUninitialized(DataType.UINT8, new long[]{length}, 'c').assign(10);
              SameDiff graph = SameDiff.create()) {
             Nd4j.getEnvironment().setTritonCompileAll(true);

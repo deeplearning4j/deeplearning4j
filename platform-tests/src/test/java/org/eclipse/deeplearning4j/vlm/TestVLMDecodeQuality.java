@@ -19,6 +19,8 @@
 
 package org.eclipse.deeplearning4j.vlm;
 
+import org.eclipse.deeplearning4j.llm.generation.InGraphKvDecoderInputs;
+import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.vlm.data.VLMModelDownloader;
@@ -185,55 +187,66 @@ public class TestVLMDecodeQuality {
         // Build a simple test image and get merged embeddings
         INDArray inputsEmbeds = buildTestInputEmbeddings();
         long seqLen = inputsEmbeds.shape()[1];
+        long hiddenSize = inputsEmbeds.shape()[2];
         log.info("Prefill embeddings: shape={}", Arrays.toString(inputsEmbeds.shape()));
 
-        // Run decoder prefill
-        Map<String, INDArray> inputs = new HashMap<>();
-        String logitsName = null;
-        for (String name : decoder.inputs()) {
-            if (name.equals("inputs_embeds")) {
-                inputs.put(name, inputsEmbeds);
-            } else if (name.equals("attention_mask")) {
-                inputs.put(name, Nd4j.ones(DataType.LONG, 1, seqLen));
-            } else if (name.equals("position_ids")) {
-                inputs.put(name, Nd4j.arange(seqLen).reshape(1, seqLen).castTo(DataType.LONG));
-            } else if (name.startsWith("past_key_values.")) {
-                inputs.put(name, Nd4j.zeros(DataType.FLOAT, 1, 3, 0, 64));
+        String logitsName = ModelIOConfig.findLogitsOutputName(decoder);
+        Map<String, INDArray> caches = null;
+        Map<String, INDArray> inputs;
+        boolean inPlaceKv = decoder.inputs().contains("cache_position");
+        if (inPlaceKv) {
+            caches = InGraphKvDecoderInputs.kvBuffers(decoder, seqLen + 1);
+            inputs = buildInPlaceStepInputs(inputsEmbeds, hiddenSize, 0, caches);
+        } else {
+            inputs = new HashMap<>();
+            for (String name : decoder.inputs()) {
+                if (name.equals("inputs_embeds")) {
+                    inputs.put(name, inputsEmbeds);
+                } else if (name.equals("attention_mask")) {
+                    inputs.put(name, Nd4j.ones(DataType.LONG, 1, seqLen));
+                } else if (name.equals("position_ids")) {
+                    inputs.put(name, Nd4j.arange(seqLen).reshape(1, seqLen).castTo(DataType.LONG));
+                } else if (name.startsWith("past_key_values.")) {
+                    inputs.put(name, Nd4j.zeros(DataType.FLOAT, 1, 3, 0, 64));
+                }
             }
         }
-        for (String name : decoder.outputs()) {
-            if (name.contains("logit")) {
-                logitsName = name;
-                break;
+
+        try {
+            Map<String, INDArray> result = decoder.output(inputs, logitsName);
+            INDArray logits = result.get(logitsName);
+            log.info("Logits shape: {}", Arrays.toString(logits.shape()));
+
+            // Check last-position argmax
+            INDArray lastLogits = logits.get(NDArrayIndex.point(0),
+                    NDArrayIndex.point(seqLen - 1), NDArrayIndex.all());
+            int argmax = lastLogits.argMax().getInt(0);
+            String decoded = tokenizer.decode(new int[]{argmax}, false);
+            log.info("First predicted token: id={}, text='{}'", argmax, decoded);
+
+            // Top-5 tokens
+            INDArray sorted = Nd4j.sortWithIndices(lastLogits.dup(), 0, false)[0];
+            log.info("Top-5 predictions:");
+            for (int i = 0; i < 5; i++) {
+                int idx = sorted.getInt(i);
+                double logit = lastLogits.getDouble(idx);
+                String text = tokenizer.decode(new int[]{idx}, false);
+                log.info("  #{}: id={} logit={} text='{}'", i + 1, idx, logit, text);
             }
+
+            // The first token after prefill should be related to document structure
+            // (typically a space before <doctag>, or <doctag> itself)
+            assertFalse(lastLogits.isNaN().any(), "Logits should not contain NaN");
+            assertFalse(lastLogits.isInfinite().any(), "Logits should not contain Inf");
+        } finally {
+            closeStepInputs(inputs, inputsEmbeds, caches);
+            if (caches != null) {
+                for (INDArray arr : caches.values()) {
+                    if (arr != null && !arr.wasClosed()) arr.close();
+                }
+            }
+            if (!inputsEmbeds.wasClosed()) inputsEmbeds.close();
         }
-        if (logitsName == null) logitsName = decoder.outputs().get(0);
-
-        Map<String, INDArray> result = decoder.output(inputs, logitsName);
-        INDArray logits = result.get(logitsName);
-        log.info("Logits shape: {}", Arrays.toString(logits.shape()));
-
-        // Check last-position argmax
-        INDArray lastLogits = logits.get(NDArrayIndex.point(0),
-                NDArrayIndex.point(seqLen - 1), NDArrayIndex.all());
-        int argmax = lastLogits.argMax().getInt(0);
-        String decoded = tokenizer.decode(new int[]{argmax}, false);
-        log.info("First predicted token: id={}, text='{}'", argmax, decoded);
-
-        // Top-5 tokens
-        INDArray sorted = Nd4j.sortWithIndices(lastLogits.dup(), 0, false)[0];
-        log.info("Top-5 predictions:");
-        for (int i = 0; i < 5; i++) {
-            int idx = sorted.getInt(i);
-            double logit = lastLogits.getDouble(idx);
-            String text = tokenizer.decode(new int[]{idx}, false);
-            log.info("  #{}: id={} logit={} text='{}'", i + 1, idx, logit, text);
-        }
-
-        // The first token after prefill should be related to document structure
-        // (typically a space before <doctag>, or <doctag> itself)
-        assertFalse(lastLogits.isNaN().any(), "Logits should not contain NaN");
-        assertFalse(lastLogits.isInfinite().any(), "Logits should not contain Inf");
     }
 
     // ==================== Test 5: Multi-step decode without DSP ====================
@@ -248,183 +261,186 @@ public class TestVLMDecodeQuality {
         long seqLen = inputsEmbeds.shape()[1];
         long hiddenSize = inputsEmbeds.shape()[2];
         int maxSteps = 30;
+        boolean inPlaceKv = decoder.inputs().contains("cache_position");
 
-        // Find logits output name
-        String logitsName = null;
+        String logitsName = ModelIOConfig.findLogitsOutputName(decoder);
         List<String> kvOutputNames = new ArrayList<>();
-        for (String name : decoder.outputs()) {
-            if (name.contains("logit")) {
-                logitsName = name;
-            } else if (name.startsWith("present")) {
-                kvOutputNames.add(name);
+        if (!inPlaceKv) {
+            for (String name : decoder.outputs()) {
+                if (name.startsWith("present")) {
+                    kvOutputNames.add(name);
+                }
             }
         }
-        if (logitsName == null) logitsName = decoder.outputs().get(0);
 
         List<String> allOutputs = new ArrayList<>();
         allOutputs.add(logitsName);
         allOutputs.addAll(kvOutputNames);
 
-        // Prefill
-        Map<String, INDArray> inputs = new HashMap<>();
-        for (String name : decoder.inputs()) {
-            if (name.equals("inputs_embeds")) {
-                inputs.put(name, inputsEmbeds);
-            } else if (name.equals("attention_mask")) {
-                inputs.put(name, Nd4j.ones(DataType.LONG, 1, seqLen));
-            } else if (name.equals("position_ids")) {
-                inputs.put(name, Nd4j.arange(seqLen).reshape(1, seqLen).castTo(DataType.LONG));
-            } else if (name.startsWith("past_key_values.")) {
-                inputs.put(name, Nd4j.zeros(DataType.FLOAT, 1, 3, 0, 64));
-            }
-        }
-
-        // Debug: trace KV cache flow for layer 0
-        // 1. What consumes past_key_values.0.key?
-        // 2. What feeds the MHA key input?
-        // 3. Where does present.0.key come from?
-        String pastKeyVar = "past_key_values.0.key";
-        for (Map.Entry<String, org.nd4j.autodiff.samediff.internal.SameDiffOp> entry : decoder.getOps().entrySet()) {
-            org.nd4j.autodiff.samediff.internal.SameDiffOp sdOp = entry.getValue();
-            if (sdOp.getInputsToOp() != null && sdOp.getInputsToOp().contains(pastKeyVar)) {
-                log.info("[TRACE] Op '{}' (opName={}) consumes {}", entry.getKey(),
-                    sdOp.getOp() != null ? sdOp.getOp().opName() : "null", pastKeyVar);
-                log.info("[TRACE]   inputs: {}", sdOp.getInputsToOp());
-                log.info("[TRACE]   outputs: {}", sdOp.getOutputsOfOp());
-            }
-        }
-        // Trace MHA layer 0 key input origin
-        for (Map.Entry<String, org.nd4j.autodiff.samediff.internal.SameDiffOp> entry : decoder.getOps().entrySet()) {
-            org.nd4j.autodiff.samediff.internal.SameDiffOp sdOp = entry.getValue();
-            if (sdOp.getOp() != null && "onnx_multi_head_attention".equals(sdOp.getOp().opName())
-                && entry.getKey().contains("layers.0")) {
-                log.info("[MHA-L0] inputs: {}", sdOp.getInputsToOp());
-                // Trace key input (index 1)
-                String keyInputName = sdOp.getInputsToOp().get(1);
-                // Find the op that produces this key input
-                for (Map.Entry<String, org.nd4j.autodiff.samediff.internal.SameDiffOp> e2 : decoder.getOps().entrySet()) {
-                    if (e2.getValue().getOutputsOfOp() != null && e2.getValue().getOutputsOfOp().contains(keyInputName)) {
-                        log.info("[MHA-L0] key '{}' produced by op '{}' (opName={})", keyInputName, e2.getKey(),
-                            e2.getValue().getOp() != null ? e2.getValue().getOp().opName() : "null");
-                        log.info("[MHA-L0]   producer inputs: {}", e2.getValue().getInputsToOp());
-                        // Trace one more level up
-                        if (e2.getValue().getInputsToOp() != null) {
-                            for (String inp : e2.getValue().getInputsToOp()) {
-                                for (Map.Entry<String, org.nd4j.autodiff.samediff.internal.SameDiffOp> e3 : decoder.getOps().entrySet()) {
-                                    if (e3.getValue().getOutputsOfOp() != null && e3.getValue().getOutputsOfOp().contains(inp)) {
-                                        log.info("[MHA-L0]     '{}' from op '{}' (opName={})", inp, e3.getKey(),
-                                            e3.getValue().getOp() != null ? e3.getValue().getOp().opName() : "null");
-                                        log.info("[MHA-L0]       inputs: {}", e3.getValue().getInputsToOp());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-        }
-
-        Map<String, INDArray> result = decoder.output(inputs, allOutputs.toArray(new String[0]));
-
-        // Extract first token
-        INDArray logits = result.get(logitsName);
-        INDArray lastLogits = logits.get(NDArrayIndex.point(0),
-                NDArrayIndex.point(seqLen - 1), NDArrayIndex.all());
-        int firstToken = lastLogits.argMax().getInt(0);
-
-        List<Integer> generated = new ArrayList<>();
-        generated.add(firstToken);
-
-        // Extract KV cache from prefill
-        Map<String, INDArray> kvCache = new HashMap<>();
-        for (String kvName : kvOutputNames) {
-            INDArray kv = result.get(kvName);
-            if (kvName.contains(".0")) {
-                log.info("  [DIAG] prefill present {}: shape={} isEmpty={}", kvName,
-                        java.util.Arrays.toString(kv.shape()), kv.isEmpty());
-            }
-            String pastName = kvName.replace("present", "past_key_values");
-            kvCache.put(pastName, kv.dup());
-        }
-        long pastLen = seqLen;
-
-        // Decode steps
-        for (int step = 1; step < maxSteps; step++) {
-            int prevToken = generated.get(generated.size() - 1);
-
-            // Embedding lookup
-            INDArray tokenEmbed = embeddingTable.getRow(prevToken).reshape(1, 1, hiddenSize);
-
-            // Build decode inputs
-            Map<String, INDArray> decInputs = new HashMap<>();
+        Map<String, INDArray> caches = inPlaceKv
+                ? InGraphKvDecoderInputs.kvBuffers(decoder, seqLen + maxSteps + 1)
+                : null;
+        Map<String, INDArray> inputs;
+        if (inPlaceKv) {
+            inputs = buildInPlaceStepInputs(inputsEmbeds, hiddenSize, 0, caches);
+        } else {
+            inputs = new HashMap<>();
             for (String name : decoder.inputs()) {
                 if (name.equals("inputs_embeds")) {
-                    decInputs.put(name, tokenEmbed);
-                } else if (name.equals("input_ids")) {
-                    decInputs.put(name, Nd4j.createFromArray(new int[]{prevToken}).reshape(1, 1).castTo(DataType.LONG));
+                    inputs.put(name, inputsEmbeds);
                 } else if (name.equals("attention_mask")) {
-                    decInputs.put(name, Nd4j.ones(DataType.LONG, 1, pastLen + 1));
+                    inputs.put(name, Nd4j.ones(DataType.LONG, 1, seqLen));
                 } else if (name.equals("position_ids")) {
-                    decInputs.put(name, Nd4j.createFromArray(new long[]{pastLen}).reshape(1, 1));
-                } else if (name.startsWith("past_key_values.") && kvCache.containsKey(name)) {
-                    decInputs.put(name, kvCache.get(name));
+                    inputs.put(name, Nd4j.arange(seqLen).reshape(1, seqLen).castTo(DataType.LONG));
+                } else if (name.startsWith("past_key_values.")) {
+                    inputs.put(name, Nd4j.zeros(DataType.FLOAT, 1, 3, 0, 64));
                 }
             }
+        }
 
-            // Diagnostic: check which inputs are closed before execution
-            for (Map.Entry<String, INDArray> entry : decInputs.entrySet()) {
-                INDArray arr = entry.getValue();
-                if (arr.wasClosed()) {
-                    log.error("CLOSED INPUT BEFORE output(): {} shape={} id={}", entry.getKey(),
-                            java.util.Arrays.toString(arr.shape()), arr.getId());
-                }
+        Map<String, INDArray> kvCache = new HashMap<>();
+        try {
+            Map<String, INDArray> result = decoder.output(inputs, allOutputs.toArray(new String[0]));
+
+            // Extract first token
+            INDArray logits = result.get(logitsName);
+            INDArray lastLogits = logits.get(NDArrayIndex.point(0),
+                    NDArrayIndex.point(seqLen - 1), NDArrayIndex.all());
+            int firstToken;
+            try (INDArray argMax = lastLogits.argMax()) {
+                firstToken = argMax.getInt(0);
             }
-            // Check if any past_key_values inputs are missing from decInputs
-            for (String name : decoder.inputs()) {
-                if (name.startsWith("past_key_values.") && !decInputs.containsKey(name)) {
-                    log.error("MISSING KV INPUT: {} (not in kvCache)", name);
-                }
-            }
 
-            result = decoder.output(decInputs, allOutputs.toArray(new String[0]));
+            List<Integer> generated = new ArrayList<>();
+            generated.add(firstToken);
 
-            logits = result.get(logitsName);
-            INDArray stepLogits = logits.get(NDArrayIndex.point(0),
-                    NDArrayIndex.point(0), NDArrayIndex.all());
-            int nextToken = stepLogits.argMax().getInt(0);
-            generated.add(nextToken);
-
-            // Update KV cache
+            // Extract KV cache from prefill (external-KV mode only; in-place mode already updated caches)
             for (String kvName : kvOutputNames) {
                 INDArray kv = result.get(kvName);
                 String pastName = kvName.replace("present", "past_key_values");
                 kvCache.put(pastName, kv.dup());
             }
-            pastLen++;
+            closeStepInputs(inputs, inputsEmbeds, caches);
+            long pastLen = seqLen;
 
-            String decoded = tokenizer.decode(new int[]{nextToken}, false);
-            if (step <= 10 || step % 5 == 0) {
-                log.info("Step {}: id={} text='{}' logit={}",
-                        step, nextToken, decoded, stepLogits.getDouble(nextToken));
+            // Decode steps
+            for (int step = 1; step < maxSteps; step++) {
+                int prevToken = generated.get(generated.size() - 1);
+
+                // Embedding lookup
+                INDArray tokenEmbed = embeddingTable.getRow(prevToken).reshape(1, 1, hiddenSize).dup();
+
+                // Build decode inputs
+                Map<String, INDArray> decInputs;
+                if (inPlaceKv) {
+                    decInputs = buildInPlaceStepInputs(tokenEmbed, hiddenSize, pastLen, caches);
+                } else {
+                    decInputs = new HashMap<>();
+                    for (String name : decoder.inputs()) {
+                        if (name.equals("inputs_embeds")) {
+                            decInputs.put(name, tokenEmbed);
+                        } else if (name.equals("input_ids")) {
+                            decInputs.put(name, Nd4j.createFromArray(new int[]{prevToken}).reshape(1, 1).castTo(DataType.LONG));
+                        } else if (name.equals("attention_mask")) {
+                            decInputs.put(name, Nd4j.ones(DataType.LONG, 1, pastLen + 1));
+                        } else if (name.equals("position_ids")) {
+                            decInputs.put(name, Nd4j.createFromArray(new long[]{pastLen}).reshape(1, 1));
+                        } else if (name.startsWith("past_key_values.") && kvCache.containsKey(name)) {
+                            decInputs.put(name, kvCache.get(name));
+                        }
+                    }
+                }
+
+                result = decoder.output(decInputs, allOutputs.toArray(new String[0]));
+
+                logits = result.get(logitsName);
+                INDArray stepLogits = logits.get(NDArrayIndex.point(0),
+                        NDArrayIndex.point(0), NDArrayIndex.all());
+                int nextToken;
+                try (INDArray argMax = stepLogits.argMax()) {
+                    nextToken = argMax.getInt(0);
+                }
+                double nextLogit = stepLogits.getDouble(nextToken);
+                generated.add(nextToken);
+
+                // Update KV cache (external-KV mode only), releasing replaced KV buffers
+                for (String kvName : kvOutputNames) {
+                    INDArray kv = result.get(kvName);
+                    String pastName = kvName.replace("present", "past_key_values");
+                    INDArray prev = kvCache.put(pastName, kv.dup());
+                    if (prev != null && !prev.wasClosed()) {
+                        prev.close();
+                    }
+                }
+                closeStepInputs(decInputs, tokenEmbed, caches);
+                if (!tokenEmbed.wasClosed()) {
+                    tokenEmbed.close();
+                }
+                pastLen++;
+
+                String decoded = tokenizer.decode(new int[]{nextToken}, false);
+                if (step <= 10 || step % 5 == 0) {
+                    log.info("Step {}: id={} text='{}' logit={}",
+                            step, nextToken, decoded, nextLogit);
+                }
             }
+
+            // Decode full text
+            int[] tokenArray = generated.stream().mapToInt(Integer::intValue).toArray();
+            String fullText = tokenizer.decode(tokenArray, false);
+            log.info("Generated text ({} tokens): '{}'", generated.size(), fullText);
+
+            // Count unique tokens
+            Set<Integer> unique = new HashSet<>(generated);
+            double diversity = (double) unique.size() / generated.size() * 100;
+            log.info("Token diversity: {}/{} unique ({}%)", unique.size(), generated.size(), String.format("%.1f", diversity));
+
+            // With 30 tokens, we expect at LEAST 8 unique tokens for valid output
+            // (doctag, picture/paragraph, loc_, digits, close tags, actual text)
+            assertTrue(unique.size() >= 8,
+                    "Expected at least 8 unique tokens in 30 steps, got " + unique.size() +
+                            ". Text: '" + fullText + "'");
+        } finally {
+            for (INDArray arr : kvCache.values()) {
+                if (arr != null && !arr.wasClosed()) arr.close();
+            }
+            if (caches != null) {
+                for (INDArray arr : caches.values()) {
+                    if (arr != null && !arr.wasClosed()) arr.close();
+                }
+            }
+            if (!inputsEmbeds.wasClosed()) inputsEmbeds.close();
         }
+    }
 
-        // Decode full text
-        int[] tokenArray = generated.stream().mapToInt(Integer::intValue).toArray();
-        String fullText = tokenizer.decode(tokenArray, false);
-        log.info("Generated text ({} tokens): '{}'", generated.size(), fullText);
+    private Map<String, INDArray> buildInPlaceStepInputs(INDArray embeddings, long hiddenSize,
+                                                         long cachePos, Map<String, INDArray> caches) {
+        String embedsName = ModelIOConfig.discover(decoder).getInputEmbeddingsName();
+        DataType declared = decoder.getVariable(embedsName).dataType();
+        INDArray typed = embeddings.dataType() == declared ? embeddings : embeddings.castTo(declared);
+        Map<String, INDArray> step = InGraphKvDecoderInputs.stepInputs(decoder, hiddenSize, typed, cachePos, caches);
+        if (typed != embeddings) {
+            step.put(embedsName, typed);
+        }
+        return step;
+    }
 
-        // Count unique tokens
-        Set<Integer> unique = new HashSet<>(generated);
-        double diversity = (double) unique.size() / generated.size() * 100;
-        log.info("Token diversity: {}/{} unique ({}%)", unique.size(), generated.size(), String.format("%.1f", diversity));
+    private static void closeStepInputs(Map<String, INDArray> inputs, INDArray callerEmbeds,
+                                        Map<String, INDArray> caches) {
+        if (inputs == null) return;
+        for (INDArray value : inputs.values()) {
+            if (value == null || value == callerEmbeds || value.wasClosed()) continue;
+            if (containsIdentity(caches, value)) continue;
+            value.close();
+        }
+    }
 
-        // With 30 tokens, we expect at LEAST 8 unique tokens for valid output
-        // (doctag, picture/paragraph, loc_, digits, close tags, actual text)
-        assertTrue(unique.size() >= 8,
-                "Expected at least 8 unique tokens in 30 steps, got " + unique.size() +
-                        ". Text: '" + fullText + "'");
+    private static boolean containsIdentity(Map<String, INDArray> map, INDArray target) {
+        if (map == null || target == null) return false;
+        for (INDArray candidate : map.values()) {
+            if (candidate == target) return true;
+        }
+        return false;
     }
 
     // ==================== Test 6: Embedding round-trip consistency ====================

@@ -129,12 +129,24 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
 
         if (hasMiniCpm && hasVisionMarker) return true;
 
-        // Tensor-based detection: look for the resampler or vision encoder tensors
+        // Tensor-based detection: resampler.* is unique to MiniCPM-V's 3D-Resampler.
+        // Bare v.blk.* tensors are shared by standalone CLIP/mmproj GGUFs (architecture="clip")
+        // which lack an LLM backbone (token_embd.weight) and must not be hijacked here.
+        boolean hasResampler = false;
+        boolean hasVisionBlocks = false;
+        boolean hasTokenEmbd = false;
         for (var tensor : metadata.getTensors()) {
             String name = tensor.getName().toLowerCase();
-            if (name.startsWith("resampler.") || name.startsWith("v.blk.")) {
-                return true;
+            if (name.startsWith("resampler.")) {
+                hasResampler = true;
+            } else if (name.startsWith("v.blk.")) {
+                hasVisionBlocks = true;
+            } else if (name.equals("token_embd.weight")) {
+                hasTokenEmbd = true;
             }
+        }
+        if (hasResampler || (hasVisionBlocks && hasTokenEmbd && !"clip".equals(archLower))) {
+            return true;
         }
 
         return false;

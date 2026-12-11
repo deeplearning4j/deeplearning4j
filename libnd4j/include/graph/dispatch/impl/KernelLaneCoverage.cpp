@@ -23,6 +23,7 @@
 #include <graph/dispatch/ArtifactIdentitySlot.h>
 #include <graph/dispatch/RuntimeOracleLive.h>
 #include <graph/kernelspec/DecodeCriticalOps.h>
+#include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/dispatch/DerivedDelegationHelper.h>
 #include <graph/dispatch/CoverageSweepFingerprint.h>
 #include <graph/kernelspec/EmissionProbe.h>
@@ -1443,7 +1444,15 @@ LaneCoverageRow centralLaneCoverage(const RegisteredLaneTables& lane, const Kern
       identity != nullptr && identity->legacy && spec->category == KernelCategory::IDENTITY &&
       (identity->familyCode == graph::LEGACY_BROADCAST || identity->familyCode == graph::LEGACY_BROADCAST_BOOL ||
        identity->familyCode == graph::LEGACY_BROADCAST_INT);
-  const auto key = std::make_pair(legacyBroadcastIdentity ? spec->name + "#legacy_broadcast" : spec->name, dtype);
+  // A legacy identity may resolve to a legacyPlaced copy of `spec` whose alignments differ from the declarable row of
+  // the same `spec->name` (e.g. LEGACY_BROADCAST's AXIS_TAD vs declarable binary broadcast). Keep legacy samples
+  // separated by family code so a prior declarable row sweep never poisons a legacy identity's sample.
+  const std::string sampleName = legacyBroadcastIdentity
+                                     ? spec->name + "#legacy_broadcast"
+                                     : (identity != nullptr && identity->legacy)
+                                           ? spec->name + "#legacy_" + std::to_string(identity->familyCode)
+                                           : spec->name;
+  const auto key = std::make_pair(sampleName, dtype);
   auto found = samples.find(key);
   if (found == samples.end()) {
     // No lane logic belongs in sample construction; every lane consumes the
@@ -3045,8 +3054,14 @@ KernelLaneCoverageCell makeKernelLaneCoverageCell(const std::string& engine, con
   else
     cell.cause = row.cause;
   if (row.verdict == LaneCoverageVerdict::DECLINE || row.verdict == LaneCoverageVerdict::NATIVE_DEFERRED ||
-      row.verdict == LaneCoverageVerdict::DEVICE_BUILD_UNVERIFIED)
+      row.verdict == LaneCoverageVerdict::DEVICE_BUILD_UNVERIFIED) {
     cell.detail = row.reason;
+    while (!cell.detail.empty() &&
+           (cell.detail.back() == ' ' || cell.detail.back() == '\t' || cell.detail.back() == '\r' ||
+            cell.detail.back() == '\n')) {
+      cell.detail.pop_back();
+    }
+  }
   cell.checkpoint = row.checkpoint;
   cell.routeCause = row.routeCause;
   cell.declinedFamily = row.declinedFamily;
@@ -3785,9 +3800,14 @@ void appendDelegationCensusRowLines(std::ostringstream& out, const std::set<std:
 //     admission gate gave for that dtype's own sample. The reason is last so it may contain spaces,
 //     and is folded onto one line.
 void appendDelegationCensusDtypeLines(std::ostringstream& out, const std::set<std::string>* rows) {
-  for (const DelegationCensusDtypeEntry& entry : derivedDelegationCensusDtypes(rows))
+  for (const DelegationCensusDtypeEntry& entry : derivedDelegationCensusDtypes(rows)) {
     out << "COVERAGE_DELEGATION_EAGER_DTYPE " << coverageToken(entry.device) << " " << entry.engine << " "
         << entry.row << " " << entry.dtype << "\n";
+    if (!entry.form.empty()) {
+      out << "COVERAGE_DELEGATION_EAGER_FORM " << coverageToken(entry.device) << " " << entry.engine << " "
+          << entry.row << " " << entry.dtype << " " << entry.form << "\n";
+    }
+  }
   for (const DelegationCensusDtypeDeclineEntry& entry : derivedDelegationCensusDtypeDeclines(rows)) {
     std::string reason = entry.reason;
     std::replace(reason.begin(), reason.end(), '\n', ' ');
@@ -4370,6 +4390,7 @@ SlotDescriptor describeRowCall(const KernelSpec& row, const RowGraphCall& call, 
     refuse("the call has no input and types no output");
   KernelSpec sampleRow = row;
   sampleRow.sampleInputShapes.clear();
+  sampleRow.sampleInputValues.clear();
   sampleRow.literalIntInputs.clear();
   for (size_t i = 0; i < call.inputs.size(); ++i) {
     const RowGraphCallInput& input = call.inputs[i];
@@ -4391,7 +4412,10 @@ SlotDescriptor describeRowCall(const KernelSpec& row, const RowGraphCall& call, 
     if (input.shape.size() != 1) literal.shape.assign(input.shape.begin(), input.shape.end());
     sampleRow.literalIntInputs.push_back(std::move(literal));
   }
-  if (!row.variadicFold) sampleRow.numInputs = static_cast<int>(call.inputs.size());
+  if (row.variadicFold)
+    sampleRow.minVariadicInputs = static_cast<int>(call.inputs.size());
+  else
+    sampleRow.numInputs = static_cast<int>(call.inputs.size());
   std::vector<IArgParamSpec> iArgs;
   for (size_t k = 0; k < call.iArgs.size(); ++k) {
     const auto declared = std::find_if(row.iArgDefaults.begin(), row.iArgDefaults.end(), [k](const IArgParamSpec& spec) {
@@ -4408,6 +4432,28 @@ SlotDescriptor describeRowCall(const KernelSpec& row, const RowGraphCall& call, 
   }
   sampleRow.iArgDefaults = std::move(iArgs);
   sampleRow.sampleTArgs = call.tArgs;
+  // ADR-0194 section 6d (R-1): a variadicFold row's resolution names its template by
+  // programIdentityName(templateSpec), which rejects an unregistered stack copy. Intern the
+  // call-specialized row under a deterministic identity when variadicFold is set.
+  const KernelSpec* describedSampleRow = &sampleRow;
+  if (row.variadicFold) {
+    std::ostringstream key;
+    key << programIdentityName(&row) << "|rowCall:";
+    for (size_t i = 0; i < call.inputs.size(); ++i) {
+      key << (i ? "," : "") << static_cast<int>(call.inputs[i].type) << "[";
+      for (size_t d = 0; d < call.inputs[i].shape.size(); ++d) key << (d ? "x" : "") << call.inputs[i].shape[d];
+      key << "]";
+    }
+    if (!call.iArgs.empty()) {
+      key << ";i=";
+      for (size_t k = 0; k < call.iArgs.size(); ++k) key << (k ? "," : "") << call.iArgs[k];
+    }
+    if (!call.tArgs.empty()) {
+      key << ";t=";
+      for (size_t k = 0; k < call.tArgs.size(); ++k) key << (k ? "," : "") << call.tArgs[k];
+    }
+    describedSampleRow = internProgramSpec(key.str(), sampleRow);
+  }
 
   const DeviceProfile device;
   // The sample's census dtype (its base): input 0's type first, then each other type the call holds, in operand
@@ -4433,7 +4479,7 @@ SlotDescriptor describeRowCall(const KernelSpec& row, const RowGraphCall& call, 
   for (DataType candidate : bases) {
     bool accepts = false;
     SlotDescriptor described =
-        describeRowSampleWithOperandType(sampleRow, candidate, device, OperandTypeOverride{}, accepts);
+        describeRowSampleWithOperandType(*describedSampleRow, candidate, device, OperandTypeOverride{}, accepts);
     if (described.inputs.size() != call.inputs.size()) {
       if (described.rejection.empty())
         refuse("the sample builder wires " + std::to_string(described.inputs.size()) + " inputs for the call's " +
@@ -4473,7 +4519,7 @@ SlotDescriptor describeRowCall(const KernelSpec& row, const RowGraphCall& call, 
       OperandTypeOverride operandType;
       operandType.operand = retyped[0];
       operandType.type = call.inputs[static_cast<size_t>(retyped[0])].type;
-      sample = describeRowSampleWithOperandType(sampleRow, base, device, operandType, nativeAccepts);
+      sample = describeRowSampleWithOperandType(*describedSampleRow, base, device, operandType, nativeAccepts);
       if (sample.inputs.size() != call.inputs.size() ||
           sample.inputs[static_cast<size_t>(retyped[0])].type != operandType.type)
         refuse("the sample builder does not type input " + std::to_string(retyped[0]) + " " +
@@ -5637,25 +5683,48 @@ DataType resolveProbeOutputType(const KernelSpec* row, const std::vector<DataTyp
   // `row` unchanged when it is not variadicFold, so this is unconditional.
   const KernelSpec* effective = kernelExprEffectiveRow(row, static_cast<int32_t>(inputs.size()));
   if (effective != nullptr) {
-    for (const auto& sig : effective->signatures) {
-      if (sig.inputs.empty() || sig.inputs.size() > inputs.size()) continue;
-      bool covers = true;
-      for (size_t i = 0; i < sig.inputs.size() && covers; ++i)
-        covers = (sig.inputs[i] & kernelDTypeBit(inputs[i])) != 0 && (!sig.sameInputTypes || inputs[i] == inputs[0]);
-      if (!covers) continue;
-      if (sig.outputRule == KernelOutputRule::SAME_AS_INPUT0) return inputs[0];
+    auto resolveFromSignature = [&](const KernelTypeSignature& sig, DataType& out) -> bool {
+      if (sig.inputs.empty() || sig.inputs.size() > inputs.size()) return false;
+      for (size_t i = 0; i < sig.inputs.size(); ++i) {
+        if ((sig.inputs[i] & kernelDTypeBit(inputs[i])) == 0 || (sig.sameInputTypes && inputs[i] != inputs[0]))
+          return false;
+      }
+      if (sig.outputRule == KernelOutputRule::SAME_AS_INPUT0) {
+        out = inputs[0];
+        return true;
+      }
       // This signature declares which positions are predicates/indices; only its value
       // operands promote.
       const DataType sigJoined = representative != DataType::UNKNOWN
           ? representative : joinValueOperands(inputs, sig.predicateInputs | sig.indexInputs);
-      if ((sig.output & kernelDTypeBit(sigJoined)) != 0) return sigJoined;
+      if ((sig.output & kernelDTypeBit(sigJoined)) != 0) {
+        out = sigJoined;
+        return true;
+      }
       // An independently templated output the joined dtype is not legal for: a float-output op
       // over an integer/bool input allocates DataTypeUtils::pickFloatingType(X) (reduce_mean,
       // reduce_variance, summarystats), the default float type.
       const DataType floating = DataTypeUtils::pickFloatingType(sigJoined);
-      if ((sig.output & kernelDTypeBit(floating)) != 0) return floating;
-      for (const auto& bit : kernelDTypeBitNames())
-        if ((sig.output & bit.first) != 0) return kernelDTypeBitToDataType(bit.first);
+      if ((sig.output & kernelDTypeBit(floating)) != 0) {
+        out = floating;
+        return true;
+      }
+      for (const auto& bit : kernelDTypeBitNames()) {
+        if ((sig.output & bit.first) != 0) {
+          out = kernelDTypeBitToDataType(bit.first);
+          return true;
+        }
+      }
+      return false;
+    };
+    DataType resolved = DataType::UNKNOWN;
+    for (const auto& sig : effective->signatures) {
+      if (resolveFromSignature(sig, resolved)) return resolved;
+    }
+    // Check native FP8-legalized signatures in the exact order kernelSpecContractReport()
+    // appends them, so FP8 calls (e.g. Log1p on FLOAT8) resolve identically to Java.
+    for (const auto& sig : nativeLegalizedContractSignatures(effective)) {
+      if (resolveFromSignature(sig, resolved)) return resolved;
     }
   }
   // No signature covers this call -- most often a body-less structural row
@@ -7027,6 +7096,17 @@ std::string formatKernelBuildCoverageReport() {
           for (int t = 0; t < numTArgs; ++t) tArgValues << " " << setSlot.args.tArgs[t];
           out << "COVERAGE_EXTENT_SAMPLE_TARGS " << extentSetLabel(row.rowName, a) << " " << numTArgs
               << tArgValues.str() << "\n";
+        }
+        // A set that states its own BArgs (KernelSpec::alternativeSampleBArgs: lstmLayer's bias/state flags)
+        // states the whole list its probe slot passes so parity harnesses invoke the exact call form.
+        //   COVERAGE_EXTENT_SAMPLE_BARGS <row>@alt<i> <count> <0|1...>
+        if (a < spec->alternativeSampleBArgs.size() && !spec->alternativeSampleBArgs[a].empty()) {
+          NativeSlot setSlot;
+          buildKernelCoverageProbeSlot(&setRow, setSlot);
+          const int numBArgs = setSlot.args.bArgs != nullptr ? setSlot.args.numBArgs : 0;
+          out << "COVERAGE_EXTENT_SAMPLE_BARGS " << extentSetLabel(row.rowName, a) << " " << numBArgs;
+          for (int b = 0; b < numBArgs; ++b) out << " " << (setSlot.args.bArgs[b] ? 1 : 0);
+          out << "\n";
         }
       }
       // ADR-0141 (2026-11-27): each RowGraph of a row that declares several (rowGraphAlternativesOf), under its census

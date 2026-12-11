@@ -162,7 +162,7 @@ inline KernelStages stagesOf(const RowDispatch& d, const LaneTableTraits& traits
     result.stages.push_back(KernelStage{1, -1, rows(d), 0, {}});
     return result;
   }
-  if (!sampler(d)) {
+  if (!sampler(d) && d.tokenFilter.seqLen > 1) {
     // Preserve every leading sequence position verbatim. The row program
     // then overwrites only the last position, as the native filter does.
     result.stages.push_back(KernelStage{0, -1, d.slot.outputs[0].elements(), 0, {}});
@@ -377,6 +377,12 @@ void emitTokenStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispatc
       }
       return result;
     };
+    const auto tokenParam = [&](int k) {
+      const int index = token_stage::stateIndex(d, RuntimeStateContent::TOKEN_PARAMS);
+      if (index < 0) THROW_EXCEPTION("token program has no centrally declared TOKEN_PARAMS operand");
+      acc();
+      return io.read(static_cast<int>(d.slot.inputs.size()) + index, {io.constant(k)});
+    };
     if (sample) {
       const auto& c = d.tokenSampler;
       const bool distribution = c.row != nullptr &&
@@ -388,9 +394,9 @@ void emitTokenStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispatc
       TokenSamplerParams<Value> params;
       params.stops = stops;
       if (c.mode == TokenSamplerMode::SAMPLE) {
-        params.invTemperature = acc.fill({1}, c.invTemperature);
-        params.topK = acc.fill({1}, c.topK);
-        params.topP = acc.fill({1}, c.topP);
+        params.invTemperature = tokenParam(0);
+        params.topK = tokenParam(1);
+        params.topP = tokenParam(2);
         params.topKActive = Gate::fixed(c.topK > 0 && c.topK < vocab);
         params.topPActive = Gate::fixed(c.topP > 0 && c.topP < 1);
         // The distribution row draws nothing: its uniforms belong to the sampling
@@ -521,14 +527,21 @@ void emitTokenStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispatc
       const auto& c = d.tokenFilter;
       TokenFilterParams<Value> params;
       params.stops = stops;
+      const bool penaltiesParams = c.kind == TokenSamplerExpansion::PENALTIES && (c.penaltiesActive || c.minPActive);
       params.penalties = Gate::fixed(c.penaltiesActive);
-      params.repetition = acc.fill({1}, c.repetitionPenalty);
-      params.frequency = acc.fill({1}, c.frequencyPenalty);
-      params.presence = acc.fill({1}, c.presencePenalty);
-      params.minP = Gate::fixed(c.minPActive); params.logMinP = acc.fill({1}, c.logMinP);
-      params.typicalP = Gate::fixed(c.typicalPActive); params.typicalTarget = acc.fill({1}, c.typicalP);
+      params.repetition = penaltiesParams ? tokenParam(0) : acc.fill({1}, c.repetitionPenalty);
+      params.frequency = penaltiesParams ? tokenParam(1) : acc.fill({1}, c.frequencyPenalty);
+      params.presence = penaltiesParams ? tokenParam(2) : acc.fill({1}, c.presencePenalty);
+      params.minP = Gate::fixed(c.minPActive);
+      params.logMinP = penaltiesParams ? tokenParam(3) : acc.fill({1}, c.logMinP);
+      params.typicalP = Gate::fixed(c.typicalPActive);
+      params.typicalTarget =
+          (c.kind == TokenSamplerExpansion::TYPICAL_P && c.typicalPActive) ? tokenParam(0) : acc.fill({1}, c.typicalP);
       params.xtc = Gate::fixed(c.xtcActive);
-      params.xtcProbability = acc.fill({1}, c.xtcProbability); params.xtcThreshold = acc.fill({1}, c.xtcThreshold);
+      params.xtcProbability =
+          (c.kind == TokenSamplerExpansion::XTC && c.xtcActive) ? tokenParam(0) : acc.fill({1}, c.xtcProbability);
+      params.xtcThreshold =
+          (c.kind == TokenSamplerExpansion::XTC && c.xtcActive) ? tokenParam(1) : acc.fill({1}, c.xtcThreshold);
       params.hasHistory = c.hasHistory && c.historyLength > 0; params.historyType = c.historyType;
       params.historyCapacity = c.historyLength; params.historyLength = ix.fill({1}, c.historyLength);
       params.countsReset = Gate::fixed(params.hasHistory);

@@ -65,17 +65,34 @@ DECLARE_SHAPE_FN(choose) {
   int mode = INT_ARG(0);
   auto numResults =
       NDArrayFactory::create_<LongType>(0L, block.launchContext());
+  auto widenFp8 = [](NDArray* arr) -> NDArray* {
+#ifdef HAS_FLOAT8
+    if (arr != nullptr && (arr->dataType() == DataType::FLOAT8 || arr->dataType() == DataType::FLOAT8_E5M2)) {
+      return arr->cast(DataType::FLOAT32);
+    }
+#else
+    (void)arr;
+#endif
+    return nullptr;
+  };
   if (block.width() > 1) {
     auto first = INPUT_VARIABLE(0);
     auto second = INPUT_VARIABLE(1);
+    NDArray* firstCast = widenFp8(first);
+    NDArray* secondCast = widenFp8(second);
 
-
-    helpers::chooseFunctorArray(block.launchContext(), first, second, mode, nullptr, numResults);
+    helpers::chooseFunctorArray(block.launchContext(), firstCast ? firstCast : first,
+                                secondCast ? secondCast : second, mode, nullptr, numResults);
+    delete firstCast;
+    delete secondCast;
   } else {
     auto first = INPUT_VARIABLE(0);
+    NDArray* firstCast = widenFp8(first);
     double scalar = T_ARG(0);
 
-    helpers::chooseFunctorScalar(block.launchContext(), first, scalar, mode, nullptr, numResults);
+    helpers::chooseFunctorScalar(block.launchContext(), firstCast ? firstCast : first, scalar, mode, nullptr,
+                                 numResults);
+    delete firstCast;
   }
 
   const LongType selected = numResults->e<LongType>(0);

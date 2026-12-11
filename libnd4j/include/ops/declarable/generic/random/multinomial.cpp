@@ -74,7 +74,10 @@ CUSTOM_OP_IMPL(random_multinomial, 2, 1, false, 0, 0) {
   }
 
   auto& rng = block.randomGenerator();
-  helpers::fillRandomMultiNomial(block.launchContext(), rng, *input, *output, numOfSamples, dimC);
+  NDArray* floatInput = input->isR() ? nullptr : input->cast(DataType::FLOAT32);
+  helpers::fillRandomMultiNomial(block.launchContext(), rng, floatInput ? *floatInput : *input, *output, numOfSamples,
+                                 dimC);
+  delete floatInput;
   return Status::OK;
 }
 

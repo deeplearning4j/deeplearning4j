@@ -145,12 +145,27 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Gaussian requires either TArgs or 3 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Gaussian requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "Gaussian: per-element means length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStored = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* yDrawn = castStored ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(mean), static_cast<double>(stdev)});
+        NDArray::prepareSpecialUse({z}, {yDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), random::GaussianDistribution,
+                                        &block.randomGenerator(), sd::LegacyTensorArg::fromArray(z),
+                                        sd::LegacyTensorArg::fromArray(yDrawn), sd::LegacyTensorArg::fromArray(z),
+                                        extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {yDrawn});
+        if (yDrawn != input) delete yDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Gaussian requires pure shape as first argument");
 
-
-      RandomLauncher::fillGaussian(block.launchContext(), block.randomGenerator(), z, mean, stdev);
-
+        RandomLauncher::fillGaussian(block.launchContext(), block.randomGenerator(), z, mean, stdev);
+      }
 
     } break;
     case random::BernoulliDistribution: {
@@ -167,12 +182,26 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Bernoulli requires either 1 TArg or 2 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Bernoulli requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "Bernoulli: per-element probability length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStored = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* xDrawn = castStored ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(prob)});
+        NDArray::prepareSpecialUse({z}, {xDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), random::BernoulliDistribution,
+                                        &block.randomGenerator(), sd::LegacyTensorArg::fromArray(xDrawn),
+                                        sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {xDrawn});
+        if (xDrawn != input) delete xDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Bernoulli requires pure shape as first argument");
 
-
-      RandomLauncher::fillBernoulli(block.launchContext(), block.randomGenerator(), z, prob);
-
+        RandomLauncher::fillBernoulli(block.launchContext(), block.randomGenerator(), z, prob);
+      }
 
     } break;
     case random::BinomialDistribution:
@@ -199,11 +228,24 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Binomial requires either TArgs/IArgs or 3 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Binomial requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        auto* outVar = OUTPUT_VARIABLE(0);
+        NDArray* ySrc = (opNum == random::BinomialDistributionEx && block.width() == 2) ? INPUT_VARIABLE(1) : input;
+        const bool castStored = (z != outVar && ySrc->dataType() == outVar->dataType());
+        NDArray* yDrawn = (castStored || ySrc->dataType() != z->dataType()) ? ySrc->cast(z->dataType()) : ySrc;
+        ExtraArguments extras({static_cast<double>(trials), static_cast<double>(prob)});
+        NDArray::prepareSpecialUse({z}, {yDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), opNum, &block.randomGenerator(),
+                                        sd::LegacyTensorArg::fromArray(z), sd::LegacyTensorArg::fromArray(yDrawn),
+                                        sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {yDrawn});
+        if (yDrawn != ySrc) delete yDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Binomial requires pure shape as first argument");
 
-
-      RandomLauncher::fillBinomial(block.launchContext(), block.randomGenerator(), z, trials, prob);
+        RandomLauncher::fillBinomial(block.launchContext(), block.randomGenerator(), z, trials, prob);
+      }
 
     } break;
     case random::LogNormalDistribution: {
@@ -224,11 +266,27 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "LogNormal requires either TArgs or 3 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "LogNormal requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "LogNormal: per-element means length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStored = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* yDrawn = castStored ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(mean), static_cast<double>(stdev)});
+        NDArray::prepareSpecialUse({z}, {yDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), random::LogNormalDistribution,
+                                        &block.randomGenerator(), sd::LegacyTensorArg::fromArray(z),
+                                        sd::LegacyTensorArg::fromArray(yDrawn), sd::LegacyTensorArg::fromArray(z),
+                                        extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {yDrawn});
+        if (yDrawn != input) delete yDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "LogNormal requires pure shape as first argument");
 
-
-      RandomLauncher::fillLogNormal(block.launchContext(), block.randomGenerator(), z, mean, stdev);
+        RandomLauncher::fillLogNormal(block.launchContext(), block.randomGenerator(), z, mean, stdev);
+      }
 
     } break;
     case random::TruncatedNormalDistribution: {
@@ -249,11 +307,27 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "TruncatedNormal requires either TArgs or 3 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "TruncatedNormal requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "TruncatedNormal: per-element means length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStored = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* yDrawn = castStored ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(mean), static_cast<double>(stdev)});
+        NDArray::prepareSpecialUse({z}, {yDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), random::TruncatedNormalDistribution,
+                                        &block.randomGenerator(), sd::LegacyTensorArg::fromArray(z),
+                                        sd::LegacyTensorArg::fromArray(yDrawn), sd::LegacyTensorArg::fromArray(z),
+                                        extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {yDrawn});
+        if (yDrawn != input) delete yDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "TruncatedNormal requires pure shape as first argument");
 
-
-      RandomLauncher::fillTruncatedNormal(block.launchContext(), block.randomGenerator(), z, mean, stdev);
+        RandomLauncher::fillTruncatedNormal(block.launchContext(), block.randomGenerator(), z, mean, stdev);
+      }
     } break;
     case random::PoissonDistribution: {
       // Poisson samples with rate lambda
@@ -269,11 +343,26 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Poisson requires either 1 TArg or 2 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Poisson requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "Poisson: per-element lambda length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStored = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* xDrawn = castStored ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(lambda)});
+        NDArray::prepareSpecialUse({z}, {xDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), random::PoissonDistribution,
+                                        &block.randomGenerator(), sd::LegacyTensorArg::fromArray(xDrawn),
+                                        sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {xDrawn});
+        if (xDrawn != input) delete xDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Poisson requires pure shape as first argument");
 
-
-      RandomLauncher::fillPoisson(block.launchContext(), block.randomGenerator(), z, lambda);
+        RandomLauncher::fillPoisson(block.launchContext(), block.randomGenerator(), z, lambda);
+      }
     } break;
     case random::GammaDistribution: {
       // Gamma samples with shape alpha and rate beta
@@ -293,11 +382,44 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Gamma requires either 2 TArgs or 3 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Gamma requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "Gamma: per-element alpha length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStoredX = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* xDrawn = castStoredX ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(alpha), static_cast<double>(beta)});
+        // Per-element beta (y) is INPUT_VARIABLE(1) only when block.width() == 2 (parameters from TArgs);
+        // when block.width() > 2, inputs 1 and 2 are the scalar alpha and beta parameters read above.
+        if (block.width() == 2) {
+          auto y = INPUT_VARIABLE(1);
+          REQUIRE_TRUE(y->lengthOf() == z->lengthOf(), 0,
+                       "Gamma: per-element beta length (%lld) must match output length (%lld)",
+                       (long long)y->lengthOf(), (long long)z->lengthOf());
+          const bool castStoredY = (z != outVar && y->dataType() == outVar->dataType());
+          NDArray* yDrawn = castStoredY ? y->cast(z->dataType()) : y;
+          NDArray::prepareSpecialUse({z}, {xDrawn, yDrawn});
+          NativeOpExecutioner::execRandom(block.launchContext(), random::GammaDistribution,
+                                          &block.randomGenerator(), sd::LegacyTensorArg::fromArray(xDrawn),
+                                          sd::LegacyTensorArg::fromArray(yDrawn), sd::LegacyTensorArg::fromArray(z),
+                                          extras.argumentsAsT(z->dataType()));
+          NDArray::registerSpecialUse({z}, {xDrawn, yDrawn});
+          if (yDrawn != y) delete yDrawn;
+        } else {
+          NDArray::prepareSpecialUse({z}, {xDrawn});
+          NativeOpExecutioner::execRandom(block.launchContext(), random::GammaDistribution,
+                                          &block.randomGenerator(), sd::LegacyTensorArg::fromArray(xDrawn),
+                                          sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+          NDArray::registerSpecialUse({z}, {xDrawn});
+        }
+        if (xDrawn != input) delete xDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Gamma requires pure shape as first argument");
 
-
-      RandomLauncher::fillGamma(block.launchContext(), block.randomGenerator(), z, alpha, beta);
+        RandomLauncher::fillGamma(block.launchContext(), block.randomGenerator(), z, alpha, beta);
+      }
     } break;
     case random::ExponentialDistribution:
     case random::ExponentialDistributionInv: {
@@ -314,13 +436,29 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Exponential requires either 1 TArg or 2 arguments to be present");
       }
 
-      // Generator-only form: no shape tensor; the output already has the shape either way.
-      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Exponential requires pure shape as first argument");
+      if (block.shapeFunctionOverride() && input != nullptr) {
+        REQUIRE_TRUE(input->lengthOf() == z->lengthOf(), 0,
+                     "Exponential: per-element lambda length (%lld) must match output length (%lld)",
+                     (long long)input->lengthOf(), (long long)z->lengthOf());
+        auto* outVar = OUTPUT_VARIABLE(0);
+        const bool castStored = (z != outVar && input->dataType() == outVar->dataType());
+        NDArray* xDrawn = castStored ? input->cast(z->dataType()) : input;
+        ExtraArguments extras({static_cast<double>(lambda)});
+        NDArray::prepareSpecialUse({z}, {xDrawn});
+        NativeOpExecutioner::execRandom(block.launchContext(), opNum, &block.randomGenerator(),
+                                        sd::LegacyTensorArg::fromArray(xDrawn), sd::LegacyTensorArg::fromArray(z),
+                                        extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {xDrawn});
+        if (xDrawn != input) delete xDrawn;
+      } else {
+        // Generator-only form: no shape tensor; the output already has the shape either way.
+        REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Exponential requires pure shape as first argument");
 
-      if (opNum == random::ExponentialDistribution)
-        RandomLauncher::fillExponential(block.launchContext(), block.randomGenerator(), z, lambda);
-      else
-        RandomLauncher::fillExponentialInv(block.launchContext(), block.randomGenerator(), z, lambda);
+        if (opNum == random::ExponentialDistribution)
+          RandomLauncher::fillExponential(block.launchContext(), block.randomGenerator(), z, lambda);
+        else
+          RandomLauncher::fillExponentialInv(block.launchContext(), block.randomGenerator(), z, lambda);
+      }
     } break;
     case random::ProbablisticMerge: {
       // z[i] = draw <= probability ? y[i] : x[i] (ops/random_ops.h): both operands are data
@@ -413,7 +551,13 @@ Status LegacyRandomOp::validateAndExecute_(Context& block, NDArray* z) {
         REQUIRE_TRUE(false, 0, "Linspace requires either TArgs or 3 arguments to be present");
       }
 
-      if (step == 0.0) {
+      if (z->isR()) {
+        ExtraArguments extras({from, to, step});
+        NDArray::prepareSpecialUse({z}, {});
+        NativeOpExecutioner::execRandom(block.launchContext(), random::Linspace, &block.randomGenerator(),
+                                        sd::LegacyTensorArg::fromArray(z), extras.argumentsAsT(z->dataType()));
+        NDArray::registerSpecialUse({z}, {});
+      } else if (step == 0.0) {
         z->linspace(from, (to - from) / (static_cast<double>(z->lengthOf()) - 1.));
       } else {
         z->linspace(from, step);

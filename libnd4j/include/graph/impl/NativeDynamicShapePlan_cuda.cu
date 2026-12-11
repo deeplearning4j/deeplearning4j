@@ -63,6 +63,8 @@
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspSegmentHelpers.h>
+#include <graph/DspAnalysisUtils.h>
+#include <graph/dispatch/ArithmeticSequenceContractSlot.h>
 #include <graph/cuda/CudaGraphReplayHandle.h>
 #include <graph/DspStreamGuard.h>
 #include <graph/DspThreadState.h>
@@ -1034,6 +1036,15 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                  (int)seg.exec.outcome, (int)seg.def.isCapturable);
         return sbsStatus;
       }
+      if (!pendingReboundWritebacks_.empty() && sbsExternals == effectiveExternals_) {
+        const std::string writebackError = flushReboundWritebacks(
+            stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr,
+            seg.def.startSlot, seg.def.endSlot);
+        if (!writebackError.empty()) {
+          return cudaPlanFailure("CUDA frozen fast-path slot-by-slot write-back failed: seg[%d-%d]: %s",
+                                 seg.def.startSlot, seg.def.endSlot, writebackError.c_str());
+        }
+      }
       seg.exec.executionCount++;
       return Status::OK;
     }
@@ -1404,6 +1415,60 @@ bool NativeDynamicShapePlan::platformShouldKeepSegmentCache(const GraphSegment& 
 // Platform dispatch: Bounded precompilation
 // ===============================================================================
 
+namespace {
+bool syncSegmentLiveHostControlsOnCuda(const GraphSegment& seg, NativeSlot* slots, int numSlots,
+                                       NDArray** outputSlots, int totalOutputSlots, void* stream,
+                                       NativeDynamicShapePlan* plan) {
+  if (outputSlots == nullptr || totalOutputSlots <= 0 || slots == nullptr ||
+      seg.def.startSlot < 0 || seg.def.endSlot >= numSlots) {
+    return true;
+  }
+  void* controlSyncStream = dspGetExecutionStream();
+  if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
+  if (dspStreamIsCapturing(controlSyncStream)) return true;
+  std::vector<NDArray*> pendingControls;
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    const NativeSlot& slot = slots[s];
+    const bool isValueDep = slot.flags.outputShapeDependsOnInputValues;
+    const bool isHostReadback = slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK);
+    if (!isValueDep && !isHostReadback) continue;
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      const int srcIdx = slot.wiring.inputSourceIndices[i];
+      if (srcIdx < 0 || srcIdx >= totalOutputSlots) continue;
+      bool internalToSeg = false;
+      for (int ps = seg.def.startSlot; ps <= seg.def.endSlot && !internalToSeg; ++ps) {
+        for (int o = 0; o < slots[ps].wiring.numOutputs; ++o) {
+          if (slots[ps].wiring.outputSlotIndices[o] == srcIdx) {
+            internalToSeg = true;
+            break;
+          }
+        }
+      }
+      if (internalToSeg) continue;
+      NDArray* produced = outputSlots[srcIdx];
+      if (produced == nullptr) continue;
+      const bool needsSync =
+          (isValueDep && dsp::isShapeValueControlInput(slot, i, produced)) ||
+          (isHostReadback && produced->lengthOf() <= (LongType{1} << 16) &&
+           kernelspec::constantSourceAdmissionReason(slots, s, i).empty());
+      if (!needsSync) continue;
+      auto* buf = produced->dataBuffer();
+      if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
+        pendingControls.push_back(produced);
+      }
+    }
+  }
+  if (!pendingControls.empty()) {
+    if (controlSyncStream != nullptr) {
+      if (plan != nullptr) plan->noteHostWait();
+      if (!dspSynchronizeStream(controlSyncStream)) return false;
+    }
+    NDArray::preparePrimaryUse({}, pendingControls);
+  }
+  return true;
+}
+}  // namespace
+
 void NativeDynamicShapePlan::platformPrecompileSegments(
     NDArray** externalInputs, int numExternalInputs) {
   DSP_REQUIRE_PLAN_PHASE_AT_MOST(PlanPhase::SHAPES_FROZEN, "platformPrecompileSegments");
@@ -1437,6 +1502,7 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     if (seg.exec.compilationFailed) continue;
     bool tryCapture = seg.def.isCapturable || (!planLifecycle_.isSlotBySlot() && executeCount_ > 0);
     if (!tryCapture) continue;
+    syncSegmentLiveHostControlsOnCuda(seg, slots_, numSlots_, outputSlots_, totalOutputSlots_, nullptr, this);
     const auto admitted = GraphBackendResolver::resolveSegment(
         makeSegmentGraphBackendRequest(seg), segmentGraphBackendCandidates(seg), slots_,
         seg.def.startSlot, seg.def.endSlot, seg.resolvedGraphBackend);
@@ -1828,8 +1894,14 @@ cudaStream_t NativeDynamicShapePlan::kernelStatusDeviceStream(int device) const 
 
 bool NativeDynamicShapePlan::platformConsumeKernelStatus(void* stream, std::string& detail) const {
   const int current = planKernelStatusCurrentDevice("consume");
-  if (!noteKernelStatusDevice(current)) {
-    const std::string message = "kernel status consume: device " + std::to_string(current) +
+  const int boundaryDevice =
+      (stream != nullptr && ownedStream_ != nullptr && ownedStreamDeviceId_ >= 0) ? ownedStreamDeviceId_ : current;
+  PlanKernelStatusDeviceScope scope(current);
+  if (boundaryDevice != current) {
+    scope.enter(boundaryDevice, "consume");
+  }
+  if (!noteKernelStatusDevice(boundaryDevice)) {
+    const std::string message = "kernel status consume: device " + std::to_string(boundaryDevice) +
                                 " is outside the " + std::to_string(kernelStatusDevices_.size()) +
                                 " devices counted at plan construction";
     THROW_EXCEPTION(message.c_str());
@@ -1839,19 +1911,18 @@ bool NativeDynamicShapePlan::platformConsumeKernelStatus(void* stream, std::stri
     detail = describeKernelStatus(report);
     return true;
   }
-  if (!kernelStatusOtherDevicesFlagged(current)) return false;
+  if (!kernelStatusOtherDevicesFlagged(boundaryDevice)) return false;
   // Under a capture of the boundary stream the other devices wait for the next boundary: their records are sticky.
   cudaStream_t boundaryStream = planKernelStatusBoundaryStream(stream);
   if (DebugHelper::streamIsBeingCaptured(&boundaryStream)) return false;
   const int devices = static_cast<int>(kernelStatusDevices_.size());
-  PlanKernelStatusDeviceScope scope(current);
   for (int device = 0; device < devices; device++) {
-    if (device == current || kernelStatusDevices_[device].load(std::memory_order_acquire) == 0) continue;
+    if (device == boundaryDevice || kernelStatusDevices_[device].load(std::memory_order_acquire) == 0) continue;
     scope.enter(device, "consume");
     cudaStream_t deviceStream = kernelStatusDeviceStream(device);
     if (consumeKernelStatus(LaunchContext::defaultContext(), &deviceStream, report)) {
       DSP_DIAG(EXECUTE, "kernel status: plan=%p consumed a refusal from device %d at a boundary on device %d",
-               static_cast<const void*>(this), device, current);
+               static_cast<const void*>(this), device, boundaryDevice);
       detail = describeKernelStatus(report);
       return true;
     }
@@ -1861,14 +1932,20 @@ bool NativeDynamicShapePlan::platformConsumeKernelStatus(void* stream, std::stri
 
 void NativeDynamicShapePlan::platformPublishKernelStatus(void* stream) {
   const int current = planKernelStatusCurrentDevice("publish");
-  if (!noteKernelStatusDevice(current)) {
-    const std::string message = "kernel status publish: device " + std::to_string(current) +
+  const int boundaryDevice =
+      (stream != nullptr && ownedStream_ != nullptr && ownedStreamDeviceId_ >= 0) ? ownedStreamDeviceId_ : current;
+  PlanKernelStatusDeviceScope outerScope(current);
+  if (boundaryDevice != current) {
+    outerScope.enter(boundaryDevice, "publish");
+  }
+  if (!noteKernelStatusDevice(boundaryDevice)) {
+    const std::string message = "kernel status publish: device " + std::to_string(boundaryDevice) +
                                 " is outside the " + std::to_string(kernelStatusDevices_.size()) +
                                 " devices counted at plan construction";
     THROW_EXCEPTION(message.c_str());
   }
   publishKernelStatus(LaunchContext::defaultContext(), stream);
-  if (!kernelStatusOtherDevicesFlagged(current)) return;
+  if (!kernelStatusOtherDevicesFlagged(boundaryDevice)) return;
   // A wait recorded into a capture would make the graph depend on another device's stream: under a capture of the
   // exit stream the other devices are published by the next boundary outside it (their records are sticky).
   cudaStream_t boundaryStream = planKernelStatusBoundaryStream(stream);
@@ -1876,9 +1953,9 @@ void NativeDynamicShapePlan::platformPublishKernelStatus(void* stream) {
   const int devices = static_cast<int>(kernelStatusDevices_.size());
   std::lock_guard<std::mutex> lock(kernelStatusPublishMutex_);
   {
-    PlanKernelStatusDeviceScope scope(current);
+    PlanKernelStatusDeviceScope scope(boundaryDevice);
     for (int device = 0; device < devices; device++) {
-      if (device == current || kernelStatusDevices_[device].load(std::memory_order_acquire) == 0) continue;
+      if (device == boundaryDevice || kernelStatusDevices_[device].load(std::memory_order_acquire) == 0) continue;
       scope.enter(device, "publish");
       cudaStream_t deviceStream = kernelStatusDeviceStream(device);
       publishKernelStatus(LaunchContext::defaultContext(), &deviceStream);
@@ -1894,7 +1971,7 @@ void NativeDynamicShapePlan::platformPublishKernelStatus(void* stream) {
   // recorded above (or, for a device that is current here, by an earlier exit: a wait on that record is already
   // satisfied or ordered before this one).
   for (int device = 0; device < devices; device++) {
-    if (device == current || kernelStatusEvents_[static_cast<size_t>(device)] == nullptr) continue;
+    if (device == boundaryDevice || kernelStatusEvents_[static_cast<size_t>(device)] == nullptr) continue;
     planKernelStatusCheck(cudaStreamWaitEvent(boundaryStream, kernelStatusEvents_[static_cast<size_t>(device)], 0),
                           "publish", "cudaStreamWaitEvent (exit stream after the device's publication)", device);
   }
@@ -2379,6 +2456,15 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
 
   switch (segment.def.selectedBackend) {
     case SelectedBackend::GRAPH_BACKEND: {
+      if (!syncSegmentLiveHostControlsOnCuda(segment, slots_, numSlots_, outputSlots_,
+                                             totalOutputSlots_, stream, this)) {
+        recordPlanFailureIfMissing(
+            Status::KERNEL_FAILURE,
+            "segment [" + std::to_string(segment.def.startSlot) + "-" +
+                std::to_string(segment.def.endSlot) +
+                "] failed to synchronize stream before shape-control host read");
+        return Status::KERNEL_FAILURE;
+      }
       const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(segment);
       const auto backendCandidates = segmentGraphBackendCandidates(segment);
       if (backendCandidates.empty()) {
@@ -2397,9 +2483,33 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
       // Apply the same backend-neutral admission gate used by CPU,
       // accelerator, and precompile paths. Rejection is not a compilation
       // failure; it requests explicit plan-level execution.
-      const auto admitted = GraphBackendResolver::resolveSegment(
+      auto admitted = GraphBackendResolver::resolveSegment(
           backendRequest, backendCandidates, slots_, segment.def.startSlot,
           segment.def.endSlot, segment.resolvedGraphBackend);
+      if (admitted.empty() && segment.exec.segPhase.isSealed() &&
+          segment.resolvedGraphBackend != nullptr &&
+          std::find(backendCandidates.begin(), backendCandidates.end(), segment.resolvedGraphBackend) !=
+              backendCandidates.end()) {
+        // Mirror NativeDynamicShapePlan_segments.cpp's sealed drift refresh: a sealed segment's
+        // re-admission reads each output slot's recorded extent from the previous call. When a
+        // boundary extent or declared shape-value input (e.g. gather axis, top_k k) has drifted,
+        // the recorded output extent is stale by definition; hand the committed backend to
+        // executeSegmentWithGpuGraph -> segDispatchCompile so shape-change warmup refreshes the
+        // extents and re-admits on the live shapes.
+        const LongType liveShapeKey = computeSegmentShapeKey(segment, externalInputs, numExternalInputs);
+        const LongType compiledShapeKey = segment.def.shapeKeyState.compiledShapeKey;
+        const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
+        DSP_DIAG(BACKEND,
+                 "platformExecuteSegmentWithBackends: seg[%d-%d] sealed admission declined on recorded extents; "
+                 "liveShapeKey=%lld compiledShapeKey=%lld drifted=%d -> %s",
+                 segment.def.startSlot, segment.def.endSlot, static_cast<long long>(liveShapeKey),
+                 static_cast<long long>(compiledShapeKey), drifted ? 1 : 0,
+                 drifted ? "refresh shapes then re-admit on live extents via the committed backend"
+                         : "fail closed (shapes unchanged)");
+        if (drifted) {
+          admitted.assign(1, segment.resolvedGraphBackend);
+        }
+      }
       if (admitted.empty()) {
         // A sealed segment owns a compiled artifact published by a backend
         // that admitted this range at compile time. A re-admission answer

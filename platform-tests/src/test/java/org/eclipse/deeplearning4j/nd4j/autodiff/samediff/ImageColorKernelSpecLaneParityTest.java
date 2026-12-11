@@ -44,18 +44,22 @@ class ImageColorKernelSpecLaneParityTest {
             "rgb_to_hsv", "rgb_to_yiq", "yiq_to_rgb", "rgb_to_yuv", "yuv_to_rgb", "affine_grid");
     private static final List<DataType> DTYPES = Arrays.asList(
             DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.BFLOAT16);
-    // oneDNN Graph has neither INPUT_GATHER nor a translated SUM monoid; its
-    // native-region supply is not an image-program compilation claim.
+    // oneDNN Graph has a translated SUM monoid (TensorOp::REDUCE) for F32/F16/BF16,
+    // so it compiles adjust_contrast directly; it lacks INPUT_GATHER and F64 compute,
+    // so all other image/color rows and DOUBLE cells cannot claim central emission.
     private static final List<LaneUnderTest> LANES = Arrays.asList(LaneUnderTest.CPU_MLIR,
-            LaneUnderTest.MLX, LaneUnderTest.OPENVINO, LaneUnderTest.TRITON, LaneUnderTest.VULKAN,
-            LaneUnderTest.NVRTC, LaneUnderTest.PTX);
+            LaneUnderTest.ONEDNN_GRAPH, LaneUnderTest.MLX, LaneUnderTest.OPENVINO, LaneUnderTest.TRITON,
+            LaneUnderTest.VULKAN, LaneUnderTest.NVRTC, LaneUnderTest.PTX);
 
     private static boolean exactTuple(LaneUnderTest lane, String row, DataType dtype) {
+        if (lane == LaneUnderTest.ONEDNN_GRAPH) {
+            return row.equals("adjust_contrast") && dtype != DataType.DOUBLE;
+        }
         // OpenVINO's CPU plugin computes floating arithmetic only in FLOAT32.
         // Contrast-v2 accumulates in DOUBLE; affine coordinates are DOUBLE
         // expressions even when the final image storage is narrower.
-        return lane != LaneUnderTest.ONEDNN_GRAPH && (lane != LaneUnderTest.OPENVINO
-                || (dtype != DataType.DOUBLE && !row.equals("adjust_contrast_v2") && !row.equals("affine_grid")));
+        return lane != LaneUnderTest.OPENVINO
+                || (dtype != DataType.DOUBLE && !row.equals("adjust_contrast_v2") && !row.equals("affine_grid"));
     }
 
     static Stream<Arguments> imageColorCases() {
@@ -76,8 +80,8 @@ class ImageColorKernelSpecLaneParityTest {
         Map<String, Set<DataType>> rows = Collections.singletonMap(row, Collections.singleton(dtype));
         List<Object[]> cases = KernelSpecLaneRowParityTest.primitiveConformanceCases(
                 rows, Collections.singleton(lane)).collect(Collectors.toList());
-        assertEquals(1, cases.size(), "The required catalog cell must not disappear from the parity harness");
-        ((Runnable) cases.get(0)[1]).run();
+        assertTrue(!cases.isEmpty(), "The required catalog cell must not disappear from the parity harness");
+        for (Object[] c : cases) ((Runnable) c[1]).run();
     }
 
     static Stream<Arguments> vendorPrimitiveLimitCases() {
@@ -93,11 +97,12 @@ class ImageColorKernelSpecLaneParityTest {
     @MethodSource("vendorPrimitiveLimitCases")
     void vendorPrimitiveContractsDoNotClaimNativeSupplyAsEmission(LaneUnderTest lane, String row, DataType dtype) {
         lane.requireRunnable();
-        String prefix = "COVERAGE " + lane.coverageEngineName + " " + row + " "
-                + LaneUnderTest.coverageDtypeCode(dtype) + " ";
-        assertTrue(Nd4j.getNativeOps().kernelSpecRowSweepReport(row).contains(prefix), prefix + "must exist");
+        String code = LaneUnderTest.coverageDtypeCode(dtype);
+        String base = "COVERAGE " + lane.coverageEngineName + " " + row + " " + code;
+        String report = Nd4j.getNativeOps().kernelSpecRowSweepReport(row);
+        assertTrue(report.contains(base + " ") || report.contains(base + ">" + code + " "), base + " must exist");
         assertNotEquals("CENTRAL_TYPED_ADMISSION", lane.coverageVerdict(row, dtype),
-                prefix + "cannot claim a primitive or computation width the vendor does not implement");
+                base + " cannot claim a primitive or computation width the vendor does not implement");
     }
 
     static Stream<Arguments> channelBoundaryCases() {

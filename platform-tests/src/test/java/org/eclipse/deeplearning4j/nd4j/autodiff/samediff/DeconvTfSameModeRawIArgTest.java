@@ -71,10 +71,11 @@ class DeconvTfSameModeRawIArgTest {
     private static final long[] DECONV3D_IARGS_SAME2 = {3, 3, 3, 2, 2, 2, 0, 0, 0, 1, 1, 1, 2};
 
     // deconv2d_tf: NCHW (iArg 9 absent), wFormat 0 (iArg 10 absent). Kernel 3, stride 2, isSameMode = 2.
+    // calcOutDimConv treats 1 and 2 alike as SAME: ceil(i / s) = (i + s - 1) / s.
     private static final long[] DECONV2D_GRAD_I = {1, 2, 4, 5};
     private static final long[] DECONV2D_WEIGHTS = {3, 3, 2, 3};
-    private static final long DECONV2D_OUT_H = (4 + 2 - 1) / 2 + 1;   // 3
-    private static final long DECONV2D_OUT_W = (5 + 2 - 1) / 2 + 1;   // 3
+    private static final long DECONV2D_OUT_H = (4 + 2 - 1) / 2;       // 2
+    private static final long DECONV2D_OUT_W = (5 + 2 - 1) / 2;       // 3
     private static final long[] DECONV2D_GRAD_O = {1, 3, DECONV2D_OUT_H, DECONV2D_OUT_W};
     private static final long[] DECONV2D_IARGS_SAME2 = {3, 3, 2, 2, 0, 0, 1, 1, 2};
 

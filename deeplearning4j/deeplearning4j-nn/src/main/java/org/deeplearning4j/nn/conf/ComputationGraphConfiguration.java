@@ -28,6 +28,7 @@ import org.deeplearning4j.nn.conf.graph.MergeVertex;
 import org.deeplearning4j.nn.conf.graph.rnn.LastTimeStepVertex;
 import org.deeplearning4j.nn.conf.inputs.InputType;
 import org.deeplearning4j.nn.conf.layers.BaseLayer;
+import org.deeplearning4j.nn.conf.layers.BatchNormalization;
 import org.deeplearning4j.nn.conf.layers.GlobalPoolingLayer;
 import org.deeplearning4j.nn.conf.layers.Layer;
 import org.deeplearning4j.nn.conf.layers.OutputLayer;
@@ -38,6 +39,7 @@ import org.deeplearning4j.nn.conf.memory.NetworkMemoryReport;
 import org.deeplearning4j.nn.conf.serde.ComputationGraphConfigurationDeserializer;
 import org.deeplearning4j.nn.conf.serde.JsonMappers;
 import org.deeplearning4j.nn.conf.serde.MultiLayerConfigurationDeserializer;
+import org.deeplearning4j.nn.params.BatchNormalizationParamInitializer;
 import org.deeplearning4j.nn.weights.IWeightInit;
 import org.deeplearning4j.nn.weights.WeightInit;
 import org.deeplearning4j.util.OutputLayerUtil;
@@ -45,6 +47,7 @@ import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.activations.Activation;
 import org.nd4j.linalg.activations.IActivation;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.shade.jackson.core.JsonParser;
 import org.nd4j.shade.jackson.databind.*;
 import org.nd4j.shade.jackson.databind.deser.BeanDeserializerModifier;
 import org.nd4j.shade.jackson.databind.exc.InvalidTypeIdException;
@@ -124,6 +127,7 @@ public class ComputationGraphConfiguration implements Serializable, Cloneable {
         ret.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         ret.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
         ret.configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
+        ret.configure(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION, true);
         ret.enable(SerializationFeature.INDENT_OUTPUT);
 
         SimpleModule customDeserializerModule = new SimpleModule();
@@ -149,6 +153,7 @@ public class ComputationGraphConfiguration implements Serializable, Cloneable {
         ret.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         ret.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
         ret.configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
+        ret.configure(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION, true);
         ret.enable(SerializationFeature.INDENT_OUTPUT);
 
         SimpleModule customDeserializerModule = new SimpleModule();
@@ -226,7 +231,7 @@ public class ComputationGraphConfiguration implements Serializable, Cloneable {
             if(e.getMessage().contains("@class")){
                 try{
                     //JSON may be legacy (1.0.0-alpha or earlier), attempt to load it using old format
-                    return JsonMappers.getLegacyMapper().readValue(json, ComputationGraphConfiguration.class);
+                    conf = JsonMappers.getLegacyMapper().readValue(json, ComputationGraphConfiguration.class);
                 } catch (InvalidTypeIdException e2){
                     //Check for legacy custom layers: "Could not resolve type id 'CustomLayer' as a subtype of [simple type, class org.deeplearning4j.nn.conf.layers.Layer]: known type ids = [Bidirectional, CenterLossOutputLayer, CnnLossLayer, ..."
                     //1.0.0-beta5: dropping support for custom layers defined in pre-1.0.0-beta format. Built-in layers from these formats still work
@@ -240,8 +245,9 @@ public class ComputationGraphConfiguration implements Serializable, Cloneable {
                 } catch (IOException e2){
                     throw new RuntimeException(e2);
                 }
+            } else {
+                throw new RuntimeException(e);
             }
-            throw new RuntimeException(e);
         } catch (Exception e) {
             //Check if this exception came from legacy deserializer...
             String msg = e.getMessage();
@@ -302,7 +308,15 @@ public class ComputationGraphConfiguration implements Serializable, Cloneable {
                     }
                 }
 
-                handleLegacyWeightInitFromJson(json, layer, mapper, vertices);
+                handleLegacyWeightInitFromJson(json, entry.getKey(), layer, mapper, vertices);
+                if (layer instanceof BatchNormalization) {
+                    BatchNormalization bn = (BatchNormalization) layer;
+                    List<String> vars = lv.getLayerConf().getVariables();
+                    if (vars != null && !vars.isEmpty()) {
+                        boolean isVariance = vars.contains(BatchNormalizationParamInitializer.GLOBAL_VAR);
+                        bn.setUseLogStd(!isVariance);
+                    }
+                }
             }
         }
 
@@ -314,35 +328,50 @@ public class ComputationGraphConfiguration implements Serializable, Cloneable {
      * above.
      * @return True if all is well and layer iteration shall continue. False else-wise.
      */
-    private static void handleLegacyWeightInitFromJson(String json, Layer layer, ObjectMapper mapper, JsonNode vertices) {
+    private static void handleLegacyWeightInitFromJson(String json, String vertexName, Layer layer, ObjectMapper mapper, JsonNode vertices) {
         if (layer instanceof BaseLayer && ((BaseLayer) layer).getWeightInitFn() == null) {
-            String layerName = layer.getLayerName();
-
             try {
                 if (vertices == null) {
                     JsonNode jsonNode = mapper.readTree(json);
                     vertices = jsonNode.get("vertices");
                 }
+                if (vertices == null) {
+                    return;
+                }
 
-                JsonNode vertexNode = vertices.get(layerName);
-                JsonNode layerVertexNode = vertexNode.get("LayerVertex");
+                JsonNode vertexNode = vertices.get(vertexName);
+                if (vertexNode == null && layer.getLayerName() != null) {
+                    vertexNode = vertices.get(layer.getLayerName());
+                }
+                if (vertexNode == null) {
+                    return;
+                }
+                JsonNode layerVertexNode = vertexNode.has("layerConf") ? vertexNode : vertexNode.get("LayerVertex");
                 if (layerVertexNode == null || !layerVertexNode.has("layerConf")
                         || !layerVertexNode.get("layerConf").has("layer")) {
                     return;
                 }
                 JsonNode layerWrapperNode = layerVertexNode.get("layerConf").get("layer");
 
-                if (layerWrapperNode == null || layerWrapperNode.size() != 1) {
+                if (layerWrapperNode == null) {
                     return;
                 }
 
-                JsonNode layerNode = layerWrapperNode.elements().next();
+                JsonNode layerNode;
+                if (layerWrapperNode.has("@class")) {
+                    layerNode = layerWrapperNode;
+                } else if (layerWrapperNode.size() == 1) {
+                    layerNode = layerWrapperNode.elements().next();
+                } else {
+                    return;
+                }
                 JsonNode weightInit = layerNode.get("weightInit"); //Should only have 1 element: "dense", "output", etc
                 JsonNode distribution = layerNode.get("dist");
 
                 Distribution dist = null;
                 if(distribution != null) {
-                    dist = mapper.treeToValue(distribution, Distribution.class);
+                    ObjectMapper distMapper = distribution.has("@class") ? mapper : JsonMappers.getLegacyMapper();
+                    dist = distMapper.treeToValue(distribution, Distribution.class);
                 }
 
                 if (weightInit != null) {

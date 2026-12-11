@@ -3353,6 +3353,19 @@ static NDArray* mmulMxMImpl( NDArray* A,  NDArray* B, NDArray* C, const double a
   }
   if (C->isEmpty()) return C;
 
+  // If C shares storage with A or B, writing C (or BLAS scaling C by beta first)
+  // corrupts unread operand elements. Snapshot any aliased input first.
+  const bool aliasA = (A->dataBuffer() != nullptr && A->dataBuffer() == C->dataBuffer());
+  const bool aliasB = (B->dataBuffer() != nullptr && B->dataBuffer() == C->dataBuffer());
+  if (aliasA || aliasB) {
+    NDArray* safeA = aliasA ? A->dup() : A;
+    NDArray* safeB = aliasB ? B->dup() : B;
+    mmulMxMImpl(safeA, safeB, C, alpha, beta, outOrder);
+    if (aliasA) delete safeA;
+    if (aliasB) delete safeB;
+    return C;
+  }
+
   const auto aType = A->dataType();
   const auto bType = B->dataType();
   const auto cType = C->dataType();
@@ -3393,7 +3406,8 @@ static NDArray* mmulMxMImpl( NDArray* A,  NDArray* B, NDArray* C, const double a
       __builtin_cpu_supports("avx2") && cpuSupportsF16c() && __builtin_cpu_supports("fma");
   if (aType == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
       M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
-      A->buffer() != C->buffer() && B->buffer() != C->buffer() && hasAvx2F16cFmaSmallM) {
+      A->buffer() != C->buffer() && B->buffer() != C->buffer() && hasAvx2F16cFmaSmallM &&
+      sd::env_isEnableBlas() && sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff()) {
     const bool aKContig = (K == 1 || A->strideAt(1) == 1);
     const bool cNContig = (N == 1 || C->strideAt(1) == 1);
     const bool bNContig = (N == 1 || B->strideAt(1) == 1);
@@ -3985,7 +3999,8 @@ NDArray* MmulHelper::mmulNxN( NDArray* A,  NDArray* B, NDArray* C, const double 
       A->sizeAt(0) == 1 && C->sizeAt(0) == 1 && A->sizeAt(1) >= 1 && A->sizeAt(1) <= 4 &&
       A->dataType() == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
       alpha == 1.0 && beta == 0.0 && A->buffer() != C->buffer() && B->buffer() != C->buffer() &&
-      hasAvx2F16cFmaNxN) {
+      hasAvx2F16cFmaNxN && sd::env_isEnableBlas() && sd::env_helpersAllowed() &&
+      !BlasHelper::getInstance().delegationOff()) {
     const sd::LongType M = A->sizeAt(1);
     const sd::LongType K = A->sizeAt(2);
     const sd::LongType N = B->sizeAt(1);

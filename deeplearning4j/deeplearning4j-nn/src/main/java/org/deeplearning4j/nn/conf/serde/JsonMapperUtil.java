@@ -19,6 +19,7 @@
  */
 package org.deeplearning4j.nn.conf.serde;
 
+import org.nd4j.shade.jackson.core.JsonParser;
 import org.nd4j.shade.jackson.databind.DeserializationFeature;
 import org.nd4j.shade.jackson.databind.MapperFeature;
 import org.nd4j.shade.jackson.databind.ObjectMapper;
@@ -29,6 +30,7 @@ public class JsonMapperUtil {
         ret.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         ret.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
         ret.configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
+        ret.configure(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION, true);
         ret.enable(SerializationFeature.INDENT_OUTPUT);
     }
 }

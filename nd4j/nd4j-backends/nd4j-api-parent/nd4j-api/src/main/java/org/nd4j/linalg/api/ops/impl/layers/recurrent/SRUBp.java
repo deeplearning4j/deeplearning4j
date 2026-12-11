@@ -180,13 +180,16 @@ public class SRUBp extends DynamicCustomOp {
         long[] inGradCtShape = inGradCt.getShape();
         boolean ctRank3 = inGradCtShape == null || inGradCtShape.length == 3;
 
+        SDVariable c = a[4];
+        SDVariable UxEff = mask != null ? grads.get(0).mul(maskReshaped) : grads.get(0);
+
         // x is [bS,inSize,time] - time is axis 2, not axis 0 like GRU/LSTM-layer's [T,bS,...]
         // convention - so the dynamic-T check reads x's shape at axis 2.
         long[] xShape = x.getShape();
         boolean dynamicT = xShape == null || xShape[2] < 0;
         if (dynamicT) {
-            RecurrentCellMath.SruBpDynamicResult dyn = RecurrentCellMath.sruBpDynamicSecondOrder(sameDiff, xm, c0,
-                    Wz, Wf, Wr, bf, br, inGradCt, inGradH, ctRank3, grads.get(0), grads.get(1), grads.get(2),
+            RecurrentCellMath.SruBpDynamicResult dyn = RecurrentCellMath.sruBpDynamicSecondOrder(sameDiff, xm, c0, c,
+                    Wz, Wf, Wr, bf, br, inGradCt, inGradH, ctRank3, UxEff, grads.get(1), grads.get(2),
                     grads.get(3), x.dataType());
             SDVariable dXDyn = mask != null ? dyn.dX.mul(maskReshaped) : dyn.dX;
 
@@ -195,7 +198,7 @@ public class SRUBp extends DynamicCustomOp {
             dynResult.add(dyn.dW);
             dynResult.add(dyn.dB);
             dynResult.add(dyn.dC0);
-            dynResult.add(sameDiff.zerosLike(a[4]));
+            dynResult.add(dyn.dC);
             dynResult.add(dyn.dLdInGradCt);
             dynResult.add(dyn.dLdInGradH);
             if (hasMask) dynResult.add(sameDiff.zerosLike(mask));
@@ -203,17 +206,16 @@ public class SRUBp extends DynamicCustomOp {
         }
         int N = (int) xShape[2];
 
-        // ---- Sweep 1: forward recurrence, t=0..N-1 ----
+        // ---- Per-step forward bundles using sru_bp's given cell-state input c (a[4]) ----
         RecurrentCellMath.SruForward[] fwdSteps = new RecurrentCellMath.SruForward[N];
-        SDVariable c0Prev = c0;
         for (int t = 0; t < N; t++) {
             SDVariable xt = xm.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-            RecurrentCellMath.SruForward fwd = RecurrentCellMath.sruForward(sameDiff, xt, c0Prev, Wz, Wf, Wr, bf, br);
-            fwdSteps[t] = fwd;
-            c0Prev = fwd.c;
+            SDVariable ct = c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+            SDVariable cPrev = t == 0 ? c0 : c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t - 1));
+            fwdSteps[t] = RecurrentCellMath.sruForwardWithGivenC(sameDiff, xt, cPrev, ct, Wz, Wf, Wr, bf, br);
         }
 
-        // ---- Sweep 2: backward through time - SRUBp's own first-order value, t=N-1..0 ----
+        // ---- Sweep 1 (backward): SRUBp's own first-order value, t=N-1..0 ----
         RecurrentCellMath.SruBackward[] bwSteps = new RecurrentCellMath.SruBackward[N];
         SDVariable carried = null;
         for (int t = N - 1; t >= 0; t--) {
@@ -230,7 +232,6 @@ public class SRUBp extends DynamicCustomOp {
             carried = bw.dC0;
         }
 
-        SDVariable Ux = grads.get(0);
         SDVariable UW = grads.get(1);
         SDVariable Ub = grads.get(2);
         SDVariable Uc0Ext = grads.get(3);
@@ -239,44 +240,30 @@ public class SRUBp extends DynamicCustomOp {
         SDVariable[] UbSplit = sameDiff.split(Ub, 2, 0);
         SDVariable Ubf = UbSplit[0], Ubr = UbSplit[1];
 
-        // ---- Sweep 3: differentiate sweep 2's per-step formula, t=0..N-1, threading VdC ----
-        RecurrentCellMath.SruBackwardGrad[] g3Steps = new RecurrentCellMath.SruBackwardGrad[N];
+        // ---- Sweep 2 (forward): differentiate sru_bp's per-step formula, t=0..N-1 ----
+        SDVariable[] dXmTotal = new SDVariable[N];
+        SDVariable[] dCTotal = new SDVariable[N];
         SDVariable[] dLdInGradHTotal = new SDVariable[N];
         SDVariable[] dLdInGradCtPerStep = new SDVariable[N];
+        SDVariable dWTotal = null, dBTotal = null, dC0Total = null;
         SDVariable uc0T = Uc0Ext;
         for (int t = 0; t < N; t++) {
-            SDVariable uxT = Ux.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+            SDVariable uxT = UxEff.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
             RecurrentCellMath.SruBackwardGrad g3 = RecurrentCellMath.sruBackwardGrad(sameDiff, fwdSteps[t],
                     bwSteps[t], uxT, uc0T, UWz, UWf, UWr, Ubf, Ubr);
-            g3Steps[t] = g3;
-            // dC_t = inGradCt[t] + carried_{t+1}, linearly, so d(.)/d(inGradCt[t]) = d(.)/d(dC_t) = VdC
-            // exactly; sruForward never reads dH/dC, so sweep 4 contributes nothing further to either
-            // this gradient or the symmetric one for inGradH.
+            dXmTotal[t] = g3.Vx;
+            dWTotal = dWTotal == null ? g3.VW : dWTotal.add(g3.VW);
+            dBTotal = dBTotal == null ? g3.Vb : dBTotal.add(g3.Vb);
+            dCTotal[t] = g3.Vc;
+            if (t == 0) {
+                dC0Total = g3.Vc0;
+            } else {
+                dCTotal[t - 1] = dCTotal[t - 1].add(g3.Vc0);
+            }
             dLdInGradHTotal[t] = g3.VdH;
             dLdInGradCtPerStep[t] = g3.VdC;
             uc0T = g3.VdC;
         }
-
-        // ---- Sweep 4: propagate Vc0 back through sweep 1's own backward, t=N-1..0 ----
-        SDVariable[] dXmTotal = new SDVariable[N];
-        SDVariable dWTotal = null, dBTotal = null;
-        SDVariable carry4 = null;
-        for (int t = N - 1; t >= 0; t--) {
-            RecurrentCellMath.SruForward fwdT = fwdSteps[t];
-            SDVariable dCForSweep4 = carry4 == null ? sameDiff.zerosLike(fwdT.c) : carry4;
-            SDVariable zeroH = sameDiff.zerosLike(fwdT.h);
-            RecurrentCellMath.SruBackward g4 = RecurrentCellMath.sruBackward(sameDiff, fwdT, zeroH, dCForSweep4);
-
-            RecurrentCellMath.SruBackwardGrad g3T = g3Steps[t];
-            dXmTotal[t] = g3T.Vx.add(g4.dX);
-            SDVariable g4W = sameDiff.concat(0, g4.dWz, g4.dWf, g4.dWr);
-            SDVariable g4B = sameDiff.concat(0, g4.dBf, g4.dBr);
-            dWTotal = dWTotal == null ? g3T.VW.add(g4W) : dWTotal.add(g3T.VW).add(g4W);
-            dBTotal = dBTotal == null ? g3T.Vb.add(g4B) : dBTotal.add(g3T.Vb).add(g4B);
-
-            carry4 = g3T.Vc0.add(g4.dC0);
-        }
-        SDVariable dC0Total = carry4;
 
         SDVariable dXm = sameDiff.stack(2, dXmTotal);
         SDVariable dX = mask != null ? dXm.mul(maskReshaped) : dXm;
@@ -286,10 +273,7 @@ public class SRUBp extends DynamicCustomOp {
         result.add(dWTotal);
         result.add(dBTotal);
         result.add(dC0Total);
-        // a[4] is the forward op's cached c - this reconstruction recomputes c fresh in sweep 1
-        // rather than consuming it, exactly as native sru_bp recomputes f/r inline (SRU.java:112
-        // follows the same zerosLike-for-a-redundant-input convention).
-        result.add(sameDiff.zerosLike(a[4]));
+        result.add(sameDiff.stack(2, dCTotal));
         result.add(ctRank3 ? sameDiff.stack(2, dLdInGradCtPerStep) : dLdInGradCtPerStep[N - 1]);
         result.add(sameDiff.stack(2, dLdInGradHTotal));
         if (hasMask) result.add(sameDiff.zerosLike(mask));

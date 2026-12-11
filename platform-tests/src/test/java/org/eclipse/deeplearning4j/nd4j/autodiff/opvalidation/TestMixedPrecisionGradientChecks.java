@@ -254,6 +254,10 @@ public class TestMixedPrecisionGradientChecks extends BaseNd4jTestWithBackends {
             }
         }
 
+        // Mark checked variables mutable before compiling any DSP plan: the numerical loop below
+        // perturbs each variable in place (putScalar) across repeated sd.output() replays.
+        sd.markDynamicShapePlanInputsMutable(varsNeedingGrads);
+
         // Calculate analytical gradients
         sd.createGradFunction();
         Map<String, INDArray> analyticalGrads = sd.calculateGradients(placeholderValues, varsNeedingGrads);
@@ -380,11 +384,9 @@ public class TestMixedPrecisionGradientChecks extends BaseNd4jTestWithBackends {
                 if (relError > maxRelError || Double.isNaN(relError)) {
                     double absError = Math.abs(analyticGrad - numericalGrad);
                     if (absError >= minAbsError) {
-                        if (print) {
-                            log.info("FAILED: var={}, idx={}, analytical={}, numerical={}, relError={}, absError={}",
-                                     varName, Arrays.toString(multiIdx), analyticGrad, numericalGrad,
-                                     relError, absError);
-                        }
+                        log.warn("FAILED: var={}, idx={}, analytical={}, numerical={}, relError={}, absError={}",
+                                 varName, Arrays.toString(multiIdx), analyticGrad, numericalGrad,
+                                 relError, absError);
                         totalFailures++;
                     } else if (print) {
                         log.info("PASS (absError < minAbsError): var={}, idx={}, analytical={}, numerical={}, absError={}",

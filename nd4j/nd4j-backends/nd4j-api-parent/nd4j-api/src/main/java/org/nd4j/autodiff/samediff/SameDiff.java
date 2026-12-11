@@ -6990,12 +6990,19 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public SDVariable getGradForVariable(String varName) {
         Preconditions.checkState(variables.containsKey(varName), "No variable with name \"%s\" exists", varName);
-        SDVariable v = getVariable(varName);
-        //Gradients are being placed in the inner "grad" function SameDiff instance, but not the outer one
+        // Gradients are placed in the inner "grad" function SameDiff instance when one exists.
+        // Check the inner "grad" function first so differentiating a gradient graph (higher-order
+        // differentiation) returns the newly computed higher-order gradient rather than this
+        // instance's own lower-order gradient.
+        if (sameDiffFunctionInstances.containsKey(GRAD_FN_KEY)) {
+            SameDiff gradFn = sameDiffFunctionInstances.get(GRAD_FN_KEY);
+            if (gradFn.variables.containsKey(varName)) {
+                return gradFn.variables.get(varName).getGradient();
+            }
+            return null;
+        }
         if (variables.containsKey(varName) && variables.get(varName).getGradient() != null) {
             return variables.get(varName).getGradient();
-        } else if (sameDiffFunctionInstances.containsKey(GRAD_FN_KEY) && sameDiffFunctionInstances.get(GRAD_FN_KEY).variables.containsKey(varName)) {
-            return sameDiffFunctionInstances.get(GRAD_FN_KEY).variables.get(varName).getGradient();
         }
         return null;
     }
@@ -7572,14 +7579,17 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         Preconditions.checkArgument((outputVars != null && !outputVars.isEmpty()) || (gradientVars != null && !gradientVars.isEmpty()),
                 "No variables were specified for either output or gradients");
         if (getFunction(GRAD_FN_KEY) == null) {
-            // Explicit requests include floating-point placeholders and intermediate activations.
+            // Auto-created grad functions cover floating-point variables and intermediate activations,
+            // excluding constants and placeholders (matching createGradFunction's contract: placeholders
+            // only get gradients when explicitly requested via createGradFunction(requiredActivations)).
             String[] requestedGradVars = null;
             if (gradientVars != null) {
                 List<String> filtered = new ArrayList<>();
                 for (String gv : gradientVars) {
                     Variable v = variables.get(gv);
                     if (v != null && v.getVariable() != null && v.getVariable().dataType().isFPType()
-                            && v.getVariable().getVariableType() != VariableType.CONSTANT) {
+                            && v.getVariable().getVariableType() != VariableType.CONSTANT
+                            && v.getVariable().getVariableType() != VariableType.PLACEHOLDER) {
                         filtered.add(gv);
                     }
                 }
@@ -7825,7 +7835,7 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             }
 
             List<SDVariable> finalOutputs = new ArrayList<>(lossVariables.size());
-            SDVariable initialGrad = sameDiff.var("one-var", Nd4j.scalar(1.0f));
+            SDVariable scalarInitialGrad = null;
             for (String s : lossVariables) {
                 Preconditions.checkNotNull(s, "Encountered null value in loss variables. Null loss variables are not allowed." +
                         " Use SameDiff.setLossVariables with non-null array names to fix");
@@ -7834,12 +7844,28 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 Preconditions.checkState(v.dataType().isFPType(), "Specified loss function variable \"%s\" is not a floating" +
                         "point variable (datatype: %s). Only floating point variables may be used as loss function variable", s, v.dataType());
 
-
-                if (v.dataType() == initialGrad.dataType()) {
-                    sameDiff.setGradientForVariableName(v.name(), initialGrad);
+                String lossProducerName = variables.get(s).getOutputOfOp();
+                SameDiffOp lossProducer = lossProducerName == null ? null : ops.get(lossProducerName);
+                boolean syntheticLossOp = lossProducer != null
+                        && (lossProducer.getOp() instanceof ExternalErrorsFunction
+                                || lossProducer.getOp() instanceof GradientBackwardsMarker);
+                if (syntheticLossOp) {
+                    if (scalarInitialGrad == null) {
+                        String initialGradName = sameDiff.generateDistinctCustomVariableName("one-var");
+                        scalarInitialGrad = sameDiff.var(initialGradName, Nd4j.scalar(1.0f));
+                    }
+                    SDVariable gradForLoss = v.dataType() == scalarInitialGrad.dataType()
+                            ? scalarInitialGrad
+                            : scalarInitialGrad.castTo(v.dataType());
+                    sameDiff.setGradientForVariableName(v.name(), gradForLoss);
                 } else {
-                    initialGrad = initialGrad.castTo(v.dataType());
-                    sameDiff.setGradientForVariableName(v.name(), initialGrad);
+                    // Use onesLike(loss) so both scalar and non-scalar loss variables (e.g. partial reductions
+                    // whose backprop ops require gradO to match the forward reduction output shape) receive an
+                    // initial gradient matching the loss's exact runtime shape and dtype.
+                    SDVariable lossInGrad = sameDiff.getVariable(s);
+                    String onesGradName = sameDiff.generateDistinctCustomVariableName(s + "-ones-grad");
+                    SDVariable gradForLoss = sameDiff.onesLike(onesGradName, lossInGrad);
+                    sameDiff.setGradientForVariableName(v.name(), gradForLoss);
                 }
 
 
@@ -7999,19 +8025,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             Queue<String> availableForDiff = new LinkedList<>();
             Set<String> differentiatedOps = new LinkedHashSet<>();
 
-            for (SDVariable lossVar : finalOutputs) {
-                Variable v = sameDiff.variables.get(lossVar.name());
-                if (v.getOutputOfOp() != null) {
-                    String opName = v.getOutputOfOp();
-                    //One op can produce several loss variables (e.g. lstmLayer's output, last h and last c):
-                    // it is differentiated once, with the gradients of all its outputs. Queueing it once per
-                    // loss variable would add its input gradients that many times.
-                    if (!availableForDiff.contains(opName)) {
-                        availableForDiff.add(opName);
-                    }
-                }
-            }
-
             // Collect all the ops that have to be traversed before we can conclude that the gradient for
             // a variable is fully available
             //For example, if we have  X -> op -> Y, and Y -> (A,B) we need gradient contribution from BOTH
@@ -8138,15 +8151,13 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                             grads.add(null);
                         } else {
                             //See "Step 3: Differentiate ops in minimal subgraph" above for explanation on why this should be zerosLike here...
-                            if(sameDiff.hasVariable(s + "-grad")) {
-                                SDVariable gTemp = sameDiff.getVariable(s + "-grad");
-                                grads.add(gTemp);
-                            } else {
-                                SDVariable gTemp = sameDiff.zerosLike(s + "-grad",v);
-                                grads.add(gTemp);
-                                sameDiff.setGradientForVariableName(s,gTemp);
-                            }
-
+                            // g == null means `s` has no gradient yet in this differentiation pass; any pre-existing "<s >-grad"
+                            // belongs to the forward graph (e.g. lower-order gradient during higher-order differentiation),
+                            // never this pass's zero gradient.
+                            String zeroGradName = sameDiff.generateDistinctCustomVariableName(s + "-grad");
+                            SDVariable gTemp = sameDiff.zerosLike(zeroGradName, v);
+                            grads.add(gTemp);
+                            sameDiff.setGradientForVariableName(s, gTemp);
                         }
                     } else {
                         grads.add(g);
@@ -8303,7 +8314,12 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             }
 
             DataType dataType = trainingConfig == null ? DataType.FLOAT : (trainingConfig.getInitialLossDataType() != null ? trainingConfig.getInitialLossDataType() : DataType.FLOAT);
-            return new SDVariable[]{sameDiff.var(GRAD_FN_KEY, dataType, 1)};
+            String gradMarkerName = GRAD_FN_KEY;
+            int gradMarkerSuffix = 1;
+            while (sameDiff.hasVariable(gradMarkerName)) {
+                gradMarkerName = GRAD_FN_KEY + "_" + (gradMarkerSuffix++);
+            }
+            return new SDVariable[]{sameDiff.var(gradMarkerName, dataType, 1)};
         });
 
         associateSameDiffWithOpsAndVariables();

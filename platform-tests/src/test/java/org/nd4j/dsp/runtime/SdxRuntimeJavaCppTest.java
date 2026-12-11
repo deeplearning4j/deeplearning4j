@@ -188,7 +188,7 @@ class SdxRuntimeJavaCppTest {
         assertTrue(planHeader.contains("diagnosticEpochBaseExecuteCount_ = executeCount_"));
         assertTrue(planExecution.contains("anySegmentNeedsWarmup(), diagnosticExecCount"));
         assertTrue(planExecution.contains("!policy.verifyCompiledExecution && !opSanityActive")
-                && planExecution.contains("if (!steadyStateReplayEligible(backendExecutionPolicy))"));
+                && planExecution.contains("if (!steadyStateReplayEligible(backendExecutionPolicy)"));
         assertTrue(segments.contains("plan->diagnosticExecuteCount()"));
     }
 

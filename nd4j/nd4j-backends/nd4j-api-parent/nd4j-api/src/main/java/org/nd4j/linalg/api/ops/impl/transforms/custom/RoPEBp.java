@@ -132,6 +132,7 @@ public class RoPEBp extends DynamicCustomOp {
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
+        configureFromArguments();
         SDVariable x = arg(0);
         SDVariable dZ = f1.get(0);
         SDVariable dLdx = sameDiff.zerosLike(x);

@@ -405,7 +405,9 @@ public class KernelSpecRowRegistryTest {
           final int column = Arrays.asList(LANE_VERDICTS).indexOf(verdict.getKey());
           assertTrue(column >= 0, "unknown lane verdict " + verdict.getKey() + " on lane " + lane.getKey());
           for (String dtype : verdict.getValue()) {
-            final long[] counts = recounted.computeIfAbsent(lane.getKey() + " " + dtype, key -> new long[6]);
+            final int arrow = dtype.indexOf('>');
+            final String col = arrow >= 0 ? dtype.substring(0, arrow) : dtype;
+            final long[] counts = recounted.computeIfAbsent(lane.getKey() + " " + col, key -> new long[6]);
             counts[0]++;
             counts[1 + column]++;
           }

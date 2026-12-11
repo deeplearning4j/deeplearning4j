@@ -188,14 +188,26 @@ public class StopTokenSuppressionParityTest extends BaseNd4jTestWithBackends {
                 final float[] stored = row.toFloatVector();
                 // Suppress, then penalize (a rewarding repetition penalty and a negative frequency
                 // penalty would lift an unmasked stop id - the suppressed one must stay masked).
-                final float[] reference = hostSuppressed(stored, type);
-                TokenSampleReference.applyPenalties(reference, counts, 0.7, -0.4, 0.2, type);
-                final float[] expected = storedAs(reference, type);
-
                 INDArray device = SamplerUtils.applyPreSampleFilters(row, penalties, history, 1L, open());
                 try {
                     assertNotSame(row, device);
-                    assertArrayEquals(expected, device.toFloatVector(), 0.0f, type + ": suppression then penalties");
+                    if (type == DataType.DOUBLE) {
+                        final double[] referenceDouble = row.toDoubleVector();
+                        for (int id : STOPS) {
+                            if (id >= 0 && id < referenceDouble.length) {
+                                referenceDouble[id] = Double.NEGATIVE_INFINITY;
+                            }
+                        }
+                        TokenSampleReference.applyPenalties(referenceDouble, counts, 0.7, -0.4, 0.2);
+                        assertArrayEquals(referenceDouble, device.toDoubleVector(), 0.0,
+                                type + ": suppression then penalties");
+                    } else {
+                        final float[] reference = hostSuppressed(stored, type);
+                        TokenSampleReference.applyPenalties(reference, counts, 0.7, -0.4, 0.2, type);
+                        final float[] expected = storedAs(reference, type);
+                        assertArrayEquals(expected, device.toFloatVector(), 0.0f,
+                                type + ": suppression then penalties");
+                    }
                     assertTrue(TokenSampleReference.isMasked(device.toFloatVector()[EOS], type), type + ": EOS masked");
                     assertTrue(TokenSampleReference.isMasked(device.toFloatVector()[STOP], type), type + ": stop masked");
                     assertArrayEquals(stored, row.toFloatVector(), 0.0f, type + ": input row modified");
@@ -470,7 +482,11 @@ public class StopTokenSuppressionParityTest extends BaseNd4jTestWithBackends {
                 if (id >= 0 && id < WIDE_VOCAB) raw[b][SEQ - 1][(int) id] = 8.0f + 0.01f * b - 0.001f * id;
             }
         }
-        try (INDArray floats = Nd4j.create(raw)) {
+        INDArray floats = Nd4j.create(raw);
+        if (type == DataType.FLOAT) {
+            return floats;
+        }
+        try (INDArray ignored = floats) {
             return floats.castTo(type);
         }
     }

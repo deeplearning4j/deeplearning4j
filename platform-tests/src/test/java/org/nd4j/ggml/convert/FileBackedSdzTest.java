@@ -11,11 +11,13 @@ import org.nd4j.linalg.factory.Nd4j;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 @EnabledOnOs(OS.LINUX)
 class FileBackedSdzTest {
     @Test
     void privateMappedWeightsSurviveExtractionCleanupWithoutChangingArchive(@TempDir Path root) throws Exception {
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "File-backed SDZ loading requires the CPU backend");
         Path archive = root.resolve("weights.sdz");
         try (SameDiff graph = SameDiff.create()) {
             graph.var("weight", Nd4j.valueArrayOf(new long[]{2048, 1024}, 3, DataType.FLOAT));

@@ -187,6 +187,7 @@ public class LoraConfig extends PeftConfig {
      *
      * @return The scaling factor: α/r or α/√r for rsLoRA
      */
+    @JsonIgnore
     public double getScaling() {
         if (useRsLora) {
             return loraAlpha / Math.sqrt(r);

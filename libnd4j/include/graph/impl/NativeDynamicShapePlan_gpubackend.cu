@@ -2150,16 +2150,45 @@ static ReplaySchedule buildCompositeReplaySchedule(const GraphSegment& seg,
  int rangeStart = seg.def.startSlot;
  bool inIsland = (gap_slots.find(seg.def.startSlot) == gap_slots.end());
 
+ // An island whose every slot was marked capture-elided dead shape metadata
+ // (or frozen constant) intentionally launches zero kernels during CUDA graph
+ // capture (TritonGraphBackend_execute.cu) and has no live output consumers.
+ // Emitting a REPLAY_UNIT_TRITON_ISLAND for it opens a 0-node merged capture
+ // group whenever it is flanked by live gaps, causing COMPOSITE_CAPTURE_FAILED.
+ auto isAllCaptureElidedIsland = [&](int startSlot, int endSlot) -> bool {
+   if (seg.compilationAudit.empty() || startSlot > endSlot) return false;
+   bool sawElidedMetadata = false;
+   for (int s = startSlot; s <= endSlot; ++s) {
+     if (slots[s].frozenConstantSlot()) continue;
+     const int auditOff = s - seg.def.startSlot;
+     if (auditOff < 0 ||
+         static_cast<size_t>(auditOff) >= seg.compilationAudit.size() ||
+         seg.compilationAudit[static_cast<size_t>(auditOff)].slotIndex != s ||
+         seg.compilationAudit[static_cast<size_t>(auditOff)].reason !=
+             "capture-elided dead shape-metadata slot") {
+       return false;
+     }
+     sawElidedMetadata = true;
+   }
+   return sawElidedMetadata;
+ };
+
  for (int slot = seg.def.startSlot; slot <= seg.def.endSlot + 1; slot++) {
    bool isGap = (slot <= seg.def.endSlot && gap_slots.find(slot) != gap_slots.end());
    bool atBoundary = (slot > seg.def.endSlot) || (inIsland && isGap) || (!inIsland && !isGap);
 
    if (atBoundary && slot > rangeStart) {
      if (inIsland) {
-       DSP_DIAG_SEG(SEGMENT, rangeStart,
-                    "compositeReplaySchedule UNIT kind=ISLAND islandBefore=%d startSlot=%d endSlot=%d segParent=[%d-%d]",
-                    islandIdx, rangeStart, slot - 1, seg.def.startSlot, seg.def.endSlot);
-       schedule.units.emplace_back(REPLAY_UNIT_TRITON_ISLAND, rangeStart, slot - 1, islandIdx++);
+       if (isAllCaptureElidedIsland(rangeStart, slot - 1)) {
+         DSP_DIAG_SEG(SEGMENT, rangeStart,
+                      "compositeReplaySchedule SKIP_ELIDED_ISLAND startSlot=%d endSlot=%d segParent=[%d-%d]",
+                      rangeStart, slot - 1, seg.def.startSlot, seg.def.endSlot);
+       } else {
+         DSP_DIAG_SEG(SEGMENT, rangeStart,
+                      "compositeReplaySchedule UNIT kind=ISLAND islandBefore=%d startSlot=%d endSlot=%d segParent=[%d-%d]",
+                      islandIdx, rangeStart, slot - 1, seg.def.startSlot, seg.def.endSlot);
+         schedule.units.emplace_back(REPLAY_UNIT_TRITON_ISLAND, rangeStart, slot - 1, islandIdx++);
+       }
      } else {
        DSP_DIAG_SEG(SEGMENT, rangeStart,
                     "compositeReplaySchedule UNIT kind=GAP startSlot=%d endSlot=%d segParent=[%d-%d]",
@@ -2172,10 +2201,16 @@ static ReplaySchedule buildCompositeReplaySchedule(const GraphSegment& seg,
    // If at seg.def.endSlot+1 boundary with pending range, the loop above handles it
    if (slot == seg.def.endSlot + 1 && rangeStart <= seg.def.endSlot) {
      if (inIsland) {
-       DSP_DIAG_SEG(SEGMENT, rangeStart,
-                    "compositeReplaySchedule UNIT kind=ISLAND-tail islandBefore=%d startSlot=%d endSlot=%d segParent=[%d-%d]",
-                    islandIdx, rangeStart, seg.def.endSlot, seg.def.startSlot, seg.def.endSlot);
-       schedule.units.emplace_back(REPLAY_UNIT_TRITON_ISLAND, rangeStart, seg.def.endSlot, islandIdx++);
+       if (isAllCaptureElidedIsland(rangeStart, seg.def.endSlot)) {
+         DSP_DIAG_SEG(SEGMENT, rangeStart,
+                      "compositeReplaySchedule SKIP_ELIDED_ISLAND-tail startSlot=%d endSlot=%d segParent=[%d-%d]",
+                      rangeStart, seg.def.endSlot, seg.def.startSlot, seg.def.endSlot);
+       } else {
+         DSP_DIAG_SEG(SEGMENT, rangeStart,
+                      "compositeReplaySchedule UNIT kind=ISLAND-tail islandBefore=%d startSlot=%d endSlot=%d segParent=[%d-%d]",
+                      islandIdx, rangeStart, seg.def.endSlot, seg.def.startSlot, seg.def.endSlot);
+         schedule.units.emplace_back(REPLAY_UNIT_TRITON_ISLAND, rangeStart, seg.def.endSlot, islandIdx++);
+       }
      } else {
        DSP_DIAG_SEG(SEGMENT, rangeStart,
                     "compositeReplaySchedule UNIT kind=GAP-tail startSlot=%d endSlot=%d segParent=[%d-%d]",
@@ -5517,6 +5552,56 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
           SyncOverride syncGuard(*this, "pre_capture_warmup");
           ScopedGapStreamOverride warmupStreamGuard(ctx.cudaStr);
 
+          // Triton composite/merged capture executes every capture-safe gap matmul
+          // individually through executeSlot() -> MmulHelper::castWithPersistentCache(),
+          // never via batchedGemmGroups_. If pre-capture warmup dispatches batched GEMMs
+          // for paired projections (e.g. k/v, gate/up), castSideB() is populated only for
+          // unbatched matmuls; merged capture then shifts castSideB().index out of phase
+          // at the very first paired projection, missing every subsequent HALF weight and
+          // exhausting tl_captureWorkspace (512MB). Suppress batched GEMM during Triton
+          // pre-capture warmup so warmup and merged capture execute the exact same matmul
+          // sequence and share 100% of castWithPersistentCache entries.
+          struct ScopedSuppressBatchedGemmForTritonWarmup {
+            std::vector<int>& slotMap;
+            std::vector<int> saved;
+            bool active = false;
+            ScopedSuppressBatchedGemmForTritonWarmup(std::vector<int>& m, bool suppress)
+                : slotMap(m), active(suppress && !m.empty()) {
+              if (active) {
+                saved = std::move(slotMap);
+                slotMap.clear();
+              }
+            }
+            ~ScopedSuppressBatchedGemmForTritonWarmup() {
+              if (active) {
+                slotMap = std::move(saved);
+              }
+            }
+          } suppressBatchedGemmGuard(slotToBatchedGemmGroup_,
+                                     ctx.tritonBackend != nullptr && !ctx.nativeOnlyGraphCapture);
+
+          // Merged capture disables OUTPUT_AXIS1_SLICE_MATMUL (dynamic row index), so
+          // a terminal matmul like lm_head runs full M > 1 via castWithPersistentCache(castSideB()).
+          // If pre-capture warmup slices it to M = 1, mmulMxM routes to mixedGemv and skips
+          // castSideB(), leaving the 113MB FP32 weight cast unpopulated until capture where it
+          // must allocate inside tl_captureWorkspace. Push an empty slice frame during warmup
+          // so warmup and merged capture execute identical unsliced matmuls and share castSideB().
+          struct ScopedSuppressOutputAxis1SliceForWarmup {
+            bool active = false;
+            explicit ScopedSuppressOutputAxis1SliceForWarmup(bool suppress) : active(suppress) {
+              if (active) {
+                extern void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
+                pushOutputAxis1Slices(nullptr, 0);
+              }
+            }
+            ~ScopedSuppressOutputAxis1SliceForWarmup() {
+              if (active) {
+                extern void popOutputAxis1Slices();
+                popOutputAxis1Slices();
+              }
+            }
+          } suppressOutputAxis1SliceGuard(ctx.tritonBackend != nullptr && !ctx.nativeOnlyGraphCapture);
+
           GraphSegment warmupSeg;
           warmupSeg.def.startSlot = seg.def.startSlot;
           warmupSeg.def.endSlot = seg.def.endSlot;
@@ -8025,6 +8110,20 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
         if (launchOk) {
           seg.emittedReplayArtifactOwner = nativeOnlyCapture ? nullptr : seg.resolvedGraphBackend;
           if (!nativeOnlyCapture) recordBackendExecution(seg);
+          if (!pendingReboundWritebacks_.empty()) {
+            const std::string writebackError = flushReboundWritebacks(
+                stream != nullptr ? *static_cast<cudaStream_t*>(stream) : ctx.cudaStr,
+                seg.def.startSlot, seg.def.endSlot);
+            if (!writebackError.empty()) {
+              captureScope.abort();
+#if HAVE_TRITON
+              tritonOrderedRangeGuard.active = false;
+              TritonGraphBackend::clearOrderedRangeExecutor();
+#endif
+              return setGpuBackendFailureDetail(
+                  seg, std::string(ctx.backendName) + " capture validation write-back failed: " + writebackError);
+            }
+          }
           const int replayOutputSlot = dsp::firstSegmentOutputSlot(
               slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
               totalOutputSlots_);
@@ -8552,6 +8651,14 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
               if (source >= 0) dirtySlotGenerations_[source] = currentDirtyGeneration_;
             });
       }
+      if (!pendingReboundWritebacks_.empty()) {
+        const std::string writebackError =
+            flushReboundWritebacks(ctx.cudaStr, seg.def.startSlot, seg.def.endSlot);
+        if (!writebackError.empty()) {
+          return setGpuBackendFailureDetail(
+              seg, std::string(ctx.backendName) + " direct execution write-back failed: " + writebackError);
+        }
+      }
     }
 
     // DSP_DIAG-gated diagnostics for Triton direct execution path.
@@ -8786,9 +8893,20 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
   }
 
   const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(seg);
-  const auto admitted = GraphBackendResolver::resolveSegment(
+  auto admitted = GraphBackendResolver::resolveSegment(
       backendRequest, segmentCandidates, slots_, seg.def.startSlot,
       seg.def.endSlot, seg.resolvedGraphBackend);
+  if (admitted.empty() && seg.exec.segPhase.isSealed() &&
+      seg.resolvedGraphBackend != nullptr &&
+      std::find(segmentCandidates.begin(), segmentCandidates.end(), seg.resolvedGraphBackend) !=
+          segmentCandidates.end()) {
+    const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+    const LongType compiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+    const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
+    if (drifted) {
+      admitted.assign(1, seg.resolvedGraphBackend);
+    }
+  }
   if (admitted.empty()) {
     DSP_DIAG(BACKEND,
              "executeSegmentWithGpuGraph: no resolver candidate admits seg[%d-%d]",

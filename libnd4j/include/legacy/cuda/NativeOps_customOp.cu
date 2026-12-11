@@ -142,7 +142,16 @@ sd::Status executeEagerOnContext(sd::ops::DeclarableOp *op, Context *opContext) 
           break;
         }
         if (!seenBefore) opRegisteredWrite = v->isActualOnHostSide() && !v->isActualOnDeviceSide();
-        if (!opRegisteredWrite) v->tickWriteDevice();
+        bool sharesInputBuffer = false;
+        if (!opRegisteredWrite && !opContext->isInplace()) {
+          for (auto in : opContext->fastpath_in()) {
+            if (in != nullptr && in->dataBuffer() == buffer) {
+              sharesInputBuffer = true;
+              break;
+            }
+          }
+        }
+        if (!opRegisteredWrite && !sharesInputBuffer) v->tickWriteDevice();
       }
     }
 

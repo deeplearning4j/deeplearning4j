@@ -42,7 +42,7 @@
 #include <cuda_runtime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <array/NDArrayFactory.h>
-#include <memory>
+#include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/sparse_convert_bp.h>
 #include <ops/declarable/helpers/sparse_csc.h>
 #include <system/op_boilerplate.h>
@@ -210,17 +210,19 @@ void csr_to_csc_bp(NDArray& cscRowIdx, NDArray& cscColPtr,
                    LongType rows, LongType cols) {
   const LongType nnz = gradCscValues.lengthOf();
 
-  // Allocate temporaries on the same device as the output.
+  // Allocate temporaries on the same device as the output and retire them stream-ordered
+  // behind the async cuSPARSE call (deleting them synchronously frees device memory while
+  // cusparseCsr2cscEx2 is still writing to them on *stream).
   auto* ctx = dAValues.getContext();
-  // NDArrayFactory::create returns NDArray* — own it via unique_ptr (sparse-helper idiom).
-  std::unique_ptr<NDArray> tempRowIdx(NDArrayFactory::create('c', {nnz},      sd::DataType::INT32, ctx));
-  std::unique_ptr<NDArray> tempColPtr(NDArrayFactory::create('c', {rows + 1}, sd::DataType::INT32, ctx));
+  NDArray* tempRowIdx = NDArrayFactory::create('c', {nnz},      sd::DataType::INT32, ctx);
+  NDArray* tempColPtr = NDArrayFactory::create('c', {rows + 1}, sd::DataType::INT32, ctx);
 
   // csr_to_csc handles prepareSpecialUse / registerSpecialUse internally.
   csr_to_csc(gradCscValues, cscRowIdx, cscColPtr,
               dAValues,     *tempRowIdx, *tempColPtr,
               cols, rows);
-  // tempRowIdx and tempColPtr are discarded; dAValues is the result.
+  MmulHelper::deleteTemporary(tempColPtr);
+  MmulHelper::deleteTemporary(tempRowIdx);
 }
 
 }  // namespace helpers

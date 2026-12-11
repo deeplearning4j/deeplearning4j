@@ -32,7 +32,10 @@ OP_IMPL(noop, -2, -2, true) {
   return Status::OK;
 }
 
-DECLARE_TYPES(noop) { getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+DECLARE_TYPES(noop) {
+  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
+  getOpDescriptor()->addTraits(OP_TRAIT_IDENTITY);
+}
 }  // namespace ops
 }  // namespace sd
 

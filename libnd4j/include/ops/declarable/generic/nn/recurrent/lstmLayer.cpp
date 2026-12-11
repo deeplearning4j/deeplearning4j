@@ -413,6 +413,7 @@ static bool lstmLayerValueInputs(int index, const std::vector<bool>& bArgs) {
 DECLARE_TYPES(lstmLayer) {
   // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
   getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->setValueInputFn(&lstmLayerValueInputs);
 }
@@ -1023,6 +1024,7 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
 DECLARE_TYPES(lstmLayer_bp) {
   // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
   getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->setValueInputFn(&lstmLayerValueInputs);
 }

@@ -604,7 +604,8 @@ public class PoolingAccumulatorWidthTest extends BaseNd4jTestWithBackends {
                 for (int ow = 0; ow < 5; ow++) {
                     boolean border = oh == 0 || oh == 4 || ow == 0 || ow == 4;
                     if (!border) continue;
-                    assertEquals(lowestFinite(type), max.getDouble(0, 0, oh, ow), type + " max fwd empty " + oh + "," + ow);
+                    // Pooling ADR 0181 rule 1: an all-padding max window offers no tap and pools to +0.
+                    assertEquals(0.0, max.getDouble(0, 0, oh, ow), type + " max fwd empty " + oh + "," + ow);
                     assertEquals(0.0, avgIncl.getDouble(0, 0, oh, ow), type + " avg-incl fwd empty");
                     assertEquals(0.0, pnorm.getDouble(0, 0, oh, ow), type + " pnorm fwd empty");
                 }

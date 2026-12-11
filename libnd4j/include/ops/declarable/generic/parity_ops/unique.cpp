@@ -116,8 +116,16 @@ DECLARE_SHAPE_FN(unique) {
    LongType* valuesShape;
    LongType* indicesShape;
 
+  NDArray* sourceFp32 = nullptr;
+#ifdef HAS_FLOAT8
+  if (source->dataType() == DataType::FLOAT8 || source->dataType() == DataType::FLOAT8_E5M2) {
+    sourceFp32 = source->cast(DataType::FLOAT32);
+  }
+#endif
+  NDArray* countSource = sourceFp32 != nullptr ? sourceFp32 : source;
   LongType uniqueCount = source->isS() ? static_cast<LongType>(stringUniques(*source).firstAt.size())
-                                       : helpers::uniqueCount(block.launchContext(), source);
+                                       : helpers::uniqueCount(block.launchContext(), countSource);
+  delete sourceFp32;
 
   if (uniqueCount == 0) {  // empty value Shape
     valuesShape = ConstantShapeHelper::getInstance().emptyShapeInfo(source->dataType());
@@ -147,8 +155,16 @@ DECLARE_SHAPE_FN(unique_with_counts) {
   auto in = inputShape->at(0);
   auto source = INPUT_VARIABLE(0);
 
+  NDArray* sourceFp32 = nullptr;
+#ifdef HAS_FLOAT8
+  if (source->dataType() == DataType::FLOAT8 || source->dataType() == DataType::FLOAT8_E5M2) {
+    sourceFp32 = source->cast(DataType::FLOAT32);
+  }
+#endif
+  NDArray* countSource = sourceFp32 != nullptr ? sourceFp32 : source;
   LongType uniqueCount = source->isS() ? static_cast<LongType>(stringUniques(*source).firstAt.size())
-                                       : helpers::uniqueCount(block.launchContext(), source);
+                                       : helpers::uniqueCount(block.launchContext(), countSource);
+  delete sourceFp32;
   // all output shapes are 1D arrays (vectors)
   auto valuesShape = ConstantShapeHelper::getInstance().vectorShapeInfo(uniqueCount, source->dataType());
 

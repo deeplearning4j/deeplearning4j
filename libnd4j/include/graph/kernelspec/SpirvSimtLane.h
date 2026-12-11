@@ -1246,6 +1246,7 @@ ProbeResult SpirvSimtLane<Flavor>::probeEmission(const KernelLane<SpirvSimtLane<
     // FuncOp sharing one module the way CPU-MLIR's stages do.
     for (size_t s = 0; s < stages.stages.size() && result.rejection.empty(); ++s) {
       const KernelStage& stage = stages.stages[s];
+      if (stage.rows == 0) continue;
       mlir::OpBuilder builder(&context);
       const mlir::Location loc = builder.getUnknownLoc();
       mlir::OwningOpRef<mlir::ModuleOp> module(mlir::ModuleOp::create(loc));
@@ -1256,9 +1257,30 @@ ProbeResult SpirvSimtLane<Flavor>::probeEmission(const KernelLane<SpirvSimtLane<
       // kernel.outputs, then this stage's own scratch, then (always last)
       // the trailing per-argument element-offset table SpirvSimtLane's
       // bindArguments() always expects (the beginKernel "+1" check above).
+      auto unreadMetadataInput = [&](size_t idx) -> bool {
+        if (idx >= dispatch.slot.inputs.size()) return false;
+        switch (dispatch.kind) {
+          case RowProgramKind::SHAPE_METADATA:
+          case RowProgramKind::FILL:
+          case RowProgramKind::BROADCAST_SHAPE:
+          case RowProgramKind::REDUCTION_SHAPE:
+          case RowProgramKind::DTYPE_LIMIT:
+          case RowProgramKind::EYE:
+            return true;
+          case RowProgramKind::SCALAR_FILL:
+            return static_cast<int>(idx) != dispatch.scalarFill.tensorValueInput;
+          default:
+            return false;
+        }
+      };
       llvm::SmallVector<mlir::Type, 8> argTypes;
-      for (const auto& input : kernel.inputs)
-        argTypes.push_back(mlir::MemRefType::get({1}, elementTypeOf(builder, input.type)));
+      for (size_t i = 0; i < kernel.inputs.size(); ++i) {
+        const auto& input = kernel.inputs[i];
+        mlir::Type elem = kspecElementType(builder, input.type, /*asStorage=*/true);
+        if (!elem && unreadMetadataInput(i)) elem = builder.getI32Type();
+        if (!elem) elem = elementTypeOf(builder, input.type);
+        argTypes.push_back(mlir::MemRefType::get({1}, elem));
+      }
       for (const auto& output : kernel.outputs)
         argTypes.push_back(mlir::MemRefType::get({1}, elementTypeOf(builder, output.type)));
       bool badScratch = false;

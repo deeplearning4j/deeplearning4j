@@ -1015,8 +1015,6 @@ public class SDCNN extends SDOps {
    */
   public SDVariable dilation2D(SDVariable df, SDVariable weights, int[] strides, int[] rates,
       boolean isSameMode) {
-    SDValidation.validateNumerical("dilation2D", "df", df);
-    SDValidation.validateNumerical("dilation2D", "weights", weights);
     Preconditions.checkArgument(strides.length == 2, "strides has incorrect size/length. Expected: strides.length == 2, got %s", strides.length);
     Preconditions.checkArgument(rates.length == 2, "rates has incorrect size/length. Expected: rates.length == 2, got %s", rates.length);
     return new org.nd4j.linalg.api.ops.impl.transforms.custom.Dilation2D(sd,df, weights, strides, rates, isSameMode).outputVariable();
@@ -1026,17 +1024,15 @@ public class SDCNN extends SDOps {
    * TODO doc string
    *
    * @param name name May be null. Name for the output variable
-   * @param df  (NUMERIC type)
-   * @param weights df (NUMERIC type)
+   * @param df  (NUMERIC or BOOL type)
+   * @param weights df (NUMERIC or BOOL type)
    * @param strides weights (Size: Exactly(count=2))
    * @param rates strides (Size: Exactly(count=2))
    * @param isSameMode isSameMode
-   * @return output Computed the grayscale dilation of 4-D input and 3-D filters tensors. (NUMERIC type)
+   * @return output Computed the grayscale dilation of 4-D input and 3-D filters tensors. (NUMERIC or BOOL type)
    */
   public SDVariable dilation2D(String name, SDVariable df, SDVariable weights, int[] strides,
       int[] rates, boolean isSameMode) {
-    SDValidation.validateNumerical("dilation2D", "df", df);
-    SDValidation.validateNumerical("dilation2D", "weights", weights);
     Preconditions.checkArgument(strides.length == 2, "strides has incorrect size/length. Expected: strides.length == 2, got %s", strides.length);
     Preconditions.checkArgument(rates.length == 2, "rates has incorrect size/length. Expected: rates.length == 2, got %s", rates.length);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.Dilation2D(sd,df, weights, strides, rates, isSameMode).outputVariable();

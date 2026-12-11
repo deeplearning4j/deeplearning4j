@@ -171,8 +171,9 @@ public class ActivationGradientSemanticsTest {
         ops.add(new GradOp("selu_bp", NONE, NONE,
                 (x, dz, t) -> dz * (x > 0 ? SELU_LAMBDA : SELU_ALPHA * SELU_LAMBDA * Math.exp(x))));
         ops.add(new GradOp("tanh_bp", NONE, NONE, (x, dz, t) -> dz * tanhDerivative(x)));
+        // hardtanh_bp is a select (legacy_helper.cpp: out-of-range or NaN gives +0 whatever dL/dz holds).
         ops.add(new GradOp("hardtanh_bp", NONE, new double[]{-1.5, 1.5},
-                (x, dz, t) -> dz * (x >= -1 && x <= 1 ? 1.0 : 0.0)));
+                (x, dz, t) -> x >= -1 && x <= 1 ? dz : 0.0));
         ops.add(new GradOp("rationaltanh_bp", NONE, NONE, (x, dz, t) -> dz * rationalTanhDerivative(x)));
         ops.add(new GradOp("softsign_bp", NONE, NONE, (x, dz, t) -> {
             double s = 1.0 + Math.abs(x);
@@ -180,9 +181,15 @@ public class ActivationGradientSemanticsTest {
         }));
         // softplus'(x) = sigmoid(x) is exactly 1 at these large x, where e^x / (1 + e^x) is inf / inf.
         ops.add(new GradOp("softplus_bp", NONE, new double[]{50.0, 100.0, 1000.0}, (x, dz, t) -> dz * sigmoid(x)));
+        // sigmoid_bp divides dL/dz by (2 + exp(x) + exp(-x)) with sd_exp clamped to [-88, 88]
+        // (activation_gradients.h), avoiding 1 - s cancellation and preserving infinite dL/dz.
         ops.add(new GradOp("sigmoid_bp", NONE, new double[]{50.0, 100.0}, (x, dz, t) -> {
-            double s = sigmoid(x);
-            return dz * (s * (1.0 - s));
+            double cxPos = Math.max(-88.0, Math.min(88.0, x));
+            double cxNeg = Math.max(-88.0, Math.min(88.0, -x));
+            double divisor = (2.0 + Math.exp(cxPos)) + Math.exp(cxNeg);
+            double result = dz / divisor;
+            return t == FloatType.HALF && Double.isFinite(result) && Math.abs(result) < 0x1p-25
+                    ? Math.copySign(0.0, result) : result;
         }));
         ops.add(new GradOp("hardsigmoid_bp", NONE, new double[]{-3.0, -2.5, 2.5, 3.0},
                 (x, dz, t) -> dz * (x >= -2.5 && x <= 2.5 ? 0.2 : 0.0)));
@@ -360,7 +367,15 @@ public class ActivationGradientSemanticsTest {
                 .addInputs(x, dLdz).addOutputs(out);
         for (double t : op.tArgs)
             builder.addFloatingPointArguments(t);
-        Nd4j.getExecutioner().exec(builder.build());
+        // Native select-vs-product bit semantics (signed zero and boundary picks); oneDNN
+        // declares its own C2b BOUNDARY_PICK/SIGNED_ZERO vendorEdges separately.
+        boolean prevHelpers = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            Nd4j.getExecutioner().exec(builder.build());
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(prevHelpers);
+        }
     }
 
     /** rows x cols stepped view of a parent: rows from rowStart, columns from colStart every colStep. */

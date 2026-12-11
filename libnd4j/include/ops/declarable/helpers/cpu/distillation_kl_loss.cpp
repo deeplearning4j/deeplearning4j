@@ -54,35 +54,64 @@ inline bool distKlDenseC_(NDArray* arr) {
          (arr->rankOf() <= 1 || arr->ordering() == 'c');
 }
 
+// Offset of a logical C-order linear index inside an arbitrary (F-order or strided) view,
+// matching CUDA's kdOffset (helpers/cuda/distillation_kl_loss.cu).
+inline sd::LongType distKlLogicalOffset_(const sd::LongType* info, sd::LongType linearIndex) {
+  const int rank = shape::rank(info);
+  sd::LongType coords[SD_MAX_RANK];
+  sd::LongType offset = 0;
+  INDEX2COORDS(linearIndex, rank, shape::shapeOf(info), coords);
+  COORDS2INDEX(rank, shape::stride(info), coords, offset);
+  return offset;
+}
+
+template <typename T>
+inline T distKlReadLogit_(const T* buf, const sd::LongType* info, sd::LongType linearIndex) {
+  return buf[distKlLogicalOffset_(info, linearIndex)];
+}
+
 template <typename AccT>
 inline void distKlWriteElem_(NDArray* arr, bool denseC, DataType dt, void* buf, sd::LongType idx, AccT val) {
-  if (denseC) {
-    if (dt == DataType::FLOAT32) {
-      static_cast<float*>(buf)[idx] = static_cast<float>(val);
-      return;
-    }
-    if (dt == DataType::DOUBLE) {
-      static_cast<double*>(buf)[idx] = static_cast<double>(val);
-      return;
-    }
-    if (dt == DataType::HALF) {
-      static_cast<float16*>(buf)[idx] = static_cast<float16>(val);
-      return;
-    }
-    if (dt == DataType::BFLOAT16) {
-      static_cast<bfloat16*>(buf)[idx] = static_cast<bfloat16>(val);
-      return;
-    }
+  const sd::LongType phys = denseC ? idx : distKlLogicalOffset_(arr->shapeInfo(), idx);
+  if (dt == DataType::FLOAT32) {
+    static_cast<float*>(buf)[phys] = static_cast<float>(val);
+    return;
+  }
+  if (dt == DataType::DOUBLE) {
+    static_cast<double*>(buf)[phys] = static_cast<double>(val);
+    return;
+  }
+  if (dt == DataType::HALF) {
+    static_cast<float16*>(buf)[phys] = static_cast<float16>(val);
+    return;
+  }
+  if (dt == DataType::BFLOAT16) {
+    static_cast<bfloat16*>(buf)[phys] = static_cast<bfloat16>(val);
+    return;
   }
   arr->p(idx, val);
 }
 
-inline sd::LongType distKlReadLabel_(NDArray* labels, bool denseC, DataType dt, const void* buf, sd::LongType b) {
-  if (denseC) {
-    if (dt == DataType::INT64) return static_cast<const sd::LongType*>(buf)[b];
-    if (dt == DataType::INT32) return static_cast<sd::LongType>(static_cast<const int*>(buf)[b]);
+inline sd::LongType distKlReadLabel_(NDArray* labels, bool denseC, DataType dt, const void* buf, sd::LongType b,
+                                     sd::LongType classes) {
+  const sd::LongType phys = denseC ? b : distKlLogicalOffset_(labels->shapeInfo(), b);
+  double v = -1.0;
+  switch (dt) {
+    case DataType::INT64: return static_cast<const sd::LongType*>(buf)[phys];
+    case DataType::INT32: return static_cast<sd::LongType>(static_cast<const int32_t*>(buf)[phys]);
+    case DataType::INT16: return static_cast<sd::LongType>(static_cast<const int16_t*>(buf)[phys]);
+    case DataType::INT8: return static_cast<sd::LongType>(static_cast<const int8_t*>(buf)[phys]);
+    case DataType::UINT64: return static_cast<sd::LongType>(static_cast<const uint64_t*>(buf)[phys]);
+    case DataType::UINT32: return static_cast<sd::LongType>(static_cast<const uint32_t*>(buf)[phys]);
+    case DataType::UINT16: return static_cast<sd::LongType>(static_cast<const uint16_t*>(buf)[phys]);
+    case DataType::UINT8: return static_cast<sd::LongType>(static_cast<const uint8_t*>(buf)[phys]);
+    case DataType::FLOAT32: v = static_cast<double>(static_cast<const float*>(buf)[phys]); break;
+    case DataType::DOUBLE: v = static_cast<const double*>(buf)[phys]; break;
+    case DataType::HALF: v = static_cast<double>(static_cast<const float16*>(buf)[phys]); break;
+    case DataType::BFLOAT16: v = static_cast<double>(static_cast<const bfloat16*>(buf)[phys]); break;
+    default: return labels->e<sd::LongType>(b);
   }
-  return labels->e<sd::LongType>(b);
+  return (v > -1.0 && v < static_cast<double>(classes)) ? static_cast<sd::LongType>(v) : -1;
 }
 
 template <typename Fn>
@@ -239,11 +268,13 @@ static void distillationKLLossImpl(NDArray* studentLogits, NDArray* teacherLogit
     std::vector<AccT> rowCe(static_cast<size_t>(batch), static_cast<AccT>(0));
     const bool sDense = distKlDenseC_(studentLogits);
     const bool tDense = distKlDenseC_(teacherLogits);
-    const X* sBuf = sDense ? studentLogits->bufferAsT<X>() : nullptr;
-    const Y* tBuf = tDense ? teacherLogits->bufferAsT<Y>() : nullptr;
+    const X* sBuf = studentLogits->bufferAsT<X>();
+    const Y* tBuf = teacherLogits->bufferAsT<Y>();
+    const sd::LongType* sShape = studentLogits->shapeInfo();
+    const sd::LongType* tShape = teacherLogits->shapeInfo();
     const bool hDense = ce && distKlDenseC_(hardLabels);
     const DataType hType = ce ? hardLabels->dataType() : DataType::INT64;
-    const void* hBuf = hDense ? hardLabels->buffer() : nullptr;
+    const void* hBuf = ce ? hardLabels->buffer() : nullptr;
 
     distKlRunRows_(batch, classes, [&](sd::LongType start, sd::LongType stop) {
       std::vector<AccT> sLogits(classes), tLogits(classes);
@@ -253,13 +284,15 @@ static void distillationKLLossImpl(NDArray* studentLogits, NDArray* teacherLogit
           const X* sRow = sBuf + offset;
           for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(sRow[c]);
         } else {
-          for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
+          for (sd::LongType c = 0; c < classes; c++)
+            sLogits[c] = static_cast<AccT>(distKlReadLogit_(sBuf, sShape, offset + c));
         }
         if (tDense) {
           const Y* tRow = tBuf + offset;
           for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(tRow[c]);
         } else {
-          for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
+          for (sd::LongType c = 0; c < classes; c++)
+            tLogits[c] = static_cast<AccT>(distKlReadLogit_(tBuf, tShape, offset + c));
         }
 
         const RowDistribution<AccT> student =
@@ -274,7 +307,7 @@ static void distillationKLLossImpl(NDArray* studentLogits, NDArray* teacherLogit
 
         if (ce) {
           const RowDistribution<AccT> hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
-          const sd::LongType label = distKlReadLabel_(hardLabels, hDense, hType, hBuf, b);
+          const sd::LongType label = distKlReadLabel_(hardLabels, hDense, hType, hBuf, b, classes);
           const bool valid = label >= 0 && label < classes;
           rowCe[b] = kernelspec::distillationCrossEntropyTerm(
               lane, valid, valid ? logProbabilityOf(lane, sLogits[label], hard, unit) : static_cast<AccT>(0));
@@ -304,18 +337,20 @@ static void distillationKLLossBpImpl(NDArray* studentLogits, NDArray* teacherLog
 
     const bool sDense = distKlDenseC_(studentLogits);
     const bool tDense = distKlDenseC_(teacherLogits);
-    const X* sBuf = sDense ? studentLogits->bufferAsT<X>() : nullptr;
-    const Y* tBuf = tDense ? teacherLogits->bufferAsT<Y>() : nullptr;
+    const X* sBuf = studentLogits->bufferAsT<X>();
+    const Y* tBuf = teacherLogits->bufferAsT<Y>();
+    const sd::LongType* sShape = studentLogits->shapeInfo();
+    const sd::LongType* tShape = teacherLogits->shapeInfo();
     const bool hDense = ce && distKlDenseC_(hardLabels);
     const DataType hType = ce ? hardLabels->dataType() : DataType::INT64;
-    const void* hBuf = hDense ? hardLabels->buffer() : nullptr;
+    const void* hBuf = ce ? hardLabels->buffer() : nullptr;
 
     const bool dsDense = distKlDenseC_(dLdStudent);
     const bool dtDense = distKlDenseC_(dLdTeacher);
     const DataType dsType = dLdStudent->dataType();
     const DataType dtType = dLdTeacher->dataType();
-    void* dsBuf = dsDense ? dLdStudent->buffer() : nullptr;
-    void* dtBuf = dtDense ? dLdTeacher->buffer() : nullptr;
+    void* dsBuf = dLdStudent->buffer();
+    void* dtBuf = dLdTeacher->buffer();
 
     distKlRunRows_(batch, classes, [&](sd::LongType start, sd::LongType stop) {
       std::vector<AccT> sLogits(classes), tLogits(classes);
@@ -326,13 +361,15 @@ static void distillationKLLossBpImpl(NDArray* studentLogits, NDArray* teacherLog
           const X* sRow = sBuf + offset;
           for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(sRow[c]);
         } else {
-          for (sd::LongType c = 0; c < classes; c++) sLogits[c] = static_cast<AccT>(studentLogits->e<X>(offset + c));
+          for (sd::LongType c = 0; c < classes; c++)
+            sLogits[c] = static_cast<AccT>(distKlReadLogit_(sBuf, sShape, offset + c));
         }
         if (tDense) {
           const Y* tRow = tBuf + offset;
           for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(tRow[c]);
         } else {
-          for (sd::LongType c = 0; c < classes; c++) tLogits[c] = static_cast<AccT>(teacherLogits->e<Y>(offset + c));
+          for (sd::LongType c = 0; c < classes; c++)
+            tLogits[c] = static_cast<AccT>(distKlReadLogit_(tBuf, tShape, offset + c));
         }
 
         const RowDistribution<AccT> student =
@@ -355,7 +392,7 @@ static void distillationKLLossBpImpl(NDArray* studentLogits, NDArray* teacherLog
         RowDistribution<AccT> hard{static_cast<AccT>(0), static_cast<AccT>(0)};
         if (ce) {
           hard = distributionOf(lane, sLogits.data(), classes, unit, blocks.classes);
-          hardLabel = distKlReadLabel_(hardLabels, hDense, hType, hBuf, b);
+          hardLabel = distKlReadLabel_(hardLabels, hDense, hType, hBuf, b, classes);
         }
         const bool valid = ce && hardLabel >= 0 && hardLabel < classes;
 

@@ -60,13 +60,14 @@ class BiasAdd: PreImportHook {
         
         val data = sd.getVariable(op.inputsToOp[0])
         val bias = sd.getVariable(op.inputsToOp[1])
-        
-        val axis = (attributes.getOrDefault("axis", 1) as Number).toInt()
-        
-        // Simply add the bias to the data
-        // The broadcasting rules will handle the proper alignment along the specified axis
-        val result = data.add(bias)
-        
+
+        // com.microsoft::BiasAdd computes input + bias (+ optional skip)
+        var result = data.add(bias)
+        if (op.inputsToOp.size > 2 && op.inputsToOp[2].isNotEmpty()) {
+            val skip = sd.getVariable(op.inputsToOp[2])
+            result = result.add(skip)
+        }
+
         result.rename(outputNames[0])
         return mapOf(outputNames[0] to listOf(result))
     }

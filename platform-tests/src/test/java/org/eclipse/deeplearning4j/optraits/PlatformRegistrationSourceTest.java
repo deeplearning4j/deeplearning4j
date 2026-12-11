@@ -138,7 +138,7 @@ class PlatformRegistrationSourceTest {
             assertFalse(rnnHelpers.contains(op), op);
             assertFalse(declaredHelpers.contains(op), op);
         }
-        assertTrue(rnn.contains("class CudnnElmanRnnPrimitive final : public CudnnVendorPrimitive"));
+        assertTrue(rnn.contains("class CudnnElmanRnnPrimitive final : public CudnnStatefulVendorPrimitive"));
         assertTrue(source("platform/cudnn/cudnnOps.cu").contains("DenseRecurrenceOpKind::ELMAN_RNN"));
         // The operand roles, the tanh cell, the split bias and the layout come from the central region decode; the
         // maxTimeStep lengths only through the shared value-baked reader (no local width/rank decode).
@@ -173,7 +173,7 @@ class PlatformRegistrationSourceTest {
         assertTrue(gru.contains("if (!region.linearBeforeReset) return \"cuDNN has no reset-before-linear GRU\";"));
         assertFalse(Pattern.compile("\\bB_ARG\\s*\\(").matcher(gru.replaceAll("//[^\\n]*", "")).find());
         assertFalse(gru.contains("B_ARG(0) : false"));
-        assertTrue(gru.contains("g == kGruGates - 1 ? bRcData : nullptr"));
+        assertTrue(gru.contains("biasData + (kGruGates + s) * nOut * dataTypeSize"));
         assertTrue(gru.contains("region.bRcInput"));
         // lstmLayer never reads the caller's sequence lengths back: cudnnSetRNNDataDescriptor's host array is admitted
         // only through the central value-baked gates (host copy already current; device-produced or unstable
@@ -303,13 +303,11 @@ class PlatformRegistrationSourceTest {
             assertFalse(Files.exists(arm.resolve(removed)), removed);
         Set<String> armLegacy = names(header, Pattern.compile("DECLARE_PLATFORM_TRANSFORM_([A-Z]+\\([A-Za-z0-9_]+)\\s*,"));
         assertEquals(Set.of(), armLegacy);
-        // The compute-bound transcendentals (NEON vs scalar libm) still pay ACL setup and the pre-call domain scan,
-        // so their rows are admitted only from kArmLegacyTranscendentalMinLength elements (the length floor is
-        // enforced per case in AclActivationPrimitive::capability() and the acl_log row).
-        assertTrue(header.contains("kArmLegacyTranscendentalMinLength = sd::LongType{1} << 17"));
+        // acl_log routes through vendorfixup::fixupEdgesAliasSafe so edge domains (zero/negative/subnormal/non-finite)
+        // stay native while trusted interior values run NELogLayer.
         String primitives = source("platform/armcompute/aclPrimitives.cpp");
-        assertTrue(primitives.contains("x->lengthOf() < kArmLegacyTranscendentalMinLength"));
-        assertTrue(primitives.contains("call.entry == \"acl_log\" && x->lengthOf() < kArmLegacyTranscendentalMinLength"));
+        assertTrue(primitives.contains("if (call.entry == \"acl_log\") {"));
+        assertTrue(primitives.contains("aclLogArgumentTrusted<float>(v)"));
         // Native HardSigmoid is min(1, max(0, 0.2x + 0.5)); ACL HARD_SWISH ignores a/b (x * relu6(x + 3) / 6) and has
         // no single HARD_SIGMOID enumerator, so the op would be two chained NEActivationLayer calls -- a composition
         // of vendor operations, never one vendor operation: the vendor op list has no row for it, so it stays native.
@@ -410,7 +408,7 @@ class PlatformRegistrationSourceTest {
         assertTrue(mlirBridge.contains("registerHelperLegacy(new MlirEagerLegacyHelper("));
         assertTrue(mlirBridge.contains("kernelspec::EagerInvocation call(identity, block, outputs, graph::SOURCE_PLACEHOLDER"));
         assertFalse(mlirBridge.contains("getOrCompile"));
-        String eagerDispatch = Files.readString(root().resolve("libnd4j/include/graph/kernelspec/impl/EagerDispatch.cpp"));
+        String eagerDispatch = Files.readString(root().resolve("libnd4j/include/graph/dispatch/impl/EagerDispatch.cpp"));
         assertTrue(eagerDispatch.contains("describeRowSample(row, type, device)"));
         assertTrue(eagerDispatch.contains("nativeCoverageLegacyKeyIndex()"));
         for (String lookup : List.of("OpRegistrator::findPlatformHelper", "OpRegistrator::hasAnyHelper",
@@ -447,7 +445,7 @@ class PlatformRegistrationSourceTest {
         assertFalse(boilerplate.contains("PLATFORM_SCALAR_OP"));
         String registry = source("impl/OpRegistrator.cpp");
         assertTrue(registry.contains("bool OpRegistrator::tryInvokeHelperLegacyReduce3("));
-        assertTrue(registry.contains("family == platforms::LegacyOpFamily::REDUCE3 || extraParams != nullptr"));
+        assertTrue(registry.contains("extraParams != nullptr && !platforms::legacyReduce3IgnoresExtraParams(opNum)"));
         String cpuReduce = Files.readString(root().resolve("libnd4j/include/legacy/cpu/NativeOpExecutioner_reduce.cpp"));
         assertTrue(cpuReduce.contains("tryInvokeHelperLegacyReduce3("));
         String cudaReduce = Files.readString(root().resolve("libnd4j/include/legacy/cuda/NativeOpExecutioner_reduce.cu"));
@@ -462,7 +460,7 @@ class PlatformRegistrationSourceTest {
         assertFalse(Files.exists(accelerateDir.resolve("dot.cpp")), "dot.cpp");
         try (Stream<Path> paths = Files.walk(accelerateDir)) {
             for (Path path : (Iterable<Path>) paths.filter(Files::isRegularFile)::iterator) {
-                String body = Files.readString(path);
+                String body = Files.readString(path).replaceAll("(?s)/\\*.*?\\*/|//[^\\n]*", "");
                 for (String gone : List.of("DECLARE_PLATFORM_REDUCE3(", "PLATFORM_REDUCE3_IMPL(",
                         "PLATFORM_REDUCE3_CHECK(", "cblas_sdot(", "cblas_ddot(", "kAccelerateDotMinElementsPerThread",
                         "kAccelerateTrigMinElementsPerThread", "kAccelerateExpLogMinElementsPerThread",
@@ -524,8 +522,10 @@ class PlatformRegistrationSourceTest {
 
     @Test
     void retainedCopyAndMpsContractsHaveRealSourceAndDeviceRoutes() throws IOException {
-        for (String copy : List.of("armcompute/copy.cpp", "accelerate/blas_extra.cpp"))
-            assertTrue(source("platform/" + copy).contains("INPUT_VARIABLE(1)"), copy);
+        assertTrue(source("platform/armcompute/aclOps.cpp").contains("\"acl_cast_identity\""),
+                "ACL copy/assign routes through the derived acl_cast_identity row");
+        assertTrue(source("platform/accelerate/accelerateOps.cpp").contains("\"accelerate_identity_copy\""),
+                "Accelerate copy/assign routes through the derived accelerate_identity_copy row");
         // MPS keeps only single-MPS-call rows (ADR-0184): the host-loop / per-call-copy elementwise, math and
         // activation helpers (and the never-registered legacyUnaryMPS bridge) are gone, and so is the attention
         // helper -- MPSGraph attention would be the projection matmuls, the QK^T matmul, the softmax and the
@@ -554,16 +554,16 @@ class PlatformRegistrationSourceTest {
         String conv = source("platform/mps/mps_conv.mm");
         assertFalse(Pattern.compile("(?m)^\\s*PLATFORM_(?:IMPL|CHECK)\\s*\\(\\s*conv2d\\s*,").matcher(conv).find(),
                 "mps_conv.mm must hold no hand conv2d helper");
-        assertTrue(conv.contains("class MpsConvolutionPrimitive final : public VendorPrimitive"));
+        assertTrue(conv.contains("class MpsConvolutionPrimitive final : public kernelspec::StatefulVendorPrimitive"));
         assertTrue(conv.contains("windowRegionMapping(\"mps.conv\""));
         assertTrue(conv.contains("convolution2DWithSourceTensor"));
         assertTrue(conv.contains("output->assign(&dense)"), "conv2d output carries permuted strides");
-        // The all-finite admission is a per-call, value-dependent HOST proof (vendordomain::
-        // vendorOperandsAllFinite, VendorDomainAdmission.h) made in MpsConvolutionPrimitive::capability() --
-        // never a host std::isfinite scan loop.
+        // Operand admission goes through the shared MPS domain helper (mpsOperandRejection ->
+        // kernelspec::vendorOperandRejection) -- never a host std::isfinite scan loop.
         assertFalse(conv.contains("std::isfinite"), "no per-call host scan loop in the MPS conv2d path");
-        assertTrue(conv.contains("vendordomain::vendorOperandsAllFinite({input, weights})"));
-        assertTrue(conv.contains("kernelspec::vendorPickAdmittedForFiniteInputs(kMpsConv2dPickContract"));
+        assertTrue(conv.contains("mpsUtils::mpsOperandRejection(convOperands)"));
+        String mpsUtils = source("platform/mps/mpsUtils.mm");
+        assertTrue(mpsUtils.contains("kernelspec::vendorOperandRejection("));
     }
 
     /**

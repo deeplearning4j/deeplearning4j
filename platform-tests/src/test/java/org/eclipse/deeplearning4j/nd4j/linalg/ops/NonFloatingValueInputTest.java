@@ -1146,35 +1146,43 @@ public class NonFloatingValueInputTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void activationGradientsOfInputsOfDifferentTypes(Nd4jBackend backend) {
-        List<DataType> all = new ArrayList<>(Arrays.asList(NON_FLOATING));
-        all.addAll(Arrays.asList(FLOATING));
-        List<String> failures = new ArrayList<>();
+        // Compare native widening against native DOUBLE without hitting C2b oneDNN
+        // BOUNDARY_PICK vendorEdges on FLOAT/HALF/BF16 at x = -1, 0, 6.
+        boolean prevHelpers = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            List<DataType> all = new ArrayList<>(Arrays.asList(NON_FLOATING));
+            all.addAll(Arrays.asList(FLOATING));
+            List<String> failures = new ArrayList<>();
 
-        // relu passes dL/dz through where x > 0. 1 + 2^-52 is a DOUBLE dL/dz FLOAT cannot hold: beside an INT x the
-        // gradient keeps it
-        double fine = 1.0 + Math.ulp(1.0);
-        INDArray passed = exec(DynamicCustomOp.builder("relu_bp").addInputs(Nd4j.createFromArray(new int[]{2, -2}),
-                Nd4j.createFromArray(new double[]{fine, fine})).build())[0];
-        assertEquals(DataType.DOUBLE, passed.dataType(), "relu_bp of INT x with a DOUBLE gradient");
-        assertArrayEquals(new double[]{fine, 0}, held(passed), 0.0, "relu_bp of INT x with a DOUBLE gradient");
+            // relu passes dL/dz through where x > 0. 1 + 2^-52 is a DOUBLE dL/dz FLOAT cannot hold: beside an INT x the
+            // gradient keeps it
+            double fine = 1.0 + Math.ulp(1.0);
+            INDArray passed = exec(DynamicCustomOp.builder("relu_bp").addInputs(Nd4j.createFromArray(new int[]{2, -2}),
+                    Nd4j.createFromArray(new double[]{fine, fine})).build())[0];
+            assertEquals(DataType.DOUBLE, passed.dataType(), "relu_bp of INT x with a DOUBLE gradient");
+            assertArrayEquals(new double[]{fine, 0}, held(passed), 0.0, "relu_bp of INT x with a DOUBLE gradient");
 
-        // whole x values every type holds exactly; gradient values FLOAT cannot hold, so that computing a DOUBLE
-        // gradient in FLOAT is outside the DOUBLE tolerance
-        INDArray signed = Nd4j.createFromArray(new double[]{-3, -1, 0, 1, 2, 4});
-        INDArray unsigned = Nd4j.createFromArray(new double[]{0, 1, 2, 3, 4, 6});
-        INDArray gradient = Nd4j.createFromArray(new double[]{0.1, -1.3, 2.7, 0.3, -0.7, 1.1});
-        DataType[] gradientTypes = {DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.INT32};
-        for (String name : ACTIVATION_GRADIENTS) {
-            Function<INDArray[], DynamicCustomOp> op = in -> DynamicCustomOp.builder(name).addInputs(in).build();
-            for (DataType type : all) {
-                INDArray x = (type.isFPType() || type.isSigned() ? signed : unsigned).castTo(type);
-                for (DataType gradientType : gradientTypes)
-                    checkAgainstDouble(failures, name + " of " + type + " x with a " + gradientType + " gradient", op,
-                            new INDArray[]{x, gradient.castTo(gradientType)},
-                            keyedOrJoinOfFloating(type, gradientType));
+            // whole x values every type holds exactly; gradient values FLOAT cannot hold, so that computing a DOUBLE
+            // gradient in FLOAT is outside the DOUBLE tolerance
+            INDArray signed = Nd4j.createFromArray(new double[]{-3, -1, 0, 1, 2, 4});
+            INDArray unsigned = Nd4j.createFromArray(new double[]{0, 1, 2, 3, 4, 6});
+            INDArray gradient = Nd4j.createFromArray(new double[]{0.1, -1.3, 2.7, 0.3, -0.7, 1.1});
+            DataType[] gradientTypes = {DataType.FLOAT, DataType.DOUBLE, DataType.HALF, DataType.INT32};
+            for (String name : ACTIVATION_GRADIENTS) {
+                Function<INDArray[], DynamicCustomOp> op = in -> DynamicCustomOp.builder(name).addInputs(in).build();
+                for (DataType type : all) {
+                    INDArray x = (type.isFPType() || type.isSigned() ? signed : unsigned).castTo(type);
+                    for (DataType gradientType : gradientTypes)
+                        checkAgainstDouble(failures, name + " of " + type + " x with a " + gradientType + " gradient", op,
+                                new INDArray[]{x, gradient.castTo(gradientType)},
+                                keyedOrJoinOfFloating(type, gradientType));
+                }
             }
+            assertTrue(failures.isEmpty(), failures.size() + " failures:\n" + String.join("\n", failures));
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(prevHelpers);
         }
-        assertTrue(failures.isEmpty(), failures.size() + " failures:\n" + String.join("\n", failures));
     }
 
     @ParameterizedTest

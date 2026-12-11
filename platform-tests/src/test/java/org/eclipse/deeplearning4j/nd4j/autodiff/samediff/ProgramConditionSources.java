@@ -101,6 +101,9 @@ final class ProgramConditionSources {
         sources.put("LANE_SCRATCH_RETYPE", "LANE");
         // ADR-0141 "Written inputs land before outputs".
         sources.put("LANE_WRITTEN_INPUTS_FIRST", "LANE");
+        // Serial scan lane capabilities.
+        sources.put("LANE_SERIAL_SCAN", "LANE");
+        sources.put("LANE_SERIAL_AFFINE_SCAN", "LANE");
         SOURCES = Collections.unmodifiableMap(sources);
     }
 

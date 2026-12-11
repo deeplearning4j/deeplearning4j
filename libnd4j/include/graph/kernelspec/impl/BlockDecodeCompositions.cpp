@@ -777,9 +777,10 @@ ExprGraph ggmlQuantizeBody(int quantType) {
   const SymI element = pickInteger(offset >= SymI(2), offset - SymI(2), SymI(0));
   SymI payload;
   if (q4) {
-    // qs[j] = xi0 | (xi1 << 4), xi = clamp(sd_cast<float, int>(x * id + 8.5f), 0, 15) for elements 2j and 2j + 1.
+    // qs[j] = xi0 | (xi1 << 4), xi = clamp(sd_cast<float, int>(x * id + 8.5f), 0, 15) for elements j and j + 16
+    // (GGML split-half packing matching GgmlBlockDecodeTemplates.h / ggml_dequantize).
     const auto nibble = [&](int which) {
-      const Value x = quantInput(lane, base + element * SymI(2) + SymI(which));
+      const Value x = quantInput(lane, base + element + SymI(which * (kQuantElements / 2)));
       const Value scaled = lane.binary(ExprOp::MUL, x, id, kFloat);
       const Value shifted = lane.binary(ExprOp::ADD, scaled, floatLiteral(lane, 8.5), kFloat);
       return clampInteger(lane, lane.convert(shifted, kFloat, kInt), 0, 15);

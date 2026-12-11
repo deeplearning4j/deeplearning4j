@@ -195,8 +195,8 @@ public class LlmEnvironmentPresetTest extends BaseNd4jTestWithBackends {
         m.put("tritonArgDirtyTracking", true);
         m.put("tritonFusionScoring", false);
         m.put("tritonMergedCaptureThroughViews", true);
-        m.put("tritonNumWarps", 4);
-        m.put("tritonNumStages", 1);
+        m.put("tritonNumWarps", 0);
+        m.put("tritonNumStages", 0);
         m.put("cublasTf32Enabled", true);
         m.put("tritonTf32Enabled", true);
         m.put("dspBatchedGemm", true);

@@ -109,7 +109,9 @@ public class NormalizerTests extends BaseNd4jTestWithBackends {
             transformB = Nd4j.vstack(transformB, transformb);
         }
 
-        return Transforms.abs(transformB.div(transformA).rsub(1)).maxNumber().floatValue();
+        INDArray diff = Transforms.abs(transformB.sub(transformA));
+        INDArray denom = Transforms.max(Transforms.abs(transformA), 1e-6, true);
+        return diff.div(denom).maxNumber().floatValue();
     }
 
 

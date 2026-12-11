@@ -2786,6 +2786,7 @@ bool foldFamilyOfRow(const KernelSpec& spec, FoldFamily* family) {
     case NormExpansion::SKIP_RMS_NORM:
       return found(FoldFamily::RMS_NORM);
     case NormExpansion::LRN:
+    case NormExpansion::LRN_BP:
       return found(FoldFamily::LRN);
     case NormExpansion::L2_NORMALIZE:
       return found(FoldFamily::L2_NORMALIZE);
@@ -3259,20 +3260,82 @@ double normProgramUlpBound(const NormProgram& program, GraphBound graphBound, bo
   const double element = program.prologue.empty() ? 0.0 : graphBound(program.prologue);
   std::vector<double> passShares;
   passShares.reserve(program.passes.size());
-  for (const ReducePass& pass : program.passes) {
+  for (size_t q = 0; q < program.passes.size(); ++q) {
+    const ReducePass& pass = program.passes[q];
+    double inputZeroShare = element;
+    if (program.stagedPass == static_cast<int>(q) && !program.stagedTerm.empty()) {
+      inputZeroShare = graphBound(program.stagedTerm);
+      const std::vector<double> stagedSens = exprGraphOutputSensitivity(program.stagedTerm, absoluteMetric);
+      if (element != 0.0) inputZeroShare += exprGraphInputSensitivity(program.stagedTerm, stagedSens, 0) * element;
+      for (size_t r = 0; r < q; ++r) {
+        if (passShares[r] != 0.0)
+          inputZeroShare += exprGraphInputSensitivity(program.stagedTerm, stagedSens, static_cast<int32_t>(1 + r)) *
+                            passShares[r];
+      }
+    }
     double mapShare = pass.map.empty() ? 0.0 : graphBound(pass.map);
-    if (!pass.map.empty() && element != 0.0) mapShare += gainOf(pass.map, 0) * element;
+    if (!pass.map.empty()) {
+      const std::vector<double> mapSens = exprGraphOutputSensitivity(pass.map, absoluteMetric);
+      if (inputZeroShare != 0.0) mapShare += exprGraphInputSensitivity(pass.map, mapSens, 0) * inputZeroShare;
+      for (size_t r = 0; r < q; ++r) {
+        if (passShares[r] != 0.0)
+          mapShare += exprGraphInputSensitivity(pass.map, mapSens,
+                                                static_cast<int32_t>(program.streams + r)) *
+                      passShares[r];
+      }
+    }
     double share = pass.finalize.empty() ? mapShare : graphBound(pass.finalize);
     if (!pass.finalize.empty() && mapShare != 0.0) share += gainOf(pass.finalize, 0) * mapShare;
     passShares.push_back(share);
   }
+  if (program.hasRowFolds()) {
+    double gatherShare = 0.0;
+    if (program.hasGather() && !program.gatherTerm.empty()) {
+      gatherShare = graphBound(program.gatherTerm);
+      const std::vector<double> gatherSens = exprGraphOutputSensitivity(program.gatherTerm, absoluteMetric);
+      for (size_t q = 0; q < passShares.size(); ++q)
+        if (passShares[q] != 0.0)
+          gatherShare += exprGraphInputSensitivity(program.gatherTerm, gatherSens, static_cast<int32_t>(2 + q)) *
+                         passShares[q];
+    }
+    if (program.rowsEpilogue.empty()) {
+      double bound = 0.0;
+      for (const int fold : program.rowFolds) {
+        if (fold >= 0 && static_cast<size_t>(fold) < passShares.size())
+          bound = std::max(bound, passShares[static_cast<size_t>(fold)]);
+        else if (fold == static_cast<int>(passShares.size()))
+          bound = std::max(bound, gatherShare);
+      }
+      return bound;
+    }
+    const std::vector<double> rowsSens = exprGraphOutputSensitivity(program.rowsEpilogue, absoluteMetric);
+    double bound = graphBound(program.rowsEpilogue);
+    for (size_t f = 0; f < program.rowFolds.size(); ++f) {
+      const int fold = program.rowFolds[f];
+      const double foldShare =
+          (fold >= 0 && static_cast<size_t>(fold) < passShares.size())
+              ? passShares[static_cast<size_t>(fold)]
+              : (fold == static_cast<int>(passShares.size()) ? gatherShare : 0.0);
+      if (foldShare != 0.0)
+        bound += exprGraphInputSensitivity(program.rowsEpilogue, rowsSens, static_cast<int32_t>(f)) * foldShare;
+    }
+    return bound;
+  }
   if (program.epilogue.empty()) return 0.0;
-  const std::vector<double> sensitivity = exprGraphOutputSensitivity(program.epilogue, absoluteMetric);
-  double bound = graphBound(program.epilogue);
-  if (element != 0.0) bound += exprGraphInputSensitivity(program.epilogue, sensitivity, 0) * element;
-  for (size_t q = 0; q < passShares.size(); ++q)
-    if (passShares[q] != 0.0)
-      bound += exprGraphInputSensitivity(program.epilogue, sensitivity, static_cast<int32_t>(1 + q)) * passShares[q];
+  const auto epilogueShareOf = [&](const ExprGraph& graph) {
+    if (graph.empty()) return 0.0;
+    const std::vector<double> sensitivity = exprGraphOutputSensitivity(graph, absoluteMetric);
+    double share = graphBound(graph);
+    if (element != 0.0) share += exprGraphInputSensitivity(graph, sensitivity, 0) * element;
+    for (size_t q = 0; q < passShares.size(); ++q)
+      if (passShares[q] != 0.0)
+        share += exprGraphInputSensitivity(graph, sensitivity, static_cast<int32_t>(1 + q)) * passShares[q];
+    return share;
+  };
+  double bound = epilogueShareOf(program.epilogue);
+  for (const NormParamOutput& paramOut : program.paramOutputs) {
+    bound = std::max(bound, epilogueShareOf(paramOut.term));
+  }
   return bound;
 }
 
@@ -3552,6 +3615,25 @@ void appendKernelSpecCatalogInventory(std::ostringstream& out, const std::string
           default:
             break;
         }
+      } else if (row->recurrentScanExpansion != RecurrentScanExpansion::NONE) {
+        const RecurrentScanProgram scan = recurrentScanProgramOf(*row);
+        if (scan.ok() && !scan.decay.empty()) recurrenceGraphs.push_back(scan.decay);
+      } else if (row->constantGenExpansion == ConstantGenExpansion::RNG &&
+                 (row->constantGenRngKind == ConstantGenRngKind::LOG_NORMAL ||
+                  row->constantGenRngKind == ConstantGenRngKind::POISSON ||
+                  row->constantGenRngKind == ConstantGenRngKind::GAMMA)) {
+        // RandomGenerationContract evaluates ExprOp::EXP in LOG_NORMAL (buildLogNormalFromGaussian),
+        // POISSON (poissonKnuthLimit), and GAMMA (gammaBoostRescale).
+        ExprGraph g;
+        g.setRoot(exp(g.input(0)));
+        recurrenceGraphs.push_back(std::move(g));
+      } else if (row->attentionArgs.present || row->attentionArgs.backward) {
+        // Forward and backward attention rows evaluate softmax weights via ExprOp::EXP
+        // (AttentionStageHooks.cpp attentionWeightGraph / AttentionBpTemplates.h), surrounded by
+        // softmax normalization and contractions (never LEAF-shaped).
+        ExprGraph g;
+        g.setRoot(exp(g.input(0)));
+        recurrenceGraphs.push_back(std::move(g));
       }
       if (programs.empty() && !normRow && recurrenceGraphs.empty()) continue;
       for (size_t laneIndex = 0; laneIndex < lanes.size(); ++laneIndex) {

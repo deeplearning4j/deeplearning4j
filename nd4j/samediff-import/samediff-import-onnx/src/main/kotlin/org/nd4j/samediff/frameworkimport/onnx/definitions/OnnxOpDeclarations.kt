@@ -689,40 +689,9 @@ val lstmActivationMap = mapOf(
 )
 
 val lstm = OnnxMappingProcess(
-        opMappingRegistry = onnxOpRegistry,
+        opName = "noop",
         inputFrameworkOpName = "LSTM",
-        opName = "lstmLayer",
-        tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf(
-                "input" to "X",
-                "Wx" to "W",
-                "Wr" to "R",
-                "Wp" to "P",
-                "b" to "B",
-                "seqLen" to "sequence_lens",
-                "hI" to "initial_h",
-                "cI" to "initial_c"))),
-        attributeMappingRules =  listOf(valueMappings(mapOf("cellClip" to "clip")),
-                stringToIndex(outputAttributeValue = "directionMode",
-                        inputAttributeValue = "direction",
-                        listOfValues = listOf("forward","reverse","bidirectional"),argumentIndex = 1),
-                intConstant(inputName = "dataFormat",constantValue = 0,argumentIndex = 0)[0],
-                booleanConstant(inputName = "hasBiases",constantValue = true,argumentIndex = 0)[0],
-                booleanConstant(inputName = "hasSeqLen",constantValue = true,argumentIndex = 1)[0],
-                booleanConstant(inputName = "hasInitH",constantValue = true,argumentIndex = 2)[0],
-                booleanConstant(inputName = "hasInitC",constantValue = true,argumentIndex = 3)[0],
-                booleanConstant(inputName = "hasPH",constantValue = true,argumentIndex = 4)[0],
-                booleanConstant(inputName = "retFullSeq",constantValue = true,argumentIndex = 5)[0],
-                booleanConstant(inputName = "retLastH",constantValue = true,argumentIndex = 6)[0],
-                booleanConstant(inputName = "retLastC",constantValue = true,argumentIndex = 7)[0],
-                listAttributeValueLookup(outputAttributeValue = "gateAlpha",inputAttributeValue = "activation_alpha",indexValue = 0,argumentIndex = 1),
-                listAttributeValueLookup(outputAttributeValue = "cellAlpha",inputAttributeValue = "activation_alpha",indexValue = 1,argumentIndex = 3),
-                listAttributeValueLookup(outputAttributeValue = "outAlpha",inputAttributeValue = "activation_alpha",indexValue = 2,argumentIndex = 5),
-                listAttributeValueLookup(outputAttributeValue = "gateBeta",inputAttributeValue = "activation_beta",indexValue = 0,argumentIndex = 2),
-                listAttributeValueLookup(outputAttributeValue = "cellBeta",inputAttributeValue = "activation_beta",indexValue = 1,argumentIndex = 4),
-                listAttributeValueLookup(outputAttributeValue = "outBeta",inputAttributeValue = "activation_beta",indexValue = 2,argumentIndex = 6),
-                mapStringToInt(outputAttributeValue = "gateAct",inputAttributeValue = "activations",argumentIndex = 2,mapOfValuesToInts = lstmActivationMap,lookupIndex = 0),
-                mapStringToInt(outputAttributeValue = "cellAct",inputAttributeValue = "activations",argumentIndex = 3,mapOfValuesToInts =lstmActivationMap,lookupIndex = 1),
-                mapStringToInt(outputAttributeValue = "outAct",inputAttributeValue = "activations",argumentIndex = 4,mapOfValuesToInts = lstmActivationMap,lookupIndex = 2))
+        opMappingRegistry = onnxOpRegistry
 )
 val labelEncoder = OnnxMappingProcess(
         opName = "noop",
@@ -936,10 +905,9 @@ val rnn = OnnxMappingProcess(
 )
 
 val randomNormal = OnnxMappingProcess(
+        opName = "noop",
         inputFrameworkOpName = "RandomNormal",
-        opName = "random_normal",
-        opMappingRegistry = onnxOpRegistry,
-        attributeMappingRules = listOf(listNumberToNDarray(outputAttributeValue = "input",inputAttributeValue = "shape"))
+        opMappingRegistry = onnxOpRegistry
 )
 
 
@@ -949,20 +917,10 @@ val randomNormalLike = OnnxMappingProcess(
         opMappingRegistry = onnxOpRegistry
 )
 
-//TODO: Note that the attributes for random unifrom are wrong and needed to be discovered through other means.
-//The combination of a lack of a java class + the c++ calling out to other functions which had the actual parameters
-//names prevented resolution of the real parameter names. May have to look in to values that are passed inline in to functions and look up
-//parameter names that way.
-
 val randomUniform = OnnxMappingProcess(
+        opName = "noop",
         inputFrameworkOpName = "RandomUniform",
-        opName = "randomuniform",
-        opMappingRegistry = onnxOpRegistry,
-        attributeMappingRules = listOf(
-                valueMappings(mapOf("min" to "low","max" to "high")),
-                intConstant(inputName = "seed",constantValue = 0,argumentIndex = 0)[0],
-                listNumberToNDarray(outputAttributeValue = "shape",
-                        inputAttributeValue = "shape"))
+        opMappingRegistry = onnxOpRegistry
 )
 
 val randomUniformLike = OnnxMappingProcess(

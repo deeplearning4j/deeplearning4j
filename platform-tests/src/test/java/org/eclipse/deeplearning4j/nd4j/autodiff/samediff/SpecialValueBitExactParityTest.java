@@ -163,9 +163,15 @@ public class SpecialValueBitExactParityTest {
     /** `scalar`'s raw storage bits, as an exact integer -- never through a floating comparison. */
     private static long rawBits(INDArray scalar, DataType type) {
         DataType target = bitcastTargetFor(type);
-        INDArray out = Nd4j.create(target, 1);
-        Nd4j.exec(new BitCast(scalar.castTo(type), target, out));
-        return target == DataType.LONG ? out.getLong(0) : out.getInt(0);
+        INDArray typed = scalar.dataType() == type ? scalar : scalar.castTo(type);
+        INDArray vec = typed.rank() == 0 ? typed.reshape(1) : typed;
+        try (INDArray out = Nd4j.create(target, vec.shape())) {
+            Nd4j.exec(new BitCast(vec, target, out));
+            return target == DataType.LONG ? out.getLong(0) : out.getInt(0);
+        } finally {
+            if (vec != typed) vec.close();
+            if (typed != scalar) typed.close();
+        }
     }
 
     private static String bitsHex(long bits, DataType type) {

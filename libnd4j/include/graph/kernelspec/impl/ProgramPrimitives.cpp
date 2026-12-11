@@ -1078,7 +1078,7 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
        W,
        true,
        "",
-       {T::OFFSET, T::TAKE, T::NARROW, T::BROADCAST},
+       {T::OFFSET, T::TAKE, T::NARROW, T::BROADCAST, T::FILL, T::SELECT},
        {},
        {},
        false,
@@ -1089,7 +1089,7 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
        P,
        true,
        "",
-       {T::OFFSET, T::TAKE, T::NARROW, T::BROADCAST},
+       {T::OFFSET, T::TAKE, T::NARROW, T::BROADCAST, T::FILL, T::SELECT},
        {},
        {},
        false,
@@ -2491,14 +2491,6 @@ void conditionsOfCast(const RowDispatch& d, std::set<ProgramCondition>& out) {
 }
 
 void conditionsOfFill(const RowDispatch& d, std::set<ProgramCondition>& out) {
-  // RDT:1662-1666, the first statement of the FILL / SCALAR_FILL case of admitStage: an integer-valued fill
-  // beyond +/-2^53 "has no exact FILL constant" and declines on every lane before any token. It reads
-  // d.scalarFill alone and does not depend on where the value comes from (tensorValueInput), as admission.
-  if (d.kind == RowProgramKind::SCALAR_FILL && d.scalarFill.integerValued &&
-      (d.scalarFill.integerValue > (LongType{1} << 53) || d.scalarFill.integerValue < -(LongType{1} << 53))) {
-    out.insert(ProgramCondition::DISPATCH_DECLINED);
-    return;
-  }
   // RDT:1662, 1667-1669.
   const bool fromTensor = d.kind == RowProgramKind::SCALAR_FILL && d.scalarFill.tensorValueInput >= 0;
   if (fromTensor) {
@@ -3966,6 +3958,8 @@ const char* programConditionName(ProgramCondition condition) {
     case ProgramCondition::MATMUL_STAGED_RETYPES_SCRATCH: return "MATMUL_STAGED_RETYPES_SCRATCH";
     case ProgramCondition::LANE_SCRATCH_RETYPE: return "LANE_SCRATCH_RETYPE";
     case ProgramCondition::LANE_WRITTEN_INPUTS_FIRST: return "LANE_WRITTEN_INPUTS_FIRST";
+    case ProgramCondition::LANE_SERIAL_SCAN: return "LANE_SERIAL_SCAN";
+    case ProgramCondition::LANE_SERIAL_AFFINE_SCAN: return "LANE_SERIAL_AFFINE_SCAN";
   }
   return "UNKNOWN_CONDITION";
 }
@@ -4124,6 +4118,8 @@ ProgramConditionSource programConditionSource(ProgramCondition condition) {
     case ProgramCondition::LANE_SCRATCH_RETYPE:
     case ProgramCondition::LANE_WHOLE_SPACE_NORM_READY:
     case ProgramCondition::LANE_WRITTEN_INPUTS_FIRST:
+    case ProgramCondition::LANE_SERIAL_SCAN:
+    case ProgramCondition::LANE_SERIAL_AFFINE_SCAN:
     case ProgramCondition::MATMUL_WHOLE_VIEW_ADDRESSED_FOR_CALL: return ProgramConditionSource::LANE;
   }
   return ProgramConditionSource::LANE;
@@ -5343,8 +5339,8 @@ bool exprSourcesOfOneHot(const RowDispatch& d, ProgramLanePresentation presentat
                 shape_constant_hooks::oneHotDigitsGraph(shape_constant_hooks::oneHotSuffixSizeOf(c.axis, outputShape),
                                                         c.depth),
                 1, false, addressRegion, "admitOneHot:digits");
-  addExprSource(out, shape_constant_hooks::oneHotBodyGraph(c.onValue, c.offValue), 2, false,
-                shape_constant_hooks::rebind(d, stage, cmpType), "admitOneHot:body");
+  addExprSource(out, shape_constant_hooks::oneHotMatchGraph(), 2, true,
+                shape_constant_hooks::rebind(d, stage, cmpType), "admitOneHot:match");
   return true;
 }
 
@@ -6301,7 +6297,12 @@ bool addAttentionDeviceBlockSources(std::vector<ProgramExprSource>& out, const R
   addExprSource(out, g.dotStep, 3, false, compute, "admitFamilyStage:ATTENTION-device-dot-step");
   addExprSource(out, g.dotJoin, g.dotLanes, false, compute, "admitFamilyStage:ATTENTION-device-dot-join");
   addExprSource(out, g.scaled, 1, false, compute, "admitFamilyStage:ATTENTION-device-scaled-dot");
-  if (c.hasBias) addExprSource(out, g.biased, 2, false, compute, "admitFamilyStage:ATTENTION-device-bias");
+  if (c.hasBias || c.valueMaskSrc >= 0) addExprSource(out, g.biased, 2, false, compute, "admitFamilyStage:ATTENTION-device-bias");
+  if (c.valueMaskSrc >= 0)
+    addExprSource(out, attention_family::attentionValueMaskExclusionGraph(), 1, false, compute,
+                  "admitFamilyStage:ATTENTION-device-value-mask");
+  if (c.queryMaskSrc >= 0 && !sequential && splitK <= 1)
+    addExprSource(out, g.product, 2, false, compute, "admitFamilyStage:ATTENTION-device-query-mask");
   if (splitK > 1 ? splitBounded : bounded)
     addExprSource(out, g.masked, 2, false, compute, "admitFamilyStage:ATTENTION-device-masked-score");
   if (sequential || splitK > 1) {
@@ -6341,7 +6342,10 @@ void addAttentionScoresStageSources(std::vector<ProgramExprSource>& out, const A
   addExprSource(out, g.dotStep, 3, false, compute, "admitAttentionScoresStage:dot-step");
   addExprSource(out, g.dotJoin, g.dotLanes, false, compute, "admitAttentionScoresStage:dot-join");
   addExprSource(out, g.scaled, 1, false, compute, "admitAttentionScoresStage:scaled-dot");
-  if (c.hasBias) addExprSource(out, g.biased, 2, false, compute, "admitAttentionScoresStage:bias");
+  if (c.hasBias || c.valueMaskSrc >= 0) addExprSource(out, g.biased, 2, false, compute, "admitAttentionScoresStage:bias");
+  if (c.valueMaskSrc >= 0)
+    addExprSource(out, attention_family::attentionValueMaskExclusionGraph(), 1, false, compute,
+                  "admitAttentionScoresStage:value-mask");
   addExprSource(out, g.rowMax, 2, false, compute, "admitAttentionScoresStage:row-max");
   addExprSource(out, g.weight, 2, false, compute, "admitAttentionScoresStage:weight");
   addExprSource(out, g.massStep, 2, false, compute, "admitAttentionScoresStage:mass");
@@ -6389,6 +6393,11 @@ bool addAttentionWholeSources(std::vector<ProgramExprSource>& out, const RowDisp
       addExprSource(out, graphs.finiteFallback, 2, false, ambient, "attention_whole::admit:finite-fallback");
   }
   if (p.bias >= 0) addExprSource(out, graphs.g.biased, 2, false, ambient, "attention_whole::admit:bias");
+  if (p.valueMask >= 0) {
+    addExprSource(out, graphs.valueMaskExclusion, 1, false, ambient, "attention_whole::admit:value-mask-exclusion");
+    if (p.bias < 0) addExprSource(out, graphs.g.biased, 2, false, ambient, "attention_whole::admit:bias");
+  }
+  if (p.queryMask >= 0 && graphs.staged) addExprSource(out, graphs.g.product, 2, false, ambient, "attention_whole::admit:output");
   if (p.bounded) addExprSource(out, graphs.g.masked, 2, false, ambient, "attention_whole::admit:masked-score");
   if (p.dual) addExprSource(out, graphs.pick, 3, false, ambient, "attention_whole::admit:past-current-pick");
   if (p.cacheWrite) addExprSource(out, graphs.pick, 3, false, ambient, "attention_whole::admit:cache-write-pick");
@@ -6777,18 +6786,21 @@ bool exprSourcesOfScan(const RowDispatch& d, ProgramLanePresentation presentatio
     // {FILL, NARROW}, native::admit already did): no graph, no belowGraph.
     if (step.phase == scan_stage::AXIS_ZERO) continue;
     if (tensorized) {
-      if (scan_stage::tensorized::owesSerialFold(plan, traits)) {
-        // Whether the step runs on the lane's serial primitive and asks its graphs, or is declined and asks none,
-        // is the lane's own answer (scansSequentially, sequentialScanAxis, sequentialAffineScanAxis): a fact no
-        // LANE condition names.
-        if (step.phase == scan_stage::AFFINE_FOLD || step.phase == scan_stage::SERIAL) return false;
-        continue;
-      }
-      if (step.phase == scan_stage::AFFINE_FOLD)
+      if (step.phase == scan_stage::AFFINE_FOLD) {
+        if (scan_stage::tensorized::owesSerialAffineFold(plan) &&
+            lane.count(ProgramCondition::LANE_SERIAL_AFFINE_SCAN) == 0)
+          return true;
         addAffineScanSources(out, plan, types, "tensorized::admit:affine-combine", "tensorized::admit:affine-where",
                              "tensorized::admit:scale-by-prefix");
-      else if (step.phase == scan_stage::SERIAL)
+      } else if (step.phase == scan_stage::SERIAL) {
+        if (scan_stage::tensorized::owesSerialFold(plan, traits) &&
+            lane.count(ProgramCondition::LANE_SERIAL_SCAN) == 0)
+          return true;
+        if (scan_stage::tensorized::foldsTiled(plan, traits))
+          addExprSource(out, scan_stage::combineWhereGraph(step.monoid), 4, false, types,
+                        "tensorized::admit:tiled-combine-where");
         addExprSource(out, scanProgramOfMonoid(step.monoid).combine, 2, false, types, "tensorized::admit:combine");
+      }
       continue;
     }
     if (step.phase == scan_stage::AFFINE_FOLD)
@@ -7436,7 +7448,7 @@ std::vector<ProgramCondition> exprLaneCandidatesOf(RowProgramKind kind) {
     // a subset that holds neither or both is read as HOST_CHUNKS held or not).
     case RowProgramKind::SCAN:
       return {C::LANE_NATIVE_SCAN_REGION, C::LANE_TENSORIZED_CARRIED_REGION, C::LANE_INDEX_BRIDGE,
-              C::LANE_FOLD_ORDER_HOST_CHUNKS};
+              C::LANE_FOLD_ORDER_HOST_CHUNKS, C::LANE_SERIAL_SCAN, C::LANE_SERIAL_AFFINE_SCAN};
     // RECURRENT_SCAN also reads LANE_INPUT_WRITE and, on the whole-space presentation, LANE_WRITTEN_INPUTS_FIRST for the
     // in-place commit form (exprSourcesOfRecurrentScan).
     case RowProgramKind::RECURRENT_SCAN:

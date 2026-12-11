@@ -17,11 +17,20 @@
  ******************************************************************************/
 
 #include <graph/kernelspec/LayoutRegionMapping.h>
+#include <graph/kernelspec/Fp8LegalizedCall.h>
+#include <graph/kernelspec/MatmulContract.h>
 
 namespace sd {
 namespace kernelspec {
 
 namespace {
+// Match RowDispatchSelect.cpp::bindTypes: LAYOUT is not storageOnly(), so narrow float storages
+// (HALF, BFLOAT16, FLOAT8, FLOAT8_E5M2) carry compute_type=FLOAT32 in dispatchProgramMetadata.
+DataType layoutComputeTypeFor(DataType storage) {
+  return isFp8StorageType(storage) ? DataType::FLOAT32
+                                   : floatAccumulatorOf(storage, FloatAccumulatorPolicy::WIDEN_HALF_BF16);
+}
+
 void passThroughAttribute(ProgramApiMapping& mapping, const char* name) {
   mapping.attributes.push_back(ProgramAttributeMap{name, name, ProgramAttribute{}});
 }
@@ -40,8 +49,11 @@ ProgramApiMapping fixedArityLayoutEnvelope(const std::string& api, const std::st
   mapping.revision = revision;
   mapping.operands = {0};
   mapping.results = {0};
-  mapping.computeTypes = mapping.storageTypes = {storage};
+  const DataType compute = layoutComputeTypeFor(storage);
+  mapping.computeTypes = {compute};
+  mapping.storageTypes = {storage};
   const LongType stored = static_cast<LongType>(storage);
+  const LongType computed = static_cast<LongType>(compute);
   // "input_storage_0" / "output_storage_0" are dispatchProgramMetadata's
   // per-index {type, quantFormat} pair (RowDispatch.cpp's common tail:
   // ints("input_storage_" + i, {input.type, input.quantFormat})) -- a
@@ -53,7 +65,7 @@ ProgramApiMapping fixedArityLayoutEnvelope(const std::string& api, const std::st
   // mutates an input descriptor. Storage ownership is part of the signature.
   mapping.constraints = {programInts("expansion", {static_cast<LongType>(expansion)}),
                          programInts("storage_action", {static_cast<LongType>(LayoutStorageAction::LOGICAL)}),
-                         programInts("compute_type", {stored}), programInts("storage_type", {stored}),
+                         programInts("compute_type", {computed}), programInts("storage_type", {stored}),
                          programInts("input_storage_0", {stored, unquantized}),
                          programInts("output_storage_0", {stored})};
   // The LAYOUT/1 vendor primitives (oneDNN/ACL) read "expansion" through
@@ -99,12 +111,15 @@ ProgramApiMapping variadicArityLayoutEnvelope(const std::string& api, const std:
   mapping.api = api;
   mapping.entry = entry;
   mapping.revision = revision;
-  mapping.computeTypes = mapping.storageTypes = {storage};
+  const DataType compute = layoutComputeTypeFor(storage);
+  mapping.computeTypes = {compute};
+  mapping.storageTypes = {storage};
   const LongType stored = static_cast<LongType>(storage);
+  const LongType computed = static_cast<LongType>(compute);
   // Every variadic layout builder here remaps logical elements only.
   mapping.constraints = {programInts("expansion", {static_cast<LongType>(expansion)}),
                          programInts("storage_action", {static_cast<LongType>(LayoutStorageAction::LOGICAL)}),
-                         programInts("compute_type", {stored}), programInts("storage_type", {stored})};
+                         programInts("compute_type", {computed}), programInts("storage_type", {stored})};
   return mapping;
 }
 }  // namespace

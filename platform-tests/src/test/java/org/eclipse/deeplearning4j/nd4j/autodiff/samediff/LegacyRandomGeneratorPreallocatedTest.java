@@ -31,6 +31,7 @@ import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.util.Collections;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -72,30 +73,53 @@ class LegacyRandomGeneratorPreallocatedTest {
             assertEquals(1, outputs[0]);
 
             Nd4j.getRandom().setSeed(SEED);
-            double[] expectedFirst = eager(generator, dtype);
-            double[] expectedSecond = eager(generator, dtype);
-            Nd4j.getRandom().setSeed(SEED);
-            double[] first = sample(sd, dtype);
-            double[] second = sample(sd, dtype);
-            assertArrayEquals(expectedFirst, first, "First draw must preserve the native stream");
-            assertArrayEquals(expectedSecond, second, "Second draw must preserve RNG advancement");
-            Nd4j.getRandom().setSeed(SEED);
-            assertArrayEquals(first, sample(sd, dtype), "Reseeding must reproduce the first draw");
+            try (INDArray expectedFirst = eagerArray(generator, dtype);
+                 INDArray expectedSecond = eagerArray(generator, dtype)) {
+                Nd4j.getRandom().setSeed(SEED);
+                try (INDArray first = sampleArray(sd, dtype);
+                     INDArray second = sampleArray(sd, dtype)) {
+                    LaneUnderTest lane = LaneUnderTest.owningLane(handle.segmentCompiledBackend(0));
+                    List<String> rows = Collections.singletonList(rowName(generator));
+                    if (lane != null) {
+                        KernelCatalogComparison.assertLaneMatchesNative(lane, rows,
+                                generator + " first draw", expectedFirst, first);
+                        KernelCatalogComparison.assertLaneMatchesNative(lane, rows,
+                                generator + " second draw", expectedSecond, second);
+                    } else {
+                        KernelCatalogComparison.assertBitExact(generator + " first draw", expectedFirst, first);
+                        KernelCatalogComparison.assertBitExact(generator + " second draw", expectedSecond, second);
+                    }
+                    Nd4j.getRandom().setSeed(SEED);
+                    try (INDArray reseeded = sampleArray(sd, dtype)) {
+                        assertArrayEquals(first.data().asDouble(), reseeded.data().asDouble(),
+                                "Reseeding must reproduce the first draw");
+                    }
+                }
+            }
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(dspWasEnabled);
         }
     }
 
-    private static double[] sample(SameDiff sd, DataType dtype) {
-        INDArray borrowed = sd.output(Collections.emptyMap(), "out").get("out");
-        assertArrayEquals(SHAPE, borrowed.shape());
-        assertEquals(dtype, borrowed.dataType());
-        try (INDArray copy = borrowed.dup()) {
-            return copy.data().asDouble();
+    private static String rowName(Generator generator) {
+        switch (generator) {
+            case UNIFORM: return "random/UniformDistribution";
+            case GAUSSIAN: return "random/GaussianDistribution";
+            case BERNOULLI: return "random/BernoulliDistribution";
+            case LOG_NORMAL: return "random/LogNormalDistribution";
+            case TRUNCATED_NORMAL: return "random/TruncatedNormalDistribution";
+            default: throw new AssertionError(generator);
         }
     }
 
-    private static double[] eager(Generator generator, DataType dtype) {
+    private static INDArray sampleArray(SameDiff sd, DataType dtype) {
+        INDArray borrowed = sd.output(Collections.emptyMap(), "out").get("out");
+        assertArrayEquals(SHAPE, borrowed.shape());
+        assertEquals(dtype, borrowed.dataType());
+        return borrowed.dup();
+    }
+
+    private static INDArray eagerArray(Generator generator, DataType dtype) {
         try (INDArray z = Nd4j.createUninitialized(dtype, SHAPE)) {
             BaseRandomOp op;
             switch (generator) {
@@ -107,9 +131,7 @@ class LegacyRandomGeneratorPreallocatedTest {
                 default: throw new AssertionError(generator);
             }
             Nd4j.getExecutioner().exec(op, Nd4j.getRandom());
-            try (INDArray copy = z.dup()) {
-                return copy.data().asDouble();
-            }
+            return z.dup();
         }
     }
 }

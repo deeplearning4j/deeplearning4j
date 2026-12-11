@@ -358,6 +358,26 @@ inline bool mapInputNeedsIntermediateConversion(const KernelExprMapPlan& plan, s
   return input.viaOutput || (bodyStorage != input.storage && bodyStorage != compute);
 }
 
+inline std::vector<ExprBound> mapStorageInputBounds(const KernelExprMapPlan& plan) {
+  std::vector<ExprBound> bounds;
+  if (plan.inputs.empty()) return bounds;
+  bounds.reserve(plan.inputs.size());
+  const ExprBound full64{-std::ldexp(1.0, 63), std::ldexp(1.0, 64) - 1.0};
+  for (const auto& input : plan.inputs) {
+    switch (input.storage) {
+      case DataType::BOOL: bounds.push_back({0.0, 1.0}); break;
+      case DataType::INT8: bounds.push_back({-128.0, 127.0}); break;
+      case DataType::UINT8: bounds.push_back({0.0, 255.0}); break;
+      case DataType::INT16: bounds.push_back({-32768.0, 32767.0}); break;
+      case DataType::UINT16: bounds.push_back({0.0, 65535.0}); break;
+      case DataType::INT32: bounds.push_back({-2147483648.0, 2147483647.0}); break;
+      case DataType::UINT32: bounds.push_back({0.0, 4294967295.0}); break;
+      default: bounds.push_back(full64); break;
+    }
+  }
+  return bounds;
+}
+
 template <typename Lane>
 RouteVerdict admitBody(Lane& lane, const KernelLane<Lane>& tables, const KernelExprMapPlan& plan, TensorOp reads,
                       int only = -1) {
@@ -448,7 +468,10 @@ RouteVerdict admitBody(Lane& lane, const KernelLane<Lane>& tables, const KernelE
   // so it reaches the verdict the emission reaches.
   const ExprRawInputs rawInputs = kernelExprRawInputs(plan);
   const ExprInputTypes inputTypes = kernelExprInputTypes(plan, compute);
-  illegal = checkExprLane(lane, tables.exprs, body, bodyWalk, nullptr, nullptr, &rawInputs, &inputTypes);
+  const std::vector<ExprBound> storageInputBounds = mapStorageInputBounds(plan);
+  illegal = checkExprLane(lane, tables.exprs, body, bodyWalk,
+                          storageInputBounds.empty() ? nullptr : &storageInputBounds,
+                          nullptr, &rawInputs, &inputTypes);
   if (!illegal.empty()) return illegal;
   illegal = admitOutputHeldTypes(lane, tables, plan, only, rawInputs, inputTypes);
   if (!illegal.empty()) return illegal;
@@ -474,10 +497,11 @@ std::vector<typename Lane::Value> mapAllWithRawInputs(const kernel_templates::Em
                                                       std::vector<typename Lane::Value> inputs,
                                                       const std::vector<LongType>& shape, const ExprRawInputs& raw,
                                                       const ExprInputTypes& inputTypes,
-                                                      const ExprGatherConversion<typename Lane::Value>& gathered) {
+                                                      const ExprGatherConversion<typename Lane::Value>& gathered,
+                                                      const std::vector<ExprBound>* inputBounds = nullptr) {
   if (e.enter) e.enter();
   e.lane.bind(graph, std::move(inputs));
-  const auto emission = emitExpr(e.lane, e.tables.exprs, graph, nullptr, &raw, nullptr, &gathered, nullptr, &inputTypes);
+  const auto emission = emitExpr(e.lane, e.tables.exprs, graph, nullptr, &raw, inputBounds, &gathered, nullptr, &inputTypes);
   if (!emission.success) {
     const std::string message = std::string(e.tables.exprs.laneName()) + " failed an admitted graph: " + emission.error;
     THROW_EXCEPTION(message.c_str());
@@ -549,8 +573,10 @@ std::vector<typename Lane::Value> bodyValues(const kernel_templates::Emitter<Lan
     }
     return bodyInputValue(e, plan, static_cast<size_t>(ordinal), stored);
   };
+  const std::vector<ExprBound> storageInputBounds = mapStorageInputBounds(plan);
   return mapAllWithRawInputs(e, invocation.spec->body, std::move(inputs), shape, kernelExprRawInputs(plan),
-                             kernelExprInputTypes(plan, e.lane.boundCompute()), gathered);
+                             kernelExprInputTypes(plan, e.lane.boundCompute()), gathered,
+                             storageInputBounds.empty() ? nullptr : &storageInputBounds);
 }
 
 // Every output's body value over the space, each input READ over it. A

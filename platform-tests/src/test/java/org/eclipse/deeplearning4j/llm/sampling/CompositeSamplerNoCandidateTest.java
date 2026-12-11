@@ -366,7 +366,7 @@ public class CompositeSamplerNoCandidateTest {
         switch (dt) {
             case HALF: lowestUnmasked = -65472.0; lowestPenalized = lowestUnmasked; break;
             case BFLOAT16: lowestUnmasked = Float.intBitsToFloat(0xFF7E0000); lowestPenalized = lowestUnmasked; break;
-            case DOUBLE: lowestUnmasked = -Double.MAX_VALUE; lowestPenalized = -Float.MAX_VALUE; break;
+            case DOUBLE: lowestUnmasked = -Double.MAX_VALUE; lowestPenalized = -Double.MAX_VALUE; break;
             default: lowestUnmasked = -Float.MAX_VALUE; lowestPenalized = lowestUnmasked; break;
         }
         assertEquals(lowestPenalized, SampledTokenContract.clampUnmaskedStore(lowestUnmasked * 1.5, dt), 0.0,

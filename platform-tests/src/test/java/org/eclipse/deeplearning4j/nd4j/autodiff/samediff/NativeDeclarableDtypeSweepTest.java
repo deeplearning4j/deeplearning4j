@@ -593,6 +593,17 @@ public class NativeDeclarableDtypeSweepTest {
         String head = label("REFERENCE_PATH_MISMATCH", c) + " row=" + c.rowName + ": the SameDiff graph path "
                 + "(DSP off, helpers off) disagrees with the eager Nd4j.exec path";
         assertEquals(eagerResult.length, reference.length, head + ": output count");
+        if ("Switch".equals(c.rowName)) {
+            int activeBranches = 0;
+            for (int i = 0; i < reference.length; i++) {
+                if (reference[i] == null) continue;
+                activeBranches++;
+                KernelCatalogComparison.assertOutputMatches(c, head + " for output " + i, sample, reference[i],
+                        eagerResult[i], i);
+            }
+            assertEquals(1, activeBranches, head + ": Switch must activate exactly one branch");
+            return;
+        }
         for (int i = 0; i < reference.length; i++) {
             KernelCatalogComparison.assertOutputMatches(c, head + " for output " + i, sample, reference[i],
                     eagerResult[i], i);

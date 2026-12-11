@@ -137,14 +137,18 @@ public class CounterMap<F, S> implements Serializable{
      * @return
      */
     public Pair<F, S> argMax() {
-        Double maxCount = -Double.MAX_VALUE;
+        double maxCount = Double.NEGATIVE_INFINITY;
         Pair<F, S> maxKey = null;
         for (Map.Entry<F, Counter<S>> entry : maps.entrySet()) {
             Counter<S> counter = entry.getValue();
             S localMax = counter.argMax();
-            if (counter.getCount(localMax) > maxCount || maxKey == null) {
+            if (localMax == null) {
+                continue;
+            }
+            double count = counter.getCount(localMax);
+            if (maxKey == null || (!Double.isNaN(count) && (Double.isNaN(maxCount) || count > maxCount))) {
                 maxKey = new Pair<F, S>(entry.getKey(), localMax);
-                maxCount = counter.getCount(localMax);
+                maxCount = count;
             }
         }
         return maxKey;

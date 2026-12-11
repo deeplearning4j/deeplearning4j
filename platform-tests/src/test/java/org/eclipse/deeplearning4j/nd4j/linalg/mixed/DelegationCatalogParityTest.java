@@ -21,6 +21,7 @@ package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.SharedCatalogReport;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.VendorEdgeContract;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +37,7 @@ import org.nd4j.linalg.api.ops.contract.KernelSpecContract;
 import org.nd4j.linalg.api.ops.contract.OpSignature;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -132,9 +134,9 @@ public class DelegationCatalogParityTest {
             new VendorEngine("acl", "acl", HelperEngineTiming.ARM),
             new VendorEngine("Accelerate", "accelerate", HelperEngineTiming.ACCELERATE),
             new VendorEngine("MPS", "mps", HelperEngineTiming.MPS),
-            new VendorEngine("cudnn_delegation_eager", "cudnn", HelperEngineTiming.CUDA),
-            new VendorEngine("cusolver_delegation_eager", "cusolver", HelperEngineTiming.CUDA),
-            new VendorEngine("miopen_delegation_eager", "miopen", HelperEngineTiming.ZLUDA_AMD));
+            new VendorEngine("cudnn_delegation_eager", "cuda", HelperEngineTiming.CUDA),
+            new VendorEngine("cusolver_delegation_eager", "cuda", HelperEngineTiming.CUDA),
+            new VendorEngine("miopen_delegation_eager", "zluda_amd", HelperEngineTiming.ZLUDA_AMD));
 
     // ── Report parsing: only the delegation census lines are specific to this class. The
     //    COVERAGE_BUILD*/CatalogRow construction model is the SHARED recipe
@@ -142,6 +144,9 @@ public class DelegationCatalogParityTest {
 
     private static final Pattern DELEGATION_DTYPE_ROW = Pattern.compile(
             "^COVERAGE_DELEGATION_EAGER_DTYPE (\\S+) (\\S+) (\\S+) (\\S+)$", Pattern.MULTILINE);
+
+    private static final Pattern DELEGATION_FORM_ROW = Pattern.compile(
+            "^COVERAGE_DELEGATION_EAGER_FORM (\\S+) (\\S+) (\\S+) (\\S+) (.+)$", Pattern.MULTILINE);
 
     private static final Pattern DELEGATION_DECLINE_LINE = Pattern.compile(
             "^COVERAGE_DELEGATION_DECLINE (\\S+) (\\S+) (\\S+) count=(\\d+) (.*)$", Pattern.MULTILINE);
@@ -170,6 +175,7 @@ public class DelegationCatalogParityTest {
     private static Map<String, List<AlignmentRow>> rowAlignments;
     private static Map<String, MatmulRow> rowMatmuls;
     private static Map<String, SampleArgs> rowSamples;
+    private static Map<String, String> delegationProbeForms;
     private static List<Arguments> cases;
 
     private static final class CandidateCase {
@@ -199,6 +205,13 @@ public class DelegationCatalogParityTest {
                 "delegation census failed: " + delegationReport);
 
         Set<String> compiledIn = compiledInHelperEngineNames();
+        delegationProbeForms = new HashMap<>();
+        Matcher fm = DELEGATION_FORM_ROW.matcher(delegationReport);
+        while (fm.find()) {
+            DataType formDtype = dtypeFromCode(fm.group(4));
+            if (formDtype == null) continue;
+            delegationProbeForms.put(fm.group(1) + "/" + fm.group(3) + "/" + formDtype, fm.group(5).trim());
+        }
         List<CandidateCase> candidates = new ArrayList<>();
         String firstDelegatedRow = null;
         Matcher m = DELEGATION_DTYPE_ROW.matcher(delegationReport);
@@ -336,14 +349,18 @@ public class DelegationCatalogParityTest {
 
         // The SAME sample inputs feed both runs below (built once, at a fixed iteration, through the
         // shared deterministic recipe) -- otherwise a native-vs-helper mismatch could not be told
-        // apart from the two runs simply having been fed different operands.
-        INDArray[] sample = sampleInputsFor(catalogRow, 0);
+        // apart from the two runs simply having been fed different operands. When the census admitted
+        // this (device, row, dtype) cell under a non-default registration probe form (COVERAGE_DELEGATION_EAGER_FORM,
+        // e.g. one-element exponent for Pow or 2x integer-factor upscale for resize_nearest_neighbor), apply
+        // that exact probe form so native and helper execute the same admitted call.
+        String probeForm = delegationProbeForms.get(device + "/" + row + "/" + dtype);
+        INDArray[] sample = applyProbeFormInputs(sampleInputsFor(catalogRow, 0), probeForm);
 
         // Only ever add/remove `disableName` from whatever the suite's own baseline disabled set
         // already was (ND4J_HELPERS_DISABLED et al.): never blanket-clear it, which could silently
         // re-enable an unrelated engine some outer fixture deliberately disabled for the whole run.
         env.setDisabledHelperEngines(withDisabled(disabledBefore, disableName));
-        DynamicCustomOp nativeOp = buildEagerOp(catalogRow, dupAll(sample));
+        DynamicCustomOp nativeOp = buildEagerOpWithProbeForm(catalogRow, dupAll(sample), probeForm);
         INDArray[][] nativeHolder = new INDArray[1][];
         List<HelperEngineTiming.Row> nativeTiming = HelperEngineTiming.capture(row + "/" + dtype + "/native",
                 () -> nativeHolder[0] = Nd4j.exec(nativeOp));
@@ -352,7 +369,7 @@ public class DelegationCatalogParityTest {
         INDArray[] nativeResult = dupAll(nativeHolder[0]);
 
         env.setDisabledHelperEngines(withoutDisabled(disabledBefore, disableName));
-        DynamicCustomOp helperOp = buildEagerOp(catalogRow, dupAll(sample));
+        DynamicCustomOp helperOp = buildEagerOpWithProbeForm(catalogRow, dupAll(sample), probeForm);
         INDArray[][] helperHolder = new INDArray[1][];
         List<HelperEngineTiming.Row> helperTiming = HelperEngineTiming.capture(row + "/" + dtype + "/helper",
                 () -> helperHolder[0] = Nd4j.exec(helperOp));
@@ -378,9 +395,51 @@ public class DelegationCatalogParityTest {
             // NaN/Inf-safe raw-bit comparison otherwise).
             String context = row + "/" + dtype + ": output " + i + " differs between native and " + disableName
                     + " delegation";
+            INDArray compared = KernelCatalogComparison.withDeclaredVendorEdges(
+                    device, row, context, sample,
+                    VendorEdgeContract.CallParams.ofDeclarableOp(build.opName, dtype, helperOp.tArgs(), sample),
+                    nativeResult[i], helperResult[i], null);
             KernelCatalogComparison.assertOutputMatches(catalogRow, context, sample, nativeResult[i],
-                    helperResult[i], i);
+                    compared, i);
         }
+    }
+
+    private static INDArray[] applyProbeFormInputs(INDArray[] inputs, String probeForm) {
+        if (probeForm == null || probeForm.isEmpty() || inputs.length < 2) return inputs;
+        INDArray[] adjusted = Arrays.copyOf(inputs, inputs.length);
+        if ("one-element operand".equals(probeForm)) {
+            INDArray src = inputs[1];
+            double chosen = 2.0;
+            INDArray flat = src.reshape(src.length());
+            for (long i = 0; i < flat.length(); i++) {
+                double v = flat.getDouble(i);
+                if (Double.isFinite(v) && v != 0.0) {
+                    chosen = v;
+                    break;
+                }
+            }
+            adjusted[1] = Nd4j.scalar(src.dataType(), chosen);
+        } else if ("operand broadcast along axis 0".equals(probeForm) && inputs[1].rank() >= 2) {
+            adjusted[1] = inputs[1].get(NDArrayIndex.interval(0, 1), NDArrayIndex.all()).dup();
+        } else if ("operand broadcast along axis 1".equals(probeForm) && inputs[1].rank() >= 2) {
+            adjusted[1] = inputs[1].get(NDArrayIndex.all(), NDArrayIndex.interval(0, 1)).dup();
+        }
+        return adjusted;
+    }
+
+    private static DynamicCustomOp buildEagerOpWithProbeForm(CatalogRow catalogRow, INDArray[] inputs,
+                                                             String probeForm) {
+        DynamicCustomOp op = buildEagerOp(catalogRow, inputs);
+        if ("integer-factor upscale".equals(probeForm) && inputs.length >= 1 && inputs[0].rank() >= 3) {
+            long[] iArgs = op.iArgs();
+            if (iArgs != null && iArgs.length >= 2) {
+                iArgs[0] = inputs[0].size(1) * 2;
+                iArgs[1] = inputs[0].size(2) * 2;
+                op.clearIArguments();
+                op.addIArgument(iArgs);
+            }
+        }
+        return op;
     }
 
     // ── KernelSpec contract parity: no delegation/translation backend owns a dtype table ─────────
@@ -510,7 +569,11 @@ public class DelegationCatalogParityTest {
         Set<String> knownDevices = new LinkedHashSet<>();
         for (VendorEngine vendor : VENDOR_ENGINES) knownDevices.add(vendor.device);
         Set<String> compiledIn = compiledInHelperEngineNames();
+        String buildInfo = Nd4j.getBackend().buildInfo();
         for (VendorEngine vendor : VENDOR_ENGINES) {
+            if ("cudnn_delegation_eager".equals(vendor.device) && (buildInfo == null || !buildInfo.contains("HAVE_CUDNN"))) {
+                continue;
+            }
             if (compiledIn.contains(vendor.disableName) && !rowsByDevice.containsKey(vendor.device)) {
                 violations.add(vendor.device + ": compiled in (" + vendor.disableName
                         + ") but the delegation census names no row for it");
@@ -661,9 +724,19 @@ public class DelegationCatalogParityTest {
             String where = cell.getEngine() + "/" + cell.getRow() + "/" + cell.getKey();
             if (contract == null) {
                 violations.add(where + ": census cell for a row with no KernelSpec contract");
-            } else if (!contract.getSignatures().isEmpty() && !contractDtypes(contract).contains(cell.getDtype())) {
-                violations.add(where + ": census sweeps a dtype no signature of the contract declares (declared "
-                        + contractDtypes(contract) + ")");
+            } else {
+                boolean admitted = "CENTRAL_TYPED_ADMISSION".equals(cell.getVerdict());
+                Set<DataType> signatureDtypes = contractDtypes(contract);
+                Set<DataType> effectiveDtypes = contract.getDtypes();
+                if (admitted && !contract.getSignatures().isEmpty() && !signatureDtypes.contains(cell.getDtype())) {
+                    violations.add(where + ": census admits a dtype no signature of the contract declares (declared "
+                            + signatureDtypes + ")");
+                } else if (!admitted && !signatureDtypes.contains(cell.getDtype())
+                        && !effectiveDtypes.contains(cell.getDtype())) {
+                    violations.add(where + ": census sweeps a dtype neither the contract signatures nor effective "
+                            + "native mask declares (declared " + signatureDtypes + ", effective " + effectiveDtypes
+                            + ")");
+                }
             }
         }
         failOnViolations("compiled lane census vs KernelSpecContract", violations);

@@ -34,6 +34,7 @@ import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import org.eclipse.deeplearning4j.tests.extensions.CaseFilterExtension;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -101,6 +102,23 @@ public class KernelPrimitiveAllLaneConformanceTest {
   private static final Pattern TRANSIENT_PROBE_LINE =
       Pattern.compile("^PRIMITIVE_TRANSIENT_PROBE (EXPR|TENSOR) (\\S+) (\\S+) (\\S+)$");
 
+  /**
+   * Declaration report narrowed to a single trivial closure row ("add"): this class only parses
+   * {@code PRIMITIVE_DECL}, {@code PRIMITIVE_WITNESS}, and {@code PRIMITIVE_TRANSIENT_PROBE} (all
+   * emitted for the full universe regardless of the closure row filter), avoiding the ~10-minute
+   * serial 600-row {@code PRIMITIVE_CLOSURE} derivation.
+   */
+  private static volatile String cachedDeclarationReport;
+
+  private static String declarationReport() {
+    String report = cachedDeclarationReport;
+    if (report == null) {
+      report = Nd4j.getNativeOps().kernelSpecPrimitiveDeclarationReport(0L, "add");
+      cachedDeclarationReport = report;
+    }
+    return report;
+  }
+
   // ── Real-lane execution tier ─────────────────────────────────────────────
 
   /**
@@ -146,6 +164,10 @@ public class KernelPrimitiveAllLaneConformanceTest {
    * vanishing into a lane/row/dtype/verdict name no primitive can be recovered from.
    */
   static Stream<Object[]> allLaneProbeCases() {
+    if (CaseFilterExtension.fromLogProperty() != null
+        && !CaseFilterExtension.fromLogNamesClass(KernelPrimitiveAllLaneConformanceTest.class)) {
+      return Stream.empty();
+    }
     final String report = Nd4j.getNativeOps().kernelSpecPrimitiveConformanceReport();
     assertTrue(report != null && !report.isEmpty(), "kernelSpecPrimitiveConformanceReport() returned nothing");
     final Map<String, String> targets = probeTargetsByLabel(report);
@@ -186,8 +208,56 @@ public class KernelPrimitiveAllLaneConformanceTest {
         "no PRIMITIVE_CELL line named a primitive its own PRIMITIVE_PROBE_TARGET resolves -- the "
             + "probe table and its target wiring drifted apart (see KernelPrimitiveConformance.cpp)");
 
+    Set<LaneUnderTest> selectedLanes = EnumSet.allOf(LaneUnderTest.class);
+    Map<String, Set<DataType>> sweepRowDtypes = rowDtypes;
+    final String matchProp = CaseFilterExtension.fromLogProperty() == null
+        ? CaseFilterExtension.matchProperty() : null;
+    if (matchProp != null) {
+      final Pattern matchPattern = Pattern.compile(matchProp);
+      final Map<String, Set<DataType>> filteredRows = new TreeMap<>();
+      final Set<LaneUnderTest> matchedLanes = EnumSet.noneOf(LaneUnderTest.class);
+      for (Map.Entry<String, Set<DataType>> entry : rowDtypes.entrySet()) {
+        final String row = entry.getKey();
+        for (DataType dt : entry.getValue()) {
+          final List<String> tagsForCell = new ArrayList<>();
+          for (Map.Entry<String, List<String>> owner : owners.entrySet()) {
+            final int bar = owner.getKey().indexOf('|');
+            final String probeRowName = probeRows.get(owner.getKey().substring(0, bar));
+            final String probeDtype = owner.getKey().substring(bar + 1);
+            if (row.equals(probeRowName) && dt.name().equals(probeDtype)) tagsForCell.addAll(owner.getValue());
+          }
+          boolean anyLaneMatched = false;
+          for (LaneUnderTest lane : selectedLanes) {
+            boolean laneMatched = false;
+            if (tagsForCell.isEmpty()) {
+              laneMatched = matchPattern.matcher(lane.name() + "/" + row + "/" + dt.name() + "/CENTRAL_TYPED_ADMISSION").find()
+                  || matchPattern.matcher(lane.name() + "/" + row + "/" + dt.name() + "/SUPPLY").find();
+            } else {
+              for (String tag : tagsForCell) {
+                final int colon = tag.indexOf(':');
+                final String candidate = lane.name() + "/" + tag.substring(0, colon) + "/"
+                    + tag.substring(colon + 1) + "/" + dt.name() + "/" + row;
+                if (matchPattern.matcher(candidate).find()) {
+                  laneMatched = true;
+                  break;
+                }
+              }
+            }
+            if (laneMatched) {
+              matchedLanes.add(lane);
+              anyLaneMatched = true;
+            }
+          }
+          if (anyLaneMatched) filteredRows.computeIfAbsent(row, k -> new TreeSet<>()).add(dt);
+        }
+      }
+      if (filteredRows.isEmpty()) return Stream.empty();
+      sweepRowDtypes = filteredRows;
+      if (!matchedLanes.isEmpty()) selectedLanes = matchedLanes;
+    }
+
     final List<Object[]> result = new ArrayList<>();
-    KernelSpecLaneRowParityTest.primitiveConformanceCases(rowDtypes, EnumSet.allOf(LaneUnderTest.class))
+    KernelSpecLaneRowParityTest.primitiveConformanceCases(sweepRowDtypes, selectedLanes)
         .forEach(args -> {
           final String coverageLabel = (String) args[0];
           final int firstSlash = coverageLabel.indexOf('/');
@@ -292,7 +362,7 @@ public class KernelPrimitiveAllLaneConformanceTest {
    * of the string and requires the row token to be lowercase).
    */
   static List<String> declaredPrimitiveGaps() {
-    final String declarationReport = Nd4j.getNativeOps().kernelSpecPrimitiveDeclarationReport();
+    final String declarationReport = declarationReport();
     final String conformanceReport = Nd4j.getNativeOps().kernelSpecPrimitiveConformanceReport();
     final Map<String, Set<String>> declared = declaredPrimitivesByLane(declarationReport);
     final Set<String> probed = probedPrimitives(conformanceReport);
@@ -316,7 +386,7 @@ public class KernelPrimitiveAllLaneConformanceTest {
    * suite only requires ONE real executed test per primitive per lane class, not both.
    */
   static List<String> declaredPrimitiveWitnessGaps() {
-    final String declarationReport = Nd4j.getNativeOps().kernelSpecPrimitiveDeclarationReport();
+    final String declarationReport = declarationReport();
     assertTrue(declarationReport != null && !declarationReport.isEmpty(),
         "kernelSpecPrimitiveDeclarationReport() returned nothing");
     final Set<String> universe = new TreeSet<>();
@@ -371,7 +441,7 @@ public class KernelPrimitiveAllLaneConformanceTest {
   @Tag("fast")
   @Timeout(30)
   public void primitiveProbeTargetWiringIsPresent() {
-    final String declarationReport = Nd4j.getNativeOps().kernelSpecPrimitiveDeclarationReport();
+    final String declarationReport = declarationReport();
     final String conformanceReport = Nd4j.getNativeOps().kernelSpecPrimitiveConformanceReport();
     final Map<String, Set<String>> declared = declaredPrimitivesByLane(declarationReport);
     assertFalse(declared.isEmpty(),

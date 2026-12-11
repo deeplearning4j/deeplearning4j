@@ -93,6 +93,7 @@ DECLARE_TYPES(csr_spmv_bp) {
   getOpDescriptor()
       ->setAllowedInputTypes(sd::DataType::ANY)
       ->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

@@ -100,6 +100,7 @@ DECLARE_TYPES(lstmBlock) {
   // FP8 operands compute in FLOAT32 and round once (ADR-0166): the helper selects no FP8 type.
   getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_SHAPE_FN(lstmBlock) {

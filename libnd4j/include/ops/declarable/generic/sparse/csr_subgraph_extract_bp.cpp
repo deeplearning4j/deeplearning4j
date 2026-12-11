@@ -110,6 +110,7 @@ DECLARE_TYPES(csr_subgraph_extract_bp) {
       ->setAllowedInputTypes(3, {ALL_INTS})    // nodeIdx
       ->setAllowedInputTypes(4, {ALL_FLOATS})  // dNewValues
       ->setAllowedOutputTypes({ALL_FLOATS});   // dValues
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

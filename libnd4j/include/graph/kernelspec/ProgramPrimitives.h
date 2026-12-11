@@ -246,9 +246,12 @@ enum class ProgramCondition : uint8_t {
   // LANE (appended so every earlier ordinal is unchanged)
   LANE_SCRATCH_RETYPE,                      // LaneTableTraits::retypesScratchStorage = HasScratchRetype<Lane>: the lane reinterprets a value crossing a scratch edge bit for bit at another type of its width (retypeScratch; DispatchIO::retypeScratchEdge, RowDispatchTemplates.h)
   // LANE (appended so every earlier ordinal is unchanged)
-  LANE_WRITTEN_INPUTS_FIRST                 // LaneTableTraits::writtenInputsBeforeOutputs (Lane::table().traits): the lane's executor lands every written input before any output (kernelspec::wholeSpacePublishOrder, WrittenInputPublishOrder.h), so an output that is the same view as a written input is the last writer. Lifts the WHOLE RECURRENT_SCAN_COMMIT decline. Registration data on the table's traits
+  LANE_WRITTEN_INPUTS_FIRST,                // LaneTableTraits::writtenInputsBeforeOutputs (Lane::table().traits): the lane's executor lands every written input before any output (kernelspec::wholeSpacePublishOrder, WrittenInputPublishOrder.h), so an output that is the same view as a written input is the last writer. Lifts the WHOLE RECURRENT_SCAN_COMMIT decline. Registration data on the table's traits
+  // LANE (per call; appended so every earlier ordinal is unchanged)
+  LANE_SERIAL_SCAN,                         // scan_stage::tensorized::runsSerialFold(lane) (ScanStageHooks.h): the whole-space lane runs native's serial floating scan primitive (HasSequentialScanAxis && scansSequentially()), so a tensorized SERIAL step with owesSerialFold(plan, traits) asks its combine graph rather than declining before it
+  LANE_SERIAL_AFFINE_SCAN                   // scan_stage::tensorized::runsSerialAffineFold(lane) (ScanStageHooks.h): the whole-space lane runs native's serial floating AFFINE scan primitive (HasSequentialAffineScanAxis && scansSequentially()), so a tensorized AFFINE_FOLD step with owesSerialAffineFold(plan) asks its affine graphs rather than declining before it
 };
-inline constexpr int kProgramConditionCount = static_cast<int>(ProgramCondition::LANE_WRITTEN_INPUTS_FIRST) + 1;
+inline constexpr int kProgramConditionCount = static_cast<int>(ProgramCondition::LANE_SERIAL_AFFINE_SCAN) + 1;
 
 // What holds for the dispatches for which EVERY condition of `allOf` holds. A single condition is the common
 // case; REDUCE needs a conjunction of a ROW condition and a LANE condition.

@@ -68,8 +68,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Slf4j
 public class TestSlotBySlotPrefill {
 
-    private static final String PROMPT =
-            "The quick brown fox jumps over the lazy dog. This sentence contains every letter of the alphabet.";
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+    private static final String PROMPT = USE_REAL_MODEL
+            ? "The quick brown fox jumps over the lazy dog. This sentence contains every letter of the alphabet."
+            : "The quick brown fox jumps over the lazy dog.";
+    private static final String REUSE_PROMPT = USE_REAL_MODEL
+            ? "Once upon a time, in a land far away, there lived a curious inventor who"
+            : "Once upon a time, an inventor";
 
     private static SameDiff optimizedModel;
     private static Tokenizer tokenizer;
@@ -82,9 +87,14 @@ public class TestSlotBySlotPrefill {
         String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
         String quantStr  = System.getProperty("qwen.quant",      "Q4_K_M");
 
-        DownloadResult dl = LLMModelDownloader.download(
-                LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        SameDiff rawModel = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+        SameDiff rawModel;
+        if (USE_REAL_MODEL) {
+            DownloadResult dl = LLMModelDownloader.download(
+                    LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            rawModel = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+        } else {
+            rawModel = SyntheticQwen35TestFixture.buildHybridGraph(false);
+        }
 
         List<String> outputs = rawModel.outputs() != null
                 ? new ArrayList<>(rawModel.outputs()) : new ArrayList<>();
@@ -98,15 +108,19 @@ public class TestSlotBySlotPrefill {
             }
         }
 
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+        if (USE_REAL_MODEL) {
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel
+                        + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(
+                        tokUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
         } else {
-            String tokUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel
-                    + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(
-                    tokUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
         }
     }
 
@@ -158,9 +172,6 @@ public class TestSlotBySlotPrefill {
     @Test
     @DisplayName("SLOT_BY_SLOT padded prefill matches the unpadded token sequence")
     public void testSbsPaddedReusePrompt() throws Exception {
-        final String REUSE_PROMPT =
-                "Once upon a time, in a land far away, there lived a curious inventor who";
-
         BenchmarkConfig referenceMode = BenchmarkConfig.create("SBS_UNPADDED_REFERENCE")
                 .executionMode(GraphExecutionMode.SLOT_BY_SLOT);
         GenerationPipelineConfig referenceCfg = GenerationPipelineConfig.builder()
@@ -206,10 +217,12 @@ public class TestSlotBySlotPrefill {
                     "SBS padded must produce tokens; got " + paddedTokens.length);
             assertArrayEquals(referenceTokens, paddedTokens,
                     "Padding must not change the greedy token sequence");
-            assertEquals(557, referenceTokens[0],
-                    "SBS unpadded reference first token must match the established golden");
-            assertEquals(557, paddedTokens[0],
-                    "SBS padded first token must match the established golden");
+            if (USE_REAL_MODEL) {
+                assertEquals(557, referenceTokens[0],
+                        "SBS unpadded reference first token must match the established golden");
+                assertEquals(557, paddedTokens[0],
+                        "SBS padded first token must match the established golden");
+            }
         }
     }
 
@@ -221,8 +234,6 @@ public class TestSlotBySlotPrefill {
     @Test
     @DisplayName("Variable-path OPTIMAL 16 tokens for the reuse-investigation prompt")
     public void testVariableOptimalReusePrompt() throws Exception {
-        final String REUSE_PROMPT =
-                "Once upon a time, in a land far away, there lived a curious inventor who";
         GenerationPipelineConfig cfg = GenerationPipelineConfig.builder()
                 .decoder(optimizedModel)
                 .tokenizer(tokenizer)
@@ -428,8 +439,6 @@ public class TestSlotBySlotPrefill {
     @Test
     @DisplayName("SLOT_BY_SLOT golden 16 tokens for the reuse-investigation prompt")
     public void testSlotBySlotGoldenReusePrompt() throws Exception {
-        final String REUSE_PROMPT =
-                "Once upon a time, in a land far away, there lived a curious inventor who";
         BenchmarkConfig sbs = BenchmarkConfig.create("SBS_GOLDEN_REUSE_PROMPT")
                 .executionMode(GraphExecutionMode.SLOT_BY_SLOT);
 
@@ -449,8 +458,14 @@ public class TestSlotBySlotPrefill {
             log.info("[SBS-GOLDEN] {} tokens: {}", tokens.length, java.util.Arrays.toString(tokens));
             assertTrue(tokens.length >= 8,
                     "SLOT_BY_SLOT golden must produce tokens; got " + tokens.length);
-            assertEquals(557, tokens[0],
-                    "SLOT_BY_SLOT golden first token must remain stable");
+            if (USE_REAL_MODEL) {
+                assertEquals(557, tokens[0],
+                        "SLOT_BY_SLOT golden first token must remain stable");
+            } else {
+                int[] repeat = pipe.generate(REUSE_PROMPT, 16).getTokenIds();
+                assertArrayEquals(tokens, repeat,
+                        "SLOT_BY_SLOT golden must remain deterministic across runs");
+            }
         }
     }
 }

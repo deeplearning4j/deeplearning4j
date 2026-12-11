@@ -144,6 +144,9 @@ public class OpCoverageLedgerTest {
             }
             Set<String> laneCells = new HashSet<>();
             for (JsonNode cell : census.path("cells")) {
+                // Keyed rows (e.g. cast: BOOL>I64) are enumerated per (input, output)
+                // pair in census.cells rather than as single base dtypes in nativeDtypeMask.
+                nativeIdentityDtypes.add(cell.path("identity").asText() + "|" + cell.path("dtype").asText());
                 if (cell.path("declared").asBoolean(false)) {
                     laneCells.add(cell.path("lane").asText() + "|" + cell.path("identity").asText() + "|"
                             + cell.path("dtype").asText());

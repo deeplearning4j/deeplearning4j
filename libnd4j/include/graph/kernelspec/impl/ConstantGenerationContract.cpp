@@ -231,7 +231,7 @@ EyeContract describeEyeContract(const SlotDescriptor& slot) {
     c.rows = out.shape[static_cast<size_t>(outRank - 2)];
     c.cols = out.shape[static_cast<size_t>(outRank - 1)];
     for (int i = 0; i < outRank - 2; i++) c.batchDims.push_back(out.shape[static_cast<size_t>(i)]);
-    if (c.rows <= 0 || c.cols <= 0) return reject("eye rows/cols must be positive");
+    if (c.rows < 0 || c.cols < 0) return reject("eye rows/cols must be non-negative");
     return c;
   }
 
@@ -270,7 +270,7 @@ EyeContract describeEyeContract(const SlotDescriptor& slot) {
     c.cols = params[2];
     for (int i = 3; i < size; i++) c.batchDims.push_back(params[i]);
   }
-  if (c.rows <= 0 || c.cols <= 0) return reject("eye rows/cols must be positive");
+  if (c.rows < 0 || c.cols < 0) return reject("eye rows/cols must be non-negative");
 
   return c;
 }
@@ -973,10 +973,51 @@ ScalarFillContract describeScalarFillContract(const SlotDescriptor& slot) {
     // input 0 in the multi-input form (not input 1).
     c.tensorValueInput = fill ? 1 : 0;
   } else if (!slot.tArgs.empty()) {
-    c.value = slot.tArgs[0];
+    double v = slot.tArgs[0];
+    // Native fill.cpp assigns T_ARG(0) via NDArray::assign(double) -> templatedSet -> sd::sd_cast<double, T>,
+    // which converts non-zero/NaN/inf to true for BOOL and saturates floating values into integer output ranges
+    // (e.g. -3.5 -> 0 for UINT8) rather than wrapping.
+    if (DataTypeUtils::isB(c.outputType)) {
+      v = (v != 0.0) ? 1.0 : 0.0;
+    } else if (DataTypeUtils::isZ(c.outputType)) {
+      const ElementTypeInfo& info = elementTypeInfo(c.outputType);
+      if (std::isnan(v)) {
+        v = 0.0;
+      } else if (info.isUnsignedInteger()) {
+        if (v <= 0.0) {
+          v = 0.0;
+        } else {
+          const double hi = info.valueBits >= 64 ? 18446744073709551616.0 : std::ldexp(1.0, info.valueBits) - 1.0;
+          if (v >= hi) v = hi;
+        }
+      } else if (info.isSigned()) {
+        const double lo = -std::ldexp(1.0, info.valueBits - 1);
+        const double hi = info.valueBits >= 64 ? 9223372036854775808.0 : std::ldexp(1.0, info.valueBits - 1) - 1.0;
+        if (v <= lo) v = lo;
+        else if (v >= hi) v = hi;
+      }
+    }
+    c.value = v;
   } else if (!slot.iArgs.empty()) {
-    c.integerValued = true;
-    c.integerValue = slot.iArgs[0];
+    const LongType raw = slot.iArgs[0];
+    if (DataTypeUtils::isB(c.outputType)) {
+      c.integerValued = true;
+      c.integerValue = raw != 0 ? 1 : 0;
+    } else if (DataTypeUtils::isR(c.outputType)) {
+      c.integerValued = false;
+      c.value = static_cast<double>(raw);
+    } else {
+      c.integerValued = true;
+      switch (c.outputType) {
+        case DataType::INT8: c.integerValue = static_cast<LongType>(static_cast<int8_t>(raw)); break;
+        case DataType::UINT8: c.integerValue = static_cast<LongType>(static_cast<uint8_t>(raw)); break;
+        case DataType::INT16: c.integerValue = static_cast<LongType>(static_cast<int16_t>(raw)); break;
+        case DataType::UINT16: c.integerValue = static_cast<LongType>(static_cast<uint16_t>(raw)); break;
+        case DataType::INT32: c.integerValue = static_cast<LongType>(static_cast<int32_t>(raw)); break;
+        case DataType::UINT32: c.integerValue = static_cast<LongType>(static_cast<uint32_t>(raw)); break;
+        default: c.integerValue = raw; break;
+      }
+    }
   } else if (fill && !slot.bArgs.empty()) {
     c.integerValued = true;
     c.integerValue = slot.bArgs[0] != 0 ? 1 : 0;

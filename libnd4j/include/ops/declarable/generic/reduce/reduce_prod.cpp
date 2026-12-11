@@ -236,7 +236,9 @@ DECLARE_SHAPE_FN(reduce_prod_bp) {
       "REDUCE_PROD_BP OP: the input dimension to reduce along must be in range [-%i, %i), but got %i instead !",
       inputShape->at(0)[0], inputShape->at(0)[0], item);
 
-  return SHAPELIST(CONSTANT(inputShape->at(0)));
+  const auto gradType =
+      inputShape->size() > 1 ? ArrayOptions::dataType(inputShape->at(1)) : ArrayOptions::dataType(inputShape->at(0));
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(gradType, inputShape->at(0)));
 }
 
 DECLARE_TYPES(reduce_prod_bp) {

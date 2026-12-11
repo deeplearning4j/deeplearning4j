@@ -37,9 +37,10 @@ class DspPhaseCompileProbeTest {
     void temporalProbeRequiresAnExplicitSlotAndBracketsItsExecution() throws Exception {
         String source = source("NativeDynamicShapePlan_segments.cpp");
         int before = source.indexOf("\"before-warmup-op-\"");
-        int execute = source.indexOf("status = executeSlot(stepIdx, externalArrays, numExt, stream);", before);
+        int execute = source.indexOf("status = executeCpuSlotWithFastPaths(stepIdx);", before);
         int after = source.indexOf("\"after-warmup-op-\"", execute);
         assertTrue(before >= 0 && execute > before && after > execute);
+        assertTrue(source.contains("return executeSlot(targetSlotIdx, externalArrays, numExt, stream);"));
         String inputProbe = source.substring(source.lastIndexOf("#ifdef SD_CUDA", before), execute);
         String outputProbe = source.substring(source.lastIndexOf("#ifdef SD_CUDA", after), after);
         for (String probe : new String[]{inputProbe, outputProbe}) {

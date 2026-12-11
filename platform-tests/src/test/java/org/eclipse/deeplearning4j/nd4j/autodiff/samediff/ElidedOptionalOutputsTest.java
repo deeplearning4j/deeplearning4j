@@ -334,7 +334,7 @@ class ElidedOptionalOutputsTest {
     /** The plan's copy of an aux output's slot: {@code null} when the slot holds the elided placeholder. */
     private static INDArray auxSlot(Graph graph, String name, String context) {
         final DspHandle handle = graph.sd.dsp();
-        final int slot = handle.slotIndexForOutput(name);
+        final int slot = handle.slotIndexForVariable(name);
         assertTrue(slot >= 0, context + ": the plan holds no slot for " + name);
         return handle.getSlotOutput(slot);
     }

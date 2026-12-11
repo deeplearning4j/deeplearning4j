@@ -728,6 +728,10 @@ RouteVerdict admitFamilyStage(FamilyTag<RowProgramKind::SCAN>, Lane& lane, const
       return kernel_templates::requireTokens(tables.tensors, {TensorOp::FILL, TensorOp::NARROW});
     RouteVerdict why = kernel_templates::requireTokens(tables.tensors,
         {TensorOp::LOOP, TensorOp::WHEN, TensorOp::FILL, TensorOp::WIDEN, TensorOp::NARROW, TensorOp::RESHAPE});
+    if (why.empty() && (step.phase == scan_stage::SEGMENTS || step.phase == scan_stage::TOTALS ||
+                        step.phase == scan_stage::STORE)) {
+      why = tables.tensors.predicateRejection(PredicateScope::PER_LANE);
+    }
     if (step.phase == scan_stage::AFFINE_FOLD) {
       // scanProgramOfAffine()'s combine/combineB each read the full 4-wide
       // (accA, accB, a, b) state (ScanContract.h's ScanProgram doc), never
@@ -798,7 +802,8 @@ void emitFamilyStage(FamilyTag<RowProgramKind::SCAN>, Lane& lane, const KernelLa
           {LaneIndexBridge<Lane>::value(lane, a), LaneIndexBridge<Lane>::value(lane, b)}, {});
     };
     const auto when = [&](Value mask, Value otherwise, const std::function<Value()>& then) {
-      return e.when(mask, {otherwise}, [&](const std::vector<Value>&, const Value&) { return std::vector<Value>{then()}; }).front();
+      return e.when(mask, {otherwise}, [&](const std::vector<Value>&, const Value&) { return std::vector<Value>{then()}; },
+                    PredicateScope::PER_LANE).front();
     };
     const auto identity = [&]() { return e.fill({}, scanMonoidIdentity(step.monoid)); };
     const auto combine = [&](Value a, Value b) {
@@ -957,28 +962,35 @@ void emitFamilyStage(FamilyTag<RowProgramKind::SCAN>, Lane& lane, const KernelLa
     } else {
       const LongType tileSize = plan.block.tileSize, threads = plan.block.threads, items = plan.block.itemsPerThread;
       const Index row = div(io.row(), g.count), q = rem(io.row(), g.count);
-      // Exclusive shifts the fully inclusive physical sequence by one. The
-      // identity branch does not read q=-1, including reverse scans.
-      const auto compute = [&]() {
-        const Index inclusive = step.exclusive ? io.subtract(q, at(1)) : q;
-        const Index tile = div(inclusive, tileSize), inTile = rem(inclusive, tileSize), segment = div(inTile, items);
-        const Index tileBase = mul(plus(mul(row, at(plan.tiles)), tile), at(threads));
-        const Value prefix = scratchLoad(3, plus(mul(plus(mul(row, at(plan.tiles)), tile), at(tileSize)), inTile), g.accumulator);
-        const auto carry = e.loop(plan.tiles, {identity()}, [&](const std::vector<Value>& state, const Value& ordinal) {
-          const Index t = LaneIndexBridge<Lane>::index(lane, ordinal);
-          return std::vector<Value>{when(predicate(t, tile), state[0], [&]() {
-            return combine(state[0], scratchLoad(step.totalsIn,
-                plus(mul(plus(mul(row, at(plan.tiles)), t), at(threads)), at(threads - 1)), g.accumulator));
-          })};
-        }).front();
-        // Same parenthesization as native CARRY_FOLD: combine(tileCarry,
-        // totals[tid-1]) then combine(that, localPrefix), not the reverse.
-        const Value incoming = when(predicate(at(0), segment), carry, [&]() {
-          return combine(carry, scratchLoad(step.totalsIn, plus(tileBase, io.subtract(segment, at(1))), g.accumulator));
+      // Match native helpers/cuda/prefix.cu:171-178 directly: keep `q` unshifted so
+      // exclusive scans associate `(carry + totals[segment - 1]) + prefix[inTile - 1]`
+      // (and `base` directly when `k == 0`, e.g. `items == 1`), rather than shifting
+      // `q` to `q - 1` which crosses a segment boundary with a different parenthesization.
+      const Index tile = div(q, tileSize), inTile = rem(q, tileSize), segment = div(inTile, items),
+                  k = rem(inTile, items);
+      const Index tileBase = mul(plus(mul(row, at(plan.tiles)), tile), at(threads));
+      const auto carry = e.loop(plan.tiles, {identity()}, [&](const std::vector<Value>& state, const Value& ordinal) {
+        const Index t = LaneIndexBridge<Lane>::index(lane, ordinal);
+        return std::vector<Value>{when(predicate(t, tile), state[0], [&]() {
+          return combine(state[0], scratchLoad(step.totalsIn,
+              plus(mul(plus(mul(row, at(plan.tiles)), t), at(threads)), at(threads - 1)), g.accumulator));
+        })};
+      }).front();
+      const Value base = when(predicate(at(0), segment), carry, [&]() {
+        return combine(carry, scratchLoad(step.totalsIn, plus(tileBase, io.subtract(segment, at(1))), g.accumulator));
+      });
+      const Index tileElemBase = mul(plus(mul(row, at(plan.tiles)), tile), at(tileSize));
+      Value value;
+      if (!step.exclusive) {
+        const Value prefix = scratchLoad(3, plus(tileElemBase, inTile), g.accumulator);
+        value = combine(base, prefix);
+      } else if (items == 1) {
+        value = base;
+      } else {
+        value = when(predicate(at(0), k), base, [&]() {
+          return combine(base, scratchLoad(3, plus(tileElemBase, io.subtract(inTile, at(1))), g.accumulator));
         });
-        return combine(incoming, prefix);
-      };
-      const Value value = step.exclusive ? when(predicate(at(0), q), identity(), compute) : compute();
+      }
       store(row, physical(q), value);
     }
     }, epilogue);

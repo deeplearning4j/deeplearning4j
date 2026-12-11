@@ -23,6 +23,10 @@ package org.nd4j.samediff.frameworkimport.tensorflow.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.linalg.api.ops.impl.reduce.same.Max
+import org.nd4j.linalg.api.ops.impl.reduce.same.Min
+import org.nd4j.linalg.api.ops.impl.reduce.same.Prod
+import org.nd4j.linalg.api.ops.impl.reduce.same.Sum
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -119,7 +123,9 @@ class TFReduceSum : PreImportHook {
         val data = sd.getVariable(op.inputsToOp[0])
         val keepDims = resolveKeepDims(attributes)
         val axis = resolveAxis(sd, op, dynamicVariables)
-        val output = if (axis == null) {
+        val output = if (axis == null && op.inputsToOp.size > 1 && sd.getVariable(op.inputsToOp[1]) != null) {
+            Sum(sd, data, sd.getVariable(op.inputsToOp[1]), keepDims).outputVariable().rename(outputNames[0])
+        } else if (axis == null) {
             // No axis tensor at all: native "reduce all" convention.
             sd.sum(outputNames[0], data, keepDims)
         } else if (axis.isEmpty()) {
@@ -146,7 +152,9 @@ class TFReduceMax : PreImportHook {
         val data = sd.getVariable(op.inputsToOp[0])
         val keepDims = resolveKeepDims(attributes)
         val axis = resolveAxis(sd, op, dynamicVariables)
-        val output = if (axis == null) {
+        val output = if (axis == null && op.inputsToOp.size > 1 && sd.getVariable(op.inputsToOp[1]) != null) {
+            Max(sd, data, sd.getVariable(op.inputsToOp[1]), keepDims).outputVariable().rename(outputNames[0])
+        } else if (axis == null) {
             sd.max(outputNames[0], data, keepDims)
         } else if (axis.isEmpty()) {
             sd.identity(outputNames[0], data)
@@ -171,7 +179,9 @@ class TFReduceMin : PreImportHook {
         val data = sd.getVariable(op.inputsToOp[0])
         val keepDims = resolveKeepDims(attributes)
         val axis = resolveAxis(sd, op, dynamicVariables)
-        val output = if (axis == null) {
+        val output = if (axis == null && op.inputsToOp.size > 1 && sd.getVariable(op.inputsToOp[1]) != null) {
+            Min(sd, data, sd.getVariable(op.inputsToOp[1]), keepDims).outputVariable().rename(outputNames[0])
+        } else if (axis == null) {
             sd.min(outputNames[0], data, keepDims)
         } else if (axis.isEmpty()) {
             sd.identity(outputNames[0], data)
@@ -196,7 +206,9 @@ class TFReduceProd : PreImportHook {
         val data = sd.getVariable(op.inputsToOp[0])
         val keepDims = resolveKeepDims(attributes)
         val axis = resolveAxis(sd, op, dynamicVariables)
-        val output = if (axis == null) {
+        val output = if (axis == null && op.inputsToOp.size > 1 && sd.getVariable(op.inputsToOp[1]) != null) {
+            Prod(sd, data, sd.getVariable(op.inputsToOp[1]), keepDims).outputVariable().rename(outputNames[0])
+        } else if (axis == null) {
             sd.prod(outputNames[0], data, keepDims)
         } else if (axis.isEmpty()) {
             sd.identity(outputNames[0], data)

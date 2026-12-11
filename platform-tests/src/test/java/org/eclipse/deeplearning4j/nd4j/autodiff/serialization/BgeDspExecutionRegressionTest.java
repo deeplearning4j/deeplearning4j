@@ -56,7 +56,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 public class BgeDspExecutionRegressionTest extends BaseND4JTest {
 
     private static final String MODEL_PATH = System.getProperty("bge.model.path",
-            System.getProperty("user.home") + "/.kompile/models/bge-base-en-v1.5/bge-base-en-v1.5.sdz");
+            System.getProperty("user.home") + "/.kompile/models/bge-base-en-v1.5/model.sdz");
     private static final String OUTPUT = "last_hidden_state";
     private static final int SEQ_LEN = 512;
     private static final int BATCH = Integer.getInteger("bge.repro.batch", 1);
@@ -70,18 +70,18 @@ public class BgeDspExecutionRegressionTest extends BaseND4JTest {
     // default. Double at [32,512] needs ~32 GB and OOMs — that is a test artifact, not the
     // prod circumstance. Use FLOAT for batch>1 (or -Dbge.repro.float=true).
     @Override
-    public org.nd4j.linalg.api.buffer.DataType getDataType() {
+    public DataType getDataType() {
         return (BATCH > 1 || Boolean.getBoolean("bge.repro.float"))
-                ? org.nd4j.linalg.api.buffer.DataType.FLOAT
-                : org.nd4j.linalg.api.buffer.DataType.DOUBLE;
+                ? DataType.FLOAT
+                : DataType.DOUBLE;
     }
 
     // -Dbge.repro.fp16=true runs the model in half precision (prod uses fp16 → ~16 GB at
     // [32,512], leaving device headroom for CUDA-graph capture instead of filling the card).
     @Override
-    public org.nd4j.linalg.api.buffer.DataType getDefaultFPDataType() {
+    public DataType getDefaultFPDataType() {
         return Boolean.getBoolean("bge.repro.fp16")
-                ? org.nd4j.linalg.api.buffer.DataType.HALF
+                ? DataType.HALF
                 : getDataType();
     }
 

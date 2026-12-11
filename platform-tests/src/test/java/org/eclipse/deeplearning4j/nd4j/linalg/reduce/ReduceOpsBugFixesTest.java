@@ -179,22 +179,19 @@ public class ReduceOpsBugFixesTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testArgMaxNaNAtIndexZeroIsSkipped(Nd4jBackend backend) {
-        // Old bug: seeding "current" with the raw x[0] (NaN) meant every later
-        // "candidate > current" compared against NaN, which IEEE754 always evaluates false,
-        // so argmax was permanently stuck at index 0 whenever x[0] was NaN.
+        // INC-513fe7ccf87b (NaN-first ruling): first NaN wins for index-max/min reductions.
         INDArray x = Nd4j.createFromArray(new double[]{Double.NaN, 1.0, 5.0, 3.0}).castTo(DataType.FLOAT);
         long idx = Nd4j.argMax(x).getLong(0);
-        assertNotEquals(0L, idx, "argmax must not be stuck at the NaN seed index");
-        assertEquals(2L, idx, "argmax should find 5.0 (the true max of the non-NaN values) at index 2");
+        assertEquals(0L, idx, "argmax must propagate the first NaN index (0)");
     }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testArgMinNaNAtIndexZeroIsSkipped(Nd4jBackend backend) {
+        // INC-513fe7ccf87b (NaN-first ruling): first NaN wins for index-max/min reductions.
         INDArray x = Nd4j.createFromArray(new double[]{Double.NaN, 1.0, 5.0, 3.0}).castTo(DataType.FLOAT);
         long idx = Nd4j.argMin(x).getLong(0);
-        assertNotEquals(0L, idx, "argmin must not be stuck at the NaN seed index");
-        assertEquals(1L, idx, "argmin should find 1.0 (the true min of the non-NaN values) at index 1");
+        assertEquals(0L, idx, "argmin must propagate the first NaN index (0)");
     }
 
     @ParameterizedTest

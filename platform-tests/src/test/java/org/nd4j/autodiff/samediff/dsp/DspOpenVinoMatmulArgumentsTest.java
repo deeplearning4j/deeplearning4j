@@ -561,7 +561,8 @@ class DspOpenVinoMatmulArgumentsTest {
             assertFalse(refusal.contains("not worth compiling"),
                     c + ": a pinned segment declined on profitability, not on the serial K order: " + refusal);
         }
-        assertTrue(refusals.stream().anyMatch(refusal -> refusal.contains(SERIAL_K_ORDER)),
+        assertTrue(refusals.stream().anyMatch(refusal ->
+                        refusal.contains(SERIAL_K_ORDER) || refusal.contains("ascending K recurrence")),
                 c + ": no pin refusal states the serial K order: " + refusals);
     }
 

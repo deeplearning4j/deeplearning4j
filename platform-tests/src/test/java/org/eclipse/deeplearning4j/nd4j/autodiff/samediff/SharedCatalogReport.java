@@ -237,6 +237,25 @@ public final class SharedCatalogReport {
     }
 
     /**
+     * True when this JVM is a reader of a batch-shared catalog report that already carries every named section
+     * (so a row-scoped caller can reuse the batch's already-rendered coverage instead of launching a fresh native
+     * sweep). Never triggers a native render.
+     */
+    static boolean hasSharedSections(String... names) {
+        final String path = sharedReportFile();
+        if (path.isEmpty() || writesSharedReport()) return false;
+        final SharedFile file;
+        synchronized (SharedCatalogReport.class) {
+            if (shared == null) shared = readVerified(Paths.get(path));
+            file = shared;
+        }
+        for (String name : names) {
+            if (!file.sections.containsKey(Section.named(name).sectionName)) return false;
+        }
+        return true;
+    }
+
+    /**
      * Makes {@link KernelSpecContract#allCoverageCells()}, {@code coverage()} and {@code admits()} read the batch's
      * shared census: with {@link ND4JSystemProperties#KERNELSPEC_SHARED_REPORT_FILE} set, installs the file's
      * {@link #CENSUS} section (verified like every section) as this JVM's whole census, once per JVM

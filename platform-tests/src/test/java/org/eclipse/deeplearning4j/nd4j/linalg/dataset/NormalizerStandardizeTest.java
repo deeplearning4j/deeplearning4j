@@ -174,7 +174,12 @@ public class NormalizerStandardizeTest extends BaseNd4jTestWithBackends {
             System.out.println(expected);
             System.out.println("% diff, "+ maxDeltaPerc);
             */
-            assertTrue(maxDeltaPerc < tolerancePerc);
+            assertTrue(maxDeltaPerc < tolerancePerc,
+                    "maxDeltaPerc=" + maxDeltaPerc + " >= " + tolerancePerc
+                            + " (theoreticalMean=" + normData.theoreticalMean
+                            + ", sampleMean=" + sampleMean
+                            + ", theoreticalStd=" + normData.theoreticalStd
+                            + ", sampleStd=" + sampleStd + ")");
         }
     }
 
@@ -320,10 +325,12 @@ public class NormalizerStandardizeTest extends BaseNd4jTestWithBackends {
             int i = 0;
             // Randomly generate scaling constants and add offsets
             // to get aA and bB
+            // Bound random factor to [0.5, 1.0) so aA*X + bB stays well-separated from X and
+            // |before - expected| in testTransform's relative-error ratio never approaches zero.
             Nd4j.getRandom().setSeed(randSeed);
-            INDArray aA = a == 1 ? Nd4j.ones(1, nFeatures) : Nd4j.rand(new long[]{1, nFeatures}).mul(a); //a = 1, don't scale
+            INDArray aA = a == 1 ? Nd4j.ones(1, nFeatures) : Nd4j.rand(new long[]{1, nFeatures}).mul(0.5).addi(0.5).mul(a); //a = 1, don't scale
             Nd4j.getRandom().setSeed(randSeed);
-            INDArray bB = Nd4j.rand(new long[]{1, nFeatures}).mul(b); //b = 0 this zeros out
+            INDArray bB = Nd4j.rand(new long[]{1, nFeatures}).mul(0.5).addi(0.5).mul(b); //b = 0 this zeros out
             // transform ndarray as X = aA + bB * X
             INDArray randomFeatures = Nd4j.zeros(nSamples, nFeatures);
             INDArray randomFeaturesTransform = Nd4j.zeros(nSamples, nFeatures);

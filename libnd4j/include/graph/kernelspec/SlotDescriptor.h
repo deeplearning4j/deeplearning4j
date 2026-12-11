@@ -82,7 +82,19 @@ enum class OperandRole : uint8_t { DATA = 0, RUNTIME_STATE = 1, STATUS_RECORD = 
 //                     clip_bound_words.h, the words native clips with), from
 //                     the execution's live tArgs. A plan value: it never
 //                     enters a compiled program's text or identity.
-enum class RuntimeStateContent : uint8_t { GENERATOR = 0, STEP_SEED, GENERATED_OFFSET, SHAPE_TABLE, BOUND_WORDS };
+//   TOKEN_PARAMS      AccT [N]: runtime sampling/filter parameters (invTemperature,
+//                     topK, topP, topK-1 for TOKEN_SAMPLER; penalties/minP/typicalP/
+//                     xtc parameters for TOKEN_FILTER), so value-only config changes
+//                     within one structural active/inactive class reuse one compiled
+//                     pipeline.
+enum class RuntimeStateContent : uint8_t {
+  GENERATOR = 0,
+  STEP_SEED,
+  GENERATED_OFFSET,
+  SHAPE_TABLE,
+  BOUND_WORDS,
+  TOKEN_PARAMS
+};
 
 struct SlotOperand {
   OperandRole role = OperandRole::DATA;
@@ -95,6 +107,7 @@ struct SlotOperand {
   DataType type = DataType::UNKNOWN;
   std::vector<LongType> shape;    // logical extents
   std::vector<LongType> strides;  // element strides, one per axis
+  LongType offset = 0;            // element offset from start of backing DataBuffer
   char order = 'c';
   // The block- or affine-quantized storage the operand holds (a packed ggml
   // weight: INT8 bytes of `quantFormat` blocks), from the op's declared
@@ -144,7 +157,9 @@ struct SlotOperand {
   // `values` holds every element: the values every execution the description
   // covers shares (a constant source or a keyed shape control describeSlot
   // read). False for a runtime operand and a pending keyed operand.
-  bool holdsValues() const { return valuesKnown && static_cast<LongType>(values.size()) == elements(); }
+  bool holdsValues() const {
+    return valuesKnown && static_cast<LongType>(values.size()) == (empty() ? 0 : elements());
+  }
 };
 
 // Whether an array of dtype `live` binds to `operand`: its own element type,

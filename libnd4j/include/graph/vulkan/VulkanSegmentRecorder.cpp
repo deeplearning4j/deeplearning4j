@@ -484,6 +484,19 @@ std::string placeholderMemrefBody(DataType type, const std::string& element) {
 // operands also travel by byte copy or a mapped region, which a position
 // program does not describe, so they count as read.
 bool dispatchReadsInputElements(const kernelspec::RowDispatch& dispatch, int input) {
+  switch (dispatch.kind) {
+    case kernelspec::RowProgramKind::SHAPE_METADATA:
+    case kernelspec::RowProgramKind::FILL:
+    case kernelspec::RowProgramKind::BROADCAST_SHAPE:
+    case kernelspec::RowProgramKind::REDUCTION_SHAPE:
+    case kernelspec::RowProgramKind::DTYPE_LIMIT:
+    case kernelspec::RowProgramKind::EYE:
+      return false;
+    case kernelspec::RowProgramKind::SCALAR_FILL:
+      return input == dispatch.scalarFill.tensorValueInput;
+    default:
+      break;
+  }
   if (!kernelspec::hasPositionProgram(dispatch.kind) || dispatch.kind == kernelspec::RowProgramKind::LAYOUT)
     return true;
   for (size_t o = 0; o < dispatch.slot.outputs.size(); ++o) {
@@ -1279,18 +1292,18 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       return fail("input " + std::to_string(i) + " is " + DataTypeUtils::asString(array->dataType()) +
                   " but the kernel operand is " + DataTypeUtils::asString(inputOperand.type));
     const std::string element = elementOf(inputOperand.type);
-    if (element.empty()) return reject("Vulkan stores no " + DataTypeUtils::asString(inputOperand.type) + " (input " +
-                                       std::to_string(i) + ")");
-    if (array->lengthOf() != 0 && !inputWritten && !dispatchReadsInputElements(dispatch, i)) {
+    if (!inputWritten && !dispatchReadsInputElements(dispatch, i)) {
       // The program reads no element of this operand. size_at, for example,
       // reads only its source's shape, which the compiled literal already
       // holds. Its storage need not exist: the shape prepass materializes
-      // such a producer over a payload-less placeholder. CUDA passes whatever
-      // pointer the array has, and the kernel never dereferences it. Bind the
-      // placeholder, typed as the placeholder, so the declared block never
-      // exceeds the bound range. Every call then shares one pipeline, payload
-      // or not, and no unread value is staged to the device.
-      argumentTypes.push_back(placeholderMemrefBody(inputOperand.type, element));
+      // such a producer over a payload-less placeholder, and metadata donors
+      // such as UTF8 strings have no Vulkan storage element type at all.
+      // Bind the placeholder (using i32 when the donor has no Vulkan storage
+      // type), so the declared block never exceeds the bound range and no
+      // unread value is staged to the device.
+      const DataType phType = element.empty() ? DataType::INT32 : inputOperand.type;
+      const std::string phElement = element.empty() ? std::string("i32") : element;
+      argumentTypes.push_back(placeholderMemrefBody(phType, phElement));
       argumentWrites.push_back(0);
       argumentCanonicalizable.push_back(0);
       OperandBinding* placeholder = placeholderBinding();
@@ -1300,6 +1313,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       argumentOffsetSources.push_back(OperandOffsetSource{});
       continue;
     }
+    if (element.empty()) return reject("Vulkan stores no " + DataTypeUtils::asString(inputOperand.type) + " (input " +
+                                       std::to_string(i) + ")");
     argumentWrites.push_back(inputWritten ? 1 : 0);
     if (array->lengthOf() == 0) {
       // An empty operand has no elements to read (CUDA passes its null device

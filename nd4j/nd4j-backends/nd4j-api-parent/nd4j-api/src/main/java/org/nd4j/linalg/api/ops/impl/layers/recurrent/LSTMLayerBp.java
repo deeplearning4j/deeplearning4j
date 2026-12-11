@@ -217,7 +217,8 @@ public class LSTMLayerBp extends DynamicCustomOp {
         SDVariable zeroInit = sameDiff.split(zeroInitFull, 4, 1)[0];
 
         int gi = 0;
-        SDVariable Ux = grads.get(gi++);
+        SDVariable UxRaw = grads.get(gi++);
+        SDVariable Ux = toTns == null ? UxRaw : UxRaw.permute(toTns);
         SDVariable UWx = grads.get(gi++);
         SDVariable UWr = grads.get(gi++);
         SDVariable Ub = hasBias ? grads.get(gi++) : null;
@@ -450,7 +451,8 @@ public class LSTMLayerBp extends DynamicCustomOp {
         // ---- Sweep 3: differentiate sweep 2's per-step formula, t=0..T-1, threading VhLast/VcLast ----
         RecurrentCellMath.LstmLayerBackwardGrad[] g3Steps = new RecurrentCellMath.LstmLayerBackwardGrad[T];
         SDVariable[] dLdDLdhTotal = new SDVariable[T];
-        SDVariable[] dLdDLdcTotal = new SDVariable[T];
+        SDVariable dLdhLAtLastT = null;
+        SDVariable dLdcLAtLastT = null;
         SDVariable uHLastOutT = hasInitH ? in.UHLastExt : sameDiff.zerosLike(zeroInit);
         SDVariable uCLastOutT = hasInitC ? in.UCLastExt : sameDiff.zerosLike(zeroInit);
         for (int t = 0; t < T; t++) {
@@ -461,17 +463,22 @@ public class LSTMLayerBp extends DynamicCustomOp {
                     UWpi, UWpf, UWpo);
             g3Steps[t] = g3;
             SDVariable mask = RecurrentCellMath.seqLenMask(sameDiff, seqLenFloat, arrIdx, T, endAnchored, dType);
+            SDVariable dHMasked = mask == null ? g3.VdH : mask.mul(g3.VdH);
+            SDVariable dCMasked = mask == null ? g3.VdCSeed : mask.mul(g3.VdCSeed);
             SDVariable dHtotalSeed, dCSeedtSeed;
             if (mask == null) {
-                dHtotalSeed = g3.VdH;
-                dCSeedtSeed = g3.VdCSeed;
+                dHtotalSeed = dHMasked;
+                dCSeedtSeed = dCMasked;
             } else {
                 SDVariable oneMinus = mask.rsub(1.0);
-                dHtotalSeed = mask.mul(g3.VdH).add(oneMinus.mul(uHLastOutT));
-                dCSeedtSeed = mask.mul(g3.VdCSeed).add(oneMinus.mul(uCLastOutT));
+                dHtotalSeed = dHMasked.add(oneMinus.mul(uHLastOutT));
+                dCSeedtSeed = dCMasked.add(oneMinus.mul(uCLastOutT));
             }
-            dLdDLdhTotal[t] = dHtotalSeed;
-            dLdDLdcTotal[t] = dCSeedtSeed;
+            dLdDLdhTotal[arrIdx] = dHMasked;
+            if (t == T - 1) {
+                dLdhLAtLastT = dHMasked;
+                dLdcLAtLastT = dCMasked;
+            }
             uHLastOutT = dHtotalSeed;
             uCLastOutT = dCSeedtSeed;
         }
@@ -517,10 +524,8 @@ public class LSTMLayerBp extends DynamicCustomOp {
         r.dHI = carry4H;
         r.dCI = carry4C;
         r.dLdhGrad = sameDiff.stack(0, dLdDLdhTotal);
-        // dLdhL/dLdcL are additive "twins" of dLdh[T-1]/dCSeed[T-1] at the boundary step (same
-        // dHt_at_T-1/dCSeedt_at_T-1 quantity, coefficient 1 each), so they share its blended seed.
-        r.dLdhLGrad = dLdDLdhTotal[T - 1];
-        r.dLdcLGrad = dLdDLdcTotal[T - 1];
+        r.dLdhLGrad = dLdhLAtLastT;
+        r.dLdcLGrad = dLdcLAtLastT;
         return r;
     }
 
@@ -675,27 +680,30 @@ public class LSTMLayerBp extends DynamicCustomOp {
                             hasBias, peephole, uxT, in.UWx, in.UWr, in.Ub, uHLastOutT, uCLastOutT, UWpi, UWpf, UWpo);
 
                     SDVariable mask = RecurrentCellMath.seqLenMaskDyn(s, seqLenFloat, arrIdx, T, endAnchored, dType);
+                    SDVariable dHMasked = mask == null ? g3.VdH : mask.mul(g3.VdH);
+                    SDVariable dCMasked = mask == null ? g3.VdCSeed : mask.mul(g3.VdCSeed);
                     SDVariable dHtotalSeed, dCSeedtSeed;
                     if (mask == null) {
-                        dHtotalSeed = g3.VdH;
-                        dCSeedtSeed = g3.VdCSeed;
+                        dHtotalSeed = dHMasked;
+                        dCSeedtSeed = dCMasked;
                     } else {
                         SDVariable oneMinus = mask.rsub(1.0);
-                        dHtotalSeed = mask.mul(g3.VdH).add(oneMinus.mul(uHLastOutT));
-                        dCSeedtSeed = mask.mul(g3.VdCSeed).add(oneMinus.mul(uCLastOutT));
+                        dHtotalSeed = dHMasked.add(oneMinus.mul(uHLastOutT));
+                        dCSeedtSeed = dCMasked.add(oneMinus.mul(uCLastOutT));
                     }
 
                     return new SDVariable[]{t.add(1), dHtotalSeed, dCSeedtSeed,
                             new TensorArrayWrite(s, new SDVariable[]{taUHLastIn.getVar(), t, uHLastOutT, vars[3]}).outputVariable(),
                             new TensorArrayWrite(s, new SDVariable[]{taUCLastIn.getVar(), t, uCLastOutT, vars[4]}).outputVariable(),
-                            new TensorArrayWrite(s, new SDVariable[]{taDLdDLdh.getVar(), t, dHtotalSeed, vars[5]}).outputVariable(),
-                            new TensorArrayWrite(s, new SDVariable[]{taDLdDLdc.getVar(), t, dCSeedtSeed, vars[6]}).outputVariable()};
+                            new TensorArrayWrite(s, new SDVariable[]{taDLdDLdh.getVar(), arrIdx, dHMasked, vars[5]}).outputVariable(),
+                            new TensorArrayWrite(s, new SDVariable[]{taDLdDLdc.getVar(), t, dCMasked, vars[6]}).outputVariable()};
                 });
         SDVariable uHLastInAll = taUHLastIn.stack(s3Out[3]);
         SDVariable uCLastInAll = taUCLastIn.stack(s3Out[4]);
         SDVariable dLdDLdhAll = taDLdDLdh.stack(s3Out[5]);
         SDVariable dLdDLdcAll = taDLdDLdc.stack(s3Out[6]);
-        SDVariable dLdhLGradFinal = dLdDLdhAll.get(SDIndex.point(lastIdx), SDIndex.all(), SDIndex.all());
+        SDVariable lastArrIdx = bwd ? zeroIdx : lastIdx;
+        SDVariable dLdhLGradFinal = dLdDLdhAll.get(SDIndex.point(lastArrIdx), SDIndex.all(), SDIndex.all());
         SDVariable dLdcLGradFinal = dLdDLdcAll.get(SDIndex.point(lastIdx), SDIndex.all(), SDIndex.all());
 
         // ---- Sweep 4: propagate Vx/VWx/VWr/Vb/VWp/VhLast/VcLast back through sweep 1's own backward ----

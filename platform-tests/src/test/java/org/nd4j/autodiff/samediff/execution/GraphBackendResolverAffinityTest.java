@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -121,7 +122,11 @@ class GraphBackendResolverAffinityTest {
         assertTrue(mlxBody.contains("hostIsAppleSiliconChip() ? 700 : 50"),
                 "MlxGraphBackend::resolutionPriority's GEM_AUTO/GEM_PORTABLE_REPLAY branch must be "
                         + "gated on GraphBackendCostModel::hostIsAppleSiliconChip(); got: " + mlxBody);
-        assertTrue(mlxBody.contains("GraphExecutionMode::GEM_MLX) return 1000;"),
+        assertTrue(Pattern.compile(
+                        "if\\s*\\(\\s*request\\.executionMode\\s*==\\s*GraphExecutionMode::GEM_MLX"
+                                + "(?:\\s*\\|\\|\\s*request\\.executionMode\\s*==\\s*GraphExecutionMode::GEM_METAL)?"
+                                + "\\s*\\)\\s*return\\s+1000;")
+                        .matcher(mlxBody).find(),
                 "explicit GEM_MLX pin priority must stay unchanged by this task; got: " + mlxBody);
 
         int oneDnn = defaultAutoPriority("libnd4j/include/graph/cpu/OneDnnGraphBackend.cpp",
@@ -173,6 +178,10 @@ class GraphBackendResolverAffinityTest {
             GraphExecutionMode effective = sd.compileNativeDynamicShapePlan(
                     Collections.singletonList("out"), GraphExecutionMode.AUTO, true);
             assertNotNull(effective, "AUTO must reach the native plan and resolve to some mode");
+
+            // compileNativeDynamicShapePlan serializes the plan only; the native plan handle and
+            // resolved segments are created on the first execution (mirrors GraphBackendAutoSelectionUnchangedTest).
+            sd.output(Collections.singletonMap("input", Nd4j.ones(DataType.FLOAT, 1, 4)), "out");
 
             DspHandle handle = new DspHandle(sd);
             assertTrue(handle.isCompiled(), "compileNativeDynamicShapePlan must produce a native plan handle");

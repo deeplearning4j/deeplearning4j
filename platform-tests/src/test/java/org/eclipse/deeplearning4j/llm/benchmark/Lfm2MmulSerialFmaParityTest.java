@@ -135,9 +135,9 @@ public class Lfm2MmulSerialFmaParityTest extends BaseNd4jTestWithBackends {
             fillWeightTransposed(denseWeightNK, 5, k, n);
 
             Nd4j.exec(new Mmul(activation, contiguousWeight, contiguousOut, 1.0, 0.0,
-                    MMulTranspose.allFalse(), Mmul.Arithmetic.SERIAL_FMA));
+                    MMulTranspose.allFalse(), Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT));
             Nd4j.exec(new Mmul(activation, permutedWeight, permutedOut, 1.0, 0.0,
-                    MMulTranspose.allFalse(), Mmul.Arithmetic.SERIAL_FMA));
+                    MMulTranspose.allFalse(), Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT));
 
             for (int row : rows) {
                 for (int col : cols) {

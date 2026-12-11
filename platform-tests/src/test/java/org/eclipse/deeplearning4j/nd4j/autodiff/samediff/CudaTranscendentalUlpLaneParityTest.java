@@ -438,6 +438,9 @@ public class CudaTranscendentalUlpLaneParityTest extends BaseNd4jTestWithBackend
         final String op = leaf.op;
         final DataType dtype = leaf.dtype;
         final String context = leaf.toString();
+        assumeTrue(!"log10".equals(op) && !"log2".equals(op),
+                context + ": no standalone unary CUDA op invokes libdevice " + op
+                        + " (ADR-0196 routes log10/log2 through project-owned sd_log10_raw/sd_log2_raw)");
         if (dtype == DataType.DOUBLE) {
             assumeTrue(DOUBLE_REFERENCE_OPS.contains(op), context + ": no JVM primitive evaluates " + op
                     + " to within a double ULP, so there is no host reference to hold the device to");
@@ -466,8 +469,22 @@ public class CudaTranscendentalUlpLaneParityTest extends BaseNd4jTestWithBackend
         }
         assertEquals(dtype, actual.dataType(), context + ": the device result's dtype");
         final double[] expectedValues = new double[first.length];
+        final double[] actualDoubles = readDoubles(actual);
+        final double subnormalStep = TranscendentalUlp.spacing(0.0, dtype);
         for (int i = 0; i < first.length; i++) {
-            expectedValues[i] = round(dtype, ideal(op, dtype, first[i], pair ? second[i] : 0.0));
+            final double mathematical = ideal(op, dtype, first[i], pair ? second[i] : 0.0);
+            double rounded = round(dtype, mathematical);
+            // When a strictly non-zero mathematical value underflows to 0.0 on host rounding
+            // (e.g., erfc(10.054) ~ 6.95e-46 < 0.5 * Float.MIN_VALUE) while the device returns
+            // a same-sign subnormal within declared.ulp subnormal steps of the true mathematical
+            // value (not a flush-to-zero and not a sign flip), compare on the subnormal lattice.
+            if (rounded == 0.0 && mathematical != 0.0 && Double.isFinite(mathematical)
+                    && actualDoubles[i] != 0.0 && Double.isFinite(actualDoubles[i])
+                    && Math.signum(actualDoubles[i]) == Math.signum(mathematical)
+                    && Math.abs(actualDoubles[i] - mathematical) <= declared.ulp * subnormalStep) {
+                rounded = Math.copySign(subnormalStep, mathematical);
+            }
+            expectedValues[i] = rounded;
         }
         final INDArray expected = typed(dtype, expectedValues);
         final IntFunction<String> operandText = i -> " x=" + first[i] + (pair ? " y=" + second[i] : "");

@@ -28,6 +28,7 @@ import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -95,11 +96,14 @@ class TritonWideIndexSectionTest {
 
     private int previousDiagMask;
     private int previousDiagLevel;
+    private Runnable restoreTritonEnv;
 
     /** Records the compile-time categories to the ring so {@link #assertCentralVerdict} can read the
-     *  KernelSpec-generated proof line and the lane's compile decisions. */
+     *  KernelSpec-generated proof line and the lane's compile decisions, and applies the Triton
+     *  environment so every category the central catalog EMITs reaches the Triton emitter. */
     @BeforeEach
     void recordCompileDiagnostics() {
+        restoreTritonEnv = LaneUnderTest.TRITON.applyEnvironment();
         previousDiagMask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
         previousDiagLevel = Nd4j.getNativeOps().dspDiagGetLevel();
         DspDiagnostics.clear();
@@ -109,8 +113,45 @@ class TritonWideIndexSectionTest {
 
     @AfterEach
     void restoreDiagnostics() {
-        DspDiagnostics.setLevel(previousDiagLevel);
-        DspDiagnostics.setCategories(previousDiagMask);
+        try {
+            DspDiagnostics.setLevel(previousDiagLevel);
+            DspDiagnostics.setCategories(previousDiagMask);
+        } finally {
+            if (restoreTritonEnv != null) {
+                restoreTritonEnv.run();
+                restoreTritonEnv = null;
+            }
+        }
+    }
+
+    /**
+     * Executes {@code graph} until its Triton segment has compiled and executed past the warmup
+     * pass, closing any intermediate warmup result so huge 2 GiB+ outputs do not stack in device
+     * memory.
+     */
+    private static INDArray settledOutput(SameDiff graph, Map<String, INDArray> feeds, String outputName,
+                                          String context) {
+        INDArray[] last = new INDArray[1];
+        return DspPlanCompilation.executeUntilLaneExecuted(graph.dsp(), () -> {
+            if (last[0] != null) last[0].close();
+            last[0] = graph.output(feeds, outputName).get(outputName);
+            return last[0];
+        }, context);
+    }
+
+    private static Map<String, INDArray> settledOutputs(SameDiff graph, Map<String, INDArray> feeds, String context,
+                                                        String... outputNames) {
+        @SuppressWarnings("unchecked")
+        Map<String, INDArray>[] last = new Map[1];
+        return DspPlanCompilation.executeUntilLaneExecuted(graph.dsp(), () -> {
+            if (last[0] != null) {
+                for (INDArray arr : last[0].values()) {
+                    if (arr != null) arr.close();
+                }
+            }
+            last[0] = graph.output(feeds, outputNames);
+            return last[0];
+        }, context);
     }
 
     /**
@@ -182,7 +223,7 @@ class TritonWideIndexSectionTest {
             graph.concat("out", 0, x0, x1);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            try (INDArray output = graph.output(Map.of("a", a, "b", b), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("a", a, "b", b), "out", "wide-index concat")) {
                 assertEquals(DataType.UINT8, output.dataType());
                 for (long idx : aProbes) {
                     assertEquals(a.getLong(idx), output.getLong(idx), "first-input region at " + idx);
@@ -218,7 +259,7 @@ class TritonWideIndexSectionTest {
             SDVariable[] outs = graph.split(new String[]{"out0", "out1"}, x, 2, 0);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            Map<String, INDArray> result = graph.output(Map.of("x", input), "out0", "out1");
+            Map<String, INDArray> result = settledOutputs(graph, Map.of("x", input), "wide-index split", "out0", "out1");
             try (INDArray out0 = result.get("out0"); INDArray out1 = result.get("out1")) {
                 for (long idx : probes) {
                     if (idx < half) {
@@ -259,7 +300,7 @@ class TritonWideIndexSectionTest {
             SDVariable[] outs = graph.splitV(new String[]{"out0", "out1"}, x, sizes, 2, 0);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            Map<String, INDArray> result = graph.output(Map.of("x", input), "out0", "out1");
+            Map<String, INDArray> result = settledOutputs(graph, Map.of("x", input), "wide-index split", "out0", "out1");
             try (INDArray out0 = result.get("out0"); INDArray out1 = result.get("out1")) {
                 for (long idx : probes) {
                     if (idx < aLen) {
@@ -298,10 +339,10 @@ class TritonWideIndexSectionTest {
             graph.stack("out", 0, x, x);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            try (INDArray output = graph.output(Map.of("a", a), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("a", a), "out", "wide-index stack")) {
                 for (long idx : probes) {
-                    assertEquals(a.getLong(idx), output.getLong(idx), "slot0 at " + idx);
-                    assertEquals(a.getLong(idx), output.getLong(aLen + idx),
+                    assertEquals(a.getLong(idx), output.getLong(0L, idx), "slot0 at " + idx);
+                    assertEquals(a.getLong(idx), output.getLong(1L, idx),
                             "slot1 at output offset " + (aLen + idx) + " (crosses 2^31)");
                 }
             }
@@ -334,7 +375,7 @@ class TritonWideIndexSectionTest {
                     0, 0, 0, 0, 0);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            try (INDArray output = graph.output(Map.of("x", input), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("x", input), "out", "wide-index section")) {
                 assertEquals(end - begin, output.length());
                 for (long idx = begin; idx < end; idx++) {
                     assertEquals(input.getLong(idx), output.getLong(idx - begin),
@@ -370,7 +411,7 @@ class TritonWideIndexSectionTest {
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
             long[] probes = {0L, 1L, BOUNDARY - 1L, BOUNDARY, BOUNDARY + 1L, WIDE_LEN - 1L};
-            try (INDArray output = graph.output(Map.of("x", input), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("x", input), "out", "wide-index section")) {
                 assertEquals(WIDE_LEN, output.length());
                 for (long idx : probes) {
                     long expected = input.getLong(idx % innerLen);
@@ -420,7 +461,7 @@ class TritonWideIndexSectionTest {
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
             long boundaryRowOffset = (long) rowBoundary * inner;
-            try (INDArray output = graph.output(Map.of("ref", ref), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("ref", ref), "out", "wide-index scatter")) {
                 assertEquals(valA, output.getLong((long) rowA * inner), "row " + rowA);
                 assertEquals(valB, output.getLong((long) rowB * inner), "row " + rowB);
                 assertEquals(valBoundary, output.getLong(boundaryRowOffset),
@@ -471,7 +512,7 @@ class TritonWideIndexSectionTest {
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
             long boundaryRowOffset = (long) rowBoundary * inner;
-            try (INDArray output = graph.output(Map.of("ref", ref), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("ref", ref), "out", "wide-index scatter")) {
                 assertEquals(valA, output.getLong((long) rowA * inner), "row " + rowA);
                 assertEquals(valB, output.getLong((long) rowB * inner), "row " + rowB);
                 assertEquals(valBoundary, output.getLong(boundaryRowOffset),
@@ -500,6 +541,11 @@ class TritonWideIndexSectionTest {
         final long length = WIDE_LEN;
         assumeDeviceMemoryAvailable(length + length + (64L << 20), "wide-index reshape");
 
+        Environment env = Nd4j.getEnvironment();
+        boolean previousCompileAll = env.tritonCompileAll();
+        String previousIncludeTypes = env.tritonIncludeTypes();
+        env.setTritonCompileAll(true);
+        env.setTritonIncludeTypes("SHAPE_MANIPULATION");
         try (INDArray input = Nd4j.createUninitialized(DataType.UINT8, new long[]{length}, 'c');
              SameDiff graph = SameDiff.create()) {
 
@@ -510,7 +556,7 @@ class TritonWideIndexSectionTest {
             graph.reshape("out", x, ROWS, INNER);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            try (INDArray output = graph.output(Map.of("x", input), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("x", input), "out", "wide-index section")) {
                 assertEquals(length, output.length());
                 for (long idx : probes) {
                     assertEquals(input.getLong(idx), output.getLong(idx),
@@ -519,6 +565,9 @@ class TritonWideIndexSectionTest {
             }
 
             assertCentralVerdict(graph, "reshape", DataType.UINT8, "wide-index reshape");
+        } finally {
+            env.setTritonCompileAll(previousCompileAll);
+            env.setTritonIncludeTypes(previousIncludeTypes);
         }
     }
 
@@ -558,7 +607,7 @@ class TritonWideIndexSectionTest {
             graph.cnn().conv2d("out", in, weights, bias, config);
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
 
-            try (INDArray output = graph.output(Map.of("input", input), "out").get("out")) {
+            try (INDArray output = settledOutput(graph, Map.of("input", input), "out", "wide-index conv2d")) {
                 assertEquals(totalElements, output.length());
                 for (long idx : probes) {
                     double expected = input.getDouble(idx) * weightScalar + biasScalar;

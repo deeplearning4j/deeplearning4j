@@ -379,8 +379,9 @@ class GGMLModelExportTest {
                     tensor(reader, "blk.0.attn_q.weight").getDataType());
             assertEquals(GGMLDataType.GGML_TYPE_F32,
                     tensor(reader, "blk.0.attn_norm.weight").getDataType());
-            assertEquals(GGMLDataType.GGML_TYPE_Q8_0,
-                    tensor(reader, "token_embd.weight").getDataType());
+            assertEquals(GGMLDataType.GGML_TYPE_BF16,
+                    tensor(reader, "token_embd.weight").getDataType(),
+                    "Embeddings are consumed by gather and preserve their authored dtype");
             assertEquals(GGMLDataType.GGML_TYPE_Q8_0,
                     tensor(reader, "blk.0.ssm_in.weight").getDataType(),
                     "A narrow row divisible by 32 must fall back from Q4_K to Q8_0");

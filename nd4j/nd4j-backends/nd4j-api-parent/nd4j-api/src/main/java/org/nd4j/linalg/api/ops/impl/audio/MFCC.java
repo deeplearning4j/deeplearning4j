@@ -86,7 +86,24 @@ public class MFCC extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (iArguments.size() >= 5) {
+            this.sampleRate = iArguments.get(0).intValue();
+            this.fftSize = iArguments.get(1).intValue();
+            this.hopLength = iArguments.get(2).intValue();
+            this.numMelBins = iArguments.get(3).intValue();
+            this.numMfcc = iArguments.get(4).intValue();
+        }
+        if (tArguments.size() >= 2) {
+            this.lowerEdgeHz = tArguments.get(0);
+            this.upperEdgeHz = tArguments.get(1);
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
+        configureFromArguments();
         // mfcc (libnd4j/include/ops/declarable/helpers/cpu/audio.cpp, mfcc_) runs the same
         // frame-extraction + Hann-window + real-DFT + fixed-power-spectrum pipeline as mel_spectrogram
         // (power hardcoded to 2 here), contracts it with a fixed mel filterbank, takes
@@ -94,15 +111,7 @@ public class MFCC extends DynamicCustomOp {
         // cos(pi*c*(m+0.5)/numMelBins). Chaining log'(x)=1/x (away from the 1e-10 floor, which no
         // generic positive-energy test input reaches) through the same mel/DFT/frame adjoints as
         // mel_spectrogram gives the full gradient.
-        // Only the RANK (1 vs 2) is a graph-topology choice that must be known here, not a size value --
-        // see STFT.doDiff's comment for why frame extraction/overlap-add are a gatherNd/scatterNdAdd pair
-        // sharing one index tensor rather than a Java loop over numFrames.
         SDVariable signal = arg(0);
-        long[] sigShape = signal.getShape();
-        Preconditions.checkState(sigShape != null, "MFCC gradient requires a statically known signal RANK");
-        int sigRank = sigShape.length;
-        Preconditions.checkState(sigRank == 1 || sigRank == 2,
-                "MFCC gradient supports rank 1 or 2 signal, got rank %s", sigRank);
         int numFreqBins = fftSize / 2 + 1;
 
         double[] hann = new double[fftSize];
@@ -137,7 +146,8 @@ public class MFCC extends DynamicCustomOp {
         SDVariable dctConst = sameDiff.constant(Nd4j.createFromArray(dctMat)
                 .reshape(1, 1, numMfcc, numMelBins).castTo(signal.dataType()));
 
-        SDVariable sig2d = sigRank == 1 ? sameDiff.expandDims(signal, 0) : signal;
+        SDVariable sig2d = signal.reshape(sameDiff.stack(0, sameDiff.constant(-1L),
+                sameDiff.sizeAt(signal, -1).castTo(DataType.INT64)));
 
         SDVariable batchV = sameDiff.sizeAt(sig2d, 0).castTo(DataType.INT64);
         SDVariable numSamplesF = sameDiff.sizeAt(sig2d, 1).castTo(DataType.DOUBLE);
@@ -167,7 +177,10 @@ public class MFCC extends DynamicCustomOp {
         SDVariable dOut = grad.get(0); // [batch, numMfcc, numFrames]
         SDVariable dOutT4 = sameDiff.expandDims(dOut.permute(0, 2, 1), 3); // [batch, numFrames, numMfcc, 1]
         SDVariable dMelEnergies = sameDiff.sum(dOutT4.mul(dctConst), false, 2); // [batch,numFrames,numMelBins]
-        SDVariable dMelSum = dMelEnergies.div(melSum);
+        SDVariable floorVal = sameDiff.constant(1e-10).castTo(melSum.dataType());
+        SDVariable melSafe = sameDiff.math().max(melSum, floorVal);
+        SDVariable aboveFloor = sameDiff.gt(melSum, floorVal).castTo(melSum.dataType());
+        SDVariable dMelSum = dMelEnergies.mul(aboveFloor).div(melSafe);
 
         SDVariable dMelSum4 = sameDiff.expandDims(dMelSum, 3);
         SDVariable dPowerSpec = sameDiff.sum(dMelSum4.mul(melConst), false, 2); // [batch,numFrames,numFreqBins]
@@ -180,7 +193,7 @@ public class MFCC extends DynamicCustomOp {
         SDVariable dFrames = dFramesWindowed.mul(hannConst);
 
         SDVariable dSignal2d = sameDiff.scatterNdAdd(sameDiff.zerosLike(sig2d), indices, dFrames);
-        SDVariable dSignal = sigRank == 1 ? sameDiff.squeeze(dSignal2d, 0) : dSignal2d;
+        SDVariable dSignal = dSignal2d.reshape(sameDiff.shape(signal));
         return Collections.singletonList(dSignal);
     }
 

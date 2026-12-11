@@ -31,6 +31,7 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2D.Pooling2DType;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2DDerivative;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Pooling2DConfig;
 import org.nd4j.linalg.factory.Nd4j;
@@ -86,8 +87,8 @@ class OneDnnGraphMaxPoolRowEquivalenceTest {
         return Nd4j.createFromArray(values).reshape(1, 2, 6, 6).castTo(DataType.FLOAT);
     }
 
-    private static void buildMaxPoolGraph(SameDiff sd) {
-        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 2, 6, 6);
+    private static void buildMaxPoolGraph(SameDiff sd, DataType dtype) {
+        SDVariable x = sd.placeHolder("x", dtype, 1, 2, 6, 6);
         Pooling2DConfig cfg = Pooling2DConfig.builder()
                 .kH(2).kW(2).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
                 .type(Pooling2DType.MAX)
@@ -96,6 +97,19 @@ class OneDnnGraphMaxPoolRowEquivalenceTest {
                 .build();
         sd.cnn().maxPooling2d("out", x, cfg);
         sd.setOutputs("out");
+    }
+
+    private static void buildMaxPoolBackwardGraph(SameDiff sd) {
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 2, 6, 6);
+        SDVariable eps = sd.placeHolder("eps", DataType.FLOAT, 1, 2, 3, 3);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(2).kW(2).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
+                .type(Pooling2DType.MAX)
+                .paddingMode(PaddingMode.VALID)
+                .isNHWC(false)
+                .build();
+        new Pooling2DDerivative(sd, new SDVariable[]{x, eps}, cfg).outputVariable().rename("dx");
+        sd.setOutputs("dx");
     }
 
     private static Map<String, INDArray> input(INDArray x) {
@@ -133,13 +147,18 @@ class OneDnnGraphMaxPoolRowEquivalenceTest {
     void maxPoolForwardRowMatchesEagerOneDnnBitExact() {
         assumeTrue(nativeOneDnnAvailable(), "oneDNN Graph MaxPool row-sharing targets the native CPU oneDNN build");
 
-        INDArray x = maxPoolInput();
+        // OneDnnGraphKernelExprLane.cpp restricts forward MaxPool to INT8/UINT8 (exact ordered integers;
+        // FLOAT32 NaN-first requires exact NaN bits per INC-513fe7ccf87b).
+        int n = 1 * 2 * 6 * 6;
+        byte[] vals = new byte[n];
+        for (int i = 0; i < n; i++) vals[i] = (byte) (((i * 7 + 3) % 23) - 11);
+        INDArray x = Nd4j.createFromArray(vals).reshape(1, 2, 6, 6);
         INDArray expected;
         boolean previousDspRef = InferenceSession.isDynamicShapePlanEnabled();
         try (SameDiff reference = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(false);
             reference.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
-            buildMaxPoolGraph(reference);
+            buildMaxPoolGraph(reference, DataType.INT8);
             expected = reference.output(input(x), "out").get("out").dup();
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDspRef);
@@ -151,11 +170,12 @@ class OneDnnGraphMaxPoolRowEquivalenceTest {
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
             sd.setGraphExecutionMode(GraphExecutionMode.ONEDNN);
-            buildMaxPoolGraph(sd);
+            buildMaxPoolGraph(sd, DataType.INT8);
 
             INDArray actual = sd.output(input(x), "out").get("out");
-            assertBitExact("maxpool2d forward (eager oneDNN POOL/1 row vs oneDNN Graph window row)",
-                    expected, actual);
+            assertArrayEquals(expected.shape(), actual.shape(), "maxpool2d INT8 shape");
+            assertArrayEquals(expected.dup().data().asBytes(), actual.dup().data().asBytes(),
+                    "maxpool2d INT8 forward (eager oneDNN POOL/1 row vs oneDNN Graph window row)");
 
             DspHandle handle = sd.dsp();
             assertTrue(handle.isCompiled(), "strict oneDNN plan was not compiled for maxpool2d");
@@ -172,23 +192,26 @@ class OneDnnGraphMaxPoolRowEquivalenceTest {
 
     /**
      * MaxPoolBackward: the eager oneDNN POOL/1 primitive's backward row against the graph-partition
-     * lane's {@code K::MaxPoolBackward} window row (the same shared-row pull covers both forward and
-     * backward entries), through {@link SameDiff#calculateGradients}. The forward pass over the same
-     * NaN/+-Infinity input feeds both backward passes with the same (and therefore argmax-identical)
-     * upstream activations, so a divergence here isolates the backward row itself.
+     * lane's {@code K::MaxPoolBackward} window row (OneDnnGraphKernelExprLane.cpp's 3-level NaN/-inf/ordered
+     * routing), directly over a 4D upstream gradient.
      */
     @Test
     void maxPoolBackwardRowMatchesEagerOneDnnBitExact() {
         assumeTrue(nativeOneDnnAvailable(), "oneDNN Graph MaxPool row-sharing targets the native CPU oneDNN build");
 
         INDArray x = maxPoolInput();
+        INDArray eps = Nd4j.linspace(DataType.FLOAT, 1.0, 0.5, 1 * 2 * 3 * 3).reshape(1, 2, 3, 3);
+        Map<String, INDArray> feed = new HashMap<>();
+        feed.put("x", x);
+        feed.put("eps", eps);
+
         INDArray expectedGrad;
         boolean previousDspRef = InferenceSession.isDynamicShapePlanEnabled();
         try (SameDiff reference = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(false);
             reference.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
-            buildMaxPoolGraph(reference);
-            expectedGrad = reference.calculateGradients(input(x), "x").get("x").dup();
+            buildMaxPoolBackwardGraph(reference);
+            expectedGrad = reference.output(feed, "dx").get("dx").dup();
         } finally {
             InferenceSession.setDynamicShapePlanEnabled(previousDspRef);
         }
@@ -199,9 +222,9 @@ class OneDnnGraphMaxPoolRowEquivalenceTest {
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
             sd.setGraphExecutionMode(GraphExecutionMode.ONEDNN);
-            buildMaxPoolGraph(sd);
+            buildMaxPoolBackwardGraph(sd);
 
-            INDArray actualGrad = sd.calculateGradients(input(x), "x").get("x");
+            INDArray actualGrad = sd.output(feed, "dx").get("dx");
             assertBitExact("maxpool2d backward (eager oneDNN POOL/1 row vs oneDNN Graph window row)",
                     expectedGrad, actualGrad);
         } finally {

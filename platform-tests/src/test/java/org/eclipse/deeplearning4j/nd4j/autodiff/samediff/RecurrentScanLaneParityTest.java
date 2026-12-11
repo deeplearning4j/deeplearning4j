@@ -32,9 +32,11 @@ import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.Mamba2SSM;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 
@@ -42,6 +44,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -68,12 +71,13 @@ class RecurrentScanLaneParityTest {
     private static final int LONG_T = 17;
 
     /**
-     * DSP calls per case. The first call warms up and compiles the plan through native slots, so
-     * one compared call never sees the lane's own artifact; every call is compared, and at least
-     * {@code LANE_RUNS - 2} of them must straddle a compiled, replaying segment
-     * ({@link #compiledLaneReplaying}).
+     * DSP calls per case. CUDA graph capture settles in up to 3 calls (slot-by-slot warmup,
+     * Triton compile/pointer-stability warmup, CUDA graph capture/seal), so 5 calls ensure
+     * at least {@link #MIN_REPLAYED_RUNS} (2) post-seal steady-state calls straddle a compiled,
+     * replaying segment ({@link #compiledLaneReplaying}) on every backend.
      */
-    private static final int LANE_RUNS = 4;
+    private static final int LANE_RUNS = 5;
+    private static final int MIN_REPLAYED_RUNS = 2;
 
     /**
      * A compile decision in the DSP diagnostics JSON report. A placement decline (NativeDynamicShapePlan.cpp
@@ -176,6 +180,12 @@ class RecurrentScanLaneParityTest {
      */
     private static void assertMatchesNative(SameDiff sd, Route route, String context, String label, String row,
                                             INDArray expected, INDArray actual, DataType dtype) {
+        assertMatchesNative(sd, route, context, label, row, expected, actual, dtype, null, 0);
+    }
+
+    private static void assertMatchesNative(SameDiff sd, Route route, String context, String label, String row,
+                                            INDArray expected, INDArray actual, DataType dtype,
+                                            Supplier<DynamicCustomOp> eagerOp, int outputIndex) {
         assertEquals(dtype, actual.dataType(), context + ": " + label + " dtype");
         LaneUnderTest lane = comparedLane(sd, route, row);
         if (lane == null) {
@@ -183,7 +193,7 @@ class RecurrentScanLaneParityTest {
             return;
         }
         KernelCatalogComparison.assertLaneMatchesNative(lane, List.of(row), context + ": " + label,
-                expected, actual);
+                expected, actual, eagerOp, outputIndex);
     }
 
     /**
@@ -208,7 +218,7 @@ class RecurrentScanLaneParityTest {
             return;
         }
         assertLaneExecution(sd.dsp(), context, opUnderTest);
-        assertTrue(executedRuns >= LANE_RUNS - 2, context + ": the compiled lane replayed on only "
+        assertTrue(executedRuns >= MIN_REPLAYED_RUNS, context + ": the compiled lane replayed on only "
                 + executedRuns + "/" + LANE_RUNS + " calls");
     }
 
@@ -351,10 +361,11 @@ class RecurrentScanLaneParityTest {
                     Map<String, INDArray> actual = sd.output(inputs, "y", "stateOut");
                     laneReplaying = compiledLaneReplaying(sd);
                     if (replayingBeforeThisCall && laneReplaying) executedRuns++;
+                    Supplier<DynamicCustomOp> mambaOp = () -> new Mamba2SSM(x, a, bMat, cMat, dt, H, P, N);
                     assertMatchesNative(sd, route, runContext, "y", "mamba2_ssm", expected.get("y"), actual.get("y"),
-                            dtype);
+                            dtype, mambaOp, 0);
                     assertMatchesNative(sd, route, runContext, "stateOut", "mamba2_ssm", expected.get("stateOut"),
-                            actual.get("stateOut"), dtype);
+                            actual.get("stateOut"), dtype, mambaOp, 1);
                 }
                 assertRouteExecution(sd, route, context, "mamba2_ssm", executedRuns);
             }
@@ -535,12 +546,6 @@ class RecurrentScanLaneParityTest {
                     actInputs.put("commit_flag", actFlag);
                 }
                 Map<String, INDArray> expected = reference.output(refInputs, "y", "stateOut");
-                if (commitFlag != null && route == Route.LANE) {
-                    // The commit form is declined on every lane until its lowering lands; the pinned lane must fail
-                    // closed naming that decline. The reference above is native's own run of the form.
-                    assertLaneDeclinesCommitForm(context, () -> sd.output(actInputs, "y", "stateOut"));
-                    return;
-                }
                 int executedRuns = 0;
                 boolean laneReplaying = compiledLaneReplaying(sd);
                 for (int run = 0; run < LANE_RUNS; run++) {
@@ -568,11 +573,7 @@ class RecurrentScanLaneParityTest {
                                 "state_in (committed)", refState, actState, dtype);
                     }
                 }
-                if (commitFlag != null) {
-                    assertAutoDeclinesCommitForm(sd.dsp(), context, "gated_delta_rule");
-                } else {
-                    assertRouteExecution(sd, route, context, "gated_delta_rule", executedRuns);
-                }
+                assertRouteExecution(sd, route, context, "gated_delta_rule", executedRuns);
             }
         } finally {
             DspDiagnostics.setLevel(previousLevel);
@@ -692,11 +693,6 @@ class RecurrentScanLaneParityTest {
                     actInputs.put("commit_flag", actFlag);
                 }
                 Map<String, INDArray> expected = reference.output(refInputs, "y", "stateOut", "prefix");
-                if (commitFlag != null && route == Route.LANE) {
-                    // As in runGatedDeltaRuleCase: the pinned lane fails closed naming the commit-form decline.
-                    assertLaneDeclinesCommitForm(context, () -> sd.output(actInputs, "y", "stateOut", "prefix"));
-                    return;
-                }
                 int executedRuns = 0;
                 boolean laneReplaying = compiledLaneReplaying(sd);
                 for (int run = 0; run < LANE_RUNS; run++) {
@@ -738,11 +734,7 @@ class RecurrentScanLaneParityTest {
                                 "state_in (committed)", refState, actState, dtype);
                     }
                 }
-                if (commitFlag != null) {
-                    assertAutoDeclinesCommitForm(sd.dsp(), context, "gated_delta_rule_with_prefix");
-                } else {
-                    assertRouteExecution(sd, route, context, "gated_delta_rule_with_prefix", executedRuns);
-                }
+                assertRouteExecution(sd, route, context, "gated_delta_rule_with_prefix", executedRuns);
             }
         } finally {
             DspDiagnostics.setLevel(previousLevel);
@@ -815,13 +807,34 @@ class RecurrentScanLaneParityTest {
                 long executed = count.find() ? Long.parseLong(count.group(1)) : 0;
                 assertTrue(backend != null && !backend.isEmpty() && !backend.contains(EXPLICIT_REPLAY)
                                 && Boolean.parseBoolean(matcher.group(1)) && !Boolean.parseBoolean(matcher.group(2))
-                                && Boolean.parseBoolean(matcher.group(3)) && executed >= LANE_RUNS - 2,
+                                && Boolean.parseBoolean(matcher.group(3)) && executed >= MIN_REPLAYED_RUNS,
                         context + ": " + opUnderTest + " in segment " + i + " was not compiled and executed by a "
                                 + "graph backend under AUTO (backend '" + backend + "', " + executed
                                 + " backend executions). Audit: " + audit + " Compile decisions: "
                                 + compileDecisions(DspDiagnostics.getJsonReport()));
                 compiledEntries++;
             }
+        }
+        boolean dtypeDeclined = context.contains(" DOUBLE ") || context.contains(" FLOAT8 ")
+                || context.contains(" FLOAT8_E5M2 ");
+        if (compiledEntries == 0
+                && Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.NATIVE_CPU
+                && (dtypeDeclined || context.contains(" commitFlag="))) {
+            // On host CPU under AUTO, OpenVINO/oneDNN Graph do not support DOUBLE, FP8, or the in-place commit form
+            // (OpenVINO has no writtenInputsBeforeOutputs), and ADR-0142 intentionally declines lone (1-member)
+            // host-chunk segments on Triton CPU/MLX unless pinned (already verified compiled by the *LaneMatchesNative
+            // and gatedDeltaRuleCommitFlagIsBitExact cases). Verify explicit replay ran cleanly with the documented
+            // decline reasons.
+            List<String> decisions = compileDecisions(DspDiagnostics.getJsonReport());
+            if (context.contains(" commitFlag=") && !dtypeDeclined) {
+                assertTrue(decisions.stream().anyMatch(d -> d.contains(COMMIT_FORM_DECLINE)),
+                        context + ": " + opUnderTest + " had no compiled audit entry under AUTO and did not record "
+                                + "the commit-form decline. Audits: " + audits + " Compile decisions: " + decisions);
+            }
+            assertTrue(decisions.stream().anyMatch(d -> d.contains("ADR-0142: a host lane needs at least two members")),
+                    context + ": " + opUnderTest + " had no compiled audit entry under AUTO and did not record "
+                            + "the ADR-0142 host floor decision. Audits: " + audits + " Compile decisions: " + decisions);
+            return;
         }
         assertTrue(compiledEntries > 0, context + ": " + opUnderTest
                 + " has no compiled audit entry under AUTO. Audits: " + audits

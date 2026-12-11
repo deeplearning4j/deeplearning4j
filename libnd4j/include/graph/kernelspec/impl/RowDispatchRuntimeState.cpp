@@ -15,6 +15,7 @@
 #include <ops/declarable/helpers/token_sample_semantics.h>
 #include <system/op_boilerplate.h>
 
+#include <cstring>
 #include <limits>
 #include <sstream>
 
@@ -107,6 +108,67 @@ size_t boundWordTArgCount(const RowDispatch& dispatch) {
   return words / 2;
 }
 
+bool hasTokenParamsState(const RowDispatch& dispatch) {
+  for (size_t state = 0; state < dispatch.runtimeState.size(); ++state)
+    if (runtimeContent(dispatch, state) == RuntimeStateContent::TOKEN_PARAMS) return true;
+  return false;
+}
+
+std::vector<uint8_t> tokenParamsBytes(const RowDispatch& dispatch, size_t stateIndex,
+                                      const std::vector<LongType>& iArgs, const std::vector<double>& tArgs) {
+  const SlotOperand& operand = dispatch.runtimeState[stateIndex];
+  if (operand.type != DataType::FLOAT32 && operand.type != DataType::DOUBLE)
+    THROW_EXCEPTION("runtimeStateBytes: TOKEN_PARAMS must be FLOAT32 or DOUBLE");
+  const bool asDouble = operand.type == DataType::DOUBLE;
+  auto tArgAt = [&](size_t i, double fallback) { return i < tArgs.size() ? tArgs[i] : fallback; };
+  std::vector<double> values;
+  if (dispatch.kind == RowProgramKind::TOKEN_SAMPLER) {
+    const double temperature = tArgAt(0, 0.0);
+    const double topP = tArgAt(1, 0.0);
+    const int32_t topK = !iArgs.empty() ? static_cast<int32_t>(iArgs[0]) : 0;
+    const double invTemp = static_cast<double>(ops::helpers::tokenSampleInverseTemperature(temperature));
+    const double topPF = static_cast<double>(static_cast<float>(topP));
+    values = {invTemp, static_cast<double>(topK), topPF, static_cast<double>(topK > 0 ? topK - 1 : 0)};
+  } else if (dispatch.kind == RowProgramKind::TOKEN_FILTER) {
+    const auto kind = dispatch.tokenFilter.kind;
+    if (kind == TokenSamplerExpansion::PENALTIES) {
+      const double rep = tArgAt(0, 1.0);
+      const double freq = tArgAt(1, 0.0);
+      const double pres = tArgAt(2, 0.0);
+      const double minP = tArgAt(3, 0.0);
+      const double logMinP = minP > 0.0 ? ops::helpers::tokenSampleMinPLogThreshold<double>(minP) : 0.0;
+      values = {rep, freq, pres, logMinP};
+    } else if (kind == TokenSamplerExpansion::TYPICAL_P) {
+      values = {tArgAt(0, 1.0)};
+    } else if (kind == TokenSamplerExpansion::XTC) {
+      values = {tArgAt(0, 0.0), tArgAt(1, 0.1)};
+    } else {
+      THROW_EXCEPTION("runtimeStateBytes: TOKEN_PARAMS on unsupported TOKEN_FILTER kind");
+    }
+  } else {
+    THROW_EXCEPTION("runtimeStateBytes: TOKEN_PARAMS requires TOKEN_SAMPLER or TOKEN_FILTER");
+  }
+  if (operand.shape.size() != 1 || static_cast<size_t>(operand.shape[0]) != values.size() ||
+      operand.strides != std::vector<LongType>{1})
+    THROW_EXCEPTION("runtimeStateBytes: TOKEN_PARAMS shape differs from its content");
+  const size_t elemSize = asDouble ? sizeof(double) : sizeof(float);
+  std::vector<uint8_t> bytes(values.size() * elemSize);
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (asDouble) {
+      uint64_t bits = 0;
+      const double v = values[i];
+      std::memcpy(&bits, &v, sizeof(double));
+      for (size_t b = 0; b < 8; ++b) bytes[i * 8 + b] = static_cast<uint8_t>(bits >> (b * 8));
+    } else {
+      uint32_t bits = 0;
+      const float v = static_cast<float>(values[i]);
+      std::memcpy(&bits, &v, sizeof(float));
+      for (size_t b = 0; b < 4; ++b) bytes[i * 4 + b] = static_cast<uint8_t>(bits >> (b * 8));
+    }
+  }
+  return bytes;
+}
+
 std::vector<uint8_t> scalarBytes(const RowDispatch& dispatch, size_t stateIndex, const std::vector<LongType>& iArgs) {
   const SlotOperand& operand = dispatch.runtimeState[stateIndex];
   const auto content = runtimeContent(dispatch, stateIndex);
@@ -153,6 +215,7 @@ bool dispatchDrawsRuntimeState(const RowDispatch& dispatch) {
       case RuntimeStateContent::GENERATOR:
       case RuntimeStateContent::STEP_SEED:
       case RuntimeStateContent::GENERATED_OFFSET:
+      case RuntimeStateContent::TOKEN_PARAMS:
         return true;
       default:
         break;
@@ -584,7 +647,7 @@ void appendKernelStatusRecord(RowDispatch& dispatch, int32_t code) {
 int runtimeStateIArgOrdinal(const RowDispatch& dispatch, size_t stateIndex) {
   const auto content = runtimeContent(dispatch, stateIndex);
   if (content == RuntimeStateContent::GENERATOR || content == RuntimeStateContent::SHAPE_TABLE ||
-      content == RuntimeStateContent::BOUND_WORDS)
+      content == RuntimeStateContent::BOUND_WORDS || content == RuntimeStateContent::TOKEN_PARAMS)
     return -1;
   const bool seed = content == RuntimeStateContent::STEP_SEED;
   if (dispatch.kind == RowProgramKind::TOKEN_SAMPLER)
@@ -599,9 +662,30 @@ CompilationIArgRule compilationIArgRule(const RowDispatch& dispatch) {
   if (dispatch.kind == RowProgramKind::TOKEN_SAMPLER) {
     rule.seedIArg = dispatch.tokenSampler.seedIArg;
     rule.generatedOffsetIArg = dispatch.tokenSampler.generatedOffsetIArg;
+    const auto expansion = dispatch.tokenSampler.row != nullptr ? dispatch.tokenSampler.row->tokenSamplerExpansion
+                                                              : TokenSamplerExpansion::NONE;
+    if ((expansion == TokenSamplerExpansion::TOKEN_SAMPLE ||
+         expansion == TokenSamplerExpansion::TOKEN_SAMPLE_PROBABILITIES) &&
+        dispatch.tokenSampler.mode == TokenSamplerMode::SAMPLE) {
+      if (!dispatch.slot.iArgs.empty()) {
+        rule.tokenTopKIArg = 0;
+        rule.tokenTopKVocab = dispatch.tokenSampler.vocabSize;
+      }
+      rule.tokenTArgClass = 1;
+      rule.tokenAccIsDouble = dispatch.tokenSampler.accType == DataType::DOUBLE;
+    }
   } else if (dispatch.kind == RowProgramKind::TOKEN_FILTER) {
     rule.seedIArg = dispatch.tokenFilter.seedIArg;
     rule.generatedOffsetIArg = dispatch.tokenFilter.generatedOffsetIArg;
+    const auto& fc = dispatch.tokenFilter;
+    rule.tokenAccIsDouble = fc.accType == DataType::DOUBLE;
+    if (fc.kind == TokenSamplerExpansion::PENALTIES && (fc.penaltiesActive || fc.minPActive)) {
+      rule.tokenTArgClass = 2;
+    } else if (fc.kind == TokenSamplerExpansion::TYPICAL_P && fc.typicalPActive) {
+      rule.tokenTArgClass = 3;
+    } else if (fc.kind == TokenSamplerExpansion::XTC && fc.xtcActive) {
+      rule.tokenTArgClass = 4;
+    }
   }
   rule.shapeTableIArgs = dispatch.shapeTableIArgs;
   // Ruling 4551550c condition 1: an iArg the program reads only as a SCALAR_INTEGRAL value (valueOnly, decided once
@@ -626,11 +710,37 @@ CompilationIArgRule compilationIArgRule(const RowDispatch& dispatch) {
 void CompilationIArgRule::applyTArgs(std::vector<double>& args) const {
   // ADR-0194 BOUND_WORDS: the bound tArgs are run-time words, never part of the compiled program's identity.
   for (int k = 0; k < boundTArgs && static_cast<size_t>(k) < args.size(); ++k) args[k] = static_cast<double>(k);
+  if (tokenTArgClass == 1) {
+    if (!args.empty()) args[0] = args[0] > 0.0 ? 1.0 : 0.0;
+    if (args.size() > 1) {
+      const double p = tokenAccIsDouble ? args[1] : static_cast<double>(static_cast<float>(args[1]));
+      args[1] = (p > 0.0 && p < 1.0) ? 0.5 : (p <= 0.0 ? 0.0 : 1.0);
+    }
+  } else if (tokenTArgClass == 2) {
+    const double rep = args.size() > 0 ? args[0] : 1.0;
+    const double freq = args.size() > 1 ? args[1] : 0.0;
+    const double pres = args.size() > 2 ? args[2] : 0.0;
+    const bool active = rep != 1.0 || freq != 0.0 || pres != 0.0;
+    if (args.size() > 0) args[0] = active ? 2.0 : 1.0;
+    if (args.size() > 1) args[1] = 0.0;
+    if (args.size() > 2) args[2] = 0.0;
+    if (args.size() > 3) args[3] = args[3] > 0.0 ? 0.5 : 0.0;
+  } else if (tokenTArgClass == 3) {
+    if (!args.empty()) args[0] = (args[0] > 0.0 && args[0] < 1.0) ? 0.5 : (args[0] <= 0.0 ? 0.0 : 1.0);
+  } else if (tokenTArgClass == 4) {
+    const bool active = !args.empty() && args[0] > 0.0;
+    if (args.size() > 0) args[0] = active ? 0.5 : 0.0;
+    if (args.size() > 1) args[1] = active ? 0.1 : args[1];
+  }
 }
 
 void CompilationIArgRule::apply(std::vector<LongType>& args) const {
   if (seedIArg >= 0 && static_cast<size_t>(seedIArg) < args.size()) args[seedIArg] = args[seedIArg] > 0 ? 1 : 0;
   if (generatedOffsetIArg >= 0 && static_cast<size_t>(generatedOffsetIArg) < args.size()) args[generatedOffsetIArg] = 0;
+  if (tokenTopKIArg >= 0 && static_cast<size_t>(tokenTopKIArg) < args.size()) {
+    const int32_t k = static_cast<int32_t>(args[static_cast<size_t>(tokenTopKIArg)]);
+    args[static_cast<size_t>(tokenTopKIArg)] = (k > 0 && k < tokenTopKVocab) ? 1 : 0;
+  }
   // ADR-0194: a size argument the program reads from its SHAPE_TABLE is a
   // run-time value, never part of the compiled program's identity. Like the
   // seed above, it keeps only its class: a nonpositive value (which the op's
@@ -696,6 +806,10 @@ std::string runtimeStateBindingRejection(const RowDispatch& dispatch, const std:
                                          const std::vector<double>& liveTArgs) {
   const std::string iArgs = runtimeStateBindingRejection(dispatch, liveIArgs);
   if (!iArgs.empty()) return iArgs;
+  if (hasTokenParamsState(dispatch)) {
+    if (compilationTArgs(dispatch, liveTArgs) != compilationSlotDescriptor(dispatch).tArgs)
+      return "runtime state: token parameter activity class differs from its compilation descriptor";
+  }
   if (boundWordTArgCount(dispatch) == 0) return "";
   if (compilationTArgs(dispatch, liveTArgs) != compilationSlotDescriptor(dispatch).tArgs)
     return "runtime state: a tArg other than the bound words differs from its compilation descriptor";
@@ -751,6 +865,9 @@ std::vector<uint8_t> runtimeStateBytesOf(const RowDispatch& dispatch, size_t sta
     // Never the described slot's tArgs: an artifact two plans share binds each plan's own bounds.
     if (tArgs == nullptr) THROW_EXCEPTION("runtimeStateBytes: BOUND_WORDS requires the execution's live tArgs");
     return boundWordBytes(dispatch, stateIndex, *tArgs);
+  }
+  if (runtimeContent(dispatch, stateIndex) == RuntimeStateContent::TOKEN_PARAMS) {
+    return tokenParamsBytes(dispatch, stateIndex, iArgs, tArgs != nullptr ? *tArgs : dispatch.slot.tArgs);
   }
   if (isScalarOperand(dispatch, stateIndex)) return scalarBytes(dispatch, stateIndex, iArgs);
   if (generator == nullptr) THROW_EXCEPTION("runtimeStateBytes: GENERATOR requires the live generator");

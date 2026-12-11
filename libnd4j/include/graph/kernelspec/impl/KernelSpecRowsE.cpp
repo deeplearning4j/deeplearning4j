@@ -108,7 +108,9 @@ bool registerERows(std::string* err) {
   // lookup (ADR-0153: data routing that leaves one output live and the other dead), so the plan runs it and no lane
   // lowers or declines it. Identity: (signal, condition) -> (branch 0, branch 1). The op declares no DECLARE_TYPES, so
   // it takes DeclarableOp::registerTypes' same-mode, any-type default.
-  require(planRow("Switch", KernelCategory::CONTROL, 2, KDT_COMMON_TYPES).registerSpec(&rowErr));
+  require(planRow("Switch", KernelCategory::CONTROL, 2, KDT_COMMON_TYPES)
+              .literalIntInput(1, {1}, DataType::BOOL)
+              .registerSpec(&rowErr));
 #endif
 
   // While, OpScope, Conditional, Return (flow/flow_control_ops.cpp, LOGIC_OP_IMPL; the guards are OP_While, OP_Scope

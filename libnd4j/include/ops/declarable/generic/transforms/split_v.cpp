@@ -96,11 +96,11 @@ CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
 
   std::vector<sd::LongType> axisVec = {axis};
 
-  int pos = 0;
+  sd::LongType pos = 0;
   std::vector<sd::LongType> indices(2 * input->rankOf());
 
   for (sd::LongType e = 0; e < sizes->lengthOf(); e++) {
-    int c_size = sizes->e<int>(e);
+    sd::LongType c_size = sizes->e<sd::LongType>(e);
 
     for (int d = 0; d < input->rankOf(); d++) {
       if (d == axis)
@@ -177,9 +177,8 @@ DECLARE_SHAPE_FN(split_v) {
                  axis, shape::sizeAt(input, axis), sizesSum);
   }
 
-  int pos = 0;
   for (sd::LongType e = 0; e < length; e++) {
-    int c_size = sizes->e<int>(e);
+    sd::LongType c_size = sizes->e<sd::LongType>(e);
 
     std::vector<sd::LongType> shape(rank);
 

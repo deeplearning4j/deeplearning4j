@@ -1226,12 +1226,13 @@ TritonCompiledBinary tritonLowerToBinary(void* mlirModule, const TritonLoweringO
       pm.addPass(mlir::triton::gpu::createTritonGPUOptimizeAccumulatorInit());
       {
         // The software pipeliner lowers only loops that carry a schedule, and the
-        // schedule needs op latencies. The module default stays at one stage so no
-        // loop is pipelined implicitly; a loop that requests stages through its own
-        // tt.num_stages attribute (SERIAL_FMA's K loop) gets multi-buffered async
-        // loads.
+        // schedule needs op latencies. The module default stays at 1 (from
+        // stageModule.numStages) so no loop is pipelined implicitly; a loop that
+        // requests stages through its own tt.num_stages attribute (SERIAL_FMA's K
+        // loop) or an explicit env.tritonNumStages() override (numStages > 1) gets
+        // multi-buffered async loads.
         mlir::triton::gpu::TritonGPUAssignLatenciesOptions latencyOpts;
-        latencyOpts.numStages = 1;
+        latencyOpts.numStages = numStages;
         pm.addPass(mlir::triton::gpu::createTritonGPUAssignLatencies(latencyOpts));
         pm.addPass(mlir::triton::gpu::createTritonGPUScheduleLoops());
       }

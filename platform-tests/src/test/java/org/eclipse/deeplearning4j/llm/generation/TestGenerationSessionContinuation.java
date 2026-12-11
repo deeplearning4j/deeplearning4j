@@ -63,6 +63,8 @@ public class TestGenerationSessionContinuation {
     private static final String PROMPT =
             "Once upon a time, in a land far away, there lived a curious inventor who";
 
+    private static final boolean USE_REAL_MODEL = Boolean.getBoolean("nd4j.test.realModel");
+
     private static SameDiff model;
     private static Tokenizer tokenizer;
     private static GenerationPipeline pipeline;
@@ -72,19 +74,24 @@ public class TestGenerationSessionContinuation {
         if (System.getProperty("nd4j.optimizer.enabled") == null) {
             System.setProperty("nd4j.optimizer.enabled", "true");
         }
-        String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
-        String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
-
-        DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
-        model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
-
-        String tokenizerPath = System.getProperty("qwen.tokenizer.path");
-        if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
-            tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+        if (!USE_REAL_MODEL) {
+            model = SyntheticQwen35TestFixture.buildHybridGraph(false);
+            tokenizer = SyntheticQwen35TestFixture.createTokenizer();
         } else {
-            String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
-            File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
-            tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            String sizeLabel = System.getProperty("qwen.model.size", "0.8B");
+            String quantStr = System.getProperty("qwen.quant", "Q4_K_M");
+
+            DownloadResult dl = LLMModelDownloader.download(LLMModel.fromSizeLabel(sizeLabel), QuantType.valueOf(quantStr));
+            model = GGMLModelImport.importModel(dl.getModelFile().getAbsolutePath());
+
+            String tokenizerPath = System.getProperty("qwen.tokenizer.path");
+            if (tokenizerPath != null && !tokenizerPath.isEmpty()) {
+                tokenizer = HuggingFaceTokenizer.fromFile(tokenizerPath);
+            } else {
+                String tokenizerUrl = "https://huggingface.co/Qwen/Qwen3.5-" + sizeLabel + "/resolve/main/tokenizer.json";
+                File tf = LLMModelDownloader.downloadCustom(tokenizerUrl, "qwen35-" + sizeLabel + "-tokenizer.json");
+                tokenizer = HuggingFaceTokenizer.fromFile(tf.getAbsolutePath());
+            }
         }
 
         // One shared pipeline (greedy) reused across tests; it does NOT own the pre-loaded model.

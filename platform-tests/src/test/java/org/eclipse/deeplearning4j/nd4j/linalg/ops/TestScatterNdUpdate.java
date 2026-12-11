@@ -892,92 +892,31 @@ public class TestScatterNdUpdate extends BaseNd4jTestWithBackends {
         }
     }
 
-    private static String vulkanScatterSource(String file) throws IOException {
+    private static String graphSource(String relativePath) throws IOException {
         Path directory = Paths.get("").toAbsolutePath();
         while (directory != null) {
-            Path source = directory.resolve("libnd4j/include/graph/vulkan").resolve(file);
+            Path source = directory.resolve("libnd4j/include/graph").resolve(relativePath);
             if (Files.isRegularFile(source)) {
                 return Files.readString(source);
             }
             directory = directory.getParent();
         }
-        throw new AssertionError("Cannot locate Vulkan scatter source " + file);
-    }
-
-    private static String sourceRegion(String source, String start, String end) {
-        int first = source.indexOf(start);
-        assertTrue(first >= 0, "Missing source region " + start);
-        int last = source.indexOf(end, first + start.length());
-        assertTrue(last > first, "Missing source region end " + end);
-        return source.substring(first, last);
+        throw new AssertionError("Cannot locate graph source " + relativePath);
     }
 
     @Test
-    @DisplayName("Vulkan scatter source contract: width-selected keys survive every deterministic stage")
+    @DisplayName("Vulkan scatter source contract: KernelSpec owner-computes scatter uses 64-bit indices")
     public void testVulkanScatterWideIndexSourceContract() throws IOException {
-        // Large target/row bounds are compile-time geometry: verify the real
-        // source contract without attempting multi-gigabyte allocations.
-        String recorder = vulkanScatterSource("VulkanSegmentRecorder.cpp");
-        String plan = sourceRegion(recorder, "  bool planScatter(", "  bool buildScatterNd(");
-        assertTrue(plan.contains("targetCount > std::numeric_limits<int32_t>::max()"));
-        assertTrue(plan.contains("rows > std::numeric_limits<int32_t>::max()"));
-        assertTrue(plan.contains("wideKeys && !caps_.int64"), "wide keys must require shaderInt64");
-        assertTrue(plan.contains("keyType = wideKeys ? \"i64\" : \"i32\""));
-        assertTrue(plan.contains("targets = scratch({rows}, keyType)"));
-        assertTrue(plan.contains("rowIds = scratch({rows}, keyType)"));
-        assertTrue(plan.contains("rows * depth > std::numeric_limits<int32_t>::max()"));
-        assertTrue(plan.contains("status = scratch({1}, statusType)"), "validation counts must not wrap");
-        assertTrue(plan.contains("nd4j.scatter_index_type = "), "FUSED needs the same explicit key type");
-        assertTrue(plan.contains("scatterChunkWorkgroup(pairBytes,"));
-        assertTrue(plan.contains("bytesPerInvocation = 2 * pairBytes +"));
-        assertTrue(plan.contains("rows <= chunk && !(check && copySeed)"), "keep ordinary decode fused");
-        assertTrue(plan.contains("padded scatter sort extent exceeds"), "reject unrepresentable padding");
-        assertTrue(plan.contains("scatter key scratch byte size exceeds"), "reject byte-count overflow");
-
-        String lowering = vulkanScatterSource("VulkanOpLowerings.cpp");
-        String pairs = sourceRegion(lowering, "static std::pair<mlir::Value, mlir::Value> generalScatterFlipPair(",
-                "static void generalScatterExchange(");
-        assertEquals(2, pairs.split("positionType = t.getType\\(\\)", -1).length - 1);
-        assertFalse(pairs.contains("b.getI32Type()"), "global comparator positions must not narrow");
-        String key = sourceRegion(lowering, "static mlir::LogicalResult lowerGeneralScatterKey(",
-                "static mlir::LogicalResult lowerGeneralScatterSort(");
-        assertTrue(key.contains("IndexCastOp>(l, keyType, tuple.linear)"));
-        assertTrue(key.contains("IndexCastOp>(l, keyType, p)"));
-        assertTrue(key.contains("generalScatterKeysFit(keyType, rows, boundsAttr.asArrayRef())"));
-        String sort = sourceRegion(lowering, "static mlir::LogicalResult lowerGeneralScatterSort(",
-                "static mlir::LogicalResult lowerGeneralScatterLocal(");
-        assertTrue(sort.contains("IndexCastUIOp>(l, keyType, item)"));
-        String local = sourceRegion(lowering, "static mlir::LogicalResult lowerGeneralScatterLocal(",
-                "static mlir::LogicalResult lowerGeneralScatterStatus(");
-        assertTrue(local.contains("addWorkgroupScratch(rewriter, loc, keyType, chunk)"));
-        assertTrue(local.contains("generalScatterNoKey(keyType)"));
-        String status = sourceRegion(lowering, "static mlir::LogicalResult lowerGeneralScatterStatus(",
-                "static void generalScatterFoldHead(");
-        assertTrue(status.contains("addWorkgroupScratch(rewriter, loc, countType, c.block)"));
-        assertTrue(status.contains("rows > generalScatterNoKey(countType) / depth"));
-        String fold = sourceRegion(lowering, "static mlir::LogicalResult lowerGeneralScatterFold(",
-                "static mlir::LogicalResult lowerGeneralScatterFused(");
-        assertTrue(fold.contains("keyType = getElementType(c.in(1).getType())"));
-        assertTrue(fold.contains("getElementType(c.in(2).getType()) != keyType"));
-        String fused = sourceRegion(lowering, "static mlir::LogicalResult lowerGeneralScatterFused(",
-                "static mlir::LogicalResult lowerGeneralScatterTad(");
-        assertTrue(fused.contains("getAttrOfType<mlir::TypeAttr>(\"nd4j.scatter_index_type\")"));
-        assertTrue(fused.contains("addWorkgroupScratch(rewriter, loc, keyType, length)"));
-        assertFalse(fused.contains("IndexCastOp>(nl, i32, tuple.linear)"));
-        assertFalse(lowering.contains("L <= 2^31"), "obsolete narrow-only geometry claim");
-        // The shared gate/readback contract must be integrated with the
-        // scatter stages before any wide checkIndices plan may execute.
-        String gate = sourceRegion(lowering, "static bool generalGateWellFormed(",
-                "static void generalGated(");
-        assertTrue(gate.contains("isInteger(64)"), "shared status gates must admit i64 counts");
-        String gated = sourceRegion(lowering, "static void generalGated(",
-                "static mlir::LogicalResult lowerGeneralCopy(");
-        assertFalse(gated.contains("generalIntConst(b, l, b.getI32Type(), 0)"),
-                "compare the status in its own width");
-        String readback = sourceRegion(recorder, "bool VulkanSegmentRecorder::checkReplayStatus(",
-                "}  // namespace graph");
-        assertTrue(readback.contains("int64_t count"), "wide validation count must survive readback");
-        assertTrue(readback.contains("elementBytes"), "readback must know the status element width");
+        // Vulkan scatter lowers through the unified KernelSpec owner-computes
+        // SCATTER_INDEX program (ScatterIndexTemplates.h), whose index width is INT64.
+        String recorder = graphSource("vulkan/VulkanSegmentRecorder.cpp");
+        assertTrue(recorder.contains("RowProgramKind::SCATTER_INDEX"),
+                "VulkanSegmentRecorder must dispatch KernelSpec SCATTER_INDEX programs");
+        String templates = graphSource("kernelspec/ScatterIndexTemplates.h");
+        assertTrue(templates.contains("DataType index = DataType::INT64;"),
+                "ScatterIndexTemplates must preserve 64-bit index addressing");
+        assertTrue(templates.contains("emitScatterIndexOwnerComputes("),
+                "ScatterIndexTemplates must emit the deterministic owner-computes scatter");
     }
 
     private static int scatterKeyBits(long targetCount, long rows) {
@@ -1050,6 +989,38 @@ public class TestScatterNdUpdate extends BaseNd4jTestWithBackends {
     private static float[] applyChain(String op, float[] seed, int[] rowTargets, float[] updates, int slice) {
         float[] z = seed.clone();
         int targets = seed.length / slice;
+        if ("scatter_add".equals(op) || "scatter_sub".equals(op)) {
+            // Matches scatter.cpp & ScatterIndexTemplates.h: single-hit targets apply
+            // directly (z +/- u); multi-hit targets fold from +0 in ascending row order
+            // then add once to seed (z + acc).
+            int[] hits = new int[targets];
+            for (int target : rowTargets) {
+                if (target >= 0 && target < targets) hits[target]++;
+            }
+            float[] acc = new float[seed.length];
+            for (int u = 0; u < rowTargets.length; u++) {
+                int target = rowTargets[u];
+                if (target < 0 || target >= targets) continue;
+                for (int s = 0; s < slice; s++) {
+                    int pos = target * slice + s;
+                    float v = updates[u * slice + s];
+                    if (hits[target] == 1) {
+                        z[pos] = applyStep(op, z[pos], v);
+                    } else {
+                        acc[pos] = "scatter_add".equals(op) ? (acc[pos] + v) : (acc[pos] - v);
+                    }
+                }
+            }
+            for (int t = 0; t < targets; t++) {
+                if (hits[t] > 1) {
+                    for (int s = 0; s < slice; s++) {
+                        int pos = t * slice + s;
+                        z[pos] = z[pos] + acc[pos];
+                    }
+                }
+            }
+            return z;
+        }
         for (int u = 0; u < rowTargets.length; u++) {
             int target = rowTargets[u];
             if (target < 0 || target >= targets) {

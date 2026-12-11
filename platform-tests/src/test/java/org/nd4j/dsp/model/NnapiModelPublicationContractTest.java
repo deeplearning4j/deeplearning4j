@@ -122,16 +122,16 @@ class NnapiModelPublicationContractTest {
         String backend = source("NnapiGraphBackend.cpp");
         int refresh = backend.indexOf("const auto liveIArgs = live.args.runtimeIArgs()");
         assertTrue(refresh > 0 && refresh < backend.indexOf("ANeuralNetworksExecution_create("));
-        assertTrue(backend.contains("kernelspec::runtimeStateBindingRejection(member.dispatch, liveIArgs)"));
+        assertTrue(backend.contains("kernelspec::runtimeStateBindingRejection(member.dispatch, liveIArgs, liveTArgs)"));
         // Runtime-state bytes are now staged through the shared
         // kernelspec::RuntimeStateStaging policy (RuntimeStateStaging.h, bind())
         // rather than this call reading runtimeStateContent()/a staged generator
         // pointer itself per operand (staging/advance never touch the live
         // generator directly; see this loop's own comment above it).
         assertTrue(backend.contains("runtimeStateMemberNeedsGenerator(member.dispatch) && live.runtimeRandomGenerator == nullptr"));
-        assertTrue(backend.contains("staging.bind(member.dispatch, live.runtimeRandomGenerator, liveIArgs)"));
+        assertTrue(backend.contains("staging.bind(member.dispatch, live.runtimeRandomGenerator, liveIArgs, liveTArgs)"));
         assertTrue(backend.contains("live.runtimeRandomGenerator"));
-        assertTrue(backend.contains("mixCompilationDescriptor(digest, kernelspec::compilationSlotDescriptor(dispatch))"));
+        assertTrue(backend.contains("identity.add(kernelspec::compilationSlotDescriptor(dispatch));"));
         assertTrue(backend.contains("existing->compilationIdentity == currentCompilationIdentity"));
         assertFalse(backend.contains("recordingContext"));
         assertFalse(backend.contains("bumpArgGeneration"));
@@ -303,9 +303,11 @@ class NnapiModelPublicationContractTest {
         // both call, so the two cannot drift apart and neither restates them.
         String header = kernelspecHeader("NnapiLaneMetadata.h");
         assertTrue(header.contains(
-                "lane.covers(TensorOp::WIDEN, {DataType::FLOAT32, DataType::HALF, DataType::INT32, DataType::BOOL})"));
+                "lane.covers(TensorOp::WIDEN, {DataType::FLOAT32, DataType::HALF, DataType::INT32, DataType::BOOL, "
+                        + "DataType::INT64,\n                                DataType::BFLOAT16})"));
         assertTrue(header.contains(
-                ".covers(TensorOp::NARROW, {DataType::FLOAT32, DataType::HALF, DataType::INT32, DataType::BOOL})"));
+                ".covers(TensorOp::NARROW, {DataType::FLOAT32, DataType::HALF, DataType::INT32, DataType::BOOL, "
+                        + "DataType::BFLOAT16})"));
         assertTrue(lane.contains("declareNnapiTensorFacts(lane);"));
         assertTrue(metadata.contains("declareNnapiTensorFacts(lane);"));
         assertFalse(lane.contains("covers(TensorOp::WIDEN"));
@@ -409,7 +411,7 @@ class NnapiModelPublicationContractTest {
         // FMOD deliberately has none -- a structural source check, not a behavior this round
         // altered.
         String math = metadataImpl("KernelExprMath.cpp");
-        int floatSwitchStart = math.indexOf("ExprComposition exprComposition(ExprOp op) {");
+        int floatSwitchStart = math.indexOf("ExprCompositionEntry exprCompositionEntry(ExprOp op) {");
         int floatSwitchEnd = math.indexOf("ExprComposition exprIntegralComposition(ExprOp op) {");
         assertTrue(floatSwitchStart > 0 && floatSwitchEnd > floatSwitchStart);
         String floatSwitch = math.substring(floatSwitchStart, floatSwitchEnd);
@@ -417,9 +419,9 @@ class NnapiModelPublicationContractTest {
         // quotient in the lane's own floating-point type first, which is numerically unsound
         // once |x| is far above |y| -- it is deliberately NOT added as a composeFmod entry here.
         assertFalse(floatSwitch.contains("ExprOp::FMOD"));
-        assertTrue(floatSwitch.contains("case ExprOp::REMAINDER: return composeRemainderFloat;"));
-        assertTrue(floatSwitch.contains("case ExprOp::MUL_HI: return composeMulHi;"));
-        assertTrue(floatSwitch.contains("case ExprOp::LGAMMA: return composeLgamma;"));
+        assertTrue(floatSwitch.contains("case ExprOp::REMAINDER: return {composeRemainderFloat, 0.0};"));
+        assertTrue(floatSwitch.contains("case ExprOp::MUL_HI: return {composeMulHi, 0.0};"));
+        assertTrue(floatSwitch.contains("case ExprOp::LGAMMA: return {composeLgamma, 0.0};"));
     }
 
     /** The text of one {@code #define NAME(...)} macro, joined across its backslash continuations. */

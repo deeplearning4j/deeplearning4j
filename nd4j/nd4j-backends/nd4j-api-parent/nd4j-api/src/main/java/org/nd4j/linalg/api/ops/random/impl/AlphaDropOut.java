@@ -34,7 +34,9 @@ import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public class AlphaDropOut extends BaseRandomOp {
 
@@ -129,6 +131,43 @@ public class AlphaDropOut extends BaseRandomOp {
      * value is affine in x, so the two coincide only on the measure-zero set
      * {@code x == alphaPrime} (where {@code a*x+b == a*alphaPrime+b}).
      */
+    @Override
+    public Map<String, Object> propertiesForFunction() {
+        Map<String, Object> ret = new LinkedHashMap<>();
+        ret.put("p", p);
+        ret.put("a", a);
+        ret.put("b", b);
+        ret.put("alphaPrime", alphaPrime);
+        return ret;
+    }
+
+    @Override
+    public void setPropertiesForFunction(Map<String, Object> properties) {
+        if (properties == null) {
+            return;
+        }
+        boolean updated = false;
+        if (properties.containsKey("p")) {
+            this.p = ((Number) properties.get("p")).doubleValue();
+            updated = true;
+        }
+        if (properties.containsKey("a")) {
+            this.a = ((Number) properties.get("a")).doubleValue();
+            updated = true;
+        }
+        if (properties.containsKey("b")) {
+            this.b = ((Number) properties.get("b")).doubleValue();
+            updated = true;
+        }
+        if (properties.containsKey("alphaPrime")) {
+            this.alphaPrime = ((Number) properties.get("alphaPrime")).doubleValue();
+            updated = true;
+        }
+        if (updated) {
+            this.extraArgs = new Object[]{p, a, b, alphaPrime};
+        }
+    }
+
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         SDVariable out = outputVariable();

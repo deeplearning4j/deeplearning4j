@@ -494,8 +494,14 @@ RandomFamilyPlan& drawPlan(const RowDispatch& d, RandomFamilyPlan& plan) {
       // converts serves. Uniform's bounds meet no such barrier, and its custom op requires them in the output's dtype
       // (uniform.cpp:84-86): they keep the output's storage.
       const std::string what = "random tensor input " + std::to_string(input.ordinal);
+      const bool bernoulliWordsParam = program.kind == ConstantGenRngKind::BERNOULLI &&
+                                       plan.drawStorage == DataType::DOUBLE && plan.map.inputs.size() == 2 &&
+                                       input.scalar && randomBernoulliWordsReadsTensor(operandLiveType(operand));
       const bool convertsOnce = input.scalar && program.kind != ConstantGenRngKind::UNIFORM;
-      const std::string why = convertsOnce ? loadableStorage(operand, what) : sameStorage(operand, plan.storage, what);
+      const std::string why = bernoulliWordsParam
+                                  ? std::string()
+                                  : (convertsOnce ? loadableStorage(operand, what)
+                                                  : sameStorage(operand, plan.storage, what));
       if (!why.empty()) return refuse(plan, why);
       if (input.scalar ? operand.elements() < 1 : operand.elements() != plan.elements)
         return refuse(plan, "random tensor input " + std::to_string(input.ordinal) + " holds " +
@@ -512,11 +518,12 @@ RandomFamilyPlan& drawPlan(const RowDispatch& d, RandomFamilyPlan& plan) {
       const RandomGenerationMapInput& p = plan.map.inputs[1];
       const bool argument = p.source == RandomGenerationMapInput::Source::ARGUMENT;
       const bool tensor = p.source == RandomGenerationMapInput::Source::TENSOR && p.scalar &&
-                          randomBernoulliWordsReadsTensor(s.inputs[static_cast<size_t>(p.ordinal)].type);
+                          randomBernoulliWordsReadsTensor(operandLiveType(s.inputs[static_cast<size_t>(p.ordinal)]));
       if (argument || tensor) {
         plan.bernoulliWords =
             argument ? randomBernoulliWordsProgram(plan.arguments.at(static_cast<size_t>(p.ordinal)))
-                     : randomBernoulliWordsTensorProgram(p.ordinal, s.inputs[static_cast<size_t>(p.ordinal)].type);
+                     : randomBernoulliWordsTensorProgram(
+                           p.ordinal, operandLiveType(s.inputs[static_cast<size_t>(p.ordinal)]));
         plan.program = RandomFamilyProgram::BERNOULLI_WORDS;
         plan.compute = DataType::FLOAT32;
       }

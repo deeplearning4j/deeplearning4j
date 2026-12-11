@@ -77,8 +77,6 @@ public class TestTimeDistributed extends BaseDL4JTest {
     @ParameterizedTest
     @MethodSource("org.eclipse.deeplearning4j.dl4jcore.nn.layers.recurrent.TestTimeDistributed#params")
     public void testTimeDistributed(RNNFormat rnnDataFormat,Nd4jBackend backend){
-        Nd4j.getExecutioner().enableVerboseMode(true);
-        Nd4j.getExecutioner().enableDebugMode(true);
         for(WorkspaceMode wsm : new WorkspaceMode[]{WorkspaceMode.ENABLED, WorkspaceMode.NONE}) {
             Nd4j.getExecutioner().setProfilingConfig(ProfilerConfig.builder()
                     .checkForNAN(true)

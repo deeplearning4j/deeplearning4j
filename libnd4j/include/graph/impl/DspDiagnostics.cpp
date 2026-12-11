@@ -557,7 +557,9 @@ void DspDiagnostics::recordEventV(uint32_t category, int slotId, int segmentId,
   // events are not plan-execution events. Withhold them from the ring and its category stats, count them, and echo them
   // tagged CENSUS_PROBE when the operator asked for every event. The scope's depth is thread-local, so a production
   // compile on any other thread records as before.
-  if (sd::kernelspec::kernelSpecCensusProbeActive()) {
+  // VERIFY events (e.g., RowDispatchDescribe's SAMPLE_DESCRIBE_EQUIVALENCE) are only emitted when a caller explicitly
+  // armed DSP_DIAG_VERIFY to inspect census/sweep verification results, so let them reach the ring.
+  if (sd::kernelspec::kernelSpecCensusProbeActive() && category != DSP_DIAG_VERIFY) {
     const int probeCatIdx = categoryIndex(category);
     if (probeCatIdx >= 0 && probeCatIdx < DSP_DIAG_NUM_CATEGORIES) {
       gCensusProbeEventsWithheld[probeCatIdx].fetch_add(1, std::memory_order_relaxed);

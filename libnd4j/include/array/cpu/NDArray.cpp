@@ -377,6 +377,26 @@ static void tileAssignLoop_(NDArray& target, NDArray& source) {
   const SourceT* sourceBuf = source.bufferAsT<SourceT>();
   const auto targetLen = target.lengthOf();
 
+  // Fast contiguous C-order 1D/trailing-block tile path (avoids 2B+ per-element
+  // INDEX2COORDS/COORDS2INDEX calls on wide-index >2^31 arrays).
+  if (std::is_same<TargetT, SourceT>::value && target.rankOf() == 1 && source.rankOf() == 1 &&
+      target.ordering() == 'c' && source.ordering() == 'c' &&
+      shape::strideDescendingCAscendingF(target.shapeInfo()) &&
+      shape::strideDescendingCAscendingF(source.shapeInfo())) {
+    const LongType srcLen = source.lengthOf();
+    if (srcLen > 0 && targetLen % srcLen == 0) {
+      const LongType reps = targetLen / srcLen;
+      const size_t chunkBytes = static_cast<size_t>(srcLen) * sizeof(TargetT);
+      auto copyFn = PRAGMA_THREADS_FOR {
+        for (LongType r = start; r < stop; r += increment) {
+          std::memcpy(targetBuf + r * srcLen, sourceBuf, chunkBytes);
+        }
+      };
+      samediff::Threads::parallel_for(copyFn, 0, reps);
+      return;
+    }
+  }
+
   auto func = PRAGMA_THREADS_FOR {
     for (auto i = start; i < stop; i += increment) {
       // Relative target offset: buffer() is offset-shifted, getOffset() is absolute.

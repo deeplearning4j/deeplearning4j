@@ -230,8 +230,9 @@ inline RotationContract describeRotationContract(
   c.positionOffset = iarg(1);
   const LongType head = dataShape.back();
   c.rotaryDims = iarg(2) > 0 && iarg(2) < head ? iarg(2) : head;
-  c.frequencyBase = tArgs && numTArgs > 0 ? static_cast<float>(tArgs[0]) : 10000.0f;  // fusedRoPE's float base
-  c.frequencyScale = tArgs && numTArgs > 1 ? static_cast<float>(tArgs[1]) : 1.0f;
+  // fusedRoPE and fusedRoPEBackward take double base/scale and convert to AccT (double for DOUBLE, float otherwise).
+  c.frequencyBase = tArgs && numTArgs > 0 ? tArgs[0] : 10000.0;
+  c.frequencyScale = tArgs && numTArgs > 1 ? tArgs[1] : 1.0;
   const int tables = row->rotaryArgs.cachedInputsStart;
   c.cached = tables >= 0 && static_cast<int>(shapes.size()) >= tables + 2;
   if (c.cached) {

@@ -201,6 +201,9 @@ public class MaxPoolWithArgmaxTest {
 
     @Test
     void gradcheckArrayTypedInput() {
+        DataType prevFloat = Nd4j.defaultFloatingPointType();
+        DataType prevData = Nd4j.dataType();
+        Nd4j.setDefaultDataTypes(DataType.DOUBLE, DataType.DOUBLE);
         try (SameDiff sd = SameDiff.create()) {
             SDVariable leaf = sd.var("leaf", Nd4j.rand(DataType.DOUBLE, new long[]{2, 2, 5, 5}).subi(0.5));
             // .mul(1.0) makes this an ARRAY-type variable (an op output), not a leaf VAR/PLACEHOLDER.
@@ -216,6 +219,8 @@ public class MaxPoolWithArgmaxTest {
 
             assertTrue(GradCheckUtil.checkGradients(sd, null),
                     "Grad check failed for max_pool_with_argmax (ARRAY-typed input)");
+        } finally {
+            Nd4j.setDefaultDataTypes(prevData, prevFloat);
         }
     }
 }

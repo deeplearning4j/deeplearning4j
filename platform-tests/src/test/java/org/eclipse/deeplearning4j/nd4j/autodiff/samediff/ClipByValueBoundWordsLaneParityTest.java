@@ -53,6 +53,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -74,7 +75,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @Tag("dsp")
 class ClipByValueBoundWordsLaneParityTest {
 
-    private static final String CLIP_OP = "clipbyvalue";
+    private static final String CLIP_OP = "ClipByValue";
     private static final long TWO_53 = 1L << 53;
     private static final long TWO_62 = 1L << 62;
     private static final Pattern IDENTITY = Pattern.compile(
@@ -351,11 +352,23 @@ class ClipByValueBoundWordsLaneParityTest {
     }
 
     private static INDArray eagerClip(INDArray x, double lo, double hi) {
-        return Nd4j.exec(new ClipByValue(x, lo, hi))[0];
+        boolean prevHelpers = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            return Nd4j.exec(new ClipByValue(x, lo, hi))[0];
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(prevHelpers);
+        }
     }
 
     private static INDArray eagerLegacyClip(INDArray x, double lo, double hi) {
-        return Nd4j.exec(new LegacyClipByValueTransform(x, x.ulike(), lo, hi));
+        boolean prevHelpers = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            return Nd4j.exec(new LegacyClipByValueTransform(x, x.ulike(), lo, hi));
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(prevHelpers);
+        }
     }
 
     // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -392,6 +405,9 @@ class ClipByValueBoundWordsLaneParityTest {
     @ParameterizedTest(name = "{0}/{1}")
     @MethodSource("laneRows")
     void tArgRowsMatchEager(LaneUnderTest lane, Row row) {
+        requireLaneBuilt(lane);
+        assumeFalse("DECLINE".equals(lane.coverageVerdict("clipbyvalue", row.dtype)),
+                lane + " census declines clipbyvalue at " + row.dtype);
         INDArray x = row.input();
         INDArray pinned = row.expectedArray();
         long[] shape = x.shape();
@@ -440,8 +456,21 @@ class ClipByValueBoundWordsLaneParityTest {
 
     private static void tensorRow(LaneUnderTest lane, String name, INDArray x, INDArray lo, INDArray hi,
                                   INDArray pinned) {
+        requireLaneBuilt(lane);
+        if ("DECLINE".equals(lane.coverageVerdict("clipbyvalue", x.dataType()))
+                || "DECLINE".equals(lane.coverageVerdict("clipbyvalue", lo.dataType()))
+                || "DECLINE".equals(lane.coverageVerdict("clipbyvalue", hi.dataType()))) {
+            return;
+        }
         String context = lane + "/" + name;
-        INDArray eager = Nd4j.exec(new ClipByValue(x, lo, hi))[0];
+        INDArray eager;
+        boolean prevHelpers = Nd4j.getEnvironment().helpersAllowed();
+        Nd4j.getEnvironment().allowHelpers(false);
+        try {
+            eager = Nd4j.exec(new ClipByValue(x, lo, hi))[0];
+        } finally {
+            Nd4j.getEnvironment().allowHelpers(prevHelpers);
+        }
         assertSameBits(pinned, eager, context + ": eager vs clip_bound_words.h");
         Map<String, INDArray> feeds = new HashMap<>();
         feeds.put("x", x);

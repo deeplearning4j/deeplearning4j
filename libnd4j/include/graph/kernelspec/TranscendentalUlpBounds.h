@@ -187,10 +187,10 @@ inline constexpr const char* kTranscendentalSourceOneDnnLog = "onednn-3.8.1-log-
 inline constexpr const char* kTranscendentalSourceOneDnnPow = "onednn-3.8.1-pow-closed-forms";
 
 // The OpenVINO CPU plugin's jit_exp_emitter (OpenVINO 2026.0.0) against native's expf at FLOAT32, between the points
-// the lane's EXP leaf takes from expf itself (NaN, overflow, +-88, the subnormal tail): measured 5 ULP at most, at
-// x = 71.9256744 (OpenVinoTranscendentalUlpMeasurementTest, OPENVINO_TRANSCENDENTAL_ULP exp/FLOAT, 2026-11-25), the
-// subnormal-tail form's 2 ULP inside it. HALF and BFLOAT16 keep the narrow policy default (measured 1).
-inline constexpr double kOpenVinoExpMeasuredUlp = 5.0;
+// the lane's EXP leaf takes from expf itself (NaN, overflow, +-88, the subnormal tail): measured 6 ULP at most over all
+// 2^32 FLOAT32 bit patterns, at x = 87.1607132 (0x42ae5249; OpenVinoTranscendentalUlpMeasurementTest exhaustive sweep),
+// with the subnormal-tail form's 2 ULP inside it. HALF and BFLOAT16 keep the narrow policy default (measured 1).
+inline constexpr double kOpenVinoExpMeasuredUlp = 6.0;
 inline constexpr const char* kTranscendentalSourceOpenVinoExp = "openvino-2026.0-jit-exp-measured";
 
 // One declared bound, in ULP of the output dtype.

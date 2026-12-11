@@ -50,6 +50,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void lossOpsWidenIntegerAndMixedFloatInputs(Nd4jBackend backend) {
+        DataType defaultFloat = Nd4j.defaultFloatingPointType();
         List<String> failures = new ArrayList<>();
 
         // 1. cosine_distance_loss & cosine_distance_loss_grad: integer and mixed-float (HALF + FLOAT)
@@ -60,7 +61,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 0}, {1, 2, -1}})
                 },
                 new long[] {1, 1}, new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat}, failures);
         checkOp("cosine_distance_loss",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{0.5f, 0.25f, -0.5f}, {0.75f, -0.25f, 0.5f}}).castTo(DataType.HALF),
@@ -76,7 +77,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 0}, {1, 2, -1}})
                 },
                 new long[] {2, 1}, new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT, DataType.FLOAT, DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat, defaultFloat, defaultFloat}, failures);
         checkOp("cosine_distance_loss_grad",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{0.5f, 0.25f, -0.5f}, {0.75f, -0.25f, 0.5f}}).castTo(DataType.HALF),
@@ -94,7 +95,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 4}, {1, 3, 2}})
                 },
                 new long[] {0}, new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat}, failures);
         checkOp("mean_pairwssqerr_loss",
                 new INDArray[] {
                         Nd4j.createFromArray(new int[][] {{1, 3, 2}, {4, 1, 5}}),
@@ -102,7 +103,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 4}, {1, 3, 2}})
                 },
                 new long[] {2}, new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat}, failures);
         checkOp("mean_pairwssqerr_loss",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{1.0f, 3.0f, 2.0f}, {4.0f, 1.0f, 5.0f}}).castTo(DataType.HALF),
@@ -118,7 +119,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 4}, {1, 3, 2}})
                 },
                 new long[] {2}, new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT, DataType.FLOAT, DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat, defaultFloat, defaultFloat}, failures);
         checkOp("mean_pairwssqerr_loss_grad",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{1.0f, 3.0f, 2.0f}, {4.0f, 1.0f, 5.0f}}).castTo(DataType.HALF),
@@ -151,7 +152,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 4}, {3, 6, 5}})
                 },
                 new long[0], new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat}, failures);
         checkOp("feature_distillation_loss",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}}).castTo(DataType.HALF),
@@ -165,7 +166,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{2, 1, 4}, {3, 6, 5}})
                 },
                 new long[0], new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT, DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat, defaultFloat}, failures);
         checkOp("feature_distillation_loss_grad",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}}).castTo(DataType.HALF),
@@ -182,7 +183,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{0, 1, 0}, {0, 0, 1}})
                 },
                 new long[] {0}, new Double[] {0.0},
-                DataType.FLOAT, new DataType[] {DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat}, failures);
         checkOp("softmax_cross_entropy_loss",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{0.5f, 1.5f, -0.5f}, {-0.5f, 0.25f, 1.25f}}).castTo(DataType.HALF),
@@ -198,7 +199,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{0, 1, 0}, {0, 0, 1}})
                 },
                 new long[] {2}, new Double[] {0.0},
-                DataType.FLOAT, new DataType[] {DataType.FLOAT, DataType.FLOAT, DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat, defaultFloat, defaultFloat}, failures);
         checkOp("softmax_cross_entropy_loss_grad",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{0.5f, 1.5f, -0.5f}, {-0.5f, 0.25f, 1.25f}}).castTo(DataType.HALF),
@@ -224,7 +225,7 @@ public class LossAutoWideningDtypeTest extends BaseNd4jTestWithBackends {
                         Nd4j.createFromArray(new int[][] {{1, 2}, {2, 1}})
                 },
                 new long[] {2, 0}, new Double[0],
-                DataType.FLOAT, new DataType[] {DataType.FLOAT, DataType.FLOAT, DataType.FLOAT}, failures);
+                defaultFloat, new DataType[] {defaultFloat, defaultFloat, defaultFloat}, failures);
         checkOp("log_poisson_loss_grad",
                 new INDArray[] {
                         Nd4j.createFromArray(new float[][] {{0.25f, 0.5f}, {-0.25f, 0.75f}}).castTo(DataType.HALF),

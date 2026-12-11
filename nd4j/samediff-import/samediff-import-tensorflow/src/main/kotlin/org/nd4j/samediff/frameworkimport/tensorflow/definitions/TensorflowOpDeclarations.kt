@@ -2537,10 +2537,5 @@ val preventGradient = mapTensorNamesWithOp(inputFrameworkOpName = "PreventGradie
         attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0),
         tensorflowOpRegistry = tensorflowOpRegistry)
 
-val reverseV2Legacy = mapTensorNamesWithOp(inputFrameworkOpName = "ReverseV2",opName = "reverse_v2",
-        tensorNames = mutableMapOf("input" to "tensor","dimensions" to "axis"),
-        attributeMappingRules = booleanConstant(inputName = "isLegacy",constantValue = false,argumentIndex = 0),
-        tensorflowOpRegistry = tensorflowOpRegistry)
-
 val declarations = TensorflowOpDeclarations
 

@@ -1078,8 +1078,8 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
     NDArray* copy = reuseCopy ? previousCopy : nullptr;
     try {
       if (copy == nullptr)
-        copy = new NDArray(srcArr->shapeInfo(), srcArr->dataType(), false,
-                           LaunchContext::defaultContext(), false);
+        copy = new NDArray(srcArr->shapeInfo(), srcArr->dataType(), /*copyStrides=*/true,
+                           LaunchContext::defaultContext(), /*nullify=*/false);
     } catch (const std::exception& e) {
       const std::string cause = e.what();
       DSP_DIAG(MEMORY,

@@ -197,13 +197,20 @@ class ExtendedKernelCoverageLaneParityTest {
 
     // ── dot_product_attention_v2 ────────────────────────────────────────────────────────────
 
+    private static boolean isCpuBackend() {
+        return "CpuBackend".equals(Nd4j.getBackend().getClass().getSimpleName());
+    }
+
     @ParameterizedTest(name = "{0} {1} {2}")
     @MethodSource("laneDtypeLayout")
     void dotProductAttentionV2EmitsAndMatchesNative(LaneUnderTest lane, DataType dtype, Layout layout) {
         lane.requireRunnable();
         String ctx = lane + " dot_product_attention_v2 dtype=" + dtype + " layout=" + layout;
 
-        INDArray q = buildArray(dtype, layout, 1, 4, 2, 8);
+        // On CPU, FlashAttentionHelper's host row kernel runs single-row queries (seqQ == 1);
+        // multi-row queries enter MmulHelper::matmul workspace path, which AttentionStageHooks declines.
+        long seqQ = isCpuBackend() ? 1 : 4;
+        INDArray q = buildArray(dtype, layout, 1, seqQ, 2, 8);
         INDArray k = buildArray(dtype, Layout.C, 1, 4, 2, 8);
         INDArray v = buildArray(dtype, Layout.C, 1, 4, 2, 8);
         INDArray expected = Nd4j.exec(new DotProductAttentionV2(q, v, k, null, null,
@@ -220,9 +227,33 @@ class ExtendedKernelCoverageLaneParityTest {
 
             Map<String, INDArray> inputs = Map.of("q", q, "k", k, "v", v);
             INDArray actual = runAndAssertEmitted(sd, lane, "dot_product_attention_v2", "out", inputs, ctx);
-            assertValueParity(ctx, expected, actual);
+            assertAttentionParity(ctx, lane, dtype, "dot_product_attention_v2", q, k, v, 1.0, expected, actual);
         } finally {
             sd.close();
+        }
+    }
+
+    private static void assertAttentionParity(String ctx, LaneUnderTest lane, DataType dtype, String row,
+                                              INDArray q, INDArray k, INDArray v, double scale,
+                                              INDArray expected, INDArray actual) {
+        final double expUlp = MatmulContractionBound.vendorExpUlp(lane, row, dtype);
+        final String report = ContractionUlp.inventoryReport();
+        final boolean owesBits = expUlp == 0.0 && ContractionUlp.oweBits(
+                ContractionUlp.engineOrder(lane.coverageEngineName, report),
+                ContractionUlp.nativeOrder(dtype, report));
+        if (owesBits) {
+            assertValueParity(ctx, expected, actual);
+            return;
+        }
+        final double u = MatmulContractionBound.unitRoundoff(dtype);
+        // MatmulContractionBound.attentionBound expects [B, H, S, D]; inputs are BSHD [B, S, H, D].
+        try (INDArray qBhsd = q.permute(0, 2, 1, 3).dup('c');
+             INDArray kBhsd = k.permute(0, 2, 1, 3).dup('c');
+             INDArray vBhsd = v.permute(0, 2, 1, 3).dup('c');
+             INDArray bound = MatmulContractionBound.attentionBound(qBhsd, kBhsd, vBhsd, null, scale, u, expUlp)
+                     .permute(0, 2, 1, 3).dup('c')) {
+            MatmulContractionBound.assertWithin(ctx + " [" + lane.coverageEngineName + " attention envelope]",
+                    expected, actual, bound);
         }
     }
 
@@ -235,7 +266,9 @@ class ExtendedKernelCoverageLaneParityTest {
         String ctx = lane + " onnx_multi_head_attention dtype=" + dtype + " layout=" + layout;
 
         int numHeads = 2;
-        INDArray query = buildArray(dtype, layout, 1, 3, 4);
+        // On CPU, FlashAttentionHelper's host row kernel runs single-row queries (seqQ == 1).
+        long seqQ = isCpuBackend() ? 1 : 3;
+        INDArray query = buildArray(dtype, layout, 1, seqQ, 4);
         INDArray key = buildArray(dtype, Layout.C, 1, 3, 4);
         INDArray value = buildArray(dtype, Layout.C, 1, 3, 4);
         INDArray expected = Nd4j.exec(new OnnxMultiHeadAttention(query, key, value, null, null, null,
@@ -449,7 +482,9 @@ class ExtendedKernelCoverageLaneParityTest {
 
             Map<String, INDArray> inputs = Map.of("x", input, "gamma", gamma, "w", weights);
             INDArray actual = runAndAssertEmitted(sd, lane, "rms_norm_linear", "out", inputs, ctx);
-            assertValueParity(ctx, expected, actual);
+            MatmulContractionBound.assertWithin(ctx + ": compiled rms_norm_linear vs native", expected, actual,
+                    MatmulContractionBound.rmsNormLinearBound(input, gamma, weights, 1e-6,
+                            MatmulContractionBound.unitRoundoff(dtype)));
         } finally {
             sd.close();
         }
@@ -512,19 +547,22 @@ class ExtendedKernelCoverageLaneParityTest {
                     actual = sd.output(inputs, "out").get("out").dup('c');
                 }
                 if (lane.strategy != LaneUnderTest.RanInLaneStrategy.DIAGNOSTICS_BACKEND_EVENT) {
-                    // Triton: the lane has a per-op "wasCompiled" audit, so the decline is
-                    // directly provable. Vulkan (DIAGNOSTICS_BACKEND_EVENT) has no such
-                    // per-op audit at all (LaneUnderTest's own class javadoc) -- not provable
-                    // through any generic harness mechanism, so only value parity is checked
-                    // for it here, matching CastFeatureChecklistAcrossLanesTest's own
-                    // documented Vulkan exception for exactly this limitation.
                     DspHandle handle = sd.dsp();
-                    lane.assertNotCompiledInLane(handle, "rms_norm_linear", ctx);
+                    // MatmulContract.cpp now lowers rms_norm_linear as TILED_DOT with promoted DOUBLE
+                    // accumulator; when the lane admits rms_norm_linear at DOUBLE it compiles and runs
+                    // in lane, otherwise it declines to native.
+                    if (lane.takes("rms_norm_linear", DataType.DOUBLE)) {
+                        lane.assertEmittedInLane(handle, "rms_norm_linear", null, ctx);
+                    } else {
+                        lane.assertNotCompiledInLane(handle, "rms_norm_linear", ctx);
+                    }
                 }
             } finally {
                 restoreEnv.run();
             }
-            assertValueParity(ctx, expected, actual);
+            MatmulContractionBound.assertWithin(ctx + ": compiled rms_norm_linear vs native", expected, actual,
+                    MatmulContractionBound.rmsNormLinearBound(input, gamma, weights, 1e-6,
+                            MatmulContractionBound.unitRoundoff(DataType.DOUBLE)));
         } finally {
             sd.close();
         }

@@ -453,8 +453,18 @@ static void einsumTwoInputs(LaunchContext* context, const std::string& subAIn, c
 
   // Matrix multiply (MmulHelper::mmul handles 2D and arbitrary-rank batched
   // dims; a stride-0 broadcast view's reported shape already equals the
-  // broadcast extent, so no special-casing is needed here).
-  auto* mmulResult = MmulHelper::mmul(reshA, reshB);
+  // broadcast extent, so no special-casing is needed here). Allocate mmulResult
+  // with output's dtype so narrow-input -> wider-output contractions (e.g.
+  // HALF x HALF -> FLOAT32) round once directly into output's dtype rather than
+  // double-rounding through the narrow input join type.
+  std::vector<LongType> mmulShape;
+  if (hasBatch) {
+    for (char c : batchLabels) mmulShape.push_back(labelSize[c]);
+  }
+  mmulShape.push_back(freeAProd);
+  mmulShape.push_back(freeBProd);
+  auto* mmulResult = new NDArray('c', mmulShape, output.dataType(), context);
+  MmulHelper::mmul(reshA, reshB, mmulResult);
 
   delete reshA;
   delete reshB;

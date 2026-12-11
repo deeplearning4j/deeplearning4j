@@ -1016,6 +1016,16 @@ void describeMap(RowDispatch& d, const KernelSpec* row) {
     spec = internProgramSpec(spellKey(spec, "conditionParamStorage"), resolved);
     d.map = planMap(spec);
   }
+  // Native FP8 WIDEN_COMPUTE legalization (DeclarableOp.cpp Fp8LegalizationGuard) widens FP8 inputs to FLOAT32,
+  // executes the entire op in FLOAT32 storage (so intermediate STORAGE_ROUND nodes are FLOAT32->FLOAT32 identity),
+  // and rounds the final output to FP8 once at the store.
+  if (d.map.admitted() && isFp8StorageType(d.map.invocation.storage) &&
+      slotFp8CallMode(d.slot) == kFp8ModeWidenCompute && exprGraphHasStorageRound(spec->body)) {
+    KernelSpec resolved = *spec;
+    resolved.body = withoutStorageRounds(spec->body);
+    spec = internProgramSpec(spellKey(spec, "fp8WidenCompute"), resolved);
+    d.map = planMap(spec);
+  }
   // A staged float output (StagedFloatOutputSignature.h): native computes in
   // AggregateType<T>, stages T densely and assigns it into the caller's output
   // of another float type Z, so z = Z(T(acc)). admitKernelExpr already put the
@@ -1124,6 +1134,12 @@ void describeLastAxisHalves(RowDispatch& d, const KernelSpec* row) {
   ExprGraph shifted;
   const std::string shiftWhy = shiftLastAxisHalvesInputs(row->lastAxisHalves, shifted);
   if (!shiftWhy.empty()) return decline(d, row->name + ": " + shiftWhy);
+  // Native FP8 WIDEN_COMPUTE legalization (DeclarableOp.cpp Fp8LegalizationGuard) widens FP8 inputs to FLOAT32,
+  // executes the entire op in FLOAT32 storage (so intermediate STORAGE_ROUND nodes are FLOAT32->FLOAT32 identity),
+  // and rounds the final output to FP8 once at the store (matching describeMap / describeMatmul).
+  const bool elideFp8Round = !s.inputs.empty() && isFp8StorageType(s.inputs[0].type) &&
+                             slotFp8CallMode(s) == kFp8ModeWidenCompute && exprGraphHasStorageRound(shifted);
+  if (elideFp8Round) shifted = withoutStorageRounds(shifted);
   KernelSpec resolved = *row;
   resolved.body = std::move(shifted);
   resolved.hasBody = true;
@@ -1139,6 +1155,7 @@ void describeLastAxisHalves(RowDispatch& d, const KernelSpec* row) {
     }
   std::ostringstream what;
   what << "halves:" << half;
+  if (elideFp8Round) what << ":fp8WidenCompute";
   const KernelSpec* spec = internProgramSpec(spellKey(row, what.str()), resolved);
   // Ordinal 0 mirrors d.slot.inputs[0] (unreferenced by the shifted body -- it exists only so
   // bindMapStreams' tensors==d.slot.inputs.size() boundary places ordinals 1/2 past it); ordinals 1/2
@@ -2782,6 +2799,7 @@ static const char* runtimeStateContentLabel(RuntimeStateContent content) {
     case RuntimeStateContent::GENERATED_OFFSET: return "GENERATED_OFFSET";
     case RuntimeStateContent::SHAPE_TABLE: return "SHAPE_TABLE";
     case RuntimeStateContent::BOUND_WORDS: return "BOUND_WORDS";
+    case RuntimeStateContent::TOKEN_PARAMS: return "TOKEN_PARAMS";
     default: return "runtime-state";
   }
 }
@@ -2962,6 +2980,12 @@ void describeMatmul(RowDispatch& d, const KernelSpec* row) {
   }
   d.matmulProgram = d.matmul.program;
   if (!d.matmulProgram.ok()) return decline(d, d.matmulProgram.error);
+  // Native FP8 WIDEN_COMPUTE legalization widens FP8 operands to FLOAT32 and rounds the output to FP8 once at the
+  // final store, so intermediate epilogue STORAGE_ROUND nodes (e.g. fused_gemm_swiglu) are FLOAT32->FLOAT32 identity.
+  if (isFp8StorageType(outputTypeOf(s)) && slotFp8CallMode(s) == kFp8ModeWidenCompute &&
+      exprGraphHasStorageRound(d.matmulProgram.epilogue)) {
+    d.matmulProgram.epilogue = withoutStorageRounds(d.matmulProgram.epilogue);
+  }
   std::vector<std::vector<LongType>> operandShapes;
   for (const SlotOperand& operand : d.matmul.operandsOf(s.inputs)) operandShapes.push_back(operand.shape);
   d.matmulStrides = describeMatmulLayout(d.matmul, s.inputs, s.outputs);
@@ -3069,6 +3093,27 @@ void describeConstantGeneration(RowDispatch& d, const KernelSpec* row) {
       d.kind = RowProgramKind::RANDOM_GENERATION;
       d.randomGeneration = describeRandomGenerationProgram(row);
       if (!d.randomGeneration.ok()) return decline(d, d.randomGeneration.reason);
+      // A DOUBLE-held Bernoulli trial with a scalar FP8 probability tensor reads only
+      // its 8 raw storage bits (BERNOULLI_WORDS: randomBernoulliWordsTensorProgram).
+      // View that scalar operand as its same-width storage integer (INT8 with liveType
+      // preserving FLOAT8/FLOAT8_E5M2) so lanes without native FP8 storage (OpenVINO)
+      // bind the bytes unchanged via operandBindsLive and decode the exact FP8 format.
+      if (d.randomGeneration.kind == ConstantGenRngKind::BERNOULLI &&
+          randomFamilyDrawStorage(out) == DataType::DOUBLE) {
+        const RandomGenerationMap probe =
+            describeRandomGenerationMap(row, static_cast<int>(d.slot.inputs.size()),
+                                        static_cast<int>(d.slot.tArgs.size()), DataType::DOUBLE);
+        if (probe.ok() && probe.inputs.size() == 2 &&
+            probe.inputs[1].source == RandomGenerationMapInput::Source::TENSOR &&
+            probe.inputs[1].scalar && probe.inputs[1].ordinal >= 0 &&
+            static_cast<size_t>(probe.inputs[1].ordinal) < d.slot.inputs.size()) {
+          SlotOperand& param = d.slot.inputs[static_cast<size_t>(probe.inputs[1].ordinal)];
+          const DataType live = operandLiveType(param);
+          if (live == DataType::FLOAT8 || live == DataType::FLOAT8_E5M2) {
+            viewAsStorageInteger(param);
+          }
+        }
+      }
       return bindTypes(d, out, out);
     case ConstantGenExpansion::NONE:
       // A generator whose values are an equation of the output position (tri: ones at and below diagonal k) states
@@ -3751,7 +3796,10 @@ void describeSelectedProgram(RowProgramSelector selector, RowDispatch& d) {
       const auto seqLenIdx = static_cast<size_t>(d.denseRecurrence.seqLenWiringIndex);
       d.denseRecurrence.seqLenIsConstantSource = seqLenIdx < s.inputs.size() && s.inputs[seqLenIdx].valuesKeyed;
     }
-    return bindTypes(d, d.denseRecurrence.program.accumulatorType, d.denseRecurrence.program.outputType);
+    const DataType outType = d.denseRecurrence.program.outputType;
+    const bool fp8Widen = isFp8StorageType(outType) && slotFp8CallMode(s) == kFp8ModeWidenCompute;
+    return bindTypes(d, d.denseRecurrence.program.accumulatorType,
+                     fp8Widen ? d.denseRecurrence.program.accumulatorType : outType);
   }
   // ADR-0159 Section 3p / ADR-0184 decision 3: the LINALG and CTC regions (carried-region programs, LinalgTemplates.h and
   // CtcLatticeTemplates.h; a vendor's LINALG/1 or CTC/1 mapping is an op-list entry beside them). Both are selectors,
@@ -4200,6 +4248,22 @@ void describeRuntimeState(RowDispatch& d) {
       appendState(RuntimeStateContent::STEP_SEED, DataType::UINT32, 2);
     if (minNewTokens > 0 && !stopIds.empty())
       appendState(RuntimeStateContent::GENERATED_OFFSET, DataType::INT32, 1);
+    if (sample) {
+      if ((expansion == TokenSamplerExpansion::TOKEN_SAMPLE ||
+           expansion == TokenSamplerExpansion::TOKEN_SAMPLE_PROBABILITIES) &&
+          d.tokenSampler.mode == TokenSamplerMode::SAMPLE) {
+        appendState(RuntimeStateContent::TOKEN_PARAMS, d.tokenSampler.accType, 4);
+      }
+    } else {
+      const auto& fc = d.tokenFilter;
+      if (fc.kind == TokenSamplerExpansion::PENALTIES && (fc.penaltiesActive || fc.minPActive)) {
+        appendState(RuntimeStateContent::TOKEN_PARAMS, fc.accType, 4);
+      } else if (fc.kind == TokenSamplerExpansion::TYPICAL_P && fc.typicalPActive) {
+        appendState(RuntimeStateContent::TOKEN_PARAMS, fc.accType, 1);
+      } else if (fc.kind == TokenSamplerExpansion::XTC && fc.xtcActive) {
+        appendState(RuntimeStateContent::TOKEN_PARAMS, fc.accType, 2);
+      }
+    }
     draws = active && source == TokenSamplerSeedSource::CONTEXT_ROOT;
     count = static_cast<LongType>(ops::helpers::kTokenSampleContextSteps);
   }

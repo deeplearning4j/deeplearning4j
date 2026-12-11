@@ -5,6 +5,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -369,7 +370,9 @@ class VulkanConstantGenerationParityTest {
                 expected = nativeOutput.dup(nativeOutput.ordering());
             }
             InferenceSession.setDynamicShapePlanEnabled(true);
-            try (SameDiff sd = SameDiff.create()) {
+            try (DspDiagnostics.Scope diagScope = DspDiagnostics.scope(DspDiagnostics.GRAPH_REPLAY);
+                 SameDiff sd = SameDiff.create()) {
+                DspDiagnostics.clear();
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
                 build(sd, c.graph);
@@ -384,15 +387,21 @@ class VulkanConstantGenerationParityTest {
                     INDArray compiled = DspPlanCompilation.executeUntilLaneExecuted(sd.dsp(),
                             () -> sd.output(empty, "out").get("out"), c.name);
                     assertArrayEquals(raw(expected), raw(compiled), c.name + " compiled result");
-                    LaneUnderTest.VULKAN.assertEmittedInLane(sd.dsp(), c.op, "", c.name);
+                    LaneUnderTest.VULKAN.assertEmittedInLane(sd.dsp(), c.op, DspDiagnostics.getJsonReport(), c.name);
                 }
                 // Empty extents require a compiled Vulkan no-op contract too;
                 // native-only execution must not silently satisfy this suite.
                 boolean wasCompiled = false;
                 for (int i = 0; i < sd.dsp().numSegments(); i++) {
                     String audit = sd.dsp().segmentCompilationAudit(i);
-                    wasCompiled |= audit != null && audit.contains("\"opName\":\"" + c.op
-                            + "\",\"wasCompiled\":true");
+                    boolean opCompiled = audit != null
+                            && audit.contains("\"opName\":\"" + c.op + "\",\"wasCompiled\":true");
+                    boolean opVulkanViewAlias = audit != null
+                            && audit.contains("\"opName\":\"" + c.op + "\"")
+                            && audit.contains("\"isNativeHandled\":true")
+                            && audit.contains("metadata alias; no emitted device dispatch")
+                            && "Vulkan".equals(sd.dsp().segmentCompiledBackend(i));
+                    wasCompiled |= opCompiled || opVulkanViewAlias;
                 }
                 assertTrue(wasCompiled, c.name + ": native-only execution is not Vulkan parity");
             }

@@ -40,11 +40,18 @@ public class RandomNormal extends DynamicCustomOp {
     }
 
     public RandomNormal(SameDiff sameDiff, SDVariable shape, double mean, double stdev) {
+        this(sameDiff, shape, mean, stdev, null);
+    }
+
+    public RandomNormal(SameDiff sameDiff, SDVariable shape, double mean, double stdev, DataType dataType) {
         super(null, sameDiff, new SDVariable[]{shape});
         this.mean = mean;
         this.stdev = stdev;
 
         addTArgument(mean, stdev);
+        if (dataType != null) {
+            addDArgument(dataType);
+        }
     }
 
     @Override
@@ -65,8 +72,9 @@ public class RandomNormal extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 1, "Expected exactly 1 input datatype for %s, got %s", getClass(), inputDataTypes);
-        //Input data type specifies the shape; output data type should be any float
-        //TODO MAKE CONFIGUREABLE - https://github.com/eclipse/deeplearning4j/issues/6854
+        if (dArguments != null && !dArguments.isEmpty()) {
+            return Collections.singletonList(dArguments.get(0));
+        }
         return Collections.singletonList(DataType.FLOAT);
     }
 }

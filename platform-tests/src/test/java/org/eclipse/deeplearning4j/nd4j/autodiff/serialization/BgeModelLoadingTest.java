@@ -120,6 +120,8 @@ public class BgeModelLoadingTest extends BaseND4JTest {
 
     @Test
     public void testBgeModelInference() throws Exception {
+        assumeTrue(ONNX_MODEL_PATH != null && !ONNX_MODEL_PATH.isBlank(),
+                "Set -Dbge.onnx.model.path to run BGE ONNX inference test");
         File onnxFile = new File(ONNX_MODEL_PATH);
 
         // Skip test if ONNX file doesn't exist

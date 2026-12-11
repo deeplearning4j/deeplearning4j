@@ -111,14 +111,15 @@ class PNormPoolingRegressionTest extends BaseNd4jTestWithBackends {
         return Nd4j.scalar(dtype, value).getDouble(0);
     }
 
-    /** Independent INDArray reference with native storage rounding at every accumulation. */
+    /** Independent INDArray reference matching native AccT (f32 for HALF/BFLOAT16) accumulation with zero-tap guard. */
     private static INDArray reference(INDArray input, INDArray grad, int p, boolean nhwc, PaddingMode pad, double eps) {
         DataType dtype = input.dataType();
-        INDArray expected = Nd4j.zeros(dtype, imageShape(nhwc, H, W));
-        double storedP = rounded(p, dtype);
-        double exponent = rounded(rounded(1.0 - storedP, dtype) / storedP, dtype);
-        double factorExponent = rounded(storedP - 1.0, dtype);
-        double floor = rounded(eps, dtype);
+        DataType accType = (dtype == DataType.HALF || dtype == DataType.BFLOAT16) ? DataType.FLOAT : dtype;
+        INDArray expectedAcc = Nd4j.zeros(accType, imageShape(nhwc, H, W));
+        double accP = rounded(p, accType);
+        double exponent = rounded(rounded(1.0 - accP, accType) / accP, accType);
+        double factorExponent = rounded(accP - 1.0, accType);
+        double floor = rounded(eps, accType);
         // With kernel=2,stride=1,SAME's odd extra padding is on the trailing side.
         for (int c = 0; c < C; c++)
             for (int oy = 0; oy < outH(pad); oy++)
@@ -128,22 +129,23 @@ class PNormPoolingRegressionTest extends BaseNd4jTestWithBackends {
                         for (int kx = 0; kx < 2; kx++)
                             if (oy + ky < H && ox + kx < W) {
                                 double v = input.getDouble(at(nhwc, c, oy + ky, ox + kx));
-                                sum = rounded(sum + rounded(Math.pow(Math.abs(v), storedP), dtype), dtype);
+                                sum = rounded(sum + rounded(Math.pow(Math.abs(v), accP), accType), accType);
                             }
                     double guarded = Math.max(sum, floor);
-                    double scale = guarded == 0 ? 0 : rounded(Math.pow(guarded, exponent), dtype);
-                    double weighted = rounded(grad.getDouble(at(nhwc, c, oy, ox)) * scale, dtype);
+                    double scale = guarded == 0 ? 0 : rounded(Math.pow(guarded, exponent), accType);
+                    double weighted = rounded(rounded(grad.getDouble(at(nhwc, c, oy, ox)), accType) * scale, accType);
                     for (int ky = 0; ky < 2; ky++)
                         for (int kx = 0; kx < 2; kx++)
                             if (oy + ky < H && ox + kx < W) {
                                 long[] index = at(nhwc, c, oy + ky, ox + kx);
                                 double v = input.getDouble(index);
-                                double factor = rounded(Math.pow(Math.abs(v), factorExponent), dtype);
-                                double contribution = rounded(rounded(weighted * factor, dtype) * Math.signum(v), dtype);
-                                expected.putScalar(index, rounded(expected.getDouble(index) + contribution, dtype));
+                                if (v == 0.0) continue;
+                                double factor = rounded(Math.pow(Math.abs(v), factorExponent), accType);
+                                double contribution = rounded(rounded(weighted * factor, accType) * Math.signum(v), accType);
+                                expectedAcc.putScalar(index, rounded(expectedAcc.getDouble(index) + contribution, accType));
                             }
                 }
-        return expected;
+        return expectedAcc.castTo(dtype);
     }
 
     private static INDArray nativeBackward(INDArray x, INDArray g, Pooling2DConfig cfg) throws Exception {

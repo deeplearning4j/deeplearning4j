@@ -72,6 +72,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
@@ -82,6 +83,8 @@ namespace sd {
 namespace graph {
 
 bool lookupOutputAxis1Slice(int outputSlotIdx, sd::LongType& outSliceRow);
+void runOnTritonCpuCompileStack(const std::function<void()>& body);
+void markTritonCpuLargeStackKernel(const void* fn);
 TritonCpuKernel compileTritonCpuKernelWithObj(mlir::ModuleOp module, const std::string& entryPoint,
                                               std::vector<char>* outObjBytes);
 
@@ -613,7 +616,15 @@ bool TritonCpuGraphBackend::compileSegment(const GraphBackendRequest& request, G
                                               kernelspec::artifactLookupProgram(seg.def.startSlot, seg.def.endSlot,
                                                                                 nullptr),
                                               program != nullptr);
-  if (!program) {
+  if (program) {
+    {
+      std::lock_guard<std::mutex> lock(cacheMtx_);
+      lastCompilationAudit_ = program->audit;
+    }
+    seg.compilationAudit = program->audit;
+    return true;
+  }
+  {
     std::string failure;
     bool admitted = false;
     program = obtainProgram(request, seg, key, slots, externalInputs, numExternalInputs, outputSlots,
@@ -1009,7 +1020,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         if (kernelspec::runtimeStateContent(m, rs) != kernelspec::RuntimeStateContent::SHAPE_TABLE)
           return false;
       }
-      const kernelspec::SlotDescriptor& sl = m.slot;
+      const kernelspec::SlotDescriptor sl = kernelspec::compilationSlotDescriptor(m);
       // Only fused_elementwise_chain dispatches consume sl.fusedChain during emission
       // (RowDispatchSelect.cpp). Ordinary ops tagged by FusionPass as chain heads/tails
       // (e.g. add_scalar/sqrt/add/softplus) ignore sl.fusedChain completely in Triton.
@@ -1034,6 +1045,45 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       }
       appendPod(m.kind);
       appendPod(m.compute);
+      // Staged RowGraph / Norm / Matmul dispatches encode their lowered stages in matmulParts,
+      // matmulScratchTypes, and matmulLoops; include them in the template key so any change to
+      // central lowering (e.g. RowGraph expansion, output staging, or blank normalization) never
+      // hits a stale range template from an earlier lowering.
+      const size_t nScratchTypes = m.matmulScratchTypes.size();
+      appendPod(nScratchTypes);
+      for (const DataType st : m.matmulScratchTypes) appendPod(st);
+      const size_t nLoops = m.matmulLoops.size();
+      appendPod(nLoops);
+      for (const auto& lp : m.matmulLoops) {
+        appendPod(lp.first);
+        appendPod(lp.count);
+        appendPod(lp.trips);
+      }
+      const size_t nParts = m.matmulParts.size();
+      appendPod(nParts);
+      for (const kernelspec::RowDispatch& part : m.matmulParts) {
+        appendStr(part.slot.opName);
+        appendPod(part.kind);
+        appendPod(part.compute);
+        const size_t pIn = part.slot.inputs.size();
+        appendPod(pIn);
+        for (const kernelspec::SlotOperand& op : part.slot.inputs) {
+          appendPod(op.type);
+          appendPod(op.liveType);
+        }
+        const size_t pOut = part.slot.outputs.size();
+        appendPod(pOut);
+        for (const kernelspec::SlotOperand& op : part.slot.outputs) {
+          appendPod(op.type);
+          appendPod(op.liveType);
+        }
+        const size_t pIArgs = part.slot.iArgs.size();
+        appendPod(pIArgs);
+        if (pIArgs > 0) appendBytes(part.slot.iArgs.data(), pIArgs * sizeof(LongType));
+        const size_t pTArgs = part.slot.tArgs.size();
+        appendPod(pTArgs);
+        for (const double tv : part.slot.tArgs) appendDouble(tv);
+      }
       const size_t nRs = m.runtimeState.size();
       appendPod(nRs);
       for (const kernelspec::SlotOperand& st : m.runtimeState) {
@@ -1222,7 +1272,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       }
       if (!hitTemplate) {
         static const std::string kTmplDiskCompilerVersion =
-            sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt1";
+            sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt2";
         static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
         JitArtifactRequest tmplReq;
         tmplReq.engine = "triton-cpu";
@@ -1315,6 +1365,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
                   std::shared_ptr<void> owner;
                   void* fn = nullptr;
                   if (sd::mlir_runtime::loadCpuObjectIntoJit(objBytes, "__triton_cpu_cached_entry__", owner, fn)) {
+                    if (objBytes.size() >= 65536) markTritonCpuLargeStackKernel(fn);
                     cs.kernel = TritonCpuKernel(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(fn));
                     loadedTmpl->stages.push_back(std::move(cs));
                   } else {
@@ -1373,8 +1424,10 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
           "triton_cpu_seg" + std::to_string(seg.def.startSlot) + "_" + std::to_string(s) + "_" + std::to_string(end);
 
       const auto tEmit0 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      std::string emitFailure =
-          emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kernelPrefix, staged);
+      std::string emitFailure;
+      runOnTritonCpuCompileStack([&]() {
+        emitFailure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kernelPrefix, staged);
+      });
       if (profileObtain) {
         emitUsTotal += std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - tEmit0)
@@ -1382,7 +1435,9 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         ++compiledStepCount;
       }
       if (!emitFailure.empty()) {
+        runOnTritonCpuCompileStack([&]() {
         for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+      });
         return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
                                "]: Triton admitted but emission failed: " + emitFailure,
                            true);
@@ -1470,7 +1525,9 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         }
         compiledStages.push_back(std::move(compiled));
       }
-      for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+      runOnTritonCpuCompileStack([&]() {
+        for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+      });
 
       if (!rangeOk) {
         return failSegment("slots [" + std::to_string(s) + "-" + std::to_string(end) +
@@ -1620,6 +1677,8 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       entry.opName = slots[n].ident.opName;
       entry.wasCompiled = true;
       entry.isNativeHandled = false;
+      entry.reason = slots[n].frozenConstantSlot() ? "frozen constant bound as a compiled kernel input"
+                                                   : "range [" + std::to_string(s) + "-" + std::to_string(end) + "]";
       audit.push_back(std::move(entry));
     }
     ScheduleStep compiledStep;
@@ -2043,6 +2102,9 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       tablePtr[i] = reinterpret_cast<int64_t>(arr->buffer());
       if (arg.elementCount() > elementCount) elementCount = arg.elementCount();
     }
+    DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: LAUNCH ARGS: [%d-%d] nElements=%lld wideIndex=%d",
+             seg.def.startSlot, seg.def.endSlot, static_cast<long long>(elementCount),
+             elementCount > static_cast<sd::LongType>(std::numeric_limits<int32_t>::max()) ? 1 : 0);
     const bool useParallelTad =
         stage.kernel.isValid() && stage.gridX >= 2 &&
         ((computeHeavy || !isMatmul) && elementCount >= 65536);

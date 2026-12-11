@@ -462,6 +462,9 @@ struct OneDnnExprLane {
   std::vector<Value> emitMappedCall(const kernelspec::ResolvedProgramCall& call,
                                     const std::vector<Value>& operands);
   std::vector<Value> kernelScratch_;
+  // Scalar/0-D broadcast values deferred for auto_broadcast="numpy" consumers, materialized on demand by
+  // structural/fold/contraction consumers that need explicit dims.
+  std::unordered_map<size_t, dg::logical_tensor::dims> deferredBroadcastShape;
   // Every scratch of the dispatch (KernelStages::scratch), minted once: a
   // later stage reads the same tensor an earlier one stored into.
   std::vector<Value> dispatchScratch_;
@@ -1415,11 +1418,30 @@ OdValue emitUnary(OneDnnExprLane& lane, const OdArgs& args, dg::op::kind kind, c
   return out;
 }
 
+static bool oneDnnIsPerOcBroadcast(const dg::logical_tensor::dims& operand, const dg::logical_tensor::dims& out) {
+  if (out.size() < 2 || operand.size() > out.size()) return false;
+  const size_t pad = out.size() - operand.size();
+  bool hasAxis1 = false;
+  for (size_t d = 0; d < out.size(); ++d) {
+    const int64_t ext = d < pad ? 1 : operand[d - pad];
+    if (d == 1) {
+      if (ext <= 1 || ext != out[1]) return false;
+      hasAxis1 = true;
+    } else if (ext != 1) {
+      return false;
+    }
+  }
+  return hasAxis1;
+}
+
 static bool oneDnnIsNonScalarBroadcast(const dg::logical_tensor::dims& operand, const dg::logical_tensor::dims& out) {
   if (operand == out) return false;
   int64_t elements = 1;
   for (int64_t d : operand) elements *= d;
-  return elements > 1;
+  if (elements <= 1) return false;
+  // oneDNN 3.8.1 jit_uni_binary_kernel.cpp:71-76 already disables flat SIMD collapse whenever
+  // postops_per_oc_broadcast_exists is true, and MatMul fuses 1D/per-OC [N] bias natively.
+  return !oneDnnIsPerOcBroadcast(operand, out);
 }
 
 OdValue emitBinary(OneDnnExprLane& lane, const OdArgs& args, dg::op::kind kind, const char* name) {
@@ -4478,17 +4500,34 @@ std::vector<OdValue> tokenNarrow(OneDnnExprLane& lane, const OdTokenArgs& args) 
 OdValue materializeOutput(OneDnnExprLane& lane, const OdValue& value, const dg::logical_tensor::dims& shape,
                           bool borrowed, std::string& reason);
 
+OdValue materializeDeferred(OneDnnExprLane& lane, const OdValue& value) {
+  const auto it = lane.deferredBroadcastShape.find(value.get_id());
+  if (it == lane.deferredBroadcastShape.end()) return value;
+  if (value.get_dims() == it->second) return value;
+  std::string reason;
+  const OdValue materialized = materializeOutput(lane, value, it->second, false, reason);
+  if (!reason.empty()) THROW_EXCEPTION(("oneDNN BROADCAST: " + reason).c_str());
+  return materialized;
+}
+
 // Broadcast is a tensor primitive, not just a promise that a later binary
 // operation will broadcast. Central folds and contractions can consume it
-// directly, so materialize its exact shape through the same bit-copy
-// reshape/concat primitives used at partition boundaries.
-// Every EMITted binary/comparison op
-// instead sets attr::auto_broadcast = "numpy" and reconciles shapes itself.
-// Pass the value through unchanged.
+// directly, so non-scalar broadcasts materialize their exact shape immediately,
+// while scalar (0-D / 1-element) broadcasts stay deferred for binary/Select/Maximum
+// ops' attr::auto_broadcast = "numpy" and materialize on demand in structural/fold/
+// contraction consumers (materializeDeferred).
 std::vector<OdValue> tokenBroadcast(OneDnnExprLane& lane, const OdTokenArgs& args) {
+  const OdValue& src = args.operands.at(0);
+  const dg::logical_tensor::dims target(args.shape.begin(), args.shape.end());
+  if (src.get_dims() == target) return tokenValue(src);
+  int64_t srcElements = 1;
+  for (int64_t d : src.get_dims()) srcElements *= d;
+  if (srcElements == 1 && !target.empty()) {
+    lane.deferredBroadcastShape[src.get_id()] = target;
+    return tokenValue(src);
+  }
   std::string reason;
-  const auto value = materializeOutput(lane, args.operands.at(0),
-      dg::logical_tensor::dims(args.shape.begin(), args.shape.end()), false, reason);
+  const auto value = materializeOutput(lane, src, target, false, reason);
   if (!reason.empty()) THROW_EXCEPTION(("oneDNN BROADCAST: " + reason).c_str());
   return tokenValue(value);
 }
@@ -4539,7 +4578,8 @@ static OdValue oneDnnByteCodeMove(OneDnnExprLane& lane, const OdValue& input, co
 // (tokenPrefix, after tokenReshape below; boxPrefixOnly): admission declines
 // one that is no box instead of that statement failing.
 std::vector<OdValue> tokenPermute(OneDnnExprLane& lane, const OdTokenArgs& args) {
-  const OdValue input = args.operands.empty() ? lane.streams.at(static_cast<size_t>(args.stream)) : args.operands[0];
+  const OdValue input = materializeDeferred(
+      lane, args.operands.empty() ? lane.streams.at(static_cast<size_t>(args.stream)) : args.operands[0]);
   const dg::logical_tensor::dims dims = input.get_dims();
   std::vector<int64_t> order(args.axes.begin(), args.axes.end());
   if (order.empty() && args.order == 'f' && dims.size() > 1)
@@ -4565,8 +4605,19 @@ std::vector<OdValue> tokenPermute(OneDnnExprLane& lane, const OdTokenArgs& args)
 }
 
 std::vector<OdValue> tokenReshape(OneDnnExprLane& lane, const OdTokenArgs& args) {
-  const OdValue& input = args.operands.at(0);
+  const OdValue raw = args.operands.at(0);
   dg::logical_tensor::dims shape(args.shape.begin(), args.shape.end());
+  const auto rawByteView = lane.byteViews.find(raw.get_id());
+  const int64_t rawByteExtent = rawByteView == lane.byteViews.end() ? 1 : rawByteView->second;
+  int64_t rawElements = 1;
+  for (int64_t d : raw.get_dims()) rawElements *= d;
+  int64_t targetElements = rawByteExtent;
+  for (int64_t d : shape) targetElements *= d;
+  // A tensor carrying a deferred broadcast for a different consumer (e.g. a pass-0 [1,1,1]
+  // reduction broadcast to [2,2,3] for pass 1 and then reshaped to [1] by a later stage) must
+  // not materialize that foreign broadcast when its un-broadcast element count already matches
+  // the reshape target.
+  const OdValue input = (rawElements == targetElements) ? raw : materializeDeferred(lane, raw);
   // A value held as its bytes reshapes its elements: the trailing byte axis stays innermost.
   const auto byteView = lane.byteViews.find(input.get_id());
   const int64_t byteExtent = byteView == lane.byteViews.end() ? 1 : byteView->second;
@@ -4624,7 +4675,7 @@ std::vector<OdValue> tokenReshape(OneDnnExprLane& lane, const OdTokenArgs& args)
 // tokenReshape when it has more than one axis. A view moves no value: every bit pattern -- a signed zero, a denormal,
 // a NaN payload, a signalling NaN -- is read unchanged. A byte-held value's box keeps its trailing byte axis whole.
 std::vector<OdValue> tokenPrefix(OneDnnExprLane& lane, const OdTokenArgs& args) {
-  const OdValue& input = args.operands.at(0);
+  const OdValue input = materializeDeferred(lane, args.operands.at(0));
   const auto byteView = lane.byteViews.find(input.get_id());
   const int64_t byteExtent = byteView == lane.byteViews.end() ? 1 : byteView->second;
   const dg::logical_tensor::dims held = input.get_dims();
@@ -5265,9 +5316,11 @@ std::vector<OdValue> tokenContract(OneDnnExprLane& lane, const OdTokenArgs& args
   if (args.axes.size() != 2 || args.axes[0] != -1 || (args.axes[1] != -1 && args.axes[1] != -2))
     THROW_EXCEPTION("OneDnnGraphKernelExprLane: CONTRACT over axes other than the left's last and the right's last two");
   const bool transposeB = args.axes[1] == -1;
+  const OdValue left = materializeDeferred(lane, args.operands[0]);
+  const OdValue right = materializeDeferred(lane, args.operands[1]);
   const dg::logical_tensor::dims outDims(args.shape.begin(), args.shape.end());
   OdValue out = freshShaped(lane, oneDnnGraphDataType(args.contract.result), outDims);
-  appendOp(lane, dg::op::kind::MatMul, {args.operands[0], args.operands[1]}, {out}, "kexpr_contract",
+  appendOp(lane, dg::op::kind::MatMul, {left, right}, {out}, "kexpr_contract",
            /*broadcast=*/false);
   dg::op& built = lane.emittedOps->back();
   built.set_attr(dg::op::attr::transpose_a, false);
@@ -5543,7 +5596,7 @@ std::vector<OdValue> tokenReduce(OneDnnExprLane& lane, const OdTokenArgs& args) 
     default:
       THROW_EXCEPTION("OneDnnGraphKernelExprLane: REDUCE reached a monoid oneDNN Graph has no Reduce* op for");
   }
-  const OdValue& x = args.operands.at(0);
+  const OdValue x = materializeDeferred(lane, args.operands.at(0));
   dg::logical_tensor::dims keptDims = x.get_dims();
   std::vector<int64_t> axes;
   for (int axis : args.axes) {
@@ -6375,6 +6428,22 @@ static std::string forwardedOutputCopyRejection(const kernelspec::RowDispatch& d
     if (dispatch.castPairs[pair].program.step != kernelspec::CastStep::IDENTITY) continue;
     if (pair >= dispatch.slot.outputs.size()) continue;
     const DataType storage = dispatch.slot.outputs[pair].type;
+    const DataType liveOut = kernelspec::operandLiveType(dispatch.slot.outputs[pair]);
+    if (oneDnnGraphDataType(storage) == dg::logical_tensor::data_type::undef ||
+        oneDnnGraphDataType(liveOut) == dg::logical_tensor::data_type::undef) {
+      return "oneDNN Graph: output " + std::to_string(pair) + " storage type " + DataTypeUtils::asString(liveOut) +
+             " has no oneDNN Graph logical_tensor dtype";
+    }
+    const int srcIndex = dispatch.castPairs[pair].source;
+    if (srcIndex >= 0 && static_cast<size_t>(srcIndex) < dispatch.slot.inputs.size()) {
+      const DataType srcStorage = dispatch.slot.inputs[static_cast<size_t>(srcIndex)].type;
+      const DataType liveSrc = kernelspec::operandLiveType(dispatch.slot.inputs[static_cast<size_t>(srcIndex)]);
+      if (oneDnnGraphDataType(srcStorage) == dg::logical_tensor::data_type::undef ||
+          oneDnnGraphDataType(liveSrc) == dg::logical_tensor::data_type::undef) {
+        return "oneDNN Graph: input " + std::to_string(srcIndex) + " storage type " +
+               DataTypeUtils::asString(liveSrc) + " has no oneDNN Graph logical_tensor dtype";
+      }
+    }
     std::string measured;
     if (!oneDnnExactCopyDtype(oneDnnForwardedHolding(storage, &measured))) {
       std::string why = "oneDNN Graph: output " + std::to_string(pair) +
@@ -6391,6 +6460,28 @@ static std::string forwardedOutputCopyRejection(const kernelspec::RowDispatch& d
   return "";
 }
 
+// A LAYOUT row (e.g. bitcast with layoutRawBytes) may normalize its static view onto a signed integer of the same
+// width (e.g. UINT32 -> INT32), hiding an operand type oneDNN Graph cannot hold as a logical_tensor. Decline any
+// LAYOUT dispatch whose slot input or output type has no oneDNN Graph logical_tensor dtype.
+static std::string unheldLayoutOperandRejection(const kernelspec::RowDispatch& dispatch) {
+  if (dispatch.kind != kernelspec::RowProgramKind::LAYOUT) return "";
+  for (size_t i = 0; i < dispatch.slot.inputs.size(); ++i) {
+    const DataType storage = dispatch.slot.inputs[i].type;
+    if (oneDnnGraphDataType(storage) == dg::logical_tensor::data_type::undef) {
+      return "oneDNN Graph: layout input " + std::to_string(i) + " storage type " + DataTypeUtils::asString(storage) +
+             " has no oneDNN Graph logical_tensor dtype";
+    }
+  }
+  for (size_t i = 0; i < dispatch.slot.outputs.size(); ++i) {
+    const DataType storage = dispatch.slot.outputs[i].type;
+    if (oneDnnGraphDataType(storage) == dg::logical_tensor::data_type::undef) {
+      return "oneDNN Graph: layout output " + std::to_string(i) + " storage type " + DataTypeUtils::asString(storage) +
+             " has no oneDNN Graph logical_tensor dtype";
+    }
+  }
+  return "";
+}
+
 std::string oneDnnDispatchRejection(const kernelspec::RowDispatch& dispatch) {
   // Asked here as well as in probeEmission: the emission probe's cache keys
   // each operand by rank, not by extent (EmissionProbe.h), so a probe that
@@ -6400,6 +6491,8 @@ std::string oneDnnDispatchRejection(const kernelspec::RowDispatch& dispatch) {
   if (!zeroExtent.empty()) return zeroExtent;
   const std::string forwardedCopy = forwardedOutputCopyRejection(dispatch);
   if (!forwardedCopy.empty()) return forwardedCopy;
+  const std::string unheldLayout = unheldLayoutOperandRejection(dispatch);
+  if (!unheldLayout.empty()) return unheldLayout;
   OneDnnExprLane lane;
   return kernelspec::admitDispatch(lane, oneDnnKernelLane(), dispatch).text();
 }
@@ -6737,6 +6830,7 @@ std::vector<dg::logical_tensor> emitOneDnnDispatch(
   lane.streams.assign(inputs.begin(), inputs.end());
   // Inputs held as the bytes of a wider element carry a trailing byte axis (oneDnnHeldTrailingExtent).
   for (size_t i = 0; i < inputs.size() && i < dispatch.slot.inputs.size(); ++i) {
+    if (inputs[i].get_data_type() == dg::logical_tensor::data_type::undef) continue;
     const auto& operand = dispatch.slot.inputs[i];
     const int64_t extent = oneDnnHeldTrailingExtent(operand.type, inputs[i].get_data_type());
     if (extent <= 1) continue;
@@ -6760,7 +6854,9 @@ std::vector<dg::logical_tensor> emitOneDnnDispatch(
   kernelspec::emitDispatch(lane, oneDnnKernelLane(), dispatch);
   std::vector<dg::logical_tensor> outputs;
   std::vector<size_t> borrowed;
-  for (const auto& input : lane.streams) borrowed.push_back(input.get_id());
+  for (const auto& input : lane.streams) {
+    if (input.get_data_type() != dg::logical_tensor::data_type::undef) borrowed.push_back(input.get_id());
+  }
   for (const auto& constant : rawConstants) borrowed.push_back(constant.lt.get_id());
   // A view owns no storage: a slot output that is one is copied into a tensor of its own.
   for (const auto& view : units.views) borrowed.push_back(view.view.get_id());
@@ -6887,6 +6983,29 @@ static dg::logical_tensor oneDnnHeldPlaceholder(size_t id, dg::logical_tensor::d
   return dg::logical_tensor(id, held, dims, strides);
 }
 
+static bool oneDnnIsUnreadControlInput(const kernelspec::RowDispatch& d, size_t idx) {
+  if (!kernelspec::stagesAsMatmul(d.kind) || (d.matmulParts.empty() && d.matmulCombines.empty())) return false;
+  if (idx >= d.slot.inputs.size() || !d.slot.inputs[idx].valuesKnown) return false;
+  const auto partReads = [](const kernelspec::RowDispatch& part, size_t input, auto&& self) -> bool {
+    if (!part.matmulParts.empty() || !part.matmulCombines.empty()) {
+      for (const auto& nested : part.matmulParts)
+        if (self(nested, input, self)) return true;
+      for (const auto& combine : part.matmulCombines)
+        if (combine.leftIsRealInput && combine.left == static_cast<int>(input)) return true;
+      return false;
+    }
+    if (!part.partInputRoles.empty() || part.kind == kernelspec::RowProgramKind::MATMUL ||
+        !part.reduceOutputs.empty())
+      return kernelspec::row_dispatch::stagedPartReadsInput(part, input);
+    return true;
+  };
+  for (const auto& part : d.matmulParts)
+    if (partReads(part, idx, partReads)) return false;
+  for (const auto& combine : d.matmulCombines)
+    if (combine.leftIsRealInput && combine.left == static_cast<int>(idx)) return false;
+  return true;
+}
+
 kernelspec::ProbeResult OneDnnExprLane::probeEmission(const kernelspec::KernelLane<OneDnnExprLane>& /*tables*/,
                                                        const kernelspec::RowDispatch& dispatch) {
   kernelspec::ProbeResult result;
@@ -6896,11 +7015,19 @@ kernelspec::ProbeResult OneDnnExprLane::probeEmission(const kernelspec::KernelLa
   // zero-extent answer is given here, before emission: an emission that throws
   // also leaves its text in the thread's error context, where it replaces the
   // plan's own "no backend admitted segment" message.
-  result.rejection = zeroExtentOutputRejection(dispatch);
-  if (!result.rejection.empty()) return result;
+  const std::string zeroExtent = zeroExtentOutputRejection(dispatch);
+  if (!zeroExtent.empty()) {
+    result.verdict = oneDnnCopyLimitVerdict(zeroExtent);
+    return result;
+  }
   const std::string forwardedCopy = forwardedOutputCopyRejection(dispatch);
   if (!forwardedCopy.empty()) {
     result.verdict = oneDnnCopyLimitVerdict(forwardedCopy);
+    return result;
+  }
+  const std::string unheldLayout = unheldLayoutOperandRejection(dispatch);
+  if (!unheldLayout.empty()) {
+    result.verdict = oneDnnCopyLimitVerdict(unheldLayout);
     return result;
   }
   try {
@@ -6913,6 +7040,10 @@ kernelspec::ProbeResult OneDnnExprLane::probeEmission(const kernelspec::KernelLa
     std::vector<dg::logical_tensor> inputs;
     const size_t inputCount = probe.slot.inputs.size();
     for (size_t i = 0; i < inputCount; ++i) {
+      if (oneDnnIsUnreadControlInput(probe, i)) {
+        inputs.push_back(dg::logical_tensor());
+        continue;
+      }
       const auto& operand = probe.slot.inputs[i];
       // The type OneDnnGraphBackend::buildGraph holds this input at: its read
       // (view) type, carried as its equal-width copyable type when it is a
@@ -7053,6 +7184,10 @@ std::string oneDnnOrderedOperandRejection(const kernelspec::RowDispatch& dispatc
   std::vector<dg::logical_tensor> inputs;
   const size_t inputCount = dispatch.slot.inputs.size();
   for (size_t i = 0; i < inputCount; ++i) {
+    if (oneDnnIsUnreadControlInput(dispatch, i)) {
+      inputs.push_back(dg::logical_tensor());
+      continue;
+    }
     const auto& operand = dispatch.slot.inputs[i];
     const dg::logical_tensor::data_type held = oneDnnOperandHolding(dispatch, /*output=*/false, i, operand.type);
     inputs.push_back(oneDnnHeldPlaceholder(i, held, operand));

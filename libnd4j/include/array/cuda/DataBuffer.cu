@@ -3849,6 +3849,11 @@ void DataBuffer::migrate() {
     tl_streamOrderEvents.orderOn(copyStream, candidate.device, cudaStreamPerThread, retired.device,
                                  "DataBuffer::migrate: retire ordering failed");
 
+  // Publish the migration copy completion event on candidate.device while it is
+  // active, so cross-thread readers/frees on any other stream (e.g. an async
+  // transfer worker returning to a caller thread) order behind copyStream.
+  recordSpecialWriteEvent(reinterpret_cast<void*>(copyStream));
+
   const LongType newCharge = candidate.owned && !target.host ? bytes : 0;
   // Restore the caller before the commit too: even a failed device switch must
   // leave the original allocation and accounting untouched.
@@ -3867,9 +3872,8 @@ void DataBuffer::migrate() {
   retired.pointer = releaseOld ? oldBuffer : nullptr;
 
   // The copy stream already waited on the old write event and recorded uses (and the old block is
-  // retired behind it). Restart the use set with this thread's launch stream, which waits for the
-  // copy, so a later free/readback of the new block is ordered after it.
-  clearSpecialWriteEvent();
+  // retired behind it). Keep the write event recorded on copyStream above and restart the use set
+  // with this thread's launch stream, which waits for the copy.
   orderStreamAfterUses(reinterpret_cast<void*>(copyStream), candidate.device, /*forFree=*/true);
   noteSpecialUse();
   if (copyPrimary) readSpecial();

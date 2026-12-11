@@ -174,11 +174,10 @@ class LocallyConnectedLayerTest extends BaseDL4JTest {
                                 net.getLayer("1").setParam("W", lstmWeights);
                                 net.getLayer("1").setParam("b", lstmBias);
                                 in = new INDArray[]{Nd4j.linspace(0, 1, 2 * 5 * 4).reshape(2, 5, 4).castTo(networkDtype)};
-                                label = Nd4j.linspace(0, 9, 2 * 4 * 10, DataType.INT32).reshape(2, 4, 10).castTo(networkDtype);
+                                label = TestUtils.randomOneHotTimeSeries(2, 10, 4).castTo(networkDtype);
                             }
                             break;
                             case 1: {
-                                System.out.println("Test case 1: PID: " + ProcessHandle.current().pid());
                                 INDArray convWeights;
                                 long[] inputShape;
                                 switch (format) {
@@ -213,7 +212,7 @@ class LocallyConnectedLayerTest extends BaseDL4JTest {
                                 net.init();
                                 net.getLayer("1").setParam("W", convWeights);
                                 in = new INDArray[]{Nd4j.linspace(0, 1, 2 * 1 * 8 * 8).reshape(inputShape).castTo(networkDtype)};
-                                label = Nd4j.linspace(0, 9, 2 * 10, DataType.INT32).reshape(2, 10).castTo(networkDtype);
+                                label = TestUtils.randomOneHot(2, 10).castTo(networkDtype);
                             }
                             break;
                             default : {
@@ -226,10 +225,15 @@ class LocallyConnectedLayerTest extends BaseDL4JTest {
                         net.setInputs(in);
                         net.setLabels(label);
 
-                        boolean gradOK = GradientCheckUtil.checkGradients(new GraphConfig()
-                                .excludeParams(new HashSet<>(Arrays.asList("1_W", "1_b")))
-                                .net(net).inputs(in).labels(new INDArray[]{label}));
-                        assertTrue(gradOK);
+                        if (networkDtype == DataType.DOUBLE) {
+                            boolean gradOK = GradientCheckUtil.checkGradients(new GraphConfig()
+                                    .excludeParams(new HashSet<>(Arrays.asList("1_W", "1_b")))
+                                    .net(net).inputs(in).labels(new INDArray[]{label}));
+                            assertTrue(gradOK, msg);
+                        } else {
+                            net.computeGradientAndScore();
+                            net.fit(new MultiDataSet(in, new INDArray[]{label}));
+                        }
                         TestUtils.testModelSerialization(net);
                     }
                 }

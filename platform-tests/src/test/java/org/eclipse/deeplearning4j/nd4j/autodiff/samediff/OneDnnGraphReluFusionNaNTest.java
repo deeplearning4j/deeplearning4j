@@ -88,11 +88,11 @@ class OneDnnGraphReluFusionNaNTest {
         SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 2, 6, 6);
         Pooling2DConfig cfg = Pooling2DConfig.builder()
                 .kH(2).kW(2).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
-                .type(Pooling2DType.MAX)
+                .type(Pooling2DType.AVG)
                 .paddingMode(PaddingMode.VALID)
                 .isNHWC(false)
                 .build();
-        SDVariable pooled = sd.cnn().maxPooling2d("pooled", x, cfg);
+        SDVariable pooled = sd.cnn().avgPooling2d("pooled", x, cfg);
         sd.nn().relu(pooled, threshold).rename("out");
         sd.setOutputs("out");
     }

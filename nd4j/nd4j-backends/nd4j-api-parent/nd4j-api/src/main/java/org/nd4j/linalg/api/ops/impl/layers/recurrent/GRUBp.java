@@ -259,8 +259,9 @@ public class GRUBp extends DynamicCustomOp {
                     uxT, uhT, UWx, UWh, Ub, UbRc);
             g3Steps[t] = g3;
             SDVariable mask = RecurrentCellMath.seqLenMask(sameDiff, seqLenFloat, t, T, false, dType);
-            SDVariable gSeed = mask == null ? g3.VG : mask.mul(g3.VG).add(mask.rsub(1.0).mul(uhT));
-            dLdhTotal[t] = gSeed;
+            SDVariable gMask = mask == null ? g3.VG : mask.mul(g3.VG);
+            SDVariable gSeed = mask == null ? g3.VG : gMask.add(mask.rsub(1.0).mul(uhT));
+            dLdhTotal[t] = gMask;
             uhT = gSeed;
         }
 

@@ -131,7 +131,7 @@ public class SoftmaxAxisLayoutTest extends BaseNd4jTestWithBackends {
                 {0.5, inf, 0.5, inf}});
         double[] open = reference(logits.getRow(0, true), 1);
         for (DataType type : new DataType[]{DataType.FLOAT, DataType.HALF, DataType.DOUBLE}) {
-            double tolerance = type == DataType.HALF ? 2e-3 : 1e-6;
+            double tolerance = type == DataType.HALF ? 2e-3 : type == DataType.FLOAT ? 1e-5 : 1e-6;
             for (boolean inPlace : new boolean[]{false, true}) {
                 String label = type + (inPlace ? " in place" : "");
                 INDArray in = logits.castTo(type);

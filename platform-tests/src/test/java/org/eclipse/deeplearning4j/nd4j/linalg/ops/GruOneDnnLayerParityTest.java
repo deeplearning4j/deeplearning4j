@@ -149,6 +149,8 @@ public class GruOneDnnLayerParityTest extends BaseNd4jTestWithBackends {
                         linearBeforeReset, true, false);
                 String info = backend + " hiddenSize=" + hiddenSize + " linearBeforeReset=" + linearBeforeReset;
 
+                boolean prevTritonCompileAll = Nd4j.getEnvironment().tritonCompileAll();
+                Nd4j.getEnvironment().setTritonCompileAll(true);
                 try (SameDiff sd = SameDiff.create()) {
                     SDVariable x = sd.var("x", xArr);
                     SDVariable hI = sd.var("hI", hIArr);
@@ -178,6 +180,8 @@ public class GruOneDnnLayerParityTest extends BaseNd4jTestWithBackends {
                     assertEquals(expectedTritonBackend, DspPlanAssertions.getSegmentCompiledBackend(sd, 0),
                             info + ": gru row must compile through Triton, not silently decline to native"
                                     + " (ADR-0141)");
+                } finally {
+                    Nd4j.getEnvironment().setTritonCompileAll(prevTritonCompileAll);
                 }
             }
         }

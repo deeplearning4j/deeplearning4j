@@ -1025,8 +1025,58 @@ std::string ExprGraph::validate() const {
 }
 
 namespace {
-void printNode(const std::vector<ExprNode>& nodes, int32_t idx, std::ostringstream& out) {
+bool isCompositeNode(const ExprNode& n) {
+  switch (n.op) {
+    case ExprOp::INPUT:
+    case ExprOp::SCALAR_PARAM:
+    case ExprOp::CONST_F:
+    case ExprOp::POSITION_WORD:
+    case ExprOp::OUTPUT_COORD:
+    case ExprOp::OUTPUT_EXTENT:
+    case ExprOp::LOOP_CARRIED:
+    case ExprOp::BOUNDED_LOOP:
+    case ExprOp::INPUT_GATHER:
+    case ExprOp::REDUCE_POSITION:
+    case ExprOp::INPUT_EXTENT:
+    case ExprOp::ARG_PARAM:
+    case ExprOp::SCALAR_INTEGRAL:
+      return false;
+    case ExprOp::INPUT_LAST_AXIS_AT:
+      return true;
+    default:
+      return exprOpArity(n.op) > 0;
+  }
+}
+
+void countReachableUses(const std::vector<ExprNode>& nodes, int32_t idx, std::vector<int>& uses,
+                        std::vector<char>& visited) {
+  if (idx < 0 || idx >= static_cast<int32_t>(nodes.size())) return;
+  ++uses[idx];
+  if (visited[idx]) return;
+  visited[idx] = 1;
   const auto& n = nodes[idx];
+  if (n.op == ExprOp::INPUT_LAST_AXIS_AT) {
+    countReachableUses(nodes, n.a, uses, visited);
+    return;
+  }
+  if (!isCompositeNode(n)) return;
+  const int arity = exprOpArity(n.op);
+  const int32_t children[3] = {n.a, n.b, n.c};
+  for (int k = 0; k < arity; k++) countReachableUses(nodes, children[k], uses, visited);
+}
+
+void printNode(const std::vector<ExprNode>& nodes, int32_t idx, const std::vector<int>& uses,
+               std::vector<char>& printed, std::ostringstream& out) {
+  const auto& n = nodes[idx];
+  const bool sharedComposite = isCompositeNode(n) && uses[idx] > 1;
+  if (sharedComposite) {
+    if (printed[idx]) {
+      out << "#" << idx;
+      return;
+    }
+    printed[idx] = 1;
+    out << "#" << idx << "=";
+  }
   if (n.computeType != DataType::UNKNOWN) out << "ct:" << elementTypeInfo(n.computeType).name << ":";
   if (n.noContraction) out << "rn:";
   if (n.computeCastConst) out << "cc:";
@@ -1087,7 +1137,7 @@ void printNode(const std::vector<ExprNode>& nodes, int32_t idx, std::ostringstre
       // The input ordinal is part of the node's identity: two reads of different operands at the same coordinate
       // must not print alike.
       out << "lastat" << n.index << "(";
-      printNode(nodes, n.a, out);
+      printNode(nodes, n.a, uses, printed, out);
       out << ")";
       return;
     default:
@@ -1098,7 +1148,7 @@ void printNode(const std::vector<ExprNode>& nodes, int32_t idx, std::ostringstre
   const int32_t children[3] = {n.a, n.b, n.c};
   for (int k = 0; k < arity; k++) {
     if (k > 0) out << ", ";
-    printNode(nodes, children[k], out);
+    printNode(nodes, children[k], uses, printed, out);
   }
   out << ")";
 }
@@ -1110,10 +1160,17 @@ std::string ExprGraph::toString() const {
   const int32_t idx = (root_ >= 0 && root_ < static_cast<int32_t>(nodes_.size()))
                           ? root_
                           : static_cast<int32_t>(nodes_.size()) - 1;
-  printNode(nodes_, idx, out);
+  std::vector<int> uses(nodes_.size(), 0);
+  std::vector<char> visited(nodes_.size(), 0);
+  countReachableUses(nodes_, idx, uses, visited);
+  for (const int32_t extra : extraOutputs_) {
+    if (extra >= 0 && extra < static_cast<int32_t>(nodes_.size())) countReachableUses(nodes_, extra, uses, visited);
+  }
+  std::vector<char> printed(nodes_.size(), 0);
+  printNode(nodes_, idx, uses, printed, out);
   for (const int32_t extra : extraOutputs_) {
     out << "; ";
-    if (extra >= 0 && extra < static_cast<int32_t>(nodes_.size())) printNode(nodes_, extra, out);
+    if (extra >= 0 && extra < static_cast<int32_t>(nodes_.size())) printNode(nodes_, extra, uses, printed, out);
   }
   return out.str();
 }

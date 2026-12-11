@@ -1058,6 +1058,7 @@ std::vector<LongType> normParamAligned(const NormContract& contract, int k) {
     for (const int axis : contract.axes) rows.at(static_cast<size_t>(axis)) = 1;
     return rows;
   }
+  if (param.axis == kNormScalarParam) return std::vector<LongType>(contract.inputShape.size(), 1);
   if (param.shape.size() == contract.inputShape.size()) return param.shape;
   if (param.elementwise()) return contract.inputShape;
   std::vector<LongType> aligned(contract.inputShape.size(), 1);
@@ -1068,7 +1069,8 @@ std::vector<LongType> normParamAligned(const NormContract& contract, int k) {
 std::vector<LongType> normParamRealignment(const NormContract& contract, int k) {
   const NormParam& param = contract.params.at(static_cast<size_t>(k));
   const std::vector<LongType> stored =
-      !param.shape.empty() ? param.shape
+      (param.axis == kNormScalarParam || param.axis == kNormRowParam || param.axis == kNormFlatParam) ? param.shape
+      : !param.shape.empty() ? param.shape
       : param.elementwise() ? contract.inputShape
                             : std::vector<LongType>{contract.inputShape[static_cast<size_t>(param.axis)]};
   const size_t rank = contract.inputShape.size();
@@ -1569,6 +1571,7 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     p.axis = axis;
     p.type = stored;
     p.viaOutput = viaOutput;
+    p.shape = shape;
     c.params.push_back(p);
     return "";
   };

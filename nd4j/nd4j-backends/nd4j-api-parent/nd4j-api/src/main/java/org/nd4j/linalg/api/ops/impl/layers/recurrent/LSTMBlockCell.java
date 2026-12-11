@@ -76,7 +76,25 @@ public class LSTMBlockCell extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (configuration == null && (!iArguments.isEmpty() || !tArguments.isEmpty())) {
+            boolean peepHole = !iArguments.isEmpty() && iArguments.get(0) != 0;
+            double forgetBias = !tArguments.isEmpty() ? tArguments.get(0) : 0.0;
+            double clippingCellValue = tArguments.size() > 1 ? tArguments.get(1) : 0.0;
+            this.configuration = LSTMConfiguration.builder()
+                    .peepHole(peepHole)
+                    .forgetBias(forgetBias)
+                    .clippingCellValue(clippingCellValue)
+                    .build();
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grads) {
+        if (configuration == null) {
+            configureFromArguments();
+        }
         SDVariable x = arg(0);
         SDVariable cLast = arg(1);
         SDVariable yLast = arg(2);

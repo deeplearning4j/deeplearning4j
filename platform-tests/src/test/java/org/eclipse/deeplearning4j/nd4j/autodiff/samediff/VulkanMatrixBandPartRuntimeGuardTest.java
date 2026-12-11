@@ -30,6 +30,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -279,23 +280,45 @@ class VulkanMatrixBandPartRuntimeGuardTest {
             placeholders.put("lowerSeed", Nd4j.scalar(DataType.INT, 1));
 
             INDArray reference = computeNativeReference(factory, placeholders);
-            try (INDArray ref = reference; SameDiff vulkanGraph = factory.get()) {
-                vulkanGraph.setGraphExecutionMode(GraphExecutionMode.VULKAN);
-                Map<String, INDArray> actual = vulkanGraph.output(placeholders, "out");
-                assertBitExact("device-produced bound result", ref, actual.get("out"));
+            try (INDArray ref = reference;
+                 SameDiff strictVulkanGraph = factory.get();
+                 SameDiff autoGraph = factory.get()) {
+                // Under strict GraphExecutionMode.VULKAN (allowsFallback=false), Vulkan declines the
+                // device-produced bound via ADR-0145 case (iii) and fails closed naming the guard.
+                strictVulkanGraph.setGraphExecutionMode(GraphExecutionMode.VULKAN);
+                RuntimeException declined = assertThrows(RuntimeException.class,
+                        () -> strictVulkanGraph.output(placeholders, "out"),
+                        "strict GraphExecutionMode.VULKAN must decline device-produced matrix_band_part");
+                String declinedText = causeChainText(declined);
+                assertTrue(declinedText.contains("band bound operand is produced in-plan"),
+                        "expected ADR-0145 case (iii) decline reason, got: " + declinedText);
 
-                DspHandle h = vulkanGraph.dsp();
-                int totalSegments = h.lastExecSegmentsTotal();
-                boolean anySegmentIsVulkan = false;
-                for (int i = 0; i < totalSegments; i++) {
-                    String backend = h.segmentBackendName(i);
-                    if (backend != null && backend.toLowerCase().contains("vulkan")) {
-                        anySegmentIsVulkan = true;
+                // Under GraphExecutionMode.AUTO (allowsFallback=true), Vulkan still declines matrix_band_part
+                // and DSP executes matrix_band_part natively with bit-exact results. Temporarily clear any
+                // process-wide -Dnd4j.dsp.graphExecutionMode=VULKAN override so AUTO is honored.
+                String prevModeProp = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+                Map<String, INDArray> actual;
+                try {
+                    System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+                    autoGraph.setGraphExecutionMode(GraphExecutionMode.AUTO);
+                    actual = autoGraph.output(placeholders, "out");
+                } finally {
+                    if (prevModeProp != null) {
+                        System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, prevModeProp);
+                    } else {
+                        System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
                     }
                 }
-                assertFalse(anySegmentIsVulkan,
+                assertBitExact("device-produced bound result", ref, actual.get("out"));
+
+                DspHandle h = autoGraph.dsp();
+                int numSegments = h.numSegments();
+                assertTrue(numSegments > 0, "expected at least one segment");
+                String bandPartBackend = h.segmentBackendName(numSegments - 1);
+                assertFalse(bandPartBackend != null && bandPartBackend.toLowerCase().contains("vulkan"),
                         "matrix_band_part's device-produced bound must decline Vulkan admission -- "
-                                + "no segment in this graph should report a Vulkan-compiled backend");
+                                + "the matrix_band_part segment must not report a Vulkan-compiled backend, got: "
+                                + bandPartBackend);
             }
         }
     }

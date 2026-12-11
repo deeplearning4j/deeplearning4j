@@ -83,7 +83,7 @@ class AclCentralDispatchContractTest {
         assertTrue(lane.contains("return arguments.at(static_cast<size_t>(input));"));
         assertTrue(lane.contains("lane.arguments.push_back("));
         assertTrue(lane.contains("streams.resize(static_cast<size_t>(stream) + 1)"));
-        assertTrue(lane.contains("rank = std::max(rank, value.shape.size())"));
+        assertTrue(lane.contains("rank = std::max(rank, values[i].shape.size())"));
         assertTrue(lane.contains("shape.assign(rank, 1);"));
         assertTrue(lane.contains("extent = value.shape[d]"));
         assertFalse(lane.contains("void positions(LongType extent"));
@@ -187,7 +187,7 @@ class AclCentralDispatchContractTest {
         String refresh = backend.substring(backend.indexOf("AclFunctionGroup::refreshRuntimeOperands("),
                 backend.indexOf("bool AclGraphBackend::AclFunctionGroup::matchesCompilationArguments("));
         assertTrue(refresh.contains("const auto liveIArgs = live.args.runtimeIArgs();"));
-        assertTrue(refresh.contains("runtimeStateBindingRejection(member.dispatch, liveIArgs)"));
+        assertTrue(refresh.contains("runtimeStateBindingRejection(member.dispatch, liveIArgs, liveTArgs)"));
         // Runtime-state bytes are now staged through the shared
         // kernelspec::RuntimeStateStaging policy (RuntimeStateStaging.h, bind())
         // rather than refresh calling runtimeStateContent()/runtimeStateBytes()
@@ -195,7 +195,7 @@ class AclCentralDispatchContractTest {
         // directly, and the caller commits `staging` only after every function
         // in the segment has run (refresh's own comment above this call).
         assertTrue(refresh.contains("runtimeStateMemberNeedsGenerator(member.dispatch) && live.runtimeRandomGenerator == nullptr"));
-        assertTrue(refresh.contains("staging.bind(member.dispatch, live.runtimeRandomGenerator, liveIArgs)"));
+        assertTrue(refresh.contains("staging.bind(member.dispatch, live.runtimeRandomGenerator, liveIArgs, liveTArgs)"));
         assertFalse(refresh.contains("member.dispatch.slot.iArgs"));
         assertFalse(refresh.contains("getIArguments"));
         assertFalse(refresh.contains("RandomGenerator("));
@@ -215,7 +215,7 @@ class AclCentralDispatchContractTest {
                 && tailRun > ownRun && commit > tailRun);
         assertFalse(backend.substring(execution, commit).contains("advanceRuntimeState("));
         assertTrue(backend.contains("existing->matchesCompilationArguments(slots)"));
-        assertTrue(backend.contains("kernelspec::compilationSlotDescriptor(current).iArgs != frozen.iArgs"));
+        assertTrue(backend.contains("kernelspec::compilationIArgs(member.dispatch, args.runtimeIArgs()) != frozen.iArgs"));
     }
 
     @Test
@@ -228,7 +228,7 @@ class AclCentralDispatchContractTest {
         // than a lane-local tokenOffset primitive, and TAKE is the vendor's NEGather: both are entries of the one
         // SD_ACL_TENSOR_TRANSLATIONS list the real table (aclTensorTable) expands.
         assertTrue(header.contains("EXPAND(OFFSET)"));
-        assertTrue(header.contains("EMIT(TAKE, tokenTake, \"arm_compute::NEGather\")"));
+        assertTrue(header.contains("EMIT(TAKE, tokenTake, \"arm_compute::NEReshape+NEGather\")"));
         assertTrue(lane.contains("SD_ACL_TENSOR_TRANSLATIONS(SD_ACL_EMIT, SD_ACL_EXPAND, SD_ACL_TOKEN_REJECT)"));
         // TAKE's central ABI is flat C-logical indexing: tokenTake flattens both vendor operands
         // so NEGather's rank/axis restriction is physical plumbing, never a second, lane-local
@@ -340,10 +340,10 @@ class AclCentralDispatchContractTest {
         // single-line literal.
         assertTrue(facts.contains(
                 "lane.covers(TensorOp::WIDEN, {DataType::FLOAT32, DataType::INT32, DataType::BOOL, DataType::HALF, "
-                        + "DataType::BFLOAT16})"));
+                        + "DataType::BFLOAT16,\n                                DataType::INT64})"));
         assertTrue(facts.contains(".covers(TensorOp::NARROW,"));
         assertTrue(facts.contains(
-                "{DataType::FLOAT32, DataType::INT32, DataType::BOOL, DataType::HALF, DataType::BFLOAT16});"));
+                "{DataType::FLOAT32, DataType::INT32, DataType::BOOL, DataType::HALF, DataType::BFLOAT16})"));
         assertTrue(facts.contains(
                 "lane.holdsInputs({DataType::FLOAT32, DataType::INT32, DataType::BOOL, DataType::HALF, DataType::BFLOAT16})"));
         assertTrue(facts.contains(

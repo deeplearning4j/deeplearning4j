@@ -1024,9 +1024,11 @@ class KernelSpecLaneRowParityTest {
         while (m.find()) {
             LaneUnderTest lane = laneForEngineName(m.group(1));
             String row = m.group(2);
-            DataType dtype = dtypeFromCode(m.group(3));
+            DataType dtype = cellBaseFromCode(m.group(3));
+            DataType target = cellTargetFromCode(m.group(3));
             if (lane == null || !lanes.contains(lane) || !rows.contains(row)
-                    || (dtype != DataType.FLOAT && dtype != DataType.DOUBLE)) continue;
+                    || (dtype != DataType.FLOAT && dtype != DataType.DOUBLE)
+                    || (target != null && target != dtype)) continue;
             String label = lane.name() + "/" + row + "/" + dtype;
             assertTrue(missing.remove(label), "Duplicate coverage case " + label);
             String verdict = m.group(4);
@@ -1035,6 +1037,7 @@ class KernelSpecLaneRowParityTest {
                     iArgs.getOrDefault(row, Collections.emptyList()),
                     literals.getOrDefault(row, Collections.emptyList()),
                     null, Collections.emptyList(), null, samples.getOrDefault(row, SampleArgs.NONE));
+            c.target = target;
             result.add(new Object[] {label, (Runnable) () -> {
                 assertEquals("CENTRAL_TYPED_ADMISSION", verdict, label + ": native-derived boundary must emit, not decline/supply");
                 new KernelSpecLaneRowParityTest().laneRowParity(c);
@@ -1985,7 +1988,9 @@ class KernelSpecLaneRowParityTest {
     // rows still report it.
     static Stream<Object[]> primitiveConformanceCases(Map<String, Set<DataType>> rowDtypes,
             Set<LaneUnderTest> lanes) {
-        String report = rowDtypes.isEmpty() ? wholeCatalogCoverageReport()
+        String report = (rowDtypes.isEmpty()
+                || SharedCatalogReport.hasSharedSections(SharedCatalogReport.INVENTORY, SharedCatalogReport.COVERAGE))
+                ? wholeCatalogCoverageReport()
                 : rowSweepReport(rowDtypes.keySet(), "primitive conformance");
         Map<String, BuildRow> builds = parseBuildRows(report);
         Map<String, List<ScalarRow>> scalars = parseBuildScalars(report);

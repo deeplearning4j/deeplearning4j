@@ -133,10 +133,10 @@ SD_KERNEL static void pooling2dBPScanCuda(const void* vx, const LongType* xShape
        sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<T, T>(x[offset])), static_cast<AccT>(extraParam0));
      }
 
-   T scale = y[yOffset];
-   scale *= static_cast<T>(ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon));
+   const AccT scale = static_cast<AccT>(y[yOffset]) *
+                      ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon);
 
-   T* scratchScale = reinterpret_cast<T*>(vscratch);
+   AccT* scratchScale = reinterpret_cast<AccT*>(vscratch);
    scratchScale[yInd] = scale;
  }
 }
@@ -306,10 +306,12 @@ SD_KERNEL static void pooling2dBPGatherCuda(const void* vx, const LongType* xSha
             element's own x value is the same for every covering window. ***/
        LongType densePos;
        COORDS2INDEX(rank, yDenseStride, coords, densePos);
-       const T* scratchScale = reinterpret_cast<const T*>(vscratch);
-       T scale = scratchScale[densePos];
-       acc += static_cast<AccT>(scale * math::sd_pow<T, T, T>(math::sd_abs<T, T>(xVal), static_cast<T>(extraParam0) - static_cast<T>(1.0f)) *
-                                math::sd_sgn<T, T>(xVal));
+       if (xVal == static_cast<T>(0)) continue;
+       const AccT* scratchScale = reinterpret_cast<const AccT*>(vscratch);
+       const AccT scale = scratchScale[densePos];
+       const AccT absX = static_cast<AccT>(math::sd_abs<T, T>(xVal));
+       acc += scale * math::sd_pow<AccT, AccT, AccT>(absX, static_cast<AccT>(extraParam0 - 1)) *
+              static_cast<AccT>(math::sd_sgn<T, T>(xVal));
      }
    }
  }
@@ -410,7 +412,8 @@ void ConvolutionUtils::pooling2dBP(graph::Context& block, NDArray& input, NDArra
    // below before the gather launch can read any of them, so (unlike
    // histogram's accumulated counts) this scratch does not need nullify().
    std::vector<sd::LongType> scratchShape = {gradO.sizeAt(0), gradO.sizeAt(1), gradO.sizeAt(2), gradO.sizeAt(3)};
-   const sd::DataType scratchType = (poolingMode == 0) ? sd::DataType::INT64 : input.dataType();
+   const sd::DataType scratchType =
+       (poolingMode == 0) ? sd::DataType::INT64 : sd::DataTypeUtils::accumulatorType(input.dataType());
    NDArray scratch('c', scratchShape, scratchType, gradO.getContext());
 
    NDArray::prepareSpecialUse({&scratch}, {});

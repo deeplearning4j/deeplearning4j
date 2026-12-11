@@ -2658,7 +2658,7 @@ public class FP16FundamentalsTest {
         int totalKV = prefillLen + 1; // present KV will be prefillLen from past + 1 new
         Map<String, INDArray> decInputs = new HashMap<>();
         decInputs.put("input_embeds", Nd4j.randn(DataType.FLOAT, batch, 1, dim).muli(0.1));
-        decInputs.put("attn_bias", Nd4j.zeros(DataType.DOUBLE, batch, numHeads, 1, prefillLen));
+        decInputs.put("attn_bias", Nd4j.zeros(DataType.DOUBLE, batch, numHeads, 1, totalKV));
         for (int l = 0; l < numLayers; l++) {
             decInputs.put("past_key_" + l, pK[l]);
             decInputs.put("past_value_" + l, pV[l]);
@@ -3311,11 +3311,11 @@ public class FP16FundamentalsTest {
         // reshape_no_copy [1,3,3,seqKV,64] → [1,9,seqKV,64]
         INDArray k_merged = Nd4j.exec(DynamicCustomOp.builder("reshape_no_copy")
                 .addInputs(k_broadcast, Nd4j.createFromArray(new long[]{batch, numQHeads, seqKV, headDim}))
-                .addIntegerArguments(99) // 'c' order marker
+                .addIntegerArguments(-99) // 'c' order marker
                 .build())[0];
         INDArray v_merged = Nd4j.exec(DynamicCustomOp.builder("reshape_no_copy")
                 .addInputs(v_broadcast, Nd4j.createFromArray(new long[]{batch, numQHeads, seqKV, headDim}))
-                .addIntegerArguments(99)
+                .addIntegerArguments(-99)
                 .build())[0];
 
         log.info("k_merged shape={} stride={}",
@@ -3333,11 +3333,11 @@ public class FP16FundamentalsTest {
         // reshape_no_copy [1,seqKV,9,64] → [1,seqKV,576]
         INDArray k3d_broadcast = Nd4j.exec(DynamicCustomOp.builder("reshape_no_copy")
                 .addInputs(k_permuted, Nd4j.createFromArray(new long[]{batch, seqKV, hidden}))
-                .addIntegerArguments(99)
+                .addIntegerArguments(-99)
                 .build())[0];
         INDArray v3d_broadcast = Nd4j.exec(DynamicCustomOp.builder("reshape_no_copy")
                 .addInputs(v_permuted, Nd4j.createFromArray(new long[]{batch, seqKV, hidden}))
-                .addIntegerArguments(99)
+                .addIntegerArguments(-99)
                 .build())[0];
 
         log.info("k3d_broadcast shape={} stride={}",

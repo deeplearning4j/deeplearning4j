@@ -75,7 +75,7 @@ public class Convolution1DLayer extends ConvolutionLayer {
                 .build();
 
         //[kW, iC, oC] or format-dependent
-        WeightsFormat wFormat = ConvolutionUtils.getWeightFormat(layerConf().getCnn2dDataFormat());
+        WeightsFormat wFormat = ConvolutionUtils.getWeightFormat(layerConf());
         INDArray w = Convolution1DUtils.reshapeWeightArrayOrGradientForFormat(
                 getParam(ConvolutionParamInitializer.WEIGHT_KEY),
                 wFormat);
@@ -141,7 +141,7 @@ public class Convolution1DLayer extends ConvolutionLayer {
         }
 
         org.deeplearning4j.nn.conf.layers.Convolution1DLayer c = layerConf();
-        WeightsFormat wFormat = ConvolutionUtils.getWeightFormat(layerConf().getCnn2dDataFormat());
+        WeightsFormat wFormat = ConvolutionUtils.getWeightFormat(layerConf());
         Conv1DConfig conf = Conv1DConfig.builder()
                 .k(c.getKernelSize()[0])
                 .s(c.getStride()[0])

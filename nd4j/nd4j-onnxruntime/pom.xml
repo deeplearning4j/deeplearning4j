@@ -97,6 +97,20 @@
                     <classifier>${javacpp.platform}</classifier>
                     <scope>test</scope>
                 </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>dnnl</artifactId>
+                    <version>3.11-${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>opencl</artifactId>
+                    <version>3.0-${javacpp.version}</version>
+                    <classifier>${javacpp.platform}</classifier>
+                    <scope>test</scope>
+                </dependency>
             </dependencies>
         </profile>
     </profiles>

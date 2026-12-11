@@ -34,6 +34,7 @@ import org.deeplearning4j.util.ConvolutionUtils;
 import org.deeplearning4j.util.ValidationUtils;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.shade.jackson.annotation.JsonIgnore;
@@ -57,6 +58,7 @@ public class ConvolutionLayer extends FeedForwardLayer {
     protected long[] padding;
     protected boolean cudnnAllowFallback = true;
     protected CNN2DFormat cnn2dDataFormat = CNN2DFormat.NCHW; //default value for legacy serialization reasons
+    protected WeightsFormat weightsFormat = WeightsFormat.OIYX; //default value for legacy pre-YXIO saved models
     @JsonIgnore
     @EqualsAndHashCode.Exclude
     private boolean defaultValueOverriden = false;
@@ -144,6 +146,7 @@ public class ConvolutionLayer extends FeedForwardLayer {
         if(builder instanceof Builder) {
             this.cnn2dDataFormat = ((Builder)builder).dataFormat;
         }
+        this.weightsFormat = WeightsFormat.YXIO;
 
         initializeConstraints(builder);
     }

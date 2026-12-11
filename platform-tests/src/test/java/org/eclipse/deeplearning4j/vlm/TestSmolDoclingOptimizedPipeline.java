@@ -128,12 +128,24 @@ public class TestSmolDoclingOptimizedPipeline {
             "mythic paths"
     };
 
+    private static final String[] SYNTHETIC_IDEAL_EXPECTED_SUBSTRINGS = {
+            "Test Document",
+            "Section 1: Introduction"
+    };
+
     private static final String DEFAULT_LLM_TRITON_INCLUDE_TYPES =
             "CONST_GEN,GATHER,GATHER_ND,CONCAT,SPLIT,SPLIT_V,STACK,STRIDED_SLICE,NORMALIZATION,ATTENTION,REDUCTION";
     private static final int PRODUCTION_MAX_PREFILL = 3072;
     private static final int PRODUCTION_MAX_KV = 4608;
 
+    private static boolean hasExternalPdf() {
+        return pdfPath != null && !pdfPath.isEmpty() && new File(pdfPath).exists();
+    }
+
     private static BenchmarkConfig smolDoclingIdealConfig() {
+        String[] expectedSubstrings = hasExternalPdf()
+                ? SMOLDOC_IDEAL_EXPECTED_SUBSTRINGS
+                : SYNTHETIC_IDEAL_EXPECTED_SUBSTRINGS;
         return BenchmarkConfig.create("SMOLDOC_IDEAL")
                 .tritonIncludeTypes(DEFAULT_LLM_TRITON_INCLUDE_TYPES)
                 .tritonSectionFusion(true)
@@ -149,7 +161,7 @@ public class TestSmolDoclingOptimizedPipeline {
                 .dspExecutionTiming(Boolean.getBoolean("vlm.test.dspExecutionTiming"))
                 .maxTokens(250)
                 .minDiversityPct(0)
-                .expectedSubstrings(SMOLDOC_IDEAL_EXPECTED_SUBSTRINGS);
+                .expectedSubstrings(expectedSubstrings);
     }
 
     private static List<BenchmarkConfig> getAllConfigs() {

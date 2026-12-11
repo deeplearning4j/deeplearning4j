@@ -208,6 +208,7 @@ public class OneDnnHelperAliasParityTest {
 
     /** The two results of one op over identical input values, and whether the oneDNN helper ran each call. */
     private static final class AliasRun {
+        INDArray[] inputs;
         INDArray outOfPlace;
         INDArray inPlace;
         boolean outOfPlaceOnOneDnn;
@@ -217,6 +218,7 @@ public class OneDnnHelperAliasParityTest {
     /** Runs {@code op} on {@code x} into a fresh output, then in place over its own input, timing each call alone. */
     private static AliasRun runForward(String opName, ForwardOp op, INDArray x) {
         AliasRun run = new AliasRun();
+        run.inputs = new INDArray[]{x.dup()};
         run.outOfPlaceOnOneDnn = HelperEngineTiming.observe(opName, () -> run.outOfPlace = op.exec(x.dup(), null))
                 .ranOn(HelperEngineTiming.ONEDNN);
         INDArray inPlace = x.dup();
@@ -228,6 +230,7 @@ public class OneDnnHelperAliasParityTest {
     /** Runs {@code op} on (x, gradO) into a fresh output, then with the gradient output aliasing gradO. */
     private static AliasRun runBackward(String opName, BackwardOp op, INDArray x, INDArray gradO) {
         AliasRun run = new AliasRun();
+        run.inputs = new INDArray[]{x.dup(), gradO.dup()};
         run.outOfPlaceOnOneDnn = HelperEngineTiming
                 .observe(opName, () -> run.outOfPlace = op.exec(x.dup(), gradO.dup(), null))
                 .ranOn(HelperEngineTiming.ONEDNN);
@@ -240,6 +243,7 @@ public class OneDnnHelperAliasParityTest {
     /** {@link #runForward} for a legacy transform, whose helper row is named by the helper itself. */
     private static AliasRun runLegacyForward(ForwardOp op, INDArray x) {
         AliasRun run = new AliasRun();
+        run.inputs = new INDArray[]{x.dup()};
         run.outOfPlaceOnOneDnn = HelperEngineTiming.legacyHelperRanOn(HelperEngineTiming.ONEDNN,
                 () -> run.outOfPlace = op.exec(x.dup(), null));
         INDArray inPlace = x.dup();
@@ -275,9 +279,9 @@ public class OneDnnHelperAliasParityTest {
         assertBitExact(run.outOfPlace, run.inPlace, op + ": the edge-grid result must be a pure function of the input "
                 + "values, independent of in-place/out-of-place dispatch");
         KernelCatalogComparison.assertDelegationMatchesNative("oneDNN", op, op + " edge grid out of place",
-                nativeResult, run.outOfPlace);
+                run.inputs, nativeResult, run.outOfPlace);
         KernelCatalogComparison.assertDelegationMatchesNative("oneDNN", op, op + " edge grid in place",
-                nativeResult, run.inPlace);
+                run.inputs, nativeResult, run.inPlace);
     }
 
     /** No oneDNN helper ran either call (the op has no oneDNN row), and the native results agree bit for bit. */

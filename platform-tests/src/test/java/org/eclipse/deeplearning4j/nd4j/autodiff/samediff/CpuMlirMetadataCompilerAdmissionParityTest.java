@@ -81,8 +81,8 @@ class CpuMlirMetadataCompilerAdmissionParityTest {
     }
 
     private static INDArray input(long[] shape, int seed) {
-        INDArray values = Nd4j.linspace(DataType.FLOAT, 1 + seed, 1, shape[0] * shape[1]);
-        return values.reshape('c', shape).divi(7.0f).dup('c');
+        INDArray values = Nd4j.linspace(DataType.FLOAT, 1.0 + seed, 1.0, shape[0] * shape[1]);
+        return values.reshape('c', shape).divi(8.0f).dup('c');
     }
 
     private static Map<String, INDArray> placeholders(Case c) {

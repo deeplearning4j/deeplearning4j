@@ -181,10 +181,10 @@ public class MlirHelperParityTest {
 
     static Stream<Arguments> cases() {
         List<OpCase> cases = new ArrayList<>();
-        cases.add(binary("add", false, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new AddOp(in[0], in[1], out))));
-        cases.add(binary("subtract", false, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new SubOp(in[0], in[1], out))));
-        cases.add(binary("multiply", false, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new MulOp(in[0], in[1], out))));
-        cases.add(binary("divide", false, FLOATS, FLOATS, (in, out) -> Nd4j.exec(new DivOp(in[0], in[1], out))));
+        cases.add(binary("add", true, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new AddOp(in[0], in[1], out))));
+        cases.add(binary("subtract", true, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new SubOp(in[0], in[1], out))));
+        cases.add(binary("multiply", true, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new MulOp(in[0], in[1], out))));
+        cases.add(binary("divide", true, FLOATS, FLOATS, (in, out) -> Nd4j.exec(new DivOp(in[0], in[1], out))));
         cases.add(binary("maximum", false, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new Max(in[0], in[1], out))));
         cases.add(binary("minimum", false, ALL_SIX, ALL_SIX, (in, out) -> Nd4j.exec(new Min(in[0], in[1], out))));
         cases.add(new OpCase("Pow", "Pow", false, Inputs.BINARY, false, false, true, true, F32_F64, FLOATS,
@@ -201,9 +201,9 @@ public class MlirHelperParityTest {
         cases.add(comparison("greater_equal", (in, out) -> Nd4j.exec(new GreaterThanOrEqual(in[0], in[1], out))));
         cases.add(comparison("less", (in, out) -> Nd4j.exec(new LessThan(in[0], in[1], out))));
         cases.add(comparison("less_equal", (in, out) -> Nd4j.exec(new LessThanOrEqual(in[0], in[1], out))));
-        cases.add(new OpCase("Where", "Where", false, Inputs.WHERE, false, false, false, false, ALL_SIX, ALL_SIX,
+        cases.add(new OpCase("Where", "Where", false, Inputs.WHERE, false, false, false, true, ALL_SIX, ALL_SIX,
                 (in, out) -> Nd4j.exec(new Where(new INDArray[]{in[0], in[1], in[2]}, new INDArray[]{out}))));
-        cases.add(activation("silu", false, false, (in, out) -> Nd4j.exec(new SiLU(in[0], out))));
+        cases.add(activation("silu", false, true, (in, out) -> Nd4j.exec(new SiLU(in[0], out))));
         Kernel softmax = (in, out) -> Nd4j.exec(new SoftMax(in[0], out, 0));
         Kernel logSoftmax = (in, out) -> Nd4j.exec(new LogSoftMax(in[0], out));
         cases.add(activation("softmax", true, true, softmax));
@@ -224,13 +224,13 @@ public class MlirHelperParityTest {
                 (in, out) -> Nd4j.getExecutioner().exec(new Negative(in[0], out))));
         cases.add(legacy("SAME", "Reciprocal", false, true, F32_F64, FLOATS,
                 (in, out) -> Nd4j.getExecutioner().exec(new Reciprocal(in[0], out))));
-        cases.add(legacy("STRICT", "Sin", false, false, F32_F64, FLOATS,
+        cases.add(legacy("STRICT", "Sin", false, true, F32_F64, FLOATS,
                 (in, out) -> Nd4j.getExecutioner().exec(new Sin(in[0], out))));
-        cases.add(legacy("STRICT", "Cosine", false, false, F32_F64, FLOATS,
+        cases.add(legacy("STRICT", "Cosine", false, true, F32_F64, FLOATS,
                 (in, out) -> Nd4j.getExecutioner().exec(new Cos(in[0], out))));
-        cases.add(legacy("SAME", "Ceiling", false, false, F32_F64, FLOATS,
+        cases.add(legacy("SAME", "Ceiling", false, true, F32_F64, FLOATS,
                 (in, out) -> Nd4j.getExecutioner().exec(new Ceil(in[0], out))));
-        cases.add(legacy("SAME", "Round", false, false, F32_F64, FLOATS,
+        cases.add(legacy("SAME", "Round", false, true, F32_F64, FLOATS,
                 (in, out) -> Nd4j.getExecutioner().exec(new Round(in[0], out))));
         return cases.stream().map(Arguments::of);
     }

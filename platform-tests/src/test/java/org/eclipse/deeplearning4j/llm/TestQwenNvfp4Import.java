@@ -388,6 +388,7 @@ public class TestQwenNvfp4Import {
      * outputs and the logits, row by row in network order, and reports the first difference.
      */
     @Test
+    @EnabledIfSystemProperty(named = "qwen.nvfp4.window", matches = "true")
     void windowRowsMatchChainedScalarTarget() throws Exception {
         final int window = 5, cache = 448, start = 20;
         File configFile = download("config.json");

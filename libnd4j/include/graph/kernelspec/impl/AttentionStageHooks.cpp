@@ -184,6 +184,8 @@ std::string attentionHostRowRejection(const RowDispatch& d, const LaneTableTrait
   // attentionHostKeySegments/logitAt's own attentionKeyExcludedGraph mask (emitHostRows) cover
   // the position-bounded causal read -- the host row kernel's own seqQ == 1 restriction below
   // already matches the cache form's own causal admission (AttentionContract.cpp's gguf branch).
+  if (c.queryMaskSrc >= 0 || c.valueMaskSrc >= 0)
+    return name + ": query/value mask is not lowered by the host row kernel";
   if (c.seqQ != 1)
     return name + ": a " + std::to_string(c.seqQ) +
            "-row query runs FlashAttentionHelper's workspace path (MmulHelper::matmul), whose association no "
@@ -235,6 +237,21 @@ std::string attentionDeviceRowRejection(const RowDispatch& d, const LaneTableTra
   // (attentionHostRowRejection). No build kind decides which: the planner routes here by the same trait.
   if (traits.foldOrder != LaneFoldOrder::DEVICE_BLOCK)
     return name + ": the cooperative key-tile fold is a device-block lane's; a host-chunks lane runs the host row kernel";
+  if (c.valueMaskSrc >= 0) {
+    const int vmInput = dispatchInputOf(d, c.valueMaskSrc);
+    if (vmInput < 0) return name + ": the value mask is not one of the slot's own operands";
+    const std::vector<LongType>& vm = d.slot.inputs.at(static_cast<size_t>(vmInput)).shape;
+    if (vm.empty() || vm.size() > 4 || vm.back() != c.seqK)
+      return name + ": the value mask's declared shape does not match the contract's key length";
+  }
+  if (c.queryMaskSrc >= 0) {
+    const int qmInput = dispatchInputOf(d, c.queryMaskSrc);
+    if (qmInput < 0) return name + ": the query mask is not one of the slot's own operands";
+    std::vector<LongType> qm = d.slot.inputs.at(static_cast<size_t>(qmInput)).shape;
+    while (qm.size() > 2 && qm.back() == 1) qm.pop_back();
+    while (qm.size() > 2 && qm.front() == 1) qm.erase(qm.begin());
+    if (qm.size() > 2) return name + ": the query mask's declared shape is not [B, Sq] or [Sq]";
+  }
   // attentionScores/attentionLogits (scoresSlot/logitsSlot) materialize through their own
   // dedicated KernelStage (kAttentionScoresLogitsPart, admitAttentionScoresStage/
   // emitAttentionScoresRows), admitted and emitted on every lane that admits this primary stage
@@ -394,7 +411,8 @@ AttentionForwardRoute attentionWholeForwardRoute(const RowDispatch& d) {
   const AttentionHostRowOperands o = attentionHostRowOperands(d);
   if (!o.ok()) THROW_EXCEPTION(o.reason.c_str());
   const bool packed = d.row != nullptr && d.row->attentionArgs.packedHeads;
-  return attentionForwardRoute(packed ? 4 : o.queryRank, d.attention.gguf, kCudaArtifact);
+  const bool masked = d.attention.queryMaskSrc >= 0 || d.attention.valueMaskSrc >= 0;
+  return attentionForwardRoute((packed || masked) ? 4 : o.queryRank, d.attention.gguf, kCudaArtifact);
 }
 
 bool attentionWholeScalesQuery(const RowDispatch& d) {
@@ -718,7 +736,7 @@ int attentionSplitKCount(const RowDispatch& d, const LaneTableTraits& traits) {
   if (traits.wholeSpace || traits.foldOrder != LaneFoldOrder::DEVICE_BLOCK) return 1;
   const AttentionContract& c = d.attention;
   if (!c.supported() || attentionForwardRunsStagedProgram(c)) return 1;
-  if (c.scoresSlot >= 0 || c.logitsSlot >= 0) return 1;
+  if (c.scoresSlot >= 0 || c.logitsSlot >= 0 || c.queryMaskSrc >= 0 || c.valueMaskSrc >= 0) return 1;
   const bool largeF16OrF32Head =
       c.valueDim > 64 && c.valueDim <= 256 && (c.valueDim % 32) == 0 && (c.headDim % 32) == 0 &&
       c.headDim >= 32 && c.headDim <= 256 && !d.slot.inputs.empty() &&
@@ -763,6 +781,38 @@ std::vector<ReducePass> attentionDeviceMassPasses() {
   const ExprGraph identity = exprGraphOf([](ExprGraph& g) { return g.input(0); });
   return {reducePass(ReduceMonoid::MAX, -std::numeric_limits<double>::infinity(), identity, identity),
           reducePass(ReduceMonoid::SUM, 0.0, attentionWeightGraph(), identity)};
+}
+
+ExprGraph attentionOnlineSoftmaxFrameGraph() {
+  // Multi-output scalar graph mirroring fusedGQADecodeKernel Step 3:
+  // inputs: (runningMax, runningMass, tileMax) -> outputs: (newMax, rescaledMass).
+  ExprGraph graph;
+  const AttentionBpSoftmaxExprLane lane(graph, false);
+  const auto frame = onlineSoftmaxFrame(lane, graph.input(0), graph.input(1), graph.input(2));
+  graph.setRoot(frame.max);
+  graph.addOutput(frame.mass);
+  return graph;
+}
+
+ExprGraph attentionOnlineSoftmaxTileBlendGraph() {
+  // Multi-output scalar graph mirroring fusedGQADecodeKernel Step 4 (normalizeBeforePv=true):
+  // inputs: (rescaledMass, tileMass, tileMax) -> outputs: (newMass, tileOldWeight, tileInvLNew).
+  // When tileMax == -inf (an all-masked trailing/leading tile that native skips via kvStart < maxKV),
+  // keep tileOldWeight = 1.0 and tileInvLNew = 0.0 so the previous accumulator is bit-preserved.
+  ExprGraph graph;
+  const AttentionBpSoftmaxExprLane lane(graph, false);
+  const Expr rescaledMass = graph.input(0);
+  const Expr tileMass = graph.input(1);
+  const Expr tileMax = graph.input(2);
+  const Expr maskedTile = lane.equal(tileMax, softmaxMaskedScore(lane));
+  const OnlineSoftmaxFrame<Expr> frame{tileMax, rescaledMass, lane.constant(1.0)};
+  const auto blend = onlineSoftmaxBlend(lane, frame, tileMass, /*normalizeBeforePv=*/true);
+  const Expr oldWeight = lane.select(maskedTile, lane.constant(1.0), blend.accumulatorWeight);
+  const Expr invLNew = lane.select(maskedTile, lane.constant(0.0), blend.weightScale);
+  graph.setRoot(blend.mass);
+  graph.addOutput(oldWeight);
+  graph.addOutput(invLNew);
+  return graph;
 }
 
 bool attentionDevicePvSequential(const RowDispatch& d, DataType storageType) {
@@ -1186,6 +1236,29 @@ Plan planOf(const RowDispatch& d) {
     // The part of the bias that applies: its own broadcast extents and the leading seqK columns.
     p.biasSliceShape = p.biasShape;
     p.biasSliceShape.back() = p.seqK;
+  }
+
+  if (c.valueMaskSrc >= 0) {
+    p.valueMask = dispatchInputOf(d, c.valueMaskSrc);
+    if (p.valueMask < 0) return decline("the value mask is not one of the slot's own operands");
+    const std::vector<LongType>& vm = input(p.valueMask).shape;
+    if (vm.empty() || vm.size() > 4 || vm.back() != p.seqK)
+      return decline("the value mask's declared shape does not match the contract's key length");
+    if (vm.size() == 4) p.valueMaskShape = vm;
+    else if (vm.size() == 3) p.valueMaskShape = {vm[0], 1, vm[1], vm[2]};
+    else if (vm.size() == 2) p.valueMaskShape = {vm[0], 1, 1, vm[1]};
+    else p.valueMaskShape = {1, 1, 1, vm[0]};
+  }
+  if (c.queryMaskSrc >= 0) {
+    p.queryMask = dispatchInputOf(d, c.queryMaskSrc);
+    if (p.queryMask < 0) return decline("the query mask is not one of the slot's own operands");
+    std::vector<LongType> qm = input(p.queryMask).shape;
+    while (qm.size() > 2 && qm.back() == 1) qm.pop_back();
+    while (qm.size() > 2 && qm.front() == 1) qm.erase(qm.begin());
+    if (qm.size() > 2) return decline("the query mask's declared shape is not [B, Sq] or [Sq]");
+    const LongType qmB = qm.size() == 2 ? qm[0] : 1;
+    const LongType qmS = qm.size() == 2 ? qm[1] : (qm.size() == 1 ? qm[0] : 1);
+    p.queryMaskShape = {qmB, 1, qmS, 1};
   }
 
   // The outputs: output 0 and the aux outputs a later slot or the caller reads (present K/V, scores, logits).

@@ -169,7 +169,7 @@ public class MatmulSignOfZeroTest extends BaseNd4jTestWithBackends {
         INDArray b = zerosMatrix(DataType.BFLOAT16, 1, N, true);
         String label = "HALF x BFLOAT16 mixed-type GEMM [M,1]x[1,N], K=1, (+0)*(-0)";
         INDArray[] out = Nd4j.exec(new Mmul(a, b, false, false, false));
-        assertEquals(DataType.HALF, out[0].dataType(), label);
+        assertEquals(DataType.FLOAT, out[0].dataType(), label);
         assertAllPositiveZero(out[0], label);
     }
 
@@ -195,11 +195,8 @@ public class MatmulSignOfZeroTest extends BaseNd4jTestWithBackends {
     }
 
     /**
-     * K == 0 never reaches any MmulHelper kernel: matmul.cpp short-circuits on an empty input for
-     * both arithmetic == 0 (the legacy path) and arithmetic == 1 (SERIAL_FMA), and its shape
-     * function forces the allocated output to be genuinely empty (0 elements) whenever either input
-     * is empty. This is a non-conflicting, higher-priority layer above the K == 0 OOB read the
-     * zero-init fix also eliminated inside the kernels themselves.
+     * K == 0 contracts over zero terms: matmul returns a non-empty [M, N] zero-filled (+0.0) output
+     * for both arithmetic == 0 (legacy) and arithmetic == 1 (SERIAL_FMA) without OOB reads.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -209,8 +206,10 @@ public class MatmulSignOfZeroTest extends BaseNd4jTestWithBackends {
             INDArray y = Nd4j.create(DataType.FLOAT, 0, N);
             String label = "K=0 arithmetic=" + arithmetic;
             INDArray[] out = Nd4j.exec(new Mmul(x, y, null, 1.0, 0.0, MMulTranspose.allFalse(), arithmetic));
-            assertTrue(out[0].isEmpty(), label + ": output should be empty");
             assertEquals(DataType.FLOAT, out[0].dataType(), label);
+            assertEquals(M, out[0].size(0), label + ": M");
+            assertEquals(N, out[0].size(1), label + ": N");
+            assertAllPositiveZero(out[0], label);
         }
     }
 

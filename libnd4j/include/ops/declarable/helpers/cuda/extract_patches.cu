@@ -21,6 +21,7 @@
 //  @author sgazeos@gmail.com
 //
 #include <helpers/ConstantTadHelper.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 
 #include <ops/declarable/helpers/axis.h>
@@ -53,73 +54,79 @@ namespace helpers {
 //      - outputOffsets - output TAD offsets
 //
 template <typename T>
-static SD_KERNEL void globalExtractPatchesKernel(bool theSame, int batchCount,
-                                                 int sizeRow, int sizeCol, int rowDim,
-                                                 int colDim, int outRowDim,
-                                                 int outColDim, int strideRow,
-                                                 int strideCol,
-                                                 int rateRow, int rateCol,
-                                                 int rowCast,
-                                                 int colCast, int lastDim,
+static SD_KERNEL void globalExtractPatchesKernel(bool theSame, LongType batchCount,
+                                                 LongType sizeRow, LongType sizeCol, LongType rowDim,
+                                                 LongType colDim, LongType outRowDim,
+                                                 LongType outColDim, LongType strideRow,
+                                                 LongType strideCol,
+                                                 LongType rateRow, LongType rateCol,
+                                                 LongType rowCast,
+                                                 LongType colCast, LongType lastDim,
                                                  const T* input,
                                                  const LongType* patchShape,
                                                  const LongType* inputOffsets,
                                                  T* output,
                                                  const LongType* outTadShape,
                                                  const LongType* outputOffsets) {
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType totalPatches = batchCount * outRowDim * outColDim;
+  const LongType spatialCount = outRowDim * outColDim;
 
-  for (auto batch = threadIdx.x; batch < batchCount; batch+= gridDim.x) {
-    auto patch = input + inputOffsets[batch];
-    auto outMatrix = output + outputOffsets[batch];
+  for (LongType idx = tid; idx < totalPatches; idx += step) {
+    const LongType batch = idx / spatialCount;
+    const LongType rem = idx % spatialCount;
+    const LongType i = rem / outColDim;
+    const LongType j = rem % outColDim;
 
-    for (LongType i = 0; i < outRowDim; i++) {
-      for (LongType j = 0; j < outColDim; j++) {
-        LongType pos = 0;
-        auto rowStart = i * strideRow - (theSame ? rowCast : 0);
-        auto colStart = j * strideCol - (theSame ? colCast : 0);
-        auto rowEnd = rowStart + sizeRow * rateRow;
-        auto colEnd = colStart + sizeCol * rateCol;
-        if (!theSame) {
-          rowEnd = math::sd_min<T>(rowStart + sizeRow * rateRow, rowDim);
-          colEnd = math::sd_min<T>(colStart + sizeCol * rateCol, colDim);
+    const T* patch = input + inputOffsets[batch];
+    T* outMatrix = output + outputOffsets[batch];
+
+    LongType pos = 0;
+    const LongType rowStart = i * strideRow - (theSame ? rowCast : 0);
+    const LongType colStart = j * strideCol - (theSame ? colCast : 0);
+    LongType rowEnd = rowStart + sizeRow * rateRow;
+    LongType colEnd = colStart + sizeCol * rateCol;
+    if (!theSame) {
+      rowEnd = math::sd_min<LongType>(rowEnd, rowDim);
+      colEnd = math::sd_min<LongType>(colEnd, colDim);
+    }
+    for (LongType row = rowStart; row < rowEnd; row += rateRow) {
+      for (LongType col = colStart; col < colEnd; col += rateCol) {
+        const bool setUp = (theSame && row >= 0 && col >= 0 && row < rowDim && col < colDim) || (!theSame);
+        for (LongType pixel = 0; pixel < lastDim; pixel++) {
+          LongType zPos[] = {i, j, pos};
+          LongType zOffset;
+          COORDS2INDEX(shape::rank(outTadShape), shape::stride(outTadShape), zPos, zOffset);
+          if (setUp) {
+            LongType xPos[] = {row, col, pixel};
+            LongType xOffset;
+            COORDS2INDEX(shape::rank(patchShape), shape::stride(patchShape), xPos, xOffset);
+            outMatrix[zOffset] = patch[xOffset];
+          } else {
+            outMatrix[zOffset] = static_cast<T>(0);
+          }
+          pos++;
         }
-        for (auto row = rowStart; row < rowEnd; row += rateRow)
-          for (auto col = colStart; col < colEnd; col += rateCol)
-            for (auto pixel = 0; pixel < lastDim; pixel++) {
-              LongType zPos[] = {i, j, pos};
-              LongType xPos[] = {row, col, pixel};
-              bool setUp = (theSame && row >= 0 && col >= 0 && row < rowDim && col < colDim) || (!theSame);
-
-              if (setUp) {  // VALID or SAME cases
-                LongType zOffset;
-                COORDS2INDEX(shape::rank(outTadShape), shape::stride(outTadShape), zPos, zOffset);
-                LongType xOffset;
-                COORDS2INDEX(shape::rank(patchShape), shape::stride(patchShape), xPos, xOffset);
-                outMatrix[zOffset] = patch[xOffset];
-              }
-              pos++;
-            }
       }
     }
   }
-
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void _extractPatches(LaunchContext* context, NDArray* images, NDArray* output, int sizeRow, int sizeCol,
                             int strideRow, int strideCol, int rateRow, int rateCol, bool theSame) {
-  std::vector<LongType> restDims({1, 2, 3});  // the first and the last dims
-  ResultSet listOfMatricies = images->allTensorsAlongDimension(restDims);
-  ResultSet listOfOutputs = output->allTensorsAlongDimension(restDims);
-  // 3D matrices - 2D matrices of vectors (if last dim is greater than 1)
+  std::vector<LongType> restDims({1, 2, 3});
+  auto inputTad = ConstantTadHelper::getInstance().tadForDimensions(images->shapeInfo(), &restDims);
+  auto outputTad = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &restDims);
 
-  int batchCount = listOfMatricies.size();
-  LongType lastDim = images->sizeAt(3);
-  LongType rowDim = images->sizeAt(1);
-  LongType colDim = images->sizeAt(2);
-  LongType outRowDim = output->sizeAt(1);
-  LongType outColDim = output->sizeAt(2);
+  const LongType batchCount = images->sizeAt(0);
+  const LongType rowDim = images->sizeAt(1);
+  const LongType colDim = images->sizeAt(2);
+  const LongType lastDim = images->sizeAt(3);
+  const LongType outRowDim = output->sizeAt(1);
+  const LongType outColDim = output->sizeAt(2);
   // SAME's leading pad (TF's extract_image_patches / conv SAME), as the CPU helper computes it: the total
   // pad that makes the shape function's ceil(in / stride) windows fit, smaller half first.
   const LongType ksizeRowsEffective = sizeRow + (sizeRow - 1) * (rateRow - 1);
@@ -129,56 +136,26 @@ static void _extractPatches(LaunchContext* context, NDArray* images, NDArray* ou
   const LongType colCast =
       math::sd_max<LongType>(0, (outColDim - 1) * strideCol + ksizeColsEffective - colDim) / 2;
 
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto batch = start; batch < stop; batch += increment) {
-      auto patch = listOfMatricies.at(batch);
-      // allTensorsAlongDimension({1,2,3}) yields rank-3 [rows,cols,channels] patches; only a rank-4
-      // patch (leading batch dim == 1) needs reshaping down to rank-3. Reading sizeAt(3)
-      // unconditionally threw "bad size index 3 for rank 3" on the rank-3 patches, breaking
-      // extract_image_patches on CUDA for every rank-4 input. Read sizeAt(3) only when rank > 3.
-      auto inPatch = patch;
-      if (patch->rankOf() > 3 && patch->sizeAt(0) == 1) {
-        std::vector<sd::LongType> inShape = {patch->sizeAt(1), patch->sizeAt(2), patch->sizeAt(3)};
-        inPatch = patch->reshape('c', inShape, false);
-      }
-      auto outMatrix = listOfOutputs.at(batch);
-      auto outReshape = outMatrix;
-      if (outMatrix->rankOf() > 3 && outMatrix->sizeAt(0) == 1) {
-        std::vector<sd::LongType> outShape = {outMatrix->sizeAt(1), outMatrix->sizeAt(2), outMatrix->sizeAt(3)};
-        outReshape = outMatrix->reshape('c', outShape, false);
-      }
-      for (LongType i = 0; i < outRowDim; i++) {
-        for (LongType j = 0; j < outColDim; j++) {
-          LongType pos = 0;
-          auto rowStart = i * strideRow - (theSame ? rowCast : 0);
-          auto colStart = j * strideCol - (theSame ? colCast : 0);
-          auto rowEnd = rowStart + sizeRow * rateRow;
-          auto colEnd = colStart + sizeCol * rateCol;
-          if (!theSame) {
-            rowEnd = math::sd_min(rowStart + sizeRow * rateRow, rowDim);
-            colEnd = math::sd_min(colStart + sizeCol * rateCol, colDim);
-          }
-          for (auto row = rowStart; row < rowEnd; row += rateRow)
-            for (auto col = colStart; col < colEnd; col += rateCol)
-              for (auto pixel = 0; pixel < lastDim; pixel++) {
-                bool setUp = (theSame && row >= 0
-                              && col >= 0 && row < rowDim
-                              && col < colDim)
-                             || (!theSame);
-                if (setUp) {
-                  outReshape->p<T>(i,j,pos,inPatch->e<T>(row, col, pixel));
-                }
-                pos++;
-              }
-        }
-      }
-      // Cleanup reshaped arrays if they were created
-      if (inPatch != patch) delete inPatch;
-      if (outReshape != outMatrix) delete outReshape;
-    }
-  };
+  const LongType totalPatches = batchCount * outRowDim * outColDim;
+  if (totalPatches <= 0 || lastDim <= 0) return;
 
-  samediff::Threads::parallel_tad(func, 0, batchCount);
+  NDArray::prepareSpecialUse({output}, {images});
+
+  const dim3 launchDims = getLaunchDims("extract_patches");
+  const unsigned int block = launchDims.y > 0 ? launchDims.y : 128u;
+  const LongType neededBlocks = (totalPatches + static_cast<LongType>(block) - 1) / static_cast<LongType>(block);
+  const unsigned int maxGrid = launchDims.x > 0 ? launchDims.x : 256u;
+  const unsigned int grid = static_cast<unsigned int>(math::sd_min<LongType>(neededBlocks, maxGrid));
+
+  auto* stream = context->getCudaStream();
+  globalExtractPatchesKernel<T><<<grid, block, 0, *stream>>>(
+      theSame, batchCount, sizeRow, sizeCol, rowDim, colDim, outRowDim, outColDim,
+      strideRow, strideCol, rateRow, rateCol, rowCast, colCast, lastDim,
+      reinterpret_cast<const T*>(images->specialBuffer()), inputTad->specialShapeInfo(), inputTad->specialOffsets(),
+      reinterpret_cast<T*>(output->specialBuffer()), outputTad->specialShapeInfo(), outputTad->specialOffsets());
+
+  DebugHelper::checkErrorCode(stream, "globalExtractPatchesKernel failed");
+  NDArray::registerSpecialUse({output}, {images});
 }
 BUILD_SINGLE_TEMPLATE( void _extractPatches,
                       (sd::LaunchContext * context, NDArray* input, NDArray* output, int sizeRow, int sizeCol,

@@ -73,8 +73,9 @@ public class CumulativeScanLowPrecisionRoundingTest extends BaseNd4jTestWithBack
 
     private static final boolean[] BOOLS = {false, true};
 
-    /** Native's materialized y, y*g, and reverse ADD scan each narrow once.
-     * Zero inputs deliberately retain native IEEE division (including NaN).
+    /** Native cumprod_bp factors dL/dx = prefixExcl(x) * cumprodBpScan(x, g) with one storage
+     * rounding per materialized tensor (prefixExcl, sArr, and final product), without dividing by x,
+     * so zero inputs yield exact finite derivatives instead of 0/0 NaN.
      * Powers of two keep the scan association exact on both CPU and CUDA.
      */
     @ParameterizedTest
@@ -83,31 +84,86 @@ public class CumulativeScanLowPrecisionRoundingTest extends BaseNd4jTestWithBack
         for (DataType dtype : new DataType[]{DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE}) {
             for (boolean exclusive : BOOLS) for (boolean reverse : BOOLS) {
                 for (boolean zeroInput : BOOLS) for (boolean scalarGradient : BOOLS) {
-                    try (INDArray x = Nd4j.createFromArray(new double[]{1, 2, zeroInput ? 0 : 0.5, 1, 2, 0.5})
-                                 .reshape(1, 6).castTo(dtype);
+                    double[] xVals = new double[]{1, 2, zeroInput ? 0 : 0.5, 1, 2, 0.5};
+                    double[] gVals = scalarGradient
+                            ? new double[]{1.0078125, 1.0078125, 1.0078125, 1.0078125, 1.0078125, 1.0078125}
+                            : new double[]{1.0078125, 0.50390625, 1.015625, 2.015625, 0.25, 1.5};
+                    try (INDArray x = Nd4j.createFromArray(xVals).reshape(1, 6).castTo(dtype);
                          INDArray g = (scalarGradient ? Nd4j.createFromArray(new double[]{1.0078125})
-                                 : Nd4j.createFromArray(new double[]{1.0078125, 0.50390625, 1.015625, 2.015625, 0.25, 1.5})
-                                     .reshape(1, 6)).castTo(dtype);
-                         INDArray y = Nd4j.createUninitialized(dtype, 1, 6);
-                         INDArray expected = Nd4j.createUninitialized(dtype, 1, 6);
+                                 : Nd4j.createFromArray(gVals).reshape(1, 6)).castTo(dtype);
+                         INDArray prefixExcl = Nd4j.createUninitialized(dtype, 1, 6);
                          INDArray actual = Nd4j.createUninitialized(dtype, 1, 6)) {
-                        Nd4j.exec(new CumProd(x, y, exclusive, reverse, 1));
-                        try (INDArray weighted = y.mul(g)) {
-                            Nd4j.exec(new CumSum(weighted, expected, exclusive, !reverse, 1));
-                            expected.divi(x);
-                        }
-                        Nd4j.exec(new CumProdBp(x, g, actual, exclusive, reverse, 1));
-                        String label = dtype + " exclusive=" + exclusive + " reverse=" + reverse
-                                + " zero=" + zeroInput + " scalarGradient=" + scalarGradient;
-                        for (int i = 0; i < 6; i++) {
-                            double want = expected.getDouble(0, i), got = actual.getDouble(0, i);
-                            if (Double.isNaN(want)) assertEquals(true, Double.isNaN(got), label + " NaN at " + i);
-                            else assertEquals(want, got, 0.0, label + " at " + i);
+                        Nd4j.exec(new CumProd(x, prefixExcl, true, reverse, 1));
+                        double[] xStored = x.castTo(DataType.DOUBLE).ravel().toDoubleVector();
+                        double[] gStored = scalarGradient
+                                ? new double[]{g.getDouble(0), g.getDouble(0), g.getDouble(0),
+                                        g.getDouble(0), g.getDouble(0), g.getDouble(0)}
+                                : g.castTo(DataType.DOUBLE).ravel().toDoubleVector();
+                        double[] sVals = cumprodBpScanReference(xStored, gStored, exclusive, reverse,
+                                dtype != DataType.DOUBLE);
+                        try (INDArray sArr = Nd4j.createFromArray(sVals).reshape(1, 6).castTo(dtype);
+                             INDArray expected = prefixExcl.mul(sArr)) {
+                            Nd4j.exec(new CumProdBp(x, g, actual, exclusive, reverse, 1));
+                            String label = dtype + " exclusive=" + exclusive + " reverse=" + reverse
+                                    + " zero=" + zeroInput + " scalarGradient=" + scalarGradient;
+                            for (int i = 0; i < 6; i++) {
+                                double want = expected.getDouble(0, i), got = actual.getDouble(0, i);
+                                assertEquals(want, got, 0.0, label + " at " + i);
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    /** Exact zero-safe suffix scan of helpers/prefix.h cumprodBpScan, accumulated in float or double. */
+    private static double[] cumprodBpScanReference(double[] x, double[] g, boolean exclusive, boolean reverse,
+                                                   boolean floatAcc) {
+        int n = x.length;
+        double[] out = new double[n];
+        if (!reverse) {
+            double acc = 0.0;
+            for (int k = n - 1; k >= 0; k--) {
+                if (exclusive) {
+                    if (k == n - 1) {
+                        acc = 0.0;
+                    } else {
+                        acc = floatAcc ? (float) ((float) acc * (float) x[k + 1] + (float) g[k + 1])
+                                : acc * x[k + 1] + g[k + 1];
+                    }
+                } else {
+                    if (k == n - 1) {
+                        acc = floatAcc ? (float) g[k] : g[k];
+                    } else {
+                        acc = floatAcc ? (float) ((float) acc * (float) x[k + 1] + (float) g[k])
+                                : acc * x[k + 1] + g[k];
+                    }
+                }
+                out[k] = acc;
+            }
+        } else {
+            double acc = 0.0;
+            for (int k = 0; k < n; k++) {
+                if (exclusive) {
+                    if (k == 0) {
+                        acc = 0.0;
+                    } else {
+                        acc = floatAcc ? (float) ((float) acc * (float) x[k - 1] + (float) g[k - 1])
+                                : acc * x[k - 1] + g[k - 1];
+                    }
+                } else {
+                    if (k == 0) {
+                        acc = floatAcc ? (float) g[k] : g[k];
+                    } else {
+                        acc = floatAcc ? (float) ((float) acc * (float) x[k - 1] + (float) g[k])
+                                : acc * x[k - 1] + g[k];
+                    }
+                }
+                out[k] = acc;
+            }
+        }
+        return out;
     }
 
 

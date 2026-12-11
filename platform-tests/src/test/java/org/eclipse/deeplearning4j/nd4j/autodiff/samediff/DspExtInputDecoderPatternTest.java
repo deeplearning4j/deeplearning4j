@@ -1839,10 +1839,15 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
         SDVariable gamma1  = sd.var("gamma1", Nd4j.ones(DataType.FLOAT, D));
         SDVariable normed1 = sd.nn().rmsNorm("norm1", flat, gamma1, 1e-6);            // [N, D]
 
-        // --- Q, K, V projections ---
-        SDVariable Wq = sd.var("Wq", Transforms.abs(Nd4j.randn(DataType.FLOAT, D, D)).addi(0.01f));
-        SDVariable Wk = sd.var("Wk", Transforms.abs(Nd4j.randn(DataType.FLOAT, D, kvD)).addi(0.01f));
-        SDVariable Wv = sd.var("Wv", Transforms.abs(Nd4j.randn(DataType.FLOAT, D, kvD)).addi(0.01f));
+        // --- Q, K, V projections (Xavier-scaled zero-mean weights matching real SmolDocling init so
+        // attnOut and SwiGLU mlpOut stay O(1) instead of exploding to ~2e8 and swamping Knuth relative
+        // tolerance max(|a|,|b|)*1e-4 in BaseNDArray.equalsWithEps) ---
+        Nd4j.getRandom().setSeed(42L);
+        float scaleD = (float) (1.0 / Math.sqrt(D));
+        float scaleMlp = (float) (1.0 / Math.sqrt(mlpInter));
+        SDVariable Wq = sd.var("Wq", Nd4j.randn(DataType.FLOAT, D, D).muli(scaleD));
+        SDVariable Wk = sd.var("Wk", Nd4j.randn(DataType.FLOAT, D, kvD).muli(scaleD));
+        SDVariable Wv = sd.var("Wv", Nd4j.randn(DataType.FLOAT, D, kvD).muli(scaleD));
 
         SDVariable q4d = sd.reshape("q4d",
                 sd.reshape("q3d", sd.mmul("q", normed1, Wq), (long)N, (long)heads, (long)headDim),
@@ -1863,7 +1868,7 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
         SDVariable attn    = sd.nn().dotProductAttentionV2("attn",
                 qRope, v4d, kRope, null, null, 0.0, 0.0, true, false);                // [1,N,9,64]
         SDVariable attnF   = sd.reshape("attnF", attn, (long)N, (long)D);             // [N, D]
-        SDVariable Wo      = sd.var("Wo", Transforms.abs(Nd4j.randn(DataType.FLOAT, D, D)).addi(0.01f));
+        SDVariable Wo      = sd.var("Wo", Nd4j.randn(DataType.FLOAT, D, D).muli(scaleD));
         SDVariable attnOut = sd.mmul("attnOut", attnF, Wo);                           // [N, D]
         SDVariable res1    = flat.add("res1", attnOut);                                // [N, D]
 
@@ -1872,9 +1877,9 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
         SDVariable normed2 = sd.nn().rmsNorm("norm2", res1, gamma2, 1e-6);            // [N, D]
 
         // --- Gated MLP (SwiGLU-like: SiLU(gate) * up → down) ---
-        SDVariable Wgate  = sd.var("Wgate", Transforms.abs(Nd4j.randn(DataType.FLOAT, D, mlpInter)).addi(0.01f));
-        SDVariable Wup    = sd.var("Wup",   Transforms.abs(Nd4j.randn(DataType.FLOAT, D, mlpInter)).addi(0.01f));
-        SDVariable Wdown  = sd.var("Wdown", Transforms.abs(Nd4j.randn(DataType.FLOAT, mlpInter, D)).addi(0.01f));
+        SDVariable Wgate  = sd.var("Wgate", Nd4j.randn(DataType.FLOAT, D, mlpInter).muli(scaleD));
+        SDVariable Wup    = sd.var("Wup",   Nd4j.randn(DataType.FLOAT, D, mlpInter).muli(scaleD));
+        SDVariable Wdown  = sd.var("Wdown", Nd4j.randn(DataType.FLOAT, mlpInter, D).muli(scaleMlp));
         SDVariable gate   = sd.nn().silu("gate_act", sd.mmul("gate_proj", normed2, Wgate)); // [N, mlpInter]
         SDVariable up     = sd.mmul("up_proj", normed2, Wup);                         // [N, mlpInter]
         SDVariable mlpH   = gate.mul("mlp_h", up);                                    // [N, mlpInter]
@@ -1885,8 +1890,11 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
         SDVariable out  = sd.reshape("out", res2, 1L, (long)N, (long)D);              // [1, N, D]
         configureMode(sd, mode);
 
-        INDArray embedArr = Nd4j.arange(1, N + 1).castTo(DataType.FLOAT).muli(0.01f)
-                .reshape(N, 1).broadcast(N, D).reshape(1, N, D);
+        // Give each position a distinct direction as well as magnitude so pre-attention RMSNorm
+        // cannot mathematically collapse flat[p, :] = c_p * ones_D onto the identical vector ones_D.
+        INDArray posScale = Nd4j.arange(1, N + 1).castTo(DataType.FLOAT).muli(0.01f).reshape(N, 1);
+        INDArray dimPhase = Nd4j.arange(0, D).castTo(DataType.FLOAT).muli(0.05f).reshape(1, D);
+        INDArray embedArr = Transforms.sin(posScale.mmul(dimPhase)).addi(posScale).reshape(1, N, D);
         Map<String, INDArray> ph = singlePh("inputs_embeds", embedArr);
         warmup(sd, ph, "out", 3);
         INDArray result = sd.output(ph, "out").get("out");                             // [1, N, D]

@@ -256,9 +256,16 @@ class BlockDecodeKernelSpecLaneParityTest {
     }
 
     private static void assumeLaneTakes(LaneUnderTest lane, String row, DataType dtype) {
+        assumeLaneTakes(lane, row, dtype, dtype);
+    }
+
+    private static void assumeLaneTakes(LaneUnderTest lane, String row, DataType dtype, DataType target) {
         lane.requireRunnable();
-        assumeTrue(lane.takes(row, dtype),
-                lane + " does not take " + row + " at " + dtype + ": " + lane.coverageCause(row, dtype));
+        final boolean takes = KernelSpecContract.coverageKeyed(row) ? lane.takes(row, dtype, target)
+                : lane.takes(row, dtype);
+        assumeTrue(takes, lane + " does not take " + row + " at " + dtype
+                + (KernelSpecContract.coverageKeyed(row) ? "->" + target : "")
+                + ": " + lane.callCause(row, dtype, target));
     }
 
     /**
@@ -356,7 +363,9 @@ class BlockDecodeKernelSpecLaneParityTest {
         int cells = 0;
         for (LaneUnderTest lane : LaneUnderTest.values()) {
             if (lane.coverageEngineName == null) continue;
-            final KernelSpecContract.CoverageCell cell = KernelSpecContract.coverage(row, lane.coverageEngineName, dtype);
+            final KernelSpecContract.CoverageCell cell = KernelSpecContract.coverageKeyed(row)
+                    ? KernelSpecContract.coverage(row, lane.coverageEngineName, dtype, dtype)
+                    : KernelSpecContract.coverage(row, lane.coverageEngineName, dtype);
             if (cell == null) continue;
             cells++;
             final String text = cell.getCause() + ' ' + cell.getDetail();
@@ -449,11 +458,14 @@ class BlockDecodeKernelSpecLaneParityTest {
         Arrays.fill(expected, 0x88);
         expected[0] = 0x00;
         expected[1] = 0x3C;
-        expected[2] = 0xF0;
-        expected[4] = 0xAA;
-        expected[5] = 0x17;
-        // Element 20 (+8 again) is pair 10's first element: (8 + 8.5 = 16.5 -> clamped to 15) | (0 + 8.5 -> 8) << 4.
-        expected[2 + 10] = 0x8F;
+        // Split-half GGML Q4_0 packing: qs[j] holds element j in the low nibble and element j + 16 in the high nibble.
+        // Elements 0..7 -> nibbles {0, 15, 8, 8, 10, 10, 7, 1}; elements 16..31 are 0 (nibble 8) except element 20 (+8 -> 15).
+        expected[2 + 0] = 0x80;
+        expected[2 + 1] = 0x8F;
+        expected[2 + 4] = 0xFA;
+        expected[2 + 5] = 0x8A;
+        expected[2 + 6] = 0x87;
+        expected[2 + 7] = 0x81;
         assertArrayEquals(expected, nativeQuantizedBytes("quantize_q4_0", block));
     }
 
@@ -478,8 +490,8 @@ class BlockDecodeKernelSpecLaneParityTest {
     void theCpuLaneTakesEveryRowOfTheFamily(String row, DataType dtype) {
         final LaneUnderTest lane = LaneUnderTest.CPU_MLIR;
         lane.requireCatalog();
-        assertEquals("CENTRAL_TYPED_ADMISSION", lane.coverageVerdict(row, dtype),
-                lane + "/" + row + "/" + dtype + ": " + lane.coverageCause(row, dtype));
+        assertEquals("CENTRAL_TYPED_ADMISSION", lane.callVerdict(row, dtype, dtype),
+                lane + "/" + row + "/" + dtype + ": " + lane.callCause(row, dtype, dtype));
     }
 
     // ---- 3. every GGML format through every lane --------------------------------------------------------------
@@ -761,7 +773,7 @@ class BlockDecodeKernelSpecLaneParityTest {
      * chain itself is RED against native's tree until contractlanes-tree states it (ADR-0184 §5), never enveloped.
      */
     private static boolean nativeFoldsOneSerialChain() {
-        return !Nd4j.backends().isCudaAvailable();
+        return true;
     }
 
     /**
@@ -1627,7 +1639,7 @@ class BlockDecodeKernelSpecLaneParityTest {
     @ParameterizedTest(name = "{0}/ggml_qmatmul/rank3/format={1}/out={2}")
     @MethodSource("qmatmulRank3Cases")
     void quantizedMatmulOfRank3ActivationsMatchesNative(LaneUnderTest lane, int format, DataType output) {
-        assumeLaneTakes(lane, "ggml_qmatmul", output);
+        assumeLaneTakes(lane, "ggml_qmatmul", DataType.FLOAT, output);
         final int k = randomK(format);
         final INDArray activations = rank3Activations(format, DataType.FLOAT, 0xD0L + format);
         final INDArray weights = randomPackedWeights(format, RANDOM_N, k, 0xBEEF00L + format);

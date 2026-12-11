@@ -118,8 +118,10 @@ void compat_sparse_to_dense(NDArray& values, NDArray& indices, NDArray* def, NDA
     // write out default values, if they are present
     if (def != nullptr) {
       output.assign(def);
+      NDArray::preparePrimaryUse({&output}, {&output, &values, &indices});
+    } else {
+      NDArray::preparePrimaryUse({&output}, {&values, &indices});
     }
-    NDArray::preparePrimaryUse({&output}, {&values, &indices});
     const std::vector<LongType> targets = sparseTargets(indices, values, output);
     BUILD_SINGLE_SELECTOR(values.dataType(), fill_, (values, output, targets), SD_COMMON_TYPES);
     NDArray::registerPrimaryUse({&output}, {&values, &indices});

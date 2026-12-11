@@ -467,6 +467,20 @@ bool planPrimitiveShape(ExprOp op, DataType storage, DataType target, PrimitiveS
                return g.binary(ExprOp::ADD, g.outputExtent(0), g.outputExtent(-1));
              }};
       return true;
+    // SCALAR_INTEGRAL / INPUT_EXTENT / ARG_PARAM: RowDispatchSelect's resolveCallScalars restates INPUT_EXTENT and
+    // ARG_PARAM into SCALAR_INTEGRAL(0) in describeMap before any lane admits or emits it, so every lane is probed
+    // on its real call-scalar restatement and SCALAR_INTEGRAL path.
+    case ExprOp::SCALAR_INTEGRAL:
+    case ExprOp::INPUT_EXTENT:
+      out = {KernelCategory::UNARY_ELEMENTWISE, 1, numeric, -1, numeric, [](ExprGraph& g) -> Expr {
+               return g.inputExtent(0, 0);
+             }};
+      return true;
+    case ExprOp::ARG_PARAM:
+      out = {KernelCategory::UNARY_ELEMENTWISE, 1, numeric, -1, numeric, [](ExprGraph& g) -> Expr {
+               return g.argParam(ExprArgSource::IARG, 0);
+             }};
+      return true;
     // INPUT_GATHER: identity gather over the row's own [uniformRows,
     // uniformCols] sample shape (ReferenceSampleInstance.h's ProbeExtents --
     // every UNARY/BINARY/TERNARY_ELEMENTWISE sample is rank 2), one
@@ -674,6 +688,14 @@ bool planPrimitiveShape(ExprOp op, DataType storage, DataType target, PrimitiveS
       out = {KernelCategory::UNARY_ELEMENTWISE, 1, numeric, -1, numeric,
              [op](ExprGraph& g) -> Expr { return g.unary(op, g.input(0)); }};
       return true;
+    case ExprOp::HIGH_WORD_64:
+      out = {KernelCategory::UNARY_ELEMENTWISE, 1, KDT_I64 | KDT_U64, -1, KDT_I64 | KDT_U64,
+             [](ExprGraph& g) -> Expr { return highWord64(g.input(0)); }};
+      return true;
+    case ExprOp::WORDS_TO_64:
+      out = {KernelCategory::BINARY_ELEMENTWISE, 2, KDT_I64 | KDT_U64, -1, KDT_I64 | KDT_U64,
+             [](ExprGraph& g) -> Expr { return wordsTo64(g.input(0), g.input(1)); }};
+      return true;
 
     case ExprOp::ADD:
     case ExprOp::SUB:
@@ -832,6 +854,7 @@ const KernelSpec* transientPrimitiveRow(ExprOp op, DataType storage, DataType ta
     if (integerValues != 0) builder.signature(signatureOver(integerValues, KernelComputeType::INTEGRAL));
   }
   if (op == ExprOp::SCALAR_PARAM) builder.scalar("value", 0, 1.0);
+  if (op == ExprOp::ARG_PARAM) builder.iArgDefault("value", 0, 1);
   // INPUT_GATHER's single declared input is never read positionally -- the body above reads it
   // exclusively through the g.inputGather(0, ...) leaf, exactly the shape RowDispatchSelect.cpp's
   // real gather-reading rows (resize/crop/select) declare explicitly via

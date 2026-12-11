@@ -216,7 +216,10 @@ public class TestGenerationPipelineAccuracy {
                 "Expected structural tags in output. Text: " + safeSnippet(text, 220));
         assertTrue(normalized.contains("<text>") || normalized.contains("<page>"),
                 "Expected text/page structural tags. Text: " + safeSnippet(text, 220));
-        assertFalse(normalized.startsWith("<doctag><picture>"),
+        // A valid page with a decorative drop-cap/logo may open with <doctag><picture>...<logo></picture>
+        // before emitting <text> prose. Picture-only collapse lacks text tags or real prose content.
+        String strippedProse = normalized.replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+        assertFalse(normalized.startsWith("<doctag><picture>") && strippedProse.length() < 20,
                 "Collapsed to picture-only output. Text: " + safeSnippet(text, 220));
     }
 

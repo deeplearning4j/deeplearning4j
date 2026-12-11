@@ -153,7 +153,7 @@ public class VLMModelDownloader {
         // Docling TableFormer - Table Structure Recognition
         DOCLING_TABLEFORMER_ACCURATE(
                 "docling-tableformer-accurate",
-                "https://huggingface.co/asmud/ds4sd-docling-models-onnx/resolve/main/ds4sd_docling_models_tableformer_accurate_jpqd.onnx",
+                "https://huggingface.co/asmud/ds4sd-docling-models-onnx/resolve/main/tableformer_accurate.onnx",
                 ModelFormat.ONNX,
                 448, 448,
                 "Docling TableFormer Accurate - high accuracy table structure recognition"
@@ -161,7 +161,7 @@ public class VLMModelDownloader {
 
         DOCLING_TABLEFORMER_FAST(
                 "docling-tableformer-fast",
-                "https://huggingface.co/asmud/ds4sd-docling-models-onnx/resolve/main/ds4sd_docling_models_tableformer_fast_jpqd.onnx",
+                "https://huggingface.co/asmud/ds4sd-docling-models-onnx/resolve/main/tableformer_fast.onnx",
                 ModelFormat.ONNX,
                 448, 448,
                 "Docling TableFormer Fast - fast table structure recognition"

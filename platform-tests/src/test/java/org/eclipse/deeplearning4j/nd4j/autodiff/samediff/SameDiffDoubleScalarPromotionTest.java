@@ -40,14 +40,14 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Validates that DOUBLE scalar constants in SameDiff graphs do not cascade
- * through matmul dtype promotion to produce DOUBLE output tensors.
+ * Validates faithful scalar constant dtype preservation across SameDiff FlatBuffer
+ * serialization/deserialization and expected promotion semantics.
  *
- * Root cause: FlatBuffersMapper and SameDiffSerializer deserialize scalar
- * constants via Nd4j.constantScalar(bb.getDouble()) which creates DataType.DOUBLE.
- * matmul.cpp:209 does dtypeZ = max(dtypeX, dtypeY) where DOUBLE(6) > FLOAT(5),
- * cascading DOUBLE through every matmul in the graph. The fix losslessly
- * downcasts DOUBLE scalars to FLOAT when the value survives float32 round-trip.
+ * FlatBuffersMapper and SameDiffSerializer faithfully preserve scalar constant dtypes
+ * (including float-representable DOUBLE values like 0.125 and 0.5) so DOUBLE graphs
+ * passing through save/load or dup()/optimize() are never silently corrupted by a
+ * DOUBLE->FLOAT downcast. Graphs that want FLOAT matmul scaling must use FLOAT scalars;
+ * graphs with DOUBLE scalars preserve DOUBLE dtype.
  */
 @NativeTag
 @Tag(TagNames.SAMEDIFF)
@@ -61,19 +61,17 @@ public class SameDiffDoubleScalarPromotionTest extends BaseNd4jTestWithBackends 
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("DOUBLE scalar should not promote matmul output dtype after serialize/deserialize")
+    @DisplayName("FLOAT scalar preserves FLOAT matmul output dtype after serialize/deserialize")
     public void testDoubleScalarDoesNotPromoteMatmulOutput(Nd4jBackend backend) throws Exception {
         SameDiff sd = SameDiff.create();
 
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, 2, 64);
         SDVariable weight = sd.var("weight", Nd4j.rand(DataType.FLOAT, 64, 64));
-        // 0.125 = 1/sqrt(64) — survives float32 round-trip
-        SDVariable scalingFactor = sd.constant("scale", Nd4j.scalar(DataType.DOUBLE, 0.125));
+        SDVariable scalingFactor = sd.constant("scale", Nd4j.scalar(DataType.FLOAT, 0.125f));
 
         SDVariable mm = sd.mmul("mm", input, weight);
         SDVariable scaled = mm.mul("scaled", scalingFactor);
 
-        // Serialize and reload — the downcast happens at deserialization
         File tmp = File.createTempFile("double_matmul_test", ".fb");
         tmp.deleteOnExit();
         sd.save(tmp, true);
@@ -85,7 +83,7 @@ public class SameDiffDoubleScalarPromotionTest extends BaseNd4jTestWithBackends 
         INDArray result = out.get("scaled");
         assertNotNull(result);
         assertEquals(DataType.FLOAT, result.dataType(),
-                "Output should be FLOAT — DOUBLE scalar 0.125 downcast to FLOAT at deserialization");
+                "Output should stay FLOAT when scaling constant is FLOAT");
         assertEquals(2, result.shape()[0]);
         assertEquals(64, result.shape()[1]);
 
@@ -95,11 +93,12 @@ public class SameDiffDoubleScalarPromotionTest extends BaseNd4jTestWithBackends 
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("Serialized DOUBLE scalars should deserialize as FLOAT when lossless")
+    @DisplayName("Serialized DOUBLE scalars faithfully preserve DOUBLE dtype")
     public void testSerializedDoubleScalarDeserializesAsFloat(Nd4jBackend backend) throws Exception {
         SameDiff sd = SameDiff.create();
-        SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 4);
-        // Use values that survive float32 round-trip: powers of 2 and exact fractions
+        SDVariable x = sd.placeHolder("x", DataType.DOUBLE, -1, 4);
+        // Even float-representable values (0.125, 0.5) must preserve DOUBLE across round-trip
+        // so DOUBLE graphs are never silently corrupted by mixed scalar/op dtypes.
         SDVariable scale = sd.constant("scale", Nd4j.scalar(DataType.DOUBLE, 0.125));
         SDVariable half = sd.constant("half", Nd4j.scalar(DataType.DOUBLE, 0.5));
         SDVariable result = x.add("out", scale).mul(half);
@@ -111,14 +110,15 @@ public class SameDiffDoubleScalarPromotionTest extends BaseNd4jTestWithBackends 
 
         SDVariable loadedScale = loaded.getVariable("scale");
         SDVariable loadedHalf = loaded.getVariable("half");
-        assertEquals(DataType.FLOAT, loadedScale.getArr().dataType(),
-                "0.125 round-trips losslessly to float32, should be FLOAT after load");
-        assertEquals(DataType.FLOAT, loadedHalf.getArr().dataType(),
-                "0.5 round-trips losslessly to float32, should be FLOAT after load");
+        assertEquals(DataType.DOUBLE, loadedScale.getArr().dataType(),
+                "0.125 stored as DOUBLE must faithfully deserialize as DOUBLE");
+        assertEquals(DataType.DOUBLE, loadedHalf.getArr().dataType(),
+                "0.5 stored as DOUBLE must faithfully deserialize as DOUBLE");
 
-        INDArray input = Nd4j.rand(DataType.FLOAT, 3, 4);
+        INDArray input = Nd4j.rand(DataType.DOUBLE, 3, 4);
         Map<String, INDArray> out = loaded.output(Map.of("x", input), "out");
-        assertEquals(DataType.FLOAT, out.get("out").dataType());
+        assertEquals(DataType.DOUBLE, out.get("out").dataType());
+        assertEquals(input.add(0.125), out.get("out"));
     }
 
     @ParameterizedTest

@@ -4450,8 +4450,8 @@ void FlashAttentionHelper::forwardMaskedImpl(
     // the written prefix by the current window and, when config.isCausal, to each query row's own position
     // (a verify window never attends its later rows), writing the output, the weights and the logits.
     // The scale follows forward4D's rule: config.scale, else 1/sqrt(headDim) in double.
-    const double quantScale = config.scale > 0.0f
-        ? static_cast<double>(config.scale)
+    const double quantScale = config.scale > 0.0
+        ? config.scale
         : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(q4->sizeAt(3)));
 #if !(NOT_EXCLUDED(OP_kv_cache_quantize) || NOT_EXCLUDED(OP_kv_cache_dequantize) || \
       NOT_EXCLUDED(OP_dot_product_attention_v2))
@@ -4638,7 +4638,7 @@ void FlashAttentionHelper::forward3D(
   // Compute scale in double to avoid float32 truncation of 1/sqrt(dim).
   // This is critical for DOUBLE inputs: 1/sqrt(3) in float32 loses ~1e-8 relative error.
   // The kernel receives scale as double and applies it as static_cast<T>(scale) inside.
-  double scale = config.scale > 0.0f ? static_cast<double>(config.scale) : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(dim));
+  double scale = config.scale > 0.0 ? config.scale : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(dim));
 
   if (route == kernelspec::AttentionForwardRoute::FORWARD3D_DEVICE) {
     // Use fused CUDA kernel - now supports attention bias!
@@ -4827,7 +4827,7 @@ void FlashAttentionHelper::forward4D(
   const auto valueDim = value->sizeAt(3);
 
   // Use double for scale computation — critical for DOUBLE inputs.
-  double scale = config.scale > 0.0f ? static_cast<double>(config.scale) : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
+  double scale = config.scale > 0.0 ? config.scale : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
   bool validGqaLayout = numKvHeads > 0 && numHeads % numKvHeads == 0;
   REQUIRE_TRUE(validGqaLayout && key->sizeAt(0) == batch && key->sizeAt(3) == headDim &&
                    value->sizeAt(0) == batch && value->sizeAt(1) == seqLenKV && value->sizeAt(2) == numKvHeads &&
@@ -5363,7 +5363,8 @@ void FlashAttentionHelper::forward4D(
   // BLAS GEMM in the workspace fallback) and short-sequence FLOAT32 calls below the tiled SGEMM
   // threshold: executes directly on BSHD with AVX2+F16C, zero permute/tile workspace allocations,
   // and exact float32 online-softmax accumulation matching the in-place KV window path.
-  if (sd::graph::dspIsHostBuild() && !needScores && !needLogits &&
+  if (sd::graph::dspIsHostBuild() && sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff() &&
+      !needScores && !needLogits &&
       directKernelTypes && validGqaLayout &&
       (normBias == nullptr || directBiasReadable) &&
       (qType == DataType::HALF || qType == DataType::BFLOAT16 ||
@@ -5802,8 +5803,8 @@ void FlashAttentionHelper::backward4D(
 
   // Scale in double, exactly as the forward computes it (a float 1/sqrt(dim) is off by ~1e-8
   // relative, visible in DOUBLE gradient checks).
-  const double scale = config.scale > 0.0f
-      ? static_cast<double>(config.scale)
+  const double scale = config.scale > 0.0
+      ? config.scale
       : 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(headDim));
   const LongType headsPerKvHead = numHeads / numKvHeads;
   const double dropProbability = config.dropout;

@@ -12,6 +12,8 @@
 #include <system/selective_rendering/int_types.h>
 #include <system/selective_rendering/uint_types.h>
 
+#include <helpers/ConstantShapeHelper.h>
+#include <helpers/ConstantTadHelper.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <loops/indexreduce.h>
 #include <math/templatemath.h>
@@ -365,6 +367,52 @@ static bool idxRedTryFastLastAxis_(int opNum, sd::DataType xType, sd::DataType z
 }
 #endif
 
+#if defined(HAS_FLOAT8) && defined(HAS_FLOAT32)
+static void widenFp8ToFloat_(sd::DataType xType, const void *hX, const sd::LongType *hXShapeInfo,
+                             std::vector<float> &out) {
+  const sd::LongType len = shape::length(hXShapeInfo);
+  out.resize(static_cast<size_t>(len));
+  const int rank = shape::rank(hXShapeInfo);
+  const sd::LongType *xShape = shape::shapeOf(hXShapeInfo);
+  const sd::LongType *xStride = shape::stride(hXShapeInfo);
+  sd::LongType coords[SD_MAX_RANK];
+  const bool isE5M2 = (xType == sd::DataType::FLOAT8_E5M2);
+  if (isE5M2) {
+    const auto *src = reinterpret_cast<const sd::float8_e5m2 *>(hX);
+    for (sd::LongType i = 0; i < len; ++i) {
+      INDEX2COORDS(i, rank, xShape, coords);
+      sd::LongType offset = 0;
+      COORDS2INDEX(rank, xStride, coords, offset);
+      out[static_cast<size_t>(i)] = static_cast<float>(src[offset]);
+    }
+  } else {
+    const auto *src = reinterpret_cast<const sd::float8_e4m3 *>(hX);
+    for (sd::LongType i = 0; i < len; ++i) {
+      INDEX2COORDS(i, rank, xShape, coords);
+      sd::LongType offset = 0;
+      COORDS2INDEX(rank, xStride, coords, offset);
+      out[static_cast<size_t>(i)] = static_cast<float>(src[offset]);
+    }
+  }
+}
+
+static void *widenFp8ExtraParams_(sd::DataType xType, const void *extraParams, float epFloat[3]) {
+  if (extraParams == nullptr) return nullptr;
+  if (xType == sd::DataType::FLOAT8_E5M2) {
+    const auto *ep = reinterpret_cast<const sd::float8_e5m2 *>(extraParams);
+    epFloat[0] = static_cast<float>(ep[0]);
+    epFloat[1] = static_cast<float>(ep[1]);
+    epFloat[2] = static_cast<float>(ep[2]);
+  } else {
+    const auto *ep = reinterpret_cast<const sd::float8_e4m3 *>(extraParams);
+    epFloat[0] = static_cast<float>(ep[0]);
+    epFloat[1] = static_cast<float>(ep[1]);
+    epFloat[2] = static_cast<float>(ep[2]);
+  }
+  return epFloat;
+}
+#endif
+
 }  // namespace
 
 ////////////////////////////////////////////////////////////////////////
@@ -381,6 +429,28 @@ void NativeOpExecutioner::execIndexReduceScalar(sd::LaunchContext *lc, int opNum
   if (idxRedTryFastScalar_(opNum, xType, hX, hXShapeInfo, fastIdx)) {
     hz[0] = fastIdx;
     return;
+  }
+#endif
+#if defined(HAS_FLOAT8) && defined(HAS_FLOAT32)
+  if (xType == sd::DataType::FLOAT8 || xType == sd::DataType::FLOAT8_E5M2) {
+    std::vector<float> tmp;
+    widenFp8ToFloat_(xType, hX, hXShapeInfo, tmp);
+    const sd::LongType *tmpShape = sd::ConstantShapeHelper::getInstance().vectorShapeInfo(
+        static_cast<sd::LongType>(tmp.size()), sd::DataType::FLOAT32);
+    float epFloat[3] = {0.0f, 0.0f, 0.0f};
+    void *epPtr = widenFp8ExtraParams_(xType, extraParams, epFloat);
+#ifdef HAS_INT32
+    if (zType == sd::DataType::INT32) {
+      hz[0] = functions::indexreduce::IndexReduce<float, int32_t>::execScalar(opNum, tmp.data(), tmpShape, epPtr);
+      return;
+    }
+#endif
+#ifdef HAS_LONG
+    if (zType == sd::DataType::INT64) {
+      hz[0] = functions::indexreduce::IndexReduce<float, sd::LongType>::execScalar(opNum, tmp.data(), tmpShape, epPtr);
+      return;
+    }
+#endif
   }
 #endif
   BUILD_DOUBLE_SELECTOR(xType, zType, hz[0] = functions::indexreduce::IndexReduce,
@@ -408,6 +478,34 @@ void NativeOpExecutioner::execIndexReduce(sd::LaunchContext *lc, int opNum, cons
   }
 #endif
   auto hz = reinterpret_cast<sd::LongType *>(hZ);
+#if defined(HAS_FLOAT8) && defined(HAS_FLOAT32)
+  if (xType == sd::DataType::FLOAT8 || xType == sd::DataType::FLOAT8_E5M2) {
+    std::vector<float> tmp;
+    widenFp8ToFloat_(xType, hX, hXShapeInfo, tmp);
+    const sd::LongType *tmpShape = sd::ConstantShapeHelper::getInstance().createShapeInfo(
+        sd::DataType::FLOAT32, 'c', shape::rank(hXShapeInfo), shape::shapeOf(hXShapeInfo));
+    float epFloat[3] = {0.0f, 0.0f, 0.0f};
+    void *epPtr = widenFp8ExtraParams_(xType, extraParams, epFloat);
+    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(
+        const_cast<sd::LongType *>(tmpShape), dimension, dimensionLength);
+#ifdef HAS_INT32
+    if (zType == sd::DataType::INT32) {
+      functions::indexreduce::IndexReduce<float, int32_t>::exec(
+          opNum, tmp.data(), tmpShape, epPtr, hz, hZShapeInfo, dimension, dimensionLength,
+          tadPack->primaryShapeInfo(), tadPack->primaryOffsets());
+      return;
+    }
+#endif
+#ifdef HAS_LONG
+    if (zType == sd::DataType::INT64) {
+      functions::indexreduce::IndexReduce<float, sd::LongType>::exec(
+          opNum, tmp.data(), tmpShape, epPtr, hz, hZShapeInfo, dimension, dimensionLength,
+          tadPack->primaryShapeInfo(), tadPack->primaryOffsets());
+      return;
+    }
+#endif
+  }
+#endif
   BUILD_DOUBLE_SELECTOR(xType, zType, functions::indexreduce::IndexReduce,
                         ::exec(opNum, hX, hXShapeInfo, extraParams, hz, hZShapeInfo, dimension, dimensionLength,
                                tadShapeInfo, tadOffsets),

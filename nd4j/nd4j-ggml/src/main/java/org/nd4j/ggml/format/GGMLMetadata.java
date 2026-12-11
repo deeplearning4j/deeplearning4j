@@ -230,24 +230,34 @@ public class GGMLMetadata {
     }
 
     /**
-     * Infer the fused RoPE pairing from the architecture name.
-     * LLaMA, Gemma and Granite names get split-half (type 0, ggml NEOX). Qwen, Mistral, Phi,
-     * DeepSeek, Yi and InternLM names get adjacent (type 1, ggml NORM).
+     * Infer the fused RoPE pairing from the GGUF architecture name, matching llama.cpp:
+     * <ul>
+     *   <li>{@code 0} = split-half ({@code LLAMA_ROPE_TYPE_NEOX}): Qwen (except Qwen3.5/Qwen3VL IMROPE),
+     *       Gemma, Granite, LFM2, Llama4, Phi-3.</li>
+     *   <li>{@code 1} = adjacent ({@code LLAMA_ROPE_TYPE_NORM} / 1D {@code IMROPE}): LLaMA 1-3,
+     *       Qwen3.5 / Qwen3VL, Mistral, Mixtral, DeepSeek, Yi, InternLM, Phi-2.</li>
+     * </ul>
      */
     private static int inferRopeType(String architecture) {
         if (architecture == null) return 0;
         String arch = architecture.toLowerCase(Locale.ROOT);
-        // LLaMA, Gemma, and Granite names: split-half pairing
-        if (arch.contains("llama") || arch.contains("gemma") || arch.contains("granite")) {
+        // Qwen3.5 / Qwen3VL use interleaved IMROPE (1D text rotates adjacent pairs = type 1).
+        // Qwen / Qwen2 / Qwen3 / Qwen3Next use split-half NEOX (type 0).
+        if (arch.contains("qwen35") || arch.contains("qwen3.5") || arch.contains("qwen3vl")) {
+            return 1;
+        }
+        if (arch.contains("qwen") || arch.contains("gemma") || arch.contains("granite")
+                || arch.contains("llama4") || arch.contains("lfm2") || arch.contains("phi3")) {
             return 0;
         }
-        // Qwen, Mistral, Phi, DeepSeek, Yi and InternLM names: adjacent pairing
-        if (arch.contains("qwen") || arch.contains("mistral") || arch.contains("mixtral")
+        // LLaMA 1-3 (GGUF converter permutes Q/K weights to NORM), Mistral, Mixtral, Phi-2,
+        // DeepSeek, Yi, and InternLM use adjacent pairing (type 1, ggml NORM).
+        if (arch.contains("llama") || arch.contains("mistral") || arch.contains("mixtral")
                 || arch.contains("phi") || arch.contains("deepseek") || arch.contains("yi")
                 || arch.contains("internlm")) {
             return 1;
         }
-        // Default: standard RoPE for unknown architectures
+        // Default: split-half RoPE for unknown architectures
         return 0;
     }
 

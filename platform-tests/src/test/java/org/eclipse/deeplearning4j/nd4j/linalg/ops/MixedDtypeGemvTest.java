@@ -142,7 +142,7 @@ public class MixedDtypeGemvTest extends BaseNd4jTestWithBackends {
         }
     }
 
-    /** An output the op allocates has the wider input type, the first on a tie, as Java's Mmul. */
+    /** An output the op allocates has the promoted input type (ADR-0166: HALF x BFLOAT16 -> FLOAT). */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void allocatedOutputHasTheWiderInputType(Nd4jBackend backend) {
@@ -150,8 +150,8 @@ public class MixedDtypeGemvTest extends BaseNd4jTestWithBackends {
                 {DataType.FLOAT, DataType.BFLOAT16, DataType.FLOAT},
                 {DataType.BFLOAT16, DataType.FLOAT, DataType.FLOAT},
                 {DataType.HALF, DataType.DOUBLE, DataType.DOUBLE},
-                {DataType.HALF, DataType.BFLOAT16, DataType.HALF},
-                {DataType.BFLOAT16, DataType.HALF, DataType.BFLOAT16}};
+                {DataType.HALF, DataType.BFLOAT16, DataType.FLOAT},
+                {DataType.BFLOAT16, DataType.HALF, DataType.FLOAT}};
         for (DataType[] c : cases) {
             INDArray x = Nd4j.ones(c[0], 1, 8);
             INDArray y = Nd4j.ones(c[1], 8, 5);

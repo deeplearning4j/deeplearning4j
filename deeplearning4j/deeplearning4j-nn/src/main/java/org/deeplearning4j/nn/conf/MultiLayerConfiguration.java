@@ -50,6 +50,7 @@ import org.nd4j.linalg.lossfunctions.impl.LossBinaryXENT;
 import org.nd4j.linalg.lossfunctions.impl.LossMCXENT;
 import org.nd4j.linalg.lossfunctions.impl.LossMSE;
 import org.nd4j.linalg.lossfunctions.impl.LossNegativeLogLikelihood;
+import org.nd4j.shade.jackson.core.JsonParser;
 import org.nd4j.shade.jackson.databind.*;
 import org.nd4j.shade.jackson.databind.deser.BeanDeserializerModifier;
 import org.nd4j.shade.jackson.databind.exc.InvalidTypeIdException;
@@ -110,6 +111,7 @@ public class MultiLayerConfiguration implements Serializable, Cloneable {
         ret.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         ret.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
         ret.configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
+        ret.configure(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION, true);
         ret.enable(SerializationFeature.INDENT_OUTPUT);
 
         SimpleModule customDeserializerModule = new SimpleModule();
@@ -135,6 +137,7 @@ public class MultiLayerConfiguration implements Serializable, Cloneable {
         ret.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         ret.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
         ret.configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
+        ret.configure(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION, true);
         ret.enable(SerializationFeature.INDENT_OUTPUT);
         SimpleModule customDeserializerModule = new SimpleModule();
         customDeserializerModule.setDeserializerModifier(new BeanDeserializerModifier() {
@@ -388,17 +391,26 @@ public class MultiLayerConfiguration implements Serializable, Cloneable {
                         return false; //Should never happen...
                     JsonNode layerWrapperNode = outputLayerNNCNode.get("layer");
 
-                    if (layerWrapperNode == null || layerWrapperNode.size() != 1) {
+                    if (layerWrapperNode == null) {
                         return true;
                     }
 
-                    JsonNode layerNode = layerWrapperNode.elements().next();
+                    // Handle both @class format (1.0.0-beta3 and earlier with @class) and wrapper format
+                    JsonNode layerNode;
+                    if (layerWrapperNode.has("@class")) {
+                        layerNode = layerWrapperNode;
+                    } else if (layerWrapperNode.size() == 1) {
+                        layerNode = layerWrapperNode.elements().next();
+                    } else {
+                        return true;
+                    }
                     JsonNode weightInit = layerNode.get("weightInit"); //Should only have 1 element: "dense", "output", etc
                     JsonNode distribution = layerNode.get("dist");
 
                     Distribution dist = null;
                     if(distribution != null) {
-                        dist = mapper.treeToValue(distribution, Distribution.class);
+                        ObjectMapper distMapper = distribution.has("@class") ? mapper : JsonMappers.getLegacyMapper();
+                        dist = distMapper.treeToValue(distribution, Distribution.class);
                     }
 
                     if (weightInit != null) {

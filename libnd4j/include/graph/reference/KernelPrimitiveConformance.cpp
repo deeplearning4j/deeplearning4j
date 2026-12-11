@@ -3390,6 +3390,15 @@ void addExprPerCallLaneConditions(const KernelLane<Lane>& tables, const RowDispa
     }
     return;
   }
+  if (call.kind == RowProgramKind::SCAN) {
+    if constexpr (LaneWholeSpace<Lane>::value) {
+      const Lane probe{};
+      if (scan_stage::tensorized::runsSerialFold(probe)) perCall.push_back(ProgramCondition::LANE_SERIAL_SCAN);
+      if (scan_stage::tensorized::runsSerialAffineFold(probe))
+        perCall.push_back(ProgramCondition::LANE_SERIAL_AFFINE_SCAN);
+    }
+    return;
+  }
   if (call.kind == RowProgramKind::COMPACTION) {
     if constexpr (LaneWholeSpace<Lane>::value) {
       const CompactionProgram program = dispatchCompactionProgram(call);
@@ -5808,10 +5817,13 @@ void buildPrimitiveConformanceReport(std::string& cached) {
       const std::string probeClass = colon == std::string::npos ? probeStr : probeStr.substr(0, colon);
       const std::pair<std::string, std::string> target = primitiveProbeTarget(probeClass, probe.rowName);
       out << "PRIMITIVE_PROBE_TARGET " << probe.probeName << " " << target.first << " " << target.second << "\n";
-      // PRIMITIVE_PROBE_ROW <probeName> <rowName>: the KernelSpec row the probe runs. A label's suffix is not
-      // always the row (a "#lenN" length variant, a "thresholdedrelu_bp/theta_equal" argument variant), and a
-      // composition probe (kCompositionProbes) runs a graph, not a row, so it has no such line.
-      out << "PRIMITIVE_PROBE_ROW " << probe.probeName << " " << probe.rowName << "\n";
+      // PRIMITIVE_PROBE_ROW <probeName> <rowName>: the canonical KernelSpec row the probe runs. A label's suffix is not
+      // always the row (a "#lenN" length variant, a "thresholdedrelu_bp/theta_equal" argument variant), and a probe
+      // table entry may name an alias (e.g. "cos" -> "transform_strict/Cosine") that kernelSpecRowSweepReport rejects
+      // unless canonicalized; a composition probe (kCompositionProbes) runs a graph, not a row, so it has no such line.
+      const KernelSpec* resolvedRow = findRowByName(probe.rowName);
+      out << "PRIMITIVE_PROBE_ROW " << probe.probeName << " "
+          << (resolvedRow != nullptr ? resolvedRow->name : std::string(probe.rowName)) << "\n";
     }
     clock.mark("probe_targets");
 

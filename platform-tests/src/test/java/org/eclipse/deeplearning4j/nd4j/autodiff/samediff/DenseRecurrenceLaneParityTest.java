@@ -14,6 +14,7 @@ import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMLayer;
@@ -207,6 +208,7 @@ class DenseRecurrenceLaneParityTest {
         INDArray[] expected = nativeLstmLayer(xArr, wxArr, whArr, bArr, config, numOutputs);
 
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = lane.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -231,13 +233,6 @@ class DenseRecurrenceLaneParityTest {
             String context = lane + ":lstmLayer:" + dtype + ":h=" + hiddenSize
                     + ":seq=" + retFullSeq + ":lastH=" + retLastH + ":lastC=" + retLastC;
 
-            for (int run = 0; run < 2; run++) {
-                Map<String, INDArray> result = sd.output(Collections.emptyMap(), names);
-                for (int i = 0; i < numOutputs; i++) {
-                    assertMatchesNative(expected[i], result.get(names[i]), context + " out=" + i + " run=" + run);
-                }
-            }
-
             if (provenLstmLayerLane(lane, hiddenSize, retFullSeq, retLastC)) {
                 Map<String, INDArray> inLane = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), names), context);
@@ -245,8 +240,22 @@ class DenseRecurrenceLaneParityTest {
                     assertMatchesNative(expected[i], inLane.get(names[i]), context + " out=" + i + " in-lane");
                 }
                 lane.assertEmittedInLane(sd.dsp(), "lstmLayer", DspDiagnostics.getJsonReport(), context);
+            } else {
+                boolean prevBlas = Nd4j.getEnvironment().isEnableBlas();
+                Nd4j.getEnvironment().setEnableBlas(false);
+                try {
+                    for (int run = 0; run < 2; run++) {
+                        Map<String, INDArray> result = sd.output(Collections.emptyMap(), names);
+                        for (int i = 0; i < numOutputs; i++) {
+                            assertMatchesNative(expected[i], result.get(names[i]), context + " out=" + i + " run=" + run);
+                        }
+                    }
+                } finally {
+                    Nd4j.getEnvironment().setEnableBlas(prevBlas);
+                }
             }
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -310,7 +319,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native lstmLayer execution/context close failed", e);
         }
@@ -354,6 +363,7 @@ class DenseRecurrenceLaneParityTest {
         INDArray expected = nativeGru(xArr, hIArr, wxArr, whArr, bArr, bRcArr, linearBeforeReset);
 
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = lane.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -374,18 +384,25 @@ class DenseRecurrenceLaneParityTest {
 
             String context = lane + ":gru:" + dtype + ":h=" + hiddenSize + ":lbr=" + linearBeforeReset
                     + ":bRc=" + hasRecurrentBias;
-            for (int run = 0; run < 2; run++) {
-                INDArray actual = sd.output(Collections.emptyMap(), h.name()).get(h.name());
-                assertMatchesNative(expected, actual, context + " run=" + run);
-            }
-
             if (provenGruLane(lane, hasRecurrentBias)) {
                 INDArray inLane = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), h.name()).get(h.name()), context);
                 assertMatchesNative(expected, inLane, context + " in-lane");
                 lane.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
+            } else {
+                boolean prevBlas = Nd4j.getEnvironment().isEnableBlas();
+                Nd4j.getEnvironment().setEnableBlas(false);
+                try {
+                    for (int run = 0; run < 2; run++) {
+                        INDArray actual = sd.output(Collections.emptyMap(), h.name()).get(h.name());
+                        assertMatchesNative(expected, actual, context + " run=" + run);
+                    }
+                } finally {
+                    Nd4j.getEnvironment().setEnableBlas(prevBlas);
+                }
             }
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -403,7 +420,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h);
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native gru execution/context close failed", e);
         }
@@ -430,7 +447,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native gru (clip) execution/context close failed", e);
         }
@@ -468,6 +485,7 @@ class DenseRecurrenceLaneParityTest {
         INDArray expected = nativeGruClip(xArr, hIArr, wxArr, whArr, bArr, bRcArr, linearBeforeReset, clip);
 
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT)) {
@@ -493,6 +511,7 @@ class DenseRecurrenceLaneParityTest {
             assertMatchesNative(expected, actual, context);
             LaneUnderTest.TRITON.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -559,7 +578,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native gru (seqLen) execution/context close failed", e);
         }
@@ -569,6 +588,7 @@ class DenseRecurrenceLaneParityTest {
     private void assertGruForcedTritonMatchesInLane(INDArray x, INDArray hI, INDArray wx, INDArray wh, INDArray b,
                                                        INDArray seqLenArr, INDArray expected, String context) {
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -597,6 +617,7 @@ class DenseRecurrenceLaneParityTest {
             assertMatchesNative(expected, actual, context);
             LaneUnderTest.TRITON.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -690,6 +711,7 @@ class DenseRecurrenceLaneParityTest {
             if (!lane.runnableHere()) continue;
             ranLanes++;
             boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+            Runnable restoreLane = lane.applyEnvironment();
             try (SameDiff sd = SameDiff.create();
                  DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                          DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -729,6 +751,7 @@ class DenseRecurrenceLaneParityTest {
                     lane.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
                 }
             } finally {
+                restoreLane.run();
                 InferenceSession.setDynamicShapePlanEnabled(previousDsp);
             }
         }
@@ -755,7 +778,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native gru (candidate activation) execution/context close failed", e);
         }
@@ -793,6 +816,7 @@ class DenseRecurrenceLaneParityTest {
         INDArray[] expected = nativeSru(xArr, wArr, bArr, c0Arr);
 
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = lane.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -812,22 +836,30 @@ class DenseRecurrenceLaneParityTest {
             sd.setDspNativeAutoCompileEnabled(true);
 
             String context = lane + ":sru:" + dtype + ":h=" + hiddenSize;
-            for (int run = 0; run < 2; run++) {
-                Map<String, INDArray> result = sd.output(Collections.emptyMap(), out[0].name(), out[1].name());
-                assertMatchesNative(expected[0], result.get(out[0].name()), context + " out=h run=" + run);
-                assertMatchesNative(expected[1], result.get(out[1].name()), context + " out=c run=" + run);
-            }
             if (provenSruLane(lane, hiddenSize)) {
                 Map<String, INDArray> inLane = lane.executeInLane(sd,
                         () -> sd.output(Collections.emptyMap(), out[0].name(), out[1].name()), context);
                 assertMatchesNative(expected[0], inLane.get(out[0].name()), context + " out=h in-lane");
                 assertMatchesNative(expected[1], inLane.get(out[1].name()), context + " out=c in-lane");
                 lane.assertEmittedInLane(sd.dsp(), "sru", DspDiagnostics.getJsonReport(), context);
+            } else {
+                boolean prevBlas = Nd4j.getEnvironment().isEnableBlas();
+                Nd4j.getEnvironment().setEnableBlas(false);
+                try {
+                    for (int run = 0; run < 2; run++) {
+                        Map<String, INDArray> result = sd.output(Collections.emptyMap(), out[0].name(), out[1].name());
+                        assertMatchesNative(expected[0], result.get(out[0].name()), context + " out=h run=" + run);
+                        assertMatchesNative(expected[1], result.get(out[1].name()), context + " out=c run=" + run);
+                    }
+                } finally {
+                    Nd4j.getEnvironment().setEnableBlas(prevBlas);
+                }
             }
             // sru is unconditionally liftable above the budget too (provenSruLane's own comment),
             // so every TRITON/CPU_MLIR cell above asserted strict compiled-lane proof, not just
             // the small ones -- there is no declined-to-native sru cell left on those two lanes.
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -845,7 +877,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.allowHelpers(false);
             ctx.setInputArrays(op.inputArguments());
             ctx.setOutputArrays(h, c);
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native sru execution/context close failed", e);
         }
@@ -959,7 +991,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native lstmLayer (peephole) execution/context close failed", e);
         }
@@ -974,6 +1006,7 @@ class DenseRecurrenceLaneParityTest {
                                                                      LSTMLayerConfig config, INDArray[] expected,
                                                                      String context) {
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -1006,6 +1039,7 @@ class DenseRecurrenceLaneParityTest {
             }
             LaneUnderTest.TRITON.assertEmittedInLane(sd.dsp(), "lstmLayer", DspDiagnostics.getJsonReport(), context);
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -1184,7 +1218,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native lstmLayer (BIDIR_SUM) execution/context close failed", e);
         }
@@ -1214,7 +1248,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native lstmLayer (BIDIR_SUM, seqLen) execution/context close failed", e);
         }
@@ -1290,7 +1324,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native lstmLayer (BIDIR_CONCAT) execution/context close failed", e);
         }
@@ -1320,7 +1354,7 @@ class DenseRecurrenceLaneParityTest {
             ctx.setIArguments(op.iArgs());
             ctx.setTArguments(op.tArgs());
             ctx.setBArguments(op.bArgs());
-            Nd4j.exec(op, ctx);
+            execNativeFramework(op, ctx);
         } catch (Exception e) {
             throw new RuntimeException("native lstmLayer (BIDIR_EXTRA_DIM) execution/context close failed", e);
         }
@@ -1440,6 +1474,7 @@ class DenseRecurrenceLaneParityTest {
         INDArray[] expected = nativeLstmLayer(xArr, wxArr, whArr, bArr, config, 2);
 
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT)) {
@@ -1462,6 +1497,7 @@ class DenseRecurrenceLaneParityTest {
             assertMatchesNative(expected[1], result.get(out[1].name()), context + " lastC");
             LaneUnderTest.TRITON.assertEmittedInLane(sd.dsp(), "lstmLayer", DspDiagnostics.getJsonReport(), context);
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -1500,6 +1536,7 @@ class DenseRecurrenceLaneParityTest {
                                                              INDArray seqLenArr, LSTMLayerConfig config,
                                                              INDArray[] expected, String context) {
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        Runnable restoreLane = LaneUnderTest.TRITON.applyEnvironment();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                      DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
@@ -1537,6 +1574,7 @@ class DenseRecurrenceLaneParityTest {
             }
             LaneUnderTest.TRITON.assertEmittedInLane(sd.dsp(), "lstmLayer", DspDiagnostics.getJsonReport(), context);
         } finally {
+            restoreLane.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }
@@ -1650,6 +1688,17 @@ class DenseRecurrenceLaneParityTest {
         }
     }
 
+    /** Runs native reference in libnd4j's framework contraction order (BLAS delegation off), matching ReferenceLaneHarness. */
+    private static void execNativeFramework(CustomOp op, OpContext ctx) {
+        boolean previousBlas = Nd4j.getEnvironment().isEnableBlas();
+        Nd4j.getEnvironment().setEnableBlas(false);
+        try {
+            Nd4j.exec(op, ctx);
+        } finally {
+            Nd4j.getEnvironment().setEnableBlas(previousBlas);
+        }
+    }
+
     /** A lane's output is native's own bits (ADR-0184, decision 5). */
     private static void assertMatchesNative(INDArray expected, INDArray actual, String context) {
         try {
@@ -1747,7 +1796,9 @@ class DenseRecurrenceLaneParityTest {
             sd.setDspNativeAutoCompileEnabled(true);
 
             String context = "CPU_MLIR:gru:hInitPropagationPoison";
-            INDArray actual = sd.output(Collections.emptyMap(), h.name()).get(h.name());
+            INDArray actual = LaneUnderTest.CPU_MLIR.executeInLane(sd,
+                    () -> sd.output(Collections.emptyMap(), h.name()).get(h.name()), context);
+            LaneUnderTest.CPU_MLIR.assertEmittedInLane(sd.dsp(), "gru", DspDiagnostics.getJsonReport(), context);
             INDArray actualT0 = actual.get(NDArrayIndex.point(0), NDArrayIndex.all(), NDArrayIndex.all());
             INDArray actualT1 = actual.get(NDArrayIndex.point(1), NDArrayIndex.all(), NDArrayIndex.all());
             System.out.println("testGruCpuMlirHInitPropagationPoison: CPU_MLIR t=0 = " + actualT0);

@@ -1982,25 +1982,34 @@ SD_DEVICE SD_INLINE double __sync_val_compare_and_swap_custom(double* address, d
   return __sync_val_compare_and_swap_custom<double>(address, compare, val);
 }
 
-// SD_INLINE atomicCAS implementations for integer types
+// SD_INLINE atomicCAS implementations for integer types: delegate to CUDA hardware ::atomicCAS
+// so every CAS-based 8/16/32/64-bit atomic inside sd::math::atomics is genuinely atomic across threads.
 SD_DEVICE SD_INLINE int atomicCAS(int* address, int compare, int val) {
-  return (int) __sync_val_compare_and_swap_custom((unsigned int*)address, (unsigned int)compare, (unsigned int)val);
+  return ::atomicCAS(address, compare, val);
 }
 
 SD_DEVICE SD_INLINE unsigned int atomicCAS(unsigned int* address, unsigned int compare, unsigned int val) {
-  return __sync_val_compare_and_swap_custom(address, compare, val);
+  return ::atomicCAS(address, compare, val);
 }
 
 SD_DEVICE SD_INLINE unsigned long long int atomicCAS(unsigned long long int* address,
                                                      unsigned long long int compare,
                                                      unsigned long long int val) {
-  return __sync_val_compare_and_swap_custom(address, compare, val);
+  return ::atomicCAS(address, compare, val);
 }
 
-SD_DEVICE SD_INLINE unsigned long   atomicCAS(unsigned long * address,
+SD_DEVICE SD_INLINE unsigned long atomicCAS(unsigned long* address,
                                             unsigned long compare,
-                                            unsigned long  val) {
-  return __sync_val_compare_and_swap_custom(address, compare, val);
+                                            unsigned long val) {
+  if constexpr (sizeof(unsigned long) == sizeof(unsigned long long int)) {
+    return static_cast<unsigned long>(::atomicCAS(reinterpret_cast<unsigned long long int*>(address),
+                                                  static_cast<unsigned long long int>(compare),
+                                                  static_cast<unsigned long long int>(val)));
+  } else {
+    return static_cast<unsigned long>(::atomicCAS(reinterpret_cast<unsigned int*>(address),
+                                                  static_cast<unsigned int>(compare),
+                                                  static_cast<unsigned int>(val)));
+  }
 }
 
 template <typename T>

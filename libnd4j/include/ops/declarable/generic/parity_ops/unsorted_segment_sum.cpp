@@ -30,26 +30,45 @@ CUSTOM_OP_IMPL(unsorted_segment_sum, 2, 1, false, 0, 0) {
   auto idxSegments = INPUT_VARIABLE(1);
   auto segmentedOutput = OUTPUT_VARIABLE(0);
   LongType numOfClasses = block.width() == 3 ? INPUT_VARIABLE(2)->e<LongType>(0) : INT_ARG(0);
-  REQUIRE_TRUE(input->rankOf() >= 1, 0, "unsorted_segment_sum: the input should have rank >= 1, but it is a scalar.");
-  REQUIRE_TRUE(idxSegments->rankOf() >= 1 && idxSegments->lengthOf() >= 1, 0,
+  const bool scalarPair = input->rankOf() == 0 && idxSegments->rankOf() == 0;
+  REQUIRE_TRUE(input->rankOf() >= 1 || scalarPair, 0,
+               "unsorted_segment_sum: the input should have rank >= 1, but it is a scalar.");
+  REQUIRE_TRUE((idxSegments->rankOf() >= 1 && idxSegments->lengthOf() >= 1) || scalarPair, 0,
                "unsorted_segment_sum: segment indexes array should be a non-empty array, but it has rank %i.",
                idxSegments->rankOf());
   REQUIRE_TRUE(numOfClasses >= 0, 0, "unsorted_segment_sum: the number of segments should not be negative, but it is %lld.",
                static_cast<long long>(numOfClasses));
-  REQUIRE_TRUE(idxSegments->lengthOf() == 1 || idxSegments->lengthOf() == input->sizeAt(0), 0,
+  REQUIRE_TRUE(scalarPair || idxSegments->lengthOf() == 1 || idxSegments->lengthOf() == input->sizeAt(0), 0,
                "unsorted_segment_sum: segment indexes array length should be equal to the input first dimension, but "
                "%ld != %ld.",
-               idxSegments->lengthOf(), input->sizeAt(0));
+               idxSegments->lengthOf(), scalarPair ? 1L : input->sizeAt(0));
   REQUIRE_TRUE(segmentedOutput->dataType() == input->dataType(), 0,
                "unsorted_segment_sum: the output type (%s) should be the input type (%s).",
                DataTypeUtils::asString(segmentedOutput->dataType()).c_str(),
                DataTypeUtils::asString(input->dataType()).c_str());
 
+  NDArray* inputView = nullptr;
+  NDArray* idxView = nullptr;
+  if (scalarPair) {
+    std::vector<LongType> oneDim = {1};
+    inputView = input->reshape(input->ordering(), oneDim, false);
+    idxView = idxSegments->reshape(idxSegments->ordering(), oneDim, false);
+    input = inputView;
+    idxSegments = idxView;
+  }
+
   LongType wrong;
-  REQUIRE_TRUE(helpers::unsortedSegmentIndicesValidate(block.launchContext(), idxSegments, numOfClasses, wrong), 0,
-               "unsorted_segment_sum: segment indices should be in range [0, %lld), but the id %lld is not.",
-               static_cast<long long>(numOfClasses), static_cast<long long>(wrong));
+  const bool validIds = helpers::unsortedSegmentIndicesValidate(block.launchContext(), idxSegments, numOfClasses, wrong);
+  if (!validIds) {
+    delete inputView;
+    delete idxView;
+    REQUIRE_TRUE(false, 0,
+                 "unsorted_segment_sum: segment indices should be in range [0, %lld), but the id %lld is not.",
+                 static_cast<long long>(numOfClasses), static_cast<long long>(wrong));
+  }
   helpers::unsortedSegmentSumFunctor(block.launchContext(), input, idxSegments, numOfClasses, segmentedOutput);
+  delete inputView;
+  delete idxView;
   return Status::OK;
 }
 

@@ -70,4 +70,17 @@ public interface SequenceLearningAlgorithm<T extends SequenceElement> {
     void finish();
 
     void finish(INDArray inferenceVector);
+
+    /**
+     * Synchronize per-device parameter replicas back to the lookup table and rebroadcast across devices
+     * after multi-device training.
+     *
+     * @param deviceSequenceCounts number of sequences trained on each device during the epoch
+     */
+    default void synchronizeDevices(long[] deviceSequenceCounts) {
+        ElementsLearningAlgorithm<T> ela = getElementsLearningAlgorithm();
+        if (ela != null) {
+            ela.synchronizeDevices(deviceSequenceCounts);
+        }
+    }
 }

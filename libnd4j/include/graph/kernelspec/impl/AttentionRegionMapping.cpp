@@ -64,8 +64,8 @@ bool projectAttentionRegion(const RowDispatch& d, DispatchProgramMetadata& resul
   }
   // ATTENTION/1 binds output 0 alone and has no mask role: dot_product_attention's key mask and
   // softmax weights are the staged native-mirror program's (dispatchAttentionFwdStages).
-  if (c.keyMaskSrc >= 0 || c.weightsSlot >= 0) {
-    result.reason = "ATTENTION/1 states no dot_product_attention key mask or softmax-weights output";
+  if (c.keyMaskSrc >= 0 || c.weightsSlot >= 0 || c.queryMaskSrc >= 0 || c.valueMaskSrc >= 0) {
+    result.reason = "ATTENTION/1 states no attention query/value/key mask or softmax-weights output";
     return false;
   }
   const int q = dispatchInputOf(d, c.qSrc);

@@ -146,6 +146,12 @@ public class OpaqueNDArrayTests extends BaseNd4jTestWithBackends {
             assertEquals(view, view2);
         }
 
+        INDArray offsetView = arr.get(NDArrayIndex.all(), NDArrayIndex.interval(1,2));
+        try (OpaqueNDArray opaqueOffsetView = OpaqueNDArray.fromINDArrayUncached(offsetView)) {
+            INDArray offsetView2 = OpaqueNDArray.toINDArray(opaqueOffsetView);
+            assertEquals(offsetView, offsetView2);
+        }
+
         INDArray arr3 = arr.castTo(DataType.INT32);
         try (OpaqueNDArray opaque3 = OpaqueNDArray.fromINDArrayUncached(arr3)) {
             INDArray arr4 = OpaqueNDArray.toINDArray(opaque3);

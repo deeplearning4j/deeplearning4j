@@ -15,6 +15,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastMulOp;
 import org.nd4j.linalg.api.ops.impl.scalar.ScalarAdd;
+import org.nd4j.linalg.api.ops.impl.scalar.comparison.ScalarGreaterThan;
 import org.nd4j.linalg.api.ops.impl.transforms.bool.MatchConditionTransform;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
@@ -175,14 +176,27 @@ public class LegacyOpContextValidationTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("configs")
     public void scalarValidationRejectsTheContextOutputType(Nd4jBackend backend) throws Exception {
-        ScalarAdd op = new ScalarAdd();
-        op.setScalar(Nd4j.scalar(DataType.FLOAT, 2));
+        // ADR-0203 §8: non-boolean scalar ops allow any numeric output type (converting once at store),
+        // while SCALAR_BOOL ops must still reject non-BOOL context outputs.
+        ScalarAdd addOp = new ScalarAdd();
+        addOp.setScalar(Nd4j.scalar(DataType.FLOAT, 2));
+        INDArray addOut = Nd4j.ones(DataType.INT, 3);
+        try (OpContext context = Nd4j.getExecutioner().buildContext()) {
+            context.setInputArray(0, Nd4j.ones(DataType.FLOAT, 3));
+            context.setOutputArray(0, addOut);
+            assertTrue(addOp.validateDataTypes(context, false));
+            Nd4j.getExecutioner().exec(addOp, context);
+            assertEquals(Nd4j.valueArrayOf(new long[]{3}, 3, DataType.INT), addOut);
+        }
+
+        ScalarGreaterThan boolOp = new ScalarGreaterThan();
+        boolOp.setScalar(Nd4j.scalar(DataType.FLOAT, 2));
         INDArray output = Nd4j.ones(DataType.INT, 3);
         try (OpContext context = Nd4j.getExecutioner().buildContext()) {
             context.setInputArray(0, Nd4j.ones(DataType.FLOAT, 3));
             context.setOutputArray(0, output);
-            assertThrows(IllegalArgumentException.class, () -> op.validateDataTypes(context, false));
-            assertThrows(IllegalArgumentException.class, () -> Nd4j.getExecutioner().exec(op, context));
+            assertThrows(IllegalArgumentException.class, () -> boolOp.validateDataTypes(context, false));
+            assertThrows(IllegalArgumentException.class, () -> Nd4j.getExecutioner().exec(boolOp, context));
             assertEquals(Nd4j.ones(DataType.INT, 3), output);
         }
     }

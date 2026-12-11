@@ -34,6 +34,12 @@ import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.indexaccum.custom.ArgMax;
+import org.nd4j.linalg.api.ops.impl.indexaccum.custom.ArgMin;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Max;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Min;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Prod;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Sum;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -148,6 +154,20 @@ class CpuMlirIntegerReductionParityTest {
     }
 
     private static SDVariable apply(Op op, SDVariable x, boolean keepDims, long... axes) {
+        if (x.dataType() == DataType.BOOL) {
+            SameDiff sd = x.getSameDiff();
+            SDVariable out;
+            switch (op) {
+                case SUM: out = new Sum(sd, x, keepDims, axes).outputVariable(); break;
+                case PROD: out = new Prod(sd, x, keepDims, axes).outputVariable(); break;
+                case MAX: out = new Max(sd, x, keepDims, axes).outputVariable(); break;
+                case MIN: out = new Min(sd, x, keepDims, axes).outputVariable(); break;
+                case ARGMAX: out = new ArgMax(sd, x, keepDims, axes).outputVariable(); break;
+                case ARGMIN: out = new ArgMin(sd, x, keepDims, axes).outputVariable(); break;
+                default: throw new IllegalArgumentException("unhandled op " + op);
+            }
+            return out.rename("out");
+        }
         switch (op) {
             case SUM: return x.sum("out", keepDims, axes);
             case PROD: return x.prod("out", keepDims, axes);

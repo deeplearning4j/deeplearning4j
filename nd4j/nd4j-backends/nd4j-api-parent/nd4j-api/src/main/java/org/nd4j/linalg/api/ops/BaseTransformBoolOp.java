@@ -75,7 +75,7 @@ public abstract class BaseTransformBoolOp extends BaseTransformOp implements Tra
     }
 
     public BaseTransformBoolOp(INDArray x) {
-        super(x);
+        super(x, null);
     }
 
     @Override

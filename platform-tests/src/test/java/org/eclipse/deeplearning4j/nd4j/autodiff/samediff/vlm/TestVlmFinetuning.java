@@ -83,8 +83,8 @@ public class TestVlmFinetuning extends BaseNd4jTestWithBackends {
                 "loraOnly should have a non-null llmLoraConfig");
         assertNull(loraOnly.getVisionLoraConfig(),
                 "loraOnly should have no visionLoraConfig");
-        assertEquals(384, loraOnly.getImageResolution(),
-                "Default image resolution should be 384");
+        assertEquals(336, loraOnly.getImageResolution(),
+                "Default image resolution should be 336");
         assertEquals(14, loraOnly.getPatchSize(),
                 "Default patch size should be 14");
         assertEquals(576, loraOnly.getMaxImageTokens(),

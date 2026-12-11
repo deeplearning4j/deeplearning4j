@@ -232,36 +232,76 @@ std::vector<KernelTypeSignature> nativeLegalizedContractSignatures(const KernelS
                                                 false)
                                   : OpFp8CallFacts();
   const OpFp8LegalizationFacts& facts = call.legalization;
-  if (fp8Bits != 0 && facts.found && !facts.namesFp8Type && singleMode(facts.possibleModes) &&
-      facts.possibleModes != kFp8ModeStorageCopy) {
-    const uint8_t mode = facts.possibleModes;
-    const bool carries = carriesOperands(mode);
+  if (fp8Bits != 0 && facts.found && !facts.namesFp8Type &&
+      (singleMode(facts.possibleModes) || (facts.possibleModes & kFp8ModeNone) == 0)) {
+    const uint8_t modes = facts.possibleModes;
+    const bool hasStorageCopy = (modes & kFp8ModeStorageCopy) != 0;
+    const bool hasCarry = (modes & (kFp8ModeWidenCompute | kFp8ModeAccumulator)) != 0;
+    const bool carries = hasCarry || hasStorageCopy;
+    const uint32_t dataMask = hasStorageCopy
+                                  ? (static_cast<uint32_t>(KDT_U8) | static_cast<uint32_t>(KDT_F32))
+                                  : static_cast<uint32_t>(KDT_F32);
     for (const KernelTypeSignature& signature : row->signatures) {
-      KernelTypeSignature legalized = signature;
-      bool carriesAny = false;
-      for (size_t i = 0; i < signature.inputs.size(); ++i) {
-        if ((signature.inputs[i] & static_cast<uint32_t>(KDT_F32)) == 0) continue;
-        if (!carries && !isValuePosition(call, i)) continue;
-        legalized.inputs[i] = fp8Bits;
-        carriesAny = true;
+      // A per-type signature whose input 0 and output are pinned to the same single bit
+      // (convertedOperandSignature(KDT_F32), convertedGradientSignature(KDT_F32): biasadd, reduce_*_bp)
+      // must expand one FP8 signature per bit in fp8Bits so output stays pinned to input 0's concrete
+      // FP8 type (F8 -> F8, F8_E5M2 -> F8_E5M2) instead of collapsing both into a 2-bit ANY_IN_MASK.
+      const bool pinnedSingletonOutput =
+          carries && signature.outputRule != KernelOutputRule::SAME_AS_INPUT0 && !signature.inputs.empty() &&
+          signature.output != 0 && (signature.output & (signature.output - 1)) == 0 &&
+          (signature.output & dataMask) != 0 && signature.inputs[0] == signature.output;
+      std::vector<uint32_t> targetMasks;
+      if (pinnedSingletonOutput) {
+        if ((fp8Bits & static_cast<uint32_t>(KDT_F8)) != 0) targetMasks.push_back(static_cast<uint32_t>(KDT_F8));
+        if ((fp8Bits & static_cast<uint32_t>(KDT_F8_E5M2)) != 0)
+          targetMasks.push_back(static_cast<uint32_t>(KDT_F8_E5M2));
+      } else {
+        targetMasks.push_back(fp8Bits);
       }
-      if (!carriesAny) continue;
-      if (signature.outputRule == KernelOutputRule::SAME_AS_INPUT0) {
-        // Output 0 is input 0's type. A legalization that stores no FP8 output keeps the output the signature
-        // states for input 0's carrier.
-        if (!carries && !legalized.inputs.empty() && legalized.inputs[0] == fp8Bits) {
-          legalized.outputRule = KernelOutputRule::ANY_IN_MASK;
-          legalized.output = signature.inputs[0];
+      for (const uint32_t targetMask : targetMasks) {
+        KernelTypeSignature legalized = signature;
+        bool carriesAny = false;
+        for (size_t i = 0; i < signature.inputs.size(); ++i) {
+          if ((signature.inputs[i] & dataMask) == 0) continue;
+          if (!carries && !isValuePosition(call, i)) continue;
+          legalized.inputs[i] = (pinnedSingletonOutput && i == 0) ? targetMask : fp8Bits;
+          carriesAny = true;
         }
-      } else if (carries && (signature.output & static_cast<uint32_t>(KDT_F32)) != 0) {
-        legalized.output = (signature.output & ~static_cast<uint32_t>(KDT_F32)) | fp8Bits;
+        const bool carriesOutput = carries && signature.outputRule != KernelOutputRule::SAME_AS_INPUT0 &&
+                                   (signature.output & dataMask) != 0;
+        if (!carriesAny && !carriesOutput) continue;
+        if (signature.outputRule == KernelOutputRule::SAME_AS_INPUT0) {
+          // Output 0 is input 0's type. A legalization that stores no FP8 output keeps the output the signature
+          // states for input 0's carrier.
+          if (!carries && !legalized.inputs.empty() && legalized.inputs[0] == fp8Bits) {
+            legalized.outputRule = KernelOutputRule::ANY_IN_MASK;
+            legalized.output = signature.inputs[0];
+          }
+        } else if (carriesOutput) {
+          // A zero-input row (e.g. tri) keys its variants on output 0's dtype alone, so its
+          // FP8-legalized signature must carry only fp8Bits (never keep F16/BF16/F64 from the
+          // original floating signature, which would overlap on non-F32 float outputs).
+          legalized.output = pinnedSingletonOutput
+                                 ? targetMask
+                                 : (signature.inputs.empty() ? fp8Bits
+                                                             : ((signature.output & ~dataMask) | fp8Bits));
+        }
+        if (hasStorageCopy && !hasCarry) {
+          legalized.note =
+              "native FP8 legalization STORAGE_COPY: FP8 storage moves bit for bit through its UINT8 byte view";
+        } else if (hasStorageCopy && hasCarry) {
+          legalized.note =
+              "native FP8 legalization STORAGE_COPY/WIDEN_COMPUTE: same-dtype FP8 storage moves bit for bit through "
+              "UINT8 and mixed calls carry FP8 storage through FLOAT32";
+        } else {
+          legalized.note = std::string("native FP8 legalization ") + modeName(modes) +
+                           ": FP8 storage converts exactly to its carrier at the read" +
+                           (carries ? " and each FP8 output rounds into FP8 once at the store" : "");
+        }
+        bool repeated = false;
+        for (const KernelTypeSignature& held : derived) repeated = repeated || sameStatement(held, legalized);
+        if (!repeated) derived.push_back(legalized);
       }
-      legalized.note = std::string("native FP8 legalization ") + modeName(mode) +
-                       ": FP8 storage converts exactly to its carrier at the read" +
-                       (carries ? " and each FP8 output rounds into FP8 once at the store" : "");
-      bool repeated = false;
-      for (const KernelTypeSignature& held : derived) repeated = repeated || sameStatement(held, legalized);
-      if (!repeated) derived.push_back(legalized);
     }
   }
   return derived;

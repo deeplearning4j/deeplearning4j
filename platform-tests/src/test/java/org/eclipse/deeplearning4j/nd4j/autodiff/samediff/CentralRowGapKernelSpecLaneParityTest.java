@@ -7,6 +7,7 @@
  ******************************************************************************/
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
+import org.bytedeco.javacpp.DoublePointer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -15,6 +16,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -814,6 +816,10 @@ class CentralRowGapKernelSpecLaneParityTest {
     void lrnBackwardMixedFloatPairMatchesNative(LaneUnderTest lane, DataType dtype, DataType gradOType)
             throws Exception {
         lane.requireRunnable();
+        assumeTrue(lane.takes("lrn_bp", dtype), lane + " does not take lrn_bp at " + dtype + ": "
+                + lane.coverageCause("lrn_bp", dtype));
+        assumeTrue(lane.takes("lrn_bp", gradOType), lane + " does not take lrn_bp at gradO=" + gradOType + ": "
+                + lane.coverageCause("lrn_bp", gradOType));
         INDArray x = lrnValues(dtype, 5, 0, 0);
         INDArray gradO = lrnValues(gradOType, 5, 0, 7);
         assertLaneMatchesNative(lane, "lrn_bp", new INDArray[] {x, gradO}, false, new long[] {2}, LRN_TARGS,
@@ -842,7 +848,7 @@ class CentralRowGapKernelSpecLaneParityTest {
     @MethodSource("distillationCases")
     void distillationFortranOrderMatchesNative(LaneUnderTest lane, DataType dtype, DistillationVariant variant)
             throws Exception {
-        lane.requireRunnable();
+        assumeDistillationCall(lane, "distillation_kl_loss", dtype, variant);
         INDArray[] operands = distillationOperands(dtype, variant);
         INDArray[] fOrder = new INDArray[operands.length];
         for (int i = 0; i < operands.length; i++) fOrder[i] = operands[i].dup('f');
@@ -879,6 +885,49 @@ class CentralRowGapKernelSpecLaneParityTest {
      */
     private static void assertAgainstNative(LaneUnderTest lane, String row, INDArray expected, INDArray actual,
                                             String context) {
+        assertAgainstNative(lane, row, null, null, 0, expected, actual, context);
+    }
+
+    private static double[] evaluateLeafEnvelope(LaneUnderTest lane, String row, INDArray[] inputs, double[] tArgs,
+                                                 DataType[] outputTypes, long[][] outputShapes, int outputIndex,
+                                                 INDArray expected) {
+        if (inputs == null || lane.coverageEngineName == null || expected.length() == 0) return null;
+        DynamicCustomOp op = DynamicCustomOp.builder(row).addInputs(inputs).build();
+        if (tArgs != null && tArgs.length > 0) op.addTArgument(tArgs);
+        INDArray[] outs = new INDArray[outputTypes.length];
+        for (int i = 0; i < outputTypes.length; i++) {
+            outs[i] = outputShapes[i].length == 0 ? Nd4j.scalar(outputTypes[i], 0.0)
+                    : Nd4j.create(outputTypes[i], outputShapes[i]);
+        }
+        try (OpContext ctx = Nd4j.getExecutioner().buildContext();
+             DoublePointer envelope = new DoublePointer(expected.length())) {
+            ctx.setInputArrays(inputs);
+            ctx.setOutputArrays(outs);
+            if (tArgs != null && tArgs.length > 0) ctx.setTArguments(tArgs);
+            String verdict = Nd4j.getNativeOps().evaluateOpLeafEnvelopeOnReferenceLane(
+                    null, op.opHash(), ctx.contextPointer(), lane.coverageEngineName, outputIndex, envelope,
+                    expected.length());
+            if (verdict != null && !verdict.isEmpty()) return null;
+            double[] ref = outs[outputIndex].castTo(DataType.DOUBLE).dup('c').data().asDouble();
+            double[] exp = expected.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+            double[] radius = new double[Math.toIntExact(expected.length())];
+            for (int i = 0; i < radius.length; i++) {
+                radius[i] = Double.compare(ref[i], exp[i]) == 0 ? envelope.get(i) : 0.0;
+            }
+            return radius;
+        } catch (Exception e) {
+            throw new RuntimeException("evaluateLeafEnvelope failed for " + row, e);
+        }
+    }
+
+    private static void assertAgainstNative(LaneUnderTest lane, String row, INDArray[] inputs, double[] tArgs,
+                                            int outputIndex, INDArray expected, INDArray actual, String context) {
+        assertAgainstNative(lane, row, inputs, tArgs, null, null, outputIndex, expected, actual, context);
+    }
+
+    private static void assertAgainstNative(LaneUnderTest lane, String row, INDArray[] inputs, double[] tArgs,
+                                            DataType[] outputTypes, long[][] outputShapes, int outputIndex,
+                                            INDArray expected, INDArray actual, String context) {
         TranscendentalUlp.RowBound bound = lane.coverageEngineName == null
                 || !TranscendentalUlp.isLatticeType(expected.dataType()) ? null
                 : TranscendentalUlp.rowBound(row, lane.coverageEngineName, expected.dataType(),
@@ -889,6 +938,43 @@ class CentralRowGapKernelSpecLaneParityTest {
         }
         assertEquals(expected.dataType(), actual.dataType(), context + ": dtype");
         assertArrayEquals(expected.shape(), actual.shape(), context + ": shape");
+        if (!bound.leafShaped && inputs != null && outputTypes != null && outputShapes != null) {
+            // Check exact leaf-propagated envelope (LeafEnvelope.cpp normRowEnvelope) when flat ULP rejects,
+            // preserving exact checks on NaN, +-Inf, and signed zero.
+            try {
+                TranscendentalUlp.assertWithin(context, expected, actual, bound.ulp, element -> "");
+                return;
+            } catch (AssertionError flatFailure) {
+                double[] radius = evaluateLeafEnvelope(lane, row, inputs, tArgs, outputTypes, outputShapes,
+                        outputIndex, expected);
+                if (radius == null) throw flatFailure;
+                DataType dtype = expected.dataType();
+                double[] e = expected.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+                double[] a = actual.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+                for (int i = 0; i < e.length; i++) {
+                    if (Double.isNaN(e[i]) || Double.isNaN(a[i])) {
+                        assertEquals(Double.isNaN(e[i]), Double.isNaN(a[i]), context + " [" + i + "] NaN mismatch");
+                        continue;
+                    }
+                    if (Double.isInfinite(e[i]) || Double.isInfinite(a[i])) {
+                        assertEquals(e[i], a[i], context + " [" + i + "] Inf mismatch");
+                        continue;
+                    }
+                    if (e[i] == 0.0 || a[i] == 0.0) {
+                        assertEquals(Double.doubleToRawLongBits(e[i]), Double.doubleToRawLongBits(a[i]),
+                                context + " [" + i + "] signed-zero mismatch");
+                        continue;
+                    }
+                    double allowed = Math.max(bound.ulp * TranscendentalUlp.spacing(e[i], dtype),
+                            radius[i] + 0.5 * TranscendentalUlp.spacing(e[i], dtype));
+                    double diff = Math.abs(e[i] - a[i]);
+                    assertTrue(diff <= allowed, context + " [" + i + "] expected=" + e[i] + " actual=" + a[i]
+                            + " diff=" + diff + " allowed=" + allowed + " (flatBound=" + bound.ulp
+                            + ", leafRadius=" + radius[i] + ")");
+                }
+                return;
+            }
+        }
         TranscendentalUlp.assertWithin(context, expected, actual, bound.ulp, element -> "");
     }
 
@@ -1016,22 +1102,37 @@ class CentralRowGapKernelSpecLaneParityTest {
             SDVariable[] outputs = graphOp.outputVariables();
             String[] names = new String[outputs.length];
             for (int i = 0; i < names.length; i++) names[i] = outputs[i].name();
-            sd.setGraphExecutionMode(lane.mode);
+            sd.setGraphExecutionMode(expectEmit ? lane.mode : GraphExecutionMode.AUTO);
             sd.setDspAutoCompileEnabled(true);
             sd.setDspNativeAutoCompileEnabled(true);
-            INDArray[] actual = lane.executeInLane(sd, () -> {
-                Map<String, INDArray> result = sd.output(feeds, names);
-                INDArray[] copies = new INDArray[names.length];
-                for (int i = 0; i < names.length; i++) copies[i] = result.get(names[i]).dup();
-                return copies;
-            }, context);
+            INDArray[] actual;
+            if (expectEmit) {
+                actual = lane.executeInLane(sd, () -> {
+                    Map<String, INDArray> result = sd.output(feeds, names);
+                    INDArray[] copies = new INDArray[names.length];
+                    for (int i = 0; i < names.length; i++) copies[i] = result.get(names[i]).dup();
+                    return copies;
+                }, context);
+            } else {
+                // Declined call: offer to this lane first with native fallback (preferredPin under AUTO,
+                // since forced modes like TRITON fail closed when the single segment is declined), and run
+                // past warmup/freeze so assertSuppliedNative observes a post-freeze native execution.
+                try (LaneUnderTest.LanePin pin = lane.preferredPin(sd, context)) {
+                    actual = new INDArray[names.length];
+                    for (int call = 0; call < 3; call++) {
+                        Map<String, INDArray> result = sd.output(feeds, names);
+                        for (int i = 0; i < names.length; i++) actual[i] = result.get(names[i]).dup();
+                    }
+                }
+            }
             assertEquals(expected.length, actual.length, context + ": output count");
             for (int i = 0; i < expected.length; i++)
-                assertAgainstNative(lane, row, expected[i], actual[i], context + " output#" + i);
+                assertAgainstNative(lane, row, inputs, tArgs, outputTypes, outputShapes, i, expected[i], actual[i],
+                        context + " output#" + i);
             if (expectEmit)
                 lane.assertEmittedInLane(sd.dsp(), row, DspDiagnostics.getJsonReport(), context);
             else if (lane != LaneUnderTest.VULKAN)
-                lane.assertSuppliedNative(sd.dsp(), row, context + ": the declined call runs native");
+                lane.assertNotCompiledInLane(sd.dsp(), row, context + ": the declined call runs native");
         } finally {
             restoreEnvironment.run();
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);

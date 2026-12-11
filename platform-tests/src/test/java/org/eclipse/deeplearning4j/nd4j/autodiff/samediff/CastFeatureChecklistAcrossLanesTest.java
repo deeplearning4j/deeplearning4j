@@ -308,7 +308,11 @@ class CastFeatureChecklistAcrossLanesTest {
             strict.sd.setGraphExecutionMode(lane.mode);
             INDArray lowered = null;
             try {
-                lowered = lane.executeInLane(strict.sd,
+                // Intentionally probes strict GraphExecutionMode.ONEDNN on both TypeCast and non-TypeCast pairs:
+                // run directly rather than through LaneUnderTest.executeInLane, whose LanePin treats a forced
+                // lane's fail-closed lowering refusal as an AssertionError ("although its census admits the cell").
+                strict.sd.output(inputs, strict.outputName).get(strict.outputName).close();
+                lowered = DspPlanCompilation.executeUntilLaneExecuted(strict.sd.dsp(),
                         () -> strict.sd.output(inputs, strict.outputName).get(strict.outputName).dup('c'), ctx);
             } catch (TestAbortedException aborted) {
                 throw aborted;

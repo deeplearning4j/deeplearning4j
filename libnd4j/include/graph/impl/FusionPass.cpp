@@ -485,6 +485,9 @@ static bool isElementwiseSlot(const NativeSlot& slot, const ElementwiseShapeFact
     // trait but publishes a second output (the per-row scales): a chain would overwrite or skip a value the
     // plan still has to produce, so a member has exactly one output ...
     if (slot.wiring.numOutputs != 1) return false;
+    // A slot with an explicit output-dtype D_ARG (e.g. tanh FLOAT -> FLOAT8) changes element dtype, so it
+    // cannot share an in-place buffer or single-dtype native FusedChain with its neighbors.
+    if (slot.args.numDArgs > 0) return false;
     // ... and that output has its input's shape, which the trait does not promise either.
     return facts == nullptr || outputHasInputShape(slot, *facts);
 }
@@ -774,6 +777,7 @@ static void extendEpilogueChain(const NativeSlot* slots, int numSlots, const std
         const DataType memberStorage =
             storage == DataType::UNKNOWN && activationNeedsRealStorage(slot) ? DataType::DOUBLE : storage;
         if (!activationSeen && slot.wiring.numInputs == 1 && slot.wiring.inputSourceIndices[0] == tailOutput &&
+            slot.args.numDArgs == 0 &&
             (slotHasTrait(slot, sd::ops::OP_TRAIT_ACTIVATION) ||
              (isElementwiseSlot(slot, &facts) && epilogueMemberActivation(slot, memberStorage).recognised()))) {
             chain.push_back(next);

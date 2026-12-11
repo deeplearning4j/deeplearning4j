@@ -19,11 +19,14 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.FoldMagnitude;
+import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.FoldUlp;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMLayer;
@@ -68,9 +71,34 @@ public class DenseRecurrenceOneDnnParityTest {
         }
     }
 
-    /** The helper's result is the generic result bit for bit: no recurrence-wide bound is declared centrally. */
+    /** Declined-to-native cases run the exact same generic codepath and must match bit for bit. */
     private static void assertParity(INDArray expectedGeneric, INDArray actualHelper, String what) {
         KernelCatalogComparison.assertBitExact(what, expectedGeneric, actualHelper);
+    }
+
+    /**
+     * Admitted oneDNN recurrence cases fold contractions in vendor order, held to the central
+     * ADR-0184 {@link FoldUlp.Family#RECURRENCE} envelope ({@link FoldMagnitude#recurrenceStep}).
+     */
+    private static void assertRecurrenceParity(INDArray expectedGeneric, INDArray actualHelper, String what,
+                                               INDArray x, INDArray Wx, INDArray Wr, INDArray b,
+                                               long seqLen) {
+        double step;
+        long k;
+        if (Wr.rank() == 3) {
+            step = 0.0;
+            for (int d = 0; d < Wr.size(0); d++) {
+                step = Math.max(step, FoldMagnitude.recurrenceStep(
+                        Wr.slice(d).transpose(), Wx.slice(d).transpose(), x, b == null ? null : b.slice(d)));
+            }
+            k = Wx.size(1) + Wr.size(1);
+        } else {
+            step = FoldMagnitude.recurrenceStep(Wr.transpose(), Wx.transpose(), x, b);
+            k = Wx.size(0) + Wr.size(0);
+        }
+        INDArray magnitude = Nd4j.zeros(DataType.DOUBLE, expectedGeneric.shape()).addi(step);
+        KernelCatalogComparison.assertFoldMatchesNative("onednn", FoldUlp.Family.RECURRENCE, what,
+                expectedGeneric, actualHelper, magnitude, k, seqLen);
     }
 
     private static float[] seqFloats(int n, float start, float step) {
@@ -114,9 +142,9 @@ public class DenseRecurrenceOneDnnParityTest {
         INDArray[] helperOut = lstmLayerDefault(true, x, Wx, Wr, b);
         INDArray[] nativeOut = lstmLayerDefault(false, x, Wx, Wr, b);
 
-        assertParity(nativeOut[0], helperOut[0], "lstmLayer h");
-        assertParity(nativeOut[1], helperOut[1], "lstmLayer hL");
-        assertParity(nativeOut[2], helperOut[2], "lstmLayer cL");
+        assertRecurrenceParity(nativeOut[0], helperOut[0], "lstmLayer h", x, Wx, Wr, b, seqLen);
+        assertRecurrenceParity(nativeOut[1], helperOut[1], "lstmLayer hL", x, Wx, Wr, b, seqLen);
+        assertRecurrenceParity(nativeOut[2], helperOut[2], "lstmLayer cL", x, Wx, Wr, b, seqLen);
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -152,7 +180,7 @@ public class DenseRecurrenceOneDnnParityTest {
         INDArray helperOut = gruDefault(true, x, hLast, Wx, Wh, b);
         INDArray nativeOut = gruDefault(false, x, hLast, Wx, Wh, b);
 
-        assertParity(nativeOut, helperOut, "gru h");
+        assertRecurrenceParity(nativeOut, helperOut, "gru h", x, Wx, Wh, b, seqLen);
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -201,9 +229,9 @@ public class DenseRecurrenceOneDnnParityTest {
         INDArray[] helperOut = lstmLayerWithOptions(true, x, Wx, Wr, b, null, cellClip);
         INDArray[] nativeOut = lstmLayerWithOptions(false, x, Wx, Wr, b, null, cellClip);
 
-        assertParity(nativeOut[0], helperOut[0], "lstmLayer cellClip h");
-        assertParity(nativeOut[1], helperOut[1], "lstmLayer cellClip hL");
-        assertParity(nativeOut[2], helperOut[2], "lstmLayer cellClip cL");
+        assertRecurrenceParity(nativeOut[0], helperOut[0], "lstmLayer cellClip h", x, Wx, Wr, b, seqLen);
+        assertRecurrenceParity(nativeOut[1], helperOut[1], "lstmLayer cellClip hL", x, Wx, Wr, b, seqLen);
+        assertRecurrenceParity(nativeOut[2], helperOut[2], "lstmLayer cellClip cL", x, Wx, Wr, b, seqLen);
     }
 
     @Test
@@ -223,9 +251,9 @@ public class DenseRecurrenceOneDnnParityTest {
         INDArray[] helperOut = lstmLayerWithOptions(true, x, Wx, Wr, b, maxTSLength, 0.0);
         INDArray[] nativeOut = lstmLayerWithOptions(false, x, Wx, Wr, b, maxTSLength, 0.0);
 
-        assertParity(nativeOut[0], helperOut[0], "lstmLayer seqLen h");
-        assertParity(nativeOut[1], helperOut[1], "lstmLayer seqLen hL");
-        assertParity(nativeOut[2], helperOut[2], "lstmLayer seqLen cL");
+        assertRecurrenceParity(nativeOut[0], helperOut[0], "lstmLayer seqLen h", x, Wx, Wr, b, seqLen);
+        assertRecurrenceParity(nativeOut[1], helperOut[1], "lstmLayer seqLen hL", x, Wx, Wr, b, seqLen);
+        assertRecurrenceParity(nativeOut[2], helperOut[2], "lstmLayer seqLen cL", x, Wx, Wr, b, seqLen);
     }
 
     private static INDArray gruWithOptions(boolean helpers, INDArray x, INDArray hLast, INDArray Wx, INDArray Wh,
@@ -263,7 +291,7 @@ public class DenseRecurrenceOneDnnParityTest {
         INDArray helperOut = gruWithOptions(true, x, hLast, Wx, Wh, b, null, clip);
         INDArray nativeOut = gruWithOptions(false, x, hLast, Wx, Wh, b, null, clip);
 
-        assertParity(nativeOut, helperOut, "gru clip h");
+        assertRecurrenceParity(nativeOut, helperOut, "gru clip h", x, Wx, Wh, b, seqLen);
     }
 
     @Test
@@ -283,7 +311,7 @@ public class DenseRecurrenceOneDnnParityTest {
         INDArray helperOut = gruWithOptions(true, x, hLast, Wx, Wh, b, sequenceLengths, -1.0);
         INDArray nativeOut = gruWithOptions(false, x, hLast, Wx, Wh, b, sequenceLengths, -1.0);
 
-        assertParity(nativeOut, helperOut, "gru seqLen h");
+        assertRecurrenceParity(nativeOut, helperOut, "gru seqLen h", x, Wx, Wh, b, seqLen);
     }
 
     // ------------------------------------------------------------------------------------------------------------
@@ -328,8 +356,13 @@ public class DenseRecurrenceOneDnnParityTest {
         boolean expected = admitted && DelegationHelperProbe.buildDeclares("HAVE_ONEDNN");
         assertEquals(expected, ran, "lstmLayer " + name + ": oneDNN helper " + (expected ? "never ran" : "ran"));
         String[] names = {"h", "hL", "cL"};
-        for (int i = 0; i < nativeOut.length; i++)
-            assertParity(nativeOut[i], helperOut[0][i], "lstmLayer " + name + " " + names[i]);
+        for (int i = 0; i < nativeOut.length; i++) {
+            // Even when lstmLayer itself declines oneDNN, native lstmLayer dispatches internal gate
+            // sigmoid/tanh transforms to oneDNN eltwise_logistic/eltwise_tanh when helpers are enabled
+            // (NumericsPermission.h), so hold both paths to the ADR-0184 RECURRENCE envelope.
+            assertRecurrenceParity(nativeOut[i], helperOut[0][i], "lstmLayer " + name + " " + names[i],
+                    x, Wx, Wr, b, sL);
+        }
     }
 
     @Test
@@ -358,7 +391,11 @@ public class DenseRecurrenceOneDnnParityTest {
         boolean ran = DelegationHelperProbe.helperRanOn("gru", HelperEngineTiming.ONEDNN,
                 () -> helperOut[0] = withHelpers(true, () -> Nd4j.exec(new GRU(x, hLast, Wx, Wh, b))[0].dup()));
         assertEquals(oneDnn, ran, "gru default: oneDNN helper " + (oneDnn ? "never ran" : "ran"));
-        assertParity(nativeOut, helperOut[0], "gru default h (eager)");
+        if (oneDnn) {
+            assertRecurrenceParity(nativeOut, helperOut[0], "gru default h (eager)", x, Wx, Wh, b, seqLen);
+        } else {
+            assertParity(nativeOut, helperOut[0], "gru default h (eager)");
+        }
 
         // gateActivation 2 = sigmoid, candidateActivation 0 = tanh; clip 0.5 >= 0 is a real clip oneDNN cannot express.
         INDArray nativeClip = withHelpers(false, () -> Nd4j.exec(
@@ -367,6 +404,6 @@ public class DenseRecurrenceOneDnnParityTest {
         boolean ranClip = DelegationHelperProbe.helperRanOn("gru", HelperEngineTiming.ONEDNN, () -> helperClip[0] = withHelpers(true, () -> Nd4j.exec(
                 new GRU(x, hLast, Wx, Wh, b, null, null, true, 2, 0, 0.5, 0.0, 0.0, 0.0, 0.0))[0].dup()));
         assertEquals(false, ranClip, "gru clip: oneDNN has no clip parameter, the helper must decline");
-        assertParity(nativeClip, helperClip[0], "gru clip h (eager)");
+        assertRecurrenceParity(nativeClip, helperClip[0], "gru clip h (eager)", x, Wx, Wh, b, seqLen);
     }
 }

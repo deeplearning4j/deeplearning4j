@@ -57,10 +57,17 @@ DECLARE_SHAPE_FN(segment_mean) {
   const LongType inRank = shape::rank(in);
   const LongType outRank = inRank < 1 ? 1 : inRank;
   LongType* outputShape = nullptr;
-  // the classes are 0 .. last id (the ids are sorted); no ids, no classes
+  // the classes are 0 .. last id (the ids are sorted); no ids, no classes.
+  // When the caller already supplied a sized output and the ids live on the device, honor the
+  // caller's class count without syncing ids back to the host (so device validation records violations).
   LongType numOfClasses = 0;
   const LongType idsLength = shape::length(inputShape->at(1));
-  if (idsLength > 0) numOfClasses = idxVector->e<LongType>(idsLength - 1) + 1;
+  if (block.isFastPath() && !block.fastpath_out().empty() && block.fastpath_out()[0] != nullptr &&
+      !idxVector->isActualOnHostSide() && block.fastpath_out()[0]->rankOf() >= 1) {
+    numOfClasses = block.fastpath_out()[0]->sizeAt(0);
+  } else if (idsLength > 0) {
+    numOfClasses = idxVector->e<LongType>(idsLength - 1) + 1;
+  }
   if (numOfClasses < 0) numOfClasses = 0;
 
   ALLOCATE(outputShape, block.getWorkspace(), shape::shapeInfoLength(outRank), sd::LongType);

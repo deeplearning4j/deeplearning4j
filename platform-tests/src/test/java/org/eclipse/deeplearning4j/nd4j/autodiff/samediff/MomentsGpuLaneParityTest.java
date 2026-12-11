@@ -291,26 +291,30 @@ public class MomentsGpuLaneParityTest {
                 feeds.put("x", input);
                 sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
                 beginDiagnostics();
-                Map<String, INDArray> out = sd.output(feeds, "mean", "variance");
-                assertBitExact(label + " mean", oracle[0], out.get("mean"));
-                assertBitExact(label + " variance", oracle[1], out.get("variance"));
-
-                DspHandle handle = sd.dsp();
-                assertTrue(handle.isCompiled(), label + ": plan was never compiled");
-                boolean foundTriton = false;
-                StringBuilder backends = new StringBuilder();
-                for (int i = 0; i < handle.numSegments(); i++) {
-                    assertFalse(handle.isSegmentCaptureFailed(i), label + ": segment " + i + " capture failed");
-                    String backend = handle.segmentCompiledBackend(i);
-                    backends.append(i == 0 ? "" : ",").append(backend);
-                    if (backend != null
-                            && (backend.contains("Triton") || backend.contains("NVRTC") || backend.contains("PTX"))) {
-                        foundTriton = true;
+                try (LaneUnderTest.LanePin pin = LaneUnderTest.TRITON.pinOpsToBackend(sd, "Triton GPU", label)) {
+                    for (int step = 0; step < 3; step++) {
+                        Map<String, INDArray> out = sd.output(feeds, "mean", "variance");
+                        assertBitExact(label + " mean step=" + step, oracle[0], out.get("mean"));
+                        assertBitExact(label + " variance step=" + step, oracle[1], out.get("variance"));
                     }
+
+                    DspHandle handle = sd.dsp();
+                    assertTrue(handle.isCompiled(), label + ": plan was never compiled");
+                    boolean foundTriton = false;
+                    StringBuilder backends = new StringBuilder();
+                    for (int i = 0; i < handle.numSegments(); i++) {
+                        assertFalse(handle.isSegmentCaptureFailed(i), label + ": segment " + i + " capture failed");
+                        String backend = handle.segmentCompiledBackend(i);
+                        backends.append(i == 0 ? "" : ",").append(backend);
+                        if (backend != null
+                                && (backend.contains("Triton") || backend.contains("NVRTC") || backend.contains("PTX"))) {
+                            foundTriton = true;
+                        }
+                    }
+                    assertTrue(foundTriton, label + ": no segment sealed on NVRTC/PTX/Triton; segment backends were ["
+                            + backends + "]");
+                    assertEquals(0, countFallbackEvents(), label + ": expected zero DSP FALLBACK events");
                 }
-                assertTrue(foundTriton, label + ": no segment sealed on NVRTC/PTX/Triton; segment backends were ["
-                        + backends + "]");
-                assertEquals(0, countFallbackEvents(), label + ": expected zero DSP FALLBACK events");
             }
         } finally {
             input.close();

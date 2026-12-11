@@ -94,7 +94,10 @@ public class Q5_KQuantizer implements Quantizer {
                     if (floatData[i] > maxVal) maxVal = floatData[i];
                 }
 
-                subBlockMins[sb]   = -minVal;  // stored as positive (negated)
+                if (minVal > 0f) {
+                    minVal = 0f;
+                }
+                subBlockMins[sb]   = -minVal;  // stored as positive (negated, >= 0)
                 subBlockScales[sb] = (maxVal - minVal) / 31.0f; // 5-bit range 0..31
             }
 
@@ -116,15 +119,15 @@ public class Q5_KQuantizer implements Quantizer {
             int[] L = new int[NUM_SUB_BLOCKS]; // quantized scales (0..63)
             int[] M = new int[NUM_SUB_BLOCKS]; // quantized mins   (0..63)
             for (int sb = 0; sb < NUM_SUB_BLOCKS; sb++) {
-                L[sb] = (int) Math.min(63, Math.round(subBlockScales[sb] * invMaxScale));
-                M[sb] = (int) Math.min(63, Math.round(subBlockMins[sb]   * invMaxMin));
+                L[sb] = Math.max(0, Math.min(63, Math.round(subBlockScales[sb] * invMaxScale)));
+                M[sb] = Math.max(0, Math.min(63, Math.round(subBlockMins[sb]   * invMaxMin)));
             }
 
             // Step 4: pack L[] and M[] into 12 bytes using get_scale_min_k4 packing
             // (identical layout to Q4_K)
             byte[] scaleBytes = new byte[12];
             for (int j = 0; j < 4; j++) {
-                scaleBytes[j]     = (byte) ((L[j] & 0x3F) | ((M[j] & 0x30) << 2));
+                scaleBytes[j]     = (byte) (L[j] & 0x3F);
                 scaleBytes[j + 4] = (byte) (M[j] & 0x3F);
             }
             for (int j = 4; j < 8; j++) {

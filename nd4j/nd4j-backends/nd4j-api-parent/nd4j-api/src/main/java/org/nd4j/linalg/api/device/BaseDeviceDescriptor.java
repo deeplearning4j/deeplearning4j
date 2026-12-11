@@ -156,7 +156,7 @@ public abstract class BaseDeviceDescriptor implements DeviceDescriptor {
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
-        if (o == null || getClass() != o.getClass()) return false;
+        if (!(o instanceof BaseDeviceDescriptor)) return false;
         BaseDeviceDescriptor that = (BaseDeviceDescriptor) o;
         return Objects.equals(getDeviceId(), that.getDeviceId());
     }

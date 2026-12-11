@@ -22,6 +22,7 @@
 
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/headers/parity_ops.h>
+#include <ops/declarable/helpers/joined_floating_output_type.h>
 #if NOT_EXCLUDED(OP_relu_layer)
 namespace sd {
 namespace ops {
@@ -60,8 +61,9 @@ CUSTOM_OP_IMPL(relu_layer, 3, 1, false, 0, 0) {
 DECLARE_SHAPE_FN(relu_layer) {
   auto inShape = inputShape->at(0);
   auto weightsShape = inputShape->at(1);
+  const DataType outType = joinedFloatingOutputType(*this->getOpDescriptor(), *inputShape);
   auto outputShape = ShapeUtils::matrixProductShape(inShape, weightsShape, false, false,
-                                                    ArrayOptions::dataType(inShape), block.getWorkspace());
+                                                    outType, block.getWorkspace());
 
   return SHAPELIST(outputShape);
 }
@@ -75,6 +77,7 @@ DECLARE_TYPES(relu_layer) {
   // makes input 0 this op's VALUE input (OpDescriptor::isValueInput). MATMUL: its first stage is the xw_plus_b
   // contraction.
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_MATMUL);
+  getOpDescriptor()->setValueInputs({0, 1, 2});
   getOpDescriptor()
       ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})
       //                  ->setAllowedInputTypes(1, {ALL_FLOATS})

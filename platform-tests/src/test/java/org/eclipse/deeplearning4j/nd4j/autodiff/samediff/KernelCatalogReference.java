@@ -224,7 +224,7 @@ final class KernelCatalogReference {
     private static void buildGenericGraph(SameDiff sd, CatalogRow c, SDVariable[] inputs, INDArray[] sample,
                                           Pad pad, boolean driveOutputDtype) {
         SDVariable[] opInputs = inputs;
-        if (pad == Pad.INPUT && identityPadAdmitted(c, inputs[0].dataType())) {
+        if (pad == Pad.INPUT && inputs.length > 0 && identityPadAdmitted(c, inputs[0].dataType())) {
             opInputs = inputs.clone();
             // task #207: branch on inputs[0]'s own runtime dtype, not c.dtype. select's and
             // where_np's condition operand (operandFor's special cases above, inputIndex==0)

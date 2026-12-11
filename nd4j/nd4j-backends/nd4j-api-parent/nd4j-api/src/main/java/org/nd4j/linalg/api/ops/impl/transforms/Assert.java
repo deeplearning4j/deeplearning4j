@@ -64,8 +64,8 @@ public class Assert extends DynamicCustomOp {
      */
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
-        Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == 1,
-                "Assert: expected exactly 1 input data type, got %s", inputDataTypes);
+        Preconditions.checkState(inputDataTypes != null && !inputDataTypes.isEmpty(),
+                "Assert: expected at least 1 input data type, got %s", inputDataTypes);
         return Collections.singletonList(inputDataTypes.get(0));
     }
 }

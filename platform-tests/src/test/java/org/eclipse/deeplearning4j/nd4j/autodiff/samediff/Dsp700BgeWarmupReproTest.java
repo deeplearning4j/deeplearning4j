@@ -146,36 +146,53 @@ public class Dsp700BgeWarmupReproTest {
         // maxPhysicalBytes guard long before the device fills.
         List<OpaqueDataBuffer> ballast = new ArrayList<>();
         try {
+            long deviceLimit = Nd4j.getEnvironment().getDeviceLimit(device);
             long free = nativeOps.getDeviceFreeMemory(device);
-            log.info("device {} free before ballast: {} MB (target < {} MB, scores alloc = {} MB)",
-                    device, free >> 20, targetFree >> 20, scoresBytes >> 20);
+            long capRemaining = deviceLimit > 0
+                    ? Math.max(0L, deviceLimit - Nd4j.getEnvironment().getDeviceCounter(device))
+                    : free;
+            long effectiveFree = Math.min(free, capRemaining);
+            log.info("device {} free before ballast: {} MB (capRemaining={} MB, target < {} MB, scores alloc = {} MB)",
+                    device, free >> 20, capRemaining >> 20, targetFree >> 20, scoresBytes >> 20);
             // Adaptive chunking: big strides far from the target, small ones close to
-            // it. If free memory stops dropping the ballast alloc itself failed over
-            // (off-device) — further chunks change nothing, so stop and let the
-            // precondition assert decide.
-            while (free > targetFree + 8L * 1024 * 1024) {
+            // it, bounded by BOTH physical free VRAM and remaining per-device MemoryCounter
+            // cap so a large chunk does not overshoot the cap and fail over early while
+            // leaving more than scoresBytes of cap headroom.
+            while (effectiveFree > targetFree + 8L * 1024 * 1024) {
                 long chunkBytes = Math.max(8L * 1024 * 1024,
-                        Math.min(256L * 1024 * 1024, free - targetFree - 4L * 1024 * 1024));
+                        Math.min(256L * 1024 * 1024, effectiveFree - targetFree - 4L * 1024 * 1024));
+                long counterBefore = Nd4j.getEnvironment().getDeviceCounter(device);
                 ballast.add(OpaqueDataBuffer.allocateDataBuffer(chunkBytes / 4, DataType.FLOAT, false));
                 long nextFree = nativeOps.getDeviceFreeMemory(device);
-                if (nextFree >= free - chunkBytes / 2) {
-                    log.info("ballast chunk did not reduce device free ({} MB -> {} MB) — stopping",
-                            free >> 20, nextFree >> 20);
+                long nextCounter = Nd4j.getEnvironment().getDeviceCounter(device);
+                long nextCapRemaining = deviceLimit > 0
+                        ? Math.max(0L, deviceLimit - nextCounter)
+                        : nextFree;
+                long counterGain = nextCounter - counterBefore;
+                if (nextFree >= free - chunkBytes / 2 && counterGain < chunkBytes / 2) {
+                    log.info("ballast chunk ({} MB) did not reduce device free ({} MB -> {} MB) or cap remaining ({} MB -> {} MB) — stopping",
+                            chunkBytes >> 20, free >> 20, nextFree >> 20, capRemaining >> 20, nextCapRemaining >> 20);
                     break;
                 }
                 free = nextFree;
+                capRemaining = nextCapRemaining;
+                effectiveFree = Math.min(free, capRemaining);
             }
-            log.info("device {} free after {} ballast chunks: {} MB", device, ballast.size(), free >> 20);
-            // Failover engages via EITHER trigger: hard OOM (free < one scores alloc)
-            // or the pool's proactive soft limit (usage above the threshold routes
-            // allocations off-device — free memory FLOORS there because ballast
-            // chunks themselves start failing over; observed ~208MB on a 24GB card).
+            log.info("device {} free after {} ballast chunks: {} MB (capRemaining={} MB)",
+                    device, ballast.size(), free >> 20, capRemaining >> 20);
+            // Failover engages via ANY of three triggers: hard OOM (free < one scores alloc),
+            // the pool's proactive soft limit (≤2% physical free), or the per-device native
+            // memory cap enforced by DeviceMemoryManager (MemoryCounter::validateDevice routes
+            // allocations that would exceed deviceLimit off-device before touching VRAM).
             long total = nativeOps.getDeviceTotalMemory(device);
             boolean softLimitRegion = total > 0 && free < total / 50; // ≤2% free
-            assertTrue(free < scoresBytes || softLimitRegion,
+            long deviceCounter = Nd4j.getEnvironment().getDeviceCounter(device);
+            boolean deviceCapRegion = deviceLimit > 0 && (deviceLimit - deviceCounter) < scoresBytes;
+            assertTrue(free < scoresBytes || softLimitRegion || deviceCapRegion,
                     "ballast failed to push free memory (" + (free >> 20) + " MB) below one scores " +
-                            "allocation (" + (scoresBytes >> 20) + " MB) or into the soft-limit region — " +
-                            "failover path not exercised");
+                            "allocation (" + (scoresBytes >> 20) + " MB), into the soft-limit region, or " +
+                            "to the device cap (counter=" + (deviceCounter >> 20) + " MB, limit=" +
+                            (deviceLimit >> 20) + " MB) — failover path not exercised");
 
             execTwice(sd, feed, "under-pressure");
         } finally {

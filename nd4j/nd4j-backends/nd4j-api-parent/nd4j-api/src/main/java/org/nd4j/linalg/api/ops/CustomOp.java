@@ -272,6 +272,9 @@ public interface CustomOp  {
      } else {
       // Standard case: create new array
       INDArray newOut = Nd4j.createFromDescriptor(shapeBuffer);
+      if (requiresZeroedOutput() && !newOut.isEmpty()) {
+       newOut.assign(0);
+      }
       addOutputArgument(newOut);
      }
     }

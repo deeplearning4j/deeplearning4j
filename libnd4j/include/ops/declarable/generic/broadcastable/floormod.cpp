@@ -65,7 +65,7 @@ DECLARE_TYPES(floormod_bp) {
   // Same-position gradients of x and y (summed over each operand's broadcast axes), as add_bp states.
   getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS, BOOL})->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedInputTypes(2, {ALL_FLOATS})->setAllowedOutputTypes({ALL_FLOATS})
-      ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_BACKWARD);
+      ->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 CUSTOM_OP_IMPL(floormod_bp, 3, 2, false, 0, 0) {

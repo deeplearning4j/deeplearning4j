@@ -1126,7 +1126,7 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
      * Only override this to return true for ops with sparse output patterns.
      */
     public boolean requiresZeroedOutput() {
-        return false;
+        return OpTraits.has(opName(), OpTraits.RETAINED_OUTPUT);
     }
 
     /**

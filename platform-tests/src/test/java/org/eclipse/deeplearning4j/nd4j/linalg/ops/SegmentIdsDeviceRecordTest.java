@@ -76,7 +76,7 @@ public class SegmentIdsDeviceRecordTest extends BaseNd4jTestWithBackends {
     }
 
     private static INDArray input() {
-        return Nd4j.linspace(DataType.FLOAT, 1, 1, ROWS * COLS).reshape(ROWS, COLS);
+        return Nd4j.linspace(DataType.FLOAT, 1.0, 1.0, ROWS * COLS).reshape(ROWS, COLS);
     }
 
     /** Written by a device op on CUDA, so the host copy is stale; plain host memory on CPU. */
@@ -94,7 +94,7 @@ public class SegmentIdsDeviceRecordTest extends BaseNd4jTestWithBackends {
         assumeTrue(recordingBackend(), "the Vulkan device record lands with the compiled-lane statuses");
         final boolean cpu = Nd4j.getEnvironment().isCPU();
         final INDArray ids = deviceWritten(0L, 0L, 3L, 1L);
-        final INDArray output = Nd4j.valueArrayOf(new long[]{ROWS, COLS}, -1.0f, DataType.FLOAT);
+        final INDArray output = Nd4j.valueArrayOf(new long[]{2, COLS}, -1.0f, DataType.FLOAT);
         final String context = "segment_sum, ids [0, 0, 3, 1]";
 
         final String surfaced = refusalMessage(context, cpu, () -> Nd4j.exec(DynamicCustomOp.builder("segment_sum")

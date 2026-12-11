@@ -139,12 +139,24 @@ CUSTOM_OP_IMPL(reduce_norm_max_bp, -1, 1, false, 0, 0) {
   *gradI = 0.0;
   if (gradO->lengthOf() == 0) return sd::Status::OK;
 
-  // Sign(x) holds only -1, 0, +1 or NaN, which every gradI dtype represents exactly.
+  // Sign(x) holds -1, 0, +1 or NaN (when x is NaN), which every gradI dtype represents exactly.
+  // transform::Sign maps NaN to 0 ((x > 0) - (x < 0)), so restore NaN on-device via CompareAndSet
+  // mode 9 (is_nan: sign = is_nan(input) ? input : sign) for floating inputs.
   NDArray* sign = input->transform(sd::transform::Sign);
   if (sign->dataType() != gradI->dataType()) {
     NDArray* cast = sign->cast(gradI->dataType());
     delete sign;
     sign = cast;
+  }
+  if (input->isR()) {
+    ExtraArguments isNan({0.0, 0.0, 0.0, 9.0});
+    if (input->dataType() == gradI->dataType()) {
+      sign->applyPairwiseTransform(sd::pairwise::CompareAndSet, input, sign, &isNan);
+    } else {
+      NDArray* inputCast = input->cast(gradI->dataType());
+      sign->applyPairwiseTransform(sd::pairwise::CompareAndSet, inputCast, sign, &isNan);
+      delete inputCast;
+    }
   }
 
   if (input->rankOf() == 0) {

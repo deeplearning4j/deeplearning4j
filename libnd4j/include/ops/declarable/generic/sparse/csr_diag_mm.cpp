@@ -112,6 +112,7 @@ DECLARE_TYPES(csr_diag_mm) {
       ->setAllowedInputTypes(3, {ALL_FLOATS})  // dl
       ->setAllowedInputTypes(4, {ALL_FLOATS})  // dr
       ->setAllowedOutputTypes({ALL_FLOATS});   // outValues
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

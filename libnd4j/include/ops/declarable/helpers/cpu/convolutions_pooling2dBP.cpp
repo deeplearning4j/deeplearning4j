@@ -249,7 +249,7 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
   /*************************************************************************/
   else if (poolingMode == 2) {  // pnorm
     const AccT pAcc = static_cast<AccT>(extraParam0);
-    const T pMinus1 = static_cast<T>(extraParam0) - static_cast<T>(1.f);
+    const AccT pMinus1Acc = static_cast<AccT>(extraParam0 - 1);
     pool2dBpRunSpinOrParallel_(totalBC, totalOps, [=](LongType start, LongType stop) {
       std::vector<AccT> plane(static_cast<size_t>(planeSize));
       AccT* planeData = plane.data();
@@ -277,8 +277,6 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
             if (helpers::poolWindowTaps(wstart, wend, dW) == 0) continue;
 
             AccT sum = static_cast<AccT>(0.f);
-            T valO = pGoRow[ow * oStride3];
-
             for (sd::LongType kh = hstart; kh < hend; kh += dH) {
               const T* pInRow = pIn + kh * iStride2;
               for (sd::LongType kw = wstart; kw < wend; kw += dW)
@@ -286,17 +284,20 @@ static void pooling2dBP_(sd::graph::Context& block, NDArray& input, NDArray& gra
                     static_cast<AccT>(sd::math::sd_abs<T, T>(pInRow[kw * iStride3])), pAcc);
             }
 
-            valO *= static_cast<T>(ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon));
+            // Keep scale and tap contribution in AccT (e.g. f32 for HALF/BF16) and guard zero taps so
+            // small-epsilon pnorm scales never overflow HALF to +Inf and turn (+Inf) * 0 into NaN.
+            const AccT valO = static_cast<AccT>(pGoRow[ow * oStride3]) *
+                              ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon);
 
-            // per-tap addend stays in T (ruling covers avg only; bp-avg §2.1); only the running sum is AccT
             for (sd::LongType kh = hstart; kh < hend; kh += dH) {
               const T* pInRow = pIn + kh * iStride2;
               AccT* pRow = planeData + kh * iW;
               for (sd::LongType kw = wstart; kw < wend; kw += dW) {
                 const T inVal = pInRow[kw * iStride3];
-                pRow[kw] += static_cast<AccT>(
-                    valO * sd::math::sd_pow<T, T, T>(sd::math::sd_abs<T, T>(inVal), pMinus1) *
-                    sd::math::sd_sgn<T, T>(inVal));
+                if (inVal == static_cast<T>(0)) continue;
+                const AccT absIn = static_cast<AccT>(sd::math::sd_abs<T, T>(inVal));
+                pRow[kw] += valO * sd::math::sd_pow<AccT, AccT, AccT>(absIn, pMinus1Acc) *
+                            static_cast<AccT>(sd::math::sd_sgn<T, T>(inVal));
               }
             }
           }

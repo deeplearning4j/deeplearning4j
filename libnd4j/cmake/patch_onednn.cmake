@@ -150,6 +150,30 @@ _dnnl_contract_replace("src/common/cache_utils.hpp"
         }
         if (!invalidated) { return; }]=])
 
+# cpu_pooling_list.cpp (D-F32): oneDNN's jit_uni_pooling_bwd_t folds overlapping
+# pooling windows in descending ow order (x64/jit_uni_pool_kernel.cpp:892-918),
+# producing a 1-ULP rounding discrepancy against native's ascending window fold.
+# Eager pooling skips jit:* via next_impl() (onednnPrimitives.cpp), but oneDNN
+# Graph (op_executable.cpp pool_bwd_executable_t) takes the first matching entry
+# in cpu_pooling_list.cpp. Restricting the CPU backward list to the ascending
+# implementations (nchw_pooling_bwd_t, nhwc_pooling_bwd_t, ref_pooling_bwd_t)
+# guarantees ascending window fold across both the primitive and Graph APIs.
+_dnnl_contract_replace("src/cpu/cpu_pooling_list.cpp"
+    [=[        {{backward}, REG_BWD_PK({
+            CPU_INSTANCE_X64(jit_uni_pooling_bwd_t<avx512_core_fp16, f16>)
+            CPU_INSTANCE_X64(jit_uni_pooling_bwd_t<avx512_core, bf16>)
+            CPU_INSTANCE_X64(jit_uni_pooling_bwd_t<avx512_core, f32>)
+            CPU_INSTANCE_X64(jit_uni_pooling_bwd_t<avx2, f32>)
+            CPU_INSTANCE_X64(jit_uni_pooling_bwd_t<avx, f32>)
+            CPU_INSTANCE_X64(jit_uni_pooling_bwd_t<sse41, f32>)
+            CPU_INSTANCE_AARCH64(jit_uni_pooling_bwd_t<sve_512, f32>)
+            CPU_INSTANCE_AARCH64(jit_uni_pooling_bwd_t<sve_256, f32>)
+            CPU_INSTANCE(nchw_pooling_bwd_t<bf16>)]=]
+    [=[        {{backward}, REG_BWD_PK({
+            // libnd4j (patch_onednn.cmake, D-F32): skip descending-ow jit_uni_pooling_bwd_t
+            // so both primitive and Graph APIs fold overlapping windows in ascending order.
+            CPU_INSTANCE(nchw_pooling_bwd_t<bf16>)]=])
+
 # Publish only after EVERY pinned anchor has validated successfully.
 _dnnl_contract_publish()
 

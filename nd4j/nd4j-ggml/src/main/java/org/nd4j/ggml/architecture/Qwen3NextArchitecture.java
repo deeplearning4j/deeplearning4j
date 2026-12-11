@@ -77,7 +77,7 @@ public class Qwen3NextArchitecture extends LLaMAArchitecture {
 
     @Override
     public boolean canHandle(GGMLMetadata metadata) {
-        return "qwen3next".equals(metadata.getArchitecture());
+        return "qwen3next".equalsIgnoreCase(metadata.getArchitecture());
     }
 
     @Override

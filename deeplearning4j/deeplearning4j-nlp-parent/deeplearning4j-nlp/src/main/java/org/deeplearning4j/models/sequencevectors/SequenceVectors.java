@@ -69,6 +69,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<T> implements WordVectors {
     private static final long serialVersionUID = 78249242142L;
@@ -248,12 +249,6 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
      * Starts training over
      */
     public void fit() {
-        val props = Nd4j.getExecutioner().getEnvironmentInformation();
-        if (props.getProperty("backend").equals("CUDA")) {
-            if (Nd4j.getAffinityManager().getNumberOfDevices() > 1)
-                throw new IllegalStateException("Multi-GPU word2vec/doc2vec isn't available atm");
-        }
-
         Nd4j.getRandom().setSeed(configuration.getSeed());
 
         AtomicLong timeSpent = new AtomicLong(0);
@@ -347,8 +342,14 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
             this.stopWords = new ArrayList<>();
 
         val wordsCounter = new AtomicLong(0);
+        int numDevices = Math.max(1, Nd4j.getAffinityManager().getNumberOfDevices());
         for (int currentEpoch = 1; currentEpoch <= numEpochs; currentEpoch++) {
             val linesCounter = new AtomicLong(0);
+            AtomicLong[] deviceSeqCounts = new AtomicLong[numDevices];
+            for (int d = 0; d < numDevices; d++) {
+                deviceSeqCounts[d] = new AtomicLong(0);
+            }
+            AtomicReference<Throwable> threadError = new AtomicReference<>();
 
 
             val sequencer = new AsyncSequencer(this.iterator, this.stopWords);
@@ -357,7 +358,8 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
             val timer = new AtomicLong(System.currentTimeMillis());
             val threads = new ArrayList<VectorCalculationsThread>();
             for (int x = 0; x < vectorCalcThreads; x++) {
-                threads.add(x, new VectorCalculationsThread(x, currentEpoch, wordsCounter, vocab.totalWordOccurrences(), linesCounter, sequencer, timer, numEpochs));
+                threads.add(x, new VectorCalculationsThread(x, currentEpoch, wordsCounter, vocab.totalWordOccurrences(),
+                        linesCounter, sequencer, timer, numEpochs, deviceSeqCounts, threadError));
                 threads.get(x).start();
             }
 
@@ -372,6 +374,26 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
                     threads.get(x).join();
                 } catch (Exception e) {
                     throw new RuntimeException(e);
+                }
+            }
+
+            Throwable err = threadError.get();
+            if (err != null) {
+                if (err instanceof RuntimeException) {
+                    throw (RuntimeException) err;
+                }
+                throw new RuntimeException(err);
+            }
+
+            if (numDevices > 1) {
+                long[] counts = new long[numDevices];
+                for (int d = 0; d < numDevices; d++) {
+                    counts[d] = deviceSeqCounts[d].get();
+                }
+                if (trainSequenceVectors && sequenceLearningAlgorithm != null) {
+                    sequenceLearningAlgorithm.synchronizeDevices(counts);
+                } else if (trainElementsVectors && elementsLearningAlgorithm != null) {
+                    elementsLearningAlgorithm.synchronizeDevices(counts);
                 }
             }
 
@@ -1316,12 +1338,15 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
         private final AtomicLong timer;
         private final long startTime;
         private final int totalEpochs;
+        private final AtomicLong[] deviceSeqCounts;
+        private final AtomicReference<Throwable> threadError;
 
         /*
                 Long constructors suck, so this should be reduced to something reasonable later
          */
         public VectorCalculationsThread(int threadId, int epoch, AtomicLong wordsCounter, long totalWordsCount,
-                                        AtomicLong linesCounter, AsyncSequencer digitizer, AtomicLong timer, int totalEpochs) {
+                                        AtomicLong linesCounter, AsyncSequencer digitizer, AtomicLong timer, int totalEpochs,
+                                        AtomicLong[] deviceSeqCounts, AtomicReference<Throwable> threadError) {
             this.threadId = threadId;
             this.totalEpochs = totalEpochs;
             this.epochNumber = epoch;
@@ -1332,6 +1357,8 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
             this.timer = timer;
             this.startTime = timer.get();
             this.nextRandom = new AtomicLong(this.threadId);
+            this.deviceSeqCounts = deviceSeqCounts;
+            this.threadError = threadError;
             this.setName("VectorCalculationsThread " + this.threadId);
         }
 
@@ -1379,6 +1406,10 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
                                                 * totalEpochs))));
 
                                 trainSequence(sequence, nextRandom, alpha);
+                                Integer curDev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+                                if (curDev != null && curDev >= 0 && curDev < deviceSeqCounts.length) {
+                                    deviceSeqCounts[curDev].incrementAndGet();
+                                }
                                       // increment processed word count, please note: this affects learningRate decay
                                 totalLines.incrementAndGet();
                                 this.wordsCounter.addAndGet(sequence.getElements().size());
@@ -1419,17 +1450,32 @@ public class SequenceVectors<T extends SequenceElement> extends WordVectorsImpl<
 
 
 
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    threadError.compareAndSet(null, e);
+                    if (e instanceof RuntimeException) {
+                        throw (RuntimeException) e;
+                    }
                     throw new RuntimeException(e);
                 }
             }
 
-            if (trainElementsVectors) {
-                elementsLearningAlgorithm.finish();
-            }
+            try {
+                if (trainElementsVectors) {
+                    elementsLearningAlgorithm.finish();
+                }
 
-            if (trainSequenceVectors) {
-                sequenceLearningAlgorithm.finish();
+                if (trainSequenceVectors) {
+                    sequenceLearningAlgorithm.finish();
+                }
+                if (deviceSeqCounts.length > 1) {
+                    Nd4j.getExecutioner().commit();
+                }
+            } catch (Throwable e) {
+                threadError.compareAndSet(null, e);
+                if (e instanceof RuntimeException) {
+                    throw (RuntimeException) e;
+                }
+                throw new RuntimeException(e);
             }
         }
     }

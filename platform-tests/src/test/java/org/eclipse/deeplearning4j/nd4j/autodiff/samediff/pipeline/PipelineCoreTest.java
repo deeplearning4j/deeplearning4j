@@ -74,11 +74,11 @@ public class PipelineCoreTest {
     public void testLoadConfigDefaults() {
         PipelineLoader.LoadConfig config = PipelineLoader.LoadConfig.defaults();
 
-        assertEquals("float32", config.getDataType());
+        assertEquals("fp16", config.getDataType());
         assertEquals("cpu", config.getDevice());
         assertTrue(config.useMmap());
         assertTrue(config.cacheConvertedModel());
-        assertTrue(config.convertToFloat32());
+        assertFalse(config.convertToFloat32());
         assertTrue(config.dequantize());
         assertNotNull(config.getCacheDirectory());
     }
@@ -94,7 +94,7 @@ public class PipelineCoreTest {
                 .dequantize(false)
                 .build();
 
-        assertEquals("float16", config.getDataType());
+        assertEquals("fp16", config.getDataType());
         assertEquals("cuda:0", config.getDevice());
         assertFalse(config.useMmap());
         assertFalse(config.cacheConvertedModel());

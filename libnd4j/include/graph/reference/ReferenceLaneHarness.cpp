@@ -41,6 +41,7 @@
 #include <graph/kernelspec/ExprNodeCopy.h>
 #include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/OneDnnElements.h>
+#include <graph/kernelspec/OptimizerUpdaterTemplates.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
 #include <graph/kernelspec/FoldFamilyOfRow.h>
 #include <graph/kernelspec/FoldUlpBounds.h>
@@ -4097,7 +4098,7 @@ struct CompositeEnvelopePolicy {
     const DataType computeType = type == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
     const double uc = contractionUlpUnit(computeType) / 2.0;
     const double etaC = envelopeSubnormal(computeType);
-    const bool narrow = type == DataType::HALF || type == DataType::BFLOAT16;
+    const bool narrow = elementTypeInfo(type).isNarrowFloat();
     const double w = kTranscendentalUlpWide;
     const TranscendentalUlpBound vendor = declaredTranscendentalUlp(evaluator, ExprOp::EXP, type);
     const double gamma2 = 2.0 * uc / (1.0 - 2.0 * uc);
@@ -4783,12 +4784,12 @@ struct CompositeEnvelopePolicy {
     LongType trailing = 1;
     for (LongType d = axis + 1; d < rank; ++d) trailing *= shape[static_cast<size_t>(d)];
 
-    const bool narrow = promotedCompute && (type == DataType::HALF || type == DataType::BFLOAT16);
+    const bool narrow = promotedCompute && elementTypeInfo(type).isNarrowFloat();
     const DataType computeType =
         promotedCompute ? (type == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32) : type;
     const double uc = contractionUlpUnit(computeType) / 2.0;
     const double etaC = envelopeSubnormal(computeType);
-    const double w = (!promotedCompute && (type == DataType::HALF || type == DataType::BFLOAT16))
+    const double w = (!promotedCompute && elementTypeInfo(type).isNarrowFloat())
                          ? kTranscendentalUlpNarrow
                          : kTranscendentalUlpWide;
     const TranscendentalUlpBound vendor = declaredTranscendentalUlp(evaluator, ExprOp::EXP, type);
@@ -4949,7 +4950,7 @@ struct CompositeEnvelopePolicy {
       why = "the operand and the node's value differ in length";
       return false;
     }
-    const bool narrow = type == DataType::HALF || type == DataType::BFLOAT16;
+    const bool narrow = elementTypeInfo(type).isNarrowFloat();
     const double w = narrow ? kTranscendentalUlpNarrow : kTranscendentalUlpWide;
     const bool shiftedNonPositiveExp =
         rule == EnvelopeRule::EXP && isNonPositiveShiftedSoftmaxArg(operands[0]);
@@ -5927,11 +5928,22 @@ bool precisionDecides(ExprOp op, const PrecisionValue& a, const PrecisionValue& 
       default: return x != y;
     }
   };
+  const bool aExactNan = !std::signbit(a.radius) && a.radius == 0.0 && std::isnan(a.value);
+  const bool bExactNan = !std::signbit(b.radius) && b.radius == 0.0 && std::isnan(b.value);
+  if (aExactNan || bExactNan) {
+    truth = op == ExprOp::CMP_NE;
+    return true;
+  }
   if ((a.radius == 0.0 || a.comparesExactly) && (b.radius == 0.0 || b.comparesExactly)) {
     truth = holds(a.value, b.value);
     return true;
   }
   const auto operandInterval = [](const PrecisionValue& v, double& lo, double& hi) -> bool {
+    if (!std::signbit(v.radius) && v.radius == 0.0 && std::isinf(v.value)) {
+      lo = v.value;
+      hi = v.value;
+      return true;
+    }
     if (!std::isfinite(v.value) || !std::isfinite(v.radius)) return false;
     if (std::signbit(v.radius)) {
       // A finite Case-3 value whose interval stays strictly away from zero keeps one definite sign on every reading,
@@ -6185,9 +6197,13 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
         const double rhs = node.op == ExprOp::ADD ? b.value : -b.value;
         const double z = a.value + rhs;
         if (!operandMarked && a.radius == 0.0 && b.radius == 0.0 && std::isfinite(a.value) &&
-            std::isfinite(b.value) && z == 0.0) {
-          r = PrecisionValue{z, 0.0, true};
-          break;
+            std::isfinite(b.value) && std::isfinite(z)) {
+          const double v = z - a.value;
+          const bool exact = (a.value - (z - v)) + (rhs - v) == 0.0 && roundToStorage(z, compute) == z;
+          if (z == 0.0 || exact) {
+            r = PrecisionValue{z, 0.0, true};
+            break;
+          }
         }
         const bool determined =
             binaryReadsDetermined(EnvelopeRule::ADD, a.value, a.radius, compute, rhs, b.radius, compute, z);
@@ -6217,8 +6233,13 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
       case ExprOp::DIV: {
         const double divisor = std::fabs(b.value);
         const bool bAwayFromZero = std::isfinite(b.value) && std::isfinite(b.radius) && divisor > std::fabs(b.radius);
-        if ((bMarked && !bAwayFromZero) || (!bMarked && b.radius != 0.0 && !(divisor > b.radius)))
-          return where + ": the divisor's radius reaches zero";
+        if ((bMarked && !bAwayFromZero) || (!bMarked && b.radius != 0.0 && !(divisor > b.radius)) ||
+            (!operandMarked && b.radius == 0.0 && std::isinf(b.value) && std::isfinite(a.value) &&
+             !(std::fabs(a.value) > a.radius))) {
+          r = PrecisionValue{a.value / b.value, 0.0, false};
+          overflow = true;
+          break;
+        }
         // Any two readings: |xa/xb - ya/yb| <= |xa - ya| / |xb| + |ya| |xb - yb| / (|xb| |yb|), every reading of b at
         // least |b| - e_b from zero and every reading of a at most |a| + e_a.
         const double least = divisor - b.radius;
@@ -6294,12 +6315,16 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
       case ExprOp::CMP_NE: {
         bool truth = false;
         if (!precisionDecides(node.op, a, b, truth)) {
+          if (aMarked || bMarked) {
+            undecidedBool[i] = 2;
+            r = PrecisionValue{0.0, 0.0, false};
+            break;
+          }
           if (std::isnan(a.value) || std::isnan(b.value) ||
-              (!aMarked && !bMarked &&
-               (!std::isfinite(a.value) || !std::isfinite(a.radius) || !std::isfinite(b.value) ||
-                !std::isfinite(b.radius))))
+              !std::isfinite(a.value) || !std::isfinite(a.radius) || !std::isfinite(b.value) ||
+              !std::isfinite(b.radius))
             return where + ": a perturbed value reaches an undetermined decision";
-          undecidedBool[i] = (aMarked || bMarked) ? 2 : 1;
+          undecidedBool[i] = 1;
           r = PrecisionValue{0.0, 0.0, false};
           break;
         }
@@ -6345,7 +6370,6 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
       case ExprOp::SELECT:
         if (aMarked) return where + ": a perturbed value reaches a decision";
         if (aUndecided == 2) {
-          if (std::isnan(b.value) || std::isnan(c.value)) return where + ": a perturbed value reaches a decision";
           r = PrecisionValue{b.value, 0.0, false};
           overflow = true;
           break;
@@ -6439,6 +6463,7 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
         double z = 0.0;
         double delta = 0.0;
         bool strictlyNegativeDomain = false;
+        bool straddleCaseThree = false;
         switch (node.op) {
           case ExprOp::EXP:
             z = std::exp(x);
@@ -6449,24 +6474,37 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
             if (!aMarked && e > 0.0) delta = (z + 1.0) * std::expm1(e);
             break;
           case ExprOp::LOG:
-            if (aMarked) return where + ": x <= e";
+            if (aMarked) {
+              z = std::log(x);
+              break;
+            }
             strictlyNegativeDomain = std::isfinite(x) && std::isfinite(e) && x + e < 0.0;
             if (!strictlyNegativeDomain && e > 0.0 && !(x - e > 0.0)) return where + ": x <= e";
             z = std::log(x);
             if (!strictlyNegativeDomain && e > 0.0) delta = std::log1p(e / (x - e));
             break;
           case ExprOp::LOG1P:
-            if (aMarked) return where + ": 1 + x <= e";
+            if (aMarked) {
+              z = std::log1p(x);
+              break;
+            }
             strictlyNegativeDomain = std::isfinite(x) && std::isfinite(e) && 1.0 + x + e < 0.0;
             if (!strictlyNegativeDomain && e > 0.0 && !(1.0 + x - e > 0.0)) return where + ": 1 + x <= e";
             z = std::log1p(x);
             if (!strictlyNegativeDomain && e > 0.0) delta = std::log1p(e / (1.0 + x - e));
             break;
           case ExprOp::SQRT:
-            if (aMarked) return where + ": x <= e";
-            strictlyNegativeDomain = std::isfinite(x) && std::isfinite(e) && x + e < 0.0;
-            if (!strictlyNegativeDomain && e > 0.0 && !(x - e > 0.0)) return where + ": x <= e";
             z = std::sqrt(x);
+            if (aMarked) break;
+            strictlyNegativeDomain = std::isfinite(x) && std::isfinite(e) && x + e < 0.0;
+            if (!strictlyNegativeDomain && e > 0.0 && !(x - e > 0.0)) {
+              if (std::isfinite(x) && std::isfinite(e) && x - e == 0.0) {
+                delta = std::max(z, std::sqrt(x + e) - z);
+                break;
+              }
+              straddleCaseThree = true;
+              break;
+            }
             // Any two readings at least x - e: |sqrt(p) - sqrt(q)| = |p - q| / (sqrt(p) + sqrt(q)).
             if (!strictlyNegativeDomain && e > 0.0) delta = e / (2.0 * std::sqrt(x - e));
             break;
@@ -6491,7 +6529,7 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
             if (!aMarked) delta = std::min(e, pi);
             break;
         }
-        if (aMarked) {
+        if (aMarked || straddleCaseThree) {
           r = PrecisionValue{z, 0.0, false};
           overflow = true;
           break;
@@ -6512,17 +6550,59 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
       case ExprOp::POW: {
         const double z = std::pow(a.value, b.value);
         if (!std::isfinite(a.value) || !std::isfinite(b.value) || !std::isfinite(z)) {
-          if (a.radius != 0.0 || b.radius != 0.0) return where + ": a perturbed value meets a non-finite one";
+          if (a.radius != 0.0 || b.radius != 0.0) {
+            if (!aMarked && !bMarked && std::isnan(a.value) && a.radius == 0.0 &&
+                std::isfinite(b.value) && std::fabs(b.value) > b.radius) {
+              r = PrecisionValue{z, 0.0, true};
+              break;
+            }
+            r = PrecisionValue{z, 0.0, false};
+            overflow = true;
+            break;
+          }
           r = PrecisionValue{z, 0.0, true};
           break;
         }
-        if (bMarked || b.radius != 0.0) return where + ": a perturbed exponent";
-        if (aMarked) return where + ": a perturbed base that reaches zero";
+        if (bMarked || aMarked) {
+          r = PrecisionValue{z, 0.0, false};
+          overflow = true;
+          break;
+        }
         double delta = 0.0;
-        if (a.radius != 0.0) {
-          // x^b is monotone in a positive x for a fixed b: any two readings lie within the interval's span.
-          if (!(a.value - a.radius > 0.0)) return where + ": a perturbed base that reaches zero";
-          delta = std::fabs(std::pow(a.value + a.radius, b.value) - std::pow(a.value - a.radius, b.value));
+        if (a.radius != 0.0 || b.radius != 0.0) {
+          // For x > 0, x^y is monotone in x for fixed y and monotone in y for fixed x, so the
+          // extrema over [a - a.radius, a + a.radius] x [b - b.radius, b + b.radius] lie on the
+          // four corners of the box.
+          if (!(a.value - a.radius > 0.0)) {
+            if (b.radius != 0.0) {
+              r = PrecisionValue{z, 0.0, false};
+              overflow = true;
+              break;
+            }
+            return where + ": a perturbed base that reaches zero";
+          }
+          const double aLo = a.value - a.radius;
+          const double aHi = a.value + a.radius;
+          const double bLo = b.value - b.radius;
+          const double bHi = b.value + b.radius;
+          const double corners[4] = {std::pow(aLo, bLo), std::pow(aLo, bHi), std::pow(aHi, bLo), std::pow(aHi, bHi)};
+          double minCorner = corners[0];
+          double maxCorner = corners[0];
+          bool cornerOverflow = false;
+          for (double c : corners) {
+            if (!std::isfinite(c)) {
+              cornerOverflow = true;
+              break;
+            }
+            if (c < minCorner) minCorner = c;
+            if (c > maxCorner) maxCorner = c;
+          }
+          if (cornerOverflow) {
+            r = PrecisionValue{z, 0.0, false};
+            overflow = true;
+            break;
+          }
+          delta = maxCorner - minCorner;
         }
         r = PrecisionValue{z, precisionTranscendental(delta, z, compute), false};
         if (!(std::fabs(z) + r.radius < computeOverflow)) overflow = true;
@@ -7292,6 +7372,108 @@ std::string precisionEnvelopeOfNorm(const SlotDescriptor& slot, const EagerInvoc
   return "";
 }
 
+// Precision envelope of an optimizer updater row (OptimizerUpdaterTemplates.h).
+std::string precisionEnvelopeOfOptimizerUpdater(const KernelSpec& row, const SlotDescriptor& descriptor,
+                                                const EagerInvocation& call, int outputIndex,
+                                                std::vector<double>& centre, std::vector<double>& radius) {
+  const OptimizerUpdaterContract contract = describeOptimizerUpdater(row.updaterKind);
+  if (!contract.ok()) return "the row states no optimizer updater contract";
+  if (outputIndex < 0 || outputIndex >= contract.operands ||
+      static_cast<size_t>(outputIndex) >= call.outputs.size() || call.outputs[static_cast<size_t>(outputIndex)] == nullptr)
+    return "the optimizer updater has no output " + std::to_string(outputIndex);
+  if (static_cast<int>(call.inputs.size()) < contract.operands)
+    return "the optimizer updater received fewer role inputs than declared";
+  NDArray* output = call.outputs[static_cast<size_t>(outputIndex)];
+  const DataType storage = output->dataType();
+  if (!optimizerUpdaterStorageType(storage) || !(precisionUnit(storage) > 0.0))
+    return "the optimizer updater storage " + DataTypeUtils::asString(storage) + " has no precision envelope";
+  const DataType compute = optimizerUpdaterComputeType(storage);
+  const bool tensorHypers = static_cast<int>(call.inputs.size()) >= contract.operands + contract.tArgs;
+  std::vector<DataType> hyperTypes;
+  if (tensorHypers) {
+    hyperTypes.reserve(static_cast<size_t>(contract.tArgs));
+    for (int k = 0; k < contract.tArgs; ++k) {
+      NDArray* h = call.inputs[static_cast<size_t>(contract.operands + k)];
+      if (h == nullptr || h->lengthOf() < 1) return "optimizer updater tensor hyperparameter is null or empty";
+      hyperTypes.push_back(h->dataType());
+    }
+  } else if (static_cast<int>(descriptor.tArgs.size()) < contract.tArgs) {
+    return "optimizer updater missing tArgs hyperparameters";
+  }
+  const int iteration = descriptor.iArgs.empty() ? 0 : static_cast<int>(descriptor.iArgs[0]);
+  const OptimizerUpdaterGraph program =
+      optimizerUpdaterGraphOf(row.updaterKind, storage, hyperTypes, iteration);
+  if (!program.ok()) return program.error;
+  if (outputIndex >= program.graph.outputCount())
+    return "optimizer updater graph has no output " + std::to_string(outputIndex);
+  const int32_t root = program.graph.outputIndex(outputIndex);
+  const std::vector<ExprNode>& nodes = program.graph.nodes();
+  if (root < 0 || static_cast<size_t>(root) >= nodes.size()) return "optimizer updater output node is unset";
+
+  std::vector<PrecisionValue> scalars;
+  if (!tensorHypers) {
+    OptimizerUpdaterCoefficients storedCoeffs, exactCoeffs;
+    if (!computeOptimizerUpdaterCoefficients(row.updaterKind, storage, descriptor.tArgs.data(), iteration,
+                                             storedCoeffs) ||
+        !computeOptimizerUpdaterCoefficients(row.updaterKind, DataType::DOUBLE, descriptor.tArgs.data(),
+                                             iteration, exactCoeffs) ||
+        storedCoeffs.count != exactCoeffs.count)
+      return "failed to compute optimizer updater coefficients";
+    scalars.resize(static_cast<size_t>(storedCoeffs.count));
+    for (int k = 0; k < storedCoeffs.count; ++k) {
+      const double exactVal = exactCoeffs.values[k];
+      const double storedVal = storedCoeffs.values[k];
+      if (!std::isfinite(exactVal) || !std::isfinite(storedVal)) {
+        scalars[static_cast<size_t>(k)] = PrecisionValue{exactVal, 0.0, exactVal == storedVal};
+      } else {
+        const double gap = std::fabs(exactVal - storedVal);
+        const double extra = storage == DataType::DOUBLE
+                                 ? 0.0
+                                 : (2.0 * precisionUnit(storage) * std::fabs(exactVal) + envelopeSubnormal(storage));
+        scalars[static_cast<size_t>(k)] = PrecisionValue{exactVal, gap + extra, gap == 0.0 && extra == 0.0};
+      }
+    }
+  }
+
+  const LongType count = output->lengthOf();
+  for (int r = 0; r < contract.operands; ++r) {
+    if (call.inputs[static_cast<size_t>(r)] == nullptr || call.inputs[static_cast<size_t>(r)]->lengthOf() != count)
+      return "optimizer updater role input " + std::to_string(r) + " does not match output length";
+  }
+  const std::vector<uint8_t> walked = lossGraphReads(program.graph, root);
+  std::vector<PrecisionValue> inputs(static_cast<size_t>(program.inputs));
+  if (tensorHypers) {
+    for (int k = 0; k < contract.tArgs; ++k) {
+      NDArray* h = call.inputs[static_cast<size_t>(contract.operands + k)];
+      const std::string err = precisionInputValue(
+          h->e<double>(0), h->dataType(), h->dataType(), false, false, storage, compute,
+          "hyperparameter " + std::to_string(k), inputs[static_cast<size_t>(contract.operands + k)]);
+      if (!err.empty()) return err;
+    }
+  }
+  std::vector<PrecisionValue> at(nodes.size());
+  centre.assign(static_cast<size_t>(count), 0.0);
+  radius.assign(static_cast<size_t>(count), 0.0);
+  for (LongType element = 0; element < count; ++element) {
+    for (int r = 0; r < contract.operands; ++r) {
+      NDArray* in = call.inputs[static_cast<size_t>(r)];
+      const std::string err = precisionInputValue(
+          in->e<double>(element), in->dataType(), in->dataType(), false, false, storage, compute,
+          "element " + std::to_string(element) + ": role " + std::to_string(r), inputs[static_cast<size_t>(r)]);
+      if (!err.empty()) return err;
+    }
+    PrecisionValue result;
+    const std::string why =
+        precisionWalk(program.graph, walked, root, inputs, scalars, compute, storage, at, result, nullptr);
+    if (!why.empty()) return "element " + std::to_string(element) + ": " + why;
+    const std::string storeErr =
+        precisionFinalizeStore(result, compute, storage, "element " + std::to_string(element),
+                               centre[static_cast<size_t>(element)], radius[static_cast<size_t>(element)]);
+    if (!storeErr.empty()) return storeErr;
+  }
+  return "";
+}
+
 }  // namespace
 
 // Declared in ReferenceLaneHarness.h: the ladder's entry (NativeOpsDsp.h's evaluateOpPrecisionEnvelopeOnReferenceLane).
@@ -7333,6 +7515,11 @@ std::string precisionEnvelopeOfEagerCall(const EagerInvocation& call, int output
   } else if (row->normExpansion != NormExpansion::NONE || row->normAuthored.present()) {
     path = "norm";
     const std::string declined = precisionEnvelopeOfNorm(descriptor, call, outputIndex, centres, radii);
+    if (!declined.empty()) return precisionEnvelopeDeclines(row, outputIndex, declined);
+  } else if (row->updaterKind != OptimizerUpdaterKind::NONE) {
+    path = "optimizer_updater";
+    const std::string declined =
+        precisionEnvelopeOfOptimizerUpdater(*row, descriptor, call, outputIndex, centres, radii);
     if (!declined.empty()) return precisionEnvelopeDeclines(row, outputIndex, declined);
   } else {
     // Ruling af3fc72d (iii): a bodyless row stays on the ladder's own comparison, named here.
@@ -7511,10 +7698,23 @@ SweepVerdict contractionVerdict(const KernelSpec& row, const std::string& engine
   // The declared bound of every floating output dtype the comparison below reaches, resolved before any element is
   // read: a helper engine with no declared residual is a registration defect, reported as such.
   std::vector<double> bounds(native.size(), 0.0);
+  std::vector<double> units(native.size(), 0.0);
   for (size_t k = 0; k < native.size(); ++k) {
     if (refIsIntegralType(native[k].type) || bitsEqual(native[k], vendor[k])) continue;
+    const DataType type = native[k].type;
+    if (type == DataType::FLOAT8 || type == DataType::FLOAT8_E5M2) {
+      const double unit = std::ldexp(1.0, -elementTypeInfo(type).mantissaBits);
+      const double u = unit / 2.0;
+      const double acc = std::ldexp(1.0, -24);
+      const double kd = static_cast<double>(terms);
+      units[k] = unit;
+      bounds[k] = kd * acc >= 1.0 ? std::numeric_limits<double>::infinity()
+                                  : (2.0 * (kd * acc / (1.0 - kd * acc)) + 4.0 * u) / unit;
+      continue;
+    }
+    units[k] = contractionUlpUnit(type);
     try {
-      bounds[k] = contractionHelperBoundUlp(engineName, native[k].type, static_cast<double>(terms));
+      bounds[k] = contractionHelperBoundUlp(engineName, type, static_cast<double>(terms));
     } catch (const std::exception& e) {
       return {"MISMATCH", "no declared contraction bound for engine '" + engineName + "': " + oneLine(e.what()) +
                               "; " + apartText};
@@ -7527,7 +7727,7 @@ SweepVerdict contractionVerdict(const KernelSpec& row, const std::string& engine
   for (size_t k = 0; k < native.size(); ++k) {
     if (refIsIntegralType(native[k].type) || bitsEqual(native[k], vendor[k])) continue;
     const DataType type = native[k].type;
-    const double unit = contractionUlpUnit(type);
+    const double unit = units[k];
     const double envelope = bounds[k];
     for (size_t i = 0; i < native[k].bits.size(); ++i) {
       if (elementsEqual(type, native[k].bits[i], vendor[k].bits[i])) continue;
@@ -7539,7 +7739,17 @@ SweepVerdict contractionVerdict(const KernelSpec& row, const std::string& engine
           std::isfinite(magnitude) ? distance / (unit * magnitude) : std::numeric_limits<double>::infinity();
       observed = std::max(observed, ulps);
       // Beyond, or not comparable at all (NaN is never within): the worst element is the one reported.
-      if (ulps <= envelope || (violated && !(ulps > worstViolation))) continue;
+      // For a narrow float stored from a FLOAT32 contraction (HALF/BFLOAT16) on a non-zero-residual
+      // vendor engine, two FLOAT32 sums within the FLOAT32 bound that straddle a storage midpoint
+      // differ by 1 storage LSB regardless of how small M is relative to the measurement corpus.
+      const int width = static_cast<int>(DataTypeUtils::sizeOf(type)) * 8;
+      const bool narrowStorageTie =
+          elementTypeInfo(type).isNarrowFloat() && envelope > 0.0 &&
+          std::isfinite(refDecodeFloat(native[k].bits[i], type)) &&
+          std::isfinite(refDecodeFloat(vendor[k].bits[i], type)) &&
+          ulpDistance(native[k].bits[i], vendor[k].bits[i], width) <= 1 &&
+          ulps <= contractionCeilingUlp(type, static_cast<double>(terms));
+      if (ulps <= envelope || narrowStorageTie || (violated && !(ulps > worstViolation))) continue;
       violated = true;
       worstViolation = ulps;
       std::ostringstream text;
@@ -8084,7 +8294,23 @@ SweepVerdict compareHelperToNativeMeasured(const KernelSpec& row, const std::str
       if (classDifferencesFollowDouble(instance, inputs, nativeOutputs, native, vendor, followsDouble))
         return {"ROUNDING", followsDouble};
       // Both classifiers' reasons: the first element each one rejected is the evidence a
-      // genuine MISMATCH is diagnosed by.
+      // genuine MISMATCH is diagnosed by. For a vendor-ordered contraction where every differing
+      // element is still finite on both sides (catastrophic cancellation to 0.0 under a different
+      // K-tiling order, e.g. +FLT_MAX + (-FLT_MAX)), fall through to contractionVerdict so the
+      // backward-error envelope |native - helper| <= bound * unit * M decides it rigorously.
+      if (rowIsVendorOrderedContraction(row)) {
+        bool allFinite = true;
+        const DataType type = native[k].type;
+        for (size_t i = 0; i < native[k].bits.size(); ++i) {
+          if (elementsEqual(type, native[k].bits[i], vendor[k].bits[i])) continue;
+          if (!std::isfinite(refDecodeFloat(native[k].bits[i], type)) ||
+              !std::isfinite(refDecodeFloat(vendor[k].bits[i], type))) {
+            allFinite = false;
+            break;
+          }
+        }
+        if (allFinite) continue;
+      }
       return {"MISMATCH", where + "; " + overflow + "; not DOUBLE-following: " + followsDouble};
     }
   }

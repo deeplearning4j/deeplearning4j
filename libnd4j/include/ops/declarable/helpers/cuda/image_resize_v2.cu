@@ -16,81 +16,127 @@ static SD_INLINE SD_HOST_DEVICE LongType boundsAmp(LongType const low, LongType 
   return value;
 }
 
-// NOTE: computeSpansKernel (a device-side span computation) used to live here. It was never
-// launched (computeSpans below performs the equivalent work on the host) and its only bounds
-// check, `if (spanSize > spanSize)`, compared the locally shadowed `spanSize` against itself,
-// so it was both dead and permanently false. Removed rather than fixed in place: reviving it
-// would duplicate computeSpans' host logic without a caller.
+template <typename C>
+static SD_DEVICE SD_INLINE C evalResizeKernel(ImageResizeMethods method, C param, C x) {
+  switch (method) {
+    case kResizeBilinear: {
+      C ax = math::sd_abs<C, C>(x);
+      return ax < C(1) ? C(1) - ax : C(0);
+    }
+    case kResizeBicubic: {
+      KeysCubicKernelFunc<C> fn(param);
+      return fn(x);
+    }
+    case kResizeLanczos3:
+    case kResizeLanczos5: {
+      C const kPI = static_cast<C>(3.141592653589793);
+      C ax = math::sd_abs<C, C>(x);
+      if (ax > param) return C(0);
+      if (ax <= C(1.e-3)) return C(1);
+      return param * math::sd_sin<C, C>(kPI * ax) * math::sd_sin<C, C>(kPI * ax / param) /
+             (kPI * kPI * ax * ax);
+    }
+    case kResizeGaussian: {
+      C ax = math::sd_abs<C, C>(x);
+      if (ax >= param) return C(0);
+      C sigma = param / C(3.0);
+      return math::sd_exp<C, C>(-ax * ax / (C(2) * sigma * sigma));
+    }
+    case kResizeMitchellcubic: {
+      MitchellCubicKernelFunc<C> fn;
+      return fn(x);
+    }
+    default:
+      return C(0);
+  }
+}
 
-template <typename TKernelFunc, typename C>
-static Status computeSpans(LaunchContext* context, TKernelFunc& kernel, LongType const outSize, LongType const inSize, C const scale, C const translate,
-                               bool const antialias, Spans& spans) {
+template <typename C>
+static SD_KERNEL void computeSpansKernel(ImageResizeMethods method, C param, LongType outSize, LongType inSize,
+                                         C invScale, C invTranslate, C kernelScale, C kernelRadius, int maxSpanSize,
+                                         int* startsVec, C* weightsVector) {
+  const C invKernelScale = C(1.0) / kernelScale;
+  const C weightThreshold = static_cast<C>(1000.0) * DataTypeUtils::min<C>();
+  for (LongType x = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; x < outSize;
+       x += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const LongType outIndex = static_cast<LongType>(maxSpanSize) * x;
+    for (int j = 0; j < maxSpanSize; ++j) {
+      weightsVector[outIndex + j] = C(0);
+    }
+    const C columnFloat = static_cast<C>(x) + static_cast<C>(0.5f);
+    const C sampleFloat = columnFloat * invScale + invTranslate;
+
+    // Don't sample when the sampling location is outside the source image.
+    if (sampleFloat < C(0) || sampleFloat > static_cast<C>(inSize)) {
+      startsVec[x] = 0;
+      continue;
+    }
+    LongType spanStart = math::sd_ceil<C, C>(sampleFloat - kernelRadius * kernelScale - static_cast<C>(0.5f));
+    LongType spanEnd = math::sd_floor<C, C>(sampleFloat + kernelRadius * kernelScale - static_cast<C>(0.5f));
+    spanStart = boundsAmp(0LL, inSize - 1, spanStart);
+    spanEnd = boundsAmp(0LL, inSize - 1, spanEnd) + 1;
+    int spanSize = static_cast<int>(spanEnd - spanStart);
+    if (spanSize > maxSpanSize) {
+      spanSize = maxSpanSize;
+      spanEnd = spanStart + spanSize;
+    }
+
+    C totalWeightSum = C(0);
+    for (int w = 0; w < spanSize; ++w) {
+      C kernelPos = static_cast<C>(spanStart + w) + static_cast<C>(0.5f) - sampleFloat;
+      C weight = evalResizeKernel<C>(method, param, kernelPos * invKernelScale);
+      totalWeightSum += weight;
+      weightsVector[outIndex + w] = weight;
+    }
+    if (math::sd_abs<C, C>(totalWeightSum) >= weightThreshold) {
+      C totalWeightSumInverted = C(1.0) / totalWeightSum;
+      for (int w = 0; w < spanSize; ++w) {
+        weightsVector[outIndex + w] *= totalWeightSumInverted;
+      }
+    } else {
+      for (int w = 0; w < spanSize; ++w) {
+        weightsVector[outIndex + w] = C(0);
+      }
+    }
+    startsVec[x] = static_cast<int>(spanStart);
+  }
+}
+
+template <typename C>
+static Status computeSpans(LaunchContext* context, ImageResizeMethods method, C param, C kernelRadius,
+                           LongType const outSize, LongType const inSize, C const scale, C const translate,
+                           bool const antialias, Spans& spans) {
   // When sampling, we need the inverse scale and translation, to map from an
   // output to an input pixel.
-  C const invScale = 1.f / scale;
+  C const invScale = C(1.0) / scale;
   C const invTranslate = -invScale * translate;
   // When downsampling the kernel should be scaled since we want to low pass
   // filter and interpolate, but when upsampling it should not be since we only
   // want to interpolate.
-  C const kernelScale = antialias ? math::sd_max(invScale, 1.f) : 1.f;
+  C const kernelScale = antialias ? math::sd_max(invScale, C(1.0)) : C(1.0);
   spans._spanSize =
-      math::sd_min(2 * sd::sd_cast<C, int>(std::ceil(kernel.radius() * kernelScale)) + 1, static_cast<int>(inSize));
-  spans._starts = NDArrayFactory::create<int>('c', {outSize});
-  spans._starts->syncToHost();
-  spans._weights = NDArrayFactory::create<C>('c', {outSize, spans._spanSize});
-  spans._weights->syncToHost();
+      math::sd_min(2 * sd::sd_cast<C, int>(std::ceil(kernelRadius * kernelScale)) + 1, static_cast<int>(inSize));
+  spans._starts = NDArrayFactory::create<int>('c', {outSize}, context);
+  spans._weights = NDArrayFactory::create<C>('c', {outSize, spans._spanSize}, context);
 
-  auto startsVec = reinterpret_cast<int*>(spans._starts->buffer());
-  auto weightsVector = reinterpret_cast<C*>(spans._weights->buffer());
-  spans._weights->nullify();
-
-  const C invKernelScale = 1.f / kernelScale;
-  auto stream = context->getCudaStream();
-  auto maxSpanSize = 0;
-  std::vector<C> tempWeights;
-  for (auto x = 0; x < outSize; x++) {
-    const C columnFloat = x + 0.5f;
-    const C sampleFloat = columnFloat * invScale + invTranslate;
-
-    // Don't sample when the sampling location is outside the source image.
-    if (sampleFloat < 0 || sampleFloat > inSize) {
-      // Add an empty span.
-      startsVec[x] = 0;
-      continue;
-    }
-    LongType spanStart = math::sd_ceil<C, C>(sampleFloat - kernel.radius() * kernelScale - 0.5f);
-    LongType spanEnd = math::sd_floor<C, C>(sampleFloat + kernel.radius() * kernelScale - 0.5f);
-    spanStart = boundsAmp(0LL, inSize - 1, spanStart);
-    spanEnd = boundsAmp(0LL, inSize - 1, spanEnd) + 1;
-    int const spanSize = spanEnd - spanStart;
-    if (spanSize > spans._spanSize) {
-      return Logger::logStatusMsg(
-          Status::BAD_INPUT,
-          "Span is too large: ");  // + spanSize + " vs " + spans._spanSize);//, spanSize, spans._spanSize));
-    }
-    C totalWeightSum = 0.f;
-    tempWeights.clear();
-
-    for (int source = spanStart; source < spanEnd; ++source) {
-      C kernelPos = static_cast<C>(source) + 0.5f - sampleFloat;
-      C weight = kernel(kernelPos * invKernelScale);
-      totalWeightSum += weight;
-      tempWeights.push_back(weight);
-    }
-    maxSpanSize = math::sd_max(maxSpanSize, spanSize);
-    if (math::sd_abs<C,C>(totalWeightSum) >= 1000.f * DataTypeUtils::min<C>()) {  //
-      auto totalWeightSumInverted = 1.0f / totalWeightSum;
-      auto outIndex = spans._spanSize * x;
-      for (auto weightIndex = 0; weightIndex < tempWeights.size(); ++weightIndex) {
-        weightsVector[outIndex++] = tempWeights[weightIndex] * totalWeightSumInverted;
-      }
-    }
-    startsVec[x] = spanStart;
+  // Compute spans directly on the device so image_resize never touches host memory or
+  // calls syncToHost/syncToDevice (which segfault or fail during CUDA graph capture when
+  // CaptureWorkspace provides device-only buffers).
+  NDArray::prepareSpecialUse({spans._starts, spans._weights}, {});
+  auto* stream = context->getCudaStream();
+  auto* startsDev = reinterpret_cast<int*>(spans._starts->specialBuffer());
+  auto* weightsDev = reinterpret_cast<C*>(spans._weights->specialBuffer());
+  if (outSize > 0) {
+    int threads = 256;
+    int blocks = static_cast<int>((outSize + threads - 1) / threads);
+    if (blocks > 1024) blocks = 1024;
+    computeSpansKernel<C><<<blocks, threads, 0, *stream>>>(method, param, outSize, inSize, invScale, invTranslate,
+                                                           kernelScale, kernelRadius, spans._spanSize, startsDev,
+                                                           weightsDev);
+    if (!DebugHelper::streamIsBeingCaptured(stream))
+      DebugHelper::checkGlobalErrorCode("computeSpansKernel failed");
   }
-  spans._starts->tickWriteHost();
-  spans._weights->tickWriteHost();
-  spans._starts->syncToDevice();
-  spans._weights->syncToDevice();
+  NDArray::registerSpecialUse({spans._starts, spans._weights}, {});
   return Status::OK;
 }
 
@@ -247,51 +293,40 @@ static Status resizeKernel(LaunchContext* context, ImageResizeMethods method, ND
   auto res = Status::OK;
   switch (method) {
     case kResizeBilinear: {
-      TriangleKernelFunc<C> kernel;
-      res = computeSpans(context, kernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(0), C(1), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans(context, kernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
-
+      res = computeSpans<C>(context, method, C(0), C(1), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
     } break;
     case kResizeBicubic: {
-      KeysCubicKernelFunc<C> kernel(static_cast<C>(coefficient));
-      res = computeSpans(context, kernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      C coef = static_cast<C>(coefficient);
+      res = computeSpans<C>(context, method, coef, C(2), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans(context, kernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, coef, C(2), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
     } break;
     case kResizeLanczos3: {
-      LanczosKernelFunc<C> kernel(3.f);
-      res = computeSpans(context, kernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(3), C(3), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans(context, kernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
-
+      res = computeSpans<C>(context, method, C(3), C(3), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
     } break;
-
     case kResizeLanczos5: {
-      LanczosKernelFunc<C> kernel(5.f);
-      res = computeSpans(context, kernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(5), C(5), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans(context, kernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
-
+      res = computeSpans<C>(context, method, C(5), C(5), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
     } break;
     case kResizeGaussian: {
-      GaussianKernelFunc<C> kernel;
-      res = computeSpans(context, kernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(1.5), C(1.5), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans(context, kernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
-
+      res = computeSpans<C>(context, method, C(1.5), C(1.5), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
     } break;
     case kResizeMitchellcubic: {
-      MitchellCubicKernelFunc<C> kernel;
-      res = computeSpans(context, kernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(0), C(2), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans(context, kernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
-
+      res = computeSpans<C>(context, method, C(0), C(2), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
     } break;
   };
 
   if (res != Status::OK) return res;
-  NDArray* intermediate = NDArrayFactory::create<C>('c', {batchSize, outHeight, inputWidth, channels});
+  NDArray* intermediate = NDArrayFactory::create<C>('c', {batchSize, outHeight, inputWidth, channels}, context);
 
   // const functor::Spans& const_row_spans = row_spans;
   // typename TTypes<int32, 1>::ConstTensor row_starts(

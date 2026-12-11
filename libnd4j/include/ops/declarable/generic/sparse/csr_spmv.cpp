@@ -109,7 +109,7 @@ DECLARE_TYPES(csr_spmv) {
       ->setAllowedInputTypes(3, {ALL_FLOATS})   // x
       ->setAllowedOutputTypes({ALL_FLOATS});
   // y[r] = sum over row r's nonzeros of values * x[colIdx]: one fold per output element.
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
 }
 
 }  // namespace ops

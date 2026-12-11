@@ -95,14 +95,21 @@ public class ModelOptFp8Linear extends DynamicCustomOp {
         SDVariable inferred = sameDiff.constant(-1L);
 
         SDVariable wUnscaled = w.castTo(x.dataType());
-        SDVariable dequantW = wUnscaled.mul(weightScale);
+        SDVariable weightScaleCast = weightScale.dataType() == x.dataType()
+                ? weightScale : weightScale.castTo(x.dataType());
+        SDVariable gradOutCast = gradOut.dataType() == x.dataType()
+                ? gradOut : gradOut.castTo(x.dataType());
+        SDVariable dequantW = wUnscaled.mul(weightScaleCast);
         SDVariable x2d = x.reshape(sameDiff.stack(0, inferred, k));
-        SDVariable gradOut2d = gradOut.reshape(sameDiff.stack(0, inferred, nOut));
+        SDVariable gradOut2d = gradOutCast.reshape(sameDiff.stack(0, inferred, nOut));
         SDVariable dX2d = gradOut2d.mmul(dequantW);
         SDVariable dX = dX2d.reshape(sameDiff.shape(x));
 
         SDVariable dDequantW = gradOut2d.permute(1, 0).mmul(x2d);
         SDVariable dWeightScale = dDequantW.mul(wUnscaled).sum().reshape(sameDiff.shape(weightScale));
+        if (dWeightScale.dataType() != weightScale.dataType()) {
+            dWeightScale = dWeightScale.castTo(weightScale.dataType());
+        }
         return Arrays.asList(dX, sameDiff.zerosLike(w), dWeightScale, sameDiff.zerosLike(inputScale));
     }
 }

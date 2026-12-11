@@ -107,10 +107,10 @@ public class VlmFineTuneConfig implements Serializable {
     /**
      * Image resolution for the vision encoder (height and width, assumed square).
      * Must be divisible by patchSize.
-     * Default: 384
+     * Default: 336 (24 * 14, giving 24^2 = 576 image tokens)
      */
     @Builder.Default
-    private int imageResolution = 384;
+    private int imageResolution = 336;
 
     /**
      * Patch size for the vision encoder (ViT-style patch extraction).
@@ -123,7 +123,7 @@ public class VlmFineTuneConfig implements Serializable {
     /**
      * Maximum number of image tokens (patches) per example.
      * Computed as (imageResolution / patchSize)^2 by default.
-     * Default: 576 = (384/14 rounded down to 27)^2
+     * Default: 576 = (336 / 14)^2 = 24^2
      */
     @Builder.Default
     private int maxImageTokens = 576;

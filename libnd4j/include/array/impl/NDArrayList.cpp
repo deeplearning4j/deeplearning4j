@@ -121,8 +121,10 @@ sd::Status NDArrayList::write(int idx, NDArray* array) {
       for (size_t e = 1; e < _shape.size() && rejection == nullptr; e++)
         if (_shape[e] != array->sizeAt(e)) rejection = "NDArrayList: all arrays must have same size along inner dimensions";
     } else if (static_cast<size_t>(array->rankOf()) == _shape.size() - 1) {
-      // case like 2d _shape, and 1D rows
-      for (size_t e = 1; e < _shape.size() && rejection == nullptr; e++)
+      // _shape is [1, elem_dim0, elem_dim1, ...] from a first write; element dim 0 may vary across
+      // elements (e.g. TensorArraySplit chunks and their backward gradients before stack_list/concat),
+      // while trailing inner dimensions (e >= 2, i.e. array->sizeAt(1..)) must match.
+      for (size_t e = 2; e < _shape.size() && rejection == nullptr; e++)
         if (_shape[e] != array->sizeAt(e - 1)) rejection = "NDArrayList: all arrays must have same size along inner dimensions";
     } else {
       rejection = "NDArrayList: all arrays must have same size along inner dimensions";

@@ -22054,11 +22054,6 @@ opList {
     argIndex: 1
   }
   argDescriptor {
-    name: "numOutputs"
-    argType: INT64
-    argIndex: 2
-  }
-  argDescriptor {
     name: "dtype"
     argType: DATA_TYPE
   }

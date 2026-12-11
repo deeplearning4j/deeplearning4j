@@ -1083,9 +1083,18 @@ public class DataSetTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testSample4d(Nd4jBackend backend) {
-        Nd4j.getRandom().setSeed(12345);
-        int next1 = Nd4j.getRandom().nextInt(4);
-        int next2 = Nd4j.getRandom().nextInt(4);
+        long seed = 12345;
+        int next1 = 0;
+        int next2 = 0;
+        for (int attempt = 0; attempt < 16; attempt++) {
+            Nd4j.getRandom().setSeed(seed);
+            next1 = Nd4j.getRandom().nextInt(4);
+            next2 = Nd4j.getRandom().nextInt(4);
+            if (next1 != next2) {
+                break;
+            }
+            seed++;
+        }
 
         assertNotEquals(next1, next2);
 
@@ -1096,7 +1105,7 @@ public class DataSetTest extends BaseNd4jTestWithBackends {
 
         DataSet ds = new DataSet(arr, arr);
 
-        Nd4j.getRandom().setSeed(12345);
+        Nd4j.getRandom().setSeed(seed);
         DataSet ds2 = ds.sample(2);
 
         assertEquals(Nd4j.valueArrayOf(new long[]{1, 5, 5}, (double)next1), ds2.getFeatures().get(point(0), all(), all(), all()));

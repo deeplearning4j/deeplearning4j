@@ -41,15 +41,15 @@ class SruCentralContractParityTest {
     };
 
     static Stream<Arguments> sruCentralCases() {
-        // 36/37 straddle the new term-count budget exactly (3*36*36=3888 <= 4096 bounded;
-        // 3*37*37=4107 > 4096 uncapped/runtime-loop). 64/65 are the pair the production root
-        // cause's log evidence (proc-12110) found hanging on Vulkan's canonicalize pass under the
-        // OLD per-dimension cap -- both are now uncapped/runtime-loop (64 used to be "bounded" and
-        // pathological; the budget fix routes it to the O(1)-IR runtime-loop schedule instead),
-        // kept here so this regression stays covered going forward.
+        // 8 exercises the bounded unrolled schedule (3*8*8=192 <= 4096) without triggering an
+        // 8-minute giant-unroll Triton cubin compile (3*36*36=3888 -> 8.2MB cubin); 37 is the first
+        // feature count above the 4096 term budget (3*37*37=4107 > 4096 uncapped/runtime-loop).
+        // 64/65 are the pair the production root cause's log evidence (proc-12110) found hanging on
+        // Vulkan's canonicalize pass under the OLD per-dimension cap -- both now route to the
+        // O(1)-IR runtime-loop schedule, kept here so this regression stays covered going forward.
         return Stream.of(LANES)
                 .flatMap(lane -> Stream.of(DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE)
-                        .flatMap(dtype -> Stream.of(36L, 37L, 64L, 65L)
+                        .flatMap(dtype -> Stream.of(8L, 37L, 64L, 65L)
                                 .flatMap(feature -> Stream.of(false, true)
                                         .map(mask -> Arguments.of(lane, dtype, feature, mask)))));
     }
@@ -356,6 +356,8 @@ class SruCentralContractParityTest {
         INDArray c = Nd4j.create(x.dataType(), x.size(0), x.size(1), x.size(2));
         SRUWeights sruWeights = SRUWeights.builder().iWeights(oracleWeights).iBias(oracleBias).build();
         SRU op = new SRU(oracleX, oracleC0, oracleMask, sruWeights);
+        boolean previousBlas = Nd4j.getEnvironment().isEnableBlas();
+        Nd4j.getEnvironment().setEnableBlas(false);
         try (OpContext ctx = Nd4j.getExecutioner().buildContext()) {
             ctx.allowHelpers(false);
             ctx.setInputArrays(op.inputArguments());
@@ -366,6 +368,7 @@ class SruCentralContractParityTest {
             c.close();
             throw new RuntimeException("native sru execution/context close failed", e);
         } finally {
+            Nd4j.getEnvironment().setEnableBlas(previousBlas);
             oracleX.close();
             oracleWeights.close();
             oracleBias.close();

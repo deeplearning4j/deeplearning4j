@@ -989,41 +989,48 @@ class CpuMlirBoolRawBitParityTest {
     private static void assertRawBitExact(String context, INDArray expected, INDArray actual) {
         assertArrayEquals(expected.shape(), actual.shape(), context + ": shape");
         assertEquals(expected.dataType(), actual.dataType(), context + ": dtype");
-        DataType dtype = expected.dataType();
-        long length = expected.length();
-        int mismatches = 0;
-        StringBuilder report = new StringBuilder();
-        for (long i = 0; i < length; i++) {
-            boolean equal;
-            String expectedStr;
-            String actualStr;
-            if (dtype == DataType.FLOAT) {
-                int e = Float.floatToRawIntBits(expected.getFloat(i));
-                int a = Float.floatToRawIntBits(actual.getFloat(i));
-                equal = e == a;
-                expectedStr = expected.getFloat(i) + " (0x" + Integer.toHexString(e) + ")";
-                actualStr = actual.getFloat(i) + " (0x" + Integer.toHexString(a) + ")";
-            } else if (dtype == DataType.DOUBLE) {
-                long e = Double.doubleToRawLongBits(expected.getDouble(i));
-                long a = Double.doubleToRawLongBits(actual.getDouble(i));
-                equal = e == a;
-                expectedStr = expected.getDouble(i) + " (0x" + Long.toHexString(e) + ")";
-                actualStr = actual.getDouble(i) + " (0x" + Long.toHexString(a) + ")";
-            } else {
-                long e = expected.getLong(i);
-                long a = actual.getLong(i);
-                equal = e == a;
-                expectedStr = Long.toString(e);
-                actualStr = Long.toString(a);
+        INDArray expC = expected.ordering() == 'c' ? expected : expected.dup('c');
+        INDArray actC = actual.ordering() == 'c' ? actual : actual.dup('c');
+        try {
+            DataType dtype = expC.dataType();
+            long length = expC.length();
+            int mismatches = 0;
+            StringBuilder report = new StringBuilder();
+            for (long i = 0; i < length; i++) {
+                boolean equal;
+                String expectedStr;
+                String actualStr;
+                if (dtype == DataType.FLOAT) {
+                    int e = Float.floatToRawIntBits(expC.getFloat(i));
+                    int a = Float.floatToRawIntBits(actC.getFloat(i));
+                    equal = e == a;
+                    expectedStr = expC.getFloat(i) + " (0x" + Integer.toHexString(e) + ")";
+                    actualStr = actC.getFloat(i) + " (0x" + Integer.toHexString(a) + ")";
+                } else if (dtype == DataType.DOUBLE) {
+                    long e = Double.doubleToRawLongBits(expC.getDouble(i));
+                    long a = Double.doubleToRawLongBits(actC.getDouble(i));
+                    equal = e == a;
+                    expectedStr = expC.getDouble(i) + " (0x" + Long.toHexString(e) + ")";
+                    actualStr = actC.getDouble(i) + " (0x" + Long.toHexString(a) + ")";
+                } else {
+                    long e = expC.getLong(i);
+                    long a = actC.getLong(i);
+                    equal = e == a;
+                    expectedStr = Long.toString(e);
+                    actualStr = Long.toString(a);
+                }
+                if (!equal && mismatches++ < REPORTED_MISMATCHES) {
+                    report.append("\n  [").append(i).append("] native=").append(expectedStr)
+                            .append(" compiled=").append(actualStr);
+                }
             }
-            if (!equal && mismatches++ < REPORTED_MISMATCHES) {
-                report.append("\n  [").append(i).append("] native=").append(expectedStr)
-                        .append(" compiled=").append(actualStr);
+            if (mismatches > 0) {
+                fail(context + ": compiled output is not bit-exact with native in " + mismatches + "/" + length
+                        + " elements:" + report);
             }
-        }
-        if (mismatches > 0) {
-            fail(context + ": compiled output is not bit-exact with native in " + mismatches + "/" + length
-                    + " elements:" + report);
+        } finally {
+            if (expC != expected) expC.close();
+            if (actC != actual) actC.close();
         }
     }
 }

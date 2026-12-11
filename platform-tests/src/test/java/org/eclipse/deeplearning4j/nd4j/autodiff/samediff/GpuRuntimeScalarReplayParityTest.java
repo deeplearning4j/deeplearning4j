@@ -44,7 +44,7 @@ class GpuRuntimeScalarReplayParityTest {
             "GPU_RUNTIME_ARTIFACT: engine=(\\S+) module=(0x[0-9a-fA-F]+) scalarOwner=(0x[0-9a-fA-F]+) segment=(0x[0-9a-fA-F]+)");
 
     static Stream<Arguments> sources() {
-        return Stream.of("NVRTC", "PTX Template", "Triton").flatMap(backend ->
+        return Stream.of("NVRTC", "PTX Template", "Triton GPU").flatMap(backend ->
                 Stream.of(DataType.FLOAT, DataType.DOUBLE).flatMap(dtype ->
                         Stream.of(true, false).map(seeded -> Arguments.of(backend, dtype, seeded))));
     }
@@ -215,12 +215,12 @@ class GpuRuntimeScalarReplayParityTest {
             TokenSample op = graph(sd, dtype, seeded, owner);
             Map<String, INDArray> feeds = new HashMap<>();
             feeds.put("logits", logits);
-            warm(sd, feeds, "Triton");
+            warm(sd, feeds, "Triton GPU");
             long plan = sd.dsp().getNativePlanHandle().address();
             bothLive.await(90, TimeUnit.SECONDS);
             for (int frame = 0; frame < 8; ++frame) {
                 bothLive.await(30, TimeUnit.SECONDS);
-                assertFrame(sd, op, feeds, "Triton", seeded, frame, owner);
+                assertFrame(sd, op, feeds, "Triton GPU", seeded, frame, owner);
             }
             bothLive.await(30, TimeUnit.SECONDS);  // neither owner retires while its peer is still replaying
             return plan;
@@ -260,7 +260,7 @@ class GpuRuntimeScalarReplayParityTest {
                 assertFrame(first, sampler, feed, backend, seeded, frame, 0);
                 assertFrame(peer, peerSampler, feed, backend, seeded, frame + 1, 1);
             }
-            requireIndependentBindings(DspDiagnostics.getJsonReport(), engine, backend.equals("Triton"));
+            requireIndependentBindings(DspDiagnostics.getJsonReport(), engine, backend.equals("Triton GPU"));
             requireTypedPhases(engine, dtype);
         } finally {
             env.allowHelpers(helpers);

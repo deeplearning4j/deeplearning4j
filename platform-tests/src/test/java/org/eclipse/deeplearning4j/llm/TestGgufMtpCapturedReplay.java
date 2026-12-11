@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Replays native predictor artifacts with the original GGUF weights and independent
  * input storage. This isolates execution drift, not checkpoint/model math fidelity.
@@ -79,9 +80,13 @@ public class TestGgufMtpCapturedReplay {
                 NativeOps ops = Nd4j.getNativeOps();
                 String audit = ops.getPlanSegmentCompilationAudit(handle, 0);
                 log.info("CAST_MATMUL_COVERAGE order={} audit={}", order, audit);
-                String diagnostics = DspDiagnostics.getJsonReport();
-                assertTrue(diagnostics != null && diagnostics.contains("range[0-2] DONE status=OK"),
-                        "Require successful compilation of the combined cast/matmul range (COMPILE diagnostics required): " + audit);
+                assertNotNull(audit, "Segment compilation audit must be present");
+                assertTrue(audit.contains("\"compilationFailed\":false"),
+                        "Require successful compilation of the cast/matmul segment: " + audit);
+                assertFalse(audit.contains("\"wasCompiled\":false"),
+                        "Every op in the cast/matmul segment must compile under Triton GPU: " + audit);
+                assertTrue(audit.contains("\"executedByBackend\":\"Triton GPU\""),
+                        "Segment must execute under Triton GPU: " + audit);
                 assertEquals("Triton GPU", ops.getPlanSegmentCompiledBackend(handle, 0), audit);
                 assertEquals(0, ops.getPlanSegmentGapSlotCount(handle, 0),
                         "No native gap may substitute for fused matmul: " + audit);
@@ -370,8 +375,8 @@ public class TestGgufMtpCapturedReplay {
     void consecutiveBoundCallsMatchPrecomputedReferences() throws Exception {
         String file = System.getProperty("mtp.reference.gguf");
         String prefix = System.getProperty("qwen.mtp.snapshotPrefix");
-        assertNotNull(file);
-        assertNotNull(prefix);
+        assumeTrue(file != null && prefix != null,
+                "External MTP snapshot artifacts not configured (mtp.reference.gguf / qwen.mtp.snapshotPrefix)");
         if (Boolean.getBoolean("mtp.reference.optimal")) {
             log.info("MTP_CONFIG applying OPTIMAL before fresh references and retained replay");
             BenchmarkConfigApplier.apply(BenchmarkConfig.optimal());
@@ -472,7 +477,8 @@ public class TestGgufMtpCapturedReplay {
     @Test
     void capturedReadOnlyStagingMatchesLiveInputs() throws Exception {
         String prefix = System.getProperty("qwen.mtp.snapshotPrefix");
-        assertNotNull(prefix, "Provide qwen.mtp.snapshotPrefix");
+        assumeTrue(prefix != null,
+                "External MTP snapshot artifacts not configured (qwen.mtp.snapshotPrefix)");
         List<String> failures = new ArrayList<>();
         int checked = 0;
         for (int call = 1; call <= 3; call++) {
@@ -501,8 +507,8 @@ public class TestGgufMtpCapturedReplay {
     void advancingInputsMatchFreshPredictor() throws Exception {
         String file = System.getProperty("mtp.reference.gguf");
         String prefix = System.getProperty("qwen.mtp.snapshotPrefix");
-        assertNotNull(file);
-        assertNotNull(prefix);
+        assumeTrue(file != null && prefix != null,
+                "External MTP snapshot artifacts not configured (mtp.reference.gguf / qwen.mtp.snapshotPrefix)");
         DspTensorSnapshot first = DspTensorSnapshot.read(Path.of(prefix + ".tensor-1.dspt"));
         Map<String, INDArray> retained = first.reconstructInputs();
         List<String> failures = new ArrayList<>();
@@ -675,8 +681,8 @@ public class TestGgufMtpCapturedReplay {
     void capturedInputsMatchFreshPredictor() throws Exception {
         String file = System.getProperty("mtp.reference.gguf");
         String prefix = System.getProperty("qwen.mtp.snapshotPrefix");
-        assertNotNull(file, "Provide the exact captured model via mtp.reference.gguf");
-        assertNotNull(prefix, "Provide qwen.mtp.snapshotPrefix");
+        assumeTrue(file != null && prefix != null,
+                "External MTP snapshot artifacts not configured (mtp.reference.gguf / qwen.mtp.snapshotPrefix)");
         assertTrue(Files.isRegularFile(Path.of(file)), file);
         List<String> failures = new ArrayList<>();
         for (int call = 1; call <= 3; call++) {

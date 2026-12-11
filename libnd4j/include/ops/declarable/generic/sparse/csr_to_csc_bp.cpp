@@ -123,6 +123,7 @@ DECLARE_TYPES(csr_to_csc_bp) {
       ->setAllowedInputTypes(3, {ALL_INTS})     // cscColPtr
       ->setAllowedInputTypes(4, {ALL_FLOATS})   // gradCscValues
       ->setAllowedOutputTypes(0, {ALL_FLOATS}); // dAValues
+  getOpDescriptor()->addTraits(OP_TRAIT_BACKWARD);
 }
 
 }  // namespace ops

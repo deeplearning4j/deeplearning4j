@@ -84,7 +84,14 @@ public class Cholesky extends DynamicCustomOp {
         SDVariable lInv = sameDiff.math().matrixInverse(L);
         SDVariable lInvT = sameDiff.transpose(lInv);
         SDVariable abarTmp = lInvT.mmul(phi).mmul(lInv);
-        SDVariable abar = abarTmp.add(sameDiff.transpose(abarTmp)).mul(0.5);
+        SDVariable abarSym = abarTmp.add(sameDiff.transpose(abarTmp)).mul(0.5);
+        // cholesky reads only the lower triangle (i >= j) of A, so dL/dA is 0 on the strict upper
+        // triangle, abarSym on the diagonal, and 2*abarSym on the strict lower triangle (which also
+        // reproduces abarSym identically when composed with A = (X + X^T)/2).
+        SDVariable abarTril = abarSym.sub(sameDiff.linalg().triu(abarSym, 1));
+        SDVariable abarDiag = new MatrixDiag(sameDiff,
+                new MatrixDiagPart(sameDiff, abarSym, false).outputs().get(0), false).outputs().get(0);
+        SDVariable abar = abarTril.mul(2.0).sub(abarDiag);
         return Collections.singletonList(abar);
     }
 

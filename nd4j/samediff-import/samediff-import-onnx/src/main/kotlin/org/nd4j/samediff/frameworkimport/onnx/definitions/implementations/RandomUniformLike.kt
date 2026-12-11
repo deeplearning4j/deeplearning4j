@@ -23,6 +23,7 @@ import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.ops.random.custom.DistributionUniform
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -79,12 +80,12 @@ class RandomUniformLike : PreImportHook {
             input.dataType()
         }
 
-        // Get shape of input - for RandomUniformLike we need a static shape
-        // Since sd.random.uniform expects long... shape, we'll use the input's static shape
-        val inputShapeArr = input.shape ?: throw IllegalStateException("RandomUniformLike requires static input shape")
+        // Compute target shape dynamically from input
+        val inputShape = sd.shape(input)
 
-        // Generate uniform random in [low, high)
-        val output = sd.random.uniform("${opName}_uniform", low, high, dtype, *inputShapeArr)
+        // Generate uniform random in [low, high) using custom declarable randomuniform op
+        val output = DistributionUniform(sd, inputShape, low, high, dtype).outputVariable()
+        output.rename(outputNames[0])
 
         return mapOf(outputNames[0] to listOf(output))
     }

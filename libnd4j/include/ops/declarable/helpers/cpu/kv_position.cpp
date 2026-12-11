@@ -31,7 +31,12 @@ namespace helpers {
 const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
                               LongType& hostValue) {
   const DataType type = position->dataType();
-  if (type == DataType::INT64) return position->buffer();
+  if (type == DataType::INT64) {
+    if (position->buffer() != nullptr) {
+      hostValue = *reinterpret_cast<const LongType*>(position->buffer());
+    }
+    return position->buffer();
+  }
   if (!isIntegerScalarType(type)) {
     const std::string message = "KV cache position: dtype " + DataTypeUtils::asString(type) +
                                 " is not an integer type; the position is the window start";

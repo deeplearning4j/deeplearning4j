@@ -252,7 +252,10 @@ NativeDynamicShapePlan* NativePlanCache::getOrInsert(
     if (it != map_.end()) {
       lru_.splice(lru_.begin(), lru_, it->second);
       NativeDynamicShapePlan* plan = it->second->second;
-      if (acquireLease) ++pinCounts_[plan];
+      // Acquire a lease when explicitly requested, or when the hit plan currently
+      // has zero active leases (e.g. a DispatchEpoch or thread rotation returning to
+      // a previously unpinned cached plan with acquireLease=false).
+      if (acquireLease || pinCounts_.find(plan) == pinCounts_.end()) ++pinCounts_[plan];
       // Reactivate passivated plans — execute path re-warms automatically.
       if (plan->isPassivated()) {
         plan->reactivate();

@@ -923,7 +923,8 @@ public class RecurrentCellMath {
                     GruLayerBackwardGrad g3 = gruLayerBackwardGrad(s, xt, hPrev, r, u, c, Wx, Wh, gT, hasBRc,
                             linearBeforeReset, bw, uxT, uhT, UWx, UWh, Ub, UbRc);
                     SDVariable mask = seqLenMaskDyn(s, seqLenFloat, t, T, false, dtype);
-                    SDVariable gSeed = mask == null ? g3.VG : mask.mul(g3.VG).add(mask.rsub(1.0).mul(uhT));
+                    SDVariable gMask = mask == null ? g3.VG : mask.mul(g3.VG);
+                    SDVariable gSeed = mask == null ? g3.VG : gMask.add(mask.rsub(1.0).mul(uhT));
 
                     SDVariable[] next = new SDVariable[hasBRc ? 9 : 8];
                     next[0] = t.add(1);
@@ -935,7 +936,7 @@ public class RecurrentCellMath {
                     if (hasBRc) next[o++] = VbRcAcc.add(g3.VbRc);
                     next[o++] = new TensorArrayWrite(s, new SDVariable[]{taVx.getVar(), t, g3.Vx, taVxFlow}).outputVariable();
                     next[o++] = new TensorArrayWrite(s, new SDVariable[]{taVh.getVar(), t, g3.Vh, taVhFlow}).outputVariable();
-                    next[o] = new TensorArrayWrite(s, new SDVariable[]{taDLdh.getVar(), t, gSeed, taDLdhFlow}).outputVariable();
+                    next[o] = new TensorArrayWrite(s, new SDVariable[]{taDLdh.getVar(), t, gMask, taDLdhFlow}).outputVariable();
                     return next;
                 });
         int si = 2;
@@ -1133,7 +1134,7 @@ public class RecurrentCellMath {
         SDVariable adjM = sd.concat(1, adjZi, adjZz, adjZf1, adjZo1);
         SDVariable adjXh = mmulNT(sd, adjM, W);
         SDVariable adjW = mmulTN(sd, sd.concat(1, x, yLast), adjM);
-        SDVariable adjB = sumBatchKeep(adjM);
+        SDVariable adjB = sumBatch(adjM);
 
         // Unequal split (nIn != nOut in general) - nOut read from the gate i's own graph
         // shape (sizeAt), which is already [bS,nOut], avoiding a W-width/4 division that
@@ -1187,6 +1188,24 @@ public class RecurrentCellMath {
         SDVariable f = sd.nn().sigmoid(zf);
         SDVariable r = sd.nn().sigmoid(zr);
         SDVariable c = f.mul(c0).add(f.rsub(1.0).mul(z));
+        SDVariable gc = sd.math().tanh(c);
+        SDVariable h = r.mul(gc).add(r.rsub(1.0).mul(x));
+        return new SruForward(x, c0, Wz, Wf, Wr, z, f, r, c, gc, h);
+    }
+
+    /**
+     * Per-step forward bundle using the caller-supplied cell state {@code c} directly (matching
+     * native {@code sru_bp}, which reads {@code c[:,:,t]} and {@code c[:,:,t-1]} from its input
+     * tensor instead of recomputing {@code c = f*c0 + (1-f)*z}).
+     */
+    public static SruForward sruForwardWithGivenC(SameDiff sd, SDVariable x, SDVariable c0, SDVariable c,
+                                                   SDVariable Wz, SDVariable Wf, SDVariable Wr,
+                                                   SDVariable bf, SDVariable br) {
+        SDVariable z = mmulNT(sd, x, Wz);
+        SDVariable zf = mmulNT(sd, x, Wf).add(bf);
+        SDVariable zr = mmulNT(sd, x, Wr).add(br);
+        SDVariable f = sd.nn().sigmoid(zf);
+        SDVariable r = sd.nn().sigmoid(zr);
         SDVariable gc = sd.math().tanh(c);
         SDVariable h = r.mul(gc).add(r.rsub(1.0).mul(x));
         return new SruForward(x, c0, Wz, Wf, Wr, z, f, r, c, gc, h);
@@ -1265,12 +1284,13 @@ public class RecurrentCellMath {
      * previous timestep with dC=Vc0 (added to that step's own carry) and dH=0 ("sweep 4").
      */
     public static final class SruBackwardGrad {
-        public final SDVariable Vx, Vc0, VW, Vb, VdH, VdC;
+        public final SDVariable Vx, Vc0, Vc, VW, Vb, VdH, VdC;
 
-        SruBackwardGrad(SDVariable Vx, SDVariable Vc0, SDVariable VW, SDVariable Vb, SDVariable VdH,
+        SruBackwardGrad(SDVariable Vx, SDVariable Vc0, SDVariable Vc, SDVariable VW, SDVariable Vb, SDVariable VdH,
                          SDVariable VdC) {
             this.Vx = Vx;
             this.Vc0 = Vc0;
+            this.Vc = Vc;
             this.VW = VW;
             this.Vb = Vb;
             this.VdH = VdH;
@@ -1349,13 +1369,8 @@ public class RecurrentCellMath {
         adjR = adjR.add(adjDCfromH.mul(dH).mul(oneMinusGc2));
         adjGc = adjGc.add(adjDCfromH.mul(dH).mul(r).mul(gc).mul(-2.0));
 
-        // F7: gc = tanh(c).
+        // F7: gc = tanh(c), where c is sru_bp's own cell-state input (not recomputed from f*c0+(1-f)*z).
         SDVariable adjC = adjGc.mul(oneMinusGc2);
-
-        // F6: c = f*c0 + (1-f)*z.
-        adjF = adjF.add(adjC.mul(c0.sub(z)));
-        adjC0 = adjC0.add(adjC.mul(f));
-        adjZ = adjZ.add(adjC.mul(oneMinusF));
 
         // F5/F4: r = sigmoid(zr), f = sigmoid(zf).
         SDVariable adjZrSweep1 = adjR.mul(r).mul(oneMinusR);
@@ -1377,7 +1392,7 @@ public class RecurrentCellMath {
 
         SDVariable VW = sd.concat(0, adjWz.add(adjWzSweep1), adjWf.add(adjWfSweep1), adjWr.add(adjWrSweep1));
         SDVariable Vb = sd.concat(0, adjBf, adjBr);
-        return new SruBackwardGrad(adjX, adjC0, VW, Vb, adjDH, adjDC);
+        return new SruBackwardGrad(adjX, adjC0, adjC, VW, Vb, adjDH, adjDC);
     }
 
     // =========================================================================================
@@ -1500,7 +1515,7 @@ public class RecurrentCellMath {
                             clippingCellValue, dIT, dCT, dFT, dOT, dZT, dHT, dYT);
 
                     return new SDVariable[]{t.sub(1), bw.dCLast, bw.dYLast,
-                            dWAcc.add(bw.dW), dWciAcc.add(bw.dWci), dWcfAcc.add(bw.dWcf), dWcoAcc.add(bw.dWco),
+                            dWAcc.add(bw.dW), addMaybe(dWciAcc, bw.dWci), addMaybe(dWcfAcc, bw.dWcf), addMaybe(dWcoAcc, bw.dWco),
                             dBAcc.add(bw.dB),
                             new TensorArrayWrite(s, new SDVariable[]{taDX.getVar(), t, bw.dX, taDXFlow}).outputVariable()};
                 });
@@ -1519,36 +1534,21 @@ public class RecurrentCellMath {
      * dX/dW/dB/dC0 plus the two cotangent-of-cotangent outputs on inGradCt/inGradH), computed here
      * instead by {@link #sruBpDynamicSecondOrder}. */
     public static final class SruBpDynamicResult {
-        public final SDVariable dX, dW, dB, dC0, dLdInGradCt, dLdInGradH;
+        public final SDVariable dX, dW, dB, dC0, dC, dLdInGradCt, dLdInGradH;
 
-        SruBpDynamicResult(SDVariable dX, SDVariable dW, SDVariable dB, SDVariable dC0, SDVariable dLdInGradCt,
-                            SDVariable dLdInGradH) {
+        SruBpDynamicResult(SDVariable dX, SDVariable dW, SDVariable dB, SDVariable dC0, SDVariable dC,
+                            SDVariable dLdInGradCt, SDVariable dLdInGradH) {
             this.dX = dX;
             this.dW = dW;
             this.dB = dB;
             this.dC0 = dC0;
+            this.dC = dC;
             this.dLdInGradCt = dLdInGradCt;
             this.dLdInGradH = dLdInGradH;
         }
     }
 
-    /**
-     * Dynamic-T counterpart of {@code SRUBp#doDiff}'s whole second-order construction (sweeps 1-4 -
-     * see that method's own doc for the math itself, which is unchanged here). x's time axis is
-     * axis 2 ({@code [bS,inSize,time]}, not axis 0 like GRU/LSTM-layer), so T is
-     * {@code sd.sizeAt(xm,2)} and every per-step slice reads {@code SDIndex.point(t)} on axis 2;
-     * {@link TensorArray#stack} still always produces a new LEADING axis, so every materialized
-     * {@code [T,bS,K]} cache is permuted back to {@code [bS,K,T]} before being handed to a caller
-     * that expects the native layout. Same write-then-stack strategy as
-     * {@link #gruBpDynamicSecondOrder}: sweep 1's c0Prev carry-in, sweep 2's masked carried-in, and
-     * sweep 3's uc0T carry-in are cached (one {@link TensorArray} each) purely so sweep 4 can
-     * recompute each step's fwd/bw/g3 bundle inline instead of holding a Java array of them; sweep
-     * 3's own VdH/VdC outputs are cached too since those are returned verbatim as
-     * dLdInGradH/dLdInGradCt. {@code xm} is the already-mask-multiplied x the caller passes in
-     * (mirroring the static path's own {@code xm}); the caller re-applies the mask to this method's
-     * {@code dX} afterward exactly as the static path does to its own {@code dXm}.
-     */
-    public static SruBpDynamicResult sruBpDynamicSecondOrder(SameDiff sd, SDVariable xm, SDVariable c0,
+    public static SruBpDynamicResult sruBpDynamicSecondOrder(SameDiff sd, SDVariable xm, SDVariable c0, SDVariable c,
             SDVariable Wz, SDVariable Wf, SDVariable Wr, SDVariable bf, SDVariable br, SDVariable inGradCt,
             SDVariable inGradH, boolean ctRank3, SDVariable Ux, SDVariable UW, SDVariable Ub, SDVariable Uc0Ext,
             DataType dtype) {
@@ -1560,28 +1560,12 @@ public class RecurrentCellMath {
         SDVariable zeroW = sd.zerosLike(sd.concat(0, Wz, Wf, Wr));
         SDVariable zeroB = sd.zerosLike(sd.concat(0, bf, br));
 
-        // Equal splits along a constant axis - no size value needed, so UW/Ub can themselves be
-        // ARRAY-typed (the dynamic-T path is exactly the case where every upstream value may be).
         SDVariable[] UWSplit = sd.split(UW, 3, 0);
         SDVariable UWz = UWSplit[0], UWf = UWSplit[1], UWr = UWSplit[2];
         SDVariable[] UbSplit = sd.split(Ub, 2, 0);
         SDVariable Ubf = UbSplit[0], Ubr = UbSplit[1];
 
-        // ---- Sweep 1: forward recurrence, materializing only c0Prev (the carry-in at each t) ----
-        TensorArray taC0PrevIn = sd.tensorArray(dtype);
-        SDVariable[] s1Out = sd.whileLoop(
-                new SDVariable[]{zeroIdx, c0, taC0PrevIn.getVar()},
-                (s, vars) -> vars[0].lt(T),
-                (s, vars) -> {
-                    SDVariable t = vars[0], c0Prev = vars[1];
-                    SDVariable xt = xm.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-                    SruForward fwd = sruForward(s, xt, c0Prev, Wz, Wf, Wr, bf, br);
-                    return new SDVariable[]{t.add(1), fwd.c,
-                            new TensorArrayWrite(s, new SDVariable[]{taC0PrevIn.getVar(), t, c0Prev, vars[2]}).outputVariable()};
-                });
-        SDVariable c0PrevAll = taC0PrevIn.stack(s1Out[2]);
-
-        // ---- Sweep 2: backward through time, materializing only the carry-in (pre-update) carried ----
+        // ---- Sweep 1 (backward): reconstruct sru_bp's carried gradCtRunning at each t ----
         TensorArray taCarriedIn = sd.tensorArray(dtype);
         SDVariable[] s2Out = sd.whileLoop(
                 new SDVariable[]{lastIdx, zeroC0, taCarriedIn.getVar()},
@@ -1596,8 +1580,12 @@ public class RecurrentCellMath {
                     SDVariable dHt = inGradH.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
 
                     SDVariable xt = xm.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-                    SDVariable c0PrevAtT = c0PrevAll.get(SDIndex.point(t), SDIndex.all(), SDIndex.all());
-                    SruForward fwd = sruForward(s, xt, c0PrevAtT, Wz, Wf, Wr, bf, br);
+                    SDVariable cAtT = c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+                    SDVariable prevT = s.math().max(t.sub(1), zeroIdx);
+                    SDVariable isZeroF = t.eq(zeroIdx).castTo(dtype);
+                    SDVariable cPrevAtT = isZeroF.mul(c0)
+                            .add(isZeroF.rsub(1.0).mul(c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(prevT))));
+                    SruForward fwd = sruForwardWithGivenC(s, xt, cPrevAtT, cAtT, Wz, Wf, Wr, bf, br);
                     SruBackward bw = sruBackward(s, fwd, dHt, dCt);
 
                     return new SDVariable[]{t.sub(1), bw.dC0,
@@ -1605,18 +1593,25 @@ public class RecurrentCellMath {
                 });
         SDVariable carriedInAll = taCarriedIn.stack(s2Out[2]);
 
-        // ---- Sweep 3: differentiate sweep 2's formula forward, t=0..T-1, threading uc0T ----
-        TensorArray taUc0In = sd.tensorArray(dtype);
+        // ---- Sweep 2 (forward): differentiate sru_bp's per-step formula, t=0..T-1 ----
+        TensorArray taDXm = sd.tensorArray(dtype);
+        TensorArray taVc = sd.tensorArray(dtype);
+        TensorArray taVc0 = sd.tensorArray(dtype);
         TensorArray taVdH = sd.tensorArray(dtype);
         TensorArray taVdC = sd.tensorArray(dtype);
         SDVariable[] s3Out = sd.whileLoop(
-                new SDVariable[]{zeroIdx, Uc0Ext, taUc0In.getVar(), taVdH.getVar(), taVdC.getVar()},
+                new SDVariable[]{zeroIdx, Uc0Ext, zeroW, zeroB,
+                        taDXm.getVar(), taVc.getVar(), taVc0.getVar(), taVdH.getVar(), taVdC.getVar()},
                 (s, vars) -> vars[0].lt(T),
                 (s, vars) -> {
-                    SDVariable t = vars[0], uc0TIn = vars[1];
+                    SDVariable t = vars[0], uc0TIn = vars[1], dWAcc = vars[2], dBAcc = vars[3];
                     SDVariable xt = xm.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-                    SDVariable c0PrevAtT = c0PrevAll.get(SDIndex.point(t), SDIndex.all(), SDIndex.all());
-                    SruForward fwd = sruForward(s, xt, c0PrevAtT, Wz, Wf, Wr, bf, br);
+                    SDVariable cAtT = c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
+                    SDVariable prevT = s.math().max(t.sub(1), zeroIdx);
+                    SDVariable isZeroF = t.eq(zeroIdx).castTo(dtype);
+                    SDVariable cPrevAtT = isZeroF.mul(c0)
+                            .add(isZeroF.rsub(1.0).mul(c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(prevT))));
+                    SruForward fwd = sruForwardWithGivenC(s, xt, cPrevAtT, cAtT, Wz, Wf, Wr, bf, br);
 
                     SDVariable carriedInAtT = carriedInAll.get(SDIndex.point(t), SDIndex.all(), SDIndex.all());
                     SDVariable isLastF = t.eq(lastIdx).castTo(dtype);
@@ -1630,61 +1625,33 @@ public class RecurrentCellMath {
                     SDVariable uxT = Ux.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
                     SruBackwardGrad g3 = sruBackwardGrad(s, fwd, bw, uxT, uc0TIn, UWz, UWf, UWr, Ubf, Ubr);
 
-                    return new SDVariable[]{t.add(1), g3.VdC,
-                            new TensorArrayWrite(s, new SDVariable[]{taUc0In.getVar(), t, uc0TIn, vars[2]}).outputVariable(),
-                            new TensorArrayWrite(s, new SDVariable[]{taVdH.getVar(), t, g3.VdH, vars[3]}).outputVariable(),
-                            new TensorArrayWrite(s, new SDVariable[]{taVdC.getVar(), t, g3.VdC, vars[4]}).outputVariable()};
+                    return new SDVariable[]{t.add(1), g3.VdC, dWAcc.add(g3.VW), dBAcc.add(g3.Vb),
+                            new TensorArrayWrite(s, new SDVariable[]{taDXm.getVar(), t, g3.Vx, vars[4]}).outputVariable(),
+                            new TensorArrayWrite(s, new SDVariable[]{taVc.getVar(), t, g3.Vc, vars[5]}).outputVariable(),
+                            new TensorArrayWrite(s, new SDVariable[]{taVc0.getVar(), t, g3.Vc0, vars[6]}).outputVariable(),
+                            new TensorArrayWrite(s, new SDVariable[]{taVdH.getVar(), t, g3.VdH, vars[7]}).outputVariable(),
+                            new TensorArrayWrite(s, new SDVariable[]{taVdC.getVar(), t, g3.VdC, vars[8]}).outputVariable()};
                 });
-        SDVariable uc0InAll = taUc0In.stack(s3Out[2]);
-        SDVariable dLdInGradHAll = taVdH.stack(s3Out[3]).permute(1, 2, 0);
-        SDVariable dLdInGradCtStacked = taVdC.stack(s3Out[4]);
+        SDVariable dWTotal = s3Out[2];
+        SDVariable dBTotal = s3Out[3];
+        SDVariable dXmAll = taDXm.stack(s3Out[4]).permute(1, 2, 0);
+        SDVariable vcAll = taVc.stack(s3Out[5]);       // [T, bS, K]
+        SDVariable vc0All = taVc0.stack(s3Out[6]);     // [T, bS, K]
+        SDVariable dLdInGradHAll = taVdH.stack(s3Out[7]).permute(1, 2, 0);
+        SDVariable dLdInGradCtStacked = taVdC.stack(s3Out[8]);
         SDVariable dLdInGradCtResult = ctRank3
                 ? dLdInGradCtStacked.permute(1, 2, 0)
                 : dLdInGradCtStacked.get(SDIndex.point(lastIdx), SDIndex.all(), SDIndex.all());
 
-        // ---- Sweep 4: propagate Vc0 back through sweep 1's own backward, t=T-1..0 ----
-        TensorArray taDXm = sd.tensorArray(dtype);
-        SDVariable[] s4Out = sd.whileLoop(
-                new SDVariable[]{lastIdx, zeroC0, zeroW, zeroB, taDXm.getVar()},
-                (s, vars) -> vars[0].gt(negOne),
-                (s, vars) -> {
-                    SDVariable t = vars[0], carry4In = vars[1], dWAcc = vars[2], dBAcc = vars[3], taDXmFlow = vars[4];
+        SDVariable dC0 = vc0All.get(SDIndex.point(0), SDIndex.all(), SDIndex.all());
+        SDVariable vc0Padded = sd.concat(0, vc0All, sd.expandDims(zeroC0, 0)); // [T+1, bS, K]
+        SDVariable sliceBegin = sd.stack(0, sd.constant(1L), sd.constant(0L), sd.constant(0L));
+        SDVariable sliceSize = sd.stack(0, T.castTo(DataType.INT64), sd.sizeAt(c0, 0).castTo(DataType.INT64),
+                sd.sizeAt(c0, 1).castTo(DataType.INT64));
+        SDVariable vc0Shifted = sd.slice(vc0Padded, sliceBegin, sliceSize); // [T, bS, K]: vc0[t+1] (0 at T-1)
+        SDVariable dCAll = vcAll.add(vc0Shifted).permute(1, 2, 0);
 
-                    SDVariable xt = xm.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-                    SDVariable c0PrevAtT = c0PrevAll.get(SDIndex.point(t), SDIndex.all(), SDIndex.all());
-                    SruForward fwdT = sruForward(s, xt, c0PrevAtT, Wz, Wf, Wr, bf, br);
-                    SDVariable zeroHT = s.zerosLike(fwdT.h);
-                    SruBackward g4 = sruBackward(s, fwdT, zeroHT, carry4In);
-
-                    SDVariable carriedInAtT = carriedInAll.get(SDIndex.point(t), SDIndex.all(), SDIndex.all());
-                    SDVariable isLastF = t.eq(lastIdx).castTo(dtype);
-                    SDVariable extCt = ctRank3
-                            ? inGradCt.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t))
-                            : isLastF.mul(inGradCt);
-                    SDVariable dCt = extCt.add(carriedInAtT);
-                    SDVariable dHt = inGradH.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-                    SruBackward bwT = sruBackward(s, fwdT, dHt, dCt);
-
-                    SDVariable uxT = Ux.get(SDIndex.all(), SDIndex.all(), SDIndex.point(t));
-                    SDVariable uc0InAtT = uc0InAll.get(SDIndex.point(t), SDIndex.all(), SDIndex.all());
-                    SruBackwardGrad g3T = sruBackwardGrad(s, fwdT, bwT, uxT, uc0InAtT, UWz, UWf, UWr, Ubf, Ubr);
-
-                    SDVariable dXmt = g3T.Vx.add(g4.dX);
-                    SDVariable g4W = s.concat(0, g4.dWz, g4.dWf, g4.dWr);
-                    SDVariable g4B = s.concat(0, g4.dBf, g4.dBr);
-                    SDVariable newDWAcc = dWAcc.add(g3T.VW).add(g4W);
-                    SDVariable newDBAcc = dBAcc.add(g3T.Vb).add(g4B);
-                    SDVariable newCarry4 = g3T.Vc0.add(g4.dC0);
-
-                    return new SDVariable[]{t.sub(1), newCarry4, newDWAcc, newDBAcc,
-                            new TensorArrayWrite(s, new SDVariable[]{taDXm.getVar(), t, dXmt, taDXmFlow}).outputVariable()};
-                });
-        SDVariable carry4Final = s4Out[1];
-        SDVariable dWTotal = s4Out[2];
-        SDVariable dBTotal = s4Out[3];
-        SDVariable dXmAll = taDXm.stack(s4Out[4]).permute(1, 2, 0);
-
-        return new SruBpDynamicResult(dXmAll, dWTotal, dBTotal, carry4Final, dLdInGradCtResult, dLdInGradHAll);
+        return new SruBpDynamicResult(dXmAll, dWTotal, dBTotal, dC0, dCAll, dLdInGradCtResult, dLdInGradHAll);
     }
 
     // =========================================================================================

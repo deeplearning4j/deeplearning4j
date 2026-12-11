@@ -46,7 +46,10 @@ DECLARE_SHAPE_FN(testcustom) {
   return SHAPELIST(newShape);
 }
 
-DECLARE_TYPES(testcustom) { getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true); }
+DECLARE_TYPES(testcustom) {
+  getOpDescriptor()->setAllowedInputTypes(ANY)->setSameMode(true);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+}
 }  // namespace ops
 }  // namespace sd
 

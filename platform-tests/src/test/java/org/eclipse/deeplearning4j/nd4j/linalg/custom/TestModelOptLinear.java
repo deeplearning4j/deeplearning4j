@@ -1229,6 +1229,9 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                         DspDiagnostics.clear();
                         INDArray z = Nd4j.exec(new ModelOptFp8Linear(x, w, scalar(weightScale), scalar(inputScale),
                                 floatOutput))[0];
+                        int outBytes = floatOutput || dtype == DataType.FLOAT ? 4 : 2;
+                        boolean ltEligible = fp8Lt && !weightOnly && dtype != DataType.DOUBLE && k % 16 == 0
+                                && (n * outBytes) % 16 == 0;
                         if (tensorCores) {
                             assertEquals(weightOnly, "weight-only-mma".equals(modelOptPath(context)), context
                                     + ": decode-class calls the weight-only GEMM admits must take it, others not");
@@ -1236,11 +1239,8 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                                 assertEquals("direct", weightOnlyKernel(context),
                                         context + ": too few units to stage on any device");
                             // Every other aligned call (K and N * sizeof(output) multiples of 16 bytes) is the
-                            // scaled cuBLASLt GEMM at CUBLAS_COMPUTE_32F_PEDANTIC; a rejection of that compute
-                            // type is reported with its cuBLASLt status in the diagnostics this message carries.
-                            int outBytes = floatOutput || dtype == DataType.FLOAT ? 4 : 2;
-                            boolean ltEligible = fp8Lt && !weightOnly && dtype != DataType.DOUBLE && k % 16 == 0
-                                    && (n * outBytes) % 16 == 0;
+                            // scaled cuBLASLt GEMM (CUBLAS_COMPUTE_32F with FAST_ACCUM=0; PEDANTIC is rejected
+                            // with NOT_SUPPORTED for FP8).
                             if (ltEligible)
                                 assertEquals("cublaslt", modelOptPath(context), context
                                         + ": an aligned FP8 call on a compute 8.9+ device must run cuBLASLt's scaled "
@@ -1250,6 +1250,11 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                         assertEquals(outType, z.dataType());
                         double outputEpsilon =
                                 outType == DataType.HALF ? 0x1p-11 : outType == DataType.BFLOAT16 ? 0x1p-8 : 0;
+                        // Ada/Hopper FP8 cuBLASLt MMA (mma.m16n8k32, CUBLAS_COMPUTE_32F, FAST_ACCUM=0) aligns each
+                        // <=32-element K-tile internally with ~13-bit mantissa truncation before promoting to FP32
+                        // between tiles: each tile loses at most min(k, 32) * 2^-13 * tileMagnitude, which sums across
+                        // tiles to min(k, 32) * 2^-13 * magnitude (O(1) in k because inter-tile accumulation is FP32).
+                        double mmaTileFloor = ltEligible ? Math.min(k, 32) * 0x1p-13 : 0.0;
                         double[] actual = z.castTo(DataType.DOUBLE).data().asDouble();
                         for (int row = 0; row < rows; row++) {
                             for (int col = 0; col < n; col++) {
@@ -1260,7 +1265,8 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                                     exact += term;
                                     magnitude += Math.abs(term);
                                 }
-                                double tolerance = k * 0x1p-24 * magnitude + outputEpsilon * Math.abs(exact) + 1e-30;
+                                double tolerance = (k * 0x1p-24 + mmaTileFloor) * magnitude
+                                        + outputEpsilon * Math.abs(exact) + 1e-30;
                                 double got = actual[row * n + col];
                                 assertTrue(Math.abs(got - exact) <= tolerance,
                                         dtype + "/floatOutput=" + floatOutput + "/rows=" + rows + "/k=" + k + "/n=" + n

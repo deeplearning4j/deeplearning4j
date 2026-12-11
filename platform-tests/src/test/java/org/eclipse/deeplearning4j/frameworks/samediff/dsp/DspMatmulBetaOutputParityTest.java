@@ -307,7 +307,8 @@ class DspMatmulBetaOutputParityTest {
         INDArray zBefore = z.dup();
 
         INDArray product = (transposeX ? x.transpose() : x).mmul(transposeY ? y.transpose() : y);
-        INDArray expected = product.mul(alpha).addi(zBefore.mul(beta));
+        INDArray expected = product.mul(Nd4j.scalar(DataType.FLOAT, alpha))
+                .addi(zBefore.mul(Nd4j.scalar(DataType.FLOAT, beta)));
 
         MMulTranspose mt = MMulTranspose.builder()
                 .transposeA(transposeX)

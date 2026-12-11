@@ -25,8 +25,7 @@ namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LogicOp::LogicOp(const char *name) : DeclarableOp(name, true) {
-  // just using DeclarableOp constructor
-  // this->_descriptor->
+  this->getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
 }
 
 Status LogicOp::validateAndExecute(Context &block) {

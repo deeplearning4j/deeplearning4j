@@ -171,7 +171,7 @@ public class Dilation2dApiTest extends BaseNd4jTestWithBackends {
     private static INDArray smallWeights(DataType type) {
         return Nd4j.createFromArray(new double[]{
                 1, 0, 1, 0, 1, 0, 1, 1, 0,
-        }).reshape(3, 1, 3).castTo(type);
+        }).reshape(1, 3, 3).castTo(type);
     }
 
     /**
@@ -191,7 +191,7 @@ public class Dilation2dApiTest extends BaseNd4jTestWithBackends {
         for (DataType type : INT_AND_BOOL_TYPES) {
             INDArray in = smallImage(type);
             INDArray w = smallWeights(type);
-            INDArray expected = reference(in, w, strides, rates, false);
+            INDArray expected = reference(in, w, strides, rates, false).castTo(type);
             String where = type + " strides [1, 1], rates [1, 1], valid";
 
             INDArray out = cnn.dilation2D(in, w, strides, rates, false);

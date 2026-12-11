@@ -655,19 +655,7 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
     auto endVals = ShapeUtils::readIntParams(v_end);
     for (size_t e = 0; e < beginVals.size(); e++) begin->emplace_back(beginVals[e]);
 
-    for (size_t e = 0; e < endVals.size(); e++) {
-      if(endVals[e] < 0) {
-        // Special case: -1 means "to the end"
-        if(endVals[e] == -1) {
-          end->emplace_back(x->sizeAt(e));
-        } else {
-          // Other negative indices: convert to positive
-          end->emplace_back(endVals[e] + x->sizeAt(e));
-        }
-      } else {
-        end->emplace_back(endVals[e]);
-      }
-    }
+    for (size_t e = 0; e < endVals.size(); e++) end->emplace_back(endVals[e]);
 
     if (block.width() > 3) {
       auto v_stride = INPUT_VARIABLE(3);
@@ -689,36 +677,10 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
                  "StridedSlice: Can't find begin/end/stride information neither in IArguments or in input arrays");
   }
 
-  // validation of begin and start - use inline bit testing to avoid heap allocations
-  // Skip validation when ellipsis_mask is set — begin/end arrays are shorter than rank
-  // and don't correspond 1:1 to input dimensions until _preprocess_strided_slice expands them.
-  if (shrink_axis_mask == 0 && ellipsis_mask == 0)
-    for (size_t dim = 0, b = 0, e = 0; dim < static_cast<size_t>(x->rankOf()); ++dim) {
-      if (shrink_axis_mask & (1 << dim)) continue;
-
-      if (b < begin->size() && !(begin_mask & (1 << b)) && !(new_axis_mask & (1 << dim))) {
-        const LongType first =
-            strides->at(b) > 0 ? begin->at(b) : math::sd_abs<LongType, LongType>(begin->at(b)) - 1;
-        if (first > x->sizeAt(dim)) {
-          REQUIRE_TRUE(false, 0,
-                       "StridedSlice: begin index should be <= corresponding dimension of input array, but got end_index "
-                       "= %lld for dimension %i!",
-                       static_cast<long long>(begin->at(b)), static_cast<int>(dim));
-        }
-      }
-      if (e < end->size() && !(end_mask & (1 << e)) && !(new_axis_mask & (1 << dim))) {
-        const LongType last =
-            strides->at(e) > 0 ? end->at(e) : math::sd_abs<LongType, LongType>(end->at(e)) - 1;
-        if (last > x->sizeAt(dim)) {
-          REQUIRE_TRUE(false, 0,
-                       "StridedSlice: end index should be <= corresponding dimension of input array, but got end_index = "
-                       "%lld for dimension %i!",
-                       static_cast<long long>(end->at(e)), static_cast<int>(dim));
-        }
-      }
-      ++b;
-      ++e;
-    }
+  // Begin/end bounds are normalized and clamped to [0, size] (stride > 0) or
+  // [-1, size - 1] (stride < 0) by _preprocess_strided_slice below, matching
+  // DECLARE_SHAPE_FN(strided_slice) and ONNX/TensorFlow Slice semantics
+  // (e.g. ONNX Slice passes INT64_MAX as the "to end" sentinel).
 
   // Use stack-based vectors to avoid heap allocation overhead
   std::vector<LongType> indicesVec;
@@ -877,16 +839,6 @@ DECLARE_SHAPE_FN(strided_slice) {
     // Read begin/end/strides using bulk host sync — avoids per-element GPU->CPU copies.
     begin = ShapeUtils::readIntParams(INPUT_VARIABLE(1));
     end = ShapeUtils::readIntParams(INPUT_VARIABLE(2));
-    for(size_t  e = 0; e < end.size(); e++) {
-      if(end[e] < 0) {
-        // Special case: -1 means "to the end"
-        if(end[e] == -1) {
-          end[e] = shape::shapeOf(inShape)[e];
-        } else {
-          end[e] += shape::shapeOf(inShape)[e];
-        }
-      }
-    }
 
     strides = ShapeUtils::readIntParams(INPUT_VARIABLE(3));
   } else if (dim_values > 0) {
@@ -1049,15 +1001,9 @@ CUSTOM_OP_IMPL(strided_slice_bp, 2, 1, false, 0, 5) {
     const std::vector<LongType> endValues = v_end->template asVectorT<LongType>();
     for (LongType value : beginValues) begin.emplace_back(value);
 
-    // A negative end exactly as the forward op resolves it (strided_slice above): -1 is the axis's end, any other
-    // negative value counts back from it. The gradient's window is the forward's.
-    for (size_t e = 0; e < endValues.size(); e++) {
-      if (endValues[e] < 0) {
-        end.emplace_back(endValues[e] == -1 ? x->sizeAt(e) : endValues[e] + x->sizeAt(e));
-      } else {
-        end.emplace_back(endValues[e]);
-      }
-    }
+    // Pass endValues unmodified into resolveStridedSliceBpWindow (_preprocess_strided_slice), matching
+    // strided_slice forward: negative end indices (including -1) count back from the axis extent.
+    for (LongType value : endValues) end.emplace_back(value);
 
     // The tensor form is (x, dL/dz, begin, end[, strides]): strides is input 4, present only in a five-input call.
     if (block.width() >= 5) {
@@ -1196,11 +1142,6 @@ static LongType stridedSliceViewOffset(const sd::graph::NativeSlot& slot, NDArra
     NDArray* stridesArr = numInputs > 3 ? inputs[3] : nullptr;
     begin = ShapeUtils::readIntParams(beginArr);
     end = ShapeUtils::readIntParams(endArr);
-    for (size_t e = 0; e < end.size(); e++) {
-      if (end[e] < 0) {
-        end[e] = (end[e] == -1) ? input0->sizeAt(static_cast<int>(e)) : end[e] + input0->sizeAt(static_cast<int>(e));
-      }
-    }
     if (stridesArr != nullptr) {
       strides = ShapeUtils::readIntParams(stridesArr);
     } else {

@@ -806,8 +806,6 @@ public class NDCNN {
    */
   public INDArray dilation2D(INDArray df, INDArray weights, int[] strides, int[] rates,
       boolean isSameMode) {
-    NDValidation.validateNumerical("dilation2D", "df", df);
-    NDValidation.validateNumerical("dilation2D", "weights", weights);
     Preconditions.checkArgument(strides.length == 2, "strides has incorrect size/length. Expected: strides.length == 2, got %s", strides.length);
     Preconditions.checkArgument(rates.length == 2, "rates has incorrect size/length. Expected: rates.length == 2, got %s", rates.length);
     INDArray[] __tmp = Nd4j.exec(new Dilation2D(df, weights, strides, rates, isSameMode));

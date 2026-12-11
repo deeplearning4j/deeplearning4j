@@ -96,7 +96,8 @@ DECLARE_TYPES(cumprod_bp) {
   // -- kernelCategoryTrait(KernelCategory::SCAN) returns OP_TRAIT_REDUCTION,
   // and a row's traits must be ones the op itself declares through
   // addTraits(), as cumsum_bp/cumprod do.
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK |
+                               OP_TRAIT_OPTIONAL_HOST_TENSOR);
 }
 
 // With y = cumprod(x) scanned along some direction (strictly before each element when exclusive), output i holds
@@ -221,7 +222,8 @@ DECLARE_TYPES(cumprod_bp_scan) {
       // for a non-floating x.
       ->setAllowedOutputTypes(sd::DataType::ANY)
       ->setSameMode(false);
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK |
+                               OP_TRAIT_OPTIONAL_HOST_TENSOR);
 }
 
 // Raw S, cumprod_bp's own P*S factoring (see that op's doc comment above) WITHOUT

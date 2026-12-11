@@ -886,18 +886,7 @@ public abstract class DifferentialFunction {
                 sameDiff.setGradientForVariableName(var.name(), gradVar);
             } else {
                 SDVariable gradVar = vals.get(i);
-                if(sameDiff.hasVariable(var.name() + "-grad")) {
-                    if(sameDiff.getVariable(var.name() + "-grad").dataType().isFPType()) {
-                        // Accumulate gradient: existing + new contribution.
-                        // Must capture the returned SDVariable and register it — the existing
-                        // variable is NOT mutated in-place, so discarding the result would leave
-                        // the gradient pointer pointing at the pre-accumulation value.
-                        SDVariable existing = sameDiff.getVariable(var.name() + "-grad");
-                        SDVariable accumulated = existing.add(gradVar);
-                        sameDiff.updateVariableNameAndReference(accumulated, var.name() + "-grad");
-                        sameDiff.setGradientForVariableName(var.name(), accumulated);
-                    }
-                } else if (gradVar.getVariableType() == VariableType.PLACEHOLDER) {
+                if (gradVar.getVariableType() == VariableType.PLACEHOLDER) {
                     // gradVar is an externally-fed placeholder (e.g. the gradient socket injected by
                     // ExternalErrorsFunction) that reached `var` unchanged through an identity-style
                     // local gradient (add-constant, reshape, etc). Renaming it to var.name()+"-grad"
@@ -910,7 +899,12 @@ public abstract class DifferentialFunction {
                     // works for any further incoming contributions.
                     sameDiff.setGradientForVariableName(var.name(), gradVar);
                 } else {
-                    sameDiff.updateVariableNameAndReference(gradVar,var.name() + "-grad");
+                    // `grad == null` guarantees `var` has not received a gradient in this
+                    // differentiation pass yet. If "<var>-grad" already exists in `sameDiff`, it is
+                    // an existing forward variable (e.g., a lower-order gradient during higher-order
+                    // differentiation) and must neither be accumulated into nor clobbered.
+                    String gradName = sameDiff.generateDistinctCustomVariableName(var.name() + "-grad");
+                    sameDiff.updateVariableNameAndReference(gradVar, gradName);
                     sameDiff.setGradientForVariableName(var.name(), gradVar);
                 }
 

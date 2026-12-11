@@ -10,6 +10,7 @@ package org.eclipse.deeplearning4j.nd4j.linalg.api.buffer;
 
 import org.bytedeco.javacpp.DoublePointer;
 import org.bytedeco.javacpp.FloatPointer;
+import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Execution;
@@ -78,6 +79,15 @@ class ConstantDescriptorCacheTest {
         return Integer.compare(left.length, right.length);
     }
 
+    /**
+     * {@code OpaqueConstantDataBuffer} is returned {@code @ByVal} by JavaCPP, so {@code buf.address()}
+     * is the per-call wrapper slot ({@code ConstantDataBuffer**}) rather than the cached
+     * {@code ConstantDataBuffer*} pointer stored inside it.
+     */
+    private static long cachedBufferHandle(OpaqueConstantDataBuffer buf) {
+        return new LongPointer(buf).get(0);
+    }
+
     @Test
     void repeatedNaNAndSignedZeroConstantsReuseOnlyIdenticalKeys() {
         NativeOps ops = nativeOps();
@@ -99,7 +109,8 @@ class ConstantDescriptorCacheTest {
                         "DOUBLE constant must preserve NaN payloads and signed zero at " + e);
             }
             for (int j = 0; j < i; ++j) {
-                assertNotEquals(doubles[j].address(), doubles[i].address(), "Distinct bit keys must not alias");
+                assertNotEquals(cachedBufferHandle(doubles[j]), cachedBufferHandle(doubles[i]),
+                        "Distinct bit keys must not alias");
             }
             for (int repeat = 0; repeat < 3; ++repeat) {
                 // Independent source storage must still resolve to the same cache entry.
@@ -107,7 +118,8 @@ class ConstantDescriptorCacheTest {
                     OpaqueConstantDataBuffer again = ops.constantBufferDouble(DataType.DOUBLE.toInt(), source,
                             values.length);
                     assertNotNull(again);
-                    assertEquals(doubles[i].address(), again.address(), "Identical bits must reuse the cache entry");
+                    assertEquals(cachedBufferHandle(doubles[i]), cachedBufferHandle(again),
+                            "Identical bits must reuse the cache entry");
                     assertEquals(primary.address(), ops.getConstantDataBufferPrimary(again).address());
                 }
             }
@@ -117,7 +129,8 @@ class ConstantDescriptorCacheTest {
             }
             assertNotNull(floats);
             assertFalse(floats.isNull());
-            assertNotEquals(doubles[i].address(), floats.address(), "Each dtype needs its own buffer");
+            assertNotEquals(cachedBufferHandle(doubles[i]), cachedBufferHandle(floats),
+                    "Each dtype needs its own buffer");
             assertEquals(Float.BYTES, ops.getConstantDataBufferSizeOf(floats));
             FloatPointer floatPrimary = new FloatPointer(ops.getConstantDataBufferPrimary(floats));
             assertFalse(floatPrimary.isNull());
@@ -132,7 +145,8 @@ class ConstantDescriptorCacheTest {
             try (DoublePointer source = new DoublePointer(values)) {
                 OpaqueConstantDataBuffer again = ops.constantBufferDouble(DataType.FLOAT.toInt(), source, values.length);
                 assertNotNull(again);
-                assertEquals(floats.address(), again.address(), "FLOAT NaN constants must also reuse the cache entry");
+                assertEquals(cachedBufferHandle(floats), cachedBufferHandle(again),
+                        "FLOAT NaN constants must also reuse the cache entry");
             }
             // Constants are owned by ConstantHelper, not by this test; never delete them.
         }

@@ -148,6 +148,11 @@ public class Permute extends Transpose {
 
     @Override
     public boolean initializeOutputs(OpContext ctx) {
+        // Respect caller-provided outputs and in-place calls (matching CustomOp#initializeOutputs):
+        // appending a view when an output array was already supplied produces 2 outputs for a 1-output op.
+        if (numOutputArguments() > 0 || isInplaceCall()) {
+            return false;
+        }
         // DSP allocates its own output buffers. The view created below has permuted
         // (non-standard) strides which DynamicShapePlanCompiler captures via
         // getShapeInfoForVar(), corrupting the native plan's buffer layout.

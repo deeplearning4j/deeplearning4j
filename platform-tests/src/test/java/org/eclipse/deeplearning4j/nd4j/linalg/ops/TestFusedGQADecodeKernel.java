@@ -821,11 +821,27 @@ public class TestFusedGQADecodeKernel {
 
         assertEquals(3, actual.length);
         for (int output = 0; output < actual.length; output++) {
-            double maxDiff = expected[output].sub(actual[output]).amaxNumber().doubleValue();
-            double l1Diff = expected[output].sub(actual[output]).norm1Number().doubleValue();
-            assertEquals(0.0, maxDiff,
-                    "Offset view DPA output " + output + " differs from dense input; l1=" + l1Diff);
+            assertArrayExactMatchingInfinities(expected[output], actual[output],
+                    "Offset view DPA output " + output + " differs from dense input");
         }
+    }
+
+    /** Exact float comparison that treats equal infinities (-Inf == -Inf for masked logits) as 0 diff. */
+    private static void assertArrayExactMatchingInfinities(INDArray expected, INDArray actual, String message) {
+        assertArrayEquals(expected.shape(), actual.shape(), message + ": shape mismatch");
+        float[] e = expected.dup('c').castTo(DataType.FLOAT).data().asFloat();
+        float[] a = actual.dup('c').castTo(DataType.FLOAT).data().asFloat();
+        double maxDiff = 0.0;
+        double l1Diff = 0.0;
+        for (int i = 0; i < e.length; i++) {
+            if (Float.isInfinite(e[i]) && Float.isInfinite(a[i]) && e[i] == a[i]) {
+                continue;
+            }
+            double diff = Math.abs((double) e[i] - (double) a[i]);
+            if (Double.isNaN(diff) || diff > maxDiff) maxDiff = diff;
+            l1Diff += diff;
+        }
+        assertEquals(0.0, maxDiff, message + "; l1=" + l1Diff);
     }
 
     /**
@@ -977,13 +993,8 @@ public class TestFusedGQADecodeKernel {
                     INDArray actualOutput = actual.get(outputNames[output]);
                     assertNotNull(actualOutput,
                             "Missing DPA output " + output + " at execution " + execution);
-                    double maxDiff = expected[output].sub(actualOutput)
-                            .amaxNumber().doubleValue();
-                    double l1Diff = expected[output].sub(actualOutput)
-                            .norm1Number().doubleValue();
-                    assertEquals(0.0, maxDiff,
-                            "Frozen DSP execution " + execution + " DPA output " + output
-                                    + " differs from eager; l1=" + l1Diff);
+                    assertArrayExactMatchingInfinities(expected[output], actualOutput,
+                            "Frozen DSP execution " + execution + " DPA output " + output + " differs from eager");
                 }
             }
         } finally {

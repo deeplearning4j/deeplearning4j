@@ -182,7 +182,11 @@ class DspHostShapedExtentKeyTest {
             InferenceSession.setDynamicShapePlanEnabled(true);
             DspDiagnostics.clear();
             try (DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(categories);
-                 Harness h = new Harness(lane, deviceWrittenIds)) {
+                 Harness h = new Harness(lane, deviceWrittenIds, lastStep)) {
+                if (lane != null && lane.declineFailsClosed(OP, DataType.FLOAT)) {
+                    lane.assertDeclineFailsClosed(h.sd, () -> h.execute(0), OP, DataType.FLOAT, OP, h.label());
+                    return;
+                }
                 for (int call = 0; call <= lastStep; call++) {
                     INDArray actual = h.execute(call);
                     h.check(call, actual, "first");
@@ -299,12 +303,19 @@ class DspHostShapedExtentKeyTest {
         private Receipt lastReceipt = Receipt.NOT_IN_LANE;
         private int executions;
 
-        Harness(LaneUnderTest lane, boolean deviceWrittenIds) {
+        Harness(LaneUnderTest lane, boolean deviceWrittenIds, int lastStep) {
             this.lane = lane;
             this.deviceWrittenIds = deviceWrittenIds;
             this.sd = buildGraph();
             this.reference = buildGraph();
             reference.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+            // Compute SLOT_BY_SLOT reference values before installing the exclusive lane pin:
+            // pinForVerdict sets a process-wide nd4j.dsp.opBackendPriority rule excluding native,
+            // which would otherwise make SLOT_BY_SLOT fail closed when check() lazily runs reference.
+            for (int c = 0; c <= lastStep; c++) {
+                referenceByCall.put(c, reference.output(feedsFor(c, deviceWrittenIds), OUTPUT)
+                        .get(OUTPUT).dup().data().asFloat());
+            }
             if (lane != null) {
                 sd.setGraphExecutionMode(lane.mode);
             }

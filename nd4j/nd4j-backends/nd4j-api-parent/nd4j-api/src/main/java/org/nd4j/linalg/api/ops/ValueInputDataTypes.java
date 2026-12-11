@@ -21,14 +21,15 @@
 package org.nd4j.linalg.api.ops;
 
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.List;
 
 /**
  * The floating output type of an op whose value inputs are converted to that type before it runs, as the native
  * shape functions compute it (libnd4j ops/declarable/helpers/joined_floating_output_type.h and
- * value_input_stage.h: a join of the FLOATING inputs, FLOAT32 when none is floating -- lstmLayer.cpp's
- * {@code if (isR(x)) type = x; else type = FLOAT32}). No floating input is narrowed by either rule.
+ * value_input_stage.h: a join of the FLOATING inputs, the default floating type when none is floating). No floating
+ * input is narrowed by either rule.
  */
 public final class ValueInputDataTypes {
 
@@ -36,8 +37,8 @@ public final class ValueInputDataTypes {
     }
 
     /**
-     * The type-promotion join of the floating types among {@code types}; FLOAT32 when none of them is floating,
-     * exactly what native's value-input stage declares for an all-integer call.
+     * The type-promotion join of the floating types among {@code types}; the default floating type when none of them
+     * is floating, matching native's value-input stage for an all-non-floating call.
      */
     public static DataType joinOfFloating(List<DataType> types) {
         DataType joined = null;
@@ -45,7 +46,7 @@ public final class ValueInputDataTypes {
             if (type.isFPType())
                 joined = joined == null ? type : joined.resultType(type);
         }
-        return joined == null ? DataType.FLOAT : joined;
+        return joined == null ? Nd4j.defaultFloatingPointType() : joined;
     }
 
     /**

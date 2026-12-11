@@ -182,6 +182,8 @@ DECLARE_TYPES(tile_bp) {
   getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING |
                                OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_TILE | OP_TRAIT_BACKWARD);
+  // Shape fn reads reps from INPUT_VARIABLE(1) when iArgs don't already encode them (matching tile).
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 DECLARE_SHAPE_FN(tile_bp) {

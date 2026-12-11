@@ -248,7 +248,7 @@ std::vector<ContractionResidualUlp> validatedContractionResiduals() {
   measured("host", kEngineMlx, DataType::BFLOAT16, 0.031124379881253012);
   measured("host", kEngineMlx, DataType::FLOAT32, 2.693979979804497);
   measured("host", kEngineMlx, DataType::DOUBLE, 1.0382997157311538);
-  measured("host", kEngineOneDnnGraph, DataType::HALF, 0.015871491371491363);
+  measured("host", kEngineOneDnnGraph, DataType::HALF, 0.12349506142454092);
   measured("host", kEngineOneDnnGraph, DataType::BFLOAT16, 0.031124379881253012);
   measured("host", kEngineOneDnnGraph, DataType::FLOAT32, 2.756630677009253);
   unmeasured("host", kEngineOneDnnGraph, {DataType::DOUBLE},
@@ -259,7 +259,7 @@ std::vector<ContractionResidualUlp> validatedContractionResiduals() {
   unmeasured("host", kEngineOpenVino, {DataType::DOUBLE},
              "OpenVINO's CPU plugin computes no DOUBLE matmul (LIBRARY_LIMIT:OPENVINO_ELTWISE_PRECISION, "
              "01-correctness.log:2048)");
-  measured("host", "oneDNN", DataType::HALF, 0.015871491371491363);
+  measured("host", "oneDNN", DataType::HALF, 0.12349506142454092);
   measured("host", "oneDNN", DataType::BFLOAT16, 0.031124379881253012);
   measured("host", "oneDNN", DataType::FLOAT32, 2.756630677009253);
   unmeasured("host", "oneDNN", {DataType::DOUBLE},

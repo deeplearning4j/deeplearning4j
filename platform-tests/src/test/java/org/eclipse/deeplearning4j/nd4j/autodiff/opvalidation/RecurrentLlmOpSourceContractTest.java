@@ -206,13 +206,18 @@ class RecurrentLlmOpSourceContractTest {
         String gruCell = code(raw(RECURRENT + "gruCell.cpp"));
         String sruCell = code(raw(RECURRENT + "sruCell.cpp"));
 
-        // gru and gru_bp each stage their converted inputs and results; gruCell and sruCell stage theirs
-        assertEquals(2, count(gru, RETIRE_OWNED), "gru and gru_bp each retire the arrays they converted or staged");
-        assertEquals(1, count(gruCell, RETIRE_OWNED), "gruCell retires the arrays it converted or staged");
-        assertEquals(1, count(sruCell, RETIRE_OWNED), "sruCell retires the arrays it converted or staged");
+        // gru and gru_bp each stage their converted inputs and results (gru via RAII OwnedTemporaries, gru_bp via
+        // owned vector); gruCell and sruCell stage theirs via RAII OwnedTemporaries.
+        assertEquals(2, count(gru, RETIRE_OWNED) + count(gru, RETIRE_IN_REVERSE),
+                "gru and gru_bp each retire the arrays they converted or staged");
+        assertEquals(1, count(gruCell, RETIRE_OWNED) + count(gruCell, RETIRE_IN_REVERSE),
+                "gruCell retires the arrays it converted or staged");
+        assertEquals(1, count(sruCell, RETIRE_OWNED) + count(sruCell, RETIRE_IN_REVERSE),
+                "sruCell retires the arrays it converted or staged");
 
         for (String body : List.of(gru, gruCell, sruCell)) {
-            assertTrue(body.contains("owned.push_back(converted);"), "converted inputs are kept in the owned list");
+            assertTrue(body.contains("owned.push_back(converted);") || body.contains("owned.keep(converted);"),
+                    "converted inputs are kept in the owned list");
             assertTrue(body.contains("helpers/MmulHelper.h"), "the stream-ordered retirement is declared");
             assertFalse(DELETE_TOKEN.matcher(body).find(),
                     "these bodies own only converted temporaries; none of them may be freed by a plain delete");
@@ -225,20 +230,30 @@ class RecurrentLlmOpSourceContractTest {
         try (Stream<Path> walk = Files.walk(includeRoot().resolve(OPS + "generic"))) {
             sources = walk.filter(path -> path.toString().endsWith(".cpp")).collect(Collectors.toList());
         }
-        Pattern declaration = Pattern.compile("std::vector<\\s*(sd::)?NDArray\\s*\\*\\s*>\\s+owned\\b");
-        Pattern retirement = Pattern.compile("for\\s*\\(.*\\bowned\\b.*\\)\\s*MmulHelper::deleteTemporary\\(");
+        Pattern vectorDeclaration = Pattern.compile("std::vector<\\s*(sd::)?NDArray\\s*\\*\\s*>\\s+owned\\b");
+        Pattern vectorRetirement = Pattern.compile("for\\s*\\(.*\\bowned\\b.*\\)\\s*MmulHelper::deleteTemporary\\(");
+        Pattern guardDeclaration = Pattern.compile("\\bstruct\\s+OwnedTemporaries\\b");
 
         int declaring = 0;
         for (Path source : sources) {
             String body = code(raw(source));
-            if (!declaration.matcher(body).find()) continue;
+            boolean hasVector = vectorDeclaration.matcher(body).find();
+            boolean hasGuard = guardDeclaration.matcher(body).find();
+            if (!hasVector && !hasGuard) continue;
             declaring++;
-            assertTrue(retirement.matcher(body).find(),
-                    source.getFileName() + " keeps a vector of owned temporaries but never retires it through "
-                            + "MmulHelper::deleteTemporary");
+            if (hasVector) {
+                assertTrue(vectorRetirement.matcher(body).find(),
+                        source.getFileName() + " keeps a vector of owned temporaries but never retires it through "
+                                + "MmulHelper::deleteTemporary");
+            }
+            if (hasGuard) {
+                assertTrue(body.contains(RETIRE_IN_REVERSE),
+                        source.getFileName() + " keeps an OwnedTemporaries guard but never retires it through "
+                                + "MmulHelper::deleteTemporary");
+            }
         }
         // gru, gruCell, sruCell, mixture_of_experts, gated_linear_attn_op, linear_attention_decode,
-        // moe_shared_experts, segment_gemm_ops, dot_product_attention_v2: the sweep must not be vacuous
+        // moe_shared_experts, segment_gemm_ops, dot_product_attention_v2 (+ merge_max): non-vacuous sweep
         assertTrue(declaring >= 9, "expected at least nine generic ops with an owned list, found " + declaring);
     }
 
@@ -407,10 +422,12 @@ class RecurrentLlmOpSourceContractTest {
                 "DenseRecurrenceContract.cpp cites a line anchor");
 
         // The recurrent Java javadocs: same rule (they cite symbols, not line anchors).
+        Path nd4jApiOpsRoot = includeRoot().getParent().getParent()
+                .resolve("nd4j/nd4j-backends/nd4j-api-parent/nd4j-api/src/main/java/org/nd4j/linalg/api/ops");
         for (String[] file : new String[][] {{"impl/layers/recurrent/SRUCell.java"},
                 {"impl/layers/recurrent/GRUBp.java"}, {"impl/layers/recurrent/LSTMLayerBp.java"},
                 {"impl/layers/recurrent/RecurrentCellMath.java"}}) {
-            String javadoc = raw("api/src/main/java/org/nd4j/linalg/" + file[0]);
+            String javadoc = raw(nd4jApiOpsRoot.resolve(file[0]));
             assertEquals("", firstMatch(lineAnchor, javadoc), file[0] + " cites a line anchor");
         }
 
@@ -421,7 +438,7 @@ class RecurrentLlmOpSourceContractTest {
         }
         String gru = raw(RECURRENT + "gru.cpp");
         assertTrue(region.contains("validGruParameters(block)") && gru.contains("static bool validGruParameters("));
-        assertTrue(region.contains("gruComputeType") && gru.contains("static DataType gruComputeType("));
+        assertTrue(region.contains("helpers::valueInputJoinType") && gru.contains("helpers::valueInputJoinType("));
         assertTrue(region.contains("ValueInputStage")
                 && raw(RECURRENT + "sru.cpp").contains("helpers::ValueInputStage stage("));
         assertTrue(region.contains("lstmLayerValueInputs")
