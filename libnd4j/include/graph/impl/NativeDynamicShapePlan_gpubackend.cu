@@ -106,6 +106,12 @@ static bool dsp_disable_workspace_skip() {
 namespace sd {
 namespace graph {
 
+// Defined in NativeDynamicShapePlan_slotexec.cpp. Declared at namespace scope: a block-scope
+// declaration inside the warmup guard's member functions binds to the global namespace under
+// nvcc on Windows, which leaves the link without sd::graph's definitions.
+void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
+void popOutputAxis1Slices();
+
 // Path of a flag-gated Triton graph diagnostic file (DOT export, graph stats)
 // in tritonDiagnosticDir() -- the configured dump dir, else
 // ~/.kompile/cache/triton/triton_dump, never the OS temp dir. The directory is
@@ -5590,13 +5596,11 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
             bool active = false;
             explicit ScopedSuppressOutputAxis1SliceForWarmup(bool suppress) : active(suppress) {
               if (active) {
-                extern void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
                 pushOutputAxis1Slices(nullptr, 0);
               }
             }
             ~ScopedSuppressOutputAxis1SliceForWarmup() {
               if (active) {
-                extern void popOutputAxis1Slices();
                 popOutputAxis1Slices();
               }
             }
