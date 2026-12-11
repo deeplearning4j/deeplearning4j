@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import hashlib
 import json
 import os
@@ -55,6 +56,50 @@ def load_r2_dependency_cache() -> dict:
     candidate["backend"] = "s3"
     candidate["bucket"] = R2_BUCKET
     return candidate
+
+
+def host_memory_gib() -> int:
+    """Physical memory of this runner in whole GiB, or 0 when the platform does not report it."""
+    total = 0
+    names = getattr(os, "sysconf_names", {})
+    if "SC_PHYS_PAGES" in names and "SC_PAGE_SIZE" in names:
+        try:
+            total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (ValueError, OSError):
+            total = 0
+    elif os.name == "nt":
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MemoryStatus()
+        status.dwLength = ctypes.sizeof(MemoryStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            total = status.ullTotalPhys
+    return max(0, round(total / (1024 ** 3)))
+
+
+def runner_maven_heap_gib(planned_heap: int, memory_gib: int) -> int:
+    """The Maven heap a runner with `memory_gib` of physical memory gets.
+
+    The plan sizes the heap for the cloud instance it names. A hosted runner is smaller, and a
+    heap limit above its physical memory lets the Maven JVM grow until the kernel kills it during
+    the JavaCPP parse or the JNI compile. The cloud launchers bound the heap to half of the
+    instance memory (release/aws/release.py, release/gcp/release.py); this is the same bound.
+    An unknown memory size leaves the plan's value.
+    """
+    if memory_gib <= 0:
+        return planned_heap
+    return min(planned_heap, max(2, memory_gib // 2))
 
 
 def load_json(path: Path) -> dict:
@@ -388,6 +433,9 @@ def worker_config(args: argparse.Namespace) -> dict:
         planned_threads = int(shard["build"].get("buildThreads", 1))
         threads = min(planned_threads, max(1, os.cpu_count() or 1))
     shard["build"]["buildThreads"] = threads
+    shard["build"]["mavenHeapGiB"] = runner_maven_heap_gib(
+        int(shard["build"].get("mavenHeapGiB", 16)), host_memory_gib()
+    )
     shard["build"]["workflowMvnFlags"] = args.maven_flags
     shard["build"]["buildAot"] = bool(
         args.build_aot and (args.aot_all_spins or args.variant == "base")

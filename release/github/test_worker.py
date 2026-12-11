@@ -1678,6 +1678,34 @@ class WorkerConfigTests(unittest.TestCase):
             config = prepare_worker.worker_config(self.args(build_threads=""))
         self.assertEqual(4, config["shard"]["build"]["buildThreads"])
 
+    def test_maven_heap_is_capped_to_half_of_the_runner_memory(self):
+        planned = prepare_worker.plan_shards(
+            prepare_worker.load_json(ROOT / "release/aws/release-plan.json")
+        )["linux-x86_64-cpu"]["build"]["mavenHeapGiB"]
+        self.assertGreater(planned, 8)
+        with patch.object(prepare_worker, "host_memory_gib", return_value=16):
+            config = prepare_worker.worker_config(self.args())
+        self.assertEqual(8, config["shard"]["build"]["mavenHeapGiB"])
+
+    def test_maven_heap_keeps_the_plan_when_the_runner_is_large_or_unknown(self):
+        planned = prepare_worker.plan_shards(
+            prepare_worker.load_json(ROOT / "release/aws/release-plan.json")
+        )["linux-x86_64-cpu"]["build"]["mavenHeapGiB"]
+        for memory_gib in (0, planned * 2, planned * 8):
+            with patch.object(prepare_worker, "host_memory_gib", return_value=memory_gib):
+                config = prepare_worker.worker_config(self.args())
+            self.assertEqual(planned, config["shard"]["build"]["mavenHeapGiB"])
+
+    def test_maven_heap_bound_matches_the_cloud_launchers(self):
+        self.assertEqual(8, prepare_worker.runner_maven_heap_gib(32, 16))
+        self.assertEqual(3, prepare_worker.runner_maven_heap_gib(12, 7))
+        self.assertEqual(2, prepare_worker.runner_maven_heap_gib(32, 2))
+        self.assertEqual(12, prepare_worker.runner_maven_heap_gib(12, 64))
+        self.assertEqual(24, prepare_worker.runner_maven_heap_gib(24, 0))
+
+    def test_host_memory_is_reported_on_this_host(self):
+        self.assertGreater(prepare_worker.host_memory_gib(), 0)
+
     def test_aot_defaults_to_base_unless_all_spins_is_enabled(self):
         self.assertFalse(
             prepare_worker.worker_config(self.args(build_aot=True))["shard"]["build"]["buildAot"]
