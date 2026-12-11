@@ -46,6 +46,14 @@
 
     <build>
         <plugins>
+            <!-- See tokenizers.native.skipPublishing in the parent POM. -->
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <configuration>
+                    <skipPublishing>${tokenizers.native.skipPublishing}</skipPublishing>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>

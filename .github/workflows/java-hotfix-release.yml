@@ -269,7 +269,11 @@ jobs:
               -Dmaven.deploy.skip=false
               "-DaltDeploymentRepository=local::file://${GITHUB_WORKSPACE:-$PWD}/.java-release-repository")
           else
-            DEPLOY_CMD+=(deploy)
+            # The platform lanes publish the tokenizer components, each with the
+            # classifier that holds its native library. This lane builds them for
+            # the reactor only: its classifier JAR holds no library, and Central
+            # lists only the newest build of a component.
+            DEPLOY_CMD+=(deploy -Dtokenizers.native.skipPublishing=true)
           fi
 
           if [[ "${DEPLOY_TO_RELEASE_STAGING}" == 1 ]]; then

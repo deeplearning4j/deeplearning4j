@@ -42,6 +42,11 @@
 
     <properties>
         <javacpp.version>1.5.13</javacpp.version>
+        <!-- The platform lanes publish libtokenizers, tokenizers-native-preset and
+             tokenizers-native, each with the classifier that holds its native library. A build
+             that compiles them without native code (the Java-only lane) sets this to true, so it
+             does not upload a classifier JAR that holds no library. -->
+        <tokenizers.native.skipPublishing>false</tokenizers.native.skipPublishing>
     </properties>
 
     <dependencyManagement>

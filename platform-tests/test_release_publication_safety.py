@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import xml.etree.ElementTree as ET
 
 from release.central import repository
+from release.central import verify_java_snapshots
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -251,8 +252,16 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
                     self.assertNotIn("ARG=<deploy>", result.stdout)
                     self.assertIn("ARG=<-Dmaven.deploy.skip=false>", result.stdout)
                     self.assertIn("-DaltDeploymentRepository=local::file://", result.stdout)
+                self.assertNotIn("tokenizers.native.skipPublishing", result.stdout)
+        result, _ = self.run_script(recorder + script, DEPLOY_TO_RELEASE_STAGING="0", DRY_RUN="true")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("tokenizers.native.skipPublishing", result.stdout)
         result, _ = self.run_script(recorder + script, DEPLOY_TO_RELEASE_STAGING="0")
         self.assertEqual(0, result.returncode, result.stderr)
+        # The snapshot deployment builds the tokenizer components without native code, so it
+        # must not publish them; the platform lanes do.
+        self.assertIn("ARG=<deploy>", result.stdout)
+        self.assertIn("ARG=<-Dtokenizers.native.skipPublishing=true>", result.stdout)
         self.assertNotIn("ARG=<-Pcentral-release>", result.stdout)
         self.assertNotIn("ARG=<-Pcentral-signing>", result.stdout)
         self.assertNotIn("ARG=<--also-make>", result.stdout)
@@ -295,6 +304,26 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
         self.assertEqual({"libnd4j-gen", "blas-lapack-generator"}, codegen_profiles["codegen-native"])
         tokenizers = ET.parse(ROOT / "nd4j/nd4j-tokenizers/pom.xml").getroot()
         self.assertIsNone(tokenizers.find("m:modules", NS))
+
+    def test_tokenizer_components_take_their_publication_switch_from_one_property(self):
+        """-DskipPublishing=false on the command line outranks a POM property but not a plugin
+        configuration, so each native tokenizer component configures the plugin itself."""
+        parent = ET.parse(ROOT / "nd4j/nd4j-tokenizers/pom.xml").getroot()
+        self.assertEqual("false", parent.findtext(
+            "m:properties/m:tokenizers.native.skipPublishing", namespaces=NS))
+        self.assertEqual([], [p for p in parent.findall("m:build/m:plugins/m:plugin", NS)
+                              if p.findtext("m:artifactId", namespaces=NS) == "central-publishing-maven-plugin"])
+        for component in sorted(verify_java_snapshots.PLATFORM_PUBLISHED):
+            with self.subTest(component=component):
+                pom = ET.parse(ROOT / "nd4j/nd4j-tokenizers" / component / "pom.xml").getroot()
+                self.assertEqual(component, pom.findtext("m:artifactId", namespaces=NS))
+                self.assertEqual("nd4j-tokenizers", pom.findtext("m:parent/m:artifactId", namespaces=NS))
+                plugins = [p for p in pom.findall("m:build/m:plugins/m:plugin", NS)
+                           if p.findtext("m:artifactId", namespaces=NS) == "central-publishing-maven-plugin"]
+                self.assertEqual(1, len(plugins))
+                self.assertEqual("org.sonatype.central", plugins[0].findtext("m:groupId", namespaces=NS))
+                self.assertEqual("${tokenizers.native.skipPublishing}",
+                                 plugins[0].findtext("m:configuration/m:skipPublishing", namespaces=NS))
 
     SENTINEL_MODULES = (
         "nd4j/nd4j-shade/jackson", "nd4j/nd4j-common",

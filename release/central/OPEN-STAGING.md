@@ -58,6 +58,10 @@ would invoke Central's injected publishing extension. `maven.deploy.skip=false`
 ensures all reactor parent POMs are included. Before upload the install-log POM
 inventory (including known parent sentinels) must match the image byte-for-byte.
 Snapshots retain their existing `deploy` lifecycle and `skipPublishing=false`.
+The snapshot build also sets `tokenizers.native.skipPublishing=true`: the
+platform lanes publish `libtokenizers`, `tokenizers-native-preset` and
+`tokenizers-native` with their native classifiers, and the Java-only build
+compiles those three without native code.
 
 Both Java and native lanes invoke the same prebuilt-image uploader. It validates
 release metadata and parent closure, signs without creating a Portal ZIP, then

@@ -1,7 +1,9 @@
 """Verify every Java reactor POM, including parents, against public snapshots.
 
 The Maven install log is the inventory, not central-deferred: skipped publishing
-modules are absent from central-deferred but still required by consumers.
+modules are absent from central-deferred but still required by consumers. The
+only modules this build may leave out are the components the platform lanes
+publish, and it must leave those out.
 """
 import argparse
 from pathlib import Path
@@ -15,9 +17,17 @@ SNAPSHOTS = "https://central.sonatype.com/repository/maven-snapshots"
 REQUIRED_PARENTS = {"nd4j-backends", "nd4j-api-parent", "nd4j-backend-impls"}
 INSTALL = re.compile(
     r"Installing .+ to (.+/repository/(org/eclipse/deeplearning4j/[^/]+/[^/]+/[^/]+\.pom))$")
+STAGED = re.compile(
+    r"Installing .+ to .+/central-deferred/(org/eclipse/deeplearning4j/[^/]+/[^/]+/[^/]+\.pom)$")
+# Each platform lane publishes these components with the classifier that holds its native library.
+# The Java-only build compiles them for the reactor without native code, so the classifier JAR it
+# produces is empty, and Central lists only the newest build of a component: uploading them here
+# would replace every platform's listing with that JAR.
+PLATFORM_PUBLISHED = {"libtokenizers", "tokenizers-native-preset", "tokenizers-native"}
 
 
 def inventory(log, version):
+    """Every reactor POM the build installed, keyed by its repository path."""
     poms = {}
     for line in log.splitlines():
         match = INSTALL.search(line)
@@ -29,9 +39,26 @@ def inventory(log, version):
     missing = REQUIRED_PARENTS - artifacts
     if missing:
         raise ValueError(f"Missing required reactor parent POMs: {sorted(missing)}")
-    if "Skipping Central Snapshot Publishing" in log:
-        raise ValueError("Maven skipped snapshot publication for a reactor module")
     return poms
+
+
+def published(log, version):
+    """The installed POMs this snapshot build staged for upload.
+
+    A module is staged when Maven copied its POM into central-deferred. Every installed module
+    must be staged except the platform-published components, which must not be.
+    """
+    poms = inventory(log, version)
+    staged = {match.group(1) for match in map(STAGED.search, log.splitlines()) if match}
+    skipped = {path.split("/")[-3] for path in poms if path not in staged}
+    unexpected = skipped - PLATFORM_PUBLISHED
+    if unexpected:
+        raise ValueError(f"Maven skipped snapshot publication for reactor modules: {sorted(unexpected)}")
+    uploaded = {path.split("/")[-3] for path in poms if path in staged} & PLATFORM_PUBLISHED
+    if uploaded:
+        raise ValueError(
+            f"The Java-only build staged components the platform lanes publish: {sorted(uploaded)}")
+    return {path: local for path, local in poms.items() if path in staged}
 
 
 def fetch(url):
@@ -71,7 +98,7 @@ def main():
     args = parser.parse_args()
     if not args.version.endswith("-SNAPSHOT"):
         parser.error("--version must end with -SNAPSHOT")
-    verify(inventory(args.log.read_text(), args.version))
+    verify(published(args.log.read_text(), args.version))
 
 
 if __name__ == "__main__":

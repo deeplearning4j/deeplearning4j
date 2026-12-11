@@ -55,6 +55,14 @@
 
     <build>
         <plugins>
+            <!-- See tokenizers.native.skipPublishing in the parent POM. -->
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <configuration>
+                    <skipPublishing>${tokenizers.native.skipPublishing}</skipPublishing>
+                </configuration>
+            </plugin>
             <!-- Generate platform-specific JARs -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
