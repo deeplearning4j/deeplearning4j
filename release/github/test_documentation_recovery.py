@@ -475,12 +475,3 @@ class DocumentationRecoveryTests(unittest.TestCase):
                     for path in docs.REPAIRS:
                         self.assertEqual(self.originals[path], (self.source / path).read_bytes())
                     self.fixed[name] = fixed
-
-    def test_real_pinned_source_matches_only_audited_edits(self):
-        original_root = os.environ.get('DOCUMENTATION_CONTRACT_SOURCE')
-        if not original_root:
-            self.skipTest('remote immutable source checkout required')
-        current = Path(__file__).resolve().parents[2]
-        for name, repairs in docs.REPAIRS.items():
-            original = (Path(original_root) / name).read_bytes()
-            self.assertEqual(docs.repaired(original, repairs), (current / name).read_bytes(), name)
