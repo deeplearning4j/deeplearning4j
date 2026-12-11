@@ -2523,9 +2523,10 @@ ENGINE_H = ("enum Engine {\n  ENGINE_CPU = 0,\n  ENGINE_ONEDNN = 12,\n  ENGINE_A
             "    case ENGINE_ARM: return \"ARM\";\n    case ENGINE_MLIR: return \"MLIR\";\n"
             "    case ENGINE_ANY: return \"ANY\";\n    default: return \"UNKNOWN\";\n  }\n}\n")
 ACL_DERIVED_SRC = (
-    "// comment: if (row.row == nullptr || !row.row->hasBody) return true;  is not code\n"
+    "// comment: if (row.row == nullptr) return false; if (!row.row->hasBody) { return true; }  is not code\n"
     "bool rowExcludedFromAclDerivedEager(const EagerLaneRow& row, const RegisteredLaneTables& lane) {\n"
-    "  if (row.row == nullptr || !row.row->hasBody) return false;\n"
+    "  if (row.row == nullptr) return false; if (!row.row->hasBody) { /* ADR-0184 */ return row.row->category == "
+    "kernelspec::KernelCategory::NORMALIZATION; }\n"
     "  int32_t tensorInput = -1;\n  bool singleTensor = true;\n"
     "  for (const auto& node : row.row->body.nodes()) {\n"
     "    const kernelspec::PrimitiveTranslation translation = lane.exprPrimitive(lane.accessor, node.op);\n"
@@ -2680,6 +2681,14 @@ def case_acl_filters(c):
         err = raises(lambda: cj._read_deferred_providers(repo, cj.read_engine_map(repo)["enum"]), cj.JoinError)
         c.check("acl filters: a filter whose source form changed is an error naming the filter",
                 err is not None and "SINGLE_TENSOR" in str(err), True)
+        with open(path, "w") as f:
+            f.write(text.replace(
+                "if (row.row == nullptr) return false; if (!row.row->hasBody) { /* ADR-0184 */ return row.row->category"
+                " == kernelspec::KernelCategory::NORMALIZATION; }",
+                "if (row.row == nullptr || !row.row->hasBody) return false;"))
+        err = raises(lambda: cj._read_deferred_providers(repo, cj.read_engine_map(repo)["enum"]), cj.JoinError)
+        c.check("acl filters: the body-less form before the NORMALIZATION exclusion (a286704f58) is an error naming "
+                "BODYLESS, never a stale model", err is not None and "BODYLESS" in str(err), True)
     ms = {"acl": model("acl", "emit", "emit", expr_extra=dict(cells_for(SUB="DERIVED_BY_SEAL"),
                                                               CMP_GT=cell("REJECTED", "reject")))}
     blocks = {
@@ -2699,11 +2708,18 @@ def case_acl_filters(c):
     cond = dict((n, r["conditions"]) for n, r in res.items())
     both = [cj.ACL_BODY_SINGLE_TENSOR, cj.ACL_ROW_MULTI_OUTPUT]
     c.check("acl filter BODYLESS: a CAST row is body-less, so the two body filters are not asked (an untranslated "
-            "SUPPLIED EXP does not exclude it); only the output-count condition remains",
-            (ex["c_add"], cond["c_add"]), (None, [cj.ACL_ROW_MULTI_OUTPUT]))
+            "SUPPLIED EXP does not exclude it), and never NORMALIZATION; only the output-count condition remains",
+            (ex["c_add"], cond["c_add"], res["c_add"]["decidedBy"]["BODYLESS_CATEGORY"]),
+            (None, [cj.ACL_ROW_MULTI_OUTPUT], "row kind CAST"))
     c.check("acl filter BODYLESS: a kind that does not state body presence (WINDOW) is the named condition "
-            "ACL_ROW_HAS_BODY", (cond["w_add"], res["w_add"]["trace"][0]["filter"]),
-            (sorted([cj.ACL_ROW_HAS_BODY] + both), "BODYLESS"))
+            "ACL_ROW_HAS_BODY, and its category the named condition ACL_BODYLESS_NORMALIZATION",
+            (cond["w_add"], res["w_add"]["trace"][0]["filter"],
+             "named condition ACL_BODYLESS_NORMALIZATION when the row has no body" in
+             res["w_add"]["trace"][0]["outcome"]),
+            (sorted([cj.ACL_ROW_HAS_BODY, cj.ACL_BODYLESS_NORMALIZATION] + both), "BODYLESS", True))
+    c.check("acl filter BODYLESS: a row with a body is not asked its category",
+            (cj.ACL_BODYLESS_NORMALIZATION in cond["m_add"], "BODYLESS_CATEGORY" in res["m_add"]["decidedBy"]),
+            (False, False))
     c.check("acl filter BODYLESS: a MAP row has a body (no ACL_ROW_HAS_BODY condition)",
             cj.ACL_ROW_HAS_BODY in cond["m_add"], False)
     c.check("acl filter UNTRANSLATED_OR_SUPPLIED: a body op the lane SUPPLIES excludes the row",
@@ -2741,7 +2757,7 @@ def case_acl_filters(c):
     got = rows["w_add"]["platformHelperSources"].get("F32", [])
     c.check("acl filters in the join: an admitted WINDOW row's ACL helper is CONDITIONAL on the exclusion conditions, "
             "never HOLDS", [(s["label"], s["state"], s["exclusionConditions"]) for s in got],
-            [("ENGINE_ARM", "CONDITIONAL", sorted([cj.ACL_ROW_HAS_BODY] + both))])
+            [("ENGINE_ARM", "CONDITIONAL", sorted([cj.ACL_ROW_HAS_BODY, cj.ACL_BODYLESS_NORMALIZATION] + both))])
     c.check("acl filters in the join: the trace of every filter rides on the source record",
             [t["filter"] for t in got[0]["exclusionTrace"]],
             ["BODYLESS", "UNTRANSLATED_OR_SUPPLIED", "SINGLE_TENSOR", "MULTI_OUTPUT", "ALREADY_CLAIMED",
@@ -2949,15 +2965,20 @@ def case_rowstatic_acl(c):
                                                               by["s_cast"]["UNTRANSLATED_OR_SUPPLIED"],
                                                               by["s_cast"]["SINGLE_TENSOR"]),
             (False, [], "ROWSTATIC BODY=no " + at("s_cast"), "ROWSTATIC BODY=no " + at("s_cast")))
-    c.check("rowstatic acl BODYLESS: a MAP row with BODY=no is body-less (ROWSTATIC wins over the kind); a CAST "
-            "row with OUTPUTS=3 is still excluded by MULTI_OUTPUT",
-            (ex["s_map_none"], by["s_map_none"]["BODYLESS"], ex["s_castn"]),
-            (False, "ROWSTATIC BODY=no " + at("s_map_none"), True))
+    c.check("rowstatic acl BODYLESS: a MAP row with BODY=no is body-less (ROWSTATIC wins over the kind), and the MAP "
+            "kind does not state its category: ACL_BODYLESS_NORMALIZATION; a CAST row with OUTPUTS=3 is still excluded "
+            "by MULTI_OUTPUT",
+            (ex["s_map_none"], cond["s_map_none"], by["s_map_none"]["BODYLESS"],
+             by["s_map_none"]["BODYLESS_CATEGORY"], ex["s_castn"]),
+            (None, [cj.ACL_BODYLESS_NORMALIZATION], "ROWSTATIC BODY=no " + at("s_map_none"),
+             "named condition ACL_BODYLESS_NORMALIZATION", True))
     c.check("rowstatic acl BODYLESS: a WINDOW row (the kind does not state a body) has the body ROWSTATIC states: "
-            "BODY=yes and an untranslated SUPPLIED op excludes it; BODY=no is not asked; no ACL_ROW_HAS_BODY",
-            (ex["s_win_body"], ex["s_win_none"], cj.ACL_ROW_HAS_BODY in cond["s_win_body"],
-             cj.ACL_ROW_HAS_BODY in cond["s_win_none"], by["s_win_body"]["UNTRANSLATED_OR_SUPPLIED"]),
-            (True, False, False, False, "the lane's expression cells against the row's ROWEXPR ops"))
+            "BODY=yes and an untranslated SUPPLIED op excludes it; BODY=no is not asked the body filters, its category "
+            "is ACL_BODYLESS_NORMALIZATION; no ACL_ROW_HAS_BODY",
+            (ex["s_win_body"], ex["s_win_none"], cond["s_win_none"], cj.ACL_ROW_HAS_BODY in cond["s_win_body"],
+             by["s_win_body"]["UNTRANSLATED_OR_SUPPLIED"]),
+            (True, None, [cj.ACL_BODYLESS_NORMALIZATION], False,
+             "the lane's expression cells against the row's ROWEXPR ops"))
     c.check("rowstatic acl: a translation that depends on named conditions stays the only condition",
             (ex["s_sin"], cond["s_sin"]), (None, ["ACL_PRIMITIVE_TRANSLATION:SIN"]))
     c.check("rowstatic acl: a decided exclusion holds whatever the translation condition says",
@@ -2978,10 +2999,10 @@ def case_rowstatic_acl(c):
     named = dict((n, cj.acl_derived_filter(named_rf.rows[n], ms["acl"], filters)) for n in named_rf.rows)
     both = [cj.ACL_BODY_SINGLE_TENSOR, cj.ACL_ROW_MULTI_OUTPUT]
     c.check("rowstatic acl: without ROWSTATIC the three conditions stay named (MAP: body from the kind; CAST: no "
-            "body; WINDOW: ACL_ROW_HAS_BODY)",
+            "body; WINDOW: ACL_ROW_HAS_BODY and ACL_BODYLESS_NORMALIZATION)",
             (named["s_two"]["conditions"], named["s_cast"]["conditions"], named["s_win_body"]["conditions"],
              named["s_two"]["decidedBy"]["SINGLE_TENSOR"], named["s_win_body"]["decidedBy"]["BODYLESS"]),
-            (both, [cj.ACL_ROW_MULTI_OUTPUT], sorted([cj.ACL_ROW_HAS_BODY] + both),
+            (both, [cj.ACL_ROW_MULTI_OUTPUT], sorted([cj.ACL_ROW_HAS_BODY, cj.ACL_BODYLESS_NORMALIZATION] + both),
              "named condition ACL_BODY_SINGLE_TENSOR", "named condition ACL_ROW_HAS_BODY"))
     # a file with ROWSTATIC for one row only: the other row has a violation and stays named, never guessed
     part_rf = cj.parse_row_facts(static_text(dict((n, blocks[n]) for n in ("s_two", "s_one")),

@@ -9054,7 +9054,8 @@ def _cmake_guard(repo, rel):
 _ACL_FILTER_FORMS = (
     # (filter, regex over the comment-stripped armDerivedEagerHelpers.cpp): the source form each modelled filter must
     # still have; a form the file no longer has is an error, never a silently stale model.
-    ("BODYLESS", r"if\s*\(\s*row\.row\s*==\s*nullptr\s*\|\|\s*!\s*row\.row\s*->\s*hasBody\s*\)\s*return\s+false\s*;"),
+    ("BODYLESS", r"if\s*\(\s*row\.row\s*==\s*nullptr\s*\)\s*return\s+false\s*;\s*if\s*\(\s*!\s*row\.row\s*->\s*hasBody\s*\)"
+                 r"\s*\{\s*return\s+row\.row\s*->\s*category\s*==\s*kernelspec::KernelCategory::NORMALIZATION\s*;\s*\}"),
     ("UNTRANSLATED_OR_SUPPLIED",
      r"translation\s*==\s*kernelspec::PrimitiveTranslation::NOT_TRANSLATED\s*\|\|\s*translation\s*==\s*kernelspec::"
      r"PrimitiveTranslation::SUPPLIED\s*\)\s*return\s+true\s*;"),
@@ -13525,6 +13526,12 @@ ACL_PRIMITIVE_TRANSLATION = "ACL_PRIMITIVE_TRANSLATION"
 # :312 CAST = "body-less IDENTITY / CAST rows"; every other kind is a contract describer, and a row of such a kind can
 # still carry a body (an indexed reduction: KernelSpec.cpp:546), so its body presence is the named condition.
 ACL_BODY_BY_KIND = {"MAP": True, "CAST": False}
+# A row without a body is excluded exactly when its KernelCategory is NORMALIZATION (ADR-0184: layer_norm and
+# l2_normalize expand to multi-pass chains of ACL functions, not one vendor primitive).  Neither ROWFACT nor ROWSTATIC
+# carries the category, so it is this named condition unless the kind states it: a CAST row (RowDispatch.h:312) is an
+# IDENTITY or CAST row, never NORMALIZATION.
+ACL_BODYLESS_NORMALIZATION = "ACL_BODYLESS_NORMALIZATION"
+ACL_NORMALIZATION_BY_KIND = {"CAST": False}
 
 
 def acl_derived_filter(rec, model, filters):
@@ -13534,9 +13541,11 @@ def acl_derived_filter(rec, model, filters):
     filter excludes it; None: it depends on the named conditions (each an exclusion cause: the helper exists when it
     is false); "decidedBy": {filter: what decided it} (the ROWSTATIC field and line, the row kind, the lane's cells or a
     named condition), also on every trace entry.  The filters, in the order the source applies them:
-      BODYLESS (rowExcludedFromAclDerivedEager): a row without a KernelSpec body is not excluded by the two body
-        filters; ROWSTATIC BODY states body presence, else the kind does (ACL_BODY_BY_KIND), else the named condition
-        ACL_ROW_HAS_BODY;
+      BODYLESS (rowExcludedFromAclDerivedEager): a row without a KernelSpec body is not asked the two body filters
+        and is excluded exactly when its KernelCategory is NORMALIZATION; ROWSTATIC BODY states body presence, else
+        the kind does (ACL_BODY_BY_KIND), else the named condition ACL_ROW_HAS_BODY; the category of a row that has or
+        may have no body is stated by the kind (ACL_NORMALIZATION_BY_KIND), else the named condition
+        ACL_BODYLESS_NORMALIZATION ("decidedBy" key BODYLESS_CATEGORY, outcome on the BODYLESS trace entry);
       UNTRANSLATED_OR_SUPPLIED: a body op whose lane translation is NOT_TRANSLATED or SUPPLIED excludes the row; the
         body ops are the row's ROWEXPR ops, their translations the lane's expr cells (TRANSLATED, COMPOSED and a
         seal-derived composite are translated; SUPPLIED, REJECTED and an op the table lacks are not; an op whose cell
@@ -13573,6 +13582,24 @@ def acl_derived_filter(rec, model, filters):
             decided_by["BODYLESS"] = "row kind %s" % "/".join(kinds)
             trace.append({"filter": "BODYLESS", "where": f["where"], "decidedBy": decided_by["BODYLESS"],
                           "outcome": "row has %s body (kind %s)" % ("a" if body else "no", "/".join(kinds))})
+    bodyless_excluded = False
+    if body is not True:
+        # a bodyless row is excluded exactly when its KernelCategory is NORMALIZATION (ACL_BODYLESS_NORMALIZATION)
+        categories = set(ACL_NORMALIZATION_BY_KIND.get(k) for k in kinds)
+        normalization = categories.pop() if len(categories) == 1 else None
+        when = "" if body is False else " when the row has no body"
+        if normalization is None:
+            conditions.append(ACL_BODYLESS_NORMALIZATION)
+            decided_by["BODYLESS_CATEGORY"] = "named condition %s" % ACL_BODYLESS_NORMALIZATION
+            category = "the row's KernelCategory is not in the row facts: named condition %s%s" % (
+                ACL_BODYLESS_NORMALIZATION, when)
+        else:
+            decided_by["BODYLESS_CATEGORY"] = "row kind %s" % "/".join(kinds)
+            bodyless_excluded = normalization and body is False
+            category = "kind %s is %sa NORMALIZATION row: %s%s" % (
+                "/".join(kinds), "" if normalization else "never ", "excluded" if normalization else "not excluded",
+                when)
+        trace[-1]["outcome"] += "; a bodyless NORMALIZATION row is excluded, and " + category
     untranslated = []
     conditional = []
     for op in sorted(rec.expr_ops()):
@@ -13587,7 +13614,7 @@ def acl_derived_filter(rec, model, filters):
                 untranslated.append((op, "%s: %s" % ("SUPPLIED" if cause in (cs.SUPPLIED, "SUPPLIED") else
                                                     "NOT_TRANSLATED", cause)))
     f = filters["UNTRANSLATED_OR_SUPPLIED"]
-    excluded = None
+    excluded = True if bodyless_excluded else None
     by_cells = "the lane's expression cells against the row's ROWEXPR ops"
     if body is False:
         decided_by["UNTRANSLATED_OR_SUPPLIED"] = decided_by["SINGLE_TENSOR"] = decided_by["BODYLESS"]
