@@ -2741,7 +2741,10 @@ class ReleaseValidationTest(unittest.TestCase):
         sdx = producers["BuildSDX.cmake"]
         self.assertIn('set(_sdx_patchelf_executable "${ZLUDA_PATCHELF}")', sdx)
         self.assertNotIn("dl4j_resolve_patchelf(", sdx)
-        self.assertNotIn("find_program", sdx)
+        # The file may look up other tools (install_name_tool and codesign for the macOS OpenMP
+        # install name); what it must not do is resolve patchelf a second time.
+        for lookup in (chunk.split(")", 1)[0] for chunk in sdx.split("find_program(")[1:]):
+            self.assertNotIn("patchelf", lookup.lower(), lookup)
 
     def test_openblas_path_is_normalized_before_config_header_generation(self):
         root = Path(__file__).parents[2]
