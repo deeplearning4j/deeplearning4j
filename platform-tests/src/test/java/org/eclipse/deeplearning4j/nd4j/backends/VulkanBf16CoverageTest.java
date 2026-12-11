@@ -32,6 +32,7 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.ACosh;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.ASinh;
 import org.nd4j.linalg.factory.Nd4j;
@@ -1072,36 +1073,43 @@ public class VulkanBf16CoverageTest {
                     9, -10, 11, -12
             };
 
-            // reduce_mean's row (KernelSpecPilots.cpp) sets emptyAxesIsIdentity = true: a
+            // reduce_mean custom op's row (KernelSpecPilots.cpp) sets emptyAxesIsIdentity = true: a
             // wired axes input with zero values returns the data operand unchanged, composed
-            // through KernelExprReduceToSpirv's identity branch as a flat elementwise copy
-            // rather than any streamed-reduce machinery -- so this must be a bit-for-bit copy,
-            // not merely "close".
-            SameDiff sdMean = SameDiff.create();
-            SDVariable meanInput = sdMean.var("input", Nd4j.create(raw, shape).castTo(DataType.DOUBLE));
-            SDVariable meanEmptyAxes = sdMean.constant("mean_empty_axes", Nd4j.empty(DataType.INT));
-            SDVariable meanOut = sdMean.mean(meanInput, meanEmptyAxes, false);
-            INDArray meanResult = meanOut.eval();
-            assertArrayEquals(shape, meanResult.shape(), "reduce_mean empty-axes identity shape");
-            assertEquals(DataType.DOUBLE, meanResult.dataType(), "reduce_mean empty-axes identity dtype");
-            assertExact(raw, meanResult.dup('c').data().asDouble(), "reduce_mean empty-axes identity");
+            // through KernelExprReduceToSpirv's identity branch as a flat elementwise copy.
+            try (INDArray input = Nd4j.create(raw, shape).castTo(DataType.DOUBLE);
+                 INDArray emptyAxes = Nd4j.empty(DataType.INT)) {
+                INDArray meanResult = Nd4j.exec(DynamicCustomOp.builder("reduce_mean")
+                        .addInputs(input, emptyAxes)
+                        .addBooleanArguments(false)
+                        .build())[0];
+                try {
+                    assertArrayEquals(shape, meanResult.shape(), "reduce_mean empty-axes identity shape");
+                    assertEquals(DataType.DOUBLE, meanResult.dataType(), "reduce_mean empty-axes identity dtype");
+                    assertExact(raw, meanResult.dup('c').data().asDouble(), "reduce_mean empty-axes identity");
+                } finally {
+                    meanResult.close();
+                }
 
-            // reduce_sum's row has no emptyAxesIsIdentity override (defaults to false): the
-            // same wired-empty-axes-input shape reduces every axis instead, exercising the
-            // "else" contract branch.
-            SameDiff sdSum = SameDiff.create();
-            SDVariable sumInput = sdSum.var("input", Nd4j.create(raw, shape).castTo(DataType.DOUBLE));
-            SDVariable sumEmptyAxes = sdSum.constant("sum_empty_axes", Nd4j.empty(DataType.INT));
-            SDVariable sumOut = sdSum.math().sum(sumInput, sumEmptyAxes);
-            INDArray sumResult = sumOut.eval();
-            assertEquals(1, sumResult.length(), "reduce_sum empty-axes all-axes length");
-            assertEquals(DataType.DOUBLE, sumResult.dataType(), "reduce_sum empty-axes all-axes dtype");
-            double expectedTotal = 0.0;
-            for (double v : raw) {
-                expectedTotal += v;
+                // reduce_sum custom op's row has no emptyAxesIsIdentity override (defaults to false,
+                // matching reduce_sum.cpp): the same wired-empty-axes-input shape reduces every axis
+                // instead, exercising the "else" contract branch.
+                INDArray sumResult = Nd4j.exec(DynamicCustomOp.builder("reduce_sum")
+                        .addInputs(input, emptyAxes)
+                        .addBooleanArguments(false)
+                        .build())[0];
+                try {
+                    assertEquals(1, sumResult.length(), "reduce_sum empty-axes all-axes length");
+                    assertEquals(DataType.DOUBLE, sumResult.dataType(), "reduce_sum empty-axes all-axes dtype");
+                    double expectedTotal = 0.0;
+                    for (double v : raw) {
+                        expectedTotal += v;
+                    }
+                    assertExact(new double[]{expectedTotal}, new double[]{sumResult.getDouble(0)},
+                            "reduce_sum empty-axes all-axes");
+                } finally {
+                    sumResult.close();
+                }
             }
-            assertExact(new double[]{expectedTotal}, new double[]{sumResult.getDouble(0)},
-                    "reduce_sum empty-axes all-axes");
         } finally {
             Nd4j.getEnvironment().allowHelpers(prevHelpers);
             InferenceSession.setDynamicShapePlanEnabled(prevDsp);

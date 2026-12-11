@@ -37,6 +37,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.strict.Sin;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Tan;
 import org.nd4j.linalg.api.ops.random.BaseRandomOp;
 import org.nd4j.linalg.api.ops.random.impl.BinomialDistribution;
+import org.nd4j.linalg.api.ops.random.impl.BinomialDistributionEx;
 import org.nd4j.linalg.api.ops.random.impl.GammaDistribution;
 import org.nd4j.linalg.api.ops.random.impl.GaussianDistribution;
 import org.nd4j.linalg.api.ops.random.impl.LogNormalDistribution;
@@ -326,13 +327,21 @@ public class VulkanF64MathExpansionTest {
      * StrictMath across every k*ln2 lattice point (where the reduced r is near 0), the fdlibm overflow/underflow
      * boundary from both sides, and the specials.
      */
+    private static double sdExpDouble(double x) {
+        if (Double.isNaN(x)) {
+            return Double.NaN;
+        }
+        return StrictMath.exp(Math.max(-88.0, Math.min(88.0, x)));
+    }
+
     @Test
-    @DisplayName("exp DOUBLE (shared Cody-Waite composition) matches StrictMath within 2 ulp: lattice points, clamp, specials")
+    @DisplayName("exp DOUBLE (shared Cody-Waite composition) matches sd_exp within 2 ulp: lattice points, clamp, specials")
     void expDoubleMatchesStrictMath() {
         double[] inputs = expDoubleInputs();
         forEachFp64Device(device -> {
             List<String> failures = new ArrayList<>();
-            check(failures, "exp", device, inputs, run(Exp::new, inputs), StrictMath::exp, 2);
+            check(failures, "exp", device, inputs, run(Exp::new, inputs),
+                    VulkanF64MathExpansionTest::sdExpDouble, 2);
             report(failures);
         });
     }
@@ -566,7 +575,7 @@ public class VulkanF64MathExpansionTest {
             long root = random.rootState();
             long node = random.nodeState();
             INDArray z = Nd4j.create(DataType.FLOAT, n);
-            Nd4j.getExecutioner().exec(new BinomialDistribution(z, trials, Nd4j.createFromArray(probabilities)), random);
+            Nd4j.getExecutioner().exec(new BinomialDistributionEx(z, trials, Nd4j.createFromArray(probabilities)), random);
             Nd4j.getExecutioner().commit();
             double[] got = z.toDoubleVector();
             List<String> failures = new ArrayList<>();

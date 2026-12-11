@@ -47,6 +47,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -162,12 +163,12 @@ public class VulkanAttentionDesignTest {
     @Test
     @DisplayName("INT8 KV caches with row-inline and separate FLOAT32 scales, INT32/LONG cache_position")
     void int8KvCacheWithScales() {
-        run(new Int8CacheDecode("int8 inline scales f16 INT32 position", DataType.HALF, DataType.INT32,
-                true, 2, 64, 8, 2, 32, 17).build());
-        run(new Int8CacheDecode("int8 separate scales f32 LONG position", DataType.FLOAT, DataType.INT64,
-                false, 2, 64, 8, 2, 32, 17).build());
-        run(new Int8CacheDecode("int8 inline scales bf16 LONG position headDim=128", DataType.BFLOAT16,
-                DataType.INT64, true, 1, 300, 8, 4, 128, 1).build());
+        runInt8Quantised(() -> new Int8CacheDecode("int8 inline scales f16 INT32 position", DataType.HALF,
+                DataType.INT32, true, 2, 64, 8, 2, 32, 17).build());
+        runInt8Quantised(() -> new Int8CacheDecode("int8 separate scales f32 LONG position", DataType.FLOAT,
+                DataType.INT64, false, 2, 64, 8, 2, 32, 17).build());
+        runInt8Quantised(() -> new Int8CacheDecode("int8 inline scales bf16 LONG position headDim=128",
+                DataType.BFLOAT16, DataType.INT64, true, 1, 300, 8, 4, 128, 1).build());
         report();
     }
 
@@ -288,38 +289,28 @@ public class VulkanAttentionDesignTest {
         final int iterations = 100;
         List<String> lines = new ArrayList<>();
         for (int headDim : new int[]{64, 128}) {
-            for (int variant = 0; variant < 2; variant++) {
-                Case c = variant == 0
-                        ? new FloatCacheDecode("perf f16 cache headDim=" + headDim, DataType.HALF, DataType.INT64,
-                                1, 1024, 32, 8, headDim, 1, false, 1024).build()
-                        : new Int8CacheDecode("perf int8 inline cache f16 headDim=" + headDim, DataType.HALF,
-                                DataType.INT64, true, 1, 1024, 32, 8, headDim, 1024).build();
-                assertEquals(1, nativeOps.setDevice(selectedDeviceId), c.label + ": setDevice must succeed");
-                // Diagnostics are process-global: start each variant from a clean ring so
-                // assertNoFallbacks counts only this variant's events, not ones left by an
-                // earlier test in the class. assertNoFallbacks only reads category FALLBACK
-                // (DspPlanAssertions#assertNoFallbacks -> DIAG_FALLBACK); no JSON report is
-                // read here, so GRAPH_REPLAY is not needed.
-                DspDiagnostics.clear();
-                try (DspDiagnostics.Scope fallbackEvents = DspDiagnostics.scope(DspDiagnostics.FALLBACK);
-                     Graph graph = Graph.build(c)) {
-                    c.feed.apply(0);
-                    for (int i = 0; i < warmup; i++) {
-                        graph.run();
-                    }
-                    long start = System.nanoTime();
-                    for (int i = 0; i < iterations; i++) {
-                        graph.run();
-                    }
-                    double microsPerOp = (System.nanoTime() - start) / 1000.0 / iterations;
-                    DspPlanAssertions.assertFullyReplaying(graph.sameDiff, c.label);
-                    DspPlanAssertions.assertNoSlotBySlotFallback(graph.sameDiff, c.label);
-                    DspPlanAssertions.assertNoFallbacks(graph.sameDiff, c.label);
-                    String line = String.format(Locale.ROOT, "%s on '%s': %.1f us/op over %d replays", c.label,
-                            selectedDeviceName, microsPerOp, iterations);
-                    lines.add(line);
-                    log.info("VulkanAttentionDesignTest {}", line);
+            Case c = new FloatCacheDecode("perf f16 cache headDim=" + headDim, DataType.HALF, DataType.INT64,
+                    1, 1024, 32, 8, headDim, 1, false, 1024).build();
+            assertEquals(1, nativeOps.setDevice(selectedDeviceId), c.label + ": setDevice must succeed");
+            DspDiagnostics.clear();
+            try (DspDiagnostics.Scope fallbackEvents = DspDiagnostics.scope(DspDiagnostics.FALLBACK);
+                 Graph graph = Graph.build(c)) {
+                c.feed.apply(0);
+                for (int i = 0; i < warmup; i++) {
+                    graph.run();
                 }
+                long start = System.nanoTime();
+                for (int i = 0; i < iterations; i++) {
+                    graph.run();
+                }
+                double microsPerOp = (System.nanoTime() - start) / 1000.0 / iterations;
+                DspPlanAssertions.assertFullyReplaying(graph.sameDiff, c.label);
+                DspPlanAssertions.assertNoSlotBySlotFallback(graph.sameDiff, c.label);
+                DspPlanAssertions.assertNoFallbacks(graph.sameDiff, c.label);
+                String line = String.format(Locale.ROOT, "%s on '%s': %.1f us/op over %d replays", c.label,
+                        selectedDeviceName, microsPerOp, iterations);
+                lines.add(line);
+                log.info("VulkanAttentionDesignTest {}", line);
             }
         }
         System.out.println("VulkanAttentionDesignTest decode latency:\n  " + String.join("\n  ", lines));
@@ -749,12 +740,15 @@ public class VulkanAttentionDesignTest {
         };
         final int offset = Math.max(seqKv - seqQ, 0);
         final boolean isCausal = sliding || causal;
+        final int windowSize = sliding ? 4 : 0;
         c.check = (s, outputs) -> {
             double[][] expected = attention(batch, seqQ, heads, kvHeads, headDim, headDim, seqKv, scale,
                     (b, r, h, d) -> step[0][idx4(b, r, h, d, seqQ, heads, headDim)],
                     (b, kk, h, d) -> step[1][idx4(b, kk, h, d, seqKv, kvHeads, headDim)],
                     (b, kk, h, d) -> step[2][idx4(b, kk, h, d, seqKv, kvHeads, headDim)],
-                    null, (b, r) -> isCausal ? Math.min(r + offset + 1, seqKv) : seqKv);
+                    null,
+                    (b, r) -> windowSize > 0 ? Math.max(0, r + offset + 1 - windowSize) : 0,
+                    (b, r) -> isCausal ? Math.min(r + offset + 1, seqKv) : seqKv);
             assertClose(expected[0], read(outputs[0]), Tolerance.of(type), label + " output at step " + s);
         };
         return c;
@@ -956,6 +950,13 @@ public class VulkanAttentionDesignTest {
     private static double[][] attention(int batch, int seqQ, int heads, int kvHeads, int headDim, int valueDim,
                                         int kvLen, double scale, Tensor4 query, Tensor4 key, Tensor4 value,
                                         BiasFn bias, KeyBound bound) {
+        return attention(batch, seqQ, heads, kvHeads, headDim, valueDim, kvLen, scale, query, key, value,
+                bias, (b, r) -> 0, bound);
+    }
+
+    private static double[][] attention(int batch, int seqQ, int heads, int kvHeads, int headDim, int valueDim,
+                                        int kvLen, double scale, Tensor4 query, Tensor4 key, Tensor4 value,
+                                        BiasFn bias, KeyBound startBound, KeyBound bound) {
         int group = heads / kvHeads;
         double[] out = new double[batch * seqQ * heads * valueDim];
         double[] probabilities = new double[batch * heads * seqQ * kvLen];
@@ -963,21 +964,22 @@ public class VulkanAttentionDesignTest {
             for (int r = 0; r < seqQ; r++)
                 for (int h = 0; h < heads; h++) {
                     int kvh = h / group;
+                    int start = Math.max(0, startBound.end(b, r));
                     int end = bound.end(b, r);
                     double[] scores = new double[end];
                     double max = Double.NEGATIVE_INFINITY;
-                    for (int k = 0; k < end; k++) {
+                    for (int k = start; k < end; k++) {
                         double dot = 0;
                         for (int d = 0; d < headDim; d++) dot += query.at(b, r, h, d) * key.at(b, k, kvh, d);
                         scores[k] = dot * scale + (bias == null ? 0.0 : bias.at(b, h, r, k));
                         max = Math.max(max, scores[k]);
                     }
                     double sum = 0;
-                    for (int k = 0; k < end; k++) {
+                    for (int k = start; k < end; k++) {
                         scores[k] = Math.exp(scores[k] - max);
                         sum += scores[k];
                     }
-                    for (int k = 0; k < end; k++) {
+                    for (int k = start; k < end; k++) {
                         double p = scores[k] / sum;
                         probabilities[((b * heads + h) * seqQ + r) * kvLen + k] = p;
                         for (int d = 0; d < valueDim; d++) {
@@ -1249,6 +1251,61 @@ public class VulkanAttentionDesignTest {
             failures.add(c.label + ": " + (t instanceof AssertionError ? "" : t.getClass().getSimpleName() + ": ")
                     + message);
             log.warn("{}: FAIL", c.label, t);
+        }
+    }
+
+    /**
+     * ADR-0159 / ADR-0184: compiled lanes decline INT8 KV caches and route them to native
+     * quantised attention under AUTO. Verify both halves: strict VULKAN mode fails closed
+     * with an explicit INT8 KV diagnostic (never silently mislowering INT8 bytes as float),
+     * and AUTO mode executes all steps with exact cache quantisation and attention parity.
+     */
+    private void runInt8Quantised(Supplier<Case> factory) {
+        cases++;
+        Case strictCase = factory.get();
+        try {
+            assertEquals(1, nativeOps.setDevice(selectedDeviceId), strictCase.label + ": setDevice must succeed");
+            // 1. Strict VULKAN mode must fail closed on INT8 KV caches.
+            boolean rejected = false;
+            String rejectMessage = "";
+            try (Graph graph = Graph.build(strictCase)) {
+                strictCase.feed.apply(0);
+                graph.run();
+            } catch (Throwable expected) {
+                rejected = true;
+                rejectMessage = expected.getMessage() == null ? expected.toString() : expected.getMessage();
+            }
+            assertTrue(rejected, strictCase.label + ": strict VULKAN mode must reject INT8 KV caches");
+            final String observedRejectMessage = rejectMessage;
+            assertTrue(observedRejectMessage.contains("INT8 KV") || observedRejectMessage.contains("INT8"),
+                    () -> strictCase.label + ": unexpected strict VULKAN rejection message: " + observedRejectMessage);
+
+            // 2. AUTO mode executes quantised KV-cache attention via native with full parity.
+            Case autoCase = factory.get();
+            String savedMode = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+            System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+            try (Graph graph = Graph.build(autoCase)) {
+                for (int step = 0; step < autoCase.steps; step++) {
+                    autoCase.feed.apply(step);
+                    INDArray[] outputs = graph.run();
+                    for (int o = 0; o < autoCase.checkedOutputs; o++) {
+                        assertNotNull(outputs[o], autoCase.label + ": no output[" + o + "] at step " + step);
+                        assertEquals(autoCase.outputTypes[o], outputs[o].dataType(),
+                                autoCase.label + ": output[" + o + "] dtype at step " + step);
+                    }
+                    autoCase.check.check(step, outputs);
+                }
+            } finally {
+                if (savedMode != null) {
+                    System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, savedMode);
+                }
+            }
+            log.info("{}: PASS", strictCase.label);
+        } catch (Throwable t) {
+            String message = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            failures.add(strictCase.label + ": " + (t instanceof AssertionError ? "" : t.getClass().getSimpleName() + ": ")
+                    + message);
+            log.warn("{}: FAIL", strictCase.label, t);
         }
     }
 

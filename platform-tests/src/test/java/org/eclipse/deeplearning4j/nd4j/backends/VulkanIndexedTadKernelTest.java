@@ -155,7 +155,8 @@ public class VulkanIndexedTadKernelTest {
 
         try (INDArray vector = Nd4j.createFromArray(
                 10, 11, 12, 13, 14, 15, 16, 17)) {
-            runPipelines("shuffle rank-1 INT", 2,
+            // Unified TAD_SLOT_MOVE emits 4 stages per shuffled array.
+            runPipelines("shuffle rank-1 INT", 4,
                     () -> Nd4j.shuffle(vector, new Random(seed), 0));
             assertArrayEquals(expected, vector.toDoubleVector(), 0.0);
         }
@@ -190,7 +191,8 @@ public class VulkanIndexedTadKernelTest {
              INDArray labels = Nd4j.create(
                      labelValues, new long[]{itemCount, 3, 2})) {
             List<INDArray> arrays = Arrays.asList(features, labels);
-            runPipelines("shuffle two rank-3 arrays", 2 * arrays.size(),
+            // Unified TAD_SLOT_MOVE emits 4 stages per shuffled array.
+            runPipelines("shuffle two rank-3 arrays", 4 * arrays.size(),
                     () -> Nd4j.shuffle(
                             arrays,
                             new Random(seed),

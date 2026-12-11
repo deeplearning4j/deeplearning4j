@@ -400,7 +400,8 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             // other scalar z is a whole-array reduction, as the *Scalar entries were.
             boolean reduce3 = y != null && op.getOpType() == Op.Type.REDUCE3;
             boolean allPairs = reduce3 && op.isComplexAccumulation();
-            long[] reduceDimensions = z.isScalar() && !allPairs ? new long[0] : dimensions;
+            boolean wholeArray = dimensions.length == 0 || dimensions.length == x.rank();
+            long[] reduceDimensions = wholeArray && !allPairs ? new long[0] : dimensions;
             prepareLegacyOperands(Arrays.asList(x, y), z);
             nativeOps.clearLastError();
             if (op instanceof Variance) {

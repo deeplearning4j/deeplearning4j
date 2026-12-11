@@ -731,13 +731,13 @@ public class VulkanGatherZeroFillReplayTest {
             sameDiff.close();
         }
 
-        assertOneMovementDispatch(label, diagnosticJson);
-        log.info("{}: PASS ({} steps, 1 dispatch)", label, STEPS);
+        assertMovementDispatches(label, diagnosticJson, expected.size());
+        log.info("{}: PASS ({} steps, {} dispatch(es))", label, STEPS, expected.size());
     }
 
     /**
      * Eager path: executes {@code op} once outside SameDiff, commits, and asserts the eager
-     * capture/replay recorded exactly one dispatch and every output equals the oracle exactly.
+     * capture/replay recorded one grid-stride dispatch per output and every output equals the oracle exactly.
      */
     private void runEagerCase(String label, CustomOp op, List<OutputSpec> expected, int step) {
         assertEquals(1, nativeOps.setDevice(selectedDeviceId),
@@ -764,18 +764,22 @@ public class VulkanGatherZeroFillReplayTest {
             assertArrayEquals(spec.oracle.apply(step), results[o].dup('c').toFloatVector(), 0.0f,
                     label + ": values of " + where);
         }
-        assertOneMovementDispatch(label, diagnosticJson);
-        log.info("{}: PASS (eager, 1 dispatch)", label);
+        assertMovementDispatches(label, diagnosticJson, expected.size());
+        log.info("{}: PASS (eager, {} dispatch(es))", label, expected.size());
     }
 
     private static void assertOneMovementDispatch(String label, String diagnosticJson) {
+        assertMovementDispatches(label, diagnosticJson, 1L);
+    }
+
+    private static void assertMovementDispatches(String label, String diagnosticJson, long expectedDispatches) {
         assertNotNull(diagnosticJson, label + ": Vulkan diagnostic report is null");
         assertTrue(diagnosticJson.contains("vulkan_backend CAPTURE_DONE"),
                 () -> label + ": no real Vulkan capture event:\n" + diagnosticJson);
         assertTrue(diagnosticJson.contains("vulkan_backend REPLAY_DONE"),
                 () -> label + ": no real Vulkan replay event:\n" + diagnosticJson);
-        assertEquals(1L, jsonLongMetric(diagnosticJson, "num_dispatches"),
-                () -> label + ": a movement op must be exactly one grid-stride compute dispatch:\n"
+        assertEquals(expectedDispatches, jsonLongMetric(diagnosticJson, "num_dispatches"),
+                () -> label + ": a movement op must be exactly one grid-stride compute dispatch per output:\n"
                         + diagnosticJson);
         assertTrue(jsonLongMetric(diagnosticJson, "replay_count") > 0,
                 () -> label + ": replay_count must be positive:\n" + diagnosticJson);

@@ -128,7 +128,7 @@ public class VulkanDeviceProfileAdmissionMatrixTest {
     @Test
     @DisplayName("DOUBLE add stays double-precision-exact on devices without shaderFloat64/shaderInt64")
     void doublePrecisionStaysExactWhenFp64RowIsDeclined() {
-        double[] a = {1.0 + 0x1p-40, 5.0 + 0x1p-40, -3.0 + 0x1p-40};
+        double[] a = {1.0 + 0x1p-40, 5.0 + 0x1p-40, -3.0 - 0x1p-40};
         double[] b = {0x1p-40, 0x1p-40, -0x1p-40};
         double[] expected = new double[a.length];
         for (int i = 0; i < a.length; i++) {
