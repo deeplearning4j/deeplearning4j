@@ -20,6 +20,7 @@
 package org.eclipse.deeplearning4j.nd4j.linalg.api.buffer;
 
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.common.tests.tags.NativeTag;
@@ -29,6 +30,7 @@ import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.custom.BitCast;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
@@ -52,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 @NativeTag
 @Tag(TagNames.SMOKE)
+@Isolated("The native-cast oracle toggles the process-wide helper switch")
 public class HalfPrecisionWriteRoundingTest extends BaseNd4jTestWithBackends {
 
     // Half has 10 explicit mantissa bits, so its ulp at [1,2) is 2^-10 and the midpoint between two
@@ -240,11 +243,28 @@ public class HalfPrecisionWriteRoundingTest extends BaseNd4jTestWithBackends {
                     String.format("%s setData(short[]) pattern 0x%04x", type, patterns[i] & 0xffff));
     }
 
+    /**
+     * {@code source} converted by libnd4j's own cast kernel, the oracle every write path here is held to. Platform
+     * helpers are off for the call: with them on, a vendor primitive may serve the cast, and its rounding is the
+     * vendor's, a declared difference from native (the oneDNN reorder rounds INT32 into BFLOAT16 twice, through FLOAT,
+     * on hosts whose ISA computes BFLOAT16).
+     */
+    private static INDArray nativeCast(INDArray source, DataType type) {
+        Environment environment = Nd4j.getEnvironment();
+        boolean previous = environment.helpersAllowed();
+        environment.allowHelpers(false);
+        try {
+            return source.castTo(type);
+        } finally {
+            environment.allowHelpers(previous);
+        }
+    }
+
     /** NaN payloads differ between conversions, so any two NaNs match. */
     private static void assertBufferBitsMatchNativeCast(String context, DataBuffer buffer, INDArray source) {
         DataType type = buffer.dataType();
         int[] actual = bitsOf(Nd4j.create(buffer, new long[]{source.length()}));
-        int[] expected = bitsOf(source.castTo(type));
+        int[] expected = bitsOf(nativeCast(source, type));
         for (int i = 0; i < expected.length; i++) {
             int e = expected[i] & 0xffff;
             int a = actual[i] & 0xffff;
@@ -286,15 +306,15 @@ public class HalfPrecisionWriteRoundingTest extends BaseNd4jTestWithBackends {
     }
 
     private static float nativeCastToFloat(DataType targetType, float value) {
-        INDArray cast = Nd4j.createFromArray(new float[]{value}).castTo(targetType);
+        INDArray cast = nativeCast(Nd4j.createFromArray(new float[]{value}), targetType);
         return cast.getFloat(0);
     }
 
     private static double nativeCastToDouble(DataType sourceType, double value, DataType targetType) {
-        return Nd4j.scalar(sourceType, value).castTo(targetType).getDouble(0);
+        return nativeCast(Nd4j.scalar(sourceType, value), targetType).getDouble(0);
     }
 
     private static double nativeCastToDouble(DataType sourceType, long value, DataType targetType) {
-        return Nd4j.scalar(sourceType, value).castTo(targetType).getDouble(0);
+        return nativeCast(Nd4j.scalar(sourceType, value), targetType).getDouble(0);
     }
 }

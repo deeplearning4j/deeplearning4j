@@ -180,6 +180,23 @@ VendorEdgeFact oneDnnBf16StoreFlush(VendorEdgeOperand operand) {
                                                         false, "onednn-bf16-store-vcvtneps2bf16-denormals-as-zero")));
 }
 
+// The s32 -> bf16 reorder (CAST/1; onednnIdiomPrimitives.cpp's castPairRejection states the pair rule). The JIT
+// kernel converts the integer to f32 with vcvtdq2ps (nearest even at 24 bits) and that f32 to bf16 with
+// vcvtneps2bf16 (nearest even at 8 bits), where native rounds the integer once: to odd into f32, then to nearest
+// even (types/round_to_odd.h:75-89, types/bfloat16.h:117-132). Only an integer f32 does not hold takes the first
+// rounding, so the band is a source magnitude of at least 2^24 (the band holds float(x), and float(2^24 + 1) is
+// 2^24). That rounding moves the value by at most half an f32 ULP, the figure, and the result is then native's
+// bfloat16 value or its neighbour: 2^25 + 2^17 + 1 is 0x4c01 natively and 0x4c00 through the reorder.
+std::vector<VendorEdgeFact> oneDnnInt32ToBf16CastEdges() {
+  const double f32HoldsBelow = 16777216.0;  // 2^24
+  return {vendorEdgeFor(DataType::BFLOAT16,
+                        vendorEdge(VendorEdgeKind::ABSOLUTE, f32HoldsBelow, true, kEdgeUnbounded, true, 0.5, false,
+                                   "onednn-reorder-s32-to-bf16-rounds-into-f32-then-into-bf16")),
+          vendorEdgeFor(DataType::BFLOAT16,
+                        vendorEdge(VendorEdgeKind::ABSOLUTE, -kEdgeUnbounded, true, -f32HoldsBelow, true, 0.5, false,
+                                   "onednn-reorder-s32-to-bf16-rounds-into-f32-then-into-bf16"))};
+}
+
 // RELU (alpha = 0): relu_zero_ns_compute_vector_fwd is maxps(x, +0), which returns its second operand when either is
 // NaN or both are zero: relu(NaN) is +0 where native keeps the NaN, relu(-0) is +0 where native keeps -0 (simdOps::RELU
 // at cutoff 0: x < 0 ? 0 : x). `operand`: INPUT0 on the standalone row; NATIVE_OUTPUT on a matmul region, whose
@@ -1098,10 +1115,10 @@ std::vector<DelegatedOp> oneDnnOps() {
   // primitive's own capability() admits when asked with a call carrying only the pair (no operands).
   // The pair rule, castPairRejection, is written once in that file and is the same one every
   // executing call is held to, so no registered row is a pair the primitive declines. It admits the
-  // exact conversions and the conversions into a float that round once on both sides, and its comment
-  // states why each other pair is left to native (float -> integer truncation, integer wrap: different
-  // functions; INT32 -> BFLOAT16, which the reorder rounds twice; DOUBLE and FLOAT8, which the CPU
-  // reorder does not convert).
+  // exact conversions and every conversion into a float, and its comment states why each other pair is
+  // left to native (float -> integer truncation, integer wrap: different functions; DOUBLE and FLOAT8,
+  // which the CPU reorder does not convert). INT32 -> BFLOAT16 is the one admitted pair the reorder
+  // rounds twice where native rounds once; its mapping declares that (oneDnnInt32ToBf16CastEdges).
   // The 16-bit float pairs are present where this host's ISA computes the type.
   for (int fromKind = 1; fromKind < kernelspec::kElementKindCount; ++fromKind)
     for (int toKind = 1; toKind < kernelspec::kElementKindCount; ++toKind) {
@@ -1109,6 +1126,7 @@ std::vector<DelegatedOp> oneDnnOps() {
       const DataType to = kernelspec::dataTypeOf(static_cast<kernelspec::ElementKind>(toKind));
       ProgramApiMapping mapping =
           kernelspec::castDelegateMapping(kElementwiseApi, castEntryName(from, to).c_str(), 1, from, to);
+      if (from == DataType::INT32 && to == DataType::BFLOAT16) mapping.vendorEdges = oneDnnInt32ToBf16CastEdges();
       kernelspec::ResolvedProgramCall pair;
       pair.constraints = mapping.constraints;
       if (!oneDnnCastPrimitive().capability(pair, {}, {}).empty()) continue;
