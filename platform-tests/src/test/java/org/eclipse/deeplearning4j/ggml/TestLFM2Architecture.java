@@ -36,16 +36,21 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
+import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.ggml.GGMLModelImport;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
 import org.nd4j.ggml.architecture.ArchitectureRegistry;
 import org.nd4j.ggml.architecture.LFM2Architecture;
 import org.nd4j.ggml.architecture.ModelArchitecture;
 import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLDataType;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.ggml.format.GGMLTensorInfo;
 import org.nd4j.ggml.format.GGUFHeader;
+import org.nd4j.ggml.quantization.DequantizerFactory;
+import org.nd4j.ggml.quantization.Q4_KQuantizer;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -510,6 +515,122 @@ class TestLFM2Architecture {
         Map<String, INDArray> outputs = sd.output(inputs, "lm_logits");
         assertFalse(outputs.get("lm_logits").isNaN().any(),
                 "Short-conv layer should not produce NaN");
+    }
+
+    @Test
+    @DisplayName("LFM2 short-conv projections run runtime-quantized Q4_K weights through ggml_qmatmul")
+    void testShortConvPackedQ4KProjections() {
+        int numLayers = 1;
+        List<String> layerTypes = Arrays.asList("short_conv");
+        List<Integer> kvHeadsPerLayer = Arrays.asList(0);
+        GGMLMetadata metadata = buildMetadata(numLayers, layerTypes, kvHeadsPerLayer);
+
+        // RUNTIME_QUANTIZED_INT4 imports keep Q4_K linear weights as packed bytes with a
+        // ".__q__" [quantType, N, K] companion. The dense reference uses the same weights
+        // dequantized, so the two graphs differ only in how the projections execute.
+        Map<String, INDArray> packed = createSyntheticWeights(numLayers, layerTypes);
+        Map<String, INDArray> dense = new HashMap<>(packed);
+        for (String name : new String[]{"blk.0.shortconv.in_proj.weight", "blk.0.shortconv.out_proj.weight"}) {
+            INDArray weight = packed.get(name);
+            byte[] q4k = new Q4_KQuantizer().quantize(weight.castTo(DataType.FLOAT).data().asFloat());
+            packed.put(name, Nd4j.createFromArray(q4k));
+            packed.put(name + ".__q__", Nd4j.createFromArray(
+                    (long) GGMLDataType.GGML_TYPE_Q4_K.toGgmlQuantType(), weight.size(0), weight.size(1)));
+            dense.put(name, DequantizerFactory.dequantizeToArray(
+                    q4k, GGMLDataType.GGML_TYPE_Q4_K, weight.shape(), DataType.HALF));
+        }
+
+        LFM2Architecture arch = new LFM2Architecture();
+        try (SameDiff packedGraph = arch.buildGraph(metadata, packed,
+                     ConversionOptions.forInference(ND4JInferenceWeightDataType.INT4));
+             SameDiff denseGraph = arch.buildGraph(metadata, dense,
+                     ConversionOptions.forInference(ND4JInferenceWeightDataType.FLOAT16))) {
+            for (String projection : new String[]{"conv_in_proj_0", "conv_out_proj_0"}) {
+                SameDiffOp op = producer(packedGraph, projection);
+                assertEquals("ggml_qmatmul", op.getOp().opName(), projection);
+                assertEquals(DataType.BYTE,
+                        packedGraph.getVariable(op.getInputsToOp().get(1)).dataType(), projection);
+            }
+
+            int seqLen = 4;
+            INDArray inputIds = Nd4j.create(DataType.INT64, 1, seqLen);
+            for (int i = 0; i < seqLen; i++) inputIds.putScalar(new int[]{0, i}, i + 1);
+            Map<String, INDArray> inputs = buildInputs(inputIds, seqLen, layerTypes, kvHeadsPerLayer);
+            INDArray packedLogits = packedGraph.output(inputs, "lm_logits_last").get("lm_logits_last");
+            INDArray denseLogits = denseGraph.output(inputs, "lm_logits_last").get("lm_logits_last");
+
+            assertFalse(packedLogits.isNaN().any() || packedLogits.isInfinite().any(),
+                    "Packed short-conv projections produced non-finite logits");
+            double scale = Transforms.abs(denseLogits, true).maxNumber().doubleValue();
+            double maxDifference = Transforms.abs(packedLogits.sub(denseLogits), false)
+                    .maxNumber().doubleValue();
+            double tolerance = Math.max(1e-3, scale * 2e-2);
+            assertTrue(maxDifference <= tolerance,
+                    "Packed and dequantized short-conv projections diverged: maxDifference="
+                            + maxDifference + ", scale=" + scale + ", tolerance=" + tolerance);
+        }
+    }
+
+    @Test
+    @DisplayName("Real LFM2 Q4_K_M GGUF runs under RUNTIME_QUANTIZED_INT4 and matches the FLOAT16 import")
+    void testRealGGUFRuntimeQuantizedInt4MatchesFloat16() throws Exception {
+        String ggufPath = System.getProperty("lfm2.gguf.path",
+                System.getProperty("user.home") + "/.kompile/models/llm-ggmls/lfm2.5-1.2b-instruct/LFM2.5-1.2B-Instruct-Q4_K_M.gguf");
+        File ggufFile = new File(ggufPath);
+        assumeTrue(ggufFile.exists(), "GGUF file not found at " + ggufPath
+                + ". Set -Dlfm2.gguf.path to provide the model.");
+
+        // INT4 is what Kompile local serving selects for weightDtype=auto on a Q4_K_M file.
+        INDArray packedLogits = realModelLastLogits(ggufFile, ND4JInferenceWeightDataType.INT4, true);
+        INDArray denseLogits = realModelLastLogits(ggufFile, ND4JInferenceWeightDataType.FLOAT16, false);
+
+        assertFalse(packedLogits.isNaN().any() || packedLogits.isInfinite().any(),
+                "RUNTIME_QUANTIZED_INT4 logits must be finite");
+        INDArray packedFlat = packedLogits.reshape(-1).castTo(DataType.DOUBLE);
+        INDArray denseFlat = denseLogits.reshape(-1).castTo(DataType.DOUBLE);
+        double cosine = packedFlat.mul(denseFlat).sumNumber().doubleValue()
+                / (packedFlat.norm2Number().doubleValue() * denseFlat.norm2Number().doubleValue());
+        System.out.printf("INT4 vs FLOAT16 last-position logits: cosine=%.6f argmax %d vs %d%n",
+                cosine, packedFlat.argMax().getLong(0), denseFlat.argMax().getLong(0));
+        assertTrue(cosine >= 0.99,
+                "RUNTIME_QUANTIZED_INT4 and FLOAT16 imports of the same Q4_K_M weights diverged: cosine="
+                        + cosine);
+    }
+
+    private INDArray realModelLastLogits(File ggufFile, ND4JInferenceWeightDataType weightType,
+                                         boolean expectPackedShortConv) throws Exception {
+        GGMLMetadata metadata = GGMLModelImport.inspectModel(ggufFile);
+        int seqLen = 4;
+        try (SameDiff sd = GGMLModelImport.importModel(ggufFile, ConversionOptions.forInference(weightType))) {
+            if (expectPackedShortConv) {
+                assertEquals("ggml_qmatmul", producer(sd, "conv_in_proj_0").getOp().opName());
+                assertEquals("ggml_qmatmul", producer(sd, "conv_out_proj_0").getOp().opName());
+            }
+            INDArray inputIds = Nd4j.create(DataType.INT64, 1, seqLen);
+            for (int i = 0; i < seqLen; i++) inputIds.putScalar(new int[]{0, i}, i + 1);
+            Map<String, INDArray> inputs = new HashMap<>();
+            inputs.put("input_ids", inputIds);
+            inputs.put("position_offset", Nd4j.scalar(DataType.INT64, 0));
+            inputs.put("cache_position", Nd4j.scalar(DataType.INT64, 0));
+            inputs.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, seqLen));
+            inputs.put("_causal_mask", Nd4j.zeros(DataType.FLOAT, 1, 1, seqLen, seqLen));
+            for (String name : sd.inputs()) {
+                SDVariable placeholder = sd.getVariable(name);
+                if (name.startsWith("past_key_values.")) {
+                    long[] shape = placeholder.getShape();
+                    inputs.put(name, Nd4j.zeros(placeholder.dataType(), 1, seqLen, shape[2], shape[3]));
+                } else if (name.startsWith("past_conv_state.")) {
+                    inputs.put(name, Nd4j.zeros(placeholder.dataType(),
+                            1, metadata.getHiddenSize(), CONV_KERNEL_SIZE - 1));
+                }
+            }
+            return sd.output(inputs, "lm_logits_last").get("lm_logits_last").dup();
+        }
+    }
+
+    private static SameDiffOp producer(SameDiff sd, String variable) {
+        assertNotNull(sd.getVariable(variable), variable);
+        return sd.getOps().get(sd.getVariables().get(variable).getOutputOfOp());
     }
 
     @Test

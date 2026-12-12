@@ -388,10 +388,12 @@ public class LFM2Architecture implements ModelArchitecture {
             return input;
         }
 
-        // Fused input projection: [B, L, hidden] -> [B, L, 3*hidden]
+        // Fused input projection: [B, L, hidden] -> [B, L, 3*hidden]. Runtime-quantized imports
+        // store this weight packed (BYTE + ".__q__"), so it must go through the quantization-aware
+        // linear like every other GGUF projection.
         SDVariable wInProj = sd.var(convPrefix + "in_proj.weight", inProjWeight);
-        SDVariable projected = QuantizedLinear.fp32Mmul(
-                sd, "conv_in_proj_" + layerIdx, input, wInProj.permute(1, 0), dtype);
+        SDVariable projected = QuantizedLinear.matMul(sd, "conv_in_proj_" + layerIdx, input, wInProj,
+                weights, prefix + ".shortconv.in_proj.weight", dtype);
 
         // Split into 3 equal chunks: B (input gate), C (output gate), x (value)
         SDVariable[] bCx = sd.split(new String[]{
@@ -421,8 +423,8 @@ public class LFM2Architecture implements ModelArchitecture {
         INDArray outProjWeight = weights.get(prefix + ".shortconv.out_proj.weight");
         if (outProjWeight != null) {
             SDVariable wOutProj = sd.var(convPrefix + "out_proj.weight", outProjWeight);
-            y = QuantizedLinear.fp32Mmul(
-                    sd, "conv_out_proj_" + layerIdx, y, wOutProj.permute(1, 0), dtype);
+            y = QuantizedLinear.matMul(sd, "conv_out_proj_" + layerIdx, y, wOutProj,
+                    weights, prefix + ".shortconv.out_proj.weight", dtype);
         }
 
         return y;
