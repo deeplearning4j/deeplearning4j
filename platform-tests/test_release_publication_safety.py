@@ -435,7 +435,12 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
                 self.assertNotIn("mlir-tools", source)
         bootstrap = (ROOT / "release/github/bootstrap-worker.sh").read_text()
         sbsa = bootstrap.split("ensure_cuda_sbsa_cross() {\n", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("    zlib1g-dev:arm64\n", sbsa)
+        # The aarch64 cross linker gets the arm64 zlib the snapshot pins for amd64,
+        # unpacked from its SHA-256 verified Launchpad deb rather than from ports.
+        self.assertIn('    "zlib1g-dev ', sbsa)
+        self.assertIn('zlib_deb="${zlib_package}_${zlib_build}_arm64.deb"', sbsa)
+        self.assertIn("sha256sum --check", sbsa)
+        self.assertIn("/usr/lib/aarch64-linux-gnu/", sbsa)
         self.assertNotIn("continuing without target zlib", sbsa)
 
     def test_release_merge_does_not_allow_conflicting_unclassified_components(self):

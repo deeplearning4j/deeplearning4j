@@ -365,11 +365,17 @@ class ReleaseValidationTest(unittest.TestCase):
             self.assertIn("mingw-w64-x86_64-vulkan-headers", source, worker)
             self.assertIn("mingw-w64-x86_64-vulkan-loader", source, worker)
 
+        # GitHub Windows lanes install their MSYS2 packages through the pinned
+        # toolchain script that the release-worker action runs.
         action_source = (root / ".github/actions/run-release-worker/action.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("mingw-w64-x86_64-vulkan-headers", action_source)
-        self.assertIn("mingw-w64-x86_64-vulkan-loader", action_source)
+        self.assertIn("bash release/github/msys2-pinned-toolchain.sh", action_source)
+        msys2_source = (root / "release/github/msys2-pinned-toolchain.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("mingw-w64-x86_64-vulkan-headers", msys2_source)
+        self.assertIn("mingw-w64-x86_64-vulkan-loader", msys2_source)
 
     def test_android_managed_llvm_uses_bionic_libc_contract(self):
         root = Path(__file__).parents[2]
