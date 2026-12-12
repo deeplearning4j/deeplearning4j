@@ -114,6 +114,9 @@ DECLARE_TYPES(dense_to_csc) {
       ->setAllowedOutputTypes(2, {ALL_INTS});
 
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  // The shape function counts nnz from the dense operand's values: declared so the plan keys on them and a lane that
+  // lowers the op sizes its outputs on the host before it launches (hostShapesDataDependentExtent).
+  getOpDescriptor()->setShapeValueInputs({0});
 }
 
 }  // namespace ops

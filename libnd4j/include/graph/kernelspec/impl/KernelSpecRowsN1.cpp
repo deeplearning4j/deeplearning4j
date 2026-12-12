@@ -402,8 +402,8 @@ std::string fusedBatchNormExtent(const OperandExtentCall& call) {
       return "a string or FP8 input, which the composite's cast does not state";
   }
   const DataType storage = call.outputType(0);
-  if (!n1CompositeFloat(storage) || call.outputType(1) != storage || call.outputType(2) != storage)
-    return "the composite states one floating (non-FP8) type for the three outputs";
+  if (!n1CompositeFloat(storage) || !n1CompositeFloat(call.outputType(1)) || !n1CompositeFloat(call.outputType(2)))
+    return "the composite states floating (non-FP8) types for the three outputs";
   const std::vector<LongType>& x = call.inputShapes[0];
   if (x.size() != 4) return "an x of rank other than 4, which native REQUIREs against";
   if (OperandExtentCall::shapeLength(x) == 0) return "an empty x, whose statistics hold no element";
@@ -462,7 +462,7 @@ RowGraph buildFusedBatchNormGraph() {
     const RowValue inverse = n1AppendNode(graph, "cast", {inverseD}, {storage});
     const RowValue sum = n1AppendNode(graph, "reduce_sum", {rows}, {axis0}, {}, {n1KeepDims(false)});
     mean = n1AppendNode(graph, "multiply", {sum, inverse});
-    n1AppendResult(graph, "identity", {mean}, RowValue::output(1));
+    n1AppendResult(graph, "cast", {mean}, RowValue::output(1), {ArgBinding::typeOfOutput(1)});
     const RowValue centeredForVariance = n1AppendNode(graph, "subtract", {rows, mean});
     const RowValue squared = n1AppendNode(graph, "pow", {centeredForVariance}, {}, {ArgBinding::literal(2.0)});
     const RowValue squaredSum = n1AppendNode(graph, "reduce_sum", {squared}, {axis0}, {}, {n1KeepDims(false)});
@@ -472,12 +472,15 @@ RowGraph buildFusedBatchNormGraph() {
     const RowValue divisor = n1AppendNode(graph, "Where", {above, less, unit});
     const RowValue adjustD = n1AppendNode(graph, "divide", {count, divisor});
     const RowValue adjust = n1AppendNode(graph, "cast", {adjustD}, {storage});
-    n1AppendResult(graph, "multiply", {variance, adjust}, RowValue::output(2));
+    const RowValue varUnbiased = n1AppendNode(graph, "multiply", {variance, adjust});
+    n1AppendResult(graph, "cast", {varUnbiased}, RowValue::output(2), {ArgBinding::typeOfOutput(2)});
   } else {
     mean = n1AppendNode(graph, "cast", {RowValue::input(3)}, {storage});
     variance = n1AppendNode(graph, "cast", {RowValue::input(4)}, {storage});
-    n1AppendResult(graph, "zeros_as", {mean}, RowValue::output(1));
-    n1AppendResult(graph, "zeros_as", {variance}, RowValue::output(2));
+    const RowValue zeroMean = n1AppendNode(graph, "zeros_as", {mean});
+    const RowValue zeroVar = n1AppendNode(graph, "zeros_as", {variance});
+    n1AppendResult(graph, "cast", {zeroMean}, RowValue::output(1), {ArgBinding::typeOfOutput(1)});
+    n1AppendResult(graph, "cast", {zeroVar}, RowValue::output(2), {ArgBinding::typeOfOutput(2)});
   }
   const RowValue centered = n1AppendNode(graph, "subtract", {rows, mean});
   const RowValue zeroT = n1AppendNode(graph, "zeros_as", {scale});

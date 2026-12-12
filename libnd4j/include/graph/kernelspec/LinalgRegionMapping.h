@@ -36,6 +36,7 @@
 //   storage_type         {LinalgContract::storage}                        (constraint)
 //   linalg_extents       {batch, m, n, k, nrhs, matrixStride, uCols, vCols}
 //   linalg_flags         {fullMatrices, computeUV, adjoint}
+//   linalg_least_squares {fast, l2} as reals (lstsq / solve_ls; {1, 0} for every other op)
 //   linalg_pivot         {PivotEncoding of the native output, pivotType}
 //   linalg_layout        {factorRawBuffer, vendorUplo, swapUV, normalizeRSigns, LinalgBatchPolicy}
 // Operands and results are variadic (ADR-0159 G6): solve has two inputs, every other op one; svd has

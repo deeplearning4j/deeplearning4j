@@ -71,16 +71,17 @@ class SliceBpArgumentWidthTest {
 
     @Test
     void stridedSliceBpTensorEndMinusOneIsTheForwardWindow() {
-        // The forward strided_slice of x[5] at begin 1, end -1 ("to the end"), stride 1 selects [1, 5): four elements.
+        // The forward strided_slice of x[5] at begin 1, end -1 (axis extent - 1 = 4, matching ONNX/TF Slice), stride 1
+        // selects [1, 4): three elements.
         SameDiff sd = SameDiff.create();
         SDVariable x = sd.constant("x", Nd4j.zeros(DataType.FLOAT, 5));
-        SDVariable gradOut = sd.constant("gradOut", Nd4j.createFromArray(1f, 2f, 3f, 4f));
+        SDVariable gradOut = sd.constant("gradOut", Nd4j.createFromArray(1f, 2f, 3f));
         SDVariable begin = sd.constant("begin", Nd4j.createFromArray(1L));
         SDVariable end = sd.constant("end", Nd4j.createFromArray(-1L));
         SDVariable strides = sd.constant("strides", Nd4j.createFromArray(1L));
         SDVariable out = new StridedSliceBp(sd, x, gradOut, begin, end, strides, 0, 0, 0, 0, 0).outputVariable();
         INDArray gradIn = sd.output(Collections.emptyMap(), out.name()).get(out.name());
-        assertArrayEquals(new float[] {0f, 1f, 2f, 3f, 4f}, gradIn.dup().data().asFloat(), 0f);
+        assertArrayEquals(new float[] {0f, 1f, 2f, 3f, 0f}, gradIn.dup().data().asFloat(), 0f);
     }
 
     @Test

@@ -1669,6 +1669,7 @@ DispatchProgramMetadata dispatchProgramMetadata(const RowDispatch& d) {
           ints("linalg_op", {static_cast<LongType>(c.op)}),
           ints("linalg_extents", {c.batch, c.m, c.n, c.k, c.nrhs, c.matrixStride, c.uCols, c.vCols}),
           ints("linalg_flags", {c.flags.fullMatrices ? 1 : 0, c.flags.computeUV ? 1 : 0, c.flags.adjoint ? 1 : 0}),
+          reals("linalg_least_squares", {c.flags.fast ? 1.0 : 0.0, c.flags.l2}),
           ints("linalg_pivot", {static_cast<LongType>(c.pivotOutput), static_cast<LongType>(c.pivotType)}),
           ints("linalg_layout", {c.factorRawBuffer ? 1 : 0, static_cast<LongType>(c.vendorUplo), c.swapUV ? 1 : 0,
                                  c.normalizeRSigns ? 1 : 0, static_cast<LongType>(c.batchPolicy)})};

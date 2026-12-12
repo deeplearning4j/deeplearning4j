@@ -321,15 +321,33 @@ void registerAll() {
   // pow.cpp DECLARE_TYPES admits {ALL_FLOATS, ALL_INTS} on both operands and the output; an integer base and
   // exponent run simdOps::Pow's p_pow<T>, the same functor scalar::Pow's row states through the same integral
   // signature (resolved against the body at registration), whose declared contract saturates to [min(T), max(T)].
-  require(KernelSpecBuilder("Pow")
-              .category(KernelCategory::BINARY_ELEMENTWISE)
-              .traits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING)
-              .dtypes(kFloatTypes)
-              .signature(builtinNativeFloatSignature(2))
-              .signature(builtinIntegralSignature(2, kBuiltinIntegralFunctor))
-              .integerOverflow(IntegerOverflow::SATURATE)
-              .body([](ExprGraph& g) { return pow(g.input(0), g.input(1)); })
-              .registerSpec(&err));
+  // Mixed-dtype operands with a floating output (e.g. FastGelu's Pow(F32, F64) -> F64) cast both operands to the
+  // output float type and evaluate pow in that type's NATIVE_FLOAT contract, matching add/subtract/multiply/divide.
+  {
+    auto powSpec = KernelSpecBuilder("Pow")
+                       .category(KernelCategory::BINARY_ELEMENTWISE)
+                       .traits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING)
+                       .dtypes(kFloatTypes)
+                       .signature(builtinNativeFloatSignature(2))
+                       .signature(builtinIntegralSignature(2, kBuiltinIntegralFunctor))
+                       .integerOverflow(IntegerOverflow::SATURATE)
+                       .body([](ExprGraph& g) { return pow(g.input(0), g.input(1)); });
+    constexpr uint32_t kPowOperandTypes = KDT_FLOAT_TYPES | KDT_INTEGER_TYPES;
+    for (uint32_t bit = 1u; bit <= static_cast<uint32_t>(KDT_U64); bit <<= 1) {
+      if ((kPowOperandTypes & bit) == 0) continue;
+      KernelTypeSignature mixed;
+      mixed.inputs = {bit, kPowOperandTypes & ~bit};
+      mixed.sameInputTypes = false;
+      mixed.output = KDT_FLOAT_TYPES;
+      mixed.outputRule = KernelOutputRule::ANY_IN_MASK;
+      mixed.compute = KernelComputeType::OUTPUT;
+      mixed.bodyDescribes = true;
+      mixed.note = "operands of different dtypes: each is cast to the float output type, then pow runs in that type's "
+                   "NATIVE_FLOAT contract (broadcastable op's x->cast(z->dataType()))";
+      powSpec.signature(mixed);
+    }
+    require(powSpec.registerSpec(&err));
+  }
 #endif
 #if NOT_EXCLUDED(OP_tanh)
   require(KernelSpecBuilder("tanh")
@@ -379,6 +397,8 @@ void registerAll() {
   require(KernelSpecBuilder("swish_mul")
               .category(KernelCategory::BINARY_ELEMENTWISE)
               .traits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING)
+              .dtypes(kFloatTypes)
+              .signature(activationMulSignature())
               .body([](ExprGraph& g) {
                 auto x = g.input(0);
                 auto y = g.input(1);

@@ -56,6 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -160,6 +161,8 @@ public class DspGemmArithmeticSelectorScopeTest extends BaseNd4jTestWithBackends
     @DisplayName("a non-zero fourth integer argument on a row with its own argument convention keeps the scope floor")
     void aFourthIntegerArgumentKeepsTheScopeFloor(Row row, DataType dtype, Nd4jBackend backend) throws Exception {
         assumeTrue(Nd4j.getNativeOps().isTritonAvailable(), "Triton graph compilation is not available");
+        assumeFalse(backend.getClass().getSimpleName().toLowerCase().contains("vulkan"),
+                "Triton GEMM default-scope floor applies to Triton CPU/CUDA lanes, not Vulkan");
         String context = row.row + " " + dtype;
         Environment environment = Nd4j.getEnvironment();
         boolean compileAllBefore = environment.tritonCompileAll();
@@ -197,6 +200,8 @@ public class DspGemmArithmeticSelectorScopeTest extends BaseNd4jTestWithBackends
     @DisplayName("a serial-FMA matmul is outside the scope floor and is compiled by the Triton lane")
     void aSerialFmaMatmulLiftsTheScopeFloor(DataType dtype, Nd4jBackend backend) throws Exception {
         assumeTrue(Nd4j.getNativeOps().isTritonAvailable(), "Triton graph compilation is not available");
+        assumeFalse(backend.getClass().getSimpleName().toLowerCase().contains("vulkan"),
+                "Triton GEMM default-scope floor applies to Triton CPU/CUDA lanes, not Vulkan");
         String context = "serial-FMA " + MATMUL + " " + dtype;
         Environment environment = Nd4j.getEnvironment();
         boolean compileAllBefore = environment.tritonCompileAll();

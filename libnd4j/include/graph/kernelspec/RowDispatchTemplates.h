@@ -4115,6 +4115,21 @@ void emitMemberStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispat
       }
       own.inputs = std::move(local);
     }
+    if (!part->runtimeState.empty()) {
+      for (size_t state = 0; state < part->runtimeState.size(); ++state) {
+        if (runtimeStateContent(*part, state) != RuntimeStateContent::GENERATOR) continue;
+        size_t parentGen = d.runtimeState.size();
+        for (size_t ps = 0; ps < d.runtimeState.size(); ++ps) {
+          if (runtimeStateContent(d, ps) == RuntimeStateContent::GENERATOR) {
+            parentGen = ps;
+            break;
+          }
+        }
+        if (parentGen >= d.runtimeState.size())
+          THROW_EXCEPTION("a staged part carries a GENERATOR operand that its composite dispatch does not bind");
+        own.inputs.push_back(wiring.inputs.at(realInputs + parentGen));
+      }
+    }
     // A staged part's output is scratch-bound through any of the three
     // kind-specific fields matmulPartWritesScratch treats as one fact:
     // partOutputScratch (row-call part), MatmulAddressing::outputScratch

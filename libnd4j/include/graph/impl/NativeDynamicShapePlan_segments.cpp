@@ -863,6 +863,7 @@ struct SegmentLiveHostControlRef {
   int srcIdx;
   bool isValueDep;
   bool isHostReadback;
+  bool isControl;
 };
 
 struct SegmentTopologyCacheKey {
@@ -1008,8 +1009,12 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
           entry.shapeControlRefs.push_back({s, i, srcIdx});
         }
       }
-      if ((isValueDep || isHostReadback) && isCrossInternal && srcIdx < totalOutputSlots) {
-        entry.liveHostControlRefs.push_back({s, i, srcIdx, isValueDep, isHostReadback});
+      const auto* opDesc = slot.ident.op ? slot.ident.op->getOpDescriptor() : nullptr;
+      const bool isControlInput = opDesc != nullptr &&
+          opDesc->inputRole(i, slot.wiring.numInputs, slot.args.numIArgs, slot.args.bArgs, slot.args.numBArgs) ==
+              sd::ops::InputRole::CONTROL;
+      if ((isValueDep || isHostReadback || isControlInput) && isCrossInternal && srcIdx < totalOutputSlots) {
+        entry.liveHostControlRefs.push_back({s, i, srcIdx, isValueDep, isHostReadback, isControlInput});
       }
     }
   }
@@ -2076,6 +2081,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         if (produced == nullptr) continue;
         const bool needsSync =
             (ref.isValueDep && dsp::isShapeValueControlInput(slot, ref.inputIdx, produced)) ||
+            (ref.isControl && produced->lengthOf() <= (LongType{1} << 16)) ||
             (ref.isHostReadback && produced->lengthOf() <= (LongType{1} << 16) &&
              kernelspec::constantSourceAdmissionReason(slots_, ref.slotIdx, ref.inputIdx).empty());
         if (!needsSync) continue;
@@ -2105,7 +2111,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
   // segment cannot trigger hidden slot-by-slot execution just to discover that
   // no backend can compile it.
   GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
-  if (segNeedsLiveHostControls && outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+  if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
     request.liveOutputSlots = outputSlots_;
     request.numLiveOutputSlots = totalOutputSlots_;
   }
@@ -2215,14 +2221,29 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
   // sizes data-dependent extents, is not declined yet: the first-call warmup
   // below records the extents, and admission is decided again then. A range no
   // candidate could take either way is declined here, before any warmup runs.
+  const bool prePassDeferredExtents =
+      !shapePrePassComplete_ && !seg.def.rangeHasDataDependentExtent;
+  bool rangeAwaitsRecorded = dsp::rangeAwaitsRecordedExtents(
+      slots_, outputSlots_, totalOutputSlots_, seg.def.startSlot, seg.def.endSlot);
+  if (!rangeAwaitsRecorded && !shapePrePassComplete_) {
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot && !rangeAwaitsRecorded; ++s) {
+      for (int i = 0; i < slots_[s].wiring.numInputs; ++i) {
+        const int src = slots_[s].wiring.inputSourceIndices[i];
+        if (src >= 0 && src < totalOutputSlots_ && outputSlots_[src] == nullptr) {
+          rangeAwaitsRecorded = true;
+          break;
+        }
+      }
+    }
+  }
   const bool admissionAwaitsExtents =
       admitted.empty() && seg.exec.executionCount == 0 &&
-      (seg.def.rangeHasDataDependentExtent || seg.def.hasDynamicBoundaryInputs) &&
-      dsp::rangeAwaitsRecordedExtents(slots_, outputSlots_, totalOutputSlots_, seg.def.startSlot,
-                                      seg.def.endSlot) &&
-      std::any_of(chain.begin(), chain.end(), [&request](GraphBackend* candidate) {
-        return candidate != nullptr && candidate->planningPolicy(request).supportsDataDependentExtents;
-      });
+      rangeAwaitsRecorded &&
+      (prePassDeferredExtents ||
+       ((seg.def.rangeHasDataDependentExtent || seg.def.hasDynamicBoundaryInputs) &&
+        std::any_of(chain.begin(), chain.end(), [&request](GraphBackend* candidate) {
+          return candidate != nullptr && candidate->planningPolicy(request).supportsDataDependentExtents;
+        })));
   auto rejectUnadmitted = [&]() -> DspExecutionResult {
     std::string tried;
     for (size_t i = 0; i < chain.size(); i++) {
@@ -2795,7 +2816,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   }
 
   GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
-  if (segTopo.hasLiveHostControlSlots && outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+  if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
     request.liveOutputSlots = outputSlots_;
     request.numLiveOutputSlots = totalOutputSlots_;
   }

@@ -5440,16 +5440,22 @@ Status NativeDynamicShapePlan::execute(
   const GraphBackendPlanningPolicy backendPlanningPolicy =
       getResolvedGraphBackendPlanningPolicy();
   bool hasListOps = false;
+  bool hasDeferredShapeOps = false;
   for (int i = 0; i < numSlots_; ++i) {
     if (slots_[i].isListOp()) {
       hasListOps = true;
-      break;
+    }
+    if ((slots_[i].hasOpTrait(ops::OP_TRAIT_STATEFUL) &&
+         slots_[i].hasOpTrait(ops::OP_TRAIT_NATIVE_HOST_LOOP)) ||
+        slots_[i].hasValueDependentShape() ||
+        slots_[i].hasDynamicOutputSize()) {
+      hasDeferredShapeOps = true;
     }
   }
   const bool requiresSuccessfulShapePrePass =
       (modeContract.requiresSuccessfulShapePrePass ||
        backendPlanningPolicy.requiresSuccessfulShapePrePass) &&
-      !hasControlFlow_ && !hasListOps;
+      !hasControlFlow_ && !hasListOps && !hasDeferredShapeOps;
   // Every execution mode admits bound input contracts before executing or
   // compiling kernels, including modes that never call DeclarableOp::execute.
   if (!shapePrePassDone_ && !modeContract.isShapeInferenceOnly) {
@@ -5509,7 +5515,7 @@ Status NativeDynamicShapePlan::execute(
   // SLOT_BY_SLOT-only gate sent that state directly into compiled replay.
   if (backendPlanningPolicy.precompileBeforeFirstExecution &&
       !backendPlanningPolicy.deferCompilationUntilPlanFreeze &&
-      shapePrePassDone_ && !planLifecycle_.compilationDone) {
+      shapePrePassDone_ && shapePrePassComplete_ && !planLifecycle_.compilationDone) {
     DSP_DIAG(COMPILE,
              "BACKEND_PRECOMPILE_FASTPATH: starting before first functional dispatch");
     Status backendPrecompileStatus =
@@ -7658,9 +7664,26 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     lastExternalInputOffsets_[e] = lastExternalInputRecords_[e].offset;
   }
   // Keyed values for admission (GraphBackendRequest::externalInputValues). The keyed set
-  // is the wiring's own: a constant source, or an external shape control.
+  // is the wiring's own: a constant source, an external shape control, or a variable a
+  // value-dependent slot declares as a shape value.
   if (static_cast<int>(keyedExternalInputs_.size()) != count) {
     keyedExternalInputs_.assign(count, 0);
+    // The declared shape-value input of a value-dependent slot whose source is a VARIABLE
+    // (concat's axis tensor held in a variable): describeSlot keys that operand
+    // (kernelspec::describeSlot, `shapeValue`) and the slot's shape function reads its values
+    // on the host each execution, exactly as it reads an external shape control's. Admission
+    // describes the slot from this record, so the record holds those values too; a slot whose
+    // record lacked them described its control as unavailable.
+    const auto variableShapeValueInput = [](const NativeSlot& slot, int input) {
+      if (!slot.hasValueDependentShape() || slot.ident.op == nullptr || slot.wiring.inputSourceTypes == nullptr ||
+          slot.wiring.inputSourceTypes[input] != SOURCE_VARIABLE) {
+        return false;
+      }
+      const auto* descriptor = slot.ident.op->getOpDescriptor();
+      return descriptor != nullptr && descriptor->declaresShapeValueInputs() &&
+             descriptor->usesInputValuesForShape(input, slot.wiring.numInputs, slot.args.numIArgs, slot.args.bArgs,
+                                                 slot.args.numBArgs);
+    };
     for (int s = 0; s < numSlots_; s++) {
       const NativeSlot& slot = slots_[s];
       if (slot.wiring.inputSourceIndices == nullptr) continue;
@@ -7668,7 +7691,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         const int src = slot.wiring.inputSourceIndices[i];
         if (src >= 0 || -(src + 1) >= count) continue;
         char& keyed = keyedExternalInputs_[-(src + 1)];
-        if (dsp::isExternalShapeControlInput(slot, i)) {
+        if (dsp::isExternalShapeControlInput(slot, i) || variableShapeValueInput(slot, i)) {
           keyed = 2;
         } else if (keyed == 0 && slot.wiring.inputSourceTypes != nullptr &&
                    slot.wiring.inputSourceTypes[i] == SOURCE_CONSTANT) {
@@ -9716,9 +9739,21 @@ Status NativeDynamicShapePlan::precompilePlan(NDArray** externalInputs, int numE
   const ModeContract precompileModeContract = ModeContract::forMode(graphExecutionMode_);
   const GraphBackendPlanningPolicy precompileBackendPolicy =
       getResolvedGraphBackendPlanningPolicy();
+  bool precompileHasDeferredShapeOps = false;
+  for (int i = 0; i < numSlots_; ++i) {
+    if (slots_[i].isListOp() ||
+        (slots_[i].hasOpTrait(ops::OP_TRAIT_STATEFUL) &&
+         slots_[i].hasOpTrait(ops::OP_TRAIT_NATIVE_HOST_LOOP)) ||
+        slots_[i].hasValueDependentShape() ||
+        slots_[i].hasDynamicOutputSize()) {
+      precompileHasDeferredShapeOps = true;
+      break;
+    }
+  }
   const bool requiresSuccessfulPrecompileShapePass =
-      precompileModeContract.requiresSuccessfulShapePrePass ||
-      precompileBackendPolicy.requiresSuccessfulShapePrePass;
+      (precompileModeContract.requiresSuccessfulShapePrePass ||
+       precompileBackendPolicy.requiresSuccessfulShapePrePass) &&
+      !hasControlFlow_ && !precompileHasDeferredShapeOps;
   if (!shapePrePassDone_ &&
       (planLifecycle_.isSlotBySlot() || precompileModeContract.requiresShapePrePass ||
        precompileBackendPolicy.requiresShapePrePass || segmentsAdmittedWithoutSources_)) {
@@ -15263,6 +15298,19 @@ void NativeDynamicShapePlan::placeSegmentBackend(
   const ModeContract modeContract = ModeContract::forMode(graphExecutionMode_);
   const bool compilerPlacement =
       modeContract.requiresCompilation || modeContract.needsJitBackend;
+  bool allNativeHostLoop = seg.def.startSlot <= seg.def.endSlot;
+  for (int s = seg.def.startSlot; allNativeHostLoop && s <= seg.def.endSlot; ++s) {
+    if (!slots_[s].hasOpTrait(sd::ops::OP_TRAIT_NATIVE_HOST_LOOP)) {
+      allNativeHostLoop = false;
+    }
+  }
+  if (allNativeHostLoop &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_EMULATED_REPLAY &&
+      !getResolvedGraphBackendPlanningPolicy().requiresCompleteLowering) {
+    seg.def.isCapturable = false;
+    seg.def.selectedBackend = SelectedBackend::SLOT_BY_SLOT;
+    return;
+  }
   if (!compilerPlacement) {
     // Recorder-only modes (CUDA_GRAPHS, SLOT_BY_SLOT, etc.) do not require a
     // GraphBackend candidate; platformResolveBackend owns their placement.
@@ -16630,6 +16678,28 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
           }
         }
       }
+      if (consumer < 0) {
+        const NativeSlot& sl = slots_[i];
+        if (sl.ident.op != nullptr && sl.wiring.inputSourceIndices != nullptr) {
+          const auto* desc = sl.ident.op->getOpDescriptor();
+          if (desc != nullptr) {
+            for (int inp = 0; inp < sl.wiring.numInputs; ++inp) {
+              if (desc->inputRole(inp, sl.wiring.numInputs, sl.args.numIArgs, sl.args.bArgs, sl.args.numBArgs) !=
+                  sd::ops::InputRole::CONTROL)
+                continue;
+              const int srcIdx = sl.wiring.inputSourceIndices[inp];
+              if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
+              const int p = outputSlotProducerStep[static_cast<size_t>(srcIdx)];
+              if (p >= current.def.startSlot && p <= i) {
+                consumer = i;
+                consumerInput = inp;
+                producerStep = p;
+                break;
+              }
+            }
+          }
+        }
+      }
       shapeControlBoundary = consumer >= 0;
       if (shapeControlBoundary) {
         DSP_DIAG_SEG(SEGMENT, current.def.startSlot,
@@ -17062,9 +17132,29 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
       // executeSegmentWithGraphBackend then fails the segment on every execution
       // after the first (see the percentileAll SIGABRT note at the main-loop
       // boundary above). Merging is allowed only when the combined range is clean.
-      const bool mergeShapeControlCompatible =
+      bool mergeShapeControlCompatible =
           dsp::firstIntraRangeShapeControlConsumer(slots_, prev.def.startSlot, seg.def.endSlot,
                                                    nullptr, nullptr, &liveValueOutputSlots) < 0;
+      if (mergeShapeControlCompatible) {
+        for (int s = prev.def.startSlot; s <= seg.def.endSlot && mergeShapeControlCompatible; ++s) {
+          const NativeSlot& sl = slots_[s];
+          if (sl.ident.op == nullptr || sl.wiring.inputSourceIndices == nullptr) continue;
+          const auto* desc = sl.ident.op->getOpDescriptor();
+          if (desc == nullptr) continue;
+          for (int inp = 0; inp < sl.wiring.numInputs; ++inp) {
+            if (desc->inputRole(inp, sl.wiring.numInputs, sl.args.numIArgs, sl.args.bArgs, sl.args.numBArgs) !=
+                sd::ops::InputRole::CONTROL)
+              continue;
+            const int srcIdx = sl.wiring.inputSourceIndices[inp];
+            if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
+            const int p = outputSlotProducerStep[static_cast<size_t>(srcIdx)];
+            if (p >= prev.def.startSlot && p <= seg.def.endSlot) {
+              mergeShapeControlCompatible = false;
+              break;
+            }
+          }
+        }
+      }
       // ... nor the ADR-0144 compaction boundary: absorbing a trailing segment
       // after a compaction op would execute its slots before Phase-3 shrink.
       bool mergeCompactionCompatible = true;

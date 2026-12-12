@@ -92,11 +92,10 @@ LossReductionContract describeLossReductionContractCore(const KernelSpec* row, D
     return reject(row->name + " must be category REDUCTION for a loss reduction program");
   if (predictionsShape != labelsShape) return reject("predictions and labels shapes differ");
   if (numIArgs < 1) return reject(row->name + " declares no reductionMode iArg");
-  // log_poisson_loss's compute_full_loss flag (iArg 1: log_poisson_loss.cpp:42-43, :164-165) adds a
-  // Stirling term. LossElementProgram has no iArg leaf (KernelExpr.h:822-824: scalarParam only), so a
-  // nonzero flag cannot be authored and fails closed here.
-  if ((row->name == "log_poisson_loss" || row->name == "log_poisson_loss_grad") && numIArgs > 1 && iArgs[1] != 0)
-    return reject(row->name + " compute_full_loss=1 needs an iArg leaf in its element program (none exists; fails closed)");
+  const bool isLogPoisson =
+      row->name == "log_poisson_loss" || row->name == "log_poisson_loss_grad";
+  const double logPoissonFullFlag =
+      (isLogPoisson && numIArgs > 1 && iArgs[1] != 0) ? 1.0 : 0.0;
   if (numOutputs != 1 && numOutputs != 3)
     return reject(row->name + " must store 1 (forward) or 3 (dLdp/dLdw/dLdl) outputs");
   // Static scalar tArgs (delta/epsilon/labelSmoothing): copied through
@@ -107,6 +106,9 @@ LossReductionContract describeLossReductionContractCore(const KernelSpec* row, D
   for (int i = 0; i < numTArgs; ++i) {
     if (!std::isfinite(tArgs[i])) return reject(row->name + " has a non-finite scalar tArg");
     c.scalars.push_back(tArgs[i]);
+  }
+  if (isLogPoisson && c.scalars.empty()) {
+    c.scalars.push_back(logPoissonFullFlag);
   }
 
   c.dataShape = predictionsShape;
@@ -239,7 +241,16 @@ LossElementProgram logPoissonLossProgram() {
   p.element = exprGraphOf([](ExprGraph& g) {
     Expr logPred = g.input(0);
     Expr lab = g.input(1);
-    return storageRound(sdExp(logPred) - lab * logPred);
+    Expr fullFlag = g.scalarParam(0);
+    Expr base = sdExp(logPred) - lab * logPred;
+    Expr gt1 = lab > g.c(1.0);
+    Expr zc = select(gt1, lab, g.c(1.0));
+    Expr twoPi = g.c(2.0 * 3.14159265358979323846);
+    Expr stirling = select(
+        gt1,
+        zc * logEquation(zc) - zc + g.c(0.5) * logEquation(twoPi * zc),
+        g.c(0.0));
+    return storageRound(select(fullFlag > g.c(0.0), base + stirling, base));
   });
   // expLogPred is its own array (labels' storage type) before the subtract, so it rounds once.
   p.dElementDPred = exprGraphOf([](ExprGraph& g) {
@@ -248,7 +259,15 @@ LossElementProgram logPoissonLossProgram() {
     return storageRound(storageRound(sdExp(logPred)) - lab);
   });
   p.hasExplicitDLabels = true;
-  p.dElementDLabels = exprGraphOf([](ExprGraph& g) { return -g.input(0); });
+  p.dElementDLabels = exprGraphOf([](ExprGraph& g) {
+    Expr logPred = g.input(0);
+    Expr lab = g.input(1);
+    Expr fullFlag = g.scalarParam(0);
+    Expr gt1 = lab > g.c(1.0);
+    Expr zc = select(gt1, lab, g.c(1.0));
+    Expr stirlingGrad = select(gt1, g.c(0.5) / zc + logEquation(zc), g.c(0.0));
+    return select(fullFlag > g.c(0.0), storageRound(stirlingGrad - logPred), -logPred);
+  });
   return p;
 }
 

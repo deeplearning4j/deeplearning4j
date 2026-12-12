@@ -104,6 +104,9 @@ DECLARE_TYPES(dense_to_coo) {
 
   // The shape function counts the entries above the threshold from the dense operand's values.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  // Declared so the plan keys on those values and a lane that lowers the op sizes its outputs on the host from them
+  // before it launches (hostShapesDataDependentExtent).
+  getOpDescriptor()->setShapeValueInputs({0});
 }
 
 }  // namespace ops

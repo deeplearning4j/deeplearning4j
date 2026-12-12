@@ -897,6 +897,7 @@ bool VulkanPipelineCache::acquire(
       sd::Environment::getInstance().triton().recordModuleSharedHit();
       sd::kernelspec::witnessContentAddressedLookup(sd::kernelspec::kEngineVulkan, true,
                                                     sd::kernelspec::ArtifactCacheTier::MEMORY, cacheKey);
+      DSP_DIAG(COMPILE, "VulkanPipelineCache: cache HIT for op '%s'", opName.c_str());
       touchLocked(live);
       return publish(live, true, "memory");
     }
@@ -909,6 +910,7 @@ bool VulkanPipelineCache::acquire(
   sd::kernelspec::witnessContentAddressedLookup(sd::kernelspec::kEngineVulkan, false,
                                                 sd::kernelspec::ArtifactCacheTier::MEMORY, cacheKey,
                                                 memoryMissReason.empty() ? nullptr : memoryMissReason.c_str());
+  DSP_DIAG(COMPILE, "VulkanPipelineCache: cache MISS for op '%s'", opName.c_str());
   totalPipelineCompiles_.fetch_add(1, std::memory_order_relaxed);
 
   // Evicted under the residency budget: rebuild from the exact words this

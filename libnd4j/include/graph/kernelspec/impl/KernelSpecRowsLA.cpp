@@ -13,21 +13,21 @@
 // SD_COMMON_TYPES (diag) or read generically (diag_part), so the rows carry KDT_COMMON_TYPES as matrix_diag_part
 // does.
 //
-// Body-less rows (the KernelSpecRowsQT.cpp / KernelSpecRowsMO.cpp precedent). segment_gemm, eig,
-// logdet, lstsq, solve_ls and sqrtm cannot yet be stated EXACTLY, and a row whose lanes compute something other than
-// native is worse than no row, so each registers a row WITHOUT a body, composite or program: every lane declines it
-// with RouteCause::NO_PROGRAM and native runs it exactly as before. The row states the native contract the catalog
-// checks -- the op's identity, its arity, a sample call native executes (values chosen so the factorizations are
-// defined), traits that are a subset of the op-local descriptor's, admission through native DECLARE_TYPES
-// (effectiveKernelSpecDtypes, so the hand mask narrows nothing) -- and its notes name the exact primitive whose
-// landing upgrades it to a program:
-//   segment_gemm     a grouped-GEMM contract over a segment table (MatmulContract), first-expert-wins on overlap and
-//                    a zero row for an uncovered token (segment_gemm_ops.cpp:45-49).
+// Body-less rows (the KernelSpecRowsQT.cpp / KernelSpecRowsMO.cpp precedent). eig and sqrtm cannot yet be stated
+// EXACTLY, and a row whose lanes compute something other than native is worse than no row, so each registers a row
+// WITHOUT a body, composite or program: every lane declines it with RouteCause::NO_PROGRAM and native runs it exactly
+// as before. The row states the native contract the catalog checks -- the op's identity, its arity, a sample call
+// native executes (values chosen so the factorizations are defined), traits that are a subset of the op-local
+// descriptor's, admission through native DECLARE_TYPES (effectiveKernelSpecDtypes, so the hand mask narrows nothing)
+// -- and its notes name the exact primitive whose landing upgrades it to a program:
+//   eig, sqrtm       an iterative every-lane eigen / Schur emitter, their own design task (above).
+// The LINALG rows of this file state a carried program (LinalgTemplates.h):
 //   logdet           LinalgOpKind::LOGDET_CHOLESKY: sum(log(diag(L)^2)) of the Cholesky factor
 //                    (helpers/cpu/lup.cpp logdetFunctor).
 //   lstsq, solve_ls  LinalgOpKind::LSTSQ: bArg 0 fast (default true) solves the normal equations through Cholesky
-//                    with tArg 0 the L2 term, else QR (helpers/cpu/lstsq.cpp:60-120).
-//   eig, sqrtm       an iterative every-lane eigen / Schur emitter, their own design task (above).
+//                    with tArg 0 the L2 term, else QR (helpers/cpu/lstsq.cpp:70-135). Its products are native's GEMM
+//                    wherever a native kernel exists, so the program runs on a descriptor artifact only
+//                    (carried::linalgReason).
 // batched_gemm_bp (ADR-0204 (f)) has a program: four RowGraphs (transA x transB) whose GEMM nodes read the TENSOR alpha
 // at run time, fused into each GEMM's epilogue as native fuses it into each bgemm call (batched_gemm.cpp:264-272); it
 // is a MATMUL composite row, the tensormmul_bp precedent.
@@ -214,6 +214,7 @@ bool registerLARows(std::string* err) {
   // row's defaults state the canonical contraction.
   {
     extern const RowGraph kTensormmulBpGraph;
+    extern const RowGraph kTensormmulBpScalarDcGraph;
     require(KernelSpecBuilder("tensormmul_bp")
                 .category(KernelCategory::MATMUL)
                 .traits(kernelCategoryTrait(KernelCategory::MATMUL))
@@ -225,8 +226,9 @@ bool registerLARows(std::string* err) {
                 .iArgDefault("axis1_0", 3, 0)
                 .sampleInputShapes(std::vector<std::vector<int64_t>>{{3, 4}, {4, 5}, {3, 5}, {3, 5}})
                 .composite(&kTensormmulBpGraph)
+                .compositeAlternatives({&kTensormmulBpScalarDcGraph})
                 .notes("tensormmul_bp: dA = dC x B^T and dB = A^T x dC through native's transpose folds "
-                       "(kTensormmulBpGraph); the canonical rank-2 contraction only")
+                       "(kTensormmulBpGraph); full or broadcastable scalar dC")
                 .registerSpec(&rowErr));
   }
 #endif
@@ -242,6 +244,14 @@ bool registerLARows(std::string* err) {
     extern const RowGraph kBatchedGemmBpTransAGraph;
     extern const RowGraph kBatchedGemmBpTransBGraph;
     extern const RowGraph kBatchedGemmBpTransABGraph;
+    extern const RowGraph kBatchedGemmBpB2ScalarGraph;
+    extern const RowGraph kBatchedGemmBpB2ScalarTransAGraph;
+    extern const RowGraph kBatchedGemmBpB2ScalarTransBGraph;
+    extern const RowGraph kBatchedGemmBpB2ScalarTransABGraph;
+    extern const RowGraph kBatchedGemmBpB2VecGraph;
+    extern const RowGraph kBatchedGemmBpB2VecTransAGraph;
+    extern const RowGraph kBatchedGemmBpB2VecTransBGraph;
+    extern const RowGraph kBatchedGemmBpB2VecTransABGraph;
     require(KernelSpecBuilder("batched_gemm_bp")
                 .category(KernelCategory::MATMUL)
                 .traits(kernelCategoryTrait(KernelCategory::MATMUL))
@@ -254,7 +264,11 @@ bool registerLARows(std::string* err) {
                 .alternativeSampleCall({{}, {}, {4, 3}, {5, 4}, {3, 5}}, {1, 1})
                 .composite(&kBatchedGemmBpGraph)
                 .compositeAlternatives(
-                    {&kBatchedGemmBpTransAGraph, &kBatchedGemmBpTransBGraph, &kBatchedGemmBpTransABGraph})
+                    {&kBatchedGemmBpTransAGraph, &kBatchedGemmBpTransBGraph, &kBatchedGemmBpTransABGraph,
+                     &kBatchedGemmBpB2ScalarGraph, &kBatchedGemmBpB2ScalarTransAGraph,
+                     &kBatchedGemmBpB2ScalarTransBGraph, &kBatchedGemmBpB2ScalarTransABGraph,
+                     &kBatchedGemmBpB2VecGraph, &kBatchedGemmBpB2VecTransAGraph, &kBatchedGemmBpB2VecTransBGraph,
+                     &kBatchedGemmBpB2VecTransABGraph})
                 .notes("batched_gemm_bp: dLdA / dLdB are GEMMs fused with the run-time alpha (ADR-0204 (f)), dLdAlpha = "
                        "sum(op(A) op(B) * dLdC) in native's order, dLdBeta = 0; one batch entry, rank-0 alpha / beta")
                 .registerSpec(&rowErr));
@@ -294,8 +308,8 @@ bool registerLARows(std::string* err) {
               .inputs(1)
               .sampleInputShapes({{3, 3}})
               .sampleInputValues({kSpdMatrixSample})
-              .notes("body-less: general real eigendecomposition into (re, im) pairs; needs an iterative every-lane "
-                     "eigen emitter (Hessenberg + shifted QR), its own design task")
+              .linalgProgram(LinalgOpKind::EIG)
+              .notes("general real eigendecomposition into (re, im) pairs via real Schur form (Hessenberg + Francis QR)")
               .registerSpec(&rowErr));
 #endif
 
@@ -309,8 +323,9 @@ bool registerLARows(std::string* err) {
               .inputs(1)
               .sampleInputShapes({{2, 3, 3}})
               .sampleInputValues({kSpdBatchSample})
-              .notes("body-less: sum(log(diag(L)^2)) of each matrix's Cholesky factor L; needs "
-                     "LinalgOpKind::LOGDET_CHOLESKY over the shared Cholesky primitive")
+              .linalgProgram(LinalgOpKind::LOGDET_CHOLESKY)
+              .notes("sum(log(diag(L)^2)) of each matrix's Cholesky factor L: the LINALG program over the shared "
+                     "Cholesky factorization")
               .registerSpec(&rowErr));
 #endif
 
@@ -325,8 +340,9 @@ bool registerLARows(std::string* err) {
               .inputs(2)
               .sampleInputShapes({{4, 3}, {4, 2}})
               .sampleInputValues({kFullRankTallSample, {}})
-              .notes("body-less: least squares through Cholesky of A^T A + l2 I (fast, default) or QR; needs "
-                     "LinalgOpKind::LSTSQ over the shared Cholesky / QR / triangular-solve primitives")
+              .linalgProgram(LinalgOpKind::LSTSQ)
+              .notes("least squares through Cholesky of A^T A + l2 I (fast, default) or QR: the LINALG program over "
+                     "the shared Cholesky / QR factorizations and the triangular solve's accumulator")
               .registerSpec(&rowErr));
   require(KernelSpecBuilder("solve_ls")
               .category(KernelCategory::LINEAR_SOLVE)
@@ -335,8 +351,8 @@ bool registerLARows(std::string* err) {
               .inputs(2)
               .sampleInputShapes({{4, 3}, {4, 2}})
               .sampleInputValues({kFullRankTallSample, {}})
-              .notes("body-less: lstsq's equation (solve_ls keeps an empty output non-empty-shaped); needs "
-                     "LinalgOpKind::LSTSQ")
+              .linalgProgram(LinalgOpKind::LSTSQ)
+              .notes("lstsq's equation and program (solve_ls keeps an empty output non-empty-shaped)")
               .registerSpec(&rowErr));
 #endif
 
@@ -350,8 +366,8 @@ bool registerLARows(std::string* err) {
               .inputs(1)
               .sampleInputShapes({{2, 3, 3}})
               .sampleInputValues({kSpdBatchSample})
-              .notes("body-less: principal matrix square root (Schur form); needs an iterative every-lane Schur "
-                     "emitter, its own design task")
+              .linalgProgram(LinalgOpKind::SQRTM)
+              .notes("principal real matrix square root via real Schur form and Bjorck-Hammarling recurrence")
               .registerSpec(&rowErr));
 #endif
   return ok;

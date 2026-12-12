@@ -632,6 +632,24 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     // non-capturable"). SyncOverride: the frozen steady state has
     // needsSync()=false, and without it executeSlot skips registerSpecialUse,
     // so the next step would read stale device data.
+    if (segment.def.selectedBackend == SelectedBackend::EMULATED_REPLAY) {
+      allSegmentsUsedGraph = false;
+      SyncOverride frozenEmulatedSync(*this, "vulkan_frozen_fast_path_emulated");
+      const Status emuStatus =
+          executeSegmentEmulatedReplay(segment, externalInputs,
+                                       numExternalInputs, stream);
+      runProbe.count(runAccounting, segment, totalGraphReplays_, emuStatus);
+      if (emuStatus != Status::OK) {
+        return vulkanPlanFailure(
+            "Vulkan frozen emulated-replay segment " +
+            std::to_string(segment.def.startSlot) + "-" +
+            std::to_string(segment.def.endSlot) + " returned " +
+            sd::statusName(emuStatus) + " (" +
+            std::to_string(static_cast<int>(emuStatus)) + ")",
+            emuStatus);
+      }
+      continue;
+    }
     if (!segment.def.isCapturable &&
         segment.def.selectedBackend == SelectedBackend::SLOT_BY_SLOT) {
       allSegmentsUsedGraph = false;
@@ -692,6 +710,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         status = guardStatus;
       } else {
         GraphBackendRequest req = makeSegmentGraphBackendRequest(segment);
+        if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+          req.liveOutputSlots = outputSlots_;
+          req.numLiveOutputSlots = totalOutputSlots_;
+        }
         status = segment.resolvedGraphBackend->executeSegment(
             req, segment, slots_, externalInputs, numExternalInputs,
             outputSlots_, totalOutputSlots_, stream);

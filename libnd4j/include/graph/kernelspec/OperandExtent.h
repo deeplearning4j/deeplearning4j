@@ -46,6 +46,10 @@ struct OperandExtentCall {
   // The real outputs' dtypes, one per output the call wires; null when the caller holds none -- a MAP row's index space
   // is a shape alone, so only a RowGraph's call carries them.
   const std::vector<DataType>* outputTypes = nullptr;
+  // Output 0's element strides when the caller holds a SlotDescriptor; null when only shapes are known.
+  const std::vector<LongType>* outputStrides = nullptr;
+  // Per-output optional/elided mask from SlotDescriptor::optionalOutputs; null when none is carried.
+  const std::vector<uint8_t>* optionalOutputs = nullptr;
   // The real inputs' memory orders (SlotOperand::order, 'c' or 'f'), one per entry of `inputShapes`; null when the
   // caller wires none. A rule that mirrors a native reshape in the operand's own ordering reads them
   // (reduce_prod_bp's squeezed gradO: gradO->reshape(gradO->ordering(), ...)).

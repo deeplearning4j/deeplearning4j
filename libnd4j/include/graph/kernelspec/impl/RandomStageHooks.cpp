@@ -479,8 +479,19 @@ RandomFamilyPlan& drawPlan(const RowDispatch& d, RandomFamilyPlan& plan) {
   // a floating program; the tensor-operand checks right below this call compare against
   // plan.storage directly (every operand of a transform-style row shares the output's real
   // storage dtype).
-  plan.map = describeRandomGenerationMap(d.row, static_cast<int>(s.inputs.size()), static_cast<int>(s.tArgs.size()),
-                                         plan.drawStorage);
+  const bool legacyPerElementBernoulli =
+      d.row->identity == KernelIdentityKind::LEGACY &&
+      program.kind == ConstantGenRngKind::BERNOULLI &&
+      s.inputs.size() == 1 && DataTypeUtils::isR(operandLiveType(s.inputs[0]));
+  plan.map = describeRandomGenerationMap(
+      d.row, static_cast<int>(s.inputs.size()),
+      legacyPerElementBernoulli ? std::max(1, static_cast<int>(s.tArgs.size()))
+                                : static_cast<int>(s.tArgs.size()),
+      plan.drawStorage);
+  if (legacyPerElementBernoulli && plan.map.ok() && plan.map.inputs.size() == 2 &&
+      plan.map.inputs[1].source == RandomGenerationMapInput::Source::ARGUMENT) {
+    plan.map.inputs[1] = RandomGenerationMapInput{RandomGenerationMapInput::Source::TENSOR, 0, false};
+  }
   if (plan.map.ok()) {
     for (const RandomGenerationMapInput& input : plan.map.inputs) {
       if (input.source == RandomGenerationMapInput::Source::DRAW) plan.draws = true;
@@ -534,7 +545,10 @@ RandomFamilyPlan& drawPlan(const RowDispatch& d, RandomFamilyPlan& plan) {
     for (const SlotOperand& input : s.inputs) inputShapes.push_back(extentsOf(input.shape));
     const bool legacyPerElementParams =
         d.row->identity == KernelIdentityKind::LEGACY &&
-        (program.kind == ConstantGenRngKind::POISSON || program.kind == ConstantGenRngKind::GAMMA) &&
+        (program.kind == ConstantGenRngKind::POISSON || program.kind == ConstantGenRngKind::GAMMA ||
+         program.kind == ConstantGenRngKind::BINOMIAL || program.kind == ConstantGenRngKind::GAUSSIAN ||
+         program.kind == ConstantGenRngKind::LOG_NORMAL ||
+         program.kind == ConstantGenRngKind::TRUNCATED_NORMAL) &&
         !s.inputs.empty() && DataTypeUtils::isR(operandLiveType(s.inputs[0]));
     plan.schedule = describeRandomGenerationSchedule(d.row, inputShapes, s.tArgs, extentsOf(plan.shape),
                                                      plan.drawStorage, legacyPerElementParams);

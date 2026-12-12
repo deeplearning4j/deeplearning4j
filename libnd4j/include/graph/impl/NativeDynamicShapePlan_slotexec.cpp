@@ -2438,6 +2438,24 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   int valueIndepCount = 0;
   std::unordered_set<int> frozenOutputSlots;
 
+  // Fused elementwise chain warmup (FUSED_CHAIN_DISPATCH) writes ONLY the final
+  // tail slot's output buffer and bypasses every intermediate chain member's own
+  // outputSlot (including the head). A bypassed member's outputSlot holds stale
+  // or zero-initialized bytes, never its mathematical result, so it must NEVER
+  // be sealed as a frozen constant for backends (e.g. VulkanGraphBackend) to
+  // elide while executing a non-frozen downstream tail.
+  std::vector<bool> fusedChainBypassed(static_cast<size_t>(numSlots_), false);
+  for (int s = 0; s < numSlots_; s++) {
+    const auto& head = slots_[s];
+    if (!head.fusedChain.isFusedChainHead || head.fusedChain.fusedChainLength <= 1) continue;
+    for (int ci = 0; ci < head.fusedChain.fusedChainLength - 1; ++ci) {
+      const int member = head.fusedChain.fusedChainSlots[ci];
+      if (member >= 0 && member < numSlots_) {
+        fusedChainBypassed[static_cast<size_t>(member)] = true;
+      }
+    }
+  }
+
   for (int s = 0; s < numSlots_; s++) {
     auto& sl = slots_[s];
 
@@ -2445,7 +2463,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     // dependsOnExternal[si] == true means a variable external is in the
     // transitive input chain (propagated topologically above). With folding
     // off no output is constant.
-    bool allOutputsConstant = foldingEnabled;
+    bool allOutputsConstant = foldingEnabled && !fusedChainBypassed[static_cast<size_t>(s)];
     for (int o = 0; o < sl.wiring.numOutputs; o++) {
       int si = sl.wiring.outputSlotIndices[o];
       if (si >= 0 && si < totalOutputSlots_ &&

@@ -745,15 +745,15 @@ public class VulkanLegacyOpViewTest {
         }));
     }
 
-    /** One condition for each of the sixteen MatchCondition modes, with finite comparands. */
+    /** One condition for each of the seventeen MatchCondition modes, with finite comparands. */
     private static List<Condition> everyConditionMode() {
         List<Condition> conditions = List.of(Conditions.epsEquals(2.5), Conditions.epsNotEquals(2.5),
                 Conditions.lessThan(0), Conditions.greaterThan(2), Conditions.lessThanOrEqual(0),
                 Conditions.greaterThanOrEqual(3), Conditions.absLessThan(2), Conditions.absGreaterThan(2),
-                Conditions.isInfinite(), Conditions.isNan(), Conditions.absEquals(3), Conditions.notEquals(3),
+                Conditions.isInfinite(), Conditions.isNan(), Conditions.exactEquals(3), Conditions.notEquals(3),
                 Conditions.absGreaterThanOrEqual(3), Conditions.absLessThanOrEqual(1), Conditions.isFinite(),
-                Conditions.notFinite());
-        boolean[] seen = new boolean[16];
+                Conditions.notFinite(), Conditions.absEquals(3));
+        boolean[] seen = new boolean[17];
         for (Condition condition : conditions) {
             seen[condition.conditionType().index] = true;
         }
@@ -763,7 +763,7 @@ public class VulkanLegacyOpViewTest {
         return conditions;
     }
 
-    /** ops.h MatchConditionBool's sixteen modes, computed in float as the FLOAT kernels compute them. */
+    /** ops.h MatchConditionBool's seventeen modes, computed in float as the FLOAT kernels compute them. */
     private static boolean matches(float d, float compare, float eps, int mode) {
         switch (mode) {
             case 0: return Math.abs(d - compare) <= eps;
@@ -782,6 +782,7 @@ public class VulkanLegacyOpViewTest {
             case 13: return Math.abs(d) <= compare;
             case 14: return Float.isFinite(d);
             case 15: return !Float.isFinite(d);
+            case 16: return Math.abs(d) == compare;
             default: throw new IllegalArgumentException("mode " + mode);
         }
     }

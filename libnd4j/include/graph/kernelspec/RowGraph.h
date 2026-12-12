@@ -757,13 +757,21 @@ struct RowGraphNode {
   // KEYED_FOLD: `operands` = {values..., keys...} (the LAST operands are the
   // key streams, one per key axis); iArgs = {keyCount, keyAxis0, ...} where
   // keyCount is the class count (a SHAPE binding of the values' class axis or
-  // a PARENT_IARG). Ascending index order, DOUBLE accumulator (matching the
-  // reference hook in ReferenceLaneHarness.cpp; the caller narrows via a
-  // cast node), identity start (0.0 for empty classes), out-of-range keys
-  // dropped: Option (S) lowers rank-1 KEYED_FOLD onto the segment-SUM
-  // ScatterIndexProgram with SegmentKeyDomain::DROP_OUTSIDE (multi-rank
-  // declines honestly until a consumer exists). keyCount etc. live in iArgs
-  // so rowGraphWithInputCasts/BindOperandTypes treat them like every other binding.
+  // a PARENT_IARG). Ascending index order, identity start (zero for empty
+  // classes), out-of-range keys dropped: Option (S) lowers rank-1 KEYED_FOLD
+  // onto the segment-SUM ScatterIndexProgram with
+  // SegmentKeyDomain::DROP_OUTSIDE (multi-rank declines honestly until a
+  // consumer exists). keyCount etc. live in iArgs so
+  // rowGraphWithInputCasts/BindOperandTypes treat them like every other binding.
+  //
+  // The accumulator, which is also the result's type: DOUBLE (the caller
+  // narrows via a cast node), or, for the one-values one-key-stream fold,
+  // the type iArgs[2] states (a DataType ordinal, usually a DTYPE binding).
+  // A stated accumulator is one rowGraphKeyedFoldAccumulator admits and the
+  // values' own type, so the graph casts its values to it first: FLOAT32
+  // sums round at every add as a native float accumulator does, INT64 sums
+  // wrap modulo 2^64. The reference hook (ReferenceLaneHarness.cpp) and the
+  // lowering (RowDispatchSelect.cpp) both read it.
 
   // ── The multi-result node (ADR-0184 D2) ──
   // A CALL node whose row returns 1 + moreResults.size() results: result 0 is
@@ -857,7 +865,21 @@ struct RowGraph {
   // axis set reads only from an operand the description holds. Non-empty: rowGraphSampleRow replaces its row's
   // literalIntInputs with them. Appended last for the same reason.
   std::vector<LiteralIntInputSpec> sampleLiteralIntInputs;
+  // This graph's OWN sample boolean arguments, for a graph its row selects by a flag's VALUE (concat_bp's B_ARG(0):
+  // the axis is read from a tensor operand). Non-empty: rowGraphSampleRow replaces its row's sampleBArgs with them.
+  // Appended last for the same positional-initialization reason.
+  std::vector<bool> sampleBArgs;
+  // true: this graph's sample (rowGraphSampleRow) carries none of its row's iArgDefaults, nor any sampleIArgs of its
+  // own: a form native selects by the integer arguments' ABSENCE (concat_bp's axis tensor stands in for the axis
+  // iArg). Appended last for the same reason.
+  bool sampleWithoutIArgs = false;
 };
+
+// The accumulators a KEYED_FOLD node may state in iArgs[2] (RowGraphNode's KEYED_FOLD doc): the types a native
+// accumulator holds as themselves, DOUBLE and FLOAT32 for a floating sum and INT64 for an integer sum that wraps.
+inline bool rowGraphKeyedFoldAccumulator(DataType type) {
+  return type == DataType::DOUBLE || type == DataType::FLOAT32 || type == DataType::INT64;
+}
 
 // The RowGraph data declarations this file provides (impl/RowGraph.cpp).
 // `extern`, not merely `const`: a namespace-scope `const` has internal
@@ -912,6 +934,14 @@ extern const RowGraph kKvCacheQuantizeFp8E4M3Graph;
 extern const RowGraph kKvCacheQuantizeFp8E5M2Graph;
 extern const RowGraph kKvCacheQuantizeInt4Graph;
 extern const RowGraph kKvCacheQuantizeInt4OddGraph;
+extern const RowGraph kKvCacheQuantizeInt8InlineGraph;
+extern const RowGraph kKvCacheQuantizeFp8E4M3InlineGraph;
+extern const RowGraph kKvCacheQuantizeFp8E5M2InlineGraph;
+extern const RowGraph kKvCacheQuantizeInt4InlineGraph;
+extern const RowGraph kKvCacheQuantizeInt4OddInlineGraph;
+extern const RowGraph kFakeQuantWithMinMaxVarsGraph;
+extern const RowGraph kFakeQuantWithMinMaxVarsArgsGraph;
+extern const RowGraph kFakeQuantWithMinMaxVarsPerChannelGraph;
 
 // The ctc_loss forward-loss composite (U7 rowgraph-loop UNIT 3; the ADR-0184
 // decision-3 CTC exception migration's first consumer): the forward half of
@@ -1119,7 +1149,9 @@ KernelSpec rowGraphSampleRow(const KernelSpec& row, const RowGraph& graph);
 //   _s<d0>x<d1>...      per RowGraph::sampleInputShapes entry, in operand order (a rank-0 shape is "_s")
 //   _n                  RowGraph::sampleWithoutTArgs
 //   _t<number>          per RowGraph::sampleTArgs entry, in order
+//   _z                  RowGraph::sampleWithoutIArgs
 //   _i<ordinal>v<int>   per RowGraph::sampleIArgs pair, in declared order
+//   _b<0|1>...          RowGraph::sampleBArgs, one digit per flag in order, when the graph declares any
 //   _l<operand>v<int>x<int>...  per RowGraph::sampleLiteralIntInputs entry, in declared order
 // An integer is its decimal digits with a leading '-' spelled 'm'. A number is the shortest decimal that reads back as
 // the same double, with '-' spelled 'm', the decimal point 'p' and an exponent's '+' dropped (nan, inf and minf for
@@ -1139,8 +1171,17 @@ std::string rowGraphSelector(const RowGraph& graph);
 // algorithm IS "try composite, then each alternative in order, first
 // non-declining wins", and dispatchRowGraph already runs any one candidate
 // standalone. Callers needing the resulting RowDispatch call dispatchRowGraph
-// themselves on the returned graph; this only answers "which graph".
+// themselves on the returned graph; this only answers "which graph". A row with a call-built graph
+// (callBuiltRowGraph) answers with that graph when every declared one declines.
 const RowGraph* selectedRowGraphFor(const KernelSpec& row, const SlotDescriptor& sample);
+
+// The graph of a call no declared graph states. A row whose native op branches on more arguments than a declared list
+// can enumerate (lstmLayer_bp: five integer arguments, eight flags, up to seven floating ones) states one builder
+// beside its declared sample graphs: the graph of `call`, built from the call's own arguments the first time dispatch
+// sees them and kept for the process, one per distinct argument set. Null for a row with no builder, and -- with
+// native's own reason in `why` -- for a call native refuses. selectCompositeGraph and selectedRowGraphFor try it after
+// the row's declared graphs; the census and the catalog checks read the declared graphs only (rowGraphCandidates).
+const RowGraph* callBuiltRowGraph(const KernelSpec& row, const SlotDescriptor& call, std::string* why = nullptr);
 
 }  // namespace kernelspec
 }  // namespace sd

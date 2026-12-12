@@ -542,6 +542,19 @@ fun Math() =  Namespace("Math") {
         }
     }
 
+    Op("log10") {
+        javaPackage = "org.nd4j.linalg.api.ops.custom"
+        javaOpClass = "Log10"
+        Input(DataType.NUMERIC, "x") { description = "Input tensor" }
+        Output(DataType.FLOATING_POINT, "output") { description = "Output tensor" }
+        Doc(Language.ANY, DocScope.ALL){
+            """
+                Elementwise base-10 logarithm: out = log10(x), evaluated in double and rounded once to the input type.
+                log10(0) is -infinity and a negative element is NaN.
+            """.trimIndent()
+        }
+    }
+
     Op("euclideanDistance", reduce3) {
         Doc(Language.ANY, DocScope.ALL){
             """

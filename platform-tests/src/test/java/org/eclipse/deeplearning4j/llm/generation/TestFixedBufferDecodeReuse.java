@@ -1107,7 +1107,8 @@ public class TestFixedBufferDecodeReuse {
                     String backend = DspPlanAssertions.getSegmentCompiledBackend(model, segment);
                     if (segment > 0) backends.append(',');
                     backends.append(segment).append('=').append(backend);
-                    if ("Triton GPU".equals(backend) || "Triton CPU".equals(backend)) sawTriton = true;
+                    if ("Triton GPU".equals(backend) || "Triton CPU".equals(backend) || "Vulkan".equals(backend))
+                        sawTriton = true;
                 }
 
                 int sampledToken = -1;

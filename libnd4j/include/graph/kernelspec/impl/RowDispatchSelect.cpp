@@ -622,49 +622,59 @@ static std::string restateSliceWindow(const KernelSpec& row, const SlotDescripto
       hit = a == 0 ? axisHit : g.binary(ExprOp::AND, hit, axisHit);
       position[a] = q;
     }
+    const bool masked = row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
+    const int dataIdx = (!masked && s.inputs.size() == 4) ? 3 : 1;
     Expr value;
     if (call.broadcast) {
-      value = g.input(1);
+      value = g.input(dataIdx);
     } else {
       // A miss reads position 0 of every axis, which a non-empty dL/dz holds; the select below discards it.
       std::vector<Expr> coordinates;
       for (const int xAxis : call.dataAxisOf)
         coordinates.push_back(xAxis < 0 ? zero : index(select(hit, position[static_cast<size_t>(xAxis)], zero)));
-      value = g.inputGather(1, coordinates);
+      value = g.inputGather(dataIdx, coordinates);
     }
     root = rank == 0 ? value : select(hit, value, g.c(0.0));
   }
   g.setRoot(root);
   const std::string invalid = g.validate();
   if (!invalid.empty()) return "the window program is malformed: " + invalid;
+  const bool masked = row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
+  const int dataIdx = (!masked && s.inputs.size() == 4) ? 3 : 1;
   // One float-output signature (x of any type, dL/dz of any type, rounded once into the floating output) and one
   // integral one (integer or boolean x and dL/dz, whose output is their join: operand_gradient_type.h). The output
   // type is the slot's own (the op's shape function), never x's: widen only.
   KernelTypeSignature floating;
-  floating.inputs = {KDT_COMMON_TYPES, KDT_COMMON_TYPES};
+  floating.inputs.assign(s.inputs.size(), KDT_COMMON_TYPES);
   floating.sameInputTypes = false;
   floating.output = KDT_FLOAT_TYPES;
   floating.outputRule = KernelOutputRule::ANY_IN_MASK;
   floating.bodyDescribes = true;
   KernelTypeSignature integral;
-  integral.inputs = {KDT_INTEGER_TYPES | KDT_BOOL, KDT_INTEGER_TYPES | KDT_BOOL};
+  integral.inputs.assign(s.inputs.size(), KDT_COMMON_TYPES);
+  integral.inputs[0] = KDT_INTEGER_TYPES | KDT_BOOL;
+  integral.inputs[static_cast<size_t>(dataIdx)] = KDT_INTEGER_TYPES | KDT_BOOL;
   integral.sameInputTypes = false;
   integral.output = KDT_INTEGER_TYPES | KDT_BOOL;
   integral.outputRule = KernelOutputRule::ANY_IN_MASK;
   integral.compute = KernelComputeType::INTEGRAL;
   integral.bodyDescribes = true;
   resolved.signatures = {floating, integral};
+  resolved.numInputs = static_cast<int>(s.inputs.size());
   resolved.body = std::move(g);
   resolved.hasBody = true;
   resolved.category = KernelCategory::SHAPE_MAPPED_ELEMENTWISE;
   resolved.layoutExpansion = LayoutExpansion::NONE;
   resolved.sliceWindowScatter = false;
-  // x is never read (its shape is the index space); dL/dz is read through the gather, or as its one element.
-  resolved.alignments = {KernelOperandAlignment::SAME_SHAPE,
-                         call.broadcast ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED};
+  // x is never read (its shape is the index space); dL/dz is read through the gather, or as its one element;
+  // any tensor window control inputs are unread by the kernel body.
+  resolved.alignments.assign(s.inputs.size(), KernelOperandAlignment::GATHERED);
+  resolved.alignments[0] = KernelOperandAlignment::SAME_SHAPE;
+  resolved.alignments[static_cast<size_t>(dataIdx)] =
+      call.broadcast ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED;
   resolved.operandReads.clear();
   std::ostringstream what;
-  what << "sliceWindow:r" << rank << ":m";
+  what << "sliceWindow:r" << rank << ":n" << s.inputs.size() << ":d" << dataIdx << ":m";
   if (call.broadcast) {
     what << 'b';
   } else {
@@ -746,6 +756,46 @@ void describeMap(RowDispatch& d, const KernelSpec* row) {
     if (!why.empty()) return decline(d, spec->name + ": " + why);
     spec = internProgramSpec(spellKey(spec, identity), resolved);
   }
+  if ((spec->name == "mergeadd_bp" || spec->name == "mergeavg_bp" || spec->name == "mergemax_bp") &&
+      s.inputs.size() > 3 && s.inputs.size() == s.outputs.size() + 1) {
+    const int n = static_cast<int>(s.outputs.size());
+    KernelSpec resolved = *spec;
+    resolved.numInputs = n + 1;
+    resolved.indexSpaceInput = n;
+    for (KernelTypeSignature& sig : resolved.signatures) {
+      if (!sig.inputs.empty()) sig.inputs.assign(static_cast<size_t>(n + 1), sig.inputs[0]);
+    }
+    resolved.body = ExprGraph();
+    ExprGraph& g = resolved.body;
+    std::vector<Expr> roots;
+    roots.reserve(static_cast<size_t>(n));
+    if (spec->name == "mergeadd_bp") {
+      for (int i = 0; i < n; ++i) roots.push_back(g.input(n));
+    } else if (spec->name == "mergeavg_bp") {
+      const Expr share = g.input(n) / g.c(static_cast<double>(n));
+      for (int i = 0; i < n; ++i) roots.push_back(share);
+    } else {
+      const Expr grad = g.input(n);
+      Expr curMax = g.input(0);
+      std::vector<Expr> win(static_cast<size_t>(n));
+      win[0] = eq(g.c(0.0), g.c(0.0));
+      for (int i = 1; i < n; ++i) {
+        const Expr xi = g.input(i);
+        const Expr wins = logicalAnd(logicalNot(ne(curMax, curMax)), logicalOr(ne(xi, xi), xi > curMax));
+        const Expr notWins = logicalNot(wins);
+        curMax = select(wins, xi, curMax);
+        for (int j = 0; j < i; ++j) win[static_cast<size_t>(j)] = logicalAnd(win[static_cast<size_t>(j)], notWins);
+        win[static_cast<size_t>(i)] = wins;
+      }
+      for (int i = 0; i < n; ++i) roots.push_back(select(win[static_cast<size_t>(i)], grad, g.c(0.0)));
+    }
+    g.setRoot(roots[0]);
+    for (size_t k = 1; k < roots.size(); ++k) g.addOutput(roots[k]);
+    resolved.hasBody = true;
+    resolved.outputs.clear();
+    for (int i = 0; i < n; ++i) resolved.outputs.push_back(KernelOutputSpec{i, false});
+    spec = internProgramSpec(spellKey(spec, "merge:" + std::to_string(n)), resolved);
+  }
   if (spec->usesOffsetRead) {
     const auto uses = collectInputShiftedUses(spec->body);
     const int32_t first = static_cast<int32_t>(spec->numInputs);
@@ -817,6 +867,46 @@ void describeMap(RowDispatch& d, const KernelSpec* row) {
     resolved.body = std::move(body);
     spec = internProgramSpec(spellKey(spec, "callScalars"), resolved);
   }
+  // Reduction gradient MAPs (reduce_sum_bp, reduce_mean_bp, ...) accept an optional
+  // trailing CONTROL axes tensor (input 2) overriding iArgs, matching reduce_sum.cpp:222
+  // (helpers::adjustAxis truncates numeric axes toward zero and validates [-rank, rank)).
+  std::vector<LongType> effectiveIArgs = s.iArgs;
+  if (isGradientMap(*spec) && static_cast<int>(types.size()) == spec->numInputs + 1) {
+    bool hasReducedAxes = false;
+    for (KernelOperandAlignment alignment : spec->alignments) {
+      if (alignment == KernelOperandAlignment::REDUCED_AXES) {
+        hasReducedAxes = true;
+        break;
+      }
+    }
+    if (hasReducedAxes) {
+      const SlotOperand& axesOp = s.inputs.at(static_cast<size_t>(spec->numInputs));
+      if (!axesOp.holdsValues())
+        return decline(d, spec->name + ": the axes input is not a constant or keyed shape control");
+      effectiveIArgs.clear();
+      if (!axesOp.empty()) {
+        const LongType rank = !shapes.empty() ? static_cast<LongType>(shapes[0].size()) : 0;
+        std::vector<bool> seen(static_cast<size_t>(std::max<LongType>(rank, 0)), false);
+        for (double v : axesOp.values) {
+          if (!std::isfinite(v)) return decline(d, spec->name + ": non-finite reduced axis");
+          const double truncV = std::trunc(v);
+          if (truncV < static_cast<double>(-rank) || truncV >= static_cast<double>(rank))
+            return decline(d, spec->name + ": reduced axis " + std::to_string(static_cast<long long>(truncV)) +
+                                  " is outside rank " + std::to_string(rank));
+          const LongType ax = static_cast<LongType>(truncV);
+          const LongType norm = ax < 0 ? ax + rank : ax;
+          if (!seen[static_cast<size_t>(norm)]) {
+            seen[static_cast<size_t>(norm)] = true;
+            effectiveIArgs.push_back(norm);
+          }
+        }
+      }
+      types.pop_back();
+      shapes.pop_back();
+      strides.pop_back();
+      orders.pop_back();
+    }
+  }
   bool* bArgs = new bool[s.bArgs.empty() ? 1 : s.bArgs.size()];
   for (size_t i = 0; i < s.bArgs.size(); ++i) bArgs[i] = s.bArgs[i] != 0;
   const std::optional<LongType> shapeAxis = indexReadShapeAxis(s);
@@ -824,7 +914,8 @@ void describeMap(RowDispatch& d, const KernelSpec* row) {
   const uint8_t fp8CallMode = slotFp8CallMode(s);
   const auto planMap = [&](const KernelSpec* program) {
     return planKernelExprMap(program, types, shapes, orders, outputTypes, outputShapes, tArgs.data(),
-                             static_cast<int>(tArgs.size()), s.iArgs.data(), static_cast<int>(s.iArgs.size()), bArgs,
+                             static_cast<int>(tArgs.size()), effectiveIArgs.data(),
+                             static_cast<int>(effectiveIArgs.size()), bArgs,
                              static_cast<int>(s.bArgs.size()), fp8CallMode, shapeAxis, &strides, &integralScalars);
   };
   d.map = planMap(spec);
@@ -1125,7 +1216,9 @@ void describeLastAxisHalves(RowDispatch& d, const KernelSpec* row) {
   const SlotDescriptor& s = d.slot;
   if (s.inputs.size() != 1) return decline(d, row->name + ": a last-axis-halves row reads exactly one tensor input");
   const std::vector<LongType>& real = s.inputs[0].shape;
-  if (real.empty() || real.back() % 2 != 0) return decline(d, row->name + ": the input's last axis is not even");
+  if (real.empty() || real.back() % 2 != 0)
+    return decline(d, row->name + ": GLU: last dimension must be even, got " +
+                          std::to_string(real.empty() ? 0LL : static_cast<long long>(real.back())));
   const LongType half = real.back() / 2;
   std::vector<LongType> expected = real;
   expected.back() = half;
@@ -2789,6 +2882,11 @@ static std::string bakeRowCallBoundWords(const RowGraphNode& node, RowDispatch& 
 // - That table rides the composite's own SHAPE_TABLE: describeRowGraphNodes hoists the part's sources after every
 //   earlier part's, each evaluated against the part's own slot (integralScalarValues), and the part's stage reads them
 //   at its base (PartArgumentScope). The part's own operand is then dropped.
+// - An iArg its node binds raw to the composite's own iArg (ArgBinding::parentIArg, no boolToInt) is a value of each
+//   execution. The composite stages it as a source of its own: describeRowGraphNodes hoists that source with part -1
+//   over the composite's iArg (RowCallParentSource), so the one SHAPE_TABLE reads the live argument every execution
+//   (integralScalarValues) and the part still reads the word at its base. A caller that collects no such sources
+//   (parentSources == nullptr) keeps the refusal.
 // - Anything else is a value of each execution that the composite would have to stage per part. It is refused here,
 //   typed by kind.
 // BOUND_WORDS literals were already restated as the part's constants (bakeRowCallBoundWords).
@@ -2809,42 +2907,79 @@ static bool rowCallBindingIsPlanFixed(const ArgBinding& binding) {
          binding.kind == ArgBinding::Kind::DTYPE;
 }
 
-static std::string rowCallPartStateRejection(const RowGraphNode& node, RowDispatch& part) {
+// One SCALAR_INTEGRAL source of a row-call part that reads the composite's own iArg (see above): the source's index in
+// the part's integralScalarSources, the composite's iArg ordinal, and the binding's fallback for a call that omits it.
+struct RowCallParentSource {
+  size_t source = 0;
+  int parentIArg = 0;
+  LongType fallback = 0;
+};
+
+static std::string rowCallPartStateRejection(const RowGraphNode& node, RowDispatch& part,
+                                             std::vector<RowCallParentSource>* parentSources) {
   if (!part.matmulParts.empty())
     return "the row is itself a staged composite (its program has parts), which a row-call part does not nest";
   if (part.runtimeState.empty()) return "";
+  size_t shapeTables = 0;
+  size_t generators = 0;
   for (size_t state = 0; state < part.runtimeState.size(); ++state) {
     const RuntimeStateContent content = runtimeStateContent(part, state);
-    if (content != RuntimeStateContent::SHAPE_TABLE)
+    if (content == RuntimeStateContent::SHAPE_TABLE) {
+      ++shapeTables;
+    } else if (content == RuntimeStateContent::GENERATOR) {
+      ++generators;
+    } else {
       return std::string("its program carries a ") + runtimeStateContentLabel(content) +
              " operand, a value of each execution the composite stages for no part (ADR-0194)";
-  }
-  if (part.runtimeState.size() != 1) return "its program carries more than one SHAPE_TABLE operand";
-  if (!part.shapeTableIArgs.empty())
-    return "its program reads size arguments (shapeTableIArgs) from its own SHAPE_TABLE, whose words the composite's "
-           "table does not carry";
-  if (part.mapReadsShapeTableExtents)
-    return "its program reads its extents from its own SHAPE_TABLE records, which name the part's operands and not "
-           "the composite kernel's";
-  for (const RowDispatch::IntegralScalarSource& source : part.integralScalarSources) {
-    if (source.op == ExprOp::INPUT_EXTENT) continue;
-    if (source.op != ExprOp::ARG_PARAM)
-      return std::string("a SCALAR_INTEGRAL source names ") + exprOpName(source.op) + ", which is no call value";
-    // A window value reads every iArg of the call; any other argument value reads its own iArg or bArg.
-    const bool window = exprArgSourceIsSliceWindow(source.selector);
-    const bool bArg = static_cast<ExprArgSource>(source.selector) == ExprArgSource::BARG;
-    const std::vector<ArgBinding>& bindings = bArg ? node.bArgs : node.iArgs;
-    for (size_t k = 0; k < bindings.size(); ++k) {
-      if (!window && static_cast<int32_t>(k) != source.ordinal) continue;
-      if (!rowCallBindingIsPlanFixed(bindings[k]))
-        return std::string("a SCALAR_INTEGRAL source reads ") + (bArg ? "bArg " : "iArg ") + std::to_string(k) +
-               ", which the node binds to a value of the composite's execution (not a literal, shape or dtype): a "
-               "per-part stager for live parent arguments does not exist (ADR-0194)";
     }
   }
-  // The words ride the composite's own SHAPE_TABLE (describeRowGraphNodes); the part binds no operand of its own.
-  part.runtimeState.clear();
-  part.runtimeStateContents.clear();
+  if (shapeTables > 1) return "its program carries more than one SHAPE_TABLE operand";
+  if (generators > 1) return "its program carries more than one GENERATOR operand";
+  if (shapeTables == 1) {
+    if (!part.shapeTableIArgs.empty())
+      return "its program reads size arguments (shapeTableIArgs) from its own SHAPE_TABLE, whose words the composite's "
+             "table does not carry";
+    if (part.mapReadsShapeTableExtents)
+      return "its program reads its extents from its own SHAPE_TABLE records, which name the part's operands and not "
+             "the composite kernel's";
+    std::vector<RowCallParentSource> found;
+    for (size_t at = 0; at < part.integralScalarSources.size(); ++at) {
+      const RowDispatch::IntegralScalarSource& source = part.integralScalarSources[at];
+      if (source.op == ExprOp::INPUT_EXTENT) continue;
+      if (source.op != ExprOp::ARG_PARAM)
+        return std::string("a SCALAR_INTEGRAL source names ") + exprOpName(source.op) + ", which is no call value";
+      // A window value reads every iArg of the call; any other argument value reads its own iArg or bArg.
+      const bool window = exprArgSourceIsSliceWindow(source.selector);
+      const bool bArg = static_cast<ExprArgSource>(source.selector) == ExprArgSource::BARG;
+      const std::vector<ArgBinding>& bindings = bArg ? node.bArgs : node.iArgs;
+      for (size_t k = 0; k < bindings.size(); ++k) {
+        if (!window && static_cast<int32_t>(k) != source.ordinal) continue;
+        if (rowCallBindingIsPlanFixed(bindings[k])) continue;
+        // The composite's own iArg, read as it is: the composite stages the source from its live arguments.
+        if (parentSources != nullptr && !window && !bArg && bindings[k].kind == ArgBinding::Kind::PARENT_IARG &&
+            !bindings[k].boolToInt && bindings[k].parentIndex >= 0) {
+          found.push_back(RowCallParentSource{at, bindings[k].parentIndex, bindings[k].defaultInt});
+          continue;
+        }
+        return std::string("a SCALAR_INTEGRAL source reads ") + (bArg ? "bArg " : "iArg ") + std::to_string(k) +
+               ", which the node binds to a value of the composite's execution (not a literal, shape or dtype, nor the "
+               "composite's own iArg read as it is): a per-part stager for it does not exist (ADR-0194)";
+      }
+    }
+    if (parentSources != nullptr) *parentSources = std::move(found);
+  }
+  // SHAPE_TABLE words ride the composite's own SHAPE_TABLE (describeRowGraphNodes); strip SHAPE_TABLE entries from the
+  // part while keeping any single GENERATOR operand so the part's RandomStageHooks still sees its generator input.
+  std::vector<SlotOperand> keptState;
+  std::vector<RuntimeStateContent> keptContents;
+  for (size_t state = 0; state < part.runtimeState.size(); ++state) {
+    const RuntimeStateContent content = runtimeStateContent(part, state);
+    if (content == RuntimeStateContent::SHAPE_TABLE) continue;
+    keptState.push_back(part.runtimeState[state]);
+    keptContents.push_back(content);
+  }
+  part.runtimeState = std::move(keptState);
+  part.runtimeStateContents = std::move(keptContents);
   return "";
 }
 
@@ -2853,7 +2988,9 @@ RowDispatch stagedRowCallPart(const SlotDescriptor& parent, const RowGraphNode& 
                               const std::vector<SlotOperand>& operands, const SlotOperand& output,
                               const std::vector<int>& roles, int outputScratch, std::string& reason,
                               const std::vector<SlotOperand>& moreOutputs = {},
-                              const std::vector<RowDispatch::PartResultSink>& moreSinks = {}) {
+                              const std::vector<RowDispatch::PartResultSink>& moreSinks = {},
+                              std::vector<RowCallParentSource>* parentSources = nullptr) {
+  if (parentSources != nullptr) parentSources->clear();
   if (moreOutputs.size() != moreSinks.size()) {
     reason = node.rowName + ": a multi-result part names " + std::to_string(moreOutputs.size()) +
              " later result operands but " + std::to_string(moreSinks.size()) + " sinks";
@@ -2895,12 +3032,13 @@ RowDispatch stagedRowCallPart(const SlotDescriptor& parent, const RowGraphNode& 
     reason = node.rowName + ": " + baked;
     return RowDispatch{};
   }
-  const std::string unstaged = rowCallPartStateRejection(node, part);
+  const std::string unstaged = rowCallPartStateRejection(node, part, parentSources);
   if (!unstaged.empty()) {
     reason = node.rowName + ": a row-call part cannot carry its runtime state: " + unstaged;
     return RowDispatch{};
   }
   if (part.slot.outputs.size() != outputs.size()) {
+    if (parentSources != nullptr) parentSources->clear();
     reason = node.rowName + ": the row's program writes " + std::to_string(part.slot.outputs.size()) +
              " results, the node declares " + std::to_string(outputs.size());
     return RowDispatch{};
@@ -2942,7 +3080,49 @@ RowDispatch stagedRowCallPart(const SlotDescriptor& parent, const RowGraphNode& 
 void describeMatmul(RowDispatch& d, const KernelSpec* row) {
   // A row with a declarative RowGraph never reaches here: selectProgram
   // routes it to describeRowGraph first (ADR-0156).
-  if (row->matmulBackwardPair) return describeMatmulBackward(d, row);
+  if (row->matmulBackwardPair) {
+    const SlotDescriptor& s = d.slot;
+    if (s.inputs.size() == 3 && s.outputs.size() == 2 && s.inputs[0].shape.size() == 1 &&
+        s.inputs[1].shape.size() == 1 && s.inputs[2].shape.empty() &&
+        s.inputs[0].shape == s.inputs[1].shape && s.outputs[0].shape == s.inputs[0].shape &&
+        s.outputs[1].shape == s.inputs[1].shape && s.inputs[0].type == s.inputs[1].type &&
+        s.inputs[0].type == s.inputs[2].type && s.outputs[0].type == s.inputs[0].type &&
+        s.outputs[1].type == s.inputs[0].type && (s.iArgs.size() < 4 || s.iArgs[3] == 0)) {
+      const double alpha = s.tArgs.empty() ? 1.0 : s.tArgs[0];
+      KernelSpec resolved = *row;
+      resolved.category = KernelCategory::BINARY_ELEMENTWISE;
+      resolved.matmulBackwardPair = false;
+      resolved.numInputs = 3;
+      resolved.indexSpaceInput = 0;
+      resolved.scalars.clear();
+      resolved.iArgDefaults.clear();
+      resolved.signatures.clear();
+      KernelTypeSignature sig;
+      sig.inputs = {KDT_FLOAT_TYPES, KDT_FLOAT_TYPES, KDT_FLOAT_TYPES};
+      sig.output = KDT_FLOAT_TYPES;
+      sig.sameInputTypes = true;
+      sig.compute = KernelComputeType::NATIVE_FLOAT;
+      sig.bodyDescribes = true;
+      resolved.signatures.push_back(std::move(sig));
+      resolved.body = ExprGraph();
+      ExprGraph& g = resolved.body;
+      Expr dx = g.input(2) * g.input(1);
+      Expr dy = g.input(2) * g.input(0);
+      if (alpha != 1.0) {
+        const Expr a = g.c(alpha);
+        dx = dx * a;
+        dy = dy * a;
+      }
+      g.setRoot(dx);
+      g.addOutput(dy);
+      resolved.hasBody = true;
+      resolved.outputs = {KernelOutputSpec{0, false}, KernelOutputSpec{1, false}};
+      const std::string key = alpha == 1.0 ? "dot_bp" : ("dot_bp:" + std::to_string(alpha));
+      const KernelSpec* interned = internProgramSpec(spellKey(row, key), resolved);
+      return describeMap(d, interned);
+    }
+    return describeMatmulBackward(d, row);
+  }
   if (row->matmulComposedReducePair) return describeXwPlusBBackward(d, row);
   const SlotDescriptor& s = d.slot;
   d.kind = RowProgramKind::MATMUL;
@@ -2964,11 +3144,29 @@ void describeMatmul(RowDispatch& d, const KernelSpec* row) {
       // clears FULLY_WRITING, so the slot needsPrezero). That is Z(+0) * static_cast<Z>(beta) -- NDArray::operator*=
       // builds the scalar in z's type -- a zero signed by beta's cast, NaN where the cast is infinite or NaN, and 0 in
       // an integral z. A caller-supplied output's current content is an operand, not a constant: no FILL states it.
-      if (d.matmul.priorOutputInput >= 0)
-        return decline(d, row->name + ": an empty contraction over a caller-supplied output scales its current "
-                                      "content by beta (z *= beta), which a FILL does not state");
       const DataType out = outputTypeOf(s);
       const double beta = d.matmul.beta;
+      if (d.matmul.priorOutputInput >= 0 && beta != 0.0) {
+        // generic/blas/matmul.cpp emptyContraction with a caller-supplied output and beta != 0: z *= beta.
+        std::vector<RowGraphNode> nodes;
+        nodes.push_back(RowGraphNode{"mul_scalar",
+                                     {RowValue::input(d.matmul.priorOutputInput)},
+                                     RowValue::output(0),
+                                     {},
+                                     {ArgBinding::literal(beta)},
+                                     {}});
+        std::vector<int> scaleInputRanks;
+        scaleInputRanks.reserve(s.inputs.size());
+        for (const SlotOperand& in : s.inputs) scaleInputRanks.push_back(static_cast<int>(in.shape.size()));
+        RowGraph scaleGraph{row->name.c_str(),
+                            /*realInputs=*/static_cast<int>(s.inputs.size()),
+                            /*realOutputs=*/1,
+                            /*rank=*/static_cast<int>(s.outputs.front().shape.size()),
+                            std::move(nodes),
+                            std::move(scaleInputRanks)};
+        describeRowGraph(d, row, scaleGraph);
+        return;
+      }
       d.kind = RowProgramKind::FILL;
       d.fill = FillContract{};
       d.fill.outputType = out;
@@ -3090,6 +3288,15 @@ void describeConstantGeneration(RowDispatch& d, const KernelSpec* row) {
           return decline(d, row->name + ": the IOTA row resolves no value family");
       }
     case ConstantGenExpansion::RNG:
+      if (row->name == "randomuniform") {
+        if (!d.slot.iArgs.empty() && static_cast<DataType>(d.slot.iArgs[0]) != out) {
+          return decline(d, "RandomUniform: data type of output should be equals to given.");
+        }
+        const bool boundsFromTArgs = d.slot.inputs.size() <= 1 || d.slot.tArgs.size() >= 2;
+        if (boundsFromTArgs && d.slot.tArgs.size() < 2) {
+          return decline(d, "RandomUniform: without min/max inputs, min and max must be T-arguments 0 and 1");
+        }
+      }
       d.kind = RowProgramKind::RANDOM_GENERATION;
       d.randomGeneration = describeRandomGenerationProgram(row);
       if (!d.randomGeneration.ok()) return decline(d, d.randomGeneration.reason);
@@ -3221,6 +3428,15 @@ void describeRope(RowDispatch& d, const KernelSpec* row) {
     d.rotation = describeRotationContract(row, shapes, inputTypesOf(s), s.iArgs.data(), static_cast<int>(s.iArgs.size()),
                                           s.tArgs.data(), static_cast<int>(s.tArgs.size()), outputShapeOf(s),
                                           outputTypeOf(s));
+    // Native fusedRoPE (helpers/cpu/fused_llm_ops.cpp:414-415) computes halfRotate = rotateDims / 2;
+    // when headDim == 1 and rotaryDims == 0 (no explicit odd override), halfRotate == 0 so zero
+    // pairs rotate and the entire tensor is copied unchanged as a width-1 identity.
+    if (!d.rotation.reason.empty() && !row->rotaryArgs.sectioned && !row->rotaryArgs.selectedFrequencies &&
+        row->rotaryArgs.cachedInputsStart < 0 && !shapes.empty() && !shapes[0].empty() && shapes[0].back() == 1 &&
+        (s.iArgs.size() <= 2 || s.iArgs[2] == 0) && !s.outputs.empty() && s.outputs[0].shape == shapes[0]) {
+      d.rotation = RotationContract{};
+      return describeCast(d, {0});
+    }
     if (!d.rotation.reason.empty()) return decline(d, d.rotation.reason);
     return bindTypes(d, outputTypeOf(s), outputTypeOf(s));
   }
@@ -3263,7 +3479,22 @@ void describeAttentionFamily(RowDispatch& d, const KernelSpec* row) {
   if (!row->attentionArgs.present)
     return decline(d, row->name + ": the FUSED_ATTENTION row declares neither a forward nor a backward attention ABI");
   d.attention = describeAttentionContract(s);
-  if (!d.attention.supported()) return decline(d, d.attention.reason);
+  if (!d.attention.supported()) {
+    std::string refused;
+    const RowGraph* built = callBuiltRowGraph(*row, s, &refused);
+    if (built != nullptr) {
+      RowDispatch attempt;
+      attempt.row = row;
+      attempt.slot = s;
+      describeRowGraph(attempt, row, *built);
+      if (attempt.nativeReason.empty()) {
+        d = std::move(attempt);
+        return;
+      }
+      return decline(d, attempt.nativeReason);
+    }
+    return decline(d, d.attention.reason);
+  }
   // An active in-place KV cache (dot_product_attention_v2's gguf form, a float cache: the contract rejects INT8) on a
   // lane binding device memory claims the kernel status record for a window that does not fit
   // (kvInPlaceWriteBSHD's whole-window rule, helpers/kv_window.h): the plan's host guard leaves a device-resident or
@@ -3378,10 +3609,23 @@ void describeScatterIndex(RowDispatch& d) {
   // the first out-of-range index row, as native's device kernel does (KERNEL_STATUS_SCATTER_INDEX / _ND_INDEX); the
   // row's update is skipped either way. On a host-memory lane every index is host-actual when the segment runs and
   // the plan's host guard refuses a bad one first (ADR-0145), so the kernel records nothing. A program with no index
-  // row reads no index (native returns first), and a segment program checks none.
+  // row reads no index (native returns first), and a row-shaped segment program checks none.
   if (!program.rowShaped() && !program.segmented() && program.rows > 0 && d.slot.bArgs.size() > 1 &&
       d.slot.bArgs[1] != 0 && dispatchRecordsKernelStatus(d.slot.device)) {
     appendKernelStatusRecord(d, program.singleAxis ? KERNEL_STATUS_SCATTER_INDEX : KERNEL_STATUS_SCATTER_ND_INDEX);
+    const ScatterIndexProgram recording = dispatchScatterIndexProgram(d);
+    if (!recording.supported()) return decline(d, recording.reason);
+  }
+  // segment_* / unsorted_segment_* validate their ids on every call. On a lane binding device memory the ids the host
+  // guard could not read (device-resident, or produced by an op of the plan) are the program's to check: it claims the
+  // record with the first row breaking native's rule, as helpers/cuda/segment.cu's check kernels do
+  // (KERNEL_STATUS_SEGMENT_IDS_ORDER for sorted ids, _RANGE for unsorted ones), and drops a row naming no class either
+  // way. A DROP_OUTSIDE fold (ADR-0204 (a)) validates nothing.
+  const IndexMovement& movement = d.movementOverride != nullptr ? *d.movementOverride : d.row->indexMovement;
+  if (program.segmented() && movement.keyDomain == SegmentKeyDomain::VALIDATE && program.rows > 0 &&
+      dispatchRecordsKernelStatus(d.slot.device)) {
+    appendKernelStatusRecord(d, program.sortedSegments ? KERNEL_STATUS_SEGMENT_IDS_ORDER
+                                                       : KERNEL_STATUS_SEGMENT_IDS_RANGE);
     const ScatterIndexProgram recording = dispatchScatterIndexProgram(d);
     if (!recording.supported()) return decline(d, recording.reason);
   }
@@ -3413,6 +3657,40 @@ void describeCompaction(RowDispatch& d) {
   bool anyDataDependent = false;
   for (bool dependent : bound.outputIsDataDependentLength) anyDataDependent = anyDataDependent || dependent;
   if (!anyDataDependent) d.slot.opTraits &= ~static_cast<uint64_t>(ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  // where_np 3-input selection/replacement accepts an empty replacement when the
+  // mask has no matches (copy x -> output) and accepts a replacement/y operand
+  // whose dtype differs from x/output (cast y to output's dtype first).
+  if (d.compaction.kind == KernelSpec::CompactionKind::WHERE_NP &&
+      d.slot.inputs.size() == 3 && d.slot.outputs.size() == 1) {
+    if (d.compaction.replacement && d.compaction.inputLengths.size() > 2 &&
+        d.compaction.inputLengths[2] == 0) {
+      describeCast(d, {1});
+      return;
+    }
+    const DataType outType = d.slot.outputs[0].type;
+    if (d.slot.inputs[2].type != outType) {
+      std::vector<RowGraphNode> nodes;
+      nodes.push_back(RowGraphNode{"cast", {RowValue::input(2)}, RowValue::node(0),
+                                   {ArgBinding::typeOfOutput(0)}, {}, {}});
+      nodes.push_back(RowGraphNode{"where_np", {RowValue::input(0), RowValue::input(1), RowValue::node(0)},
+                                   RowValue::output(0), {}, {}, {}});
+      RowGraph whereGraph{"where_np",
+                          /*realInputs=*/3,
+                          /*realOutputs=*/1,
+                          /*rank=*/static_cast<int>(d.slot.outputs[0].shape.size()),
+                          std::move(nodes),
+                          {static_cast<int>(d.slot.inputs[0].shape.size()),
+                           static_cast<int>(d.slot.inputs[1].shape.size()),
+                           static_cast<int>(d.slot.inputs[2].shape.size())}};
+      describeRowGraph(d, d.row, whereGraph);
+      return;
+    }
+  }
+  if (d.compaction.kind == KernelSpec::CompactionKind::NON_MAX_SUPPRESSION) {
+    const DataType work = d.compaction.inputTypes.at(0) == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+    bindTypes(d, work, work);
+    return;
+  }
   bindTypes(d, outputTypeOf(d.slot), outputTypeOf(d.slot));
 }
 
@@ -3552,8 +3830,10 @@ void describeKvScatterDynamic(RowDispatch& d, const KernelSpec* row) {
     d.kvScatterDynamic.groups = 1;
     return bindTypes(d, DataType::INT64, DataType::INT64);
   }
-  if (mode != 0) return decline(d, row->name + ": kv_scatter_dynamic mode must be 0 (scatter) or 1 (advance)");
+  if (mode != 0 && mode != 2)
+    return decline(d, row->name + ": kv_scatter_dynamic mode must be 0 (scatter), 1 (advance), or 2 (BSHD window)");
   KvScatterDynamicFacts facts;
+  facts.bshdWindow = (mode == 2);
   facts.staticShapes.resize(static_cast<size_t>(groups));
   facts.presentShapes.resize(static_cast<size_t>(groups));
   facts.dtypes.resize(static_cast<size_t>(groups));
@@ -3650,7 +3930,32 @@ void describeVisionEmbeddingMerge(RowDispatch& d, const KernelSpec* row) {
 // returns, is unaffected either way).
 void selectCompositeGraph(RowDispatch& d, const KernelSpec* row) {
   describeRowGraph(d, row, *row->composite);
-  if (d.nativeReason.empty() || row->compositeAlternatives.empty()) return;
+  if (d.nativeReason.empty()) return;
+  // A row whose calls outnumber its declared graphs builds the graph of this call from the call's own arguments
+  // (callBuiltRowGraph), tried once every declared graph has declined. Its reason is the call's own -- native's
+  // refusal, or the built graph's describe -- so it replaces a declared sample graph's "another call's arguments".
+  const auto tryCallBuiltGraph = [&]() {
+    std::string refused;
+    const RowGraph* built = callBuiltRowGraph(*row, d.slot, &refused);
+    if (built == nullptr) {
+      if (!refused.empty()) d.nativeReason = refused;
+      return;
+    }
+    RowDispatch attempt;
+    attempt.slot = d.slot;
+    attempt.row = d.row;
+    attempt.programSpec = d.programSpec;
+    describeRowGraph(attempt, row, *built);
+    if (attempt.nativeReason.empty()) {
+      d = std::move(attempt);
+      return;
+    }
+    d.nativeReason = attempt.nativeReason;
+  };
+  if (row->compositeAlternatives.empty()) {
+    tryCallBuiltGraph();
+    return;
+  }
   // The reason a fully declined call reports: a candidate whose real arity is not the slot's addresses another form
   // of the call (norm's axes-input graphs against a one-input call), so its "needs N inputs" decline never replaces
   // the reason of a candidate whose arity is the slot's -- that one is the call's own (norm's mode or Frobenius-domain
@@ -3682,6 +3987,7 @@ void selectCompositeGraph(RowDispatch& d, const KernelSpec* row) {
       reasonPassedExtent = reasonPassedExtent || altPassedExtent;
     }
   }
+  tryCallBuiltGraph();
 }
 
 // The CTC family's own describe, factored out of describeSelectedProgram's
@@ -3807,6 +4113,28 @@ void describeSelectedProgram(RowProgramSelector selector, RowDispatch& d) {
   // describer and a REDUCTION row stating a CTC op never reaches the reduce describers. The region is decided here, once;
   // a lane never re-reads the op's arguments.
   if (selector == RowProgramSelector::LINALG) {
+    // generic/linalg/matrix_inverse.cpp: integer/BOOL inputs widen to DOUBLE for LUP inversion and narrow once at
+    // store, so compose cast(DOUBLE) -> matrix_inverse -> cast(output) centrally instead of declining non-float inputs.
+    if (row->linalgOp == LinalgOpKind::INVERSE && s.inputs.size() == 1 && s.outputs.size() == 1 &&
+        !DataTypeUtils::isR(s.inputs[0].type) &&
+        (DataTypeUtils::isZ(s.inputs[0].type) || s.inputs[0].type == DataType::BOOL) &&
+        s.inputs[0].shape.size() >= 2 &&
+        s.inputs[0].shape.back() == s.inputs[0].shape[s.inputs[0].shape.size() - 2] &&
+        s.inputs[0].elements() > 0) {
+      std::vector<RowGraphNode> nodes;
+      nodes.push_back(RowGraphNode{"cast", {RowValue::input(0)}, RowValue::node(0),
+                                   {ArgBinding::literal(static_cast<LongType>(DataType::DOUBLE))}, {}, {}});
+      nodes.push_back(RowGraphNode{"matrix_inverse", {RowValue::node(0)}, RowValue::node(1), {}, {}, {}});
+      nodes.push_back(RowGraphNode{"cast", {RowValue::node(1)}, RowValue::output(0),
+                                   {ArgBinding::typeOfOutput(0)}, {}, {}});
+      RowGraph invGraph{"matrix_inverse",
+                        /*realInputs=*/1,
+                        /*realOutputs=*/1,
+                        /*rank=*/static_cast<int>(s.inputs[0].shape.size()),
+                        std::move(nodes)};
+      describeRowGraph(d, row, invGraph);
+      return;
+    }
     d.kind = RowProgramKind::LINALG;
     // The native ops' own flag arguments: qr B_ARG(0) fullMatrices; svd INT_ARG(0) fullUV, INT_ARG(1) calcUV
     // (describeLinalgContract forces fullUV off without calcUV); solve B_ARG(0) adjoint. Absent optional
@@ -3821,6 +4149,11 @@ void describeSelectedProgram(RowProgramSelector selector, RowDispatch& d) {
       flags.computeUV = iArg(1);
     }
     if (row->linalgOp == LinalgOpKind::SOLVE) flags.adjoint = bArg(0);
+    if (row->linalgOp == LinalgOpKind::LSTSQ) {
+      // lstsq.cpp:38-45: B_ARG(0) fast (true when absent) and T_ARG(0) the L2 term (0 when absent).
+      flags.fast = s.bArgs.empty() || s.bArgs[0] != 0;
+      flags.l2 = s.tArgs.empty() ? 0.0 : s.tArgs[0];
+    }
     std::vector<std::vector<LongType>> inputShapes, outputShapes;
     std::vector<DataType> outputTypes;
     for (const SlotOperand& operand : s.inputs) inputShapes.push_back(operand.shape);
@@ -3969,12 +4302,451 @@ bool describeConvertedRowCall(RowDispatch& d, const KernelSpec* row) {
   return true;
 }
 
+// The nine broadcastable predicate ops (generic/broadcastable, BROADCASTABLE_BOOL_OP_IMPL). `sameShapeIsPairwise`:
+// the op's own body takes NDArray::applyPairwiseTransform for every pair of equal shapes, two rank-0 operands
+// included, before BroadcastHelper::broadcastApply chooses -- the six comparisons; the three logical ops go to
+// broadcastApply directly.
+bool broadcastablePredicateOp(const std::string& name, bool& sameShapeIsPairwise) {
+  static const std::unordered_map<std::string, bool> ops = {
+      {"greater", true},     {"greater_equal", true}, {"less", true},
+      {"less_equal", true},  {"equals", true},        {"not_equals", true},
+      {"boolean_and", false}, {"boolean_or", false},  {"boolean_xor", false}};
+  const auto it = ops.find(name);
+  if (it == ops.end()) return false;
+  sameShapeIsPairwise = it->second;
+  return true;
+}
+
+// True when the call is a broadcastable predicate over operands of two types, lowered as the casts native applies
+// before its kernel and the row's own call over one type. Native compares both operands in one type:
+//   * NDArray::applyPairwiseTransform(BoolOps) and NDArray::applyTrueBroadcast(BroadcastBoolOpsTuple) cast y to x's
+//     type (NDArray.hXX): operands of one shape, a rank-0 x against an array y, and every other broadcast;
+//   * NDArray::applyScalarArr(BoolOps) holds a rank-0 y in scalar_operands::scalarBoolOpComputeType(x, y) and compares
+//     x and y in scalar_operands::scalarKernelType of it: an array x against a rank-0 y, and for the three logical
+//     ops two rank-0 operands as well (BroadcastHelper::broadcastApply; the six comparisons take the pairwise form
+//     for those, the same-shape path of their own bodies).
+// Which conversion applies depends on the operands' shapes, which no signature states, so the call is a graph of its
+// own: each conversion a cast node -- the cast row's rounding is NDArray::cast's -- and then the row over one type.
+// It is built per call and lowered at once, as singleRowCallGraph's is.
+bool describeMixedTypePredicateCall(RowDispatch& d, const KernelSpec* row) {
+  const SlotDescriptor& s = d.slot;
+  bool sameShapeIsPairwise = false;
+  if (!broadcastablePredicateOp(row->name, sameShapeIsPairwise)) return false;
+  if (s.inputs.size() != 2 || s.outputs.size() != 1 || !s.dArgs.empty() || !s.sArgs.empty()) return false;
+  const SlotOperand& x = s.inputs[0];
+  const SlotOperand& y = s.inputs[1];
+  if (x.type == y.type || x.elements() == 0 || y.elements() == 0) return false;
+  const bool xScalar = x.shape.empty();
+  const bool yScalar = y.shape.empty();
+  // The scalar form: a rank-0 y, except where the op's body compared the pair as two operands of one shape first.
+  const bool scalarForm = yScalar && (!xScalar || !sameShapeIsPairwise);
+  DataType compute = x.type;
+  DataType held = y.type;
+  if (scalarForm) {
+    const DataType operandType = scalar_operands::scalarBoolOpComputeType(x.type, y.type);
+    compute = scalar_operands::scalarKernelType(operandType);
+    if (operandType != compute && y.type != operandType) held = operandType;
+  }
+
+  RowGraph graph;
+  graph.opLabel = row->name.c_str();
+  graph.realInputs = 2;
+  graph.realOutputs = 1;
+  graph.inputRanks = {static_cast<int>(x.shape.size()), static_cast<int>(y.shape.size())};
+  const auto castTo = [&graph](const RowValue& value, DataType type) {
+    RowGraphNode node;
+    node.rowName = "cast";
+    node.operands = {value};
+    node.result = RowValue::node(static_cast<int>(graph.nodes.size()));
+    node.iArgs = {ArgBinding::literal(static_cast<LongType>(type))};
+    const RowValue result = node.result;
+    graph.nodes.push_back(std::move(node));
+    return result;
+  };
+  RowValue a = RowValue::input(0);
+  RowValue b = RowValue::input(1);
+  if (x.type != compute) a = castTo(a, compute);
+  DataType bType = y.type;
+  if (held != bType) {
+    b = castTo(b, held);
+    bType = held;
+  }
+  if (bType != compute) b = castTo(b, compute);
+  RowGraphNode call;
+  call.rowName = row->name;
+  call.operands = {a, b};
+  call.result = RowValue::output(0);
+  for (const LongType value : s.iArgs) call.iArgs.push_back(ArgBinding::literal(value));
+  for (const double value : s.tArgs) call.tArgs.push_back(ArgBinding::literal(value));
+  for (const uint8_t value : s.bArgs) call.bArgs.push_back(ArgBinding::literalBoolArg(value != 0));
+  graph.nodes.push_back(std::move(call));
+  describeRowGraph(d, row, graph);
+  return true;
+}
+
+bool describeSpecializedRowCall(RowDispatch& d, const KernelSpec* row) {
+  const SlotDescriptor& s = d.slot;
+  const auto lit = [](LongType v) { return ArgBinding::literal(v); };
+
+  // bits_hamming_distance accepts two equal-length inputs of differing shapes by walking both in
+  // logical C order; reshape input 1 to input 0's shape so the coequal REDUCE contract holds.
+  if (row->name == "bits_hamming_distance" && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      s.inputs[0].shape != s.inputs[1].shape && s.inputs[0].elements() == s.inputs[1].elements()) {
+    RowGraph graph;
+    graph.opLabel = "bits_hamming_distance";
+    graph.realInputs = 2;
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    graph.anyRankInputs = {1};
+    std::vector<ArgBinding> targetDims;
+    targetDims.reserve(s.inputs[0].shape.size());
+    for (LongType dim : s.inputs[0].shape) targetDims.push_back(lit(dim));
+    graph.nodes = {
+        RowGraphNode{"reshape", {RowValue::input(1)}, RowValue::node(0), std::move(targetDims), {}, {}},
+        RowGraphNode{"bits_hamming_distance", {RowValue::input(0), RowValue::node(0)}, RowValue::output(0), {}, {}, {}},
+    };
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // cascade_attention empty operands: an empty query has an empty output (no-op copy), and a
+  // non-empty query with an empty KV cache (kvLen == 0) writes all zeros to the output.
+  if (row->name == "cascade_attention" && s.inputs.size() == 3 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() == 4 && s.inputs[1].shape.size() == 4 && s.inputs[2].shape.size() == 4) {
+    const auto& q = s.inputs[0].shape;
+    const auto& k = s.inputs[1].shape;
+    const auto& v = s.inputs[2].shape;
+    const LongType chunkSize = s.iArgs.empty() ? 512 : s.iArgs[0];
+    const bool valid = chunkSize > 0 && k[0] == q[0] && k[1] == q[1] && k[3] == q[3] && v == k &&
+                       s.outputs[0].shape == q && DataTypeUtils::isR(s.inputs[0].type) &&
+                       s.inputs[1].type == s.inputs[0].type && s.inputs[2].type == s.inputs[0].type &&
+                       s.outputs[0].type == s.inputs[0].type;
+    if (valid && (s.outputs[0].elements() == 0 || k[2] == 0)) {
+      if (s.outputs[0].elements() == 0) {
+        describeCast(d, {0});
+      } else {
+        RowGraph graph;
+        graph.opLabel = "cascade_attention";
+        graph.realInputs = 3;
+        graph.realOutputs = 1;
+        graph.rank = 4;
+        graph.nodes = {RowGraphNode{"zeros_as", {RowValue::input(0)}, RowValue::output(0), {}, {}, {}}};
+        describeRowGraph(d, row, graph);
+      }
+      return true;
+    }
+  }
+
+  // per_layer_embedding with an empty vocab table (ple_weight[0] == 0): every token id is
+  // out-of-range (zero-filled PLE contribution), so output == hidden_states.
+  if (row->name == "per_layer_embedding" && s.inputs.size() == 3 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() == 3 && s.inputs[1].shape.size() == 2 && s.inputs[2].shape.size() == 2 &&
+      s.inputs[1].shape[0] == 0) {
+    const auto& hidden = s.inputs[0].shape;
+    const auto& table = s.inputs[1].shape;
+    const auto& ids = s.inputs[2].shape;
+    if (ids[0] == hidden[0] && ids[1] == hidden[1] && table[1] == hidden[2] && s.outputs[0].shape == hidden &&
+        s.inputs[1].type == s.inputs[0].type && s.outputs[0].type == s.inputs[0].type) {
+      describeCast(d, {0});
+      return true;
+    }
+  }
+
+  // attention_distillation_loss / attention_distillation_loss_grad with remainder teacher heads
+  // (tHeads > sHeads && tHeads % sHeads != 0): student head h averages teacher heads
+  // [h*ratio, (h+1)*ratio) where ratio = tHeads / sHeads; teacher heads past sHeads*ratio are
+  // ungrouped and receive zero gradient. Emitted flat (no nested composite calls).
+  if ((row->name == "attention_distillation_loss" || row->name == "attention_distillation_loss_grad") &&
+      s.inputs.size() == 2 && s.inputs[0].shape.size() == 4 && s.inputs[1].shape.size() == 4) {
+    const auto& student = s.inputs[0].shape;
+    const auto& teacher = s.inputs[1].shape;
+    const bool isGrad = row->name == "attention_distillation_loss_grad";
+    const bool valid = student[0] > 0 && student[1] > 0 && student[2] > 0 && student[3] > 0 &&
+                       teacher[0] == student[0] && teacher[2] == student[2] && teacher[3] == student[3] &&
+                       teacher[1] > student[1] && (teacher[1] % student[1]) != 0 &&
+                       DataTypeUtils::isR(s.inputs[0].type) && DataTypeUtils::isR(s.inputs[1].type) &&
+                       (isGrad ? (s.outputs.size() == 2 && s.outputs[0].shape == student &&
+                                  s.outputs[1].shape == teacher && s.outputs[0].type == s.inputs[0].type &&
+                                  s.outputs[1].type == s.inputs[1].type)
+                               : (s.outputs.size() == 1 && s.outputs[0].shape.empty() &&
+                                  s.outputs[0].type == s.inputs[0].type));
+    if (valid) {
+      const LongType B = student[0];
+      const LongType sHeads = student[1];
+      const LongType seq = student[2];
+      const LongType cols = student[3];
+      const LongType ratio = teacher[1] / sHeads;
+      const LongType usedHeads = sHeads * ratio;
+      const LongType remHeads = teacher[1] - usedHeads;
+      const ArgBinding accType = ArgBinding::accumulatorOf({0, 1}, {});
+      const ArgBinding dbl = lit(static_cast<LongType>(DataType::DOUBLE));
+      const ArgBinding litFalse = ArgBinding::literalBoolArg(false);
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = 2;
+      graph.realOutputs = isGrad ? 2 : 1;
+      graph.rank = 4;
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return id;
+      };
+      const int tUsed = emit("slice", {RowValue::input(1)},
+                             {lit(0), lit(0), lit(0), lit(0), lit(B), lit(usedHeads), lit(seq), lit(cols)});
+      const int sCast = emit("cast", {RowValue::input(0)}, {accType});
+      const int tCast = emit("cast", {RowValue::node(tUsed)}, {accType});
+      const int tGrouped = emit("reshape", {RowValue::node(tCast)},
+                                {lit(B), lit(sHeads), lit(ratio), lit(seq), lit(cols)});
+      const int tAvg = emit("reduce_mean", {RowValue::node(tGrouped)}, {lit(2)}, {}, {litFalse});
+      const int nB = emit("size_at", {RowValue::input(0)}, {lit(0)});
+      const int nSh = emit("size_at", {RowValue::input(0)}, {lit(1)});
+      const int nSeq = emit("size_at", {RowValue::input(0)}, {lit(2)});
+      const int nCols = emit("size_at", {RowValue::input(0)}, {lit(3)});
+      const int n01 = emit("multiply", {RowValue::node(nB), RowValue::node(nSh)});
+      const int n012 = emit("multiply", {RowValue::node(n01), RowValue::node(nSeq)});
+      const int nAll = emit("multiply", {RowValue::node(n012), RowValue::node(nCols)});
+      const int nDbl = emit("cast", {RowValue::node(nAll)}, {dbl});
+      const int diff = emit("subtract", {RowValue::node(sCast), RowValue::node(tAvg)});
+      if (!isGrad) {
+        const int sq = emit("multiply", {RowValue::node(diff), RowValue::node(diff)});
+        const int rowSums = emit("reduce_sum", {RowValue::node(sq)}, {lit(3)}, {}, {litFalse});
+        const int rowFlat = emit("reshape", {RowValue::node(rowSums)}, {lit(-1)});
+        const int totalLoss = emit("reduce_sum", {RowValue::node(rowFlat)}, {lit(0)}, {}, {litFalse});
+        const int totalLossD = emit("cast", {RowValue::node(totalLoss)}, {dbl});
+        const int mseDbl = emit("divide", {RowValue::node(totalLossD), RowValue::node(nDbl)});
+        nodes.push_back(
+            RowGraphNode{"cast", {RowValue::node(mseDbl)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+      } else {
+        const int oneDbl = emit("divide", {RowValue::node(nDbl), RowValue::node(nDbl)});
+        const int twoDbl = emit("add", {RowValue::node(oneDbl), RowValue::node(oneDbl)});
+        const int scaleDbl = emit("divide", {RowValue::node(twoDbl), RowValue::node(nDbl)});
+        const int scaleAcc = emit("cast", {RowValue::node(scaleDbl)}, {accType});
+        const int dStudentAcc = emit("multiply", {RowValue::node(diff), RowValue::node(scaleAcc)});
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(dStudentAcc)}, RowValue::output(0),
+                                     {ArgBinding::typeOfOutput(0)}, {}, {}});
+        const int negGrad = emit("neg", {RowValue::node(dStudentAcc)});
+        const int numHeadsInt = emit("size_at", {RowValue::node(tGrouped)}, {lit(2)});
+        const int numHeadsAcc = emit("cast", {RowValue::node(numHeadsInt)}, {accType});
+        const int tGradGrouped = emit("divide", {RowValue::node(negGrad), RowValue::node(numHeadsAcc)});
+        const int tGrad5 =
+            emit("reshape", {RowValue::node(tGradGrouped)}, {lit(B), lit(sHeads), lit(1), lit(seq), lit(cols)});
+        const int tGradTiled =
+            emit("tile", {RowValue::node(tGrad5)}, {lit(1), lit(1), lit(ratio), lit(1), lit(1)});
+        const int tGradUsedAcc =
+            emit("reshape", {RowValue::node(tGradTiled)}, {lit(B), lit(usedHeads), lit(seq), lit(cols)});
+        const int tGradUsed = emit("cast", {RowValue::node(tGradUsedAcc)}, {ArgBinding::typeOfOutput(1)});
+        const int tRem = emit("slice", {RowValue::input(1)},
+                              {lit(0), lit(usedHeads), lit(0), lit(0), lit(B), lit(remHeads), lit(seq), lit(cols)});
+        const int tRemZeros = emit("zeros_as", {RowValue::node(tRem)});
+        nodes.push_back(RowGraphNode{"concat", {RowValue::node(tGradUsed), RowValue::node(tRemZeros)},
+                                     RowValue::output(1), {lit(1)}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // upsampling2d_bp / upsampling3d_bp with integer gradO: fold in EXACT_DOUBLE_OR_FLOAT32
+  // (DOUBLE for 32/64-bit integer gradO or DOUBLE gradI, FLOAT32 for 8/16-bit integer gradO into
+  // narrower float) via flat non-composite matmul(serialFma=true) nodes.
+  if ((row->name == "upsampling2d_bp" || row->name == "upsampling3d_bp") && s.inputs.size() == 2 &&
+      s.outputs.size() == 1 && DataTypeUtils::isZ(s.inputs[1].type) && DataTypeUtils::isR(s.outputs[0].type)) {
+    const int spatial = (row->name == "upsampling2d_bp") ? 2 : 3;
+    const size_t rank = static_cast<size_t>(spatial) + 2;
+    const bool channelsFirst = !s.iArgs.empty() && static_cast<int>(s.iArgs[0]) != 0;
+    const auto& x = s.inputs[0].shape;
+    const auto& g = s.inputs[1].shape;
+    const int channel = channelsFirst ? 1 : spatial + 1;
+    const int firstSpatial = channelsFirst ? 2 : 1;
+    bool valid = x.size() == rank && g.size() == rank && s.outputs[0].shape == x && g[0] == x[0] &&
+                 g[channel] == x[channel];
+    LongType windowSize = 1;
+    for (int k = 0; k < spatial && valid; ++k) {
+      const LongType inExt = x[firstSpatial + k];
+      const LongType outExt = g[firstSpatial + k];
+      if (inExt <= 0 || outExt <= 0 || (outExt % inExt) != 0) {
+        valid = false;
+      } else {
+        windowSize *= (outExt / inExt);
+      }
+    }
+    if (valid && x[0] > 0 && x[channel] > 0) {
+      const DataType accType =
+          (DataTypeUtils::sizeOfElement(s.inputs[1].type) >= 4 || s.outputs[0].type == DataType::DOUBLE)
+              ? DataType::DOUBLE
+              : DataType::FLOAT32;
+      std::vector<ArgBinding> dims = {lit(x[0])};
+      std::vector<ArgBinding> nonFactorAxes = {lit(0)};
+      if (channelsFirst) {
+        nonFactorAxes.push_back(lit(static_cast<LongType>(dims.size())));
+        dims.push_back(lit(x[channel]));
+      }
+      std::vector<ArgBinding> factorAxes;
+      for (int k = 0; k < spatial; ++k) {
+        nonFactorAxes.push_back(lit(static_cast<LongType>(dims.size())));
+        dims.push_back(lit(x[firstSpatial + k]));
+        factorAxes.push_back(lit(static_cast<LongType>(dims.size())));
+        dims.push_back(lit(g[firstSpatial + k] / x[firstSpatial + k]));
+      }
+      if (!channelsFirst) {
+        nonFactorAxes.push_back(lit(static_cast<LongType>(dims.size())));
+        dims.push_back(lit(x[channel]));
+      }
+      std::vector<ArgBinding> perm = std::move(nonFactorAxes);
+      perm.insert(perm.end(), factorAxes.begin(), factorAxes.end());
+      const ArgBinding bFalse = ArgBinding::literalBoolArg(false);
+      const ArgBinding bTrue = ArgBinding::literalBoolArg(true);
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = 2;
+      graph.realOutputs = 1;
+      graph.rank = static_cast<int>(rank);
+      graph.nodes = {
+          {"cast", {RowValue::input(1)}, RowValue::node(0), {lit(static_cast<LongType>(accType))}, {}, {}},
+          {"reshape", {RowValue::node(0)}, RowValue::node(1), std::move(dims), {}, {}},
+          {"permute", {RowValue::node(1)}, RowValue::node(2), std::move(perm), {}, {}},
+          {"reshape", {RowValue::node(2)}, RowValue::node(3), {lit(-1), lit(windowSize)}, {}, {}},
+          {"slice", {RowValue::node(3)}, RowValue::node(4), {lit(0), lit(0), lit(1), lit(windowSize)}, {}, {}},
+          {"ones_as", {RowValue::node(4)}, RowValue::node(5), {}, {}, {}},
+          {"reshape", {RowValue::node(5)}, RowValue::node(6), {lit(windowSize), lit(1)}, {}, {}},
+          {"matmul", {RowValue::node(3), RowValue::node(6)}, RowValue::node(7), {bFalse, bFalse, bFalse, bTrue},
+           {ArgBinding::literal(1.0)}, {}},
+          {"reshape", {RowValue::node(7)}, RowValue::node(8), {ArgBinding::dimsOfOutput(0)}, {}, {}},
+          {"cast", {RowValue::node(8)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}},
+      };
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // modelopt_fp8_linear / modelopt_nvfp4_linear with empty batch/output or zero inner dimension K:
+  // after validating the structural contract, K == 0 yields a zero-filled output (and m == 0 || n == 0
+  // is a valid empty no-op).
+  if ((row->name == "modelopt_fp8_linear" || row->name == "modelopt_nvfp4_linear") && s.inputs.size() == 4 &&
+      s.outputs.size() == 1 && s.iArgs.size() == 1 && s.tArgs.empty() && s.bArgs.empty()) {
+    const LongType floatOut = s.iArgs[0];
+    const auto& x = s.inputs[0].shape;
+    const auto& w = s.inputs[1].shape;
+    const auto& sc = s.inputs[2].shape;
+    const auto& sec = s.inputs[3].shape;
+    const bool isNv = (row->name == "modelopt_nvfp4_linear");
+    if ((floatOut == 0 || floatOut == 1) && !x.empty() && w.size() == 2 && sec.empty()) {
+      const LongType k = x.back();
+      const LongType n = w[0];
+      LongType m = 1;
+      for (size_t i = 0; i + 1 < x.size(); ++i) m *= x[i];
+      std::vector<LongType> expectedOut = x;
+      expectedOut.back() = n;
+      const DataType xType = s.inputs[0].type;
+      const DataType wType = s.inputs[1].type;
+      const DataType sType = s.inputs[2].type;
+      const DataType secType = s.inputs[3].type;
+      const DataType zType = s.outputs[0].type;
+      const bool numeric = (DataTypeUtils::isR(xType) || DataTypeUtils::isZ(xType)) &&
+                           (DataTypeUtils::isR(zType) || DataTypeUtils::isZ(zType));
+      const bool shapeAndDtypeOk =
+          numeric && s.outputs[0].shape == expectedOut && (floatOut == 0 || zType == DataType::FLOAT32) &&
+          (isNv ? (sc.size() == 2 && (k % 16) == 0 && w[1] == k / 2 && sc[0] == n && sc[1] == k / 16 &&
+                   wType == DataType::UINT8 && sType == DataType::FLOAT8 && secType == DataType::FLOAT32)
+                : (sc.empty() && w[1] == k && wType == DataType::FLOAT8 && sType == DataType::FLOAT32 &&
+                   secType == DataType::FLOAT32));
+      if (shapeAndDtypeOk && (m == 0 || n == 0 || k == 0)) {
+        d.kind = RowProgramKind::FILL;
+        d.fill = FillContract{};
+        d.fill.outputType = zType;
+        d.fill.hasDefinedValue = true;
+        d.fill.fillValue = 0.0;
+        bindTypes(d, zType, zType);
+        return true;
+      }
+    }
+  }
+
+  // random_multinomial (generic/random/multinomial.cpp, helpers/cpu/random.cpp fillRandomMultiNomial):
+  // Gumbel-max trick with uniform draws in [DataTypeUtils::min<Tx>(), 1.0] indexed [B, S, K].
+  if (row->name == "random_multinomial" && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() == 2 && s.inputs[0].elements() > 0 && s.inputs[1].elements() == 1 &&
+      s.outputs[0].shape.size() == 2) {
+    const LongType rawDimC = !s.iArgs.empty() ? (s.iArgs[0] >= 0 ? s.iArgs[0] : s.iArgs[0] + 2) : 1;
+    if (rawDimC == 0 || rawDimC == 1) {
+      const int dimC = static_cast<int>(rawDimC);
+      const int dimA = dimC == 0 ? 1 : 0;
+      const LongType B = s.inputs[0].shape[static_cast<size_t>(dimC)];
+      const LongType K = s.inputs[0].shape[static_cast<size_t>(dimA)];
+      const LongType S = s.outputs[0].shape[static_cast<size_t>(dimA)];
+      if (s.outputs[0].shape[static_cast<size_t>(dimC)] == B && S > 0 && K > 0) {
+        RowGraph graph;
+        graph.opLabel = "random_multinomial";
+        graph.realInputs = 2;
+        graph.realOutputs = 1;
+        graph.rank = 2;
+        graph.inputRanks = {2, static_cast<int>(s.inputs[1].shape.size())};
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return id;
+        };
+        const int flatIn = emit("reshape", {RowValue::input(0)}, {lit(-1), lit(1)});
+        const int firstEl = emit("slice", {RowValue::node(flatIn)}, {lit(0), lit(0), lit(1), lit(1)});
+        if (K == 1) {
+          const int zeroEl = emit("zeros_as", {RowValue::node(firstEl)});
+          const int zeroCast = emit("cast", {RowValue::node(zeroEl)}, {ArgBinding::typeOfOutput(0)});
+          nodes.push_back(
+              RowGraphNode{"tile", {RowValue::node(zeroCast)}, RowValue::output(0), {ArgBinding::dimsOfOutput(0)}, {}, {}});
+        } else {
+          const DataType workType = DataTypeUtils::isR(s.inputs[0].type) ? s.inputs[0].type : DataType::FLOAT32;
+          const double minVal = (workType == DataType::DOUBLE) ? 2.2250738585072014e-308
+                                : (workType == DataType::HALF) ? 6.103515625e-5
+                                                               : 1.1754943508222875e-38;
+          const int outGrid = emit("tile", {RowValue::node(firstEl)}, {ArgBinding::dimsOfOutput(0)});
+          const int bSize = emit("size_at", {RowValue::input(0)}, {lit(dimC)});
+          const int kSize = emit("size_at", {RowValue::input(0)}, {lit(dimA)});
+          const int sSize = emit("size_at", {RowValue::node(outGrid)}, {lit(dimA)});
+          const int bs = emit("multiply", {RowValue::node(bSize), RowValue::node(sSize)});
+          const int bsk = emit("multiply", {RowValue::node(bs), RowValue::node(kSize)});
+          const int shapeVec = emit("reshape", {RowValue::node(bsk)}, {lit(1)});
+          const int u1d = emit("randomuniform", {RowValue::node(shapeVec)}, {lit(static_cast<LongType>(workType))},
+                               {ArgBinding::literal(minVal), ArgBinding::literal(1.0)});
+          const int u3d = emit("reshape", {RowValue::node(u1d)}, {lit(B), lit(S), lit(K)});
+          const int logU = emit("log", {RowValue::node(u3d)});
+          const int negLogU = emit("neg", {RowValue::node(logU)});
+          const int gumbel = emit("log", {RowValue::node(negLogU)});
+          int logitsWork = emit("cast", {RowValue::input(0)}, {lit(static_cast<LongType>(workType))});
+          if (dimC == 1) {
+            logitsWork = emit("transpose", {RowValue::node(logitsWork)}, {lit(1), lit(0)});
+          }
+          const int logits3d = emit("reshape", {RowValue::node(logitsWork)}, {lit(B), lit(1), lit(K)});
+          const int scores = emit("subtract", {RowValue::node(logits3d), RowValue::node(gumbel)});
+          int idx = emit("argmax", {RowValue::node(scores)}, {lit(2)}, {}, {ArgBinding::literalBoolArg(false)});
+          if (dimC == 1) {
+            idx = emit("transpose", {RowValue::node(idx)}, {lit(1), lit(0)});
+          }
+          nodes.push_back(
+              RowGraphNode{"cast", {RowValue::node(idx)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 void selectProgram(RowDispatch& d) {
   const KernelSpec* row = d.row;
   const SlotDescriptor& s = d.slot;
 
   if (hasCompactionProgram(s)) return describeCompaction(d);
   if (describeConvertedRowCall(d, row)) return;
+  if (describeMixedTypePredicateCall(d, row)) return;
+  if (describeSpecializedRowCall(d, row)) return;
   // A selector the row declares names its program whatever the row's category is. The selectors and
   // their precedence are declared once (rowProgramSelectors, RowProgramSelector.h): the first one the
   // row declares describes the slot, and the category switch below is reached only by a row that
@@ -4219,7 +4991,12 @@ void describeRuntimeState(RowDispatch& d) {
   }
   // A composite whose row-call parts read SCALAR_INTEGRAL values carries them in its own SHAPE_TABLE
   // (describeRowGraphNodes hoisted them; ruling a6ef380a), staged by every lane as any dispatch's table is.
-  if (d.kind == RowProgramKind::ROW_GRAPH && !d.integralScalarSources.empty()) appendRuntimeShapeTable(d);
+  // A composite with a single RNG row-call part likewise hoists its GENERATOR operand onto the composite.
+  if (d.kind == RowProgramKind::ROW_GRAPH) {
+    if (!d.integralScalarSources.empty()) appendRuntimeShapeTable(d);
+    if (d.randomStateSource != RowDispatch::RandomStateSource::NONE)
+      appendState(RuntimeStateContent::GENERATOR, DataType::UINT32, 4);
+  }
   // A positive per-step seed is not a generator root. Both it and the
   // stop-policy position are live scalar operands, even when their initial
   // values leave suppression closed. Only context draws consume a generator.
@@ -4886,6 +5663,9 @@ struct RowGraphLoweringPolicy {
     }
     if (rec.family != RowGraphNodeFamily::ROW_CALL) return;
     const KernelSpec* called = KernelSpecRegistry::getInstance().find(node.rowName);
+    if (called != nullptr && called->category == KernelCategory::CONSTANT_GENERATION &&
+        metaConstantGenExpansion(called) == ConstantGenExpansion::RNG)
+      return;
     const bool shapeMetadata = called != nullptr && metaConstantGenExpansion(called) == ConstantGenExpansion::IOTA &&
                                isConstantGenIotaShapeMetadata(metaConstantGenIotaKind(called));
     bool allKnown = !rec.operands.empty();
@@ -5040,9 +5820,21 @@ struct RowGraphLoweringPolicy {
     rec.shape = values;
     rec.shape.pop_back();
     rec.shape.push_back(rec.keyClassCount);
-    // ADR-0204 (a) Option (S): match ReferenceLaneHarness.cpp's DOUBLE accumulator
-    // so callers narrow explicitly through a cast node.
+    // ADR-0204 (a) Option (S): the accumulator ReferenceLaneHarness.cpp's hook folds in, which is the result's type --
+    // DOUBLE, which callers narrow through a cast node, or the one iArgs[2] states for values already of that type.
     rec.type = DataType::DOUBLE;
+    if (operands.size() == 2 && resolved.iArgs.size() > 2) {
+      rec.type = static_cast<DataType>(resolved.iArgs[2]);
+      if (!rowGraphKeyedFoldAccumulator(rec.type)) {
+        why = "a KEYED_FOLD node accumulates in DOUBLE, FLOAT32 or INT64, not " + DataTypeUtils::asString(rec.type);
+        return false;
+      }
+      if (operands.front().operand.type != rec.type) {
+        why = "a KEYED_FOLD node stating its accumulator (" + DataTypeUtils::asString(rec.type) +
+              ") folds values of that type, not " + DataTypeUtils::asString(operands.front().operand.type);
+        return false;
+      }
+    }
     if (!finish(i, node.result.kind == RowValue::Kind::OUTPUT ? node.result.index : -1, rec.shape, rec.type, result,
                 why))
       return false;
@@ -5289,9 +6081,20 @@ struct RowGraphMaterializer {
   std::vector<LongType> scratchElements;
   std::vector<DataType> scratchTypes;
   int currentLoopOrdinal = -1;
+  // Every row-call part's sources that read the composite's own iArg (RowCallParentSource), each under the part's
+  // index in d.matmulParts. describeRowGraphNodes hoists them as the composite's own sources.
+  std::vector<std::pair<size_t, RowCallParentSource>> parentSources;
 
   static std::string label(const std::string& where, size_t i, const RowGraphNode& node, const std::string& reason) {
     return where + "node " + std::to_string(i) + " (" + node.rowName + "): " + reason;
+  }
+  // Appends a row-call part as the next execution step and files the parent-argument sources stagedRowCallPart
+  // found for it under its index.
+  void appendRowCallPart(RowDispatch&& part, const std::vector<RowCallParentSource>& found) {
+    d.matmulParts.push_back(std::move(part));
+    const size_t index = d.matmulParts.size() - 1;
+    for (const RowCallParentSource& source : found) parentSources.emplace_back(index, source);
+    steps.emplace_back(false, static_cast<int>(index));
   }
   int encode(int ordinal) const { return matmulScratchEncode(ordinal, realInputs); }
   // The scratch ordinal a role reads, or -1 for a real input or a real output.
@@ -5388,8 +6191,9 @@ std::string RowGraphMaterializer::nodes(const RowGraph& graph, const std::vector
     }
     if (rec.family == RowGraphNodeFamily::KEYED_FOLD) {
       // ADR-0204 (a) Option (S): lower rank-1 {values, keys} with keyAxis 0 onto the segment-SUM ScatterIndexProgram
-      // with SegmentKeyDomain::DROP_OUTSIDE (serial ascending, drops out-of-range keys, DOUBLE acc); multi-rank
-      // KEYED_FOLD declines honestly until a consumer exists.
+      // with SegmentKeyDomain::DROP_OUTSIDE (serial ascending, drops out-of-range keys, folding in the record's type:
+      // the segment SUM of a DOUBLE, FLOAT32 or INT64 result accumulates in that type); multi-rank KEYED_FOLD declines
+      // honestly until a consumer exists.
       if (rec.operands.size() != 2 || rec.operands[0].shape.size() != 1 || rec.operands[1].shape != rec.operands[0].shape ||
           rec.keyAxis != 0 || rec.keyClassCount <= 0 || rec.shape.size() != 1)
         return label(where, i, node,
@@ -5450,12 +6254,13 @@ std::string RowGraphMaterializer::nodes(const RowGraph& graph, const std::vector
         }
         moreSinks.push_back(sink);
       }
+      std::vector<RowCallParentSource> parentArguments;
       RowDispatch part = stagedRowCallPart(s, node, rec.iArgs, rec.tArgs, rec.bArgs, rec.operands, first, rec.roles,
-                                           toOutput ? -1 : scratchOrdinal[i], reason, moreOutputs, moreSinks);
+                                           toOutput ? -1 : scratchOrdinal[i], reason, moreOutputs, moreSinks,
+                                           &parentArguments);
       if (!part.hasProgram()) return label(where, i, node, reason);
       if (toOutput) part.matmulAddressing.outputIndex = node.result.index;
-      d.matmulParts.push_back(std::move(part));
-      steps.emplace_back(false, static_cast<int>(d.matmulParts.size()) - 1);
+      appendRowCallPart(std::move(part), parentArguments);
       continue;
     }
     if (rec.family == RowGraphNodeFamily::GEMM) {
@@ -5513,11 +6318,15 @@ std::string RowGraphMaterializer::nodes(const RowGraph& graph, const std::vector
         // row's contract stages this way). Fall back to the identical
         // row-call materialization the generic branch below takes for any
         // other row, never a decline.
+        std::vector<RowCallParentSource> parentArguments;
         RowDispatch rowCall = stagedRowCallPart(s, node, rec.iArgs, rec.tArgs, rec.bArgs, rec.operands, outOperand,
-                                                 rec.roles, toOutput ? -1 : scratchOrdinal[i], reason);
+                                                 rec.roles, toOutput ? -1 : scratchOrdinal[i], reason, {}, {},
+                                                 &parentArguments);
         if (!rowCall.hasProgram()) return label(where, i, node, reason);
         if (toOutput) rowCall.matmulAddressing.outputIndex = node.result.index;
         d.matmulParts.push_back(std::move(rowCall));
+        for (const RowCallParentSource& source : parentArguments)
+          parentSources.emplace_back(d.matmulParts.size() - 1, source);
       } else {
         const std::string rebased = rebaseStagedReducePart(part, s, rec.roles[0], scratchOrdinal[i]);
         if (!rebased.empty()) return label(where, i, node, rebased);
@@ -5548,12 +6357,12 @@ std::string RowGraphMaterializer::nodes(const RowGraph& graph, const std::vector
       // "this part's sequence index is not its real output index" field).
       const SlotOperand& result =
           toOutput ? s.outputs.at(static_cast<size_t>(node.result.index)) : matmulScratchOperand(rec.shape, rec.type);
+      std::vector<RowCallParentSource> parentArguments;
       RowDispatch part = stagedRowCallPart(s, node, rec.iArgs, rec.tArgs, rec.bArgs, rec.operands, result, rec.roles,
-                                           toOutput ? -1 : scratchOrdinal[i], reason);
+                                           toOutput ? -1 : scratchOrdinal[i], reason, {}, {}, &parentArguments);
       if (!part.hasProgram()) return label(where, i, node, reason);
       if (toOutput) part.matmulAddressing.outputIndex = node.result.index;
-      d.matmulParts.push_back(std::move(part));
-      steps.emplace_back(false, static_cast<int>(d.matmulParts.size()) - 1);
+      appendRowCallPart(std::move(part), parentArguments);
     }
   }
   for (size_t i = 0; i < n; ++i) {
@@ -5819,14 +6628,56 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
   for (size_t p = 0; p < d.matmulParts.size(); ++p) {
     RowDispatch& part = d.matmulParts[p];
     part.partArgumentBase = d.integralScalarSources.size();
-    for (const RowDispatch::IntegralScalarSource& source : part.integralScalarSources) {
-      RowDispatch::IntegralScalarSource hoisted = source;
+    for (size_t k = 0; k < part.integralScalarSources.size(); ++k) {
+      RowDispatch::IntegralScalarSource hoisted = part.integralScalarSources[k];
       hoisted.part = static_cast<int32_t>(p);
       // A part's iArg ordinal is the part's, never the composite's: no composite iArg leaves identity through it.
       hoisted.valueOnly = false;
+      // A source the part's node binds to the composite's own iArg (rowCallPartStateRejection) is the composite's
+      // source: its value is the execution's live argument, read at the composite's ordinal with the binding's
+      // fallback. It keeps its position, so the part reads its word at its base like every other. The composite's
+      // iArg stays in its identity (valueOnly false).
+      for (const std::pair<size_t, RowCallParentSource>& filed : materializer.parentSources) {
+        if (filed.first != p || filed.second.source != k) continue;
+        hoisted.part = -1;
+        hoisted.ordinal = filed.second.parentIArg;
+        hoisted.hasDefault = true;
+        hoisted.defaultValue = filed.second.fallback;
+      }
       d.integralScalarSources.push_back(hoisted);
     }
     d.integralScalars.insert(d.integralScalars.end(), part.integralScalars.begin(), part.integralScalars.end());
+  }
+  // Hoist a single RNG part's GENERATOR runtime state onto the composite dispatch so every lane stages the generator
+  // operand and advances the context generator after execution.
+  bool sawGeneratorPart = false;
+  for (const RowDispatch& part : d.matmulParts) {
+    bool partHasGenerator = false;
+    for (size_t state = 0; state < part.runtimeState.size(); ++state) {
+      if (runtimeStateContent(part, state) == RuntimeStateContent::GENERATOR) partHasGenerator = true;
+    }
+    if (!partHasGenerator) continue;
+    if (sawGeneratorPart)
+      return decline(d, row->name + ": row graph has more than one GENERATOR part");
+    if (!d.matmulLoops.empty())
+      return decline(d, row->name + ": row graph cannot combine a GENERATOR part with a LOOP");
+    sawGeneratorPart = true;
+    d.randomStateSource = part.randomStateSource;
+    d.randomDrawCount = part.randomDrawCount;
+    d.randomSeedArgument = part.randomSeedArgument;
+    d.randomStreamSource = part.randomStreamSource;
+    d.randomSeedValue = part.randomSeedValue;
+  }
+  // A row-call part whose program claims the kernel status record (a checked index read, a checked scatter, a guarded
+  // layout control: appendKernelStatusRecord on a lane binding device memory) emits that claim inside the composite's
+  // one kernel, which binds the record only when the composite carries it (dispatchKernelOf). Each claim names its
+  // own producer code; the composite's is the first claiming part's and states that the kernel binds the record.
+  if (d.kernelStatusCode == KERNEL_STATUS_OK) {
+    for (const RowDispatch& part : d.matmulParts) {
+      if (part.kernelStatusCode == KERNEL_STATUS_OK) continue;
+      appendKernelStatusRecord(d, part.kernelStatusCode);
+      break;
+    }
   }
 
   std::vector<int> sequence;

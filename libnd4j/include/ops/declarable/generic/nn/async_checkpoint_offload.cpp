@@ -40,7 +40,7 @@ namespace sd {
 namespace ops {
 
 // usePinned and streamId are optional (1 and 0 when absent, below): the integer argument count is -2.
-CUSTOM_OP_IMPL(checkpoint_offload_d2h, 1, 1, false, 0, -2) {
+NATIVE_HOST_LOOP_OP_IMPL(checkpoint_offload_d2h, 1, 1, false, 0, -2) {
     auto src  = INPUT_VARIABLE(0);
     auto dst  = OUTPUT_VARIABLE(0);
 
@@ -59,7 +59,7 @@ CUSTOM_OP_IMPL(checkpoint_offload_d2h, 1, 1, false, 0, -2) {
 }
 
 DECLARE_TYPES(checkpoint_offload_d2h) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_NATIVE_HOST_LOOP);
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, {DataType::BOOL}});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS, {DataType::BOOL}});
 }
@@ -94,7 +94,7 @@ namespace sd {
 namespace ops {
 
 // targetDeviceId is optional (0 when absent, below): the integer argument count is -2.
-CUSTOM_OP_IMPL(checkpoint_prefetch_h2d, 1, 1, false, 0, -2) {
+NATIVE_HOST_LOOP_OP_IMPL(checkpoint_prefetch_h2d, 1, 1, false, 0, -2) {
     auto src = INPUT_VARIABLE(0);
     auto dst = OUTPUT_VARIABLE(0);
 
@@ -112,7 +112,7 @@ CUSTOM_OP_IMPL(checkpoint_prefetch_h2d, 1, 1, false, 0, -2) {
 }
 
 DECLARE_TYPES(checkpoint_prefetch_h2d) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_NATIVE_HOST_LOOP);
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, {DataType::BOOL}});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS, {DataType::BOOL}});
 }

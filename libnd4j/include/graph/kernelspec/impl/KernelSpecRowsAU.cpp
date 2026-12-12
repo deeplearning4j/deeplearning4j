@@ -9,11 +9,13 @@
 // accepts, and no body -- every lane implements a row from its declaration, so a body the vocabulary
 // cannot state would either name a program no lane has or approximate the native arithmetic, and
 // neither is coverage; a body-less row is declined by every lane with the primitive its route below
-// names. pitch_detection is a class I row too (its descriptor states REDUCTION: each frame's lag
-// search folds into one pitch). The other seven (audio_resample, dft, stft, mel_spectrogram, mfcc,
-// whisper_mel_spectrogram, griffin_lim) register no row yet: their descriptors state FULLY_WRITING |
-// SPECTRAL and no KernelCategory names OP_TRAIT_SPECTRAL, so any category would be one chosen to pass
-// CATEGORY_TRAIT_MISSING.
+// names. Five class I rows state their program as a RowGraph over existing rows instead (RowGraph.cpp:
+// audio_normalize per mode, spectral_centroid, spectral_rolloff per fold, zero_crossing_rate per signal rank,
+// pitch_detection per lag range -- its descriptor states REDUCTION: each frame's lag search folds into one pitch);
+// their B / C entries below describe native's arithmetic, which each graph's own comment maps to its nodes.
+// The seven spectral ops (audio_resample, dft, stft, mel_spectrogram, mfcc, whisper_mel_spectrogram, griffin_lim)
+// are class S rows (KernelCategory::SPECTRAL, below); every one but dft states its program as a RowGraph too (dft is
+// body-less until its own is stated).
 //
 // Classes used below: A = the exact row is registered here. B = one primitive is missing (an ExprOp,
 // a scalar leaf, a fold-order property of an existing primitive -- each entry lists exactly which);
@@ -303,16 +305,21 @@ bool registerAURows(std::string* err) {
   // signal of at least one frame.
 #if NOT_EXCLUDED(OP_audio_resample)
   // audio_resample.cpp: CUSTOM_OP_IMPL(audio_resample, 1, 1, false, 0, 2); a rank-1 or rank-2 signal, iArgs
-  // {origSampleRate, targetSampleRate} both required.
-  require(KernelSpecBuilder("audio_resample")
-              .category(KernelCategory::SPECTRAL)
-              .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(1)
-              .iArgDefault("origSampleRate", 0, 16000)
-              .iArgDefault("targetSampleRate", 1, 8000)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
-              .registerSpec(&rowErr));
+  // {origSampleRate, targetSampleRate} both required. The program is a RowGraph (RowGraph.cpp buildAudioResampleGraph):
+  // the 16-tap Lanczos weight table and the two folds over it.
+  {
+    extern const RowGraph kAudioResampleGraph;
+    require(KernelSpecBuilder("audio_resample")
+                .category(KernelCategory::SPECTRAL)
+                .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(1)
+                .iArgDefault("origSampleRate", 0, 16000)
+                .iArgDefault("targetSampleRate", 1, 8000)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
+                .composite(&kAudioResampleGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_dft)
   // signal/dft.cpp: CUSTOM_OP_IMPL(dft, 1, 1, false, 0, -2); a [..., N, 2] (re, im) input, iArgs {axis = -2,
@@ -328,76 +335,108 @@ bool registerAURows(std::string* err) {
 #if NOT_EXCLUDED(OP_stft)
   // signal/stft.cpp: CUSTOM_OP_IMPL(stft, 2, 1, false, 0, -2); a rank-1..3 ALL_FLOATS signal and the scalar ALL_INTS
   // frame step, a VALUE the shape function reads (e<int>(0)); the window (input 2) and the frame length (input 3) are
-  // optional, so the frame is the default 256 samples and the signal holds at least one.
-  require(KernelSpecBuilder("stft")
-              .category(KernelCategory::SPECTRAL)
-              .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(2)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 320}, {1}})
-              .literalIntInput(/*operandIndex*/ 1, {64}, DataType::INT32, {1})
-              .registerSpec(&rowErr));
+  // optional, so the frame is the default 256 samples and the signal holds at least one. The program is a RowGraph per
+  // arity (RowGraph.cpp buildStftGraph): the frames gathered at the step's run-time value, and a LOOP over the samples
+  // folding each bin's two sums.
+  {
+    extern const RowGraph kStftGraph;
+    extern const RowGraph kStftWindowGraph;
+    extern const RowGraph kStftWindowLengthGraph;
+    require(KernelSpecBuilder("stft")
+                .category(KernelCategory::SPECTRAL)
+                .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(2)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 320}, {1}})
+                .literalIntInput(/*operandIndex*/ 1, {64}, DataType::INT32, {1})
+                .composite(&kStftGraph)
+                .compositeAlternatives({&kStftWindowGraph, &kStftWindowLengthGraph})
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_mel_spectrogram)
   // mel_spectrogram.cpp: CUSTOM_OP_IMPL(mel_spectrogram, 1, 1, false, -2, -2); iArgs {sampleRate, fftSize, hopLength,
-  // numMelBins}, tArgs {lowerEdgeHz = 0, upperEdgeHz = 8000, power = 2} optional.
-  require(KernelSpecBuilder("mel_spectrogram")
-              .category(KernelCategory::SPECTRAL)
-              .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(1)
-              .iArgDefault("sampleRate", 0, 16000)
-              .iArgDefault("fftSize", 1, 16)
-              .iArgDefault("hopLength", 2, 8)
-              .iArgDefault("numMelBins", 3, 4)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
-              .registerSpec(&rowErr));
+  // numMelBins}, tArgs {lowerEdgeHz = 0, upperEdgeHz = 8000, power = 2} optional. The program is a RowGraph built from
+  // the call's edges on the mel scale and its power form (RowGraph.cpp buildMelSpectrogramGraph): the declared graph
+  // is this sample call's, and callBuiltRowGraph builds every other call's.
+  {
+    extern const RowGraph kMelSpectrogramGraph;
+    require(KernelSpecBuilder("mel_spectrogram")
+                .category(KernelCategory::SPECTRAL)
+                .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(1)
+                .iArgDefault("sampleRate", 0, 16000)
+                .iArgDefault("fftSize", 1, 16)
+                .iArgDefault("hopLength", 2, 8)
+                .iArgDefault("numMelBins", 3, 4)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
+                .composite(&kMelSpectrogramGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_mfcc)
   // mfcc.cpp: CUSTOM_OP_IMPL(mfcc, 1, 1, false, -2, -2); iArgs {sampleRate, fftSize, hopLength, numMelBins, numMfcc
-  // <= numMelBins}, the edges optional.
-  require(KernelSpecBuilder("mfcc")
-              .category(KernelCategory::SPECTRAL)
-              .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(1)
-              .iArgDefault("sampleRate", 0, 16000)
-              .iArgDefault("fftSize", 1, 16)
-              .iArgDefault("hopLength", 2, 8)
-              .iArgDefault("numMelBins", 3, 4)
-              .iArgDefault("numMfcc", 4, 3)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
-              .registerSpec(&rowErr));
+  // <= numMelBins}, the edges optional. The program is a RowGraph built from the call's edges on the mel scale
+  // (RowGraph.cpp buildMfccGraph): the declared graph is this sample call's, and callBuiltRowGraph builds every other
+  // call's.
+  {
+    extern const RowGraph kMfccGraph;
+    require(KernelSpecBuilder("mfcc")
+                .category(KernelCategory::SPECTRAL)
+                .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(1)
+                .iArgDefault("sampleRate", 0, 16000)
+                .iArgDefault("fftSize", 1, 16)
+                .iArgDefault("hopLength", 2, 8)
+                .iArgDefault("numMelBins", 3, 4)
+                .iArgDefault("numMfcc", 4, 3)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
+                .composite(&kMfccGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_whisper_mel_spectrogram)
   // whisper_mel_spectrogram.cpp: CUSTOM_OP_IMPL(whisper_mel_spectrogram, 1, 1, false, -2, -2); iArgs {sampleRate,
-  // fftSize, hopLength, numMelBins, targetFrames}, the edges optional.
-  require(KernelSpecBuilder("whisper_mel_spectrogram")
-              .category(KernelCategory::SPECTRAL)
-              .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(1)
-              .iArgDefault("sampleRate", 0, 16000)
-              .iArgDefault("fftSize", 1, 16)
-              .iArgDefault("hopLength", 2, 8)
-              .iArgDefault("numMelBins", 3, 4)
-              .iArgDefault("targetFrames", 4, 8)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
-              .registerSpec(&rowErr));
+  // fftSize, hopLength, numMelBins, targetFrames}, the edges optional. The program is a RowGraph per pair of edges
+  // (RowGraph.cpp buildWhisperMelSpectrogramGraph): the sample's 7 frames pad to its 8 target frames.
+  {
+    extern const RowGraph kWhisperMelSpectrogramGraph;
+    require(KernelSpecBuilder("whisper_mel_spectrogram")
+                .category(KernelCategory::SPECTRAL)
+                .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(1)
+                .iArgDefault("sampleRate", 0, 16000)
+                .iArgDefault("fftSize", 1, 16)
+                .iArgDefault("hopLength", 2, 8)
+                .iArgDefault("numMelBins", 3, 4)
+                .iArgDefault("targetFrames", 4, 8)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
+                .composite(&kWhisperMelSpectrogramGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_griffin_lim)
   // griffin_lim.cpp: CUSTOM_OP_IMPL(griffin_lim, 1, 1, false, 0, -2); a rank-3 [batch, bins, frames] magnitude
   // spectrum, iArgs {fftSize, hopLength, numIterations}; the output is [batch, (frames - 1) * hopLength + fftSize].
-  require(KernelSpecBuilder("griffin_lim")
-              .category(KernelCategory::SPECTRAL)
-              .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(1)
-              .iArgDefault("fftSize", 0, 16)
-              .iArgDefault("hopLength", 1, 4)
-              .iArgDefault("numIterations", 2, 2)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{1, 9, 5}})
-              .registerSpec(&rowErr));
+  // The program is one RowGraph (RowGraph.cpp buildGriffinLimGraph): numIterations rounds of the inverse transform,
+  // the overlap-add and the forward transform, each fold in native's own order and type.
+  {
+    extern const RowGraph kGriffinLimGraph;
+    require(KernelSpecBuilder("griffin_lim")
+                .category(KernelCategory::SPECTRAL)
+                .traits(ops::OP_TRAIT_SPECTRAL | ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(1)
+                .iArgDefault("fftSize", 0, 16)
+                .iArgDefault("hopLength", 1, 4)
+                .iArgDefault("numIterations", 2, 2)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{1, 9, 5}})
+                .composite(&kGriffinLimGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_a_weighting)
   {
@@ -454,55 +493,87 @@ bool registerAURows(std::string* err) {
 #if NOT_EXCLUDED(OP_audio_normalize)
   // audio_normalize.cpp: CUSTOM_OP_IMPL(audio_normalize, 1, 1, false, -2, -2); NORMALIZATION | FULLY_WRITING over
   // ALL_FLOATS in and out, the output has the input's shape and type. tArg 0 (target level, default 1) and iArg 0 (RMS
-  // mode, default peak) are optional, so the default call is the sample.
-  require(identityRow("audio_normalize", KernelCategory::NORMALIZATION,
-                      ops::OP_TRAIT_NORMALIZATION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{3, 17}})
-              .registerSpec(&rowErr));
+  // mode, default peak) are optional, so the default call is the sample. The program is a RowGraph per mode
+  // (RowGraph.cpp buildAudioNormalizeGraph): the peak graph at the default call, the RMS graph at I arg 0 = 1.
+  {
+    extern const RowGraph kAudioNormalizePeakGraph;
+    extern const RowGraph kAudioNormalizeRmsGraph;
+    require(identityRow("audio_normalize", KernelCategory::NORMALIZATION,
+                        ops::OP_TRAIT_NORMALIZATION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{3, 17}})
+                .composite(&kAudioNormalizePeakGraph)
+                .compositeAlternatives({&kAudioNormalizeRmsGraph})
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_chroma_features)
   // chroma_features.cpp: one rank-3 [batch, bins, frames] magnitude spectrum folded over its frequency axis into
-  // numChroma bins (REDUCTION | FULLY_WRITING, ALL_FLOATS). iArgs {sampleRate, fftSize, numChroma}.
-  require(identityRow("chroma_features", KernelCategory::REDUCTION,
-                      ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
-              .iArgDefault("sampleRate", 0, 16000)
-              .iArgDefault("fftSize", 1, 16)
-              .iArgDefault("numChroma", 2, 12)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 9, 4}})
-              .registerSpec(&rowErr));
+  // numChroma bins (REDUCTION | FULLY_WRITING, ALL_FLOATS). iArgs {sampleRate, fftSize, numChroma}. The program is a
+  // RowGraph per chroma map (RowGraph.cpp buildChromaFeaturesGraph): the declared graph at the sample call, every
+  // other call's built from its own map.
+  {
+    extern const RowGraph kChromaFeaturesGraph;
+    require(identityRow("chroma_features", KernelCategory::REDUCTION,
+                        ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
+                .iArgDefault("sampleRate", 0, 16000)
+                .iArgDefault("fftSize", 1, 16)
+                .iArgDefault("numChroma", 2, 12)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 9, 4}})
+                .composite(&kChromaFeaturesGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_spectral_centroid)
   // spectral_centroid.cpp: the frequency-weighted mean of each frame of a rank-3 [batch, bins, frames] spectrum,
-  // folded over axis 1 (REDUCTION | FULLY_WRITING, ALL_FLOATS). iArgs {sampleRate, fftSize}.
-  require(identityRow("spectral_centroid", KernelCategory::REDUCTION,
-                      ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
-              .iArgDefault("sampleRate", 0, 16000)
-              .iArgDefault("fftSize", 1, 16)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 9, 4}})
-              .registerSpec(&rowErr));
+  // folded over axis 1 (REDUCTION | FULLY_WRITING, ALL_FLOATS). iArgs {sampleRate, fftSize}. The program is a
+  // RowGraph (RowGraph.cpp buildSpectralCentroidGraph).
+  {
+    extern const RowGraph kSpectralCentroidGraph;
+    require(identityRow("spectral_centroid", KernelCategory::REDUCTION,
+                        ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
+                .iArgDefault("sampleRate", 0, 16000)
+                .iArgDefault("fftSize", 1, 16)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 9, 4}})
+                .composite(&kSpectralCentroidGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_spectral_rolloff)
   // spectral_rolloff.cpp: the frequency below which T(percent) of each frame's energy lies, over axis 1 of a rank-3
   // [batch, bins, frames] spectrum (REDUCTION | FULLY_WRITING, ALL_FLOATS). iArgs {sampleRate, fftSize}; tArg 0 is
-  // the percent, default 0.85, in (0, 1].
-  require(identityRow("spectral_rolloff", KernelCategory::REDUCTION,
-                      ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
-              .iArgDefault("sampleRate", 0, 16000)
-              .iArgDefault("fftSize", 1, 16)
-              .sampleTArgs({0.85})
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 9, 4}})
-              .registerSpec(&rowErr));
+  // the percent, default 0.85, in (0, 1]. The program is a RowGraph per fold (RowGraph.cpp
+  // buildSpectralRolloffGraph): a cumsum scan where the scan's accumulator is the storage type (FLOAT32, DOUBLE) and a
+  // serial LOOP over the bins where it is not (HALF, BFLOAT16).
+  {
+    extern const RowGraph kSpectralRolloffGraph;
+    extern const RowGraph kSpectralRolloffSerialGraph;
+    require(identityRow("spectral_rolloff", KernelCategory::REDUCTION,
+                        ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
+                .iArgDefault("sampleRate", 0, 16000)
+                .iArgDefault("fftSize", 1, 16)
+                .sampleTArgs({0.85})
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 9, 4}})
+                .composite(&kSpectralRolloffGraph)
+                .compositeAlternatives({&kSpectralRolloffSerialGraph})
+                .registerSpec(&rowErr));
+  }
 #endif
 #if NOT_EXCLUDED(OP_zero_crossing_rate)
   // zero_crossing_rate.cpp: per hop-strided frame of a rank-1 or rank-2 signal, the adjacent-pair sign-change count
   // over frameLength - 1 (REDUCTION | FULLY_WRITING, ALL_FLOATS). iArgs {frameLength >= 2, hopLength}; the signal
-  // holds at least one frame.
-  require(identityRow("zero_crossing_rate", KernelCategory::REDUCTION,
-                      ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
-              .iArgDefault("frameLength", 0, 16)
-              .iArgDefault("hopLength", 1, 8)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
-              .registerSpec(&rowErr));
+  // holds at least one frame. The program is a RowGraph per signal rank (RowGraph.cpp buildZeroCrossingRateGraph).
+  {
+    extern const RowGraph kZeroCrossingRateGraph;
+    extern const RowGraph kZeroCrossingRateRank1Graph;
+    require(identityRow("zero_crossing_rate", KernelCategory::REDUCTION,
+                        ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
+                .iArgDefault("frameLength", 0, 16)
+                .iArgDefault("hopLength", 1, 8)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 64}})
+                .composite(&kZeroCrossingRateGraph)
+                .compositeAlternatives({&kZeroCrossingRateRank1Graph})
+                .registerSpec(&rowErr));
+  }
 #endif
   // hann_window / hamming_window / blackman_window (signal/window_functions.cpp, each CUSTOM_OP_IMPL(.., 1, 1, false,
   // 0, -2) under its own guard): CONSTANT_GENERATION | FULLY_WRITING | VALUE_DEPENDENT_SHAPE; input 0 is the window
@@ -560,14 +631,20 @@ bool registerAURows(std::string* err) {
   // pitch_detection.cpp: per hop-strided frame of a rank-1 or rank-2 signal, a normalized-autocorrelation lag search
   // over [sampleRate / maxFreq, sampleRate / minFreq] (clamped at frameLength) folded into one pitch per frame
   // (REDUCTION | DATA_DEPENDENT | FULLY_WRITING, ALL_FLOATS). iArgs {sampleRate, frameLength, hopLength}; tArgs
-  // {minFreq, maxFreq} keep their defaults (80, 1000 Hz), so at 8 kHz the lags run 8..64 inside a 64-sample frame.
-  require(identityRow("pitch_detection", KernelCategory::REDUCTION,
-                      ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
-              .iArgDefault("sampleRate", 0, 8000)
-              .iArgDefault("frameLength", 1, 64)
-              .iArgDefault("hopLength", 2, 32)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 128}})
-              .registerSpec(&rowErr));
+  // {minFreq, maxFreq} keep their defaults (80, 1000 Hz), so at 8 kHz the lags run 8..63 inside a 64-sample frame.
+  // The program is a RowGraph built from the call's lag range (RowGraph.cpp buildPitchDetectionGraph): the declared
+  // graph is this sample call's, and callBuiltRowGraph builds every other range's.
+  {
+    extern const RowGraph kPitchDetectionGraph;
+    require(identityRow("pitch_detection", KernelCategory::REDUCTION,
+                        ops::OP_TRAIT_REDUCTION | ops::OP_TRAIT_FULLY_WRITING, 1, KDT_FLOAT_TYPES)
+                .iArgDefault("sampleRate", 0, 8000)
+                .iArgDefault("frameLength", 1, 64)
+                .iArgDefault("hopLength", 2, 32)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{2, 128}})
+                .composite(&kPitchDetectionGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
   return ok;
 }

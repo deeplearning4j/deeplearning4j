@@ -30,7 +30,7 @@
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(choose, -1, 2, false, -2, -1) {
+NATIVE_HOST_LOOP_OP_IMPL(choose, -1, 2, false, -2, -1) {
   int mode = INT_ARG(0);
   auto result = OUTPUT_VARIABLE(0);
   auto numResults = OUTPUT_VARIABLE(1);
@@ -58,7 +58,7 @@ DECLARE_TYPES(choose) {
       ->setAllowedOutputTypes(0, {ALL_FLOATS})
       ->setAllowedOutputTypes(1, {ALL_INTS});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
-                               OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+                               OP_TRAIT_DYNAMIC_OUTPUT_SIZE | OP_TRAIT_NATIVE_HOST_LOOP);
 }
 
 DECLARE_SHAPE_FN(choose) {

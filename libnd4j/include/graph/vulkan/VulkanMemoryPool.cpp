@@ -2967,9 +2967,23 @@ bool VulkanMemoryPool::copyHostToDevice(void* dstDevice, const void* srcHost,
   VulkanAllocRecord record;
   if (!queryRecord(dstDevice, record)) return false;
   auto* stream = VulkanExecutionStream::defaultCopy(record.deviceId);
-  // Uploads snapshot the host data at enqueue. Device consumers follow the
-  // canonical queue and transfer barriers; host completion is not needed.
-  return copyHostToDeviceAsync(dstDevice, srcHost, bytes, stream);
+  constexpr VkDeviceSize kMaxSyncChunkBytes = 16ull << 20;
+  if (bytes <= kMaxSyncChunkBytes) {
+    // Uploads snapshot the host data at enqueue. Device consumers follow the
+    // canonical queue and transfer barriers; host completion is not needed.
+    return copyHostToDeviceAsync(dstDevice, srcHost, bytes, stream);
+  }
+  for (VkDeviceSize done = 0; done < bytes;) {
+    const VkDeviceSize chunk = std::min(bytes - done, kMaxSyncChunkBytes);
+    if (!copyHostToDeviceAsync(dstDevice, srcHost, chunk, stream, done, done)) {
+      return false;
+    }
+    done += chunk;
+    if (done < bytes && !stream->synchronize()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool VulkanMemoryPool::copyDeviceToHost(void* dstHost, void* srcDevice,
@@ -2978,8 +2992,23 @@ bool VulkanMemoryPool::copyDeviceToHost(void* dstHost, void* srcDevice,
   VulkanAllocRecord record;
   if (!queryRecord(srcDevice, record)) return false;
   auto* stream = VulkanExecutionStream::defaultCopy(record.deviceId);
-  return copyDeviceToHostAsync(dstHost, srcDevice, bytes, stream) &&
-         stream->synchronize();
+  constexpr VkDeviceSize kMaxSyncChunkBytes = 16ull << 20;
+  if (bytes <= kMaxSyncChunkBytes) {
+    return copyDeviceToHostAsync(dstHost, srcDevice, bytes, stream) &&
+           stream->synchronize();
+  }
+  // Stream large synchronous downloads in bounded 16 MB chunks so a single
+  // syncToHost() reuses one pooled staging buffer instead of holding a full-
+  // tensor host-visible staging copy simultaneously alongside the host buffer.
+  for (VkDeviceSize done = 0; done < bytes;) {
+    const VkDeviceSize chunk = std::min(bytes - done, kMaxSyncChunkBytes);
+    if (!copyDeviceToHostAsync(dstHost, srcDevice, chunk, stream, done, done) ||
+        !stream->synchronize()) {
+      return false;
+    }
+    done += chunk;
+  }
+  return true;
 }
 
 bool VulkanMemoryPool::copyDeviceToDevice(void* dstDevice, void* srcDevice,

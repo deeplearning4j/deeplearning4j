@@ -1742,7 +1742,14 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
         {{C::COMPACTION_SELECTS}, {T::TAKE, T::WIDEN, T::SELECT}, {}, {}},
         {{C::COMPACTION_SCANS}, {T::TAKE, T::WIDEN, T::SELECT, T::NARROW}, {}, {}},
         {{C::COMPACTION_GATHERS}, {T::LOOP}, {}, {}},
-        {{C::COMPACTION_COMPARES_KEYS}, {T::LOOP, T::BROADCAST}, {}, {}}},
+        {{C::COMPACTION_COMPARES_KEYS}, {T::LOOP, T::BROADCAST}, {}, {}},
+        {{C::COMPACTION_NMS},
+         {T::LOOP, T::WIDEN, T::NARROW, T::BROADCAST},
+         {},
+         {},
+         false,
+         {},
+         {C::LANE_INDEX_BRIDGE}}},
        "IWH.cpp:203-232 compactionStageTokens, 270-289 familyStages; CompactionTemplates.h:310-318, 376-395, 458-498; "
        "IWH:155-203 admitUse, 263-275 admitPosition, 531-553"},
 
@@ -2001,14 +2008,14 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
       //   FILL        the program's constants
       // The graphs linalgGraphUses lists (the arithmetic of each T operation, the pivot comparisons, the gate flags) are
       // expression graphs and ask no TensorOp. A dispatch carried::linalgReason declines -- the contract's own reason,
-      // matrix_inverse and svd (no central program states their native arithmetic), a missing operand or output, an order
-      // beyond the work type's exact integers, a scratch geometry beyond INT64 -- declines on every lane before any
-      // token: DISPATCH_DECLINED.
+      // svd (no central program states its native arithmetic), matrix_inverse and lstsq wherever a native kernel
+      // exists (their products are native's GEMM), a missing operand or output, an order beyond the work type's exact
+      // integers, a scratch geometry beyond INT64 -- declines on every lane before any token: DISPATCH_DECLINED.
       {K::LINALG,
        P,
        true,
        "",
-       {T::LOOP, T::WIDEN, T::NARROW, T::BROADCAST, T::FILL},
+       {T::LOOP, T::WHEN, T::WIDEN, T::NARROW, T::BROADCAST, T::FILL},
        {},
        {},
        false,
@@ -3049,8 +3056,9 @@ void conditionsOfTriangularSolve(const RowDispatch& d, std::set<ProgramCondition
 
 void conditionsOfLinalg(const RowDispatch& d, std::set<ProgramCondition>& out) {
   // RDT:1771; carried::linalgReason (CSH.cpp, CSH admitFamilyStage LINALG, familyStages): the contract's own reason,
-  // matrix_inverse and svd (whose native arithmetic no central program states), a missing operand or output, an order
-  // beyond the work type's exact integers and a scratch geometry beyond INT64 all decline on every lane before any token.
+  // svd (whose native arithmetic no central program states), matrix_inverse and lstsq wherever a native kernel exists,
+  // a missing operand or output, an order beyond the work type's exact integers and a scratch geometry beyond INT64 all
+  // decline on every lane before any token.
   // The reason also guarantees the operands and outputs familyStages reads.
   if (!d.hasProgram() || !carried::linalgReason(d).empty()) out.insert(ProgramCondition::DISPATCH_DECLINED);
 }
@@ -3276,9 +3284,9 @@ void conditionsOfKvScatterDynamic(const RowDispatch& d, std::set<ProgramConditio
       out.insert(ProgramCondition::KV_INPUT_WRITE_NARROWS);
     return;
   }
-  // KvCacheStageHooks.h:93-102: one scatter stage per group plus the payload and code status stages; the status
-  // walk asks NARROW unconditionally (:281).
-  out.insert(ProgramCondition::KV_SCATTER_DYNAMIC_STATUS);
+  // KvCacheStageHooks.h:93-102: one scatter stage per group plus (for mode 0) the payload and code status stages;
+  // the status walk asks NARROW unconditionally (:281). Mode 2 (BSHD window) emits only the group scatter stages.
+  if (mode == 0) out.insert(ProgramCondition::KV_SCATTER_DYNAMIC_STATUS);
   // KvCacheStageHooks.h:229-250: each group writes its own cache operand (ordinal 3 * group) in INT64 compute.
   for (int group = 0; group < d.kvScatterDynamic.groups; ++group)
     if (kvInputWriteNarrows(d.slot.inputs.at(static_cast<size_t>(3 * group)).type, DataType::INT64))
@@ -3340,6 +3348,11 @@ void conditionsOfCompaction(const RowDispatch& d, std::set<ProgramCondition>& ou
   const CompactionProgram program = dispatchCompactionProgram(d);
   if (!program.supported()) {
     out.insert(ProgramCondition::DISPATCH_DECLINED);
+    return;
+  }
+  if (program.form == Form::NMS) {
+    out.insert(ProgramCondition::COMPACTION_NMS);
+    out.insert(ProgramCondition::COMPACTION_PER_POSITION_ONLY);
     return;
   }
   // IWH.cpp:209-212: the membership stage; alwaysFalse is OrderTemplates.h's `classes <= 0 || k <= 0`.
@@ -3860,6 +3873,7 @@ const char* programConditionName(ProgramCondition condition) {
     case ProgramCondition::COMPACTION_PER_POSITION_ONLY: return "COMPACTION_PER_POSITION_ONLY";
     case ProgramCondition::COMPACTION_COORDINATE_GATHER: return "COMPACTION_COORDINATE_GATHER";
     case ProgramCondition::COMPACTION_SELECT_ROW_MASK: return "COMPACTION_SELECT_ROW_MASK";
+    case ProgramCondition::COMPACTION_NMS: return "COMPACTION_NMS";
     case ProgramCondition::UPDATER_TENSOR_HYPERPARAMETERS: return "UPDATER_TENSOR_HYPERPARAMETERS";
     case ProgramCondition::UPDATER_FILLS: return "UPDATER_FILLS";
     case ProgramCondition::UPDATER_SELECTS: return "UPDATER_SELECTS";
@@ -4021,6 +4035,7 @@ ProgramConditionSource programConditionSource(ProgramCondition condition) {
     case ProgramCondition::COMPACTION_PER_POSITION_ONLY:
     case ProgramCondition::COMPACTION_COORDINATE_GATHER:
     case ProgramCondition::COMPACTION_SELECT_ROW_MASK:
+    case ProgramCondition::COMPACTION_NMS:
     case ProgramCondition::UPDATER_TENSOR_HYPERPARAMETERS:
     case ProgramCondition::UPDATER_FILLS:
     case ProgramCondition::UPDATER_SELECTS:
@@ -6611,8 +6626,9 @@ bool exprSourcesOfScatterUpdate(const RowDispatch& d, ProgramLanePresentation pr
 }
 
 // SCATTER_INDEX. One stage on both presentations: admitUse over program.use() (the coordinate and hit graphs, the
-// refusal of a scatter that records its indices, the fold, for ADD / SUB the combine, and the row flag for ADD / SUB or
-// a recording scatter; none for a program with no rows), then the NARROW conversion
+// refusal of a scatter that records its indices or of a segment reduction that records its ids, the fold, for ADD /
+// SUB the combine, and the row flag for ADD / SUB or a recording program; none for a program with no rows), then the
+// NARROW conversion
 // pairs (tokens), then admitPosition over the output's shape on a whole-space lane and over {stage.rows} otherwise, in
 // program.index.
 bool exprSourcesOfScatterIndex(const RowDispatch& d, ProgramLanePresentation presentation,
@@ -6656,6 +6672,12 @@ bool exprSourcesOfCompaction(const RowDispatch& d, ProgramLanePresentation prese
   const CompactionProgram program = dispatchCompactionProgram(d);
   if (!program.supported()) return true;
   const bool whole = presentation == ProgramLanePresentation::WHOLE;
+  if (program.form == CompactionProgram::Form::NMS) {
+    if (whole || lane.count(ProgramCondition::LANE_INDEX_BRIDGE) == 0) return true;
+    addStageUseSources(out, d, stages.stages.front(), program.use(CompactionPart::NMS, 0),
+                       "admitFamilyStage:COMPACTION-nms");
+    return true;
+  }
   for (const KernelStage& stage : stages.stages) {
     const CompactionPart part = compactionPartOf(stage.part);
     std::vector<LongType> shape{stage.rows};
@@ -7442,8 +7464,8 @@ std::vector<ProgramCondition> exprLaneCandidatesOf(RowProgramKind kind) {
     case RowProgramKind::KV_SCATTER:
     case RowProgramKind::KV_SCATTER_DYNAMIC: return {C::LANE_INDEX_BRIDGE, C::LANE_INPUT_WRITE};
     case RowProgramKind::COMPACTION:
-      return {C::OFFSET_EXPANDED, C::LANE_DATA_DEPENDENT_EXTENTS, C::COMPACTION_SELECT_BY_OPERANDS_FOR_CALL,
-              C::COMPACTION_SELECT_BY_POSITION_FOR_CALL};
+      return {C::OFFSET_EXPANDED, C::LANE_DATA_DEPENDENT_EXTENTS, C::LANE_INDEX_BRIDGE,
+              C::COMPACTION_SELECT_BY_OPERANDS_FOR_CALL, C::COMPACTION_SELECT_BY_POSITION_FOR_CALL};
     // SCAN and RECURRENT_SCAN: the lane type's own traits and the fold order (a real lane holds exactly one fold order;
     // a subset that holds neither or both is read as HOST_CHUNKS held or not).
     case RowProgramKind::SCAN:

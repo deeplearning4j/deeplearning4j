@@ -104,6 +104,20 @@ bool collectOperands(const NativeSlot& slot, NDArray** externalInputs, int numEx
   return true;
 }
 
+// Pure raw-buffer layout transports (LayoutStorageAction::BUFFER_BYTES: linear_copy, bitcast)
+// record as vkCmdCopyBuffer transfers in VulkanSegmentRecorder::recordOp instead of logical
+// position-program compute stages. Mirror TritonGraphBackend::isRawBufferCopySlot and
+// MlirCpuGraphBackend so admission matches recording.
+bool isRawBufferCopySlot(const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
+                         NativeSlot* slots, int slotIndex) {
+  if (slots == nullptr || slotIndex < 0) return false;
+  const kernelspec::RowDispatch dispatch = dispatchLaneSlot(
+      device, request, slots, slotIndex, request.totalSlots,
+      const_cast<NDArray**>(request.liveOutputSlots), request.numLiveOutputSlots);
+  return dispatch.hasProgram() && dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+         dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
+}
+
 // Admission of every device-work slot of [start, end] on the device the
 // segment records on: the slot's registered device profile (its placement, or
 // the caller's current device when unplaced), which must be that device, then
@@ -123,6 +137,7 @@ std::string admitOnRecordingDevice(const GraphBackendRequest& request, NativeSlo
     }
     if (reason.empty()) {
       reason = kernelLaneSlotRejection(kernelspec::kEngineVulkan, device, request, slots, slotIndex);
+      if (!reason.empty() && isRawBufferCopySlot(device, request, slots, slotIndex)) reason.clear();
     }
     if (!reason.empty()) {
       return "slot " + std::to_string(slotIndex) + " op '" + slot.ident.opName + "': " + reason;
@@ -751,7 +766,15 @@ std::string VulkanGraphBackend::slotRejection(const GraphBackendRequest& request
   if (slots == nullptr || slotIndex < 0) return "no slot " + std::to_string(slotIndex);
   if (!slotRecordsDeviceWork(slots[slotIndex])) return "";
   ensureVulkanKernelLaneMetadata();
-  return laneSlotRejection(request, slots, slotIndex);
+  std::string rejection = laneSlotRejection(request, slots, slotIndex);
+  if (!rejection.empty()) {
+    kernelspec::DeviceProfile device;
+    if (slotDeviceProfile(request, slots, slotIndex, device).empty() &&
+        isRawBufferCopySlot(device, request, slots, slotIndex)) {
+      return "";
+    }
+  }
+  return rejection;
 }
 
 bool VulkanGraphBackend::canResolveSlot(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) {
@@ -889,10 +912,10 @@ bool VulkanGraphBackend::compileSegment(const GraphBackendRequest& request, Grap
             return true;
           });
       if (runtimeOk) {
-        if (!seg.compilationAudit.empty()) {
-          std::lock_guard<std::mutex> lock(auditMutex_);
-          lastCompilationAudit_ = seg.compilationAudit;
-        }
+        // GraphBackendResolver clears seg.compilationAudit before compileSegment(); always publish a fresh audit
+        // covering [start, end] so the resolver never falls back to another segment's stale lastCompilationAudit_.
+        audit = perSlotAudit(slots, start, end, "reused recorded Vulkan replay handle");
+        publishAudit();
         return true;
       }
     }

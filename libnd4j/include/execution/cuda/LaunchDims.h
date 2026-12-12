@@ -812,6 +812,10 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_LGAMMA getEnvVariable("BLOCK_SIZE_LGAMMA", 512)
 #define SHARED_MEM_SIZE_LGAMMA getEnvVariable("SHARED_MEM_SIZE_LGAMMA", 1024)
 
+#define GRID_SIZE_LOG10 getEnvVariable("GRID_SIZE_LOG10", 256)
+#define BLOCK_SIZE_LOG10 getEnvVariable("BLOCK_SIZE_LOG10", 512)
+#define SHARED_MEM_SIZE_LOG10 getEnvVariable("SHARED_MEM_SIZE_LOG10", 0)
+
 
 #define GRID_SIZE_FILL_TRI getEnvVariable("GRID_SIZE_FILL_TRI", 256)
 #define BLOCK_SIZE_FILL_TRI getEnvVariable("BLOCK_SIZE_FILL_TRI", 512)

@@ -403,32 +403,44 @@ NormProgram softmaxBpProgram(int /*numParams*/) {
 // rowBlockFoldPair, CUDA via device_primitives.cuh's blockAllReduceSum
 // launched with resolveReduceBlock(rmsNormRowBlock(), rowLen).threads (the
 // same "rms_norm_linear" launch family forward rms_norm.cu uses).
-NormProgram rmsNormBpProgram(int /*numParams*/) {
+NormProgram rmsNormBpProgram(int numParams) {
+  const bool hasGamma = numParams >= 2;
   NormProgram program;
-  program.streams = 2;
+  program.streams = hasGamma ? 3 : 2;
   program.passes.push_back(reducePass(ReduceMonoid::SUM, 0.0,
                                       exprGraphOf([](ExprGraph& g) { return g.input(0) * g.input(0); }),
                                       exprGraphOf([](ExprGraph& g) {
                                         return 1.0 / sqrt(g.input(0) / g.input(1) + g.scalarParam(0));
                                       })));
   program.passes.push_back(reducePass(ReduceMonoid::SUM, 0.0,
-                                      exprGraphOf([](ExprGraph& g) { return g.input(1) * g.input(0); }),
+                                      exprGraphOf([hasGamma](ExprGraph& g) {
+                                        auto a = hasGamma ? g.input(1) * g.input(2) : g.input(1);
+                                        return a * g.input(0);
+                                      }),
                                       exprGraphOf([](ExprGraph& g) {
                                         auto r = g.input(2);
                                         return (g.input(0) * ((r * r) * r)) / g.input(1);
                                       })));
-  // dx = gradOut*r - x*coefficient is a sum of two independent products
-  // (FmaSumContraction.cpp's walkFmaSumProduct resolves both operands to a
-  // raw MUL). A CONTRACT_ONE_PRODUCT lane (none is declared today; every lane
-  // is SEPARATE) would need an explicit native boundary here or
-  // admitFmaSum declines with "two-product sum lacks an explicit native
-  // arithmetic/materialization boundary" -- the same requirement the cross
-  // row (KernelSpecOpTable.cpp) and igamma's continued fraction state.
-  // materializedSum states the separately rounded order explicitly (no
-  // product is fused into the subtract, which every artifact already does);
-  // both native artifacts state the identical boundary via math::sd_add_materialized.
-  program.epilogue = exprGraphOf(
-      [](ExprGraph& g) { return materializedSum(g.input(3) * g.input(1), -(g.input(0) * g.input(2))); });
+  // dx = a*r - x*coefficient (a = gradOut * gamma when gamma is bound, else
+  // gradOut) is a sum of two independent products (FmaSumContraction.cpp's
+  // walkFmaSumProduct resolves both operands to a raw MUL). A
+  // CONTRACT_ONE_PRODUCT lane (none is declared today; every lane is SEPARATE)
+  // would need an explicit native boundary here or admitFmaSum declines with
+  // "two-product sum lacks an explicit native arithmetic/materialization
+  // boundary" -- the same requirement the cross row (KernelSpecOpTable.cpp) and
+  // igamma's continued fraction state. materializedSum states the separately
+  // rounded order explicitly (no product is fused into the subtract, which
+  // every artifact already does); both native artifacts state the identical
+  // boundary via math::sd_add_materialized.
+  program.epilogue = exprGraphOf([hasGamma](ExprGraph& g) {
+    auto a = hasGamma ? g.input(3) * g.input(4) : g.input(3);
+    return materializedSum(a * g.input(1), -(g.input(0) * g.input(2)));
+  });
+  if (hasGamma) {
+    program.paramOutputs.push_back({1, exprGraphOf([](ExprGraph& g) {
+                                      return (g.input(3) * g.input(0)) * g.input(1);
+                                    })});
+  }
   return program;
 }
 
@@ -997,7 +1009,8 @@ NormProgram normProgramOf(const KernelSpec& row, int numParams) {
   if (row.normAuthored.present()) {
     if (row.normAuthored.suppliedMoments
             ? (numParams < 2 || numParams > 4 + row.normAuthored.suppliedMomentsExtraParams)
-            : numParams != row.normAuthored.numParams) {
+            : (numParams != row.normAuthored.numParams &&
+               !(row.normAuthored.storesParamGradients && numParams == row.normAuthored.numParams + 1))) {
       program.error = row.name + " takes " + std::to_string(row.normAuthored.numParams) + " parameter operand(s)";
       return program;
     }
@@ -1620,7 +1633,7 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
       const auto& s = paramShapes[k];
       bool valid = featureAxes.size() == 1 && s.size() == 1 &&
                    s[0] == inputShape[static_cast<size_t>(featureAxes[0])];
-      if (featureAxes.size() > 1 && s.size() == inputShape.size()) {
+      if (!valid && s.size() == inputShape.size()) {
         valid = true;
         for (int a = 0; a < rank; ++a) {
           const bool feature = std::binary_search(featureAxes.begin(), featureAxes.end(), a);
@@ -1675,7 +1688,8 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     // epsilon, and takes exactly row->normAuthored.numParams elementwise
     // parameters of the input's type (softmax_bp: gradO then the forward
     // softmaxedOut s; rms_norm_bp: gradOut).
-    if (n != row->normAuthored.numParams + 1)
+    const bool optionalAxisParam = row->normAuthored.storesParamGradients;
+    if (n != row->normAuthored.numParams + 1 && !(optionalAxisParam && n == row->normAuthored.numParams + 2))
       return reject(row->name + " takes " + std::to_string(row->normAuthored.numParams) + " parameter operand(s)");
     const int axisIArg = row->normAuthored.axisIArg;
     LongType axis = axisIArg >= 0 && numIArgs > axisIArg && iArgs ? iArgs[axisIArg] : rank - 1;
@@ -1683,6 +1697,8 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     if (axis < 0 || axis >= rank) return reject("axis " + std::to_string(axis) + " is out of range");
     c.axes.push_back(static_cast<int>(axis));
     for (int k = 0; k < row->normAuthored.numParams && why.empty(); k++) why = param(k, kNormElementwiseParam, true);
+    if (why.empty() && optionalAxisParam && n == row->normAuthored.numParams + 2)
+      why = param(row->normAuthored.numParams, static_cast<int>(axis), false);
     if (why.empty() && row->normAuthored.readsEpsilon) why = epsilon(row->normAuthored.epsilonDefault);
     if (!why.empty()) return reject(why);
   } else {
@@ -1845,9 +1861,11 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
       c.paramOutputShapes.push_back(out.shape);
     }
   }
-  // promote_type3<T, G, T>: gamma is rms_norm's param 0 and skip_rms_norm's 1.
+  // promote_type3<T, G, T>: gamma is rms_norm's param 0 and skip_rms_norm / rms_norm_bp's 1.
   c.accumulatorType = floatAccumulatorOf(dataType, FloatAccumulatorPolicy::DOUBLE_OR_FLOAT32);
-  const int gamma = row->normExpansion == NormExpansion::RMS_NORM ? 0 : skip ? 1 : -1;
+  const int gamma = row->normExpansion == NormExpansion::RMS_NORM ? 0
+                  : (skip || (authored && row->normAuthored.build == &rmsNormBpProgram)) ? 1
+                  : -1;
   if (gamma >= 0 && static_cast<int>(c.params.size()) > gamma &&
       c.paramType(static_cast<size_t>(gamma)) == DataType::DOUBLE)
     c.accumulatorType = DataType::DOUBLE;

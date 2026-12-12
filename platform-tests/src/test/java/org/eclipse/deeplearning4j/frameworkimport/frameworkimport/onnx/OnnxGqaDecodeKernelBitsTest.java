@@ -27,6 +27,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -130,7 +131,7 @@ public class OnnxGqaDecodeKernelBitsTest {
         for (float v : first.castTo(DataType.FLOAT).dup().data().asFloat()) {
             assertTrue(Float.isFinite(v), name + ": non-finite output");
         }
-        if (!Nd4j.getEnvironment().isCPU()) {
+        if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA) {
             String golden = CUDA_GOLDEN.get(name);
             assertNotNull(golden, name + ": no recorded CUDA hash; observed " + hash);
             assertEquals(golden, hash, name + ": CUDA output bits changed");

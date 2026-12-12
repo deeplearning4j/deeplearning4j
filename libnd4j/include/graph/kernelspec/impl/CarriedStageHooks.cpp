@@ -32,6 +32,7 @@
 // carries its complete recurrent state and outputs in its while tuple instead.
 
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/kernelspec/ArtifactKind.h>
 #include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/kernelspec/DenseRecurrenceTemplates.h>
@@ -197,6 +198,12 @@ LinalgGeometry linalgGeometryOf(const RowDispatch& d) {
   s.k = d.linalg.k;
   s.nrhs = d.linalg.nrhs;
   s.adjoint = d.linalg.flags.adjoint;
+  s.fast = d.linalg.flags.fast;
+  s.l2 = d.linalg.flags.l2;
+  s.computeUV = d.linalg.flags.computeUV;
+  s.fullMatrices = d.linalg.flags.fullMatrices;
+  s.uCols = d.linalg.uCols;
+  s.vCols = d.linalg.vCols;
   return s;
 }
 
@@ -204,24 +211,40 @@ std::string linalgReason(const RowDispatch& d) {
   if (d.row == nullptr) return "no KernelSpec row describes the invocation";
   if (!d.linalg.supported()) return d.linalg.reason;
   const LinalgContract& c = d.linalg;
-  // The two ops whose native arithmetic no central program states. Each reason names the native code that fixes
+  // The ops whose native arithmetic no central program states. Each reason names the native code that fixes
   // the arithmetic, so the decline stays a fact about that code.
-  if (c.op == LinalgOpKind::INVERSE)
-    return "matrix_inverse multiplies its triangular inverses through MmulHelper::mmul (helpers/cpu/lup.cpp:558-559), "
+  // matrix_inverse's and lstsq's products are native's GEMM wherever a native kernel exists; a descriptor artifact
+  // links none (ArtifactKind.h), every eager op runs on its own lane there, and the central program is the op.
+  if (c.op == LinalgOpKind::INVERSE && !kDescriptorArtifact)
+    return "matrix_inverse multiplies its triangular inverses through MmulHelper::mmul (helpers/cpu/lup.cpp:698-699), "
            "which calls the linked BLAS sgemm / dgemm for FLOAT32 and DOUBLE (helpers/cpu/MmulHelper.cpp:486-496, "
            "563-571) and usualGemm for every other type; no central contraction order states that association: the "
            "linked BLAS's GEMM is a VENDOR-ordered contraction (ContractionUlpBounds.h ContractionOrder, ADR-0184 "
            "decision 5), which no lane reproduces bit for bit";
-  if (c.op == LinalgOpKind::SVD)
+  if (c.op == LinalgOpKind::SVD && !kDescriptorArtifact)
     return "svd runs SVD<T>::evalData (helpers/cpu/svd.cpp:1029-1100): JacobiSVD sweeps up to the switch size "
            "(helpers/impl/jacobiSVD.cpp) and BiDiagonalUp with DivideAndConquer above it (svd.cpp:739), whose "
            "secular-equation root search (svd.cpp:514) and deflation are data-dependent iterations with data-dependent "
            "output order; no central program states that sequence";
+  if (c.op == LinalgOpKind::EIG && !kDescriptorArtifact)
+    return "eig runs EigenValsAndVecs / HessenbergAndSchur on host primary buffers (helpers/impl/EigenValsAndVecs.cpp); "
+           "on non-descriptor artifacts native runs the op";
+  if (c.op == LinalgOpKind::SQRTM && !kDescriptorArtifact)
+    return "sqrtm runs Sqrtm / HessenbergAndSchur on host primary buffers (helpers/impl/Sqrtm.cpp); "
+           "on non-descriptor artifacts native runs the op";
+  if (c.op == LinalgOpKind::LSTSQ && !kDescriptorArtifact)
+    return "lstsq multiplies through MmulHelper::matmul (helpers/cpu/lstsq.cpp:80 and :84 for the normal equations, "
+           ":127 for Q^T b), which calls the linked BLAS sgemm / dgemm for FLOAT32 and DOUBLE and usualGemm for every "
+           "other type; no central contraction order states that association: the linked BLAS's GEMM is a "
+           "VENDOR-ordered contraction (ContractionUlpBounds.h ContractionOrder, ADR-0184 decision 5), which no lane "
+           "reproduces bit for bit";
   if (c.op == LinalgOpKind::NONE) return "no LINALG op";
-  const bool binary = c.op == LinalgOpKind::SOLVE;
+  const bool binary = c.op == LinalgOpKind::SOLVE || c.op == LinalgOpKind::LSTSQ;
   if (d.slot.inputs.size() < (binary ? 2u : 1u))
     return std::string(linalgOpKindName(c.op)) + " has no " + (binary ? "A/b operand pair" : "matrix operand");
-  const size_t outputs = (c.op == LinalgOpKind::LU || c.op == LinalgOpKind::QR) ? 2u : 1u;
+  const size_t outputs = (c.op == LinalgOpKind::LU || c.op == LinalgOpKind::QR || c.op == LinalgOpKind::EIG)
+                             ? 2u
+                             : (c.op == LinalgOpKind::SVD ? (c.flags.computeUV ? 3u : 1u) : 1u);
   if (d.slot.outputs.size() < outputs)
     return std::string(linalgOpKindName(c.op)) + " has " + std::to_string(d.slot.outputs.size()) + " outputs, needs " +
            std::to_string(outputs);
@@ -236,16 +259,21 @@ std::string linalgReason(const RowDispatch& d) {
   // building block, ADR-0184): a larger matrix runs native. The figure is a compile-size limit, not a numerics one;
   // tune it from measured NVRTC / PTX / Triton compile times at orders 32, 128 and 512.
   constexpr LongType kLinalgMaxEmittedOrder = 128;
-  const LongType order = c.op == LinalgOpKind::QR ? std::min(c.m, c.n) : c.n;
-  if (order > kLinalgMaxEmittedOrder)
+  // SVD, EIG, and SQRTM emit O(1)-size ExprGraph loops (g.loop) independent of matrix order, so the unrolled-emission
+  // cap does not apply to them.
+  const bool loopedProgram =
+      c.op == LinalgOpKind::SVD || c.op == LinalgOpKind::EIG || c.op == LinalgOpKind::SQRTM;
+  const LongType order =
+      c.op == LinalgOpKind::QR ? std::min(c.m, c.n) : (c.op == LinalgOpKind::SVD ? std::max(c.m, c.n) : c.n);
+  if (!loopedProgram && order > kLinalgMaxEmittedOrder)
     return std::string(linalgOpKindName(c.op)) + " of order " + std::to_string(order) +
            " exceeds the emitted-order cap " + std::to_string(kLinalgMaxEmittedOrder) +
            ": the programs' outer loop is unrolled at emission (one copy per ordinal)";
   // Every term of the per-invocation scratch slice, bounded so that their sum cannot wrap.
   const LongType bound = std::numeric_limits<LongType>::max() / 8;
-  LongType nn, mn, mk;
-  if (!checkedProduct({c.n, c.n}, nn) || !checkedProduct({c.m, c.n}, mn) || !checkedProduct({c.m, c.k}, mk) ||
-      nn > bound || mn > bound || mk > bound)
+  LongType mm, nn, mn, mk;
+  if (!checkedProduct({c.m, c.m}, mm) || !checkedProduct({c.n, c.n}, nn) || !checkedProduct({c.m, c.n}, mn) ||
+      !checkedProduct({c.m, c.k}, mk) || mm > bound || nn > bound || mn > bound || mk > bound)
     return "linalg matrix geometry exceeds INT64";
   const LinalgGeometry s = linalgGeometryOf(d);
   LongType matrices, elements;
@@ -445,13 +473,24 @@ KernelStages familyStages(FamilyTag<RowProgramKind::TRIANGULAR_SOLVE>, const Row
 KernelStages familyStages(FamilyTag<RowProgramKind::LINALG>, const RowDispatch& d, const LaneTableTraits&) {
   const std::string why = carried::linalgReason(d);
   if (!why.empty()) return rejectedStages(why);
-  // One invocation per matrix of the batch. The invocation's working matrix, permutation and column staging are its
-  // slice of one plan scratch slot, in the factorization's work type (LinalgTemplates.h's scratch layout).
+  // One invocation per matrix of the batch (plus a column-parallel Stage 1 for rectangular SVD Q_R application).
   const LinalgGeometry s = carried::linalgGeometryOf(d);
   LongType rows, elements;
   if (!checkedProduct(s.batchShape, rows) || !checkedProduct({rows, s.sliceElements()}, elements) ||
       !scratchFits(elements, d.linalg.work))
     return rejectedStages("linalg scratch geometry or byte size exceeds INT64");
+  if (s.svdParallelQApply()) {
+    const LongType longCols = s.svdLongCols();
+    LongType colInvocations;
+    if (!checkedProduct({rows, longCols}, colInvocations))
+      return rejectedStages("linalg svd column stage geometry exceeds INT64");
+    KernelStages result;
+    result.staged = true;
+    result.scratch.push_back(KernelScratch{elements, d.linalg.work});
+    result.stages.push_back(KernelStage{0, -1, rows, 0, {0}});
+    result.stages.push_back(KernelStage{1, -1, colInvocations, 0, {0}});
+    return result;
+  }
   return singleInvocationStage(d, rows, {KernelScratch{elements, d.linalg.work}});
 }
 
@@ -548,7 +587,8 @@ void familyLaneTypes(FamilyTag<RowProgramKind::LINALG>, const RowDispatch& d, co
   // Every factorization computes in the contract's work type (FLOAT32 and DOUBLE as stored, HALF and BFLOAT16 widened
   // to FLOAT32) and rounds each operation's result to the storage type, the way native computes in T
   // (LinalgTemplates.h's arithmetic). The row index arithmetic is INT64 position arithmetic.
-  if (stage.part <= 0 && d.linalg.work != DataType::UNKNOWN) {
+  (void)stage;
+  if (d.linalg.work != DataType::UNKNOWN) {
     types.compute = d.linalg.work;
     types.storage = d.linalg.storage;
     types.scalars.clear();

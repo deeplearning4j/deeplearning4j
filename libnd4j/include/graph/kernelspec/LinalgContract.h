@@ -100,6 +100,8 @@ struct LinalgFlags {
   bool fullMatrices = false;  // qr B_ARG(0); svd INT_ARG(0) (fullUV, forced false without calcUV)
   bool computeUV = true;      // svd INT_ARG(1)
   bool adjoint = false;       // solve B_ARG(0)
+  bool fast = true;           // lstsq / solve_ls B_ARG(0): the normal equations through Cholesky, else QR
+  double l2 = 0.0;            // lstsq / solve_ls T_ARG(0): added to the normal matrix's diagonal (fast only)
 };
 
 struct LinalgContract {
@@ -111,7 +113,7 @@ struct LinalgContract {
   LinalgOpKind op = LinalgOpKind::NONE;
   // Batch extents: every leading axis folded into `batch`; each matrix m x n (square ops: m == n).
   LongType batch = 0, m = 0, n = 0, k = 0;  // k = min(m, n)
-  LongType nrhs = 0;                        // solve: B's last extent
+  LongType nrhs = 0;                        // solve / lstsq: B's last extent
   LongType matrixStride = 0;                // elements between consecutive input matrices
   LinalgBatchPolicy batchPolicy = LinalgBatchPolicy::LOOP;
 

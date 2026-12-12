@@ -537,7 +537,10 @@ bool registerQTRows(std::string* err) {
               .sampleInputShapes({{4, 8}})
               .composite(&kKvCacheQuantizeInt8Graph)
               .compositeAlternatives({&kKvCacheQuantizeFp8E4M3Graph, &kKvCacheQuantizeFp8E5M2Graph,
-                                      &kKvCacheQuantizeInt4Graph, &kKvCacheQuantizeInt4OddGraph})
+                                      &kKvCacheQuantizeInt4Graph, &kKvCacheQuantizeInt4OddGraph,
+                                      &kKvCacheQuantizeInt8InlineGraph, &kKvCacheQuantizeFp8E4M3InlineGraph,
+                                      &kKvCacheQuantizeFp8E5M2InlineGraph, &kKvCacheQuantizeInt4InlineGraph,
+                                      &kKvCacheQuantizeInt4OddInlineGraph})
               .registerSpec(&rowErr));
 #endif
 
@@ -712,6 +715,7 @@ bool registerQTRows(std::string* err) {
 #if NOT_EXCLUDED(OP_fake_quant_with_min_max_vars)
   // CONFIGURABLE_OP_IMPL(fake_quant_with_min_max_vars, 1, 1, true, 0, 0): the three-input form (width 3, so no tArgs
   // are required), x [2, 4] with min -1 and max 1 as one-element tensors; numBits 8 (2..16), narrowRange false.
+  // The one-input TArg form (fake_quant_with_min_max_args / tArgs={min,max}) is declared as the alternative graph.
   require(KernelSpecBuilder("fake_quant_with_min_max_vars")
               .category(KernelCategory::FUSED_LLM)
               .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
@@ -721,6 +725,8 @@ bool registerQTRows(std::string* err) {
               .sampleBArgs({false})
               .sampleInputShapes({{2, 4}, {1}, {1}})
               .sampleInputValues({{}, {-1.0}, {1.0}})
+              .composite(&kFakeQuantWithMinMaxVarsGraph)
+              .compositeAlternatives({&kFakeQuantWithMinMaxVarsArgsGraph})
               .registerSpec(&rowErr));
 #endif
 
@@ -736,6 +742,7 @@ bool registerQTRows(std::string* err) {
               .sampleBArgs({false})
               .sampleInputShapes({{2, 4}, {4}, {4}})
               .sampleInputValues({{}, {-1.0, -1.0, -1.0, -1.0}, {1.0, 1.0, 1.0, 1.0}})
+              .composite(&kFakeQuantWithMinMaxVarsPerChannelGraph)
               .registerSpec(&rowErr));
 #endif
 

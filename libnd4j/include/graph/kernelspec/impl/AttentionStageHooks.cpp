@@ -1527,6 +1527,14 @@ AttentionBpStages dispatchAttentionFwdStages(const RowDispatch& d, const LaneTab
   c.storageType = d.storage;
   c.accumulatorType = floatAccumulatorOf(c.storageType, FloatAccumulatorPolicy::DOUBLE_OR_FLOAT32);
   c.qInput = 0; c.kInput = 1; c.vInput = 2;
+  for (const SlotOperand& operand : d.slot.inputs)
+    c.inputs.push_back(AttentionBpArray{operand.shape, operandLiveType(operand), operand.empty()});
+  c.gradInput = -1;
+  if (a0.keyMaskSrc >= 0) {
+    c.valueMaskInput = a0.keyMaskSrc;
+    // Already rank 2 and broadcasting over [batch, keys] (describeAttentionContract).
+    c.valueMaskShape2 = c.inputs.at(static_cast<size_t>(a0.keyMaskSrc)).shape;
+  }
   if (a0.projected) {
     c.rawNInQ = a0.rawNInQ;
     c.rawNInK = a0.rawNInK;
@@ -1534,20 +1542,15 @@ AttentionBpStages dispatchAttentionFwdStages(const RowDispatch& d, const LaneTab
     c.outputDim = a0.outputDim;
     c.wqInput = 3; c.wkInput = 4; c.wvInput = 5; c.woInput = 6;
     c.outputs.push_back(AttentionBpArray{{a0.batch, a0.outputDim, a0.seqQ}, c.storageType, false});
+    if (a0.weightsSlot >= 0) {
+      c.outputs.push_back(AttentionBpArray{{a0.batch, a0.qHeads, a0.seqK, a0.seqQ}, c.storageType, false});
+    }
   } else {
     // dot_product_attention's own ABI: queries 0, keys 1, values 2, mask 3; output 0 and, under
     // outputWeights, the softmax weights at output 1. The slot's operands in order (input i is
     // source i), so the legacy data/mask maps address the caller tensors exactly.
-    for (const SlotOperand& operand : d.slot.inputs)
-      c.inputs.push_back(AttentionBpArray{operand.shape, operandLiveType(operand), operand.empty()});
     for (const SlotOperand& operand : d.slot.outputs)
       c.outputs.push_back(AttentionBpArray{operand.shape, operandLiveType(operand), operand.empty()});
-    c.gradInput = -1;
-    if (a0.keyMaskSrc >= 0) {
-      c.valueMaskInput = a0.keyMaskSrc;
-      // Already rank 2 and broadcasting over [batch, keys] (describeAttentionContract).
-      c.valueMaskShape2 = c.inputs.at(static_cast<size_t>(a0.keyMaskSrc)).shape;
-    }
   }
   const auto& a = c.attention;
   // Validate every product before the stage program multiplies dimensions,
@@ -1616,6 +1619,7 @@ AttentionBpStages dispatchAttentionFwdStages(const RowDispatch& d, const LaneTab
   const int woS = scratch(H * Dv * O, c.storageType);
   part(AttentionBpPart::RAW_WO, H * Dv * O, woS, {});
   part(AttentionBpPart::PROJECT_OUTPUT, B * O * Sq, -1, {attnOut, woS});
+  if (a0.weightsSlot >= 0) part(AttentionBpPart::ATTENTION_WEIGHTS, B * H * Sq * a.seqK, -1, {probs.p});
   attentionBpFixupReduceLanes(result, traits);
   return result;
 }

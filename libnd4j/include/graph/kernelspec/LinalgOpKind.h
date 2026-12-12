@@ -36,6 +36,10 @@ enum class LinalgOpKind : uint8_t {
   INVERSE,              // matrix_inverse
   DETERMINANT,          // matrix_determinant
   LOG_ABS_DETERMINANT,  // log_matrix_determinant
+  LOGDET_CHOLESKY,      // logdet: the sum of log(L_ii^2) over the Cholesky factor's diagonal
+  LSTSQ,                // lstsq / solve_ls: the normal equations through Cholesky (fast), else QR and one back solve
+  EIG,                  // eig: general real eigendecomposition into (re, im) eigenvalues and eigenvectors
+  SQRTM,                // sqrtm: principal real matrix square root via real Schur form
 };
 
 // The native op's name ("none" for NONE). Defined in impl/LinalgContract.cpp.

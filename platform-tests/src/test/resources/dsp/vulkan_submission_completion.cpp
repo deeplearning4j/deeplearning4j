@@ -4,7 +4,8 @@
 #include <array/NDArrayFactory.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <graph/NativeDynamicShapePlan.h>
-#include <graph/kernelspec/KernelLaneCoverage.h>
+#include <graph/dispatch/KernelLaneCoverage.h>
+#include <graph/dispatch/RowDispatchSlot.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanReplayHandle.h>

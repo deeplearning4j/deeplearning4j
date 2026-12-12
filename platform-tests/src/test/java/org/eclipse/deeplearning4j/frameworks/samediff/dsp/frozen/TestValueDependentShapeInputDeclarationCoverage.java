@@ -95,7 +95,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * missing a declaration — the probe is simply blind to them specifically):
  * <ul>
  *   <li>{@code eye} — linalg/eye.cpp: {@code {0,1,...,31}} (variable per-dimension args)</li>
- *   <li>{@code bincount} — parity_ops/bincount.cpp: {@code {0,1,2,3}}</li>
+ *   <li>{@code bincount} — parity_ops/bincount.cpp: {@code {0}}, plus the last two inputs
+ *       ({@code {-2,-1}}, minLength and maxLength) from three inputs up; the weights are payload</li>
  *   <li>{@code confusion_matrix} — parity_ops/confusion_matrix.cpp: {@code {0,1}}</li>
  *   <li>{@code sequence_mask} — parity_ops/sequence_mask.cpp: {@code {0,1}}</li>
  *   <li>{@code randomuniform} — random/uniform.cpp: {@code {0}}</li>

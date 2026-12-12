@@ -122,8 +122,8 @@ public class VulkanBackendSmokeTest {
         Nd4jBackend backend = RegisteredBackends.require(VULKAN_BACKEND_CLASS, MISSING_HINT);
         Properties props = backend.loadConfiguration();
 
-        assertEquals("VULKAN", props.getProperty("device.type"),
-                "device.type must be the named VULKAN token — a generic GPU value collides with "
+        assertEquals("VULKAN_GPU", props.getProperty("device.type"),
+                "device.type must be the named VULKAN_GPU DeviceType enum token — a generic GPU value collides with "
                         + "CUDA detection in Nd4j initialization");
         assertNotNull(props.getProperty("real.class.double"), "real.class.double is required by Nd4j init");
         assertEquals("c", props.getProperty("ndarray.order"), "ndarray.order is required by Nd4j init");

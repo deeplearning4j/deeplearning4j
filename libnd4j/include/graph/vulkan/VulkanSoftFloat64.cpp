@@ -2457,10 +2457,81 @@ class SpirvBuiltinUnsignedWideningPass final
   }
 };
 
+// Runs BF16 storage legalization AFTER Stage 1 (createVulkanOpLoweringPass) has actually emitted any
+// intermediate bf16 truncf/extf/select operations (e.g. fused FLOAT -> BFLOAT16 -> FLOAT/DOUBLE segments
+// whose module inputs/outputs are f32/f64 and therefore carry no bf16 before Stage 1 runs).
+// Also skips ArithEmulateUnsupportedFloats when no bf16 arithmetic/math op exists, because MLIR's
+// ArithEmulateUnsupportedFloats maps bf16 -> f32 and erases explicit f32->bf16->f32 rounding pairs.
+class VulkanDeferredBFloat16LoweringPass
+    : public mlir::PassWrapper<VulkanDeferredBFloat16LoweringPass, mlir::OperationPass<mlir::ModuleOp>> {
+ public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanDeferredBFloat16LoweringPass)
+
+  explicit VulkanDeferredBFloat16LoweringPass(const char* producer,
+                                              std::function<bool(mlir::OpPassManager&, const char*)> cleanup)
+      : producer_(producer), cleanup_(std::move(cleanup)) {}
+
+  mlir::StringRef getArgument() const final { return "vulkan-deferred-bf16-lowering"; }
+  mlir::StringRef getDescription() const final {
+    return "Lower bf16 storage and conversions after Stage 1 lowering emits intermediate bf16 ops";
+  }
+
+  void runOnOperation() final {
+    mlir::ModuleOp module = getOperation();
+    if (sd::mlirpasses::firstBFloat16Operation(module) == nullptr) return;
+    bool needsBf16ArithEmulation = false;
+    module.walk([&](mlir::Operation* op) {
+      if (needsBf16ArithEmulation) return;
+      if (llvm::isa<mlir::arith::TruncFOp, mlir::arith::ExtFOp, mlir::arith::BitcastOp, mlir::arith::SelectOp,
+                    mlir::arith::ConstantOp, mlir::memref::LoadOp, mlir::memref::StoreOp, mlir::func::ReturnOp>(op)) {
+        return;
+      }
+      if (kernelspec::spirvSubgroupBitMover(op)) return;
+      if (mlir::Dialect* d = op->getDialect(); d != nullptr && llvm::isa<mlir::scf::SCFDialect>(d)) return;
+      auto hasBf16Value = [](mlir::TypeRange types) {
+        for (mlir::Type t : types) {
+          if (t.isBF16()) return true;
+          if (auto vec = llvm::dyn_cast<mlir::VectorType>(t); vec && vec.getElementType().isBF16()) return true;
+        }
+        return false;
+      };
+      if (hasBf16Value(op->getOperandTypes()) || hasBf16Value(op->getResultTypes())) {
+        needsBf16ArithEmulation = true;
+      }
+    });
+    mlir::OpPassManager nestedPm(mlir::ModuleOp::getOperationName());
+    if (needsBf16ArithEmulation) {
+#ifdef SD_MLIR_HAS_MATH_DIALECT
+      mlir::math::MathExtendToSupportedTypesOptions mathOptions;
+      mathOptions.extraTypeStrs.push_back("f16");
+      nestedPm.addPass(mlir::math::createMathExtendToSupportedTypes(mathOptions));
+#endif
+      mlir::arith::ArithEmulateUnsupportedFloatsOptions emulateOptions;
+      emulateOptions.sourceTypeStrs.push_back("bf16");
+      emulateOptions.targetTypeStr = "f32";
+      nestedPm.addPass(mlir::arith::createArithEmulateUnsupportedFloats(emulateOptions));
+    }
+    nestedPm.addPass(
+        std::make_unique<sd::mlirpasses::BFloat16StoragePass>(producer_, &kernelspec::spirvSubgroupBitMover));
+    if (cleanup_ && !cleanup_(nestedPm, "after the BF16 software lowering")) {
+      signalPassFailure();
+      return;
+    }
+    if (mlir::failed(runPipeline(nestedPm, module))) {
+      signalPassFailure();
+    }
+  }
+
+ private:
+  const char* producer_;
+  std::function<bool(mlir::OpPassManager&, const char*)> cleanup_;
+};
+
 }  // namespace
 
 bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
                                 const kernelspec::SpirvTargetProfile& profile, const SpirvLegalizationStage& stage) {
+  (void)module;
   auto cleanup = [&](const char* stageName) { return !stage.cleanup || stage.cleanup(pm, stageName); };
 
   // Builtins first, before the 64-bit integer group (VulkanSoftFloat64Pass and VulkanWideIntegerPass both legalize
@@ -2486,11 +2557,9 @@ bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
   }
   if (integerGroup && !cleanup("after the Stage 1 lowerings")) return false;
 
-  // BF16 (the Triton contract: bf16 carriers, f32 compute, RNE store) only for a module that carries bf16.
-  if (sd::mlirpasses::firstBFloat16Operation(module) != nullptr) {
-    sd::mlirpasses::addBFloat16SoftwareLowering(pm, stage.producer, &kernelspec::spirvSubgroupBitMover);
-    if (!cleanup("after the BF16 software lowering")) return false;
-  }
+  // BF16 (the Triton contract: bf16 carriers, f32 compute, RNE store), checked at pass execution time
+  // after Stage 1 lowering has materialized any intermediate bf16 ops (e.g. fused f32 -> bf16 -> f32/f64).
+  pm.addPass(std::make_unique<VulkanDeferredBFloat16LoweringPass>(stage.producer, stage.cleanup));
   // HALF (TypeLegalization::FP16_WIDEN_NARROW, ADR-0184) where it is not native. The gate is the target, never the
   // carrier's operand types: a NARROW statement's rounding and a 16-bit bitcast create f16 values from f32 operands.
   if (!kernelspec::spirvNativeHalfStorage(profile)) {

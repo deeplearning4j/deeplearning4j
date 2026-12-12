@@ -128,6 +128,11 @@ ArithmeticSequenceContract describeArithmeticSequenceContract(const SlotDescript
       start = slot.tArgs[0];
       delta = slot.tArgs[2];
     }
+    // An integer output reads these as range.cpp's helper reads its double scalars, start.e<T>(0) and
+    // delta.e<T>(0): each converted to the integer type. Left at their defaults, a floating start was dropped and
+    // range(1.0, 3.0, 1.0) of an integer type came out as [0, 1].
+    integerStart = static_cast<LongType>(start);
+    integerDelta = static_cast<LongType>(delta);
   } else {
     return reject("the op has no inputs, iArgs or tArgs to read start/limit/delta from");
   }

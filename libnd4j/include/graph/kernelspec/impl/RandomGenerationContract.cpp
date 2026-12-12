@@ -1038,8 +1038,12 @@ RandomGenerationSchedule describeRandomGenerationSchedule(const KernelSpec* row,
   const bool choiceKind = program.kind == ConstantGenRngKind::CHOICE;
   const bool legacyPerElement =
       legacyIdentity && !choiceKind && !legacyPerElementProb && legacyPerElementParams &&
-      (program.kind == ConstantGenRngKind::POISSON || program.kind == ConstantGenRngKind::GAMMA) &&
-      inputCount >= 1 && inputCount <= operands->extraArguments;
+      (((program.kind == ConstantGenRngKind::POISSON || program.kind == ConstantGenRngKind::GAMMA) &&
+        inputCount >= 1 && inputCount <= operands->extraArguments) ||
+       ((program.kind == ConstantGenRngKind::BINOMIAL || program.kind == ConstantGenRngKind::GAUSSIAN ||
+         program.kind == ConstantGenRngKind::LOG_NORMAL ||
+         program.kind == ConstantGenRngKind::TRUNCATED_NORMAL) &&
+        inputCount == 1));
   const int count = legacyIdentity ? (choiceKind ? inputCount : (legacyPerElementProb ? 1 : (legacyPerElement ? inputCount : 0)))
                                    : (operands->parametersMayComeFromTensors ? inputCount - 1 : 0);
   const bool scalarTensors = legacyIdentity && !choiceKind && !legacyPerElement && inputCount > operands->extraArguments;
@@ -1094,11 +1098,13 @@ RandomGenerationSchedule describeRandomGenerationSchedule(const KernelSpec* row,
   using Op = RandomScheduleOp;
   using Kind = ConstantGenRngKind;
   if (program.kind == Kind::GAUSSIAN || program.kind == Kind::LOG_NORMAL || program.kind == Kind::TRUNCATED_NORMAL) {
+    if (legacyPerElement && inputLengths[tensor(0)] < outputLength)
+      return fail("legacy per-element mean tensor is shorter than the output");
     const int middle = b.index(outputLength / 2 + outputLength % 2);
     const int sine = b.invert(b.binary(Op::LESS, position, middle));
     const int first = b.choose(sine, b.binary(Op::SUBTRACT, position, middle), position);
     const int second = b.binary(Op::ADD, first, middle);
-    const int mean = scalarParameter(0, 0), stddev = scalarParameter(1, 1);
+    const int mean = legacyPerElement ? parameter(0, 0) : scalarParameter(0, 0), stddev = scalarParameter(1, 1);
     auto gaussian = [&](int r0, int r1, int branch) {
       auto pair = b.expression({r0, r1, mean, stddev}, [](ExprGraph& g) {
         auto pair = buildGaussianPairFromRelatives(g.input(0), g.input(1), g.input(2), g.input(3));

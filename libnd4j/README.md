@@ -30,7 +30,8 @@ You can find the same information for the older Toolkit versions [in the CUDA ar
 
 Maven passes these as `-Dlibnd4j.compute=...` and `-Dlibnd4j.compute.profile=...`.
 The profiles pick targets for the selected CUDA toolkit
-([ADR 0124](../ADRs/0124%20-%20CUDA%20compute%20profiles.md)):
+(former ADR 0124, now a section of
+[ADR 0183](../ADRs/0183%20-%20Build%20packaging%20and%20platform%20support.md)):
 
 | -cc and --compute-profile examples | description |
 | -------- | --------  |

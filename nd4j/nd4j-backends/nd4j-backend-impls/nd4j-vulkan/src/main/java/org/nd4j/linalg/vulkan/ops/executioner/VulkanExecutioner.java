@@ -15,12 +15,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.DoublePointer;
 import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.BaseReduceOp;
 import org.nd4j.linalg.api.ops.BroadcastOp;
 import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.CustomOpDescriptor;
@@ -41,6 +43,7 @@ import org.nd4j.linalg.api.shape.TadPack;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
 import org.nd4j.linalg.cache.ArrayDescriptor;
 import org.nd4j.linalg.cache.TADManager;
+import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.vulkan.VulkanAffinityManager;
 import org.nd4j.linalg.vulkan.VulkanDataBuffer;
@@ -124,7 +127,7 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         if (errorCode != 0) {
             String message = nativeOps.lastErrorMessage();
             nativeOps.clearLastError();
-            throw new IllegalStateException(
+            throw new ND4JIllegalStateException(
                     "Vulkan native error " + errorCode + ": " + message);
         }
     }
@@ -153,6 +156,8 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             executeBroadcast((BroadcastOp) op, opContext);
         } else if (op instanceof TransformOp) {
             executeTransform((TransformOp) op, opContext);
+        } else if (op instanceof IndexAccumulation) {
+            executeIndexAccumulation((IndexAccumulation) op, opContext);
         } else if (op instanceof ReduceOp) {
             executeReduction((ReduceOp) op, opContext);
         } else if (op instanceof ScalarOp) {
@@ -354,10 +359,67 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         }
     }
 
+    private void executeIndexAccumulation(IndexAccumulation op, OpContext opContext) {
+        INDArray x = getX(op, opContext);
+        if (x == null) {
+            throw new IllegalArgumentException("Vulkan index reduction requires an input array");
+        }
+
+        INDArray dimensionArray = op.dimensions();
+        long[] dimensions = dimensionArray != null && dimensionArray.data() != null
+                ? dimensionArray.toLongVector() : null;
+        dimensions = Shape.normalizeAxis(x.rank(), dimensions);
+        if (Shape.wholeArrayDimension(dimensions)) {
+            dimensions = new long[0];
+        }
+
+        int deviceId = affinityManager.getDeviceForArray(x);
+        int previousDevice = affinityManager.getDeviceForCurrentThread();
+        try {
+            if (previousDevice != deviceId) {
+                affinityManager.setDeviceForCurrentThread(deviceId);
+            }
+
+            long[] resultShape = Shape.reductionShape(x, dimensions, true, op.isKeepDims());
+            INDArray z = getZ(op, opContext);
+            if (z == null || z == x) {
+                z = Nd4j.createUninitialized(DataType.INT64, resultShape);
+                setZ(z, op, opContext);
+            }
+            requireSameDevice(z, deviceId, "output");
+            op.validateDataTypes();
+
+            boolean wholeArray = dimensions.length == 0 || dimensions.length == x.rank();
+            long[] reduceDimensions = wholeArray ? new long[0] : dimensions;
+            prepareLegacyOperands(Collections.singletonList(x), z);
+            nativeOps.clearLastError();
+            LegacyOpExecution.reduce(this, nativeOps, op, DynamicShapeSlot.LEGACY_INDEX_REDUCE,
+                    x, z, reduceDimensions, op.isKeepDims());
+            markDeviceWritten(Collections.singletonList(z));
+        } finally {
+            if (previousDevice != deviceId) {
+                affinityManager.setDeviceForCurrentThread(previousDevice);
+            }
+        }
+    }
+
     private void executeReduction(ReduceOp op, OpContext opContext) {
         INDArray x = getX(op, opContext);
         if (x == null) {
             throw new IllegalArgumentException("Vulkan reduction requires an input array");
+        }
+
+        if (op instanceof BaseReduceOp && ((BaseReduceOp) op).isEmptyReduce()) {
+            INDArray z = getZ(op, opContext);
+            if (z != null) {
+                Preconditions.checkState(x.equalShapes(z),
+                        "For empty reductions, result (z) array must have same shape as x shape. Got: x=%ndShape, z=%ndShape",
+                        x, z);
+                z.assign(x);
+            } else {
+                setZ(x.dup(), op, opContext);
+            }
+            return;
         }
 
         INDArray dimensionArray = op.dimensions();
@@ -427,6 +489,14 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         INDArray z = getZ(op, opContext);
         if (x == null) {
             throw new IllegalArgumentException("Vulkan transform execution requires an input array");
+        }
+        if (x.isEmpty()) {
+            if (z == null) {
+                z = Nd4j.empty(opContext != null ? op.resultType(opContext) : op.resultType());
+                setZ(z, op, opContext);
+            }
+            op.validateDataTypes(opContext, nativeOps.isExperimentalEnabled());
+            return;
         }
 
         int deviceId = affinityManager.getDeviceForArray(x);
@@ -685,7 +755,9 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                 }
                 context.markInplace(op.isInplaceCall());
 
-                op.assertValidForExecution();
+                if (!op.isInplaceCall()) {
+                    op.assertValidForExecution();
+                }
                 // Random ops advance `random` in place; other ops never touch it.
                 int rngBinding = bindRandomGenerator(op, context, random);
                 try {
@@ -748,10 +820,12 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             // DeclarableOp::getZ) now holds a freshly-allocated native output instead of the input
             // it would otherwise alias; adopt it before deciding which arrays were device-written.
             publishInplaceDtypePromotion(op, vulkanContext);
+            // Respect ops that explicitly registered a host-only write (e.g. checkpoint_offload_d2h,
+            // get_seed) so a blind device-dirty tick does not overwrite the host buffer on read.
             if (op.isInplaceCall() && vulkanContext.getOutputArrays().isEmpty()) {
-                markDeviceWritten(vulkanContext.getInputArrays());
+                markDeviceWrittenUnlessHostOnly(vulkanContext.getInputArrays());
             } else {
-                markDeviceWritten(vulkanContext.getOutputArrays());
+                markDeviceWrittenUnlessHostOnly(vulkanContext.getOutputArrays());
             }
             publishRuntimeSizedOutputs(op, vulkanContext);
             return vulkanContext.getOutputArrays().toArray(new INDArray[0]);
@@ -863,13 +937,25 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         }
     }
 
+    private void markDeviceWrittenUnlessHostOnly(List<INDArray> arrays) {
+        if (arrays == null) {
+            return;
+        }
+        for (INDArray array : arrays) {
+            VulkanDataBuffer buffer = requireVulkanBuffer(array, "result");
+            if (buffer != null && !buffer.isHostDirty()) {
+                buffer.markDeviceDirty();
+            }
+        }
+    }
+
     private boolean initializeOutputs(CustomOp op, VulkanOpContext context) {
         if (op.numOutputArguments() != 0 || op.isInplaceCall()) {
             return false;
         }
 
-        List<DataBuffer> shapes = calculateOutputShape(op, context);
-        if (shapes.isEmpty()) {
+        List<DataBuffer> shapes = op.calculateOutputShape(context);
+        if (shapes == null || shapes.isEmpty()) {
             throw new IllegalStateException(
                     "Descriptor " + op.opHash() + " returned no output shapes");
         }

@@ -34,6 +34,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -189,6 +190,8 @@ public class DspLinalgCaptureReplayTest {
     @Tag("dsp")
     @DisplayName("lu / matrix_inverse / cholesky: every plan replay equals eager, singular batches included")
     void linalgPlanReplayEqualsEager(DataType type, int n) {
+        String prevMode = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        if (!cuda()) System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
         Random rng = new Random(SEED + n);
         SameDiff sd = SameDiff.create();
         try {
@@ -252,6 +255,8 @@ public class DspLinalgCaptureReplayTest {
                         "the measured steps must replay captured graphs: " + DspPlanAssertions.snapshotPlanState(sd));
         } finally {
             sd.close();
+            if (prevMode != null) System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, prevMode);
+            else System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
         }
     }
 }

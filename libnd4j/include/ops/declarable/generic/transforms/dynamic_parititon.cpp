@@ -115,6 +115,10 @@ DECLARE_TYPES(dynamic_partition) {
   // match it -- a full scan of indices (not a tiny control) -- so each output's row count is
   // genuine runtime-data sizing, never shape-cacheable, never CUDA-graph capturable.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SPLIT | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  // The shape fn reads INPUT_VARIABLE(1) (the indices) element by element to count each partition's slices; the
+  // data (input 0) is read for its shape alone. Declared so the plan keys on the indices' values and a lane that
+  // lowers the op sizes every partition on the host from them before it launches (hostShapesDataDependentExtent).
+  getOpDescriptor()->setShapeValueInputs({1});
 }
 
 DECLARE_TYPES(dynamic_partition_bp) { getOpDescriptor()->setAllowedInputTypes(sd::DataType::ANY)->setSameMode(true);  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_SPLIT | OP_TRAIT_BACKWARD | OP_TRAIT_DATA_DEPENDENT); }

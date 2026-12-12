@@ -253,15 +253,16 @@ inline KvScatterProgram admitKvScatter(const KvScatterFacts& facts, LongType cac
 // above is read fresh from d.slot.iArgs rather than trusted from this
 // struct.
 struct KvScatterDynamicFacts {
-  std::vector<std::vector<LongType>> staticShapes;   // per group, [B, H, cacheSteps_g, D]
-  std::vector<std::vector<LongType>> presentShapes;  // per group, [B, H, newSteps_g, D]
+  std::vector<std::vector<LongType>> staticShapes;   // per group, [B, H, cacheSteps_g, D] (mode 0) or BSHD [B, S, H(, D)] (mode 2)
+  std::vector<std::vector<LongType>> presentShapes;  // per group, [B, H, newSteps_g, D] (mode 0) or BSHD [B, W, H(, D)] (mode 2)
   std::vector<DataType> dtypes;                      // per group, shared by its static/present
+  bool bshdWindow = false;                           // mode 2: BSHD axis-1 window scatter (rank 3 or 4, window W >= 1)
 };
 
 struct KvScatterDynamicProgram {
   int groups = 0;
-  std::vector<LongType> staticLimit;     // per group, staticShapes[g][2]
-  std::vector<LongType> lastPresentPos;  // per group, presentShapes[g][2] - 1
+  std::vector<LongType> staticLimit;     // per group, staticShapes[g][seqAxis]
+  std::vector<LongType> lastPresentPos;  // per group, presentShapes[g][seqAxis] - 1
   std::string reason;
   bool ok() const { return reason.empty(); }
 };
@@ -283,21 +284,40 @@ inline KvScatterDynamicProgram admitKvScatterDynamic(const KvScatterDynamicFacts
   for (size_t g = 0; g < groups; ++g) {
     const std::vector<LongType>& st = facts.staticShapes[g];
     const std::vector<LongType>& pr = facts.presentShapes[g];
-    if (st.size() != 4 || pr.size() != 4) {
-      program.reason = "kv_scatter_dynamic requires rank-4 [B, H, S, D] operands for every group";
-      return program;
+    if (facts.bshdWindow) {
+      if ((st.size() != 3 && st.size() != 4) || pr.size() != st.size()) {
+        program.reason = "kv_scatter_dynamic mode 2 requires matching rank-3 or rank-4 BSHD operands";
+        return program;
+      }
+      for (size_t ax = 0; ax < st.size(); ++ax) {
+        if (ax != 1 && pr[ax] != st[ax]) {
+          program.reason = "kv_scatter_dynamic mode 2 requires present and static to share non-sequence extents";
+          return program;
+        }
+      }
+      if (pr[1] < 1) {
+        program.reason = "kv_scatter_dynamic mode 2 requires present to carry at least one window row";
+        return program;
+      }
+      program.staticLimit.push_back(st[1]);
+      program.lastPresentPos.push_back(pr[1] - 1);
+    } else {
+      if (st.size() != 4 || pr.size() != 4) {
+        program.reason = "kv_scatter_dynamic requires rank-4 [B, H, S, D] operands for every group";
+        return program;
+      }
+      if (pr[0] != st[0] || pr[1] != st[1] || pr[3] != st[3]) {
+        program.reason =
+            "kv_scatter_dynamic requires present to share the static buffer's batch, heads and dim extents";
+        return program;
+      }
+      if (pr[2] < 1) {
+        program.reason = "kv_scatter_dynamic requires present to carry at least one sequence row";
+        return program;
+      }
+      program.staticLimit.push_back(st[2]);
+      program.lastPresentPos.push_back(pr[2] - 1);
     }
-    if (pr[0] != st[0] || pr[1] != st[1] || pr[3] != st[3]) {
-      program.reason =
-          "kv_scatter_dynamic requires present to share the static buffer's batch, heads and dim extents";
-      return program;
-    }
-    if (pr[2] < 1) {
-      program.reason = "kv_scatter_dynamic requires present to carry at least one sequence row";
-      return program;
-    }
-    program.staticLimit.push_back(st[2]);
-    program.lastPresentPos.push_back(pr[2] - 1);
   }
   return program;
 }

@@ -30,7 +30,7 @@
 namespace sd {
 namespace ops {
 
-CUSTOM_OP_IMPL(compat_string_split, 2, 2, false, 0, 0) {
+NATIVE_HOST_LOOP_OP_IMPL(compat_string_split, 2, 2, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);
   auto delim = INPUT_VARIABLE(1);
 
@@ -129,7 +129,7 @@ DECLARE_TYPES(compat_string_split) {
   // DYNAMIC_OUTPUT_SIZE: cnt is the number of delimiter-separated substrings across every string
   // in the (potentially large) input tensor -- a full content scan, not a tiny control -- so the
   // output size is genuine runtime-data sizing, never shape-cacheable.
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE | OP_TRAIT_NATIVE_HOST_LOOP);
   getOpDescriptor()
       ->setAllowedInputTypes({ALL_STRINGS})
       ->setAllowedOutputTypes(0, {ALL_INDICES})

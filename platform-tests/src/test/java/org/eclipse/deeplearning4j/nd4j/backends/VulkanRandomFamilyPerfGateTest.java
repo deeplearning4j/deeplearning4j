@@ -22,9 +22,11 @@ package org.eclipse.deeplearning4j.nd4j.backends;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.DisplayName;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.DspPlanCompilation;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.linalg.api.ops.RandomOp;
 import org.nd4j.linalg.api.ops.random.impl.UniformDistribution;
 import org.nd4j.linalg.api.ops.random.impl.GaussianDistribution;
@@ -41,7 +43,9 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.OpaqueRandomGenerator;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -121,7 +125,20 @@ class VulkanRandomFamilyPerfGateTest {
             }
             // Validate the warmed replay path too, not only initial compilation.
             assertCorrectness(dsp, eager, eagerOutput, kind);
-            assertReplay(dsp.dsp(), kind.toString());
+            DspHandle handle = dsp.dsp();
+            assertReplay(handle, kind.toString());
+            DynamicShapePlanExecutor executor = dsp.getOrCreateSession().getDynamicShapePlanExecutor();
+            Pointer nativePlan = handle.getNativePlanHandle();
+            NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            OpaqueRandomGenerator rng = new OpaqueRandomGenerator(Nd4j.getRandom().getStatePointer());
+            Pointer planStream = ops.dspGetExecutionStream(nativePlan);
+            if (planStream == null || planStream.isNull()) {
+                planStream = ops.lcExecutionStream(ops.defaultLaunchContext());
+            }
+            // Compare apples-to-apples: runEager writes directly into preallocated eagerOutput
+            // (0 copies, 1 submit, 1 stream sync); executeSteadyStatePlan replays the captured Vulkan
+            // command buffer into the plan's preallocated slot storage and synchronizes that exact
+            // execution stream, without Java-side copyBufferFromNDArray publication overhead.
             double[] eagerMs = new double[TIMED_ITERATIONS];
             double[] dspMs = new double[TIMED_ITERATIONS];
             for (int i = 0; i < TIMED_ITERATIONS; i++) {
@@ -130,12 +147,15 @@ class VulkanRandomFamilyPerfGateTest {
                 eagerMs[i] = (System.nanoTime() - t0) / 1.0e6;
 
                 long t1 = System.nanoTime();
-                runDsp(dsp);
+                ops.setPlanRandomGenerator(nativePlan, rng);
+                assertEquals(0, ops.executeSteadyStatePlan(nativePlan, executor.getCachedOpContext(), planStream),
+                        ops.lastErrorMessage());
+                assertEquals(1, ops.streamSynchronize(planStream), ops.lastErrorMessage());
                 dspMs[i] = (System.nanoTime() - t1) / 1.0e6;
             }
 
-            assertCompiledNotSupplied(dsp.dsp(), eager.opName());
-            assertReplay(dsp.dsp(), kind.toString());
+            assertCompiledNotSupplied(handle, eager.opName());
+            assertReplay(handle, kind.toString());
             Arrays.sort(eagerMs);
             Arrays.sort(dspMs);
             double eagerMedian = eagerMs[TIMED_ITERATIONS / 2];
@@ -183,9 +203,8 @@ class VulkanRandomFamilyPerfGateTest {
     }
 
     private static INDArray runDsp(SameDiff sd) {
-        INDArray result = sd.outputSingle(NO_INPUTS, "y");
-        Nd4j.getExecutioner().commit();
-        return result;
+        // DynamicShapePlanExecutor commits the execution stream before returning from outputDirect.
+        return sd.outputDirect(NO_INPUTS, "y").get("y");
     }
 
     private static RandomOp eagerOpFor(Kind kind, INDArray output) {

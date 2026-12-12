@@ -2669,6 +2669,32 @@ public class SDMath extends SDOps {
   }
 
   /**
+   * Elementwise base-10 logarithm: out = log10(x), evaluated in double and rounded once to the input type.
+   * log10(0) is -infinity and a negative element is NaN.
+   *
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public SDVariable log10(SDVariable x) {
+    SDValidation.validateNumerical("log10", "x", x);
+    return new org.nd4j.linalg.api.ops.custom.Log10(sd,x).outputVariable();
+  }
+
+  /**
+   * Elementwise base-10 logarithm: out = log10(x), evaluated in double and rounded once to the input type.
+   * log10(0) is -infinity and a negative element is NaN.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public SDVariable log10(String name, SDVariable x) {
+    SDValidation.validateNumerical("log10", "x", x);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.Log10(sd,x).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Elementwise natural logarithm function: out = log_e (1 + x)
    *
    * @param x Input variable (NUMERIC type)
@@ -4934,6 +4960,38 @@ public class SDMath extends SDOps {
     SDValidation.validateNumerical("reduceVariance", "x", x);
     Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
     SDVariable out =  new org.nd4j.linalg.api.ops.impl.reduce.custom.ReduceVariance(sd,x, false, false, dimensions).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Circularly shift each selected axis, wrapping values at the axis boundaries.
+   *
+   * @param input Tensor to circularly shift (NUMERIC type)
+   * @param shifts Integer shifts, one per axis (INT type)
+   * @param axes Axes with the same shape as shifts (INT type)
+   * @return output Circularly shifted tensor (NUMERIC type)
+   */
+  public SDVariable roll(SDVariable input, SDVariable shifts, SDVariable axes) {
+    SDValidation.validateNumerical("roll", "input", input);
+    SDValidation.validateInteger("roll", "shifts", shifts);
+    SDValidation.validateInteger("roll", "axes", axes);
+    return new org.nd4j.linalg.api.ops.custom.Roll(sd,input, shifts, axes).outputVariable();
+  }
+
+  /**
+   * Circularly shift each selected axis, wrapping values at the axis boundaries.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param input Tensor to circularly shift (NUMERIC type)
+   * @param shifts Integer shifts, one per axis (INT type)
+   * @param axes Axes with the same shape as shifts (INT type)
+   * @return output Circularly shifted tensor (NUMERIC type)
+   */
+  public SDVariable roll(String name, SDVariable input, SDVariable shifts, SDVariable axes) {
+    SDValidation.validateNumerical("roll", "input", input);
+    SDValidation.validateInteger("roll", "shifts", shifts);
+    SDValidation.validateInteger("roll", "axes", axes);
+    SDVariable out =  new org.nd4j.linalg.api.ops.custom.Roll(sd,input, shifts, axes).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 

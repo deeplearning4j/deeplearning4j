@@ -118,6 +118,20 @@ DECLARE_OP(Floor, 1, 1, true);
 DECLARE_OP(Log1p, 2, 1, true);
 #endif
 
+/**
+ * Log10: the base-10 logarithm of each element (ADR-0196's sd_log10_raw), evaluated in DOUBLE and narrowed once to
+ * the float type input and output share. No zero guard: log10(0) is -inf and a negative element is NaN. Alias: log10.
+ *
+ * Input arrays:
+ *    0: x, any float type
+ *
+ * Output arrays:
+ *    0: log10(x), x's shape and type (in-place capable)
+ */
+#if NOT_EXCLUDED(OP_Log10)
+DECLARE_OP(Log10, 1, 1, true);
+#endif
+
 #if NOT_EXCLUDED(OP_reverse)
 DECLARE_CONFIGURABLE_OP(reverse, 1, 1, true, 0, -2);
 DECLARE_CUSTOM_OP(reverse_bp, 2, 1, false, 0, -2);

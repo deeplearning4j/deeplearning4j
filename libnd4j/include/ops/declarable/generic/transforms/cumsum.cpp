@@ -130,8 +130,10 @@ DECLARE_TYPES(cumsum_bp) {
   // and dL/dz (operand_gradient_type.h), integer for an integer scan, which is exact as the forward cumsum's.
   getOpDescriptor()->setAllowedInputTypes(2, {ALL_FLOATS, ALL_INTS});
   getOpDescriptor()->setAllowedOutputTypes(0, {ALL_FLOATS, ALL_INTS});
+  getOpDescriptor()->addShapeValueInputs({1}, 3);
   getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD |
-                               OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
+                               OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR |
+                               OP_TRAIT_VALUE_DEPENDENT_SHAPE);
 }
 
 DECLARE_SHAPE_FN(cumsum_bp) {

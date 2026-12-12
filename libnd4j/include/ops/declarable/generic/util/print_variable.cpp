@@ -28,7 +28,7 @@
 
 namespace sd {
 namespace ops {
-CUSTOM_OP_IMPL(print_variable, 1, 1, true, 0, 0) {
+NATIVE_HOST_LOOP_OP_IMPL(print_variable, 1, 1, true, 0, 0) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
   std::string str;
@@ -63,7 +63,7 @@ CUSTOM_OP_IMPL(print_variable, 1, 1, true, 0, 0) {
 }
 
 DECLARE_TYPES(print_variable) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_NATIVE_HOST_LOOP);
   getOpDescriptor()
       ->setAllowedInputTypes(0, ANY)
       ->setAllowedInputTypes(1, {ALL_STRINGS})

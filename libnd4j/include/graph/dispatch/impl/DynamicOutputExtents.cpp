@@ -278,6 +278,11 @@ const LongType* buildCompactionOutputShapeInfo(KernelSpec::CompactionKind kind, 
   if (kind == Kind::UNIQUE && outputIndex == 0) {
     return length > 0 ? helper.vectorShapeInfo(length, dtype) : helper.emptyShapeInfo(dtype);
   }
+  if (kind == Kind::NON_MAX_SUPPRESSION) {
+    std::vector<LongType> emptyShape{0};
+    return length > 0 ? helper.vectorShapeInfo(length, DataType::INT32)
+                      : helper.emptyShapeInfoWithShape(DataType::INT32, emptyShape);
+  }
   // UNIQUE_COUNTS' values/counts and LIST_DIFF's values/indices: native
   // always uses vectorShapeInfo directly, length==0 included (listdiff.cpp;
   // unique.cpp's unique_with_counts neither branches on zero).
@@ -349,6 +354,11 @@ const LongType* compactionProgramOutputShapeInfo(const graph::NativeSlot& slot,
       outputs.push_back(operand(first.type, {placeholder}));
       outputs.push_back(operand(DataType::INT64, {placeholder}));
       break;
+    case Kind::NON_MAX_SUPPRESSION: {
+      const LongType numBoxes = first.shape.empty() ? 0 : first.shape[0];
+      outputs.push_back(operand(DataType::INT32, {numBoxes}));
+      break;
+    }
     default:
       reason = "the compaction kind has no data-dependent output";
       return nullptr;

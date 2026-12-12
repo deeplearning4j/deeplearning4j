@@ -30,6 +30,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRUBp;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -77,21 +78,27 @@ public class OnnxGruImportTest {
     @TempDir
     Path tempDir;
 
+    private boolean savedTf32;
     private boolean cublasTf32;
     private boolean tritonTf32;
 
     @BeforeEach
     void fullFloatPrecision() {
-        cublasTf32 = Nd4j.getEnvironment().cublasTf32Enabled();
-        tritonTf32 = Nd4j.getEnvironment().tritonTf32Enabled();
-        Nd4j.getEnvironment().setCublasTf32Enabled(false);
-        Nd4j.getEnvironment().setTritonTf32Enabled(false);
+        savedTf32 = Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA;
+        if (savedTf32) {
+            cublasTf32 = Nd4j.getEnvironment().cublasTf32Enabled();
+            tritonTf32 = Nd4j.getEnvironment().tritonTf32Enabled();
+            Nd4j.getEnvironment().setCublasTf32Enabled(false);
+            Nd4j.getEnvironment().setTritonTf32Enabled(false);
+        }
     }
 
     @AfterEach
     void restorePrecision() {
-        Nd4j.getEnvironment().setCublasTf32Enabled(cublasTf32);
-        Nd4j.getEnvironment().setTritonTf32Enabled(tritonTf32);
+        if (savedTf32) {
+            Nd4j.getEnvironment().setCublasTf32Enabled(cublasTf32);
+            Nd4j.getEnvironment().setTritonTf32Enabled(tritonTf32);
+        }
     }
 
     @Test

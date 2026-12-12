@@ -2588,12 +2588,16 @@ constexpr const char* kCheckableProfileSuffix = "@profiles=";
 // supplies them: the row's primary composite, then every compositeAlternatives entry. `selector` is the graph's census
 // selector (rowGraphSelector) and `row` the row as the graph's declared call issues it (rowGraphSampleRow).
 // `statesIArgs` / `declaresLiterals`: the graph declares its own iArgs / literal integer operands
-// (RowGraph::sampleIArgs / sampleLiteralIntInputs), which its census records state for a harness.
+// (RowGraph::sampleIArgs / sampleLiteralIntInputs), which its census records state for a harness. `statesBArgs` /
+// `passesNoIArgs`: the graph declares its own bArgs / a call without iArgs (RowGraph::sampleBArgs /
+// sampleWithoutIArgs), stated the same way.
 struct RowGraphAlternative {
   std::string selector;
   KernelSpec row;
   bool statesIArgs = false;
   bool declaresLiterals = false;
+  bool statesBArgs = false;
+  bool passesNoIArgs = false;
 };
 
 // The RowGraphs the census sweeps of `spec`, in selection order. Built once per row and never freed or resized: the
@@ -2628,6 +2632,8 @@ const std::vector<RowGraphAlternative>& rowGraphAlternativesOf(const KernelSpec&
       alternative.row = rowGraphSampleRow(spec, *graph);
       alternative.statesIArgs = !graph->sampleIArgs.empty();
       alternative.declaresLiterals = !graph->sampleLiteralIntInputs.empty();
+      alternative.statesBArgs = !graph->sampleBArgs.empty();
+      alternative.passesNoIArgs = graph->sampleWithoutIArgs;
       if (typeArgument >= 0) {
         const size_t position = static_cast<size_t>(typeArgument);
         if (position >= alternative.row.iArgDefaults.size() ||
@@ -7118,9 +7124,12 @@ std::string formatKernelBuildCoverageReport() {
       //   COVERAGE_EXTENT_SAMPLE_TARGS <row>@<selector> <count> <values...>                 the probe slot's; 0: none
       //   COVERAGE_EXTENT_SAMPLE_LITERAL_INT <row>@<selector> <index> <operandIndex> <dtypeCode> <shapeRank>
       //     <shape...> <valueCount> <values...>                                            COVERAGE_BUILD_LITERAL_INT's
-      // The graph's iArgs are its cells' COVERAGE_EXTENT_CALL_FORM (forEachSweptCell). Every other argument is the
-      // row's own (the lines above). The literal lines are a graph's own whole list, replacing the row's; a graph that
-      // declares none writes none and keeps the row's (rowGraphSampleRow).
+      //   COVERAGE_EXTENT_SAMPLE_BARGS <row>@<selector> <count> <0|1...>                    a graph that declares its own
+      //   COVERAGE_EXTENT_SAMPLE_NO_IARGS <row>@<selector>                                  a graph whose call passes none
+      // The graph's iArgs are its cells' COVERAGE_EXTENT_CALL_FORM (forEachSweptCell), or none at all under a NO_IARGS
+      // line. Every other argument is the row's own (the lines above). The literal and bArg lines are a graph's own
+      // whole list, replacing the row's; a graph that declares none writes none and keeps the row's
+      // (rowGraphSampleRow).
       for (const RowGraphAlternative& graph : rowGraphAlternativesOf(*spec)) {
         const std::string label = row.rowName + "@" + graph.selector;
         const auto graphShapes = kernelCoverageProbeInputShapes(&graph.row, 0);
@@ -7138,6 +7147,13 @@ std::string formatKernelBuildCoverageReport() {
         for (int t = 0; t < numTArgs; ++t) tArgValues << " " << graphSlot.args.tArgs[t];
         out << "COVERAGE_EXTENT_SAMPLE_TARGS " << label << " " << numTArgs << tArgValues.str() << "\n";
         if (graph.declaresLiterals) writeExtentLiterals(label, graph.row.literalIntInputs);
+        if (graph.statesBArgs) {
+          const int numBArgs = graphSlot.args.bArgs != nullptr ? graphSlot.args.numBArgs : 0;
+          out << "COVERAGE_EXTENT_SAMPLE_BARGS " << label << " " << numBArgs;
+          for (int b = 0; b < numBArgs; ++b) out << " " << (graphSlot.args.bArgs[b] ? 1 : 0);
+          out << "\n";
+        }
+        if (graph.passesNoIArgs) out << "COVERAGE_EXTENT_SAMPLE_NO_IARGS " << label << "\n";
       }
       // The type the probe gives each operand that does not take the swept
       // dtype (kernelCoverageProbeInputTypes: a gradient that stays floating

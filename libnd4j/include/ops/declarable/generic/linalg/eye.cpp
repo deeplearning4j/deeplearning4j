@@ -54,7 +54,9 @@ DECLARE_TYPES(eye) {
 DECLARE_SHAPE_FN(eye) {
   std::vector<LongType> params;
 
-  DataType dtype = block.getTArguments()->empty() ? FLOAT32 : DataTypeUtils::fromInt(T_ARG(0));
+  DataType dtype = !block.getDArguments()->empty()
+                       ? block.getDArguments()->at(0)
+                       : (block.getTArguments()->empty() ? FLOAT32 : DataTypeUtils::fromInt(T_ARG(0)));
 
   if (block.width() == 0) {
     params = *block.getIArguments();

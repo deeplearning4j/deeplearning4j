@@ -1937,7 +1937,16 @@ struct KernelSpec {
   // A single condition produces one compacted coordinate vector per axis.
   bool coordinateCompaction = false;
   // Stable data-dependent programs; lanes consume the contract, never an op-name recipe.
-  enum class CompactionKind : uint8_t { NONE, WHERE_COORDINATES, WHERE_NP, UNIQUE, UNIQUE_COUNTS, LIST_DIFF, IN_TOP_K };
+  enum class CompactionKind : uint8_t {
+    NONE,
+    WHERE_COORDINATES,
+    WHERE_NP,
+    UNIQUE,
+    UNIQUE_COUNTS,
+    LIST_DIFF,
+    IN_TOP_K,
+    NON_MAX_SUPPRESSION
+  };
   CompactionKind compactionKind = CompactionKind::NONE;
   // PAD/MIRROR_PAD rows only (layoutExpansion == PAD): the boundary rule for
   // an out-of-range source coordinate.

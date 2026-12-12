@@ -319,11 +319,13 @@ bool registerSGRows(std::string* err) {
 #endif
 
 #if NOT_EXCLUDED(OP_bincount)
-  // bincount (parity_ops/bincount.cpp:32-117): values ALL_INTS; optional weights (input 1, ANY) and min / max
-  // lengths (iArgs or inputs); output INT64 [max(values) + 1] by default. Sample six non-negative values -> [5];
-  // single-input unweighted counts lower through kBincountGraph (KEYED_FOLD Option S).
+  // bincount (parity_ops/bincount.cpp:32-117): values ALL_INTS; optional weights (input 1), whose type is then the
+  // output's, and min / max lengths (iArgs or inputs); output INT64 [max(values) + 1] by default. Sample six
+  // non-negative values -> [5]. Single-input counts lower through kBincountGraph and the values with their weights
+  // through kBincountWeightedGraph (KEYED_FOLD Option S, folding in weights.cpp's accumulator for the output's type).
   {
     extern const RowGraph kBincountGraph;
+    extern const RowGraph kBincountWeightedGraph;
     require(KernelSpecBuilder("bincount")
                 .category(KernelCategory::FUSED_LLM)
                 .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
@@ -331,9 +333,10 @@ bool registerSGRows(std::string* err) {
                 .inputs(1)
                 .sampleInputShapes({{6}})
                 .sampleInputValues({{0.0, 2.0, 1.0, 2.0, 4.0, 1.0}})
-                .notes("composite RowGraph (ADR-0204 2b): unweighted counts via KEYED_FOLD Option (S), out-of-range keys dropped; "
-                       "output extent DYNAMIC_OUTPUT_SIZE")
+                .notes("composite RowGraph (ADR-0204 2b): counts, or sums of weights, per bin via KEYED_FOLD Option (S), "
+                       "out-of-range keys dropped; output extent DYNAMIC_OUTPUT_SIZE")
                 .composite(&kBincountGraph)
+                .compositeAlternatives({&kBincountWeightedGraph})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -345,6 +348,7 @@ bool registerSGRows(std::string* err) {
   // unweighted 2-input calls lower through kConfusionMatrixGraph (KEYED_FOLD Option S).
   {
     extern const RowGraph kConfusionMatrixGraph;
+    extern const RowGraph kConfusionMatrixWeightedGraph;
     require(KernelSpecBuilder("confusion_matrix")
                 .category(KernelCategory::FUSED_LLM)
                 .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
@@ -353,8 +357,9 @@ bool registerSGRows(std::string* err) {
                 .iArgDefault("numClasses", 0, 4)
                 .sampleInputShapes({{5}, {5}})
                 .sampleInputValues({{0.0, 1.0, 2.0, 3.0, 1.0}, {0.0, 2.0, 2.0, 3.0, 1.0}})
-                .notes("composite RowGraph (ADR-0204 2b): unweighted 2D class-pair counts flattened onto KEYED_FOLD Option (S)")
+                .notes("composite RowGraph (ADR-0204 2b): unweighted and weighted 2D class-pair counts flattened onto KEYED_FOLD Option (S)")
                 .composite(&kConfusionMatrixGraph)
+                .compositeAlternatives({&kConfusionMatrixWeightedGraph})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -366,42 +371,43 @@ bool registerSGRows(std::string* err) {
   // Sample three boxes, the first two overlapping (IoU 0.9) and the third apart, scores descending.
 #if NOT_EXCLUDED(OP_non_max_suppression)
   require(KernelSpecBuilder("non_max_suppression")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .compactionProgram(KernelSpec::CompactionKind::NON_MAX_SUPPRESSION)
+              .category(KernelCategory::DATA_MOVEMENT)
+              .traits(ops::OP_TRAIT_DATA_DEPENDENT | ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE)
               .dtypes(KDT_FLOAT_TYPES)
               .inputs(2)
               .iArgDefault("maxOutputSize", 0, 3)
               .sampleInputShapes({{3, 4}, {3}})
               .sampleInputValues({{0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.9, 2.0, 2.0, 3.0, 3.0}, {0.9, 0.8, 0.7}})
-              .notes("body-less: greedy IoU suppression in score order (V2), selected count a runtime value; needs a "
-                     "greedy-suppression compaction primitive with a DYNAMIC_OUTPUT_SIZE count")
+              .notes("greedy IoU suppression in score order (V2), selected count a runtime value (DYNAMIC_OUTPUT_SIZE)")
               .registerSpec(&rowErr));
 #endif
 #if NOT_EXCLUDED(OP_non_max_suppression_v3)
   require(KernelSpecBuilder("non_max_suppression_v3")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .compactionProgram(KernelSpec::CompactionKind::NON_MAX_SUPPRESSION)
+              .category(KernelCategory::DATA_MOVEMENT)
+              .traits(ops::OP_TRAIT_DATA_DEPENDENT | ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE)
               .dtypes(KDT_FLOAT_TYPES)
               .inputs(2)
               .iArgDefault("maxOutputSize", 0, 3)
               .sampleInputShapes({{3, 4}, {3}})
               .sampleInputValues({{0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.9, 2.0, 2.0, 3.0, 3.0}, {0.9, 0.8, 0.7}})
-              .notes("body-less: greedy IoU suppression in score order (V3), selected count a runtime value; needs a "
-                     "greedy-suppression compaction primitive with a DYNAMIC_OUTPUT_SIZE count")
+              .notes("greedy IoU suppression in score order (V3), selected count a runtime value (DYNAMIC_OUTPUT_SIZE)")
               .registerSpec(&rowErr));
 #endif
 #if NOT_EXCLUDED(OP_non_max_suppression_overlaps)
   // The overlaps form: a symmetric [3, 3] overlaps matrix, boxes 0 and 1 overlapping by 0.8, box 2 by none.
   require(KernelSpecBuilder("non_max_suppression_overlaps")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .compactionProgram(KernelSpec::CompactionKind::NON_MAX_SUPPRESSION)
+              .category(KernelCategory::DATA_MOVEMENT)
+              .traits(ops::OP_TRAIT_DATA_DEPENDENT | ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE)
               .dtypes(KDT_FLOAT_TYPES)
               .inputs(2)
               .iArgDefault("maxOutputSize", 0, 3)
               .sampleInputShapes({{3, 3}, {3}})
               .sampleInputValues({{1.0, 0.8, 0.0, 0.8, 1.0, 0.0, 0.0, 0.0, 1.0}, {0.9, 0.8, 0.7}})
-              .notes("body-less: greedy suppression over a precomputed overlaps matrix in score order, selected count "
-                     "a runtime value; needs a greedy-suppression compaction primitive with a DYNAMIC_OUTPUT_SIZE count")
+              .notes("greedy suppression over a precomputed overlaps matrix in score order, selected count "
+                     "a runtime value (DYNAMIC_OUTPUT_SIZE)")
               .registerSpec(&rowErr));
 #endif
   return ok;

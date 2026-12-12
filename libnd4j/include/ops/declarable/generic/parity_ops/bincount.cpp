@@ -38,9 +38,11 @@ DECLARE_TYPES(bincount) {
       ->setAllowedInputTypes({ALL_INTS})
       ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS, BOOL})
       ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
-  // Shape fn always reads INPUT_VARIABLE(0) (argMax); with 3 inputs reads INPUT_VARIABLE(1,2) as
-  // min/max, with >3 inputs reads INPUT_VARIABLE(2,3) instead.
-  getOpDescriptor()->setShapeValueInputs({0, 1, 2, 3});
+  // The shape function always reads the values of input 0 (argMax). minLength and maxLength are the last two inputs
+  // from three inputs up: inputs 1 and 2 of three, inputs 2 and 3 of four. The weights (input 1 of two or of four) are
+  // read for their type alone, so they are payload: declaring them a shape value keyed every segment by the weights'
+  // values and no weighted call ever reused its program.
+  getOpDescriptor()->setShapeValueInputs({0})->addShapeValueInputs({-2, -1}, 3);
 }
 
 CUSTOM_OP_IMPL(bincount, 1, 1, false, 0, 0) {

@@ -10,6 +10,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <array/NDArrayFactory.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/LaunchContext.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
@@ -19,12 +20,15 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/kernelspec/DeviceProfileOverride.h>
 #include <graph/dispatch/EagerDispatch.h>
+#include <graph/dispatch/IndexMovementSlot.h>
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
 #include <graph/vulkan/VulkanSegmentRecorder.h>
+#include <helpers/ConstantShapeHelper.h>
 #include <ops/declarable/OpRegistrator.h>
 
 #include <algorithm>
@@ -82,8 +86,13 @@ bool outputsAreResolvedAliases(const std::vector<NDArray*>& inputs,
   if (outputs.empty()) return false;
 
   for (auto* output : outputs) {
-    if (output == nullptr || !output->hasValidShapeInfo() ||
-        output->dataBuffer() == nullptr) {
+    if (output == nullptr || !output->hasValidShapeInfo()) {
+      return false;
+    }
+    if (output->isEmpty()) {
+      continue;
+    }
+    if (output->dataBuffer() == nullptr) {
       return false;
     }
 
@@ -177,6 +186,159 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
   // override (kernelspec/DeviceProfileOverride.h): the context keeps the
   // hardware's own profile, and the registry read applies the override for
   // every other reader, so this path restricts its copy the same way.
+  // For eager calls whose host-side admission/guard reads a CONTROL axes tensor
+  // (e.g. 3-input reduce_sum_bp/reduce_mean_bp) or polygamma domain operands
+  // (n >= 0, x > 0), materialize device-newest values to host before describe/guard.
+  if (const kernelspec::KernelSpec* eagerSpec = kernelspec::eagerRow(call); eagerSpec != nullptr && inputData != nullptr) {
+    // Reject overlapping output destinations for multi-output extremum gradients:
+    // stage 0 writes gradX while stage 1 still reads x and y, so aliasing an output
+    // with any input or with the other output corrupts gradY.
+    if ((eagerSpec->name == "maximum_bp" || eagerSpec->name == "minimum_bp") && outputData != nullptr) {
+      for (int o = 0; o < numOutputs; ++o) {
+        if (outputData[o] == nullptr || outputData[o]->dataBuffer() == nullptr) continue;
+        DataBuffer* outBuf = outputData[o]->dataBuffer();
+        for (int i = 0; i < numInputs; ++i) {
+          if (inputData[i] != nullptr && inputData[i]->dataBuffer() == outBuf) {
+            setError(errorMessage, eagerSpec->name + ": output " + std::to_string(o) +
+                                       " aliases input " + std::to_string(i));
+            return Status::VALIDATION;
+          }
+        }
+        for (int o2 = o + 1; o2 < numOutputs; ++o2) {
+          if (outputData[o2] != nullptr && outputData[o2]->dataBuffer() == outBuf) {
+            setError(errorMessage, eagerSpec->name + ": outputs " + std::to_string(o) +
+                                       " and " + std::to_string(o2) + " alias each other");
+            return Status::VALIDATION;
+          }
+        }
+      }
+    }
+    // Stage outputs into fresh C-order buffers and copy logically back when an
+    // eager op reads non-local input elements while an output aliases an input's
+    // storage (e.g. ORDER gathers, ROLL, LRN with overlapping shifted views),
+    // or when an ORDER op writes an F-order single-operand view. In-place
+    // mutators (SCATTER_INDEX, OPTIMIZER_UPDATER, KV_SCATTER) intentionally
+    // update their aliased target buffer directly and must never be staged.
+    const bool isInPlaceMutator =
+        (eagerSpec->indexMovement.indexOperand >= 0 &&
+         eagerSpec->indexMovement.direction == kernelspec::IndexDirection::SCATTER) ||
+        eagerSpec->updaterKind != kernelspec::OptimizerUpdaterKind::NONE ||
+        eagerSpec->kvCacheExpansion != kernelspec::KvCacheExpansion::NONE;
+    if (!isInPlaceMutator && outputData != nullptr && numOutputs > 0) {
+      const bool isOrder = eagerSpec->category == kernelspec::KernelCategory::ORDER;
+      const bool isNonLocal =
+          !kernelspec::isPerElementCategory(eagerSpec->category) ||
+          eagerSpec->layoutExpansion != kernelspec::LayoutExpansion::NONE;
+      bool needsStaging = false;
+      for (int o = 0; o < numOutputs && !needsStaging; ++o) {
+        NDArray* out = outputData[o];
+        if (out == nullptr || out->isEmpty() || out->dataBuffer() == nullptr) continue;
+        for (int i = 0; i < numInputs; ++i) {
+          NDArray* in = inputData[i];
+          if (in != nullptr && in->dataBuffer() == out->dataBuffer()) {
+            const bool layoutDiffers =
+                in->offset() != out->offset() ||
+                !shape::equalsStrict(in->shapeInfo(), out->shapeInfo());
+            if (isOrder || isNonLocal || layoutDiffers) {
+              needsStaging = true;
+              break;
+            }
+          }
+        }
+        if (!needsStaging && isOrder && numOutputs == 1 && out->ordering() == 'f') {
+          needsStaging = true;
+        }
+      }
+      if (needsStaging) {
+        // Evaluate host runtime guards (including output-input aliasing prohibitions) on the
+        // original outputs BEFORE staging swaps them for fresh buffers.
+        const kernelspec::HostGuardVerdict preStageVerdict = kernelspec::checkSlotRuntimeGuardsOnHost(
+            &slot, 0, 1, outputData, numOutputs, inputData, numInputs);
+        if (preStageVerdict.violated()) {
+          setError(errorMessage, preStageVerdict.message);
+          return Status::VALIDATION;
+        }
+        std::vector<NDArray*> origOutputs(outputData, outputData + numOutputs);
+        std::vector<NDArray*> stagedOwned;
+        stagedOwned.reserve(static_cast<size_t>(numOutputs));
+        auto cleanupStaged = [&]() {
+          for (int o = 0; o < numOutputs; ++o) outputData[o] = origOutputs[static_cast<size_t>(o)];
+          for (NDArray* tmp : stagedOwned) delete tmp;
+        };
+        try {
+          for (int o = 0; o < numOutputs; ++o) {
+            NDArray* out = origOutputs[static_cast<size_t>(o)];
+            if (out == nullptr || out->isEmpty()) continue;
+            std::vector<LongType> outShape(out->shapeOf(), out->shapeOf() + out->rankOf());
+            auto* staged = new NDArray('c', outShape, out->dataType(), out->getContext());
+            stagedOwned.push_back(staged);
+            outputData[o] = staged;
+          }
+          const Status stageStatus = recordAndExecuteSlot(call, stream, deviceContext, randomState,
+                                                          compilationPolicy, errorMessage);
+          if (stageStatus != Status::OK) {
+            cleanupStaged();
+            return stageStatus;
+          }
+          for (int o = 0; o < numOutputs; ++o) {
+            NDArray* orig = origOutputs[static_cast<size_t>(o)];
+            NDArray* staged = outputData[o];
+            if (orig != nullptr && staged != nullptr && staged != orig) {
+              orig->assign(staged);
+            }
+          }
+          cleanupStaged();
+          return Status::OK;
+        } catch (const std::exception& err) {
+          cleanupStaged();
+          setError(errorMessage, "Vulkan eager alias staging failed for " + opLabel + ": " + err.what());
+          return Status::KERNEL_FAILURE;
+        }
+      }
+    }
+    bool synced = false;
+    auto syncInputToHost = [&](int idx) {
+      if (idx < 0 || idx >= numInputs || inputData[idx] == nullptr || inputData[idx]->isEmpty()) return;
+      if (inputData[idx]->isActualOnHostSide()) return;
+      if (!synced) {
+        stream.synchronize();
+        synced = true;
+      }
+      inputData[idx]->syncToHost();
+    };
+    if (kernelspec::isGradientMap(*eagerSpec) && numInputs == eagerSpec->numInputs + 1) {
+      syncInputToHost(eagerSpec->numInputs);
+    } else if (eagerSpec->name == "polygamma" && numInputs >= 2) {
+      syncInputToHost(0);
+      syncInputToHost(1);
+    } else if (eagerSpec->name == "invert_permutation" && numInputs >= 1) {
+      // The permutation guard (checkInvertPermutationOnHost) reads the input on the host, as native's own loop does.
+      syncInputToHost(0);
+    } else if ((eagerSpec->name == "gru" || eagerSpec->name == "gru_bp") && slot.args.bArgs != nullptr &&
+               slot.args.numBArgs > 1 && slot.args.bArgs[1]) {
+      // The sequence-length guard (checkGruSequenceLengthsOnHost) reads the lengths on the host, as native's
+      // REQUIRE does: gru's last input, gru_bp's one before dLdh.
+      syncInputToHost(numInputs - (eagerSpec->name == "gru_bp" ? 2 : 1));
+    } else if (eagerSpec->sliceWindowScatter && numInputs > 2) {
+      const bool masked = eagerSpec->layoutSliceArgs == kernelspec::LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
+      const int ctrlStart = masked ? 2 : 1;
+      const int ctrlEnd = masked ? numInputs : 3;
+      for (int c = ctrlStart; c < ctrlEnd && c < numInputs; ++c) {
+        syncInputToHost(c);
+        slot.wiring.inputSourceTypes[c] = SOURCE_CONSTANT;
+      }
+    } else if ((eagerSpec->category == kernelspec::KernelCategory::REDUCTION ||
+                eagerSpec->legacyFamily == LEGACY_REDUCE_FLOAT ||
+                eagerSpec->legacyFamily == LEGACY_REDUCE_SAME ||
+                eagerSpec->legacyFamily == LEGACY_REDUCE_BOOL ||
+                eagerSpec->legacyFamily == LEGACY_REDUCE_LONG ||
+                eagerSpec->legacyFamily == LEGACY_INDEX_REDUCE) &&
+               numInputs > 1 && inputData[1] != nullptr && !inputData[1]->isEmpty() &&
+               inputData[1]->lengthOf() <= 64 && DataTypeUtils::isZ(inputData[1]->dataType())) {
+      syncInputToHost(1);
+      slot.wiring.inputSourceTypes[1] = SOURCE_CONSTANT;
+    }
+  }
   const kernelspec::DeviceProfile device = kernelspec::restrictDeviceProfile(deviceContext.profile());
   const kernelspec::SlotDescriptor described = kernelspec::describeEager(device, call);
 
@@ -259,6 +421,48 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
 
     handle->getRecorder()->markReplayOutputs();
     ++tlsEagerReplayCount;
+    // Non-max suppression sizes its eager output to capacity [min(maxOut, N)] before launch and narrows
+    // the view to the selected count written in compactionTotalScratch (matching nonMaxSuppressionOp).
+    if (const kernelspec::KernelSpec* postSpec = kernelspec::eagerRow(call);
+        postSpec != nullptr &&
+        postSpec->compactionKind == kernelspec::KernelSpec::CompactionKind::NON_MAX_SUPPRESSION &&
+        numOutputs >= 1 && outputData != nullptr && outputData[0] != nullptr && !outputData[0]->isEmpty()) {
+      int scratchIdx = -1;
+      size_t byteOffset = 0;
+      if (handle->getRecorder()->compactionTotalScratchForSlot(-1, scratchIdx, byteOffset)) {
+        void* deviceToken = nullptr;
+        size_t scratchBytes = 0;
+        if (!handle->getRecorder()->scratchBindingAt(static_cast<size_t>(scratchIdx), deviceToken, scratchBytes) ||
+            deviceToken == nullptr || byteOffset + sizeof(LongType) > scratchBytes) {
+          setError(errorMessage, "Vulkan eager NMS count scratch binding invalid for " + opLabel);
+          return Status::KERNEL_FAILURE;
+        }
+        const VkResult waitResult = handle->waitForReplayIdle();
+        if (waitResult != VK_SUCCESS) {
+          setError(errorMessage, "Vulkan eager NMS waitForReplayIdle failed for " + opLabel);
+          return Status::KERNEL_FAILURE;
+        }
+        LongType trueCount = 0;
+        if (!VulkanMemoryPool::getInstance().copyDeviceToHost(
+                &trueCount, static_cast<uint8_t*>(deviceToken) + byteOffset, sizeof(LongType))) {
+          setError(errorMessage, "Vulkan eager NMS count readback failed for " + opLabel);
+          return Status::KERNEL_FAILURE;
+        }
+        const LongType capacity = outputData[0]->lengthOf();
+        if (trueCount < 0 || trueCount > capacity) {
+          setError(errorMessage, "Vulkan eager NMS reported invalid selected count " + std::to_string(trueCount) +
+                                     " for capacity " + std::to_string(capacity));
+          return Status::KERNEL_FAILURE;
+        }
+        if (trueCount < capacity) {
+          std::vector<LongType> emptyShape = {0};
+          outputData[0]->setShapeInfo(
+              trueCount == 0
+                  ? ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(DataType::INT32, emptyShape)
+                  : ConstantShapeHelper::getInstance().vectorShapeInfo(trueCount, DataType::INT32));
+        }
+      }
+    }
     // A dispatch that bound the kernel status record publishes it after its replay, like a CUDA producer, so the
     // next op on the device surfaces a refusal (DeclarableOp's surfaceKernelStatus). No host wait.
     if (handle->getRecorder()->bindsKernelStatusRecord()) publishVulkanKernelStatus(stream.deviceId(), &stream);
@@ -370,7 +574,27 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     }
 
     auto& inputs = context.fastpath_in();
-    auto& outputs = context.fastpath_out();
+    std::vector<NDArray*> resolvedOutputs = context.fastpath_out();
+    // On CPU/CUDA, in-place OpContext calls with no caller-bound outputs resolve
+    // their outputs lazily inside the op body via DeclarableOp::getZ(block, o)
+    // (returning inputs[o] when dtypes match, or allocating and publishing a fresh
+    // promoted output when the descriptor promotes the dtype). Vulkan eager
+    // dispatch reads outputs directly instead of entering the op body, so resolve
+    // in-place outputs through the same DeclarableOp::getZ authority here.
+    if (context.isInplace() &&
+        !op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_NATIVE_HOST_LOOP)) {
+      const int declaredOut = op->getOpDescriptor()->getNumberOfOutputs();
+      const int targetOutCount =
+          !resolvedOutputs.empty()
+              ? static_cast<int>(resolvedOutputs.size())
+              : (declaredOut > 0 ? declaredOut : (inputs.empty() ? 0 : 1));
+      if (targetOutCount > 0 && static_cast<size_t>(targetOutCount) <= inputs.size()) {
+        resolvedOutputs.resize(static_cast<size_t>(targetOutCount), nullptr);
+        for (int o = 0; o < targetOutCount; ++o) {
+          resolvedOutputs[static_cast<size_t>(o)] = op->getZ(context, o);
+        }
+      }
+    }
 
     // View and identity operations are metadata-only when the framework has
     // installed outputs that share their source buffers. Dispatching a writing
@@ -383,7 +607,7 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     // with VALIDATION before ever reaching that bypass.
     if (op->getOpDescriptor()->hasAnyTrait(
             sd::ops::OP_TRAIT_VIEW_PRODUCING | sd::ops::OP_TRAIT_IDENTITY) &&
-        outputsAreResolvedAliases(inputs, outputs)) {
+        outputsAreResolvedAliases(inputs, resolvedOutputs)) {
       return Status::OK;
     }
 
@@ -470,12 +694,20 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     // The central eager entry binds identity (descriptor traits, structural
     // iArgs), frozen arguments (argument-gated random state resolved), the
     // one-shot wiring and any prior output a GEMM reads.
-    kernelspec::EagerInvocation call(kernelspec::eagerOpIdentity(op, descriptorHash), context, outputs,
+    kernelspec::EagerInvocation call(kernelspec::eagerOpIdentity(op, descriptorHash), context, resolvedOutputs,
                                      SOURCE_CONSTANT, &context.randomGenerator());
     bindPlanInputSources(call, context);
     call.slot.targetDeviceId = stream.deviceId();
-    return recordAndExecuteSlot(call, stream, *deviceContext, &context.randomGenerator(), compilationPolicy,
-                                errorMessage);
+    const Status execStatus = recordAndExecuteSlot(call, stream, *deviceContext, &context.randomGenerator(),
+                                                   compilationPolicy, errorMessage);
+    if (execStatus == Status::OK && context.isInplace()) {
+      for (NDArray* out : resolvedOutputs) {
+        if (out != nullptr && !out->isEmpty() && out->buffer() == nullptr) {
+          out->syncToHost();
+        }
+      }
+    }
+    return execStatus;
   }();
   if (publishError) publishUnreportedError(status, unreportedError);
   return status;

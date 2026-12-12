@@ -193,7 +193,11 @@ class CmakeScriptContractTest {
             // PartialLinking.cmake links the OBJECT library's explicit object list only.
             new Contract("partial_linking_object_list_contract", "PartialLinkingObjectListContractTest.cmake",
                     LIBND4J_SOURCE_DIR, true, true, true, false,
-                    List.of("Partial linking links only the object library's own objects"), List.of()));
+                    List.of("Partial linking links only the object library's own objects"), List.of()),
+            // SdxRuntimePackage.cmake preserves the staged runtime manifest's loader names.
+            new Contract("sdx_staged_runtime_package_contract", "SdxStagedRuntimePackageContractTest.cmake",
+                    LIBND4J_SOURCE_DIR, false, true, false, false,
+                    List.of("SDX staged runtime package contract passed"), List.of()));
 
     /** The pinned patchelf is resolved once per JVM; the resolver output is kept for failure messages. */
     private static Path resolvedPatchelf;

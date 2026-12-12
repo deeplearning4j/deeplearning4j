@@ -197,10 +197,13 @@ DECLARE_SHAPE_FN(reduce_mean_bp) {
 }
 
 DECLARE_TYPES(reduce_mean_bp) {
-  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles").
+  // The axes (input 2 of the three-input form) are read as numbers (ADR-0166 "Input roles")
+  // and validated by DECLARE_SHAPE_FN, so 3-input calls key plans by the axes values.
   getOpDescriptor()->addInputRole(InputRole::CONTROL, {2}, 3);
+  getOpDescriptor()->addShapeValueInputs({2}, 3);
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS, BOOL})->setAllowedOutputTypes({ALL_FLOATS});
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD |
+                               OP_TRAIT_VALUE_DEPENDENT_SHAPE);
 }
 
 }  // namespace ops

@@ -651,6 +651,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(float[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();
@@ -658,6 +661,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(double[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();
@@ -665,6 +671,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(int[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();
@@ -672,6 +681,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(boolean[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();
@@ -679,6 +691,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(short[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();

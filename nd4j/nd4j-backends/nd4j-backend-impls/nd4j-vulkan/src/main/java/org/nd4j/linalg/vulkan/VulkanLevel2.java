@@ -4,9 +4,11 @@
 package org.nd4j.linalg.vulkan;
 
 import org.nd4j.linalg.api.blas.Level2;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.custom.TriangularSolve;
 import org.nd4j.linalg.api.ops.custom.Triu;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.factory.Nd4j;
 
 /** Device-backed Level-2 BLAS operations expressed through ND4J primitives. */
@@ -135,10 +137,15 @@ final class VulkanLevel2 implements Level2 {
         target.assign(target.mul(ones.sub(mask)).add(value.mul(mask)));
     }
 
+    private static INDArray mmul(INDArray a, INDArray b) {
+        return Nd4j.getExecutioner().exec(new Mmul(
+                a, b, null, 1.0, 0.0, MMulTranspose.allFalse()))[0];
+    }
+
     private static void gemvImpl(char trans, double alpha, INDArray a, INDArray x,
                                  double beta, INDArray y) {
         INDArray matrix = transposed(trans) ? a.transpose() : a;
-        INDArray result = matrix.mmul(x.reshape(x.length(), 1)).reshape(y.shape());
+        INDArray result = mmul(matrix, x.reshape(x.length(), 1)).reshape(y.shape());
         y.assign(result.mul(alpha).add(y.mul(beta)));
     }
 
@@ -159,7 +166,7 @@ final class VulkanLevel2 implements Level2 {
 
     @Override
     public void ger(char order, double alpha, INDArray x, INDArray y, INDArray a) {
-        INDArray update = x.reshape(x.length(), 1).mmul(y.reshape(1, y.length())).mul(alpha);
+        INDArray update = mmul(x.reshape(x.length(), 1), y.reshape(1, y.length())).mul(alpha);
         a.assign(a.add(update));
     }
 
@@ -178,15 +185,15 @@ final class VulkanLevel2 implements Level2 {
     @Override
     public void spr(char order, char uplo, double alpha, INDArray x, INDArray ap) {
         INDArray matrix = unpackPacked(ap, uplo, 'N');
-        INDArray update = x.reshape(x.length(), 1).mmul(x.reshape(1, x.length())).mul(alpha);
+        INDArray update = mmul(x.reshape(x.length(), 1), x.reshape(1, x.length())).mul(alpha);
         packSymmetric(matrix.add(update), ap, uplo);
     }
 
     @Override
     public void spr2(char order, char uplo, double alpha, INDArray x, INDArray y, INDArray a) {
         INDArray matrix = unpackPacked(a, uplo, 'N');
-        INDArray update = x.reshape(x.length(), 1).mmul(y.reshape(1, y.length()))
-                .add(y.reshape(y.length(), 1).mmul(x.reshape(1, x.length()))).mul(alpha);
+        INDArray update = mmul(x.reshape(x.length(), 1), y.reshape(1, y.length()))
+                .add(mmul(y.reshape(y.length(), 1), x.reshape(1, x.length()))).mul(alpha);
         packSymmetric(matrix.add(update), a, uplo);
     }
 
@@ -198,14 +205,14 @@ final class VulkanLevel2 implements Level2 {
 
     @Override
     public void syr(char order, char uplo, int n, double alpha, INDArray x, INDArray a) {
-        INDArray update = x.reshape(x.length(), 1).mmul(x.reshape(1, x.length())).mul(alpha);
+        INDArray update = mmul(x.reshape(x.length(), 1), x.reshape(1, x.length())).mul(alpha);
         assignTriangle(a, a.add(update), uplo);
     }
 
     @Override
     public void syr2(char order, char uplo, double alpha, INDArray x, INDArray y, INDArray a) {
-        INDArray update = x.reshape(x.length(), 1).mmul(y.reshape(1, y.length()))
-                .add(y.reshape(y.length(), 1).mmul(x.reshape(1, x.length()))).mul(alpha);
+        INDArray update = mmul(x.reshape(x.length(), 1), y.reshape(1, y.length()))
+                .add(mmul(y.reshape(y.length(), 1), x.reshape(1, x.length()))).mul(alpha);
         assignTriangle(a, a.add(update), uplo);
     }
 

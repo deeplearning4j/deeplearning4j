@@ -5101,13 +5101,19 @@ namespace {
 // v40 Wave 39C: vector<4> shared tiles (LDS.64/STS.64) + load-first A/B/compute + divisible rowUnroll + rms_norm steps 4/5 S_126 + restore M=2..8 cols>=4 A-reuse.
 // v41 Wave 39D: predicate-chained N-contig S_126 induction guard + SPIR-V DontInline on __sd_subnormal_* cold SoftFloat32 callees.
 // v43 Wave 40B: keep Wave 40 wins (Split-K DV<=256, F16 tailLoop dot/reduce, GDR singleStep rSplits=4 + 107u/91u decay floor, M=1 K-contig candGridX<=384) while restoring 76u F32 attention guard and per-score ifSc.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v43";
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v44";
 
 }  // namespace
 
 kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescriptor& slot) {
   const kernelspec::RowDispatch dispatched = kernelspec::dispatchSlot(slot);
   kernelspec::SlotDescriptor carried = kernelspec::compilationSlotDescriptor(dispatched);
+  // sliceWindowScatter ops validate dL/dz's shape against the window resolved from iArgs
+  // when Vulkan re-dispatches the carrier text, so scrubbing window iArgs to 0 makes the
+  // re-dispatch reject the call with a [0] window. Keep live iArgs on the carrier.
+  if (dispatched.row != nullptr && dispatched.row->sliceWindowScatter) {
+    carried.iArgs = slot.iArgs;
+  }
   // Token sampler and filter ops read only iArgs/tArgs and operand shapes/dtypes
   // at compile time, never host input values. Clear SOURCE_CONSTANT eager input
   // snapshots so varying logits/history/mask data shares one compiled pipeline.

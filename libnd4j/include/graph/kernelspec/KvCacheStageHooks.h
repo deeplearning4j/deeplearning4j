@@ -121,12 +121,14 @@ inline KernelStages familyStages(FamilyTag<RowProgramKind::KV_SCATTER_DYNAMIC>, 
       const auto& shape = d.slot.inputs.at(static_cast<size_t>(3 * part)).shape;
       plan.stages.push_back(KernelStage{part, -1, kernel_templates::elementsOf(shape), 0, {}, shape});
     }
-    // Publish the payload before its code, so every payload reader observes
-    // the same previous sticky code without a device-wide barrier.
-    plan.stages.push_back(KernelStage{d.kvScatterDynamic.groups, -1, traits.wholeSpace ? 5 : 4,
-                                     0, {}, {traits.wholeSpace ? 5 : 4}});
-    plan.stages.push_back(KernelStage{d.kvScatterDynamic.groups + 1, -1, traits.wholeSpace ? 5 : 1,
-                                     0, {}, {traits.wholeSpace ? 5 : 1}});
+    if (mode == 0) {
+      // Publish the payload before its code, so every payload reader observes
+      // the same previous sticky code without a device-wide barrier.
+      plan.stages.push_back(KernelStage{d.kvScatterDynamic.groups, -1, traits.wholeSpace ? 5 : 4,
+                                       0, {}, {traits.wholeSpace ? 5 : 4}});
+      plan.stages.push_back(KernelStage{d.kvScatterDynamic.groups + 1, -1, traits.wholeSpace ? 5 : 1,
+                                       0, {}, {traits.wholeSpace ? 5 : 1}});
+    }
   }
   return plan;
 }
@@ -162,7 +164,7 @@ inline void familyLaneTypes(FamilyTag<RowProgramKind::KV_SCATTER_DYNAMIC>, const
   // within a group, not across groups. The advance stage keeps the dispatch's INT64 position.
   const LongType mode = kv_cache_stage::scatterDynamicModeOf(d);
   const size_t cache = static_cast<size_t>(3 * (stage.part < 0 ? 0 : stage.part));
-  if (mode == 0 && cache < d.slot.inputs.size()) types.storage = d.slot.inputs[cache].type;
+  if ((mode == 0 || mode == 2) && cache < d.slot.inputs.size()) types.storage = d.slot.inputs[cache].type;
 }
 
 namespace kv_cache_stage {
@@ -204,7 +206,9 @@ inline StageGraph kvCacheUpdateGraphOf(const RowDispatch& d, const KernelStage& 
   // window predicate alone happens not to select (ADR-0134/0141:
   // out-of-range coordinates are the caller's responsibility).
   coords[1] = select(windowed, coords[1] - static_cast<double>(startPosition), g.c(0.0));
-  g.setRoot(select(windowed, g.inputGather(freshOrdinal, coords), cached));
+  Expr fresh = g.inputGather(freshOrdinal, coords);
+  if (copy.freshType != copy.outputType) fresh = g.convert(fresh, copy.outputType);
+  g.setRoot(select(windowed, fresh, cached));
   StageGraph built;
   built.graph = std::move(g);
   built.inputs = static_cast<int>(d.slot.inputs.size());
@@ -250,13 +254,32 @@ inline StageGraph kvScatterDynamicGroupGraphOf(const RowDispatch& d, const Kerne
   // Every gather uses the kernel's real operand ordinal, including later
   // groups whose cache, present and position begin at 3 * group.
   const Expr pos = g.inputGather(positionOrdinal, positionCoordinates(d, g, positionOrdinal));
-  const Expr axisCoord = g.outputCoord(2);
-  const Expr windowed = eq(axisCoord, pos);
-  const std::vector<Expr> coords{g.outputCoord(0), g.outputCoord(1), g.c(static_cast<double>(lastPresentPos)),
-                                 g.outputCoord(3)};
-  g.setRoot(select(windowed, g.inputGather(presentOrdinal, coords),
-                   g.inputGather(staticOrdinal,
-                       {g.outputCoord(0), g.outputCoord(1), axisCoord, g.outputCoord(3)})));
+  if (scatterDynamicModeOf(d) == 2) {
+    // Mode 2: BSHD window scatter along axis 1 (rank 3 [B, S, kvH] or rank 4 [B, S, kvH, D]).
+    const std::vector<LongType>& stShape = d.slot.inputs.at(static_cast<size_t>(staticOrdinal)).shape;
+    const LongType winLen = lastPresentPos + 1;
+    const Expr axisCoord = g.outputCoord(1);
+    const Expr windowed = logicalAnd(axisCoord >= pos, axisCoord < pos + g.c(static_cast<double>(winLen)));
+    const Expr srcRow = select(windowed, axisCoord - pos, g.c(0.0));
+    std::vector<Expr> srcCoords;
+    std::vector<Expr> dstCoords;
+    srcCoords.reserve(stShape.size());
+    dstCoords.reserve(stShape.size());
+    for (size_t ax = 0; ax < stShape.size(); ++ax) {
+      const Expr c = g.outputCoord(static_cast<int>(ax));
+      dstCoords.push_back(c);
+      srcCoords.push_back(ax == 1 ? srcRow : c);
+    }
+    g.setRoot(select(windowed, g.inputGather(presentOrdinal, srcCoords), g.inputGather(staticOrdinal, dstCoords)));
+  } else {
+    const Expr axisCoord = g.outputCoord(2);
+    const Expr windowed = eq(axisCoord, pos);
+    const std::vector<Expr> coords{g.outputCoord(0), g.outputCoord(1), g.c(static_cast<double>(lastPresentPos)),
+                                   g.outputCoord(3)};
+    g.setRoot(select(windowed, g.inputGather(presentOrdinal, coords),
+                     g.inputGather(staticOrdinal,
+                         {g.outputCoord(0), g.outputCoord(1), axisCoord, g.outputCoord(3)})));
+  }
   StageGraph built;
   built.graph = std::move(g);
   built.inputs = static_cast<int>(d.slot.inputs.size());
@@ -448,6 +471,90 @@ class Walk {
     if (!requireIndexBridge("kv_scatter_dynamic") || !requireInputWrite("kv_scatter_dynamic")) return;
     const int staticOrdinal = 3 * group;
     const std::vector<LongType>& staticShape = d_.slot.inputs.at(static_cast<size_t>(staticOrdinal)).shape;
+    if (scatterDynamicModeOf(d_) == 2) {
+      if constexpr (LaneWholeSpace<Lane>::value) {
+        refuse("kv_scatter_dynamic mode 2 requires a streamed lane");
+        return;
+      } else {
+        const int presentOrdinal = 3 * group + 1;
+        const int positionOrdinal = 3 * group + 2;
+        const DataType cacheType = d_.slot.inputs.at(static_cast<size_t>(staticOrdinal)).type;
+        const DataType valueCompute = DataTypeUtils::isR(cacheType) ? cacheType : DataType::INT64;
+        const LongType winLen = d_.kvScatterDynamic.lastPresentPos.at(static_cast<size_t>(group)) + 1;
+
+        ExprGraph winG;
+        winG.setRoot(logicalAnd(winG.input(1) >= winG.input(0),
+                                winG.input(1) < winG.input(0) + winG.c(static_cast<double>(winLen))));
+        ExprGraph srcG;
+        srcG.setRoot(select(logicalAnd(srcG.input(1) >= srcG.input(0),
+                                       srcG.input(1) < srcG.input(0) + srcG.c(static_cast<double>(winLen))),
+                            srcG.input(1) - srcG.input(0), srcG.c(0.0)));
+        ExprGraph pickG;
+        pickG.setRoot(select(truthy(pickG.input(2)), pickG.input(0), pickG.input(1)));
+        const ExprRawInputs pickRaw{DataType::UNKNOWN, DataType::UNKNOWN, DataType::BOOL};
+
+        if (!bindStorage()) return;
+        LaneTypes valTypes = dispatchLaneTypes(d_, stage_);
+        valTypes.row = nullptr;
+        valTypes.compute = valueCompute;
+        valTypes.storage = cacheType;
+        valTypes.scalars.clear();
+
+        if constexpr (!Emitting) {
+          RouteVerdict why = kernel_templates::admitGraph(lane_, tables_.exprs, winG, 2, true);
+          if (why.empty()) why = kernel_templates::admitGraph(lane_, tables_.exprs, srcG, 2, false);
+          if (!why.empty()) { refuse(why); return; }
+          if (!row_dispatch::admissionDevice(d_).computesIn(valueCompute)) {
+            refuse("kv_scatter_dynamic mode 2: device lacks value compute type " +
+                   DataTypeUtils::asString(valueCompute));
+            return;
+          }
+          if (cacheType != valueCompute) {
+            why = kernel_templates::requireTokens(tables_.tensors, {TensorOp::WIDEN, TensorOp::NARROW});
+            if (why.empty()) why = tables_.tensors.conversionRejection(TensorOp::WIDEN, cacheType, valueCompute);
+            if (why.empty()) why = tables_.tensors.conversionRejection(TensorOp::NARROW, valueCompute, cacheType);
+            if (!why.empty()) { refuse(why); return; }
+          }
+          why = bindLaneTypes(lane_, valTypes);
+          if (!why.empty()) { refuse(why); return; }
+          why = kernel_templates::admitGraph(lane_, tables_.exprs, pickG, 3);
+          if (!why.empty()) { refuse(why); return; }
+          const RouteVerdict restore = bindLaneTypes(lane_, dispatchLaneTypes(d_, stage_));
+          if (!restore.empty()) refuse(restore);
+          return;
+        } else {
+          if constexpr (LaneIndexBridge<Lane>::available && LaneInputWrite<Lane>::available) {
+            const auto dstCoords = row_dispatch::coordinatesOf(staticShape, io_->row(), 'c', *io_);
+            const std::vector<typename Lane::Index> posCoords(
+                d_.slot.inputs.at(static_cast<size_t>(positionOrdinal)).shape.size(), io_->constant(0));
+            const Value posVal = io_->read(positionOrdinal, posCoords);
+            const Value axis1Val = LaneIndexBridge<Lane>::value(lane_, dstCoords.at(1));
+            const Value windowed = emitter_.map(winG, {posVal, axis1Val}, {});
+            const Value srcRowVal = emitter_.map(srcG, {posVal, axis1Val}, {});
+            const auto srcRowIdx = LaneIndexBridge<Lane>::index(lane_, srcRowVal);
+            auto srcCoords = dstCoords;
+            srcCoords[1] = srcRowIdx;
+
+            const RouteVerdict bindV = bindLaneTypes(lane_, valTypes);
+            if (!bindV.empty()) THROW_EXCEPTION(bindV.c_str());
+            Value presentVal = io_->read(presentOrdinal, srcCoords);
+            Value staticVal = io_->read(staticOrdinal, dstCoords);
+            if (cacheType != valueCompute) {
+              presentVal = emitter_.widen(presentVal, cacheType);
+              staticVal = emitter_.widen(staticVal, cacheType);
+            }
+            Value chosen = emitter_.map(pickG, {presentVal, staticVal, windowed}, {}, &pickRaw);
+            if (cacheType != valueCompute) chosen = emitter_.narrow(chosen, cacheType, valueCompute);
+            row_dispatch::storeMemberRegion(stage_, *io_, [&]() {
+              io_->writeInput(staticOrdinal, dstCoords, chosen);
+            }, epilogue);
+            const RouteVerdict restore = bindLaneTypes(lane_, dispatchLaneTypes(d_, stage_));
+            if (!restore.empty()) THROW_EXCEPTION(restore.c_str());
+          }
+          return;
+        }
+      }
+    }
     if (!bindStorage()) return;
     const StageGraph built = kvScatterDynamicGroupGraphOf(d_, stage_, group);
     const Value out = runGraph(built, readInputs());

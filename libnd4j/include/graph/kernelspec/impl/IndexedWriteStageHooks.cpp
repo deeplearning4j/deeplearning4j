@@ -182,6 +182,37 @@ ScatterIndexProgram dispatchScatterIndexProgram(const RowDispatch& d) {
   operands.updatesType = d.slot.inputs[static_cast<size_t>(m.updatesOperand)].type;
   operands.outputShape = d.slot.outputs[0].shape;
   operands.outputType = d.slot.outputs[0].type;
+  // A single-axis scatter addresses its row's axis. A row that states none (gather_bp, IndexMovement::axis < 0)
+  // names it per call, as gather_bp.cpp reads it: the tensor wired after the row's declared inputs when the call has
+  // one, else iArg 0, either one counted from the output's last axis when negative.
+  if (m.indexDepth == 0 && m.segment == SegmentReduction::NONE && m.segmentRows == SegmentRowForm::NONE) {
+    if (m.axis >= 0) {
+      operands.axis = m.axis;
+    } else {
+      const size_t declared = d.row != nullptr ? static_cast<size_t>(d.row->numInputs) : d.slot.inputs.size();
+      LongType axis = 0;
+      if (d.slot.inputs.size() > declared) {
+        const SlotOperand& tensor = d.slot.inputs[declared];
+        if (!tensor.holdsValues() || tensor.values.empty()) {
+          rejected.reason = "the scatter names its axis by a tensor whose value the dispatch does not hold";
+          return rejected;
+        }
+        axis = static_cast<LongType>(tensor.values[0]);
+      } else if (!d.slot.iArgs.empty()) {
+        axis = d.slot.iArgs[0];
+      } else {
+        rejected.reason = "the scatter row states no axis and the call names none";
+        return rejected;
+      }
+      const LongType rank = static_cast<LongType>(operands.outputShape.size());
+      if (axis < 0) axis += rank;
+      if (axis < 0 || axis >= rank) {
+        rejected.reason = "the scatter's axis does not address its rank-" + std::to_string(rank) + " output";
+        return rejected;
+      }
+      operands.axis = static_cast<int>(axis);
+    }
+  }
   // A row-shaped segment program's gradient and forward operands, its second
   // output (a GRADIENT's ids copy) and the iArgs that carry a softmax's K.
   if (m.gradientOperand >= 0) {
@@ -238,6 +269,9 @@ std::vector<TensorOp> compactionStageTokens(const CompactionProgram& program, Co
     case CompactionPart::GATHER:
       add({TensorOp::TAKE, TensorOp::WIDEN, TensorOp::NARROW, TensorOp::LOOP});
       if (kind == Kind::UNIQUE_COUNTS) add({TensorOp::SELECT, TensorOp::BROADCAST});
+      break;
+    case CompactionPart::NMS:
+      add({TensorOp::LOOP, TensorOp::WIDEN, TensorOp::NARROW, TensorOp::BROADCAST});
       break;
   }
   return tokens;
@@ -388,6 +422,15 @@ void familyLaneTypes(FamilyTag<RowProgramKind::SCATTER_INDEX>, const RowDispatch
 void familyLaneTypes(FamilyTag<RowProgramKind::COMPACTION>, const RowDispatch& d, const KernelStage& stage,
                      LaneTypes& types) {
   const CompactionPart part = compactionPartOf(stage.part);
+  if (part == CompactionPart::NMS) {
+    const DataType work = (!d.compaction.inputTypes.empty() && d.compaction.inputTypes.at(0) == DataType::DOUBLE)
+                              ? DataType::DOUBLE
+                              : DataType::FLOAT32;
+    types.compute = work;
+    types.storage = work;
+    types.scalars.clear();
+    return;
+  }
   DataType storage = DataType::INT64;
   switch (part) {
     case CompactionPart::FLAGS:
@@ -399,6 +442,7 @@ void familyLaneTypes(FamilyTag<RowProgramKind::COMPACTION>, const RowDispatch& d
     case CompactionPart::SELECT:
     case CompactionPart::MEMBERSHIP:
     case CompactionPart::REPLACE: storage = outputTypeAt(d, 0); break;
+    case CompactionPart::NMS: break;
   }
   // SELECT (where/select's 3-input ternary form -- CompactionTemplates.h's own
   // header doc: "the selection forms ... are one SELECT ... stage with no

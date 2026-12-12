@@ -752,6 +752,7 @@ import org.nd4j.linalg.api.ops.custom.BetaInc;
 import org.nd4j.linalg.api.ops.custom.MatrixBandPart;
 import org.nd4j.linalg.api.ops.custom.Polygamma;
 import org.nd4j.linalg.api.ops.custom.Lgamma;
+import org.nd4j.linalg.api.ops.custom.Log10;
 import org.nd4j.linalg.api.ops.custom.RandomCrop;
 import org.nd4j.linalg.api.ops.custom.Roll;
 import org.nd4j.linalg.api.ops.custom.ToggleBits;
@@ -1715,6 +1716,7 @@ public class DifferentialFunctionClassHolder {
                 MatrixBandPart.class,
                 Polygamma.class,
                 Lgamma.class,
+                Log10.class,
                 RandomCrop.class,
                 Roll.class,
                 ToggleBits.class,

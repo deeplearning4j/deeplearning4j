@@ -30,7 +30,7 @@ namespace ops {
  * This operation prints out NDArray content, either on host or device.
  */
 #if NOT_EXCLUDED(OP_print_variable)
-DECLARE_CUSTOM_OP(print_variable, 1, 1, true, 0, 0);
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(print_variable, 1, 1, true, 0, 0);
 #endif
 
 /**

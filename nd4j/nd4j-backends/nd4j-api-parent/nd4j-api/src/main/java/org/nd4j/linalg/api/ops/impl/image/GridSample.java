@@ -279,7 +279,7 @@ public class GridSample extends DynamicCustomOp {
         switch (paddingMode) {
             case BORDER:
                 resolvedF = sameDiff.math().max(sameDiff.math().min(pF, extentMinus1), zero);
-                mask = one;
+                mask = sameDiff.onesLike(pF);
                 break;
             case REFLECTION: {
                 SDVariable period = alignCorners ? extentMinus1.mul(2.0) : extentF.mul(2.0);
@@ -287,7 +287,7 @@ public class GridSample extends DynamicCustomOp {
                 SDVariable inRange = sameDiff.lt(iMod, extentF).castTo(gridDtype);
                 SDVariable reflected = alignCorners ? period.sub(iMod) : period.sub(iMod).sub(one);
                 resolvedF = iMod.mul(inRange).add(reflected.mul(inRange.rsub(1.0)));
-                mask = one;
+                mask = sameDiff.onesLike(pF);
                 break;
             }
             case ZEROS:

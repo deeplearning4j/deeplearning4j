@@ -1579,7 +1579,7 @@ DECLARE_CUSTOM_OP(loftq_init, 1, 2, false, 0, 5);
  *   1: stream_id (CUDA stream index, 0=default execution stream; default: 0)
  */
 #if NOT_EXCLUDED(OP_checkpoint_offload_d2h)
-DECLARE_CUSTOM_OP(checkpoint_offload_d2h, 1, 1, false, 0, 2);
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(checkpoint_offload_d2h, 1, 1, false, 0, 2);
 #endif
 
 /**
@@ -1601,7 +1601,7 @@ DECLARE_CUSTOM_OP(checkpoint_offload_d2h, 1, 1, false, 0, 2);
  *   0: target_device_id (0=current device; default: 0)
  */
 #if NOT_EXCLUDED(OP_checkpoint_prefetch_h2d)
-DECLARE_CUSTOM_OP(checkpoint_prefetch_h2d, 1, 1, false, 0, 1);
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(checkpoint_prefetch_h2d, 1, 1, false, 0, 1);
 #endif
 
 /**

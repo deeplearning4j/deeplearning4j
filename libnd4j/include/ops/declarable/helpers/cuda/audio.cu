@@ -26,6 +26,7 @@
 #include <math/templatemath.h>
 #include <system/op_boilerplate.h>
 #include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
 #include <cuda_runtime.h>
 
 #ifndef M_PI
@@ -830,193 +831,208 @@ void mfcc(LaunchContext* context, NDArray* input,
 }
 
 // ======================== Griffin-Lim ========================
-// Iterative ISTFT on device.
-// Kernel 1: istftKernel — IDFT overlap-add for one iteration
-// Kernel 2: stftPhaseKernel — extract phase from DFT of reconstructed signal
-// Kernel 3: windowSumNormalizeKernel — divide signal by window sum
-// Kernel 4: copyOutputKernel — copy final signal to output
+// griffinLim_ in helpers/cpu/audio.cpp is the contract: every kernel below computes one output element per thread with
+// each fold serial in the CPU loop's own order and type, so no atomic and no reduction tree reorders a sum.
+//   griffinTablesKernel        the T window, its squares, and the [n][k] inverse / [k][n] forward cos and sin of the
+//                              angle T(((+-2 pi * k) * n) / fftSize) widened back to DOUBLE
+//   griffinWindowSumKernel     wsum[s] = sum_f windowSq[s - f * hop] in T, ascending f
+//   griffinFrameKernel         frame[b][f][n] = (window[n] * T(sum_k re * cos - im * sin)) * invFft, the sum in DOUBLE
+//                              over ascending k, re = mag * cos(phase), im = mag * sin(phase) in DOUBLE
+//   griffinOverlapAddKernel    signal[b][s] = the frames overlap-added in T in ascending f, divided by wsum[s] where it
+//                              exceeds T(1e-8)
+//   griffinPhaseKernel         phase[b][k][f] = T(atan2(sum_n v * sin, sum_n v * cos)), v = double(signal * window) with
+//                              the product in T, both sums in DOUBLE over ascending n
 
+// One thread per (n, column), columns = max(bins, 1): column 0 also writes the window, so a spectrum without bins
+// still gets native's window (its frames are window * T(0) * invFft).
 template <typename T>
-SD_KERNEL void istftKernel(const T* magnitude, const T* phase,
-                            T* signal, T* windowSum,
-                            sd::LongType batchSize, sd::LongType numFreqBins,
-                            sd::LongType numFrames, sd::LongType numSamples,
-                            int fftSize, int hopLength) {
-    // Each thread handles one (b, frameStart+n) sample position contribution from one frame
-    // Grid: batchSize * numFrames * fftSize threads
+SD_KERNEL void griffinTablesKernel(T* window, T* windowSq, double* invCos, double* invSin, double* fwdCos,
+                                   double* fwdSin, int fftSize, sd::LongType numFreqBins, sd::LongType columns) {
     const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const sd::LongType total = batchSize * numFrames * fftSize;
-    if (idx >= total) return;
-
-    const auto b  = idx / (numFrames * fftSize);
-    const auto fn = idx % (numFrames * fftSize);
-    const auto f  = fn / fftSize;
-    const auto n  = fn % fftSize;
-
-    const sd::LongType sampleIdx = f * hopLength + n;
-    if (sampleIdx >= numSamples) return;
-
-    double hann = 0.5 * (1.0 - cos(2.0 * M_PI * n / fftSize));
-
-    double sampleVal = 0;
-    for (sd::LongType k = 0; k < numFreqBins; k++) {
-        double mag = static_cast<double>(magnitude[b * numFreqBins * numFrames + k * numFrames + f]);
-        double ph  = static_cast<double>(phase[b * numFreqBins * numFrames + k * numFrames + f]);
-        double angle = 2.0 * M_PI * k * n / fftSize;
-        sampleVal += mag * cos(angle + ph);
+    if (idx >= static_cast<sd::LongType>(fftSize) * columns) return;
+    const sd::LongType n = idx / columns;
+    const sd::LongType k = idx % columns;
+    if (k == 0) {
+        window[n] = static_cast<T>(0.5 * (1.0 - cos(2.0 * M_PI * n / fftSize)));
+        windowSq[n] = window[n] * window[n];
     }
-    sampleVal = hann * sampleVal / fftSize;
-
-    // Atomic add because multiple frames overlap the same sample
-    sd::math::atomics::sd_atomicAdd<T>(&signal[b * numSamples + sampleIdx], static_cast<T>(sampleVal));
-    sd::math::atomics::sd_atomicAdd<T>(&windowSum[b * numSamples + sampleIdx], static_cast<T>(hann * hann));
+    if (k >= numFreqBins) return;
+    const double anglePos = static_cast<double>(static_cast<T>(2.0 * M_PI * k * n / fftSize));
+    invCos[n * numFreqBins + k] = cos(anglePos);
+    invSin[n * numFreqBins + k] = sin(anglePos);
+    const double angleNeg = static_cast<double>(static_cast<T>(-2.0 * M_PI * k * n / fftSize));
+    fwdCos[k * fftSize + n] = cos(angleNeg);
+    fwdSin[k * fftSize + n] = sin(angleNeg);
 }
 
 template <typename T>
-SD_KERNEL void windowSumNormalizeKernel(T* signal, const T* windowSum,
-                                         sd::LongType batchSize, sd::LongType numSamples) {
+SD_KERNEL void griffinWindowSumKernel(const T* windowSq, T* windowSum, sd::LongType numFrames,
+                                      sd::LongType numSamples, int fftSize, int hopLength) {
+    const sd::LongType s = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (s >= numSamples) return;
+    T sum = static_cast<T>(0);
+    for (sd::LongType f = 0; f < numFrames; ++f) {
+        const sd::LongType n = s - f * hopLength;
+        if (n >= 0 && n < fftSize) sum += windowSq[n];
+    }
+    windowSum[s] = sum;
+}
+
+template <typename T>
+SD_KERNEL void griffinFrameKernel(const T* magnitude, const T* phase, const T* window, const double* invCos,
+                                  const double* invSin, T* frames, sd::LongType batchSize,
+                                  sd::LongType numFreqBins, sd::LongType numFrames, int fftSize) {
+    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= batchSize * numFrames * fftSize) return;
+    const sd::LongType b = idx / (numFrames * fftSize);
+    const sd::LongType f = (idx / fftSize) % numFrames;
+    const sd::LongType n = idx % fftSize;
+    const double* cRow = invCos + n * numFreqBins;
+    const double* sRow = invSin + n * numFreqBins;
+    double sum = 0.0;
+    for (sd::LongType k = 0; k < numFreqBins; ++k) {
+        const sd::LongType at = b * numFreqBins * numFrames + k * numFrames + f;
+        const double mag = static_cast<double>(magnitude[at]);
+        const double ph = static_cast<double>(phase[at]);
+        const double re = mag * cos(ph);
+        const double im = mag * sin(ph);
+        sum += re * cRow[k] - im * sRow[k];
+    }
+    const T invFft = static_cast<T>(1) / static_cast<T>(fftSize);
+    frames[idx] = window[n] * static_cast<T>(sum) * invFft;
+}
+
+template <typename T>
+SD_KERNEL void griffinOverlapAddKernel(const T* frames, const T* windowSum, T* signal, sd::LongType batchSize,
+                                       sd::LongType numFrames, sd::LongType numSamples, int fftSize, int hopLength) {
     const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= batchSize * numSamples) return;
-    T ws = windowSum[idx];
-    if (ws > static_cast<T>(1e-8))
-        signal[idx] /= ws;
-}
-
-template <typename T>
-SD_KERNEL void stftPhaseKernel(const T* signal, T* phase,
-                                sd::LongType batchSize, sd::LongType numFreqBins,
-                                sd::LongType numFrames, sd::LongType numSamples,
-                                int fftSize, int hopLength) {
-    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const sd::LongType total = batchSize * numFreqBins * numFrames;
-    if (idx >= total) return;
-
-    const auto b  = idx / (numFreqBins * numFrames);
-    const auto kf = idx % (numFreqBins * numFrames);
-    const auto k  = kf / numFrames;
-    const auto f  = kf % numFrames;
-
-    const sd::LongType frameStart = f * hopLength;
-
-    double sumReal = 0, sumImag = 0;
-    for (int n = 0; n < fftSize; n++) {
-        sd::LongType si = frameStart + n;
-        if (si >= numSamples) continue;
-        double hann = 0.5 * (1.0 - cos(2.0 * M_PI * n / fftSize));
-        double val = static_cast<double>(signal[b * numSamples + si]) * hann;
-        double angle = -2.0 * M_PI * k * n / fftSize;
-        sumReal += val * cos(angle);
-        sumImag += val * sin(angle);
+    const sd::LongType b = idx / numSamples;
+    const sd::LongType s = idx % numSamples;
+    T sum = static_cast<T>(0);
+    for (sd::LongType f = 0; f < numFrames; ++f) {
+        const sd::LongType n = s - f * hopLength;
+        if (n >= 0 && n < fftSize) sum += frames[(b * numFrames + f) * fftSize + n];
     }
-
-    phase[b * numFreqBins * numFrames + k * numFrames + f] = static_cast<T>(::atan2(sumImag, sumReal));
+    if (windowSum[s] > static_cast<T>(1e-8)) sum /= windowSum[s];
+    signal[idx] = sum;
 }
 
 template <typename T>
-SD_KERNEL void zeroBufferKernel(T* buf, sd::LongType n) {
+SD_KERNEL void griffinPhaseKernel(const T* signal, const T* window, const double* fwdCos, const double* fwdSin,
+                                  T* phase, sd::LongType batchSize, sd::LongType numFreqBins,
+                                  sd::LongType numFrames, sd::LongType numSamples, int fftSize, int hopLength) {
     const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < n) buf[idx] = static_cast<T>(0);
-}
-
-template <typename T>
-SD_KERNEL void copySignalToOutputKernel(const T* signal, T* output,
-                                         sd::LongType batchSize, sd::LongType numSamples) {
-    const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < batchSize * numSamples)
-        output[idx] = signal[idx];
+    if (idx >= batchSize * numFreqBins * numFrames) return;
+    const sd::LongType b = idx / (numFreqBins * numFrames);
+    const sd::LongType k = (idx / numFrames) % numFreqBins;
+    const sd::LongType f = idx % numFrames;
+    const T* frame = signal + b * numSamples + f * hopLength;
+    const double* cRow = fwdCos + k * fftSize;
+    const double* sRow = fwdSin + k * fftSize;
+    double sumReal = 0.0;
+    double sumImag = 0.0;
+    for (int n = 0; n < fftSize; ++n) {
+        const double v = static_cast<double>(frame[n] * window[n]);
+        sumReal += v * cRow[n];
+        sumImag += v * sRow[n];
+    }
+    phase[idx] = static_cast<T>(atan2(sumImag, sumReal));
 }
 
 template <typename T>
 static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
                          int fftSize, int hopLength, int numIterations,
                          NDArray* output) {
-    const auto batchSize   = magnitudeSpectrogram->sizeAt(0);
-    const auto numFreqBins = magnitudeSpectrogram->sizeAt(1);
-    const auto numFrames   = magnitudeSpectrogram->sizeAt(2);
-    const auto numSamples  = (numFrames - 1) * hopLength + fftSize;
+    const sd::LongType batchSize   = magnitudeSpectrogram->sizeAt(0);
+    const sd::LongType numFreqBins = magnitudeSpectrogram->sizeAt(1);
+    const sd::LongType numFrames   = magnitudeSpectrogram->sizeAt(2);
+    const sd::LongType numSamples  = (numFrames - 1) * hopLength + fftSize;
+    const sd::LongType columns = numFreqBins > 0 ? numFreqBins : 1;
+    const sd::LongType tableLength = static_cast<sd::LongType>(fftSize) * columns;
+    const sd::LongType frameLength = batchSize * numFrames * fftSize;
+    const sd::LongType phaseLength = batchSize * numFreqBins * numFrames;
+    const sd::LongType signalLength = batchSize * numSamples;
+    if (signalLength <= 0) return;
+    const DataType type = magnitudeSpectrogram->dataType();
 
-    // Temp buffers: signal, windowSum, phase — all device-side NDArrays
-    std::vector<sd::LongType> sigShape   = {batchSize, numSamples};
-    std::vector<sd::LongType> phaseShape = {batchSize, numFreqBins, numFrames};
+    // NDArray('c', shape, dtype, context) binds the shape as a non-const reference.
+    std::vector<sd::LongType> windowShape = {static_cast<sd::LongType>(fftSize)};
+    std::vector<sd::LongType> windowSumShape = {numSamples};
+    std::vector<sd::LongType> tableShape = {tableLength};
+    std::vector<sd::LongType> framesShape = {frameLength};
+    std::vector<sd::LongType> phaseShape = {phaseLength};
+    std::vector<sd::LongType> signalShape = {batchSize, numSamples};
+    NDArray window('c', windowShape, type, context);
+    NDArray windowSq('c', windowShape, type, context);
+    NDArray windowSum('c', windowSumShape, type, context);
+    NDArray invCos('c', tableShape, DataType::DOUBLE, context);
+    NDArray invSin('c', tableShape, DataType::DOUBLE, context);
+    NDArray fwdCos('c', tableShape, DataType::DOUBLE, context);
+    NDArray fwdSin('c', tableShape, DataType::DOUBLE, context);
+    NDArray frames('c', framesShape, type, context);
+    NDArray phase('c', phaseShape, type, context);
+    NDArray signal('c', signalShape, type, context);
 
-    NDArray sigArr('c', sigShape,   magnitudeSpectrogram->dataType(), context);
-    NDArray winArr('c', sigShape,   magnitudeSpectrogram->dataType(), context);
-    NDArray phaseArr('c', phaseShape, magnitudeSpectrogram->dataType(), context);
+    const dim3 launchDims = getLaunchDims("audio");
+    auto stream = context->getCudaStream();
+    const auto blocksFor = [&](sd::LongType work) {
+        return static_cast<unsigned int>((work + launchDims.y - 1) / launchDims.y);
+    };
 
-    NDArray::prepareSpecialUse({&sigArr, &winArr, &phaseArr}, {});
-    NDArray::registerSpecialUse({&sigArr, &winArr, &phaseArr}, {});
+    NDArray::prepareSpecialUse({&window, &windowSq, &invCos, &invSin, &fwdCos, &fwdSin}, {});
+    griffinTablesKernel<T><<<blocksFor(tableLength), launchDims.y, launchDims.z, *stream>>>(
+        reinterpret_cast<T*>(window.specialBuffer()), reinterpret_cast<T*>(windowSq.specialBuffer()),
+        reinterpret_cast<double*>(invCos.specialBuffer()), reinterpret_cast<double*>(invSin.specialBuffer()),
+        reinterpret_cast<double*>(fwdCos.specialBuffer()), reinterpret_cast<double*>(fwdSin.specialBuffer()),
+        fftSize, numFreqBins, columns);
+    NDArray::registerSpecialUse({&window, &windowSq, &invCos, &invSin, &fwdCos, &fwdSin}, {});
+    DebugHelper::checkErrorCode(stream, "griffin_lim: tables kernel failed");
 
-    dim3 launchDims = getLaunchDims("audio");
+    NDArray::prepareSpecialUse({&windowSum}, {&windowSq});
+    griffinWindowSumKernel<T><<<blocksFor(numSamples), launchDims.y, launchDims.z, *stream>>>(
+        reinterpret_cast<const T*>(windowSq.specialBuffer()), reinterpret_cast<T*>(windowSum.specialBuffer()),
+        numFrames, numSamples, fftSize, hopLength);
+    NDArray::registerSpecialUse({&windowSum}, {&windowSq});
+    DebugHelper::checkErrorCode(stream, "griffin_lim: window sum kernel failed");
 
-    // Zero-initialise phase buffer (already zero from NDArray ctor, but explicit is safe)
-    {
-        sd::LongType phaseN = batchSize * numFreqBins * numFrames;
-        int nb = (phaseN + launchDims.y - 1) / launchDims.y;
-        zeroBufferKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-            reinterpret_cast<T*>(phaseArr.specialBuffer()), phaseN);
-    }
+    // the phase estimate starts at 0
+    phase.nullify();
 
     for (int iter = 0; iter < numIterations; iter++) {
-        // Zero signal and windowSum
-        {
-            sd::LongType sigN = batchSize * numSamples;
-            int nb = (sigN + launchDims.y - 1) / launchDims.y;
-            zeroBufferKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-                reinterpret_cast<T*>(sigArr.specialBuffer()), sigN);
-            zeroBufferKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-                reinterpret_cast<T*>(winArr.specialBuffer()), sigN);
-        }
-
-        // ISTFT overlap-add
-        {
-            sd::LongType istftTotal = batchSize * numFrames * fftSize;
-            int nb = (istftTotal + launchDims.y - 1) / launchDims.y;
-            NDArray::prepareSpecialUse({&sigArr, &winArr}, {magnitudeSpectrogram, &phaseArr});
-            istftKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
+        if (frameLength > 0) {
+            NDArray::prepareSpecialUse({&frames}, {magnitudeSpectrogram, &phase, &window, &invCos, &invSin});
+            griffinFrameKernel<T><<<blocksFor(frameLength), launchDims.y, launchDims.z, *stream>>>(
                 reinterpret_cast<const T*>(magnitudeSpectrogram->specialBuffer()),
-                reinterpret_cast<const T*>(phaseArr.specialBuffer()),
-                reinterpret_cast<T*>(sigArr.specialBuffer()),
-                reinterpret_cast<T*>(winArr.specialBuffer()),
-                batchSize, numFreqBins, numFrames, numSamples, fftSize, hopLength);
-            NDArray::registerSpecialUse({&sigArr, &winArr}, {magnitudeSpectrogram, &phaseArr});
+                reinterpret_cast<const T*>(phase.specialBuffer()), reinterpret_cast<const T*>(window.specialBuffer()),
+                reinterpret_cast<const double*>(invCos.specialBuffer()),
+                reinterpret_cast<const double*>(invSin.specialBuffer()), reinterpret_cast<T*>(frames.specialBuffer()),
+                batchSize, numFreqBins, numFrames, fftSize);
+            NDArray::registerSpecialUse({&frames}, {magnitudeSpectrogram, &phase, &window, &invCos, &invSin});
+            DebugHelper::checkErrorCode(stream, "griffin_lim: frame kernel failed");
         }
 
-        // Normalize by window sum
-        {
-            sd::LongType sigN = batchSize * numSamples;
-            int nb = (sigN + launchDims.y - 1) / launchDims.y;
-            NDArray::prepareSpecialUse({&sigArr}, {&winArr});
-            windowSumNormalizeKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-                reinterpret_cast<T*>(sigArr.specialBuffer()),
-                reinterpret_cast<const T*>(winArr.specialBuffer()),
-                batchSize, numSamples);
-            NDArray::registerSpecialUse({&sigArr}, {&winArr});
-        }
+        NDArray::prepareSpecialUse({&signal}, {&frames, &windowSum});
+        griffinOverlapAddKernel<T><<<blocksFor(signalLength), launchDims.y, launchDims.z, *stream>>>(
+            reinterpret_cast<const T*>(frames.specialBuffer()), reinterpret_cast<const T*>(windowSum.specialBuffer()),
+            reinterpret_cast<T*>(signal.specialBuffer()), batchSize, numFrames, numSamples, fftSize, hopLength);
+        NDArray::registerSpecialUse({&signal}, {&frames, &windowSum});
+        DebugHelper::checkErrorCode(stream, "griffin_lim: overlap-add kernel failed");
 
-        // Update phase (skip on last iteration — output is signal)
-        if (iter < numIterations - 1) {
-            sd::LongType phaseTotal = batchSize * numFreqBins * numFrames;
-            int nb = (phaseTotal + launchDims.y - 1) / launchDims.y;
-            NDArray::prepareSpecialUse({&phaseArr}, {&sigArr});
-            stftPhaseKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-                reinterpret_cast<const T*>(sigArr.specialBuffer()),
-                reinterpret_cast<T*>(phaseArr.specialBuffer()),
+        // native skips the last round's transform: the output is the signal
+        if (iter < numIterations - 1 && phaseLength > 0) {
+            NDArray::prepareSpecialUse({&phase}, {&signal, &window, &fwdCos, &fwdSin});
+            griffinPhaseKernel<T><<<blocksFor(phaseLength), launchDims.y, launchDims.z, *stream>>>(
+                reinterpret_cast<const T*>(signal.specialBuffer()), reinterpret_cast<const T*>(window.specialBuffer()),
+                reinterpret_cast<const double*>(fwdCos.specialBuffer()),
+                reinterpret_cast<const double*>(fwdSin.specialBuffer()), reinterpret_cast<T*>(phase.specialBuffer()),
                 batchSize, numFreqBins, numFrames, numSamples, fftSize, hopLength);
-            NDArray::registerSpecialUse({&phaseArr}, {&sigArr});
+            NDArray::registerSpecialUse({&phase}, {&signal, &window, &fwdCos, &fwdSin});
+            DebugHelper::checkErrorCode(stream, "griffin_lim: phase kernel failed");
         }
     }
 
-    // Copy signal to output
-    {
-        sd::LongType sigN = batchSize * numSamples;
-        int nb = (sigN + launchDims.y - 1) / launchDims.y;
-        NDArray::prepareSpecialUse({output}, {&sigArr});
-        copySignalToOutputKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
-            reinterpret_cast<const T*>(sigArr.specialBuffer()),
-            reinterpret_cast<T*>(output->specialBuffer()),
-            batchSize, numSamples);
-        NDArray::registerSpecialUse({output}, {&sigArr});
-    }
+    output->assign(&signal);
 }
 
 void griffinLim(LaunchContext* context, NDArray* magnitudeSpectrogram,
@@ -1210,7 +1226,9 @@ SD_KERNEL void log10InPlaceKernel(T* buf, sd::LongType n) {
     const sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     T v = buf[idx];
-    if (v < static_cast<T>(1e-10)) v = static_cast<T>(1e-10);
+    // whisperMelSpectrogram_'s own test (helpers/cpu/audio.cpp): a NaN takes the floor, as every value not above it
+    // does, so no NaN reaches the batch max.
+    v = v > static_cast<T>(1e-10) ? v : static_cast<T>(1e-10);
     buf[idx] = static_cast<T>(sd::math::sd_log10_raw(static_cast<double>(v)));
 }
 

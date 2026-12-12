@@ -93,14 +93,13 @@
 // lstmBlockCell [B]: CUSTOM_OP_IMPL(lstmBlockCell, 8, 7, false, 2, 1) in lstmBlockCell.cpp (8,7,0,2T,1I). xt, cLast,
 //   yLast, W[in+U,4U], Wci, Wcf, Wco[U], b[4U]; iArg peephole; tArgs forgetBias, clipCell -> i,c,f,o,z,h,y (all
 //   [bS,U]). DECLARE_TYPES(lstmBlockCell): ANY -> ALL_FLOATS.
-//   Route: a RowGraph of existing rows whose seven outputs are one multi-result node (S2); the peephole iArg is
-//   read through the integer-argument scalar leaf (S2), and forgetBias / clipCell are SCALAR_PARAM reads. No
-//   LSTM_BLOCK_CELL kind (S1).
+//   Route: RowGraphs of existing rows, one per (peephole, clip) pair, each selected by its operand extent; forgetBias
+//   and clipCell are parent tArg reads. No LSTM_BLOCK_CELL kind (S1).
 // lstmBlock [B]: CUSTOM_OP_IMPL(lstmBlock, 9, 7, false, 2, 2) in lstmBlock.cpp (9,7,0,2T,2I). maxTSLength, x, cLast,
 //   yLast, W, Wci, Wcf, Wco, b; iArgs peephole, dataFormat (0 TNS, 1 NST, 2 NTS); tArgs forgetBias, clipCell ->
 //   i,c,f,o,z,h,y, one per-step tensor each (helpers::lstmBlockTimeLoop). DECLARE_TYPES(lstmBlock): ANY ->
-//   ALL_FLOATS. Route: RowGraph LOOP over the time steps (S2)
-//   whose body is the lstmBlockCell RowGraph and whose seven per-step tensors are one multi-result node. No
+//   ALL_FLOATS. Route: RowGraph LOOPs over the time steps, one per (peephole, clip, dataFormat) triple, whose body
+//   states the lstmBlockCell update and stores each of the seven results' step slices on the layout's time axis. No
 //   LSTM_BLOCK kind (S1).
 // lstm [B]: CUSTOM_OP_IMPL(lstm, 8, 2, false, 3, 2) in lstm.cpp (8,2,0,3T,2I), the lstmCell recurrence over time
 //   (helpers/cpu/lstm.cpp). x[time,bS,in], h0[bS,numProj], c0[bS,U], then Wx, Wh, Wc, Wp, b as in lstmCell; iArgs
@@ -297,28 +296,34 @@ bool registerRCRows(std::string* err) {
 #endif
 
 #if NOT_EXCLUDED(OP_lstmBlockCell)
-  // lstmBlockCell (8,7,0,2T,1I): its program is RowGraph.cpp's kLstmBlockCellGraph over the canonical call (one
-  // FLOAT32 / DOUBLE type, no peephole, no cell clip); every other call runs as native. Sample: xt [2, 3], cLast
+  // lstmBlockCell (8,7,0,2T,1I): its programs are RowGraph.cpp's lstmBlockCell graphs over one FLOAT32 / DOUBLE
+  // type, one per (peephole, clip) pair: kLstmBlockCellGraph states the call without peepholes or cell clip, and
+  // kLstmBlockCellAlternativeGraphs the other three pairs, each at its own sample arguments. Sample: xt [2, 3], cLast
   // [2, 4], yLast [2, 4], W [in + U, 4U] = [7, 16], Wci, Wcf, Wco [4], b [16]; iArg peephole 0; tArgs forgetBias 1,
   // clipCell 0.
   {
     extern const RowGraph kLstmBlockCellGraph;
+    extern const RowGraph kLstmBlockCellAlternativeGraphs[3];
     require(recurrentRow("lstmBlockCell", 8)
                 .iArgDefault("peephole", 0, 0)
                 .sampleTArgs({1.0, 0.0})
                 .sampleInputShapes({{2, 3}, {2, 4}, {2, 4}, {7, 16}, {4}, {4}, {4}, {16}})
                 .composite(&kLstmBlockCellGraph)
+                .compositeAlternatives({&kLstmBlockCellAlternativeGraphs[0], &kLstmBlockCellAlternativeGraphs[1],
+                                        &kLstmBlockCellAlternativeGraphs[2]})
                 .registerSpec(&rowErr));
   }
 #endif
 
 #if NOT_EXCLUDED(OP_lstmBlock)
-  // lstmBlock (9,7,0,2T,2I): its program is RowGraph.cpp's kLstmBlockGraph over the canonical TNS call without
-  // peepholes or cell clip; every other call runs as native. maxTSLength a literal INT32 {3} (element 0 bounds the
-  // steps), x TNS [3, 2, 3], then lstmBlockCell's operands; iArgs peephole 0, dataFormat 0; tArgs forgetBias 1,
-  // clipCell 0.
+  // lstmBlock (9,7,0,2T,2I): its programs are RowGraph.cpp's lstmBlock graphs over one FLOAT32 / DOUBLE type, one
+  // per (peephole, clip, dataFormat) triple: kLstmBlockGraph states the TNS call without peepholes or cell clip, and
+  // kLstmBlockAlternativeGraphs the other eleven triples (TNS, NST, NTS), each at its own sample call. maxTSLength a
+  // literal INT32 {3} (element 0 bounds the steps), x TNS [3, 2, 3], then lstmBlockCell's operands; iArgs peephole 0,
+  // dataFormat 0; tArgs forgetBias 1, clipCell 0.
   {
     extern const RowGraph kLstmBlockGraph;
+    extern const RowGraph kLstmBlockAlternativeGraphs[11];
     require(recurrentRow("lstmBlock", 9)
                 .iArgDefault("peephole", 0, 0)
                 .iArgDefault("dataFormat", 1, 0)
@@ -326,6 +331,11 @@ bool registerRCRows(std::string* err) {
                 .sampleInputShapes({{1}, {3, 2, 3}, {2, 4}, {2, 4}, {7, 16}, {4}, {4}, {4}, {16}})
                 .literalIntInput(0, {3}, DataType::INT32, {1})
                 .composite(&kLstmBlockGraph)
+                .compositeAlternatives(
+                    {&kLstmBlockAlternativeGraphs[0], &kLstmBlockAlternativeGraphs[1], &kLstmBlockAlternativeGraphs[2],
+                     &kLstmBlockAlternativeGraphs[3], &kLstmBlockAlternativeGraphs[4], &kLstmBlockAlternativeGraphs[5],
+                     &kLstmBlockAlternativeGraphs[6], &kLstmBlockAlternativeGraphs[7], &kLstmBlockAlternativeGraphs[8],
+                     &kLstmBlockAlternativeGraphs[9], &kLstmBlockAlternativeGraphs[10]})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -368,16 +378,26 @@ bool registerRCRows(std::string* err) {
 #if NOT_EXCLUDED(OP_lstmLayer)
   // lstmLayer_bp (4,1,0,1T,5I), in lstmLayer.cpp: the lstmLayer row's sample call (x [3, 2, 4] TNS, Wx [4, 20],
   // Wr [5, 20], forward direction, the eight B_ARGs with only retFullSeq set) plus dLdh [sL, bS, nOut] = [3, 2, 5].
-  require(recurrentRow("lstmLayer_bp", 4)
-              .iArgDefault("dataFormat", 0, 0)
-              .iArgDefault("directionMode", 1, 0)
-              .iArgDefault("gateAct", 2, 2)
-              .iArgDefault("cellAct", 3, 0)
-              .iArgDefault("outAct", 4, 0)
-              .sampleTArgs({0.0})
-              .sampleBArgs({false, false, false, false, false, true, false, false})
-              .sampleInputShapes({{3, 2, 4}, {4, 20}, {5, 20}, {3, 2, 5}})
-              .registerSpec(&rowErr));
+  // Its program is the graph RowGraph.cpp's buildLstmLayerBpGraph states from a call's own arguments: the nine
+  // declared graphs are that builder's over nine sample calls (lstmLayerBpSample: every data format, direction mode,
+  // optional operand, gradient and activation), the row's own first, and callBuiltRowGraph builds every other call's.
+  {
+    extern const RowGraph kLstmLayerBpGraphs[9];
+    require(recurrentRow("lstmLayer_bp", 4)
+                .iArgDefault("dataFormat", 0, 0)
+                .iArgDefault("directionMode", 1, 0)
+                .iArgDefault("gateAct", 2, 2)
+                .iArgDefault("cellAct", 3, 0)
+                .iArgDefault("outAct", 4, 0)
+                .sampleTArgs({0.0})
+                .sampleBArgs({false, false, false, false, false, true, false, false})
+                .sampleInputShapes({{3, 2, 4}, {4, 20}, {5, 20}, {3, 2, 5}})
+                .composite(&kLstmLayerBpGraphs[0])
+                .compositeAlternatives({&kLstmLayerBpGraphs[1], &kLstmLayerBpGraphs[2], &kLstmLayerBpGraphs[3],
+                                        &kLstmLayerBpGraphs[4], &kLstmLayerBpGraphs[5], &kLstmLayerBpGraphs[6],
+                                        &kLstmLayerBpGraphs[7], &kLstmLayerBpGraphs[8]})
+                .registerSpec(&rowErr));
+  }
 #endif
 
 #if NOT_EXCLUDED(OP_gruCell_bp)
@@ -396,15 +416,23 @@ bool registerRCRows(std::string* err) {
 #if NOT_EXCLUDED(OP_gru_bp)
   // gru_bp (6,5,0,0): the gru row's sample x [3, 2, 4], hI [2, 5], Wx [4, 15], Wh [5, 15], b [15], then dLdh
   // [3, 2, 5] last; no iArgs or tArgs (validGruParameters), linearBeforeReset its default true. The alternative call
-  // adds the recurrent cell bias bRc [5] before dLdh.
+  // adds the recurrent cell bias bRc [5] before dLdh. The two reset-before-linear graphs state the same two calls at
+  // linearBeforeReset false (their own sample flag), and kGruBpByLengthGraphs the four calls with sequence lengths
+  // (B_ARG(1), a literal INT32 [2] before dLdh), each a LOOP over the batch rows in native's order.
   {
     extern const RowGraph kGruBpGraph;
     extern const RowGraph kGruBpWithRecurrentBiasGraph;
+    extern const RowGraph kGruBpResetBeforeLinearGraph;
+    extern const RowGraph kGruBpResetBeforeLinearWithRecurrentBiasGraph;
+    extern const RowGraph kGruBpByLengthGraphs[4];
     require(recurrentRow("gru_bp", 6)
                 .sampleInputShapes({{3, 2, 4}, {2, 5}, {4, 15}, {5, 15}, {15}, {3, 2, 5}})
                 .alternativeSampleInputShapes({{3, 2, 4}, {2, 5}, {4, 15}, {5, 15}, {15}, {5}, {3, 2, 5}})
                 .composite(&kGruBpGraph)
-                .compositeAlternatives({&kGruBpWithRecurrentBiasGraph})
+                .compositeAlternatives({&kGruBpWithRecurrentBiasGraph, &kGruBpResetBeforeLinearGraph,
+                                        &kGruBpResetBeforeLinearWithRecurrentBiasGraph, &kGruBpByLengthGraphs[0],
+                                        &kGruBpByLengthGraphs[1], &kGruBpByLengthGraphs[2],
+                                        &kGruBpByLengthGraphs[3]})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -416,10 +444,11 @@ bool registerRCRows(std::string* err) {
     extern const RowGraph kSruBpGraph;
     extern const RowGraph kSruBpSeqGradCtGraph;
     extern const RowGraph kSruBpMaskedGraph;
+    extern const RowGraph kSruBpSeqGradCtMaskedGraph;
     require(recurrentRow("sru_bp", 7)
                 .sampleInputShapes({{2, 3, 4}, {9, 3}, {6}, {2, 3}, {2, 3, 4}, {2, 3}, {2, 3, 4}})
                 .composite(&kSruBpGraph)
-                .compositeAlternatives({&kSruBpSeqGradCtGraph, &kSruBpMaskedGraph})
+                .compositeAlternatives({&kSruBpSeqGradCtGraph, &kSruBpMaskedGraph, &kSruBpSeqGradCtMaskedGraph})
                 .registerSpec(&rowErr));
   }
 #endif

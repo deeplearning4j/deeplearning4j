@@ -1119,6 +1119,8 @@ std::vector<DelegatedOp> oneDnnOps() {
   // left to native (float -> integer truncation, integer wrap: different functions; DOUBLE and FLOAT8,
   // which the CPU reorder does not convert). INT32 -> BFLOAT16 is the one admitted pair the reorder
   // rounds twice where native rounds once; its mapping declares that (oneDnnInt32ToBf16CastEdges).
+  // FLOAT32 -> BFLOAT16 is the one pair whose source reaches the bf16 store as an f32 subnormal (the
+  // two share the exponent field); its mapping declares the store's flush (oneDnnBf16StoreFlush).
   // The 16-bit float pairs are present where this host's ISA computes the type.
   for (int fromKind = 1; fromKind < kernelspec::kElementKindCount; ++fromKind)
     for (int toKind = 1; toKind < kernelspec::kElementKindCount; ++toKind) {
@@ -1127,6 +1129,8 @@ std::vector<DelegatedOp> oneDnnOps() {
       ProgramApiMapping mapping =
           kernelspec::castDelegateMapping(kElementwiseApi, castEntryName(from, to).c_str(), 1, from, to);
       if (from == DataType::INT32 && to == DataType::BFLOAT16) mapping.vendorEdges = oneDnnInt32ToBf16CastEdges();
+      if (from == DataType::FLOAT32 && to == DataType::BFLOAT16)
+        mapping.vendorEdges = {oneDnnBf16StoreFlush(VendorEdgeOperand::INPUT0)};
       kernelspec::ResolvedProgramCall pair;
       pair.constraints = mapping.constraints;
       if (!oneDnnCastPrimitive().capability(pair, {}, {}).empty()) continue;

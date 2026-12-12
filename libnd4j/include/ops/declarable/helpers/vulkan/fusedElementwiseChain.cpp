@@ -76,9 +76,10 @@ void fusedElementwiseChain(NDArray* input, NDArray* output,
             "for every constant-secondary binary chain step");
       }
       LaunchContext* allocCtx = context != nullptr ? context : LaunchContext::defaultContext();
+      // Rank-0 scalar [] broadcasts into any chain shape (including rank-0 [] inputs),
+      // whereas a rank-1 [1] tensor fails TRAILING broadcast into [].
       NDArray* constantScalar =
-          NDArrayFactory::create('c', std::vector<LongType>{1}, input->dataType(), allocCtx);
-      constantScalar->p(0, secondaryConstants[index]);
+          NDArrayFactory::create(input->dataType(), secondaryConstants[index], allocCtx);
       constantScalar->syncToDevice();
       ownedScalars.items.push_back(constantScalar);
       inputs.push_back(constantScalar);
@@ -90,7 +91,14 @@ void fusedElementwiseChain(NDArray* input, NDArray* output,
           "Vulkan fused element-wise execution requires a secondary input "
           "for every binary chain step");
     }
-    inputs.push_back(secondaryInputs[index]);
+    NDArray* secondaryInput = secondaryInputs[index];
+    if (input->rankOf() == 0 && secondaryInput->rankOf() > 0 && secondaryInput->lengthOf() == 1) {
+      std::vector<LongType> scalarShape;
+      NDArray* scalarView = secondaryInput->reshape('c', scalarShape, false);
+      ownedScalars.items.push_back(scalarView);
+      secondaryInput = scalarView;
+    }
+    inputs.push_back(secondaryInput);
     if (operandSourceTypes != nullptr)
       inputSources.push_back(operandSourceTypes[1 + index]);
   }

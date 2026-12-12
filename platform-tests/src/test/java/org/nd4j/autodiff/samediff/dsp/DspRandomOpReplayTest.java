@@ -283,6 +283,11 @@ public class DspRandomOpReplayTest {
     @Test
     @DisplayName("dot_product_attention_v2 training dropout follows the framework generator")
     void testAttentionDropoutMatchesEagerStream() {
+        // Under -Ptest-vulkan, pom.xml sets -Dnd4j.dsp.graphExecutionMode=VULKAN; clear it while
+        // testing AUTO mode so centrally declined training dropout runs on VulkanEagerExecutor.
+        String prevMode = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        if (!cuda()) System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        try {
         String[] names = new String[3];
         Supplier<SameDiff> builder = () -> buildAttentionGraph(names);
         sd = builder.get();
@@ -319,6 +324,10 @@ public class DspRandomOpReplayTest {
         assertArrayEquals(eagerMasks[1], mask2,
                 "the second compiled-plan keep mask must equal the second eager mask on "
                         + DspPlanCompilation.backendName());
+        } finally {
+            if (prevMode != null) System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, prevMode);
+            else System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        }
     }
 
     @Test

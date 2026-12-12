@@ -30,7 +30,9 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.custom.Digamma;
 import org.nd4j.linalg.api.ops.custom.Lgamma;
+import org.nd4j.linalg.api.ops.custom.Log10;
 import org.nd4j.linalg.api.ops.custom.Polygamma;
+import org.nd4j.linalg.api.ops.custom.Roll;
 import org.nd4j.linalg.api.ops.impl.indexaccum.FirstIndex;
 import org.nd4j.linalg.api.ops.impl.indexaccum.LastIndex;
 import org.nd4j.linalg.api.ops.impl.indexaccum.custom.ArgMax;
@@ -1807,6 +1809,29 @@ public class NDMath {
   }
 
   /**
+   * Elementwise base-10 logarithm: out = log10(x), evaluated in double and rounded once to the input type.
+   * log10(0) is -infinity and a negative element is NaN.
+   *
+   * @param x Input tensor (NUMERIC type)
+   * @return output Output tensor (FLOATING_POINT type)
+   */
+  public INDArray log10(INDArray x) {
+    NDValidation.validateNumerical("log10", "x", x);
+    INDArray[] __tmp = Nd4j.exec(new Log10(x));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Elementwise natural logarithm function: out = log_e (1 + x)
    *
    * @param x Input variable (NUMERIC type)
@@ -3048,6 +3073,32 @@ public class NDMath {
     NDValidation.validateNumerical("reduceVariance", "x", x);
     Preconditions.checkArgument(dimensions.length >= 0, "dimensions has incorrect size/length. Expected: dimensions.length >= 0, got %s", dimensions.length);
     INDArray[] __tmp = Nd4j.exec(new ReduceVariance(x, false, false, dimensions));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Circularly shift each selected axis, wrapping values at the axis boundaries.
+   *
+   * @param input Tensor to circularly shift (NUMERIC type)
+   * @param shifts Integer shifts, one per axis (INT type)
+   * @param axes Axes with the same shape as shifts (INT type)
+   * @return output Circularly shifted tensor (NUMERIC type)
+   */
+  public INDArray roll(INDArray input, INDArray shifts, INDArray axes) {
+    NDValidation.validateNumerical("roll", "input", input);
+    NDValidation.validateInteger("roll", "shifts", shifts);
+    NDValidation.validateInteger("roll", "axes", axes);
+    INDArray[] __tmp = Nd4j.exec(new Roll(input, shifts, axes));
     try {
       return __tmp[0];
     } finally {

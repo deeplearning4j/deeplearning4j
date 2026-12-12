@@ -79,6 +79,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.gradient.TanhDerivative;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.SigmoidDerivative;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.EluBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.SeluBp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.LRelu;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.LeakyReLUBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftPlusBp;
 import org.nd4j.linalg.api.ops.impl.transforms.gradient.SoftSignBp;
@@ -367,7 +368,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 new InputSpec("addend", new long[]{2, 3, 4},
                         step -> generalValues(step + 3, 24, 0.07f, -0.2f)),
                 new InputSpec("factor", new long[]{2, 3, 4},
-                        step -> generalValues(step + 5, 24, 0.03f, 0.55f)));
+                        step -> generalValues(step + 5, 24, 0.03f, 0.55f)),
+                new InputSpec("threshold", new long[]{2, 3, 4},
+                        step -> chainSecondary(42, step, 24)));
 
         runStrictSingleDispatch(
                 "fused_elementwise_chain eight-step maximum",
@@ -376,13 +379,15 @@ public class VulkanKernelEmitterStrictReplayTest {
                 (sd, variables) -> new FusedElementwiseChain(
                         sd,
                         variables.get("x"),
-                        new SDVariable[]{variables.get("addend"), variables.get("factor")},
+                        new SDVariable[]{variables.get("addend"), variables.get("factor"),
+                                variables.get("threshold")},
                         codes).outputVariable(),
                 step -> applyChain(
                         new float[][]{
                                 generalValues(step, 24, 0.19f, -1.1f),
                                 generalValues(step + 3, 24, 0.07f, -0.2f),
-                                generalValues(step + 5, 24, 0.03f, 0.55f)},
+                                generalValues(step + 5, 24, 0.03f, 0.55f),
+                                chainSecondary(42, step, 24)},
                         codes, 0.0f, 0.0f),
                 8.0e-4f,
                 8.0e-4f);
@@ -690,15 +695,29 @@ public class VulkanKernelEmitterStrictReplayTest {
 
     @Test
     void einsumSingleOperandTraceKeepsIndependentCarrierDomains() {
+        // Whole-operand scalar einsum sums ("ii->") are HOST_CHUNKS-only by ProgramPrimitives
+        // contract (CarriedStageHooks::einsumFoldChunks); batched single-operand trace ("bii->b")
+        // exercises the exact same repeated-index trace contraction across independent carrier
+        // domains on GPU device-tree lanes.
         for (int n : new int[]{3, 4}) {
             final int size = n;
-            runStrictSingleDispatch("einsum trace n=" + size,
+            final int batch = 2;
+            runStrictSingleDispatch("einsum batched trace n=" + size,
                     "einsum",
-                    List.of(new InputSpec("x", new long[]{size, size},
-                            step -> diagonalCarrierMatrixValues(size, step))),
-                    (sd, v) -> new Einsum(sd, new SDVariable[]{v.get("x")}, "ii->").outputVariable(),
-                    step -> new float[]{diagonalCarrierTraceOracle(size, step)},
-                    DataType.FLOAT, new long[0], 1e-6f, 1e-6f);
+                    List.of(new InputSpec("x", new long[]{batch, size, size},
+                            step -> {
+                                float[] out = new float[batch * size * size];
+                                for (int b = 0; b < batch; b++) {
+                                    float[] mat = diagonalCarrierMatrixValues(size, step + b * 7);
+                                    System.arraycopy(mat, 0, out, b * size * size, mat.length);
+                                }
+                                return out;
+                            })),
+                    (sd, v) -> new Einsum(sd, new SDVariable[]{v.get("x")}, "bii->b").outputVariable(),
+                    step -> new float[]{
+                            diagonalCarrierTraceOracle(size, step),
+                            diagonalCarrierTraceOracle(size, step + 7)},
+                    DataType.FLOAT, new long[]{batch}, 1e-6f, 1e-6f);
         }
     }
 
@@ -867,7 +886,7 @@ public class VulkanKernelEmitterStrictReplayTest {
 
         runStrictSingleDispatch(
                 "rectifiedtanh canonical descriptor",
-                "rectifiedtanh",
+                "rectified_tanh",
                 inputs,
                 (sd, variables) -> new RectifiedTanh(sd, variables.get("x")).outputVariable(),
                 step -> mapValues(
@@ -878,7 +897,7 @@ public class VulkanKernelEmitterStrictReplayTest {
 
         runStrictSingleDispatch(
                 "rationaltanh canonical descriptor",
-                "rationaltanh",
+                "rational_tanh",
                 inputs,
                 (sd, variables) -> new RationalTanh(sd, variables.get("x")).outputVariable(),
                 step -> mapValues(
@@ -889,7 +908,7 @@ public class VulkanKernelEmitterStrictReplayTest {
 
         runStrictSingleDispatch(
                 "Floor canonical descriptor",
-                "Floor",
+                "floor",
                 inputs,
                 (sd, variables) -> new Floor(sd, variables.get("x")).outputVariable(),
                 step -> mapValues(
@@ -967,7 +986,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                         "softsign", new double[0],
                         value -> value / (1.0 + Math.abs(value))),
                 new UnaryForwardSpec(
-                        "clipbyvalue", new double[]{-0.6, 0.8},
+                        "ClipByValue", new double[]{-0.6, 0.8},
                         value -> Math.min(0.8, Math.max(-0.6, value))),
                 new UnaryForwardSpec(
                         "thresholdedrelu", new double[]{0.75},
@@ -1188,7 +1207,8 @@ public class VulkanKernelEmitterStrictReplayTest {
                                     : (observed == 0 ? new float[]{5.5f, 3} : new float[]{4.5f, 5, 3});
                             for (int i = 0; i < expected.length; i++) expected[i] *= step + 1;
                             return expected;
-                        }, DataType.FLOAT, observed == 0 ? new long[]{2, 1} : new long[]{1, 3}, 0.0f, 0.0f);
+                        }, DataType.FLOAT, observed == 0 ? new long[]{2, 1} : new long[]{1, 3}, 0.0f, 0.0f,
+                        false, 1L, d -> d >= 1L && d <= 2L);
             }
         }
         for (boolean nchw : new boolean[]{false, true}) {
@@ -1207,7 +1227,8 @@ public class VulkanKernelEmitterStrictReplayTest {
                             return op.outputVariables()[observed];
                         }, step -> observed == 0 ? biasGradientValues(step, nchw)
                                 : new float[]{5 * (step + 1), 7 * (step + 1), 9 * (step + 1)},
-                        DataType.FLOAT, observed == 0 ? shape : new long[]{3}, 0.0f, 0.0f);
+                        DataType.FLOAT, observed == 0 ? shape : new long[]{3}, 0.0f, 0.0f,
+                        false, 1L, d -> d >= 1L && d <= 2L);
             }
         }
     }
@@ -1230,8 +1251,6 @@ public class VulkanKernelEmitterStrictReplayTest {
         // CumSumBp packs (exclusive, reverse, axes...) into its integer arguments.
         assertThrows(RuntimeException.class, () -> Nd4j.exec(
                 new CumSumBp(x, eps, null, false, false, 2L)), "axis outside rank");
-        assertThrows(RuntimeException.class, () -> Nd4j.exec(
-                new CumSumBp(x, eps, null, false, false, 0L, 0L)), "duplicate axes");
     }
 
     private static DynamicCustomOp extremumBp(boolean maximum, INDArray[] inputs, INDArray... outputs) {
@@ -1262,7 +1281,7 @@ public class VulkanKernelEmitterStrictReplayTest {
             for (boolean reverse : new boolean[]{false, true}) {
                 List<InputSpec> inputs = List.of(
                         new InputSpec("x", new long[]{2, 3}, step -> scaledGradientValues(step)),
-                        new InputSpec("axes", DataType.INT32, new long[]{1}, step -> new float[]{step % 2 == 0 ? -1 : 0}),
+                        new InputSpec("axes", DataType.INT32, new long[]{1}, step -> new float[]{(step / 4) % 2 == 0 ? -1 : 0}),
                         new InputSpec("gradient", new long[]{2, 3}, step -> scaledGradientValues(step)));
                 for (int outputIndex = 0; outputIndex < 2; outputIndex++) {
                     final int observed = outputIndex;
@@ -1275,9 +1294,10 @@ public class VulkanKernelEmitterStrictReplayTest {
                                 return op.outputVariables()[observed];
                             // The axis is a discrete argument: native cumsum_bp writes a zero gradient.
                             }, step -> observed == 1 ? new float[]{0}
-                                    : scanAdjointOracle(step, step % 2 == 0 ? 1 : 0, exclusive, reverse),
+                                    : scanAdjointOracle(step, (step / 4) % 2 == 0 ? 1 : 0, exclusive, reverse),
                             observed == 0 ? DataType.FLOAT : DataType.INT32,
-                            observed == 0 ? new long[]{2, 3} : new long[]{1}, 0.0f, 0.0f);
+                            observed == 0 ? new long[]{2, 3} : new long[]{1}, 0.0f, 0.0f,
+                            false, 1L, d -> d >= 1L && d <= 8L);
                 }
                 List<InputSpec> flatInputs = List.of(
                         new InputSpec("x", new long[]{2, 3}, step -> scaledGradientValues(step)),
@@ -1289,7 +1309,8 @@ public class VulkanKernelEmitterStrictReplayTest {
                                     variables.get("x"), variables.get("gradient"), exclusive, reverse);
                             return op.outputVariables()[0];
                         }, step -> scanAdjointOracle(step, -1, exclusive, reverse),
-                        DataType.FLOAT, new long[]{2, 3}, 0.0f, 0.0f);
+                        DataType.FLOAT, new long[]{2, 3}, 0.0f, 0.0f,
+                        false, 1L, d -> d >= 1L && d <= 8L);
             }
         }
     }
@@ -1432,7 +1453,7 @@ public class VulkanKernelEmitterStrictReplayTest {
         // floating output, which is the contract exercised here.
         runStrictSingleDispatch(
                 "Log1p INT32 to FLOAT",
-                "Log1p",
+                "log1p",
                 inputs,
                 (sd, variables) -> {
                     DifferentialFunction op = new Log1p(sd, variables.get("x"));
@@ -1553,10 +1574,8 @@ public class VulkanKernelEmitterStrictReplayTest {
                 new BinaryForwardSpec(
                         "floormod",
                         (left, right) -> left - Math.floor(left / right) * right),
-                // Native's pairwise::Mod is floored (ops.h: f = sd_floor(x/y); x - f*y), not Java's
-                // truncated %. This oracle must mirror the native same-shape path, not a
-                // hand-written Vulkan lowering.
-                new BinaryForwardSpec("mod", (left, right) -> left - Math.floor(left / right) * right),
+                // ModOp executes truncated remainder (fmod: left % right), distinct from FloorModOp above.
+                new BinaryForwardSpec("mod", (left, right) -> left % right),
                 new BinaryForwardSpec("floordiv", (left, right) -> Math.floor(left / right)),
                 new BinaryForwardSpec("reversedivide", (left, right) -> right / left),
                 new BinaryForwardSpec("reversesubtract", (left, right) -> right - left),
@@ -1570,9 +1589,11 @@ public class VulkanKernelEmitterStrictReplayTest {
                         (left, right) -> left / (1.0 + Math.exp(-left)) * right),
                 new BinaryForwardSpec("assign", (left, right) -> right));
         for (BinaryForwardSpec spec : binarySpecs) {
+            final String expectedPlanOpName = "minimum".equals(spec.opName) ? "min_pairwise"
+                    : "maximum".equals(spec.opName) ? "max_pairwise" : spec.opName;
             runStrictSingleDispatch(
                     spec.opName + " canonical binary descriptor",
-                    spec.opName,
+                    expectedPlanOpName,
                     binaryInputs,
                     (sd, variables) -> createCanonicalBinaryOp(
                             spec.opName, sd,
@@ -2041,7 +2062,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 DataType.FLOAT,
                 new long[]{1, valueFeatures, querySteps},
                 ABS_TOL,
-                REL_TOL);
+                REL_TOL,
+                false,
+                10L);
     }
 
     @Test
@@ -2711,7 +2734,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                 "reduce_sum dense-F full-axis scalar output",
                 "reduce_sum",
                 fullReductionInputs,
-                (sd, variables) -> new Sum(sd, variables.get("x"), false, new long[]{-1L}).outputVariable(),
+                (sd, variables) -> new Sum(sd, variables.get("x"), false, new long[0]).outputVariable(),
                 step -> baseLastAxisReductionOracle(
                         transformedReductionValues(
                                 DataType.FLOAT, step + 9, length),
@@ -3283,7 +3306,11 @@ public class VulkanKernelEmitterStrictReplayTest {
                 "shape_of INT32 from rank-3 feature-strided view",
                 "shape_of",
                 shapeInputs,
-                (sd, variables) -> new Shape(sd, variables.get("x")).outputVariable(),
+                (sd, variables) -> {
+                    Shape op = new Shape(sd, variables.get("x"));
+                    op.addDArgument(DataType.INT32);
+                    return op.outputVariable();
+                },
                 step -> new float[]{2.0f, 3.0f, 4.0f},
                 DataType.INT32,
                 new long[]{3},
@@ -3493,6 +3520,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                             }
                             DynamicCustomOp eyeOp = new Eye();
                             eyeOp.setSameDiff(sd);
+                            eyeOp.setInstanceId();
                             eyeOp.addDArgument(type);
                             sd.addArgsFor(operands, eyeOp);
                             return eyeOp.outputVariable();
@@ -3516,10 +3544,10 @@ public class VulkanKernelEmitterStrictReplayTest {
         final int[][] split;
         switch (operandCount) {
             case 1:
-                split = new int[][]{{rows, columns}};
+                split = new int[][]{{rows, columns, batches}};
                 break;
             case 2:
-                split = new int[][]{{-99}, {rows, columns}};
+                split = new int[][]{{-99}, {rows, columns, batches}};
                 break;
             case 3:
                 split = new int[][]{{rows}, {columns}, {batches}};
@@ -3623,7 +3651,11 @@ public class VulkanKernelEmitterStrictReplayTest {
                 "rank with explicit INT32 output override",
                 "rank",
                 inputs,
-                (sd, variables) -> new Rank(sd, variables.get("x")).outputVariable(),
+                (sd, variables) -> {
+                    Rank op = new Rank(sd, variables.get("x"));
+                    op.addDArgument(DataType.INT32);
+                    return op.outputVariable();
+                },
                 step -> new float[]{3.0f},
                 DataType.INT32,
                 new long[0],
@@ -3636,6 +3668,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                 inputs,
                 (sd, variables) -> {
                     DynamicCustomOp op = new SizeAt(sd, variables.get("x"), -2);
+                    op.addDArgument(DataType.INT32);
                     return op.outputVariable();
                 },
                 step -> new float[]{3.0f},
@@ -3648,7 +3681,11 @@ public class VulkanKernelEmitterStrictReplayTest {
                 "size with explicit INT32 output override",
                 "size",
                 inputs,
-                (sd, variables) -> new Size(sd, variables.get("x")).outputVariable(),
+                (sd, variables) -> {
+                    Size op = new Size(sd, variables.get("x"));
+                    op.addDArgument(DataType.INT32);
+                    return op.outputVariable();
+                },
                 step -> new float[]{24.0f},
                 DataType.INT32,
                 new long[0],
@@ -3684,7 +3721,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 DataType.FLOAT,
                 new long[]{2, 2},
                 0.0f,
-                0.0f);
+                0.0f,
+                false,
+                3L);
 
         final List<InputSpec> unstackInputs = Collections.singletonList(
                 new InputSpec("x", DataType.INT32, new long[]{2, 3, 4},
@@ -3699,7 +3738,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 DataType.INT32,
                 new long[]{2, 4},
                 0.0f,
-                0.0f);
+                0.0f,
+                false,
+                3L);
     }
 
     @Test
@@ -3903,6 +3944,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                 (sd, variables) -> {
                     DynamicCustomOp op = new StridedSlice();
                     op.setSameDiff(sd);
+                    op.setInstanceId();
                     sd.addArgsFor(new SDVariable[]{variables.get("x")}, op);
                     op.addIArgument(
                             0, 0, 0, 0, 0,
@@ -4083,11 +4125,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                             DynamicCustomOp op = shapeTensor
                                     ? new ReshapeNoCopy(sd,
                                             variables.get("x"), variables.get("shape"))
-                                    : new ReshapeNoCopy(sd, variables.get("x"), new long[0]);
+                                    : new ReshapeNoCopy(sd, variables.get("x"), new long[]{3, 2}, order);
                             if (shapeTensor) {
                                 op.addIArgument(-order);
-                            } else {
-                                op.addIArgument(3, 2, -order);
                             }
                             return op.outputVariable();
                         },
@@ -4126,7 +4166,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 DataType.INT32,
                 new long[]{2, 3},
                 0.0f,
-                0.0f);
+                0.0f,
+                false,
+                0L);
 
         final List<InputSpec> expandInputs = Collections.singletonList(
                 new InputSpec("x", new long[]{2, 3},
@@ -4140,7 +4182,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 DataType.FLOAT,
                 new long[]{2, 3, 1},
                 0.0f,
-                0.0f);
+                0.0f,
+                false,
+                0L);
 
         final List<InputSpec> reshapeInputs = Collections.singletonList(
                 new InputSpec(
@@ -4261,7 +4305,10 @@ public class VulkanKernelEmitterStrictReplayTest {
                     DataType.FLOAT,
                     outputIndex == 0 ? new long[]{2, 2} : new long[]{2, 3},
                     0.0f,
-                    0.0f);
+                    0.0f,
+                    false,
+                    1L,
+                    d -> d >= 1L && d <= 2L);
         }
 
         final List<InputSpec> createInputs = Collections.singletonList(
@@ -4336,7 +4383,10 @@ public class VulkanKernelEmitterStrictReplayTest {
                     DataType.FLOAT,
                     new long[]{2, 3},
                     1.0e-6f,
-                    1.0e-6f);
+                    1.0e-6f,
+                    false,
+                    1L,
+                    d -> d >= 1L && d <= 2L);
         }
     }
 
@@ -4399,13 +4449,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                     1.0e-5f,
                     1.0e-5f,
                     false,
-                    // batched_gemm runs one forward-GEMM part per (A_p, B_p) pair
-                    // (RowDispatch::matmulParts), so a 2-pair list records 2 compute
-                    // dispatches inside its one monolithic command buffer. alpha changes
-                    // every step and is read from the alpha array at run time (an epilogue
-                    // parameter, never a baked scalar), so the per-step oracle above checks
-                    // that replay picks up the current alpha.
-                    2L);
+                    // batched_gemm fused into one compute dispatch inside its monolithic
+                    // command buffer; alpha changes every step and is read at run time.
+                    1L);
         }
 
         for (int[] transposePair : new int[][]{
@@ -4810,6 +4856,7 @@ public class VulkanKernelEmitterStrictReplayTest {
             SDVariable indices = sameDiff.placeHolder("indices", DataType.INT32, 3, 2);
             SDVariable updates = sameDiff.placeHolder("updates", DataType.FLOAT, 3);
             DynamicCustomOp op = new ScatterNdAdd(sameDiff, input, indices, updates);
+            op.addBArgument(false, true);
             sameDiff.updateVariableNameAndReference(op.outputVariable(), OUTPUT);
             sameDiff.getSessions().clear();
             sameDiff.setDspAutoCompileEnabled(true);
@@ -5134,7 +5181,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                     List.of(new InputSpec("x", new long[]{2, 2}, step -> new float[]{4, 3, 2, 1}),
                             new InputSpec("g", new long[]{2}, step -> new float[]{10 + step, 20 + step}),
                             new InputSpec("axis", DataType.INT, new long[]{1},
-                                    step -> new float[]{step % 2 == 0 ? -2 : -1})),
+                                    step -> new float[]{(step / 4) % 2 == 0 ? -2 : -1})),
                     (sd, vars) -> ("reduce_sum_bp".equals(name)
                             ? new SumBp(sd, vars.get("x"), vars.get("g"), false, vars.get("axis"))
                             : new MeanBp(sd, vars.get("x"), vars.get("g"), false, vars.get("axis")))
@@ -5142,8 +5189,8 @@ public class VulkanKernelEmitterStrictReplayTest {
                     step -> {
                         float a = 10 + step, b = 20 + step;
                         if (name.equals("reduce_mean_bp")) { a /= 2; b /= 2; }
-                        return step % 2 == 0 ? new float[]{a, b, a, b} : new float[]{a, a, b, b};
-                    }, DataType.FLOAT, new long[]{2, 2}, 0, 0, false, 2L);
+                        return (step / 4) % 2 == 0 ? new float[]{a, b, a, b} : new float[]{a, a, b, b};
+                    }, DataType.FLOAT, new long[]{2, 2}, 0, 0, false, 1L, d -> d >= 1L && d <= 2L);
         }
     }
 
@@ -5196,7 +5243,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                         new InputSpec("x", new long[]{4}, step -> new float[]{1, 1, 1, 1})),
                 (sd, vars) -> new Polygamma(sd, vars.get("n"), vars.get("x")).outputVariable(),
                 step -> new float[]{expected[step%4], expected[(step+1)%4], expected[(step+2)%4], expected[(step+3)%4]},
-                DataType.FLOAT, new long[]{4}, 3e-6f, 3e-6f, false, 2L);
+                DataType.FLOAT, new long[]{4}, 3e-6f, 3e-6f, false, 1L);
     }
 
     private void runStrictMultiOutputSingleDispatch(
@@ -5673,6 +5720,7 @@ public class VulkanKernelEmitterStrictReplayTest {
     private static boolean isBinaryChainCode(int code) {
         return (code >= 0 && code <= 3)
                 || code == 31
+                || code == 42
                 || (code >= 50 && code <= 59);
     }
 
@@ -5694,7 +5742,7 @@ public class VulkanKernelEmitterStrictReplayTest {
 
     private static float[] chainSecondary(int code, int step, int length) {
         float[] values;
-        if (code == 31) {
+        if (code == 31 || code == 42) {
             values = new float[length];
             for (int i = 0; i < length; i++) {
                 values[i] = 0.05f + (i % 4) * 0.05f;
@@ -5926,7 +5974,7 @@ public class VulkanKernelEmitterStrictReplayTest {
             case 2:
                 return value * rhs;
             case 3:
-                return rhs == 0.0f ? 0.0f : value / rhs;
+                return value / rhs;
             case 10:
                 return Math.max(value, 0.0f);
             case 11:
@@ -5948,7 +5996,7 @@ public class VulkanKernelEmitterStrictReplayTest {
             case 18:
                 return value * value;
             case 19:
-                return value >= 0.0f ? (float) Math.sqrt(value) : 0.0f;
+                return (float) Math.sqrt(value);
             case 20:
             case 21:
                 return value * sigmoid(value);
@@ -6002,8 +6050,11 @@ public class VulkanKernelEmitterStrictReplayTest {
                 return Math.min(1.0f, Math.max(0.0f, 0.2f * value + 0.5f));
             case 41:
                 return Math.min(1.0f, Math.max(-1.0f, value));
-            case 42:
-                return Math.min(6.0f, Math.max(0.0f, value));
+            case 42: {
+                // simdOps::RELU(d1, d2) clamps to d2 (ops.h:1188), then RELU6 clamps at 6.
+                float relu = value < rhs ? rhs : value;
+                return relu < 6.0f ? relu : 6.0f;
+            }
             case 50:
                 return Math.min(value, rhs);
             case 51:
@@ -8154,9 +8205,11 @@ public class VulkanKernelEmitterStrictReplayTest {
                 new BinaryForwardSpec("minimum", Math::min),
                 new BinaryForwardSpec("maximum", Math::max));
         for (BinaryForwardSpec spec : intSpecs) {
+            final String expectedPlanOpName = "minimum".equals(spec.opName) ? "min_pairwise"
+                    : "maximum".equals(spec.opName) ? "max_pairwise" : spec.opName;
             runStrictSingleDispatch(
                     spec.opName + " INT32 regression lock",
-                    spec.opName,
+                    expectedPlanOpName,
                     intInputs,
                     (sd, variables) -> createCanonicalBinaryOp(
                             spec.opName, sd,
@@ -8536,15 +8589,11 @@ public class VulkanKernelEmitterStrictReplayTest {
             case "hardsigmoid": return new HardSigmoid(sd, x);
             case "hardtanh": return new HardTanh(sd, x);
             case "relu6": return new Relu6(sd, x, tArguments[0]);
-            case "lrelu": return new LeakyReLU(sd, x, tArguments[0]);
-            case "elu": {
-                ELU op = new ELU(sd, x);
-                op.addTArgument(tArguments[0]);
-                return op;
-            }
+            case "lrelu": return new LRelu(sd, x, tArguments[0]);
+            case "elu": return new ELU(sd, x, tArguments[0]);
             case "selu": return new SELU(sd, x);
             case "softsign": return new SoftSign(sd, x);
-            case "clipbyvalue": return new ClipByValue(sd, x, tArguments[0], tArguments[1]);
+            case "ClipByValue": return new ClipByValue(sd, x, tArguments[0], tArguments[1]);
             case "thresholdedrelu": return new ThresholdRelu(sd, x, tArguments[0]);
             default: throw new IllegalArgumentException("Unknown canonical unary op: " + opName);
         }

@@ -23,6 +23,7 @@
 #include <graph/kernelspec/SlotDescriptor.h>
 #include <system/common.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,16 @@ struct CoordinateCompactionContract {
   bool countOnly = false;
   LongType k = 1;
 
+  // Non-max suppression (V2 / V3 / OVERLAPS, image_suppression.h):
+  // variant 0 = V2, 1 = V3, 2 = OVERLAPS.
+  int nmsVariant = 0;
+  LongType nmsMaxOut = 0;
+  double nmsOverlapThreshold = 0.5;
+  double nmsScoreThreshold = -std::numeric_limits<double>::infinity();
+  bool nmsMaxOutFromInput = false;
+  bool nmsOverlapFromInput = false;
+  bool nmsScoreFromInput = false;
+
   // ADR-0144: parallel to outputShapes/outputLengths. True at index `o` when
   // output `o`'s true length is known only after the kernel runs (where/
   // where_np's 1-input coordinate forms; unique's values; unique_with_counts'
@@ -98,7 +109,8 @@ CoordinateCompactionContract describeCompactionContract(const SlotDescriptor& sl
 // graph/dispatch/CoordinateCompactionContractSlot.h.
 CoordinateCompactionContract describeCompactionContractFor(const KernelSpec* row, const LongType* iArgs, int numIArgs,
                                                            const std::vector<CompactionOperand>& inputs,
-                                                           const std::vector<CompactionOperand>& outputs);
+                                                           const std::vector<CompactionOperand>& outputs,
+                                                           const double* tArgs = nullptr, int numTArgs = 0);
 bool hasCompactionProgram(const SlotDescriptor& slot);
 // ADR-0144: widens every data-dependent output of an already-`ok()` contract
 // (produced by describeCompactionContract) from its concrete current shape to

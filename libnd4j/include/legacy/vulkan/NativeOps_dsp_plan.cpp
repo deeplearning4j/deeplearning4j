@@ -346,12 +346,11 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
       return static_cast<int>(status);
     }
 
-    if (!executionStream->synchronize()) {
-      setPlanError(kernelFailure, steadyState ? "executeSteadyStatePlan: Vulkan stream synchronization failed"
-                                             : "executeDynamicShapePlan: Vulkan stream synchronization failed");
-      return kernelFailure;
-    }
-
+    // Leave execution asynchronous on executionStream, matching CUDA's executePlanContext
+    // (NativeOps_dsp.cu): platformEndExecution already flushed the step's deferred batch,
+    // and consumers order D2D publication via waitForSpecialWriteEvent and wait once at
+    // commit()/syncToHost(). Synchronizing here forced a redundant host fence wait before
+    // DynamicShapePlanExecutor's output publication copy.
     setPlanError(0, "");
     for (int i = 0; i < numOutputs; ++i) {
       if (outputs[i] != nullptr) opContext->setOutputArray(i, outputs[i], false);

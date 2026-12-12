@@ -364,20 +364,28 @@ bool registerCVRows(std::string* err) {
   // two-input form reads iArg 0 isSame (== 1) and iArgs 1-4 rates, 5-8 strides (block.numI() >= 9). Any input type;
   // {ALL_FLOATS, ALL_INTS, BOOL} out, the input's type. Sample: VALID 4x4 -> 3x3 under a 2x2 window, and SAME as an
   // alternative call.
-  require(bodylessRow("dilation2d", KernelCategory::CONVOLUTION)
-              .inputs(2)
-              .iArgDefault("isSame", 0, 0)
-              .iArgDefault("rate0", 1, 1)
-              .iArgDefault("rate1", 2, 1)
-              .iArgDefault("rate2", 3, 1)
-              .iArgDefault("rate3", 4, 1)
-              .iArgDefault("stride0", 5, 1)
-              .iArgDefault("stride1", 6, 1)
-              .iArgDefault("stride2", 7, 1)
-              .iArgDefault("stride3", 8, 1)
-              .sampleInputShapes({{1, 4, 4, 2}, {2, 2, 2}})
-              .alternativeSampleCall({{1, 4, 4, 2}, {2, 2, 2}}, {1, 1, 1, 1, 1, 1, 1, 1, 1})
-              .registerSpec(&rowErr));
+  {
+    extern const RowGraph kDilation2dValidGraph;
+    extern const RowGraph kDilation2dSameGraph;
+    extern const RowGraph kDilation2dSameIntegralGraph;
+    extern const RowGraph kDilation2dBoolGraph;
+    require(bodylessRow("dilation2d", KernelCategory::CONVOLUTION)
+                .inputs(2)
+                .iArgDefault("isSame", 0, 0)
+                .iArgDefault("rate0", 1, 1)
+                .iArgDefault("rate1", 2, 1)
+                .iArgDefault("rate2", 3, 1)
+                .iArgDefault("rate3", 4, 1)
+                .iArgDefault("stride0", 5, 1)
+                .iArgDefault("stride1", 6, 1)
+                .iArgDefault("stride2", 7, 1)
+                .iArgDefault("stride3", 8, 1)
+                .sampleInputShapes({{1, 4, 4, 2}, {2, 2, 2}})
+                .alternativeSampleCall({{1, 4, 4, 2}, {2, 2, 2}}, {1, 1, 1, 1, 1, 1, 1, 1, 1})
+                .composite(&kDilation2dValidGraph)
+                .compositeAlternatives({&kDilation2dSameGraph, &kDilation2dSameIntegralGraph, &kDilation2dBoolGraph})
+                .registerSpec(&rowErr));
+  }
 #endif
 
 #if NOT_EXCLUDED(OP_extract_image_patches)
@@ -522,10 +530,16 @@ bool registerCVRows(std::string* err) {
   // draw_bounding_boxes: images [b, H, W, 1|3|4], boxes [b, nBoxes, 4], colors [nColors, >= channels] (input 2,
   // optional); the output has the images' type. ALL_FLOATS for every operand. Box coordinates are clamped to the
   // image by the helper, so any sampled values run.
-  require(bodylessRow("draw_bounding_boxes", KernelCategory::FUSED_LLM)
-              .inputs(3)
-              .sampleInputShapes({{1, 4, 4, 3}, {1, 2, 4}, {2, 3}})
-              .registerSpec(&rowErr));
+  {
+    extern const RowGraph kDrawBoundingBoxesFloatGraph;
+    extern const RowGraph kDrawBoundingBoxesDoubleGraph;
+    require(bodylessRow("draw_bounding_boxes", KernelCategory::FUSED_LLM)
+                .inputs(3)
+                .sampleInputShapes({{1, 4, 4, 3}, {1, 2, 4}, {2, 3}})
+                .composite(&kDrawBoundingBoxesFloatGraph)
+                .compositeAlternatives({&kDrawBoundingBoxesDoubleGraph})
+                .registerSpec(&rowErr));
+  }
 #endif
 
 #if NOT_EXCLUDED(OP_upsampling2d)

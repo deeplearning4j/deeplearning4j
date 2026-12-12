@@ -20,6 +20,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
@@ -41,7 +42,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Independent numerical and native ABI contracts, shared by CPU and CUDA. */
 @NativeTag
@@ -1093,7 +1094,7 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testTiledRowPassesMatchLaneContract(Nd4jBackend backend) {
-        assumeFalse(Nd4j.getEnvironment().isCPU(), "lane-split fold is the CUDA tiled kernel's contract");
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "lane-split fold is the CUDA tiled kernel's contract");
         int[][] shapes = {{1, 2048, 37}, {5, 5120, 33}, {8, 256, 65}, {9, 512, 17}, {17, 1024, 9}, {128, 256, 11}};
         Random random = new Random(20260927L);
         for (boolean nv : new boolean[]{true, false}) {
@@ -1423,7 +1424,7 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testNvfp4BulkStagingMatchesDirectKernel(Nd4jBackend backend) {
-        assumeFalse(Nd4j.getEnvironment().isCPU(), "the weight-only tensor-core GEMM is a CUDA kernel");
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "the weight-only tensor-core GEMM is a CUDA kernel");
         boolean bulkCopies = Nd4j.getNativeOps()
                 .getDeviceMajor(Nd4j.getAffinityManager().getDeviceForCurrentThread()) >= 9;
         // Set from -Dnd4j.weightOnly.staging; empty selects the measured rule.
@@ -1517,7 +1518,7 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testFp8BulkStagingMatchesDirectKernel(Nd4jBackend backend) {
-        assumeFalse(Nd4j.getEnvironment().isCPU(), "the weight-only tensor-core GEMM is a CUDA kernel");
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "the weight-only tensor-core GEMM is a CUDA kernel");
         boolean bulkCopies = Nd4j.getNativeOps()
                 .getDeviceMajor(Nd4j.getAffinityManager().getDeviceForCurrentThread()) >= 9;
         // Set from -Dnd4j.weightOnly.staging; empty selects the measured rule.
@@ -1604,7 +1605,7 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testFp8QuantizationExactAtRoundingBoundaries(Nd4jBackend backend) {
-        assumeFalse(Nd4j.getEnvironment().isCPU(), "the weight-only tensor-core GEMM is a CUDA kernel");
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "the weight-only tensor-core GEMM is a CUDA kernel");
         boolean tensorCores = Nd4j.getNativeOps()
                 .getDeviceMajor(Nd4j.getAffinityManager().getDeviceForCurrentThread()) >= 8;
         final int k = 4096;

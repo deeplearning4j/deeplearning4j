@@ -293,13 +293,17 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
 
     private boolean handleInPlaceOutputs(SDVariable[] newVars) {
         if (isInplaceCall()) {
-            if (args().length >= 1) {
+            if (args().length >= 1 && newVars != null && newVars.length >= 1) {
                 val arr = args()[0].getArr();
                 if (arr != null) {
-                    sameDiff.setArrayForVariable(newVars[0].name(), arr);
+                    if (newVars[0].getVariableType() != ARRAY) {
+                        sameDiff.setArrayForVariable(newVars[0].name(), arr);
+                    }
                     addOutputArgument(arr);
                 }
             }
+            outputVariables = newVars;
+            addOutputsToOp();
             return true;
         }
         return false;

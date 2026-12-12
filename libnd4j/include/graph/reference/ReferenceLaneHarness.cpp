@@ -1381,10 +1381,12 @@ struct NativeReplayPolicy {
   // KEYED_FOLD: the ascending serial fold over the elements whose key equals
   // each class -- the SERIAL association every lowering of the node serves
   // (TensorOp::TREE_FOLD's {1, 0} tree; RowGraph.h's KEYED_FOLD doc). The
-  // reference runs the fold natively: DOUBLE-widen each value (the AccT the
-  // DTYPE binding named), add in ascending index order, narrow once per
-  // class into the result row. keys/values stay raw operands -- the row's
-  // own graph states their dtypes.
+  // reference runs the fold natively in the node's accumulator: DOUBLE,
+  // each value widened to it, or the one iArgs[2] states, whose values are
+  // already of that type (FLOAT32 rounds at every add, INT64 wraps modulo
+  // 2^64). It adds in ascending index order and stores each class's sum in
+  // the result row, which has the accumulator's type. keys/values stay raw
+  // operands -- the row's own graph states their dtypes.
   bool keyedFold(size_t /*node*/, const RowGraphNode& n, const std::vector<Value>& operands,
                  const RowGraphNodeArgs& args, Value& result, std::string& why) {
     if (operands.size() < 2) {
@@ -1407,6 +1409,19 @@ struct NativeReplayPolicy {
       why = "a KEYED_FOLD node names no key axis of its key stream";
       return false;
     }
+    DataType accumulator = DataType::DOUBLE;
+    if (operands.size() == 2 && args.iArgs.size() > 2) {
+      accumulator = static_cast<DataType>(args.iArgs[2]);
+      if (!rowGraphKeyedFoldAccumulator(accumulator)) {
+        why = "a KEYED_FOLD node accumulates in DOUBLE, FLOAT32 or INT64, not " + DataTypeUtils::asString(accumulator);
+        return false;
+      }
+      if (values->dataType() != accumulator) {
+        why = "a KEYED_FOLD node stating its accumulator (" + DataTypeUtils::asString(accumulator) +
+              ") folds values of that type, not " + DataTypeUtils::asString(values->dataType());
+        return false;
+      }
+    }
     const LongType keyExtent = keys->sizeAt(static_cast<int>(keyAxis));
     // The class axis folds away: every other axis keeps its extent.
     std::vector<LongType> shape;
@@ -1417,11 +1432,11 @@ struct NativeReplayPolicy {
     }
     shape.pop_back();
     shape.push_back(classCount);
-    // The file's own allocation idiom; DOUBLE accumulation, the result row the
-    // caller narrows to its own dtype through the node's normal row calls.
-    LongType* info = ShapeBuilders::createShapeInfo(DataType::DOUBLE, 'c', shape);
+    // The file's own allocation idiom; the result row has the accumulator's type, which the caller narrows to its
+    // own dtype through the node's normal row calls.
+    LongType* info = ShapeBuilders::createShapeInfo(accumulator, 'c', shape);
     store.shapeInfos.push_back(info);
-    NDArray* folded = new NDArray(info, DataType::DOUBLE, false, LaunchContext::defaultContext(), true);
+    NDArray* folded = new NDArray(info, accumulator, false, LaunchContext::defaultContext(), true);
     store.arrays.push_back(folded);
     const LongType inner = keyExtent;
     LongType outer = 1;
@@ -1429,6 +1444,26 @@ struct NativeReplayPolicy {
     outer /= classCount;
     for (LongType row = 0; row < outer; ++row) {
       for (LongType k = 0; k < classCount; ++k) {
+        if (accumulator == DataType::INT64) {
+          // Unsigned adds, so the sum wraps as the lanes' two's-complement adds do.
+          uint64_t sum = 0;
+          for (LongType e = 0; e < inner; ++e)
+            if (keys->e<LongType>(row * inner + e) == k) sum += static_cast<uint64_t>(values->e<LongType>(row * inner + e));
+          folded->p(row * classCount + k, static_cast<LongType>(sum));
+          continue;
+        }
+        if (accumulator == DataType::FLOAT32) {
+          float sum = 0.0f;
+          bool first = true;
+          for (LongType e = 0; e < inner; ++e) {
+            if (keys->e<LongType>(row * inner + e) != k) continue;
+            const float value = values->e<float>(row * inner + e);
+            sum = first ? value : sum + value;
+            first = false;
+          }
+          folded->p(row * classCount + k, first ? 0.0f : sum);
+          continue;
+        }
         double sum = 0.0;
         bool first = true;
         for (LongType e = 0; e < inner; ++e) {
@@ -2685,6 +2720,7 @@ enum class EnvelopeRule : uint8_t {
   CONTRACT,         // two-operand GEMM / tensor contraction
   SCATTER_SUM,      // scatter with additive monoid
   AVG_POOL,         // average pooling forward / backward
+  BODY,             // an elementwise row none of the above names: its own expression body, walked over the radii
 };
 
 int32_t unwrapEnvelopeExpr(const ExprGraph& g, int32_t idx) {
@@ -2759,6 +2795,30 @@ bool exprIsClampedInput(const ExprGraph& g, int32_t idx, int32_t ordinal, bool& 
            exprIsClampedInput(g, n.b, ordinal, sawInput) && exprIsClampedInput(g, n.c, ordinal, sawInput);
   }
   return false;
+}
+
+// Matches input 0 clamped between the scalar operand and its negation, select(x > y, y, select(x < -y, -y, x)):
+// LstmClip. Its three pieces meet at the two bounds, so no two operand values end farther apart than they were and
+// the result carries its operand's radius, as a clamp between two tArg bounds does.
+bool exprIsSymmetricScalarClamp(const ExprGraph& g, int32_t idx) {
+  const auto nodeAt = [&](int32_t at) -> const ExprNode* {
+    at = unwrapEnvelopeExpr(g, at);
+    return at < 0 || static_cast<size_t>(at) >= g.nodes().size() ? nullptr : &g.nodes()[static_cast<size_t>(at)];
+  };
+  const auto isNegatedBound = [&](int32_t at) {
+    const ExprNode* n = nodeAt(at);
+    return n != nullptr && n->op == ExprOp::NEG && exprIsInput(g, n->a, 1);
+  };
+  const ExprNode* outer = nodeAt(idx);
+  if (outer == nullptr || outer->op != ExprOp::SELECT || !exprIsInput(g, outer->b, 1)) return false;
+  const ExprNode* above = nodeAt(outer->a);
+  if (above == nullptr || above->op != ExprOp::CMP_GT || !exprIsInput(g, above->a, 0) || !exprIsInput(g, above->b, 1))
+    return false;
+  const ExprNode* inner = nodeAt(outer->c);
+  if (inner == nullptr || inner->op != ExprOp::SELECT || !isNegatedBound(inner->b) || !exprIsInput(g, inner->c, 0))
+    return false;
+  const ExprNode* below = nodeAt(inner->a);
+  return below != nullptr && below->op == ExprOp::CMP_LT && exprIsInput(g, below->a, 0) && isNegatedBound(below->b);
 }
 
 bool exprIsSdExpOf(const ExprGraph& g, int32_t idx, int32_t targetArgIdx, bool negated) {
@@ -3139,14 +3199,23 @@ bool classifyEnvelopeRule(const KernelSpec& row, EnvelopeRule& rule) {
       const ExprGraph& g = row.body;
       const int32_t root = unwrapEnvelopeExpr(g, g.rootIndex());
       if (root < 0 || static_cast<size_t>(root) >= g.nodes().size()) return false;
+      // A body none of the closed forms below names (an activation, its slope, a scalar threshold) is bounded by the
+      // walk of the body itself (bodyRadius): the row states its own program, so no rule per function is written.
       if (row.legacyFamily == graph::LEGACY_SCALAR) {
         if (exprIsInput(g, root, 1)) {
           rule = EnvelopeRule::GENERATE;
           return true;
         }
+        if (exprIsSymmetricScalarClamp(g, root)) {
+          rule = EnvelopeRule::CLAMP;
+          return true;
+        }
         ExprOp op{};
         bool reversed = false;
-        if (!exprIsBinaryOfInputs(g, root, op, reversed)) return false;
+        if (!exprIsBinaryOfInputs(g, root, op, reversed)) {
+          rule = EnvelopeRule::BODY;
+          return true;
+        }
         if (op == ExprOp::ADD || op == ExprOp::SUB) {
           rule = EnvelopeRule::SHIFT;
           return true;
@@ -3159,7 +3228,8 @@ bool classifyEnvelopeRule(const KernelSpec& row, EnvelopeRule& rule) {
           rule = reversed ? EnvelopeRule::RECIP_SCALE : EnvelopeRule::INV_SCALE;
           return true;
         }
-        return false;
+        rule = EnvelopeRule::BODY;
+        return true;
       }
       if (row.numInputs == 2) {
         ExprOp op{};
@@ -3183,7 +3253,8 @@ bool classifyEnvelopeRule(const KernelSpec& row, EnvelopeRule& rule) {
           rule = EnvelopeRule::EXTREMUM;
           return true;
         }
-        return false;
+        rule = EnvelopeRule::BODY;
+        return true;
       }
       if (row.numInputs == 1) {
         const ExprNode& n = g.nodes()[static_cast<size_t>(root)];
@@ -3212,7 +3283,8 @@ bool classifyEnvelopeRule(const KernelSpec& row, EnvelopeRule& rule) {
           return true;
         }
       }
-      return false;
+      rule = EnvelopeRule::BODY;
+      return true;
     }
     default:
       return false;
@@ -3399,7 +3471,11 @@ bool rowIsVendorOrderedContraction(const KernelSpec& row) {
 //     lane's, around the propagation D (exp: |f| expm1(ra); log: log1p(ra / (x - ra)); sqrt: ra / (sqrt x +
 //     sqrt(x - ra)); tanh: ra; sigmoid: ra / 4);
 //   - an exact node (an element mover, a maximum or minimum, neg, abs, a widening cast, a max or min reduction) moves
-//     the radius, natively for a mover: its own row run over the radius.
+//     the radius, natively for a mover: its own row run over the radius;
+//   - an elementwise row none of these names (an activation, its slope, a scalar threshold) is bounded by its own
+//     body: the precision walk (precisionWalk) of the row's MAP program with each operand read within its radius and
+//     the lane's vendor share at each transcendental leaf, around the body's exact value at native's operands
+//     (bodyRadius). A comparison inside the body that the radii straddle is the walk's to decide or decline.
 // Every rounding node carries its term even when its operands are exact, so a lane's FMA contraction or wider
 // intermediate stays inside the radius. An integer or boolean result is exact on every lane and carries none.
 //
@@ -3677,6 +3753,25 @@ std::vector<double> envelopeRadiusOrZeros(const EnvelopeValue& value) {
   return value.radius.empty() ? std::vector<double>(static_cast<size_t>(value.value->lengthOf()), 0.0)
                               : value.radius;
 }
+
+// How the lanes read one operand of a node whose body is walked (EnvelopeRule::BODY): each element within `radius`
+// of native's, and its ADR-0141 case-(3) marks, both indexed as the operand's own e<T>(i). Null where the operand has
+// none.
+struct PrecisionOperandReach {
+  const std::vector<double>* radius = nullptr;
+  const std::vector<uint8_t>* caseThree = nullptr;
+};
+
+// The precision walk (precisionEnvelopeOfMap, below) of one node's own row call: `rowName` over `operands` and the
+// node's arguments, native's result `z`, every operand read within its `reach` and every transcendental leaf given
+// `laneEvaluator`'s declared share. "" with the body's exact value at native's operands (`centre`) and the walk's
+// bound around it (`radius`, case-(3) marked by its sign), one per element of `z`; else why the walk declines.
+std::string precisionEnvelopeOfNodeBody(const std::string& rowName, const std::vector<NDArray*>& operands,
+                                        const std::vector<PrecisionOperandReach>& reach,
+                                        const std::vector<LongType>& iArgs, const std::vector<double>& tArgs,
+                                        const std::vector<bool>& bArgs, NDArray* z,
+                                        TranscendentalEvaluator laneEvaluator, std::vector<double>& centre,
+                                        std::vector<double>& radius);
 
 // The RowGraph node action of the composite error envelope (RowGraphWalk.h's Policy contract): each node's own row,
 // run natively as NativeReplayPolicy runs it, and the node's radius; a multi-result node's one native call and each
@@ -4341,9 +4436,70 @@ struct CompositeEnvelopePolicy {
         return false;
       case EnvelopeRule::GENERATE:
         return true;
+      case EnvelopeRule::BODY:
+        return bodyRadius(rowName, operands, args, z, type, zv, radius, caseThree, why);
     }
     why = "the composite envelope has no rule for row " + rowName;
     return false;
+  }
+
+  // A row bounded by its own body: the precision walk of the node's call (precisionEnvelopeOfNodeBody) with every
+  // operand read within its radius. The walk's centre is the body's exact value at native's operands and its bound
+  // holds native's value and every lane's, so a lane sits within that bound plus native's own distance from the
+  // centre. A native value outside the bound is not the body's: the node is rejected, never widened to fit.
+  bool bodyRadius(const std::string& rowName, const std::vector<Value>& operands, const RowGraphNodeArgs& args,
+                  NDArray* z, DataType type, const std::vector<double>& zv, std::vector<double>& radius,
+                  std::vector<uint8_t>& caseThree, std::string& why) {
+    std::vector<NDArray*> natives;
+    std::vector<PrecisionOperandReach> reach;
+    natives.reserve(operands.size());
+    reach.reserve(operands.size());
+    for (const Value operand : operands) {
+      natives.push_back(operand->value);
+      reach.push_back(PrecisionOperandReach{operand->radius.empty() ? nullptr : &operand->radius,
+                                            operand->caseThree.empty() ? nullptr : &operand->caseThree});
+    }
+    std::vector<double> centre;
+    std::vector<double> walked;
+    const std::string declined =
+        precisionEnvelopeOfNodeBody(rowName, natives, reach, args.iArgs, args.tArgs, args.bArgs, z, evaluator, centre,
+                                    walked);
+    if (!declined.empty()) {
+      why = "row " + rowName + "'s body walk: " + declined;
+      return false;
+    }
+    if (centre.size() != zv.size() || walked.size() != zv.size()) {
+      why = "row " + rowName + "'s body walk holds " + std::to_string(centre.size()) + " elements, the node's value " +
+            std::to_string(zv.size());
+      return false;
+    }
+    radius.assign(zv.size(), 0.0);
+    for (size_t i = 0; i < zv.size(); ++i) {
+      const double bound = std::fabs(walked[i]);
+      const bool finite = std::isfinite(zv[i]) && std::isfinite(centre[i]);
+      if (envelopeIsCaseThree(walked[i])) {
+        envelopeMarkCaseThreeAt(caseThree, zv.size(), i);
+        radius[i] = finite ? bound + std::fabs(zv[i] - centre[i]) : std::numeric_limits<double>::infinity();
+        continue;
+      }
+      if (!finite) {
+        // A value class the body gives every exact reading: native's, on every lane.
+        if ((std::isnan(zv[i]) && std::isnan(centre[i])) || zv[i] == centre[i]) continue;
+        why = "row " + rowName + " element " + std::to_string(i) + ": native holds " + envelopeNumber(zv[i]) +
+              " where its body gives " + envelopeNumber(centre[i]);
+        return false;
+      }
+      const double off = std::fabs(zv[i] - centre[i]);
+      if (!(off <= bound)) {
+        why = "row " + rowName + " element " + std::to_string(i) + ": native's " + envelopeNumber(zv[i]) + " is " +
+              envelopeNumber(off) + " from its body's " + envelopeNumber(centre[i]) + ", outside the walk's bound " +
+              envelopeNumber(bound);
+        return false;
+      }
+      radius[i] = bound + off;
+      envelopeMarkIfStorageOverflows(zv[i], radius[i], type, caseThree, zv.size(), i);
+    }
+    return true;
   }
 
   // An element mover: its own row run over the operands' radii (an exact zero where it writes one), the deciding or
@@ -6015,7 +6171,21 @@ struct PrecisionWalkContext {
   std::vector<GatheredInput> gatheredInputs;
   std::vector<LongType> integralScalars;
   DataType invocationStorage = DataType::UNKNOWN;
+  // The evaluator whose declared share (TranscendentalUlpBounds.h) every transcendental leaf's bound also holds:
+  // EXACT, which declares none, on the precision envelope's own walk; the lane's on a composite node's (bodyRadius).
+  TranscendentalEvaluator laneEvaluator = TranscendentalEvaluator::EXACT;
 };
+
+// An input the lanes read within `reach` of native's element `at`: its radius grows by that much, and a case-(3)
+// mark there marks the value.
+void precisionApplyReach(const PrecisionOperandReach& reach, size_t at, PrecisionValue& value) {
+  const double e = reach.radius != nullptr && at < reach.radius->size() ? (*reach.radius)[at] : 0.0;
+  const bool marked = reach.caseThree != nullptr && at < reach.caseThree->size() && (*reach.caseThree)[at] != 0;
+  if (!marked && e == 0.0) return;
+  const double widened = value.radius + e;
+  value.radius = marked ? envelopeMarkCaseThree(widened) : widened;
+  value.comparesExactly = false;
+}
 
 std::string precisionInputValue(double x, DataType rawType, DataType bodyType, bool viaOutput, bool rawTruthiness,
                                 DataType invocationStorage, DataType compute, const std::string& label,
@@ -6042,6 +6212,18 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
   const std::vector<ExprNode>& nodes = graph.nodes();
   const double computeOverflow = precisionOverflowThreshold(compute);
   const auto scaled = [](double magnitude, double radius) { return radius == 0.0 ? 0.0 : std::fabs(magnitude) * radius; };
+  // The lane evaluator's declared share of a transcendental leaf `op` of centre `z` whose argument sits `delta`-far in
+  // value and `absArgument` at most in magnitude: the composite envelope's own term (transcendentalRadius).
+  const auto vendorShare = [&](ExprOp op, double z, double delta, double absArgument) {
+    if (context == nullptr) return 0.0;
+    const TranscendentalUlpBound vendor = declaredTranscendentalUlp(context->laneEvaluator, op, compute);
+    const double share = vendor.ulp + vendor.ulpPerAbsInput * absArgument;
+    if (!(share > 0.0)) return 0.0;
+    const double u = precisionUnit(compute);
+    const double eta = envelopeSubnormal(compute);
+    const double bound = std::fabs(z) + kTranscendentalUlpWide * (2.0 * u * std::fabs(z) + eta);
+    return share * (2.0 * u * (bound + delta) + eta);
+  };
   std::vector<uint8_t> undecidedBool(nodes.size(), 0);
   for (size_t i = 0; i < nodes.size(); ++i) {
     if (!reads[i]) continue;
@@ -6543,7 +6725,8 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
           r = PrecisionValue{z, 0.0, true};
           break;
         }
-        r = PrecisionValue{z, precisionTranscendental(delta, z, compute), false};
+        r = PrecisionValue{
+            z, precisionTranscendental(delta, z, compute) + vendorShare(node.op, z, delta, std::fabs(x) + e), false};
         if (!(std::fabs(z) + r.radius < computeOverflow)) overflow = true;
         break;
       }
@@ -6604,7 +6787,11 @@ std::string precisionWalk(const ExprGraph& graph, const std::vector<uint8_t>& re
           }
           delta = maxCorner - minCorner;
         }
-        r = PrecisionValue{z, precisionTranscendental(delta, z, compute), false};
+        r = PrecisionValue{
+            z,
+            precisionTranscendental(delta, z, compute) +
+                vendorShare(ExprOp::POW, z, delta, std::fabs(a.value) + std::fabs(a.radius)),
+            false};
         if (!(std::fabs(z) + r.radius < computeOverflow)) overflow = true;
         break;
       }
@@ -6672,9 +6859,13 @@ std::string precisionFinalizeStore(const PrecisionValue& val, DataType compute, 
 }
 
 // The body walk of a MAP dispatch (`d`) of `call`, output `outputIndex`. "" with `centre` and `radius` one per
-// element, else why the walk declines.
+// element, else why the walk declines. `reach`, when given, is how the lanes read each call input (one entry per
+// input, PrecisionOperandReach) and `laneEvaluator` the evaluator whose declared share each transcendental leaf holds:
+// a composite node's walk (precisionEnvelopeOfNodeBody). Without them every input is native's own value.
 std::string precisionEnvelopeOfMap(const RowDispatch& d, const EagerInvocation& call, int outputIndex,
-                                   std::vector<double>& centre, std::vector<double>& radius) {
+                                   std::vector<double>& centre, std::vector<double>& radius,
+                                   const std::vector<PrecisionOperandReach>* reach = nullptr,
+                                   TranscendentalEvaluator laneEvaluator = TranscendentalEvaluator::EXACT) {
   if (d.kind != RowProgramKind::MAP)
     return std::string("the call's program is ") + rowProgramKindName(d.kind) + ", not a MAP over the row's body" +
            (d.nativeReason.empty() ? std::string() : " (" + d.nativeReason + ")");
@@ -6724,6 +6915,12 @@ std::string precisionEnvelopeOfMap(const RowDispatch& d, const EagerInvocation& 
   walkContext.gatheredInputs.resize(plan.inputs.size());
   walkContext.integralScalars = plan.invocation.integralScalars;
   walkContext.invocationStorage = plan.invocation.storage;
+  walkContext.laneEvaluator = laneEvaluator;
+  const auto reachOf = [&](int stream) -> const PrecisionOperandReach* {
+    if (reach == nullptr || stream < 0 || static_cast<size_t>(stream) >= reach->size()) return nullptr;
+    const PrecisionOperandReach& lanes = (*reach)[static_cast<size_t>(stream)];
+    return lanes.radius == nullptr && lanes.caseThree == nullptr ? nullptr : &lanes;
+  };
   for (size_t k = 0; k < plan.inputs.size(); ++k) {
     const KernelExprMapInput& in = plan.inputs[k];
     if (in.bound) {
@@ -6738,6 +6935,8 @@ std::string precisionEnvelopeOfMap(const RowDispatch& d, const EagerInvocation& 
              ", which the call does not bind";
     NDArray* array = call.inputs[static_cast<size_t>(in.stream)];
     if (in.gathered) {
+      if (reachOf(in.stream) != nullptr)
+        return "input " + std::to_string(k) + " is gathered where the lanes read it within a radius";
       PrecisionWalkContext::GatheredInput& gathered = walkContext.gatheredInputs[k];
       gathered.array = array;
       gathered.shape = in.shapeKnown ? in.shape : (array->rankOf() == 0 ? std::vector<LongType>{} : envelopeExtents(array));
@@ -6776,13 +6975,15 @@ std::string precisionEnvelopeOfMap(const RowDispatch& d, const EagerInvocation& 
       const KernelExprMapInput& in = plan.inputs[k];
       if (in.bound || in.gathered) continue;
       const TensorRead& read = reads[k];
-      const double x =
-          read.array->e<double>(precisionElementIndex(precisionPosition(read.position, element), read.order, read.own));
+      const LongType at = precisionElementIndex(precisionPosition(read.position, element), read.order, read.own);
+      const double x = read.array->e<double>(at);
       const std::string err =
           precisionInputValue(x, read.array->dataType(), read.array->dataType(), in.viaOutput, in.rawTruthiness,
                               plan.invocation.storage, compute,
                               "element " + std::to_string(element) + ": input " + std::to_string(k), inputs[k]);
       if (!err.empty()) return err;
+      if (const PrecisionOperandReach* lanes = reachOf(in.stream))
+        precisionApplyReach(*lanes, static_cast<size_t>(at), inputs[k]);
     }
     PrecisionValue result;
     const std::string why =
@@ -6794,6 +6995,45 @@ std::string precisionEnvelopeOfMap(const RowDispatch& d, const EagerInvocation& 
     if (!storeErr.empty()) return storeErr;
   }
   return "";
+}
+
+// Declared beside PrecisionOperandReach. The node's call is described as the central dispatcher describes any eager
+// call of the row (rowCallSlot, the reference device), so the walk reads the row's own MAP plan: its compute type, its
+// bound scalars and how each input is read.
+std::string precisionEnvelopeOfNodeBody(const std::string& rowName, const std::vector<NDArray*>& operands,
+                                        const std::vector<PrecisionOperandReach>& reach,
+                                        const std::vector<LongType>& iArgs, const std::vector<double>& tArgs,
+                                        const std::vector<bool>& bArgs, NDArray* z,
+                                        TranscendentalEvaluator laneEvaluator, std::vector<double>& centre,
+                                        std::vector<double>& radius) {
+  SlotDescriptor call;
+  std::string error;
+  if (!rowCallSlot(rowName, iArgs, tArgs, bArgs, call, error)) return error;
+  const bool legacyCall = call.legacyFamily != graph::LEGACY_NOT_SET && call.legacyOpNum >= 0;
+  ops::DeclarableOp* legacyWrapper = legacyCall ? graph::newLegacySlotOp(call.legacyFamily, call.legacyOpNum) : nullptr;
+  ops::DeclarableOp* op =
+      legacyCall ? legacyWrapper
+                 : (call.opHash != 0 ? ops::OpRegistrator::getInstance().getOperation(call.opHash) : nullptr);
+  if (op == nullptr) return rowName + " has neither a declarable op nor a legacy wrapper";
+  std::string declined;
+  try {
+    Context ctx(1);
+    const int n = static_cast<int>(operands.size());
+    for (int i = 0; i < n; ++i) ctx.setInputArray(i, operands[static_cast<size_t>(i)]);
+    if (ctx.fastpath_in().size() < static_cast<size_t>(n)) ctx.fastpath_in().resize(static_cast<size_t>(n), nullptr);
+    bindSlotArguments(ctx, call);
+    const EagerIdentity identity =
+        legacyCall ? eagerLegacyIdentity(call.legacyFamily, call.legacyOpNum) : eagerOpIdentity(op, call.opHash);
+    const std::vector<NDArray*> results{z};
+    EagerInvocation eager(identity, ctx, results, graph::SOURCE_CONSTANT, nullptr);
+    const DeviceProfile device = referenceLaneDevice();
+    const AdmissionDeviceScope scope(device);
+    declined = precisionEnvelopeOfMap(dispatchEager(device, eager), eager, 0, centre, radius, &reach, laneEvaluator);
+  } catch (const std::exception& e) {
+    declined = std::string("its node call could not be described: ") + e.what();
+  }
+  delete legacyWrapper;
+  return declined;
 }
 
 std::string lossWeightsIndexMap(const LossReductionContract& contract, LongType weightsLen,

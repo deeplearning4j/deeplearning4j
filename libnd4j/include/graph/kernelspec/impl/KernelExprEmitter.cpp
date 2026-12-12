@@ -1690,10 +1690,12 @@ std::string alignKernelExprOperands(const KernelSpec& spec, const std::vector<st
         operand.shape.assign(space.size(), 1);
         std::vector<bool> named(space.size(), false);
         for (int a = 0; a < numIArgs; ++a) {
-          if (iArgs[a] < 0 || iArgs[a] >= rank)
+          LongType d = iArgs[a];
+          if (d < 0) d += rank;
+          if (d < 0 || d >= rank)
             return where + ": broadcast dimension " + std::to_string(iArgs[a]) + " is not an axis of rank " +
                    std::to_string(rank);
-          const size_t axis = static_cast<size_t>(iArgs[a]);
+          const size_t axis = static_cast<size_t>(d);
           if (named[axis]) return where + ": broadcast dimension " + std::to_string(iArgs[a]) + " is repeated";
           named[axis] = true;
           operand.shape[axis] = space[axis];

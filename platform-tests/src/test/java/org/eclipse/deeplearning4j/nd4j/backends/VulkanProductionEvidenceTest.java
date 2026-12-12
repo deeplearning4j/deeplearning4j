@@ -9,6 +9,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.nd4j.autodiff.samediff.execution.PlanPhase;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -128,6 +129,10 @@ class VulkanProductionEvidenceTest {
             DspPlanCompilation.requireCompiled(handle, "Vulkan production evidence");
             INDArray actual = DspPlanCompilation.executeUntilLaneExecuted(handle,
                     () -> graph.output(feeds, "product").get("product"), "VULKAN");
+            // Advance past SHAPES_FROZEN into sealed REPLAYING (matching the 4-step DSP lifecycle).
+            for (int extra = 0; extra < 4 && handle.lifecycleSnapshot().getPlanPhase() != PlanPhase.REPLAYING; extra++) {
+                actual = graph.output(feeds, "product").get("product");
+            }
             // Exact dyadic operands: independent double accumulation, no shared
             // emitter/reference implementation or category-count substitute.
             for (int m = 0; m < 3; ++m) {

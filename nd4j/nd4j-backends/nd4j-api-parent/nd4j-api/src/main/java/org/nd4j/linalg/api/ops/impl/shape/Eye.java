@@ -148,6 +148,12 @@ public class Eye extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes){
+        if (dArguments != null && !dArguments.isEmpty()) {
+            return Collections.singletonList(dArguments.get(0));
+        }
+        if (tArguments != null && !tArguments.isEmpty()) {
+            return Collections.singletonList(DataType.fromInt(tArguments.get(0).intValue()));
+        }
         return Collections.singletonList(dataType == null ? DEFAULT_DTYPE : dataType);
     }
 

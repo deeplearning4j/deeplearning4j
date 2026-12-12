@@ -36,6 +36,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Tests for the permute op's rank mismatch adaptation logic.
@@ -124,32 +125,28 @@ public class TestPermuteRankMismatchAdaptation extends BaseNd4jTestWithBackends 
 
     /**
      * Test 4: Non-leading size-1 dims — rank-5 input but first dim is NOT 1.
-     * Input [2,1,3,8,8] with perm [0,2,3,1]. Only 1 leading size-1 dim needed
-     * but first dim is 2, so adaptation falls back to identity.
-     * Output shape should equal input shape [2,1,3,8,8].
+     * Input [2,1,3,8,8] with perm [0,2,3,1]. Shorter permutations require leading
+     * size-1 dimensions; non-unit leading dimensions are rejected loudly.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testRank5WithRank4Perm_nonLeadingOnes(Nd4jBackend backend) {
         INDArray input = Nd4j.rand(DataType.FLOAT, 2, 1, 3, 8, 8);
-        INDArray result = execPermute(input, 0, 2, 3, 1);
-        assertArrayEquals(new long[]{2, 1, 3, 8, 8}, result.shape(),
-                "Non-leading ones: should fall back to identity");
+        assertThrows(RuntimeException.class, () -> execPermute(input, 0, 2, 3, 1),
+                "Non-leading ones: shorter permutation without leading size-1 dims must be rejected");
     }
 
     /**
      * Test 5: Permutation larger than input rank.
-     * Input [3,8,8] (rank-3) with perm [0,2,3,1]. Valid indices < 3 are [0,2,1]
-     * which has 3 elements matching rank 3. Output shape: permute [3,8,8] by [0,2,1] = [3,8,8].
+     * Input [3,8,8] (rank-3) with perm [0,2,3,1]. Permutations whose rank exceeds
+     * the input rank are rejected loudly.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testRank3WithRank4Perm_permLargerThanInput(Nd4jBackend backend) {
         INDArray input = Nd4j.rand(DataType.FLOAT, 3, 8, 8);
-        INDArray result = execPermute(input, 0, 2, 3, 1);
-        // Filtered valid indices: [0, 2, 1] (index 3 dropped). Permuting [3,8,8] by [0,2,1] = [3,8,8]
-        assertArrayEquals(new long[]{3, 8, 8}, result.shape(),
-                "Perm larger than input: output shape mismatch");
+        assertThrows(RuntimeException.class, () -> execPermute(input, 0, 2, 3, 1),
+                "Perm larger than input: permutation rank exceeding input rank must be rejected");
     }
 
     /**

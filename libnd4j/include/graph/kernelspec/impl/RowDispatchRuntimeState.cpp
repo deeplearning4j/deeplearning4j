@@ -533,28 +533,54 @@ std::string resolveSliceWindowCall(const KernelSpec& row, const SlotDescriptor& 
                                    SliceWindowCall& call) {
   call = SliceWindowCall{};
   if (!row.sliceWindowScatter) return row.name + " declares no slice window";
-  if (slot.inputs.size() > 2)
-    return row.name + ": the window controls arrive as " + std::to_string(slot.inputs.size() - 2) +
-           " runtime tensor operand(s). In-kernel normalization of runtime window controls is the named ADR-0194 "
-           "follow-up (one shared builder proven equal to the native resolution), so this call runs the native op";
   if (slot.inputs.size() < 2) return row.name + ": x and dL/dz (inputs 0 and 1) are both required";
+  const bool masked = row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
+  const size_t dataInputIndex = (!masked && slot.inputs.size() == 4) ? 3u : 1u;
+  if (dataInputIndex >= slot.inputs.size()) return row.name + ": dL/dz input is missing";
   const std::vector<LongType>& xShape = slot.inputs[0].shape;
-  const std::vector<LongType>& dataShape = slot.inputs[1].shape;
+  const std::vector<LongType>& dataShape = slot.inputs[dataInputIndex].shape;
   std::vector<ops::StridedSliceAxisWindow> window;
   std::vector<int> dataAxisOf;
   bool sliceForm = false;
-  if (row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE) {
+  auto readControlTensor = [&](size_t idx, std::vector<LongType>& out) -> std::string {
+    if (idx >= slot.inputs.size())
+      return row.name + ": window control input " + std::to_string(idx) + " is missing";
+    const SlotOperand& ctrl = slot.inputs[idx];
+    if (!ctrl.valuesKnown)
+      return row.name + ": window control input " + std::to_string(idx) + " values are not host-available";
+    out.clear();
+    out.reserve(ctrl.values.size());
+    for (double v : ctrl.values) out.push_back(static_cast<LongType>(v));
+    return "";
+  };
+  if (masked) {
 #if NOT_EXCLUDED(OP_strided_slice)
-    if (iArgs.size() <= 5)
-      return row.name + ": no begin/end/stride IArgs follow the five masks, so the controls are runtime tensors (the "
-                        "named ADR-0194 follow-up)";
     std::vector<LongType> begin, end, strides, triplets, gather;
-    std::string why = ops::readStridedSliceIArgControls(iArgs, begin, end, strides);
+    int beginMask = iArgs.size() > 0 ? static_cast<int>(iArgs[0]) : 0;
+    int ellipsisMask = iArgs.size() > 1 ? static_cast<int>(iArgs[1]) : 0;
+    int endMask = iArgs.size() > 2 ? static_cast<int>(iArgs[2]) : 0;
+    int newAxisMask = iArgs.size() > 3 ? static_cast<int>(iArgs[3]) : 0;
+    int shrinkAxisMask = iArgs.size() > 4 ? static_cast<int>(iArgs[4]) : 0;
+    std::string why;
+    if (slot.inputs.size() == 2) {
+      if (iArgs.size() <= 5)
+        return row.name + ": no begin/end/stride IArgs follow the five masks";
+      why = ops::readStridedSliceIArgControls(iArgs, begin, end, strides);
+    } else if (slot.inputs.size() == 4 || slot.inputs.size() == 5) {
+      why = readControlTensor(2, begin);
+      if (why.empty()) why = readControlTensor(3, end);
+      if (why.empty()) {
+        if (slot.inputs.size() == 5)
+          why = readControlTensor(4, strides);
+        else
+          strides.assign(begin.size(), 1);
+      }
+    } else {
+      return row.name + ": unexpected input count " + std::to_string(slot.inputs.size());
+    }
     if (!why.empty()) return row.name + ": " + why;
-    why = ops::resolveStridedSliceBpWindow(xShape, begin, end, strides, static_cast<int>(iArgs[0]),
-                                           static_cast<int>(iArgs[1]), static_cast<int>(iArgs[2]),
-                                           static_cast<int>(iArgs[3]), static_cast<int>(iArgs[4]), triplets, window,
-                                           gather);
+    why = ops::resolveStridedSliceBpWindow(xShape, begin, end, strides, beginMask, ellipsisMask, endMask, newAxisMask,
+                                           shrinkAxisMask, triplets, window, gather);
     if (!why.empty()) return row.name + ": " + why;
     // dL/dz is the forward's output: one axis per gather entry that is not a shrunk x axis.
     for (const LongType g : gather) {
@@ -574,14 +600,24 @@ std::string resolveSliceWindowCall(const KernelSpec& row, const SlotDescriptor& 
 #if NOT_EXCLUDED(OP_slice)
     sliceForm = true;
     const size_t rank = xShape.size();
-    if (iArgs.size() < 2 * rank)
-      return row.name + ": needs a begin and a size per x axis (" + std::to_string(2 * rank) + " IArgs), got " +
-             std::to_string(iArgs.size());
-    const std::vector<LongType> begin(iArgs.begin(), iArgs.begin() + static_cast<std::ptrdiff_t>(rank));
-    const std::vector<LongType> size(iArgs.begin() + static_cast<std::ptrdiff_t>(rank),
-                                     iArgs.begin() + static_cast<std::ptrdiff_t>(2 * rank));
+    std::vector<LongType> begin, size;
+    std::string why;
+    if (slot.inputs.size() == 2) {
+      if (iArgs.size() < 2 * rank)
+        return row.name + ": needs a begin and a size per x axis (" + std::to_string(2 * rank) + " IArgs), got " +
+               std::to_string(iArgs.size());
+      begin.assign(iArgs.begin(), iArgs.begin() + static_cast<std::ptrdiff_t>(rank));
+      size.assign(iArgs.begin() + static_cast<std::ptrdiff_t>(rank),
+                  iArgs.begin() + static_cast<std::ptrdiff_t>(2 * rank));
+    } else if (slot.inputs.size() == 4) {
+      why = readControlTensor(1, begin);
+      if (why.empty()) why = readControlTensor(2, size);
+      if (!why.empty()) return why;
+    } else {
+      return row.name + ": unexpected input count " + std::to_string(slot.inputs.size());
+    }
     bool emptyWindow = false;
-    const std::string why = ops::sliceWindow(xShape, begin, size, window, emptyWindow);
+    why = ops::sliceWindow(xShape, begin, size, window, emptyWindow);
     if (!why.empty()) return row.name + ": " + why;
     for (size_t a = 0; a < rank; ++a) dataAxisOf.push_back(static_cast<int>(a));
 #else

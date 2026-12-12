@@ -38,7 +38,7 @@ namespace ops {
  * Output[1] - values tensor
  */
 #if NOT_EXCLUDED(OP_compat_string_split)
-DECLARE_CUSTOM_OP(compat_string_split, 2, 2, false, 0, 0);
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(compat_string_split, 2, 2, false, 0, 0);
 #endif
 
 /**

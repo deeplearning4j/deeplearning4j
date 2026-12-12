@@ -61,8 +61,8 @@ ProgramApiMapping linalgRegionMapping(const std::string& api, const std::string&
   // Resolution only CHECKS a constraint; it does not put it on the call. Every name decodeLinalgRegion reads --
   // the three constrained ones included -- is therefore also projected, or the decoder would find nothing.
   // Operands/results are variadic, so the per-index input_/output_ attributes are never part of this region.
-  for (const char* name : {"linalg_op", "compute_type", "storage_type", "linalg_extents", "linalg_flags", "linalg_pivot",
-                           "linalg_layout"})
+  for (const char* name : {"linalg_op", "compute_type", "storage_type", "linalg_extents", "linalg_flags",
+                           "linalg_least_squares", "linalg_pivot", "linalg_layout"})
     passThroughAttribute(mapping, name);
   return mapping;
 }
@@ -96,6 +96,15 @@ LinalgContract decodeLinalgRegion(const ResolvedProgramCall& call) {
   c.flags.fullMatrices = values[0] != 0;
   c.flags.computeUV = values[1] != 0;
   c.flags.adjoint = values[2] != 0;
+
+  const ProgramAttribute* leastSquares = callAttribute(call, "linalg_least_squares");
+  if (leastSquares == nullptr || leastSquares->kind != ProgramAttribute::Kind::REALS ||
+      leastSquares->reals.size() != 2) {
+    c.reason = "LINALG/1: linalg_least_squares must carry exactly 2 reals";
+    return c;
+  }
+  c.flags.fast = leastSquares->reals[0] != 0.0;
+  c.flags.l2 = leastSquares->reals[1];
 
   if (!requiredInts(call, "linalg_pivot", 2, values, c.reason)) return c;
   c.pivotOutput = static_cast<PivotEncoding>(values[0]);

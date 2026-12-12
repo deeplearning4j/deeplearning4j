@@ -259,8 +259,12 @@ static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
                     T sumImag = 0;
                     for (int n = 0; n < frameLength; ++n) {
                         const T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
-                        sumReal += frameBuf[n] * std::cos(angle);
-                        sumImag += frameBuf[n] * std::sin(angle);
+                        // the factors in T, as the table above holds them: a float16 / bfloat16 frame times the
+                        // float std::cos returns would fold in float, which is not what the table path folds
+                        const T cosVal = std::cos(angle);
+                        const T sinVal = std::sin(angle);
+                        sumReal += frameBuf[n] * cosVal;
+                        sumImag += frameBuf[n] * sinVal;
                     }
                     outFrame[k * 2] = sumReal;
                     outFrame[k * 2 + 1] = sumImag;

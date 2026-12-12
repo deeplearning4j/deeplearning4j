@@ -34,8 +34,11 @@
 // fold order and accumulator type (helpers/{cpu,cuda}/sparse_*), so they are a separate unit.
 // The value-sized producers (dense_to_*, coo_to_csr, csr_to_bsr, csr_add, csr_spgemm,
 // csr_subgraph_extract, graph_disjoint_union's index outputs) size their outputs from operand values in the
-// shape function: a composite is a static expression and cannot state an extent only a kernel's result knows.
-// They stay body-less for that reason (OUTPUT_EXTENT_DEPENDS_ON_OPERAND_VALUES). spdiags and csr_to_csc are
+// shape function. A composite states such an extent as the output's own (dynamic_partition's rule, KernelSpecRowsLY.cpp):
+// dense_to_coo, dense_to_csr and dense_to_csc are one stable split of the scanned entries and a gather of the first
+// nnz of them, nnz being the values output's extent (RowGraph.cpp buildDenseCompactionGraph). The others (coo_to_csr's
+// sort and coalesce, csr_to_bsr, csr_add, csr_spgemm, csr_subgraph_extract, graph_disjoint_union) are still
+// body-less. spdiags and csr_to_csc are
 // NOT in that class: their extents come from shapes and I args (spdiags.cpp:74-76, csr_to_csc.cpp:99-101),
 // and kSpdiagsGraph is the composite for the former.
 //
@@ -72,6 +75,8 @@ namespace kernelspec {
 
 namespace {
 
+// A as a dense [4, 4] matrix, its entries 1..5 in row-major order.
+const std::vector<double> kADense = {0.0, 1.0, 0.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 5.0};
 const std::vector<int64_t> kARowPtr = {0, 2, 3, 3, 5};
 const std::vector<int64_t> kAColIdx = {1, 3, 0, 2, 3};
 const std::vector<int64_t> kACscColPtr = {0, 1, 2, 3, 5};
@@ -350,10 +355,13 @@ bool registerSPRows(std::string* err) {
     // dense_to_coo.cpp: CUSTOM_OP_IMPL(dense_to_coo, 1, 2, false, 1, 0): dense[rows, cols] -> (indices, values);
     // tArg 0 the threshold (read unconditionally by the body), here native's documented default 0. Non-zero sample
     // values matching matrix A (nnz = 5, empty row 2) so the dynamic-size outputs are non-empty.
+    // Composite: kDenseToCooGraph (RowGraph.cpp buildDenseCompactionGraph).
+    extern const RowGraph kDenseToCooGraph;
     auto row = sparseRow("dense_to_coo", 1, KDT_FLOAT_TYPES);
     row.sampleInputShapes({{kRows, kCols}})
-        .sampleInputValues({{0.0, 1.0, 0.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 5.0}})
-        .sampleTArgs({0.0});
+        .sampleInputValues({kADense})
+        .sampleTArgs({0.0})
+        .composite(&kDenseToCooGraph);
     require(row.registerSpec(&rowErr));
   }
 #endif
@@ -373,9 +381,14 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_dense_to_csc)
   {
     // dense_to_csc.cpp: CUSTOM_OP_IMPL(dense_to_csc, 1, 3, false, 1, 0): dense -> (cscValues, cscRowIdx,
-    // cscColPtr); tArg 0 the threshold, default 0.
+    // cscColPtr); tArg 0 the threshold, default 0. The sample is matrix A, as dense_to_coo's.
+    // Composite: kDenseToCscGraph (RowGraph.cpp buildDenseCompactionGraph).
+    extern const RowGraph kDenseToCscGraph;
     auto row = sparseRow("dense_to_csc", 1, KDT_FLOAT_TYPES);
-    row.sampleInputShapes({{kRows, kCols}}).sampleTArgs({0.0});
+    row.sampleInputShapes({{kRows, kCols}})
+        .sampleInputValues({kADense})
+        .sampleTArgs({0.0})
+        .composite(&kDenseToCscGraph);
     require(row.registerSpec(&rowErr));
   }
 #endif
@@ -396,9 +409,14 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_dense_to_csr)
   {
     // dense_to_csr.cpp: CUSTOM_OP_IMPL(dense_to_csr, 1, 3, false, 1, 0): dense -> (values, colIdx, rowPtr); tArg 0
-    // the threshold, default 0.
+    // the threshold, default 0. The sample is matrix A, as dense_to_coo's.
+    // Composite: kDenseToCsrGraph (RowGraph.cpp buildDenseCompactionGraph).
+    extern const RowGraph kDenseToCsrGraph;
     auto row = sparseRow("dense_to_csr", 1, KDT_FLOAT_TYPES);
-    row.sampleInputShapes({{kRows, kCols}}).sampleTArgs({0.0});
+    row.sampleInputShapes({{kRows, kCols}})
+        .sampleInputValues({kADense})
+        .sampleTArgs({0.0})
+        .composite(&kDenseToCsrGraph);
     require(row.registerSpec(&rowErr));
   }
 #endif
@@ -592,12 +610,19 @@ bool registerSPRows(std::string* err) {
   {
     // csr_spmm_semiring.cpp: (values, colIdx, rowPtr, B[cols, n]) -> A (x) B; iArgs rows, cols, semiring (0
     // PLUS_TIMES .. 4 MIN_TIMES), here PLUS_TIMES.
-    // Composite: kCsrSpmmSemiringGraph (RowGraph.cpp, semiring == 0 only; 1..4 route to native).
+    // Composite: kCsrSpmmSemiringGraph (RowGraph.cpp, semiring == 0), and one alternative per semiring 1..4
+    // (buildCsrSemiringGraph), each at the row's own A with its semiring code.
     extern const RowGraph kCsrSpmmSemiringGraph;
+    extern const RowGraph kCsrSpmmSemiringMinPlusGraph;
+    extern const RowGraph kCsrSpmmSemiringMaxPlusGraph;
+    extern const RowGraph kCsrSpmmSemiringOrAndGraph;
+    extern const RowGraph kCsrSpmmSemiringMinTimesGraph;
     auto row = sparseRow("csr_spmm_semiring", 4, KDT_FLOAT_TYPES);
     row.iArgDefault("rows", 0, kRows).iArgDefault("cols", 1, kCols).iArgDefault("semiring", 2, 0)
         .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kCols, kFeatures}})
-        .composite(&kCsrSpmmSemiringGraph);
+        .composite(&kCsrSpmmSemiringGraph)
+        .compositeAlternatives({&kCsrSpmmSemiringMinPlusGraph, &kCsrSpmmSemiringMaxPlusGraph,
+                                &kCsrSpmmSemiringOrAndGraph, &kCsrSpmmSemiringMinTimesGraph});
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     require(row.registerSpec(&rowErr));
@@ -623,12 +648,19 @@ bool registerSPRows(std::string* err) {
   {
     // csr_spmv_semiring.cpp: (values, colIdx, rowPtr, x[cols]) -> y[rows]; iArgs rows, cols, semiring, here
     // PLUS_TIMES.
-    // Composite: kCsrSpmvSemiringGraph (RowGraph.cpp, semiring == 0 only; 1..4 route to native).
+    // Composite: kCsrSpmvSemiringGraph (RowGraph.cpp, semiring == 0), and one alternative per semiring 1..4
+    // (buildCsrSemiringGraph), each at the row's own A with its semiring code.
     extern const RowGraph kCsrSpmvSemiringGraph;
+    extern const RowGraph kCsrSpmvSemiringMinPlusGraph;
+    extern const RowGraph kCsrSpmvSemiringMaxPlusGraph;
+    extern const RowGraph kCsrSpmvSemiringOrAndGraph;
+    extern const RowGraph kCsrSpmvSemiringMinTimesGraph;
     auto row = sparseRow("csr_spmv_semiring", 4, KDT_FLOAT_TYPES);
     row.iArgDefault("rows", 0, kRows).iArgDefault("cols", 1, kCols).iArgDefault("semiring", 2, 0)
         .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kCols}})
-        .composite(&kCsrSpmvSemiringGraph);
+        .composite(&kCsrSpmvSemiringGraph)
+        .compositeAlternatives({&kCsrSpmvSemiringMinPlusGraph, &kCsrSpmvSemiringMaxPlusGraph,
+                                &kCsrSpmvSemiringOrAndGraph, &kCsrSpmvSemiringMinTimesGraph});
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     require(row.registerSpec(&rowErr));
@@ -825,10 +857,13 @@ bool registerSPRows(std::string* err) {
     // K dX_k then K dVals_k; iArg K. DECLARE_TYPES ANY.
     // Composite: kGraphDisjointUnionBpGraph (RowGraph.cpp), K = 1 fixed arity; variadic K > 1 routes to native.
     extern const RowGraph kGraphDisjointUnionBpGraph;
+    extern const RowGraph kGraphDisjointUnionBpK2Graph;
+    extern const RowGraph kGraphDisjointUnionBpK3Graph;
     auto bp = sparseRow("graph_disjoint_union_bp", 6, KDT_COMMON_TYPES);
     bp.iArgDefault("K", 0, 1)
         .sampleInputShapes({{kRows, kFeatures}, {kANnz}, {kANnz}, {kRows + 1}, {kRows, kFeatures}, {kANnz}})
-        .composite(&kGraphDisjointUnionBpGraph);
+        .composite(&kGraphDisjointUnionBpGraph)
+        .compositeAlternatives({&kGraphDisjointUnionBpK2Graph, &kGraphDisjointUnionBpK3Graph});
     pin(bp, 2, kAColIdx);
     pin(bp, 3, kARowPtr);
     require(bp.registerSpec(&rowErr));

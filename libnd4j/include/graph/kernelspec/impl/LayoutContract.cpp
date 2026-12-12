@@ -878,19 +878,23 @@ LayoutContract describeLayoutContract(const SlotDescriptor& slot) {
           begins.assign(iArgs, iArgs + rank);
           sizes.assign(iArgs + rank, iArgs + numIArgs);
         }
-        if (static_cast<int>(c.outputShape.size()) != rank) return reject("slice output rank differs from its input");
+        const bool scalar1dShrink = (rank == 1 && c.outputShape.empty());
+        if (!scalar1dShrink && static_cast<int>(c.outputShape.size()) != rank)
+          return reject("slice output rank differs from its input");
+        if (scalar1dShrink) c.sliceOutputAxis[0] = -1;
         if (sizesHeld && sizes.size() != inShape.size()) return reject("slice controls have the wrong rank");
         strides.assign(rank, 1);
+        const std::vector<LongType> effectiveOutShape = scalar1dShrink ? std::vector<LongType>{1} : c.outputShape;
         if (c.sliceBeginInput >= 0) {
           for (int d = 0; d < rank; ++d) {
-            const LongType extent = c.outputShape[static_cast<size_t>(d)];
+            const LongType extent = effectiveOutShape[static_cast<size_t>(d)];
             if (extent < 0 || extent > inShape[d]) return reject("slice output extent lies outside input");
             if (sizesHeld && sizes[d] != -1 && sizes[d] != extent)
               return reject("slice output disagrees with controls");
           }
         } else {
           if (begins.size() != inShape.size()) return reject("slice controls have the wrong rank");
-          if (!sizesHeld) sizes = c.outputShape;
+          if (!sizesHeld) sizes = effectiveOutShape;
           ends.resize(rank);
           std::vector<LongType> expected(rank);
           for (int d = 0; d < rank; ++d) {
@@ -899,7 +903,7 @@ LayoutContract describeLayoutContract(const SlotDescriptor& slot) {
               return reject("slice interval lies outside input");
             ends[d] = begins[d] + sizes[d]; expected[d] = sizes[d];
           }
-          if (expected != c.outputShape) return reject("slice output disagrees with controls");
+          if (expected != effectiveOutShape) return reject("slice output disagrees with controls");
         }
       } else return reject("SLICE row lacks a declared slicing convention");
       c.sliceBegin = begins;

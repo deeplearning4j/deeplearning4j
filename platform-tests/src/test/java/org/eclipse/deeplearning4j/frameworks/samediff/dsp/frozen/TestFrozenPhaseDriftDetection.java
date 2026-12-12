@@ -20,6 +20,7 @@
 package org.eclipse.deeplearning4j.frameworks.samediff.dsp.frozen;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -267,7 +268,11 @@ public class TestFrozenPhaseDriftDetection {
         // These DataBuffers have frozenRefCount=0, so throwIfFrozen() does NOT fire for
         // setSpecialBuffer. The C++ plan's internal frozen buffers are not directly accessible.
         INDArray dummy = Nd4j.zeros(arr.dataType(), arr.shape());
-        assertDoesNotThrow(() -> odb.setSpecialBuffer(dummy.data().pointer(), dummy.data().length()),
+        OpaqueDataBuffer dummyOdb = getOpaqueDataBuffer(dummy.data());
+        Pointer specialPtr = (dummyOdb != null && dummyOdb.specialBuffer() != null)
+                ? dummyOdb.specialBuffer()
+                : dummy.data().pointer();
+        assertDoesNotThrow(() -> odb.setSpecialBuffer(specialPtr, dummy.data().length()),
                 "setSpecialBuffer on a Java-side copy DataBuffer (frozenRefCount=0) must not throw");
     }
 

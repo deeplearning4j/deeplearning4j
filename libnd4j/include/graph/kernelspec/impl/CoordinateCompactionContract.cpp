@@ -76,12 +76,13 @@ CoordinateCompactionContract describeCompactionContract(const SlotDescriptor& sl
     return c;
   }
   return describeCompactionContractFor(slotRow(slot), slot.iArgs.data(), static_cast<int>(slot.iArgs.size()),
-                                       inputs, outputs);
+                                       inputs, outputs, slot.tArgs.data(), static_cast<int>(slot.tArgs.size()));
 }
 
 CoordinateCompactionContract describeCompactionContractFor(const KernelSpec* row, const LongType* iArgs, int numIArgs,
                                                            const std::vector<CompactionOperand>& inputs,
-                                                           const std::vector<CompactionOperand>& outputs) {
+                                                           const std::vector<CompactionOperand>& outputs,
+                                                           const double* tArgs, int numTArgs) {
   using Kind = KernelSpec::CompactionKind;
   CoordinateCompactionContract c;
   auto reject = [&](const std::string& why) { c.reason = why; return c; };
@@ -146,6 +147,61 @@ CoordinateCompactionContract describeCompactionContractFor(const KernelSpec* row
     c.k = numIArgs > 0 && iArgs != nullptr ? static_cast<int>(iArgs[0]) : 1;
     return c;
   }
+  if (c.kind == Kind::NON_MAX_SUPPRESSION) {
+    if (inputs.size() < 2 || inputs.size() > 5 || outputs.size() != 1)
+      return reject("non_max_suppression requires 2..5 inputs and 1 INT32 output");
+    if (row->name == "non_max_suppression") c.nmsVariant = 0;
+    else if (row->name == "non_max_suppression_v3") c.nmsVariant = 1;
+    else if (row->name == "non_max_suppression_overlaps") c.nmsVariant = 2;
+    else return reject("unknown non_max_suppression op variant: " + row->name);
+    const bool overlaps = c.nmsVariant == 2;
+    if (c.inputShapes[0].size() != 2) return reject("non_max_suppression boxes/overlaps must be rank 2");
+    const LongType numBoxes = c.inputShapes[0][0];
+    if (overlaps) {
+      if (c.inputShapes[0][1] != numBoxes) return reject("non_max_suppression_overlaps matrix must be square");
+    } else {
+      if (c.inputShapes[0][1] != 4) return reject("non_max_suppression boxes must have 4 coordinates per row");
+    }
+    if (c.inputShapes[1].size() != 1 || c.inputLengths[1] != numBoxes)
+      return reject("non_max_suppression scores must be a 1-D vector of length numBoxes");
+    if (!DataTypeUtils::isR(c.inputTypes[0]) || c.inputTypes[1] != c.inputTypes[0])
+      return reject("non_max_suppression boxes and scores must share one floating type");
+    if (c.outputTypes[0] != DataType::INT32 || (c.outputLengths[0] > 0 && c.outputShapes[0].size() != 1))
+      return reject("non_max_suppression output must be a 1-D INT32 vector");
+    const DataType work = c.inputTypes[0] == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+    const LongType exactLimit = work == DataType::DOUBLE ? (LongType{1} << 53) : (LongType{1} << 24);
+    if (numBoxes < 0 || numBoxes > static_cast<LongType>(std::numeric_limits<int>::max()) || numBoxes >= exactLimit)
+      return reject("non_max_suppression numBoxes exceeds exact carrier range");
+    c.nmsMaxOutFromInput = inputs.size() > 2;
+    if (c.nmsMaxOutFromInput) {
+      if (c.inputLengths[2] != 1 || !DataTypeUtils::isZ(c.inputTypes[2]))
+        return reject("non_max_suppression maxOutputSize tensor must be a 1-element integer tensor");
+    } else {
+      if (numIArgs < 1 || iArgs == nullptr || iArgs[0] < 0)
+        return reject("non_max_suppression requires non-negative maxOutputSize in input 2 or iArg 0");
+      c.nmsMaxOut = iArgs[0];
+    }
+    c.nmsOverlapFromInput = inputs.size() > 3;
+    if (c.nmsOverlapFromInput) {
+      if (c.inputLengths[3] != 1 || !DataTypeUtils::isR(c.inputTypes[3]))
+        return reject("non_max_suppression overlapThreshold tensor must be a 1-element float tensor");
+    } else {
+      c.nmsOverlapThreshold = (numTArgs > 0 && tArgs != nullptr) ? tArgs[0] : 0.5;
+      if (!overlaps && (c.nmsOverlapThreshold < 0.0 || c.nmsOverlapThreshold > 1.0))
+        return reject("non_max_suppression IoU threshold must be in [0, 1]");
+    }
+    c.nmsScoreFromInput = inputs.size() > 4;
+    if (c.nmsScoreFromInput) {
+      if (c.inputLengths[4] != 1 || !DataTypeUtils::isR(c.inputTypes[4]))
+        return reject("non_max_suppression scoreThreshold tensor must be a 1-element float tensor");
+    } else {
+      c.nmsScoreThreshold = (numTArgs > 1 && tArgs != nullptr) ? tArgs[1] : -std::numeric_limits<double>::infinity();
+    }
+    c.rank = 1;
+    c.conditionShape = {numBoxes};
+    c.conditionLength = numBoxes;
+    return c;
+  }
   if (c.kind == Kind::WHERE_NP && inputs.size() == 3) {
     if (c.inputTypes[0] != DataType::BOOL || outputs.size() != 1 ||
         c.outputShapes[0] != c.inputShapes[1] || c.outputTypes[0] != c.inputTypes[1])
@@ -171,8 +227,9 @@ CoordinateCompactionContract describeCompactionContractFor(const KernelSpec* row
     if (outputs.size() != expected && !rankZeroFalse) return reject("coordinate output count does not match rank");
     for (size_t o = 0; o < outputs.size(); ++o)
       if (c.outputTypes[o] != DataType::INT64 &&
-          !(c.kind == Kind::WHERE_COORDINATES && c.outputTypes[o] == DataType::INT32))
-        return reject("coordinate output dtype must follow native INT64 (Where also supports its INT32 build ABI)");
+          !(c.kind == Kind::WHERE_COORDINATES &&
+            (c.outputTypes[o] == DataType::INT32 || DataTypeUtils::isR(c.outputTypes[o]))))
+        return reject("coordinate output dtype must follow native INT64 (Where also supports INT32 and floating output)");
     if (c.kind == Kind::WHERE_COORDINATES &&
         (c.outputShapes[0].size() != 2 || c.outputShapes[0][1] != c.rank))
       return reject("Where coordinates must have shape [trueCount, rank]");
@@ -256,6 +313,13 @@ void widenCompactionContractToUpperBound(CoordinateCompactionContract& c) {
     widen(1, c.inputLengths[0], {c.inputLengths[0]});
     return;
   }
+  if (c.kind == Kind::NON_MAX_SUPPRESSION) {
+    // output[0] = selected INT32 indices; bounded by min(maxOut, numBoxes) when maxOut is an iArg,
+    // or numBoxes when maxOut arrives as a runtime tensor input.
+    const LongType upper = c.nmsMaxOutFromInput ? c.conditionLength : std::min(c.nmsMaxOut, c.conditionLength);
+    widen(0, upper, {upper});
+    return;
+  }
   // IN_TOP_K and any other row: output shape is already fixed, nothing to
   // widen.
 }
@@ -268,6 +332,13 @@ CoordinateCompactionContract compactionProbeContract(const KernelSpec& row, Data
     for (LongType extent : shape) length *= extent;
     return CompactionOperand{std::move(shape), length, dt};
   };
+  if (row.compactionKind == Kind::NON_MAX_SUPPRESSION) {
+    const LongType cols = row.name == "non_max_suppression_overlaps" ? 3 : 4;
+    ins = {tensor(type, {3, cols}), tensor(type, {3})};
+    outs = {tensor(DataType::INT32, {3})};
+    const LongType maxOut = 3;
+    return describeCompactionContractFor(&row, &maxOut, 1, ins, outs);
+  }
   if (row.compactionKind == Kind::IN_TOP_K) {
     ins = {tensor(type, {2, 2}), tensor(DataType::INT64, {2})};
     outs = {tensor(DataType::BOOL, {2})};

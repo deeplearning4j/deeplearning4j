@@ -448,9 +448,9 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
       if (inPlace) {
         // onnx_multi_head_attention's in-place KV cache (onnx_multi_head_attention.cpp:306-353): the current K/V rows
         // [B, S, kvH * D] are written into the BHSD caches at row P (input 6) and attention runs over the caches with
-        // seqK = C. S must equal the query rows; a causal window over more than one query row stays declined.
+        // seqK = C. S must equal the query rows; attentionCacheExclusion / attentionSplitKeyExcludedGraph anchor query
+        // row qi at pos + qi and cap keys at min(pos + curSeq, cacheMaxSeq) for any seqQ >= 1.
         if (curSeq != seqQ) return reject("in-place KV cache writes " + std::to_string(curSeq) + " rows for " + std::to_string(seqQ) + " query rows");
-        if (c.causal && seqQ != 1) return reject("causal in-place KV-cache attention over " + std::to_string(seqQ) + " query rows");
         // The position is one integer element, the same rule dot_product_attention_v2 applies to its cache position.
         if (lenOf(binding.positionInput) != 1 || !isIntegerScalarType(resolveDtype(src(binding.positionInput))))
           return reject("cache position is not one integer element");
@@ -474,16 +474,16 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
         operands.push_back(c.pastVSrc);
         seqK = pastSeq + curSeq;
       }
-    } else if (inPlace) {
-      return reject("in-place KV cache (cache position input) without past K/V caches");
     } else {
+      // Native (onnx_multi_head_attention.cpp:219) sets useInPlaceKv only when cachePosInput AND pastKey AND pastValue
+      // are all present; without past K/V caches, cachePosInput is ignored and normal self-attention runs.
       seqK = pastSeq + curSeq;
     }
     // The same absent rule for the bias: native broadcasts a rank >= 1 one-element
-    // bias to every logit, so it is present here too; takeBias rejects a bias the
-    // contract cannot index, which leaves the slot to native.
+    // bias to every logit, so it is present here too; forward4D (FlashAttentionHelper.cpp:4370)
+    // slices a wider bias to its leading seqKV columns, matching AttentionStageHooks's biasSliceShape.
     if (lenOf(binding.biasInput) > 0 && rankOf(binding.biasInput) > 0) {
-      const std::string why = takeBias(binding.biasInput, seqK, false);
+      const std::string why = takeBias(binding.biasInput, seqK, true);
       if (!why.empty()) return reject(why);
     }
   } else {
@@ -596,9 +596,10 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
   // matched and the unrelated decline (gguf) that still applies on every lane.
   const bool onnxPresentKvProducible = binding.packedHeads;
   const bool v2ScoresLogitsProducible = binding.cacheWrite;
-  // dot_product_attention's softmax weights (output 1, outputWeights): the staged native-mirror
-  // program's own probabilities, written by its ATTENTION_WEIGHTS part (AttentionBpTemplates.h).
-  const bool dpaWeightsProducible = c.channelFirst;
+  // dot_product_attention / multi_head_dot_product_attention softmax weights (output 1,
+  // outputWeights): the staged native-mirror program's own probabilities, written by its
+  // ATTENTION_WEIGHTS part (AttentionBpTemplates.h).
+  const bool dpaWeightsProducible = c.channelFirst || c.projected;
   for (int o = 1; o < static_cast<int>(slot.outputs.size()); o++) {
     if (!outputMaterialized(slot.outputs[static_cast<size_t>(o)])) continue;
     if (auxOutputsElided && static_cast<size_t>(o) < slot.optionalOutputs.size() &&
@@ -606,9 +607,15 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
       continue;
     const int aux = n + o;
     if (dpaWeightsProducible && o == 1) {
-      // DECLARE_SHAPE_FN(dot_product_attention): matmul(keys, queries, transX) -> [B, (H,) keys, queries].
-      auto expectedWeights = qDims;
-      expectedWeights[qDims.size() - 2] = seqK;
+      // DECLARE_SHAPE_FN(dot_product_attention): [B, (H,) keys, queries].
+      // DECLARE_SHAPE_FN(multi_head_dot_product_attention): [B, H, keys, queries].
+      std::vector<LongType> expectedWeights;
+      if (c.projected) {
+        expectedWeights = {batch, qHeads, seqK, seqQ};
+      } else {
+        expectedWeights = qDims;
+        expectedWeights[qDims.size() - 2] = seqK;
+      }
       if (resolveShape(aux) != expectedWeights || resolveDtype(aux) != qType)
         return reject("weights output " + dimsStr(resolveShape(aux)) + " " + DataTypeUtils::asString(resolveDtype(aux)) +
                       " differs from expected " + dimsStr(expectedWeights) + " " + DataTypeUtils::asString(qType));

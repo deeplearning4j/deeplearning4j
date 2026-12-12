@@ -21956,6 +21956,19 @@ public static final long
 // #if NOT_EXCLUDED(OP_Log1p)
 // #endif
 
+/**
+ * Log10: the base-10 logarithm of each element (ADR-0196's sd_log10_raw), evaluated in DOUBLE and narrowed once to
+ * the float type input and output share. No zero guard: log10(0) is -inf and a negative element is NaN. Alias: log10.
+ *
+ * Input arrays:
+ *    0: x, any float type
+ *
+ * Output arrays:
+ *    0: log10(x), x's shape and type (in-place capable)
+ */
+// #if NOT_EXCLUDED(OP_Log10)
+// #endif
+
 // #if NOT_EXCLUDED(OP_reverse)
 // #endif
 

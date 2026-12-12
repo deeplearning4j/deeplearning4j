@@ -49,6 +49,7 @@
 #ifndef LIBND4J_KERNELSPEC_INDEXED_WRITE_STAGE_HOOKS_H
 #define LIBND4J_KERNELSPEC_INDEXED_WRITE_STAGE_HOOKS_H
 
+#include <graph/kernelspec/CarriedStageHooks.h>
 #include <graph/kernelspec/CompactionTemplates.h>
 #include <graph/kernelspec/OrderTemplates.h>
 #include <graph/kernelspec/ScatterIndexTemplates.h>
@@ -716,6 +717,23 @@ RouteVerdict admitFamilyStage(FamilyTag<RowProgramKind::COMPACTION>, Lane& lane,
   if (!program.supported()) return program.reason;
   const KernelStage& stage = stages.stages.at(s);
   const CompactionPart part = compactionPartOf(stage.part);
+  if (part == CompactionPart::NMS) {
+    if constexpr (!carried::carriesRegion<Lane>()) {
+      return carried::laneReason<Lane>(d.kind);
+    } else {
+      const ProgramAdmission answer = programAdmissionOn<Lane>(d, tables);
+      if (answer.state != ProgramAnswerState::DECLARED)
+        THROW_EXCEPTION("COMPACTION NMS admission: the program-primitive table states no answer for this dispatch");
+      RouteVerdict why = carried::requireCarriedTokens(d.kind, tables, answer.tokens);
+      const LaneTypes values = dispatchLaneTypes(d, stage);
+      for (const ProgramRegionGraph& g : program.use(CompactionPart::NMS, 0).graphs) {
+        if (!why.empty()) break;
+        why = carried::admitBoundGraph(lane, tables, values, *g.graph, g.inputs, g.predicate, g.role.c_str());
+      }
+      const RouteVerdict restore = bindLaneTypes(lane, values);
+      return why.empty() ? restore : why;
+    }
+  }
   std::vector<LongType> shape{stage.rows};
   std::vector<TensorOp> tokens;
   if constexpr (LaneWholeSpace<Lane>::value) {
@@ -754,6 +772,23 @@ void emitFamilyStage(FamilyTag<RowProgramKind::COMPACTION>, Lane& lane, const Ke
   if (!program.supported()) THROW_EXCEPTION(program.reason.c_str());
   const KernelStage& stage = stages.stages.at(s);
   const CompactionPart part = compactionPartOf(stage.part);
+  if (part == CompactionPart::NMS) {
+    if constexpr (!carried::carriesRegion<Lane>()) {
+      carried::unadmittedCarried<RowProgramKind::COMPACTION>();
+    } else {
+      LongType outputCap = 0;
+      if (!d.slot.outputs.empty() && !d.slot.outputs[0].empty()) {
+        outputCap = 1;
+        for (LongType ext : d.slot.outputs[0].shape) outputCap *= ext;
+      }
+      auto work = carried::carriedRegion(lane, tables, io, d, stage, stages, /*scratch=*/0);
+      auto countScratch = carried::carriedRegion(lane, tables, io, d, stage, stages, /*scratch=*/1);
+      row_dispatch::storeMemberRegion(
+          stage, io, [&]() { emitCompactionNms(work, countScratch, program, outputCap); }, epilogue);
+      carried::restoreTypes(lane, d, stage);
+    }
+    return;
+  }
   std::vector<LongType> shape{stage.rows};
   if constexpr (LaneWholeSpace<Lane>::value) {
     if constexpr (HasWholeSpaceCoordinates<Lane>::value) {

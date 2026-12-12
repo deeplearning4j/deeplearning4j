@@ -39,6 +39,7 @@ bool idHasAlpha(int id) { return id == 3 || id == 4 || id == 5 || id == 6 || id 
 bool idHasBeta(int id) { return id == 3 || id == 6; }
 
 std::vector<double> activationScalars(int opId, double alpha, double beta) {
+  if (denseRecurrenceActivationNeedsAggregate(opId, alpha, beta)) return {alpha, beta};
   if (idHasBeta(opId)) return {alpha, beta};
   if (idHasAlpha(opId)) return {alpha};
   return {};
@@ -113,10 +114,19 @@ int outputSource(const SlotDescriptor& slot, int output) { return static_cast<in
 int numInputsOf(const SlotDescriptor& slot) { return static_cast<int>(slot.inputs.size()); }
 int numOutputsOf(const SlotDescriptor& slot) { return static_cast<int>(slot.outputs.size()); }
 
+Expr denseRecurrenceActivationFor(ExprGraph& g, int opId, Expr x, int scalarBase, bool customHardSigmoid) {
+  if (customHardSigmoid) {
+    // helpers/impl/lstmLayer.cpp lstmHardSigmoid_: Affine(alpha, beta) then ClipByValue(0, 1)
+    // in AggregateType<T>, narrowed once at gate store (no intermediate storageRound).
+    return clamp(g.scalarParam(scalarBase) * x + g.scalarParam(scalarBase + 1), g.c(0.0), g.c(1.0));
+  }
+  return denseRecurrenceActivation(g, opId, x, scalarBase);
+}
+
 // gateActivation / outActivation: always a single-input activation(x) graph,
 // reused verbatim for every "sigmoid-class"/"output-class" gate of every op.
-ExprGraph singleInputActivationGraph(int opId) {
-  return exprGraphOf([=](ExprGraph& g) { return denseRecurrenceActivation(g, opId, g.input(0), 0); });
+ExprGraph singleInputActivationGraph(int opId, bool customHardSigmoid = false) {
+  return exprGraphOf([=](ExprGraph& g) { return denseRecurrenceActivationFor(g, opId, g.input(0), 0, customHardSigmoid); });
 }
 
 // gru's reset/update gate activation (gruActivate's ru-block call,
@@ -131,20 +141,20 @@ ExprGraph singleInputActivationGraph(int opId) {
 // textually untouched. scalarParam(0) is the clip bound when hasClip, so the
 // activation id's own alpha/beta shift to scalarBase=1; describeGru prepends
 // clip to p.gateScalars to match.
-ExprGraph gruGateActivationGraph(int gateAct, bool hasClip) {
+ExprGraph gruGateActivationGraph(int gateAct, bool hasClip, bool customHardSigmoid = false) {
   return exprGraphOf([=](ExprGraph& g) {
     Expr x = g.input(0);
     const int scalarBase = hasClip ? 1 : 0;
     if (hasClip) x = clamp(x, -g.scalarParam(0), g.scalarParam(0));
-    return denseRecurrenceActivation(g, gateAct, x, scalarBase);
+    return denseRecurrenceActivationFor(g, gateAct, x, scalarBase, customHardSigmoid);
   });
 }
 
 // cellActivation bindings -- see DenseRecurrenceProgram::cellActivation's
 // banner comment in DenseRecurrenceContract.h for the full per-kind input
 // binding this mirrors exactly.
-ExprGraph cellActivationSingleInput(int opId) {
-  return exprGraphOf([=](ExprGraph& g) { return denseRecurrenceActivation(g, opId, g.input(0), 0); });
+ExprGraph cellActivationSingleInput(int opId, bool customHardSigmoid = false) {
+  return exprGraphOf([=](ExprGraph& g) { return denseRecurrenceActivationFor(g, opId, g.input(0), 0, customHardSigmoid); });
 }
 
 ExprGraph cellActivationIdentity() {
@@ -172,25 +182,25 @@ ExprGraph cellActivationIdentity() {
 // (helpers/impl/gru.cpp's gruTimeLoop, slot 4) clamps zc (the full, already-biased
 // sum) before activation; scalarParam(0) is the clip bound when present,
 // shifting the activation id's own alpha/beta to scalarBase=1.
-ExprGraph gruCellActivationNotLinearBeforeReset(int cellAct, bool hasClip, bool hasBRc) {
+ExprGraph gruCellActivationNotLinearBeforeReset(int cellAct, bool hasClip, bool hasBRc, bool customHardSigmoid = false) {
   return exprGraphOf([=](ExprGraph& g) {
     Expr zc = g.input(0) + g.input(1);
     if (hasBRc) zc = zc + g.input(2);
     const int scalarBase = hasClip ? 1 : 0;
     if (hasClip) zc = clamp(zc, -g.scalarParam(0), g.scalarParam(0));
-    return denseRecurrenceActivation(g, cellAct, zc, scalarBase);
+    return denseRecurrenceActivationFor(g, cellAct, zc, scalarBase, customHardSigmoid);
   });
 }
 
 // gru, linearBeforeReset == true: activation(zc_x + r * zc_h), zc_h the
 // UN-gated linear recurrent term (recurrentProjection's own candidate
 // slice). Same clip convention as the not-linearBeforeReset variant above.
-ExprGraph gruCellActivationLinearBeforeReset(int cellAct, bool hasClip) {
+ExprGraph gruCellActivationLinearBeforeReset(int cellAct, bool hasClip, bool customHardSigmoid = false) {
   return exprGraphOf([=](ExprGraph& g) {
     Expr zc = g.input(0) + g.input(2) * g.input(1);
     const int scalarBase = hasClip ? 1 : 0;
     if (hasClip) zc = clamp(zc, -g.scalarParam(0), g.scalarParam(0));
-    return denseRecurrenceActivation(g, cellAct, zc, scalarBase);
+    return denseRecurrenceActivationFor(g, cellAct, zc, scalarBase, customHardSigmoid);
   });
 }
 
@@ -325,15 +335,6 @@ DenseRecurrenceContract describeLstmLayer(const SlotDescriptor& slot, const std:
   const double cellAlpha = args.cellAlpha, cellBeta = args.cellBeta;
   const double outAlpha = args.outAlpha, outBeta = args.outBeta;
 
-  if (denseRecurrenceActivationNeedsAggregate(gateAct, gateAlpha, gateBeta) ||
-      denseRecurrenceActivationNeedsAggregate(cellAct, cellAlpha, cellBeta) ||
-      denseRecurrenceActivationNeedsAggregate(outAct, outAlpha, outBeta)) {
-    return declineContract(
-        "lstmLayer: HardSigmoid with non-default alpha/beta routes through native's AggregateType path, "
-        "which this contract does not model",
-        row);
-  }
-
   DenseRecurrenceContract c;
   c.row = row;
   c.direction = static_cast<DenseRecurrenceDirection>(directionMode);
@@ -451,14 +452,8 @@ DenseRecurrenceContract describeGru(const SlotDescriptor& slot, const std::vecto
   const double cellAlpha = args.cellAlpha, cellBeta = args.cellBeta;
   const double clip = args.clip;
   const bool hasClip = clip >= 0.0;
-
-  if (denseRecurrenceActivationNeedsAggregate(gateAct, gateAlpha, gateBeta) ||
-      denseRecurrenceActivationNeedsAggregate(cellAct, cellAlpha, cellBeta)) {
-    return declineContract(
-        "gru: HardSigmoid with non-default alpha/beta routes through native's AggregateType path, which "
-        "this contract does not model",
-        row);
-  }
+  const bool customGateHardSigmoid = denseRecurrenceActivationNeedsAggregate(gateAct, gateAlpha, gateBeta);
+  const bool customCellHardSigmoid = denseRecurrenceActivationNeedsAggregate(cellAct, cellAlpha, cellBeta);
 
   DenseRecurrenceContract c;
   c.row = row;
@@ -505,7 +500,7 @@ DenseRecurrenceContract describeGru(const SlotDescriptor& slot, const std::vecto
   p.hasRecurrentProjection = true;
   p.recurrentProjection = matmulGemmProgram(1.0, 0.0, accType);
 
-  p.gateActivation = gruGateActivationGraph(gateAct, hasClip);
+  p.gateActivation = gruGateActivationGraph(gateAct, hasClip, customGateHardSigmoid);
   p.gateScalars = activationScalars(gateAct, gateAlpha, gateBeta);
   // Clip occupies scalarParam(0) in gruGateActivationGraph/
   // gruCellActivation{Not,}LinearBeforeReset when hasClip; prepend so the
@@ -514,7 +509,7 @@ DenseRecurrenceContract describeGru(const SlotDescriptor& slot, const std::vecto
 
   if (linearBeforeReset) {
     p.hasCandidateRecurrentProjection = false;
-    p.cellActivation = gruCellActivationLinearBeforeReset(cellAct, hasClip);
+    p.cellActivation = gruCellActivationLinearBeforeReset(cellAct, hasClip, customCellHardSigmoid);
   } else {
     p.hasCandidateRecurrentProjection = true;
     p.candidateRecurrentProjection = matmulGemmProgram(1.0, 0.0, accType);
@@ -523,7 +518,7 @@ DenseRecurrenceContract describeGru(const SlotDescriptor& slot, const std::vecto
     // args.bRcInput >= 0 is the exact same wiring decision that set c.bRcSrc
     // above; this graph's own input arity (2 vs 3) must agree with it so the
     // driver's per-call Values{...} list always matches what the graph reads.
-    p.cellActivation = gruCellActivationNotLinearBeforeReset(cellAct, hasClip, args.bRcInput >= 0);
+    p.cellActivation = gruCellActivationNotLinearBeforeReset(cellAct, hasClip, args.bRcInput >= 0, customCellHardSigmoid);
   }
   p.cellScalars = activationScalars(cellAct, cellAlpha, cellBeta);
   if (hasClip) p.cellScalars.insert(p.cellScalars.begin(), clip);
@@ -693,9 +688,11 @@ DenseRecurrenceContract describeElmanRnn(const SlotDescriptor& slot, const std::
 void lstmLayerStepAlgebra(DenseRecurrenceProgram& p, int gateAct, double gateAlpha, double gateBeta,
                           int cellAct, double cellAlpha, double cellBeta, int outAct, double outAlpha,
                           double outBeta, double cellClip) {
-  p.gateActivation = singleInputActivationGraph(gateAct);
+  p.gateActivation =
+      singleInputActivationGraph(gateAct, denseRecurrenceActivationNeedsAggregate(gateAct, gateAlpha, gateBeta));
   p.gateScalars = activationScalars(gateAct, gateAlpha, gateBeta);
-  p.cellActivation = cellActivationSingleInput(cellAct);
+  p.cellActivation =
+      cellActivationSingleInput(cellAct, denseRecurrenceActivationNeedsAggregate(cellAct, cellAlpha, cellBeta));
   p.cellScalars = activationScalars(cellAct, cellAlpha, cellBeta);
 
   p.hasCellClip = cellClip != 0.0;
@@ -704,7 +701,8 @@ void lstmLayerStepAlgebra(DenseRecurrenceProgram& p, int gateAct, double gateAlp
   if (p.hasCellClip) p.stateScalars = {cellClip};
 
   p.hasOutActivation = true;
-  p.outActivation = singleInputActivationGraph(outAct);
+  p.outActivation =
+      singleInputActivationGraph(outAct, denseRecurrenceActivationNeedsAggregate(outAct, outAlpha, outBeta));
   p.outScalars = activationScalars(outAct, outAlpha, outBeta);
 
   p.hasOutputCombine = true;

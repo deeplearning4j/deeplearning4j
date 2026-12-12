@@ -16,10 +16,11 @@
 // exactly as before. The row states the native contract the catalog checks -- identity, arity, a sample call native
 // executes, admission through native DECLARE_TYPES (effectiveKernelSpecDtypes, so the hand mask narrows nothing) --
 // and its notes name the primitive whose landing upgrades it to a program:
-//   invert_permutation  (a) a computed-index scatter (REPLACE: out[perm[i]] = i) behind (b) a per-call value guard
-//                       (native throws on a duplicate or out-of-range entry, invertPermutation.cpp).
-//   dynamic_partition   per-partition row counts read from the indices (DYNAMIC_OUTPUT_SIZE) and a stable
-//                       compaction into each output.
+//   invert_permutation  no longer body-less: a RowGraph (below) folding the positions by the permutation's entries,
+//                       behind a per-call value guard (native throws on a duplicate or out-of-range entry,
+//                       invertPermutation.cpp).
+//   dynamic_partition   no longer body-less: a RowGraph per partition count (below); each output's row count is that
+//                       output's own leading extent, which native's shape function counted from the indices.
 //   dynamic_stitch      (a) over variadic index operands, the output extent max(index) + 1 (DYNAMIC_OUTPUT_SIZE).
 //   tear                (d) a TAD-split LayoutExpansion (one output per TAD along the iArg dimensions).
 //   reverse_sequence    (b) a per-call guard on the sequence lengths and per-call iArg axes (seqDim, batchDim) in
@@ -192,38 +193,59 @@ bool registerLYRows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
-  // Body-less rows (see the note at the top): no program, so native runs each.
 #if NOT_EXCLUDED(OP_invert_permutation)
   // invert_permutation (transforms/invertPermutation.cpp:33-47): a vector permutation of [0, N), ANY same mode;
-  // output[input[i]] = i. Sample the permutation {2, 0, 3, 1} -> {1, 3, 0, 2}.
-  require(KernelSpecBuilder("invert_permutation")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
-              .dtypes(KDT_COMMON_TYPES)
-              .inputs(1)
-              .sampleInputShapes({{4}})
-              .sampleInputValues({{2.0, 0.0, 3.0, 1.0}})
-              .notes("body-less: output[input[i]] = i; needs (a) a computed-index scatter (REPLACE) behind (b) a "
-                     "per-call permutation guard")
-              .registerSpec(&rowErr));
+  // output[input[i]] = i. Sample the permutation {1, 0}: the sample is cast to every swept type, and BOOL holds
+  // only the entries 0 and 1, so a longer permutation is {1, 0, 1, 1} there, which native and the guard both
+  // refuse as duplicates. Longer permutations run through Permute's gradient (SecondOrderGradientTestSweep).
+  // Composite: kInvertPermutationGraph (RowGraph.cpp buildInvertPermutationGraph), the positions folded by the
+  // permutation's own entries; the per-call permutation guard is checkInvertPermutationOnHost
+  // (IndexMovementSlot.cpp).
+  {
+    extern const RowGraph kInvertPermutationGraph;
+    require(KernelSpecBuilder("invert_permutation")
+                .category(KernelCategory::FUSED_LLM)
+                .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+                .dtypes(KDT_COMMON_TYPES)
+                .inputs(1)
+                .sampleInputShapes({{2}})
+                .sampleInputValues({{1.0, 0.0}})
+                .notes("composite RowGraph: output[input[i]] = i as the positions 0..N-1 keyed-folded by the input's "
+                       "entries into N classes, behind a per-call permutation guard on a host-current input")
+                .composite(&kInvertPermutationGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
+
+  // Body-less rows (see the note at the top): no program, so native runs each.
 
 #if NOT_EXCLUDED(OP_dynamic_partition)
   // dynamic_partition (transforms/dynamic_parititon.cpp:34-118): data ANY and partition ids of the data's leading
   // shape; iArg 0 numPartitions required; output e holds the data slices whose id is e, in order (an id outside
   // [0, numPartitions) belongs to none); numeric, BOOL, FP8 and string outputs. Sample [4, 3] over ids {0, 2, 0, 1}
-  // -> [2, 3], [1, 3], [1, 3].
-  require(KernelSpecBuilder("dynamic_partition")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
-              .dtypes(KDT_ALL_TYPES)
-              .inputs(2)
-              .iArgDefault("numPartitions", 0, 3)
-              .sampleInputShapes({{4, 3}})
-              .literalIntInput(1, {0, 2, 0, 1}, DataType::INT32, {4})
-              .notes("body-less: a stable split of the data slices by partition id, each output's row count read from "
-                     "the ids (DYNAMIC_OUTPUT_SIZE); needs a stable per-partition compaction primitive")
-              .registerSpec(&rowErr));
+  // -> [2, 3], [1, 3], [1, 3]. One RowGraph per partition count up to 4 (RowGraph.cpp buildDynamicPartitionGraph): per
+  // partition, a stable partition of the slice ordinals (its members first, a scatter_add at each slice's own
+  // destination) and a gather of the first n_p of them, n_p being that output's leading extent.
+  {
+    extern const RowGraph kDynamicPartition3Graph;
+    extern const RowGraph kDynamicPartition1Graph;
+    extern const RowGraph kDynamicPartition2Graph;
+    extern const RowGraph kDynamicPartition4Graph;
+    require(KernelSpecBuilder("dynamic_partition")
+                .category(KernelCategory::FUSED_LLM)
+                .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+                .dtypes(KDT_ALL_TYPES)
+                .inputs(2)
+                .iArgDefault("numPartitions", 0, 3)
+                .sampleInputShapes({{4, 3}})
+                .literalIntInput(1, {0, 2, 0, 1}, DataType::INT32, {4})
+                .notes("composite RowGraph per partition count <= 4: a stable split of the data slices by partition id, "
+                       "each output's row count that output's own leading extent (a string, FP8 or converting call, "
+                       "non-integer ids and more than 4 partitions decline)")
+                .composite(&kDynamicPartition3Graph)
+                .compositeAlternatives({&kDynamicPartition1Graph, &kDynamicPartition2Graph, &kDynamicPartition4Graph})
+                .registerSpec(&rowErr));
+  }
 #endif
 
 #if NOT_EXCLUDED(OP_dynamic_stitch)

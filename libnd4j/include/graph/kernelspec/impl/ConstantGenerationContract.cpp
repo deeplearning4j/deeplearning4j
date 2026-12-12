@@ -247,7 +247,7 @@ EyeContract describeEyeContract(const SlotDescriptor& slot) {
       const std::string why = constantValuesReason(slot, i);
       if (!why.empty()) return reject(why);
       const SlotOperand& op = slot.inputs[static_cast<size_t>(i)];
-      if (op.shape.size() != 1) return reject("eye tensor input " + std::to_string(i) + " must be 1D");
+      if (op.shape.size() > 1) return reject("eye tensor input " + std::to_string(i) + " must be scalar or 1D");
       for (double v : op.values) params.push_back(static_cast<LongType>(v));
     }
   }

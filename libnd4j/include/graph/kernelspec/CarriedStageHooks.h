@@ -258,7 +258,7 @@ struct CarriedRegion {
   const RowDispatch& d;
   LaneTypes values;
   LaneTypes gates;
-  int scratch = -1;  // the stage scratch scratchLoad / scratchStore address
+  int scratch = -1;  // the lane scratch slot scratchLoad / scratchStore address (carriedRegion resolves it)
   DataType scratchType = DataType::UNKNOWN;  // physical KernelScratch::type, independent of compute/output storage
 
   kernel_templates::Emitter<Lane> bound(const LaneTypes& types) const {
@@ -296,6 +296,9 @@ struct CarriedRegion {
   // static_cast does; the lane's exact bridge then makes the Index.
   Index indexOfValue(const Value& number) {
     return LaneIndexBridge<Lane>::index(lane, bound(values).narrow(number, DataType::INT64, values.compute));
+  }
+  Value valueOfIndex(const Index& idx) {
+    return bound(values).widen(LaneIndexBridge<Lane>::value(lane, idx), DataType::INT64);
   }
 
   Value load(int input, const Indices& coords) {
@@ -379,14 +382,13 @@ struct CarriedRegion {
     if (scratch < 0 || scratchType == DataType::UNKNOWN)
       THROW_EXCEPTION("carried scratch load has no declared physical storage type");
     const auto e = bound(values);
-    return e.widen(LaneComputedScratch<Lane>::loadAt(lane, io.scratchBase + scratch, element), scratchType);
+    return e.widen(LaneComputedScratch<Lane>::loadAt(lane, scratch, element), scratchType);
   }
   void scratchStore(const Index& element, const Value& value) {
     if (scratch < 0 || scratchType == DataType::UNKNOWN)
       THROW_EXCEPTION("carried scratch store has no declared physical storage type");
     const auto e = bound(values);
-    LaneComputedScratch<Lane>::storeAt(lane, io.scratchBase + scratch, element,
-                                      e.narrow(value, scratchType, values.compute));
+    LaneComputedScratch<Lane>::storeAt(lane, scratch, element, e.narrow(value, scratchType, values.compute));
   }
 };
 
@@ -400,18 +402,26 @@ template <typename Lane>
 CarriedRegion<Lane> carriedRegion(Lane& lane, const KernelLane<Lane>& tables, DispatchIO<Lane>& io,
                                   const RowDispatch& d, const KernelStage& stage, const KernelStages& allStages,
                                   int scratch = -1) {
+  // `scratch` is a place in the stage's binding list. A carried stage binds its program's own pool in pool order
+  // (singleInvocationStage, CtcStageHooks.cpp's familyStages), so place k is pool entry k of `allStages`: that entry
+  // states the physical type. The list's entry at that place is the ordinal the emitting kernel stage binds -- the
+  // program's own, or, for a part flattened into a composing row, the composing pool's ordinal
+  // (rebaseFlattenedPartScratch), which is no index into the part's own pool. The lane slot is that ordinal's place
+  // in the emitting stage's bindings (DispatchIO::scratchSlot): for a row of its own the place itself, for a
+  // flattened part the place after the composing stage's `touched` ordinals (appendPartStages).
   DataType scratchType = DataType::UNKNOWN;
+  int slot = -1;
   if (scratch >= 0) {
-    if (static_cast<size_t>(scratch) >= stage.scratch.size())
-      THROW_EXCEPTION("carried stage scratch index is outside its binding list");
-    const int ordinal = stage.scratch.at(static_cast<size_t>(scratch));
-    if (ordinal < 0 || static_cast<size_t>(ordinal) >= allStages.scratch.size())
+    const size_t place = static_cast<size_t>(scratch);
+    if (place >= stage.scratch.size()) THROW_EXCEPTION("carried stage scratch index is outside its binding list");
+    if (place >= allStages.scratch.size())
       THROW_EXCEPTION("carried stage scratch binding is outside its physical allocation list");
-    scratchType = allStages.scratch.at(static_cast<size_t>(ordinal)).type;
+    scratchType = allStages.scratch.at(place).type;
     if (scratchType == DataType::UNKNOWN || scratchType == DataType::INHERIT)
       THROW_EXCEPTION("carried stage scratch has no declared physical storage type");
+    slot = io.stageScratch.empty() ? io.scratchBase + scratch : io.scratchSlot(stage.scratch.at(place));
   }
-  return CarriedRegion<Lane>{lane, tables, io, d, dispatchLaneTypes(d, stage), positionDomain(d, stage), scratch,
+  return CarriedRegion<Lane>{lane, tables, io, d, dispatchLaneTypes(d, stage), positionDomain(d, stage), slot,
                              scratchType};
 }
 
@@ -863,14 +873,15 @@ RouteVerdict admitFamilyStage(FamilyTag<RowProgramKind::LINALG>, Lane& lane, con
     if (answer.state != ProgramAnswerState::DECLARED)
       THROW_EXCEPTION("LINALG admission: the program-primitive table states no answer for this dispatch");
     const KernelStage& stage = stages.stages.at(s);
-    // The table's answer (ADR-0151 §7): LOOP, WIDEN, NARROW, BROADCAST, FILL, unconditionally.
+    // The table's answer (ADR-0151 §7): LOOP, WHEN, WIDEN, NARROW, BROADCAST, FILL, unconditionally.
     why = carried::requireCarriedTokens(kind, tables, answer.tokens);
+    if (why.empty()) why = tables.tensors.predicateRejection(PredicateScope::PER_LANE);
     const LaneTypes values = dispatchLaneTypes(d, stage);
     const LinalgGeometry geometry = carried::linalgGeometryOf(d);
     const LinalgGraphs graphs = linalgGraphsOf(geometry);
     for (const LinalgGraphUse& use : linalgGraphUses(geometry, graphs)) {
       if (!why.empty()) break;
-      why = carried::admitBoundGraph(lane, tables, values, use.graph, use.inputs, false, use.what);
+      why = carried::admitBoundGraph(lane, tables, values, use.graph, use.inputs, use.predicate, use.what);
     }
     const RouteVerdict restore = bindLaneTypes(lane, values);
     return why.empty() ? restore : why;
@@ -888,7 +899,7 @@ void emitFamilyStage(FamilyTag<RowProgramKind::LINALG>, Lane& lane, const Kernel
     const LinalgGeometry geometry = carried::linalgGeometryOf(d);
     auto region = carried::carriedRegion(lane, tables, io, d, stage, stages, /*scratch=*/0);
     row_dispatch::storeMemberRegion(
-        stage, io, [&]() { emitLinalgProgram(region, geometry, io.row()); }, epilogue);
+        stage, io, [&]() { emitLinalgProgram(region, geometry, io.row(), stage.part); }, epilogue);
     carried::restoreTypes(lane, d, stage);
   }
 }

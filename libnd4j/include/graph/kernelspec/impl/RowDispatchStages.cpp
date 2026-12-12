@@ -310,6 +310,12 @@ std::string stageLoopRegions(const KernelStages& stages, std::vector<StageLoopEv
 //   stage cannot name.
 // - A separable part's own pool is addressed by its own operand ordinals, never by the composing pool's.
 // Each of those needs its own placement contract before it can flatten.
+// A LINALG part has one: its one stage is one invocation per matrix of the batch (CarriedStageHooks.cpp's
+// familyStages), its lane types are the contract's work and storage types whatever the stage, and its carried region
+// resolves the stage's scratch through the emitting stage's bindings (CarriedStageHooks.h's carriedRegion), so the
+// `touched` ordinals before it shift nothing. It is the part a converted row call of a LINALG op is
+// (describeConvertedRowCall: matrix_determinant, log_matrix_determinant and logdet of a non-floating matrix, behind
+// the cast node of their VALUE input).
 static std::string appendPartStages(const RowDispatch& part, const KernelStages& own, const std::vector<int>& touched,
                                     size_t declaredPool, int partIndex, KernelStages& result) {
   for (int ordinal : touched)
@@ -317,11 +323,16 @@ static std::string appendPartStages(const RowDispatch& part, const KernelStages&
   const bool flattens =
       (part.kind == RowProgramKind::CONVOLUTION && !isSeparableConvolutionWithPointwise(part)) ||
       part.kind == RowProgramKind::WINDOW || part.kind == RowProgramKind::ORDER ||
+      part.kind == RowProgramKind::MAP || part.kind == RowProgramKind::REDUCE ||
+      part.kind == RowProgramKind::LOSS_REDUCTION || part.kind == RowProgramKind::SCAN ||
+      part.kind == RowProgramKind::LINALG || part.kind == RowProgramKind::ATTENTION ||
+      part.kind == RowProgramKind::KV_SCATTER_DYNAMIC ||
+      part.kind == RowProgramKind::COMPACTION ||
       (part.kind == RowProgramKind::NORM && part.normProgram.windowed);
   if ((own.stages.size() != 1 || !own.scratch.empty()) && !flattens)
     return "is a " + std::to_string(own.stages.size()) + "-stage program with " + std::to_string(own.scratch.size()) +
-           " scratch slot(s) of its own; only plain CONVOLUTION, WINDOW, ORDER, and windowed NORM parts' stages "
-           "flatten into a composing row (appendPartStages)";
+           " scratch slot(s) of its own; only plain CONVOLUTION, WINDOW, ORDER, MAP, REDUCE, LOSS_REDUCTION, SCAN, "
+           "LINALG, ATTENTION, KV_SCATTER_DYNAMIC, COMPACTION, and windowed NORM parts' stages flatten into a composing row (appendPartStages)";
   std::vector<int> reindex(own.scratch.size());
   for (size_t i = 0; i < own.scratch.size(); ++i) {
     reindex[i] = static_cast<int>(result.scratch.size());
@@ -349,7 +360,10 @@ static std::string appendPartStages(const RowDispatch& part, const KernelStages&
     // as rank-0 scratch beside two [K] real outputs (KernelLaneCoverage.cpp's ROWCALL_PART_SPACE witness).
     if (!stage.spaceIsStated() && !part.slot.outputs.empty()) {
       if (part.kind == RowProgramKind::ORDER || (part.kind == RowProgramKind::WINDOW && stage.part == 1) ||
-          (part.kind == RowProgramKind::NORM && part.normProgram.windowed)) {
+          (part.kind == RowProgramKind::NORM && part.normProgram.windowed) ||
+          part.kind == RowProgramKind::LOSS_REDUCTION || part.kind == RowProgramKind::SCAN ||
+          part.kind == RowProgramKind::LINALG || part.kind == RowProgramKind::ATTENTION ||
+          part.kind == RowProgramKind::COMPACTION || stage.gridPass == 0) {
         stage.space = {stage.rows};
         stage.spaceStated = true;
       } else {
@@ -1040,6 +1054,36 @@ LaneTypes dispatchLaneTypes(const RowDispatch& d, const KernelStage& stage) {
           const KernelStages own = familyStages(FamilyTag<RowProgramKind::ORDER>{}, part, LaneTableTraits{});
           if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
             partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::LOSS_REDUCTION) {
+          const KernelStages own = familyStages(FamilyTag<RowProgramKind::LOSS_REDUCTION>{}, part, LaneTableTraits{});
+          if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+            partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::MAP) {
+          const KernelStages own = kernelExprMapStagesOf(part.map);
+          if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+            partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::REDUCE) {
+          const KernelStages own = reduceStagesOf(part.reduceOutputs);
+          if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+            partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::SCAN) {
+          const KernelStages own = familyStages(FamilyTag<RowProgramKind::SCAN>{}, part, LaneTableTraits{});
+          if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+            partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::KV_SCATTER_DYNAMIC) {
+          const KernelStages own = familyStages(FamilyTag<RowProgramKind::KV_SCATTER_DYNAMIC>{}, part, LaneTableTraits{});
+          if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+            partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::COMPACTION) {
+          const KernelStages own = familyStages(FamilyTag<RowProgramKind::COMPACTION>{}, part, LaneTableTraits{});
+          if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+            partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+        } else if (part.kind == RowProgramKind::ATTENTION) {
+          if (attentionForwardRunsStagedProgram(part.attention)) {
+            const KernelStages own = dispatchAttentionFwdStages(part, LaneTableTraits{}).schedule;
+            if (own.ok() && static_cast<size_t>(stage.composedStage) < own.stages.size())
+              partStage.part = own.stages[static_cast<size_t>(stage.composedStage)].part;
+          }
         }
       }
       return dispatchLaneTypes(part, partStage);

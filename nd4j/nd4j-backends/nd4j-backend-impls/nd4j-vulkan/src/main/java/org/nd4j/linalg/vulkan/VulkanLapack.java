@@ -6,6 +6,7 @@
  */
 package org.nd4j.linalg.vulkan;
 
+import org.nd4j.linalg.api.blas.BlasException;
 import org.nd4j.linalg.api.blas.impl.BaseLapack;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -305,7 +306,7 @@ public final class VulkanLapack extends BaseLapack {
             for (int row = n - 1; row >= 0; row--) {
                 for (int col = row + 1; col < n; col++) rhs[row] -= a.getDouble(row, col) * rhs[col];
                 double diagonal = a.getDouble(row, row);
-                if (Math.abs(diagonal) <= EPS) throw new IllegalArgumentException("Singular matrix in getri");
+                if (Math.abs(diagonal) <= EPS) throw new BlasException("Singular matrix in getri", row + 1);
                 rhs[row] /= diagonal;
             }
             for (int row = 0; row < n; row++) inverse.putScalar(row, column, rhs[row]);

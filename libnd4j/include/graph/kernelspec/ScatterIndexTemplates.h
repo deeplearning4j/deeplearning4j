@@ -69,9 +69,14 @@ struct ScatterIndexOperands {
   DataType shapeTableType = DataType::UNKNOWN;
   RuntimeShapeTableLayout shapeTableLayout;
   // The dispatch's kernel status record producer code (RowDispatch::kernelStatusCode: KERNEL_STATUS_SCATTER_INDEX /
-  // _SCATTER_ND_INDEX), 0 when it records nothing. describeScatterIndex sets it for a scatter that checks its
-  // indices on a lane binding device memory.
+  // _SCATTER_ND_INDEX, KERNEL_STATUS_SEGMENT_IDS_ORDER / _RANGE), 0 when it records nothing. describeScatterIndex
+  // sets it for a scatter that checks its indices, and for a segment reduction that validates its ids, on a lane
+  // binding device memory.
   int32_t statusCode = 0;
+  // The output axis a single-axis scatter's ids address, in [0, rank): the row's own (0 for scatter_add and its
+  // siblings), or the call's for a row that names its axis per call (gather_bp: its axis tensor, else iArg 0).
+  // dispatchScatterIndexProgram resolves it; a tuple scatter and a segment program do not read it.
+  int axis = 0;
 };
 
 // Output elements times index rows above this are not run owner-computes:
@@ -109,7 +114,9 @@ struct ScatterIndexProgram {
   // (u) -> [u * depth + k for k < depth]: row u's coordinate positions.
   ExprGraph coordinates;
   // (P, u, c_0 .. c_{depth-1}) -> [u * sliceLen + P mod sliceLen, whether
-  // (c) is P's target].
+  // (c) is P's target]. A single-axis scatter past axis 0 reads row u's
+  // update in P's own leading block: (block * rows + u) * sliceLen + P mod
+  // sliceLen, block being P / (slices * sliceLen).
   ExprGraph hit;
   // (current, update) -> the monoid's result, in `compute`.
   ExprGraph fold;
@@ -199,6 +206,11 @@ struct ScatterIndexProgram {
   // the record's position, limit and refuse for one index row -- the index native's checkIndices names. The row LOOP
   // carries the first refusing row (ascending) and each position claims the record with it once the LOOP ends; the
   // row's update is skipped as without the check.
+  // A segment reduction (segmentIndexProgramOf) records its ids the same way, with the rule native's segment check
+  // states (helpers/segment_semantics.h rangeIdViolation / sortedIdViolation / idBefore):
+  //   refusal (id)               -> [id, the class count, id outside [0, classes)]                unsorted_segment_*
+  //   refusal (id, id before, u) -> [id, the id before it (id itself at row 0), id < 0 or below]  segment_*
+  // where the LOOP carries the id of the row before (0 ahead of row 0, so `below` is `negative` there).
   int32_t statusCode = 0;
   ExprGraph refusal;
 
@@ -316,11 +328,11 @@ struct ScatterIndexProgram {
     u.take(updatesStorage);
     u.graph("scatter index coordinates", coordinates, 1, false, index, storage);
     u.graph("scatter index hit", hit, 3, false, index, storage);
+    if (recordsRefusal()) u.graph("segment ids refusal", refusal, sortedSegments ? 3 : 1, false, index, storage);
     u.graph("segment fold", fold, 2, false, compute, storage);
-    if (countsRows()) {
-      u.graph("segment row count", increment, 1, false, index, storage);
-      u.graph("segment row flag", isSet, 1, true, index, storage);
-    }
+    if (countsRows()) u.graph("segment row count", increment, 1, false, index, storage);
+    // The counted reductions' row counter, and the flag of the refusal a recording program carries.
+    if (countsRows() || recordsRefusal()) u.graph("segment row flag", isSet, 1, true, index, storage);
     if (finishes()) u.graph("segment finish", finish, 2, false, compute, storage);
     return u;
   }
@@ -450,8 +462,11 @@ inline Expr segmentEmptyLiteral(ExprGraph& g, SegmentReduction r, bool sorted, D
 //   SUM, PROD     the fold from 0 / 1 (also a segment no row names);
 //   MAX, MIN      the fold seeded by the first such row, or the empty value;
 //   MEAN, SQRT_N  the sum divided by count / sqrt(count), or 0;
-// narrowed to z's storage. The ids are validated before the program runs
-// (IndexCheckGuard's segment rule), so every id names a segment of z.
+// narrowed to z's storage. Host-current ids are validated before the program
+// runs (IndexCheckGuard's segment rule). Ids the host could not read reach the
+// program on a lane binding device memory: a row whose id names no segment of
+// z is dropped by the hit test, and the program records the first row
+// breaking native's rule (o.statusCode, the refusal graph below).
 inline ScatterIndexProgram segmentIndexProgramOf(const IndexMovement& m, const ScatterIndexOperands& o) {
   using scatter_index_templates::elementsOf;
   ScatterIndexProgram p;
@@ -537,6 +552,25 @@ inline ScatterIndexProgram segmentIndexProgramOf(const IndexMovement& m, const S
     g.setRoot((p.sliceLen == 1 ? u : u * exactIndexLiteral(g, p.sliceLen)) + j);
     g.addOutput(eq(g.input(2), target));
   }
+  // A segment reduction on a lane binding device memory (o.statusCode): one row's refusal, by native's rule
+  // (helpers/segment_semantics.h; helpers/cuda/segment.cu segmentCheckRecordKernel records the same pair). Unsorted
+  // ids lie in [0, classes), the classes being the output's first extent; sorted ids are non-negative and never
+  // descend, and the record names the id before the offending one (the offending id itself at row 0).
+  if (o.statusCode != 0) {
+    p.statusCode = o.statusCode;
+    ExprGraph& g = p.refusal;
+    const Expr id = g.input(0);
+    g.setRoot(id + g.c(0.0));
+    if (m.sortedSegments) {
+      const Expr before = g.input(1), u = g.input(2);
+      g.addOutput(select(u > 0.0, before, id));
+      g.addOutput(logicalOr(id < 0.0, id < before));
+    } else {
+      const Expr classes = exactIndexLiteral(g, segments);
+      g.addOutput(classes);
+      g.addOutput(logicalNot(logicalAnd(id >= 0.0, id < classes)));
+    }
+  }
   {
     // segment_semantics.h combine(acc, v): NaN-FIRST (ADR-0182). MAX / MIN take v when it orders past acc or is NaN,
     // but only while acc is not itself NaN: the first NaN in row order wins and keeps its bits. The program folds in
@@ -558,10 +592,8 @@ inline ScatterIndexProgram segmentIndexProgramOf(const IndexMovement& m, const S
       default: return reject(op + ": no segment combine");
     }
   }
-  if (p.countsRows()) {
-    p.increment.setRoot(p.increment.input(0) + p.increment.c(1.0));
-    p.isSet.setRoot(truthy(p.isSet.input(0)));
-  }
+  if (p.countsRows()) p.increment.setRoot(p.increment.input(0) + p.increment.c(1.0));
+  if (p.countsRows() || p.recordsRefusal()) p.isSet.setRoot(truthy(p.isSet.input(0)));
   if (p.finishes()) {
     // segment_semantics.h finalize: acc / (A)count, acc / sqrt((A)count).
     ExprGraph& g = p.finish;
@@ -909,9 +941,14 @@ inline ScatterIndexProgram scatterIndexProgramOf(const IndexMovement& m, const S
   using namespace scatter_update_templates;
   using scatter_index_templates::elementsOf;
   using scatter_index_templates::numeric;
-  if (o.statusCode != 0 && (m.segmentRows != SegmentRowForm::NONE || m.segment != SegmentReduction::NONE)) {
+  // A segment reduction that validates its ids records them (segmentIndexProgramOf). A row-shaped program states no
+  // record, and a DROP_OUTSIDE fold (ADR-0204 (a)) validates nothing.
+  if (o.statusCode != 0 &&
+      (m.segmentRows != SegmentRowForm::NONE ||
+       (m.segment != SegmentReduction::NONE && m.keyDomain == SegmentKeyDomain::DROP_OUTSIDE))) {
     ScatterIndexProgram rejected;
-    rejected.reason = "a segment program checks no indices, so it claims no kernel status record";
+    rejected.reason = "a row-shaped segment program or a drop-outside keyed fold checks no ids, so it claims no kernel "
+                      "status record";
     return rejected;
   }
   if (m.segmentRows != SegmentRowForm::NONE) return segmentRowProgramOf(m, o);
@@ -928,7 +965,10 @@ inline ScatterIndexProgram scatterIndexProgramOf(const IndexMovement& m, const S
   p.monoid = m.monoid;
   p.opCode = scatterFoldOpCode(m.monoid);
   p.singleAxis = m.indexDepth == 0;
-  if (p.singleAxis && m.axis != 0) return reject("a single-axis scatter addresses axis 0 only");
+  // Axis 0 of a rank-0 output is the one slice the output is (slices = 1 below).
+  if (p.singleAxis && (o.axis < 0 || (o.axis > 0 && static_cast<size_t>(o.axis) >= o.outputShape.size())))
+    return reject("the single-axis scatter's axis " + std::to_string(o.axis) + " does not address its rank-" +
+                  std::to_string(o.outputShape.size()) + " output");
   if (!p.singleAxis && !p.accumulates() && p.monoid != IndexMonoid::REPLACE)
     return reject("a tuple scatter folds only ADD, SUB or REPLACE");
   p.data = m.dataOperand;
@@ -953,12 +993,18 @@ inline ScatterIndexProgram scatterIndexProgramOf(const IndexMovement& m, const S
   const LongType ids = elementsOf(o.indicesShape);
   const LongType updates = elementsOf(o.updatesShape);
   std::vector<LongType> targets;
+  // The output elements ahead of one addressed slice's block: the product of the extents before a single-axis
+  // scatter's axis (1 at axis 0, and for a tuple scatter, whose coordinates address the leading axes). The updates
+  // then hold `rows` slices in each of those `outer` blocks (gather's output: table[:axis] + ids + table[axis+1:]).
+  LongType outer = 1;
   if (p.singleAxis) {
     p.depth = 1;
     p.rows = ids;
-    const LongType slices = o.outputShape.empty() ? 1 : o.outputShape[0];
+    const size_t axis = static_cast<size_t>(o.axis);
+    const LongType slices = o.outputShape.empty() ? 1 : o.outputShape[axis];
     targets = {slices};
-    p.sliceLen = slices > 0 ? outputs / slices : 0;
+    for (size_t k = 0; k < axis; ++k) outer *= o.outputShape[k];
+    p.sliceLen = slices > 0 && outer > 0 ? outputs / slices / outer : 0;
   } else {
     if (o.indicesShape.empty()) return reject("tuple indices need a trailing coordinate axis");
     p.depth = o.indicesShape.back();
@@ -973,9 +1019,10 @@ inline ScatterIndexProgram scatterIndexProgramOf(const IndexMovement& m, const S
     p.rows = 0;
     return p;
   }
-  if (updates != p.rows * p.sliceLen)
+  if (updates != outer * p.rows * p.sliceLen)
     return reject("scatter updates hold " + std::to_string(updates) + " elements, not one slice of " +
-                  std::to_string(p.sliceLen) + " per index row (" + std::to_string(p.rows) + ")");
+                  std::to_string(p.sliceLen) + " per index row (" + std::to_string(p.rows) + ")" +
+                  (outer == 1 ? std::string() : " in each of " + std::to_string(outer) + " leading blocks"));
   if (p.rows > kScatterIndexLinearRows && outputs > kScatterIndexOwnerWork / p.rows)
     return reject("the owner-computes scatter reads all " + std::to_string(p.rows) + " index rows for each of " +
                   std::to_string(outputs) + " output elements, past its bound of " +
@@ -996,7 +1043,11 @@ inline ScatterIndexProgram scatterIndexProgramOf(const IndexMovement& m, const S
     const auto digits = indexDigits(g, target, targets);
     Expr hit = eq(g.input(2), digits.at(0));
     for (LongType k = 1; k < p.depth; ++k) hit = logicalAnd(hit, eq(g.input(static_cast<int>(2 + k)), digits.at(k)));
-    g.setRoot((p.sliceLen == 1 ? u : u * exactIndexLiteral(g, p.sliceLen)) + j);
+    // Past axis 0 `target` is block * slices + (P's own slice): the digit above is P's slice, and row u's update is
+    // slice block * rows + u of the updates.
+    const Expr slice =
+        outer == 1 ? u : indexQuotient(g, target, targets.at(0)) * exactIndexLiteral(g, p.rows) + u;
+    g.setRoot((p.sliceLen == 1 ? slice : slice * exactIndexLiteral(g, p.sliceLen)) + j);
     g.addOutput(hit);
   }
   // A scatter that checks its indices on device memory (o.statusCode): one index row's refusal. Native's
@@ -1059,8 +1110,11 @@ typename Regions::Value emitSegmentOwnerComputes(Regions& r, const ScatterIndexP
   auto ids = r.at(p.index, p.indexStorage);
   auto data = r.at(p.compute, p.updatesStorage);
   std::vector<uint8_t> boolean;
-  // Row `round`'s data value for this position, in the accumulator, and
-  // whether the row's id names this position's segment.
+  struct Row {
+    Value value, hit, u, id;
+  };
+  // Row `round`'s data value for this position, in the accumulator, whether
+  // the row's id names this position's segment, and the row and its id.
   auto rowAt = [&](const Value& round) {
     const Value u = index.broadcast(round, shape);
     const auto at = index.mapAll(p.coordinates, {u}, shape, boolean);
@@ -1069,28 +1123,66 @@ typename Regions::Value emitSegmentOwnerComputes(Regions& r, const ScatterIndexP
     const auto addressed = index.mapAll(p.hit, {position, u, id}, shape, boolean);
     const Value v = data.widen(data.take(r.input(p.updates), addressed.at(0), shape, p.updatesStorage),
                                p.updatesStorage);
-    return std::pair<Value, Value>{v, addressed.at(1)};
+    return Row{v, addressed.at(1), u, id};
+  };
+  // A reduction that records its ids (recordsRefusal): the LOOP also carries the first row, ascending, whose id
+  // breaks native's rule -- (refused flag, that id, the record's limit) and, for sorted ids, the id of the row before
+  // -- and each position claims the kernel status record with it once the LOOP ends, as a checking scatter does
+  // (emitScatterIndexOwnerComputes). The row itself is dropped or kept by the hit test alone, as without the record.
+  const bool records = p.recordsRefusal();
+  std::vector<Value> refusalSeed;
+  std::vector<Value> unit;
+  if (records) {
+    const Value none = index.fill(shape, 0.0);
+    unit.push_back(index.fill(shape, 1.0));
+    refusalSeed = {none, none, none};
+    if (p.sortedSegments) refusalSeed.push_back(none);
+  }
+  auto carryRefusal = [&](const std::vector<Value>& carried, size_t at, const Row& row, std::vector<Value>& next) {
+    std::vector<Value> inputs{row.id};
+    if (p.sortedSegments) inputs.insert(inputs.end(), {carried[at + 3], row.u});
+    const auto refusal = index.mapAll(p.refusal, std::move(inputs), shape, boolean);
+    const Value seen = index.map(p.isSet, {carried[at]}, shape);
+    const Value& refuse = refusal.at(2);
+    next.push_back(index.select(refuse, unit.at(0), carried[at]));
+    next.push_back(index.select(seen, carried[at + 1], index.select(refuse, refusal.at(0), carried[at + 1])));
+    next.push_back(index.select(seen, carried[at + 2], index.select(refuse, refusal.at(1), carried[at + 2])));
+    if (p.sortedSegments) next.push_back(row.id);
+  };
+  auto recordRefusal = [&](const std::vector<Value>& state, size_t at) {
+    index.recordKernelStatus(index.map(p.isSet, {state[at]}, shape), p.statusCode, state[at + 1], state[at + 2]);
   };
   if (!p.countsRows()) {
     const double identity = p.segment == SegmentReduction::PROD ? 1.0 : 0.0;
-    const auto acc = index.loop(p.rows, {value.fill(shape, identity)},
+    std::vector<Value> initial{value.fill(shape, identity)};
+    initial.insert(initial.end(), refusalSeed.begin(), refusalSeed.end());
+    const auto acc = index.loop(p.rows, std::move(initial),
                                 [&](const std::vector<Value>& carried, const Value& round) {
-                                  const auto row = rowAt(round);
-                                  const Value folded = value.map(p.fold, {carried[0], row.first}, shape);
-                                  return std::vector<Value>{value.select(row.second, folded, carried[0])};
+                                  const Row row = rowAt(round);
+                                  const Value folded = value.map(p.fold, {carried[0], row.value}, shape);
+                                  std::vector<Value> out{value.select(row.hit, folded, carried[0])};
+                                  if (records) carryRefusal(carried, 1, row, out);
+                                  return out;
                                 });
+    if (records) recordRefusal(acc, 1);
     return value.narrow(acc[0], p.storage);
   }
-  // Carried: the rows folded so far, and the accumulator.
+  // Carried: the rows folded so far, the accumulator and, when the program
+  // records, the refusal.
   const Value zero = value.fill(shape, 0.0);
+  std::vector<Value> initial{index.fill(shape, 0.0), zero};
+  initial.insert(initial.end(), refusalSeed.begin(), refusalSeed.end());
   const auto state = index.loop(
-      p.rows, {index.fill(shape, 0.0), zero}, [&](const std::vector<Value>& carried, const Value& round) {
-        const auto row = rowAt(round);
-        Value next = value.map(p.fold, {carried[1], row.first}, shape);
-        if (p.seedsFromFirstRow()) next = value.select(index.map(p.isSet, {carried[0]}, shape), next, row.first);
-        return std::vector<Value>{index.select(row.second, index.map(p.increment, {carried[0]}, shape), carried[0]),
-                                  value.select(row.second, next, carried[1])};
+      p.rows, std::move(initial), [&](const std::vector<Value>& carried, const Value& round) {
+        const Row row = rowAt(round);
+        Value next = value.map(p.fold, {carried[1], row.value}, shape);
+        if (p.seedsFromFirstRow()) next = value.select(index.map(p.isSet, {carried[0]}, shape), next, row.value);
+        std::vector<Value> out{index.select(row.hit, index.map(p.increment, {carried[0]}, shape), carried[0]),
+                               value.select(row.hit, next, carried[1])};
+        if (records) carryRefusal(carried, 2, row, out);
+        return out;
       });
+  if (records) recordRefusal(state, 2);
   Value result = state[1];
   if (p.finishes()) result = value.map(p.finish, {state[1], value.narrowFrom(state[0], p.compute, p.index)}, shape);
   result = value.select(index.map(p.isSet, {state[0]}, shape), result, value.map(p.empty, {zero}, shape));

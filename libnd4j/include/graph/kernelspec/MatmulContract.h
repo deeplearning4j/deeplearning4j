@@ -284,9 +284,9 @@ enum class FloatAccumulatorPolicy {
   // (AccumulatorPolicyTypes.h's exactDoubleOrFloat32Accumulator /
   // ExactDoubleOrFloat32AccT).
   EXACT_DOUBLE_OR_FLOAT32,
-  // DOUBLE stays DOUBLE; FLOAT32/HALF/BFLOAT16 become FLOAT32; INT32/UINT32/
-  // INT64/UINT64 stay themselves; every other storage (BOOL, narrower
-  // integers) promotes to INT32 (C++ integral promotion). Used by
+  // DOUBLE stays DOUBLE; FLOAT32/HALF/BFLOAT16 and the two FP8 formats become
+  // FLOAT32; INT32/UINT32/INT64/UINT64 stay themselves; every other storage
+  // (BOOL, narrower integers) promotes to INT32 (C++ integral promotion). Used by
   // ScatterUpdateTemplates.h's scatterUpdateComputeType.
   INTEGER_PROMOTING,
   // ops/op_types.h simdOps::AggregateType<T>::type: HALF/BFLOAT16 become

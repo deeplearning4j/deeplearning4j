@@ -688,16 +688,27 @@ void fillDeclaredSampleOperands(const KernelSpec* row, NDArray* const* arrays, i
 // plan consumes the record at its entry, failing the execution with the producer named. The axis must be host-known:
 // planKernelExprIndexRead takes the shape axis on the host. Scatter stays declined: describeScatterIndex appends
 // KERNEL_STATUS_SCATTER_* but its Vulkan emission is not verified.
-bool deviceGatherIndexAdmitted(const DeviceProfile& device, const graph::NativeSlot& slot, const IndexCheckGuard& guard) {
+//
+// An unsorted_segment_* reduction is admitted the same way: its program records the first id outside the classes
+// (describeScatterIndex: KERNEL_STATUS_SEGMENT_IDS_RANGE; ScatterIndexTemplates.h segmentIndexProgramOf) and drops
+// that row, as native's device check does (helpers/cuda/segment.cu segmentIdsCheck). The class count must be
+// host-known -- it is the output's first extent, which the plan sizes before the kernel runs. A sorted segment_* stays
+// declined: its extent is one past its last id (OP_TRAIT_DYNAMIC_OUTPUT_SIZE), which no host can size from ids the
+// plan has not produced yet; so do the row-shaped forms, whose programs state no record.
+bool deviceIndexRecordAdmitted(const DeviceProfile& device, const graph::NativeSlot& slot, const IndexCheckGuard& guard) {
   const KernelSpec* row = metaOpRow(slot);
   if (row == nullptr || !dispatchRecordsKernelStatus(device)) return false;
-  if (row->sourceCoordKind != SourceCoordKind::INDIRECT || row->indexMovement.direction != IndexDirection::GATHER)
-    return false;
+  if (row->sourceCoordKind != SourceCoordKind::INDIRECT) return false;
   if (guard.indexOperand < 0 || guard.indexOperand >= slot.wiring.numInputs) return false;
   if (planSourceCaseOf(slot, guard.indexOperand) != IndexCheckGuardCase::DEVICE_PRODUCED) return false;
-  if (guard.axisOperand >= 0 && planSourceCaseOf(slot, guard.axisOperand) == IndexCheckGuardCase::DEVICE_PRODUCED)
-    return false;
-  return true;
+  const IndexMovement& movement = row->indexMovement;
+  if (movement.direction == IndexDirection::GATHER)
+    return guard.axisOperand < 0 || planSourceCaseOf(slot, guard.axisOperand) != IndexCheckGuardCase::DEVICE_PRODUCED;
+  const bool unsortedSegment = movement.segment != SegmentReduction::NONE &&
+                               movement.segmentRows == SegmentRowForm::NONE && !movement.sortedSegments &&
+                               movement.keyDomain == SegmentKeyDomain::VALIDATE;
+  if (!unsortedSegment) return false;
+  return guard.countOperand < 0 || planSourceCaseOf(slot, guard.countOperand) != IndexCheckGuardCase::DEVICE_PRODUCED;
 }
 
 // ADR-0145 case (iii): an operand the op validates on the host before it
@@ -716,7 +727,7 @@ std::string inPlanCheckOperandRejection(const DeviceProfile& device, const graph
       row->sourceCoordKind == SourceCoordKind::INDIRECT) {
     const IndexCheckGuard indexGuard = describeIndexCheckGuard(slot);
     if (indexGuard.guardCase == IndexCheckGuardCase::DEVICE_PRODUCED &&
-        !deviceGatherIndexAdmitted(device, slot, indexGuard)) {
+        !deviceIndexRecordAdmitted(device, slot, indexGuard)) {
       const std::string op = slot.ident.opName.empty() ? std::string("the op") : slot.ident.opName;
       return "ADR-0145 case (iii): " + op + " index operand is produced in-plan; no host check is possible";
     }
@@ -788,14 +799,13 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     // including when its producer is an in-plan computation rather than a constant.
     const bool shapeValue = slot.hasValueDependentShape() &&
         declaredShapeValueInput(slot, i, slot.wiring.numInputs);
-    // Keyed: a constant, or an external shape control whose values are part
-    // of the segment identity. Its integer range bounds an index graph's
-    // inputs (positionIndexBounds); without the array
-    // (admission from shape records) it is pending and the compile-time
-    // description decides.
-    const bool keyed = constantSource || shapeValue || graph::dsp::isExternalShapeControlInput(slot, i);
+    // Keyed: a constant, a declared shape-value input, a declared CONTROL operand (such as
+    // slice_bp/strided_slice_bp's tensor window controls), or an external shape control whose
+    // values are part of the segment identity.
+    const bool controlInput = operand.inputRole == sd::ops::InputRole::CONTROL;
+    const bool keyed = constantSource || shapeValue || controlInput || graph::dsp::isExternalShapeControlInput(slot, i);
     if (keyed) {
-      if (constantSource || shapeValue) readHostValues(liveArray, operand, shapeValue);
+      if (constantSource || shapeValue || controlInput) readHostValues(liveArray, operand, shapeValue || controlInput);
       operand.valuesKeyed = true;
       operand.valuesPending = liveArray == nullptr;
       readKeyedRange(liveArray, operand);

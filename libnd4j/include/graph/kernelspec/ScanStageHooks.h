@@ -199,6 +199,13 @@ inline int local(const KernelStage& stage, int scratch) {
   if (i == stage.scratch.end()) THROW_EXCEPTION("scan phase uses scratch not declared by its central schedule");
   return static_cast<int>(i - stage.scratch.begin());
 }
+template <typename Lane>
+inline int localSlot(const DispatchIO<Lane>& io, const KernelStage& planStage, const KernelStage& boundStage,
+                     int scratch) {
+  const int k = local(planStage, scratch);
+  const int ordinal = boundStage.scratch.at(static_cast<size_t>(k));
+  return io.stageScratch.empty() ? (io.scratchBase + k) : io.scratchSlot(ordinal);
+}
 
 // A scan operand as native holds it: read in its own dtype, then cast to the held dtype
 // (cumprod.cpp's input->cast(gradOut->dataType())) when the two differ.
@@ -543,7 +550,7 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
       if (flattenWhole) x = at(c.inputShape).reshape(x, c.inputShape);
       setAmbientSpace(lane, c.inputShape);
       if (step.destination >= 0) {
-        const int slot = io.scratchBase + local(stage, plan.scratch.at(static_cast<size_t>(step.destination)));
+        const int slot = localSlot(io, plan.schedule.stages.at(s), stage, plan.scratch.at(static_cast<size_t>(step.destination)));
         lane.storeScratch(slot, io.constant(0), e.narrow(x, c.heldType));
       } else {
         io.write(dispatchOutputOf(d, c.outSlot), {}, toOutput(e, c, x));
@@ -598,7 +605,7 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
       setAmbientSpace(lane, c.inputShape);
       Value result = b;
       if (plan.scratch[0] >= 0) {
-        const int slot = io.scratchBase + local(stage, plan.scratch.at(0));
+        const int slot = localSlot(io, plan.schedule.stages.at(s), stage, plan.scratch.at(0));
         const Value prefix = e.widen(lane.loadScratch(slot, io.constant(0)), c.heldType);
         const ExprGraph scaleByPrefix = scaleByPrefixGraph();
         // S rounds to its held dtype before the multiply, exactly as native's sArr does.
@@ -789,11 +796,14 @@ void emitFamilyStage(FamilyTag<RowProgramKind::SCAN>, Lane& lane, const KernelLa
     const auto mul = [&](Index a, Index b) { return io.multiply(a, b); };
     const auto div = [&](Index a, LongType b) { return io.divide(a, at(b)); };
     const auto rem = [&](Index a, LongType b) { return io.remainder(a, at(b)); };
+    const KernelStage& planStage = plan.schedule.stages.at(s);
     const auto scratchLoad = [&](int slot, Index offset, DataType type) {
-      return e.widen(lane.loadScratch(io.scratchBase + scan_stage::local(stage, plan.scratch.at(slot)), offset), type);
+      return e.widen(
+          lane.loadScratch(scan_stage::localSlot(io, planStage, stage, plan.scratch.at(slot)), offset), type);
     };
     const auto scratchStore = [&](int slot, Index offset, Value value, DataType type) {
-      lane.storeScratch(io.scratchBase + scan_stage::local(stage, plan.scratch.at(slot)), offset, e.narrow(value, type));
+      lane.storeScratch(scan_stage::localSlot(io, planStage, stage, plan.scratch.at(slot)), offset,
+                        e.narrow(value, type));
     };
     const auto predicate = [&](Index a, Index b) {
       LaneTypes index = types; index.compute = index.storage = DataType::INT64;

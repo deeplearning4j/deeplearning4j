@@ -1919,7 +1919,7 @@ std::vector<VulkanTensorValue> vulkanTensorLoop(Lane& lane, const VulkanTensorAr
       b.setInsertionPointToStart(loop.getBody());
     std::vector<mlir::Type> types;
     for (const mlir::Value& reg : initial) types.push_back(reg.getType());
-    const VulkanTensorValue round{loop.getInductionVar(), 1, 1, 1, true};
+    const VulkanTensorValue round{lane.idxToReg(loop.getInductionVar()), 1, 1, 1, true};
     const std::vector<VulkanTensorValue> next = args.body(vulkanCarriedAs(loop.getRegionIterArgs(), args.operands), round);
     if (next.size() != initial.size()) {
       THROW_EXCEPTION("vulkanTensorLoop: the body carried another count of values");

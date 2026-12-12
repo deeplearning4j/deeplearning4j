@@ -226,17 +226,11 @@ public class RandomGeneratorPhiloxTest extends BaseNd4jTestWithBackends {
                 {DataType.INT16, 32767.0, -32768.0},
                 {DataType.UINT16, 0.0, 65535.0},
                 {DataType.UINT16, 65535.0, 0.0}};
-        boolean vulkan = Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
         for (Object[] c : cases) {
             DataType type = (DataType) c[0];
             double from = (double) c[1];
             double to = (double) c[2];
-            if (vulkan) {
-                assertThrows(RuntimeException.class, () -> uniform(type, 64, from, to, 977L),
-                        type + ": Vulkan must reject an 8/16-bit integer uniform");
-            } else {
-                assertIntegerUniform(type, from, to);
-            }
+            assertIntegerUniform(type, from, to);
         }
     }
 

@@ -37,8 +37,12 @@ public class ELU extends DynamicCustomOp {
     protected double alpha;
 
     public ELU(SameDiff sameDiff, SDVariable i_v) {
+        this(sameDiff, i_v, DEFAULT_ALPHA);
+    }
+
+    public ELU(SameDiff sameDiff, SDVariable i_v, double alpha) {
         super(sameDiff, new SDVariable[]{i_v});
-        this.alpha = DEFAULT_ALPHA;
+        this.alpha = alpha;
         addTArgument(alpha);
     }
 

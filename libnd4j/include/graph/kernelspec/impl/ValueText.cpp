@@ -95,6 +95,7 @@ void ValueTextWriter::flags(const graph::SlotFlags& flags) {
                      flags.inPlaceFused, flags.isDynamicShape})
     flag(value);
   integer(flags.inPlaceFusedInputIdx);
+  integer(flags.priorOutputInputs);
   integer(flags.ltEpilogueType);
   integer(flags.ltEpilogueBiasSourceIdx);
   integer(flags.structuralIArgCount);
@@ -326,6 +327,7 @@ graph::SlotFlags ValueTextReader::flags() {
                       &result.inPlaceFused, &result.isDynamicShape})
     *value = flag();
   result.inPlaceFusedInputIdx = static_cast<int>(integer());
+  result.priorOutputInputs = static_cast<int>(integer());
   result.ltEpilogueType = static_cast<int>(integer());
   result.ltEpilogueBiasSourceIdx = static_cast<int>(integer());
   result.structuralIArgCount = static_cast<int>(integer());

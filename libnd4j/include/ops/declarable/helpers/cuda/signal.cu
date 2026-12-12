@@ -23,6 +23,7 @@
 #include <ops/declarable/helpers/signal.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
+#include <math/templatemath.h>
 #include <system/op_boilerplate.h>
 #include <execution/cuda/LaunchDims.h>
 #include <cuda_runtime.h>
@@ -59,8 +60,9 @@ SD_KERNEL SD_INLINE void dftKernel(const T* input, T* output,
         T inImag = input[inOffset + 1];
 
         T angle = sign * static_cast<T>(2.0 * M_PI * k * n / N);
-        T cosVal = cosf(angle);
-        T sinVal = sinf(angle);
+        // in T, as the host helper computes them: cosf / sinf would narrow a DOUBLE angle to float
+        T cosVal = sd::math::sd_cos<T, T>(angle);
+        T sinVal = sd::math::sd_sin<T, T>(angle);
 
         sumReal += inReal * cosVal - inImag * sinVal;
         sumImag += inReal * sinVal + inImag * cosVal;
@@ -140,8 +142,12 @@ SD_KERNEL SD_INLINE void stftKernel(const T* signal, const T* window, T* output,
         }
 
         T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
-        sumReal += val * cosf(angle);
-        sumImag += val * sinf(angle);
+        // the factors in T, as the host helper's table holds them: cosf / sinf would narrow a DOUBLE angle to float
+        // and fold a float16 / bfloat16 frame in float
+        const T cosVal = sd::math::sd_cos<T, T>(angle);
+        const T sinVal = sd::math::sd_sin<T, T>(angle);
+        sumReal += val * cosVal;
+        sumImag += val * sinVal;
     }
 
     auto outOffset = b * numFrames * numBins * 2 + f * numBins * 2 + k * 2;

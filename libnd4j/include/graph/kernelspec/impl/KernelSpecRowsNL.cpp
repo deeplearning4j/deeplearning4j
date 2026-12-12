@@ -9,9 +9,10 @@
 //                input), a state mutation the plan runs, never a tensor value a lane produces.
 //   TERNARY_ELEMENTWISE  barnes_gains -- the exact body: out = (sgn(gradX) != sgn(epsilon) ? x + T(0.2) : x * T(0.8)),
 //                raised to T(0.01) below it, over float storage.
-//   REDUCTION    cell_contains, barnes_edge_forces -- body-less identity rows.
-//   FUSED_LLM    barnes_symmetrized -- a body-less identity row under the sparse ops' trait-0 convention (the
-//                symmetrized CSR's size is the data's, OP_TRAIT_DYNAMIC_OUTPUT_SIZE), until a SPARSE category lands.
+//   REDUCTION    cell_contains, barnes_edge_forces -- each its composite RowGraph (RowGraph.cpp).
+//   FUSED_LLM    barnes_symmetrized -- its composite RowGraph under the sparse ops' trait-0 convention (the
+//                symmetrized CSR's size is the data's, OP_TRAIT_DYNAMIC_OUTPUT_SIZE: the graph takes it from the
+//                values output's own extent).
 
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/impl/KernelSpecBatchRows.h>
@@ -174,15 +175,25 @@ bool registerNLRows(std::string* err) {
   // colP INT32, valP ALL_INTS | ALL_FLOATS) as a new CSR whose length the shape function counts from the operand
   // VALUES (helpers::barnes_row_count; it throws on a non-positive count), so the sample is a valid 3-row CSR.
   // DECLARE_TYPES: FULLY_WRITING | DATA_DEPENDENT | DYNAMIC_OUTPUT_SIZE, no category trait.
-  require(KernelSpecBuilder("barnes_symmetrized")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(ops::OP_TRAIT_FULLY_WRITING)
-              .dtypes(KDT_I32)
-              .inputs(3)
-              .sampleInputShapes(std::vector<std::vector<int64_t>>{{4}, {3}, {3}})
-              .literalIntInput(/*operandIndex*/ 0, {0, 1, 2, 3}, DataType::INT32, {4})
-              .literalIntInput(/*operandIndex*/ 1, {1, 2, 0}, DataType::INT32, {3})
-              .registerSpec(&rowErr));
+  // Composite: kBarnesSymmetrizedGraph (RowGraph.cpp buildBarnesSymmetrizedGraph): each edge's reverse edge from an
+  // N x N pair table, each stored entry's place from its row's offset and its rank among the row's stored entries, the
+  // entry count being the values output's own extent.
+  {
+    extern const RowGraph kBarnesSymmetrizedGraph;
+    require(KernelSpecBuilder("barnes_symmetrized")
+                .category(KernelCategory::FUSED_LLM)
+                .traits(ops::OP_TRAIT_FULLY_WRITING)
+                .dtypes(KDT_I32)
+                .inputs(3)
+                // CUSTOM_OP_IMPL(barnes_symmetrized, 3, 3, false, 0, -1): native admits a call with at least one I arg
+                // (validateArguments), so the sample states N, rowP's own row count.
+                .iArgDefault("N", 0, 3)
+                .sampleInputShapes(std::vector<std::vector<int64_t>>{{4}, {3}, {3}})
+                .literalIntInput(/*operandIndex*/ 0, {0, 1, 2, 3}, DataType::INT32, {4})
+                .literalIntInput(/*operandIndex*/ 1, {1, 2, 0}, DataType::INT32, {3})
+                .composite(&kBarnesSymmetrizedGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 
   return ok;

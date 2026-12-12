@@ -32,7 +32,8 @@ namespace kernelspec {
 CoordinateCompactionContract describeCompactionContract(
     const graph::NativeSlot& slot, const std::vector<CompactionOperand>& inputs,
     const std::vector<CompactionOperand>& outputs) {
-  return describeCompactionContractFor(metaOpRow(slot), slot.args.iArgs, slot.args.numIArgs, inputs, outputs);
+  return describeCompactionContractFor(metaOpRow(slot), slot.args.iArgs, slot.args.numIArgs, inputs, outputs,
+                                       slot.args.tArgs, slot.args.numTArgs);
 }
 
 }  // namespace kernelspec

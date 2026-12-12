@@ -121,6 +121,22 @@ std::string reduceBpExtent(const OperandExtentCall& call) {
   return reduceBpCallRejection(call, false, reducedCount);
 }
 
+std::string reduceBpAxesInputExtent(const OperandExtentCall& call) {
+  if (call.inputShapes.size() != 3) return "the axes-input composite requires 3 inputs (x, gradO, axes)";
+  const std::vector<LongType>& shape = call.inputShapes[0];
+  const int rank = static_cast<int>(shape.size());
+  if (rank == 0) return "a rank-0 input, whose reduction the composite does not state";
+  if (OperandExtentCall::shapeLength(shape) == 0) return "an empty input, whose statistic holds no element";
+  const DataType storage = call.inputType(0);
+  if (!DataTypeUtils::isR(storage) || call.inputType(1) != storage || call.outputType(0) != storage)
+    return "the composite states one floating type for x, gradO and gradI";
+  if (storage == DataType::FLOAT8 || storage == DataType::FLOAT8_E5M2)
+    return "an FP8 call, which native's FP8 legalization computes in FLOAT32";
+  if (!DataTypeUtils::isZ(call.inputType(2))) return "axes input must be integral";
+  if (call.inputLength(2) > rank) return "more dims than the input's rank, which native REQUIREs against";
+  return std::string();
+}
+
 // reduce_variance_bp (keepDims default true) and reduce_stdev_bp (false): the graph of one biasCorrected value.
 template <bool kKeepDimsDefault, bool kBiasCorrected>
 std::string reduceBpCountedExtent(const OperandExtentCall& call) {
@@ -146,19 +162,33 @@ void appendOutput(RowGraph& graph, const char* row, std::vector<RowValue> operan
   graph.nodes.push_back({row, std::move(operands), RowValue::output(0), {}, {}, {}});
 }
 
-RowGraph reduceBpGraph(const char* label) {
+RowGraph reduceBpGraph(const char* label, bool axesInput = false) {
   RowGraph graph;
   graph.opLabel = label;
-  graph.realInputs = 2;
+  graph.realInputs = axesInput ? 3 : 2;
   graph.realOutputs = 1;
   graph.rank = -1;
-  graph.anyRankInputs = {1};
+  if (axesInput) {
+    graph.anyRankInputs = {1, 2};
+    graph.sampleInputShapes = {{2, 3, 4}, {3}, {2}};
+    LiteralIntInputSpec axes;
+    axes.operandIndex = 2;
+    axes.values = {0, 2};
+    axes.dtype = DataType::INT32;
+    axes.shape = {2};
+    graph.sampleLiteralIntInputs = {std::move(axes)};
+  } else {
+    graph.anyRankInputs = {1};
+  }
   return graph;
 }
 
-AxisSetSource reduceBpDims() { return AxisSetSource::iArgsFrom(0, AxisSetSource::WhenEmpty::ALL_AXES); }
+AxisSetSource reduceBpDims(bool axesInput = false) {
+  return axesInput ? AxisSetSource::valuesOfInput(2, AxisSetSource::WhenEmpty::ALL_AXES)
+                   : AxisSetSource::iArgsFrom(0, AxisSetSource::WhenEmpty::ALL_AXES);
+}
 
-ArgBinding reduceBpAxes() { return ArgBinding::axisSet(reduceBpDims(), AxisSetForm::AXES, 0); }
+ArgBinding reduceBpAxes(bool axesInput = false) { return ArgBinding::axisSet(reduceBpDims(axesInput), AxisSetForm::AXES, 0); }
 
 // Every dim of `node`'s result shape, one iArg per dim, for a `reshape` onto that node's keepDims shape.
 ArgBinding dimsOfNode(RowValue node) {
@@ -183,14 +213,14 @@ std::pair<RowValue, RowValue> appendReducedCount(RowGraph& graph, bool biasCorre
 }
 
 // reduce_norm2_bp: gradI.assign(x); gradI /= norm2(x, R, keepDims); gradI *= gradO.
-RowGraph buildReduceNorm2BpGraph() {
-  RowGraph graph = reduceBpGraph("reduce_norm2_bp");
-  const RowValue norm = appendNode(graph, "reduce_norm2", {RowValue::input(0)}, {reduceBpAxes()}, {},
+RowGraph buildReduceNorm2BpGraph(bool axesInput = false) {
+  RowGraph graph = reduceBpGraph("reduce_norm2_bp", axesInput);
+  const RowValue norm = appendNode(graph, "reduce_norm2", {RowValue::input(0)}, {reduceBpAxes(axesInput)}, {},
                                    {ArgBinding::literalBoolArg(true)});
   const RowValue quotient = appendNode(graph, "divide", {RowValue::input(0), norm});
   const RowValue gradO = appendNode(graph, "reshape", {RowValue::input(1)}, {dimsOfNode(norm)});
   appendOutput(graph, "multiply", {quotient, gradO});
-  graph.operandExtent = &reduceBpExtent;
+  graph.operandExtent = axesInput ? &reduceBpAxesInputExtent : &reduceBpExtent;
   return graph;
 }
 
@@ -249,11 +279,11 @@ RowGraph buildReduceStdevBpGraph(bool biasCorrected) {
 //   node 9:  scatter = Where(picked, signed, zero)
 //   node 10: back    = reshape(scatter, [shape[K]..., shape[R]...])
 //   real output 0    = transpose(back, the inverse permutation)
-RowGraph buildReduceNormMaxBpGraph() {
-  const AxisSetSource dims = reduceBpDims();
+RowGraph buildReduceNormMaxBpGraph(bool axesInput = false) {
+  const AxisSetSource dims = reduceBpDims(axesInput);
   const ArgBinding minusOne = ArgBinding::literal(static_cast<LongType>(-1));
   const ArgBinding depth = ArgBinding::axisSet(dims, AxisSetForm::EXTENT_PRODUCT, 0);
-  RowGraph graph = reduceBpGraph("reduce_norm_max_bp");
+  RowGraph graph = reduceBpGraph("reduce_norm_max_bp", axesInput);
   const RowValue moved = appendNode(graph, "transpose", {RowValue::input(0)},
                                     {ArgBinding::axisSet(dims, AxisSetForm::PERMUTE_TO_END, 0)});
   const RowValue rows = appendNode(graph, "reshape", {moved}, {minusOne, depth});
@@ -275,7 +305,7 @@ RowGraph buildReduceNormMaxBpGraph() {
                          {ArgBinding::axisSet(dims, AxisSetForm::INVERSE_PERMUTE_TO_END, 0)},
                          {},
                          {}});
-  graph.operandExtent = &reduceBpExtent;
+  graph.operandExtent = axesInput ? &reduceBpAxesInputExtent : &reduceBpExtent;
   return graph;
 }
 
@@ -321,11 +351,13 @@ bool registerRBRows(std::string* err) {
   // Each guard is the one its op's translation unit uses.
 #if NOT_EXCLUDED(OP_reduce_norm2_bp)
   {
-    static const RowGraph graph = buildReduceNorm2BpGraph();
+    static const RowGraph graph = buildReduceNorm2BpGraph(false);
+    static const RowGraph axesGraph = buildReduceNorm2BpGraph(true);
     require(reduceBpRow("reduce_norm2_bp", {{2, 3, 4}, {3}})
                 .notes("gradI = (x / norm2_R(x)) * gradO (reduce_norm2.cpp:108-158), a composite of reduce_norm2, "
                        "divide, reshapeas and multiply; one floating type for x, gradO and gradI")
                 .composite(&graph)
+                .compositeAlternatives({&axesGraph})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -356,11 +388,13 @@ bool registerRBRows(std::string* err) {
 #endif
 #if NOT_EXCLUDED(OP_reduce_norm_max)
   {
-    static const RowGraph graph = buildReduceNormMaxBpGraph();
+    static const RowGraph graph = buildReduceNormMaxBpGraph(false);
+    static const RowGraph axesGraph = buildReduceNormMaxBpGraph(true);
     require(reduceBpRow("reduce_norm_max_bp", {{2, 3, 4}, {3}})
                 .notes("gradI = gradO * Sign(x) at each tensor's IndexAbsoluteMax (first NaN, else first largest "
                        "magnitude), +0 elsewhere (reduce_norm_max.cpp:110-188)")
                 .composite(&graph)
+                .compositeAlternatives({&axesGraph})
                 .registerSpec(&rowErr));
   }
 #endif

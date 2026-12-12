@@ -254,13 +254,13 @@ public class VulkanGeneralOpCoverageTest {
                     });
                 }
             }
-            for (long[] bounds : new long[][]{{1, 4}, {5, 9}}) {
+            for (long[] bounds : new long[][]{{1, 5}, {5, 9}}) {
                 check("band static out-of-range IArgs " + Arrays.toString(bounds) + " device " + device, () -> {
                     Placed out = output(DataType.FLOAT, shape, Layout.CONTIGUOUS);
                     Throwable thrown = assertThrows(Throwable.class, () -> custom("matrix_band_part",
                             arrays(place(DataType.FLOAT, shape, x, Layout.CONTIGUOUS).array), arrays(out.array),
                             bounds, NO_T, NO_B));
-                    assertErrorText(thrown, bounds[0] >= 3 ? String.format(lowerError, bounds[0])
+                    assertErrorText(thrown, bounds[0] > 3 ? String.format(lowerError, bounds[0])
                             : String.format(upperError, bounds[1]));
                     clearLastErrorOnEveryDevice();
                     assertPlaced("rejected output", out, constant((int) length(shape), background(DataType.FLOAT)),
@@ -326,10 +326,8 @@ public class VulkanGeneralOpCoverageTest {
                                 new double[]{0.0, Double.NaN, Double.NEGATIVE_INFINITY, 2, 3, -2}, Layout.DEVICE_NEWEST).array;
                         Placed out = output(type, new long[]{2, 3}, layout);
                         custom("mergemax", arrays(a, b, c), arrays(out.array), NO_I, NO_T, NO_B);
-                        double maximum = type == DataType.HALF ? 65504.0 :
-                                type == DataType.BFLOAT16 ? Math.scalb(255.0, 120) :
-                                type == DataType.DOUBLE ? Double.MAX_VALUE : Float.MAX_VALUE;
-                        assertPlaced("merge", out, new double[]{-0.0, -maximum, -maximum, 4, 6, -1}, EXACT);
+                        assertPlaced("merge", out,
+                                new double[]{-0.0, Double.NaN, Double.NEGATIVE_INFINITY, 4, 6, -1}, EXACT);
                         assertEquals(Double.doubleToRawLongBits(-0.0),
                                 Double.doubleToRawLongBits(out.array.getDouble(0, 0)), "strict tie keeps first -0");
                     });
@@ -346,7 +344,7 @@ public class VulkanGeneralOpCoverageTest {
                 INDArray b = Nd4j.createFromArray((byte) -128, (byte) 8);
                 INDArray z = Nd4j.create(DataType.BYTE, 2);
                 custom("mergemax", arrays(a, b), arrays(z), NO_I, NO_T, NO_B);
-                assertEquals(-127, z.getLong(0), "native -max<BYTE>, not lowest<BYTE>");
+                assertEquals(Byte.MIN_VALUE, z.getLong(0), "mergemax starts at input[0], preserving lowest<BYTE>");
                 assertEquals(8, z.getLong(1));
             });
             for (DataType type : admitted(device, DataType.LONG)) {
@@ -356,7 +354,7 @@ public class VulkanGeneralOpCoverageTest {
                     INDArray b = Nd4j.createFromArray(Long.MIN_VALUE, high + 1);
                     INDArray z = Nd4j.create(DataType.LONG, 2);
                     custom("mergemax", arrays(a, b), arrays(z), NO_I, NO_T, NO_B);
-                    assertEquals(-Long.MAX_VALUE, z.getLong(0));
+                    assertEquals(Long.MIN_VALUE, z.getLong(0));
                     assertEquals(high + 1, z.getLong(1));
                 });
             }
@@ -736,8 +734,7 @@ public class VulkanGeneralOpCoverageTest {
                         double eps = (int) condition.epsThreshold();
                         double[] expected = new double[values.length];
                         for (int i = 0; i < expected.length; ++i)
-                            expected[i] = (mode == 14 ||
-                                    (mode < 14 && holds(values[i], compare, eps, mode))) ? 1 : 0;
+                            expected[i] = holds(values[i], compare, eps, mode) ? 1 : 0;
                         INDArray out = x.match(condition.getValue(), condition);
                         assertEquals(DataType.BOOL, out.dataType());
                         assertPlaced("predicate", new Placed(out, null, 0), expected, EXACT);
@@ -2784,15 +2781,15 @@ public class VulkanGeneralOpCoverageTest {
         }
     }
 
-    /** One condition for each of the sixteen modes, with finite comparands. */
+    /** One condition for each of the seventeen modes (ops.h conditionHolds 0..16), with finite comparands. */
     private static List<Condition> everyConditionMode() {
         List<Condition> conditions = Arrays.asList(Conditions.epsEquals(2.5), Conditions.epsNotEquals(2.5),
                 Conditions.lessThan(0), Conditions.greaterThan(2), Conditions.lessThanOrEqual(0),
                 Conditions.greaterThanOrEqual(3), Conditions.absLessThan(2), Conditions.absGreaterThan(2),
-                Conditions.isInfinite(), Conditions.isNan(), Conditions.absEquals(3), Conditions.notEquals(3),
+                Conditions.isInfinite(), Conditions.isNan(), Conditions.exactEquals(3), Conditions.notEquals(3),
                 Conditions.absGreaterThanOrEqual(3), Conditions.absLessThanOrEqual(1), Conditions.isFinite(),
-                Conditions.notFinite());
-        boolean[] seen = new boolean[16];
+                Conditions.notFinite(), Conditions.absEquals(3));
+        boolean[] seen = new boolean[17];
         for (Condition condition : conditions) {
             seen[condition.conditionType().index] = true;
         }
@@ -2802,7 +2799,7 @@ public class VulkanGeneralOpCoverageTest {
         return conditions;
     }
 
-    /** The shared condition of modes 0-13 (8 is isinf, 9 isnan). */
+    /** The unified condition table of modes 0-16 (ops.h conditionHolds: 8 isinf, 9 isnan, 14 isfinite, 15 !isfinite, 16 |d|==c). */
     private static boolean holds(double d, double compare, double eps, int mode) {
         switch (mode) {
             case 0: return Math.abs(d - compare) <= eps;
@@ -2819,37 +2816,26 @@ public class VulkanGeneralOpCoverageTest {
             case 11: return d != compare;
             case 12: return Math.abs(d) >= compare;
             case 13: return Math.abs(d) <= compare;
+            case 14: return Double.isFinite(d);
+            case 15: return !Double.isFinite(d);
+            case 16: return Math.abs(d) == compare;
             default: throw new IllegalArgumentException("mode " + mode);
         }
     }
 
-    /** ops.h CompareAndSetTransform: set where the mode holds on d; mode 14 returns compare, mode 15 d. */
+    /** ops.h CompareAndSetTransform: set where conditionHolds(d) holds, else d. */
     private static double compareAndSetTransform(double d, double compare, double set, double eps, int mode) {
-        switch (mode) {
-            case 14: return !Double.isInfinite(d) ? compare : d;
-            case 15: return d;
-            default: return holds(d, compare, eps, mode) ? set : d;
-        }
+        return holds(d, compare, eps, mode) ? set : d;
     }
 
-    /** ops.h CompareAndSet: y where the mode holds on y (modes 12-14 test x; 15 is isinf(y)), else x. */
+    /** ops.h CompareAndSet: y where conditionHolds(y) holds, else x. */
     private static double compareAndSet(double x, double y, double compare, double eps, int mode) {
-        switch (mode) {
-            case 12:
-            case 13: return holds(x, compare, eps, mode) ? y : x;
-            case 14: return !Double.isInfinite(x) ? y : x;
-            case 15: return Double.isInfinite(y) ? y : x;
-            default: return holds(y, compare, eps, mode) ? y : x;
-        }
+        return holds(y, compare, eps, mode) ? y : x;
     }
 
-    /** ops.h CompareAndReplace: y where the mode holds on x (15 is isinf(x), 14 !isinf(x)), else x. */
+    /** ops.h CompareAndReplace: y where conditionHolds(x) holds, else x. */
     private static double compareAndReplace(double x, double y, double compare, double eps, int mode) {
-        switch (mode) {
-            case 14: return !Double.isInfinite(x) ? y : x;
-            case 15: return Double.isInfinite(x) ? y : x;
-            default: return holds(x, compare, eps, mode) ? y : x;
-        }
+        return holds(x, compare, eps, mode) ? y : x;
     }
 
     // ── Arrays ─────────────────────────────────────────────────────────────────────────────────────────────────

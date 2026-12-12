@@ -1602,9 +1602,17 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   std::vector<uint8_t> stageDigested(stages.stages.size(), 0);
   ContentDigest programArtifact;
   bool reusedEveryStage = true;
+  bool recordedAnyStage = false;
   for (size_t entry = 0; entry < launchOrder.size(); ++entry) {
     const size_t s = launchOrder[entry];
     const kernelspec::KernelStage& stage = stages.stages[s];
+    // A stage of no rows writes no element (an empty output of a multi-output program) and opens no kernel
+    // (SpirvSimtLane::beginKernel), so it records no dispatch: the lane's own emission probe skips it and the JIT
+    // launch loop does (JitGraphBackendCommon.cu).
+    if (stage.rows == 0) {
+      stageTiers[s] = "no launch: the stage has 0 rows";
+      continue;
+    }
     std::vector<OperandBinding*> operands = arguments;
     std::vector<std::string> types = argumentTypes;
     std::vector<uint8_t> writes = argumentWrites;
@@ -1675,6 +1683,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       programArtifact.update(part.data(), part.size());
     }
     reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+    recordedAnyStage = true;
   }
   if (!stages.stages.empty()) {
     ProgramEvidence evidence;
@@ -1683,7 +1692,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     lastRecordArtifact_ = evidence.artifact;
     kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
         kernelspec::CentralLaneEvidenceStage::COMPILED, evidence.artifact);
-    if (reusedEveryStage)
+    // A program whose every stage is empty compiled nothing, so it reused nothing.
+    if (reusedEveryStage && recordedAnyStage)
       kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
           kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, evidence.artifact);
     programEvidence_.push_back(std::move(evidence));

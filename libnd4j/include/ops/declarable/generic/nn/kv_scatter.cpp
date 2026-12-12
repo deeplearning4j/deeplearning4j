@@ -201,7 +201,50 @@ CUSTOM_OP_IMPL(kv_scatter_dynamic, 3, 1, false, 0, 1) {
     helpers::kvScatterAdvance(position, block.launchContext());
     return Status::OK;
   }
-  REQUIRE_TRUE(mode == 0, 0, "kv_scatter_dynamic: mode must be 0 (scatter) or 1 (advance), got %lld",
+  if (mode == 2) {
+    // Mode 2: BSHD window scatter along axis 1 (rank 3 [B, S, kvH] or rank 4 [B, S, kvH, D]).
+    position->syncToHost();
+    const LongType pos = position->e<LongType>(0);
+    for (int g = 0; g < groups; ++g) {
+      auto staticBuf = INPUT_VARIABLE(3 * g);
+      auto present = INPUT_VARIABLE(3 * g + 1);
+      const int rank = staticBuf->rankOf();
+      REQUIRE_TRUE((rank == 3 || rank == 4) && present->rankOf() == rank, 0,
+                   "kv_scatter_dynamic mode 2: group %d operands must have matching rank 3 or 4", g);
+      for (int ax = 0; ax < rank; ++ax) {
+        if (ax != 1) {
+          REQUIRE_TRUE(present->sizeAt(ax) == staticBuf->sizeAt(ax), 0,
+                       "kv_scatter_dynamic mode 2: group %d non-sequence dimension mismatch", g);
+        }
+      }
+      const LongType winLen = present->sizeAt(1);
+      const LongType cap = staticBuf->sizeAt(1);
+      if (winLen > 0 && pos >= 0 && pos + winLen <= cap) {
+        std::vector<LongType> idx;
+        idx.reserve(static_cast<size_t>(rank) * 2);
+        for (int ax = 0; ax < rank; ++ax) {
+          if (ax == 1) {
+            idx.push_back(pos);
+            idx.push_back(pos + winLen);
+          } else {
+            idx.push_back(0);
+            idx.push_back(staticBuf->sizeAt(ax));
+          }
+        }
+        NDArray* slice = (*staticBuf)(idx, true);
+        if (present->dataType() == staticBuf->dataType()) {
+          slice->assign(present);
+        } else {
+          NDArray* castPresent = present->cast(staticBuf->dataType());
+          slice->assign(castPresent);
+          MmulHelper::deleteTemporary(castPresent);
+        }
+        delete slice;
+      }
+    }
+    return Status::OK;
+  }
+  REQUIRE_TRUE(mode == 0, 0, "kv_scatter_dynamic: mode must be 0 (scatter), 1 (advance), or 2 (BSHD window), got %lld",
                (long long)mode);
 
   std::vector<NDArray*> statics(static_cast<size_t>(groups));

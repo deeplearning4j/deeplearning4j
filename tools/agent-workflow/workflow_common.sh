@@ -296,7 +296,7 @@ workflow_verify_tests() {
 # them; workflow_verify_no_backend requires their absence. grep -E and Python re accept all four patterns.
 WORKFLOW_BACKEND_LOADED_PATTERN='Loaded \[([A-Za-z0-9_]+)\] backend'
 WORKFLOW_BACKEND_PRIMARY_PATTERN='Nd4j - +Primary: ([A-Za-z0-9_]+) \(priority'
-WORKFLOW_BACKEND_SINGLE_PATTERN='MultiBackendNativeOpsHolder - Single backend mode: .* \((nd4j-[A-Za-z0-9_]+)\) only'
+WORKFLOW_BACKEND_SINGLE_PATTERN='MultiBackendNativeOpsHolder - Single backend mode: ([A-Za-z0-9_]+) \([A-Za-z0-9_-]+\) only'
 WORKFLOW_BACKEND_LINE_PATTERN="$WORKFLOW_BACKEND_LOADED_PATTERN|$WORKFLOW_BACKEND_PRIMARY_PATTERN|$WORKFLOW_BACKEND_SINGLE_PATTERN"
 
 workflow_verify_backend() {
@@ -307,30 +307,30 @@ workflow_verify_backend() {
   # set org.nd4j.log.initialization=false before ND4J first initialized -- and, in
   # multi-backend mode, in Nd4j's ungated "Primary: <class> (priority N)" line. In
   # single-backend mode with initialization logging off, neither appears; the native-ops
-  # holder's ungated "Single backend mode: <name> (<artifact family>) only" line then names
-  # the one backend that loaded (MultiBackendNativeOpsHolder's BACKEND_REGISTRY display
-  # names). Every named backend must be the requested one.
-  local log=$1 expected_class expected_family line loaded=0 primaries=0 singles=0 mismatched=false
+  # holder's ungated "Single backend mode: <class> (<backend id>) only" line then names
+  # the one backend that loaded (MultiBackendNativeOpsHolder.bindingsOf's display name: the
+  # Nd4jBackend's simple class name and its getBackendId(), e.g. "VulkanBackend (vulkan)").
+  # Every named backend class must be the requested one.
+  local log=$1 expected_class line loaded=0 primaries=0 singles=0 mismatched=false
   case "$WORKFLOW_BACKEND" in
-    nd4j-native) expected_class=CpuBackend; expected_family=nd4j-native ;;
-    nd4j-cuda-*) expected_class=JCublasBackend; expected_family=nd4j-cuda ;;
-    nd4j-zluda-*) expected_class=JZludaBackend; expected_family=nd4j-zluda ;;
-    nd4j-vulkan) expected_class=VulkanBackend; expected_family=nd4j-vulkan ;;
-    nd4j-levelzero) expected_class=LevelZeroBackend; expected_family=nd4j-levelzero ;;
-    nd4j-tpu) expected_class=JTpuBackend; expected_family=nd4j-tpu ;;
-    nd4j-metal) expected_class=JMetalBackend; expected_family=nd4j-metal ;;
-    nd4j-hexagon) expected_class=HexagonBackend; expected_family=nd4j-hexagon ;;
+    nd4j-native) expected_class=CpuBackend ;;
+    nd4j-cuda-*) expected_class=JCublasBackend ;;
+    nd4j-zluda-*) expected_class=JZludaBackend ;;
+    nd4j-vulkan) expected_class=VulkanBackend ;;
+    nd4j-levelzero) expected_class=LevelZeroBackend ;;
+    nd4j-tpu) expected_class=JTpuBackend ;;
+    nd4j-metal) expected_class=JMetalBackend ;;
+    nd4j-hexagon) expected_class=HexagonBackend ;;
     *) printf 'workflow: no Nd4jBackend class known for %s\n' "$WORKFLOW_BACKEND" >&2; return 1 ;;
   esac
   local loaded_pattern=$WORKFLOW_BACKEND_LOADED_PATTERN
   local primary_pattern=$WORKFLOW_BACKEND_PRIMARY_PATTERN
   local single_pattern=$WORKFLOW_BACKEND_SINGLE_PATTERN
-  local named expected
+  local named
   # Only lines one of the three patterns matches can change the result; grep selects them at disk speed
   # (a bash read loop over a multi-GB diagnostics log held the lane ~15 minutes).
   while IFS= read -r line || [[ -n $line ]]; do
     named=
-    expected=$expected_class
     if [[ $line =~ $loaded_pattern ]]; then
       loaded=$((loaded + 1))
       named=${BASH_REMATCH[1]}
@@ -340,9 +340,8 @@ workflow_verify_backend() {
     elif [[ $line =~ $single_pattern ]]; then
       singles=$((singles + 1))
       named=${BASH_REMATCH[1]}
-      expected=$expected_family
     fi
-    if [[ -n $named && $named != "$expected" ]]; then
+    if [[ -n $named && $named != "$expected_class" ]]; then
       mismatched=true
       printf 'workflow: %s requested but a test JVM chose [%s]: %s\n' "$WORKFLOW_BACKEND" "$named" "$log" >&2
     fi

@@ -83,11 +83,12 @@ public class TestGgufMtpCapturedReplay {
                 assertNotNull(audit, "Segment compilation audit must be present");
                 assertTrue(audit.contains("\"compilationFailed\":false"),
                         "Require successful compilation of the cast/matmul segment: " + audit);
+                String expectedBackend = Nd4j.backends().isCudaAvailable() ? "Triton GPU" : "Vulkan";
                 assertFalse(audit.contains("\"wasCompiled\":false"),
-                        "Every op in the cast/matmul segment must compile under Triton GPU: " + audit);
-                assertTrue(audit.contains("\"executedByBackend\":\"Triton GPU\""),
-                        "Segment must execute under Triton GPU: " + audit);
-                assertEquals("Triton GPU", ops.getPlanSegmentCompiledBackend(handle, 0), audit);
+                        "Every op in the cast/matmul segment must compile under " + expectedBackend + ": " + audit);
+                assertTrue(audit.contains("\"executedByBackend\":\"" + expectedBackend + "\""),
+                        "Segment must execute under " + expectedBackend + ": " + audit);
+                assertEquals(expectedBackend, ops.getPlanSegmentCompiledBackend(handle, 0), audit);
                 assertEquals(0, ops.getPlanSegmentGapSlotCount(handle, 0),
                         "No native gap may substitute for fused matmul: " + audit);
                 } finally {

@@ -74,6 +74,10 @@ DECLARE_TYPES(barnes_symmetrized) {
       ->setAllowedOutputTypes(1, {INT32})
       ->setAllowedOutputTypes(2, {ALL_INTS, ALL_FLOATS})
       ->setSameMode(false);
+  // The shape fn counts the symmetrized entries (barnes_row_count) from rowP's and colP's values; valP is read for
+  // its type alone. Declared so the plan keys on those values and a lane that lowers the op sizes the three outputs
+  // on the host from them before it launches (hostShapesDataDependentExtent).
+  getOpDescriptor()->setShapeValueInputs({0, 1});
 }
 
 DECLARE_SHAPE_FN(barnes_symmetrized) {

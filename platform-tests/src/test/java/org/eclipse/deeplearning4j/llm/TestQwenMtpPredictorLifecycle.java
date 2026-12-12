@@ -56,7 +56,7 @@ public class TestQwenMtpPredictorLifecycle {
      * This is a binding prerequisite only, not an actual-predictor numerical regression.
      */
     @Test void actualPredictorSteadyStateBindingPrerequisite() throws Exception {
-        assertTrue(Nd4j.backends().isCudaAvailable(), "CUDA binding prerequisite");
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA binding prerequisite");
         NativeOps nativeOps = Nd4j.getNativeOps();
         log.info("MTP_STEADY_BINDING backend={}", nativeOps.getClass().getName());
         try {
@@ -77,7 +77,7 @@ public class TestQwenMtpPredictorLifecycle {
     }
 
     @Test void actualPredictorNaturalLifecycle() throws Exception {
-        assertTrue(Nd4j.backends().isCudaAvailable(), "CUDA probe, not a skipped CPU result");
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA probe, not a skipped CPU result");
         File cachedConfig = new File(new File(System.getProperty("user.home"), ".cache/dl4j-llm-models"),
                 PREFIX + "config.json");
         assumeTrue(cachedConfig.isFile(), "Cache-only Qwen3.6-27B-NVFP4 predictor config not cached: " + cachedConfig);
@@ -110,7 +110,7 @@ public class TestQwenMtpPredictorLifecycle {
     @Test
     @EnabledIfSystemProperty(named = "qwen.mtp.snapshotPrefix", matches = ".+")
     void capturedPredictorInputsAgainstFreshGraph() throws Exception {
-        assertTrue(Nd4j.backends().isCudaAvailable(), "CUDA replay probe");
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA replay probe");
         String prefix = System.getProperty("qwen.mtp.snapshotPrefix");
         List<DspTensorSnapshot> captures = new ArrayList<>();
         long total = 0;

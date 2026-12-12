@@ -607,10 +607,10 @@ public class VulkanMultiDeviceMigrationTest {
                             assertWithinTolerance(expectedOut, actual.toFloatVector(), 1e-2f,
                                     "attention output mismatch at iteration " + iteration);
 
-                            assertEquals(callerDevice, nativeOps.dbDeviceId(keyCacheBuffer.data().opaqueBuffer()),
-                                    "key cache must remain the caller's own device-" + callerDevice + " buffer");
-                            assertEquals(callerDevice, nativeOps.dbDeviceId(valueCacheBuffer.data().opaqueBuffer()),
-                                    "value cache must remain the caller's own device-" + callerDevice + " buffer");
+                            assertEquals(computeDevice, nativeOps.dbDeviceId(keyCacheBuffer.data().opaqueBuffer()),
+                                    "key cache must be homed on its consumer device-" + computeDevice + " buffer");
+                            assertEquals(computeDevice, nativeOps.dbDeviceId(valueCacheBuffer.data().opaqueBuffer()),
+                                    "value cache must be homed on its consumer device-" + computeDevice + " buffer");
 
                             // Mirrors DspAttentionCacheWritebackTest#checkRetainedCaches's
                             // external-input-variable classification proof: the native

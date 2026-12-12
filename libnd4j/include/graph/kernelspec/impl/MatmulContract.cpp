@@ -122,14 +122,20 @@ DataType floatAccumulatorOf(DataType storage, FloatAccumulatorPolicy policy) {
       return exactDoubleOrFloat32Accumulator(storage);
     case FloatAccumulatorPolicy::INTEGER_PROMOTING:
       // floatStorage (DOUBLE/FLOAT32/HALF/BFLOAT16) takes its held-as type;
+      // the two FP8 formats take FLOAT32, the carrier native runs an FP8 call
+      // on (Fp8LegalizedCall.h: each FP8 operand converted exactly, the op at
+      // the carrier, each FP8 output rounded once) -- an FP8 code is a UINT8
+      // byte, but its value is a float, and a lane widening it into an integral
+      // compute type reads only its truth (0 / 1);
       // INT32/UINT32/INT64/UINT64 (>=32-bit integers) stay themselves; every
-      // other storage -- BOOL, narrower integers, the two FP8 formats --
-      // promotes to INT32 (ElementTypeTable.h facts, same cases as before).
+      // other storage -- BOOL and the narrower integers -- promotes to INT32
+      // (ElementTypeTable.h facts).
       // Deliberately not DataTypeUtils::accumulatorType (ADR-0166): that
       // function widens narrow integers by same-signedness (INT8->INT32,
       // UINT8->UINT32), not unconditionally to INT32 as this policy does,
       // and it widens narrow floats to FLOAT32 rather than their held-as type.
       if (floatStorage(storage)) return elementTypeInfo(storage).heldAs;
+      if (isFp8StorageType(storage)) return DataType::FLOAT32;
       if (elementTypeInfo(storage).isInteger() && elementTypeInfo(storage).valueBits >= 32) return storage;
       return DataType::INT32;
     case FloatAccumulatorPolicy::NATIVE_AGGREGATE:

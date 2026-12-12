@@ -985,9 +985,11 @@ KernelTypeSignature reduce3AggregateSignature(uint32_t integerOrBoolMask, uint32
   return signature;
 }
 
-// A broadcastable BroadcastBoolOpsTuple op: one functor of (x, y) to BOOL. A
-// y whose type differs from x's is cast to x's type first, which no signature
-// states, so a mixed-type invocation is not admitted.
+// A broadcastable BroadcastBoolOpsTuple op: one functor of (x, y) to BOOL over
+// operands of one type, which is all these signatures state. Native converts
+// operands of two types to one first, by a rule that reads their shapes;
+// dispatch states that call as cast nodes and this row over one type
+// (RowDispatchSelect.cpp describeMixedTypePredicateCall).
 KernelSpecBuilder binaryPredicateRow(const char* op, KernelCategory category, uint64_t traits) {
   KernelSpecBuilder builder(op);
   builder.category(category)
@@ -2046,7 +2048,7 @@ void registerOpTableKernelSpecs() {
                                           {{"normalization", 0, 1}, {"weights", 1, 0}}),
                                 {{1, 4, 3}, {1, 4, 5}, {1, 4, 5}, {2, 4, 4}, {2, 4, 4}, {2, 4, 4}, {8, 6}}),
               {{1, 4, 3}, {1, 4, 5}, {1, 4, 5}, {2, 4, 4}, {2, 4, 4}, {2, 4, 4}, {8, 6}, {1, 5}}),
-          {true, 0, 1, 2, false, false, -1, -1, -1, -1, -1, -1, -1, -1, -1, 7, false,
+          {true, 0, 1, 2, false, false, -1, -1, -1, -1, -1, -1, 7, -1, -1, 8, false,
            AttentionBpKind::FLASH, true, 3}),
       // multi_head_dot_product_attention_bp (same file:177-196): 8 inputs;
       // eps is the forward output's gradient, shape [batch,nOut,timestepsQ].
@@ -3978,11 +3980,15 @@ void registerOpTableKernelSpecs() {
   // native op rejects ("Expected data types: FLOAT,DOUBLE,HALF"). KDT_FLOAT_TYPES would
   // still over-admit BFLOAT16 (not in the native allow-list), so this uses the exact
   // {F32,F16,F64} mask instead of widening the native op to accept BF16.
-  require(categoryRow({"tensormmul", MATMUL, 2, MatmulExpansion::GEMM})
-              .matmulArgs({-1, true, false})
-              .iArgDefault("axe0_size", 0, 1).iArgDefault("axis0_0", 1, 1)
-              .iArgDefault("axe1_size", 2, 1).iArgDefault("axis1_0", 3, 0)
-              .registerSpec(&err));
+  {
+    MatmulArgSpec tmmulArgs{-1, true, false};
+    tmmulArgs.emptyContractionFills = true;
+    require(categoryRow({"tensormmul", MATMUL, 2, MatmulExpansion::GEMM})
+                .matmulArgs(tmmulArgs)
+                .iArgDefault("axe0_size", 0, 1).iArgDefault("axis0_0", 1, 1)
+                .iArgDefault("axe1_size", 2, 1).iArgDefault("axis1_0", 3, 0)
+                .registerSpec(&err));
+  }
 #endif
 #if NOT_EXCLUDED(OP_batched_gemm)
   // batched_gemm.cpp:33,36-37,55-56: operand list [alpha, beta, A..., B...];
@@ -4387,6 +4393,30 @@ void registerOpTableKernelSpecs() {
                    -17.9999980926513671875, -2.0000002384185791015625, -25.5, -100.5},
                   256)})
               .registerSpec(&err));
+#endif
+#if NOT_EXCLUDED(OP_Log10)
+  {
+    // Log10 (generic/transforms/log10.cpp; base10Logarithm_ in helpers/{cpu,cuda}/log10.*): every element's
+    // sd_log10_raw in DOUBLE, narrowed once to the float type x and z share. DOUBLE compute, as a_weighting's: the
+    // binary32 leaf rounded again to HALF is a true double rounding on five HALF codes (KernelExpr.h, LOG10), which
+    // the sample below holds.
+    KernelTypeSignature doubleSignature;
+    doubleSignature.inputs.assign(1, KDT_FLOAT_TYPES);
+    doubleSignature.output = KDT_FLOAT_TYPES;
+    doubleSignature.compute = KernelComputeType::DOUBLE;
+    doubleSignature.bodyDescribes = true;
+    require(unaryExpressionRow("Log10", kUnaryTraits)
+                .signature(doubleSignature)
+                .body([](ExprGraph& g) { return g.unary(ExprOp::LOG10, g.input(0)); })
+                .sampleInputShapes({{4, 64}})
+                // 0 (-inf), the five HALF codes whose binary32 log10 is a HALF midpoint, powers of ten, values on
+                // either side of 1 and a subnormal-range value of every float storage.
+                .sampleInputValues({cycledSampleValues({0.0, 0.2362060546875, 0.2490234375, 126.0625, 2976.0, 11496.0,
+                                                        1.0, 10.0, 100.0, 0.001, 0.5, 2.0, 3.0, 7.75, 1e-30, 6e-08,
+                                                        65504.0, 1e20},
+                                                       256)})
+                .registerSpec(&err));
+  }
 #endif
 #if NOT_EXCLUDED(OP_digamma)
   require(strictExpressionRow("digamma", kUnaryTraits)
@@ -5738,34 +5768,40 @@ void registerOpTableKernelSpecs() {
   // Wide homogeneous variants below are exact; promoted/mixed native variants
   // must not be mistaken for all-T storage arithmetic.
   auto binaryGradient = [](const char* name, KernelCategory category, bool allFloat) {
-    auto signature = builtinNativeFloatSignature(3);
     const uint32_t types = allFloat ? KDT_FLOAT_TYPES : (KDT_F32 | KDT_F64);
-    signature.inputs.assign(3, types);
-    signature.output = types;
-    auto builder =
-        KernelSpecBuilder(name).category(category).inputs(3).dtypes(types).signature(signature).indexSpaceInput(2);
-    if (!allFloat) {
-      // add_bp/subtract_bp/multiply_bp only (maximum_bp/minimum_bp/biasadd_bp
-      // pass allFloat=true above and already cover HALF/BFLOAT16 same-type,
-      // same-output through their KDT_FLOAT_TYPES signature -- they never
-      // promote). Native force-promotes BOTH gradients to FLOAT32 at HALF/
-      // BFLOAT16 storage regardless of which input each is "like"
-      // (addBpGradientType/subtractBpGradientType/multiplyBpGradientType in
-      // add.cpp/subtract.cpp/multiply.cpp: pickPairwiseResultType(x, y) then
-      // pickPairwiseResultType(that, gradO); isR(type) && type != DOUBLE &&
-      // type != FLOAT32 -> FLOAT32). ANY_IN_MASK + OUTPUT compute is the
-      // independent multi-output dtype capability (KernelSpec::validate's
-      // multi-output block, admitKernelExpr's independentMultiOutputType):
-      // every input first converts to the one resolved output type (every
-      // input here is HALF or BFLOAT16, never mixed -- sameInputTypes
-      // defaults true), then both outputs store that same FLOAT32 type.
-      KernelTypeSignature halfSignature;
-      halfSignature.inputs.assign(3, KDT_F16 | KDT_BF16);
-      halfSignature.output = KDT_F32;
-      halfSignature.outputRule = KernelOutputRule::ANY_IN_MASK;
-      halfSignature.compute = KernelComputeType::OUTPUT;
-      halfSignature.bodyDescribes = true;
-      builder.signature(halfSignature);
+    auto builder = KernelSpecBuilder(name).category(category).inputs(3).dtypes(types).indexSpaceInput(2);
+    if (allFloat) {
+      auto signature = builtinNativeFloatSignature(3);
+      signature.inputs.assign(3, types);
+      signature.output = types;
+      builder.signature(signature);
+    } else {
+      // add_bp/subtract_bp/multiply_bp/mod_bp (maximum_bp/minimum_bp/biasadd_bp
+      // pass allFloat=true above and never promote). Native promotes all three
+      // inputs to the widened floating gradient type (FLOAT32 for any
+      // combination of HALF/BFLOAT16/FLOAT32, DOUBLE when any operand is DOUBLE)
+      // and stores BOTH gradients in that type (addBpGradientType et al. in
+      // add.cpp/subtract.cpp/multiply.cpp/mod.cpp). Disjoint output masks
+      // (KDT_F32 vs KDT_F64) keep these two signatures non-overlapping while
+      // covering uniform (F32,F32,F32)->F32, (F64,F64,F64)->F64, promoted
+      // (F16/BF16)->F32, and mixed-float tuples like (F32,F64,F64)->F64.
+      KernelTypeSignature promotedF32;
+      promotedF32.inputs.assign(3, KDT_F16 | KDT_BF16 | KDT_F32);
+      promotedF32.sameInputTypes = false;
+      promotedF32.output = KDT_F32;
+      promotedF32.outputRule = KernelOutputRule::ANY_IN_MASK;
+      promotedF32.compute = KernelComputeType::OUTPUT;
+      promotedF32.bodyDescribes = true;
+      builder.signature(promotedF32);
+
+      KernelTypeSignature promotedF64;
+      promotedF64.inputs.assign(3, KDT_F16 | KDT_BF16 | KDT_F32 | KDT_F64);
+      promotedF64.sameInputTypes = false;
+      promotedF64.output = KDT_F64;
+      promotedF64.outputRule = KernelOutputRule::ANY_IN_MASK;
+      promotedF64.compute = KernelComputeType::OUTPUT;
+      promotedF64.bodyDescribes = true;
+      builder.signature(promotedF64);
     }
     return builder;
   };
@@ -6184,12 +6220,16 @@ void registerOpTableKernelSpecs() {
   // unlike the kept extents).
   // Admission is native's DECLARE_TYPES: any input, a float gradI. The sample reduces dims {0, 2} of a rank-3 input,
   // so its squeezed gradO is rank 1.
-  require(categoryRow({"reduce_prod_bp", REDUCTION, 2})
-      .iArgDefault("dim0", 0, 0)
-      .iArgDefault("dim1", 1, 2)
-      .sampleInputShapes({{2, 3, 4}, {3}})
-      .composite(&kReduceProdBpGraph)
-      .registerSpec(&err));
+  {
+    extern const RowGraph kReduceProdBpAxesInputGraph;
+    require(categoryRow({"reduce_prod_bp", REDUCTION, 2})
+        .iArgDefault("dim0", 0, 0)
+        .iArgDefault("dim1", 1, 2)
+        .sampleInputShapes({{2, 3, 4}, {3}})
+        .composite(&kReduceProdBpGraph)
+        .compositeAlternatives({&kReduceProdBpAxesInputGraph})
+        .registerSpec(&err));
+  }
 #endif
 #if NOT_EXCLUDED(OP_reduce_dot_bp)
   {
@@ -6297,7 +6337,7 @@ void registerOpTableKernelSpecs() {
       // (helpers/impl/rms_norm_backward.cpp, now relocated to
       // helpers/cuda/rms_norm_backward.cu unchanged) this row's native CPU
       // math used before.
-      .normAuthored({0, 1, &rmsNormBpProgram, false, -1, true, 1e-5, 0, false, true})
+      .normAuthored({0, 1, &rmsNormBpProgram, false, -1, true, 1e-5, 0, true, true})
       // suppliedMoments=false: this row's math is rms_norm_bp's own
       // meanSquared/dot fold, not a supplied-moments variant.
       //
@@ -6594,20 +6634,20 @@ void registerOpTableKernelSpecs() {
   // indices[k]==d, in ascending k, of gradOut[.., k.., ..]; out-of-range index contributes nothing (ADR 0128).
   // That is a zero-seeded single-axis ADD scatter: updatesOperand 2, indexOperand 1, dataOperand -1,
   // shapeOperand 0 (the value-dependent output shape). Dtypes derive from the live DECLARE_TYPES.
-  // GAP (fail-closed): the native axis is per-slot, but ScatterIndexTemplates.h:908 accepts a
-  // single-axis SCATTER only at row axis 0. The row axis stays -1; pinning 0 would silently
-  // mis-scatter non-zero axes. GAP 2: the scatter ADD fold accumulates HALF/BFLOAT16 in FLOAT32
-  // (ScatterIndexTemplates.h:918), native sums in X (cpu/gather_bp.cpp:114): not bit-exact for 16-bit.
+  // The native axis is the call's, so the row axis is -1: dispatchScatterIndexProgram
+  // (IndexedWriteStageHooks.cpp) resolves it per call from the axis tensor's held value or iArg 0 and the
+  // single-axis scatter program addresses that output axis (ScatterIndexOperands::axis). A call whose axis tensor
+  // the plan produces declines: its value is not the dispatch's to hold. The ADD fold accumulates HALF/BFLOAT16 in
+  // FLOAT32 and rounds once, as gather_bp.cpp stages a narrow floating gradient into its accumulator type.
   require(categoryRow({"gather_bp", DATA_MOVEMENT, 3, MatmulExpansion::NONE, LayoutExpansion::NONE,
                         LayoutBoundaryRule::CONSTANT, ConstantGenExpansion::NONE, SourceCoordKind::INDIRECT,
                         IndexMovement{IndexDirection::SCATTER, IndexMonoid::ADD, /*indexOperand*/ 1,
                                       /*dataOperand*/ -1, /*shapeOperand*/ 0, /*updatesOperand*/ 2,
                                       /*axis*/ -1, /*indexDepth*/ 0}})
       // gather_bp REQUIRE_TRUEs an axis (IArg 0, or input 3; gather_bp.cpp): a sample call without one is refused
-      // before any kernel runs. The sample gathers along axis 0; the row's IndexMovement axis stays -1, so the lanes
-      // still fail closed (the GAP above).
+      // before any kernel runs. The sample gathers along axis 0; the row's IndexMovement axis stays -1 (the call's).
       .iArgDefault("axis", 0, 0)
-      .notes("Zero-seeded ascending ADD scatter of input2 rows by input1 indices along the gather axis; axis-0 lane gap, see row comment")
+      .notes("Zero-seeded ascending ADD scatter of input2 rows by input1 indices along the call's gather axis")
       .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_cumsum)
@@ -9170,22 +9210,30 @@ void registerOpTableKernelSpecs() {
   // the one-hot of an argmax; its operand rule declines the calls it does not state (rank 0, empty, an axes input,
   // dims native rejects, a gradO length other than the tensor count). Admission is native's DECLARE_TYPES: any input,
   // a float gradI. The sample reduces dims {0, 2} of a rank-3 input, so its squeezed gradO is rank 1.
-  require(categoryRow({"reduce_max_bp", REDUCTION, 2})
-              .iArgDefault("dim0", 0, 0)
-              .iArgDefault("dim1", 1, 2)
-              .sampleInputShapes({{2, 3, 4}, {3}})
-              .composite(&kReduceMaxBpGraph)
-              .registerSpec(&err));
+  {
+    extern const RowGraph kReduceMaxBpAxesInputGraph;
+    require(categoryRow({"reduce_max_bp", REDUCTION, 2})
+                .iArgDefault("dim0", 0, 0)
+                .iArgDefault("dim1", 1, 2)
+                .sampleInputShapes({{2, 3, 4}, {3}})
+                .composite(&kReduceMaxBpGraph)
+                .compositeAlternatives({&kReduceMaxBpAxesInputGraph})
+                .registerSpec(&err));
+  }
 #endif
 #if NOT_EXCLUDED(OP_reduce_min)
   // reduce_min_bp (generic/reduce/reduce_min.cpp CUSTOM_OP_IMPL(reduce_min_bp, -1, 1, false, 0, 0)): as reduce_max_bp
   // with IndexMin, through kReduceMinBpGraph's argmin.
-  require(categoryRow({"reduce_min_bp", REDUCTION, 2})
-              .iArgDefault("dim0", 0, 0)
-              .iArgDefault("dim1", 1, 2)
-              .sampleInputShapes({{2, 3, 4}, {3}})
-              .composite(&kReduceMinBpGraph)
-              .registerSpec(&err));
+  {
+    extern const RowGraph kReduceMinBpAxesInputGraph;
+    require(categoryRow({"reduce_min_bp", REDUCTION, 2})
+                .iArgDefault("dim0", 0, 0)
+                .iArgDefault("dim1", 1, 2)
+                .sampleInputShapes({{2, 3, 4}, {3}})
+                .composite(&kReduceMinBpGraph)
+                .compositeAlternatives({&kReduceMinBpAxesInputGraph})
+                .registerSpec(&err));
+  }
 #endif
 #if NOT_EXCLUDED(OP_clipbynorm)
   // clipbynorm / clipbynorm_bp (generic/transforms/clip_by_norm.cpp; helpers/cpu/clip.cpp, helpers/cuda/clip.cu):
@@ -9638,17 +9686,66 @@ void registerOpTableKernelSpecs() {
   require(legacyAlias(graph::LEGACY_BROADCAST_BOOL, broadcast::LessThanOrEqual, "less_equal"));
   require(legacyAlias(graph::LEGACY_PAIRWISE_BOOL, pairwise::LessThanOrEqual, "less_equal"));
 #endif
+  // Legacy broadcast/pairwise And, Or, Xor honour extraArgs[0] (comparable, default 0):
+  // simdOps::And/Or/Xor compare d1 != comp and d2 != comp (ops.h:1132, 2085, 2100).
+  // When comparable == 0 (no extraArgs), d != 0 matches static_cast<bool>(d) across all
+  // common dtypes. Keep LOGICAL category and kLogicalTraits matching Legacy*BoolOp.
+  auto legacyLogicalBoolRow = [&](const char* family, int familyCode, const char* functor, int opNum) {
+    auto builder = legacyRow(family, familyCode, functor, opNum, LOGICAL);
+    builder.inputs(2)
+        .traits(kLogicalTraits)
+        .dtypes(KDT_COMMON_TYPES)
+        .signature(predicateSignature(2, KDT_F32 | KDT_F64))
+        .signature(predicateSignatureWithCompute(2, KDT_F16 | KDT_BF16 | KDT_BOOL, KernelComputeType::STORAGE))
+        .signature(predicateSignature(2, KDT_INTEGER_TYPES))
+        .scalar("comparable", 0, 0.0);
+    return builder;
+  };
 #if NOT_EXCLUDED(OP_boolean_and)
-  require(legacyAlias(graph::LEGACY_BROADCAST_BOOL, broadcast::And, "boolean_and"));
-  require(legacyAlias(graph::LEGACY_PAIRWISE_BOOL, pairwise::And, "boolean_and"));
+  require(legacyLogicalBoolRow("broadcast_bool", graph::LEGACY_BROADCAST_BOOL, "And", broadcast::And)
+              .body([](ExprGraph& g) {
+                auto comp = g.scalarParam(0);
+                return logicalAnd(ne(g.input(0), comp), ne(g.input(1), comp));
+              })
+              .registerSpec(&err));
+  require(legacyLogicalBoolRow("pairwise_bool", graph::LEGACY_PAIRWISE_BOOL, "And", pairwise::And)
+              .body([](ExprGraph& g) {
+                auto comp = g.scalarParam(0);
+                return logicalAnd(ne(g.input(0), comp), ne(g.input(1), comp));
+              })
+              .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_boolean_or)
-  require(legacyAlias(graph::LEGACY_BROADCAST_BOOL, broadcast::Or, "boolean_or"));
-  require(legacyAlias(graph::LEGACY_PAIRWISE_BOOL, pairwise::Or, "boolean_or"));
+  require(legacyLogicalBoolRow("broadcast_bool", graph::LEGACY_BROADCAST_BOOL, "Or", broadcast::Or)
+              .body([](ExprGraph& g) {
+                auto comp = g.scalarParam(0);
+                return logicalOr(ne(g.input(0), comp), ne(g.input(1), comp));
+              })
+              .registerSpec(&err));
+  require(legacyLogicalBoolRow("pairwise_bool", graph::LEGACY_PAIRWISE_BOOL, "Or", pairwise::Or)
+              .body([](ExprGraph& g) {
+                auto comp = g.scalarParam(0);
+                return logicalOr(ne(g.input(0), comp), ne(g.input(1), comp));
+              })
+              .registerSpec(&err));
 #endif
 #if NOT_EXCLUDED(OP_boolean_xor)
-  require(legacyAlias(graph::LEGACY_BROADCAST_BOOL, broadcast::Xor, "boolean_xor"));
-  require(legacyAlias(graph::LEGACY_PAIRWISE_BOOL, pairwise::Xor, "boolean_xor"));
+  require(legacyLogicalBoolRow("broadcast_bool", graph::LEGACY_BROADCAST_BOOL, "Xor", broadcast::Xor)
+              .body([](ExprGraph& g) {
+                auto comp = g.scalarParam(0);
+                auto a = ne(g.input(0), comp);
+                auto b = ne(g.input(1), comp);
+                return logicalOr(logicalAnd(logicalNot(a), b), logicalAnd(a, logicalNot(b)));
+              })
+              .registerSpec(&err));
+  require(legacyLogicalBoolRow("pairwise_bool", graph::LEGACY_PAIRWISE_BOOL, "Xor", pairwise::Xor)
+              .body([](ExprGraph& g) {
+                auto comp = g.scalarParam(0);
+                auto a = ne(g.input(0), comp);
+                auto b = ne(g.input(1), comp);
+                return logicalOr(logicalAnd(logicalNot(a), b), logicalAnd(a, logicalNot(b)));
+              })
+              .registerSpec(&err));
 #endif
   // Epsilon over (x, y): |x - y| as a T, at most eps (tArg 0) or (T)1e-5; the
   // array-pair shape of legacyWideComparisonRow's own Epsilon row above --
@@ -10481,8 +10578,10 @@ void registerOpTableKernelSpecs() {
   // is described once (describeLinalgContract) and runs two ways: lu, cholesky, qr, solve, matrix_determinant and
   // log_matrix_determinant as central carried programs over the shared primitives (LinalgTemplates.h, ADR-0187),
   // and, for a delegation vendor (cuSOLVER / LAPACK through Accelerate), as the LINALG/1 region
-  // (decodeLinalgRegion). matrix_inverse and svd have no central program, because no central primitive states
-  // their native arithmetic (carried::linalgReason names it), so only the delegation route runs them.
+  // (decodeLinalgRegion). matrix_inverse's central program (LinalgTemplates.h inverse) is admitted on a descriptor
+  // artifact only: its two products are native's GEMM wherever a native kernel exists (carried::linalgReason), so
+  // elsewhere only the delegation route runs it. svd has no central program, because no central primitive states
+  // its native arithmetic (carried::linalgReason names it), so only the delegation route runs it.
   // kernelCategoryTrait(LINEAR_SOLVE) is 0; every op declares OP_TRAIT_FULLY_WRITING.
   // Every sample carries a leading batch axis so the batched paths are what the registration proves.
   // lu's DECLARE_TYPES (lup.cpp) admits ALL_FLOATS; its permutation output defaults to INT32.

@@ -115,6 +115,10 @@ public final class KernelCatalogConstruction {
             "^COVERAGE_EXTENT_SAMPLE_TARGS (\\S+) (\\d+)((?: \\S+)*)$", Pattern.MULTILINE);
     private static final Pattern COVERAGE_EXTENT_SAMPLE_BARGS_ROW = Pattern.compile(
             "^COVERAGE_EXTENT_SAMPLE_BARGS (\\S+) (\\d+)((?: [01])*)$", Pattern.MULTILINE);
+    // ADR-0141: a RowGraph alternative whose declared call passes no iArgs (concat_bp's axis-tensor form), so its
+    // row's COVERAGE_BUILD_IARG defaults are not part of the call.
+    private static final Pattern COVERAGE_EXTENT_SAMPLE_NO_IARGS_ROW = Pattern.compile(
+            "^COVERAGE_EXTENT_SAMPLE_NO_IARGS (\\S+)$", Pattern.MULTILINE);
     private static final Pattern COVERAGE_EXTENT_SAMPLE_LITERAL_INT_ROW = Pattern.compile(
             "^COVERAGE_EXTENT_SAMPLE_LITERAL_INT (\\S+) (\\d+) (\\d+) (\\S+) (.*)$", Pattern.MULTILINE);
     private static final Pattern COVERAGE_BUILD_LITERAL_INT_ROW = Pattern.compile(
@@ -372,6 +376,9 @@ public final class KernelCatalogConstruction {
         /** A RowGraph alternative's operand count (COVERAGE_EXTENT_SAMPLE_ARITY, {@link #numInputsFor}); -1 for every
          *  other sample. */
         public int callNumInputs = -1;
+        /** A RowGraph alternative whose declared call passes no iArgs (COVERAGE_EXTENT_SAMPLE_NO_IARGS,
+         *  {@link #iArgValuesFor}); false for every other sample. */
+        public boolean callWithoutIArgs;
         public boolean[] bArgs = new boolean[0];
         public final Map<Integer, long[]> shapes = new HashMap<>();
         public final List<String> strings = new ArrayList<>();
@@ -961,6 +968,8 @@ public final class KernelCatalogConstruction {
             for (int i = 0; i < values.length; i++) bArgs[i] = "1".equals(values[i]);
             extentSample(map, m.group(1), m.group()).bArgs = bArgs;
         }
+        m = COVERAGE_EXTENT_SAMPLE_NO_IARGS_ROW.matcher(report);
+        while (m.find()) extentSample(map, m.group(1), m.group()).callWithoutIArgs = true;
         return map;
     }
 
@@ -2007,6 +2016,8 @@ public final class KernelCatalogConstruction {
             FusedMemberConstruction fused = fusedMemberConstructionFromReason(c.build.reason);
             if (fused != null) return new long[] {fused.code};
         }
+        // A RowGraph alternative whose declared call passes no iArgs: the row's defaults are not that call's.
+        if (c.sample != null && c.sample.callWithoutIArgs) return new long[0];
         if (c.iArgs.isEmpty()) return new long[0];
         int maxIArgIndex = 0;
         for (IArgRow row : c.iArgs) maxIArgIndex = Math.max(maxIArgIndex, row.iArgIndex);

@@ -69,14 +69,15 @@ enum class IndexMonoid : uint8_t { REPLACE = 0, ADD, SUB, MUL, DIV, MAX, MIN };
 enum class SegmentReduction : uint8_t { NONE = 0, SUM, PROD, MAX, MIN, MEAN, SQRT_N };
 
 // How a segment row treats an id outside [0, segments) (ADR-0204 (a)).
-// VALIDATE: native's rule -- the ids are validated before every call
-// (IndexCheckGuard's segment rule) and an out-of-range id refuses it.
+// VALIDATE: native's rule -- host-current ids are validated before every call
+// (IndexCheckGuard's segment rule) and an out-of-range id refuses it; ids the
+// host cannot read are the program's, which records the first violation on a
+// lane binding device memory (ScatterIndexTemplates.h's segmentIndexProgramOf).
 // DROP_OUTSIDE: the id adds nothing and records nothing -- a RowGraph
 // KEYED_FOLD node's keys, computed on the device (bincount's values, a
 // histogram's bins), whose ops drop or clamp them (bincount.cpp:48,
 // histogram.h's histogramBin); the guard never runs and no refusal is
-// armed (a segment program claims no kernel status record anyway,
-// ScatterIndexTemplates.h's scatterIndexProgramOf).
+// armed (scatterIndexProgramOf rejects a status record for it).
 enum class SegmentKeyDomain : uint8_t { VALIDATE = 0, DROP_OUTSIDE };
 
 // A segment row whose output is shaped like its data rows (ADR-0132): output

@@ -36,6 +36,10 @@ const char* linalgOpKindName(LinalgOpKind op) {
     case LinalgOpKind::INVERSE: return "matrix_inverse";
     case LinalgOpKind::DETERMINANT: return "matrix_determinant";
     case LinalgOpKind::LOG_ABS_DETERMINANT: return "log_matrix_determinant";
+    case LinalgOpKind::LOGDET_CHOLESKY: return "logdet";
+    case LinalgOpKind::LSTSQ: return "lstsq";
+    case LinalgOpKind::EIG: return "eig";
+    case LinalgOpKind::SQRTM: return "sqrtm";
     case LinalgOpKind::NONE: break;
   }
   return "none";
@@ -53,8 +57,13 @@ LinalgInfoOutcome classifyLinalgInfo(LinalgOpKind op, LongType info, LongType n)
     case LinalgOpKind::INVERSE: return LinalgInfoOutcome::SINGULAR_NAN_INVERSE;
     case LinalgOpKind::DETERMINANT:
     case LinalgOpKind::LOG_ABS_DETERMINANT: return LinalgInfoOutcome::SINGULAR_ZERO_DETERMINANT;
-    case LinalgOpKind::CHOLESKY: return LinalgInfoOutcome::NOT_POSITIVE_DEFINITE;
-    case LinalgOpKind::SVD: return LinalgInfoOutcome::NOT_CONVERGED;
+    // logdet and lstsq's fast path factorize through cholesky_ and carry its NaN factor into their result.
+    case LinalgOpKind::CHOLESKY:
+    case LinalgOpKind::LOGDET_CHOLESKY:
+    case LinalgOpKind::LSTSQ: return LinalgInfoOutcome::NOT_POSITIVE_DEFINITE;
+    case LinalgOpKind::SVD:
+    case LinalgOpKind::EIG:
+    case LinalgOpKind::SQRTM: return LinalgInfoOutcome::NOT_CONVERGED;
     // geqrf / orgqr never report info > 0.
     case LinalgOpKind::QR:
     case LinalgOpKind::NONE: break;
@@ -156,6 +165,9 @@ LinalgContract describeLinalgContract(LinalgOpKind op, const std::vector<std::ve
   c.batch = batchOf(a);
   c.matrixStride = c.m * c.n;
   c.storage = inputTypes[0];
+  // A matrix of a type with no factorization type never reaches this contract through an op that declares it a VALUE
+  // input (matrix_determinant, log_matrix_determinant, logdet): that call is the converted row call
+  // (describeConvertedRowCall), a cast node to the output's floating type and then this row over the converted matrix.
   c.work = linalgWorkType(c.storage);
   if (c.work == DataType::UNKNOWN) {
     c.reason = name + ": storage " + DataTypeUtils::asString(c.storage) + " has no factorization type";
@@ -275,6 +287,72 @@ LinalgContract describeLinalgContract(LinalgOpKind op, const std::vector<std::ve
       // native lup_ factorizes A itself
       c.factorRawBuffer = false;
       c.workspaceQuery = op == LinalgOpKind::INVERSE;  // getri
+      return c;
+    }
+    case LinalgOpKind::LOGDET_CHOLESKY: {
+      if (!square) {
+        c.reason = name + ": input " + shapeText(a) + " is not square";
+        return c;
+      }
+      // helpers/cpu/lup.cpp logdetFunctor_: cholesky_ of the matrix, then the log-sum of the factor's diagonal.
+      c.vendorUplo = 'U';
+      c.factorRawBuffer = true;
+      return c;
+    }
+    case LinalgOpKind::LSTSQ: {
+      // lstsq.cpp:46-55: both operands rank >= 2 with equal row counts; the batch walk of the two triangular solves
+      // (allTensorsAlongDimension) pairs the leading axes one to one. The output is [.., n, nrhs] (:99-116).
+      if (inputShapes.size() < 2 || inputShapes[1].size() < 2) {
+        c.reason = name + ": the right-hand side must be rank >= 2";
+        return c;
+      }
+      const std::vector<LongType>& b = inputShapes[1];
+      if (b[b.size() - 2] != c.m || !sameLeading(a, b, 2)) {
+        c.reason = name + ": right-hand side " + shapeText(b) + " does not match " + shapeText(a);
+        return c;
+      }
+      c.nrhs = b[b.size() - 1];
+      const std::vector<LongType>& x = outputShapes[0];
+      if (!sameLeading(a, x, 2) || x[x.size() - 2] != c.n || x[x.size() - 1] != c.nrhs) {
+        c.reason = name + ": output " + shapeText(x) + " is not the solution of " + shapeText(a) + " against " +
+                   shapeText(b);
+        return c;
+      }
+      // helpers/cpu/lstsq.cpp:109-131: the QR path factors A into an m x m Q and an m x n R with fullMatrices, then
+      // back-solves the n unknowns against R's rows 0 .. n-1. qrSingle writes R's first min(m, n) rows only, so a
+      // wide system reads rows the factorization never wrote.
+      if (!flags.fast && c.m < c.n) {
+        c.reason = name + ": the QR path of a wide system " + shapeText(a) +
+                   " back-solves against R rows m..n-1, which native's qr never writes";
+        return c;
+      }
+      c.factorRawBuffer = false;
+      return c;
+    }
+    case LinalgOpKind::EIG: {
+      if (a.size() != 2 || !square) {
+        c.reason = name + ": input " + shapeText(a) + " is not a 2D square matrix";
+        return c;
+      }
+      if (outputShapes.size() < 2 || outputShapes[0].size() != 2 || outputShapes[0][0] != c.n ||
+          outputShapes[0][1] != 2 || outputShapes[1].size() != 3 || outputShapes[1][0] != c.n ||
+          outputShapes[1][1] != c.n || outputShapes[1][2] != 2) {
+        c.reason = name + ": outputs must have shapes [n, 2] and [n, n, 2]";
+        return c;
+      }
+      c.factorRawBuffer = false;
+      return c;
+    }
+    case LinalgOpKind::SQRTM: {
+      if (!square) {
+        c.reason = name + ": input " + shapeText(a) + " is not square";
+        return c;
+      }
+      if (outputShapes[0] != a) {
+        c.reason = name + ": output " + shapeText(outputShapes[0]) + " does not match input " + shapeText(a);
+        return c;
+      }
+      c.factorRawBuffer = false;
       return c;
     }
     case LinalgOpKind::NONE: break;

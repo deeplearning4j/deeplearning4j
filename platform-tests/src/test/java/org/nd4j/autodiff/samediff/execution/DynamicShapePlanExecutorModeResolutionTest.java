@@ -13,6 +13,7 @@ package org.nd4j.autodiff.samediff.execution;
 
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
 
 import java.util.Collections;
@@ -48,6 +49,8 @@ class DynamicShapePlanExecutorModeResolutionTest {
 
     @Test
     void compilingAutoDoesNotRemapItInJava() {
+        String prevMode = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
         try (SameDiff sd = SameDiff.create()) {
             sd.placeHolder("input", DataType.FLOAT, 1, 4)
                     .add(1.0)
@@ -58,6 +61,9 @@ class DynamicShapePlanExecutorModeResolutionTest {
 
             assertEquals(GraphExecutionMode.AUTO, effectiveMode,
                     "AUTO must reach NativeDynamicShapePlan so CPU graph backends remain eligible");
+        } finally {
+            if (prevMode != null) System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, prevMode);
+            else System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
         }
     }
 }

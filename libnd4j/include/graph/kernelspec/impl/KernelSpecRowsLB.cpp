@@ -138,52 +138,123 @@ RowGraph buildTileGradientGraph(const char* label, int rank, OperandExtentCheck 
 
 // ---- concat_bp ---------------------------------------------------------------------------------------------------
 
-// Two forward inputs and dL/dz (the axis as iArg 0, not a last input), one floating type for all of them and both
-// gradients; native's axis normalization (a negative axis + rank); the forward shapes concatenating to dL/dz's.
-template <int kRank, int kAxis>
+// kNumInputs forward inputs (2 or 3) and dL/dz (plus optional last axis tensor when kAxisTensor == true),
+// one floating type for all of them and all gradients; native's axis normalization (negative axis + rank);
+// the forward shapes concatenating to dL/dz's. When kAxisTensor == true, every non-empty concat uniquely
+// determines the concat axis as the single axis where sum(x_e[d]) == gradient[d] (since all other axes
+// satisfy x_e[d] == gradient[d] and x_e[d] > 0).
+template <int kRank, int kAxis, int kNumInputs = 2, bool kAxisTensor = false>
 std::string concatBpExtent(const OperandExtentCall& call) {
-  if (call.inputShapes.size() != 3) return "the composite states two forward inputs and dL/dz";
-  if (call.bArg(0, false)) return "the axis as the last input, which the composite (axis as iArg 0) does not state";
-  if (call.numIArgs < 1) return "no axis iArg, which native REQUIREs";
-  const std::vector<LongType>& x0 = call.inputShapes[0];
-  const std::vector<LongType>& x1 = call.inputShapes[1];
-  const std::vector<LongType>& gradient = call.inputShapes[2];
-  if (static_cast<int>(x0.size()) != kRank || static_cast<int>(x1.size()) != kRank ||
-      static_cast<int>(gradient.size()) != kRank)
-    return "another rank, which another graph states";
-  LongType axis = call.iArgs[0];
-  if (axis < 0) axis += kRank;
-  if (axis != kAxis) return "another axis, which another graph states";
-  const DataType storage = call.inputType(2);
-  if (!lbCompositeFloat(storage) || call.inputType(0) != storage || call.inputType(1) != storage ||
-      call.outputType(0) != storage || call.outputType(1) != storage)
-    return "the composite states one floating (non-FP8) type for the inputs, dL/dz and both gradients";
+  const size_t expectedInputs = static_cast<size_t>(kNumInputs + 1 + (kAxisTensor ? 1 : 0));
+  if (call.inputShapes.size() != expectedInputs) return "concat_bp arity mismatch for this variant";
+  if (call.bArg(0, false) != kAxisTensor) return "concat_bp axis-source variant mismatch";
+  if (!call.outputTypes || call.outputTypes->size() != static_cast<size_t>(kNumInputs))
+    return "concat_bp output count mismatch for this variant";
+  const std::vector<LongType>& gradient = call.inputShapes[static_cast<size_t>(kNumInputs)];
+  if (static_cast<int>(gradient.size()) != kRank) return "another rank, which another graph states";
+  for (int e = 0; e < kNumInputs; ++e)
+    if (static_cast<int>(call.inputShapes[static_cast<size_t>(e)].size()) != kRank)
+      return "another rank, which another graph states";
+  if (!kAxisTensor) {
+    if (call.numIArgs < 1) return "no axis iArg, which native REQUIREs";
+    LongType axis = call.iArgs[0];
+    if (axis < 0) axis += kRank;
+    if (axis != kAxis) return "another axis, which another graph states";
+  } else {
+    if (OperandExtentCall::shapeLength(call.inputShapes[static_cast<size_t>(kNumInputs + 1)]) != 1)
+      return "concat_bp axis tensor must hold one element";
+  }
+  const DataType storage = call.inputType(static_cast<size_t>(kNumInputs));
+  if (!lbCompositeFloat(storage))
+    return "the composite states one floating (non-FP8) type for the inputs, dL/dz and gradients";
+  for (int e = 0; e < kNumInputs; ++e) {
+    if (call.inputType(static_cast<size_t>(e)) != storage || call.outputType(static_cast<size_t>(e)) != storage)
+      return "the composite states one floating (non-FP8) type for the inputs, dL/dz and gradients";
+  }
   for (int d = 0; d < kRank; ++d) {
     const size_t at = static_cast<size_t>(d);
     if (d == kAxis) {
-      if (x0[at] == 0 || x1[at] == 0) return "a zero-width input, whose gradient native leaves the empty array";
-      if (x0[at] + x1[at] != gradient[at]) return "inputs that do not concatenate to dL/dz along the axis";
-    } else if (x0[at] != gradient[at] || x1[at] != gradient[at]) {
-      return "inputs whose other extents differ from dL/dz's";
+      LongType sum = 0;
+      for (int e = 0; e < kNumInputs; ++e) {
+        const LongType ext = call.inputShapes[static_cast<size_t>(e)][at];
+        if (ext < 0) return "a negative-width input";
+        sum += ext;
+      }
+      if (sum != gradient[at]) return "inputs that do not concatenate to dL/dz along the axis";
+    } else {
+      for (int e = 0; e < kNumInputs; ++e) {
+        if (call.inputShapes[static_cast<size_t>(e)][at] != gradient[at])
+          return "inputs whose other extents differ from dL/dz's";
+      }
     }
   }
   return std::string();
 }
 
-// out 0 = slice(dL/dz, begin 0, size x_0's shape); out 1 = slice(dL/dz, begin x_0's extent on the axis, size x_1's).
+// out e = slice(dL/dz, begin sum_{j<e} x_j[axis] on axis (0 elsewhere), size x_e's shape).
 // slice's iArgs are the begin of every axis, then the size of every axis (slice.cpp).
-RowGraph buildConcatBpGraph(int rank, int axis, OperandExtentCheck extent) {
+RowGraph buildConcatBpGraph(int rank, int axis, OperandExtentCheck extent, int numInputs = 2, bool axisTensor = false) {
   RowGraph graph;
   graph.opLabel = "concat_bp";
-  graph.realInputs = 3;
-  graph.realOutputs = 2;
-  graph.rank = rank;
-  for (int e = 0; e < 2; ++e) {
+  graph.realInputs = numInputs + 1 + (axisTensor ? 1 : 0);
+  graph.realOutputs = numInputs;
+  graph.rank = axisTensor ? -1 : rank;
+  if (axisTensor) graph.anyRankInputs = {numInputs + 1};
+  for (int e = 0; e < numInputs; ++e) {
     std::vector<ArgBinding> iArgs;
-    for (int d = 0; d < rank; ++d) iArgs.push_back(e == 1 && d == axis ? lbExtent(0, axis) : lbLiteral(0));
+    for (int d = 0; d < rank; ++d) {
+      if (d != axis || e == 0) {
+        iArgs.push_back(lbLiteral(0));
+      } else if (e == 1) {
+        iArgs.push_back(lbExtent(0, axis));
+      } else {
+        std::vector<std::pair<LongType, ArgBinding>> terms;
+        terms.reserve(static_cast<size_t>(e));
+        for (int j = 0; j < e; ++j) terms.push_back({1, lbExtent(j, axis)});
+        iArgs.push_back(ArgBinding::affine(std::move(terms)));
+      }
+    }
     for (int d = 0; d < rank; ++d) iArgs.push_back(lbExtent(e, d));
-    lbAppendResult(graph, "slice", {RowValue::input(2)}, RowValue::output(e), std::move(iArgs));
+    lbAppendResult(graph, "slice", {RowValue::input(numInputs)}, RowValue::output(e), std::move(iArgs));
   }
+  graph.operandExtent = extent;
+  return graph;
+}
+
+template <bool kAxisTensor = false>
+std::string concatBpSingleInputExtent(const OperandExtentCall& call) {
+  const size_t expectedInputs = kAxisTensor ? 3u : 2u;
+  if (call.inputShapes.size() != expectedInputs) return "concat_bp arity mismatch for this variant";
+  if (call.bArg(0, false) != kAxisTensor) return "concat_bp axis-source variant mismatch";
+  if (!call.outputTypes || call.outputTypes->size() != 1u)
+    return "concat_bp output count mismatch for this variant";
+  const std::vector<LongType>& x0 = call.inputShapes[0];
+  const std::vector<LongType>& gradient = call.inputShapes[1];
+  if (gradient.empty() || x0 != gradient) return "single-input concat_bp requires matching non-scalar x0 and dL/dz shapes";
+  const LongType rank = static_cast<LongType>(gradient.size());
+  if (!kAxisTensor) {
+    if (call.numIArgs < 1) return "no axis iArg, which native REQUIREs";
+    LongType axis = call.iArgs[0];
+    if (axis < 0) axis += rank;
+    if (axis < 0 || axis >= rank) return "axis out of range for gradient rank";
+  } else {
+    if (OperandExtentCall::shapeLength(call.inputShapes[2]) != 1)
+      return "concat_bp axis tensor must hold one element";
+  }
+  const DataType storage = call.inputType(1);
+  if (!lbCompositeFloat(storage) || call.inputType(0) != storage || call.outputType(0) != storage)
+    return "the composite states one floating (non-FP8) type for the input, dL/dz and gradient";
+  return std::string();
+}
+
+RowGraph buildConcatBpSingleInputGraph(OperandExtentCheck extent, bool axisTensor = false) {
+  RowGraph graph;
+  graph.opLabel = "concat_bp";
+  graph.realInputs = axisTensor ? 3 : 2;
+  graph.realOutputs = 1;
+  graph.rank = -1;
+  if (axisTensor) graph.anyRankInputs = {2};
+  lbAppendResult(graph, "identity", {RowValue::input(1)}, RowValue::output(0));
   graph.operandExtent = extent;
   return graph;
 }
@@ -369,8 +440,26 @@ bool registerLBRows(std::string* err) {
 #endif
 #if NOT_EXCLUDED(OP_concat)
   {
-    // concat_bp (transforms/concat.cpp:499-551), two forward inputs, one graph per (rank, axis) to rank 3: x0 [2],
-    // x1 [3], dL/dz [5] along axis 0; the others concatenate unequal widths along their own axis.
+    // concat_bp (transforms/concat.cpp:499-551): 2-input (ranks 1..4), 3-input (ranks 1..4), and 2-input dynamic
+    // axis-tensor (bArg(0) == true, ranks 1..4) variants, one graph per (arity, axis-source, rank, axis).
+    auto withAxisTensor = [](RowGraph graph, std::vector<std::vector<int64_t>> shapes, int axisOperand,
+                             LongType axis) -> RowGraph {
+      graph.sampleInputShapes = std::move(shapes);
+      LiteralIntInputSpec lit;
+      lit.operandIndex = axisOperand;
+      lit.values = {axis};
+      lit.dtype = DataType::INT32;
+      lit.shape = {1};
+      graph.sampleLiteralIntInputs = {std::move(lit)};
+      // Native reads the axis from the tensor when B_ARG(0) is set, and then takes no axis iArg (concat.cpp).
+      graph.sampleBArgs = {true};
+      graph.sampleWithoutIArgs = true;
+      return graph;
+    };
+    static const RowGraph i1 =
+        lbWithSample(buildConcatBpSingleInputGraph(&concatBpSingleInputExtent<false>, false), {{2, 3}, {2, 3}}, {{0, 0}});
+    static const RowGraph ati1 =
+        withAxisTensor(buildConcatBpSingleInputGraph(&concatBpSingleInputExtent<true>, true), {{2, 3}, {2, 3}, {1}}, 2, 0);
     static const RowGraph r1a0 = buildConcatBpGraph(1, 0, &concatBpExtent<1, 0>);
     static const RowGraph r2a0 =
         lbWithSample(buildConcatBpGraph(2, 0, &concatBpExtent<2, 0>), {{1, 3}, {2, 3}, {3, 3}}, {{0, 0}});
@@ -382,13 +471,64 @@ bool registerLBRows(std::string* err) {
                                               {{2, 1, 3}, {2, 2, 3}, {2, 3, 3}}, {{0, 1}});
     static const RowGraph r3a2 = lbWithSample(buildConcatBpGraph(3, 2, &concatBpExtent<3, 2>),
                                               {{2, 3, 2}, {2, 3, 1}, {2, 3, 3}}, {{0, 2}});
+    static const RowGraph r4a0 = lbWithSample(buildConcatBpGraph(4, 0, &concatBpExtent<4, 0>),
+                                              {{1, 2, 2, 3}, {2, 2, 2, 3}, {3, 2, 2, 3}}, {{0, 0}});
+    static const RowGraph r4a1 = lbWithSample(buildConcatBpGraph(4, 1, &concatBpExtent<4, 1>),
+                                              {{2, 1, 2, 3}, {2, 2, 2, 3}, {2, 3, 2, 3}}, {{0, 1}});
+    static const RowGraph r4a2 = lbWithSample(buildConcatBpGraph(4, 2, &concatBpExtent<4, 2>),
+                                              {{2, 2, 1, 3}, {2, 2, 2, 3}, {2, 2, 3, 3}}, {{0, 2}});
+    static const RowGraph r4a3 = lbWithSample(buildConcatBpGraph(4, 3, &concatBpExtent<4, 3>),
+                                              {{2, 2, 3, 1}, {2, 2, 3, 2}, {2, 2, 3, 3}}, {{0, 3}});
+    static const RowGraph i3r1a0 =
+        lbWithSample(buildConcatBpGraph(1, 0, &concatBpExtent<1, 0, 3>, 3), {{1}, {2}, {3}, {6}}, {{0, 0}});
+    static const RowGraph i3r2a0 = lbWithSample(buildConcatBpGraph(2, 0, &concatBpExtent<2, 0, 3>, 3),
+                                                {{1, 3}, {2, 3}, {1, 3}, {4, 3}}, {{0, 0}});
+    static const RowGraph i3r2a1 = lbWithSample(buildConcatBpGraph(2, 1, &concatBpExtent<2, 1, 3>, 3),
+                                                {{2, 1}, {2, 2}, {2, 1}, {2, 4}}, {{0, 1}});
+    static const RowGraph i3r3a0 = lbWithSample(buildConcatBpGraph(3, 0, &concatBpExtent<3, 0, 3>, 3),
+                                                {{1, 2, 3}, {2, 2, 3}, {1, 2, 3}, {4, 2, 3}}, {{0, 0}});
+    static const RowGraph i3r3a1 = lbWithSample(buildConcatBpGraph(3, 1, &concatBpExtent<3, 1, 3>, 3),
+                                                {{2, 1, 3}, {2, 2, 3}, {2, 1, 3}, {2, 4, 3}}, {{0, 1}});
+    static const RowGraph i3r3a2 = lbWithSample(buildConcatBpGraph(3, 2, &concatBpExtent<3, 2, 3>, 3),
+                                                {{2, 3, 1}, {2, 3, 2}, {2, 3, 1}, {2, 3, 4}}, {{0, 2}});
+    static const RowGraph i3r4a0 = lbWithSample(buildConcatBpGraph(4, 0, &concatBpExtent<4, 0, 3>, 3),
+                                                {{1, 2, 2, 3}, {2, 2, 2, 3}, {1, 2, 2, 3}, {4, 2, 2, 3}}, {{0, 0}});
+    static const RowGraph i3r4a1 = lbWithSample(buildConcatBpGraph(4, 1, &concatBpExtent<4, 1, 3>, 3),
+                                                {{2, 1, 2, 3}, {2, 2, 2, 3}, {2, 1, 2, 3}, {2, 4, 2, 3}}, {{0, 1}});
+    static const RowGraph i3r4a2 = lbWithSample(buildConcatBpGraph(4, 2, &concatBpExtent<4, 2, 3>, 3),
+                                                {{2, 2, 1, 3}, {2, 2, 2, 3}, {2, 2, 1, 3}, {2, 2, 4, 3}}, {{0, 2}});
+    static const RowGraph i3r4a3 = lbWithSample(buildConcatBpGraph(4, 3, &concatBpExtent<4, 3, 3>, 3),
+                                                {{2, 2, 3, 1}, {2, 2, 3, 2}, {2, 2, 3, 1}, {2, 2, 3, 4}}, {{0, 3}});
+    static const RowGraph atr1a0 =
+        withAxisTensor(buildConcatBpGraph(1, 0, &concatBpExtent<1, 0, 2, true>, 2, true), {{2}, {3}, {5}, {1}}, 3, 0);
+    static const RowGraph atr2a0 = withAxisTensor(buildConcatBpGraph(2, 0, &concatBpExtent<2, 0, 2, true>, 2, true),
+                                                  {{1, 3}, {2, 3}, {3, 3}, {1}}, 3, 0);
+    static const RowGraph atr2a1 = withAxisTensor(buildConcatBpGraph(2, 1, &concatBpExtent<2, 1, 2, true>, 2, true),
+                                                  {{2, 1}, {2, 3}, {2, 4}, {1}}, 3, 1);
+    static const RowGraph atr3a0 = withAxisTensor(buildConcatBpGraph(3, 0, &concatBpExtent<3, 0, 2, true>, 2, true),
+                                                  {{1, 2, 3}, {2, 2, 3}, {3, 2, 3}, {1}}, 3, 0);
+    static const RowGraph atr3a1 = withAxisTensor(buildConcatBpGraph(3, 1, &concatBpExtent<3, 1, 2, true>, 2, true),
+                                                  {{2, 1, 3}, {2, 2, 3}, {2, 3, 3}, {1}}, 3, 1);
+    static const RowGraph atr3a2 = withAxisTensor(buildConcatBpGraph(3, 2, &concatBpExtent<3, 2, 2, true>, 2, true),
+                                                  {{2, 3, 2}, {2, 3, 1}, {2, 3, 3}, {1}}, 3, 2);
+    static const RowGraph atr4a0 = withAxisTensor(buildConcatBpGraph(4, 0, &concatBpExtent<4, 0, 2, true>, 2, true),
+                                                  {{1, 2, 2, 3}, {2, 2, 2, 3}, {3, 2, 2, 3}, {1}}, 3, 0);
+    static const RowGraph atr4a1 = withAxisTensor(buildConcatBpGraph(4, 1, &concatBpExtent<4, 1, 2, true>, 2, true),
+                                                  {{2, 1, 2, 3}, {2, 2, 2, 3}, {2, 3, 2, 3}, {1}}, 3, 1);
+    static const RowGraph atr4a2 = withAxisTensor(buildConcatBpGraph(4, 2, &concatBpExtent<4, 2, 2, true>, 2, true),
+                                                  {{2, 2, 1, 3}, {2, 2, 2, 3}, {2, 2, 3, 3}, {1}}, 3, 2);
+    static const RowGraph atr4a3 = withAxisTensor(buildConcatBpGraph(4, 3, &concatBpExtent<4, 3, 2, true>, 2, true),
+                                                  {{2, 2, 3, 1}, {2, 2, 3, 2}, {2, 2, 3, 3}, {1}}, 3, 3);
     require(layoutGradientRow("concat_bp", 3)
                 .sampleInputShapes({{2}, {3}, {5}})
                 .iArgDefault("axis", 0, 0)
-                .notes("concat_bp (two inputs, axis as iArg 0): each gradient is the slice of dL/dz at its input's "
-                       "offset along the axis")
+                .notes("concat_bp (1, 2 or 3 inputs, axis as iArg 0 or trailing axis tensor with bArg(0)=true): each "
+                       "gradient is the slice of dL/dz at its input's offset along the axis")
                 .composite(&r1a0)
-                .compositeAlternatives({&r2a0, &r2a1, &r3a0, &r3a1, &r3a2})
+                .compositeAlternatives({&i1, &ati1, &r2a0, &r2a1, &r3a0, &r3a1, &r3a2, &r4a0, &r4a1, &r4a2, &r4a3,
+                                        &i3r1a0, &i3r2a0, &i3r2a1, &i3r3a0, &i3r3a1, &i3r3a2, &i3r4a0, &i3r4a1, &i3r4a2,
+                                        &i3r4a3, &atr1a0, &atr2a0, &atr2a1, &atr3a0, &atr3a1, &atr3a2, &atr4a0, &atr4a1,
+                                        &atr4a2, &atr4a3})
                 .registerSpec(&rowErr));
   }
 #endif

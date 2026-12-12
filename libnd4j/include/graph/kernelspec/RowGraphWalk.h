@@ -24,6 +24,7 @@
 #include <type_traits>
 #include <vector>
 
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/RowGraph.h>
 
 namespace sd {
@@ -808,7 +809,7 @@ RowGraphWalkResult walkRowGraph(const RowGraph& graph, const SlotDescriptor& cal
     nodeWritten[i] = true;
   }
   for (size_t k = 0; k < outputs.size(); ++k)
-    if (!outputWritten[k]) {
+    if (!outputWritten[k] && !slotOutputElided(call, k)) {
       result.reason = "no node writes real output " + std::to_string(k);
       return result;
     }

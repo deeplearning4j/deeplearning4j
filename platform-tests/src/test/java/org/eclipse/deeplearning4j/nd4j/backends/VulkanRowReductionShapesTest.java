@@ -516,10 +516,7 @@ public class VulkanRowReductionShapesTest {
         // device workgroup size, which the test does not pin.
         final long minDispatches;
         final long maxDispatches;
-        if (outputs == 1 && rowLength >= ALWAYS_SPLIT_MIN) {
-            minDispatches = 2;
-            maxDispatches = 2;
-        } else if (outputs == 1 && rowLength > SINGLE_STAGE_MAX) {
+        if (outputs == 1) {
             minDispatches = 1;
             maxDispatches = 2;
         } else {

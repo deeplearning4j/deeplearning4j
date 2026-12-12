@@ -143,6 +143,11 @@ void NativeOpExecutioner::execRandom(
     const sd::LongType* dXShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, void* extraArguments) {
+  requireRandomState(state);
+  if (hXShapeInfo != nullptr && hZShapeInfo != nullptr &&
+      sd::ArrayOptions::dataType(hXShapeInfo) != sd::ArrayOptions::dataType(hZShapeInfo)) {
+    THROW_EXCEPTION("execRandom: x must have the output's data type");
+  }
   const graph::VulkanLegacyTensor inputs[] = {
       randomInputTensor(hX, dX, hXShapeInfo, dXShapeInfo)};
   graph::executeVulkanLegacyRandom(
@@ -158,6 +163,16 @@ void NativeOpExecutioner::execRandom(
     const sd::LongType* dYShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, void* extraArguments) {
+  requireRandomState(state);
+  if (hZShapeInfo != nullptr) {
+    const auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+    const bool xBad = hXShapeInfo != nullptr && sd::ArrayOptions::dataType(hXShapeInfo) != zType;
+    const bool yBad = opNum != sd::random::Choice && hYShapeInfo != nullptr &&
+                      sd::ArrayOptions::dataType(hYShapeInfo) != zType;
+    if (xBad || yBad) {
+      THROW_EXCEPTION("execRandom: x and y must have the output's data type");
+    }
+  }
   const graph::VulkanLegacyTensor inputs[] = {
       randomInputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
       randomInputTensor(hY, dY, hYShapeInfo, dYShapeInfo)};

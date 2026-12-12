@@ -45,6 +45,15 @@ constexpr bool kHostArtifact =
     false;
 #endif
 
+// A descriptor artifact (Vulkan, TPU): it links no native kernel, so every eager op runs on the artifact's own lane
+// (DeclarableOp.cpp executeOnDescriptorArtifact) and an op's central program is the op there.
+constexpr bool kDescriptorArtifact =
+#if (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN) || defined(SD_TPU)
+    true;
+#else
+    false;
+#endif
+
 }  // namespace kernelspec
 }  // namespace sd
 

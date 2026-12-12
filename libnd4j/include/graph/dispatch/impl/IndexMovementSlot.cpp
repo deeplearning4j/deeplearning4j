@@ -34,10 +34,13 @@
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/segment_semantics.h>
 #include <system/type_boilerplate.h>
+#include <types/float8.h>
 #include <atomic>
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace sd {
 namespace kernelspec {
@@ -247,6 +250,368 @@ HostGuardVerdict checkHostShapedSortedSegmentOnHost(const graph::NativeSlot& slo
   // Shape-only stand-in (no payload): checkSegmentIdsOnHost reads its extent alone.
   NDArray extent(nullptr, const_cast<LongType*>(derived), LaunchContext::defaultContext(), false, 0);
   return checkIndexMovementOnHost(guard, ids, &extent, nullptr);
+}
+
+template <typename T>
+static bool polygammaHasBadN_(NDArray* arr) {
+  const auto* buf = arr->bufferAsT<T>();
+  const auto* shapeInfo = arr->shapeInfo();
+  const int rank = shape::rank(shapeInfo);
+  const auto* dims = shape::shapeOf(shapeInfo);
+  const auto* strides = shape::stride(shapeInfo);
+  const LongType len = arr->lengthOf();
+  LongType coords[SD_MAX_RANK];
+  for (LongType i = 0; i < len; ++i) {
+    INDEX2COORDS(i, rank, dims, coords);
+    LongType offset = 0;
+    COORDS2INDEX(rank, strides, coords, offset);
+    if (static_cast<double>(buf[offset]) < 0.0) return true;
+  }
+  return false;
+}
+
+template <typename T>
+static bool polygammaHasBadX_(NDArray* arr) {
+  const auto* buf = arr->bufferAsT<T>();
+  const auto* shapeInfo = arr->shapeInfo();
+  const int rank = shape::rank(shapeInfo);
+  const auto* dims = shape::shapeOf(shapeInfo);
+  const auto* strides = shape::stride(shapeInfo);
+  const LongType len = arr->lengthOf();
+  LongType coords[SD_MAX_RANK];
+  for (LongType i = 0; i < len; ++i) {
+    INDEX2COORDS(i, rank, dims, coords);
+    LongType offset = 0;
+    COORDS2INDEX(rank, strides, coords, offset);
+    if (!(static_cast<double>(buf[offset]) > 0.0)) return true;
+  }
+  return false;
+}
+
+HostGuardVerdict checkPolygammaOnHost(const graph::NativeSlot& slot, NDArray** outputSlots, int totalOutputSlots,
+                                      NDArray** externalInputs, int numExternalInputs) {
+  auto live = [&](int srcIdx) -> NDArray* {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+  };
+  if (slot.wiring.inputSourceIndices == nullptr || slot.wiring.numInputs < 2) return HostGuardVerdict::holds();
+  NDArray* nArr = live(slot.wiring.inputSourceIndices[0]);
+  NDArray* xArr = live(slot.wiring.inputSourceIndices[1]);
+  HostGuardVerdict verdict;
+  if (nArr != nullptr && !nArr->isEmpty() && DataTypeUtils::isR(nArr->dataType())) {
+    if (!nArr->isActualOnHostSide() || nArr->dataBuffer() == nullptr || nArr->dataBuffer()->primary() == nullptr) {
+      verdict = HostGuardVerdict::onDevice("polygamma: n is device-resident");
+    } else {
+      bool bad = false;
+      BUILD_SINGLE_SELECTOR(nArr->dataType(), bad = polygammaHasBadN_, (nArr), SD_FLOAT_TYPES);
+      if (bad) return HostGuardVerdict::violation("POLYGAMMA op: all elements of n array must be >= 0 !");
+    }
+  }
+  if (xArr != nullptr && !xArr->isEmpty() && DataTypeUtils::isR(xArr->dataType())) {
+    if (!xArr->isActualOnHostSide() || xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr) {
+      if (!verdict.deviceResident()) verdict = HostGuardVerdict::onDevice("polygamma: x is device-resident");
+    } else {
+      bool bad = false;
+      BUILD_SINGLE_SELECTOR(xArr->dataType(), bad = polygammaHasBadX_, (xArr), SD_FLOAT_TYPES);
+      if (bad) return HostGuardVerdict::violation("POLYGAMMA op: all elements of x array must be > 0 !");
+    }
+  }
+  return verdict;
+}
+
+// The entries of a host-actual array in logical order, each the value NDArray::e<LongType>(i) gives -- the read of
+// native's invert_permutation loop (helpers/cpu/invertPermutation.cpp) -- through the array's own shape and strides,
+// with no coherence call. `Stored` is the element type the buffer holds, `Held` the type its value is converted from:
+// the same type, except for an FP8 code, which converts through the float it holds (NDArray.hXX fp8ElementAs).
+template <typename Stored, typename Held>
+static void readEntriesAsLong_(NDArray* arr, std::vector<LongType>* out) {
+  const auto* buf = reinterpret_cast<const Stored*>(arr->buffer());
+  const auto* shapeInfo = arr->shapeInfo();
+  const int rank = shape::rank(shapeInfo);
+  const auto* dims = shape::shapeOf(shapeInfo);
+  const auto* strides = shape::stride(shapeInfo);
+  const LongType len = arr->lengthOf();
+  out->resize(static_cast<size_t>(len));
+  LongType coords[SD_MAX_RANK];
+  for (LongType i = 0; i < len; ++i) {
+    INDEX2COORDS(i, rank, dims, coords);
+    LongType offset = 0;
+    COORDS2INDEX(rank, strides, coords, offset);
+    Held held = static_cast<Held>(buf[offset]);
+    (*out)[static_cast<size_t>(i)] = TemplatedGetter<Held, LongType>::get(&held, 0);
+  }
+}
+
+template <typename T>
+static void readCommonEntriesAsLong_(NDArray* arr, std::vector<LongType>* out) {
+  readEntriesAsLong_<T, T>(arr, out);
+}
+
+// invert_permutation's per-call value guard, with native's own predicates, order and messages
+// (helpers/cpu/invertPermutation.cpp): in element order, an entry outside [0, length) is refused before a repeated
+// one. A device-resident input is not read: the row's program drops a key outside [0, length) and reads no memory a
+// value names, the contract of native's device kernel (helpers/cuda/transforms.cu), which validates nothing.
+HostGuardVerdict checkInvertPermutationOnHost(const graph::NativeSlot& slot, NDArray** outputSlots, int totalOutputSlots,
+                                              NDArray** externalInputs, int numExternalInputs) {
+  if (slot.wiring.inputSourceIndices == nullptr || slot.wiring.numInputs < 1) return HostGuardVerdict::holds();
+  const int srcIdx = slot.wiring.inputSourceIndices[0];
+  NDArray* input = nullptr;
+  if (srcIdx < 0) {
+    const int extIdx = -(srcIdx + 1);
+    if (externalInputs != nullptr && extIdx < numExternalInputs) input = externalInputs[extIdx];
+  } else if (outputSlots != nullptr && srcIdx < totalOutputSlots) {
+    input = outputSlots[srcIdx];
+  }
+  if (input == nullptr || input->isEmpty() || input->isS()) return HostGuardVerdict::holds();
+  if (!input->isActualOnHostSide() || input->dataBuffer() == nullptr || input->dataBuffer()->primary() == nullptr)
+    return HostGuardVerdict::onDevice("invert_permutation: the input is device-resident");
+  std::vector<LongType> entries;
+  const DataType type = input->dataType();
+  if (type == DataType::FLOAT8) {
+    readEntriesAsLong_<float8, float>(input, &entries);
+  } else if (type == DataType::FLOAT8_E5M2) {
+    readEntriesAsLong_<float8_e5m2, float>(input, &entries);
+  } else {
+    BUILD_SINGLE_SELECTOR(type, readCommonEntriesAsLong_, (input, &entries), SD_COMMON_TYPES_ALL);
+  }
+  const LongType length = input->lengthOf();
+  if (static_cast<LongType>(entries.size()) != length)
+    return HostGuardVerdict::violation("invert_permutation: the input's " + DataTypeUtils::asString(type) +
+                                       " entries cannot be read as a permutation");
+  std::vector<uint8_t> seen(static_cast<size_t>(length), 0);
+  for (LongType i = 0; i < length; ++i) {
+    const LongType entry = entries[static_cast<size_t>(i)];
+    if (entry < 0 || entry >= length)
+      return HostGuardVerdict::violation(
+          "helpers::invertPermutation function: element of input array is out of range (0, length-1) !");
+    if (seen[static_cast<size_t>(entry)])
+      return HostGuardVerdict::violation("helpers::invertPermutation function: input array contains duplicates !");
+    seen[static_cast<size_t>(entry)] = 1;
+  }
+  return HostGuardVerdict::holds();
+}
+
+// The operand of a gru / gru_bp call that holds its sequence lengths, -1 when the call passes none (B_ARG(1),
+// generic/nn/recurrent/gru.cpp): the last input of gru, the one before dLdh of gru_bp.
+int gruSequenceLengthsOperand(const KernelSpec* row, const graph::NativeSlot& slot) {
+  if (row == nullptr || (row->name != "gru" && row->name != "gru_bp")) return -1;
+  if (slot.args.bArgs == nullptr || slot.args.numBArgs < 2 || !slot.args.bArgs[1]) return -1;
+  const int operand = slot.wiring.numInputs - (row->name == "gru_bp" ? 2 : 1);
+  return operand >= 1 ? operand : -1;
+}
+
+// gru's and gru_bp's per-call sequence-length guard, native's REQUIRE (gru.cpp validGruLengths): an integer [batch]
+// tensor whose values lie in [0, time], x being [time, batch, nIn]. The type and shape are read from the arrays'
+// own metadata; a device-resident tensor's values are not read, and the rows' programs then run every length as
+// native's recurrence would (a step is live while it is below the row's length).
+HostGuardVerdict checkGruSequenceLengthsOnHost(const graph::NativeSlot& slot, int lengthsOperand, bool isBackprop,
+                                               NDArray** outputSlots, int totalOutputSlots, NDArray** externalInputs,
+                                               int numExternalInputs) {
+  auto live = [&](int srcIdx) -> NDArray* {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+  };
+  if (slot.wiring.inputSourceIndices == nullptr || lengthsOperand < 1 || lengthsOperand >= slot.wiring.numInputs)
+    return HostGuardVerdict::holds();
+  NDArray* x = live(slot.wiring.inputSourceIndices[0]);
+  NDArray* lengths = live(slot.wiring.inputSourceIndices[lengthsOperand]);
+  if (x == nullptr || lengths == nullptr || x->rankOf() != 3) return HostGuardVerdict::holds();
+  const std::string refusal = isBackprop ? "GRU_BP: invalid sequence_lens"
+                                         : "GRU: sequence_lens must be an integer [batch] with values in [0,time]";
+  const LongType time = x->sizeAt(0);
+  const LongType batch = x->sizeAt(1);
+  if (!lengths->isZ() || lengths->rankOf() != 1 || lengths->lengthOf() != batch)
+    return HostGuardVerdict::violation(refusal);
+  if (lengths->isEmpty()) return HostGuardVerdict::holds();
+  if (!lengths->isActualOnHostSide() || lengths->dataBuffer() == nullptr || lengths->dataBuffer()->primary() == nullptr)
+    return HostGuardVerdict::onDevice(std::string(isBackprop ? "gru_bp" : "gru") + ": sequence_lens is device-resident");
+  std::vector<LongType> entries;
+  BUILD_SINGLE_SELECTOR(lengths->dataType(), readCommonEntriesAsLong_, (lengths, &entries), SD_COMMON_TYPES_ALL);
+  if (static_cast<LongType>(entries.size()) != batch) return HostGuardVerdict::violation(refusal);
+  for (LongType length : entries)
+    if (length < 0 || length > time) return HostGuardVerdict::violation(refusal);
+  return HostGuardVerdict::holds();
+}
+
+// confusion_matrix's per-call bounds guard, matching generic/parity_ops/confusion_matrix.cpp:56-76:
+// every host-actual label and prediction must lie in [0, numClasses) where numClasses = output->sizeAt(0).
+// Device-resident operands are not read on host and are checked by the lowered gather bounds record.
+HostGuardVerdict checkConfusionMatrixOnHost(const graph::NativeSlot& slot, NDArray** outputSlots, int totalOutputSlots,
+                                            NDArray** externalInputs, int numExternalInputs) {
+  auto live = [&](int srcIdx) -> NDArray* {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+  };
+  if (slot.wiring.inputSourceIndices == nullptr || slot.wiring.numInputs < 2 ||
+      slot.wiring.outputSlotIndices == nullptr || slot.wiring.numOutputs < 1) {
+    return HostGuardVerdict::holds();
+  }
+  NDArray* labels = live(slot.wiring.inputSourceIndices[0]);
+  NDArray* predictions = live(slot.wiring.inputSourceIndices[1]);
+  NDArray* output = live(slot.wiring.outputSlotIndices[0]);
+  if (labels == nullptr || predictions == nullptr || output == nullptr || output->rankOf() != 2) {
+    return HostGuardVerdict::holds();
+  }
+  const LongType numClasses = output->sizeAt(0);
+  bool anyDeviceResident = false;
+  auto checkVector = [&](NDArray* arr, const char* which) -> HostGuardVerdict {
+    if (arr->isEmpty() || arr->lengthOf() == 0) return HostGuardVerdict::holds();
+    if (!arr->isActualOnHostSide() || arr->dataBuffer() == nullptr || arr->dataBuffer()->primary() == nullptr) {
+      anyDeviceResident = true;
+      return HostGuardVerdict::holds();
+    }
+    std::vector<LongType> entries;
+    const DataType type = arr->dataType();
+    if (type == DataType::FLOAT8) {
+      readEntriesAsLong_<float8, float>(arr, &entries);
+    } else if (type == DataType::FLOAT8_E5M2) {
+      readEntriesAsLong_<float8_e5m2, float>(arr, &entries);
+    } else {
+      BUILD_SINGLE_SELECTOR(type, readCommonEntriesAsLong_, (arr, &entries), SD_COMMON_TYPES_ALL);
+    }
+    if (static_cast<LongType>(entries.size()) != arr->lengthOf()) {
+      return HostGuardVerdict::violation(std::string("CONFUSION_MATRIX: ") + which + " entries cannot be read");
+    }
+    for (LongType v : entries) {
+      if (v < 0) {
+        return HostGuardVerdict::violation(std::string("CONFUSION_MATRIX: ") + which + " contains negative values !");
+      }
+      if (v >= numClasses) {
+        return HostGuardVerdict::violation(
+            "CONFUSION_MATRIX: labels and predictions must be below the number of classes " +
+            std::to_string(numClasses) + ", but found " + std::to_string(v));
+      }
+    }
+    return HostGuardVerdict::holds();
+  };
+  HostGuardVerdict v0 = checkVector(labels, "Labels");
+  if (v0.violated()) return v0;
+  HostGuardVerdict v1 = checkVector(predictions, "Predictions");
+  if (v1.violated()) return v1;
+  if (anyDeviceResident) return HostGuardVerdict::onDevice("confusion_matrix: labels/predictions are device-resident");
+  return HostGuardVerdict::holds();
+}
+
+// modelopt_fp8_linear / modelopt_nvfp4_linear per-call contract & host-current scale guard
+// (matching generic/nn/modelopt_{fp8,nvfp4}_linear.cpp and helpers/modelopt_linear.h:367-390):
+// rejects output-input storage aliasing, output dtype mismatch against floatOutput/dArg, and any
+// non-positive or non-finite host-current scale before a device kernel launches.
+HostGuardVerdict checkModelOptLinearOnHost(const graph::NativeSlot& slot, bool isNvfp4, NDArray** outputSlots,
+                                           int totalOutputSlots, NDArray** externalInputs, int numExternalInputs) {
+  auto live = [&](int srcIdx) -> NDArray* {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+  };
+  if (slot.wiring.inputSourceIndices == nullptr || slot.wiring.numInputs < 4 ||
+      slot.wiring.outputSlotIndices == nullptr || slot.wiring.numOutputs < 1) {
+    return HostGuardVerdict::holds();
+  }
+  NDArray* x = live(slot.wiring.inputSourceIndices[0]);
+  NDArray* w = live(slot.wiring.inputSourceIndices[1]);
+  NDArray* scale = live(slot.wiring.inputSourceIndices[2]);
+  NDArray* secondScale = live(slot.wiring.inputSourceIndices[3]);
+  NDArray* z = live(slot.wiring.outputSlotIndices[0]);
+  if (x == nullptr || w == nullptr || scale == nullptr || secondScale == nullptr || z == nullptr) {
+    return HostGuardVerdict::holds();
+  }
+  const std::string opName = isNvfp4 ? "modelopt_nvfp4_linear" : "modelopt_fp8_linear";
+  auto overlaps = [](void* p, size_t pn, void* q, size_t qn) {
+    if (!p || !q || !pn || !qn) return false;
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    const auto b = reinterpret_cast<uintptr_t>(q);
+    return a <= b ? (b - a < pn) : (a - b < qn);
+  };
+  auto aliases = [&](NDArray* a, NDArray* b) {
+    if (a == b) return true;
+    auto* ab = a->dataBuffer();
+    auto* bb = b->dataBuffer();
+    if (!ab || !bb) return false;
+    if (ab == bb) return true;
+    return overlaps(ab->primary(), ab->getLenInBytes(), bb->primary(), bb->getLenInBytes()) ||
+           overlaps(ab->special(), ab->getLenInBytes(), bb->special(), bb->getLenInBytes());
+  };
+  for (NDArray* in : {x, w, scale, secondScale}) {
+    if (aliases(z, in)) {
+      return HostGuardVerdict::violation(opName + ": output must not alias any input");
+    }
+  }
+  const LongType floatOut = (slot.args.iArgs != nullptr && slot.args.numIArgs >= 1) ? slot.args.iArgs[0] : -1;
+  if (floatOut != 0 && floatOut != 1) {
+    return HostGuardVerdict::violation(opName + ": floatOutput must be 0 or 1");
+  }
+  DataType expectedOut = floatOut ? DataType::FLOAT32 : x->dataType();
+  if (slot.args.numDArgs == 1 && slot.args.dArgs != nullptr) {
+    const DataType requested = slot.args.dArgs[0];
+    if (floatOut == 1 && requested != DataType::FLOAT32) {
+      return HostGuardVerdict::violation(opName + ": floatOutput=1 conflicts with non-FLOAT32 DArg");
+    }
+    expectedOut = requested;
+  } else if (slot.args.numDArgs > 1) {
+    return HostGuardVerdict::violation(opName + ": at most one DArg is allowed");
+  }
+  if (z->dataType() != expectedOut) {
+    return HostGuardVerdict::violation(opName + ": output dtype mismatch");
+  }
+  auto validScale = [](float v) { return v > 0.0f && v <= std::numeric_limits<float>::max(); };
+  bool anyDeviceResident = false;
+  if (!secondScale->isEmpty() && secondScale->dataType() == DataType::FLOAT32) {
+    if (secondScale->isActualOnHostSide() && secondScale->dataBuffer() != nullptr &&
+        secondScale->dataBuffer()->primary() != nullptr) {
+      const float secVal = secondScale->bufferAsT<float>()[0];
+      if (!validScale(secVal)) {
+        return HostGuardVerdict::violation("ModelOpt linear: global/input scale must be positive and finite");
+      }
+    } else {
+      anyDeviceResident = true;
+    }
+  }
+  if (!scale->isEmpty()) {
+    if (scale->isActualOnHostSide() && scale->dataBuffer() != nullptr && scale->dataBuffer()->primary() != nullptr) {
+      const int rank = scale->rankOf();
+      const LongType* shapeOf = scale->shapeOf();
+      const LongType* strides = scale->stridesOf();
+      const LongType length = scale->lengthOf();
+      if (isNvfp4 && scale->dataType() == DataType::FLOAT8) {
+        const auto* values = scale->bufferAsT<float8>();
+        for (LongType linear = 0; linear < length; ++linear) {
+          LongType coords[SD_MAX_RANK];
+          INDEX2COORDS(linear, rank, shapeOf, coords);
+          LongType offset = 0;
+          COORDS2INDEX(rank, strides, coords, offset);
+          if (!validScale(static_cast<float>(values[offset]))) {
+            return HostGuardVerdict::violation("ModelOpt NVFP4 linear: block scale must be positive and finite");
+          }
+        }
+      } else if (!isNvfp4 && scale->dataType() == DataType::FLOAT32) {
+        const auto* values = scale->bufferAsT<float>();
+        for (LongType linear = 0; linear < length; ++linear) {
+          LongType coords[SD_MAX_RANK];
+          INDEX2COORDS(linear, rank, shapeOf, coords);
+          LongType offset = 0;
+          COORDS2INDEX(rank, strides, coords, offset);
+          if (!validScale(values[offset])) {
+            return HostGuardVerdict::violation("ModelOpt FP8 linear: weight scale must be positive and finite");
+          }
+        }
+      }
+    } else {
+      anyDeviceResident = true;
+    }
+  }
+  if (anyDeviceResident) return HostGuardVerdict::onDevice(opName + ": scale is device-resident");
+  return HostGuardVerdict::holds();
 }
 
 }  // namespace
@@ -565,6 +930,14 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     bool extentDefinedByIds = false;
     CachePositionGuard positionGuard;
     bool isBandMask = false;
+    bool isPolygamma = false;
+    bool isInvertPermutation = false;
+    bool isConfusionMatrix = false;
+    bool isModelOptFp8 = false;
+    bool isModelOptNvfp4 = false;
+    // gru / gru_bp with sequence lengths: the operand that holds them, else -1
+    int gruLengthsOperand = -1;
+    bool gruLengthsBackprop = false;
   };
   static thread_local std::unordered_map<const graph::NativeSlot*, CachedSlotGuardMeta> tl_guardMetaCache;
   if (tl_guardMetaCache.size() > 4096) tl_guardMetaCache.clear();
@@ -605,6 +978,13 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     meta.positionGuard = describeCachePositionGuard(slot);
     const KernelSpec* row = metaOpRow(slot);
     meta.isBandMask = (row != nullptr && row->layoutExpansion == LayoutExpansion::BAND_MASK && slot.wiring.numInputs == 3);
+    meta.isPolygamma = (row != nullptr && row->name == "polygamma" && slot.wiring.numInputs >= 2);
+    meta.isInvertPermutation = (row != nullptr && row->name == "invert_permutation" && slot.wiring.numInputs >= 1);
+    meta.isConfusionMatrix = (row != nullptr && row->name == "confusion_matrix" && slot.wiring.numInputs >= 2);
+    meta.isModelOptFp8 = (row != nullptr && row->name == "modelopt_fp8_linear" && slot.wiring.numInputs >= 4);
+    meta.isModelOptNvfp4 = (row != nullptr && row->name == "modelopt_nvfp4_linear" && slot.wiring.numInputs >= 4);
+    meta.gruLengthsOperand = gruSequenceLengthsOperand(row, slot);
+    meta.gruLengthsBackprop = (row != nullptr && row->name == "gru_bp");
     it = tl_guardMetaCache.insert_or_assign(&slot, std::move(meta)).first;
   }
   const CachedSlotGuardMeta& meta = it->second;
@@ -628,6 +1008,35 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
       meta.positionGuard.guardCase == IndexCheckGuardCase::EXTERNAL_INPUT) {
     foldVerdict(verdict, checkCachePositionOnHost(slot, meta.positionGuard, outputSlots, totalOutputSlots, externalInputs,
                                                   numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
+  if (meta.isPolygamma) {
+    foldVerdict(verdict, checkPolygammaOnHost(slot, outputSlots, totalOutputSlots, externalInputs, numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
+  if (meta.isInvertPermutation) {
+    foldVerdict(verdict,
+                checkInvertPermutationOnHost(slot, outputSlots, totalOutputSlots, externalInputs, numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
+  if (meta.isConfusionMatrix) {
+    foldVerdict(verdict,
+                checkConfusionMatrixOnHost(slot, outputSlots, totalOutputSlots, externalInputs, numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
+  if (meta.isModelOptFp8 || meta.isModelOptNvfp4) {
+    foldVerdict(verdict, checkModelOptLinearOnHost(slot, meta.isModelOptNvfp4, outputSlots, totalOutputSlots,
+                                                   externalInputs, numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
+  if (meta.gruLengthsOperand >= 0) {
+    foldVerdict(verdict, checkGruSequenceLengthsOnHost(slot, meta.gruLengthsOperand, meta.gruLengthsBackprop, outputSlots,
+                                                      totalOutputSlots, externalInputs, numExternalInputs));
     if (verdict.violated()) return verdict;
   }
 

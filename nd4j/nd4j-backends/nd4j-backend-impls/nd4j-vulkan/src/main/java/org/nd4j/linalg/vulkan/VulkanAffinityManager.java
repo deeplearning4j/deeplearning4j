@@ -158,6 +158,9 @@ public class VulkanAffinityManager extends BasicAffinityManager {
     /** Returns the exact Vulkan device recorded by the array's owning data buffer. */
     @Override
     public Integer getDeviceForArray(@NonNull INDArray array) {
+        if (array.isEmpty() || array.data() == null) {
+            return getDeviceForCurrentThread();
+        }
         return requireVulkanBuffer(array.data()).targetDevice();
     }
 

@@ -47,7 +47,18 @@
 namespace sd {
 namespace kernelspec {
 
-enum class CompactionPart : int { FLAGS = 0, SCAN_SEED, SCAN_STEP, GATHER, INVERSE, COUNT, SELECT, MEMBERSHIP, REPLACE };
+enum class CompactionPart : int {
+  FLAGS = 0,
+  SCAN_SEED,
+  SCAN_STEP,
+  GATHER,
+  INVERSE,
+  COUNT,
+  SELECT,
+  MEMBERSHIP,
+  REPLACE,
+  NMS
+};
 
 // KernelStage::part of a compaction stage: the part and its argument (the
 // SCAN_STEP index).
@@ -59,7 +70,8 @@ inline CompactionPart compactionPartOf(int code) { return static_cast<Compaction
 inline int compactionPartArgument(int code) { return code % kCompactionPartStride; }
 
 // The kept count's scratch element: buffer 1 (the final prefix), element
-// conditionLength. The selection forms and in_top_k publish no count.
+// conditionLength (or element 0 for NON_MAX_SUPPRESSION). The selection forms
+// and in_top_k publish no count.
 struct CompactionTotalScratch {
   bool valid = false;
   int buffer = -1;
@@ -71,6 +83,12 @@ inline CompactionTotalScratch compactionTotalScratch(const CoordinateCompactionC
   CompactionTotalScratch result;
   if (!c.ok()) return result;
   if (c.kind == Kind::IN_TOP_K || c.rowSelection || c.broadcastSelection) return result;
+  if (c.kind == Kind::NON_MAX_SUPPRESSION) {
+    result.valid = true;
+    result.buffer = 1;
+    result.element = 0;
+    return result;
+  }
   result.valid = true;
   result.buffer = 1;
   result.element = c.conditionLength;
@@ -102,7 +120,7 @@ struct CompactionProgram {
   using Kind = KernelSpec::CompactionKind;
   std::string reason;
   CoordinateCompactionContract c;
-  enum class Form { MEMBERSHIP, SELECT, REPLACE, COUNT, GATHER } form = Form::GATHER;
+  enum class Form { MEMBERSHIP, SELECT, REPLACE, COUNT, GATHER, NMS } form = Form::GATHER;
   LongType length = 0;
   int scanSteps = 0;
   LongType gatherRows = 0;
@@ -136,10 +154,40 @@ struct CompactionProgram {
   int searchRounds = 0;
   TopKMembership membership;
 
+  struct NmsGraphs {
+    DataType workType = DataType::FLOAT32;
+    ExprGraph isCand;        // (score, scoreThr) -> 0/1
+    ExprGraph rankStep;      // (candI, si, i, candJ, sj, j, rank) -> nextRank
+    ExprGraph orderVal;      // (cand, i) -> cand ? i : -1
+    ExprGraph clampCap;      // (maxOut, outCap) -> min(max(maxOut, 0), outCap)
+    ExprGraph candActive;    // (candIdx, numSel, effCap) -> 0/1
+    ExprGraph iou;           // (ay1, ax1, ay2, ax2, by1, bx1, by2, bx2) -> IoU
+    ExprGraph suppressStep;  // (keep, k, numSel, sim, overlapThr) -> nextKeep
+    ExprGraph selectIf;      // (flag, a, b) -> flag > 0.5 ? a : b
+    ExprGraph add1If;        // (flag, a) -> flag > 0.5 ? a + 1 : a
+    ExprGraph inRange;       // (k, numSel) -> k < numSel ? 1 : 0
+    ExprGraph stepInc;       // (v) -> v + 1
+  } nms;
+
   bool supported() const { return reason.empty(); }
 
   ProgramStageUse use(CompactionPart part, int argument) const {
     ProgramStageUse u;
+    if (part == CompactionPart::NMS) {
+      const DataType w = nms.workType;
+      u.graph("nms isCand", nms.isCand, 2, false, w, w);
+      u.graph("nms rankStep", nms.rankStep, 7, false, w, w);
+      u.graph("nms orderVal", nms.orderVal, 2, false, w, w);
+      u.graph("nms clampCap", nms.clampCap, 2, false, w, w);
+      u.graph("nms candActive", nms.candActive, 3, false, w, w);
+      if (c.nmsVariant != 2) u.graph("nms iou", nms.iou, 8, false, w, w);
+      u.graph("nms suppressStep", nms.suppressStep, 5, false, w, w);
+      u.graph("nms selectIf", nms.selectIf, 3, false, w, w);
+      u.graph("nms add1If", nms.add1If, 2, false, w, w);
+      u.graph("nms inRange", nms.inRange, 2, false, w, w);
+      u.graph("nms stepInc", nms.stepInc, 1, false, w, w);
+      return u;
+    }
     const auto& types = c.outputTypes;
     auto index = [&](DataType storage) { u.region(DataType::INT64, storage); };
     index(DataType::INT64);
@@ -225,6 +273,8 @@ struct CompactionProgram {
           u.graph("compaction count", accumulate, 2, false, DataType::INT64, DataType::INT64);
         }
         if (c.kind == Kind::LIST_DIFF && throughDouble) u.region(DataType::DOUBLE, keyType);
+        break;
+      case CompactionPart::NMS:
         break;
     }
     return u;
@@ -312,6 +362,80 @@ inline CompactionProgram compactionProgramOf(const CoordinateCompactionContract&
     p.membership = topKMembershipOf(0, 1, 0, c.inputShapes.at(0), c.inputTypes.at(0), c.inputTypes.at(1),
                                     c.outputTypes.at(0), c.k);
     if (!p.membership.supported()) return reject(p.membership.reason);
+    return p;
+  }
+  if (c.kind == Kind::NON_MAX_SUPPRESSION) {
+    p.form = CompactionProgram::Form::NMS;
+    p.nms.workType = c.inputTypes.at(0) == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+    const bool isV2 = c.nmsVariant == 0;
+    {
+      ExprGraph& g = p.nms.isCand;
+      const Expr s = g.input(0), thr = g.input(1);
+      g.setRoot(select(isV2 ? (s >= thr) : (s > thr), g.c(1.0), g.c(0.0)));
+    }
+    {
+      ExprGraph& g = p.nms.rankStep;
+      const Expr candI = g.input(0), si = g.input(1), i = g.input(2);
+      const Expr candJ = g.input(3), sj = g.input(4), j = g.input(5), rank = g.input(6);
+      const Expr jCand = candJ > g.c(0.5);
+      const Expr visitsBefore = logicalOr(sj > si, logicalAnd(eq(sj, si), j < i));
+      const Expr beforeCand = logicalAnd(jCand, visitsBefore);
+      const Expr beforeNonCand = logicalOr(jCand, j < i);
+      const Expr inc = select(candI > g.c(0.5), select(beforeCand, g.c(1.0), g.c(0.0)),
+                              select(beforeNonCand, g.c(1.0), g.c(0.0)));
+      g.setRoot(rank + inc);
+    }
+    {
+      ExprGraph& g = p.nms.orderVal;
+      g.setRoot(select(g.input(0) > g.c(0.5), g.input(1), g.c(-1.0)));
+    }
+    {
+      ExprGraph& g = p.nms.clampCap;
+      g.setRoot(min(max(g.input(0), g.c(0.0)), g.input(1)));
+    }
+    {
+      ExprGraph& g = p.nms.candActive;
+      g.setRoot(select(logicalAnd(g.input(0) >= g.c(0.0), g.input(1) < g.input(2)), g.c(1.0), g.c(0.0)));
+    }
+    if (c.nmsVariant != 2) {
+      ExprGraph& g = p.nms.iou;
+      const Expr ay1 = g.input(0), ax1 = g.input(1), ay2 = g.input(2), ax2 = g.input(3);
+      const Expr by1 = g.input(4), bx1 = g.input(5), by2 = g.input(6), bx2 = g.input(7);
+      const Expr aYMin = min(ay1, ay2), aYMax = max(ay1, ay2);
+      const Expr aXMin = min(ax1, ax2), aXMax = max(ax1, ax2);
+      const Expr bYMin = min(by1, by2), bYMax = max(by1, by2);
+      const Expr bXMin = min(bx1, bx2), bXMax = max(bx1, bx2);
+      const Expr areaA = (aYMax - aYMin) * (aXMax - aXMin);
+      const Expr areaB = (bYMax - bYMin) * (bXMax - bXMin);
+      const Expr iy = max(min(aYMax, bYMax) - max(aYMin, bYMin), g.c(0.0));
+      const Expr ix = max(min(aXMax, bXMax) - max(aXMin, bXMin), g.c(0.0));
+      const Expr inter = iy * ix;
+      const Expr denom = areaA + areaB - inter;
+      const Expr zeroArea = logicalOr(logicalOr(areaA <= g.c(0.0), areaB <= g.c(0.0)), denom <= g.c(0.0));
+      g.setRoot(select(zeroArea, g.c(0.0), inter / select(denom <= g.c(0.0), g.c(1.0), denom)));
+    }
+    {
+      ExprGraph& g = p.nms.suppressStep;
+      const Expr keep = g.input(0), k = g.input(1), numSel = g.input(2), sim = g.input(3), overlapThr = g.input(4);
+      const Expr sup = isV2 ? (sim > overlapThr) : (sim >= overlapThr);
+      g.setRoot(select(logicalAnd(keep > g.c(0.5), logicalAnd(k < numSel, sup)), g.c(0.0), keep));
+    }
+    {
+      ExprGraph& g = p.nms.selectIf;
+      g.setRoot(select(g.input(0) > g.c(0.5), g.input(1), g.input(2)));
+    }
+    {
+      ExprGraph& g = p.nms.add1If;
+      g.setRoot(select(g.input(0) > g.c(0.5), g.input(1) + g.c(1.0), g.input(1)));
+    }
+    {
+      ExprGraph& g = p.nms.inRange;
+      g.setRoot(select(g.input(0) < g.input(1), g.c(1.0), g.c(0.0)));
+    }
+    {
+      ExprGraph& g = p.nms.stepInc;
+      g.setRoot(g.input(0) + g.c(1.0));
+    }
     return p;
   }
   if (c.rowSelection || c.broadcastSelection) {
@@ -475,6 +599,13 @@ inline KernelStages compactionStagesOf(const CompactionProgram& p) {
     stage(CompactionPart::SELECT, 0, p.c.outputLengths.at(0), {});
     return plan;
   }
+  if (p.form == Form::NMS) {
+    // scratch 0: order[0..N-1] + selected[N..2N-1] in workType; scratch 1: [1] INT64 selected count.
+    plan.scratch.push_back(KernelScratch{std::max<LongType>(1, 2 * p.length), p.nms.workType});
+    plan.scratch.push_back(KernelScratch{1, DataType::INT64});
+    stage(CompactionPart::NMS, 0, 1, {0, 1});
+    return plan;
+  }
   plan.scratch.push_back(KernelScratch{std::max<LongType>(1, p.length), DataType::INT64});
   plan.scratch.push_back(KernelScratch{p.length + 1, DataType::INT64});
   if (p.scanSteps > 0) plan.scratch.push_back(KernelScratch{p.length + 1, DataType::INT64});
@@ -605,6 +736,8 @@ std::vector<CompactionStore<typename Regions::Value>> emitCompactionStage(Region
     }
     case CompactionPart::GATHER:
       break;
+    case CompactionPart::NMS:
+      return {};
   }
 
   const auto row = index.mapAll(p.gatherRow, {position}, shape, boolean);
@@ -643,6 +776,118 @@ std::vector<CompactionStore<typename Regions::Value>> emitCompactionStage(Region
     stores.push_back(Store{false, 2, at(c.outputTypes.at(2)).narrow(counted[0], c.outputTypes.at(2))});
   }
   return stores;
+}
+
+// Greedy non-max suppression (V2 / V3 / OVERLAPS, helpers/image_suppression.h):
+// one carried invocation using scratch 0 ([2*N] workType: order[0..N-1] + selected[N..2N-1])
+// and scratch 1 ([1] INT64: numSelected at element 0), writing output 0[0..outputCapacity-1] (INT32).
+template <typename WorkRegion, typename CountRegion>
+void emitCompactionNms(WorkRegion& work, CountRegion& countScratch, const CompactionProgram& p,
+                       LongType outputCapacity) {
+  using Value = typename WorkRegion::Value;
+  using Index = typename WorkRegion::Index;
+  using Values = typename WorkRegion::Values;
+  using Indices = typename WorkRegion::Indices;
+  const auto& c = p.c;
+  const auto& nms = p.nms;
+  const LongType N = p.length;
+  const Value zero = work.constant(0.0);
+  const Index idx0 = work.index(0);
+  if (N <= 0 || outputCapacity <= 0) {
+    countScratch.scratchStore(idx0, zero);
+    return;
+  }
+  const LongType cap = std::min(outputCapacity, N);
+  const Index idx1 = work.index(1);
+  const Index idx2 = work.index(2);
+  const Index idx3 = work.index(3);
+  const Index nIdx = work.index(N);
+  auto scalarCoords = [&](size_t inputIdx) { return Indices(c.inputShapes.at(inputIdx).size(), idx0); };
+  const Value outCapV = work.constant(static_cast<double>(cap));
+  const Value effCap = c.nmsMaxOutFromInput
+                           ? work.apply(nms.clampCap, {work.load(2, scalarCoords(2)), outCapV})
+                           : work.apply(nms.clampCap, {work.constant(static_cast<double>(c.nmsMaxOut)), outCapV});
+  const Value overlapThr = c.nmsOverlapFromInput ? work.load(3, scalarCoords(3)) : work.constant(c.nmsOverlapThreshold);
+  const Value scoreThr = c.nmsScoreFromInput ? work.load(4, scalarCoords(4)) : work.constant(c.nmsScoreThreshold);
+
+  // Pass 1: exact visiting order into scratch0[0..N-1] (candidates descending by score, ties by lower index;
+  // non-candidates placed after all candidates with value -1).
+  work.loop(N, {zero}, [&](const Index& i, const Values& st) -> Values {
+    const Value iV = st[0];
+    const Value si = work.load(1, {i});
+    const Value candI = work.apply(nms.isCand, {si, scoreThr});
+    const Values inner = work.loop(N, {zero, zero}, [&](const Index& j, const Values& js) -> Values {
+      const Value jV = js[0];
+      const Value rank = js[1];
+      const Value sj = work.load(1, {j});
+      const Value candJ = work.apply(nms.isCand, {sj, scoreThr});
+      const Value nextRank = work.apply(nms.rankStep, {candI, si, iV, candJ, sj, jV, rank});
+      return {work.apply(nms.stepInc, {jV}), nextRank};
+    });
+    const Index rankIdx = work.indexOfValue(inner[1]);
+    work.scratchStore(rankIdx, work.apply(nms.orderVal, {candI, iV}));
+    return {work.apply(nms.stepInc, {iV})};
+  });
+
+  // Zero-initialize selected[0..cap-1] in scratch0[N..N+cap-1].
+  work.loop(cap, {zero}, [&](const Index& k, const Values& st) -> Values {
+    work.scratchStore(work.add(nIdx, k), zero);
+    return {work.apply(nms.stepInc, {st[0]})};
+  });
+
+  // Pass 2: greedy suppression in visiting order.
+  const Values selectedState = work.loop(N, {zero}, [&](const Index& r, const Values& st) -> Values {
+    const Value numSel = st[0];
+    const Value candIdxV = work.scratchLoad(r);
+    const Value active = work.apply(nms.candActive, {candIdxV, numSel, effCap});
+    const Value safeCandV = work.apply(nms.selectIf, {active, candIdxV, zero});
+    const Index safeCand = work.indexOfValue(safeCandV);
+    Value ay1 = zero, ax1 = zero, ay2 = zero, ax2 = zero;
+    if (c.nmsVariant != 2) {
+      ay1 = work.load(0, {safeCand, idx0});
+      ax1 = work.load(0, {safeCand, idx1});
+      ay2 = work.load(0, {safeCand, idx2});
+      ax2 = work.load(0, {safeCand, idx3});
+    }
+    const Values check = work.loop(cap, {zero, active}, [&](const Index& k, const Values& ks) -> Values {
+      const Value kV = ks[0];
+      const Value keep = ks[1];
+      const Value chosenInRange = work.apply(nms.inRange, {kV, numSel});
+      const Value chosenRaw = work.scratchLoad(work.add(nIdx, k));
+      const Value safeChosenV = work.apply(nms.selectIf, {chosenInRange, chosenRaw, zero});
+      const Index safeChosen = work.indexOfValue(safeChosenV);
+      Value sim = zero;
+      if (c.nmsVariant == 2) {
+        sim = work.load(0, {safeCand, safeChosen});
+      } else {
+        const Value by1 = work.load(0, {safeChosen, idx0});
+        const Value bx1 = work.load(0, {safeChosen, idx1});
+        const Value by2 = work.load(0, {safeChosen, idx2});
+        const Value bx2 = work.load(0, {safeChosen, idx3});
+        sim = work.apply(nms.iou, {ay1, ax1, ay2, ax2, by1, bx1, by2, bx2});
+      }
+      const Value nextKeep = work.apply(nms.suppressStep, {keep, kV, numSel, sim, overlapThr});
+      return {work.apply(nms.stepInc, {kV}), nextKeep};
+    });
+    const Value keep = check[1];
+    const Value writePosV = work.apply(nms.selectIf, {keep, numSel, zero});
+    const Index writeSlot = work.add(nIdx, work.indexOfValue(writePosV));
+    const Value prevVal = work.scratchLoad(writeSlot);
+    work.scratchStore(writeSlot, work.apply(nms.selectIf, {keep, safeCandV, prevVal}));
+    return {work.apply(nms.add1If, {keep, numSel})};
+  });
+  const Value numSelected = selectedState[0];
+
+  // Pass 3: write output 0[0..outputCapacity-1] (zero-padded past numSelected) and INT64 count to scratch 1[0].
+  work.loop(outputCapacity, {zero}, [&](const Index& k, const Values& ks) -> Values {
+    const Value kV = ks[0];
+    const Value inR = work.apply(nms.inRange, {kV, numSelected});
+    const Value safeIdx = work.apply(nms.selectIf, {inR, kV, zero});
+    const Value val = work.apply(nms.selectIf, {inR, work.scratchLoad(work.add(nIdx, work.indexOfValue(safeIdx))), zero});
+    work.store(0, {k}, val);
+    return {work.apply(nms.stepInc, {kV})};
+  });
+  countScratch.scratchStore(idx0, numSelected);
 }
 
 }  // namespace kernelspec

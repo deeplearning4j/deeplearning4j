@@ -121,17 +121,22 @@ bool registerLSRows(std::string* err) {
   {
     extern const RowGraph kFeatureDistillationLossGraph;
     extern const RowGraph kFeatureDistillationLossFp8Graph;
+    extern const RowGraph kFeatureDistillationLossProjGraph;
     extern const RowGraph kFeatureDistillationLossGradGraph;
     extern const RowGraph kFeatureDistillationLossGradFp8Graph;
+    extern const RowGraph kFeatureDistillationLossGradProj2OutGraph;
+    extern const RowGraph kFeatureDistillationLossGradProj3OutGraph;
     require(bodylessRow("feature_distillation_loss", KernelCategory::REDUCTION, 2)
                 .sampleInputShapes({{4, 6}, {4, 6}})
                 .composite(&kFeatureDistillationLossGraph)
-                .compositeAlternatives({&kFeatureDistillationLossFp8Graph})
+                .compositeAlternatives({&kFeatureDistillationLossFp8Graph, &kFeatureDistillationLossProjGraph})
                 .registerSpec(&rowErr));
     require(bodylessRow("feature_distillation_loss_grad", KernelCategory::REDUCTION, 2)
                 .sampleInputShapes({{4, 6}, {4, 6}})
                 .composite(&kFeatureDistillationLossGradGraph)
-                .compositeAlternatives({&kFeatureDistillationLossGradFp8Graph})
+                .compositeAlternatives({&kFeatureDistillationLossGradFp8Graph,
+                                        &kFeatureDistillationLossGradProj2OutGraph,
+                                        &kFeatureDistillationLossGradProj3OutGraph})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -140,20 +145,30 @@ bool registerLSRows(std::string* err) {
   // CUSTOM_OP_IMPL(cosine_distance_loss, 3, 1, false, 0, 2) and its _grad (3, 3), one TU guard: predictions,
   // weights, labels (labels shaped like predictions); iArg 0 reductionMode 0-3, iArg 1 the summed axis (< rank).
   // Mode 0 keeps the axis at extent 1 ([4, 1] here), modes 1-3 a scalar. Any input type, ALL_FLOATS out.
-  // Composites cover modes 0/1 across uniform non-FP8 floats (modes 2-3, mixed/int/FP8 and broadcast-reduced
-  // multi-element _grad weights fall back cleanly to native).
   {
     extern const RowGraph kCosineDistanceLossGraph;
     extern const RowGraph kCosineDistanceLossSumGraph;
+    extern const RowGraph kCosineDistanceLossMeanScalarWGraph;
+    extern const RowGraph kCosineDistanceLossMeanPerExGraph;
+    extern const RowGraph kCosineDistanceLossNonZeroScalarWGraph;
+    extern const RowGraph kCosineDistanceLossNonZeroPerExGraph;
     extern const RowGraph kCosineDistanceLossGradGraph;
     extern const RowGraph kCosineDistanceLossGradPerExampleWeightsGraph;
+    extern const RowGraph kCosineDistanceLossGradMeanScalarWGraph;
+    extern const RowGraph kCosineDistanceLossGradMeanPerExGraph;
+    extern const RowGraph kCosineDistanceLossGradNonZeroScalarWGraph;
+    extern const RowGraph kCosineDistanceLossGradNonZeroPerExGraph;
     require(bodylessRow("cosine_distance_loss", KernelCategory::REDUCTION, 3)
                 .iArgDefault("reduction", 0, 0)
                 .iArgDefault("dim", 1, 1)
                 .sampleInputShapes({{4, 5}, {1}, {4, 5}})
                 .alternativeSampleCall({{4, 5}, {1}, {4, 5}}, {1, 1})
                 .composite(&kCosineDistanceLossGraph)
-                .compositeAlternatives({&kCosineDistanceLossSumGraph})
+                .compositeAlternatives({&kCosineDistanceLossSumGraph,
+                                        &kCosineDistanceLossMeanScalarWGraph,
+                                        &kCosineDistanceLossMeanPerExGraph,
+                                        &kCosineDistanceLossNonZeroScalarWGraph,
+                                        &kCosineDistanceLossNonZeroPerExGraph})
                 .registerSpec(&rowErr));
     require(bodylessRow("cosine_distance_loss_grad", KernelCategory::REDUCTION, 3)
                 .iArgDefault("reduction", 0, 0)
@@ -161,35 +176,63 @@ bool registerLSRows(std::string* err) {
                 .sampleInputShapes({{4, 5}, {1}, {4, 5}})
                 .alternativeSampleCall({{4, 5}, {1}, {4, 5}}, {1, 1})
                 .composite(&kCosineDistanceLossGradGraph)
-                .compositeAlternatives({&kCosineDistanceLossGradPerExampleWeightsGraph})
+                .compositeAlternatives({&kCosineDistanceLossGradPerExampleWeightsGraph,
+                                        &kCosineDistanceLossGradMeanScalarWGraph,
+                                        &kCosineDistanceLossGradMeanPerExGraph,
+                                        &kCosineDistanceLossGradNonZeroScalarWGraph,
+                                        &kCosineDistanceLossGradNonZeroPerExGraph})
                 .registerSpec(&rowErr));
   }
 #endif
 
 #if NOT_EXCLUDED(OP_mean_pairwssqerr_loss)
   // CUSTOM_OP_IMPL(mean_pairwssqerr_loss, 3, 1, false, 0, 1) and its _grad (3, 3), one TU guard: predictions,
-  // weights, labels (same shape as predictions); iArg 0 reductionMode 0-3. Rank-1 labels write 0 (no pairs).
+  // weights, labels (same shape as predictions); iArg 0 reductionMode 0-3. Rank-1 / n <= 1 labels write 0 (no pairs).
   // Any input type, ALL_FLOATS out.
-  // Composites cover rank >= 2, n > 1, modes 0/1 across uniform non-FP8 floats.
   {
     extern const RowGraph kMeanPairwsSqErrLossGraph;
     extern const RowGraph kMeanPairwsSqErrLossSumGraph;
     extern const RowGraph kMeanPairwsSqErrLossPerExampleSumGraph;
+    extern const RowGraph kMeanPairwsSqErrLossMeanScalarWGraph;
+    extern const RowGraph kMeanPairwsSqErrLossMeanPerExGraph;
+    extern const RowGraph kMeanPairwsSqErrLossNonZeroScalarWGraph;
+    extern const RowGraph kMeanPairwsSqErrLossNonZeroPerExGraph;
+    extern const RowGraph kMeanPairwsSqErrLossZeroScalarGraph;
+    extern const RowGraph kMeanPairwsSqErrLossZeroRank1Graph;
+    extern const RowGraph kMeanPairwsSqErrLossZeroTensorGraph;
     extern const RowGraph kMeanPairwsSqErrLossGradGraph;
     extern const RowGraph kMeanPairwsSqErrLossGradPerExampleWeightsGraph;
+    extern const RowGraph kMeanPairwsSqErrLossGradMeanScalarWGraph;
+    extern const RowGraph kMeanPairwsSqErrLossGradMeanPerExGraph;
+    extern const RowGraph kMeanPairwsSqErrLossGradNonZeroScalarWGraph;
+    extern const RowGraph kMeanPairwsSqErrLossGradNonZeroPerExGraph;
+    extern const RowGraph kMeanPairwsSqErrLossGradZeroGraph;
     require(bodylessRow("mean_pairwssqerr_loss", KernelCategory::REDUCTION, 3)
                 .iArgDefault("reduction", 0, 0)
                 .sampleInputShapes({{4, 5}, {1}, {4, 5}})
                 .alternativeSampleCall({{4, 5}, {1}, {4, 5}}, {1})
                 .composite(&kMeanPairwsSqErrLossGraph)
-                .compositeAlternatives({&kMeanPairwsSqErrLossSumGraph, &kMeanPairwsSqErrLossPerExampleSumGraph})
+                .compositeAlternatives({&kMeanPairwsSqErrLossSumGraph,
+                                        &kMeanPairwsSqErrLossPerExampleSumGraph,
+                                        &kMeanPairwsSqErrLossMeanScalarWGraph,
+                                        &kMeanPairwsSqErrLossMeanPerExGraph,
+                                        &kMeanPairwsSqErrLossNonZeroScalarWGraph,
+                                        &kMeanPairwsSqErrLossNonZeroPerExGraph,
+                                        &kMeanPairwsSqErrLossZeroScalarGraph,
+                                        &kMeanPairwsSqErrLossZeroRank1Graph,
+                                        &kMeanPairwsSqErrLossZeroTensorGraph})
                 .registerSpec(&rowErr));
     require(bodylessRow("mean_pairwssqerr_loss_grad", KernelCategory::REDUCTION, 3)
                 .iArgDefault("reduction", 0, 0)
                 .sampleInputShapes({{4, 5}, {1}, {4, 5}})
                 .alternativeSampleCall({{4, 5}, {1}, {4, 5}}, {1})
                 .composite(&kMeanPairwsSqErrLossGradGraph)
-                .compositeAlternatives({&kMeanPairwsSqErrLossGradPerExampleWeightsGraph})
+                .compositeAlternatives({&kMeanPairwsSqErrLossGradPerExampleWeightsGraph,
+                                        &kMeanPairwsSqErrLossGradMeanScalarWGraph,
+                                        &kMeanPairwsSqErrLossGradMeanPerExGraph,
+                                        &kMeanPairwsSqErrLossGradNonZeroScalarWGraph,
+                                        &kMeanPairwsSqErrLossGradNonZeroPerExGraph,
+                                        &kMeanPairwsSqErrLossGradZeroGraph})
                 .registerSpec(&rowErr));
   }
 #endif
@@ -200,24 +243,74 @@ bool registerLSRows(std::string* err) {
   // labels only with 0). Mode 0 drops the class axis ([4] here). Any input type, ALL_FLOATS out.
   {
     extern const RowGraph kSoftmaxCrossEntropyLossGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMode0ReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMode0BroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMode0Rank1Graph;
     extern const RowGraph kSoftmaxCrossEntropyLossSumGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossSumReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossSumBroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossSumRank1Graph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMeanScalarWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMeanReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMeanBroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossMeanRank1Graph;
+    extern const RowGraph kSoftmaxCrossEntropyLossNonZeroScalarWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossNonZeroReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossNonZeroBroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossNonZeroRank1Graph;
     require(bodylessRow("softmax_cross_entropy_loss", KernelCategory::REDUCTION, 3)
                 .iArgDefault("reduction", 0, 0)
                 .sampleTArgs({0.0})
                 .sampleInputShapes({{4, 5}, {1}, {4, 5}})
                 .alternativeSampleCall({{4, 5}, {1}, {4, 5}}, {1})
                 .composite(&kSoftmaxCrossEntropyLossGraph)
-                .compositeAlternatives({&kSoftmaxCrossEntropyLossSumGraph})
+                .compositeAlternatives({&kSoftmaxCrossEntropyLossMode0ReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossMode0BroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossMode0Rank1Graph,
+                                        &kSoftmaxCrossEntropyLossSumGraph,
+                                        &kSoftmaxCrossEntropyLossSumReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossSumBroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossSumRank1Graph,
+                                        &kSoftmaxCrossEntropyLossMeanScalarWGraph,
+                                        &kSoftmaxCrossEntropyLossMeanReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossMeanBroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossMeanRank1Graph,
+                                        &kSoftmaxCrossEntropyLossNonZeroScalarWGraph,
+                                        &kSoftmaxCrossEntropyLossNonZeroReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossNonZeroBroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossNonZeroRank1Graph})
                 .registerSpec(&rowErr));
   }
   {
     extern const RowGraph kSoftmaxCrossEntropyLossGradGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradSumReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradSumBroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradSumRank1Graph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradMeanScalarWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradMeanReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradMeanBroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradMeanRank1Graph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradNonZeroScalarWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradNonZeroReshapedWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradNonZeroBroadcastWGraph;
+    extern const RowGraph kSoftmaxCrossEntropyLossGradNonZeroRank1Graph;
     require(bodylessRow("softmax_cross_entropy_loss_grad", KernelCategory::REDUCTION, 3)
                 .iArgDefault("reduction", 0, 0)
                 .sampleTArgs({0.0})
                 .sampleInputShapes({{4, 5}, {1}, {4, 5}})
                 .alternativeSampleCall({{4, 5}, {1}, {4, 5}}, {1})
                 .composite(&kSoftmaxCrossEntropyLossGradGraph)
+                .compositeAlternatives({&kSoftmaxCrossEntropyLossGradSumReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossGradSumBroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossGradSumRank1Graph,
+                                        &kSoftmaxCrossEntropyLossGradMeanScalarWGraph,
+                                        &kSoftmaxCrossEntropyLossGradMeanReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossGradMeanBroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossGradMeanRank1Graph,
+                                        &kSoftmaxCrossEntropyLossGradNonZeroScalarWGraph,
+                                        &kSoftmaxCrossEntropyLossGradNonZeroReshapedWGraph,
+                                        &kSoftmaxCrossEntropyLossGradNonZeroBroadcastWGraph,
+                                        &kSoftmaxCrossEntropyLossGradNonZeroRank1Graph})
                 .registerSpec(&rowErr));
   }
 #endif
