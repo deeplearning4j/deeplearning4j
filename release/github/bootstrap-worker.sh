@@ -5,6 +5,7 @@ shard=${1:?shard is required}
 ndk_version=${2:-}
 variant=${3:-}
 toolchain_root=${DL4J_TOOLCHAIN_ROOT:-/opt}
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then
@@ -16,6 +17,9 @@ as_root() {
 
 install_linux_packages() {
   if command -v apt-get >/dev/null 2>&1; then
+    # Install the toolchain from a fixed archive state, not whatever Ubuntu published
+    # today (a gcc update changes every compiler-cache key).
+    as_root bash "${script_dir}/ubuntu-apt-snapshot.sh"
     as_root env DEBIAN_FRONTEND=noninteractive apt-get update
     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       autoconf automake build-essential ca-certificates ccache cmake curl gfortran git \
@@ -215,6 +219,8 @@ ensure_cuda_sbsa_cross() {
   # arm64 packages live on the Ubuntu ports archive, not archive.ubuntu.com;
   # the default amd64 sources list 404s for arm64 indices. Give the arm64
   # architecture its own restricted sources list so apt-get update succeeds.
+  # ports.ubuntu.com has no snapshot service (see ubuntu-apt-snapshot.sh), so
+  # these target packages come from the live archive.
   printf '%s\n' \
     'deb [arch=arm64] http://ports.ubuntu.com/ noble main restricted universe multiverse' \
     'deb [arch=arm64] http://ports.ubuntu.com/ noble-updates main restricted universe multiverse' \

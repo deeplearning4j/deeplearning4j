@@ -136,11 +136,41 @@ class RetainedMavenPayloadTests(unittest.TestCase):
                         self.assertFalse(output.exists())
 
 
+CUDA_13_1_CONTAINER = (
+    "nvidia/cuda:13.1.2-cudnn-devel-ubuntu24.04"
+    "@sha256:08d6facb6a72f918beb3ffe5b57cff72402a203f44428831262e95c7466d4188"
+)
+
+
 class WorkflowMatrixTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.plan = prepare_worker.load_json(ROOT / "release/aws/release-plan.json")
         cls.matrix = prepare_worker.load_json(ROOT / "release/github/workflow-matrix.json")
+
+    def test_linux_containers_are_pinned_and_install_from_an_archive_snapshot(self):
+        # A container tag or a live apt archive lets the toolchain change between two
+        # runs of the same commit (gcc-11 ~22.04.4 on 2026-12-11), and a new compiler
+        # binary invalidates every compiler-cache key.
+        containers = {
+            shard_id: runtime["container"]
+            for shard_id, runtime in self.matrix["shards"].items()
+            if "container" in runtime
+        }
+        self.assertTrue(containers)
+        for shard_id, image in containers.items():
+            with self.subTest(shard=shard_id):
+                self.assertRegex(image, r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
+        bootstrap = (ROOT / "release/github/bootstrap-worker.sh").read_text()
+        install = bootstrap.split("install_linux_packages() {", 1)[1].split("\n}\n", 1)[0]
+        apt_branch = install.split("elif command -v dnf", 1)[0]
+        self.assertLess(
+            apt_branch.index('as_root bash "${script_dir}/ubuntu-apt-snapshot.sh"'),
+            apt_branch.index("apt-get update"),
+        )
+        snapshot = (ROOT / "release/github/ubuntu-apt-snapshot.sh").read_text()
+        identifiers = re.findall(r"^UBUNTU_APT_SNAPSHOT=([0-9]{8}T[0-9]{6}Z)$", snapshot, re.MULTILINE)
+        self.assertEqual(1, len(identifiers))
 
     def test_both_publishers_retain_verified_payloads_before_sonatype(self):
         for name in ("_release-worker.yml", "publish-release-worker-artifacts.yml"):
@@ -455,7 +485,7 @@ class WorkflowMatrixTests(unittest.TestCase):
         )
         self.assertEqual({"ubuntu-22.04"}, {row["runner"] for row in rows})
         self.assertEqual(
-            {"nvidia/cuda:13.1.2-cudnn-devel-ubuntu24.04"},
+            {CUDA_13_1_CONTAINER},
             {row["container"] for row in rows},
         )
         shard = prepare_worker.plan_shards(self.plan)["linux-arm64-cuda-13-1"]
@@ -503,7 +533,7 @@ class WorkflowMatrixTests(unittest.TestCase):
             [row["artifactId"] for row in windows_rows],
         )
         self.assertEqual(
-            {"nvidia/cuda:13.1.2-cudnn-devel-ubuntu24.04"},
+            {CUDA_13_1_CONTAINER},
             {row["container"] for row in linux_rows},
         )
         self.assertEqual({"windows-2022"}, {row["runner"] for row in windows_rows})
