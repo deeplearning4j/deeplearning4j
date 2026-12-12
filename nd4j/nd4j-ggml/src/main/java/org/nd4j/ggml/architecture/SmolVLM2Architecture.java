@@ -358,9 +358,11 @@ public class SmolVLM2Architecture implements ModelArchitecture {
         SDVariable wo = sd.var(sdPrefix + "o_proj.weight", oWeight);
 
         // Project Q, K, V — [batch, num_patches, hidden] -> [batch, num_patches, hidden]
-        SDVariable q = sd.mmul("v_q_" + layerIdx, input, wq.permute(1, 0));
-        SDVariable k = sd.mmul("v_k_" + layerIdx, input, wk.permute(1, 0));
-        SDVariable v = sd.mmul("v_v_" + layerIdx, input, wv.permute(1, 0));
+        // A runtime-quantized mmproj stores these packed (BYTE + ".__q__"); the quantization-aware
+        // linear routes them to ggml_qmatmul and keeps dense weights on the dense linear path.
+        SDVariable q = QuantizedLinear.matMul(sd, "v_q_" + layerIdx, input, wq, weights, ggufPrefix + ".attn_q.weight", dtype);
+        SDVariable k = QuantizedLinear.matMul(sd, "v_k_" + layerIdx, input, wk, weights, ggufPrefix + ".attn_k.weight", dtype);
+        SDVariable v = QuantizedLinear.matMul(sd, "v_v_" + layerIdx, input, wv, weights, ggufPrefix + ".attn_v.weight", dtype);
 
         // Add biases if present
         INDArray qBias = weights.get(ggufPrefix + ".attn_q.bias");
@@ -395,7 +397,8 @@ public class SmolVLM2Architecture implements ModelArchitecture {
                 sd.constant(Nd4j.scalar((long) VISION_HIDDEN_SIZE)));
         SDVariable attnFlat = sd.reshape("v_attn_flat_" + layerIdx, attnOut, flatShape);
 
-        SDVariable out = sd.mmul("v_attn_proj_" + layerIdx, attnFlat, wo.permute(1, 0));
+        SDVariable out = QuantizedLinear.matMul(sd, "v_attn_proj_" + layerIdx, attnFlat, wo,
+                weights, ggufPrefix + ".attn_output.weight", dtype);
 
         INDArray oBias = weights.get(ggufPrefix + ".attn_output.bias");
         if (oBias != null) {
@@ -424,7 +427,8 @@ public class SmolVLM2Architecture implements ModelArchitecture {
         SDVariable wUp = sd.var(sdPrefix + "fc1.weight", upWeight);
         SDVariable wDown = sd.var(sdPrefix + "fc2.weight", downWeight);
 
-        SDVariable up = sd.mmul("v_up_" + layerIdx, input, wUp.permute(1, 0));
+        SDVariable up = QuantizedLinear.matMul(sd, "v_up_" + layerIdx, input, wUp,
+                weights, ggufPrefix + ".ffn_up.weight", dtype);
 
         INDArray upBias = weights.get(ggufPrefix + ".ffn_up.bias");
         if (upBias != null) {
@@ -432,7 +436,8 @@ public class SmolVLM2Architecture implements ModelArchitecture {
         }
 
         SDVariable activated = sd.nn.gelu("v_gelu_" + layerIdx, up);
-        SDVariable down = sd.mmul("v_down_" + layerIdx, activated, wDown.permute(1, 0));
+        SDVariable down = QuantizedLinear.matMul(sd, "v_down_" + layerIdx, activated, wDown,
+                weights, ggufPrefix + ".ffn_down.weight", dtype);
 
         INDArray downBias = weights.get(ggufPrefix + ".ffn_down.bias");
         if (downBias != null) {
@@ -485,7 +490,8 @@ public class SmolVLM2Architecture implements ModelArchitecture {
         }
 
         SDVariable wProj = sd.var("multimodal_projector.proj.weight", projWeight);
-        SDVariable projected = sd.mmul("mm_proj", shuffled, wProj.permute(1, 0));
+        SDVariable projected = QuantizedLinear.matMul(sd, "mm_proj", shuffled, wProj,
+                weights, "mm.proj.weight", dtype);
 
         INDArray projBias = weights.get("mm.proj.bias");
         if (projBias != null) {

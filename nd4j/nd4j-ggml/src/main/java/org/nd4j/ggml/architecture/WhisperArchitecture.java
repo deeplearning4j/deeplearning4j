@@ -418,8 +418,12 @@ public class WhisperArchitecture implements ModelArchitecture {
             return input;
         }
 
+        // Runtime-quantized imports store 2D projections packed (BYTE + ".__q__"); the
+        // quantization-aware linear handles both packed and dense weights. Whisper's graph
+        // computes in its activation dtype.
         SDVariable wVar = sd.constant(prefix + ".weight", w);
-        SDVariable result = sd.mmul(prefix + ".proj", input, wVar.permute(1, 0));
+        SDVariable result = QuantizedLinear.matMul(sd, prefix + ".proj", input, wVar,
+                weights, prefix + ".weight", input.dataType());
 
         if (b != null) {
             SDVariable bVar = sd.constant(prefix + ".bias", b);

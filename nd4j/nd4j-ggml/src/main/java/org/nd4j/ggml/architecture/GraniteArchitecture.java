@@ -416,13 +416,16 @@ public class GraniteArchitecture implements ModelArchitecture {
         SDVariable wOut = sd.var(mambaPrefix + "out_proj.weight", outProjW);
 
         // Input projection: [batch, seq, hidden] -> [batch, seq, in_proj_dim]
-        SDVariable projected = sd.mmul("mamba_in_" + layerIdx, input, wIn.permute(1, 0));
+        // Runtime-quantized imports store 2D projections packed (BYTE + ".__q__"); the
+        // quantization-aware linear handles both packed and dense weights.
+        SDVariable projected = QuantizedLinear.matMul(sd, "mamba_in_" + layerIdx, input, wIn,
+                weights, prefix + ".ssm_in.weight", dtype);
 
         // Extract SSM parameters from in_proj output
         // Granite hybrid Mamba2 decomposes in_proj into: x, B, C, dt components
         // For now, use a simplified linear approximation:
         // Apply SwiGLU-like gating on the projected output then project back
-        int projDim = (int) inProjW.shape()[0];
+        int projDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ssm_in.weight", inProjW);
         int halfDim = projDim / 2;
 
         SDVariable batchDim = sd.sizeAt(input, 0);
@@ -441,7 +444,8 @@ public class GraniteArchitecture implements ModelArchitecture {
         SDVariable gated = silu.mul("mamba_gated_" + layerIdx, valueHalf);
 
         // Output projection
-        return sd.mmul("mamba_out_" + layerIdx, gated, wOut.permute(1, 0));
+        return QuantizedLinear.matMul(sd, "mamba_out_" + layerIdx, gated, wOut,
+                weights, prefix + ".ssm_out.weight", dtype);
     }
 
     // ========================================================================

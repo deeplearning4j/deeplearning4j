@@ -426,9 +426,11 @@ public class Qwen3VLArchitecture implements ModelArchitecture {
         SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vW);
         SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oW);
 
-        SDVariable q = QuantizedLinear.fp32Mmul(sd, "vit_q_" + layerIdx, input, wq.permute(1, 0), dtype);
-        SDVariable k = QuantizedLinear.fp32Mmul(sd, "vit_k_" + layerIdx, input, wk.permute(1, 0), dtype);
-        SDVariable v = QuantizedLinear.fp32Mmul(sd, "vit_v_" + layerIdx, input, wv.permute(1, 0), dtype);
+        // A runtime-quantized mmproj stores these packed (BYTE + ".__q__"); the quantization-aware
+        // linear routes them to ggml_qmatmul and keeps dense weights on the dense linear path.
+        SDVariable q = QuantizedLinear.matMul(sd, "vit_q_" + layerIdx, input, wq, weights, prefix + ".attn_q.weight", dtype);
+        SDVariable k = QuantizedLinear.matMul(sd, "vit_k_" + layerIdx, input, wk, weights, prefix + ".attn_k.weight", dtype);
+        SDVariable v = QuantizedLinear.matMul(sd, "vit_v_" + layerIdx, input, wv, weights, prefix + ".attn_v.weight", dtype);
 
         // Optional biases
         INDArray qb = weights.get(prefix + ".attn_q.bias");
@@ -460,7 +462,8 @@ public class Qwen3VLArchitecture implements ModelArchitecture {
                 sd.constant(Nd4j.scalar((long) VIT_HIDDEN_SIZE)));
         SDVariable attnFlat = sd.reshape("vit_attn_flat_" + layerIdx, attnOut, outShape);
 
-        return QuantizedLinear.fp32Mmul(sd, "vit_attn_proj_" + layerIdx, attnFlat, wo.permute(1, 0), dtype);
+        return QuantizedLinear.matMul(sd, "vit_attn_proj_" + layerIdx, attnFlat, wo,
+                weights, prefix + ".attn_output.weight", dtype);
     }
 
     /**
@@ -487,12 +490,14 @@ public class Qwen3VLArchitecture implements ModelArchitecture {
         INDArray upB   = weights.get(prefix + ".ffn_up.bias");
         INDArray downB = weights.get(prefix + ".ffn_down.bias");
 
-        SDVariable up = QuantizedLinear.fp32Mmul(sd, "vit_up_" + layerIdx, input, wUp.permute(1, 0), dtype);
+        SDVariable up = QuantizedLinear.matMul(sd, "vit_up_" + layerIdx, input, wUp,
+                weights, prefix + ".ffn_up.weight", dtype);
         if (upB != null) up = up.add(sd.var(mlpPfx + "fc1.bias", upB));
 
         SDVariable activated = sd.nn.gelu("vit_gelu_" + layerIdx, up);
 
-        SDVariable down = QuantizedLinear.fp32Mmul(sd, "vit_down_" + layerIdx, activated, wDown.permute(1, 0), dtype);
+        SDVariable down = QuantizedLinear.matMul(sd, "vit_down_" + layerIdx, activated, wDown,
+                weights, prefix + ".ffn_down.weight", dtype);
         if (downB != null) down = down.add(sd.var(mlpPfx + "fc2.bias", downB));
 
         return down;
@@ -531,12 +536,12 @@ public class Qwen3VLArchitecture implements ModelArchitecture {
         INDArray fc1B = weights.get("mm.0.bias");
         INDArray fc2B = weights.get("mm.2.bias");
 
-        SDVariable h = QuantizedLinear.fp32Mmul(sd, "proj_fc1", input, w1.permute(1, 0), dtype);
+        SDVariable h = QuantizedLinear.matMul(sd, "proj_fc1", input, w1, weights, "mm.0.weight", dtype);
         if (fc1B != null) h = h.add(sd.var("projector.fc1.bias", fc1B));
 
         h = sd.nn.gelu("proj_gelu", h);
 
-        SDVariable out = QuantizedLinear.fp32Mmul(sd, "proj_fc2", h, w2.permute(1, 0), dtype);
+        SDVariable out = QuantizedLinear.matMul(sd, "proj_fc2", h, w2, weights, "mm.2.weight", dtype);
         if (fc2B != null) out = out.add(sd.var("projector.fc2.bias", fc2B));
 
         return out;

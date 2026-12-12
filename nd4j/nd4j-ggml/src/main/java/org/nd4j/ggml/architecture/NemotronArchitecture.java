@@ -223,7 +223,10 @@ public class NemotronArchitecture implements ModelArchitecture {
             return input;
         }
         SDVariable wIn = sd.var(ssmPrefix + "in_proj.weight", ssmInWeight);
-        SDVariable projected = sd.mmul("ssm_in_proj_" + layerIdx, input, wIn.permute(1, 0));
+        // Runtime-quantized imports store 2D projections packed (BYTE + ".__q__"); the
+        // quantization-aware linear handles both packed and dense weights.
+        SDVariable projected = QuantizedLinear.matMul(sd, "ssm_in_proj_" + layerIdx, input, wIn,
+                weights, prefix + ".ssm_in.weight", dtype);
 
         // CausalConv1d
         INDArray convWeight = weights.get(prefix + ".ssm_conv1d.weight");
@@ -252,7 +255,8 @@ public class NemotronArchitecture implements ModelArchitecture {
         SDVariable dtW = sd.var(ssmPrefix + "dt.weight", ssmDtWeight);
 
         // dt projection
-        SDVariable dt = sd.mmul("ssm_dt_proj_" + layerIdx, input, dtW.permute(1, 0));
+        SDVariable dt = QuantizedLinear.matMul(sd, "ssm_dt_proj_" + layerIdx, input, dtW,
+                weights, prefix + ".ssm_dt.weight", dtype);
         if (ssmDtBias != null) {
             dt = dt.add(sd.var(ssmPrefix + "dt.bias", ssmDtBias));
         }
@@ -269,8 +273,10 @@ public class NemotronArchitecture implements ModelArchitecture {
         if (ssmBWeight != null && ssmCWeight != null) {
             SDVariable wB = sd.var(ssmPrefix + "b.weight", ssmBWeight);
             SDVariable wC = sd.var(ssmPrefix + "c.weight", ssmCWeight);
-            bVar = sd.mmul("ssm_b_proj_" + layerIdx, input, wB.permute(1, 0));
-            cVar = sd.mmul("ssm_c_proj_" + layerIdx, input, wC.permute(1, 0));
+            bVar = QuantizedLinear.matMul(sd, "ssm_b_proj_" + layerIdx, input, wB,
+                    weights, prefix + ".ssm_b.weight", dtype);
+            cVar = QuantizedLinear.matMul(sd, "ssm_c_proj_" + layerIdx, input, wC,
+                    weights, prefix + ".ssm_c.weight", dtype);
         } else {
             // Default: identity-like B and C (ones)
             bVar = sd.onesLike("ssm_b_default_" + layerIdx, projected);
@@ -293,7 +299,8 @@ public class NemotronArchitecture implements ModelArchitecture {
         INDArray ssmOutWeight = weights.get(prefix + ".ssm_out.weight");
         if (ssmOutWeight != null) {
             SDVariable wOut = sd.var(ssmPrefix + "out_proj.weight", ssmOutWeight);
-            ssmOut = sd.mmul("ssm_out_proj_" + layerIdx, ssmOut, wOut.permute(1, 0));
+            ssmOut = QuantizedLinear.matMul(sd, "ssm_out_proj_" + layerIdx, ssmOut, wOut,
+                    weights, prefix + ".ssm_out.weight", dtype);
         }
 
         return ssmOut;

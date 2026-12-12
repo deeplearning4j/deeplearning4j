@@ -1,0 +1,501 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.ggml.architecture;
+
+import lombok.extern.slf4j.Slf4j;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.internal.Variable;
+import org.nd4j.common.config.ND4JInferenceWeightDataType;
+import org.nd4j.ggml.architecture.GraniteArchitecture;
+import org.nd4j.ggml.architecture.MiniCPMVArchitecture;
+import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.architecture.NemotronArchitecture;
+import org.nd4j.ggml.architecture.Qwen3VLArchitecture;
+import org.nd4j.ggml.architecture.SmolVLM2Architecture;
+import org.nd4j.ggml.architecture.WhisperArchitecture;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLDataType;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.quantization.DequantizerFactory;
+import org.nd4j.ggml.quantization.QuantizerFactory;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Every GGUF architecture must accept runtime-quantized (packed) linear weights.
+ *
+ * <p>Under {@code RUNTIME_QUANTIZED_INT4}/{@code INT8} (the policy {@code weightDtype=auto}
+ * selects), the converter stores every eligible 2-D linear weight as a 1-D BYTE array of raw
+ * GGML blocks plus a {@code "<name>.__q__"} = [quantType, N, K] descriptor, whatever the
+ * architecture. Only {@code QuantizedLinear.matMul} understands that layout: it emits
+ * {@code ggml_qmatmul}. A projection that runs a dense matmul on the raw weight, or reads N/K
+ * from {@code weight.shape()}, fails at graph build ("SERIAL_FMA FLOAT output requires
+ * HALF/BFLOAT16/FLOAT operands: [FLOAT, BYTE]") or builds wrong head shapes. LFM2's short-conv
+ * hit this in production. The same bug was in the vision towers, resamplers and projectors of
+ * MiniCPM-V, Qwen3-VL and SmolVLM2, the Mamba projections of Granite and Nemotron, and every
+ * Whisper projection. None of them had a packed-weight test.</p>
+ *
+ * <p>Each test packs every converter-eligible weight of a synthetic model and builds the graph.
+ * It asserts that every packed weight is consumed only by {@code ggml_qmatmul}, that each listed
+ * section really runs packed, and that the dense import of the same (dequantized) weights emits
+ * no {@code ggml_qmatmul}.</p>
+ */
+@Slf4j
+@DisplayName("Packed GGUF linear weights reach ggml_qmatmul in every architecture")
+public class PackedLinearWeightArchitectureTest {
+
+    private static final String QMATMUL = "ggml_qmatmul";
+
+    @BeforeEach
+    void seed() {
+        Nd4j.getRandom().setSeed(12345);
+    }
+
+    @Test
+    @DisplayName("MiniCPM-V: vision tower, resampler, projector and LLM run Q4_K packed weights")
+    void miniCpmV() {
+        int hidden = 256;
+        int visionHidden = 256;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        int patchDim = 3 * MiniCPMVArchitecture.VISION_PATCH_SIZE * MiniCPMVArchitecture.VISION_PATCH_SIZE;
+        addLinear(w, "v.patch_embd", visionHidden, patchDim, true);
+        addVisionBlock(w, "v.blk.0", "attn_norm", "ffn_norm", visionHidden, 1024);
+        addLayerNorm(w, "v.post_ln", visionHidden);
+        // The learned queries are activations, never quantized by llama.cpp (not a ".weight").
+        w.put("resampler.query", rand(MiniCPMVArchitecture.RESAMPLER_OUTPUT_TOKENS, visionHidden));
+        addLayerNorm(w, "resampler.ln_q", visionHidden);
+        addLayerNorm(w, "resampler.ln_kv", visionHidden);
+        for (String projection : new String[]{"attn_q", "attn_k", "attn_v", "attn_output"}) {
+            addLinear(w, "resampler." + projection, visionHidden, visionHidden, true);
+        }
+        addLayerNorm(w, "resampler.ln_post", visionHidden);
+        addLinear(w, "mm.0", 512, visionHidden, true);
+        addLinear(w, "mm.2", hidden, 512, true);
+        addDecoder(w, 1, hidden, 4, 2, 64, 512, 64);
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertEquals(20, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new MiniCPMVArchitecture(),
+                metadata("minicpmv", 1, hidden, 512, 4, 2, 64, 64, null), weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "vq_0", "vk_0", "vv_0", "v_attn_proj_0", "v_up_0", "v_down_0",
+                "resampler.q", "resampler.k", "resampler.v", "resampler.attn_proj",
+                "mm.0.proj", "mm.2.proj", "llm_q_0", "llm_down_0", "lm_logits");
+    }
+
+    @Test
+    @DisplayName("Qwen3-VL: ViT, DeepStack projector and LLM run Q8_0 packed weights")
+    void qwen3Vl() {
+        // The ViT width is fixed at 1152 (not a Q4_K multiple), so this exercises the INT8 policy.
+        int vitHidden = 1152;
+        int hidden = 256;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        addLinear(w, "v.patch_embd", vitHidden, 3 * 14 * 14 * Qwen3VLArchitecture.TEMPORAL_PATCH_SIZE, true);
+        addVisionBlock(w, "v.blk.0", "ln1", "ln2", vitHidden, 1536);
+        addLayerNorm(w, "v.post_ln", vitHidden);
+        // Final ViT output plus the three DeepStack captures, concatenated on the feature axis.
+        int projectorInput = vitHidden * (1 + Qwen3VLArchitecture.DEEPSTACK_LAYERS.length);
+        addLinear(w, "mm.0", vitHidden, projectorInput, true);
+        addLinear(w, "mm.2", hidden, vitHidden, true);
+        // M-RoPE sections (24+20+20) cover headDim/2, so the LLM head dim is 128.
+        addDecoder(w, 1, hidden, 2, 1, 128, 512, 64);
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q8_0, DataType.HALF);
+        assertEquals(16, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new Qwen3VLArchitecture(),
+                metadata("qwen3vl", 1, hidden, 512, 2, 1, 128, 64, null), weights,
+                ND4JInferenceWeightDataType.INT8, ND4JInferenceWeightDataType.FLOAT16,
+                "vit_q_0", "vit_k_0", "vit_v_0", "vit_attn_proj_0", "vit_up_0", "vit_down_0",
+                "proj_fc1", "proj_fc2", "q_0", "down_0", "lm_logits");
+    }
+
+    @Test
+    @DisplayName("SmolVLM2: SigLIP tower, pixel-shuffle projector and LLM run Q8_0 packed weights")
+    void smolVlm2() {
+        // SigLIP width 1152 and the 3x3 pixel shuffle (1152 * 9 inputs) are fixed by the architecture.
+        int visionHidden = 1152;
+        int hidden = 256;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        addLinear(w, "v.patch_embd", visionHidden, 14 * 14 * 3, true);
+        addVisionBlock(w, "v.blk.0", "ln1", "ln2", visionHidden, 1536);
+        addLayerNorm(w, "v.post_ln", visionHidden);
+        addLinear(w, "mm.proj", hidden, visionHidden * 9, true);
+        addDecoder(w, 1, hidden, 4, 2, 64, 512, 64);
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q8_0, DataType.HALF);
+        assertEquals(15, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new SmolVLM2Architecture(),
+                metadata("smolvlm2", 1, hidden, 512, 4, 2, 64, 64, null), weights,
+                ND4JInferenceWeightDataType.INT8, ND4JInferenceWeightDataType.FLOAT16,
+                "v_q_0", "v_k_0", "v_v_0", "v_attn_proj_0", "v_up_0", "v_down_0",
+                "mm_proj", "q_0", "down_0", "lm_logits");
+    }
+
+    @Test
+    @DisplayName("Granite hybrid: Mamba2 and attention layers run Q4_K packed weights")
+    void graniteHybrid() {
+        int hidden = 256;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(64, hidden));
+        // Layer 0: Mamba2 (in_proj splits into gate/value halves, out_proj maps the half back).
+        addNorm(w, "blk.0.attn_norm", hidden);
+        addLinear(w, "blk.0.ssm_in", 1024, hidden, false);
+        addLinear(w, "blk.0.ssm_out", hidden, 512, false);
+        addNorm(w, "blk.0.ffn_norm", hidden);
+        addSwiGLU(w, "blk.0", hidden, 512);
+        // Layer 1: attention.
+        addNorm(w, "blk.1.attn_norm", hidden);
+        addAttention(w, "blk.1", hidden, 4, 2, 64);
+        addNorm(w, "blk.1.ffn_norm", hidden);
+        addSwiGLU(w, "blk.1", hidden, 512);
+        addNorm(w, "output_norm", hidden);
+        addLinear(w, "output", 64, hidden, false);
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertEquals(13, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new GraniteArchitecture(),
+                metadata("granitehybrid", 2, hidden, 512, 4, 2, 64, 64, Arrays.asList("mamba", "attention")),
+                weights, ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "mamba_in_0", "mamba_out_0", "gate_0", "q_1", "attn_proj_1", "down_1", "logits");
+    }
+
+    @Test
+    @DisplayName("Nemotron-H: Mamba-2 SSM and attention layers run Q4_K packed weights")
+    void nemotronHybrid() {
+        int hidden = 256;
+        int heads = 4;
+        int headDim = 64;
+        int ssmDim = heads * headDim;
+        int ssmState = 16;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(64, hidden));
+        // Layer 0: Mamba-2.
+        addNorm(w, "blk.0.attn_norm", hidden);
+        addLinear(w, "blk.0.ssm_in", ssmDim, hidden, false);
+        w.put("blk.0.ssm_a", rand(heads));
+        addLinear(w, "blk.0.ssm_dt", heads, hidden, true);
+        w.put("blk.0.ssm_d", rand(ssmDim));
+        addLinear(w, "blk.0.ssm_b", ssmState, hidden, false);
+        addLinear(w, "blk.0.ssm_c", ssmState, hidden, false);
+        addLinear(w, "blk.0.ssm_out", hidden, ssmDim, false);
+        addNorm(w, "blk.0.ffn_norm", hidden);
+        addSwiGLU(w, "blk.0", hidden, 512);
+        // Layer 1: attention.
+        addNorm(w, "blk.1.attn_norm", hidden);
+        addAttention(w, "blk.1", hidden, heads, 2, headDim);
+        addNorm(w, "blk.1.ffn_norm", hidden);
+        addSwiGLU(w, "blk.1", hidden, 512);
+        addNorm(w, "output_norm", hidden);
+        addLinear(w, "output", 64, hidden, false);
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertEquals(16, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new NemotronArchitecture(),
+                metadata("nemotron_h", 2, hidden, 512, heads, 2, headDim, 64, Arrays.asList("mamba2", "attention")),
+                weights, ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "ssm_in_proj_0", "ssm_dt_proj_0", "ssm_b_proj_0", "ssm_c_proj_0", "ssm_out_proj_0",
+                "gate_0", "q_1", "attn_proj_1", "logits");
+    }
+
+    @Test
+    @DisplayName("Whisper: encoder, decoder self- and cross-attention and MLPs run Q4_K packed weights")
+    void whisper() {
+        int hidden = 256;
+        int intermediate = 1024;
+        int melBins = 80;
+        int maxSeqLen = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("encoder.conv1.weight", rand(hidden, melBins, 1));
+        w.put("encoder.conv1.bias", Nd4j.zeros(DataType.FLOAT, hidden));
+        w.put("encoder.conv2.weight", rand(hidden, hidden, 1));
+        w.put("encoder.conv2.bias", Nd4j.zeros(DataType.FLOAT, hidden));
+        w.put("encoder.positional_embedding", rand(maxSeqLen, hidden));
+        w.put("decoder.positional_embedding", rand(maxSeqLen, hidden));
+        w.put("decoder.token_embedding.weight", rand(100, hidden));
+        addWhisperAttention(w, "encoder.blocks.0.attn", hidden);
+        addLayerNorm(w, "encoder.blocks.0.attn_ln", hidden);
+        addLinear(w, "encoder.blocks.0.mlp.0", intermediate, hidden, true);
+        addLinear(w, "encoder.blocks.0.mlp.2", hidden, intermediate, true);
+        addLayerNorm(w, "encoder.blocks.0.mlp_ln", hidden);
+        addWhisperAttention(w, "decoder.blocks.0.attn", hidden);
+        addLayerNorm(w, "decoder.blocks.0.attn_ln", hidden);
+        addWhisperAttention(w, "decoder.blocks.0.cross_attn", hidden);
+        addLayerNorm(w, "decoder.blocks.0.cross_attn_ln", hidden);
+        addLinear(w, "decoder.blocks.0.mlp.0", intermediate, hidden, true);
+        addLinear(w, "decoder.blocks.0.mlp.2", hidden, intermediate, true);
+        addLayerNorm(w, "decoder.blocks.0.mlp_ln", hidden);
+        addLayerNorm(w, "encoder.ln_post", hidden);
+        addLayerNorm(w, "decoder.ln", hidden);
+
+        // Whisper computes in FLOAT (its placeholders are FLOAT), so its dense storage is FLOAT too.
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.FLOAT);
+        assertEquals(16, weights.packedNames.size(), "packed: " + weights.packedNames);
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("whisper")
+                .numLayers(1)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(4)
+                .numKVHeads(4)
+                .vocabSize(100)
+                .contextLength(448)
+                .layerNormEpsilon(1e-5f)
+                .build();
+        assertPackedAndDenseGraphs(new WhisperArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT32,
+                "encoder.blocks.0.attn.query.proj", "encoder.blocks.0.attn.out.proj",
+                "encoder.blocks.0.mlp.0.proj", "decoder.blocks.0.attn.key.proj",
+                "decoder.blocks.0.cross_attn.value.proj", "decoder.blocks.0.mlp.2.proj");
+    }
+
+    // ========================================================================
+    // Packing (mirrors the converter) and graph assertions
+    // ========================================================================
+
+    /** The same weights three ways: packed as the converter stores them, and dense-dequantized. */
+    private static final class PackedWeights {
+        final Map<String, INDArray> packed;
+        final Map<String, INDArray> dense;
+        final Set<String> packedNames;
+
+        PackedWeights(Map<String, INDArray> packed, Map<String, INDArray> dense, Set<String> packedNames) {
+            this.packed = packed;
+            this.dense = dense;
+            this.packedNames = Collections.unmodifiableSet(packedNames);
+        }
+    }
+
+    /**
+     * Packs every weight a runtime-quantized import would pack, as {@code GGMLToSameDiffConverter}
+     * does (isLinearWeight + hasRuntimePackedRowLayout + the ".__q__" descriptor). A real file only
+     * holds quantized blocks for tensors llama.cpp quantized, which are ".weight" tensors. The
+     * dense map holds the same values dequantized, so the two graphs differ only in how the
+     * projections execute.
+     */
+    private static PackedWeights packEligible(Map<String, INDArray> source, GGMLDataType type, DataType storage) {
+        Map<String, INDArray> packed = new LinkedHashMap<>();
+        Map<String, INDArray> dense = new LinkedHashMap<>();
+        Set<String> packedNames = new LinkedHashSet<>();
+        for (Map.Entry<String, INDArray> entry : source.entrySet()) {
+            String name = entry.getKey();
+            INDArray weight = entry.getValue();
+            if (isRuntimePackable(name, weight, type.getBlockSize())) {
+                byte[] blocks = QuantizerFactory.quantize(weight.castTo(DataType.FLOAT).dup('c').data().asFloat(), type);
+                packed.put(name, Nd4j.createFromArray(blocks));
+                packed.put(name + ".__q__", Nd4j.createFromArray(
+                        (long) type.toGgmlQuantType(), weight.size(0), weight.size(1)));
+                dense.put(name, DequantizerFactory.dequantizeToArray(blocks, type, weight.shape(), storage));
+                packedNames.add(name);
+            } else {
+                INDArray stored = weight.dataType().isFPType() ? weight.castTo(storage) : weight;
+                packed.put(name, stored.dup());
+                dense.put(name, stored.dup());
+            }
+        }
+        return new PackedWeights(packed, dense, packedNames);
+    }
+
+    /** GGMLToSameDiffConverter.isLinearWeight and hasRuntimePackedRowLayout. */
+    private static boolean isRuntimePackable(String name, INDArray weight, int blockSize) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return name.endsWith(".weight")
+                && weight.rank() == 2
+                && !lower.contains("embd")
+                && !lower.contains("embedding")
+                && weight.size(1) % blockSize == 0;
+    }
+
+    private static void assertPackedAndDenseGraphs(ModelArchitecture architecture, GGMLMetadata metadata,
+                                                   PackedWeights weights,
+                                                   ND4JInferenceWeightDataType packedPolicy,
+                                                   ND4JInferenceWeightDataType densePolicy,
+                                                   String... packedProjectionOutputs) {
+        try (SameDiff packedGraph = architecture.buildGraph(metadata, weights.packed,
+                     ConversionOptions.forInference(packedPolicy));
+             SameDiff denseGraph = architecture.buildGraph(metadata, weights.dense,
+                     ConversionOptions.forInference(densePolicy))) {
+            assertPackedWeightsOnlyFeedQMatMul(packedGraph, weights.packedNames.size());
+            for (String output : packedProjectionOutputs) {
+                SameDiffOp op = producer(packedGraph, output);
+                assertEquals(QMATMUL, op.getOp().opName(), output + " must run as " + QMATMUL);
+                assertEquals(DataType.BYTE, packedGraph.getVariable(op.getInputsToOp().get(1)).dataType(),
+                        output + " must read the packed weight");
+            }
+            assertEquals(0, countOps(denseGraph, QMATMUL), "dense import must not emit " + QMATMUL);
+            log.info("{}: {} packed weights, {} {} ops", architecture.getName(),
+                    weights.packedNames.size(), countOps(packedGraph, QMATMUL), QMATMUL);
+        }
+    }
+
+    /**
+     * Every BYTE weight in the graph is a packed GGML tensor. Only ggml_qmatmul can read it; any
+     * other consumer (a dense matmul, permute, cast, reshape) means a projection bypassed
+     * QuantizedLinear. The count check catches a packed tensor that never made it into the graph.
+     */
+    private static void assertPackedWeightsOnlyFeedQMatMul(SameDiff sd, int expectedPackedWeights) {
+        List<String> packedVariables = new ArrayList<>();
+        for (Variable variable : sd.getVariables().values()) {
+            SDVariable sdVariable = variable.getVariable();
+            VariableType type = sdVariable.getVariableType();
+            if (sdVariable.dataType() != DataType.BYTE
+                    || (type != VariableType.VARIABLE && type != VariableType.CONSTANT)) {
+                continue;
+            }
+            packedVariables.add(sdVariable.name());
+            List<String> consumers = variable.getInputsForOp();
+            assertTrue(consumers != null && !consumers.isEmpty(),
+                    "packed weight " + sdVariable.name() + " has no consumer");
+            for (String consumer : consumers) {
+                String opName = sd.getOps().get(consumer).getOp().opName();
+                assertEquals(QMATMUL, opName, "packed weight " + sdVariable.name() + " feeds " + consumer
+                        + " (" + opName + "), which cannot read GGML blocks");
+            }
+        }
+        assertEquals(expectedPackedWeights, packedVariables.size(),
+                "packed weight variables in graph: " + packedVariables);
+    }
+
+    private static SameDiffOp producer(SameDiff sd, String variable) {
+        assertNotNull(sd.getVariable(variable), variable + " is not in the graph");
+        String opName = sd.getVariables().get(variable).getOutputOfOp();
+        assertNotNull(opName, variable + " is not an op output");
+        return sd.getOps().get(opName);
+    }
+
+    private static long countOps(SameDiff sd, String opName) {
+        return sd.getOps().values().stream().filter(op -> opName.equals(op.getOp().opName())).count();
+    }
+
+    // ========================================================================
+    // Synthetic weights
+    // ========================================================================
+
+    private static GGMLMetadata metadata(String architecture, int layers, int hidden, int intermediate,
+                                         int heads, int kvHeads, int headDim, int vocab, List<String> layerTypes) {
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture(architecture)
+                .numLayers(layers)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .ropeDimensionCount(headDim)
+                .vocabSize(vocab)
+                .contextLength(128)
+                .layerNormEpsilon(1e-6f)
+                .build();
+        if (layerTypes != null) {
+            metadata.setLayerTypes(new ArrayList<>(layerTypes));
+        }
+        return metadata;
+    }
+
+    private static INDArray rand(long... shape) {
+        return Nd4j.randn(DataType.FLOAT, shape).muli(0.02);
+    }
+
+    private static void addLinear(Map<String, INDArray> w, String prefix, int out, int in, boolean bias) {
+        w.put(prefix + ".weight", rand(out, in));
+        if (bias) {
+            w.put(prefix + ".bias", Nd4j.zeros(DataType.FLOAT, out));
+        }
+    }
+
+    private static void addNorm(Map<String, INDArray> w, String prefix, int dim) {
+        w.put(prefix + ".weight", Nd4j.ones(DataType.FLOAT, dim));
+    }
+
+    private static void addLayerNorm(Map<String, INDArray> w, String prefix, int dim) {
+        addNorm(w, prefix, dim);
+        w.put(prefix + ".bias", Nd4j.zeros(DataType.FLOAT, dim));
+    }
+
+    /** ViT block: LayerNorm, biased Q/K/V/O, LayerNorm, biased GELU MLP (GGUF names). */
+    private static void addVisionBlock(Map<String, INDArray> w, String prefix, String preAttnNorm,
+                                       String preFfnNorm, int hidden, int intermediate) {
+        addLayerNorm(w, prefix + "." + preAttnNorm, hidden);
+        for (String projection : new String[]{"attn_q", "attn_k", "attn_v", "attn_output"}) {
+            addLinear(w, prefix + "." + projection, hidden, hidden, true);
+        }
+        addLayerNorm(w, prefix + "." + preFfnNorm, hidden);
+        addLinear(w, prefix + ".ffn_up", intermediate, hidden, true);
+        addLinear(w, prefix + ".ffn_down", hidden, intermediate, true);
+    }
+
+    private static void addAttention(Map<String, INDArray> w, String prefix, int hidden,
+                                     int heads, int kvHeads, int headDim) {
+        addLinear(w, prefix + ".attn_q", heads * headDim, hidden, false);
+        addLinear(w, prefix + ".attn_k", kvHeads * headDim, hidden, false);
+        addLinear(w, prefix + ".attn_v", kvHeads * headDim, hidden, false);
+        addLinear(w, prefix + ".attn_output", hidden, heads * headDim, false);
+    }
+
+    private static void addSwiGLU(Map<String, INDArray> w, String prefix, int hidden, int intermediate) {
+        addLinear(w, prefix + ".ffn_gate", intermediate, hidden, false);
+        addLinear(w, prefix + ".ffn_up", intermediate, hidden, false);
+        addLinear(w, prefix + ".ffn_down", hidden, intermediate, false);
+    }
+
+    /** LLaMA-style decoder in GGUF names: token_embd, blk.N.*, output_norm, output. */
+    private static void addDecoder(Map<String, INDArray> w, int layers, int hidden, int heads, int kvHeads,
+                                   int headDim, int intermediate, int vocab) {
+        w.put("token_embd.weight", rand(vocab, hidden));
+        for (int layer = 0; layer < layers; layer++) {
+            String prefix = "blk." + layer;
+            addNorm(w, prefix + ".attn_norm", hidden);
+            addAttention(w, prefix, hidden, heads, kvHeads, headDim);
+            addNorm(w, prefix + ".ffn_norm", hidden);
+            addSwiGLU(w, prefix, hidden, intermediate);
+        }
+        addNorm(w, "output_norm", hidden);
+        addLinear(w, "output", vocab, hidden, false);
+    }
+
+    /** Whisper attention: biased query/value/out, unbiased key. */
+    private static void addWhisperAttention(Map<String, INDArray> w, String prefix, int hidden) {
+        addLinear(w, prefix + ".query", hidden, hidden, true);
+        addLinear(w, prefix + ".key", hidden, hidden, false);
+        addLinear(w, prefix + ".value", hidden, hidden, true);
+        addLinear(w, prefix + ".out", hidden, hidden, true);
+    }
+}

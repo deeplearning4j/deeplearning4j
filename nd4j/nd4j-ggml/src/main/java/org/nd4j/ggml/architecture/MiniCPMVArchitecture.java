@@ -485,8 +485,9 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
             return input;
         }
 
-        // Derive head count: assume headDim = 64 for SigLIP2-400M
-        int qOutDim = (int) qWeight.shape()[0];
+        // Derive head count: assume headDim = 64 for SigLIP2-400M. A runtime-quantized mmproj
+        // stores the weight packed, so N comes from its ".__q__" descriptor, not the byte shape.
+        int qOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
         int headDim = 64; // SigLIP2-400M standard head dim
         int numHeads = qOutDim / headDim;
 
@@ -496,9 +497,9 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
         SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
 
-        SDVariable q = QuantizedLinear.fp32Mmul(sd, "vq_" + layerIdx, input, wq.permute(1, 0), dtype);
-        SDVariable k = QuantizedLinear.fp32Mmul(sd, "vk_" + layerIdx, input, wk.permute(1, 0), dtype);
-        SDVariable v = QuantizedLinear.fp32Mmul(sd, "vv_" + layerIdx, input, wv.permute(1, 0), dtype);
+        SDVariable q = QuantizedLinear.matMul(sd, "vq_" + layerIdx, input, wq, weights, prefix + ".attn_q.weight", dtype);
+        SDVariable k = QuantizedLinear.matMul(sd, "vk_" + layerIdx, input, wk, weights, prefix + ".attn_k.weight", dtype);
+        SDVariable v = QuantizedLinear.matMul(sd, "vv_" + layerIdx, input, wv, weights, prefix + ".attn_v.weight", dtype);
 
         // Add Q/K/V biases if present (SigLIP2 uses biases in attention)
         INDArray qBias = weights.get(prefix + ".attn_q.bias");
@@ -534,7 +535,8 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         SDVariable attnFlat = sd.reshape("v_attn_flat_" + layerIdx, attnOut, outShape);
 
         // Output projection
-        SDVariable out = QuantizedLinear.fp32Mmul(sd, "v_attn_proj_" + layerIdx, attnFlat, wo.permute(1, 0), dtype);
+        SDVariable out = QuantizedLinear.matMul(sd, "v_attn_proj_" + layerIdx, attnFlat, wo,
+                weights, prefix + ".attn_output.weight", dtype);
 
         INDArray oBias = weights.get(prefix + ".attn_output.bias");
         if (oBias != null) {
@@ -562,13 +564,15 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         SDVariable wUp   = sd.var(mlpPrefix + "fc1.weight", upWeight);
         SDVariable wDown = sd.var(mlpPrefix + "fc2.weight", downWeight);
 
-        SDVariable up = QuantizedLinear.fp32Mmul(sd, "v_up_" + layerIdx, input, wUp.permute(1, 0), dtype);
+        SDVariable up = QuantizedLinear.matMul(sd, "v_up_" + layerIdx, input, wUp,
+                weights, prefix + ".ffn_up.weight", dtype);
 
         INDArray upBias = weights.get(prefix + ".ffn_up.bias");
         if (upBias != null) up = up.add(sd.var(mlpPrefix + "fc1.bias", upBias));
 
         SDVariable activated = sd.nn.gelu("v_gelu_" + layerIdx, up);
-        SDVariable down = QuantizedLinear.fp32Mmul(sd, "v_down_" + layerIdx, activated, wDown.permute(1, 0), dtype);
+        SDVariable down = QuantizedLinear.matMul(sd, "v_down_" + layerIdx, activated, wDown,
+                weights, prefix + ".ffn_down.weight", dtype);
 
         INDArray downBias = weights.get(prefix + ".ffn_down.bias");
         if (downBias != null) down = down.add(sd.var(mlpPrefix + "fc2.bias", downBias));
@@ -652,9 +656,9 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         SDVariable wo = sd.var("resampler.attn_output.weight", attnOWeight);
 
         // Project queries, keys, values
-        SDVariable q = QuantizedLinear.fp32Mmul(sd, "resampler.q", queryTokens, wq.permute(1, 0), dtype);
-        SDVariable k = QuantizedLinear.fp32Mmul(sd, "resampler.k", kv, wk.permute(1, 0), dtype);
-        SDVariable v = QuantizedLinear.fp32Mmul(sd, "resampler.v", kv, wv.permute(1, 0), dtype);
+        SDVariable q = QuantizedLinear.matMul(sd, "resampler.q", queryTokens, wq, weights, "resampler.attn_q.weight", dtype);
+        SDVariable k = QuantizedLinear.matMul(sd, "resampler.k", kv, wk, weights, "resampler.attn_k.weight", dtype);
+        SDVariable v = QuantizedLinear.matMul(sd, "resampler.v", kv, wv, weights, "resampler.attn_v.weight", dtype);
 
         // Add biases if present
         INDArray qBias = weights.get("resampler.attn_q.bias");
@@ -665,7 +669,7 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         if (vBias != null) v = v.add(sd.var("resampler.attn_v.bias", vBias));
 
         // Derive head count from Q weight shape
-        int qOutDim  = (int) attnQWeight.shape()[0];
+        int qOutDim  = QuantizedLinear.logicalOutputDim(weights, "resampler.attn_q.weight", attnQWeight);
         int headDim  = 64; // Resampler standard head dim
         int numHeads = qOutDim / headDim;
 
@@ -699,7 +703,8 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         SDVariable attnFlat = sd.reshape("resampler.attn_flat", attnOut, outShape);
 
         // Output projection
-        SDVariable resamplerOut = QuantizedLinear.fp32Mmul(sd, "resampler.attn_proj", attnFlat, wo.permute(1, 0), dtype);
+        SDVariable resamplerOut = QuantizedLinear.matMul(sd, "resampler.attn_proj", attnFlat, wo,
+                weights, "resampler.attn_output.weight", dtype);
 
         INDArray oBias = weights.get("resampler.attn_output.bias");
         if (oBias != null) {
@@ -717,7 +722,7 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         INDArray mmWeight0 = weights.get("mm.0.weight");
         if (mmWeight0 != null) {
             SDVariable wMm0 = sd.var("mm.0.weight", mmWeight0);
-            resamplerOut = QuantizedLinear.fp32Mmul(sd, "mm.0.proj", resamplerOut, wMm0.permute(1, 0), dtype);
+            resamplerOut = QuantizedLinear.matMul(sd, "mm.0.proj", resamplerOut, wMm0, weights, "mm.0.weight", dtype);
             INDArray mmBias0 = weights.get("mm.0.bias");
             if (mmBias0 != null) resamplerOut = resamplerOut.add(sd.var("mm.0.bias", mmBias0));
             resamplerOut = sd.nn.gelu("mm.gelu", resamplerOut);
@@ -725,7 +730,7 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         INDArray mmWeight2 = weights.get("mm.2.weight");
         if (mmWeight2 != null) {
             SDVariable wMm2 = sd.var("mm.2.weight", mmWeight2);
-            resamplerOut = QuantizedLinear.fp32Mmul(sd, "mm.2.proj", resamplerOut, wMm2.permute(1, 0), dtype);
+            resamplerOut = QuantizedLinear.matMul(sd, "mm.2.proj", resamplerOut, wMm2, weights, "mm.2.weight", dtype);
             INDArray mmBias2 = weights.get("mm.2.bias");
             if (mmBias2 != null) resamplerOut = resamplerOut.add(sd.var("mm.2.bias", mmBias2));
         }
@@ -803,10 +808,10 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
             return input;
         }
 
-        int kOutDim   = (int) kWeight.shape()[0];
+        int kOutDim   = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
         int headDim   = config.getHeadDimension();
         if (headDim <= 0) headDim = kOutDim / numKVHeads;
-        int qOutDim   = (int) qWeight.shape()[0];
+        int qOutDim   = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
         int actualNumHeads = qOutDim / headDim;
 
         String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
