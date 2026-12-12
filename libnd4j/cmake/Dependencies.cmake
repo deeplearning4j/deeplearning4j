@@ -567,6 +567,15 @@ function(setup_flatbuffers)
 
     # --- Dependency cache check ---
     if(SD_DEP_CACHE AND NOT CMAKE_CROSSCOMPILING)
+        # With the dependency cache enabled, consumers compile against the headers
+        # and library at _fb_consumer_dir whether this configure restores them or
+        # builds them from source. The header path is part of the preprocessed
+        # output of every object that includes flatbuffers, so pointing a source
+        # build at flatbuffers-src/include instead gave those objects new compiler
+        # cache keys on every dependency-cache miss and again on the next hit.
+        # The directory keeps its historical name because existing compiler caches
+        # are keyed on it.
+        set(_fb_consumer_dir "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-cached")
         set(_fb_flatc_flag "FLATC=OFF")
         if(DEFINED ENV{GENERATE_FLATC} OR DEFINED GENERATE_FLATC)
             set(_fb_flatc_flag "FLATC=ON")
@@ -575,22 +584,21 @@ function(setup_flatbuffers)
         sd_dep_cache_check("flatbuffers" "${_fb_cache_key}" _fb_hit _fb_cache_path)
         if(_fb_hit)
             # Restore cached artifacts
-            set(_fb_restore_dir "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-cached")
-            sd_dep_cache_restore("flatbuffers" "${_fb_cache_path}" "${_fb_restore_dir}")
+            sd_dep_cache_restore("flatbuffers" "${_fb_cache_path}" "${_fb_consumer_dir}")
             # Set up the same interface as a normal build
-            set(FLATBUFFERS_LIBRARY "${_fb_restore_dir}/lib/${FLATBUFFERS_LIB_NAME}")
-            set(FLATBUFFERS_SOURCE_DIR "${_fb_restore_dir}")
+            set(FLATBUFFERS_LIBRARY "${_fb_consumer_dir}/lib/${FLATBUFFERS_LIB_NAME}")
+            set(FLATBUFFERS_SOURCE_DIR "${_fb_consumer_dir}")
             if(NOT TARGET flatbuffers_external)
                 add_custom_target(flatbuffers_external)
             endif()
             add_library(flatbuffers_interface INTERFACE)
             target_link_libraries(flatbuffers_interface INTERFACE ${FLATBUFFERS_LIBRARY})
-            target_include_directories(flatbuffers_interface INTERFACE "${_fb_restore_dir}/include")
+            target_include_directories(flatbuffers_interface INTERFACE "${_fb_consumer_dir}/include")
             add_dependencies(flatbuffers_interface flatbuffers_external)
             # Copy flatbuffers headers to project include dir if needed
-            if(EXISTS "${_fb_restore_dir}/include/flatbuffers")
+            if(EXISTS "${_fb_consumer_dir}/include/flatbuffers")
                 execute_process(COMMAND ${CMAKE_COMMAND} -E copy_directory
-                    "${_fb_restore_dir}/include/flatbuffers"
+                    "${_fb_consumer_dir}/include/flatbuffers"
                     "${CMAKE_SOURCE_DIR}/libnd4j/include/flatbuffers")
             endif()
             set(FLATBUFFERS_LIBRARY ${FLATBUFFERS_LIBRARY} PARENT_SCOPE)
@@ -862,6 +870,33 @@ function(setup_flatbuffers)
         # include_directories("${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src/include")
         set(FLATBUFFERS_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-build/${FLATBUFFERS_LIB_NAME}")
         set(FLATBUFFERS_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src")
+        set(_fb_include_dir "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src/include")
+
+        if(DEFINED _fb_consumer_dir)
+            # Stage the fresh build in the layout a dependency-cache hit restores,
+            # so consumers compile against the same paths either way (see the
+            # dependency cache check above).
+            if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.26")
+                set(_fb_copy_directory_command copy_directory_if_different)
+            else()
+                set(_fb_copy_directory_command copy_directory)
+            endif()
+            ExternalProject_Add_Step(flatbuffers_external stage_consumer_layout
+                    COMMAND ${CMAKE_COMMAND} -E ${_fb_copy_directory_command}
+                    "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src/include"
+                    "${_fb_consumer_dir}/include"
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "${_fb_consumer_dir}/lib"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-build/${FLATBUFFERS_LIB_NAME}"
+                    "${_fb_consumer_dir}/lib/${FLATBUFFERS_LIB_NAME}"
+                    COMMENT "Staging FlatBuffers headers and library at ${_fb_consumer_dir}"
+                    DEPENDEES build
+                    BYPRODUCTS "${_fb_consumer_dir}/lib/${FLATBUFFERS_LIB_NAME}"
+            )
+            set(FLATBUFFERS_LIBRARY "${_fb_consumer_dir}/lib/${FLATBUFFERS_LIB_NAME}")
+            set(FLATBUFFERS_SOURCE_DIR "${_fb_consumer_dir}")
+            set(_fb_include_dir "${_fb_consumer_dir}/include")
+        endif()
 
         # Check if flatbuffers.h already exists
         set(FLATBUFFERS_HEADER_DEST "${CMAKE_SOURCE_DIR}/libnd4j/include/flatbuffers/flatbuffers.h")
@@ -912,7 +947,7 @@ function(setup_flatbuffers)
         # Create interface library
         add_library(flatbuffers_interface INTERFACE)
         target_link_libraries(flatbuffers_interface INTERFACE ${FLATBUFFERS_LIBRARY})
-        target_include_directories(flatbuffers_interface INTERFACE "${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src/include")
+        target_include_directories(flatbuffers_interface INTERFACE "${_fb_include_dir}")
         add_dependencies(flatbuffers_interface flatbuffers_external)
     endif()
 
