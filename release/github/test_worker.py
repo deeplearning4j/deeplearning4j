@@ -1087,6 +1087,18 @@ class WorkflowMatrixTests(unittest.TestCase):
             2, workflow.count("name: Restore managed dependency downloads")
         )
         self.assertEqual(4, workflow.count("dl4j-dependency-v4-${{ runner.os }}-"))
+        # actions/cache saves only when the job succeeds. A job cut off at the
+        # hosted-runner limit must still keep the LLVM/MLIR and Triton builds
+        # the dep-cache stored, or the next run rebuilds them and times out again.
+        self.assertNotIn("uses: actions/cache@v6\n        with:\n          path: ~/.libnd4j", workflow)
+        self.assertEqual(2, workflow.count("uses: actions/cache/restore@v6\n        with:\n          path: ~/.libnd4j"))
+        self.assertEqual(2, workflow.count(
+            "      - name: Save managed dependency downloads\n"
+            "        if: ${{ always() && steps.dependency-cache.outputs.cache-hit != 'true' }}\n"
+            "        uses: actions/cache/save@v6\n"
+            "        with:\n"
+            "          path: ~/.libnd4j\n"
+            "          key: ${{ steps.dependency-cache.outputs.cache-primary-key }}\n"))
         self.assertNotIn("if: matrix.dependencyCacheKey != ''", workflow)
         self.assertIn("DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/github/dependency-cache.py", action)
         self.assertIn("DL4J_CLOUD_IO: ${{ github.workspace }}/release/aws/cloud-io.py", action)
