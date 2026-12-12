@@ -23,11 +23,6 @@
 #ifndef LIBND4J_SPECIALS_H
 #define LIBND4J_SPECIALS_H
 
-#ifdef __CUDACC__
-#define ELEMENT_THRESHOLD 8192
-#define TAD_THRESHOLD 2
-#endif
-
 #include <vector>
 
 
