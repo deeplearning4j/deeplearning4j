@@ -20,6 +20,7 @@
 
 package org.nd4j.presets.cuda;
 
+import java.util.ArrayList;
 import java.util.List;
 import org.bytedeco.javacpp.ClassProperties;
 import org.bytedeco.javacpp.LoadEnabled;
@@ -208,7 +209,7 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
         if (Loader.isLoadLibraries()) {
             extension = Loader.loadProperties().getProperty("platform.extension");
             if (extension == null || extension.isEmpty()) {
-                extension = resolveBundledZludaExtension(
+                extension = resolveBundledExtension(
                         properties, platform, Nd4jCudaPresets.class.getClassLoader());
                 if (extension != null && !extension.isEmpty()) {
                     properties.setProperty("platform.extension", extension);
@@ -279,6 +280,70 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
         if (i > 0) {
             resources.add("/org/bytedeco/cuda/");
         }
+    }
+
+    /**
+     * With no configured {@code platform.extension}, picks the classifier whose runtime
+     * manifest is actually on the classpath: a ZLUDA classifier first (7.2.4 preferred),
+     * then any other extension this preset declares for the platform, searched in
+     * JavaCPP's reverse declaration order.
+     *
+     * <p>The other extensions come from the annotation, not from {@code properties}.
+     * JavaCPP keeps only the last matching {@code @Platform}'s extension list, and the
+     * {@code "linux"} entry (a prefix match for linux-x86_64 and linux-arm64 alike)
+     * lists only ZLUDA classifiers. A {@code -compile} or {@code -cudnn} jar was never
+     * searched there, so loading failed with "No compiler runtime manifest matches".</p>
+     */
+    static String resolveBundledExtension(
+            ClassProperties properties, String platform, ClassLoader resourceLoader) {
+        String zluda = resolveBundledZludaExtension(properties, platform, resourceLoader);
+        if (zluda != null) {
+            return zluda;
+        }
+        if (platform == null || platform.isEmpty() || resourceLoader == null) {
+            return null;
+        }
+        List<String> declared = declaredExtensions(platform);
+        for (int i = declared.size() - 1; i >= 0; i--) {
+            String extension = declared.get(i);
+            if (extension.isEmpty() || "-".equals(extension) || isZludaExtension(extension)) {
+                continue;
+            }
+            String manifestResource = CUDA_BINDINGS_RESOURCE_ROOT
+                    + platform + extension + "/"
+                    + SharedCompilerRuntime.MANIFEST_NAME;
+            if (resourceLoader.getResource(manifestResource) != null) {
+                return extension;
+            }
+        }
+        return null;
+    }
+
+    /** Every extension a {@code @Platform} entry applying to {@code platform} declares, first declaration order. */
+    static List<String> declaredExtensions(String platform) {
+        List<String> extensions = new ArrayList<>();
+        Properties preset = Nd4jCudaPresets.class.getAnnotation(Properties.class);
+        if (preset == null) {
+            return extensions;
+        }
+        for (Platform entry : preset.value()) {
+            boolean applies = entry.value().length == 0;
+            for (String name : entry.value()) {
+                applies |= platform.startsWith(name);
+            }
+            for (String name : entry.not()) {
+                applies &= !platform.startsWith(name);
+            }
+            if (!applies) {
+                continue;
+            }
+            for (String extension : entry.extension()) {
+                if (!extensions.contains(extension)) {
+                    extensions.add(extension);
+                }
+            }
+        }
+        return extensions;
     }
 
     static String resolveBundledZludaExtension(

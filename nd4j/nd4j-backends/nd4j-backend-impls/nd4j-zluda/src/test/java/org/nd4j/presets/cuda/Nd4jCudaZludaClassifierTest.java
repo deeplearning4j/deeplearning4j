@@ -55,8 +55,10 @@ class Nd4jCudaZludaClassifierTest {
                         .getCodeSource().getLocation().toURI());
         Path pomPath = testClasses.resolve("../../pom.xml").normalize();
         String pom = Files.readString(pomPath);
-        assertTrue(pom.contains("${javacpp.platform}${javacpp.platform.extension}/**</exclude>"),
-                "Unclassified JAR must exclude the complete classifier tree");
+        // Every platform/extension directory, not only the one being built: a stale tree from
+        // an earlier classifier build in target/classes must never reach the unclassified JAR.
+        assertTrue(pom.contains("<exclude>org/nd4j/linalg/jcublas/bindings/*/**/*</exclude>"),
+                "Unclassified JAR must exclude every classifier tree");
         assertTrue(pom.contains("${javacpp.platform}${javacpp.platform.extension}/**</include>"),
                 "Classifier JAR must include nested ROCm resources");
 
@@ -98,5 +100,55 @@ class Nd4jCudaZludaClassifierTest {
                         properties, platform, rocm10OnlyLoader));
         assertTrue(Nd4jCudaPresets.isZludaExtension(selectedExtension));
         assertTrue(Nd4jCudaPresets.isZludaExtension("-zluda"));
+    }
+
+    /**
+     * JavaCPP hands the preset only the last matching @Platform's extensions; on any Linux
+     * platform that is the ZLUDA-only "linux" entry. A -compile or -cudnn CUDA jar must still
+     * be found (linux-arm64 cuda-13.1-compile failed with "No compiler runtime manifest").
+     */
+    @Test
+    void findsBundledNonZludaClassifierWhenLinuxEntryListsOnlyZluda() {
+        ClassProperties effective = new ClassProperties();
+        effective.addAll("platform.extension",
+                "-zluda-rocm-7.2.4", "-zluda-rocm-6.2.4", "-zluda-rocm-10.0.0");
+        assertTrue(Nd4jCudaPresets.declaredExtensions("linux-arm64").contains("-compile"));
+        assertTrue(Nd4jCudaPresets.declaredExtensions("linux-x86_64").contains("-cudnn"));
+
+        for (String platform : new String[]{"linux-arm64", "linux-x86_64"}) {
+            for (String extension : new String[]{"-compile", "-cudnn"}) {
+                String manifest = "org/nd4j/linalg/jcublas/bindings/" + platform + extension
+                        + "/" + SharedCompilerRuntime.MANIFEST_NAME;
+                assertEquals(extension, Nd4jCudaPresets.resolveBundledExtension(
+                        effective, platform, loaderWith(manifest)), platform + extension);
+            }
+            String baseOnly = "org/nd4j/linalg/jcublas/bindings/" + platform
+                    + "/" + SharedCompilerRuntime.MANIFEST_NAME;
+            assertEquals(null, Nd4jCudaPresets.resolveBundledExtension(
+                    effective, platform, loaderWith(baseOnly)),
+                    "the plain classifier needs no extension");
+        }
+        String zluda = "org/nd4j/linalg/jcublas/bindings/linux-x86_64-zluda-rocm-7.2.4/"
+                + SharedCompilerRuntime.MANIFEST_NAME;
+        String compile = "org/nd4j/linalg/jcublas/bindings/linux-x86_64-compile/"
+                + SharedCompilerRuntime.MANIFEST_NAME;
+        assertEquals("-zluda-rocm-7.2.4", Nd4jCudaPresets.resolveBundledExtension(
+                effective, "linux-x86_64", loaderWith(zluda, compile)),
+                "ZLUDA keeps precedence when both classifiers are visible");
+    }
+
+    private static ClassLoader loaderWith(String... resources) {
+        List<String> names = Arrays.asList(resources);
+        return new ClassLoader(null) {
+            @Override
+            public URL getResource(String name) {
+                try {
+                    return names.contains(name)
+                            ? new URL("file:/fixture/" + SharedCompilerRuntime.MANIFEST_NAME) : null;
+                } catch (java.net.MalformedURLException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        };
     }
 }

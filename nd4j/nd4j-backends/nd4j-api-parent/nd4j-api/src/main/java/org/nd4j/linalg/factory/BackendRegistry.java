@@ -118,7 +118,10 @@ public class BackendRegistry {
                     backend.initialize();
                     log.debug("Registered backend: {}", backendId);
                 }
-            } catch (Exception e) {
+            } catch (Exception | LinkageError e) {
+                // LinkageError: a backend whose native bindings cannot load (missing classifier,
+                // ExceptionInInitializerError, then NoClassDefFoundError on later use) is
+                // unavailable, not fatal to the backends that did load.
                 log.warn("Failed to initialize backend: {}", backend.getClass().getName(), e);
             }
         }
@@ -131,7 +134,7 @@ public class BackendRegistry {
                 for (DeviceDescriptor device : devices) {
                     registerDevice(device);
                 }
-            } catch (Exception e) {
+            } catch (Exception | LinkageError e) {
                 log.warn("Failed to discover devices for backend: {}", entry.getKey(), e);
             }
         }
