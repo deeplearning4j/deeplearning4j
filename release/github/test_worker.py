@@ -1226,6 +1226,74 @@ class WorkflowMatrixTests(unittest.TestCase):
         ):
             self.assertIn(action, combined)
 
+    def test_artifact_uploads_under_dot_directories_include_hidden_files(self):
+        # actions/upload-artifact skips hidden files and directories unless
+        # include-hidden-files is true, and @actions/glob searches from the
+        # common ancestor of all path patterns. A step whose paths run through a
+        # dot-directory such as .release-worker-merged therefore uploads nothing;
+        # its only trace is an if-no-files-found warning.
+        hidden_component = re.compile(r"(?:^|[/\s])\.[A-Za-z0-9_-]")
+
+        def leading_spaces(text):
+            return len(text) - len(text.lstrip(" "))
+
+        def key_indent(text):
+            stripped = text.lstrip(" ")
+            return leading_spaces(text) + (2 if stripped.startswith("- ") else 0)
+
+        hidden_uploads = set()
+        github_files = sorted((ROOT / ".github").rglob("*.yml"))
+        github_files.extend(sorted((ROOT / ".github").rglob("*.yaml")))
+        for path in github_files:
+            lines = path.read_text().splitlines()
+            for index, line in enumerate(lines):
+                if "uses: actions/upload-artifact@" not in line:
+                    continue
+                indent = key_indent(line)
+                start = index
+                while not lines[start].lstrip(" ").startswith("- "):
+                    start -= 1
+                end = index + 1
+                while end < len(lines) and (
+                    not lines[end].strip() or leading_spaces(lines[end]) >= indent
+                ):
+                    end += 1
+                step = lines[start:end]
+                name = next(
+                    (
+                        entry.split("name:", 1)[1].strip()
+                        for entry in step
+                        if entry.lstrip(" -").startswith("name:")
+                    ),
+                    f"line {start + 1}",
+                )
+                path_lines = []
+                for offset, entry in enumerate(step):
+                    if entry.strip().startswith("path:"):
+                        path_indent = leading_spaces(entry)
+                        path_lines.append(entry.split("path:", 1)[1])
+                        for more in step[offset + 1:]:
+                            if more.strip() and leading_spaces(more) <= path_indent:
+                                break
+                            path_lines.append(more)
+                        break
+                if not hidden_component.search("\n".join(path_lines)):
+                    continue
+                hidden_uploads.add((path.name, name))
+                self.assertIn(
+                    "include-hidden-files: true",
+                    "\n".join(step),
+                    f"{path.relative_to(ROOT)}: '{name}' uploads from a dot-directory",
+                )
+        self.assertTrue(
+            {
+                ("_release-worker.yml", "Retain preparation evidence"),
+                ("publish-release-worker-artifacts.yml", "Retain preparation evidence"),
+            }
+            <= hidden_uploads,
+            hidden_uploads,
+        )
+
     def test_linux_bootstrap_pins_a_supported_maven(self):
         bootstrap = (ROOT / "release/github/bootstrap-worker.sh").read_text()
         self.assertIn("ensure_modern_maven()", bootstrap)
