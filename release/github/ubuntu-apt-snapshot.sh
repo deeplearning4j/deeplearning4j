@@ -11,7 +11,10 @@
 # UBUNTU_APT_SNAPSHOT. Move the timestamp deliberately: it brings in security fixes and,
 # when the compiler changes, invalidates the compiler cache of every Linux lane once.
 # ports.ubuntu.com (the arm64 archive) has no snapshot service, so its sources stay on
-# the live archive; the script names them in its summary.
+# the live archive; the script names them in its summary. The arm64 container lane
+# still installs its compiler at a named build (linux-compiler-pins.sh). When the
+# timestamp moves, move those pins and the arm64 zlib build of the CUDA SBSA cross lane
+# (bootstrap-worker.sh) to what the new snapshot resolves.
 #
 # Run as root before the first `apt-get update` that installs build packages.
 set -Eeuo pipefail

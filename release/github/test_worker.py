@@ -172,6 +172,89 @@ class WorkflowMatrixTests(unittest.TestCase):
         identifiers = re.findall(r"^UBUNTU_APT_SNAPSHOT=([0-9]{8}T[0-9]{6}Z)$", snapshot, re.MULTILINE)
         self.assertEqual(1, len(identifiers))
 
+    def test_every_worker_compiler_is_installed_at_a_named_build(self):
+        # Installing a compiler by name takes whatever build the distribution
+        # published last; each release worker names the exact build instead.
+        pins = ROOT / "release/github/linux-compiler-pins.sh"
+        distributions = set()
+        for runtime in self.matrix["shards"].values():
+            image = runtime.get("container")
+            if image is None:
+                continue
+            tag = image.split("@", 1)[0]
+            ubuntu = re.search(r"ubuntu:?([0-9]{2}\.[0-9]{2})", tag)
+            if ubuntu:
+                distributions.add(("ubuntu", ubuntu.group(1)))
+            elif tag.startswith("almalinux:8"):
+                distributions.add(("almalinux", "8.10"))
+            else:
+                self.fail(f"no distribution known for container {image}")
+        self.assertEqual({("ubuntu", "22.04"), ("ubuntu", "24.04"), ("almalinux", "8.10")}, distributions)
+        with tempfile.TemporaryDirectory() as tmp:
+            for distribution, version in sorted(distributions) + [("debian", "12")]:
+                with self.subTest(distribution=distribution, version=version):
+                    os_release = Path(tmp) / f"{distribution}-{version}"
+                    os_release.write_text(f'ID={distribution}\nVERSION_ID="{version}"\n')
+                    result = subprocess.run(
+                        ["bash", str(pins), "specs"],
+                        env={**os.environ, "DL4J_OS_RELEASE": str(os_release)},
+                        capture_output=True,
+                        text=True,
+                    )
+                    if distribution == "debian":
+                        self.assertNotEqual(0, result.returncode)
+                        self.assertIn("no pinned compiler build", result.stderr)
+                        continue
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    specs = result.stdout.split()
+                    separator = "=" if distribution == "ubuntu" else "-"
+                    self.assertGreaterEqual(len(specs), 4)
+                    builds = set()
+                    for spec in specs:
+                        match = re.fullmatch(
+                            r"(gcc|g\+\+|cpp|gfortran|gcc-c\+\+|gcc-gfortran)(-[0-9]+)?"
+                            + re.escape(separator)
+                            + r"([0-9][^=\s]*)",
+                            spec,
+                        )
+                        self.assertIsNotNone(match, spec)
+                        builds.add(match.group(3))
+                    self.assertEqual(1, len(builds), specs)
+        bootstrap = (ROOT / "release/github/bootstrap-worker.sh").read_text()
+        install = bootstrap.split("install_linux_packages() {", 1)[1].split("\n}\n", 1)[0]
+        apt_branch, dnf_branch = install.split("elif command -v dnf", 1)
+        self.assertIn('"${compiler_pins[@]}" \\\n      autoconf', apt_branch)
+        self.assertLess(
+            dnf_branch.index('as_root dnf install -y "${compiler_pins[@]}"'),
+            dnf_branch.index('dnf groupinstall -y "Development Tools"'),
+        )
+        linux = bootstrap.split("\n  Linux)\n", 1)[1].split("\n    ;;\n", 1)[0]
+        self.assertLess(linux.index("ensure_cuda_sbsa_cross"), linux.index("linux-compiler-pins.sh\" verify"))
+        sbsa = bootstrap.split("ensure_cuda_sbsa_cross() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotRegex(sbsa, r"deb(-src)? (\[[^]]*\] )?https?://ports\.ubuntu\.com")
+        self.assertNotIn("dpkg --add-architecture", sbsa)
+        self.assertIn("https://launchpad.net/ubuntu/+archive/primary/+files/", sbsa)
+        self.assertIn("sha256sum --check", sbsa)
+        nvidia = re.findall(r"\b([a-z0-9][a-z0-9-]*-cross-sbsa[a-z0-9-]*)(=[^\s\\]+)?", sbsa)
+        self.assertEqual(25, len(nvidia), nvidia)
+        for package, build in nvidia:
+            with self.subTest(nvidia=package):
+                self.assertTrue(build, f"{package} is installed without a build")
+        darwin = bootstrap.split("\n  Darwin)\n", 1)[1].split("\n    ;;\n", 1)[0]
+        self.assertLess(darwin.index("select_pinned_xcode"), darwin.index("install_macos_packages"))
+        self.assertRegex(bootstrap, r"(?m)^DL4J_XCODE_APP=/Applications/Xcode_[0-9]+(\.[0-9]+)+\.app$")
+
+        action = (ROOT / ".github/actions/run-release-worker/action.yml").read_text()
+        setup = action.split("uses: msys2/setup-msys2@v2", 1)[1].split("\n    - name:", 1)[0]
+        self.assertNotIn("install:", setup)
+        self.assertIn("run: bash release/github/msys2-pinned-toolchain.sh", action)
+        self.assertLess(action.index("uses: msys2/setup-msys2@v2"), action.index("msys2-pinned-toolchain.sh"))
+        self.assertLess(action.index("msys2-pinned-toolchain.sh"), action.index("bootstrap-worker.ps1"))
+        msys2 = (ROOT / "release/github/msys2-pinned-toolchain.sh").read_text()
+        self.assertRegex(msys2, r"(?m)^GCC_BUILD=[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$")
+        self.assertIn('"gcc ${GCC_BUILD}"', msys2)
+        self.assertLess(msys2.index("\npacman -U --noconfirm"), msys2.index("\npacman -S --noconfirm"))
+
     def test_both_publishers_retain_verified_payloads_before_sonatype(self):
         for name in ("_release-worker.yml", "publish-release-worker-artifacts.yml"):
             with self.subTest(workflow=name):

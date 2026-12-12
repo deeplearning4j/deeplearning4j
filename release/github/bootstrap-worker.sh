@@ -16,12 +16,17 @@ as_root() {
 }
 
 install_linux_packages() {
+  # The exact compiler build (a gcc update changes every compiler-cache key).
+  local compiler_specs compiler_pins
+  compiler_specs=$(bash "${script_dir}/linux-compiler-pins.sh" specs)
+  read -r -a compiler_pins <<<"${compiler_specs}"
   if command -v apt-get >/dev/null 2>&1; then
     # Install the toolchain from a fixed archive state, not whatever Ubuntu published
-    # today (a gcc update changes every compiler-cache key).
+    # today.
     as_root bash "${script_dir}/ubuntu-apt-snapshot.sh"
     as_root env DEBIAN_FRONTEND=noninteractive apt-get update
     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      "${compiler_pins[@]}" \
       autoconf automake build-essential ca-certificates ccache cmake curl gfortran git \
       gnupg jq libdwarf-dev libdw-dev libelf-dev libgomp1 libomp-dev libopenblas-dev \
       libssl-dev libtool libusb-1.0-0-dev libvulkan-dev libvulkan1 maven mesa-vulkan-drivers \
@@ -33,6 +38,9 @@ install_linux_packages() {
     as_root dnf install -y dnf-plugins-core epel-release
     as_root dnf config-manager --set-enabled powertools ||
       as_root dnf config-manager --set-enabled crb
+    # The pinned compiler first: the group and the installs below find it present
+    # and leave it alone (verified at the end of the bootstrap).
+    as_root dnf install -y "${compiler_pins[@]}"
     as_root dnf groupinstall -y "Development Tools"
     as_root dnf install -y \
       autoconf automake ca-certificates ccache cmake curl findutils gcc-gfortran git \
@@ -43,6 +51,22 @@ install_linux_packages() {
     printf 'Unsupported Linux package manager\n' >&2
     exit 2
   fi
+}
+
+# The macOS compiler is the Apple clang of the selected Xcode. Name the Xcode instead
+# of taking the runner image's default, which GitHub moves between image releases; a
+# runner image without it fails here.
+DL4J_XCODE_APP=/Applications/Xcode_16.4.app
+
+select_pinned_xcode() {
+  [ -d "${DL4J_XCODE_APP}" ] || {
+    printf 'Pinned %s is not on this runner image; installed: %s\n' "${DL4J_XCODE_APP}" \
+      "$(ls -d /Applications/Xcode*.app 2>/dev/null | tr '\n' ' ')" >&2
+    exit 1
+  }
+  as_root xcode-select --switch "${DL4J_XCODE_APP}/Contents/Developer"
+  printf 'DEVELOPER_DIR=%s\n' "${DL4J_XCODE_APP}/Contents/Developer" >>"${GITHUB_ENV}"
+  printf '[dl4j-bootstrap] xcode=%s %s\n' "${DL4J_XCODE_APP}" "$(clang --version | head -n 1)"
 }
 
 install_macos_packages() {
@@ -213,32 +237,48 @@ ensure_cuda_sbsa_cross() {
   as_root env DEBIAN_FRONTEND=noninteractive apt-get update
   # Triton/LLVM objects reference zlib symbols; the amd64-only zlib1g-dev
   # installed for the host toolchain does not satisfy the aarch64 cross
-  # linker. Add the arm64 architecture via the Ubuntu ports archive and
-  # install the target zlib development files.
-  as_root dpkg --add-architecture arm64
-  # arm64 packages live on the Ubuntu ports archive, not archive.ubuntu.com;
-  # the default amd64 sources list 404s for arm64 indices. Give the arm64
-  # architecture its own restricted sources list so apt-get update succeeds.
-  # ports.ubuntu.com has no snapshot service (see ubuntu-apt-snapshot.sh), so
-  # these target packages come from the live archive.
-  printf '%s\n' \
-    'deb [arch=arm64] http://ports.ubuntu.com/ noble main restricted universe multiverse' \
-    'deb [arch=arm64] http://ports.ubuntu.com/ noble-updates main restricted universe multiverse' \
-    'deb [arch=arm64] http://ports.ubuntu.com/ noble-security main restricted universe multiverse' \
-    | as_root tee /etc/apt/sources.list.d/arm64.list > /dev/null
-  # Restrict the existing amd64 sources to amd64 so they are not re-fetched
-  # for arm64. Ubuntu 24.04 uses the deb822 ubuntu.sources format; older
-  # images use the one-line sources.list.
-  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-    as_root sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' \
-      /etc/apt/sources.list.d/ubuntu.sources
-  fi
-  as_root sed -i 's/^deb /deb [arch=amd64,i386] /' /etc/apt/sources.list 2>/dev/null || true
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get update
+  # linker, which needs an arm64 libz in /usr/lib/aarch64-linux-gnu. A dpkg
+  # multiarch install would take the arm64 packages from ports.ubuntu.com,
+  # which has no snapshot service, and Multi-Arch: same requires them to equal
+  # their snapshot-frozen amd64 twins, so the next Ubuntu update would break
+  # this lane. Instead unpack the arm64 build of the zlib the snapshot installs
+  # for amd64, from Launchpad (which keeps every published file), verified by
+  # SHA-256. The headers are architecture-independent and come with the amd64
+  # zlib1g-dev; only the libraries are architecture-specific. Move this build
+  # with UBUNTU_APT_SNAPSHOT.
+  local zlib_build=1.3.dfsg-3.1ubuntu2.3 zlib_package zlib_deb zlib_sha256
+  for zlib_package in \
+    "zlib1g 84536bcf440cf0f988899b24b6c7df32cb9ff9f0dfa97d5e7efcc2dc088d15dc" \
+    "zlib1g-dev 5ad30e35e9bb0a66a1af4d1bac3d9f2035658040affec533e058001259e2796f"; do
+    read -r zlib_package zlib_sha256 <<<"${zlib_package}"
+    zlib_deb="${zlib_package}_${zlib_build}_arm64.deb"
+    curl --fail --location --retry 5 "${CURL_RETRY_ALL[@]}" \
+      --connect-timeout 20 --max-time 300 \
+      "https://launchpad.net/ubuntu/+archive/primary/+files/${zlib_deb}" \
+      -o "${work}/${zlib_deb}"
+    printf '%s  %s\n' "${zlib_sha256}" "${work}/${zlib_deb}" | sha256sum --check --status
+    dpkg-deb -x "${work}/${zlib_deb}" "${work}/zlib-arm64"
+  done
+  as_root mkdir -p /usr/lib/aarch64-linux-gnu
+  as_root cp -a "${work}/zlib-arm64/usr/lib/aarch64-linux-gnu/." /usr/lib/aarch64-linux-gnu/
+  # The metapackage depends on its components with ">=", so pinning it alone would let
+  # a later CUDA 13.1 update move them. Every component is named at the build that
+  # matches the container's CUDA 13.1.2 (nvcc 13.1.115); NVIDIA's repository keeps
+  # superseded builds.
   as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    zlib1g-dev:arm64
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    cuda-cross-sbsa-13-1
+    cuda-cross-sbsa-13-1=13.1.2-1 \
+    cuda-cccl-cross-sbsa-13-1=13.1.115-1 cuda-crt-cross-sbsa-13-1=13.1.115-1 \
+    cuda-culibos-cross-sbsa-13-1=13.1.115-1 cuda-cupti-cross-sbsa-13-1=13.1.115-1 \
+    cuda-cudart-cross-sbsa-13-1=13.1.80-1 cuda-driver-cross-sbsa-13-1=13.1.80-1 \
+    cuda-nvcc-cross-sbsa-13-1=13.1.115-1 cuda-nvml-cross-sbsa-13-1=13.1.115-1 \
+    cuda-nvrtc-cross-sbsa-13-1=13.1.115-1 cuda-nvtx-cross-sbsa-13-1=13.1.115-1 \
+    cuda-profiler-api-cross-sbsa-13-1=13.1.115-1 \
+    libcublas-cross-sbsa-13-1=13.2.2.2-1 libcufft-cross-sbsa-13-1=12.1.0.78-1 \
+    libcurand-cross-sbsa-13-1=10.4.1.81-1 libcusolver-cross-sbsa-13-1=12.0.9.81-1 \
+    libcusparse-cross-sbsa-13-1=12.7.3.1-1 libnpp-cross-sbsa-13-1=13.0.3.3-1 \
+    libnvfatbin-cross-sbsa-13-1=13.1.115-1 libnvjitlink-cross-sbsa-13-1=13.1.115-1 \
+    libnvjpeg-cross-sbsa-13-1=13.0.3.75-1 libnvptxcompiler-cross-sbsa-13-1=13.1.115-1 \
+    libnvvm-cross-sbsa-13-1=13.1.115-1
   if [ "${variant}" = cudnn ]; then
     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       cudnn9-cross-sbsa=9.19.1-1 libcudnn9-cross-sbsa-cuda-13=9.19.1.2-1
@@ -282,9 +322,12 @@ case "$(uname -s)" in
     ensure_protoc_21
     ensure_android_ndk
     ensure_cuda_sbsa_cross
+    # No later install may have moved the compiler off its pinned build.
+    bash "${script_dir}/linux-compiler-pins.sh" verify
     printf '%s\n' "${toolchain_root}/protobuf/bin" "${toolchain_root}/protoc-21.7/bin" >>"${GITHUB_PATH}"
     ;;
   Darwin)
+    select_pinned_xcode
     install_macos_packages
     ensure_protoc_21
     printf '%s\n' "${toolchain_root}/protoc-21.7/bin" >>"${GITHUB_PATH}"
