@@ -289,6 +289,31 @@ class QLoRAConversionOptionsTest {
         return buffer.array();
     }
 
+    /**
+     * A MiniCPM-V-style mmproj: architecture "clip", a Q8_0 vision projection, a Q8_0
+     * resampler projection and the F32 resampler queries, with no LLM backbone.
+     */
+    private File createTinyQ8_0MmprojGGUFFile() throws IOException {
+        final int blockSize = 32;
+        final int numBlocks = 32 * 32 / blockSize;
+        final int bytesPerBlock = 2 + blockSize;
+        byte[] q8Data = nonZeroQ8_0Data(numBlocks, blockSize, bytesPerBlock);
+
+        File file = tempDir.resolve("tiny_q8_0_mmproj.gguf").toFile();
+        try (GGUFWriter writer = new GGUFWriter(file, 3)) {
+            writer.addMetadataString("general.architecture", "clip");
+            writer.registerTensor("v.blk.0.attn_q.weight", new long[]{32, 32}, GGMLDataType.GGML_TYPE_Q8_0);
+            writer.registerTensor("resampler.attn_q.weight", new long[]{32, 32}, GGMLDataType.GGML_TYPE_Q8_0);
+            writer.registerTensor("resampler.query", new long[]{32, 4}, GGMLDataType.GGML_TYPE_F32);
+            writer.writeHeader();
+            writer.writeTensorData("v.blk.0.attn_q.weight", q8Data);
+            writer.writeTensorData("resampler.attn_q.weight", q8Data);
+            writer.writeTensorData("resampler.query", new byte[32 * 4 * 4]);
+            writer.finalizeFile();
+        }
+        return file;
+    }
+
     private File createTinyQ5KGGUFFile() throws IOException {
         File file = tempDir.resolve("tiny_q5_k_mixed.gguf").toFile();
         try (GGUFWriter writer = new GGUFWriter(file, 2)) {
@@ -568,24 +593,56 @@ class QLoRAConversionOptionsTest {
     }
 
     @Test
-    @DisplayName("forInference: INT4 rejects a Q8_0 linear weight instead of dequantizing it")
-    void testInt4RejectsIncompatibleQ8_0Weight() throws IOException {
+    @DisplayName("forInference: INT4 keeps a Q8_0 linear weight packed instead of failing or dequantizing it")
+    void testInt4KeepsQ8_0WeightPacked() throws IOException, GGMLImportException {
+        // A Q4_K_M model stores Q8_0 (or Q5_0/Q6_K) wherever Q4_K's 256-wide blocks do not fit,
+        // e.g. a 1152-wide SigLIP mmproj. weightDtype=auto selects INT4 for such a model, so
+        // those tensors must run through ggml_qmatmul in their stored format.
         File gguf = createTinyQ8_0GGUFFile();
         ConversionOptions opts = ConversionOptions.forInference(ND4JInferenceWeightDataType.INT4);
 
-        IllegalStateException exception = assertThrows(IllegalStateException.class,
-                () -> GGMLModelImport.importModel(gguf, opts));
-        assertTrue(causeChainContains(exception, "unsupported GGUF type"));
-        assertTrue(causeChainContains(exception, "GGML_TYPE_Q8_0"));
+        try (SameDiff sd = GGMLModelImport.importModel(gguf, opts)) {
+            INDArray weightArr = sd.getVariable("blk_0_attn_q_weight").getArr();
+            assertEquals(DataType.INT8, weightArr.dataType(), "Q8_0 must stay packed under INT4");
+            assertEquals(1088L, weightArr.length(), "32 rows x one 34-byte Q8_0 block");
+            assertNotNull(sd.getVariable("blk_0_attn_q_weight___q__"),
+                    "packed Q8_0 weights must receive qmatmul metadata under INT4");
+        }
     }
 
-    private static boolean causeChainContains(Throwable failure, String text) {
-        for (Throwable current = failure; current != null; current = current.getCause()) {
-            if (current.getMessage() != null && current.getMessage().contains(text)) {
-                return true;
+    @Test
+    @DisplayName("forInference: a Q8_0 MiniCPM-V mmproj imports under INT4 with its projections packed")
+    void testQ8_0MmprojImportsUnderInt4() throws IOException, GGMLImportException {
+        // weightDtype=auto picks INT4 for a Q4_K_M LLM, and MultimodalGGUFLoader imports the
+        // mmproj under the same policy. Its Q8_0 projections must stay packed. The file carries
+        // resampler.* but no LLM backbone, so the MiniCPM-V graph builder must not claim it.
+        ConversionOptions opts = ConversionOptions.forInference(ND4JInferenceWeightDataType.INT4);
+
+        try (SameDiff sd = GGMLModelImport.importModel(createTinyQ8_0MmprojGGUFFile(), opts)) {
+            for (String name : new String[]{"v_blk_0_attn_q_weight", "resampler_attn_q_weight"}) {
+                SDVariable weight = sd.getVariable(name);
+                assertNotNull(weight, name);
+                assertEquals(DataType.INT8, weight.getArr().dataType(), name + " must stay packed");
+                assertEquals(1088L, weight.getArr().length(), name);
+                assertNotNull(sd.getVariable(name + "___q__"), name + " must receive qmatmul metadata");
             }
+            assertNotEquals(DataType.INT8, sd.getVariable("resampler_query").getArr().dataType(),
+                    "the F32 resampler queries are not a quantized linear weight");
         }
-        return false;
+    }
+
+    @Test
+    @DisplayName("forInference: INT8 keeps a Q5_K linear weight packed instead of failing or dequantizing it")
+    void testInt8KeepsQ5KWeightPacked() throws IOException, GGMLImportException {
+        ConversionOptions opts = ConversionOptions.forInference(ND4JInferenceWeightDataType.INT8);
+
+        try (SameDiff sd = GGMLModelImport.importModel(createTinyQ5KGGUFFile(), opts)) {
+            INDArray weightArr = sd.getVariable("blk_0_attn_q_weight").getArr();
+            assertEquals(DataType.INT8, weightArr.dataType(), "Q5_K must stay packed under INT8");
+            assertEquals(352L, weightArr.length(), "2 rows x one 176-byte Q5_K block");
+            assertNotNull(sd.getVariable("blk_0_attn_q_weight___q__"),
+                    "packed Q5_K weights must receive qmatmul metadata under INT8");
+        }
     }
 
     private static void restoreProperty(String name, String previousValue) {

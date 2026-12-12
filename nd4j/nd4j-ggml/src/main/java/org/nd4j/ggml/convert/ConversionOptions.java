@@ -176,20 +176,27 @@ public class ConversionOptions {
         HYBRID,
 
         /**
-         * Keep supported quantization types (Q8_0, Q4_K, Q6_K) as packed bytes
-         * and insert ggml_qmatmul ops at every linear layer that uses them.
-         * Incompatible linear weights are rejected rather than dequantized.
+         * Keep every quantized linear weight packed in its stored GGML block format and insert
+         * ggml_qmatmul ops at every linear layer that uses one. A linear weight that cannot be
+         * packed (a format with no ggml_qmatmul decoder, or rows not aligned to its block size)
+         * is dequantized to the target type.
          */
         RUNTIME_QUANTIZED_MATMUL,
 
         /**
-         * Require Q8_0 packed linear weights and runtime quantized matmul.
+         * Packed 8-bit-class weight policy: every quantized linear weight runs packed through
+         * ggml_qmatmul in its stored GGML block format (Q8_0 for Q8_0 files; mixed profiles keep
+         * their per-tensor formats). Nothing is requantized, and a quantized linear weight that
+         * cannot be packed fails the import instead of being dequantized.
          */
         RUNTIME_QUANTIZED_INT8,
 
         /**
-         * Require the Q4_K family of packed linear weights and runtime quantized matmul.
-         * Q6_K tensors are accepted because GGUF Q4_K_M profiles use them for selected layers.
+         * Packed 4-bit-class weight policy: every quantized linear weight runs packed through
+         * ggml_qmatmul in its stored GGML block format. Q4_K_M profiles hold Q6_K, Q5_0 or Q8_0
+         * tensors wherever Q4_K's 256-wide blocks do not fit, and those run packed too. Nothing
+         * is requantized, and a quantized linear weight that cannot be packed fails the import
+         * instead of being dequantized.
          */
         RUNTIME_QUANTIZED_INT4
     }
@@ -205,9 +212,10 @@ public class ConversionOptions {
     /**
      * Create inference options for an explicit weight storage policy.
      *
-     * <p>INT8 and INT4 select strict packed GGUF execution. They do not cast dense
-     * weights to integer arrays and they do not silently dequantize incompatible
-     * linear weights.</p>
+     * <p>INT8 and INT4 select strict packed GGUF execution: every quantized linear weight
+     * runs through ggml_qmatmul in the block format the file stores. They do not cast dense
+     * weights to integer arrays, they do not requantize, and they do not silently dequantize
+     * a quantized linear weight that cannot be packed.</p>
      */
     public static ConversionOptions forInference(ND4JInferenceWeightDataType weightType) {
         ConversionOptionsBuilder builder = ConversionOptions.builder().forTraining(false);

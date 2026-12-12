@@ -130,8 +130,9 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
         if (hasMiniCpm && hasVisionMarker) return true;
 
         // Tensor-based detection: resampler.* is unique to MiniCPM-V's 3D-Resampler.
-        // Bare v.blk.* tensors are shared by standalone CLIP/mmproj GGUFs (architecture="clip")
-        // which lack an LLM backbone (token_embd.weight) and must not be hijacked here.
+        // Standalone CLIP/mmproj GGUFs (architecture="clip") carry v.blk.* and, for MiniCPM-V,
+        // resampler.* too, but no LLM backbone (token_embd.weight). buildGraph needs that
+        // backbone, so such a file must not be hijacked here. The generic handler imports it.
         boolean hasResampler = false;
         boolean hasVisionBlocks = false;
         boolean hasTokenEmbd = false;
@@ -145,7 +146,7 @@ public class MiniCPMVArchitecture implements ModelArchitecture {
                 hasTokenEmbd = true;
             }
         }
-        if (hasResampler || (hasVisionBlocks && hasTokenEmbd && !"clip".equals(archLower))) {
+        if ((hasResampler || hasVisionBlocks) && hasTokenEmbd && !"clip".equals(archLower)) {
             return true;
         }
 

@@ -510,18 +510,15 @@ public class GGMLToSameDiffConverter {
                 && shape[0] % blockSize == 0;
     }
 
+    /**
+     * Every packed policy executes the tensor's own GGML block format through ggml_qmatmul,
+     * which decodes every format the file can hold; none of them requantizes. INT4 and INT8
+     * select packed weight storage, not a block-format allow-list. A Q4_K_M model still holds
+     * Q6_K, Q5_0 or Q8_0 rows wherever Q4_K's 256-wide blocks do not fit, e.g. a 1152-wide
+     * SigLIP mmproj. Those rows must run packed, not fail the import or be dequantized.
+     */
     private boolean isRuntimeQuantizationTypeAllowed(GGMLDataType dataType) {
-        switch (options.getQuantizationMode()) {
-            case RUNTIME_QUANTIZED_INT8:
-                return dataType == GGMLDataType.GGML_TYPE_Q8_0;
-            case RUNTIME_QUANTIZED_INT4:
-                return dataType == GGMLDataType.GGML_TYPE_Q4_K
-                        || dataType == GGMLDataType.GGML_TYPE_Q6_K;
-            case RUNTIME_QUANTIZED_MATMUL:
-                return dataType.isRuntimeQMatMulSupported();
-            default:
-                return false;
-        }
+        return options.isRuntimeQuantizedMatmul() && dataType.isRuntimeQMatMulSupported();
     }
 
     private static boolean isLinearWeight(GGMLTensorInfo info) {
@@ -732,6 +729,7 @@ public class GGMLToSameDiffConverter {
             return dequantizeRequired(reader.readTensorData(info), dataType, shape, targetType);
         }
         long chunkBlocks = Math.max(1, STREAM_DEQUANT_CHUNK_ELEMENTS / blockSize);
+        long chunkElements = chunkBlocks * blockSize;
         long chunkBytes = chunkBlocks * bytesPerBlock;
         byte[] chunk = new byte[(int) Math.min(tensorBytes, chunkBytes)];
 
@@ -757,7 +755,7 @@ public class GGMLToSameDiffConverter {
                 .createNewWorkspace(streamWsCfg, "gguf-stream-dequant");
         try {
             boolean nativeInto = DequantizerFactory.supportsNativeDequantization(dataType);
-            long tailElements = numElements % chunkBlocks;
+            long tailElements = numElements % chunkElements;
             // Host staging via one reusable DIRECT ByteBuffer (off-heap, no JVM heap churn);
             // the reader fills it straight from the file channel and Nd4j.createBuffer wraps
             // it as the packed input for the native dequant op. Sized to the full chunk;
@@ -766,7 +764,7 @@ public class GGMLToSameDiffConverter {
                     ? ByteBuffer.allocateDirect((int) Math.min(tensorBytes, chunkBytes))
                             .order(ByteOrder.LITTLE_ENDIAN) : null;
             try (INDArray fullChunk = nativeInto
-                         ? Nd4j.createUninitialized(targetType, chunkBlocks) : null;
+                         ? Nd4j.createUninitialized(targetType, chunkElements) : null;
                  INDArray tailChunk = nativeInto && tailElements != 0
                          ? Nd4j.createUninitialized(targetType, tailElements) : null) {
                 if (MEMORY_TRACE) {
@@ -775,7 +773,7 @@ public class GGMLToSameDiffConverter {
                 }
                 long copied = 0;
                 while (copied < numElements) {
-                    long elements = Math.min(numElements - copied, chunkBlocks);
+                    long elements = Math.min(numElements - copied, chunkElements);
                     int bytes = (int) ((elements / blockSize) * bytesPerBlock);
                     INDArray chunkArray = null;
                     boolean closeChunkArray = false;
@@ -803,17 +801,18 @@ public class GGMLToSameDiffConverter {
                             packedHost.rewind();
                             DataBuffer packedBuffer = Nd4j.createBuffer(
                                     packedHost, DataType.INT8, bytes);
-                            INDArray rawBytes = Nd4j.create(
+                            try (INDArray rawBytes = Nd4j.create(
                                     packedBuffer, new long[]{bytes},
-                                    new long[]{1}, 0, 'c');
-                            chunkArray = elements == chunkBlocks ? fullChunk : tailChunk;
-                            DequantizerFactory.dequantizeInto(
-                                    rawBytes, dataType, new long[]{elements}, chunkArray);
-                            INDArray target = flatOutput.get(
-                                    NDArrayIndex.interval(copied, copied + elements));
-                            target.assign(chunkArray);
-                            // Order before the next packedHost rewrite (see comment above).
-                            Nd4j.getExecutioner().commit();
+                                    new long[]{1}, 0, 'c')) {
+                                chunkArray = elements == chunkElements ? fullChunk : tailChunk;
+                                DequantizerFactory.dequantizeInto(
+                                        rawBytes, dataType, new long[]{elements}, chunkArray);
+                                INDArray target = flatOutput.get(
+                                        NDArrayIndex.interval(copied, copied + elements));
+                                target.assign(chunkArray);
+                                // Order before the next packedHost rewrite (see comment above).
+                                Nd4j.getExecutioner().commit();
+                            }
                         } else {
                             reader.readTensorDataRange(info,
                                     (copied / blockSize) * bytesPerBlock,

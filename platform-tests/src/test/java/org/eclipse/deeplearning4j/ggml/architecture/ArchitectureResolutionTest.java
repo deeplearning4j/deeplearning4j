@@ -21,9 +21,11 @@
 package org.eclipse.deeplearning4j.ggml.architecture;
 
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.nd4j.autodiff.samediff.serde.ModelLoadingContext;
+import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.ggml.GGMLImportException;
 import org.nd4j.ggml.architecture.ArchitectureRegistry;
 import org.nd4j.ggml.architecture.DeepSeek2Architecture;
@@ -69,9 +71,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Resolution of a GGUF {@code general.architecture} to its handler is by exact registered name. Synthetic
- * metadata drives every case; the converter case writes a header-only GGUF file.
+ * metadata drives every case; the converter case writes a header-only GGUF file. No case loads an ND4J
+ * backend, hence {@code TagNames.BACKEND_FREE}.
  */
 @DisplayName("GGUF architecture resolution")
+@Tag(TagNames.BACKEND_FREE)
 class ArchitectureResolutionTest {
 
     @TempDir
