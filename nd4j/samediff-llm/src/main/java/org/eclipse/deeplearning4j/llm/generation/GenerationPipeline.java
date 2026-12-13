@@ -211,6 +211,39 @@ public class GenerationPipeline implements AutoCloseable {
 
     private final GenerationPipelineConfig config;
 
+    /** Resolved hardware- and model-aware runtime sizing envelope for this pipeline. */
+    private final GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope;
+
+    /** Return model-owned metadata preserved across import and enriched from graph inspection. */
+    public ModelMetadata getModelMetadata() {
+        return modelMetadata;
+    }
+
+    /** Return the resolved runtime sizing envelope for this pipeline. */
+    public GenerationRuntimeBudget.RuntimeEnvelope getRuntimeEnvelope() {
+        return runtimeEnvelope;
+    }
+
+    /** Declared model context window length in tokens (0 if unknown). */
+    public int getDeclaredContextLength() {
+        return runtimeEnvelope != null ? runtimeEnvelope.getDeclaredContextLength() : modelMetadata.getContextLength();
+    }
+
+    /** Effective maxPrefillLength enforced by this pipeline (0 if unbounded/variable). */
+    public int getEffectiveMaxPrefillLength() {
+        return config.getMaxPrefillLength();
+    }
+
+    /** Effective maxKvCacheLength enforced by this pipeline (0 if unbounded/variable). */
+    public int getEffectiveMaxKvCacheLength() {
+        return config.getMaxKvCacheLength();
+    }
+
+    /** Effective fixed prefill chunk size (0 if monolithic prefill). */
+    public int getEffectivePrefillChunkSize() {
+        return config.getPrefillChunkSize();
+    }
+
     /**
      * The active sampling configuration, applied to every subsequent {@code generate} / {@code startSession}
      * call. Initialized from {@link GenerationPipelineConfig#getSamplingConfig()} and mutable at runtime via
@@ -413,7 +446,8 @@ public class GenerationPipeline implements AutoCloseable {
             String embedInputName, String[] embedOutputNames,
             SameDiff draftDecoder, boolean ownsDraftDecoder,
             GenerationPipelineConfig config,
-            KvPrefixBlockPool prefixBlockPool) {
+            KvPrefixBlockPool prefixBlockPool,
+            GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope) {
         this.decoder = decoder;
         this.ownsDecoder = ownsDecoder;
         this.embedTokens = embedTokens;
@@ -450,6 +484,19 @@ public class GenerationPipeline implements AutoCloseable {
         this.ownsDraftDecoder = ownsDraftDecoder;
         this.config = config;
         this.prefixBlockPool = prefixBlockPool;
+        this.runtimeEnvelope = runtimeEnvelope != null
+                ? runtimeEnvelope
+                : GenerationRuntimeBudget.plan(
+                        this.modelMetadata,
+                        config.getKvCacheStrategy(),
+                        config.getKvQuantFormat(),
+                        config.getTurboQuantBits(),
+                        0L,
+                        false,
+                        config.getMaxPrefillLength(),
+                        config.getMaxKvCacheLength(),
+                        config.getPrefillChunkSize(),
+                        false);
         // Sampling is pure logits post-processing (never touches graph shapes / the DSP plan), so the
         // active sampling config is runtime-mutable — one model load can serve many sampling strategies.
         this.activeSamplingConfig = config.getSamplingConfig();
@@ -481,10 +528,17 @@ public class GenerationPipeline implements AutoCloseable {
         // retained state in cachedFixedBufferState). Multi-call harnesses and serving loops
         // almost always want the latter.
         if (config.getMaxPrefillLength() > 0) {
-            log.info("Plan reuse: FIXED-BUFFER path active (maxPrefillLength={}, maxKvLen={}) — "
-                            + "prefill+decode DSP plans are frozen once and reused in place across "
-                            + "calls (LRU-of-one retained state)",
-                    config.getMaxPrefillLength(), config.getMaxKvCacheLength());
+            if (config.getPrefillChunkSize() > 0) {
+                log.info("Plan reuse: CHUNKED FIXED-BUFFER path active (prefillChunkSize={}, maxPrefillLength={}, maxKvLen={}) — "
+                                + "one [1, {}] prefill plan + decode plan are frozen once and reused in place across chunks and calls",
+                        config.getPrefillChunkSize(), config.getMaxPrefillLength(), config.getMaxKvCacheLength(),
+                        config.getPrefillChunkSize());
+            } else {
+                log.info("Plan reuse: FIXED-BUFFER path active (maxPrefillLength={}, maxKvLen={}) — "
+                                + "prefill+decode DSP plans are frozen once and reused in place across "
+                                + "calls (LRU-of-one retained state)",
+                        config.getMaxPrefillLength(), config.getMaxKvCacheLength());
+            }
         } else {
             log.warn("Plan reuse: DISABLED (maxPrefillLength=0) — every call with a different prompt "
                             + "length tears down and rebuilds/re-warms the DSP prefill+decode plans "
@@ -512,7 +566,7 @@ public class GenerationPipeline implements AutoCloseable {
     static GenerationPipeline forTesting(SameDiff decoder, Tokenizer tokenizer,
                                          ModelIOConfig ioConfig, GenerationPipelineConfig config) {
         return new GenerationPipeline(decoder, false, null, false, tokenizer, null,
-                ioConfig, null, false, 0L, null, null, null, false, config, null);
+                ioConfig, null, false, 0L, null, null, null, false, config, null, null);
     }
 
     private static void disableDsp(SameDiff model, String label) {
@@ -857,18 +911,44 @@ public class GenerationPipeline implements AutoCloseable {
                     resolvedBlockSize, resolvedMaxBytes / (1024 * 1024));
         }
 
+        // Enrich modelMetadata with graph-inspected geometry (attention layers, KV head dims,
+        // KV dtype width, hidden size, and decoder file size) whenever the importer left a field unset.
+        modelMetadata = enrichModelMetadata(
+                modelMetadata, decoder, ioConfig, resolvedHiddenSize, config.getDecoderPath());
+
+        GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope =
+                GenerationRuntimeBudget.planForLoadedPipeline(
+                        modelMetadata,
+                        config.getKvCacheStrategy(),
+                        config.getKvQuantFormat(),
+                        config.getTurboQuantBits(),
+                        config.getMaxPrefillLength(),
+                        config.getMaxKvCacheLength(),
+                        config.getPrefillChunkSize(),
+                        config.isAutoSizeRuntimeEnvelope());
+        GenerationPipelineConfig effectiveConfig = config;
+        if (config.isAutoSizeRuntimeEnvelope()) {
+            effectiveConfig = config.toBuilder()
+                    .maxPrefillLength(runtimeEnvelope.getMaxPrefillLength())
+                    .maxKvCacheLength(runtimeEnvelope.getMaxKvCacheLength())
+                    .prefillChunkSize(runtimeEnvelope.getPrefillChunkSize())
+                    .build();
+            log.info("Runtime envelope resolved: {}", runtimeEnvelope.getSummary());
+        }
+
         GenerationPipeline pipeline = new GenerationPipeline(
                 decoder, ownsDecoder,
                 embedTokens, ownsEmbedTokens,
-                config.getTokenizer(),
+                effectiveConfig.getTokenizer(),
                 modelMetadata,
                 ioConfig,
                 embeddingTable, ownsEmbeddingTable,
                 resolvedHiddenSize,
                 embedInputName, embedOutputNames,
                 draftDecoder, ownsDraftDecoder,
-                config,
-                prefixBlockPool);
+                effectiveConfig,
+                prefixBlockPool,
+                runtimeEnvelope);
 
         BenchmarkConfig benchmarkConfig = config.getBenchmarkConfig();
         if (benchmarkConfig == null) {
@@ -1324,7 +1404,89 @@ public class GenerationPipeline implements AutoCloseable {
                 addBosToken,
                 chatTemplate,
                 stopTokenIds,
-                specialTokenIds);
+                specialTokenIds)
+                .withGeometry(
+                        overlay.getContextLength() > 0 ? overlay.getContextLength() : base.getContextLength(),
+                        overlay.getNumLayers() > 0 ? overlay.getNumLayers() : base.getNumLayers(),
+                        overlay.getAttentionLayers() > 0 ? overlay.getAttentionLayers() : base.getAttentionLayers(),
+                        overlay.getHiddenSize() > 0 ? overlay.getHiddenSize() : base.getHiddenSize(),
+                        overlay.getNumKvHeads() > 0 ? overlay.getNumKvHeads() : base.getNumKvHeads(),
+                        overlay.getHeadDim() > 0 ? overlay.getHeadDim() : base.getHeadDim(),
+                        overlay.getModelBytes() > 0 ? overlay.getModelBytes() : base.getModelBytes(),
+                        overlay.getKvElementBytes() > 0 ? overlay.getKvElementBytes() : base.getKvElementBytes());
+    }
+
+    private static ModelMetadata enrichModelMetadata(
+            ModelMetadata base,
+            SameDiff decoder,
+            ModelIOConfig ioConfig,
+            long resolvedHiddenSize,
+            String decoderPath) {
+        ModelMetadata current = base == null ? ModelMetadata.empty() : base;
+        int attentionLayers = current.getAttentionLayers();
+        int numLayers = current.getNumLayers();
+        int numKvHeads = current.getNumKvHeads();
+        int headDim = current.getHeadDim();
+        int kvElementBytes = current.getKvElementBytes();
+        long hiddenSize = current.getHiddenSize() > 0 ? current.getHiddenSize() : resolvedHiddenSize;
+        long modelBytes = current.getModelBytes();
+
+        if (decoder != null && ioConfig != null) {
+            try {
+                ModelIOConfig.KVCacheNames kvNames = ModelIOConfig.findKVCacheInputNames(decoder);
+                if (kvNames != null && kvNames.keyNames != null && !kvNames.keyNames.isEmpty()) {
+                    if (attentionLayers <= 0) {
+                        attentionLayers = kvNames.keyNames.size();
+                    }
+                    String firstKey = kvNames.keyNames.get(0);
+                    SDVariable kvVar = decoder.getVariable(firstKey);
+                    if (kvVar != null) {
+                        long[] shape = kvVar.getShape();
+                        if (shape != null && shape.length >= 4) {
+                            if (numKvHeads <= 0 && shape[2] > 0) {
+                                numKvHeads = (int) shape[2];
+                            }
+                            if (headDim <= 0 && shape[3] > 0) {
+                                headDim = (int) shape[3];
+                            }
+                        }
+                        if (kvElementBytes <= 0 && kvVar.dataType() != null && kvVar.dataType() != DataType.UNKNOWN) {
+                            int width = kvVar.dataType().width();
+                            if (width > 0) {
+                                kvElementBytes = width;
+                            }
+                        }
+                    }
+                }
+                if (numLayers <= 0 && attentionLayers > 0) {
+                    List<ModelIOConfig.RecurrentStatePair> recurrentPairs =
+                            ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
+                    int recurrentLayerEst = recurrentPairs != null ? (recurrentPairs.size() + 1) / 2 : 0;
+                    numLayers = Math.max(attentionLayers, attentionLayers + recurrentLayerEst);
+                }
+            } catch (Exception e) {
+                log.debug("Could not inspect decoder KV placeholders for ModelMetadata geometry: {}", e.getMessage());
+            }
+        }
+        if (modelBytes <= 0 && decoderPath != null && !decoderPath.isBlank()) {
+            try {
+                File f = new File(decoderPath);
+                if (f.isFile() && f.length() > 0) {
+                    modelBytes = f.length();
+                }
+            } catch (Exception ignored) {
+                // ignore
+            }
+        }
+        return current.withGeometry(
+                current.getContextLength(),
+                numLayers,
+                attentionLayers,
+                hiddenSize,
+                numKvHeads,
+                headDim,
+                modelBytes,
+                kvElementBytes);
     }
 
     private ChatTemplate activeChatTemplate() {
@@ -2120,27 +2282,6 @@ public class GenerationPipeline implements AutoCloseable {
 
         int actualPrefillLen = promptTokenIds.length;
 
-        // When fixedBuffers is enabled, pad prompt to maxPrefillLength
-        // so all prefill shapes are identical across calls.
-        int prefillSeqLen;
-        int[] effectiveTokenIds;
-        if (fixedBuffers) {
-            prefillSeqLen = maxPrefill;
-            if (actualPrefillLen < maxPrefill) {
-                // Right-pad with pad token (0). The causal mask will prevent
-                // attention to padding positions.
-                effectiveTokenIds = new int[maxPrefill];
-                System.arraycopy(promptTokenIds, 0, effectiveTokenIds, 0, actualPrefillLen);
-                // Remaining positions are 0 (pad token)
-                log.info("[GGUF-KV] Padded prompt from {} to {} tokens", actualPrefillLen, maxPrefill);
-            } else {
-                effectiveTokenIds = promptTokenIds;
-            }
-        } else {
-            prefillSeqLen = actualPrefillLen;
-            effectiveTokenIds = promptTokenIds;
-        }
-
         int kvCap = config.getMaxKvCacheLength();
         if (kvCap > 0 && actualPrefillLen >= kvCap) {
             throw new IllegalArgumentException(
@@ -2151,8 +2292,8 @@ public class GenerationPipeline implements AutoCloseable {
                             + kvCap
             );
         }
-        if (fixedBuffers && kvCap > 0 && prefillSeqLen >= kvCap) {
-            throw new IllegalArgumentException("maxPrefillLength=" + prefillSeqLen
+        if (fixedBuffers && kvCap > 0 && maxPrefill >= kvCap) {
+            throw new IllegalArgumentException("maxPrefillLength=" + maxPrefill
                     + " must be smaller than maxKvCacheLength=" + kvCap
                     + " so the physical padded prefill leaves decode capacity");
         }
@@ -2198,11 +2339,44 @@ public class GenerationPipeline implements AutoCloseable {
         }
         int numLayers = kvInputNames.keyNames.size();
 
+        int configuredChunkSize = config.getPrefillChunkSize();
+        boolean chunkedPrefill = fixedBuffers
+                && configuredChunkSize > 0
+                && canUseChunkedPrefill(config, decoder, kvInputNames, useNativeDraft, useNativeMtp)
+                && configuredChunkSize < maxKvLen
+                && (((long) Math.max(0, actualPrefillLen - 1) / configuredChunkSize) * configuredChunkSize
+                        + configuredChunkSize <= maxKvLen);
+
+        // When fixedBuffers is enabled:
+        // - Chunked prefill freezes ONE [1, prefillChunkSize] prefill DSP plan and loops chunks.
+        // - Monolithic fixed-buffer prefill pads the prompt to maxPrefillLength.
+        int prefillSeqLen;
+        int[] effectiveTokenIds;
+        if (chunkedPrefill) {
+            prefillSeqLen = configuredChunkSize;
+            effectiveTokenIds = promptTokenIds;
+        } else if (fixedBuffers) {
+            prefillSeqLen = maxPrefill;
+            if (actualPrefillLen < maxPrefill) {
+                // Right-pad with pad token (0). The causal mask will prevent
+                // attention to padding positions.
+                effectiveTokenIds = new int[maxPrefill];
+                System.arraycopy(promptTokenIds, 0, effectiveTokenIds, 0, actualPrefillLen);
+                // Remaining positions are 0 (pad token)
+                log.info("[GGUF-KV] Padded prompt from {} to {} tokens", actualPrefillLen, maxPrefill);
+            } else {
+                effectiveTokenIds = promptTokenIds;
+            }
+        } else {
+            prefillSeqLen = actualPrefillLen;
+            effectiveTokenIds = promptTokenIds;
+        }
+
         // Discover recurrent state input→output pairs from graph structure
         List<ModelIOConfig.RecurrentStatePair> recurrentStates =
                 ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
-        log.info("[GGUF-KV] Found {} recurrent state pairs: {} (fixedBuffers={} prefillSeqLen={} actualPrefillLen={} maxKvLen={})",
-                recurrentStates.size(), recurrentStates, fixedBuffers, prefillSeqLen, actualPrefillLen, maxKvLen);
+        log.info("[GGUF-KV] Found {} recurrent state pairs: {} (fixedBuffers={} chunkedPrefill={} prefillSeqLen={} actualPrefillLen={} maxKvLen={})",
+                recurrentStates.size(), recurrentStates, fixedBuffers, chunkedPrefill, prefillSeqLen, actualPrefillLen, maxKvLen);
 
         // ══════════════════════════════════════════════════════════════════════
         // STEP 1: PREFILL -- full prompt, empty KV cache, extract per-layer K/V
@@ -2221,154 +2395,14 @@ public class GenerationPipeline implements AutoCloseable {
         if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
             maskDtype = decoder.getVariable(causalMaskName).dataType();
         }
-        Map<String, INDArray> prefillInputMap;
-        INDArray prefillInputIds;
-        if (reuseState != null && reuseState.prefillInputMap != null) {
-            // Reuse path: overwrite in place, keep every address stable.
-            prefillInputMap = reuseState.prefillInputMap;
-            prefillInputIds = prefillInputMap.get(inputIdsName);
-            // Per-sample temporaries (fresh ids, fresh mask) are rebuilt EVERY sample on
-            // this path; on Android the native allocator never returns those arenas, so a
-            // 24-sample calibration ratchets RSS by the churn. Reuse scratch buffers keyed
-            // by (shape,dtype) held on the retained state: fully overwritten before use,
-            // closed with the state, and never exposed as stable plan addresses.
-            Map<String, INDArray> scratch = reuseState.reusedScratch;
-            INDArray freshMask = null;
-            String idsScratchKey = "ids:" + prefillSeqLen;
-            try {
-                INDArray freshIds = scratch.get(idsScratchKey);
-                if (freshIds == null) {
-                    freshIds = Nd4j.createFromArray(effectiveTokenIds)
-                            .reshape(1, prefillSeqLen).castTo(DataType.INT64);
-                    scratch.put(idsScratchKey, freshIds);
-                } else {
-                    for (int i = 0; i < effectiveTokenIds.length; i++) {
-                        freshIds.putScalar(i, effectiveTokenIds[i]);
-                    }
-                }
-                prefillInputIds.assign(freshIds);
-                if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
-                    prefillInputMap.get(posOffsetName).assign(0);
-                }
-                if (cachePosName != null && prefillInputMap.containsKey(cachePosName)) {
-                    prefillInputMap.get(cachePosName).assign(0);
-                }
-                if (prefillInputMap.containsKey(ACTUAL_SEQUENCE_LENGTH_NAME)) {
-                    prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign(actualPrefillLen);
-                }
-                if (causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
-                    String maskScratchKey = "mask:" + prefillSeqLen + ":" + maxKvLen + ":" + maskDtype;
-                    freshMask = scratch.get(maskScratchKey);
-                    INDArray built = fixedBuffers
-                            ? buildPaddedPrefillCausalMask(actualPrefillLen, prefillSeqLen, maxKvLen, maskDtype)
-                            : DecoderInputBuilder.buildInGraphCausalMask(prefillSeqLen, maxKvLen, maskDtype);
-                    if (freshMask == null) {
-                        // First sample: adopt the built mask as the pooled scratch buffer.
-                        freshMask = built;
-                        scratch.put(maskScratchKey, freshMask);
-                    } else {
-                        // Later samples: copy into the pooled scratch and discard the temp.
-                        freshMask.assign(built);
-                        built.close();
-                    }
-                    prefillInputMap.get(causalMaskName).assign(freshMask);
-                    // The scratch buffer itself is retained in the pool for the next
-                    // sample — do NOT close it here; the close() of this state frees it.
-                }
-                // Empty-KV sentinels reused as-is (no content). Re-zero recurrent state inputs (no history).
-                for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-                    INDArray st = prefillInputMap.get(pair.inputName);
-                    if (st != null) st.assign(0);
-                }
 
-                // CUDA assignment is asynchronous. Keep both source buffers alive through commit;
-                // closing either one earlier lets the allocator reuse its device memory while the
-                // copy into the stable captured-plan input is still queued.
-                Nd4j.getExecutioner().commit();
-            } finally {
-                // freshMask may be the pooled scratch buffer (retained for later samples);
-                // close() of this state frees pooled buffers, so nothing to close here.
-            }
-            for (INDArray input : prefillInputMap.values()) {
-                if (input != null && !input.wasClosed() && input.length() > 0) {
-                    input.syncToDevice();
-                }
-            }
-        } else {
-            prefillInputIds = Nd4j.createFromArray(effectiveTokenIds)
-                    .reshape(1, prefillSeqLen).castTo(DataType.INT64);
-
-            prefillInputMap = new HashMap<>();
-            prefillInputMap.put(inputIdsName, prefillInputIds);
-
-            if (posOffsetName != null && decoder.hasVariable(posOffsetName)) {
-                prefillInputMap.put(posOffsetName, Nd4j.scalar(DataType.INT64, 0));
-            }
-            if (cachePosName != null && decoder.hasVariable(cachePosName)) {
-                prefillInputMap.put(cachePosName, Nd4j.scalar(DataType.INT64, 0));
-            }
-            if (decoder.hasVariable(ACTUAL_SEQUENCE_LENGTH_NAME)) {
-                prefillInputMap.put(ACTUAL_SEQUENCE_LENGTH_NAME,
-                        Nd4j.scalar(DataType.INT64, actualPrefillLen));
-            }
-            if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
-                if (fixedBuffers) {
-                    // Build causal mask that only attends to actual token positions,
-                    // masking out the padding region even though the buffer is full-size.
-                    prefillInputMap.put(causalMaskName,
-                            buildPaddedPrefillCausalMask(actualPrefillLen, prefillSeqLen, maxKvLen, maskDtype));
-                } else {
-                    prefillInputMap.put(causalMaskName,
-                            DecoderInputBuilder.buildInGraphCausalMask(prefillSeqLen, maxKvLen, maskDtype));
-                }
-            }
-
-            // Empty KV cache inputs — signals attention op to skip in-place scatter
-            for (String keyName : kvInputNames.keyNames) {
-                if (decoder.hasVariable(keyName)) {
-                    prefillInputMap.put(keyName, Nd4j.empty(decoder.getVariable(keyName).dataType()));
-                }
-            }
-            for (String valName : kvInputNames.valueNames) {
-                if (decoder.hasVariable(valName)) {
-                    prefillInputMap.put(valName, Nd4j.empty(decoder.getVariable(valName).dataType()));
-                }
-            }
-
-            // Zero-filled recurrent state inputs for prefill (zeros = no prior history)
-            // Shapes are derived from the ops that consume each state placeholder.
-            // A discovered pair with an underivable shape is a construction error, not
-            // a warning: the plan will later refuse the unresolved external input.
-            for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-                if (decoder.hasVariable(pair.inputName)) {
-                    DataType dt = decoder.getVariable(pair.inputName).dataType();
-                    long[] stateShape = requireRecurrentStateShape(decoder, pair);
-                    prefillInputMap.put(pair.inputName, Nd4j.zeros(dt, stateShape));
-                }
-            }
-        }
-
-        // ── Prefill last-position logits optimisation ─────────────────────────────────────────────
-        // When enabled AND the model exposes "lm_logits_last" (slice of hidden at S-1 before
-        // lm_head), request that output instead of full "lm_logits". DSP will then compile a plan
-        // that skips the all-positions vocab projection and only computes the last-pos result —
-        // a TTFT win proportional to (S-1) for large S. Decode (S=1) is unchanged.
-        // Imported GGUF graphs that do NOT have "lm_logits_last" fall back silently.
-        // Fixed-buffer-compatible graphs derive lm_logits_last from actual_sequence_length-1,
-        // not from the padded buffer tail, so the optimized projection still samples the final
-        // real token while preserving a stable output shape.
         final String LAST_POS_LOGITS_NAME = "lm_logits_last";
         boolean usePrefillLastPos = config.isEffectivePrefillLastPositionLogitsEnabled()
                 && prefillSeqLen > 1
                 && decoder.hasVariable(LAST_POS_LOGITS_NAME)
                 && decoder.outputs().contains(LAST_POS_LOGITS_NAME);
-        // The effective logits output name for prefill: either "lm_logits_last" or the full one.
         String effectiveLogitsName = usePrefillLastPos ? LAST_POS_LOGITS_NAME : logitsName;
 
-        // Request outputs: logits + per-layer KV outputs + recurrent state outputs.
-        // Preserve target_hidden_states when reusing a fixed-buffer state whose frozen
-        // prefill/decode plans were compiled with it (mirroring frozenDecodeWindow / ADR-0106),
-        // so switching from speculative MTP to greedy at runtime reuses the SAME frozen plans.
         boolean includeTargetHidden = useNativeMtp
                 || (reuseState != null && reuseState.decodeOutputNames != null
                         && reuseState.decodeOutputNames.contains(TARGET_HIDDEN_STATES_NAME));
@@ -2383,57 +2417,437 @@ public class GenerationPipeline implements AutoCloseable {
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             prefillOutputNames.add(pair.outputName);
         }
-        Map<String, INDArray> prefillOutputs;
-        try {
-            putRecurrentCommitFlag(prefillInputMap);
-            prefillOutputs = decoder.output(
-                    prefillInputMap, prefillOutputNames.toArray(new String[0]));
-        } catch (Exception e) {
-            log.error("[GGUF-KV] Prefill decoder.output() failed", e);
-            throw e;
-        }
 
-        log.info("[GGUF-KV] Prefill returned {} outputs: {} (prefillLastPos={})",
-                prefillOutputs.size(), prefillOutputs.keySet(), usePrefillLastPos);
-        try (LongPointer pu = new LongPointer(1);
-             LongPointer pr = new LongPointer(1)) {
-            var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-            int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-            nativeOps.getMemoryPoolStats(dev, pu, pr);
-            System.err.printf("[DSP-TRACE] prefill-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
-        }
-        INDArray targetPrefillHidden = useNativeMtp ? prefillOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
-        if (!useNativeMtp && includeTargetHidden) {
-            INDArray unusedPrefillHidden = prefillOutputs.get(TARGET_HIDDEN_STATES_NAME);
-            if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
-                unusedPrefillHidden.close();
+        Map<String, INDArray> prefillInputMap;
+        INDArray prefillInputIds;
+        Map<String, INDArray> prefillOutputs = null;
+        INDArray prefillLogits = null;
+        INDArray targetPrefillHidden = null;
+        int logitsSamplePos = 0;
+        Map<String, INDArray> staticKvBuffers = null;
+        Map<String, INDArray> quantizedKvBuffers = null;
+        Map<String, INDArray> recurrentStateBuffers = null;
+        List<INDArray> prefillRecurrentCopyDonors = new ArrayList<>();
+        boolean isQuantizedV2 = false;
+        int kvQuantFormat = 0;
+
+        if (chunkedPrefill) {
+            // ── CHUNKED FIXED-BUFFER PREFILL ─────────────────────────────────────────────────────
+            // Freeze ONE constant [1, prefillSeqLen] prefill DSP plan and loop chunks in place over
+            // pre-allocated staticKvBuffers [1, maxKvLen, kvH, headDim] and recurrentStateBuffers.
+            staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
+                    ? reuseState.staticKvBuffers : new LinkedHashMap<>();
+            for (int i = 0; i < numLayers; i++) {
+                String keyName = kvInputNames.keyNames.get(i);
+                String valName = kvInputNames.valueNames.get(i);
+                INDArray keyBuf = staticKvBuffers.get(keyName);
+                if (keyBuf != null) {
+                    keyBuf.assign(0);
+                } else {
+                    SDVariable keyVar = decoder.getVariable(keyName);
+                    long[] shape = keyVar.getShape();
+                    DataType keyDtype = keyVar.dataType() != null && keyVar.dataType() != DataType.UNKNOWN
+                            ? keyVar.dataType() : DataType.FLOAT;
+                    keyBuf = Nd4j.zeros(keyDtype, 1, maxKvLen, shape[2], shape[3]);
+                    staticKvBuffers.put(keyName, keyBuf);
+                }
+                INDArray valBuf = staticKvBuffers.get(valName);
+                if (valBuf != null) {
+                    valBuf.assign(0);
+                } else {
+                    SDVariable valVar = decoder.getVariable(valName);
+                    long[] shape = valVar.getShape();
+                    DataType valDtype = valVar.dataType() != null && valVar.dataType() != DataType.UNKNOWN
+                            ? valVar.dataType() : DataType.FLOAT;
+                    valBuf = Nd4j.zeros(valDtype, 1, maxKvLen, shape[2], shape[3]);
+                    staticKvBuffers.put(valName, valBuf);
+                }
+            }
+
+            recurrentStateBuffers = reuseState != null && reuseState.recurrentStateBuffers != null
+                    ? reuseState.recurrentStateBuffers : new LinkedHashMap<>();
+            for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                if (!decoder.hasVariable(pair.inputName)) continue;
+                INDArray existing = recurrentStateBuffers.get(pair.inputName);
+                if (existing != null) {
+                    existing.assign(0);
+                } else {
+                    DataType dt = decoder.getVariable(pair.inputName).dataType();
+                    long[] stateShape = requireRecurrentStateShape(decoder, pair);
+                    recurrentStateBuffers.put(pair.inputName, Nd4j.zeros(dt, stateShape));
+                }
+            }
+
+            if (reuseState != null && reuseState.prefillInputMap != null) {
+                prefillInputMap = reuseState.prefillInputMap;
+                prefillInputIds = prefillInputMap.get(inputIdsName);
+            } else {
+                prefillInputIds = Nd4j.zeros(DataType.INT64, 1, prefillSeqLen);
+                prefillInputMap = new HashMap<>();
+                prefillInputMap.put(inputIdsName, prefillInputIds);
+                if (posOffsetName != null && decoder.hasVariable(posOffsetName)) {
+                    prefillInputMap.put(posOffsetName, Nd4j.scalar(DataType.INT64, 0L));
+                }
+                if (cachePosName != null && decoder.hasVariable(cachePosName)) {
+                    prefillInputMap.put(cachePosName, Nd4j.scalar(DataType.INT64, 0L));
+                }
+                if (decoder.hasVariable(ACTUAL_SEQUENCE_LENGTH_NAME)) {
+                    prefillInputMap.put(ACTUAL_SEQUENCE_LENGTH_NAME, Nd4j.scalar(DataType.INT64, 0L));
+                }
+                if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
+                    prefillInputMap.put(causalMaskName, Nd4j.zeros(maskDtype, 1, 1, prefillSeqLen, maxKvLen));
+                }
+                for (String keyName : kvInputNames.keyNames) {
+                    INDArray buf = staticKvBuffers.get(keyName);
+                    if (buf != null && decoder.hasVariable(keyName)) {
+                        prefillInputMap.put(keyName, buf);
+                    }
+                }
+                for (String valName : kvInputNames.valueNames) {
+                    INDArray buf = staticKvBuffers.get(valName);
+                    if (buf != null && decoder.hasVariable(valName)) {
+                        prefillInputMap.put(valName, buf);
+                    }
+                }
+                for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                    INDArray st = recurrentStateBuffers.get(pair.inputName);
+                    if (st != null && decoder.hasVariable(pair.inputName)) {
+                        prefillInputMap.put(pair.inputName, st);
+                    }
+                }
+            }
+            Nd4j.getExecutioner().commit();
+            for (INDArray buf : staticKvBuffers.values()) {
+                if (buf != null && !buf.wasClosed() && buf.length() > 0) buf.syncToDevice();
+            }
+            for (INDArray st : recurrentStateBuffers.values()) {
+                if (st != null && !st.wasClosed() && st.length() > 0) st.syncToDevice();
+            }
+
+            String idsScratchKey = "ids:" + prefillSeqLen;
+            INDArray chunkIdsScratch = reuseState != null ? reuseState.reusedScratch.get(idsScratchKey) : null;
+            boolean ownsChunkIdsScratch = false;
+            if (chunkIdsScratch == null) {
+                chunkIdsScratch = Nd4j.zeros(DataType.INT64, 1, prefillSeqLen);
+                if (reuseState != null) {
+                    reuseState.reusedScratch.put(idsScratchKey, chunkIdsScratch);
+                } else {
+                    ownsChunkIdsScratch = true;
+                }
+            }
+
+            int totalChunks = (actualPrefillLen + prefillSeqLen - 1) / prefillSeqLen;
+            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} chunkSize={} chunks={} maxKvLen={}",
+                    actualPrefillLen, prefillSeqLen, totalChunks, maxKvLen);
+
+            try {
+                for (int chunkOffset = 0; chunkOffset < actualPrefillLen; chunkOffset += prefillSeqLen) {
+                    int actualChunkLen = Math.min(prefillSeqLen, actualPrefillLen - chunkOffset);
+                    boolean isLastChunk = (chunkOffset + actualChunkLen >= actualPrefillLen);
+
+                    for (int i = 0; i < actualChunkLen; i++) {
+                        chunkIdsScratch.putScalar(0, i, promptTokenIds[chunkOffset + i]);
+                    }
+                    for (int i = actualChunkLen; i < prefillSeqLen; i++) {
+                        chunkIdsScratch.putScalar(0, i, 0);
+                    }
+                    prefillInputIds.assign(chunkIdsScratch);
+                    if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
+                        prefillInputMap.get(posOffsetName).assign((long) chunkOffset);
+                    }
+                    if (cachePosName != null && prefillInputMap.containsKey(cachePosName)) {
+                        prefillInputMap.get(cachePosName).assign((long) chunkOffset);
+                    }
+                    if (prefillInputMap.containsKey(ACTUAL_SEQUENCE_LENGTH_NAME)) {
+                        prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign((long) actualChunkLen);
+                    }
+                    INDArray builtMask = null;
+                    if (causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
+                        builtMask = buildChunkedPrefillCausalMask(
+                                chunkOffset, actualChunkLen, prefillSeqLen, maxKvLen, maskDtype);
+                        prefillInputMap.get(causalMaskName).assign(builtMask);
+                    }
+                    Nd4j.getExecutioner().commit();
+                    if (builtMask != null && !builtMask.wasClosed()) {
+                        builtMask.close();
+                    }
+                    prefillInputIds.syncToDevice();
+                    if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
+                        prefillInputMap.get(posOffsetName).syncToDevice();
+                    }
+                    if (cachePosName != null && prefillInputMap.containsKey(cachePosName)) {
+                        prefillInputMap.get(cachePosName).syncToDevice();
+                    }
+                    if (prefillInputMap.containsKey(ACTUAL_SEQUENCE_LENGTH_NAME)) {
+                        prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).syncToDevice();
+                    }
+                    if (causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
+                        prefillInputMap.get(causalMaskName).syncToDevice();
+                    }
+
+                    putRecurrentCommitFlag(prefillInputMap);
+                    Map<String, INDArray> chunkOutputs;
+                    try {
+                        chunkOutputs = decoder.output(
+                                prefillInputMap, prefillOutputNames.toArray(new String[0]));
+                    } catch (Exception e) {
+                        log.error("[GGUF-KV] Chunked prefill decoder.output() failed at chunkOffset={}", chunkOffset, e);
+                        throw e;
+                    }
+
+                    // Scatter real K/V rows [0..actualChunkLen-1] into staticKvBuffers[chunkOffset..chunkOffset+actualChunkLen-1]
+                    for (int i = 0; i < numLayers; i++) {
+                        String keyName = kvInputNames.keyNames.get(i);
+                        String valName = kvInputNames.valueNames.get(i);
+                        int layerIdx = extractLayerIndex(keyName);
+                        INDArray kRoped = chunkOutputs.get("k_rope_" + layerIdx);
+                        INDArray vHeads = chunkOutputs.get("v_heads_" + layerIdx);
+                        if (kRoped == null || vHeads == null) {
+                            log.warn("[GGUF-KV] Missing chunked prefill K/V for layer {} at offset {}", layerIdx, chunkOffset);
+                            continue;
+                        }
+                        INDArray keyBuf = staticKvBuffers.get(keyName);
+                        INDArray valBuf = staticKvBuffers.get(valName);
+                        INDArray k4d = kRoped.rank() == 4
+                                ? kRoped
+                                : kRoped.reshape(kRoped.size(0), prefillSeqLen, keyBuf.size(2), keyBuf.size(3));
+                        INDArray v4d = vHeads.rank() == 4
+                                ? vHeads
+                                : vHeads.reshape(vHeads.size(0), prefillSeqLen, valBuf.size(2), valBuf.size(3));
+                        keyBuf.get(NDArrayIndex.all(), NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
+                                NDArrayIndex.all(), NDArrayIndex.all())
+                                .assign(k4d.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualChunkLen),
+                                        NDArrayIndex.all(), NDArrayIndex.all()));
+                        valBuf.get(NDArrayIndex.all(), NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
+                                NDArrayIndex.all(), NDArrayIndex.all())
+                                .assign(v4d.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualChunkLen),
+                                        NDArrayIndex.all(), NDArrayIndex.all()));
+                    }
+
+                    // Update recurrent state buffers in place for the next chunk / decode
+                    for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                        INDArray stateOut = chunkOutputs.get(pair.outputName);
+                        if (stateOut != null) {
+                            INDArray existing = recurrentStateBuffers.get(pair.inputName);
+                            if (existing != null) {
+                                existing.assign(stateOut);
+                            }
+                            if (isLastChunk) {
+                                prefillRecurrentCopyDonors.add(stateOut);
+                            }
+                        }
+                    }
+
+                    // Commit async GPU copies before releasing chunk output buffers
+                    Nd4j.getExecutioner().commit();
+
+                    // Close per-layer K/V chunk outputs now that they are committed into staticKvBuffers
+                    for (int i = 0; i < numLayers; i++) {
+                        int layerIdx = extractLayerIndex(kvInputNames.keyNames.get(i));
+                        INDArray kOut = chunkOutputs.get("k_rope_" + layerIdx);
+                        INDArray vOut = chunkOutputs.get("v_heads_" + layerIdx);
+                        if (kOut != null && !kOut.wasClosed()) kOut.close();
+                        if (vOut != null && !vOut.wasClosed()) vOut.close();
+                    }
+
+                    if (!isLastChunk) {
+                        for (INDArray out : chunkOutputs.values()) {
+                            if (out != null && !out.wasClosed()) {
+                                out.close();
+                            }
+                        }
+                    } else {
+                        if (!useNativeMtp && includeTargetHidden) {
+                            INDArray unusedPrefillHidden = chunkOutputs.get(TARGET_HIDDEN_STATES_NAME);
+                            if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
+                                unusedPrefillHidden.close();
+                            }
+                        }
+                        prefillLogits = chunkOutputs.get(effectiveLogitsName);
+                        if (prefillLogits == null) {
+                            throw new RuntimeException("[GGUF-KV] Chunked prefill logits '" + effectiveLogitsName
+                                    + "' not found in outputs: " + chunkOutputs.keySet());
+                        }
+                        logitsSamplePos = usePrefillLastPos
+                                ? 0
+                                : Math.min(actualChunkLen - 1, (int) prefillLogits.shape()[1] - 1);
+                    }
+                }
+            } finally {
+                if (ownsChunkIdsScratch && !chunkIdsScratch.wasClosed()) {
+                    chunkIdsScratch.close();
+                }
+            }
+        } else {
+            if (reuseState != null && reuseState.prefillInputMap != null) {
+                // Reuse path: overwrite in place, keep every address stable.
+                prefillInputMap = reuseState.prefillInputMap;
+                prefillInputIds = prefillInputMap.get(inputIdsName);
+                // Per-sample temporaries (fresh ids, fresh mask) are rebuilt EVERY sample on
+                // this path; on Android the native allocator never returns those arenas, so a
+                // 24-sample calibration ratchets RSS by the churn. Reuse scratch buffers keyed
+                // by (shape,dtype) held on the retained state: fully overwritten before use,
+                // closed with the state, and never exposed as stable plan addresses.
+                Map<String, INDArray> scratch = reuseState.reusedScratch;
+                INDArray freshMask = null;
+                String idsScratchKey = "ids:" + prefillSeqLen;
+                try {
+                    INDArray freshIds = scratch.get(idsScratchKey);
+                    if (freshIds == null) {
+                        freshIds = Nd4j.createFromArray(effectiveTokenIds)
+                                .reshape(1, prefillSeqLen).castTo(DataType.INT64);
+                        scratch.put(idsScratchKey, freshIds);
+                    } else {
+                        for (int i = 0; i < effectiveTokenIds.length; i++) {
+                            freshIds.putScalar(i, effectiveTokenIds[i]);
+                        }
+                    }
+                    prefillInputIds.assign(freshIds);
+                    if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
+                        prefillInputMap.get(posOffsetName).assign(0);
+                    }
+                    if (cachePosName != null && prefillInputMap.containsKey(cachePosName)) {
+                        prefillInputMap.get(cachePosName).assign(0);
+                    }
+                    if (prefillInputMap.containsKey(ACTUAL_SEQUENCE_LENGTH_NAME)) {
+                        prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign(actualPrefillLen);
+                    }
+                    if (causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
+                        String maskScratchKey = "mask:" + prefillSeqLen + ":" + maxKvLen + ":" + maskDtype;
+                        freshMask = scratch.get(maskScratchKey);
+                        INDArray built = fixedBuffers
+                                ? buildPaddedPrefillCausalMask(actualPrefillLen, prefillSeqLen, maxKvLen, maskDtype)
+                                : DecoderInputBuilder.buildInGraphCausalMask(prefillSeqLen, maxKvLen, maskDtype);
+                        if (freshMask == null) {
+                            // First sample: adopt the built mask as the pooled scratch buffer.
+                            freshMask = built;
+                            scratch.put(maskScratchKey, freshMask);
+                        } else {
+                            // Later samples: copy into the pooled scratch and discard the temp.
+                            freshMask.assign(built);
+                            built.close();
+                        }
+                        prefillInputMap.get(causalMaskName).assign(freshMask);
+                        // The scratch buffer itself is retained in the pool for the next
+                        // sample — do NOT close it here; the close() of this state frees it.
+                    }
+                    // Empty-KV sentinels reused as-is (no content). Re-zero recurrent state inputs (no history).
+                    for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                        INDArray st = prefillInputMap.get(pair.inputName);
+                        if (st != null) st.assign(0);
+                    }
+
+                    // CUDA assignment is asynchronous. Keep both source buffers alive through commit;
+                    // closing either one earlier lets the allocator reuse its device memory while the
+                    // copy into the stable captured-plan input is still queued.
+                    Nd4j.getExecutioner().commit();
+                } finally {
+                    // freshMask may be the pooled scratch buffer (retained for later samples);
+                    // close() of this state frees pooled buffers, so nothing to close here.
+                }
+                for (INDArray input : prefillInputMap.values()) {
+                    if (input != null && !input.wasClosed() && input.length() > 0) {
+                        input.syncToDevice();
+                    }
+                }
+            } else {
+                prefillInputIds = Nd4j.createFromArray(effectiveTokenIds)
+                        .reshape(1, prefillSeqLen).castTo(DataType.INT64);
+
+                prefillInputMap = new HashMap<>();
+                prefillInputMap.put(inputIdsName, prefillInputIds);
+
+                if (posOffsetName != null && decoder.hasVariable(posOffsetName)) {
+                    prefillInputMap.put(posOffsetName, Nd4j.scalar(DataType.INT64, 0));
+                }
+                if (cachePosName != null && decoder.hasVariable(cachePosName)) {
+                    prefillInputMap.put(cachePosName, Nd4j.scalar(DataType.INT64, 0));
+                }
+                if (decoder.hasVariable(ACTUAL_SEQUENCE_LENGTH_NAME)) {
+                    prefillInputMap.put(ACTUAL_SEQUENCE_LENGTH_NAME,
+                            Nd4j.scalar(DataType.INT64, actualPrefillLen));
+                }
+                if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
+                    if (fixedBuffers) {
+                        // Build causal mask that only attends to actual token positions,
+                        // masking out the padding region even though the buffer is full-size.
+                        prefillInputMap.put(causalMaskName,
+                                buildPaddedPrefillCausalMask(actualPrefillLen, prefillSeqLen, maxKvLen, maskDtype));
+                    } else {
+                        prefillInputMap.put(causalMaskName,
+                                DecoderInputBuilder.buildInGraphCausalMask(prefillSeqLen, maxKvLen, maskDtype));
+                    }
+                }
+
+                // Empty KV cache inputs — signals attention op to skip in-place scatter
+                for (String keyName : kvInputNames.keyNames) {
+                    if (decoder.hasVariable(keyName)) {
+                        prefillInputMap.put(keyName, Nd4j.empty(decoder.getVariable(keyName).dataType()));
+                    }
+                }
+                for (String valName : kvInputNames.valueNames) {
+                    if (decoder.hasVariable(valName)) {
+                        prefillInputMap.put(valName, Nd4j.empty(decoder.getVariable(valName).dataType()));
+                    }
+                }
+
+                // Zero-filled recurrent state inputs for prefill (zeros = no prior history)
+                // Shapes are derived from the ops that consume each state placeholder.
+                // A discovered pair with an underivable shape is a construction error, not
+                // a warning: the plan will later refuse the unresolved external input.
+                for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                    if (decoder.hasVariable(pair.inputName)) {
+                        DataType dt = decoder.getVariable(pair.inputName).dataType();
+                        long[] stateShape = requireRecurrentStateShape(decoder, pair);
+                        prefillInputMap.put(pair.inputName, Nd4j.zeros(dt, stateShape));
+                    }
+                }
+            }
+
+            try {
+                putRecurrentCommitFlag(prefillInputMap);
+                prefillOutputs = decoder.output(
+                        prefillInputMap, prefillOutputNames.toArray(new String[0]));
+            } catch (Exception e) {
+                log.error("[GGUF-KV] Prefill decoder.output() failed", e);
+                throw e;
+            }
+
+            log.info("[GGUF-KV] Prefill returned {} outputs: {} (prefillLastPos={})",
+                    prefillOutputs.size(), prefillOutputs.keySet(), usePrefillLastPos);
+            try (LongPointer pu = new LongPointer(1);
+                 LongPointer pr = new LongPointer(1)) {
+                var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                int dev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+                nativeOps.getMemoryPoolStats(dev, pu, pr);
+                System.err.printf("[DSP-TRACE] prefill-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
+            }
+            targetPrefillHidden = useNativeMtp ? prefillOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
+            if (!useNativeMtp && includeTargetHidden) {
+                INDArray unusedPrefillHidden = prefillOutputs.get(TARGET_HIDDEN_STATES_NAME);
+                if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
+                    unusedPrefillHidden.close();
+                }
+            }
+            if (useNativeMtp && targetPrefillHidden == null) {
+                throw new IllegalStateException("Bundled MTP graph did not return " + TARGET_HIDDEN_STATES_NAME
+                        + " during target prefill");
+            }
+
+            prefillLogits = prefillOutputs.get(effectiveLogitsName);
+            if (prefillLogits == null) {
+                throw new RuntimeException("[GGUF-KV] Prefill logits '" + effectiveLogitsName
+                        + "' not found in outputs: " + prefillOutputs.keySet());
+            }
+            logitsSamplePos = Math.min(actualPrefillLen - 1, (int) prefillLogits.shape()[1] - 1);
+            if (usePrefillLastPos) {
+                // lm_logits_last is already last-position only — always sample from index 0
+                logitsSamplePos = 0;
             }
         }
-        if (useNativeMtp && targetPrefillHidden == null) {
-            throw new IllegalStateException("Bundled MTP graph did not return " + TARGET_HIDDEN_STATES_NAME
-                    + " during target prefill");
-        }
 
-        // Sample first token from prefill logits.
-        // When fixedBuffers is active, the logits tensor has shape [1, prefillSeqLen, vocab]
-        // where prefillSeqLen includes padding. The real last token is at actualPrefillLen-1.
-        // When usePrefillLastPos=true, the shape is [B, 1, vocab] and the only valid index is 0.
-        INDArray prefillLogits = prefillOutputs.get(effectiveLogitsName);
-        if (prefillLogits == null) {
-            throw new RuntimeException("[GGUF-KV] Prefill logits '" + effectiveLogitsName
-                    + "' not found in outputs: " + prefillOutputs.keySet());
-        }
         // The target's logits vocabulary: the draft model's logits must share it (checked when it is prepared).
         final long targetVocabSize = prefillLogits.size(prefillLogits.rank() - 1);
-        // Clamp to the actual logits seq dim (see generateNative): no-op for the padded
-        // [1, prefillSeqLen, vocab] case here, but guards an UNCHECKED OOB read if a model
-        // ever exports last-position-only [1, 1, vocab] logits on this path too.
-        // When usePrefillLastPos=true, shape is [1, 1, vocab] → samplePos=0 always.
-        int logitsSamplePos = Math.min(actualPrefillLen - 1, (int) prefillLogits.shape()[1] - 1);
-        if (usePrefillLastPos) {
-            // lm_logits_last is already last-position only — always sample from index 0
-            logitsSamplePos = 0;
-        }
         log.info("[GGUF-KV] Prefill logits shape: {} samplePos={} (actualPrefillLen={} lastPosOpt={})",
                 Arrays.toString(prefillLogits.shape()), logitsSamplePos, actualPrefillLen, usePrefillLastPos);
         {
@@ -2489,11 +2903,22 @@ public class GenerationPipeline implements AutoCloseable {
                 SameDiffMemoryUtils.trimAllDevicePools();
                 log.info("[GGUF-KV] One-shot token budget exhausted by prefill; skipping decode warmup");
             }
-            closePrefillOutputs(prefillOutputs, effectiveLogitsName);
+            if (prefillOutputs != null) {
+                closePrefillOutputs(prefillOutputs, effectiveLogitsName);
+            }
+            for (INDArray donor : prefillRecurrentCopyDonors) {
+                if (donor != null && !donor.wasClosed()) donor.close();
+            }
             // Non-reuse owns prefillInputMap and frees it here; on reuse it is the retained state's own
             // field and is freed by the caller via reuseState.close() (the caller drops the cache).
             if (reuseState == null) {
                 for (INDArray v : prefillInputMap.values()) { if (v != null && !v.wasClosed()) v.close(); }
+                if (staticKvBuffers != null) {
+                    for (INDArray v : staticKvBuffers.values()) { if (v != null && !v.wasClosed()) v.close(); }
+                }
+                if (recurrentStateBuffers != null) {
+                    for (INDArray v : recurrentStateBuffers.values()) { if (v != null && !v.wasClosed()) v.close(); }
+                }
             }
             List<Integer> tokens = new ArrayList<>();
             tokens.add(firstTokenId);
@@ -2511,8 +2936,11 @@ public class GenerationPipeline implements AutoCloseable {
         // ══════════════════════════════════════════════════════════════════════
         // STEP 2: Initialize static KV buffers from prefill K/V outputs
         // Shape: [batch, maxKvLen, numKVHeads, headDim] (BSHD layout)
+        // (Skipped for chunked prefill — staticKvBuffers & recurrentStateBuffers
+        //  were already populated and committed across chunks in STEP 1.)
         // ══════════════════════════════════════════════════════════════════════
 
+        if (!chunkedPrefill) {
         // QUANTIZED strategy validation: reject combination with rotating KV.
         // Rotating KV changes physical write slots per step; the quantize-archive step (which
         // runs between generate calls, not per-decode-step) would need to track eviction order.
@@ -2526,15 +2954,15 @@ public class GenerationPipeline implements AutoCloseable {
                     "KvCacheStrategy.QUANTIZED is not compatible with rotatingKvEnabled=true. "
                     + "Use STATIC strategy with rotating KV, or QUANTIZED without rotating KV.");
         }
-        int kvQuantFormat = isQuantizedKv ? config.getKvQuantFormat() : 0;
+        kvQuantFormat = isQuantizedKv ? config.getKvQuantFormat() : 0;
 
         log.info("[GGUF-KV] STEP 2: numLayers={} keyNames.size={} quantized={} format={}",
                 numLayers, kvInputNames.keyNames.size(), isQuantizedKv, kvQuantFormat);
-        Map<String, INDArray> staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
+        staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
                 ? reuseState.staticKvBuffers : new LinkedHashMap<>();
         // QUANTIZED: separate INT8-compressed buffers, each row carrying its own FLOAT32 scale
         // (ADR 0107 V2 row-inline), sized only to the active prefill region.
-        Map<String, INDArray> quantizedKvBuffers = isQuantizedKv
+        quantizedKvBuffers = isQuantizedKv
                 ? (reuseState != null && reuseState.quantizedKvBuffers != null
                         ? reuseState.quantizedKvBuffers : new LinkedHashMap<>())
                 : null;
@@ -2675,7 +3103,7 @@ public class GenerationPipeline implements AutoCloseable {
         // V2 wiring: re-index quantizedKvBuffers under the ORIGINAL KV variable names
         // (same as staticKvBuffers keys) so the frozen decode plan's ext-input indices remain valid
         // — the plan sees the same slot index, now pointing to an INT8 buffer.
-        boolean isQuantizedV2 = isQuantizedKv && (quantizedKvBuffers != null && !quantizedKvBuffers.isEmpty());
+        isQuantizedV2 = isQuantizedKv && (quantizedKvBuffers != null && !quantizedKvBuffers.isEmpty());
         if (isQuantizedV2) {
             // Build a new INT8 map under ORIGINAL key names (not _q suffixed)
             Map<String, INDArray> int8KvByOrigName = new LinkedHashMap<>();
@@ -2731,8 +3159,7 @@ public class GenerationPipeline implements AutoCloseable {
         // the new prefill state into the RETAINED buffer in place (stable address); else dup fresh.
         // CUDA assign/dup is asynchronous, so retain each source until the warmup's host-visible logits
         // prove that the dependent decode work has completed.
-        List<INDArray> prefillRecurrentCopyDonors = new ArrayList<>();
-        Map<String, INDArray> recurrentStateBuffers = reuseState != null && reuseState.recurrentStateBuffers != null
+        recurrentStateBuffers = reuseState != null && reuseState.recurrentStateBuffers != null
                 ? reuseState.recurrentStateBuffers : new LinkedHashMap<>();
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             INDArray stateOut = prefillOutputs.get(pair.outputName);
@@ -2757,6 +3184,7 @@ public class GenerationPipeline implements AutoCloseable {
         // can read recurrent state mid-write (observed as all-Inf/NaN at gated_delta_rule on
         // the second generate, timing-dependent). One commit per generate is negligible cost.
         Nd4j.getExecutioner().commit();
+        } // end if (!chunkedPrefill)
 
         // ── Session-owned state rebinding (EXPERIMENTAL, review round 4) ──
         // STATUS: not a validated cross-session fix. The 2026-06 proc-460 run
@@ -3560,6 +3988,12 @@ public class GenerationPipeline implements AutoCloseable {
                     + " exceeds maxPrefillLength=" + maxPrefill
                     + "; fixed-buffer prefill cannot truncate input. Supply a shorter prompt or "
                     + "configure sufficient prefill capacity before loading the pipeline.");
+        }
+        int maxKv = config.getMaxKvCacheLength();
+        if (maxPrefill <= 0 && config.getPrefillChunkSize() > 0 && maxKv > 1 && promptLength >= maxKv) {
+            throw new IllegalArgumentException("Prompt length " + promptLength
+                    + " exceeds maxPrefillLength=" + (maxKv - 1)
+                    + "; chunked prefill requires headroom within maxKvCacheLength=" + maxKv + ".");
         }
     }
 
@@ -4412,10 +4846,13 @@ public class GenerationPipeline implements AutoCloseable {
             DecodePolicy requestPolicy = activeDecodePolicy();
             InGraphKvState candidate = cachedFixedBufferState;
             cachedFixedBufferState = null;
+            long expectedMaxKv = resolveFixedBufferMaxKvLen(
+                    config, maxNewTokens, frozenDecodeWindow(requestPolicy, candidate));
+            int expectedPrefillSeqLen = expectedFixedBufferPrefillSeqLen(
+                    kvInputNames, requestPolicy, expectedMaxKv, promptTokenIds.length);
             boolean signatureMatches = !candidate.closed
-                    && candidate.prefillSeqLen == config.getMaxPrefillLength()
-                    && candidate.maxKvLen == resolveFixedBufferMaxKvLen(
-                            config, maxNewTokens, frozenDecodeWindow(requestPolicy, candidate));
+                    && candidate.prefillSeqLen == expectedPrefillSeqLen
+                    && candidate.maxKvLen == expectedMaxKv;
             if (signatureMatches) {
                 // Retained state transfers into this generate: same plan, same buffers,
                 // STEP 1 re-prefills in place. Do NOT close it — prefillWarmupAndFreeze
@@ -5483,15 +5920,18 @@ public class GenerationPipeline implements AutoCloseable {
                 // speculative plan for a scalar policy computes W rows per token to keep
                 // one (27B NVFP4 greedy: 9.94 vs 10.36 tok/s on a width-1 plan), so a
                 // policy whose window differs re-freezes at its own width.
-                int expectedWindow = Math.max(1, activeDecodePolicy().windowMax);
+                DecodePolicy sessionPolicy = activeDecodePolicy();
+                int expectedWindow = Math.max(1, sessionPolicy.windowMax);
                 long expectedMaxKvLen = resolveFixedBufferMaxKvLen(config, resolvedCapacity, expectedWindow);
+                int expectedPrefillSeqLen = expectedFixedBufferPrefillSeqLen(
+                        kvInputNames, sessionPolicy, expectedMaxKvLen, promptTokenIds.length);
                 boolean windowMatches = candidate.decodeInputIds != null
                         && candidate.decodeInputIds.size(1) == expectedWindow;
                 // Same signature as the one-shot guard: a prefix-cache suffix state (prefillSeqLen =
                 // its prompt length) reaches this cache through closeSession, and with a configured
                 // maxKvCacheLength its envelope equals the expected one.
                 if (fixedBuffers && !candidate.closed
-                        && candidate.prefillSeqLen == config.getMaxPrefillLength()
+                        && candidate.prefillSeqLen == expectedPrefillSeqLen
                         && candidate.maxKvLen == expectedMaxKvLen && windowMatches) {
                     reuseState = candidate;
                     log.info("[GenerationSession] reusing fixed-buffer DSP state (maxKvLen={})",
@@ -6403,6 +6843,126 @@ public class GenerationPipeline implements AutoCloseable {
             return cast;
         }
         return mask;
+    }
+
+    /**
+     * Build a causal attention bias mask for one fixed-size chunk of chunked prefill.
+     *
+     * <p>Shape: {@code [1, 1, chunkSize, maxKvLen]}. Real query row {@code q}
+     * ({@code 0 <= q < actualChunkLen}) corresponds to logical sequence position
+     * {@code chunkOffset + q} and attends to keys {@code 0 .. chunkOffset + q} (unmasked {@code 0.0f})
+     * while masking all future keys ({@code maskVal}). Padding query rows
+     * ({@code actualChunkLen <= q < chunkSize}) attend only to key {@code 0} so FP16 softmax
+     * remains numerically finite without influencing any real query row.</p>
+     */
+    static INDArray buildChunkedPrefillCausalMask(
+            int chunkOffset, int actualChunkLen, int chunkSize, long maxKvLen, DataType dtype) {
+        int Q = chunkSize;
+        int K = (int) maxKvLen;
+        float maskVal = (dtype == DataType.HALF || dtype == DataType.FLOAT16) ? -65504.0f : -1e9f;
+        INDArray mask = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, 1, chunkSize, maxKvLen}, 'c');
+        if (Q > 0 && K > 0) {
+            FloatPointer fp = new FloatPointer(mask.data().addressPointer());
+            float[] row = new float[K];
+            for (int q = 0; q < Q; q++) {
+                fillChunkedPrefillCausalMaskRow(row, chunkOffset, actualChunkLen, q, maskVal);
+                fp.position((long) q * K).put(row, 0, K);
+            }
+            Nd4j.getAffinityManager().tagLocation(mask, AffinityManager.Location.HOST);
+        }
+        if (dtype != DataType.FLOAT) {
+            INDArray cast = mask.castTo(dtype);
+            mask.close();
+            return cast;
+        }
+        return mask;
+    }
+
+    /**
+     * Populate one row ({@code row.length == maxKvLen}) of a chunked-prefill causal attention mask.
+     * Pure-Java helper shared with unit tests so mask semantics are verified independent of native backend loading.
+     */
+    static void fillChunkedPrefillCausalMaskRow(
+            float[] row, int chunkOffset, int actualChunkLen, int q, float maskVal) {
+        int K = row.length;
+        if (K == 0) {
+            return;
+        }
+        Arrays.fill(row, maskVal);
+        if (q < actualChunkLen) {
+            int unmaskedEnd = Math.min(K, Math.max(0, chunkOffset + q + 1));
+            if (unmaskedEnd > 0) {
+                Arrays.fill(row, 0, unmaskedEnd, 0.0f);
+            }
+        } else {
+            // Padding query row attends ONLY key 0 for FP16 softmax safety.
+            row[0] = 0.0f;
+        }
+    }
+
+    /**
+     * Check whether the decoder graph and pipeline config satisfy all structural preconditions for
+     * fixed-chunk prefill.
+     */
+    static boolean canUseChunkedPrefill(
+            GenerationPipelineConfig config,
+            SameDiff decoder,
+            ModelIOConfig.KVCacheNames kvInputNames,
+            boolean useNativeDraft,
+            boolean useNativeMtp) {
+        if (config == null || decoder == null || kvInputNames == null) {
+            return false;
+        }
+        if (config.getPrefillChunkSize() <= 0
+                || config.getKvCacheStrategy() != KvCacheStrategy.STATIC
+                || config.isRotatingKvEnabled()
+                || useNativeDraft
+                || useNativeMtp) {
+            return false;
+        }
+        if (kvInputNames.keyNames == null || kvInputNames.keyNames.isEmpty()
+                || kvInputNames.valueNames == null
+                || kvInputNames.keyNames.size() != kvInputNames.valueNames.size()) {
+            return false;
+        }
+        for (int i = 0; i < kvInputNames.keyNames.size(); i++) {
+            SDVariable kVar = decoder.getVariable(kvInputNames.keyNames.get(i));
+            SDVariable vVar = decoder.getVariable(kvInputNames.valueNames.get(i));
+            if (kVar == null || vVar == null) {
+                return false;
+            }
+            long[] ks = kVar.getShape();
+            long[] vs = vVar.getShape();
+            if (ks == null || ks.length < 4 || ks[2] <= 0 || ks[3] <= 0
+                    || vs == null || vs.length < 4 || vs[2] <= 0 || vs[3] <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int expectedFixedBufferPrefillSeqLen(
+            ModelIOConfig.KVCacheNames kvInputNames,
+            DecodePolicy policy,
+            long expectedMaxKvLen,
+            int actualPrefillLen) {
+        int chunkSize = config.getPrefillChunkSize();
+        if (chunkSize > 0) {
+            SpeculativeDrafter drafter = config.getSpeculativeDrafter() == null
+                    ? SpeculativeDrafter.AUTO : config.getSpeculativeDrafter();
+            boolean speculating = policy.kind == DecodePolicyKind.SPECULATIVE
+                    && config.getMaxSpeculativeTokens() > 0;
+            boolean useNativeDraft = usesNativeDraft(policy);
+            boolean useNativeMtp = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
+                    && drafter != SpeculativeDrafter.DRAFT && hasBundledMtpGraph();
+            if (canUseChunkedPrefill(config, decoder, kvInputNames, useNativeDraft, useNativeMtp)
+                    && chunkSize < expectedMaxKvLen
+                    && (((long) Math.max(0, actualPrefillLen - 1) / chunkSize) * chunkSize + chunkSize
+                            <= expectedMaxKvLen)) {
+                return chunkSize;
+            }
+        }
+        return config.getMaxPrefillLength();
     }
 
     private boolean hasBundledMtpGraph() {
@@ -10288,7 +10848,8 @@ public class GenerationPipeline implements AutoCloseable {
      */
     public static final class ModelMetadata {
         private static final ModelMetadata EMPTY = new ModelMetadata(
-                -1, -1, -1, null, null, Collections.emptySet(), Collections.emptySet());
+                -1, -1, -1, null, null, Collections.emptySet(), Collections.emptySet(),
+                0, 0, 0, 0L, 0, 0, 0L, 0);
 
         private final int bosTokenId;
         private final int eosTokenId;
@@ -10303,6 +10864,14 @@ public class GenerationPipeline implements AutoCloseable {
         private final String chatTemplate;
         private final Set<Integer> stopTokenIds;
         private final Set<Integer> specialTokenIds;
+        private final int contextLength;
+        private final int numLayers;
+        private final int attentionLayers;
+        private final long hiddenSize;
+        private final int numKvHeads;
+        private final int headDim;
+        private final long modelBytes;
+        private final int kvElementBytes;
 
         private ModelMetadata(
                 int bosTokenId,
@@ -10311,7 +10880,15 @@ public class GenerationPipeline implements AutoCloseable {
                 Boolean addBosToken,
                 String chatTemplate,
                 Set<Integer> stopTokenIds,
-                Set<Integer> specialTokenIds) {
+                Set<Integer> specialTokenIds,
+                int contextLength,
+                int numLayers,
+                int attentionLayers,
+                long hiddenSize,
+                int numKvHeads,
+                int headDim,
+                long modelBytes,
+                int kvElementBytes) {
             this.bosTokenId = bosTokenId;
             this.eosTokenId = eosTokenId;
             this.padTokenId = padTokenId;
@@ -10319,6 +10896,14 @@ public class GenerationPipeline implements AutoCloseable {
             this.chatTemplate = chatTemplate;
             this.stopTokenIds = immutableTokenIds(stopTokenIds);
             this.specialTokenIds = immutableTokenIds(specialTokenIds);
+            this.contextLength = Math.max(0, contextLength);
+            this.numLayers = Math.max(0, numLayers);
+            this.attentionLayers = Math.max(0, attentionLayers);
+            this.hiddenSize = Math.max(0L, hiddenSize);
+            this.numKvHeads = Math.max(0, numKvHeads);
+            this.headDim = Math.max(0, headDim);
+            this.modelBytes = Math.max(0L, modelBytes);
+            this.kvElementBytes = Math.max(0, kvElementBytes);
         }
 
         public static ModelMetadata empty() {
@@ -10350,7 +10935,41 @@ public class GenerationPipeline implements AutoCloseable {
                 Set<Integer> stopTokenIds,
                 Set<Integer> specialTokenIds) {
             return new ModelMetadata(bosTokenId, eosTokenId, padTokenId, addBosToken,
-                    chatTemplate, stopTokenIds, specialTokenIds);
+                    chatTemplate, stopTokenIds, specialTokenIds,
+                    0, 0, 0, 0L, 0, 0, 0L, 0);
+        }
+
+        /**
+         * Return a copy carrying model geometry (context length, layer/KV dimensions, weight size)
+         * for hardware- and model-aware runtime envelope sizing.
+         */
+        public ModelMetadata withGeometry(
+                int contextLength,
+                int numLayers,
+                int attentionLayers,
+                long hiddenSize,
+                int numKvHeads,
+                int headDim,
+                long modelBytes,
+                int kvElementBytes) {
+            return new ModelMetadata(
+                    bosTokenId, eosTokenId, padTokenId, addBosToken,
+                    chatTemplate, stopTokenIds, specialTokenIds,
+                    contextLength, numLayers, attentionLayers,
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes);
+        }
+
+        /** Convenience overload defaulting {@code kvElementBytes} to 0 (inferred from graph / FP16). */
+        public ModelMetadata withGeometry(
+                int contextLength,
+                int numLayers,
+                int attentionLayers,
+                long hiddenSize,
+                int numKvHeads,
+                int headDim,
+                long modelBytes) {
+            return withGeometry(contextLength, numLayers, attentionLayers,
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes);
         }
 
         private static Set<Integer> immutableTokenIds(Set<Integer> tokenIds) {
@@ -10396,6 +11015,38 @@ public class GenerationPipeline implements AutoCloseable {
 
         public Set<Integer> getSpecialTokenIds() {
             return specialTokenIds;
+        }
+
+        public int getContextLength() {
+            return contextLength;
+        }
+
+        public int getNumLayers() {
+            return numLayers;
+        }
+
+        public int getAttentionLayers() {
+            return attentionLayers;
+        }
+
+        public long getHiddenSize() {
+            return hiddenSize;
+        }
+
+        public int getNumKvHeads() {
+            return numKvHeads;
+        }
+
+        public int getHeadDim() {
+            return headDim;
+        }
+
+        public long getModelBytes() {
+            return modelBytes;
+        }
+
+        public int getKvElementBytes() {
+            return kvElementBytes;
         }
     }
 

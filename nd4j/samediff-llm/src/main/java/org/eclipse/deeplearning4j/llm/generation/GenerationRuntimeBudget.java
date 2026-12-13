@@ -1,0 +1,719 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.llm.generation;
+
+import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.factory.Nd4j;
+
+import java.lang.management.ManagementFactory;
+import java.lang.management.OperatingSystemMXBean;
+import java.lang.reflect.Method;
+
+/**
+ * Hardware- and model-aware runtime envelope planner for {@link GenerationPipeline}.
+ *
+ * <p>Computes the effective {@code maxKvCacheLength}, {@code maxPrefillLength}, and
+ * {@code prefillChunkSize} from model geometry ({@link GenerationPipeline.ModelMetadata}),
+ * KV cache representation, and available device/host memory while always honoring explicit
+ * manual overrides.</p>
+ */
+@Slf4j
+public final class GenerationRuntimeBudget {
+
+    /** Standard DSP-cache-friendly KV cache capacity buckets (in tokens). */
+    static final int[] KV_BUCKETS = new int[]{
+            2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072
+    };
+
+    private static final long MIB = 1024L * 1024L;
+    private static final long GIB = 1024L * MIB;
+    private static final long RUNTIME_OVERHEAD_BYTES = 256L * MIB;
+    private static final long MIN_SAFETY_RESERVE_BYTES = 512L * MIB;
+    private static final long PRE_LOAD_MIN_RESERVE_BYTES = 1024L * MIB;
+    private static final int DEFAULT_FALLBACK_DECLARED_CONTEXT = 32768;
+    private static final int MIN_DECODE_HEADROOM = 256;
+    private static final int MAX_DECODE_HEADROOM = 4096;
+    private static final int LARGE_CHUNK_SIZE = 2048;
+    private static final int MEDIUM_CHUNK_SIZE = 1024;
+    private static final int SMALL_CHUNK_SIZE = 512;
+
+    private GenerationRuntimeBudget() {
+    }
+
+    /** How the runtime envelope was determined. */
+    public enum SizingMode {
+        /** Automatically derived from model geometry and available memory. */
+        AUTO,
+        /** One or more envelope bounds were explicitly requested by caller/config. */
+        MANUAL,
+        /** Variable-shape / unbounded mode (no fixed-buffer prefill or KV ceiling configured). */
+        UNBOUNDED
+    }
+
+    /**
+     * Immutable runtime sizing envelope resolved for a {@link GenerationPipeline}.
+     */
+    public static final class RuntimeEnvelope {
+        private final int declaredContextLength;
+        private final int maxPrefillLength;
+        private final int maxKvCacheLength;
+        private final int prefillChunkSize;
+        private final long estimatedWeightBytes;
+        private final long estimatedKvBytes;
+        private final long estimatedPrefillActivationBytes;
+        private final long availableMemoryBytes;
+        private final SizingMode sizingMode;
+        private final String summary;
+
+        public RuntimeEnvelope(
+                int declaredContextLength,
+                int maxPrefillLength,
+                int maxKvCacheLength,
+                int prefillChunkSize,
+                long estimatedWeightBytes,
+                long estimatedKvBytes,
+                long estimatedPrefillActivationBytes,
+                long availableMemoryBytes,
+                SizingMode sizingMode,
+                String summary) {
+            this.declaredContextLength = Math.max(0, declaredContextLength);
+            this.maxPrefillLength = Math.max(0, maxPrefillLength);
+            this.maxKvCacheLength = Math.max(0, maxKvCacheLength);
+            this.prefillChunkSize = Math.max(0, prefillChunkSize);
+            this.estimatedWeightBytes = Math.max(0L, estimatedWeightBytes);
+            this.estimatedKvBytes = Math.max(0L, estimatedKvBytes);
+            this.estimatedPrefillActivationBytes = Math.max(0L, estimatedPrefillActivationBytes);
+            this.availableMemoryBytes = Math.max(0L, availableMemoryBytes);
+            this.sizingMode = sizingMode == null ? SizingMode.UNBOUNDED : sizingMode;
+            this.summary = summary == null ? "" : summary;
+        }
+
+        public int getDeclaredContextLength() {
+            return declaredContextLength;
+        }
+
+        public int getMaxPrefillLength() {
+            return maxPrefillLength;
+        }
+
+        public int getMaxKvCacheLength() {
+            return maxKvCacheLength;
+        }
+
+        public int getPrefillChunkSize() {
+            return prefillChunkSize;
+        }
+
+        public long getEstimatedWeightBytes() {
+            return estimatedWeightBytes;
+        }
+
+        public long getEstimatedKvBytes() {
+            return estimatedKvBytes;
+        }
+
+        public long getEstimatedPrefillActivationBytes() {
+            return estimatedPrefillActivationBytes;
+        }
+
+        public long getAvailableMemoryBytes() {
+            return availableMemoryBytes;
+        }
+
+        public SizingMode getSizingMode() {
+            return sizingMode;
+        }
+
+        public String getSummary() {
+            return summary;
+        }
+
+        /** Estimated working memory for KV cache + prefill activations (excluding weights). */
+        public long estimatedWorkingMemoryBytes() {
+            return estimatedKvBytes + estimatedPrefillActivationBytes;
+        }
+
+        /** Estimated total memory including model weights, KV cache, and prefill activations. */
+        public long estimatedTotalMemoryBytes() {
+            return estimatedWeightBytes + estimatedKvBytes + estimatedPrefillActivationBytes;
+        }
+
+        /**
+         * Effective maximum prompt input length enforced at prefill admission.
+         * Prefers {@code maxPrefillLength}, falls back to {@code maxKvCacheLength - 1},
+         * then {@code declaredContextLength}.
+         */
+        public int effectiveInputCeiling() {
+            if (maxPrefillLength > 0) {
+                return maxPrefillLength;
+            }
+            if (maxKvCacheLength > 1) {
+                return maxKvCacheLength - 1;
+            }
+            return declaredContextLength;
+        }
+
+        @Override
+        public String toString() {
+            return summary;
+        }
+    }
+
+    /**
+     * Plan a runtime envelope using live device/host memory detection (post-model-load:
+     * weights are already resident in memory when called from {@link GenerationPipeline#create}).
+     */
+    public static RuntimeEnvelope planForLoadedPipeline(
+            GenerationPipeline.ModelMetadata metadata,
+            KvCacheStrategy kvStrategy,
+            int kvQuantFormat,
+            int turboQuantBits,
+            int requestedMaxPrefill,
+            int requestedMaxKv,
+            int requestedPrefillChunk,
+            boolean autoSize) {
+        long availableBytes = detectPostLoadAvailableMemoryBytes();
+        return plan(
+                metadata,
+                kvStrategy,
+                kvQuantFormat,
+                turboQuantBits,
+                availableBytes,
+                false,
+                requestedMaxPrefill,
+                requestedMaxKv,
+                requestedPrefillChunk,
+                autoSize);
+    }
+
+    /**
+     * Plan a runtime envelope before model weights are loaded (e.g., CLI/UI preview or pre-flight sizing).
+     */
+    public static RuntimeEnvelope planBeforeModelLoad(
+            GenerationPipeline.ModelMetadata metadata,
+            KvCacheStrategy kvStrategy,
+            int kvQuantFormat,
+            int turboQuantBits,
+            long totalAvailableMemoryBytes,
+            int requestedMaxPrefill,
+            int requestedMaxKv,
+            int requestedPrefillChunk,
+            boolean autoSize) {
+        long mem = totalAvailableMemoryBytes > 0 ? totalAvailableMemoryBytes : detectTotalHostOrDeviceMemoryBytes();
+        return plan(
+                metadata,
+                kvStrategy,
+                kvQuantFormat,
+                turboQuantBits,
+                mem,
+                true,
+                requestedMaxPrefill,
+                requestedMaxKv,
+                requestedPrefillChunk,
+                autoSize);
+    }
+
+    /**
+     * Deterministic runtime envelope planner.
+     *
+     * @param metadata                  model geometry metadata (may be empty)
+     * @param kvStrategy                active KV cache strategy
+     * @param kvQuantFormat             KV quantization format (when strategy is QUANTIZED)
+     * @param turboQuantBits            TurboQuant bit width (when strategy is TURBOQUANT)
+     * @param availableMemoryBytes      available device/host bytes
+     * @param availableIncludesWeights  true if model weights must be subtracted from {@code availableMemoryBytes};
+     *                                  false if {@code availableMemoryBytes} is already post-load free memory
+     * @param requestedMaxPrefill       caller-requested maxPrefillLength (0 = unspecified)
+     * @param requestedMaxKv            caller-requested maxKvCacheLength (0 = unspecified)
+     * @param requestedPrefillChunk     caller-requested prefillChunkSize (0 = unspecified)
+     * @param autoSize                  whether automatic envelope sizing is enabled
+     */
+    public static RuntimeEnvelope plan(
+            GenerationPipeline.ModelMetadata metadata,
+            KvCacheStrategy kvStrategy,
+            int kvQuantFormat,
+            int turboQuantBits,
+            long availableMemoryBytes,
+            boolean availableIncludesWeights,
+            int requestedMaxPrefill,
+            int requestedMaxKv,
+            int requestedPrefillChunk,
+            boolean autoSize) {
+        GenerationPipeline.ModelMetadata meta = metadata == null ? GenerationPipeline.ModelMetadata.empty() : metadata;
+        KvCacheStrategy strategy = kvStrategy == null ? KvCacheStrategy.STATIC : kvStrategy;
+        int declaredCtx = Math.max(0, meta.getContextLength());
+        long weightBytes = Math.max(0L, meta.getModelBytes());
+        long kvBytesPerToken = estimateKvBytesPerToken(meta, strategy, kvQuantFormat, turboQuantBits);
+
+        int reqPrefill = Math.max(0, requestedMaxPrefill);
+        int reqKv = Math.max(0, requestedMaxKv);
+        int reqChunk = Math.max(0, requestedPrefillChunk);
+        boolean hasManualRequest = reqPrefill > 0 || reqKv > 0 || reqChunk > 0;
+
+        if (!autoSize && !hasManualRequest) {
+            int estTokens = declaredCtx > 0 ? declaredCtx : 0;
+            long kvEst = estTokens > 0 ? safeMul(kvBytesPerToken, estTokens) : 0L;
+            String summary = formatSummary(SizingMode.UNBOUNDED, declaredCtx, 0, 0, 0, weightBytes, kvEst, 0L, availableMemoryBytes);
+            return new RuntimeEnvelope(
+                    declaredCtx, 0, 0, 0,
+                    weightBytes, kvEst, 0L, availableMemoryBytes,
+                    SizingMode.UNBOUNDED, summary);
+        }
+
+        long usableRuntimeBytes = computeUsableRuntimeBytes(availableMemoryBytes, weightBytes, availableIncludesWeights);
+
+        if (!autoSize) {
+            // Preserve legacy non-auto manual behavior while reporting accurate memory estimates.
+            int effPrefill = reqPrefill;
+            int effKv = reqKv;
+            if (effPrefill > 0 && effKv > 0 && effKv <= effPrefill) {
+                effKv = effPrefill + MIN_DECODE_HEADROOM;
+            }
+            int effChunk = clampChunkSize(reqChunk, effPrefill, effKv, strategy);
+            int kvForEstimate = effKv > 0 ? effKv : (effPrefill > 0 ? effPrefill + 1024 : declaredCtx);
+            int stepLen = effChunk > 0 ? effChunk : (effPrefill > 0 ? effPrefill : Math.min(2048, kvForEstimate));
+            long kvBytes = kvForEstimate > 0 ? safeMul(kvBytesPerToken, kvForEstimate) : 0L;
+            long actBytes = stepLen > 0 ? estimatePrefillActivationBytes(meta, stepLen, Math.max(kvForEstimate, stepLen)) : 0L;
+            String summary = formatSummary(SizingMode.MANUAL, declaredCtx, effPrefill, effKv, effChunk,
+                    weightBytes, kvBytes, actBytes, availableMemoryBytes);
+            return new RuntimeEnvelope(
+                    declaredCtx, effPrefill, effKv, effChunk,
+                    weightBytes, kvBytes, actBytes, availableMemoryBytes,
+                    SizingMode.MANUAL, summary);
+        }
+
+        // Auto-sizing active (with optional partial or full manual overrides).
+        int upperCap = declaredCtx > 0 ? declaredCtx : DEFAULT_FALLBACK_DECLARED_CONTEXT;
+
+        if (reqKv > 0) {
+            int effKv = reqKv;
+            int effPrefill;
+            if (reqPrefill > 0) {
+                effPrefill = reqPrefill;
+                if (effKv <= effPrefill) {
+                    effKv = effPrefill + MIN_DECODE_HEADROOM;
+                }
+            } else {
+                effPrefill = Math.max(Math.min(512, effKv - 1), effKv - decodeHeadroomFor(effKv));
+            }
+            int effChunk = resolveAutoOrRequestedChunk(reqChunk, effPrefill, effKv, strategy);
+            int stepLen = effChunk > 0 ? effChunk : effPrefill;
+            long kvBytes = safeMul(kvBytesPerToken, effKv);
+            long actBytes = estimatePrefillActivationBytes(meta, stepLen, effKv);
+            String summary = formatSummary(SizingMode.MANUAL, declaredCtx, effPrefill, effKv, effChunk,
+                    weightBytes, kvBytes, actBytes, availableMemoryBytes);
+            return new RuntimeEnvelope(
+                    declaredCtx, effPrefill, effKv, effChunk,
+                    weightBytes, kvBytes, actBytes, availableMemoryBytes,
+                    SizingMode.MANUAL, summary);
+        }
+
+        if (reqPrefill > 0) {
+            int minRequiredKv = reqPrefill + decodeHeadroomFor(reqPrefill + MIN_DECODE_HEADROOM);
+            int effKv = pickFittingKvAtLeast(minRequiredKv, Math.max(upperCap, minRequiredKv),
+                    reqPrefill, reqChunk, meta, strategy, kvBytesPerToken, usableRuntimeBytes);
+            if (effKv <= reqPrefill) {
+                effKv = reqPrefill + MIN_DECODE_HEADROOM;
+            }
+            int effChunk = resolveAutoOrRequestedChunk(reqChunk, reqPrefill, effKv, strategy);
+            int stepLen = effChunk > 0 ? effChunk : reqPrefill;
+            long kvBytes = safeMul(kvBytesPerToken, effKv);
+            long actBytes = estimatePrefillActivationBytes(meta, stepLen, effKv);
+            String summary = formatSummary(SizingMode.MANUAL, declaredCtx, reqPrefill, effKv, effChunk,
+                    weightBytes, kvBytes, actBytes, availableMemoryBytes);
+            return new RuntimeEnvelope(
+                    declaredCtx, reqPrefill, effKv, effChunk,
+                    weightBytes, kvBytes, actBytes, availableMemoryBytes,
+                    SizingMode.MANUAL, summary);
+        }
+
+        // Pure AUTO mode (optionally with an explicit prefillChunkSize override).
+        SizingMode mode = reqChunk > 0 ? SizingMode.MANUAL : SizingMode.AUTO;
+        int chosenKv = 0;
+        int chosenPrefill = 0;
+        int chosenChunk = 0;
+        long chosenKvBytes = 0L;
+        long chosenActBytes = 0L;
+
+        int[] candidates = candidateBucketsForCap(upperCap);
+        for (int i = candidates.length - 1; i >= 0; i--) {
+            int kv = candidates[i];
+            int prefill = Math.max(Math.min(512, kv - 1), kv - decodeHeadroomFor(kv));
+            int chunk = resolveAutoOrRequestedChunk(reqChunk, prefill, kv, strategy);
+            int stepLen = chunk > 0 ? chunk : prefill;
+            long kvBytes = safeMul(kvBytesPerToken, kv);
+            long actBytes = estimatePrefillActivationBytes(meta, stepLen, kv);
+            long needed = safeAdd(safeAdd(kvBytes, actBytes), RUNTIME_OVERHEAD_BYTES);
+            if (usableRuntimeBytes <= 0 || needed <= usableRuntimeBytes) {
+                chosenKv = kv;
+                chosenPrefill = prefill;
+                chosenChunk = chunk;
+                chosenKvBytes = kvBytes;
+                chosenActBytes = actBytes;
+                break;
+            }
+        }
+
+        if (chosenKv <= 0) {
+            // Even the smallest bucket exceeded the budget — select the tightest safe floor.
+            chosenKv = Math.min(upperCap, KV_BUCKETS[0]);
+            if (chosenKv < 512) {
+                chosenKv = Math.max(64, upperCap);
+            }
+            chosenPrefill = Math.max(Math.min(512, chosenKv - 1), chosenKv - decodeHeadroomFor(chosenKv));
+            chosenChunk = resolveAutoOrRequestedChunk(
+                    reqChunk > 0 ? reqChunk : (strategy == KvCacheStrategy.STATIC && chosenPrefill > SMALL_CHUNK_SIZE ? SMALL_CHUNK_SIZE : 0),
+                    chosenPrefill, chosenKv, strategy);
+            int stepLen = chosenChunk > 0 ? chosenChunk : chosenPrefill;
+            chosenKvBytes = safeMul(kvBytesPerToken, chosenKv);
+            chosenActBytes = estimatePrefillActivationBytes(meta, stepLen, chosenKv);
+        }
+
+        String summary = formatSummary(mode, declaredCtx, chosenPrefill, chosenKv, chosenChunk,
+                weightBytes, chosenKvBytes, chosenActBytes, availableMemoryBytes);
+        return new RuntimeEnvelope(
+                declaredCtx, chosenPrefill, chosenKv, chosenChunk,
+                weightBytes, chosenKvBytes, chosenActBytes, availableMemoryBytes,
+                mode, summary);
+    }
+
+    /**
+     * Estimate KV cache memory in bytes per cached token across all attention layers (K + V).
+     */
+    public static long estimateKvBytesPerToken(
+            GenerationPipeline.ModelMetadata meta,
+            KvCacheStrategy strategy,
+            int kvQuantFormat,
+            int turboQuantBits) {
+        int attentionLayers = meta != null && meta.getAttentionLayers() > 0
+                ? meta.getAttentionLayers()
+                : (meta != null && meta.getNumLayers() > 0 ? meta.getNumLayers() : 32);
+        int kvHeads = meta != null && meta.getNumKvHeads() > 0 ? meta.getNumKvHeads() : 8;
+        int headDim = meta != null && meta.getHeadDim() > 0 ? meta.getHeadDim() : 128;
+        int baseElemBytes = meta != null && meta.getKvElementBytes() > 0 ? meta.getKvElementBytes() : 2;
+
+        double bytesPerElem;
+        if (strategy == KvCacheStrategy.TURBOQUANT) {
+            int bits = Math.max(2, Math.min(8, turboQuantBits > 0 ? turboQuantBits : 3));
+            bytesPerElem = (bits / 8.0) + 0.125;
+        } else if (strategy == KvCacheStrategy.QUANTIZED && kvQuantFormat > 0) {
+            bytesPerElem = (kvQuantFormat == 4) ? 0.625 : 1.125;
+        } else {
+            bytesPerElem = baseElemBytes;
+        }
+        double total = 2.0 * attentionLayers * kvHeads * headDim * bytesPerElem;
+        return Math.max(1024L, Math.round(total));
+    }
+
+    /**
+     * Estimate peak prefill activation & mask workspace bytes for a prefill step of length {@code stepLen}
+     * against a KV cache of length {@code kvLen}.
+     */
+    public static long estimatePrefillActivationBytes(
+            GenerationPipeline.ModelMetadata meta, int stepLen, int kvLen) {
+        if (stepLen <= 0) {
+            return 0L;
+        }
+        long hidden = meta != null && meta.getHiddenSize() > 0 ? meta.getHiddenSize() : 4096L;
+        // Activation scratch for residual + QKV + FFN intermediate (~48 bytes per hidden element per step token)
+        long mlpAndNormScratch = safeMul(safeMul(stepLen, hidden), 48L);
+        // Causal mask + attention scratch for [stepLen, kvLen]
+        long maskAndAttnScratch = safeMul(safeMul(stepLen, Math.max(stepLen, kvLen)), 4L);
+        return safeAdd(mlpAndNormScratch, maskAndAttnScratch);
+    }
+
+    /**
+     * Detect available free memory for KV + prefill activations AFTER model weights are loaded.
+     */
+    public static long detectPostLoadAvailableMemoryBytes() {
+        try {
+            if (Nd4j.getBackendDeviceType().isGpu()) {
+                DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
+                int deviceId = mgr.getCurrentDeviceId();
+                long free = mgr.getPoolAwareFreeMemory(deviceId);
+                if (free > 0) {
+                    return free;
+                }
+                if (mgr.getDefaultDevice() != null && mgr.getDefaultDevice().getTotalMemory() > 0) {
+                    return mgr.getDefaultDevice().getTotalMemory() / 2;
+                }
+            }
+        } catch (Throwable t) {
+            log.debug("GPU memory detection unavailable during runtime sizing: {}", t.getMessage());
+        }
+        return detectHostAvailableMemoryBytes();
+    }
+
+    /**
+     * Detect total device (GPU) or host (CPU) memory bytes before model weights are loaded.
+     */
+    public static long detectTotalHostOrDeviceMemoryBytes() {
+        try {
+            if (Nd4j.getBackendDeviceType().isGpu()) {
+                DeviceMemoryManager mgr = DeviceMemoryManager.getInstance();
+                int deviceId = mgr.getCurrentDeviceId();
+                long free = mgr.getPoolAwareFreeMemory(deviceId);
+                if (free > 0) {
+                    return free;
+                }
+                if (mgr.getDefaultDevice() != null && mgr.getDefaultDevice().getTotalMemory() > 0) {
+                    return mgr.getDefaultDevice().getTotalMemory();
+                }
+            }
+        } catch (Throwable t) {
+            log.debug("GPU total memory detection unavailable: {}", t.getMessage());
+        }
+        return detectHostAvailableMemoryBytes();
+    }
+
+    private static long detectHostAvailableMemoryBytes() {
+        long javacppCap = parseByteProperty(System.getProperty("org.bytedeco.javacpp.maxphysicalbytes"));
+        if (javacppCap <= 0) {
+            javacppCap = parseByteProperty(System.getProperty("org.bytedeco.javacpp.maxbytes"));
+        }
+        long osFree = queryOsMemoryBytes("getFreeMemorySize", "getFreePhysicalMemorySize");
+        long osTotal = queryOsMemoryBytes("getTotalMemorySize", "getTotalPhysicalMemorySize");
+        long hostCandidate = osFree > 0 ? osFree : (osTotal > 0 ? osTotal / 2 : 0L);
+        if (javacppCap > 0 && hostCandidate > 0) {
+            return Math.min(javacppCap, hostCandidate);
+        }
+        if (javacppCap > 0) {
+            return javacppCap;
+        }
+        if (hostCandidate > 0) {
+            return hostCandidate;
+        }
+        return 8L * GIB;
+    }
+
+    private static long queryOsMemoryBytes(String primaryMethod, String fallbackMethod) {
+        try {
+            OperatingSystemMXBean bean = ManagementFactory.getOperatingSystemMXBean();
+            for (String methodName : new String[]{primaryMethod, fallbackMethod}) {
+                try {
+                    Method m = bean.getClass().getMethod(methodName);
+                    m.setAccessible(true);
+                    Object result = m.invoke(bean);
+                    if (result instanceof Number) {
+                        long v = ((Number) result).longValue();
+                        if (v > 0) {
+                            return v;
+                        }
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // try next
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        return 0L;
+    }
+
+    static long parseByteProperty(String raw) {
+        if (raw == null) {
+            return 0L;
+        }
+        String s = raw.trim().toUpperCase();
+        if (s.isEmpty()) {
+            return 0L;
+        }
+        long mult = 1L;
+        if (s.endsWith("G") || s.endsWith("GB") || s.endsWith("GIB")) {
+            mult = GIB;
+            s = s.replaceAll("(GIB|GB|G)$", "");
+        } else if (s.endsWith("M") || s.endsWith("MB") || s.endsWith("MIB")) {
+            mult = MIB;
+            s = s.replaceAll("(MIB|MB|M)$", "");
+        } else if (s.endsWith("K") || s.endsWith("KB") || s.endsWith("KIB")) {
+            mult = 1024L;
+            s = s.replaceAll("(KIB|KB|K)$", "");
+        }
+        try {
+            long value = Long.parseLong(s.trim());
+            return value > 0 ? safeMul(value, mult) : 0L;
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    private static long computeUsableRuntimeBytes(
+            long availableMemoryBytes, long weightBytes, boolean availableIncludesWeights) {
+        if (availableMemoryBytes <= 0) {
+            return 0L;
+        }
+        long afterWeights = availableIncludesWeights
+                ? Math.max(0L, availableMemoryBytes - weightBytes)
+                : availableMemoryBytes;
+        long reserveFloor = availableIncludesWeights ? PRE_LOAD_MIN_RESERVE_BYTES : MIN_SAFETY_RESERVE_BYTES;
+        long reserve = Math.max(reserveFloor, afterWeights / 5L);
+        return Math.max(0L, afterWeights - reserve);
+    }
+
+    private static int decodeHeadroomFor(int kvLen) {
+        if (kvLen <= 512) {
+            return Math.max(64, kvLen / 4);
+        }
+        int quarter = kvLen / 4;
+        return Math.max(MIN_DECODE_HEADROOM, Math.min(MAX_DECODE_HEADROOM, quarter));
+    }
+
+    private static int resolveAutoOrRequestedChunk(
+            int requestedChunk, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
+        if (requestedChunk > 0) {
+            return clampChunkSize(requestedChunk, maxPrefill, maxKv, strategy);
+        }
+        if (strategy != KvCacheStrategy.STATIC) {
+            return 0;
+        }
+        if (maxKv >= 8192 && maxPrefill > LARGE_CHUNK_SIZE) {
+            return LARGE_CHUNK_SIZE;
+        }
+        if (maxKv >= 4096 && maxPrefill > MEDIUM_CHUNK_SIZE) {
+            return MEDIUM_CHUNK_SIZE;
+        }
+        return 0;
+    }
+
+    private static int clampChunkSize(int chunk, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
+        if (chunk <= 0 || strategy != KvCacheStrategy.STATIC) {
+            return 0;
+        }
+        int upper = maxPrefill > 0 ? maxPrefill : (maxKv > 1 ? maxKv - 1 : chunk);
+        return Math.max(1, Math.min(chunk, upper));
+    }
+
+    private static int[] candidateBucketsForCap(int upperCap) {
+        if (upperCap <= KV_BUCKETS[0]) {
+            return new int[]{Math.max(64, upperCap)};
+        }
+        int count = 0;
+        for (int b : KV_BUCKETS) {
+            if (b <= upperCap) {
+                count++;
+            }
+        }
+        boolean addExactCap = count > 0 && KV_BUCKETS[count - 1] < upperCap && upperCap <= KV_BUCKETS[KV_BUCKETS.length - 1];
+        int[] result = new int[count + (addExactCap ? 1 : 0)];
+        System.arraycopy(KV_BUCKETS, 0, result, 0, count);
+        if (addExactCap) {
+            result[count] = upperCap;
+        }
+        return result;
+    }
+
+    private static int pickFittingKvAtLeast(
+            int minKv,
+            int upperCap,
+            int reqPrefill,
+            int reqChunk,
+            GenerationPipeline.ModelMetadata meta,
+            KvCacheStrategy strategy,
+            long kvBytesPerToken,
+            long usableRuntimeBytes) {
+        int[] candidates = candidateBucketsForCap(upperCap);
+        for (int i = candidates.length - 1; i >= 0; i--) {
+            int kv = candidates[i];
+            if (kv < minKv) {
+                continue;
+            }
+            int chunk = resolveAutoOrRequestedChunk(reqChunk, reqPrefill, kv, strategy);
+            int stepLen = chunk > 0 ? chunk : reqPrefill;
+            long needed = safeAdd(
+                    safeAdd(safeMul(kvBytesPerToken, kv), estimatePrefillActivationBytes(meta, stepLen, kv)),
+                    RUNTIME_OVERHEAD_BYTES);
+            if (usableRuntimeBytes <= 0 || needed <= usableRuntimeBytes) {
+                return kv;
+            }
+        }
+        // Always satisfy the user's explicit prefill length plus decode headroom.
+        return minKv;
+    }
+
+    private static String formatSummary(
+            SizingMode mode,
+            int declaredCtx,
+            int maxPrefill,
+            int maxKv,
+            int chunkSize,
+            long weightBytes,
+            long kvBytes,
+            long actBytes,
+            long availableBytes) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(mode.name().toLowerCase());
+        if (declaredCtx > 0) {
+            sb.append(" (declared=").append(declaredCtx);
+        } else {
+            sb.append(" (declared=unknown");
+        }
+        sb.append(", maxPrefill=").append(maxPrefill);
+        sb.append(", maxKv=").append(maxKv);
+        if (chunkSize > 0) {
+            sb.append(", chunk=").append(chunkSize);
+        }
+        sb.append(", kvEst=").append(formatMiB(kvBytes));
+        sb.append(", actEst=").append(formatMiB(actBytes));
+        if (weightBytes > 0) {
+            sb.append(", weights=").append(formatMiB(weightBytes));
+        }
+        if (availableBytes > 0) {
+            sb.append(", avail=").append(formatMiB(availableBytes));
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
+    private static String formatMiB(long bytes) {
+        if (bytes <= 0) {
+            return "0MB";
+        }
+        if (bytes >= GIB) {
+            return String.format("%.1fGB", bytes / (double) GIB);
+        }
+        return (bytes / MIB) + "MB";
+    }
+
+    private static long safeMul(long a, long b) {
+        if (a <= 0 || b <= 0) {
+            return 0L;
+        }
+        if (a > Long.MAX_VALUE / b) {
+            return Long.MAX_VALUE;
+        }
+        return a * b;
+    }
+
+    private static long safeAdd(long a, long b) {
+        if (a <= 0) {
+            return Math.max(0L, b);
+        }
+        if (b <= 0) {
+            return a;
+        }
+        if (a > Long.MAX_VALUE - b) {
+            return Long.MAX_VALUE;
+        }
+        return a + b;
+    }
+}

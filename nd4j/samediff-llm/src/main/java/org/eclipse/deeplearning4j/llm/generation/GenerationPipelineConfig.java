@@ -65,7 +65,7 @@ import java.util.Set;
  * }</pre>
  */
 @Getter
-@Builder
+@Builder(toBuilder = true)
 public class GenerationPipelineConfig {
 
     /** The decoder SameDiff model. Required. */
@@ -113,6 +113,36 @@ public class GenerationPipelineConfig {
      */
     @Builder.Default
     private final int maxKvCacheLength = 0;
+
+    /**
+     * Fixed prefill chunk length for chunked fixed-buffer prefill.
+     *
+     * <p>When {@code > 0} with {@link KvCacheStrategy#STATIC}, prefill freezes ONE fixed-shape
+     * DSP plan at {@code [1, prefillChunkSize]} and loops over the prompt in chunks of
+     * {@code prefillChunkSize}, scattering each chunk's K/V outputs into the pre-allocated
+     * {@code [1, maxKvCacheLength, kvH, headDim]} static KV cache buffers and updating any
+     * recurrent state buffers in place. This allows prompts up to {@link #maxPrefillLength}
+     * (or {@code maxKvCacheLength - 1}) without allocating monolithic {@code [1, maxPrefillLength]}
+     * prefill activations or recompiling the DSP plan when prompt lengths vary.</p>
+     *
+     * <p>When {@code 0} (default), prefill runs as a single monolithic pass.</p>
+     */
+    @Builder.Default
+    private final int prefillChunkSize = 0;
+
+    /**
+     * Enable hardware- and model-aware automatic sizing of {@link #maxKvCacheLength},
+     * {@link #maxPrefillLength}, and {@link #prefillChunkSize} during {@link GenerationPipeline#create}.
+     *
+     * <p>Any explicitly supplied non-zero {@link #maxPrefillLength}, {@link #maxKvCacheLength},
+     * or {@link #prefillChunkSize} is honored as a manual override; unspecified bounds are
+     * derived from model geometry ({@link GenerationPipeline.ModelMetadata}), KV cache strategy,
+     * and available device/host memory via {@link GenerationRuntimeBudget}.</p>
+     *
+     * <p>Defaults to {@code false} so existing callers retain exact legacy behavior.</p>
+     */
+    @Builder.Default
+    private final boolean autoSizeRuntimeEnvelope = false;
 
     /**
      * Default total continuation capacity, in new tokens, for
