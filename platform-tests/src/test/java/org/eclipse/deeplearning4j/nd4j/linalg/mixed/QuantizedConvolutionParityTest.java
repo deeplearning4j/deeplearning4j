@@ -559,8 +559,9 @@ public class QuantizedConvolutionParityTest {
     private static boolean tritonAvailable() {
         // Triton is multi-backend (CPU builds run with -Dlibnd4j.triton=ON too); coupling this to
         // Nd4j.backends().isCudaAvailable() wrongly skips every Triton row on CPU-only builds.
-        // Nd4j.getNativeOps().isTritonAvailable() is the only correct gate.
-        return Nd4j.getNativeOps().isTritonAvailable();
+        // Vulkan exposes its own MLIR/SPIR-V compiler through isTritonAvailable() (NativeOps_dsp_runtime.cpp)
+        // and does not build libtriton, so exclude Vulkan here.
+        return !isVulkanBackend() && Nd4j.getNativeOps().isTritonAvailable();
     }
 
     /**

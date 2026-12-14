@@ -415,7 +415,8 @@ void setAmbientSpace(Lane& lane, const std::vector<LongType>& shape) {
 template <typename Lane>
 typename Lane::Value tiledKoggeStoneScan(Lane& lane, const KernelLane<Lane>& tables, const LaneTypes& types,
                                          const typename Lane::Value& x, const std::vector<LongType>& shape,
-                                         DataType held, size_t axis, ScanMonoid monoid, const ScanBlock& block) {
+                                         DataType held, size_t axis, ScanMonoid monoid, const ScanBlock& block,
+                                         bool exclusive) {
   using Value = typename Lane::Value;
   const LongType count = shape.at(axis);
   const LongType threads = static_cast<LongType>(block.threads), items = block.itemsPerThread;
@@ -482,7 +483,17 @@ typename Lane::Value tiledKoggeStoneScan(Lane& lane, const KernelLane<Lane>& tab
   const Value incoming =
       at(totals).map(where, {carried, behind(total, totals, threadAxis, 1), present(totals, threadAxis, 1), carried},
                      totals);
-  const Value scanned = at(laid).map(combine, {at(laid).broadcast(incoming, laid), local}, laid);
+  // Match helpers/cuda/prefix.cu:171-178 and streamed STORE directly: for an
+  // exclusive scan, keep each thread's segment boundary so item k == 0 writes
+  // `incoming` (carry op totals[segment - 1]) directly and item k > 0 combines
+  // `incoming op local[k - 1]`, instead of shifting the inclusive result across
+  // segment boundaries with a different floating-point parenthesization.
+  const Value base = at(laid).broadcast(incoming, laid);
+  const Value scanned = [&]() -> Value {
+    if (!exclusive) return at(laid).map(combine, {base, local}, laid);
+    if (items == 1) return base;
+    return at(laid).map(where, {base, behind(local, laid, itemAxis, 1), present(laid, itemAxis, 1), base}, laid);
+  }();
   const Value flat = at(line).reshape(scanned, line);
   return padded == count ? flat : lane.padAxis(flat, line, held, axis, 0, -(padded - count), id);
 }
@@ -532,7 +543,7 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
         if (foldsTiled(plan, tables.traits)) {
           const ScanBlock block = resolveScanBlock(ScanAssociation::KOGGE_STONE_TILED, plan.geometry.rows, count,
                                                    DataTypeUtils::sizeOfElement(plan.geometry.accumulator));
-          x = tiledKoggeStoneScan(lane, tables, types, x, scanShape, held, axis, step.monoid, block);
+          x = tiledKoggeStoneScan(lane, tables, types, x, scanShape, held, axis, step.monoid, block, step.exclusive);
         } else {
           const ExprGraph combine = scanProgramOfMonoid(step.monoid).combine;
           if (count == 1 && !step.exclusive) {
@@ -543,8 +554,8 @@ void emit(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d, cons
               x = at(scanShape).map(combine, {behind, x}, scanShape);
             }
           }
+          if (step.exclusive) x = lane.padAxis(x, scanShape, held, axis, 1, -1, id);
         }
-        if (step.exclusive) x = lane.padAxis(x, scanShape, held, axis, 1, -1, id);
         if (step.reverse) x = lane.reverseAxis(x, scanShape, held, axis);
       }
       if (flattenWhole) x = at(c.inputShape).reshape(x, c.inputShape);

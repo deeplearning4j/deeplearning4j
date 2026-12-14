@@ -3,9 +3,12 @@
  */
 package org.nd4j.linalg.vulkan;
 
+import java.util.Arrays;
+import org.nd4j.linalg.api.blas.BlasBufferUtil;
 import org.nd4j.linalg.api.blas.Level1;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
@@ -21,9 +24,28 @@ final class VulkanLevel1 implements Level1 {
         return Nd4j.create(data, new long[]{n}, new long[]{increment}, offset, 'c');
     }
 
+    private static INDArray asVector(INDArray arr, long n) {
+        if (arr.rank() == 1 && arr.length() == n) {
+            return arr;
+        }
+        if (arr.isVector() || arr.isScalar()) {
+            long stride = arr.rank() == 0 ? 1 : BlasBufferUtil.getBlasStride(arr);
+            if (stride > 0) {
+                return Nd4j.create(arr.data(), new long[]{n}, new long[]{stride}, arr.offset(), 'c');
+            }
+        }
+        return arr.length() == n
+                ? arr.reshape(n)
+                : Nd4j.create(arr.data(), new long[]{n}, new long[]{1}, arr.offset(), 'c');
+    }
+
     @Override
     public double dot(long n, double alpha, INDArray x, INDArray y) {
-        return x.mul(y).sumNumber().doubleValue();
+        DefaultOpExecutioner.validateDataType(x.dataType(), x, y);
+        if (n <= 0) {
+            return 0.0;
+        }
+        return asVector(x, n).mul(asVector(y, n)).sumNumber().doubleValue();
     }
 
     @Override
@@ -69,14 +91,34 @@ final class VulkanLevel1 implements Level1 {
 
     @Override
     public void swap(INDArray x, INDArray y) {
-        INDArray tmp = x.dup();
-        x.assign(y);
-        y.assign(tmp);
+        if (Arrays.equals(x.shape(), y.shape())) {
+            INDArray tmp = x.dup();
+            x.assign(y);
+            y.assign(tmp);
+            return;
+        }
+        long n = Math.min(x.length(), y.length());
+        if (n <= 0) {
+            return;
+        }
+        INDArray xv = asVector(x, n);
+        INDArray yv = asVector(y, n);
+        INDArray tmp = xv.dup();
+        xv.assign(yv);
+        yv.assign(tmp);
     }
 
     @Override
     public void copy(INDArray x, INDArray y) {
-        y.assign(x);
+        if (Arrays.equals(x.shape(), y.shape())) {
+            y.assign(x);
+            return;
+        }
+        long n = Math.min(x.length(), y.length());
+        if (n <= 0) {
+            return;
+        }
+        asVector(y, n).assign(asVector(x, n));
     }
 
     @Override
@@ -87,7 +129,16 @@ final class VulkanLevel1 implements Level1 {
 
     @Override
     public void axpy(long n, double alpha, INDArray x, INDArray y) {
-        y.assign(x.mul(alpha).add(y));
+        if (n <= 0) {
+            return;
+        }
+        if (x.length() == n && y.length() == n && Arrays.equals(x.shape(), y.shape())) {
+            y.assign(x.mul(alpha).add(y));
+            return;
+        }
+        INDArray xv = asVector(x, n);
+        INDArray yv = asVector(y, n);
+        yv.assign(xv.mul(alpha).add(yv));
     }
 
     @Override
@@ -111,10 +162,16 @@ final class VulkanLevel1 implements Level1 {
 
     @Override
     public void rot(long n, INDArray x, INDArray y, double c, double s) {
-        INDArray xv = x.dup();
-        INDArray yv = y.dup();
-        x.assign(xv.mul(c).add(yv.mul(s)));
-        y.assign(yv.mul(c).sub(xv.mul(s)));
+        if (n <= 0) {
+            return;
+        }
+        boolean sameShape = x.length() == n && y.length() == n && Arrays.equals(x.shape(), y.shape());
+        INDArray xv = sameShape ? x : asVector(x, n);
+        INDArray yv = sameShape ? y : asVector(y, n);
+        INDArray xCopy = xv.dup();
+        INDArray yCopy = yv.dup();
+        xv.assign(xCopy.mul(c).add(yCopy.mul(s)));
+        yv.assign(yCopy.mul(c).sub(xCopy.mul(s)));
     }
 
     @Override
@@ -197,7 +254,14 @@ final class VulkanLevel1 implements Level1 {
 
     @Override
     public void scal(long n, double alpha, INDArray x) {
-        x.muli(alpha);
+        if (n <= 0) {
+            return;
+        }
+        if (x.length() == n) {
+            x.muli(alpha);
+            return;
+        }
+        asVector(x, n).muli(alpha);
     }
 
     @Override

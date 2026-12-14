@@ -146,7 +146,14 @@ final class VulkanLevel2 implements Level2 {
                                  double beta, INDArray y) {
         INDArray matrix = transposed(trans) ? a.transpose() : a;
         INDArray result = mmul(matrix, x.reshape(x.length(), 1)).reshape(y.shape());
-        y.assign(result.mul(alpha).add(y.mul(beta)));
+        INDArray scaled = alpha == 0.0 ? Nd4j.zerosLike(result)
+                : (alpha == 1.0 ? result : result.mul(alpha));
+        if (beta == 0.0) {
+            // BLAS contract: beta == 0 must not read y (which may be uninitialized and hold NaN/Inf bit patterns).
+            y.assign(scaled);
+        } else {
+            y.assign(scaled.add(beta == 1.0 ? y : y.mul(beta)));
+        }
     }
 
     @Override

@@ -206,7 +206,8 @@ class PreEmphasisLastAxisLaneParityTest {
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
         try (SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
-                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
+                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
+                             | lane.proofDiagnosticCategories())) {
             InferenceSession.setDynamicShapePlanEnabled(true);
             DspDiagnostics.clear();
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);

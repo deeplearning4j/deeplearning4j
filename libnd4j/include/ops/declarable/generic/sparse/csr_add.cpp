@@ -170,6 +170,7 @@ DECLARE_TYPES(csr_add) {
       ->setAllowedOutputTypes(2, {ALL_INTS});  // cRowPtr
 
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->setShapeValueInputs({1, 2, 4, 5});
 }
 
 }  // namespace ops

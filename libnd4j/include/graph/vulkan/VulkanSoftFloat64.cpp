@@ -1239,7 +1239,8 @@ bool readsSubnormals(mlir::Operation* op) {
                    mlir::arith::NegFOp, mlir::arith::CmpFOp, mlir::arith::MaximumFOp, mlir::arith::MinimumFOp,
                    mlir::arith::MaxNumFOp, mlir::arith::MinNumFOp, mlir::math::FmaOp, mlir::math::SqrtOp,
                    mlir::math::RsqrtOp, mlir::math::FloorOp, mlir::math::CeilOp, mlir::math::RoundOp,
-                   mlir::math::RoundEvenOp, mlir::math::TruncOp, mlir::math::AbsFOp, mlir::math::CopySignOp>(op);
+                   mlir::math::RoundEvenOp, mlir::math::TruncOp, mlir::math::AbsFOp, mlir::math::CopySignOp,
+                   mlir::spirv::DotOp>(op);
 }
 
 // The float type an operation computes in: a comparison's operand type, every other operation's result type.
@@ -1681,6 +1682,58 @@ class SubnormalRewrite32 {
     auto operand = [&](unsigned at) { return bitsOf(op->getOperand(at)); };
     const uint32_t bias = static_cast<uint32_t>(fmt.bias());
 
+    if (auto dot = llvm::dyn_cast<mlir::spirv::DotOp>(op)) {
+      auto vecTy = llvm::dyn_cast<mlir::VectorType>(dot.getVector1().getType());
+      if (!vecTy || vecTy.getRank() != 1) return {};
+      const int64_t n = vecTy.getNumElements();
+      mlir::func::FuncOp mulFn = arms.get(SoftArm::MUL, fmt);
+      mlir::func::FuncOp addFn = arms.get(SoftArm::ADD, fmt);
+      if (!mulFn || !addFn) return {};
+      llvm::SmallVector<V, 4> lhsBits, rhsBits;
+      V allSafe = p.bConst(true);
+      // Under minBiasedExp = 88 (|v| == 0 or >= 2^-39), every product is >= 2^-78 and
+      // even 48-bit FMA cancellation stays >= 2^-124 > 2^-126 (f32 min normal), so
+      // hardware spirv.Dot can never read or produce a subnormal.
+      const uint32_t minBiasedExp = fmt.width() == 32 ? 88u : 0u;
+      const uint32_t safeThresh = (minBiasedExp << static_cast<uint32_t>(fmt.fraction)) - 1u;
+      for (int64_t i = 0; i < n; ++i) {
+        V lv = b.create<mlir::vector::ExtractOp>(loc, dot.getVector1(), llvm::ArrayRef<int64_t>{i});
+        V rv = b.create<mlir::vector::ExtractOp>(loc, dot.getVector2(), llvm::ArrayRef<int64_t>{i});
+        V lb = bitsOf(lv);
+        V rb = bitsOf(rv);
+        lhsBits.push_back(lb);
+        rhsBits.push_back(rb);
+        if (minBiasedExp > 0) {
+          V lOk = p.Uge(p.Sub(magnitude(lb), p.c(1)), p.c(safeThresh));
+          V rOk = p.Uge(p.Sub(magnitude(rb), p.c(1)), p.c(safeThresh));
+          allSafe = p.bAnd(allSafe, p.bAnd(lOk, rOk));
+        } else {
+          allSafe = p.bConst(false);
+        }
+      }
+      auto branch = b.create<mlir::scf::IfOp>(loc, mlir::TypeRange{word}, allSafe, true);
+      {
+        mlir::OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(branch.thenBlock());
+        mlir::Operation* hardware = b.clone(*op);
+        V native = b.create<mlir::arith::BitcastOp>(loc, word, hardware->getResult(0));
+        b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{native});
+      }
+      {
+        mlir::OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(branch.elseBlock());
+        V acc;
+        for (int64_t i = 0; i < n; ++i) {
+          V prod = b.create<mlir::func::CallOp>(loc, mulFn, mlir::ValueRange{lhsBits[i], rhsBits[i]}).getResult(0);
+          acc = (i == 0) ? prod
+                         : b.create<mlir::func::CallOp>(loc, addFn, mlir::ValueRange{acc, prod}).getResult(0);
+        }
+        if (fmt.width() < 32) acc = b.create<mlir::arith::TruncIOp>(loc, word, acc);
+        b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{acc});
+      }
+      return b.create<mlir::arith::BitcastOp>(loc, floatType, branch.getResult(0));
+    }
+
     if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(op)) {
       const bool subtract = llvm::isa<mlir::arith::SubFOp>(op);
       V x = operand(0), y = operand(1);
@@ -1945,6 +1998,9 @@ bool opPreservedByHardware(mlir::Operation* op, const Format& fmt, uint32_t hwOp
     if (auto cmp = llvm::dyn_cast<mlir::arith::CmpFOp>(op)) {
       if ((hwOps & kernelspec::kSpirvHwDenormF32Cmp) != 0) return true;
       return binaryOpCannotTouchF32Subnormal(cmp.getLhs(), cmp.getRhs(), mlir::Value());
+    }
+    if (llvm::isa<mlir::spirv::DotOp>(op)) {
+      return (hwOps & kernelspec::kSpirvHwDenormF32BasicArith) != 0;
     }
   }
   if (hwOps == 0) return false;

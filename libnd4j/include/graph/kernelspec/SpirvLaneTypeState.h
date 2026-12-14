@@ -73,6 +73,7 @@ struct SpirvLaneTypeState {
   // The walk's lane contract (KernelExprEmitter.h): the compute type
   // bindTypes bound, and a SCALAR_PARAM's bound value.
   sd::DataType boundType = sd::DataType::UNKNOWN;
+  sd::DataType boundStorage = sd::DataType::UNKNOWN;
   sd::DataType boundCompute() const { return boundType; }
   double scalarValue(int ordinal) const { return scalars.at(static_cast<size_t>(ordinal)); }
   const kernelspec::ExprGraph* bindExprGraph(const kernelspec::ExprGraph* active) const {
@@ -94,6 +95,7 @@ struct SpirvLaneTypeState {
     device = types.device;
     scalars = types.scalars;
     boundType = types.compute;
+    boundStorage = types.storage;
     integral = false;
     computeIntBits = 0;
     computeSigned = true;

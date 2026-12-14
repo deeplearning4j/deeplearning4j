@@ -311,17 +311,22 @@ bool registerLYRows(std::string* err) {
 #endif
 
 #if NOT_EXCLUDED(OP_unpad_input)
-  // unpad_input: class C above. Sample hidden [2, 3, 4] and the literal INT32 mask {1, 1, 0, 1, 0, 1}.
-  require(KernelSpecBuilder("unpad_input")
-              .category(KernelCategory::FUSED_LLM)
-              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
-              .dtypes(KDT_FLOAT_TYPES)
-              .inputs(2)
-              .sampleInputShapes({{2, 3, 4}})
-              .literalIntInput(1, {1, 1, 0, 1, 0, 1}, DataType::INT32, {2, 3})
-              .notes("body-less: mask row compaction + flat indices + cu_seqlens + max_seqlen (class C); needs a "
-                     "scan / computed-store / max-reduce multi-result composition")
-              .registerSpec(&rowErr));
+  // unpad_input: stream-compacted hidden rows, flat indices, cu_seqlens, and max_seqlen.
+  // Sample hidden [2, 3, 4] and the literal INT32 mask {1, 1, 0, 1, 0, 1}.
+  {
+    extern const RowGraph kUnpadInputGraph;
+    require(KernelSpecBuilder("unpad_input")
+                .category(KernelCategory::FUSED_LLM)
+                .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+                .dtypes(KDT_FLOAT_TYPES)
+                .inputs(2)
+                .sampleInputShapes({{2, 3, 4}})
+                .literalIntInput(1, {1, 1, 0, 1, 0, 1}, DataType::INT32, {2, 3})
+                .notes("composite RowGraph: stable cumsum/scatter_add compaction for unpadded rows, flat indices, "
+                       "cu_seqlens, and max_seqlen")
+                .composite(&kUnpadInputGraph)
+                .registerSpec(&rowErr));
+  }
 #endif
 
 #if NOT_EXCLUDED(OP_pad_input)

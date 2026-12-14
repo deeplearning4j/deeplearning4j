@@ -69,25 +69,30 @@ bool registerM1Rows(std::string* err) {
   (void)require;
 
   // The binary _bp signature (inputs x, y, gradO; outputs gradX, gradY), the same rule add_bp states in
-  // KernelSpecOpTable.cpp binaryGradient: homogeneous F32|F64, and HALF/BFLOAT16 whose gradients are FLOAT32
-  // (native gradType = accumulatorType of the joined float dtype, see add.cpp addBpGradientType).
+  // KernelSpecOpTable.cpp binaryGradient: promotedF32 covers (F16|BF16|F32) -> F32 (uniform F32, promoted
+  // F16/BF16, and mixed half/float gradients like (F16, F16, F32) -> F32) and promotedF64 covers
+  // (F16|BF16|F32|F64) -> F64.
   auto binaryGradient = [](const char* name) {
-    KernelTypeSignature signature;
-    signature.inputs.assign(3, KDT_F32 | KDT_F64);
-    signature.output = KDT_F32 | KDT_F64;
-    signature.bodyDescribes = true;
-    KernelTypeSignature halfSignature;
-    halfSignature.inputs.assign(3, KDT_F16 | KDT_BF16);
-    halfSignature.output = KDT_F32;
-    halfSignature.outputRule = KernelOutputRule::ANY_IN_MASK;
-    halfSignature.compute = KernelComputeType::OUTPUT;
-    halfSignature.bodyDescribes = true;
+    KernelTypeSignature promotedF32;
+    promotedF32.inputs.assign(3, KDT_F16 | KDT_BF16 | KDT_F32);
+    promotedF32.sameInputTypes = false;
+    promotedF32.output = KDT_F32;
+    promotedF32.outputRule = KernelOutputRule::ANY_IN_MASK;
+    promotedF32.compute = KernelComputeType::OUTPUT;
+    promotedF32.bodyDescribes = true;
+    KernelTypeSignature promotedF64;
+    promotedF64.inputs.assign(3, KDT_F16 | KDT_BF16 | KDT_F32 | KDT_F64);
+    promotedF64.sameInputTypes = false;
+    promotedF64.output = KDT_F64;
+    promotedF64.outputRule = KernelOutputRule::ANY_IN_MASK;
+    promotedF64.compute = KernelComputeType::OUTPUT;
+    promotedF64.bodyDescribes = true;
     auto builder = KernelSpecBuilder(name)
                        .category(KernelCategory::BINARY_ELEMENTWISE)
                        .inputs(3)
                        .dtypes(KDT_F32 | KDT_F64)
-                       .signature(signature)
-                       .signature(halfSignature)
+                       .signature(promotedF32)
+                       .signature(promotedF64)
                        .indexSpaceInput(2);
     return builder;
   };

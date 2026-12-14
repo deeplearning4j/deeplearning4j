@@ -33,6 +33,7 @@ import org.nd4j.graph.FlatGraph;
 import org.nd4j.graph.FlatVariable;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -199,13 +200,19 @@ public class LargeSameDiffSerializationTest extends BaseND4JTest {
     }
 
 
+    private static void configureCudaHeapLimit(long limitBytes) {
+        if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA) {
+            Nd4j.getEnvironment().setCudaDeviceLimit(Environment.CUDA_LIMIT_MALLOC_HEAP_SIZE, limitBytes);
+            System.out.println("Current malloc heap size limit: " + Nd4j.getEnvironment().cudaMallocHeapSize());
+        }
+    }
+
     @Test
     public void testLargeModelSerialization(@TempDir Path tempDir) throws IOException {
         // Parameters to create a model larger than 2GB
         int numLayers = 10;
         int layerSize = 10000;
-        Nd4j.getEnvironment().setCudaDeviceLimit(Environment.CUDA_LIMIT_MALLOC_HEAP_SIZE,9999999999L);
-        System.out.println("Current malloc heap size limit: " + Nd4j.getEnvironment().cudaMallocHeapSize());
+        configureCudaHeapLimit(9999999999L);
         File tempFile = tempDir.resolve("large-samediff-model.bin").toFile();
         log.info("Will save model to: {}", tempFile.getAbsolutePath());
         // Create the model
@@ -442,8 +449,7 @@ public class LargeSameDiffSerializationTest extends BaseND4JTest {
         int layerSize = 1000;
 
         // Configure memory
-        Nd4j.getEnvironment().setCudaDeviceLimit(Environment.CUDA_LIMIT_MALLOC_HEAP_SIZE, 9999999999L);
-        System.out.println("Current malloc heap size limit: " + Nd4j.getEnvironment().cudaMallocHeapSize());
+        configureCudaHeapLimit(9999999999L);
 
         // Set up temp file
         File tempFile = tempDir.resolve("multi-datatype-samediff-model.bin").toFile();
@@ -636,8 +642,7 @@ public class LargeSameDiffSerializationTest extends BaseND4JTest {
         // Adjust memory check and assumption as needed
         assumeTrue(estimatedBytes > 1.5 * 1024 * 1024 * 1024 && hasEnoughMemory(estimatedBytes),
                 "Skipping large ZIP test: Insufficient memory or model size requirement not met"); // Example: 1.5GB threshold
-        Nd4j.getEnvironment().setCudaDeviceLimit(Environment.CUDA_LIMIT_MALLOC_HEAP_SIZE, estimatedBytes * 2); // Request double memory
-        System.out.println("Attempting CUDA malloc heap size limit: " + Nd4j.getEnvironment().cudaMallocHeapSize());
+        configureCudaHeapLimit(estimatedBytes * 2); // Request double memory
 
         File targetZipFile = tempDir.resolve("large-samediff-model.sdz").toFile();
         log.info("Target final ZIP file: {}", targetZipFile.getAbsolutePath());
@@ -771,8 +776,7 @@ public class LargeSameDiffSerializationTest extends BaseND4JTest {
         assumeTrue(hasEnoughMemory(500L * 1024 * 1024), "Skipping multi-datatype ZIP test: Insufficient memory estimated"); // Rough estimate
 
         // Configure memory
-        Nd4j.getEnvironment().setCudaDeviceLimit(Environment.CUDA_LIMIT_MALLOC_HEAP_SIZE, 2L * 1024 * 1024 * 1024); // 2GB limit
-        System.out.println("Current malloc heap size limit: " + Nd4j.getEnvironment().cudaMallocHeapSize());
+        configureCudaHeapLimit(2L * 1024 * 1024 * 1024); // 2GB limit
 
         // Set up temp file
         File tempZipFile = tempDir.resolve("multi-datatype-samediff-model.sdz").toFile();

@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
@@ -269,7 +270,12 @@ class DspMatmulBetaLaneCompositionTest {
                     : MatmulContractionBound.bound(inputs.get("x"), inputs.get("y"), alpha);
 
             InferenceSession.setDynamicShapePlanEnabled(true);
-            try (SameDiff sd = graphFor(alpha, beta, fused, xShape, yShape, outShape)) {
+            try (DspDiagnostics.Scope diagScope = lane == LaneUnderTest.VULKAN
+                    ? DspDiagnostics.scope(DspDiagnostics.GRAPH_REPLAY) : null;
+                 SameDiff sd = graphFor(alpha, beta, fused, xShape, yShape, outShape)) {
+                if (diagScope != null) {
+                    DspDiagnostics.clear();
+                }
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
                 sd.setGraphExecutionMode(lane.mode);
@@ -423,7 +429,12 @@ class DspMatmulBetaLaneCompositionTest {
 
             boolean admitted = admitsBeta(lane, beta);
             InferenceSession.setDynamicShapePlanEnabled(true);
-            try (SameDiff sd = graphFor(alpha, beta, false, xShape, yShape, outShape)) {
+            try (DspDiagnostics.Scope diagScope = lane == LaneUnderTest.VULKAN
+                    ? DspDiagnostics.scope(DspDiagnostics.GRAPH_REPLAY) : null;
+                 SameDiff sd = graphFor(alpha, beta, false, xShape, yShape, outShape)) {
+                if (diagScope != null) {
+                    DspDiagnostics.clear();
+                }
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
                 sd.setGraphExecutionMode(lane.mode);
@@ -506,7 +517,12 @@ class DspMatmulBetaLaneCompositionTest {
 
             boolean admitted = admitsBeta(lane, beta);
             InferenceSession.setDynamicShapePlanEnabled(true);
-            try (SameDiff sd = graphFor(alpha, beta, false, xShape, yShape, outShape)) {
+            try (DspDiagnostics.Scope diagScope = lane == LaneUnderTest.VULKAN
+                    ? DspDiagnostics.scope(DspDiagnostics.GRAPH_REPLAY) : null;
+                 SameDiff sd = graphFor(alpha, beta, false, xShape, yShape, outShape)) {
+                if (diagScope != null) {
+                    DspDiagnostics.clear();
+                }
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
                 sd.setGraphExecutionMode(lane.mode);

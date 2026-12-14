@@ -862,7 +862,17 @@ LayoutContract describeLayoutContract(const SlotDescriptor& slot) {
           // (sliceBeginInput). An in-plan control is described without values during segment
           // admission, and its values change call to call (LFM2's last-token begin), so it is
           // read per execution like roll's shifts, never baked.
-          if (!readFixedValues(1, begins)) {
+          // slice.cpp reads begin/size as LongType (including FP8 controls carried as FLOAT32).
+          auto readSliceControlValues = [&](int ordinal, std::vector<LongType>& values) {
+            const SlotOperand* operand = fixedValueInput(ordinal);
+            if (!operand) return false;
+            const DataType dt = operandLiveType(*operand);
+            if (!DataTypeUtils::isZ(dt) && !DataTypeUtils::isR(dt)) return false;
+            values.clear();
+            for (double value : operand->values) values.push_back(static_cast<LongType>(value));
+            return true;
+          };
+          if (!readSliceControlValues(1, begins)) {
             c.sliceBeginInput = static_cast<int>(c.dataSrcs.size());
             if (!setData(1)) return reject("slice begin tensor is unavailable");
             if (!DataTypeUtils::isZ(c.runtimeInputTypes.back())) return reject("slice begin tensor is not integral");
@@ -872,7 +882,7 @@ LayoutContract describeLayoutContract(const SlotDescriptor& slot) {
           }
           // The window extents are the resolved output shape whenever size is not held:
           // slice.cpp's shape fn makes each output extent size, or extent - begin for -1.
-          sizesHeld = readFixedValues(2, sizes);
+          sizesHeld = readSliceControlValues(2, sizes);
         } else {
           if (numIArgs != 2 * rank) return reject("slice needs begin and size per input axis");
           begins.assign(iArgs, iArgs + rank);
@@ -1045,12 +1055,11 @@ LayoutContract describeLayoutContract(const SlotDescriptor& slot) {
     case LayoutExpansion::PAD: {
       if (!setData(0) || wiredInputs < 2) return reject("pad needs data and paddings");
       const bool mirror = row->layoutBoundary != LayoutBoundaryRule::CONSTANT;
-      // mirrorPad.cpp's linear form: a non-empty scalar or vector input (rank 1, or rank 2 with a unit extent).
+      // Native mirrorPad (helpers/cpu/pad.cpp, helpers/cuda/pad.cu) only uses the linear 1-axis path for rank <= 1;
+      // rank-2 inputs with a unit extent (e.g. [1, 5] with 2D paddings) take the per-dimension path.
       const SlotOperand& padInput = slot.inputs[0];
       const size_t padInputRank = padInput.shape.size();
-      const bool padInputVectorLike =
-          padInputRank <= 1 || (padInputRank == 2 && (padInput.shape[0] == 1 || padInput.shape[1] == 1));
-      c.padLinear = mirror && !padInput.empty() && padInputVectorLike;
+      c.padLinear = mirror && !padInput.empty() && padInputRank <= 1;
       if (numIArgs < 1) return reject("pad has no mode");
       const LongType mode = iArgs[0];
       if (!mirror && (mode < 0 || mode > 2)) return reject("invalid pad mode");

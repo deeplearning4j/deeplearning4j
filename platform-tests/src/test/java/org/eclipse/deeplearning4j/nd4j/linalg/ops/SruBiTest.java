@@ -21,6 +21,7 @@ package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
@@ -36,6 +37,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -196,16 +198,20 @@ public class SruBiTest extends BaseNd4jTestWithBackends {
 
     /** The loss the backward pass differentiates: its gradient with respect to h is gradH, and with respect to the
      *  state each feature ends in gradC. */
-    private static double loss(Problem p) {
+    private static double loss(Problem p, double[] gradH, double[] gradC) {
         INDArray[] out = forwardOp(p.x, p.w, p.b, p.c0, p.mask);
+        double[] h = logical(out[0]);
+        double[] c = logical(out[1]);
         double loss = 0;
+        int f = 2 * p.k;
         for (int t = 0; t < p.time; t++)
             for (int b = 0; b < p.bS; b++)
-                for (int j = 0; j < 2 * p.k; j++) {
-                    loss += p.gradH.getDouble(t, b, j) * out[0].getDouble(t, b, j);
+                for (int j = 0; j < f; j++) {
+                    int idx = (t * p.bS + b) * f + j;
+                    loss += gradH[idx] * h[idx];
                     int last = j >= p.k ? 0 : p.time - 1;
                     if (t == last)
-                        loss += p.gradC.getDouble(b, j) * out[1].getDouble(t, b, j);
+                        loss += gradC[b * f + j] * c[idx];
                 }
         return loss;
     }
@@ -227,6 +233,8 @@ public class SruBiTest extends BaseNd4jTestWithBackends {
     /** The derivative of the loss with respect to every element of an input, by central differences. */
     private static double[] numericalGradient(Problem p, INDArray input) {
         double eps = 1e-6;
+        double[] gradH = logical(p.gradH);
+        double[] gradC = logical(p.gradC);
         long[] shape = input.shape();
         double[] gradient = new double[(int) input.length()];
         long[] index = new long[shape.length];
@@ -238,9 +246,9 @@ public class SruBiTest extends BaseNd4jTestWithBackends {
             }
             double original = input.getDouble(index);
             input.putScalar(index, original + eps);
-            double up = loss(p);
+            double up = loss(p, gradH, gradC);
             input.putScalar(index, original - eps);
-            double down = loss(p);
+            double down = loss(p, gradH, gradC);
             input.putScalar(index, original);
             gradient[e] = (up - down) / (2 * eps);
         }
@@ -303,39 +311,48 @@ public class SruBiTest extends BaseNd4jTestWithBackends {
         }
     }
 
-    @ParameterizedTest
-    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    public void backwardMatchesNumericalGradients(Nd4jBackend backend) {
+    public static Stream<Arguments> backwardCases() {
         int[][] sizes = {{1, 1, 1}, {3, 2, 2}, {4, 3, 3}, {2, 4, 1}};
-        for (int[] size : sizes) {
-            for (boolean masked : new boolean[]{false, true}) {
-                Problem p = new Problem(size[0], size[1], size[2], masked, 200 + size[0] * 5 + size[1]);
-                String where = "time " + size[0] + ", batch " + size[1] + ", K " + size[2] + (masked ? ", masked" : "");
-
-                INDArray[] fwd = forwardOp(p.x, p.w, p.b, p.c0, p.mask);
-                INDArray xBefore = p.x.dup();
-                long[] xShape = p.x.shape();
-                INDArray[] grads = backwardOp(p, fwd[1]);
-
-                // gradients [gradI, gradW (per time step), gradB, gradC0]
-                assertArrayEquals(new long[]{size[0], size[1], 2 * size[2]}, grads[0].shape(), where);
-                assertArrayEquals(new long[]{size[0], 2 * size[2], 6 * size[2]}, grads[1].shape(), where);
-                assertArrayEquals(new long[]{4 * size[2]}, grads[2].shape(), where);
-                assertArrayEquals(new long[]{size[1], 2 * size[2]}, grads[3].shape(), where);
-
-                assertArrayEquals(numericalGradient(p, p.x), logical(grads[0]), 1e-6, "gradient of x, " + where);
-                // the weights are shared by every time step: their gradient is the sum of the per-step ones
-                assertArrayEquals(numericalGradient(p, p.w), logical(grads[1].sum(0)), 1e-6,
-                        "gradient of the weights, " + where);
-                assertArrayEquals(numericalGradient(p, p.b), logical(grads[2]), 1e-6, "gradient of the biases, " + where);
-                assertArrayEquals(numericalGradient(p, p.c0), logical(grads[3]), 1e-6,
-                        "gradient of the initial state, " + where);
-
-                // the call left x as it was, shape included
-                assertArrayEquals(xShape, p.x.shape(), where);
-                assertArrayEquals(logical(xBefore), logical(p.x), 0.0, "x after the backward pass, " + where);
+        return configs().flatMap(cfg -> {
+            Object backend = cfg.get()[0];
+            List<Arguments> out = new ArrayList<>();
+            for (int[] size : sizes) {
+                for (boolean masked : new boolean[]{false, true}) {
+                    out.add(Arguments.of(backend, size[0], size[1], size[2], masked));
+                }
             }
-        }
+            return out.stream();
+        });
+    }
+
+    @ParameterizedTest
+    @MethodSource("backwardCases")
+    public void backwardMatchesNumericalGradients(Nd4jBackend backend, int time, int bS, int k, boolean masked) {
+        Problem p = new Problem(time, bS, k, masked, 200 + time * 5 + bS);
+        String where = "time " + time + ", batch " + bS + ", K " + k + (masked ? ", masked" : "");
+
+        INDArray[] fwd = forwardOp(p.x, p.w, p.b, p.c0, p.mask);
+        INDArray xBefore = p.x.dup();
+        long[] xShape = p.x.shape();
+        INDArray[] grads = backwardOp(p, fwd[1]);
+
+        // gradients [gradI, gradW (per time step), gradB, gradC0]
+        assertArrayEquals(new long[]{time, bS, 2 * k}, grads[0].shape(), where);
+        assertArrayEquals(new long[]{time, 2 * k, 6 * k}, grads[1].shape(), where);
+        assertArrayEquals(new long[]{4 * k}, grads[2].shape(), where);
+        assertArrayEquals(new long[]{bS, 2 * k}, grads[3].shape(), where);
+
+        assertArrayEquals(numericalGradient(p, p.x), logical(grads[0]), 1e-6, "gradient of x, " + where);
+        // the weights are shared by every time step: their gradient is the sum of the per-step ones
+        assertArrayEquals(numericalGradient(p, p.w), logical(grads[1].sum(0)), 1e-6,
+                "gradient of the weights, " + where);
+        assertArrayEquals(numericalGradient(p, p.b), logical(grads[2]), 1e-6, "gradient of the biases, " + where);
+        assertArrayEquals(numericalGradient(p, p.c0), logical(grads[3]), 1e-6,
+                "gradient of the initial state, " + where);
+
+        // the call left x as it was, shape included
+        assertArrayEquals(xShape, p.x.shape(), where);
+        assertArrayEquals(logical(xBefore), logical(p.x), 0.0, "x after the backward pass, " + where);
     }
 
     /** The same values in another layout: F order, or a stepped view into a larger array. */

@@ -259,32 +259,40 @@ class SruCentralContractParityTest {
                             } finally {
                                 closeOutputs(captured);
                             }
-                            try (INDArray replayX = xArray.dup();
-                                 INDArray replayC0 = c0Array.dup();
-                                 INDArray replayMask = maskArray == null ? null : maskArray.dup()) {
-                                replayX.addi(0.125);
-                                replayC0.addi(0.0625);
-                                if (replayMask != null) replayMask.addi(0.125);
-                                Map<String, INDArray> replayFeeds = new HashMap<>();
-                                replayFeeds.put("x", replayX);
-                                replayFeeds.put("c0", replayC0);
-                                if (useMask) replayFeeds.put("mask", replayMask);
-                                INDArray[] replayExpected = nativeSru(replayX, weightsArray, biasArray, replayC0,
-                                        replayMask);
-                                try {
-                                    Map<String, INDArray> replayed = sd.output(replayFeeds, outputs[0].name(),
-                                            outputs[1].name());
+                            // Three post-freeze replays satisfy NativeDynamicShapePlan's pointer-stability gate
+                            // (postFreezeExecCount >= 2 followed by pointersStableCount >= 2, DspGraphTypes.h:643) so
+                            // the plan advances SHAPES_FROZEN -> REPLAYING, while proving bit-exact replay on fresh
+                            // runtime values on every step.
+                            for (int replayStep = 1; replayStep <= 3; replayStep++) {
+                                try (INDArray replayX = xArray.dup();
+                                     INDArray replayC0 = c0Array.dup();
+                                     INDArray replayMask = maskArray == null ? null : maskArray.dup()) {
+                                    replayX.addi(0.125 * replayStep);
+                                    replayC0.addi(0.0625 * replayStep);
+                                    if (replayMask != null) replayMask.addi(0.125 * replayStep);
+                                    Map<String, INDArray> replayFeeds = new HashMap<>();
+                                    replayFeeds.put("x", replayX);
+                                    replayFeeds.put("c0", replayC0);
+                                    if (useMask) replayFeeds.put("mask", replayMask);
+                                    INDArray[] replayExpected = nativeSru(replayX, weightsArray, biasArray, replayC0,
+                                            replayMask);
                                     try {
-                                        KernelCatalogComparison.assertBitExact(context + " replay output=h", replayExpected[0],
-                                                replayed.get(outputs[0].name()));
-                                        KernelCatalogComparison.assertBitExact(context + " replay output=c",
-                                                replayExpected[1], replayed.get(outputs[1].name()));
+                                        Map<String, INDArray> replayed = sd.output(replayFeeds, outputs[0].name(),
+                                                outputs[1].name());
+                                        try {
+                                            KernelCatalogComparison.assertBitExact(
+                                                    context + " replay#" + replayStep + " output=h",
+                                                    replayExpected[0], replayed.get(outputs[0].name()));
+                                            KernelCatalogComparison.assertBitExact(
+                                                    context + " replay#" + replayStep + " output=c",
+                                                    replayExpected[1], replayed.get(outputs[1].name()));
+                                        } finally {
+                                            closeOutputs(replayed);
+                                        }
                                     } finally {
-                                        closeOutputs(replayed);
+                                        replayExpected[0].close();
+                                        replayExpected[1].close();
                                     }
-                                } finally {
-                                    replayExpected[0].close();
-                                    replayExpected[1].close();
                                 }
                             }
                             DspPlanAssertions.assertSegmentCount(sd, 1, context);

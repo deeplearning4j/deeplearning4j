@@ -439,6 +439,50 @@ HostGuardVerdict checkGruSequenceLengthsOnHost(const graph::NativeSlot& slot, in
   return HostGuardVerdict::holds();
 }
 
+// reverse_sequence's per-call bounds guard, matching generic/transforms/reverseSequence.cpp:43-72:
+// every host-actual sequence length must lie in [0, input->sizeAt(seqDim)].
+HostGuardVerdict checkReverseSequenceLengthsOnHost(const graph::NativeSlot& slot, NDArray** outputSlots,
+                                                   int totalOutputSlots, NDArray** externalInputs,
+                                                   int numExternalInputs) {
+  auto live = [&](int srcIdx) -> NDArray* {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+  };
+  if (slot.wiring.inputSourceIndices == nullptr || slot.wiring.numInputs < 2) return HostGuardVerdict::holds();
+  NDArray* x = live(slot.wiring.inputSourceIndices[0]);
+  NDArray* lengths = live(slot.wiring.inputSourceIndices[1]);
+  if (x == nullptr || lengths == nullptr || x->rankOf() <= 1) return HostGuardVerdict::holds();
+  const int rank = x->rankOf();
+  LongType seqDim = (slot.args.iArgs != nullptr && slot.args.numIArgs > 0) ? slot.args.iArgs[0] : 1;
+  LongType batchDim = (slot.args.iArgs != nullptr && slot.args.numIArgs > 1) ? slot.args.iArgs[1] : 0;
+  if (seqDim < -rank || seqDim >= rank || batchDim < -rank || batchDim >= rank) return HostGuardVerdict::holds();
+  if (seqDim < 0) seqDim += rank;
+  if (batchDim < 0) batchDim += rank;
+  if (seqDim == batchDim) return HostGuardVerdict::holds();
+  const LongType batch = x->sizeAt(batchDim);
+  const LongType seqMax = x->sizeAt(seqDim);
+  if (lengths->rankOf() != 1 || lengths->lengthOf() != batch) return HostGuardVerdict::holds();
+  if (lengths->isEmpty()) return HostGuardVerdict::holds();
+  if (!lengths->isActualOnHostSide() || lengths->dataBuffer() == nullptr || lengths->dataBuffer()->primary() == nullptr)
+    return HostGuardVerdict::onDevice("reverse_sequence: seqLengths is device-resident");
+  std::vector<LongType> entries;
+  BUILD_SINGLE_SELECTOR(lengths->dataType(), readCommonEntriesAsLong_, (lengths, &entries), SD_COMMON_TYPES_ALL);
+  for (LongType length : entries) {
+    if (length < 0) {
+      return HostGuardVerdict::violation("REVERSE_SEQUENCE operation: sequence lengths must be nonnegative !");
+    }
+    if (length > seqMax) {
+      return HostGuardVerdict::violation(
+          "REVERSE_SEQUENSE operation: max element in seqLengths array must be not greater than value of seqDim "
+          "dimension of input array !");
+    }
+  }
+  return HostGuardVerdict::holds();
+}
+
 // confusion_matrix's per-call bounds guard, matching generic/parity_ops/confusion_matrix.cpp:56-76:
 // every host-actual label and prediction must lie in [0, numClasses) where numClasses = output->sizeAt(0).
 // Device-resident operands are not read on host and are checked by the lowered gather bounds record.
@@ -612,6 +656,44 @@ HostGuardVerdict checkModelOptLinearOnHost(const graph::NativeSlot& slot, bool i
   }
   if (anyDeviceResident) return HostGuardVerdict::onDevice(opName + ": scale is device-resident");
   return HostGuardVerdict::holds();
+}
+
+HostGuardVerdict checkCompatSparseToDenseOnHost(const graph::NativeSlot& slot, NDArray** outputSlots,
+                                                int totalOutputSlots, NDArray** externalInputs,
+                                                int numExternalInputs) {
+  if (slot.wiring.numInputs < 3 || slot.wiring.numOutputs < 1 || slot.wiring.inputSourceIndices == nullptr ||
+      slot.wiring.outputSlotIndices == nullptr) {
+    return HostGuardVerdict::holds();
+  }
+  auto live = [&](int srcIdx) -> NDArray* {
+    if (srcIdx < 0) {
+      const int extIdx = -(srcIdx + 1);
+      return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+  };
+  NDArray* indices = live(slot.wiring.inputSourceIndices[0]);
+  NDArray* output = live(slot.wiring.outputSlotIndices[0]);
+  if (indices == nullptr || output == nullptr || indices->isEmpty()) return HostGuardVerdict::holds();
+  if (!indices->isActualOnHostSide())
+    return HostGuardVerdict::onDevice("COMPAT_SPARSE_TO_DENSE OP: indices are device-resident");
+  if (indices->dataBuffer() == nullptr || indices->dataBuffer()->primary() == nullptr)
+    return HostGuardVerdict::violation("COMPAT_SPARSE_TO_DENSE OP: indices have no host buffer");
+  const int refRank = output->rankOf();
+  if (refRank < 1) return HostGuardVerdict::holds();
+  int axis = kComponentWiseAxis;
+  if (indices->rankOf() <= 1 && refRank == 1) {
+    axis = 0;
+  } else if (indices->rankOf() != 2 || indices->sizeAt(1) != refRank) {
+    return HostGuardVerdict::holds();
+  }
+  sd::LongType numBad = 0;
+  BUILD_SINGLE_SELECTOR(indices->dataType(), numBad = countBadIndexMovementElements, (indices, output, axis),
+                        SD_INTEGER_TYPES);
+  if (numBad == 0) return HostGuardVerdict::holds();
+  return HostGuardVerdict::violation(
+      "COMPAT_SPARSE_TO_DENSE OP: please check elements of indices-array, total number of wrong elements is " +
+      std::to_string(numBad) + "!");
 }
 
 }  // namespace
@@ -933,11 +1015,14 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     bool isPolygamma = false;
     bool isInvertPermutation = false;
     bool isConfusionMatrix = false;
+    bool isCompatSparseToDense = false;
     bool isModelOptFp8 = false;
     bool isModelOptNvfp4 = false;
+    bool isReproducibleMatmul = false;
     // gru / gru_bp with sequence lengths: the operand that holds them, else -1
     int gruLengthsOperand = -1;
     bool gruLengthsBackprop = false;
+    bool isReverseSequence = false;
   };
   static thread_local std::unordered_map<const graph::NativeSlot*, CachedSlotGuardMeta> tl_guardMetaCache;
   if (tl_guardMetaCache.size() > 4096) tl_guardMetaCache.clear();
@@ -981,10 +1066,16 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     meta.isPolygamma = (row != nullptr && row->name == "polygamma" && slot.wiring.numInputs >= 2);
     meta.isInvertPermutation = (row != nullptr && row->name == "invert_permutation" && slot.wiring.numInputs >= 1);
     meta.isConfusionMatrix = (row != nullptr && row->name == "confusion_matrix" && slot.wiring.numInputs >= 2);
+    meta.isCompatSparseToDense =
+        (row != nullptr && row->name == "compat_sparse_to_dense" && slot.wiring.numInputs >= 3);
     meta.isModelOptFp8 = (row != nullptr && row->name == "modelopt_fp8_linear" && slot.wiring.numInputs >= 4);
     meta.isModelOptNvfp4 = (row != nullptr && row->name == "modelopt_nvfp4_linear" && slot.wiring.numInputs >= 4);
+    meta.isReproducibleMatmul =
+        (row != nullptr && row->name == "matmul" && slot.wiring.numInputs >= 2 && slot.wiring.numOutputs >= 1 &&
+         slot.args.iArgs != nullptr && slot.args.numIArgs >= 4 && slot.args.iArgs[3] != 0);
     meta.gruLengthsOperand = gruSequenceLengthsOperand(row, slot);
     meta.gruLengthsBackprop = (row != nullptr && row->name == "gru_bp");
+    meta.isReverseSequence = (row != nullptr && row->name == "reverse_sequence" && slot.wiring.numInputs >= 2);
     it = tl_guardMetaCache.insert_or_assign(&slot, std::move(meta)).first;
   }
   const CachedSlotGuardMeta& meta = it->second;
@@ -992,6 +1083,25 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
   // A host-actual violation returns at once; otherwise a device-resident value
   // of any guard makes the slot's verdict DEVICE_RESIDENT.
   HostGuardVerdict verdict;
+
+  if (meta.isReproducibleMatmul && slot.wiring.inputSourceIndices != nullptr &&
+      slot.wiring.outputSlotIndices != nullptr) {
+    auto live = [&](int srcIdx) -> NDArray* {
+      if (srcIdx < 0) {
+        const int extIdx = -(srcIdx + 1);
+        return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+      }
+      return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+    };
+    NDArray* x = live(slot.wiring.inputSourceIndices[0]);
+    NDArray* y = live(slot.wiring.inputSourceIndices[1]);
+    NDArray* z = live(slot.wiring.outputSlotIndices[0]);
+    if (z != nullptr && z->getDataBuffer() != nullptr &&
+        ((x != nullptr && x->getDataBuffer() == z->getDataBuffer()) ||
+         (y != nullptr && y->getDataBuffer() == z->getDataBuffer()))) {
+      return HostGuardVerdict::violation("MATMUL SERIAL_FMA: output must not alias an input");
+    }
+  }
 
   if (meta.indexGuard.guardCase != IndexCheckGuardCase::NONE &&
       meta.indexGuard.guardCase != IndexCheckGuardCase::DEVICE_PRODUCED) {
@@ -1028,6 +1138,12 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     if (verdict.violated()) return verdict;
   }
 
+  if (meta.isCompatSparseToDense) {
+    foldVerdict(verdict, checkCompatSparseToDenseOnHost(slot, outputSlots, totalOutputSlots, externalInputs,
+                                                        numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
   if (meta.isModelOptFp8 || meta.isModelOptNvfp4) {
     foldVerdict(verdict, checkModelOptLinearOnHost(slot, meta.isModelOptNvfp4, outputSlots, totalOutputSlots,
                                                    externalInputs, numExternalInputs));
@@ -1037,6 +1153,12 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
   if (meta.gruLengthsOperand >= 0) {
     foldVerdict(verdict, checkGruSequenceLengthsOnHost(slot, meta.gruLengthsOperand, meta.gruLengthsBackprop, outputSlots,
                                                       totalOutputSlots, externalInputs, numExternalInputs));
+    if (verdict.violated()) return verdict;
+  }
+
+  if (meta.isReverseSequence) {
+    foldVerdict(verdict, checkReverseSequenceLengthsOnHost(slot, outputSlots, totalOutputSlots, externalInputs,
+                                                           numExternalInputs));
     if (verdict.violated()) return verdict;
   }
 

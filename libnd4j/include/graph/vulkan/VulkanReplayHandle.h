@@ -290,6 +290,16 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    */
   bool recordBufferCopy(VkBuffer src, VkBuffer dst, VkDeviceSize bytes);
 
+  /**
+   * Record a batch of buffer-to-buffer region copies into disjoint regions of
+   * `dst` with one pre-order and one post-order transfer barrier. Used by
+   * contiguous leading-axis CONCAT/STACK transports so large-fanin concats
+   * execute via hardware DMA without building an N-input shader.
+   */
+  bool recordBufferCopyRegions(const VkBuffer* srcs, const VkDeviceSize* srcOffsets,
+                               const VkDeviceSize* dstOffsets, const VkDeviceSize* sizes,
+                               size_t count, VkBuffer dst);
+
   /** Number of dispatches recorded so far (valid after endCapture). */
   int getNumDispatches() const { return numDispatches_; }
 

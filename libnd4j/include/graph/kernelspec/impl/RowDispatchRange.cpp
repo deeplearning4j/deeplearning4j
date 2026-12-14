@@ -43,6 +43,21 @@ bool isChainableCast(const RowDispatch& d) {
   return in.shape == out.shape && out.elements() > 0;
 }
 
+// A MAP body that addresses a member-local input ordinal directly (INPUT_GATHER,
+// INPUT_LAST_AXIS_AT, INPUT_EXTENT) reads raw kernel inputs rather than remapped
+// range arguments, so fusing it into a multi-member range would mis-index its
+// operand against earlier members' inputs.
+bool exprGraphAddressesMemberInputsDirectly(const ExprGraph& graph) {
+  const auto& nodes = graph.nodes();
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const ExprOp op = nodes[i].op;
+    if (op == ExprOp::INPUT_GATHER || op == ExprOp::INPUT_LAST_AXIS_AT || op == ExprOp::INPUT_EXTENT) return true;
+    if (op == ExprOp::BOUNDED_LOOP && exprGraphAddressesMemberInputsDirectly(graph.loopBody(static_cast<int32_t>(i)).body))
+      return true;
+  }
+  return false;
+}
+
 // Replacing memory by a scalar edge is legal only when every use of this
 // stream reads the value at exactly the producer's current logical index.
 // This also proves reads of a published intermediate stay invocation-local.
@@ -124,6 +139,9 @@ DispatchRangePlan planDispatchRange(const std::vector<RowDispatch>& members, con
     if (dispatchDrawsRuntimeState(d)) return failedRange("a stateful draw needs its own ordered dispatch");
     if (d.kernelStatusCode != 0)
       return failedRange("a member that claims the kernel status record runs as its own dispatch");
+    if (d.kind == RowProgramKind::MAP && d.map.invocation.spec != nullptr &&
+        exprGraphAddressesMemberInputsDirectly(d.map.invocation.spec->body))
+      return failedRange("a MAP reading member-local inputs via INPUT_GATHER/INPUT_EXTENT runs as its own dispatch");
     if (d.slot.device.ordinal != first.slot.device.ordinal)
       return failedRange("range members have different device profiles");
     if (static_cast<int>(m) != plan.producer) {

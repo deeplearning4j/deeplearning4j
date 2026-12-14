@@ -39,6 +39,7 @@ import org.nd4j.autodiff.samediff.execution.PlanPhase;
 import org.nd4j.autodiff.samediff.execution.SlotState;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.shape.ReductionShape;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -47,6 +48,7 @@ import java.util.function.ToIntBiFunction;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * DSP Composite Replay Assertions.
@@ -1044,6 +1046,8 @@ public class DspCompositeReplayTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
     @Order(13)
     void test13_SegmentStateAssertions(GraphExecutionMode mode) {
+        assumeTrue(Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.VULKAN,
+                "Vulkan is a device-only descriptor artifact with no host-native gap lane");
         int layers = 5;
         int dim = 16;
         SameDiff sd = buildHostGapChain(layers, dim);
@@ -1555,6 +1559,8 @@ public class DspCompositeReplayTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
     @Order(20)
     void test20_IslandHandleReadiness(GraphExecutionMode mode) {
+        assumeTrue(Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.VULKAN,
+                "Vulkan is a device-only descriptor artifact with no host-native gap lane");
         int blocks = 4, dim = 64;
         SameDiff sd = buildGatedChain(blocks, dim);
         sd.setGraphExecutionMode(mode);
@@ -1648,6 +1654,8 @@ public class DspCompositeReplayTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
     @Order(21)
     void test21_MonolithicVsCompositeInvariant(GraphExecutionMode mode) {
+        assumeTrue(Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.VULKAN,
+                "Vulkan is a device-only descriptor artifact with no host-native gap lane");
         int blocks = 4, dim = 64;
         SameDiff sd = buildGatedChain(blocks, dim);
         sd.setGraphExecutionMode(mode);

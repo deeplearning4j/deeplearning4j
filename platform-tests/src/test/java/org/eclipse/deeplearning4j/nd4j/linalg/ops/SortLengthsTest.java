@@ -466,9 +466,17 @@ public class SortLengthsTest extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void sortOrdersLengthsJustPastTheBitonicWindowOverflow(Nd4jBackend backend) {
         String backendId = Nd4j.getBackend().getBackendId();
-        if ("cuda".equals(backendId) || "zluda".equals(backendId)) {
-            // one ramp is live at a time (each is closed before the next), next to sort()'s tie-break index
-            long required = hugeSortDeviceBytes(HUGE_SORT_TYPE);
+        if ("cuda".equals(backendId) || "zluda".equals(backendId) || "vulkan".equals(backendId)) {
+            // one ramp is live at a time (each is closed before the next), next to sort()'s scratch/tie-break buffers.
+            // Vulkan's central ORDER bitonic network (OrderTemplates.h) holds 3 INT64 scratch buffers (PING, PONG,
+            // ROUND) of nextPow2(n) elements alongside the operand.
+            long required;
+            if ("vulkan".equals(backendId)) {
+                long nextPow2 = Long.highestOneBit(HUGE_SORT_LENGTH - 1) << 1;
+                required = HUGE_SORT_LENGTH * HUGE_SORT_TYPE.width() + 3L * nextPow2 * DataType.LONG.width();
+            } else {
+                required = hugeSortDeviceBytes(HUGE_SORT_TYPE);
+            }
             NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
             assumeTrue(nativeOps.getDeviceFreeMemory(device) > required,

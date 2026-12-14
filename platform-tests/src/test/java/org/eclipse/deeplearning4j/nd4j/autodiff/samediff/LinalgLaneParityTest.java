@@ -159,8 +159,8 @@ class LinalgLaneParityTest {
         SOLVE_ADJOINT("solve", Family.SQUARE, true),
         MATRIX_DETERMINANT("matrix_determinant", Family.SQUARE, true),
         LOG_MATRIX_DETERMINANT("log_matrix_determinant", Family.SQUARE, true),
-        MATRIX_INVERSE("matrix_inverse", Family.SQUARE, false),
-        SVD("svd", Family.TALL, false);
+        MATRIX_INVERSE("matrix_inverse", Family.SQUARE, true),
+        SVD("svd", Family.TALL, true);
 
         final String rowName;
         final Family family;
@@ -228,7 +228,7 @@ class LinalgLaneParityTest {
 
     private static List<Config> configsOf(LinalgRow row) {
         List<Config> configs = new ArrayList<>();
-        if (!row.centralProgram) {
+        if (!row.centralProgram || row == LinalgRow.MATRIX_INVERSE || row == LinalgRow.SVD) {
             configs.add(new Config("stack-4x4", new int[] {FINITE_SQUARE.length}, 4, 4, FINITE_SQUARE));
             return configs;
         }
@@ -274,7 +274,8 @@ class LinalgLaneParityTest {
         for (LaneUnderTest lane : availableLanes()) {
             for (LinalgRow row : LinalgRow.values()) {
                 if (row.centralProgram != centralProgram) continue;
-                for (DataType dtype : dtypes) {
+                DataType[] rowDtypes = (row == LinalgRow.SVD) ? FULL_PRECISION : dtypes;
+                for (DataType dtype : rowDtypes) {
                     for (Config config : configsOf(row)) cases.add(Arguments.of(lane, row, dtype, config));
                 }
             }
@@ -529,12 +530,12 @@ class LinalgLaneParityTest {
                 } catch (RuntimeException failure) {
                     throw pin.attributed(failure, LaneUnderTest.declarableRoutingKey(row.rowName), context);
                 }
-                assertOutputs(context + " (settling call " + callIndex + ")", expected, outputs, settled, describer);
+                assertOutputs(row, context + " (settling call " + callIndex + ")", expected, outputs, settled, describer);
             }
             String opName = sd.getVariableOutputOp(outputs[0]).opName();
             assertEquals(row.rowName, opName, context + ": the graph holds the wrong op");
             lane.assertCoverageContract(sd, opName, dtype, call,
-                    inLane -> assertOutputs(context + " (in lane)", expected, outputs, inLane, describer), context);
+                    inLane -> assertOutputs(row, context + " (in lane)", expected, outputs, inLane, describer), context);
         } finally {
             if (pin != null) pin.close();
             InferenceSession.setDynamicShapePlanEnabled(previousLocalDsp);
@@ -612,12 +613,42 @@ class LinalgLaneParityTest {
         return copy;
     }
 
-    private static void assertOutputs(String context, INDArray[] expected, String[] outputs,
+    private static void assertOutputs(LinalgRow row, String context, INDArray[] expected, String[] outputs,
                                       Map<String, INDArray> actual, Describer describer) {
         assertEquals(expected.length, outputs.length, context + ": output count");
         for (int output = 0; output < outputs.length; output++) {
-            assertBitExact(context + " output " + outputs[output], output, expected[output],
-                    actual.get(outputs[output]), describer);
+            DataType outType = expected[output].dataType();
+            boolean useClose = (row == LinalgRow.SVD)
+                    || (row == LinalgRow.MATRIX_INVERSE && (outType == DataType.HALF || outType == DataType.BFLOAT16));
+            if (useClose) {
+                assertClose(context + " output " + outputs[output], output, expected[output],
+                        actual.get(outputs[output]), describer);
+            } else {
+                assertBitExact(context + " output " + outputs[output], output, expected[output],
+                        actual.get(outputs[output]), describer);
+            }
+        }
+    }
+
+    /** Tight numerical tolerance for iterative SVD (one-sided Jacobi sweep vs native SVD<T>::evalData). */
+    private static void assertClose(String context, int output, INDArray expected, INDArray actual,
+                                    Describer describer) {
+        assertTrue(actual != null, context + ": no value");
+        assertEquals(expected.dataType(), actual.dataType(), context + ": dtype");
+        assertArrayEquals(expected.shape(), actual.shape(), context + ": shape");
+        double[] want = expected.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        double[] got = actual.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        assertEquals(want.length, got.length, context + ": length");
+        double tol = expected.dataType() == DataType.DOUBLE ? 1e-12
+                : (expected.dataType() == DataType.FLOAT ? 1e-5 : 1e-2);
+        for (int i = 0; i < want.length; i++) {
+            if (Double.isNaN(want[i]) && Double.isNaN(got[i])) continue;
+            if (want[i] == got[i]) continue;
+            double diff = Math.abs(want[i] - got[i]);
+            double bound = tol * Math.max(1.0, Math.abs(want[i]));
+            assertTrue(diff <= bound,
+                    context + ": " + describer.describe(output, i) + " expected=" + want[i] + " actual=" + got[i]
+                            + " diff=" + diff + " > bound=" + bound);
         }
     }
 

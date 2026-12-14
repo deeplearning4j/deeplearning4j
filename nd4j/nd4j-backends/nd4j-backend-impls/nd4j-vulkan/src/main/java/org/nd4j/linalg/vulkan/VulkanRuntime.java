@@ -15,11 +15,13 @@ import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.factory.DeviceLifecycle;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.vulkan.bindings.Nd4jVulkan;
 import org.nd4j.linalg.vulkan.ops.executioner.VulkanExecutioner;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeBufferOwner;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.nativeblas.VulkanNativeOps;
 
 /**
@@ -88,6 +90,19 @@ public final class VulkanRuntime implements NativeBufferOwner {
     static void shutdownIfInitialized() {
         VulkanRuntime current = instance;
         if (current != null) {
+            // Stop background deallocator workers and wait for any in-flight native
+            // DataBuffer cleanup before tearing down Vulkan streams, pool, and events.
+            // JVM shutdown hooks run concurrently, so ND4J-Vulkan-Shutdown may run
+            // before DeallocatorService-ShutdownHook or ND4J-Shutdown-Flag.
+            DeallocatorService.getShutdownInProgress().set(true);
+            try {
+                current.nativeOps.setPlanCacheShutdownInProgress(true);
+                current.nativeOps.setTADCacheShutdownInProgress(true);
+                current.nativeOps.setShapeCacheShutdownInProgress(true);
+            } catch (LinkageError | RuntimeException ignored) {
+                // Best-effort shutdown flags before pausing deallocation.
+            }
+            DeallocatorService.getInstance().pauseDeallocation();
             // vulkanShutdown() is generated directly onto the Nd4jVulkan binding from
             // NativeOpsVulkan.h; it is not mirrored on VulkanNativeOps, so it stays on
             // the concrete nativeOps field rather than the VulkanNativeOps-typed one.
@@ -98,6 +113,16 @@ public final class VulkanRuntime implements NativeBufferOwner {
     @Override
     public Nd4jVulkan nativeOps() {
         return nativeOps;
+    }
+
+    /**
+     * Returns the {@link NativeBufferOwner} to attach to Vulkan buffers and op contexts.
+     * When Vulkan is ND4J's process-primary backend, returns {@link OpaqueDataBuffer#primaryOwner()}
+     * so every primary-backend handle shares one owner identity; in multi-backend mode where another
+     * backend is primary, returns this VulkanRuntime instance.
+     */
+    public NativeBufferOwner bufferOwner() {
+        return Nd4j.getNativeOps() == nativeOps ? OpaqueDataBuffer.primaryOwner() : this;
     }
 
     // ── Lifecycle (Android onPause/onResume, device loss) ───────────────────────────

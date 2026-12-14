@@ -1524,30 +1524,45 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
   c.row = row;
   c.inputType = inputType;
   c.inputShape = inputShape;
-  // An op's VALUE input stored apart from the output's type is read in the
-  // output's type (NormParam::viaOutput); every check below is of the type
-  // the program reads an operand in. Parameter k is op input dataInput + 1 + k.
+  // An op's VALUE inputs widen to OpDescriptor::valueInputComputeType
+  // (ValueInputDtypeGuard, DeclarableOp::execute): when that compute join is
+  // strictly wider than a floating outputType (e.g. lrn/lrn_bp FLOAT->HALF or
+  // HALF->BFLOAT16), ValueInputDtypeGuard never narrows inputs down to
+  // outputType; it computes at the join (FLOAT32/DOUBLE, equal to
+  // c.accumulatorType) and rounds the staged output once to outputType.
+  // Otherwise, VALUE inputs stored apart from outputType convert to outputType
+  // via NormParam::viaOutput. Parameter k is op input dataInput + 1 + k.
   const int dataInput = authored ? row->normAuthored.dataInput : 0;
   const NormValueInputs valueInputs(*row, bArgs, numBArgs);
-  c.inputViaOutput = valueInputs.converts(dataInput, inputType, outputType);
-  const DataType dataType = c.inputViaOutput ? outputType : inputType;
+  const bool gradient = normRowStoresParamGradients(*row);
+  if (!gradient && extraOutputs.size() > 1)
+    return reject(row->name + " stores no " + std::to_string(1 + extraOutputs.size()) + " outputs");
+  const bool hasHidden = !gradient && extraOutputs.size() == 1;
+  std::vector<DataType> allInputTypes(static_cast<size_t>(dataInput + 1 + std::max(0, numParams)), DataType::UNKNOWN);
+  allInputTypes[static_cast<size_t>(dataInput)] = inputType;
+  if (paramTypes != nullptr) {
+    for (int k = 0; k < numParams; ++k) allInputTypes[static_cast<size_t>(dataInput + 1 + k)] = paramTypes[k];
+  }
+  std::vector<uint8_t> bArgsVec;
+  if (bArgs != nullptr && numBArgs > 0) {
+    bArgsVec.reserve(static_cast<size_t>(numBArgs));
+    for (int i = 0; i < numBArgs; ++i) bArgsVec.push_back(bArgs[i] ? 1 : 0);
+  }
+  const DataType valueCompute = opValueInputComputeType(row->name, outputType, allInputTypes, bArgsVec);
+  const bool stagedOutput = !gradient && !hasHidden && valueCompute != DataType::UNKNOWN &&
+                            DataTypeUtils::isR(valueCompute) && DataTypeUtils::isR(outputType) &&
+                            outputType != valueCompute &&
+                            DataTypeUtils::resultType(outputType, valueCompute) == valueCompute;
+  c.inputViaOutput = !stagedOutput && valueInputs.converts(dataInput, inputType, outputType);
+  const DataType dataType = stagedOutput ? valueCompute : (c.inputViaOutput ? outputType : inputType);
   if (!normFloating(dataType))
     return reject((c.inputViaOutput ? "the output the data input converts to is " : "the data input is ") +
                   DataTypeUtils::asString(dataType));
   const int rank = static_cast<int>(inputShape.size());
   const int n = numParams + 1;
   const bool skip = row->normExpansion == NormExpansion::SKIP_RMS_NORM;
-  // A backward expansion's further outputs are its parameter gradients,
-  // checked against its program once the parameters are decoded; any other
-  // row's one further output is the hidden output. normRowStoresParamGradients
-  // also recognizes an authored row that declares the same thing
-  // (batchnorm_bp), not only the two closed NormExpansion kinds.
-  const bool gradient = normRowStoresParamGradients(*row);
-  if (!gradient && extraOutputs.size() > 1)
-    return reject(row->name + " stores no " + std::to_string(1 + extraOutputs.size()) + " outputs");
-  const bool hasHidden = !gradient && extraOutputs.size() == 1;
 
-  if (outputType != dataType) return reject("the output type differs from the input's");
+  if (!stagedOutput && outputType != dataType) return reject("the output type differs from the input's");
   if (outputShape != inputShape) return reject("the output shape differs from the input's");
   if (hasHidden) {
     if (extraOutputs[0].type != dataType) return reject("the hidden output type differs from the input's");
@@ -1556,7 +1571,7 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     // hiddenSlot with that output's source (numInputs + 1).
     c.hiddenSlot = 1;
   }
-  c.outputType = dataType;
+  c.outputType = stagedOutput ? outputType : dataType;
   if (rank < 1) return reject("a normalization of a scalar");
 
   auto param = [&](int paramIdx, int axis, bool sameType) -> std::string {
@@ -1565,8 +1580,10 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     const DataType stored = paramTypes[paramIdx];
     const std::vector<LongType>& shape = paramShapes[paramIdx];
     if (stored == DataType::UNKNOWN) return which + " has no shape";
-    const bool viaOutput = valueInputs.converts(dataInput + 1 + paramIdx, stored, outputType);
-    const DataType type = viaOutput ? outputType : stored;
+    const bool viaOutput = !stagedOutput && valueInputs.converts(dataInput + 1 + paramIdx, stored, outputType);
+    const DataType type =
+        stagedOutput ? (valueInputs.converts(dataInput + 1 + paramIdx, stored, valueCompute) ? valueCompute : stored)
+                     : (viaOutput ? outputType : stored);
     if (sameType ? type != dataType : !normFloating(type))
       return which + " is " + DataTypeUtils::asString(type) + ", the op reads " +
              (sameType ? DataTypeUtils::asString(dataType) : std::string("a floating type"));
@@ -1627,8 +1644,11 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     for (int k = 0; k < momentParams; ++k) {
       if (!paramTypes || !paramShapes) return reject("supplied moments parameters must share the input dtype");
       const DataType stored = paramTypes[k];
-      const bool viaOutput = valueInputs.converts(dataInput + 1 + k, stored, outputType);
-      if ((viaOutput ? outputType : stored) != dataType)
+      const bool viaOutput = !stagedOutput && valueInputs.converts(dataInput + 1 + k, stored, outputType);
+      const DataType type =
+          stagedOutput ? (valueInputs.converts(dataInput + 1 + k, stored, valueCompute) ? valueCompute : stored)
+                       : (viaOutput ? outputType : stored);
+      if (type != dataType)
         return reject("supplied moments parameters must share the input dtype");
       const auto& s = paramShapes[k];
       bool valid = featureAxes.size() == 1 && s.size() == 1 &&
@@ -1696,7 +1716,12 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     if (axis < 0) axis += rank;
     if (axis < 0 || axis >= rank) return reject("axis " + std::to_string(axis) + " is out of range");
     c.axes.push_back(static_cast<int>(axis));
-    for (int k = 0; k < row->normAuthored.numParams && why.empty(); k++) why = param(k, kNormElementwiseParam, true);
+    for (int k = 0; k < row->normAuthored.numParams && why.empty(); k++) {
+      // log_softmax_bp's second parameter (input 2, softmaxOut) is wired-but-dead: native and
+      // NormRegion never read it (NormRegion.cpp:304-312), so it need not match dataType.
+      const bool requireSameType = !(k == 1 && row->normAuthored.build == &logSoftmaxBpProgram);
+      why = param(k, kNormElementwiseParam, requireSameType);
+    }
     if (why.empty() && optionalAxisParam && n == row->normAuthored.numParams + 2)
       why = param(row->normAuthored.numParams, static_cast<int>(axis), false);
     if (why.empty() && row->normAuthored.readsEpsilon) why = epsilon(row->normAuthored.epsilonDefault);

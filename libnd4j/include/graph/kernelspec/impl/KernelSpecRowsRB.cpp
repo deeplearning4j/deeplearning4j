@@ -293,7 +293,10 @@ RowGraph buildReduceNormMaxBpGraph(bool axesInput = false) {
       appendNode(graph, "cast", {hot}, {ArgBinding::literal(static_cast<LongType>(DataType::BOOL))});
   const RowValue gradRows =
       appendNode(graph, "reshape", {RowValue::input(1)}, {minusOne, ArgBinding::literal(static_cast<LongType>(1))});
-  const RowValue signs = appendNode(graph, "sign", {rows});
+  // transform::Sign maps NaN to 0; restore NaN (rows != rows) so a selected NaN yields NaN (reduce_norm_max.cpp:143).
+  const RowValue rawSigns = appendNode(graph, "sign", {rows});
+  const RowValue nanMask = appendNode(graph, "not_equals", {rows, rows});
+  const RowValue signs = appendNode(graph, "Where", {nanMask, rows, rawSigns});
   const RowValue signedGrad = appendNode(graph, "multiply", {gradRows, signs});
   const RowValue zero = appendNode(graph, "zeros_as", {signedGrad});
   const RowValue scatter = appendNode(graph, "Where", {picked, signedGrad, zero});

@@ -100,6 +100,8 @@ void endBuildSegmentsConstSourceMemo();
 }  // namespace kernelspec
 }  // namespace sd
 #include <graph/kernelspec/NativeTypePolicy.h>
+#include <graph/kernelspec/LegacyIdentityKeys.h>
+#include <graph/profiling/OpTimingTracker.h>
 #include <graph/dispatch/OpCoverageLedger.h>
 #include <graph/gpu/DspCudaDispatch.h>
 #include <graph/FusionPass.h>
@@ -820,11 +822,23 @@ static int applyPlanFusions(NativeSlot* slots, int numSlots, const std::vector<F
 // never depends on a pin keeping the caller's buffer alive.
 template <typename ExternalInputRecords>
 static std::unordered_set<const DataBuffer*> callerPlaceholderBuffers(
-    const ExternalInputRecords& records, const std::vector<bool>& isPlaceholder) {
+    const ExternalInputRecords& records, const std::vector<bool>& isPlaceholder,
+    NDArray* const* placeholderStagingBuffers, int numExternalInputs,
+    const std::unordered_map<int, std::vector<NDArray*>>& deviceStagingBuffers) {
   std::unordered_set<const DataBuffer*> buffers;
   const size_t count = std::min(records.size(), isPlaceholder.size());
   for (size_t e = 0; e < count; e++) {
-    if (isPlaceholder[e] && records[e].buffer != nullptr) buffers.insert(records[e].buffer);
+    if (!isPlaceholder[e]) continue;
+    if (records[e].buffer != nullptr) buffers.insert(records[e].buffer);
+    if (placeholderStagingBuffers != nullptr && static_cast<int>(e) < numExternalInputs &&
+        placeholderStagingBuffers[e] != nullptr && placeholderStagingBuffers[e]->dataBuffer() != nullptr) {
+      buffers.insert(placeholderStagingBuffers[e]->dataBuffer());
+    }
+    for (const auto& entry : deviceStagingBuffers) {
+      if (e < entry.second.size() && entry.second[e] != nullptr && entry.second[e]->dataBuffer() != nullptr) {
+        buffers.insert(entry.second[e]->dataBuffer());
+      }
+    }
   }
   return buffers;
 }
@@ -6190,7 +6204,9 @@ Status NativeDynamicShapePlan::execute(
 
     replacePlanFrozenRefsForCurrentState(
         this, "AUTO_SEAL", slots_, numSlots_, protectedWeightBuffers_,
-        callerPlaceholderBuffers(lastExternalInputRecords_, externalInputIsPlaceholder_),
+        callerPlaceholderBuffers(lastExternalInputRecords_, externalInputIsPlaceholder_,
+                                 placeholderStagingBuffers_, numExternalInputs_,
+                                 deviceStagingBuffers_),
         outputSlots_, totalOutputSlots_, frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
     execCtx->recordFlow(PlanExecutionContext::FlowEventType::AUTO_SEAL_FIRED,
                          oldExecCount, executeCount_);
@@ -6879,11 +6895,53 @@ void NativeDynamicShapePlan::recordBackendExecution(GraphSegment& seg) {
   const char* owner = seg.resolvedGraphBackend != nullptr
       ? seg.resolvedGraphBackend->name() : seg.exec.compiledByBackend.c_str();
   if (owner == nullptr || owner[0] == '\0') return;
-  if (seg.backendExecutionGeneration != invocationGeneration_) {
+  const bool firstThisInvocation = seg.backendExecutionGeneration != invocationGeneration_;
+  if (firstThisInvocation) {
     ++seg.backendExecutionCount;
   }
   seg.backendExecutionGeneration = invocationGeneration_;
   if (seg.executedByBackend != owner) seg.executedByBackend = owner;
+  if (firstThisInvocation) {
+    auto& timingTracker = graph::OpTimingTracker::getInstance();
+    if (timingTracker.isEnabled() && slots_ != nullptr) {
+      const sd::LongType ts = timingTracker.getTraceTimestamp();
+      const auto tid = std::this_thread::get_id();
+      const int startIdx = std::max(0, seg.def.startSlot);
+      const int endIdx = std::min(numSlots_ - 1, seg.def.endSlot);
+      for (int si = startIdx; si <= endIdx; ++si) {
+        const NativeSlot& slot = slots_[si];
+        const std::string* namePtr = nullptr;
+        sd::LongType recHash = slot.ident.opHash;
+        if (slot.legacy.legacyOpType != LEGACY_NOT_SET && slot.legacy.legacyOpNum >= 0) {
+          namePtr = sd::kernelspec::nativeCoverageLegacyLabelFor(slot.legacy.legacyOpType, slot.legacy.legacyOpNum);
+          if (namePtr != nullptr) {
+            recHash = static_cast<sd::LongType>(
+                sd::graph::legacyOpIdentityHash(slot.legacy.legacyOpType, slot.legacy.legacyOpNum));
+          }
+        }
+        if (namePtr == nullptr && slot.ident.op != nullptr) {
+          const std::string* legacyLabel = nullptr;
+          sd::LongType legacyHash = 0;
+          if (sd::coverage::legacyOpTimingIdentity(slot.ident.op, slot.legacy.legacyOpNum, legacyLabel, legacyHash)) {
+            namePtr = legacyLabel;
+            recHash = legacyHash;
+          }
+        }
+        if (namePtr == nullptr && !slot.ident.opName.empty()) {
+          namePtr = &slot.ident.opName;
+        }
+        if (namePtr == nullptr || namePtr->empty()) continue;
+        graph::OpTimingRecord rec;
+        rec.hash = recHash;
+        const size_t copyLen = std::min(namePtr->length(), graph::OP_NAME_MAX_LEN - 1);
+        std::memcpy(rec.name, namePtr->c_str(), copyLen);
+        rec.name[copyLen] = '\0';
+        rec.threadId = tid;
+        rec.timestampNanos = ts;
+        timingTracker.record(rec);
+      }
+    }
+  }
 }
 
 std::string NativeDynamicShapePlan::getSegmentCompilationAudit(int segIdx) const {
@@ -7691,7 +7749,11 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         const int src = slot.wiring.inputSourceIndices[i];
         if (src >= 0 || -(src + 1) >= count) continue;
         char& keyed = keyedExternalInputs_[-(src + 1)];
-        if (dsp::isExternalShapeControlInput(slot, i) || variableShapeValueInput(slot, i)) {
+        const bool declaredControlInput =
+            slot.ident.op != nullptr && slot.ident.op->getOpDescriptor() != nullptr &&
+            slot.ident.op->getOpDescriptor()->inputRole(i, slot.wiring.numInputs, slot.args.numIArgs, slot.args.bArgs,
+                                                        slot.args.numBArgs) == sd::ops::InputRole::CONTROL;
+        if (dsp::isExternalShapeControlInput(slot, i) || variableShapeValueInput(slot, i) || declaredControlInput) {
           keyed = 2;
         } else if (keyed == 0 && slot.wiring.inputSourceTypes != nullptr &&
                    slot.wiring.inputSourceTypes[i] == SOURCE_CONSTANT) {
@@ -9080,7 +9142,9 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
   // and rebind never guess from state that predates coloring.
   replacePlanFrozenRefsForCurrentState(
       this, "phaseWarmup", slots_, numSlots_, protectedWeightBuffers_,
-      callerPlaceholderBuffers(lastExternalInputRecords_, externalInputIsPlaceholder_),
+      callerPlaceholderBuffers(lastExternalInputRecords_, externalInputIsPlaceholder_,
+                                 placeholderStagingBuffers_, numExternalInputs_,
+                                 deviceStagingBuffers_),
       outputSlots_, totalOutputSlots_, frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
 
   return Status::OK;
@@ -9510,6 +9574,28 @@ void NativeDynamicShapePlan::compileAndSealSegments(NDArray** externalInputs, in
         // shapes), so lowering here is a legitimate compile-phase activity,
         // not a mid-replay compile. Attempt the full resolver cascade; only a
         // genuine lowering failure stays fail-closed below.
+        if (graphExecutionMode_ == GraphExecutionMode::GEM_PORTABLE_REPLAY &&
+            modeContract.allowsFallback &&
+            !unresolvedRequest.explicitSegmentOverride) {
+          bool hasDeviceWorkSlot = false;
+          for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+            if (slotRecordsDeviceWork(slots_[s])) {
+              hasDeviceWorkSlot = true;
+              break;
+            }
+          }
+          if (!hasDeviceWorkSlot) {
+            seg.def.selectedBackend = SelectedBackend::EMULATED_REPLAY;
+            seg.setResolvedGraphBackend(nullptr, unresolvedRequest);
+            SegmentLifecycle::prepareFunctionalReplayHandoff(seg.exec, seg.def.startSlot, seg.def.endSlot);
+            DSP_DIAG(COMPILE,
+                     "phaseCompile: seg[%d-%d] has zero device-work slots under GEM_PORTABLE_REPLAY; "
+                     "handing off to FunctionalReplay (EMULATED_REPLAY)",
+                     seg.def.startSlot, seg.def.endSlot);
+            continue;
+          }
+        }
+
         const LongType sealShapeKey =
             computeSegmentShapeKey(seg, externalInputs, numExternalInputs);
         const auto lowering = GraphBackendResolver::lowerSegment(
@@ -11267,6 +11353,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
       // functional slot has executed and liveness reuse can begin.
       const int allocationDevice = slot.targetDeviceId;
       NDArray* outArr = nullptr;
+      bool installedPrePassView = false;
       {
         // Device-only switching leaves the plan-primary stream in DSP TLS.
         // Shape constants then allocate on that stream's device but copy on the
@@ -11280,7 +11367,64 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
           NativeDynamicShapePlan* plan;
           ~RestoreShapeAllocationScope() { plan->platformRestoreSegmentDevice(); }
         } restoreShapeAllocationScope{this};
+        // Install real zero-copy views during shape pre-pass whenever input0 already
+        // has live backing storage (e.g. an external input, frozen constant, or
+        // payload-allocated upstream slot) and the op's ViewOffsetFn (if any) yields
+        // a valid offset inside that buffer. This matches tryCreateViewForSlot() so
+        // view-only ops (create_view, strided_slice, reshape, permute, ...) are marked
+        // isViewProducer=true BEFORE resolveProvisionalAdmissionIfNeeded()/buildSegments()
+        // and never emit copy kernels or fail admission for having no primitive program.
+        if (primaryViewCapableOutput &&
+            !ArrayOptions::needsCopy(siOutputShapes[i]) && slot.wiring.numInputs > 0 &&
+            siInputs[0] != nullptr && siInputs[0]->dataBuffer() != nullptr &&
+            siInputs[0]->dataBuffer()->isValid() &&
+            (siInputs[0]->dataBuffer()->primary() != nullptr || siInputs[0]->dataBuffer()->special() != nullptr) &&
+            !shape::isEmptyConst(siOutputShapes[i])) {
+          auto* opDescriptor = slot.ident.op != nullptr ? slot.ident.op->getOpDescriptor() : nullptr;
+          sd::ops::ViewOffsetFn viewOffsetFn =
+              opDescriptor != nullptr ? opDescriptor->getViewOffsetFn() : nullptr;
+          bool auxInputsReady = true;
+          if (viewOffsetFn != nullptr) {
+            for (int aIdx = 1; aIdx < slot.wiring.numInputs; ++aIdx) {
+              if (siInputs[aIdx] == nullptr) {
+                auxInputsReady = false;
+                break;
+              }
+              const int aSrc = slot.wiring.inputSourceIndices[aIdx];
+              if (aSrc >= 0) {
+                const int aProd = dsp::findProducingStepForOutputSlot(slots_, numSlots_, aSrc);
+                if (aProd < 0 || !slots_[aProd].frozenConstantSlot()) {
+                  auxInputsReady = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (auxInputsReady) {
+            LongType viewOffset = 0;
+            if (viewOffsetFn != nullptr) {
+              viewOffset = viewOffsetFn(slot, siInputs[0], siInputs.data(), slot.wiring.numInputs);
+            }
+            if (viewOffset >= 0) {
+              const LongType absoluteOffset = siInputs[0]->offset() + viewOffset;
+              const LongType outLen = shape::length(siOutputShapes[i]);
+              const LongType inLen = siInputs[0]->lengthOf();
+              if (outLen > 0 && outLen <= inLen &&
+                  ShapeUtils::viewSpanRejection(
+                      siOutputShapes[i], absoluteOffset,
+                      static_cast<LongType>(siInputs[0]->dataBuffer()->getLenInBytes()))
+                      .empty()) {
+                outArr = new NDArray(siInputs[0]->dataBuffer(),
+                                     const_cast<LongType*>(siOutputShapes[i]),
+                                     LaunchContext::defaultContext(),
+                                     absoluteOffset);
+                installedPrePassView = true;
+              }
+            }
+          }
+        }
         // The shape constant is interned inside the device+stream scope, like the array it describes.
+        if (!installedPrePassView) {
         LongType* allocationShape = primaryViewCapableOutput
                                         ? viewCapableStandInShapeInfo(siOutputShapes[i])
                                         : denseOutputShapeInfo(siOutputShapes[i]);
@@ -11335,13 +11479,18 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
                        : new NDArray(nullptr, allocationShape,
                                      LaunchContext::defaultContext(), false, 0);
         }
+        }
       }
       outputSlots_[slotIdx] = outArr;
       planOwnedArrays_.insert(outArr);
-      DSP_DIAG(SHAPE, "SHAPE_PRE_PASS_ALLOC: slot %d (%s) outSlotIdx=%d device=%d payload=%d dtype=%s shape=%s",
+      if (installedPrePassView) {
+        markViewProducer(stepIdx, "shape-prepass-view");
+      }
+      DSP_DIAG(SHAPE, "SHAPE_PRE_PASS_ALLOC: slot %d (%s) outSlotIdx=%d device=%d payload=%d view=%d dtype=%s shape=%s",
                stepIdx, slot.ident.opName.c_str(), slotIdx,
                allocationDevice,
                allocatePayload ? 1 : 0,
+               installedPrePassView ? 1 : 0,
                DataTypeUtils::asString(outArr->dataType()).c_str(),
                ShapeUtils::shapeAsString(outArr).c_str());
     }
@@ -13254,7 +13403,9 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
         }
         replacePlanFrozenRefsForCurrentState(
             this, "phaseReplayCaptureRehome", slots_, numSlots_, currentProtected,
-            callerPlaceholderBuffers(lastExternalInputRecords_, externalInputIsPlaceholder_),
+            callerPlaceholderBuffers(lastExternalInputRecords_, externalInputIsPlaceholder_,
+                                 placeholderStagingBuffers_, numExternalInputs_,
+                                 deviceStagingBuffers_),
             outputSlots_, totalOutputSlots_, frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
       }
       if (frozenSnapshot_.valid) frozenSnapshot_.clear();

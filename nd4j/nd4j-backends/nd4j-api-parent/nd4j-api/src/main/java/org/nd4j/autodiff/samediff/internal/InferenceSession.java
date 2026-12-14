@@ -2082,8 +2082,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             if (val != null && val.getSdValueType() == SDValueType.TENSOR) {
                 INDArray arr = val.getTensorValue();
                 if (arr != null) {
-                    // dup() creates an independent copy with its own data buffer
-                    results.put(output, SDValue.create(arr.dup()));
+                    // dup(arr.ordering()) creates an independent copy with its own data buffer
+                    // while preserving the array's layout order (e.g. 'f' from F-order ops like eye).
+                    results.put(output, SDValue.create(arr.dup(arr.ordering())));
                 } else {
                     results.put(output, val);
                 }
@@ -2092,7 +2093,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 if (list != null) {
                     List<INDArray> duped = new ArrayList<>(list.size());
                     for (INDArray arr : list) {
-                        duped.add(arr != null ? arr.dup() : null);
+                        duped.add(arr != null ? arr.dup(arr.ordering()) : null);
                     }
                     results.put(output, SDValue.create(duped));
                 } else {

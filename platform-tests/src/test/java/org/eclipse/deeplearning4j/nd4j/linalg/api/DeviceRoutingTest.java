@@ -602,7 +602,11 @@ public class DeviceRoutingTest {
         // At least one backend should be available
         boolean anyAvailable =
             strategy.isBackendAvailable(DeviceType.CPU) ||
-            strategy.isBackendAvailable(DeviceType.CUDA_GPU);
+            strategy.isBackendAvailable(DeviceType.CUDA_GPU) ||
+            strategy.isBackendAvailable(DeviceType.VULKAN_GPU) ||
+            strategy.isBackendAvailable(DeviceType.METAL_GPU) ||
+            strategy.isBackendAvailable(DeviceType.ROCM_GPU) ||
+            strategy.isBackendAvailable(DeviceType.TPU);
 
         assertTrue(anyAvailable, "At least one backend should be available");
     }

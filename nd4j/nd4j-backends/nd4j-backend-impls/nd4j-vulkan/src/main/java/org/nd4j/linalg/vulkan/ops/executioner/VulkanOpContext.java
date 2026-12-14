@@ -80,7 +80,7 @@ public final class VulkanOpContext extends BaseOpContext implements OpContext, D
         this.affinityManager = runtime.affinityManager();
         this.executioner = runtime.executioner();
         this.dataBufferFactory = runtime.dataBufferFactory();
-        this.context = OpaqueContext.create(runtime, 1);
+        this.context = OpaqueContext.create(runtime.bufferOwner(), 1);
         this.deviceId = runtime.currentDevice();
 
         OpaqueLaunchContext launchContext = nativeOps.defaultLaunchContext();

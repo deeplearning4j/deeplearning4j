@@ -41,6 +41,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
  * Witness for the scalar DataBuffer churn of the first helper lookup (rulings 325c3bd7, 59079c77, a62b718e).
@@ -74,6 +75,8 @@ public class DescribedSampleStorageWitnessTest {
 
     @Test
     public void firstHelperLookupFreesNoSampleStorage() {
+        assumeFalse(Nd4j.getBackend().getClass().getSimpleName().contains("Vulkan"),
+                "Vulkan backend has no deferred PlatformHelper providers");
         String report;
         try (DspDiagnostics.Scope ignored = DspDiagnostics.scope(DspDiagnostics.MEMORY)) {
             DspDiagnostics.clear();

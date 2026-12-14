@@ -1744,7 +1744,7 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
         {{C::COMPACTION_GATHERS}, {T::LOOP}, {}, {}},
         {{C::COMPACTION_COMPARES_KEYS}, {T::LOOP, T::BROADCAST}, {}, {}},
         {{C::COMPACTION_NMS},
-         {T::LOOP, T::WIDEN, T::NARROW, T::BROADCAST},
+         {T::LOOP, T::WHEN, T::WIDEN, T::NARROW, T::BROADCAST},
          {},
          {},
          false,
@@ -1766,7 +1766,9 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
        {},
        {},
        false,
-       {{{C::SCATTER_UPDATE_FOLDS}, {T::SELECT}, {}, {}}, {{C::SCATTER_UPDATE_CONVERTS}, {T::WIDEN, T::NARROW}, {}, {}}},
+       {{{C::SCATTER_UPDATE_FOLDS}, {T::SELECT}, {}, {}},
+        {{C::SCATTER_UPDATE_CONVERTS}, {T::WIDEN, T::NARROW}, {}, {}},
+        {{C::SCATTER_UPDATE_LOOPED}, {T::LOOP, T::BROADCAST}, {}, {}}},
        "ScatterUpdateTemplates.h emitScatterUpdateOwnerComputes; IWH.cpp familyStages SCATTER_UPDATE; IWH admitUse, "
        "admitPosition, admitFamilyStage SCATTER_UPDATE"},
       {K::SCATTER_UPDATE,
@@ -1777,7 +1779,9 @@ std::vector<ProgramPrimitiveEntry> buildProgramPrimitiveTable() {
        {},
        {},
        false,
-       {{{C::SCATTER_UPDATE_FOLDS}, {T::SELECT}, {}, {}}, {{C::SCATTER_UPDATE_CONVERTS}, {T::WIDEN, T::NARROW}, {}, {}}},
+       {{{C::SCATTER_UPDATE_FOLDS}, {T::SELECT}, {}, {}},
+        {{C::SCATTER_UPDATE_CONVERTS}, {T::WIDEN, T::NARROW}, {}, {}},
+        {{C::SCATTER_UPDATE_LOOPED}, {T::LOOP, T::BROADCAST}, {}, {}}},
        "ScatterUpdateTemplates.h emitScatterUpdateOwnerComputes; IWH.cpp familyStages SCATTER_UPDATE; IWH admitUse, "
        "admitPosition, admitFamilyStage SCATTER_UPDATE"},
 
@@ -2636,7 +2640,9 @@ void conditionsOfScatterUpdate(const RowDispatch& d, std::set<ProgramCondition>&
     return;
   }
   if (p.folds()) out.insert(ProgramCondition::SCATTER_UPDATE_FOLDS);
-  if (p.folds() && p.opCode != 6) out.insert(ProgramCondition::SCATTER_UPDATE_CONVERTS);
+  if ((p.folds() && p.opCode != 6) || (p.looped && p.shapeTableType != p.index))
+    out.insert(ProgramCondition::SCATTER_UPDATE_CONVERTS);
+  if (p.looped) out.insert(ProgramCondition::SCATTER_UPDATE_LOOPED);
 }
 
 void conditionsOfOrder(const RowDispatch& d, std::set<ProgramCondition>& out) {
@@ -3834,6 +3840,7 @@ const char* programConditionName(ProgramCondition condition) {
     case ProgramCondition::SCATTER_INDEX_ACCUMULATES: return "SCATTER_INDEX_ACCUMULATES";
     case ProgramCondition::SCATTER_UPDATE_FOLDS: return "SCATTER_UPDATE_FOLDS";
     case ProgramCondition::SCATTER_UPDATE_CONVERTS: return "SCATTER_UPDATE_CONVERTS";
+    case ProgramCondition::SCATTER_UPDATE_LOOPED: return "SCATTER_UPDATE_LOOPED";
     case ProgramCondition::ORDER_STAGE_READS_OPERANDS: return "ORDER_STAGE_READS_OPERANDS";
     case ProgramCondition::TOKEN_READS_MASK_OR_HISTORY: return "TOKEN_READS_MASK_OR_HISTORY";
     case ProgramCondition::TOKEN_STORED_ROWS: return "TOKEN_STORED_ROWS";
@@ -3997,6 +4004,7 @@ ProgramConditionSource programConditionSource(ProgramCondition condition) {
     case ProgramCondition::SCATTER_INDEX_ACCUMULATES:
     case ProgramCondition::SCATTER_UPDATE_FOLDS:
     case ProgramCondition::SCATTER_UPDATE_CONVERTS:
+    case ProgramCondition::SCATTER_UPDATE_LOOPED:
     case ProgramCondition::ORDER_STAGE_READS_OPERANDS:
     case ProgramCondition::TOKEN_READS_MASK_OR_HISTORY:
     case ProgramCondition::MAP_INDEX_READ_ALL_ZERO:
@@ -6674,8 +6682,10 @@ bool exprSourcesOfCompaction(const RowDispatch& d, ProgramLanePresentation prese
   const bool whole = presentation == ProgramLanePresentation::WHOLE;
   if (program.form == CompactionProgram::Form::NMS) {
     if (whole || lane.count(ProgramCondition::LANE_INDEX_BRIDGE) == 0) return true;
-    addStageUseSources(out, d, stages.stages.front(), program.use(CompactionPart::NMS, 0),
-                       "admitFamilyStage:COMPACTION-nms");
+    for (const KernelStage& stage : stages.stages) {
+      addStageUseSources(out, d, stage, program.use(compactionPartOf(stage.part), 0),
+                         "admitFamilyStage:COMPACTION-nms");
+    }
     return true;
   }
   for (const KernelStage& stage : stages.stages) {

@@ -57,7 +57,8 @@ enum class CompactionPart : int {
   SELECT,
   MEMBERSHIP,
   REPLACE,
-  NMS
+  NMS,
+  NMS_RANK
 };
 
 // KernelStage::part of a compaction stage: the part and its argument (the
@@ -167,17 +168,23 @@ struct CompactionProgram {
     ExprGraph add1If;        // (flag, a) -> flag > 0.5 ? a + 1 : a
     ExprGraph inRange;       // (k, numSel) -> k < numSel ? 1 : 0
     ExprGraph stepInc;       // (v) -> v + 1
+    ExprGraph flagToBool;    // (flag) -> bool(flag > 0.5)
   } nms;
 
   bool supported() const { return reason.empty(); }
 
   ProgramStageUse use(CompactionPart part, int argument) const {
     ProgramStageUse u;
-    if (part == CompactionPart::NMS) {
+    if (part == CompactionPart::NMS_RANK) {
       const DataType w = nms.workType;
       u.graph("nms isCand", nms.isCand, 2, false, w, w);
       u.graph("nms rankStep", nms.rankStep, 7, false, w, w);
       u.graph("nms orderVal", nms.orderVal, 2, false, w, w);
+      u.graph("nms stepInc", nms.stepInc, 1, false, w, w);
+      return u;
+    }
+    if (part == CompactionPart::NMS) {
+      const DataType w = nms.workType;
       u.graph("nms clampCap", nms.clampCap, 2, false, w, w);
       u.graph("nms candActive", nms.candActive, 3, false, w, w);
       if (c.nmsVariant != 2) u.graph("nms iou", nms.iou, 8, false, w, w);
@@ -186,6 +193,7 @@ struct CompactionProgram {
       u.graph("nms add1If", nms.add1If, 2, false, w, w);
       u.graph("nms inRange", nms.inRange, 2, false, w, w);
       u.graph("nms stepInc", nms.stepInc, 1, false, w, w);
+      u.graph("nms flagToBool", nms.flagToBool, 1, true, w, w);
       return u;
     }
     const auto& types = c.outputTypes;
@@ -275,6 +283,7 @@ struct CompactionProgram {
         if (c.kind == Kind::LIST_DIFF && throughDouble) u.region(DataType::DOUBLE, keyType);
         break;
       case CompactionPart::NMS:
+      case CompactionPart::NMS_RANK:
         break;
     }
     return u;
@@ -435,6 +444,10 @@ inline CompactionProgram compactionProgramOf(const CoordinateCompactionContract&
     {
       ExprGraph& g = p.nms.stepInc;
       g.setRoot(g.input(0) + g.c(1.0));
+    }
+    {
+      ExprGraph& g = p.nms.flagToBool;
+      g.setRoot(g.input(0) > g.c(0.5));
     }
     return p;
   }
@@ -600,9 +613,14 @@ inline KernelStages compactionStagesOf(const CompactionProgram& p) {
     return plan;
   }
   if (p.form == Form::NMS) {
-    // scratch 0: order[0..N-1] + selected[N..2N-1] in workType; scratch 1: [1] INT64 selected count.
-    plan.scratch.push_back(KernelScratch{std::max<LongType>(1, 2 * p.length), p.nms.workType});
+    // scratch 0: order[0..N-1] + selected[N..2N-1] + keepSlot[2N] in workType;
+    // scratch 1: [1] INT64 selected count.
+    // Stage 0 (NMS_RANK, rows=N) computes each box's visiting rank in parallel
+    // (O(N) per thread instead of O(N^2) on one thread). Stage 1 (NMS, rows=1)
+    // runs greedy suppression (skipping inactive candidates) and output gather.
+    plan.scratch.push_back(KernelScratch{std::max<LongType>(1, 2 * p.length + 1), p.nms.workType});
     plan.scratch.push_back(KernelScratch{1, DataType::INT64});
+    if (p.length > 0) stage(CompactionPart::NMS_RANK, 0, p.length, {0});
     stage(CompactionPart::NMS, 0, 1, {0, 1});
     return plan;
   }
@@ -737,6 +755,7 @@ std::vector<CompactionStore<typename Regions::Value>> emitCompactionStage(Region
     case CompactionPart::GATHER:
       break;
     case CompactionPart::NMS:
+    case CompactionPart::NMS_RANK:
       return {};
   }
 
@@ -778,9 +797,43 @@ std::vector<CompactionStore<typename Regions::Value>> emitCompactionStage(Region
   return stores;
 }
 
-// Greedy non-max suppression (V2 / V3 / OVERLAPS, helpers/image_suppression.h):
-// one carried invocation using scratch 0 ([2*N] workType: order[0..N-1] + selected[N..2N-1])
-// and scratch 1 ([1] INT64: numSelected at element 0), writing output 0[0..outputCapacity-1] (INT32).
+// Stage 0 of greedy non-max suppression (CompactionPart::NMS_RANK, rows = N):
+// each invocation i computes box i's unique position in the exact visiting order
+// (candidates descending by score, ties by lower index; non-candidates after all
+// candidates with value -1) in O(N) parallel work and writes scratch0[rank] = orderVal.
+template <typename WorkRegion>
+void emitCompactionNmsRank(WorkRegion& work, const CompactionProgram& p, const typename WorkRegion::Index& i) {
+  using Value = typename WorkRegion::Value;
+  using Index = typename WorkRegion::Index;
+  using Values = typename WorkRegion::Values;
+  using Indices = typename WorkRegion::Indices;
+  const auto& c = p.c;
+  const auto& nms = p.nms;
+  const LongType N = p.length;
+  if (N <= 0) return;
+  const Value zero = work.constant(0.0);
+  const Index idx0 = work.index(0);
+  auto scalarCoords = [&](size_t inputIdx) { return Indices(c.inputShapes.at(inputIdx).size(), idx0); };
+  const Value scoreThr = c.nmsScoreFromInput ? work.load(4, scalarCoords(4)) : work.constant(c.nmsScoreThreshold);
+  const Value iV = work.valueOfIndex(i);
+  const Value si = work.load(1, {i});
+  const Value candI = work.apply(nms.isCand, {si, scoreThr});
+  const Values inner = work.loop(N, {zero, zero}, [&](const Index& j, const Values& js) -> Values {
+    const Value jV = js[0];
+    const Value rank = js[1];
+    const Value sj = work.load(1, {j});
+    const Value candJ = work.apply(nms.isCand, {sj, scoreThr});
+    const Value nextRank = work.apply(nms.rankStep, {candI, si, iV, candJ, sj, jV, rank});
+    return {work.apply(nms.stepInc, {jV}), nextRank};
+  });
+  const Index rankIdx = work.indexOfValue(inner[1]);
+  work.scratchStore(rankIdx, work.apply(nms.orderVal, {candI, iV}));
+}
+
+// Stage 1 of greedy non-max suppression (V2 / V3 / OVERLAPS, helpers/image_suppression.h):
+// one carried invocation consuming scratch 0 ([2*N+1] workType: order[0..N-1] from NMS_RANK,
+// selected[N..2N-1], keepSlot[2N]) and scratch 1 ([1] INT64: numSelected at element 0),
+// writing output 0[0..outputCapacity-1] (INT32).
 template <typename WorkRegion, typename CountRegion>
 void emitCompactionNms(WorkRegion& work, CountRegion& countScratch, const CompactionProgram& p,
                        LongType outputCapacity) {
@@ -802,32 +855,13 @@ void emitCompactionNms(WorkRegion& work, CountRegion& countScratch, const Compac
   const Index idx2 = work.index(2);
   const Index idx3 = work.index(3);
   const Index nIdx = work.index(N);
+  const Index keepSlot = work.index(2 * N);
   auto scalarCoords = [&](size_t inputIdx) { return Indices(c.inputShapes.at(inputIdx).size(), idx0); };
   const Value outCapV = work.constant(static_cast<double>(cap));
   const Value effCap = c.nmsMaxOutFromInput
                            ? work.apply(nms.clampCap, {work.load(2, scalarCoords(2)), outCapV})
                            : work.apply(nms.clampCap, {work.constant(static_cast<double>(c.nmsMaxOut)), outCapV});
   const Value overlapThr = c.nmsOverlapFromInput ? work.load(3, scalarCoords(3)) : work.constant(c.nmsOverlapThreshold);
-  const Value scoreThr = c.nmsScoreFromInput ? work.load(4, scalarCoords(4)) : work.constant(c.nmsScoreThreshold);
-
-  // Pass 1: exact visiting order into scratch0[0..N-1] (candidates descending by score, ties by lower index;
-  // non-candidates placed after all candidates with value -1).
-  work.loop(N, {zero}, [&](const Index& i, const Values& st) -> Values {
-    const Value iV = st[0];
-    const Value si = work.load(1, {i});
-    const Value candI = work.apply(nms.isCand, {si, scoreThr});
-    const Values inner = work.loop(N, {zero, zero}, [&](const Index& j, const Values& js) -> Values {
-      const Value jV = js[0];
-      const Value rank = js[1];
-      const Value sj = work.load(1, {j});
-      const Value candJ = work.apply(nms.isCand, {sj, scoreThr});
-      const Value nextRank = work.apply(nms.rankStep, {candI, si, iV, candJ, sj, jV, rank});
-      return {work.apply(nms.stepInc, {jV}), nextRank};
-    });
-    const Index rankIdx = work.indexOfValue(inner[1]);
-    work.scratchStore(rankIdx, work.apply(nms.orderVal, {candI, iV}));
-    return {work.apply(nms.stepInc, {iV})};
-  });
 
   // Zero-initialize selected[0..cap-1] in scratch0[N..N+cap-1].
   work.loop(cap, {zero}, [&](const Index& k, const Values& st) -> Values {
@@ -835,41 +869,45 @@ void emitCompactionNms(WorkRegion& work, CountRegion& countScratch, const Compac
     return {work.apply(nms.stepInc, {st[0]})};
   });
 
-  // Pass 2: greedy suppression in visiting order.
+  // Pass 2: greedy suppression in visiting order (skipping inner cap loop when !active).
   const Values selectedState = work.loop(N, {zero}, [&](const Index& r, const Values& st) -> Values {
     const Value numSel = st[0];
     const Value candIdxV = work.scratchLoad(r);
     const Value active = work.apply(nms.candActive, {candIdxV, numSel, effCap});
     const Value safeCandV = work.apply(nms.selectIf, {active, candIdxV, zero});
-    const Index safeCand = work.indexOfValue(safeCandV);
-    Value ay1 = zero, ax1 = zero, ay2 = zero, ax2 = zero;
-    if (c.nmsVariant != 2) {
-      ay1 = work.load(0, {safeCand, idx0});
-      ax1 = work.load(0, {safeCand, idx1});
-      ay2 = work.load(0, {safeCand, idx2});
-      ax2 = work.load(0, {safeCand, idx3});
-    }
-    const Values check = work.loop(cap, {zero, active}, [&](const Index& k, const Values& ks) -> Values {
-      const Value kV = ks[0];
-      const Value keep = ks[1];
-      const Value chosenInRange = work.apply(nms.inRange, {kV, numSel});
-      const Value chosenRaw = work.scratchLoad(work.add(nIdx, k));
-      const Value safeChosenV = work.apply(nms.selectIf, {chosenInRange, chosenRaw, zero});
-      const Index safeChosen = work.indexOfValue(safeChosenV);
-      Value sim = zero;
-      if (c.nmsVariant == 2) {
-        sim = work.load(0, {safeCand, safeChosen});
-      } else {
-        const Value by1 = work.load(0, {safeChosen, idx0});
-        const Value bx1 = work.load(0, {safeChosen, idx1});
-        const Value by2 = work.load(0, {safeChosen, idx2});
-        const Value bx2 = work.load(0, {safeChosen, idx3});
-        sim = work.apply(nms.iou, {ay1, ax1, ay2, ax2, by1, bx1, by2, bx2});
+    work.scratchStore(keepSlot, zero);
+    work.when(work.apply(nms.flagToBool, {active}), [&]() {
+      const Index safeCand = work.indexOfValue(safeCandV);
+      Value ay1 = zero, ax1 = zero, ay2 = zero, ax2 = zero;
+      if (c.nmsVariant != 2) {
+        ay1 = work.load(0, {safeCand, idx0});
+        ax1 = work.load(0, {safeCand, idx1});
+        ay2 = work.load(0, {safeCand, idx2});
+        ax2 = work.load(0, {safeCand, idx3});
       }
-      const Value nextKeep = work.apply(nms.suppressStep, {keep, kV, numSel, sim, overlapThr});
-      return {work.apply(nms.stepInc, {kV}), nextKeep};
+      const Values check = work.loop(cap, {zero, active}, [&](const Index& k, const Values& ks) -> Values {
+        const Value kV = ks[0];
+        const Value keep = ks[1];
+        const Value chosenInRange = work.apply(nms.inRange, {kV, numSel});
+        const Value chosenRaw = work.scratchLoad(work.add(nIdx, k));
+        const Value safeChosenV = work.apply(nms.selectIf, {chosenInRange, chosenRaw, zero});
+        const Index safeChosen = work.indexOfValue(safeChosenV);
+        Value sim = zero;
+        if (c.nmsVariant == 2) {
+          sim = work.load(0, {safeCand, safeChosen});
+        } else {
+          const Value by1 = work.load(0, {safeChosen, idx0});
+          const Value bx1 = work.load(0, {safeChosen, idx1});
+          const Value by2 = work.load(0, {safeChosen, idx2});
+          const Value bx2 = work.load(0, {safeChosen, idx3});
+          sim = work.apply(nms.iou, {ay1, ax1, ay2, ax2, by1, bx1, by2, bx2});
+        }
+        const Value nextKeep = work.apply(nms.suppressStep, {keep, kV, numSel, sim, overlapThr});
+        return {work.apply(nms.stepInc, {kV}), nextKeep};
+      });
+      work.scratchStore(keepSlot, check[1]);
     });
-    const Value keep = check[1];
+    const Value keep = work.scratchLoad(keepSlot);
     const Value writePosV = work.apply(nms.selectIf, {keep, numSel, zero});
     const Index writeSlot = work.add(nIdx, work.indexOfValue(writePosV));
     const Value prevVal = work.scratchLoad(writeSlot);

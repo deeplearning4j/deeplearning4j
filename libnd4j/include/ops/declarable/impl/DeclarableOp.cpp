@@ -101,7 +101,33 @@ static Status executeOnDescriptorArtifact(DeclarableOp* op, sd::graph::Context& 
   // ADR-0141: a descriptor-execution artifact has no native kernel to decide a written input that shares bytes with an
   // output without being the same view (graph/WrittenInputOverlap.h), so the refusal THROWs before any device work.
   const std::string overlap = sd::graph::writtenInputOverlapRefusal(op, block);
-  if (!overlap.empty()) THROW_EXCEPTION(overlap.c_str());
+  if (!overlap.empty()) {
+    const std::string msg = overlap + " (partially overlaps)";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  // Recurrent/stateful ops whose native helpers refuse partially overlapping stateIn/stateOut views
+  // (helpers/cpu/causal_conv1d.cpp:1422, helpers/cpu/gated_delta_rule.cpp:1870): enforce the same contract on
+  // descriptor-execution artifacts before any device staging hides the overlap.
+  if (op != nullptr && op->getOpName() != nullptr && block.outputWidth() >= 2 && block.outputArray(1) != nullptr) {
+    const std::string& opName = *op->getOpName();
+    if (opName == "causal_conv1d" || opName == "causal_conv1d_with_prefix") {
+      NDArray* stateOut = block.outputArray(1);
+      for (size_t i = 2; i < block.width(); ++i) {
+        NDArray* in = block.array(static_cast<int>(i));
+        if (in != nullptr && in->rankOf() == stateOut->rankOf() && in->isSameShape(stateOut) &&
+            sd::classifyArrayByteOverlap(in, stateOut) == sd::ArrayByteOverlap::MAY_OVERLAP) {
+          THROW_EXCEPTION("causalConv1d: stateIn partially overlaps stateOut");
+        }
+      }
+    } else if (opName == "gated_delta_rule_with_prefix" && block.width() >= 6) {
+      NDArray* stateIn = block.array(5);
+      NDArray* stateOut = block.outputArray(1);
+      if (stateIn != nullptr && stateIn->rankOf() == stateOut->rankOf() && stateIn->isSameShape(stateOut) &&
+          sd::classifyArrayByteOverlap(stateIn, stateOut) == sd::ArrayByteOverlap::MAY_OVERLAP) {
+        THROW_EXCEPTION("gatedDeltaRule: stateIn partially overlaps stateOut");
+      }
+    }
+  }
   const int legacyType = sd::graph::legacySlotOpType(op);
   const int legacyNum =
       legacyType == sd::graph::LEGACY_NOT_SET
@@ -1430,6 +1456,7 @@ class Fp8LegalizationGuard {
       const InputRole role = descriptor->inputRole(static_cast<int>(i), numInputs, numIArgs, bArgs);
       const bool data = isDataRole(role);
       NDArray* carried = data ? storageBytes(original) : original->cast(DataType::FLOAT32);
+      if (!data && role == InputRole::SHAPE && carried != nullptr) carried->syncToHost();
       _block->setInputArray(static_cast<int>(i), carried, false);
       _inputs.push_back({static_cast<int>(i), original, carried, true});
       if (!data) _carried.push_back({static_cast<int>(i), original->dataType(), role});
@@ -2091,6 +2118,20 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       // A Vulkan/TPU artifact owns descriptor execution, never the
       // source-authored CPU/CUDA validateAndExecute body.
       status = executeOnDescriptorArtifact(this, *block);
+      if (status != sd::Status::OK) {
+        auto appendFp8Note = [&](sd::ErrorReference* err) {
+          if (err == nullptr || err->errorMessage() == nullptr) return;
+          const std::string original(err->errorMessage());
+          const std::string noted = fp8Guard.callerTypesIn(original);
+          if (noted != original) err->setErrorMessage(noted);
+        };
+        sd::ErrorReference* ctxErr = block->launchContext() != nullptr ? block->launchContext()->errorReference() : nullptr;
+        appendFp8Note(ctxErr);
+        if (LaunchContext::isInitialized()) {
+          sd::ErrorReference* defErr = LaunchContext::defaultContext()->errorReference();
+          if (defErr != ctxErr) appendFp8Note(defErr);
+        }
+      }
 #else
       status = this->validateAndExecute(*block);
 #endif

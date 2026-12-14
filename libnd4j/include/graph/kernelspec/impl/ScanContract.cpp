@@ -212,7 +212,9 @@ ScanContract describeScanContract(const SlotDescriptor& slot) {
         return reject("the axes input is a runtime value; a scan's axes must be a constant or a keyed shape control");
       c.axesFromInput = true;
       c.axesSrc = axisInputOrdinal;
-      if (!DataTypeUtils::isZ(operandLiveType(axes))) return reject("the axes input is not an integer array");
+      const DataType axesType = operandLiveType(axes);
+      if (!DataTypeUtils::isZ(axesType) && !DataTypeUtils::isR(axesType) && axesType != DataType::BOOL)
+        return reject("the axes input is not a numeric or boolean array");
       if (axes.empty()) {
         c.wholeArray = true;
       } else {

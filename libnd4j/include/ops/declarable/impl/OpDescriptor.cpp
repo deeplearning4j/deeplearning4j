@@ -537,6 +537,7 @@ bool OpDescriptor::isSmallIntegralControl(DataType dtype, LongType length) {
 
 bool OpDescriptor::isShapeValueControlInput(int index, int numInputs, int numIArgs, const bool* bArgs,
                                             int numBArgs, DataType dtype, LongType length) const {
+  if (DataTypeUtils::isS(dtype)) return false;
   const bool declared = declaresShapeValueInputs() &&
       usesInputValuesForShape(index, numInputs, numIArgs, bArgs, numBArgs);
   if (declaresShapeValueInputs() && !declared) return false;

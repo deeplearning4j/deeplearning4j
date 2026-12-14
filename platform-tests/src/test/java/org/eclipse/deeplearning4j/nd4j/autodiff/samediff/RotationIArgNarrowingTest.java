@@ -8,6 +8,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -139,8 +140,12 @@ class RotationIArgNarrowingTest {
                 + "got '" + verdict + "'");
         assertTrue(verdict.contains("narrows iArg " + ordinal), context + ": the reason names the iArg, got '"
                 + verdict + "'");
-        final INDArray[] ran = Nd4j.exec(rotationWith(row, ordinal, value));
-        assertArrayEquals(new long[] {1, 4, 2, 8}, ran[0].shape(), context + ": native runs the call the row declined");
+        // Vulkan is a device-only descriptor backend: eager Nd4j.exec runs exclusively through the KernelSpec lane
+        // (never a separate CPU/CUDA native op body), so a declined narrowed iArg has no native fallback there.
+        if (Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.VULKAN) {
+            final INDArray[] ran = Nd4j.exec(rotationWith(row, ordinal, value));
+            assertArrayEquals(new long[] {1, 4, 2, 8}, ran[0].shape(), context + ": native runs the call the row declined");
+        }
     }
 
     @ParameterizedTest(name = "{0} iArg {1} = {2}")

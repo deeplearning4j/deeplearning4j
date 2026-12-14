@@ -55,6 +55,7 @@ struct JitSimtLane : kernelspec::SimtLane<Text> {
   int gridStage = -1;
   int gridPass = 0;
   int gridBuffers = 0;
+  int gridPartialsOffset = 0;
   std::map<int, std::function<Value(Index, char)>> streams;
   // Open PER_LANE WHEN regions: no row barrier, leader region or positions
   // sweep may be emitted for the subset of threads whose predicate holds.
@@ -111,8 +112,13 @@ struct JitSimtLane : kernelspec::SimtLane<Text> {
   std::string beginKernel(const kernelspec::DispatchKernel& kernel, const kernelspec::KernelStage& stage,
                           const std::vector<kernelspec::KernelScratch>& scratch) {
     lanes = std::max<int64_t>(1, stage.lanes);
-    gridBuffers = static_cast<int>(stage.scratch.size());
-    gridStage = stage.publishes() ? stage.gridPass : (gridBuffers > 0 ? gridBuffers : -1);
+    gridPartialsOffset = stage.gridPartials > 0 ? stage.gridPartialsOffset : 0;
+    gridBuffers = stage.gridPartials > 0 ? stage.gridPartials : static_cast<int>(stage.scratch.size());
+    gridStage = stage.publishes()
+                    ? stage.gridPass
+                    : (stage.gridPartials > 0 && stage.gridPass == stage.gridPartials
+                           ? stage.gridPartials
+                           : (stage.gridPartials == 0 && gridBuffers > 0 ? gridBuffers : -1));
     gridPass = 0;
     streams.clear();
     predicateRegions.reset();
@@ -194,7 +200,8 @@ struct JitSimtLane : kernelspec::SimtLane<Text> {
       const auto folded = foldBlock(Value{positionRegister(row()), 1, 1, 1, true});
       leader([&] {
         for (int s = 0; s < width; ++s)
-          storeScratch(pass, add(multiply(row(), constant(width)), constant(s)), folded.at(static_cast<size_t>(s)));
+          storeScratch(gridPartialsOffset + pass, add(multiply(row(), constant(width)), constant(s)),
+                       folded.at(static_cast<size_t>(s)));
       });
     }
     return finish([&](LongType base) -> std::vector<Value> {
@@ -204,7 +211,7 @@ struct JitSimtLane : kernelspec::SimtLane<Text> {
       const auto loaded = simtInner().conditional(valid, regs(identity), [&](const std::vector<Reg>&) {
         std::vector<Reg> values;
         for (int s = 0; s < width; ++s)
-          values.push_back(loadScratch(pass, add(multiply(position, constant(width)), constant(s))).reg);
+          values.push_back(loadScratch(gridPartialsOffset + pass, add(multiply(position, constant(width)), constant(s))).reg);
         return values;
       });
       std::vector<Value> values;

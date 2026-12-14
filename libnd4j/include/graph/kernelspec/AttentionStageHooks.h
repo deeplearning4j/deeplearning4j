@@ -580,11 +580,15 @@ void emitHostRows(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch&
   // read at 0, and a rank-1 bias is its key axis alone.
   auto biasCoordinates = [&](const Index& key) -> std::vector<Index> {
     const auto& shape = c.biasShape;
+    const bool biasTransposed = c.seqQ != c.seqK && shape.size() >= 2 &&
+                                shape[shape.size() - 2] == c.seqK && shape.back() == c.seqQ;
     auto axis = [&](size_t a, const Index& v) { return shape[a] == 1 ? zero : v; };
-    const Index column = axis(shape.size() - 1, key);
-    if (shape.size() == 4) return {axis(0, batch), axis(1, head), zero, column};
-    if (shape.size() == 3) return {axis(0, batch), zero, column};
-    if (shape.size() == 2) return {zero, column};
+    const Index rowCoord = biasTransposed ? key : zero;
+    const Index colCoord = biasTransposed ? zero : key;
+    const Index column = axis(shape.size() - 1, colCoord);
+    if (shape.size() == 4) return {axis(0, batch), axis(1, head), axis(2, rowCoord), column};
+    if (shape.size() == 3) return {axis(0, batch), axis(1, rowCoord), column};
+    if (shape.size() == 2) return {axis(0, rowCoord), column};
     return {column};
   };
   // AttentionContract::gguf's written-prefix cap (min(pos + curSeq, cacheMaxSeq), plus the causal
@@ -752,11 +756,15 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
   auto biasCoordinates = [&](const Index& key) -> std::vector<Index> {
     const auto& shape = c.biasShape;
     const Index zero = io.constant(0);
+    const bool biasTransposed = c.seqQ != c.seqK && shape.size() >= 2 &&
+                                shape[shape.size() - 2] == c.seqK && shape.back() == c.seqQ;
     auto axis = [&](size_t a, const Index& v) { return shape[a] == 1 ? zero : v; };
-    const Index column = axis(shape.size() - 1, key);
-    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, posRow), column};
-    if (shape.size() == 3) return {axis(0, posBatch), axis(1, posRow), column};
-    if (shape.size() == 2) return {axis(0, posRow), column};
+    const Index rowCoord = biasTransposed ? key : posRow;
+    const Index colCoord = biasTransposed ? posRow : key;
+    const Index column = axis(shape.size() - 1, colCoord);
+    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, rowCoord), column};
+    if (shape.size() == 3) return {axis(0, posBatch), axis(1, rowCoord), column};
+    if (shape.size() == 2) return {axis(0, rowCoord), column};
     return {column};
   };
   // Key position `key` of [0, seqK) addressed through the operand(s) that hold it. A single
@@ -965,7 +973,7 @@ void emitDeviceBlockRows(Lane& lane, const KernelLane<Lane>& tables, const RowDi
       // Q·K pass and halving software exp evaluations per key.
       constexpr LongType kMaxCoopTile = 64;
       const ExprGraph slot0Map = exprGraphOf([](ExprGraph& eg) { return eg.input(0); });
-      if (DV <= kMaxCoopTile) {
+      if (DV <= kMaxCoopTile && !normalized) {
         const ReducePass maxPass =
             reducePass(ReduceMonoid::MAX, -std::numeric_limits<double>::infinity(), slot0Map, slot0Map);
         const Value finalMaxKept =
@@ -1544,12 +1552,14 @@ RouteVerdict admitAttentionCacheWriteStage(Lane& lane, const KernelLane<Lane>& t
   // (attentionIndexRegionTypes) and only the per-feature select at the stage's own types, so the
   // first two are asked in that region (one decline text per graph, as before).
   const LaneTypes ambient = dispatchLaneTypes(dispatch, stage);
-  why = admitGraphsInIndexRegion(lane, tables, ambient, {{attentionCacheWriteIndexGraph(c), 1, false}});
-  if (!why.empty()) return "attention cache write index: " + why;
-  why = admitGraphsInIndexRegion(lane, tables, ambient, {{attentionCacheWriteBoundGraph(c), 1, true}});
-  if (!why.empty()) return "attention cache write bound: " + why;
-  why = kernel_templates::admitGraph(lane, tables.exprs, attentionCacheWriteSelectGraph(c), 3);
-  if (!why.empty()) return "attention cache write select: " + why;
+  if (c.curSeq > 0) {
+    why = admitGraphsInIndexRegion(lane, tables, ambient, {{attentionCacheWriteIndexGraph(c), 1, false}});
+    if (!why.empty()) return "attention cache write index: " + why;
+    why = admitGraphsInIndexRegion(lane, tables, ambient, {{attentionCacheWriteBoundGraph(c), 1, true}});
+    if (!why.empty()) return "attention cache write bound: " + why;
+    why = kernel_templates::admitGraph(lane, tables.exprs, attentionCacheWriteSelectGraph(c), 3);
+    if (!why.empty()) return "attention cache write select: " + why;
+  }
   // A dispatch that claims the kernel status record (a device-memory lane: describeAttentionFamily)
   // records the refused window from its key stage (emitAttentionCacheWriteRows).
   if (dispatch.kernelStatusCode != 0 && stage.part == kAttentionCacheWriteKeyPart) {
@@ -1615,6 +1625,28 @@ void emitAttentionCacheWriteRows(Lane& lane, const KernelLane<Lane>& tables, con
   const bool wantValue = stage.part == kAttentionCacheWriteValuePart;
   if (!wantKey && !wantValue)
     THROW_EXCEPTION("RowDispatch: the attention cache-write stage reached a part this contract does not produce");
+  if (c.curSeq == 0) {
+    // Empty current KV window: no cache elements to copy, only record a window refusal if claimed.
+    const LaneTypes ambientTypes = dispatchLaneTypes(d, stage);
+    const LaneTypes indexTypes = attentionIndexRegionTypes(ambientTypes);
+    std::vector<Value> windowClaim;
+    if (wantKey && d.kernelStatusCode != 0) {
+      const RouteVerdict toIndex = bindLaneTypes(lane, indexTypes);
+      if (!toIndex.empty()) THROW_EXCEPTION(toIndex.c_str());
+      const Value seqValue = LaneIndexBridge<Lane>::value(lane, io.constant(0));
+      windowClaim.push_back(e.map(attentionCacheWindowRefusedGraph(c), {seqValue}, {}));
+      windowClaim.push_back(e.map(attentionCacheWindowStartGraph(c), {seqValue}, {}));
+      windowClaim.push_back(LaneIndexBridge<Lane>::value(lane, io.constant(c.cacheMaxSeq)));
+      const RouteVerdict toAmbient = bindLaneTypes(lane, ambientTypes);
+      if (!toAmbient.empty()) THROW_EXCEPTION(toAmbient.c_str());
+    }
+    row_dispatch::storeMemberRegion(stage, io, [&]() {
+      if (!windowClaim.empty()) recordAttentionCacheWindowRefusal<Lane>(e, d.kernelStatusCode, windowClaim);
+    }, epilogue);
+    const RouteVerdict restore = bindLaneTypes(lane, dispatchLaneTypes(d, stage));
+    if (!restore.empty()) THROW_EXCEPTION(restore.c_str());
+    return;
+  }
   const int cache = dispatchInputOf(d, wantKey ? c.keyCacheSrc : c.valueCacheSrc);
   const int newKv = dispatchInputOf(d, wantKey ? c.kSrc : c.vSrc);
   const LongType D = wantKey ? c.headDim : c.valueDim;
@@ -1665,10 +1697,13 @@ void emitAttentionCacheWriteRows(Lane& lane, const KernelLane<Lane>& tables, con
     if (!windowClaim.empty()) recordAttentionCacheWindowRefusal<Lane>(e, d.kernelStatusCode, windowClaim);
     const std::vector<Index> newFrom =
         attentionBshdIndices(io, newKvRank, c.kvHeads, D, batch, seq, kvHead, feature, c.channelFirst);
-    // The in-place cache is BHSD [B, kvH, C, F] for onnx_multi_head_attention (c.cacheBhsd), BSHD otherwise.
+    // The in-place cache is BHSD [B, kvH, C, F] for onnx_multi_head_attention (c.cacheBhsd),
+    // BSHD [B, C, kvH, F] for rank-4 caches, or [B, C, F] for rank-3 single-head caches.
+    const int cacheRank = static_cast<int>(d.slot.inputs.at(static_cast<size_t>(cache)).shape.size());
     const std::vector<Index> cacheAt =
         c.cacheBhsd ? std::vector<Index>{batch, kvHead, dstSeq, feature}
-                    : std::vector<Index>{batch, dstSeq, kvHead, feature};
+                    : (cacheRank == 3 ? std::vector<Index>{batch, dstSeq, feature}
+                                      : std::vector<Index>{batch, dstSeq, kvHead, feature});
     const DataType newKvType = d.slot.inputs.at(static_cast<size_t>(newKv)).type;
     const DataType cacheType = d.slot.inputs.at(static_cast<size_t>(cache)).type;
     const Value newValue = e.widen(io.read(newKv, newFrom), newKvType);
@@ -1763,11 +1798,15 @@ void emitAttentionScoresRows(Lane& lane, const KernelLane<Lane>& tables, const R
   auto biasCoordinates = [&](const Index& key) -> std::vector<Index> {
     const auto& shape = c.biasShape;
     const Index zero = io.constant(0);
+    const bool biasTransposed = c.seqQ != c.seqK && shape.size() >= 2 &&
+                                shape[shape.size() - 2] == c.seqK && shape.back() == c.seqQ;
     auto axis = [&](size_t a, const Index& v) { return shape[a] == 1 ? zero : v; };
-    const Index column = axis(shape.size() - 1, key);
-    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, posRow), column};
-    if (shape.size() == 3) return {axis(0, posBatch), axis(1, posRow), column};
-    if (shape.size() == 2) return {axis(0, posRow), column};
+    const Index rowCoord = biasTransposed ? key : posRow;
+    const Index colCoord = biasTransposed ? posRow : key;
+    const Index column = axis(shape.size() - 1, colCoord);
+    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, rowCoord), column};
+    if (shape.size() == 3) return {axis(0, posBatch), axis(1, rowCoord), column};
+    if (shape.size() == 2) return {axis(0, rowCoord), column};
     return {column};
   };
 
@@ -1985,11 +2024,15 @@ void emitAttentionSplitKRows(Lane& lane, const KernelLane<Lane>& tables, const R
   auto biasCoordinates = [&](const Index& key) -> std::vector<Index> {
     const auto& shape = c.biasShape;
     const Index zero = io.constant(0);
+    const bool biasTransposed = c.seqQ != c.seqK && shape.size() >= 2 &&
+                                shape[shape.size() - 2] == c.seqK && shape.back() == c.seqQ;
     auto axis = [&](size_t a, const Index& v) { return shape[a] == 1 ? zero : v; };
-    const Index column = axis(shape.size() - 1, key);
-    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, posRow), column};
-    if (shape.size() == 3) return {axis(0, posBatch), axis(1, posRow), column};
-    if (shape.size() == 2) return {axis(0, posRow), column};
+    const Index rowCoord = biasTransposed ? key : posRow;
+    const Index colCoord = biasTransposed ? posRow : key;
+    const Index column = axis(shape.size() - 1, colCoord);
+    if (shape.size() == 4) return {axis(0, posBatch), axis(1, posHead), axis(2, rowCoord), column};
+    if (shape.size() == 3) return {axis(0, posBatch), axis(1, rowCoord), column};
+    if (shape.size() == 2) return {axis(0, rowCoord), column};
     return {column};
   };
   struct KeyAddress {

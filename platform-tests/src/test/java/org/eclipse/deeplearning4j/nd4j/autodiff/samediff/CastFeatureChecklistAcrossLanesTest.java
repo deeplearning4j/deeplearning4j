@@ -26,6 +26,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
@@ -235,7 +236,8 @@ class CastFeatureChecklistAcrossLanesTest {
 
             Built built = multiOpGraphFor(pair, form);
             SameDiff sd = built.sd;
-            try {
+            try (DspDiagnostics.Scope diagScope = DspDiagnostics.scope(lane.proofDiagnosticCategories())) {
+                DspDiagnostics.clear();
                 sd.setDspAutoCompileEnabled(true);
                 sd.setDspNativeAutoCompileEnabled(true);
                 sd.setGraphExecutionMode(lane.mode);
@@ -249,7 +251,7 @@ class CastFeatureChecklistAcrossLanesTest {
                 DspHandle handle = sd.dsp();
                 if (lane.strategy == LaneUnderTest.RanInLaneStrategy.DIAGNOSTICS_BACKEND_EVENT) {
                     // No per-op audit entry exists for this strategy at all; see class javadoc.
-                    lane.assertEmittedInLane(handle, "cast", "", ctx);
+                    lane.assertEmittedInLane(handle, "cast", DspDiagnostics.getJsonReport(), ctx);
                 } else {
                     boolean emittedObserved = probeWasCompiledTrue(handle, "cast");
                     if (emittedObserved) {

@@ -188,49 +188,76 @@ public final class VulkanLapack extends BaseLapack {
 
     @Override
     public int ssyev(char jobz, char uplo, int n, INDArray a, INDArray values) {
-        return syev(jobz, n, a, values);
+        return syev(jobz, uplo, n, a, values);
     }
 
     @Override
     public int dsyev(char jobz, char uplo, int n, INDArray a, INDArray values) {
-        return syev(jobz, n, a, values);
+        return syev(jobz, uplo, n, a, values);
     }
 
-    private static int syev(char jobz, int n, INDArray a, INDArray values) {
+    private static int syev(char jobz, char uplo, int n, INDArray a, INDArray values) {
         requireReal(a);
+        boolean lower = uplo == 'L' || uplo == 'l';
+        double[][] matrix = new double[n][n];
+        double maxAbs = 0.0;
+        for (int row = 0; row < n; row++) {
+            for (int col = 0; col <= row; col++) {
+                double v = lower ? a.getDouble(row, col) : a.getDouble(col, row);
+                matrix[row][col] = v;
+                matrix[col][row] = v;
+                maxAbs = Math.max(maxAbs, Math.abs(v));
+            }
+        }
         double[][] eigenvectors = new double[n][n];
         for (int i = 0; i < n; i++) eigenvectors[i][i] = 1.0;
-        for (int iteration = 0; iteration < n * n * 8; iteration++) {
+        double threshold = Math.max(EPS, 1.0e-15 * maxAbs);
+        int maxIterations = Math.max(64, n * n * 32);
+        for (int iteration = 0; iteration < maxIterations; iteration++) {
             int p = 0, q = 1;
-            double maximum = n < 2 ? 0.0 : Math.abs(a.getDouble(p, q));
+            double maximum = n < 2 ? 0.0 : Math.abs(matrix[p][q]);
             for (int row = 0; row < n; row++) {
                 for (int col = row + 1; col < n; col++) {
-                    double candidate = Math.abs(a.getDouble(row, col));
+                    double candidate = Math.abs(matrix[row][col]);
                     if (candidate > maximum) { maximum = candidate; p = row; q = col; }
                 }
             }
-            if (maximum <= EPS) break;
-            double angle = 0.5 * Math.atan2(2.0 * a.getDouble(p, q),
-                    a.getDouble(p, p) - a.getDouble(q, q));
+            if (maximum <= threshold) break;
+            double angle = 0.5 * Math.atan2(2.0 * matrix[p][q], matrix[p][p] - matrix[q][q]);
             double cosine = Math.cos(angle), sine = Math.sin(angle);
             for (int k = 0; k < n; k++) {
-                double apk = a.getDouble(p, k), aqk = a.getDouble(q, k);
-                a.putScalar(p, k, cosine * apk - sine * aqk);
-                a.putScalar(q, k, sine * apk + cosine * aqk);
+                double mpk = matrix[p][k], mqk = matrix[q][k];
+                matrix[p][k] = cosine * mpk + sine * mqk;
+                matrix[q][k] = -sine * mpk + cosine * mqk;
             }
             for (int k = 0; k < n; k++) {
-                double akp = a.getDouble(k, p), akq = a.getDouble(k, q);
-                a.putScalar(k, p, cosine * akp - sine * akq);
-                a.putScalar(k, q, sine * akp + cosine * akq);
+                double mkp = matrix[k][p], mkq = matrix[k][q];
+                matrix[k][p] = cosine * mkp + sine * mkq;
+                matrix[k][q] = -sine * mkp + cosine * mkq;
                 double vkp = eigenvectors[k][p], vkq = eigenvectors[k][q];
-                eigenvectors[k][p] = cosine * vkp - sine * vkq;
-                eigenvectors[k][q] = sine * vkp + cosine * vkq;
+                eigenvectors[k][p] = cosine * vkp + sine * vkq;
+                eigenvectors[k][q] = -sine * vkp + cosine * vkq;
             }
+            matrix[p][q] = 0.0;
+            matrix[q][p] = 0.0;
         }
-        for (int i = 0; i < n; i++) values.putScalar(i, a.getDouble(i, i));
+        int[] order = new int[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        for (int i = 0; i < n; i++) {
+            int minIdx = i;
+            for (int j = i + 1; j < n; j++) {
+                if (matrix[order[j]][order[j]] < matrix[order[minIdx]][order[minIdx]]) {
+                    minIdx = j;
+                }
+            }
+            int tmp = order[i];
+            order[i] = order[minIdx];
+            order[minIdx] = tmp;
+        }
+        for (int i = 0; i < n; i++) values.putScalar(i, matrix[order[i]][order[i]]);
         if (jobz == 'V' || jobz == 'v') {
             for (int row = 0; row < n; row++) {
-                for (int col = 0; col < n; col++) a.putScalar(row, col, eigenvectors[row][col]);
+                for (int col = 0; col < n; col++) a.putScalar(row, col, eigenvectors[row][order[col]]);
             }
         }
         return 0;
@@ -261,7 +288,7 @@ public final class VulkanLapack extends BaseLapack {
         INDArray eigen = Nd4j.create(a.dataType(), new long[]{n, n});
         for (int row = 0; row < n; row++) for (int col = 0; col < n; col++) eigen.putScalar(row, col, ata[row][col]);
         INDArray eigenvalues = Nd4j.create(a.dataType(), n);
-        syev('V', n, eigen, eigenvalues);
+        syev('V', 'L', n, eigen, eigenvalues);
         for (int i = 0; i < rank; i++) {
             double sigma = Math.sqrt(Math.max(0.0, eigenvalues.getDouble(n - 1 - i)));
             s.putScalar(i, sigma);

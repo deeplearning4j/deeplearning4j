@@ -373,11 +373,12 @@ class KernelExprPredicateTypingParityTest {
 
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
         LaneUnderTest.LanePin pin = null;
-        try (SameDiff sd = SameDiff.create()) {
+        try (SameDiff sd = SameDiff.create();
+             DspDiagnostics.Scope ignored = DspDiagnostics.scope(
+                     DspDiagnostics.COMPILE | DspDiagnostics.FUSION | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
+                             | lane.proofDiagnosticCategories())) {
             InferenceSession.setDynamicShapePlanEnabled(true);
             DspDiagnostics.clear();
-            DspDiagnostics.setCategories(
-                    DspDiagnostics.COMPILE | DspDiagnostics.FUSION | DspDiagnostics.JIT | DspDiagnostics.FALLBACK);
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
 
             graph.build(sd);

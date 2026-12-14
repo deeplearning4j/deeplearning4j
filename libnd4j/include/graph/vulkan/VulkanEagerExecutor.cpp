@@ -29,11 +29,14 @@
 #include <graph/vulkan/VulkanReplayHandle.h>
 #include <graph/vulkan/VulkanSegmentRecorder.h>
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/StringMovement.h>
 #include <ops/declarable/OpRegistrator.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sd {
@@ -223,7 +226,8 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         (eagerSpec->indexMovement.indexOperand >= 0 &&
          eagerSpec->indexMovement.direction == kernelspec::IndexDirection::SCATTER) ||
         eagerSpec->updaterKind != kernelspec::OptimizerUpdaterKind::NONE ||
-        eagerSpec->kvCacheExpansion != kernelspec::KvCacheExpansion::NONE;
+        eagerSpec->kvCacheExpansion != kernelspec::KvCacheExpansion::NONE ||
+        eagerSpec->tadSlotMoves;
     if (!isInPlaceMutator && outputData != nullptr && numOutputs > 0) {
       const bool isOrder = eagerSpec->category == kernelspec::KernelCategory::ORDER;
       const bool isNonLocal =
@@ -304,7 +308,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         stream.synchronize();
         synced = true;
       }
-      inputData[idx]->syncToHost();
+      inputData[idx]->forceSyncToHost();
     };
     if (kernelspec::isGradientMap(*eagerSpec) && numInputs == eagerSpec->numInputs + 1) {
       syncInputToHost(eagerSpec->numInputs);
@@ -332,9 +336,11 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
                 eagerSpec->legacyFamily == LEGACY_REDUCE_SAME ||
                 eagerSpec->legacyFamily == LEGACY_REDUCE_BOOL ||
                 eagerSpec->legacyFamily == LEGACY_REDUCE_LONG ||
-                eagerSpec->legacyFamily == LEGACY_INDEX_REDUCE) &&
+                eagerSpec->legacyFamily == LEGACY_INDEX_REDUCE ||
+                (eagerSpec->category == kernelspec::KernelCategory::SCAN &&
+                 ((eagerSpec->traits & sd::ops::OP_TRAIT_BACKWARD) != 0 ? numInputs >= 3 : numInputs >= 2))) &&
                numInputs > 1 && inputData[1] != nullptr && !inputData[1]->isEmpty() &&
-               inputData[1]->lengthOf() <= 64 && DataTypeUtils::isZ(inputData[1]->dataType())) {
+               inputData[1]->lengthOf() <= 64 && !inputData[1]->isS()) {
       syncInputToHost(1);
       slot.wiring.inputSourceTypes[1] = SOURCE_CONSTANT;
     }
@@ -581,7 +587,18 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     // promoted output when the descriptor promotes the dtype). Vulkan eager
     // dispatch reads outputs directly instead of entering the op body, so resolve
     // in-place outputs through the same DeclarableOp::getZ authority here.
-    if (context.isInplace() &&
+    auto hasStringDataOperand = [&]() -> bool {
+      for (NDArray* arr : inputs) {
+        if (arr != nullptr && arr->isS()) return true;
+      }
+      for (NDArray* arr : resolvedOutputs) {
+        if (arr != nullptr && arr->isS()) return true;
+      }
+      return false;
+    };
+    const bool isStringDataOp = hasStringDataOperand();
+
+    if (context.isInplace() && !isStringDataOp &&
         !op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_NATIVE_HOST_LOOP)) {
       const int declaredOut = op->getOpDescriptor()->getNumberOfOutputs();
       const int targetOutCount =
@@ -611,6 +628,28 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
       return Status::OK;
     }
 
+    // Divergent control ops (e.g. Switch: signal + condition -> branch 0/1) route
+    // the signal into the selected output branch and record the branch on Context.
+    // Their KernelSpec row stays a body-less CONTROL row (form=NONE).
+    if (op->getOpDescriptor()->isDivergent() && inputs.size() == 2 && resolvedOutputs.size() == 2) {
+      if (inputs[0] == nullptr || inputs[1] == nullptr) {
+        setError(errorMessage, "Divergent control op received null input");
+        return Status::BAD_INPUT;
+      }
+      if (DataTypeUtils::isS(inputs[1]->dataType())) {
+        setError(errorMessage, "Divergent control op input [1] cannot be a string array");
+        return Status::BAD_INPUT;
+      }
+      inputs[1]->syncToHost();
+      const int branch = inputs[1]->e<int>(0) == 0 ? 0 : 1;
+      context.setBranch(branch);
+      NDArray* target = resolvedOutputs[static_cast<size_t>(branch)];
+      if (target != nullptr) {
+        target->assign(inputs[0]);
+      }
+      return Status::OK;
+    }
+
     // Host-orchestrated control loops (e.g. autoregressive_decode) drive a
     // variable number of backend-owned plan replays with per-step,
     // data-dependent host branching (sampled-token readback, stop-sequence
@@ -618,10 +657,7 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     // Vulkan catalog/SPIR-V recipe, so these ops opt out of the catalog
     // entirely via OP_TRAIT_NATIVE_HOST_LOOP and run their own
     // validateAndExecute() body directly - the same body CPU/CUDA builds
-    // call for every op. Vulkan-specific work inside that body (plan replay,
-    // KV scatter, embedding gather, ...) still goes through the regular
-    // Vulkan-owned primitives (NativeDynamicShapePlan, helpers/vulkan/*); only
-    // the top-level dispatch bypasses the per-op catalog requirement.
+    // call for every op.
     if (op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_NATIVE_HOST_LOOP)) {
       // validateAndExecute() runs the same generic op body CPU/CUDA call for
       // every op; on those backends DeclarableOp::execute() wraps that call in
@@ -682,6 +718,247 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
         message += "': ";
         message += error.what();
         setError(errorMessage, message);
+        return Status::KERNEL_FAILURE;
+      }
+    }
+
+    // Op-name-free string-data execution via INT64 token-index substitution:
+    // UTF8/UTF16/UTF32 tensors hold variable-length host-encoded string buffers
+    // with no SPIR-V element representation. Replace each string operand with an
+    // INT64 tensor of identical shape carrying ((sourceIdx + 1) << 48) | elemIdx
+    // (0 reserved for empty-string fill/default; canonicalized by value when the
+    // op is not pure OP_TRAIT_STRUCTURAL_MOVE so equality ops like unique/listdiff
+    // compare string values accurately), run the central Vulkan KernelSpec program
+    // on INT64 tokens, then materialize each string output via strings::writeMapped.
+    if (isStringDataOp) {
+      const std::string strOpName = op->getOpName() != nullptr ? *op->getOpName() : std::string("<unnamed>");
+      LaunchContext::defaultContext()->errorReference()->setErrorCode(0);
+      LaunchContext::defaultContext()->errorReference()->setErrorMessage("");
+      if (op->validateDataTypes(context) != Status::OK) {
+        const char* published = LaunchContext::defaultContext()->errorReference()->errorMessage();
+        setError(errorMessage, (published != nullptr && published[0] != '\0')
+                                   ? std::string(published)
+                                   : (strOpName + ": data type validation failed"));
+        return Status::VALIDATION;
+      }
+      {
+        auto* vDesc = op->getOpDescriptor();
+        const int vNumIn = static_cast<int>(inputs.size());
+        const int vNumI = context.getIArguments() != nullptr ? static_cast<int>(context.getIArguments()->size()) : 0;
+        const std::vector<bool> vEmptyB;
+        const auto& vBArgs = context.getBArguments() != nullptr ? *context.getBArguments() : vEmptyB;
+        uint32_t predicateMask = 0;
+        if (const kernelspec::KernelSpec* strSpec =
+                kernelspec::KernelSpecRegistry::getInstance().find(strOpName)) {
+          for (const auto& sig : strSpec->signatures) predicateMask |= sig.predicateInputs;
+        }
+        bool hasStringData = false;
+        bool hasNumericData = false;
+        int firstStringDataIdx = -1;
+        int firstNumericDataIdx = -1;
+        for (int i = 0; i < vNumIn; ++i) {
+          NDArray* arr = inputs[static_cast<size_t>(i)];
+          if (arr == nullptr) continue;
+          const auto role = vDesc->inputRole(i, vNumIn, vNumI, vBArgs);
+          if (arr->isS() && (role == sd::ops::InputRole::CONTROL || role == sd::ops::InputRole::INDEX)) {
+            setError(errorMessage, strOpName + ": STRING_READ_AS_NUMBER: input [" + std::to_string(i) +
+                                       "] is a string (" + DataTypeUtils::asString(arr->dataType()) + ")");
+            return Status::VALIDATION;
+          }
+          if ((i < 32 && (predicateMask & (1u << static_cast<uint32_t>(i))) != 0) ||
+              !vDesc->checkInputMatch(i, DataType::UTF8)) {
+            if (arr->isS()) {
+              setError(errorMessage, strOpName + ": input " + std::to_string(i) + " is a string (" +
+                                         DataTypeUtils::asString(arr->dataType()) + ") and has no truth value");
+              return Status::VALIDATION;
+            }
+            continue;
+          }
+          if (role == sd::ops::InputRole::DATA) {
+            if (arr->isS()) {
+              hasStringData = true;
+              if (firstStringDataIdx < 0) firstStringDataIdx = i;
+            } else {
+              hasNumericData = true;
+              if (firstNumericDataIdx < 0) firstNumericDataIdx = i;
+            }
+          }
+        }
+        // Strings and numbers never convert into each other on elementwise / stack moves.
+        if (vDesc->hasAnyTrait(sd::ops::OP_TRAIT_STACK | sd::ops::OP_TRAIT_BINARY_ELEMENTWISE |
+                               sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE)) {
+          if (hasStringData && hasNumericData) {
+            setError(errorMessage, strOpName + ": input " + std::to_string(firstStringDataIdx) +
+                                       " is a string and cannot be mixed with numeric input " +
+                                       std::to_string(firstNumericDataIdx));
+            return Status::VALIDATION;
+          }
+        }
+        if (vDesc->hasAnyTrait(sd::ops::OP_TRAIT_STACK | sd::ops::OP_TRAIT_BINARY_ELEMENTWISE |
+                               sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE | sd::ops::OP_TRAIT_DATA_MOVEMENT) &&
+            (hasStringData != hasNumericData)) {
+          for (size_t o = 0; o < resolvedOutputs.size(); ++o) {
+            NDArray* out = resolvedOutputs[o];
+            if (out != nullptr && vDesc->checkOutputMatch(static_cast<int>(o), DataType::UTF8) &&
+                out->isS() != hasStringData) {
+              const int idx = hasStringData ? firstStringDataIdx : firstNumericDataIdx;
+              setError(errorMessage, strOpName + ": input " + std::to_string(idx) +
+                                         (hasStringData ? " is a string" : " is numeric") +
+                                         " and incompatible with output " + std::to_string(o) + " dtype " +
+                                         DataTypeUtils::asString(out->dataType()));
+              return Status::VALIDATION;
+            }
+          }
+        }
+      }
+      std::vector<NDArray*> ownedTokens;
+      auto cleanupTokens = [&]() {
+        for (NDArray* tmp : ownedTokens) delete tmp;
+      };
+      try {
+        const auto* desc = op->getOpDescriptor();
+        const int numIn = static_cast<int>(inputs.size());
+        const bool pureStructural = desc->hasAnyTrait(sd::ops::OP_TRAIT_STRUCTURAL_MOVE);
+
+        std::vector<NDArray*> stringSources;
+        std::vector<NDArray*> tokenInputs(inputs.size(), nullptr);
+        std::unordered_map<std::string, LongType> canonicalToken;
+        std::unordered_map<const DataBuffer*, NDArray*> bufferToTokenInput;
+
+        for (int i = 0; i < numIn; ++i) {
+          NDArray* arr = inputs[static_cast<size_t>(i)];
+          if (arr == nullptr || !arr->isS()) {
+            tokenInputs[static_cast<size_t>(i)] = arr;
+            continue;
+          }
+          std::vector<LongType> shp(arr->shapeOf(), arr->shapeOf() + arr->rankOf());
+          auto* tok = new NDArray('c', shp, DataType::INT64, arr->getContext());
+          ownedTokens.push_back(tok);
+          tokenInputs[static_cast<size_t>(i)] = tok;
+          {
+            const int srcIdx = static_cast<int>(stringSources.size());
+            stringSources.push_back(arr);
+            if (!arr->isEmpty() && arr->lengthOf() > 0) {
+              tok->dataBuffer()->allocatePrimary();
+              NDArray::preparePrimaryUse({tok}, {arr});
+              const LongType count = arr->lengthOf();
+              auto* dst = tok->bufferAsT<LongType>();
+              for (LongType elem = 0; elem < count; ++elem) {
+                const LongType directTok = (static_cast<LongType>(srcIdx + 1) << 48) | elem;
+                if (pureStructural) {
+                  dst[elem] = directTok;
+                } else {
+                  const std::string val = arr->e<std::string>(elem);
+                  auto ins = canonicalToken.emplace(val, directTok);
+                  dst[elem] = ins.first->second;
+                }
+              }
+              tok->tickWriteHost();
+              tok->syncToDevice();
+            }
+            if (arr->dataBuffer() != nullptr) {
+              bufferToTokenInput.emplace(arr->dataBuffer(), tok);
+            }
+          }
+        }
+
+        // Resolve in-place string target if the caller passed no explicit outputs.
+        std::vector<NDArray*> stringOutputs = resolvedOutputs;
+        if (context.isInplace() && stringOutputs.empty() && !inputs.empty()) {
+          stringOutputs.push_back(inputs[0]);
+        }
+
+        std::vector<NDArray*> tokenOutputs(stringOutputs.size(), nullptr);
+        for (size_t o = 0; o < stringOutputs.size(); ++o) {
+          NDArray* out = stringOutputs[o];
+          if (out == nullptr || !out->isS()) {
+            tokenOutputs[o] = out;
+            continue;
+          }
+          std::vector<LongType> shp(out->shapeOf(), out->shapeOf() + out->rankOf());
+          auto* tokOut = new NDArray('c', shp, DataType::INT64, out->getContext());
+          ownedTokens.push_back(tokOut);
+          tokenOutputs[o] = tokOut;
+          if (!out->isEmpty() && out->lengthOf() > 0) {
+            tokOut->dataBuffer()->allocatePrimary();
+            const LongType bytes = out->lengthOf() * static_cast<LongType>(sizeof(LongType));
+            auto aliasIt = out->dataBuffer() != nullptr ? bufferToTokenInput.find(out->dataBuffer())
+                                                        : bufferToTokenInput.end();
+            if (aliasIt != bufferToTokenInput.end() && aliasIt->second->lengthOf() == out->lengthOf() &&
+                aliasIt->second->buffer() != nullptr) {
+              std::memcpy(tokOut->buffer(), aliasIt->second->buffer(), static_cast<size_t>(bytes));
+            } else {
+              std::memset(tokOut->buffer(), 0, static_cast<size_t>(bytes));
+            }
+            tokOut->tickWriteHost();
+            tokOut->syncToDevice();
+          }
+        }
+
+        Context tokenContext(context.nodeId());
+        tokenContext.setInputArrays(static_cast<int>(tokenInputs.size()), tokenInputs.data(), false);
+        tokenContext.setOutputArrays(static_cast<int>(tokenOutputs.size()), tokenOutputs.data(), false);
+        tokenContext.markInplace(false);
+        if (context.getIArguments() != nullptr && !context.getIArguments()->empty()) {
+          tokenContext.setIArguments(*context.getIArguments());
+        }
+        if (context.getTArguments() != nullptr && !context.getTArguments()->empty()) {
+          tokenContext.setTArguments(*context.getTArguments());
+        }
+        if (context.getBArguments() != nullptr && !context.getBArguments()->empty()) {
+          tokenContext.setBArguments(*context.getBArguments());
+        }
+        if (context.getDArguments() != nullptr && !context.getDArguments()->empty()) {
+          std::vector<DataType> dArgs = *context.getDArguments();
+          for (DataType& dt : dArgs) {
+            if (DataTypeUtils::isS(dt)) dt = DataType::INT64;
+          }
+          tokenContext.setDArguments(dArgs);
+        }
+
+        const Status tokenStatus =
+            execute(descriptorHash, tokenContext, stream, compilationPolicy, errorMessage);
+        if (tokenStatus != Status::OK) {
+          cleanupTokens();
+          return tokenStatus;
+        }
+
+        stream.synchronize();
+        const char* opName = op->getOpName() != nullptr ? op->getOpName()->c_str() : "string_op";
+        constexpr LongType kElemMask = (LongType{1} << 48) - 1;
+        for (size_t o = 0; o < stringOutputs.size(); ++o) {
+          NDArray* out = stringOutputs[o];
+          if (out == nullptr || !out->isS() || out->isEmpty() || out->lengthOf() == 0) continue;
+          NDArray* tokOut = tokenOutputs[o];
+          tokOut->syncToHost();
+          const LongType count = out->lengthOf();
+          const auto* outTok = tokOut->bufferAsT<LongType>();
+          std::vector<strings::SourceElement> map(static_cast<size_t>(count));
+          for (LongType idx = 0; idx < count; ++idx) {
+            const LongType t = outTok[idx];
+            if (t == 0) {
+              map[static_cast<size_t>(idx)] = strings::SourceElement{-1, 0};
+            } else {
+              const int src = static_cast<int>(t >> 48) - 1;
+              const LongType elem = t & kElemMask;
+              if (src < 0 || src >= static_cast<int>(stringSources.size())) {
+                cleanupTokens();
+                setError(errorMessage, std::string("Vulkan string execution produced invalid source token for op '") +
+                                           opName + "'");
+                return Status::KERNEL_FAILURE;
+              }
+              map[static_cast<size_t>(idx)] = strings::SourceElement{src, elem};
+            }
+          }
+          strings::writeMapped(opName, stringSources, *out, map);
+        }
+        cleanupTokens();
+        return Status::OK;
+      } catch (const std::exception& error) {
+        cleanupTokens();
+        setError(errorMessage, std::string("Vulkan string execution threw for '") +
+                                   (op->getOpName() != nullptr ? *op->getOpName() : std::string("<unnamed>")) +
+                                   "': " + error.what());
         return Status::KERNEL_FAILURE;
       }
     }

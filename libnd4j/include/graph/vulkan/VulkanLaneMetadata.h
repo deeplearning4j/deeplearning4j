@@ -392,7 +392,9 @@ kernelspec::RouteVerdict vulkanAdmitSumFma(const Lane& lane, const kernelspec::E
 template <typename Lane>
 kernelspec::RouteVerdict vulkanAdmitStorageRound(const Lane& lane, const kernelspec::ExprNode&) {
   const kernelspec::SpirvLaneTypeState& state = lane.simtInner();
-  if (state.integral || state.storageFloatBits != 0) return kernelspec::RouteVerdict();
+  if (state.integral || state.storageFloatBits != 0 ||
+      state.boundStorage == sd::DataType::FLOAT8 || state.boundStorage == sd::DataType::FLOAT8_E5M2)
+    return kernelspec::RouteVerdict();
   return "the output storage is not a float format";
 }
 

@@ -6,7 +6,9 @@ package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -30,32 +32,41 @@ public class LstmLayerActivationRegressionTest extends BaseNd4jTestWithBackends 
         return 'c';
     }
 
-    @ParameterizedTest
-    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    void testHardSigmoidParametersAndViews(Nd4jBackend backend) {
-        for (DataType type : new DataType[]{DataType.DOUBLE, DataType.FLOAT, DataType.HALF, DataType.BFLOAT16}) {
-            for (int layout = 0; layout < 3; layout++) {
-                for (int role = 0; role < 3; role++) {
-                    for (double[] pair : new double[][]{{0.4, 0.3}, {-0.4, 0.6}, {0.0, 0.3}, {0.5, -0.25}}) {
-                        int[] acts = {2, 3, 3};
-                        acts[role] = 7;
-                        double[][] parameters = parameters();
-                        parameters[role] = pair;
-                        INDArray[] inputs = inputs(type, layout);
-                        Slot out = new Slot(type, inputs[0].shape());
-                        INDArray expected = reference(inputs, acts, parameters);
-                        for (int repeat = 0; repeat < 2; repeat++) {
-                            out.parent.assign(SENTINEL);
-                            execute(false, inputs, acts, targs(acts, parameters, true), new INDArray[]{out.array});
-                            assertEquals(type, out.array.dataType());
-                            double tolerance = type == DataType.DOUBLE ? 1e-9 : type == DataType.FLOAT ? 2e-6 :
-                                               type == DataType.HALF ? 0.004 : 0.03;
-                            assertValues(expected, out.array, tolerance, backend + " " + type + " layout=" + layout +
-                                         " role=" + role + " pair=" + Arrays.toString(pair));
-                            out.assertSentinels();
-                        }
+    static Stream<Arguments> hardSigmoidParameterCases() {
+        List<Arguments> cases = new ArrayList<>();
+        configs().forEach(cfg -> {
+            Object backend = cfg.get()[0];
+            for (DataType type : new DataType[]{DataType.DOUBLE, DataType.FLOAT, DataType.HALF, DataType.BFLOAT16}) {
+                for (int layout = 0; layout < 3; layout++) {
+                    for (int role = 0; role < 3; role++) {
+                        cases.add(Arguments.of(backend, type, layout, role));
                     }
                 }
+            }
+        });
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "{1} layout={2} role={3}")
+    @MethodSource("hardSigmoidParameterCases")
+    void testHardSigmoidParametersAndViews(Nd4jBackend backend, DataType type, int layout, int role) {
+        for (double[] pair : new double[][]{{0.4, 0.3}, {-0.4, 0.6}, {0.0, 0.3}, {0.5, -0.25}}) {
+            int[] acts = {2, 3, 3};
+            acts[role] = 7;
+            double[][] parameters = parameters();
+            parameters[role] = pair;
+            INDArray[] inputs = inputs(type, layout);
+            Slot out = new Slot(type, inputs[0].shape());
+            INDArray expected = reference(inputs, acts, parameters);
+            for (int repeat = 0; repeat < 2; repeat++) {
+                out.parent.assign(SENTINEL);
+                execute(false, inputs, acts, targs(acts, parameters, true), new INDArray[]{out.array});
+                assertEquals(type, out.array.dataType());
+                double tolerance = type == DataType.DOUBLE ? 1e-9 : type == DataType.FLOAT ? 2e-6 :
+                                   type == DataType.HALF ? 0.004 : 0.03;
+                assertValues(expected, out.array, tolerance, backend + " " + type + " layout=" + layout +
+                             " role=" + role + " pair=" + Arrays.toString(pair));
+                out.assertSentinels();
             }
         }
     }

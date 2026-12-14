@@ -3727,6 +3727,12 @@ struct KernelStage {
   // appendPartStages), never the "select the declared output" default.
   // Appended last for the same positional-initializer reason as tiledSpace.
   bool spaceStated = false;
+  // Starting index of the `gridPartials` GRID partial buffers inside `scratch`:
+  // 0 for uncomposed stages (where appendFoldStages places them first and a
+  // family like LossStageHooks may append trailing `finished` scratch), or the
+  // prepended `touched` count when appendPartStages flattens a composed part.
+  // Appended last for the same positional-initializer reason as tiledSpace.
+  int gridPartialsOffset = 0;
   // A GRID pass's stage, which only publishes its blocks' partials (one
   // scratch per pass): the part's value is its merge stage's (gridPass ==
   // gridPartials).

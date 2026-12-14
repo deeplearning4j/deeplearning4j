@@ -258,28 +258,32 @@ std::string resolveFlatGathers(const ExprGraph& body, const std::vector<std::vec
         return "node " + std::to_string(n) + " reads input " + std::to_string(gather->inputOrdinal) +
                " through INPUT_GATHER at " + std::to_string(gather->axisValues.size()) +
                " coordinates, a GATHERED_FLAT leaf names one";
-      bool unravels = !shape.empty();
-      for (LongType extent : shape) unravels = unravels && extent >= 1;
-      if (!unravels)
-        return "input " + std::to_string(gather->inputOrdinal) + " has no axis or no element to unravel a position against";
-      const size_t positionIndex = static_cast<size_t>(gather->axisValues[0]);
-      const ExprNode& positionNode = body.nodes()[positionIndex];
-      if (positionNode.computeType != DataType::INT64 &&
-          !(positionNode.op == ExprOp::CONVERT && exprConvertTarget(positionNode) == DataType::INT64))
-        return "node " + std::to_string(n) + " names its stream position in a node that is not an INT64 value";
-      const Expr position = mapped.at(positionIndex);
-      std::vector<Expr> coordinates(shape.size());
-      LongType stride = 1;
-      for (size_t axis = shape.size(); axis-- > 0;) {
-        if (shape[axis] == 1) {
-          coordinates[axis] = index.constant(0);
-        } else {
-          const Expr quotient = index.quotient(position, stride);
-          coordinates[axis] = axis == 0 ? quotient : index.remainder(quotient, shape[axis]);
+      if (shape.empty()) {
+        e = out.inputGather(gather->inputOrdinal, {});
+      } else {
+        bool unravels = true;
+        for (LongType extent : shape) unravels = unravels && extent >= 1;
+        if (!unravels)
+          return "input " + std::to_string(gather->inputOrdinal) + " has no axis or no element to unravel a position against";
+        const size_t positionIndex = static_cast<size_t>(gather->axisValues[0]);
+        const ExprNode& positionNode = body.nodes()[positionIndex];
+        if (positionNode.computeType != DataType::INT64 &&
+            !(positionNode.op == ExprOp::CONVERT && exprConvertTarget(positionNode) == DataType::INT64))
+          return "node " + std::to_string(n) + " names its stream position in a node that is not an INT64 value";
+        const Expr position = mapped.at(positionIndex);
+        std::vector<Expr> coordinates(shape.size());
+        LongType stride = 1;
+        for (size_t axis = shape.size(); axis-- > 0;) {
+          if (shape[axis] == 1) {
+            coordinates[axis] = index.constant(0);
+          } else {
+            const Expr quotient = index.quotient(position, stride);
+            coordinates[axis] = axis == 0 ? quotient : index.remainder(quotient, shape[axis]);
+          }
+          stride *= shape[axis];
         }
-        stride *= shape[axis];
+        e = out.inputGather(gather->inputOrdinal, coordinates);
       }
-      e = out.inputGather(gather->inputOrdinal, coordinates);
     } else {
       e = copyExprNode(out, body, static_cast<int32_t>(n),
                        [&mapped](int32_t k) { return mapped.at(static_cast<size_t>(k)); }, copyLoopBodyVerbatim);
@@ -591,56 +595,116 @@ static std::string restateSliceWindow(const KernelSpec& row, const SlotDescripto
                                       std::string& identity) {
   if (s.outputs.size() != 1 || s.inputs.empty() || s.outputs[0].shape != s.inputs[0].shape)
     return "the gradient is one output shaped like x (input 0)";
-  SliceWindowCall call;
-  const std::string why = resolveSliceWindowCall(row, s, s.iArgs, call);
-  if (!why.empty()) return why;
+  const bool masked = row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
+  const int dataIdx = (!masked && s.inputs.size() == 4) ? 3 : 1;
   const size_t rank = s.inputs[0].shape.size();
+  const bool deviceSliceCtrl =
+      !masked && s.inputs.size() == 4 && (!s.inputs[1].valuesKnown || !s.inputs[2].valuesKnown);
+  SliceWindowCall call;
+  bool deviceCtrlBroadcast = false;
+  bool deviceCtrlEmpty = false;
   ExprGraph g;
   const auto index = [&g](Expr node) {
     g.setNodePolicy(node, DataType::INT64, false);
     return node;
   };
   Expr root;
-  if (call.empty) {
-    root = g.c(0.0);
-  } else {
-    const Expr zero = index(g.c(0.0));
-    std::vector<Expr> position(rank);
-    Expr hit;
-    for (size_t a = 0; a < rank; ++a) {
-      const int32_t axis = static_cast<int32_t>(a);
-      const Expr coordinate = index(g.outputCoord(axis));
-      const Expr begin = index(g.argParam(ExprArgSource::SLICE_WINDOW_BEGIN, axis));
-      const Expr stride = index(g.argParam(ExprArgSource::SLICE_WINDOW_STRIDE, axis));
-      const Expr count = index(g.argParam(ExprArgSource::SLICE_WINDOW_COUNT, axis));
-      const Expr offset = index(g.binary(ExprOp::SUB, coordinate, begin));
-      const Expr q = index(g.binary(ExprOp::DIV, offset, stride));
-      const Expr exact = g.binary(ExprOp::CMP_EQ, index(g.binary(ExprOp::MUL, q, stride)), offset);
-      const Expr inside =
-          g.binary(ExprOp::AND, g.binary(ExprOp::CMP_GE, q, zero), g.binary(ExprOp::CMP_LT, q, count));
-      const Expr axisHit = g.binary(ExprOp::AND, exact, inside);
-      hit = a == 0 ? axisHit : g.binary(ExprOp::AND, hit, axisHit);
-      position[a] = q;
-    }
-    const bool masked = row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
-    const int dataIdx = (!masked && s.inputs.size() == 4) ? 3 : 1;
-    Expr value;
-    if (call.broadcast) {
-      value = g.input(dataIdx);
+  if (deviceSliceCtrl) {
+    const SlotOperand& beginOp = s.inputs[1];
+    const SlotOperand& sizeOp = s.inputs[2];
+    const SlotOperand& dataOp = s.inputs[3];
+    if (!DataTypeUtils::isZ(beginOp.type) || !DataTypeUtils::isZ(sizeOp.type))
+      return row.name + ": runtime begin/size controls must have integer dtype";
+    auto validCtrlShape = [rank](const SlotOperand& ctrl) {
+      if (rank == 0) return ctrl.empty() || (ctrl.shape.size() == 1 && ctrl.shape[0] == 0);
+      return (ctrl.shape.size() == 1 && ctrl.shape[0] == static_cast<LongType>(rank)) ||
+             (ctrl.shape.empty() && rank == 1);
+    };
+    if (!validCtrlShape(beginOp) || !validCtrlShape(sizeOp))
+      return row.name + ": runtime begin/size controls must have length " + std::to_string(rank);
+    LongType dataElements = 1;
+    for (const LongType extent : dataOp.shape) dataElements *= extent;
+    if (dataElements == 0) {
+      deviceCtrlEmpty = true;
+      root = g.c(0.0);
     } else {
-      // A miss reads position 0 of every axis, which a non-empty dL/dz holds; the select below discards it.
-      std::vector<Expr> coordinates;
-      for (const int xAxis : call.dataAxisOf)
-        coordinates.push_back(xAxis < 0 ? zero : index(select(hit, position[static_cast<size_t>(xAxis)], zero)));
-      value = g.inputGather(dataIdx, coordinates);
+      deviceCtrlBroadcast = dataOp.shape.empty() && dataElements == 1;
+      if (!deviceCtrlBroadcast && dataOp.shape.size() != rank)
+        return row.name + ": runtime dL/dz rank does not match x rank";
+      const Expr zero = index(g.c(0.0));
+      const Expr negOne = index(g.c(-1.0));
+      std::vector<Expr> position(rank);
+      Expr hit;
+      for (size_t a = 0; a < rank; ++a) {
+        const int32_t axis = static_cast<int32_t>(a);
+        const Expr coordinate = index(g.outputCoord(axis));
+        const Expr axisLit = index(g.c(static_cast<double>(a)));
+        const Expr beginVal = beginOp.shape.empty() ? index(g.input(1)) : index(g.inputGather(1, {axisLit}));
+        const Expr sizeVal = sizeOp.shape.empty() ? index(g.input(2)) : index(g.inputGather(2, {axisLit}));
+        const Expr xExtent = index(g.inputExtent(0, axis));
+        const Expr count = index(
+            select(g.binary(ExprOp::CMP_EQ, sizeVal, negOne), index(g.binary(ExprOp::SUB, xExtent, beginVal)), sizeVal));
+        const Expr offset = index(g.binary(ExprOp::SUB, coordinate, beginVal));
+        Expr axisHit = g.binary(ExprOp::AND, g.binary(ExprOp::CMP_GE, offset, zero),
+                                g.binary(ExprOp::CMP_LT, offset, count));
+        if (!deviceCtrlBroadcast) {
+          axisHit = g.binary(ExprOp::AND, axisHit,
+                             g.binary(ExprOp::CMP_LT, offset, index(g.inputExtent(3, axis))));
+        }
+        hit = a == 0 ? axisHit : g.binary(ExprOp::AND, hit, axisHit);
+        position[a] = offset;
+      }
+      Expr value;
+      if (deviceCtrlBroadcast) {
+        value = g.input(3);
+      } else {
+        std::vector<Expr> coordinates;
+        coordinates.reserve(rank);
+        for (size_t a = 0; a < rank; ++a) coordinates.push_back(index(select(hit, position[a], zero)));
+        value = g.inputGather(3, coordinates);
+      }
+      root = rank == 0 ? value : select(hit, value, g.c(0.0));
     }
-    root = rank == 0 ? value : select(hit, value, g.c(0.0));
+  } else {
+    const std::string why = resolveSliceWindowCall(row, s, s.iArgs, call);
+    if (!why.empty()) return why;
+    if (call.empty) {
+      root = g.c(0.0);
+    } else {
+      const Expr zero = index(g.c(0.0));
+      std::vector<Expr> position(rank);
+      Expr hit;
+      for (size_t a = 0; a < rank; ++a) {
+        const int32_t axis = static_cast<int32_t>(a);
+        const Expr coordinate = index(g.outputCoord(axis));
+        const Expr begin = index(g.argParam(ExprArgSource::SLICE_WINDOW_BEGIN, axis));
+        const Expr stride = index(g.argParam(ExprArgSource::SLICE_WINDOW_STRIDE, axis));
+        const Expr count = index(g.argParam(ExprArgSource::SLICE_WINDOW_COUNT, axis));
+        const Expr offset = index(g.binary(ExprOp::SUB, coordinate, begin));
+        const Expr q = index(g.binary(ExprOp::DIV, offset, stride));
+        const Expr exact = g.binary(ExprOp::CMP_EQ, index(g.binary(ExprOp::MUL, q, stride)), offset);
+        const Expr inside =
+            g.binary(ExprOp::AND, g.binary(ExprOp::CMP_GE, q, zero), g.binary(ExprOp::CMP_LT, q, count));
+        const Expr axisHit = g.binary(ExprOp::AND, exact, inside);
+        hit = a == 0 ? axisHit : g.binary(ExprOp::AND, hit, axisHit);
+        position[a] = q;
+      }
+      Expr value;
+      if (call.broadcast) {
+        value = g.input(dataIdx);
+      } else {
+        // A miss reads position 0 of every axis, which a non-empty dL/dz holds; the select below discards it.
+        std::vector<Expr> coordinates;
+        for (const int xAxis : call.dataAxisOf)
+          coordinates.push_back(xAxis < 0 ? zero : index(select(hit, position[static_cast<size_t>(xAxis)], zero)));
+        value = g.inputGather(dataIdx, coordinates);
+      }
+      root = rank == 0 ? value : select(hit, value, g.c(0.0));
+    }
   }
   g.setRoot(root);
   const std::string invalid = g.validate();
   if (!invalid.empty()) return "the window program is malformed: " + invalid;
-  const bool masked = row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE;
-  const int dataIdx = (!masked && s.inputs.size() == 4) ? 3 : 1;
   // One float-output signature (x of any type, dL/dz of any type, rounded once into the floating output) and one
   // integral one (integer or boolean x and dL/dz, whose output is their join: operand_gradient_type.h). The output
   // type is the slot's own (the op's shape function), never x's: widen only.
@@ -667,21 +731,36 @@ static std::string restateSliceWindow(const KernelSpec& row, const SlotDescripto
   resolved.layoutExpansion = LayoutExpansion::NONE;
   resolved.sliceWindowScatter = false;
   // x is never read (its shape is the index space); dL/dz is read through the gather, or as its one element;
-  // any tensor window control inputs are unread by the kernel body.
+  // tensor window control inputs are unread unless deviceSliceCtrl gathers them on device.
   resolved.alignments.assign(s.inputs.size(), KernelOperandAlignment::GATHERED);
   resolved.alignments[0] = KernelOperandAlignment::SAME_SHAPE;
-  resolved.alignments[static_cast<size_t>(dataIdx)] =
-      call.broadcast ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED;
+  if (deviceSliceCtrl) {
+    resolved.alignments[1] =
+        s.inputs[1].shape.empty() ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED;
+    resolved.alignments[2] =
+        s.inputs[2].shape.empty() ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED;
+    resolved.alignments[3] =
+        deviceCtrlBroadcast ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED;
+  } else {
+    resolved.alignments[static_cast<size_t>(dataIdx)] =
+        call.broadcast ? KernelOperandAlignment::FIRST_ELEMENT : KernelOperandAlignment::GATHERED;
+  }
   resolved.operandReads.clear();
   std::ostringstream what;
   what << "sliceWindow:r" << rank << ":n" << s.inputs.size() << ":d" << dataIdx << ":m";
-  if (call.broadcast) {
-    what << 'b';
+  if (deviceSliceCtrl) {
+    what << "dev:b" << s.inputs[1].shape.size() << ":s" << s.inputs[2].shape.size();
+    if (deviceCtrlBroadcast) what << ":b";
+    if (deviceCtrlEmpty) what << ":empty";
   } else {
-    for (size_t j = 0; j < call.dataAxisOf.size(); ++j) what << (j ? "," : "") << call.dataAxisOf[j];
+    if (call.broadcast) {
+      what << 'b';
+    } else {
+      for (size_t j = 0; j < call.dataAxisOf.size(); ++j) what << (j ? "," : "") << call.dataAxisOf[j];
+    }
+    what << ':' << (row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE ? "maskedBeginEndStride" : "beginSize");
+    if (call.empty) what << ":empty";
   }
-  what << ':' << (row.layoutSliceArgs == LayoutSliceArgs::MASKED_BEGIN_END_STRIDE ? "maskedBeginEndStride" : "beginSize");
-  if (call.empty) what << ":empty";
   identity = what.str();
   return "";
 }
@@ -755,6 +834,71 @@ void describeMap(RowDispatch& d, const KernelSpec* row) {
     const std::string why = restateSliceWindow(*spec, s, resolved, identity);
     if (!why.empty()) return decline(d, spec->name + ": " + why);
     spec = internProgramSpec(spellKey(spec, identity), resolved);
+  }
+  if ((spec->name == "scalar/LogX" || spec->name == "pairwise/LogX") &&
+      types.size() >= 2 && types[0] == types[1] &&
+      (types[0] == DataType::BOOL || DataTypeUtils::isZ(types[0]))) {
+    KernelSpec resolved = *spec;
+    resolved.body = ExprGraph();
+    ExprGraph& g = resolved.body;
+    if (types[0] == DataType::BOOL) {
+      g.setRoot(g.c(0.0));
+    } else {
+      auto safeIntLog = [&](Expr v) {
+        const Expr isZero = eq(v, g.c(0.0));
+        const Expr safeV = select(isZero, g.c(1.0), v);
+        return select(isZero, g.c(-11.0), g.unary(ExprOp::LOG, safeV));
+      };
+      const Expr la = safeIntLog(g.input(0));
+      const Expr lb = safeIntLog(g.input(1));
+      g.setRoot(select(eq(lb, g.c(0.0)), g.c(0.0), la / lb));
+    }
+    resolved.hasBody = true;
+    spec = internProgramSpec(spellKey(spec, types[0] == DataType::BOOL ? "logx:bool" : "logx:int"), resolved);
+  }
+  if ((spec->name == "scalar/Xlogy" || spec->name == "pairwise/Xlogy" ||
+       spec->name == "scalar/Xlog1py" || spec->name == "pairwise/Xlog1py") &&
+      types.size() >= 2 && types[0] == types[1] && DataTypeUtils::isZ(types[0])) {
+    const bool is1p = (spec->name == "scalar/Xlog1py" || spec->name == "pairwise/Xlog1py");
+    KernelSpec resolved = *spec;
+    resolved.body = ExprGraph();
+    ExprGraph& g = resolved.body;
+    const Expr yArg = is1p ? (g.input(1) + g.c(1.0)) : g.input(1);
+    const Expr isZero = eq(yArg, g.c(0.0));
+    const Expr safeY = select(isZero, g.c(1.0), yArg);
+    const Expr logY = select(isZero, g.c(-11.0), g.unary(ExprOp::LOG, safeY));
+    g.setRoot(select(eq(g.input(0), g.c(0.0)), g.c(0.0), g.input(0) * logY));
+    resolved.hasBody = true;
+    spec = internProgramSpec(spellKey(spec, is1p ? "xlog1py:int" : "xlogy:int"), resolved);
+  }
+  if ((spec->name == "pairwise_bool/Epsilon" || spec->name == "broadcast_bool/Epsilon" ||
+       spec->name == "scalar_bool/Epsilon") &&
+      types.size() >= 2 && DataTypeUtils::isZ(types[0]) && (tArgs.empty() || tArgs[0] < 1.0)) {
+    KernelSpec resolved = *spec;
+    resolved.scalars.clear();
+    resolved.body = ExprGraph();
+    ExprGraph& g = resolved.body;
+    g.setRoot(eq(g.input(0), g.input(1)));
+    resolved.hasBody = true;
+    for (KernelTypeSignature& sig : resolved.signatures) {
+      if (sig.compute == KernelComputeType::INTEGRAL) sig.bodyDescribes = true;
+    }
+    tArgs.clear();
+    spec = internProgramSpec(spellKey(spec, "eps:int_eq"), resolved);
+  }
+  if (spec->name == "apply_sgd" && s.inputs.size() == 2 && s.outputs.size() == 1 && tArgs.size() == 1) {
+    KernelSpec resolved = *spec;
+    resolved.numInputs = 2;
+    resolved.alignments = {KernelOperandAlignment::SAME_SHAPE, KernelOperandAlignment::SAME_SHAPE};
+    resolved.scalars = {ScalarParamSpec{"lr", 0, 0.0, false}};
+    for (KernelTypeSignature& sig : resolved.signatures) {
+      if (sig.inputs.size() >= 2) sig.inputs.resize(2);
+    }
+    resolved.body = ExprGraph();
+    ExprGraph& g = resolved.body;
+    g.setRoot(g.input(0) - g.scalarParam(0) * g.input(1));
+    resolved.hasBody = true;
+    spec = internProgramSpec(spellKey(spec, "apply_sgd:targ"), resolved);
   }
   if ((spec->name == "mergeadd_bp" || spec->name == "mergeavg_bp" || spec->name == "mergemax_bp") &&
       s.inputs.size() > 3 && s.inputs.size() == s.outputs.size() + 1) {
@@ -905,6 +1049,36 @@ void describeMap(RowDispatch& d, const KernelSpec* row) {
       shapes.pop_back();
       strides.pop_back();
       orders.pop_back();
+    }
+  }
+  // Legacy pairwise/pairwise_bool ops pair elements in logical C-order whenever every operand has the output's
+  // element count, even if shapes differ (e.g. [10] vs [1, 10] in Nd4jTestsC#testEps2).
+  if ((spec->legacyFamily == graph::LEGACY_PAIRWISE_BOOL || spec->legacyFamily == graph::LEGACY_PAIRWISE_TRANSFORM) &&
+      s.outputs.size() == 1 && !s.inputs.empty()) {
+    const LongType outLen = s.outputs[0].elements();
+    auto isSameShapeRule = [](KernelOperandAlignment a) {
+      return a == KernelOperandAlignment::SAME_SHAPE || a == KernelOperandAlignment::SCALAR_OR_SAME_SHAPE;
+    };
+    bool needsLenAlign = false;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      const KernelOperandAlignment cur =
+          i < spec->alignments.size() ? spec->alignments[i] : KernelOperandAlignment::SAME_SHAPE;
+      if (isSameShapeRule(cur) && shapes[i] != outputShapes[0] && s.inputs[i].elements() == outLen) {
+        needsLenAlign = true;
+        break;
+      }
+    }
+    if (needsLenAlign) {
+      KernelSpec resolved = *spec;
+      if (resolved.alignments.size() < shapes.size())
+        resolved.alignments.resize(shapes.size(), KernelOperandAlignment::SAME_SHAPE);
+      for (size_t i = 0; i < shapes.size(); ++i) {
+        if (isSameShapeRule(resolved.alignments[i]) && shapes[i] != outputShapes[0] &&
+            s.inputs[i].elements() == outLen) {
+          resolved.alignments[i] = KernelOperandAlignment::SCALAR_OR_LENGTH;
+        }
+      }
+      spec = internProgramSpec(spellKey(spec, "legacyLenAlign"), resolved);
     }
   }
   bool* bArgs = new bool[s.bArgs.empty() ? 1 : s.bArgs.size()];
@@ -1936,9 +2110,10 @@ void describeCropAndResize(RowDispatch& d, const KernelSpec* row) {
   resolved.alignments = {KernelOperandAlignment::GATHERED, KernelOperandAlignment::GATHERED,
                          KernelOperandAlignment::GATHERED};
   KernelTypeSignature signature;
-  signature.inputs = {KDT_FLOAT_TYPES, KDT_FLOAT_TYPES, KDT_INTEGER_TYPES};
+  signature.inputs = {KDT_FLOAT_TYPES | KDT_INTEGER_TYPES, KDT_FLOAT_TYPES | KDT_INTEGER_TYPES | KDT_BOOL,
+                      KDT_INTEGER_TYPES};
   signature.sameInputTypes = false;
-  signature.output = KDT_FLOAT_TYPES;
+  signature.output = KDT_FLOAT_TYPES | KDT_INTEGER_TYPES;
   signature.outputRule = KernelOutputRule::SAME_AS_INPUT0;
   signature.compute = KernelComputeType::PROMOTED;
   signature.indexInputs = 1u << 2;
@@ -1990,6 +2165,34 @@ void describeCast(RowDispatch& d, const std::vector<int>& sources) {
   d.castPairs.clear();
   if (sources.empty() || s.outputs.size() != sources.size())
     return decline(d, "a forwarding row needs one forwarded input per output");
+  if (d.row != nullptr && d.row->name == "cast" && !s.inputs.empty() && s.outputs.size() == 1) {
+    auto isCastStorageType = [](DataType type) {
+      return DataTypeUtils::isR(type) || DataTypeUtils::isB(type) ||
+             (DataTypeUtils::validDataType(type) && !DataTypeUtils::isS(type));
+    };
+    auto isCastType = [&](DataType type) { return isCastStorageType(type) || DataTypeUtils::isS(type); };
+    if (s.iArgs.size() > 1 || s.dArgs.size() > 1 || (s.iArgs.empty() && s.dArgs.empty()))
+      return decline(d, "cast: expected one target dtype in IArgs or DArgs");
+    DataType target = DataType::UNKNOWN;
+    if (!s.iArgs.empty()) {
+      const LongType code = s.iArgs[0];
+      if (code < 0 || code > 255) return decline(d, "cast: target dtype code is out of range");
+      target = DataTypeUtils::fromInt(static_cast<int>(code));
+      if (!isCastType(target)) return decline(d, "cast: target must be numeric, BOOL or a string type");
+    }
+    if (!s.dArgs.empty()) {
+      if (!isCastType(s.dArgs[0])) return decline(d, "cast: target must be numeric, BOOL or a string type");
+      if (!s.iArgs.empty() && target != s.dArgs[0]) return decline(d, "cast: IArg and DArg targets disagree");
+      target = s.dArgs[0];
+    }
+    const DataType inputLive = operandLiveType(s.inputs[0]);
+    const DataType outputLive = operandLiveType(s.outputs[0]);
+    if (!isCastType(inputLive)) return decline(d, "cast: input must be numeric, BOOL or a string type");
+    if (DataTypeUtils::isS(inputLive) != DataTypeUtils::isS(target))
+      return decline(d, "cast: a string array casts to a string type and a numeric/BOOL array to a numeric/BOOL type");
+    if (outputLive != target || s.outputs[0].shape != s.inputs[0].shape)
+      return decline(d, "cast: output must have the requested dtype and input shape");
+  }
   for (size_t k = 0; k < sources.size(); ++k) {
     const int source = sources[k];
     if (source < 0 || static_cast<size_t>(source) >= s.inputs.size())
@@ -2063,7 +2266,44 @@ void describeReduceFamily(RowDispatch& d, const KernelSpec* row) {
     d.reduce = d.reduceOutputs.front();
   } else {
     d.reduce = describeReduceContract(d.slot);
-    if (!d.reduce.supported()) return decline(d, d.reduce.reason);
+    if (!d.reduce.supported()) {
+      if (d.reduce.identity && d.reduce.outputType != d.reduce.inputType && d.slot.inputs.size() >= 1 &&
+          d.slot.outputs.size() == 1 && !DataTypeUtils::isS(d.reduce.inputType) &&
+          d.slot.outputs[0].shape == d.slot.inputs[0].shape) {
+        // Wired empty axes with an output dtype different from the input dtype (e.g.
+        // LegacyReduceBoolOp / LegacyReduceLongOp: any, is_inf, is_nan, count_non_zero,
+        // count_zero): run the op's own singleton-group reduction over a trailing unit axis.
+        const auto lit = [](LongType v) { return ArgBinding{ArgBinding::Kind::LITERAL, v, 0.0, false}; };
+        const auto litD = [](double v) { return ArgBinding{ArgBinding::Kind::LITERAL, 0, v, false}; };
+        const auto litB = [](bool v) { return ArgBinding{ArgBinding::Kind::LITERAL, v ? 1 : 0, 0.0, v}; };
+        const auto& inShape = d.slot.inputs[0].shape;
+        std::vector<ArgBinding> reshapeArgs;
+        reshapeArgs.reserve(inShape.size() + 2);
+        reshapeArgs.push_back(lit(-99));
+        for (LongType dim : inShape) reshapeArgs.push_back(lit(dim));
+        reshapeArgs.push_back(lit(1));
+        std::vector<ArgBinding> reduceTArgs;
+        for (double tv : d.slot.tArgs) reduceTArgs.push_back(litD(tv));
+        RowGraph graph;
+        graph.opLabel = row->name.c_str();
+        graph.realInputs = static_cast<int>(d.slot.inputs.size());
+        graph.realOutputs = 1;
+        graph.rank = -1;
+        for (int idx = 1; idx < static_cast<int>(d.slot.inputs.size()); ++idx) graph.anyRankInputs.push_back(idx);
+        graph.nodes.push_back(
+            RowGraphNode{"reshape", {RowValue::input(0)}, RowValue::node(0), std::move(reshapeArgs), {}, {}});
+        graph.nodes.push_back(RowGraphNode{row->name.c_str(),
+                                           {RowValue::node(0)},
+                                           RowValue::output(0),
+                                           {lit(static_cast<LongType>(inShape.size()))},
+                                           std::move(reduceTArgs),
+                                           {litB(false)}});
+        d.reduce = ReduceContract{};
+        describeRowGraph(d, row, graph);
+        return;
+      }
+      return decline(d, d.reduce.reason);
+    }
     d.reduceOutputs = {d.reduce};
   }
   d.reduceProgram = reduceProgramOf(d.reduce);
@@ -2086,7 +2326,13 @@ void describeNorm(RowDispatch& d, const KernelSpec* row) {
   if (!d.norm.supported()) return decline(d, d.norm.reason);
   d.normProgram = normProgramOf(*row, static_cast<int>(d.norm.params.size()));
   if (!d.normProgram.ok()) return decline(d, d.normProgram.error);
-  bindTypes(d, d.norm.accumulatorType, d.norm.outputType);
+  const bool fp8WidenOut =
+      isFp8StorageType(d.norm.outputType) && slotFp8CallMode(d.slot) == kFp8ModeWidenCompute;
+  const DataType effectiveNormOut = fp8WidenOut ? DataType::FLOAT32 : d.norm.outputType;
+  const DataType normStorage = (!d.norm.inputViaOutput && effectiveNormOut != d.norm.inputType)
+                                   ? DataTypeUtils::resultType(d.norm.inputType, effectiveNormOut)
+                                   : effectiveNormOut;
+  bindTypes(d, d.norm.accumulatorType, normStorage);
   d.scalars = d.norm.scalars;
 }
 
@@ -2567,13 +2813,13 @@ void describeMatmulOperandList(RowDispatch& d) {
   const SlotOperand& alphas = s.inputs[static_cast<size_t>(c.alphaInput)];
   const SlotOperand& betas = s.inputs[static_cast<size_t>(c.betaInput)];
   for (const SlotOperand* values : {&alphas, &betas}) {
-    const LongType count = values->elements();
+    const LongType count = values->empty() ? 0 : values->elements();
     if (count > 1 && count != pairs)
       return decline(d, s.opName + ": " + (values == &alphas ? "alpha" : "beta") +
                             " must hold one value or one value per pair (" + std::to_string(pairs) + "), got " +
                             std::to_string(count));
   }
-  const bool readsAlpha = alphas.elements() > 0, readsBeta = betas.elements() > 0;
+  const bool readsAlpha = !alphas.empty(), readsBeta = !betas.empty();
   for (int p = 0; p < pairs; ++p) {
     const std::string which = s.opName + " pair " + std::to_string(p);
     SlotDescriptor gemm;
@@ -3222,7 +3468,14 @@ void describeConstantGeneration(RowDispatch& d, const KernelSpec* row) {
         d.kind = RowProgramKind::FILL;
         d.fill = describeFillContract(d.slot);
         if (!d.fill.reason.empty()) return decline(d, d.fill.reason);
-        if (!d.fill.hasDefinedValue) return decline(d, row->name + ": init=false leaves the output undefined");
+        if (!d.fill.hasDefinedValue) {
+          if (d.slot.device.engine == "vulkan") {
+            d.fill.hasDefinedValue = true;
+            d.fill.fillValue = 0.0;
+          } else {
+            return decline(d, row->name + ": init=false leaves the output undefined");
+          }
+        }
         bindTypes(d, d.fill.outputType, d.fill.outputType);
       } else {
         d.kind = RowProgramKind::SCALAR_FILL;
@@ -3277,13 +3530,191 @@ void describeConstantGeneration(RowDispatch& d, const KernelSpec* row) {
         case ConstantGenIotaKind::BROADCAST_SHAPE:
           d.kind = RowProgramKind::BROADCAST_SHAPE;
           d.broadcastShape = describeBroadcastShapeContract(d.slot);
-          if (!d.broadcastShape.reason.empty()) return decline(d, d.broadcastShape.reason);
+          if (!d.broadcastShape.reason.empty()) {
+            // Runtime shape vectors (values not held): lower on device via RowGraph.
+            const SlotDescriptor& s = d.slot;
+            if (s.inputs.size() == 2 && s.outputs.size() == 1 &&
+                s.inputs[0].shape.size() == 1 && s.inputs[1].shape.size() == 1 &&
+                s.outputs[0].shape.size() == 1) {
+              const DataType t0 = operandLiveType(s.inputs[0]);
+              const DataType t1 = operandLiveType(s.inputs[1]);
+              const DataType tOut = operandLiveType(s.outputs[0]);
+              const LongType rA = s.inputs[0].shape[0];
+              const LongType rB = s.inputs[1].shape[0];
+              const LongType rOut = s.outputs[0].shape[0];
+              if (DataTypeUtils::isZ(t0) && !DataTypeUtils::isB(t0) && t1 == t0 && tOut == t0 &&
+                  rOut == (rA > rB ? rA : rB) && rOut > 0 && rOut <= SD_MAX_RANK) {
+                RowGraph graph;
+                graph.opLabel = "broadcast_dynamic_shape";
+                graph.realInputs = 2;
+                graph.realOutputs = 1;
+                graph.rank = -1;
+                graph.anyRankInputs = {1};
+                auto& nodes = graph.nodes;
+                const auto lit = [](LongType v) { return ArgBinding::literal(v); };
+                auto emit = [&](const char* opName, std::vector<RowValue> ins,
+                                std::vector<ArgBinding> iArgs = {}) -> RowValue {
+                  const int id = static_cast<int>(nodes.size());
+                  nodes.push_back(RowGraphNode{opName, std::move(ins), RowValue::node(id), std::move(iArgs), {}, {}});
+                  return RowValue::node(id);
+                };
+                if (rA == 0) {
+                  nodes.push_back(RowGraphNode{"identity", {RowValue::input(1)}, RowValue::output(0), {}, {}, {}});
+                } else if (rB == 0) {
+                  nodes.push_back(RowGraphNode{"identity", {RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+                } else {
+                  const ArgBinding int64Type = lit(static_cast<LongType>(DataType::INT64));
+                  const RowValue a64 = t0 == DataType::INT64 ? RowValue::input(0)
+                                                             : emit("cast", {RowValue::input(0)}, {int64Type});
+                  const RowValue b64 = t0 == DataType::INT64 ? RowValue::input(1)
+                                                             : emit("cast", {RowValue::input(1)}, {int64Type});
+                  RowValue aPad = a64;
+                  RowValue bPad = b64;
+                  if (rA < rOut || rB < rOut) {
+                    const RowValue refSize = emit("size_at", {a64}, {lit(0)});
+                    const RowValue oneScalar = emit("divide", {refSize, refSize});
+                    const RowValue one1 = emit("reshape", {oneScalar}, {lit(1)});
+                    if (rA < rOut) {
+                      const RowValue pad = emit("tile", {one1}, {lit(rOut - rA)});
+                      aPad = emit("concat", {pad, a64}, {lit(0)});
+                    }
+                    if (rB < rOut) {
+                      const RowValue pad = emit("tile", {one1}, {lit(rOut - rB)});
+                      bPad = emit("concat", {pad, b64}, {lit(0)});
+                    }
+                  }
+                  const RowValue onesR = emit("ones_as", {aPad});
+                  const RowValue aIs1 = emit("equals", {aPad, onesR});
+                  const RowValue bIs1 = emit("equals", {bPad, onesR});
+                  const RowValue maxAB = emit("maximum", {aPad, bPad});
+                  const RowValue bOrMax = emit("Where", {bIs1, aPad, maxAB});
+                  if (tOut == DataType::INT64) {
+                    nodes.push_back(RowGraphNode{"Where", {aIs1, bPad, bOrMax}, RowValue::output(0), {}, {}, {}});
+                  } else {
+                    const RowValue res64 = emit("Where", {aIs1, bPad, bOrMax});
+                    nodes.push_back(
+                        RowGraphNode{"cast", {res64}, RowValue::output(0), {lit(static_cast<LongType>(tOut))}, {}, {}});
+                  }
+                }
+                d.broadcastShape = BroadcastShapeContract{};
+                describeRowGraph(d, row, graph);
+                return;
+              }
+            }
+            return decline(d, d.broadcastShape.reason);
+          }
           return bindTypes(d, d.broadcastShape.shapeType, d.broadcastShape.shapeType);
-        case ConstantGenIotaKind::REDUCTION_SHAPE:
+        case ConstantGenIotaKind::REDUCTION_SHAPE: {
           d.kind = RowProgramKind::REDUCTION_SHAPE;
           d.reductionShape = describeReductionShapeContract(d.slot);
-          if (!d.reductionShape.reason.empty()) return decline(d, d.reductionShape.reason);
+          if (!d.reductionShape.reason.empty()) {
+            // Runtime shape or axis vectors (values not held): lower on device via RowGraph.
+            const SlotDescriptor& s = d.slot;
+            const bool keepDims = !s.bArgs.empty() && s.bArgs[0] != 0;
+            const bool oldFormat = s.bArgs.size() > 1 && s.bArgs[1] != 0;
+            if (!oldFormat && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+                s.inputs[0].shape.size() == 1 && s.inputs[1].shape.size() <= 1 &&
+                s.outputs[0].shape.size() == 1) {
+              const DataType tShape = operandLiveType(s.inputs[0]);
+              const DataType tAxis = operandLiveType(s.inputs[1]);
+              const DataType tOut = operandLiveType(s.outputs[0]);
+              const LongType rIn = s.inputs[0].shape[0];
+              const LongType kAxis = s.inputs[1].elements();
+              const LongType outLen = s.outputs[0].shape[0];
+              if (DataTypeUtils::isZ(tShape) && !DataTypeUtils::isB(tShape) &&
+                  DataTypeUtils::isZ(tAxis) && !DataTypeUtils::isB(tAxis) &&
+                  DataTypeUtils::isZ(tOut) && !DataTypeUtils::isB(tOut) &&
+                  rIn > 0 && outLen > 0 && (!keepDims || outLen == rIn)) {
+                RowGraph graph;
+                graph.opLabel = "evaluate_reduction_shape";
+                graph.realInputs = 2;
+                graph.realOutputs = 1;
+                graph.rank = -1;
+                graph.anyRankInputs = {1};
+                auto& nodes = graph.nodes;
+                const auto lit = [](LongType v) { return ArgBinding::literal(v); };
+                const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+                const ArgBinding int64Type = lit(static_cast<LongType>(DataType::INT64));
+                const ArgBinding outTypeArg = lit(static_cast<LongType>(tOut));
+                auto emit = [&](const char* opName, std::vector<RowValue> ins, std::vector<ArgBinding> iArgs = {},
+                                std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) -> RowValue {
+                  const int id = static_cast<int>(nodes.size());
+                  nodes.push_back(RowGraphNode{opName, std::move(ins), RowValue::node(id), std::move(iArgs),
+                                               std::move(tArgs), std::move(bArgs)});
+                  return RowValue::node(id);
+                };
+                const RowValue shape64 = tShape == DataType::INT64 ? RowValue::input(0)
+                                                                   : emit("cast", {RowValue::input(0)}, {int64Type});
+                const RowValue onesR = emit("ones_as", {shape64});
+                if (kAxis == 0) {
+                  // Empty axis vector reduces all dimensions; keepDims fills output with 1s.
+                  if (tOut == DataType::INT64) {
+                    nodes.push_back(RowGraphNode{"ones_as", {shape64}, RowValue::output(0), {}, {}, {}});
+                  } else {
+                    nodes.push_back(RowGraphNode{"cast", {onesR}, RowValue::output(0), {outTypeArg}, {}, {}});
+                  }
+                } else {
+                  const RowValue axesFlat = s.inputs[1].shape.size() == 1
+                                                ? RowValue::input(1)
+                                                : emit("reshape", {RowValue::input(1)}, {lit(kAxis)});
+                  const RowValue axes64 = tAxis == DataType::INT64 ? axesFlat : emit("cast", {axesFlat}, {int64Type});
+                  const RowValue rAt = emit("size_at", {shape64}, {lit(0)});
+                  const RowValue zero = emit("subtract", {rAt, rAt});
+                  const RowValue one = emit("divide", {rAt, rAt});
+                  const RowValue rTileK = emit("tile", {emit("reshape", {rAt}, {lit(1)})}, {lit(kAxis)});
+                  const RowValue zeroTileK = emit("zeros_as", {axes64});
+                  const RowValue normAxes =
+                      emit("Where", {emit("less", {axes64, zeroTileK}), emit("add", {axes64, rTileK}), axes64});
+                  const RowValue idxR = emit("range", {zero, rAt, one});
+                  const RowValue idxGrid = emit("tile", {emit("reshape", {idxR}, {lit(rIn), lit(1)})}, {lit(1), lit(kAxis)});
+                  const RowValue axGrid =
+                      emit("tile", {emit("reshape", {normAxes}, {lit(1), lit(kAxis)})}, {lit(rIn), lit(1)});
+                  const RowValue eqGrid = emit("cast", {emit("equals", {idxGrid, axGrid})}, {int64Type});
+                  const RowValue dropped = emit("reduce_max", {eqGrid}, {lit(1)}, {}, {keepFalse});
+                  if (keepDims) {
+                    const RowValue zerosR = emit("zeros_as", {shape64});
+                    const RowValue isDropped = emit("not_equals", {dropped, zerosR});
+                    if (tOut == DataType::INT64) {
+                      nodes.push_back(
+                          RowGraphNode{"Where", {isDropped, onesR, shape64}, RowValue::output(0), {}, {}, {}});
+                    } else {
+                      const RowValue res64 = emit("Where", {isDropped, onesR, shape64});
+                      nodes.push_back(RowGraphNode{"cast", {res64}, RowValue::output(0), {outTypeArg}, {}, {}});
+                    }
+                  } else {
+                    const RowValue kept = emit("subtract", {onesR, dropped});
+                    const RowValue keptPos = emit("subtract", {emit("cumsum", {kept}, {lit(0), lit(0)}), onesR});
+                    const RowValue pOnes = emit("tile", {emit("reshape", {one}, {lit(1)})}, {lit(outLen)});
+                    const RowValue pRange = emit("subtract", {emit("cumsum", {pOnes}, {lit(0), lit(0)}), pOnes});
+                    const RowValue pGrid =
+                        emit("tile", {emit("reshape", {pRange}, {lit(outLen), lit(1)})}, {lit(1), lit(rIn)});
+                    const RowValue posGrid =
+                        emit("tile", {emit("reshape", {keptPos}, {lit(1), lit(rIn)})}, {lit(outLen), lit(1)});
+                    const RowValue keptGrid =
+                        emit("tile", {emit("reshape", {kept}, {lit(1), lit(rIn)})}, {lit(outLen), lit(1)});
+                    const RowValue shapeGrid =
+                        emit("tile", {emit("reshape", {shape64}, {lit(1), lit(rIn)})}, {lit(outLen), lit(1)});
+                    const RowValue eqPos = emit("cast", {emit("equals", {posGrid, pGrid})}, {int64Type});
+                    const RowValue matchMask = emit("multiply", {keptGrid, eqPos});
+                    const RowValue maskedShape = emit("multiply", {matchMask, shapeGrid});
+                    if (tOut == DataType::INT64) {
+                      nodes.push_back(
+                          RowGraphNode{"reduce_sum", {maskedShape}, RowValue::output(0), {lit(1)}, {}, {keepFalse}});
+                    } else {
+                      const RowValue res64 = emit("reduce_sum", {maskedShape}, {lit(1)}, {}, {keepFalse});
+                      nodes.push_back(RowGraphNode{"cast", {res64}, RowValue::output(0), {outTypeArg}, {}, {}});
+                    }
+                  }
+                }
+                d.reductionShape = ReductionShapeContract{};
+                describeRowGraph(d, row, graph);
+                return;
+              }
+            }
+            return decline(d, d.reductionShape.reason);
+          }
           return bindTypes(d, d.reductionShape.shapeType, d.reductionShape.shapeType);
+        }
         default:
           return decline(d, row->name + ": the IOTA row resolves no value family");
       }
@@ -3326,7 +3757,104 @@ void describeConstantGeneration(RowDispatch& d, const KernelSpec* row) {
       // A generator whose values are an equation of the output position (tri: ones at and below diagonal k) states
       // it as a body over output 0's index space: the MAP program, with no tensor input.
       if (row->hasBody) return describeMap(d, row);
+      if (row->name == "mel_filterbank") {
+        const SlotDescriptor& s = d.slot;
+        if (s.iArgs.size() < 3) {
+          return decline(d, "mel_filterbank: requires the integer arguments {numMelBins, fftSize, sampleRate}");
+        }
+        const LongType numMelBins = s.iArgs[0];
+        const LongType fftSize = s.iArgs[1];
+        const LongType sampleRate = s.iArgs[2];
+        const double lowerEdgeHz = s.tArgs.size() > 0 ? s.tArgs[0] : 0.0;
+        const double upperEdgeHz = s.tArgs.size() > 1 ? s.tArgs[1] : 8000.0;
+        if (numMelBins <= 0) return decline(d, "mel_filterbank: numMelBins must be positive");
+        if (fftSize <= 0) return decline(d, "mel_filterbank: fftSize must be positive");
+        if (sampleRate <= 0) return decline(d, "mel_filterbank: sampleRate must be positive");
+        if (!(upperEdgeHz > lowerEdgeHz)) return decline(d, "mel_filterbank: upperEdgeHz must be > lowerEdgeHz");
+        if (s.outputs.size() != 1 || !DataTypeUtils::isR(s.outputs[0].type)) {
+          return decline(d, "mel_filterbank: output must be a single floating-point tensor");
+        }
+        const std::vector<LongType> expectedShape = {numMelBins, fftSize / 2 + 1};
+        if (s.outputs[0].shape != expectedShape) {
+          return decline(d, "mel_filterbank: output shape mismatch");
+        }
+        const double lowerMel = 2595.0 * std::log10(1.0 + lowerEdgeHz / 700.0);
+        const double upperMel = 2595.0 * std::log10(1.0 + upperEdgeHz / 700.0);
+        const double melStep = (upperMel - lowerMel) / static_cast<double>(numMelBins + 1);
+        const double binScale = 700.0 * static_cast<double>(fftSize) / static_cast<double>(sampleRate);
+
+        ExprGraph g;
+        const int32_t f64First = static_cast<int32_t>(g.nodes().size());
+        const Expr m = g.outputCoord(0);
+        const Expr k = g.outputCoord(1);
+        auto binAt = [&](Expr idx) {
+          const Expr mel = g.binary(ExprOp::ADD, g.c(lowerMel), g.binary(ExprOp::MUL, g.c(melStep), idx));
+          const Expr p = g.binary(ExprOp::POW, g.c(10.0), g.binary(ExprOp::DIV, mel, g.c(2595.0)));
+          return g.binary(ExprOp::MUL, g.c(binScale), g.binary(ExprOp::SUB, p, g.c(1.0)));
+        };
+        const Expr fLeft = binAt(m);
+        const Expr fCenter = binAt(g.binary(ExprOp::ADD, m, g.c(1.0)));
+        const Expr fRight = binAt(g.binary(ExprOp::ADD, m, g.c(2.0)));
+        const Expr cGtL = g.binary(ExprOp::CMP_GT, fCenter, fLeft);
+        const Expr rGtC = g.binary(ExprOp::CMP_GT, fRight, fCenter);
+        const Expr d1 = select(cGtL, g.binary(ExprOp::SUB, fCenter, fLeft), g.c(1.0));
+        const Expr d2 = select(rGtC, g.binary(ExprOp::SUB, fRight, fCenter), g.c(1.0));
+        const Expr up = g.binary(ExprOp::DIV, g.binary(ExprOp::SUB, k, fLeft), d1);
+        const Expr dn = g.binary(ExprOp::DIV, g.binary(ExprOp::SUB, fRight, k), d2);
+        const Expr rising = select(g.binary(ExprOp::CMP_GE, k, fLeft), select(cGtL, up, g.c(0.0)), g.c(0.0));
+        const Expr falling = select(g.binary(ExprOp::CMP_LE, k, fRight), select(rGtC, dn, g.c(0.0)), g.c(0.0));
+        const Expr value = select(g.binary(ExprOp::CMP_LE, k, fCenter), rising, falling);
+        const int32_t f64Last = static_cast<int32_t>(g.nodes().size());
+        for (int32_t node = f64First; node < f64Last; ++node) g.setNodePolicy(Expr(&g, node), DataType::DOUBLE, true);
+        g.setRoot(value);
+
+        KernelSpec resolved = *row;
+        resolved.hasBody = true;
+        resolved.body = std::move(g);
+        resolved.signatures.clear();
+        KernelTypeSignature sig;
+        sig.output = KDT_FLOAT_TYPES;
+        sig.outputRule = KernelOutputRule::ANY_IN_MASK;
+        sig.compute = KernelComputeType::OUTPUT;
+        sig.bodyDescribes = true;
+        resolved.signatures.push_back(std::move(sig));
+        uint64_t loBits = 0, hiBits = 0;
+        std::memcpy(&loBits, &lowerEdgeHz, sizeof(double));
+        std::memcpy(&hiBits, &upperEdgeHz, sizeof(double));
+        std::ostringstream key;
+        key << "mel_filterbank:" << numMelBins << ":" << fftSize << ":" << sampleRate << ":" << loBits << ":" << hiBits;
+        const KernelSpec* spec = internProgramSpec(spellKey(row, key.str()), resolved);
+        return describeMap(d, spec);
+      }
       break;
+  }
+  if (row->name == "set_shape" && d.slot.inputs.size() >= 1 && d.slot.outputs.size() == 1 &&
+      !DataTypeUtils::isS(d.slot.inputs[0].type) && d.slot.inputs[0].type == d.slot.outputs[0].type &&
+      d.slot.inputs[0].elements() == d.slot.outputs[0].elements()) {
+    const auto lit = [](LongType v) { return ArgBinding{ArgBinding::Kind::LITERAL, v, 0.0, false}; };
+    const auto& in0 = d.slot.inputs[0];
+    const auto& out0 = d.slot.outputs[0];
+    RowGraph graph;
+    graph.opLabel = "set_shape";
+    graph.realInputs = static_cast<int>(d.slot.inputs.size());
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    for (int idx = 1; idx < static_cast<int>(d.slot.inputs.size()); ++idx) graph.anyRankInputs.push_back(idx);
+    if (in0.shape == out0.shape) {
+      graph.nodes.push_back(RowGraphNode{"identity", {RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+    } else if (!out0.shape.empty()) {
+      const LongType orderMarker = (in0.order == 'f') ? -102 : -99;
+      std::vector<ArgBinding> reshapeArgs;
+      reshapeArgs.reserve(out0.shape.size() + 1);
+      reshapeArgs.push_back(lit(orderMarker));
+      for (LongType dim : out0.shape) reshapeArgs.push_back(lit(dim));
+      graph.nodes.push_back(
+          RowGraphNode{"reshape", {RowValue::input(0)}, RowValue::output(0), std::move(reshapeArgs), {}, {}});
+    }
+    if (!graph.nodes.empty()) {
+      describeRowGraph(d, row, graph);
+      return;
+    }
   }
   decline(d, row->name + ": the CONSTANT_GENERATION row declares no value family");
 }
@@ -3391,6 +3919,14 @@ void describeConvolutionFamily(RowDispatch& d, const KernelSpec* row) {
                                               typeAt(bindings.weights), outputTypeOf(s), bindings.bias >= 0,
                                               typeAt(bindings.history));
   if (!d.convolution.supported()) return decline(d, d.convolution.reason);
+  if (d.convolution.rank == ConvSpatialRank::RANK_2D &&
+      isQuantizableForwardExpansion(d.convolution.expansion) &&
+      isQuantizedConvolutionPair(dataType, typeAt(bindings.weights)) &&
+      DataTypeUtils::isR(outputTypeOf(s))) {
+    const QuantizedConvolutionAccumulation q = describeQuantizedConvolution(
+        d.convolution, row->name.c_str(), *dataShape, typeAt(bindings.bias), typeAt(bindings.pointwise));
+    if (!q.supported()) return decline(d, q.reason);
+  }
   d.convolution.bindings = bindings;
   bindTypes(d, d.convolution.accumulatorType, d.convolution.outputType);
 }
@@ -3578,6 +4114,21 @@ void describeScatterUpdate(RowDispatch& d) {
     return decline(d, "scatter_update needs its operand/updates inputs and one output bound");
   d.scatterUpdate = describeScatterUpdateTadFold(d.slot);
   if (!d.scatterUpdate.reason.empty()) return decline(d, d.scatterUpdate.reason);
+  // Entries above kScatterUpdateUnrolledEntries loop over target TAD indices
+  // staged in the SHAPE_TABLE runtime state instead of host-unrolling them.
+  if (!d.scatterUpdate.noOpFold && d.scatterUpdate.groupStarts.size() > 1 &&
+      static_cast<int64_t>(d.scatterUpdate.order.size()) > kScatterUpdateUnrolledEntries &&
+      d.slot.iArgs.size() >= 3) {
+    const LongType numDims = d.slot.iArgs[1];
+    const size_t firstIdxArg = static_cast<size_t>(3 + numDims);
+    const size_t numIndices = d.scatterUpdate.order.size();
+    if (numDims >= 0 && firstIdxArg + numIndices <= d.slot.iArgs.size()) {
+      d.shapeTableIArgs.clear();
+      d.shapeTableIArgs.reserve(numIndices);
+      for (size_t e = 0; e < numIndices; ++e) d.shapeTableIArgs.push_back(static_cast<int>(firstIdxArg + e));
+      appendRuntimeShapeTable(d, {static_cast<LongType>(numIndices)});
+    }
+  }
   bindTypes(d, d.scatterUpdate.dtype, d.scatterUpdate.dtype);
 }
 
@@ -3589,10 +4140,1016 @@ bool isScatterIndexRow(const KernelSpec* row) {
          row->indexMovement.direction == IndexDirection::SCATTER && !row->indexMovement.tadIArgs;
 }
 
+// ── O(N log N) GPU RowGraph lowering for SCATTER_INDEX / KEYED_FOLD / barnes_symmetrized ──
+// When an owner-computes scatter or segment program exceeds kScatterIndexOwnerWork (2^28 element-rows),
+// lower it into a rank-independent, O(1)-module-size RowGraph over ORDER (top_k bitonic sort),
+// O(log N) binary-search LOOP, O(N) SCAN (integer sums) and O(log N) Hillis-Steele segmented-scan LOOP
+// (floating sums/means/sqrt_n, products, NaN-first max/min). Zero host readback, zero unrolling.
+namespace large_indexed {
+
+RowValue emitNode(std::vector<RowGraphNode>& nodes, std::string op, std::vector<RowValue> ins,
+                  std::vector<ArgBinding> iArgs = {}, std::vector<ArgBinding> tArgs = {},
+                  std::vector<ArgBinding> bArgs = {}) {
+  const int id = static_cast<int>(nodes.size());
+  nodes.push_back(RowGraphNode{std::move(op), std::move(ins), RowValue::node(id), std::move(iArgs),
+                               std::move(tArgs), std::move(bArgs)});
+  return RowValue::node(id);
+}
+
+ArgBinding litI(LongType v) { return ArgBinding::literal(v); }
+ArgBinding litD(double v) { return ArgBinding::literal(v); }
+ArgBinding litB(bool v) { return ArgBinding::literalBoolArg(v); }
+
+// 1-D slice that always preserves rank 1 (slice.cpp squeezes 1-D size-1 slices to rank-0 scalar).
+RowValue emitSlice1d(std::vector<RowGraphNode>& nodes, RowValue arr, LongType offset, LongType count) {
+  const RowValue s = emitNode(nodes, "slice", {arr}, {litI(offset), litI(count)});
+  return (count == 1) ? emitNode(nodes, "reshape", {s}, {litI(1)}) : s;
+}
+
+// Vectorized binary search in sorted non-decreasing INT64 rank-1 `sortedArr` [len] for each element of
+// rank-1 INT64 `queries` [Q]. Returns rank-1 INT64 [Q]:
+//   upperBound == false -> lower_bound (first idx in [0, len] with sortedArr[idx] >= q)
+//   upperBound == true  -> upper_bound (first idx in [0, len] with sortedArr[idx] >  q)
+RowValue emitBinarySearchLoop(std::vector<RowGraphNode>& nodes, RowValue sortedArr, RowValue queries,
+                              LongType len, bool upperBound) {
+  const RowValue lo0 = emitNode(nodes, "zeros_as", {queries});
+  const RowValue hi0 = emitNode(nodes, "set_scalar", {lo0}, {}, {litD(static_cast<double>(len))});
+  const RowValue z1 = emitSlice1d(nodes, lo0, 0, 1);
+  const RowValue lenM1 = emitNode(nodes, "set_scalar", {z1}, {}, {litD(static_cast<double>(std::max<LongType>(0, len - 1)))});
+  const RowValue one1 = emitNode(nodes, "set_scalar", {z1}, {}, {litD(1.0)});
+  const RowValue two1 = emitNode(nodes, "set_scalar", {z1}, {}, {litD(2.0)});
+
+  LongType trips = 0;
+  for (LongType span = len; span > 0; span >>= 1) ++trips;
+  if (trips < 1) trips = 1;
+
+  RowGraph body;
+  body.opLabel = upperBound ? "binary_search_ub_step" : "binary_search_lb_step";
+  body.realInputs = 7;   // 0:lo, 1:hi, 2:sortedArr, 3:queries, 4:lenM1, 5:one1, 6:two1
+  body.realOutputs = 2;  // 0:loNext, 1:hiNext
+  body.rank = 1;
+  body.inputRanks = {1, 1, 1, 1, 1, 1, 1};
+  auto& bn = body.nodes;
+  const RowValue active = emitNode(bn, "less", {RowValue::input(0), RowValue::input(1)});
+  const RowValue sum = emitNode(bn, "add", {RowValue::input(0), RowValue::input(1)});
+  const RowValue mid = emitNode(bn, "divide", {sum, RowValue::input(6)});
+  const RowValue safeMid = emitNode(bn, "minimum", {mid, RowValue::input(4)});
+  const RowValue val = emitNode(bn, "gather", {RowValue::input(2), safeMid}, {litI(0)}, {}, {litB(false)});
+  const RowValue goRight =
+      emitNode(bn, upperBound ? "less_equal" : "less", {val, RowValue::input(3)});
+  const RowValue midPlus1 = emitNode(bn, "add", {mid, RowValue::input(5)});
+  const RowValue loCand = emitNode(bn, "Where", {goRight, midPlus1, RowValue::input(0)});
+  const RowValue hiCand = emitNode(bn, "Where", {goRight, RowValue::input(1), mid});
+  bn.push_back(RowGraphNode{"Where", {active, loCand, RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+  bn.push_back(RowGraphNode{"Where", {active, hiCand, RowValue::input(1)}, RowValue::output(1), {}, {}, {}});
+
+  const int loopId = static_cast<int>(nodes.size());
+  RowGraphNode loopNode{"",
+                        {lo0, hi0, sortedArr, queries, lenM1, one1, two1},
+                        RowValue::node(loopId),
+                        {litI(trips)},
+                        {},
+                        {},
+                        RowGraphNode::Kind::LOOP,
+                        {std::move(body)},
+                        /*carriedInputs=*/2,
+                        /*carriedOutputs=*/2,
+                        /*ordinalInput=*/-1};
+  nodes.push_back(std::move(loopNode));
+  return RowValue::node(loopId);
+}
+
+// Inclusive segmented scan over `vals` ([len] if sliceLen == 1, else [len, sliceLen], dtype accT) with
+// segment head markers `headFlag` ([len], INT32: 1 at segment starts, 0 inside segments) and `iota`
+// ([len], INT64: 0..len-1). Uses Hillis-Steele doubling in ceil(log2(len)) rounds (O(1) IR size).
+// For floating MAX/MIN, preserves NaN-FIRST (earliest NaN in row order wins and keeps its bits).
+enum class SegScanOp : uint8_t { SUM, PROD, MAX, MIN };
+
+RowValue emitSegmentedScanLoop(std::vector<RowGraphNode>& nodes, RowValue vals, RowValue headFlag,
+                               RowValue iota, LongType len, LongType sliceLen, SegScanOp op, bool isFloat) {
+  if (len <= 1) return vals;
+  LongType trips = 0;
+  for (LongType step = 1; step < len; step <<= 1) ++trips;
+
+  const RowValue z1 = emitSlice1d(nodes, emitNode(nodes, "zeros_as", {iota}), 0, 1);
+  const RowValue one1 = emitNode(nodes, "set_scalar", {z1}, {}, {litD(1.0)});
+  const RowValue z32 = emitSlice1d(nodes, emitNode(nodes, "zeros_as", {headFlag}), 0, 1);
+  const RowValue one32 = emitNode(nodes, "set_scalar", {z32}, {}, {litD(1.0)});
+
+  RowGraph body;
+  body.opLabel = "segmented_scan_step";
+  body.realInputs = 7;   // 0:val, 1:flag(INT32), 2:stride(INT64 [1]), 3:iota, 4:z1(INT64 [1]), 5:z32(INT32 [1]), 6:one32(INT32 [1])
+  body.realOutputs = 3;  // 0:valNext, 1:flagNext, 2:strideNext
+  body.rank = -1;
+  body.anyRankInputs = {1, 2, 3, 4, 5, 6};
+  auto& bn = body.nodes;
+  const RowValue geStride = emitNode(bn, "greater_equal", {RowValue::input(3), RowValue::input(2)});
+  const RowValue prevRaw = emitNode(bn, "subtract", {RowValue::input(3), RowValue::input(2)});
+  const RowValue prevIdx = emitNode(bn, "maximum", {prevRaw, RowValue::input(4)});
+  const RowValue prevVal = emitNode(bn, "gather", {RowValue::input(0), prevIdx}, {litI(0)}, {}, {litB(false)});
+  const RowValue prevFlag = emitNode(bn, "gather", {RowValue::input(1), prevIdx}, {litI(0)}, {}, {litB(false)});
+  const RowValue notHead = emitNode(bn, "equals", {RowValue::input(1), RowValue::input(5)});
+  const RowValue hasPrev1d = emitNode(bn, "boolean_and", {geStride, notHead});
+  const RowValue hasPrev =
+      (sliceLen > 1) ? emitNode(bn, "reshape", {hasPrev1d}, {litI(len), litI(1)}) : hasPrev1d;
+
+  RowValue combined = RowValue::input(0);
+  if (op == SegScanOp::SUM) {
+    combined = emitNode(bn, "add", {prevVal, RowValue::input(0)});
+  } else if (op == SegScanOp::PROD) {
+    combined = emitNode(bn, "multiply", {prevVal, RowValue::input(0)});
+  } else {
+    const char* cmpOp = (op == SegScanOp::MAX) ? "greater" : "less";
+    if (isFloat) {
+      const RowValue prevNan = emitNode(bn, "not_equals", {prevVal, prevVal});
+      const RowValue curNan = emitNode(bn, "not_equals", {RowValue::input(0), RowValue::input(0)});
+      const RowValue cmpBetter = emitNode(bn, cmpOp, {RowValue::input(0), prevVal});
+      const RowValue pickCur = emitNode(
+          bn, "boolean_and",
+          {emitNode(bn, "boolean_not", {prevNan}), emitNode(bn, "boolean_or", {curNan, cmpBetter})});
+      combined = emitNode(bn, "Where", {pickCur, RowValue::input(0), prevVal});
+    } else {
+      const RowValue cmpBetter = emitNode(bn, cmpOp, {RowValue::input(0), prevVal});
+      combined = emitNode(bn, "Where", {cmpBetter, RowValue::input(0), prevVal});
+    }
+  }
+
+  bn.push_back(RowGraphNode{"Where", {hasPrev, combined, RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+  const RowValue mergedFlag = emitNode(bn, "maximum", {RowValue::input(1), prevFlag});
+  bn.push_back(RowGraphNode{"Where", {geStride, mergedFlag, RowValue::input(6)}, RowValue::output(1), {}, {}, {}});
+  bn.push_back(RowGraphNode{"add", {RowValue::input(2), RowValue::input(2)}, RowValue::output(2), {}, {}, {}});
+
+  const int loopId = static_cast<int>(nodes.size());
+  RowGraphNode loopNode{"",
+                        {vals, headFlag, one1, iota, z1, z32, one32},
+                        RowValue::node(loopId),
+                        {litI(trips)},
+                        {},
+                        {},
+                        RowGraphNode::Kind::LOOP,
+                        {std::move(body)},
+                        /*carriedInputs=*/3,
+                        /*carriedOutputs=*/3,
+                        /*ordinalInput=*/-1};
+  nodes.push_back(std::move(loopNode));
+  return RowValue::node(loopId);
+}
+
+// Emits a [1] scalar holding the empty-segment value for (seg, sorted, outType) in accType.
+RowValue emitSegmentEmptyScalar(std::vector<RowGraphNode>& nodes, RowValue zeroAcc1, SegmentReduction seg,
+                                bool sorted, DataType outType, DataType accType) {
+  if (seg == SegmentReduction::PROD) return emitNode(nodes, "set_scalar", {zeroAcc1}, {}, {litD(1.0)});
+  if (!sorted && (seg == SegmentReduction::MAX || seg == SegmentReduction::MIN)) {
+    const bool isMaxOp = (seg == SegmentReduction::MAX);  // MAX empty -> lowest(); MIN empty -> max()
+    if (DataTypeUtils::isR(outType)) {
+      const double lim = scatter_index_templates::segmentFloatMax(outType);
+      return emitNode(nodes, "set_scalar", {zeroAcc1}, {}, {litD(isMaxOp ? -lim : lim)});
+    }
+    if (outType == DataType::INT64) {
+      // Exact 64-bit signed limits without double precision loss: 2^62 + (2^62 - 1) = INT64_MAX.
+      const RowValue p31 = emitNode(nodes, "set_scalar", {zeroAcc1}, {}, {litD(2147483648.0)});
+      const RowValue p62 = emitNode(nodes, "multiply", {p31, p31});
+      const RowValue one = emitNode(nodes, "set_scalar", {zeroAcc1}, {}, {litD(1.0)});
+      const RowValue i64Max = emitNode(nodes, "add", {p62, emitNode(nodes, "subtract", {p62, one})});
+      if (!isMaxOp) return i64Max;
+      return emitNode(nodes, "subtract", {emitNode(nodes, "neg", {i64Max}), one});
+    }
+    if (outType == DataType::UINT64) {
+      if (isMaxOp) return zeroAcc1;
+      const RowValue one = emitNode(nodes, "set_scalar", {zeroAcc1}, {}, {litD(1.0)});
+      return emitNode(nodes, "subtract", {zeroAcc1, one});
+    }
+    double val = 0.0;
+    switch (outType) {
+      case DataType::INT8: val = isMaxOp ? -128.0 : 127.0; break;
+      case DataType::INT16: val = isMaxOp ? -32768.0 : 32767.0; break;
+      case DataType::INT32: val = isMaxOp ? -2147483648.0 : 2147483647.0; break;
+      case DataType::UINT8: val = isMaxOp ? 0.0 : 255.0; break;
+      case DataType::UINT16: val = isMaxOp ? 0.0 : 65535.0; break;
+      case DataType::UINT32: val = isMaxOp ? 0.0 : 4294967295.0; break;
+      default: val = 0.0; break;
+    }
+    return emitNode(nodes, "set_scalar", {zeroAcc1}, {}, {litD(val)});
+  }
+  (void)accType;
+  return zeroAcc1;
+}
+
+// Emits [0, 1, ..., count - 1] INT64 rank-1 vector using `one1` ([1] INT64 == 1).
+RowValue emitIota1d(std::vector<RowGraphNode>& nodes, RowValue one1, LongType count) {
+  const RowValue ones = emitNode(nodes, "tile", {one1}, {litI(count)});
+  if (count <= 1) return emitNode(nodes, "zeros_as", {ones});
+  const RowValue scan = emitNode(nodes, "cumsum", {ones}, {litI(0), litI(0)});
+  return emitNode(nodes, "subtract", {scan, one1});
+}
+
+// Emits a single top_k stable ascending sort of rank-1 INT64 `keys` [N] (values must not be INT64_MIN).
+// Returns {sortedKeys [N] INT64, order [N] INT64}.
+std::pair<RowValue, RowValue> emitStableAscSortInt64(std::vector<RowGraphNode>& nodes, RowValue keys, LongType len) {
+  const RowValue negKeys = emitNode(nodes, "neg", {keys});
+  const int topKId = static_cast<int>(nodes.size());
+  RowGraphNode tk{"top_k", {negKeys}, RowValue::node(topKId), {litI(len)}, {}, {litB(true)}};
+  tk.moreResults = {RowValue::nodeResult(topKId, 1)};
+  nodes.push_back(std::move(tk));
+  const RowValue sortedKeys = emitNode(nodes, "neg", {RowValue::node(topKId)});
+  const RowValue order64 =
+      emitNode(nodes, "cast", {RowValue::nodeResult(topKId, 1)}, {litI(static_cast<LongType>(DataType::INT64))});
+  return {sortedKeys, order64};
+}
+
+// Builds an O(N log N) RowGraph for segment_* / unsorted_segment_* / KEYED_FOLD (rank-1 or rank-2+ values).
+bool buildLargeSegmentRowGraph(const std::vector<SlotOperand>& inputs, const SlotOperand& output,
+                               const IndexMovement& m, DataType explicitAccType, RowGraph& graph) {
+  if (inputs.size() < 2) return false;
+  const int valIdx = m.updatesOperand >= 0 ? m.updatesOperand : 0;
+  const int idIdx = m.indexOperand >= 0 ? m.indexOperand : 1;
+  if (valIdx >= static_cast<int>(inputs.size()) || idIdx >= static_cast<int>(inputs.size())) return false;
+  const SlotOperand& valsOp = inputs[static_cast<size_t>(valIdx)];
+  const SlotOperand& idsOp = inputs[static_cast<size_t>(idIdx)];
+  if (valsOp.shape.empty() || idsOp.shape.size() != 1 || output.shape.empty()) return false;
+  const LongType n = idsOp.shape[0];
+  const LongType classes = output.shape[0];
+  const LongType outElems = kernel_templates::elementsOf(output.shape);
+  if (n <= 0 || classes <= 0 || outElems <= 0 || valsOp.shape[0] != n) return false;
+  const LongType sliceLen = outElems / classes;
+  if (valsOp.elements() != n * sliceLen) return false;
+
+  const DataType inT = valsOp.type;
+  const DataType idT = idsOp.type;
+  const DataType outT = output.type;
+  if (!DataTypeUtils::isZ(idT) || idT == DataType::BOOL) return false;
+  const DataType accT = explicitAccType != DataType::UNKNOWN
+                            ? explicitAccType
+                            : scatter_index_templates::segmentAccumulatorType(m.segment, inT, outT);
+  if (accT == DataType::UNKNOWN) return false;
+
+  graph = RowGraph{};
+  graph.opLabel = "large_segment";
+  graph.realInputs = static_cast<int>(inputs.size());
+  graph.realOutputs = 1;
+  graph.rank = -1;
+  for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+  auto& nodes = graph.nodes;
+  const ArgBinding asI64 = litI(static_cast<LongType>(DataType::INT64));
+  const ArgBinding asI32 = litI(static_cast<LongType>(DataType::INT32));
+  const ArgBinding asAcc = litI(static_cast<LongType>(accT));
+  const ArgBinding asOut = litI(static_cast<LongType>(outT));
+
+  const RowValue ids64 =
+      (idT == DataType::INT64) ? RowValue::input(idIdx) : emitNode(nodes, "cast", {RowValue::input(idIdx)}, {asI64});
+  const RowValue dataFlat =
+      (sliceLen > 1) ? emitNode(nodes, "reshape", {RowValue::input(valIdx)}, {litI(n), litI(sliceLen)})
+                     : emitNode(nodes, "reshape", {RowValue::input(valIdx)}, {litI(n)});
+  const RowValue dataAcc = (inT == accT) ? dataFlat : emitNode(nodes, "cast", {dataFlat}, {asAcc});
+
+  const RowValue zerosN = emitNode(nodes, "zeros_as", {ids64});
+  const RowValue zero1 = emitSlice1d(nodes, zerosN, 0, 1);
+  const RowValue one1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(1.0)});
+  const RowValue c1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(classes))});
+  const RowValue validKey = emitNode(
+      nodes, "boolean_and",
+      {emitNode(nodes, "greater_equal", {ids64, zero1}), emitNode(nodes, "less", {ids64, c1})});
+  const RowValue clampedKey = emitNode(nodes, "Where", {validKey, ids64, c1});
+
+  RowValue sortedKeys = clampedKey;
+  RowValue sortedVals = dataAcc;
+  if (!m.sortedSegments && n > 1) {
+    const auto sorted = emitStableAscSortInt64(nodes, clampedKey, n);
+    sortedKeys = sorted.first;
+    sortedVals = emitNode(nodes, "gather", {dataAcc, sorted.second}, {litI(0)}, {}, {litB(false)});
+  }
+
+  const RowValue cRange = emitIota1d(nodes, one1, classes + 1);
+  const RowValue bounds = emitBinarySearchLoop(nodes, sortedKeys, cRange, n, /*upperBound=*/false);
+  const RowValue starts = emitSlice1d(nodes, bounds, 0, classes);
+  const RowValue ends = emitSlice1d(nodes, bounds, 1, classes);
+  const RowValue counts = emitNode(nodes, "subtract", {ends, starts});
+  const RowValue nonEmpty = emitNode(nodes, "greater", {counts, zero1});
+  const RowValue lastIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {ends, one1}), zero1});
+
+  const RowValue zeroAcc1 = emitNode(nodes, "cast", {zero1}, {asAcc});
+  RowValue segRaw = zeroAcc1;
+
+  if (m.segment == SegmentReduction::SUM && DataTypeUtils::isZ(accT)) {
+    // Integer SUM: exact O(N) prefix-sum difference (zero cross-segment cancellation, zero scan loop).
+    RowValue prefix = sortedVals;
+    if (n > 1) {
+      std::vector<ArgBinding> cumArgs = {litI(0), litI(0)};
+      if (sliceLen > 1) cumArgs.push_back(litI(0));
+      prefix = emitNode(nodes, "cumsum", {sortedVals}, std::move(cumArgs));
+    }
+    const RowValue endSum = emitNode(nodes, "gather", {prefix, lastIdx}, {litI(0)}, {}, {litB(false)});
+    const RowValue hasPrev1d = emitNode(nodes, "greater", {starts, zero1});
+    const RowValue hasPrev =
+        (sliceLen > 1) ? emitNode(nodes, "reshape", {hasPrev1d}, {litI(classes), litI(1)}) : hasPrev1d;
+    const RowValue prevIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {starts, one1}), zero1});
+    const RowValue prevSum = emitNode(
+        nodes, "Where",
+        {hasPrev, emitNode(nodes, "gather", {prefix, prevIdx}, {litI(0)}, {}, {litB(false)}), zeroAcc1});
+    segRaw = emitNode(nodes, "subtract", {endSum, prevSum});
+  } else {
+    SegScanOp scanOp = SegScanOp::SUM;
+    if (m.segment == SegmentReduction::PROD) scanOp = SegScanOp::PROD;
+    else if (m.segment == SegmentReduction::MAX) scanOp = SegScanOp::MAX;
+    else if (m.segment == SegmentReduction::MIN) scanOp = SegScanOp::MIN;
+
+    RowValue scanOut = sortedVals;
+    if (n > 1) {
+      const RowValue iota = emitIota1d(nodes, one1, n);
+      const RowValue prevKeyIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {iota, one1}), zero1});
+      const RowValue prevKeys = emitNode(nodes, "gather", {sortedKeys, prevKeyIdx}, {litI(0)}, {}, {litB(false)});
+      const RowValue headBool = emitNode(
+          nodes, "boolean_or",
+          {emitNode(nodes, "equals", {iota, zero1}), emitNode(nodes, "not_equals", {sortedKeys, prevKeys})});
+      const RowValue headFlag = emitNode(nodes, "cast", {headBool}, {asI32});
+      scanOut = emitSegmentedScanLoop(nodes, sortedVals, headFlag, iota, n, sliceLen, scanOp,
+                                      DataTypeUtils::isR(accT));
+    }
+    segRaw = emitNode(nodes, "gather", {scanOut, lastIdx}, {litI(0)}, {}, {litB(false)});
+    if (m.segment == SegmentReduction::MEAN || m.segment == SegmentReduction::SQRT_N) {
+      RowValue denom = emitNode(nodes, "cast", {emitNode(nodes, "maximum", {counts, one1})}, {asAcc});
+      if (m.segment == SegmentReduction::SQRT_N) denom = emitNode(nodes, "sqrt", {denom});
+      if (sliceLen > 1) denom = emitNode(nodes, "reshape", {denom}, {litI(classes), litI(1)});
+      segRaw = emitNode(nodes, "divide", {segRaw, denom});
+    }
+  }
+
+  const RowValue emptyAcc = emitSegmentEmptyScalar(nodes, zeroAcc1, m.segment, m.sortedSegments, outT, accT);
+  const RowValue nonEmptyMask =
+      (sliceLen > 1) ? emitNode(nodes, "reshape", {nonEmpty}, {litI(classes), litI(1)}) : nonEmpty;
+  const RowValue segOutAcc = emitNode(nodes, "Where", {nonEmptyMask, segRaw, emptyAcc});
+  const RowValue segOutTyped = (accT == outT) ? segOutAcc : emitNode(nodes, "cast", {segOutAcc}, {asOut});
+
+  std::vector<ArgBinding> outDims;
+  outDims.reserve(output.shape.size());
+  for (LongType dim : output.shape) outDims.push_back(litI(dim));
+  nodes.push_back(RowGraphNode{"reshape", {segOutTyped}, RowValue::output(0), std::move(outDims), {}, {}});
+  return true;
+}
+
+// Builds an O(N log N) RowGraph for segment_softmax and segment_softmax_bp (sorted ids in [0, K)).
+bool buildLargeSegmentSoftmaxRowGraph(const SlotDescriptor& s, const IndexMovement& m, RowGraph& graph) {
+  const bool isGrad = (m.segmentRows == SegmentRowForm::SOFTMAX_GRADIENT);
+  if (s.inputs.size() < (isGrad ? 4u : 2u) || s.outputs.size() != 1 || s.iArgs.empty()) return false;
+  const LongType classes = s.iArgs[0];
+  const SlotOperand& xOp = s.inputs[0];
+  const SlotOperand& idsOp = s.inputs[1];
+  const SlotOperand& outOp = s.outputs[0];
+  if (classes <= 0 || xOp.shape.empty() || idsOp.shape.size() != 1 || outOp.shape != xOp.shape) return false;
+  const LongType n = xOp.shape[0];
+  const LongType outElems = outOp.elements();
+  if (n <= 0 || outElems <= 0 || idsOp.shape[0] != n) return false;
+  const LongType sliceLen = outElems / n;
+  const DataType outT = outOp.type;
+  if (!DataTypeUtils::isR(outT)) return false;
+  const DataType accT = (outT == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+
+  graph = RowGraph{};
+  graph.opLabel = isGrad ? "large_segment_softmax_bp" : "large_segment_softmax";
+  graph.realInputs = static_cast<int>(s.inputs.size());
+  graph.realOutputs = 1;
+  graph.rank = -1;
+  for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+  auto& nodes = graph.nodes;
+  const ArgBinding asI64 = litI(static_cast<LongType>(DataType::INT64));
+  const ArgBinding asI32 = litI(static_cast<LongType>(DataType::INT32));
+  const ArgBinding asAcc = litI(static_cast<LongType>(accT));
+  const ArgBinding asOut = litI(static_cast<LongType>(outT));
+
+  const RowValue ids64 =
+      (idsOp.type == DataType::INT64) ? RowValue::input(1) : emitNode(nodes, "cast", {RowValue::input(1)}, {asI64});
+  const RowValue zerosN = emitNode(nodes, "zeros_as", {ids64});
+  const RowValue zero1 = emitSlice1d(nodes, zerosN, 0, 1);
+  const RowValue one1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(1.0)});
+  const RowValue c1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(classes))});
+  const RowValue validKey = emitNode(
+      nodes, "boolean_and",
+      {emitNode(nodes, "greater_equal", {ids64, zero1}), emitNode(nodes, "less", {ids64, c1})});
+  const RowValue safeIds = emitNode(nodes, "Where", {validKey, ids64, zero1});
+  const RowValue validMask =
+      (sliceLen > 1) ? emitNode(nodes, "reshape", {validKey}, {litI(n), litI(1)}) : validKey;
+  const RowValue zeroAcc1 = emitNode(nodes, "cast", {zero1}, {asAcc});
+
+  // segment_softmax / segment_softmax_bp ids are sorted in [0, K).
+  const RowValue iota = emitIota1d(nodes, one1, n);
+  const RowValue prevKeyIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {iota, one1}), zero1});
+  const RowValue prevKeys = emitNode(nodes, "gather", {ids64, prevKeyIdx}, {litI(0)}, {}, {litB(false)});
+  const RowValue headBool = emitNode(
+      nodes, "boolean_or",
+      {emitNode(nodes, "equals", {iota, zero1}), emitNode(nodes, "not_equals", {ids64, prevKeys})});
+  const RowValue headFlag = emitNode(nodes, "cast", {headBool}, {asI32});
+  const RowValue cRange = emitIota1d(nodes, one1, classes + 1);
+  const RowValue bounds = emitBinarySearchLoop(nodes, ids64, cRange, n, /*upperBound=*/false);
+  const RowValue ends = emitSlice1d(nodes, bounds, 1, classes);
+  const RowValue lastIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {ends, one1}), zero1});
+
+  auto toAccFlat = [&](int inputIdx) {
+    const RowValue flat =
+        (sliceLen > 1) ? emitNode(nodes, "reshape", {RowValue::input(inputIdx)}, {litI(n), litI(sliceLen)})
+                       : emitNode(nodes, "reshape", {RowValue::input(inputIdx)}, {litI(n)});
+    return (s.inputs[static_cast<size_t>(inputIdx)].type == accT) ? flat : emitNode(nodes, "cast", {flat}, {asAcc});
+  };
+
+  RowValue resAcc = zeroAcc1;
+  if (!isGrad) {
+    const RowValue xAcc = toAccFlat(0);
+    const RowValue scanMax = emitSegmentedScanLoop(nodes, xAcc, headFlag, iota, n, sliceLen, SegScanOp::MAX, true);
+    const RowValue segMax = emitNode(nodes, "gather", {scanMax, lastIdx}, {litI(0)}, {}, {litB(false)});
+    const RowValue rowMax = emitNode(nodes, "gather", {segMax, safeIds}, {litI(0)}, {}, {litB(false)});
+    const RowValue exps = emitNode(nodes, "exp", {emitNode(nodes, "subtract", {xAcc, rowMax})});
+    const RowValue scanSum = emitSegmentedScanLoop(nodes, exps, headFlag, iota, n, sliceLen, SegScanOp::SUM, true);
+    const RowValue segSum = emitNode(nodes, "gather", {scanSum, lastIdx}, {litI(0)}, {}, {litB(false)});
+    const RowValue rowSum = emitNode(nodes, "gather", {segSum, safeIds}, {litI(0)}, {}, {litB(false)});
+    resAcc = emitNode(nodes, "Where", {validMask, emitNode(nodes, "divide", {exps, rowSum}), zeroAcc1});
+  } else {
+    const RowValue fwdAcc = toAccFlat(m.forwardOperand >= 0 ? m.forwardOperand : 2);
+    const RowValue gradAcc = toAccFlat(m.gradientOperand >= 0 ? m.gradientOperand : 3);
+    const RowValue prod = emitNode(nodes, "multiply", {gradAcc, fwdAcc});
+    const RowValue scanDot = emitSegmentedScanLoop(nodes, prod, headFlag, iota, n, sliceLen, SegScanOp::SUM, true);
+    const RowValue segDot = emitNode(nodes, "gather", {scanDot, lastIdx}, {litI(0)}, {}, {litB(false)});
+    const RowValue rowDot = emitNode(nodes, "gather", {segDot, safeIds}, {litI(0)}, {}, {litB(false)});
+    const RowValue dOut = emitNode(nodes, "multiply", {fwdAcc, emitNode(nodes, "subtract", {gradAcc, rowDot})});
+    resAcc = emitNode(nodes, "Where", {validMask, dOut, zeroAcc1});
+  }
+
+  const RowValue resTyped = (accT == outT) ? resAcc : emitNode(nodes, "cast", {resAcc}, {asOut});
+  std::vector<ArgBinding> outDims;
+  outDims.reserve(outOp.shape.size());
+  for (LongType dim : outOp.shape) outDims.push_back(litI(dim));
+  nodes.push_back(RowGraphNode{"reshape", {resTyped}, RowValue::output(0), std::move(outDims), {}, {}});
+  return true;
+}
+
+// Builds an O(N log N) RowGraph for scatter_{upd,add,sub,mul,div,max,min} and scatter_nd* when
+// rows * outputs > kScatterIndexOwnerWork.
+bool buildLargeScatterRowGraph(const SlotDescriptor& s, const IndexMovement& m, RowGraph& graph) {
+  if (s.outputs.size() != 1) return false;
+  const SlotOperand& outOp = s.outputs[0];
+  const LongType outElems = outOp.elements();
+  if (outElems <= 0 || outOp.shape.empty()) return false;
+  const int idxOpIdx = m.indexOperand;
+  const int updOpIdx = m.updatesOperand;
+  const int baseOpIdx = m.dataOperand;
+  if (idxOpIdx < 0 || updOpIdx < 0 || static_cast<size_t>(idxOpIdx) >= s.inputs.size() ||
+      static_cast<size_t>(updOpIdx) >= s.inputs.size())
+    return false;
+  if (baseOpIdx >= 0 && static_cast<size_t>(baseOpIdx) >= s.inputs.size()) return false;
+  const SlotOperand& idxOp = s.inputs[static_cast<size_t>(idxOpIdx)];
+  const SlotOperand& updOp = s.inputs[static_cast<size_t>(updOpIdx)];
+  const DataType outT = outOp.type;
+  const DataType updT = updOp.type;
+  const DataType idxT = idxOp.type;
+  if (!DataTypeUtils::isZ(idxT) || idxT == DataType::BOOL) return false;
+  if (outT == DataType::UNKNOWN || DataTypeUtils::isS(outT)) return false;
+
+  const bool singleAxis = (m.indexDepth == 0);
+  if (singleAxis && m.axis != 0) return false;
+  LongType depth = 1;
+  LongType rows = 0;
+  LongType numSlices = 0;
+  std::vector<LongType> targets;
+  if (singleAxis) {
+    rows = idxOp.elements();
+    numSlices = outOp.shape[0];
+    targets = {numSlices};
+  } else {
+    if (idxOp.shape.empty()) return false;
+    depth = idxOp.shape.back();
+    if (depth < 1 || depth > static_cast<LongType>(outOp.shape.size())) return false;
+    rows = idxOp.elements() / depth;
+    targets.assign(outOp.shape.begin(), outOp.shape.begin() + depth);
+    numSlices = 1;
+    for (LongType t : targets) numSlices *= t;
+  }
+  if (rows <= 0 || numSlices <= 0) return false;
+  const LongType sliceLen = outElems / numSlices;
+  if (updOp.elements() != rows * sliceLen) return false;
+  if (baseOpIdx >= 0 && s.inputs[static_cast<size_t>(baseOpIdx)].elements() != outElems) return false;
+
+  const bool isReplace = (m.monoid == IndexMonoid::REPLACE);
+  const bool boolWork = isReplace && (outT == DataType::BOOL);
+  const bool fp8Work = isReplace && (outT == DataType::FLOAT8 || outT == DataType::FLOAT8_E5M2);
+  DataType accT = outT;
+  if (boolWork || fp8Work) {
+    accT = DataType::UINT8;
+  } else if (!isReplace) {
+    if (outT == DataType::BOOL || outT == DataType::FLOAT8 || outT == DataType::FLOAT8_E5M2) return false;
+    accT = scatterUpdateComputeType(outT);
+  }
+
+  graph = RowGraph{};
+  graph.opLabel = "large_scatter";
+  graph.realInputs = static_cast<int>(s.inputs.size());
+  graph.realOutputs = 1;
+  graph.rank = -1;
+  for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+  auto& nodes = graph.nodes;
+  const ArgBinding asI64 = litI(static_cast<LongType>(DataType::INT64));
+  const ArgBinding asI32 = litI(static_cast<LongType>(DataType::INT32));
+  const ArgBinding asU8 = litI(static_cast<LongType>(DataType::UINT8));
+  const ArgBinding asAcc = litI(static_cast<LongType>(accT));
+  const ArgBinding asOut = litI(static_cast<LongType>(outT));
+
+  // Flatten and linearize indices to rank-1 [rows] INT64 in [0, numSlices), invalid -> numSlices.
+  const RowValue idx64 =
+      (idxT == DataType::INT64) ? RowValue::input(idxOpIdx) : emitNode(nodes, "cast", {RowValue::input(idxOpIdx)}, {asI64});
+  RowValue linIdx = idx64;
+  RowValue zerosR = idx64;
+  if (singleAxis) {
+    linIdx = emitNode(nodes, "reshape", {idx64}, {litI(rows)});
+    zerosR = emitNode(nodes, "zeros_as", {linIdx});
+  } else {
+    const RowValue idx2d = emitNode(nodes, "reshape", {idx64}, {litI(rows), litI(depth)});
+    const RowValue col0 = emitNode(
+        nodes, "reshape",
+        {emitNode(nodes, "slice", {idx2d}, {litI(0), litI(0), litI(rows), litI(1)})},
+        {litI(rows)});
+    zerosR = emitNode(nodes, "zeros_as", {col0});
+    linIdx = idx2d;
+  }
+  const RowValue zero1 = emitSlice1d(nodes, zerosR, 0, 1);
+  const RowValue one1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(1.0)});
+  const RowValue s1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(numSlices))});
+
+  RowValue key = zerosR;
+  if (singleAxis) {
+    const RowValue valid = emitNode(
+        nodes, "boolean_and",
+        {emitNode(nodes, "greater_equal", {linIdx, zero1}), emitNode(nodes, "less", {linIdx, s1})});
+    key = emitNode(nodes, "Where", {valid, linIdx, s1});
+  } else {
+    const RowValue idx2d = linIdx;
+    RowValue acc = zerosR;
+    RowValue allValid = emitNode(nodes, "equals", {zerosR, zerosR});
+    for (LongType dIdx = 0; dIdx < depth; ++dIdx) {
+      const RowValue col = emitNode(
+          nodes, "reshape",
+          {emitNode(nodes, "slice", {idx2d}, {litI(0), litI(dIdx), litI(rows), litI(1)})},
+          {litI(rows)});
+      const RowValue lim = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(targets[static_cast<size_t>(dIdx)]))});
+      const RowValue ok = emitNode(
+          nodes, "boolean_and",
+          {emitNode(nodes, "greater_equal", {col, zero1}), emitNode(nodes, "less", {col, lim})});
+      allValid = emitNode(nodes, "boolean_and", {allValid, ok});
+      acc = (dIdx == 0) ? col : emitNode(nodes, "add", {emitNode(nodes, "multiply", {acc, lim}), col});
+    }
+    key = emitNode(nodes, "Where", {allValid, acc, s1});
+  }
+
+  auto prepareTensor = [&](RowValue raw, DataType rawT, LongType dim0) -> RowValue {
+    RowValue v = raw;
+    if (fp8Work) {
+      if (rawT != outT) v = emitNode(nodes, "cast", {v}, {asOut});
+      v = emitNode(nodes, "bitcast", {v}, {asU8});
+    } else if (boolWork) {
+      if (rawT != DataType::BOOL) v = emitNode(nodes, "cast", {v}, {asOut});
+      v = emitNode(nodes, "cast", {v}, {asU8});
+    } else if (rawT != accT) {
+      v = emitNode(nodes, "cast", {v}, {asAcc});
+    }
+    return (sliceLen > 1) ? emitNode(nodes, "reshape", {v}, {litI(dim0), litI(sliceLen)})
+                          : emitNode(nodes, "reshape", {v}, {litI(dim0)});
+  };
+
+  const RowValue updAcc = prepareTensor(RowValue::input(updOpIdx), updT, rows);
+  const RowValue zeroAcc1 = emitNode(nodes, "cast", {zero1}, {asAcc});
+  RowValue baseAcc = zeroAcc1;
+  if (baseOpIdx >= 0) {
+    baseAcc = prepareTensor(RowValue::input(baseOpIdx), s.inputs[static_cast<size_t>(baseOpIdx)].type, numSlices);
+  } else {
+    baseAcc = (sliceLen > 1)
+                  ? emitNode(nodes, "tile", {emitNode(nodes, "reshape", {zeroAcc1}, {litI(1), litI(1)})},
+                             {litI(numSlices), litI(sliceLen)})
+                  : emitNode(nodes, "tile", {zeroAcc1}, {litI(numSlices)});
+  }
+
+  RowValue sortedKeys = key;
+  RowValue order64 = emitIota1d(nodes, one1, rows);
+  if (rows > 1) {
+    const auto sorted = emitStableAscSortInt64(nodes, key, rows);
+    sortedKeys = sorted.first;
+    order64 = sorted.second;
+  }
+
+  const RowValue sRange = emitIota1d(nodes, one1, numSlices + 1);
+  const RowValue bounds = emitBinarySearchLoop(nodes, sortedKeys, sRange, rows, /*upperBound=*/false);
+  const RowValue starts = emitSlice1d(nodes, bounds, 0, numSlices);
+  const RowValue ends = emitSlice1d(nodes, bounds, 1, numSlices);
+  const RowValue hit1d = emitNode(nodes, "greater", {ends, starts});
+  const RowValue hitMask =
+      (sliceLen > 1) ? emitNode(nodes, "reshape", {hit1d}, {litI(numSlices), litI(1)}) : hit1d;
+  const RowValue lastIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {ends, one1}), zero1});
+
+  RowValue outAcc = baseAcc;
+  if (isReplace) {
+    // Last update targeting each slice wins (top_k breaks equal-key ties by ia < ib -> ends[s] - 1 is last).
+    const RowValue lastOrd = emitNode(nodes, "gather", {order64, lastIdx}, {litI(0)}, {}, {litB(false)});
+    const RowValue lastUpd = emitNode(nodes, "gather", {updAcc, lastOrd}, {litI(0)}, {}, {litB(false)});
+    outAcc = emitNode(nodes, "Where", {hitMask, lastUpd, baseAcc});
+  } else {
+    const RowValue sortedUpd =
+        (rows > 1) ? emitNode(nodes, "gather", {updAcc, order64}, {litI(0)}, {}, {litB(false)}) : updAcc;
+    RowValue segVal = zeroAcc1;
+    if ((m.monoid == IndexMonoid::ADD || m.monoid == IndexMonoid::SUB) && DataTypeUtils::isZ(accT)) {
+      RowValue prefix = sortedUpd;
+      if (rows > 1) {
+        std::vector<ArgBinding> cumArgs = {litI(0), litI(0)};
+        if (sliceLen > 1) cumArgs.push_back(litI(0));
+        prefix = emitNode(nodes, "cumsum", {sortedUpd}, std::move(cumArgs));
+      }
+      const RowValue endSum = emitNode(nodes, "gather", {prefix, lastIdx}, {litI(0)}, {}, {litB(false)});
+      const RowValue hasPrev1d = emitNode(nodes, "greater", {starts, zero1});
+      const RowValue hasPrev =
+          (sliceLen > 1) ? emitNode(nodes, "reshape", {hasPrev1d}, {litI(numSlices), litI(1)}) : hasPrev1d;
+      const RowValue prevIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {starts, one1}), zero1});
+      const RowValue prevSum = emitNode(
+          nodes, "Where",
+          {hasPrev, emitNode(nodes, "gather", {prefix, prevIdx}, {litI(0)}, {}, {litB(false)}), zeroAcc1});
+      segVal = emitNode(nodes, "subtract", {endSum, prevSum});
+    } else {
+      SegScanOp scanOp = SegScanOp::SUM;
+      if (m.monoid == IndexMonoid::MUL || m.monoid == IndexMonoid::DIV) scanOp = SegScanOp::PROD;
+      else if (m.monoid == IndexMonoid::MAX) scanOp = SegScanOp::MAX;
+      else if (m.monoid == IndexMonoid::MIN) scanOp = SegScanOp::MIN;
+      RowValue scanOut = sortedUpd;
+      if (rows > 1) {
+        const RowValue iota = emitIota1d(nodes, one1, rows);
+        const RowValue prevKeyIdx = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {iota, one1}), zero1});
+        const RowValue prevKeys = emitNode(nodes, "gather", {sortedKeys, prevKeyIdx}, {litI(0)}, {}, {litB(false)});
+        const RowValue headBool = emitNode(
+            nodes, "boolean_or",
+            {emitNode(nodes, "equals", {iota, zero1}), emitNode(nodes, "not_equals", {sortedKeys, prevKeys})});
+        const RowValue headFlag = emitNode(nodes, "cast", {headBool}, {asI32});
+        scanOut = emitSegmentedScanLoop(nodes, sortedUpd, headFlag, iota, rows, sliceLen, scanOp,
+                                        DataTypeUtils::isR(accT));
+      }
+      segVal = emitNode(nodes, "gather", {scanOut, lastIdx}, {litI(0)}, {}, {litB(false)});
+    }
+    RowValue combined = baseAcc;
+    switch (m.monoid) {
+      case IndexMonoid::ADD: combined = emitNode(nodes, "add", {baseAcc, segVal}); break;
+      case IndexMonoid::SUB: combined = emitNode(nodes, "subtract", {baseAcc, segVal}); break;
+      case IndexMonoid::MUL: combined = emitNode(nodes, "multiply", {baseAcc, segVal}); break;
+      case IndexMonoid::DIV: combined = emitNode(nodes, "divide", {baseAcc, segVal}); break;
+      case IndexMonoid::MAX:
+      case IndexMonoid::MIN: {
+        const char* cmpOp = (m.monoid == IndexMonoid::MAX) ? "greater" : "less";
+        if (DataTypeUtils::isR(accT)) {
+          const RowValue bNan = emitNode(nodes, "not_equals", {baseAcc, baseAcc});
+          const RowValue sNan = emitNode(nodes, "not_equals", {segVal, segVal});
+          const RowValue pickSeg = emitNode(
+              nodes, "boolean_and",
+              {emitNode(nodes, "boolean_not", {bNan}),
+               emitNode(nodes, "boolean_or", {sNan, emitNode(nodes, cmpOp, {segVal, baseAcc})})});
+          combined = emitNode(nodes, "Where", {pickSeg, segVal, baseAcc});
+        } else {
+          combined = emitNode(nodes, "Where", {emitNode(nodes, cmpOp, {segVal, baseAcc}), segVal, baseAcc});
+        }
+        break;
+      }
+      default: return false;
+    }
+    outAcc = emitNode(nodes, "Where", {hitMask, combined, baseAcc});
+  }
+
+  std::vector<ArgBinding> outDims;
+  outDims.reserve(outOp.shape.size());
+  for (LongType dim : outOp.shape) outDims.push_back(litI(dim));
+  if (fp8Work) {
+    const RowValue reshaped = emitNode(nodes, "reshape", {outAcc}, std::move(outDims));
+    nodes.push_back(RowGraphNode{"bitcast", {reshaped}, RowValue::output(0), {asOut}, {}, {}});
+  } else if (boolWork || accT != outT) {
+    const RowValue reshaped = emitNode(nodes, "reshape", {outAcc}, std::move(outDims));
+    nodes.push_back(RowGraphNode{"cast", {reshaped}, RowValue::output(0), {asOut}, {}, {}});
+  } else {
+    nodes.push_back(RowGraphNode{"reshape", {outAcc}, RowValue::output(0), std::move(outDims), {}, {}});
+  }
+  return true;
+}
+
+bool buildLargeScatterIndexRowGraph(const SlotDescriptor& s, const IndexMovement& m, RowGraph& graph) {
+  if (m.segmentRows == SegmentRowForm::SOFTMAX || m.segmentRows == SegmentRowForm::SOFTMAX_GRADIENT)
+    return buildLargeSegmentSoftmaxRowGraph(s, m, graph);
+  if (m.segmentRows != SegmentRowForm::NONE) return false;
+  if (m.segment != SegmentReduction::NONE) {
+    if (s.outputs.size() != 1) return false;
+    return buildLargeSegmentRowGraph(s.inputs, s.outputs[0], m, DataType::UNKNOWN, graph);
+  }
+  return buildLargeScatterRowGraph(s, m, graph);
+}
+
+// Splices single-output `sub` (whose final node writes RowValue::output(0) and uses only LITERAL ArgBindings)
+// into `parent` in place of node `nodeIdx`, remapping every downstream NODE / shapeValueNode reference.
+RowGraph spliceSubgraphIntoRowGraph(const RowGraph& parent, size_t nodeIdx, const RowGraph& sub) {
+  const RowGraphNode& target = parent.nodes[nodeIdx];
+  const int base = static_cast<int>(nodeIdx);
+  const int delta = static_cast<int>(sub.nodes.size()) - 1;
+  auto remapParentIdx = [&](int idx) -> int {
+    return idx < base ? idx : idx + delta;
+  };
+  auto remapParentVal = [&](RowValue& v) {
+    if (v.kind != RowValue::Kind::NODE) return;
+    v.index = remapParentIdx(v.index);
+    if (v.guardArgIndex >= 0 && v.guardAltIndex >= 0) v.guardAltIndex = remapParentIdx(v.guardAltIndex);
+  };
+  std::function<void(ArgBinding&)> remapParentArg = [&](ArgBinding& b) {
+    if (b.kind == ArgBinding::Kind::SHAPE && b.shapeValueNode >= 0) b.shapeValueNode = remapParentIdx(b.shapeValueNode);
+    if (b.kind == ArgBinding::Kind::ARITH) {
+      for (ArgBinding& term : b.arithTerms) remapParentArg(term);
+    }
+  };
+
+  RowGraph out = parent;
+  out.nodes.clear();
+  out.nodes.reserve(parent.nodes.size() + sub.nodes.size() - 1);
+  for (size_t k = 0; k < nodeIdx; ++k) out.nodes.push_back(parent.nodes[k]);
+  for (size_t j = 0; j < sub.nodes.size(); ++j) {
+    RowGraphNode sn = sub.nodes[j];
+    for (RowValue& op : sn.operands) {
+      if (op.kind == RowValue::Kind::INPUT) {
+        op = target.operands.at(static_cast<size_t>(op.index));
+      } else if (op.kind == RowValue::Kind::NODE) {
+        op.index += base;
+        if (op.guardArgIndex >= 0 && op.guardAltIndex >= 0) op.guardAltIndex += base;
+      }
+    }
+    if (sn.result.kind == RowValue::Kind::OUTPUT) {
+      sn.result = (target.result.kind == RowValue::Kind::OUTPUT) ? target.result : RowValue::node(base + delta);
+    } else if (sn.result.kind == RowValue::Kind::NODE) {
+      sn.result.index += base;
+    }
+    for (RowValue& mr : sn.moreResults) {
+      if (mr.kind == RowValue::Kind::NODE) mr.index += base;
+    }
+    for (ArgBinding& a : sn.iArgs) {
+      if (a.kind == ArgBinding::Kind::SHAPE && a.shapeValueNode >= 0) a.shapeValueNode += base;
+    }
+    out.nodes.push_back(std::move(sn));
+  }
+  for (size_t k = nodeIdx + 1; k < parent.nodes.size(); ++k) {
+    RowGraphNode pn = parent.nodes[k];
+    for (RowValue& op : pn.operands) remapParentVal(op);
+    remapParentVal(pn.result);
+    for (RowValue& mr : pn.moreResults) remapParentVal(mr);
+    for (ArgBinding& a : pn.iArgs) remapParentArg(a);
+    out.nodes.push_back(std::move(pn));
+  }
+  return out;
+}
+
+// Constant-size O(M log M + P * inner) RowGraph for large or runtime-move TAD_SLOT_MOVE
+// (`legacy_shuffle`). Avoids unrolling M `select` branches into an ExprGraph (which blows
+// the stack and fails past kMaxDescribedValues).
+bool tadSlotMoveNeedsLargeGraph(const SlotDescriptor& s) {
+  if (s.iArgs.empty() || s.iArgs[0] <= 0) return false;
+  const int count = static_cast<int>(s.iArgs[0]);
+  if (s.inputs.size() != static_cast<size_t>(3 * count) || s.outputs.size() != static_cast<size_t>(2 * count)) {
+    return false;
+  }
+  for (int pair = 0; pair < count; ++pair) {
+    const SlotOperand& x = s.inputs[static_cast<size_t>(pair)];
+    const SlotOperand& moves = s.inputs[static_cast<size_t>(2 * count + pair)];
+    const LongType moveCount = moves.elements() / 2;
+    if (moveCount > 64) return true;
+    if (x.elements() != 0 && moveCount > 0 &&
+        (!moves.valuesKnown || moves.values.size() != static_cast<size_t>(moves.elements()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool buildLargeTadSlotMoveRowGraph(const SlotDescriptor& s, RowGraph& graph, std::string& reason) {
+  auto reject = [&](const std::string& why) {
+    reason = "TAD_SLOT_MOVE: " + why;
+    return false;
+  };
+  if (s.iArgs.empty() || s.iArgs[0] <= 0 || s.iArgs[0] > static_cast<LongType>(s.inputs.size() / 3))
+    return reject("positive payload count and three inputs per pair required");
+  const int count = static_cast<int>(s.iArgs[0]);
+  if (s.inputs.size() != static_cast<size_t>(3 * count) || s.outputs.size() != static_cast<size_t>(2 * count))
+    return reject("paired x/z outputs and INT32 move vectors required");
+
+  struct PairPlan {
+    int pair = 0;
+    std::vector<LongType> shape;
+    LongType elements = 0;
+    DataType storage = DataType::UNKNOWN;
+    std::vector<int> axes;
+    LongType slots = 1;
+    LongType innerElems = 1;
+    bool onePayload = false;
+    LongType moveCount = 0;
+  };
+  std::vector<PairPlan> plans;
+  plans.reserve(static_cast<size_t>(count));
+
+  size_t argument = 1;
+  for (int pair = 0; pair < count; ++pair) {
+    const SlotOperand& x = s.inputs[static_cast<size_t>(pair)];
+    const SlotOperand& z = s.inputs[static_cast<size_t>(count + pair)];
+    const SlotOperand& moves = s.inputs[static_cast<size_t>(2 * count + pair)];
+    const SlotOperand& outX = s.outputs[static_cast<size_t>(pair)];
+    const SlotOperand& outZ = s.outputs[static_cast<size_t>(count + pair)];
+    if (x.shape != z.shape || x.shape != outX.shape || x.shape != outZ.shape ||
+        x.type != z.type || x.type != outX.type || x.type != outZ.type)
+      return reject("payload/output shapes and storage must match within each pair");
+    if (DataTypeUtils::isS(x.type)) return reject("string payloads are unsupported in large TAD_SLOT_MOVE");
+    if (argument >= s.iArgs.size() || s.iArgs[argument] <= 0 ||
+        s.iArgs[argument] > static_cast<LongType>(s.iArgs.size() - argument - 1))
+      return reject("missing or truncated positive TAD dimension vector");
+    const LongType dimensions = s.iArgs[argument++];
+    std::vector<int> axes;
+    for (LongType d = 0; d < dimensions; ++d) {
+      const LongType axis = s.iArgs[argument++];
+      if (axis < 0 || axis >= static_cast<LongType>(x.shape.size()) ||
+          std::find(axes.begin(), axes.end(), static_cast<int>(axis)) != axes.end())
+        return reject("TAD dimensions must be distinct nonnegative axes within rank");
+      axes.push_back(static_cast<int>(axis));
+    }
+    if (x.shape.size() == 1) axes.clear();
+    const LongType moveElements = moves.empty() ? 0 : moves.elements();
+    if (moves.type != DataType::INT32 || moves.shape.size() > 1 || moveElements % 2 != 0)
+      return reject("slot moves must be an even-length INT32 vector");
+
+    PairPlan q;
+    q.pair = pair;
+    q.shape = x.shape;
+    q.elements = x.empty() ? 0 : x.elements();
+    q.storage = x.type;
+    q.axes = std::move(axes);
+    for (size_t a = 0; a < q.shape.size(); ++a) {
+      const bool inInner = std::find(q.axes.begin(), q.axes.end(), static_cast<int>(a)) != q.axes.end();
+      if (inInner) q.innerElems *= q.shape[a];
+      else q.slots *= q.shape[a];
+    }
+    q.onePayload = x.id != SlotOperand::kUnwiredOperand && x.id == z.id;
+    for (const auto& views : s.sameInputViews) {
+      if (views.first == pair && views.second == count + pair) q.onePayload = true;
+    }
+    const LongType slotIds = q.onePayload ? q.slots : 2 * q.slots;
+    q.moveCount = moveElements / 2;
+    if (q.elements != 0 && q.moveCount > slotIds) return reject("more moves than payload slots");
+    if (q.elements != 0 && q.moveCount > 0 && moves.valuesKnown &&
+        moves.values.size() == static_cast<size_t>(moveElements)) {
+      std::vector<uint8_t> seenDest(static_cast<size_t>(slotIds), 0);
+      for (LongType m = 0; m < moveElements; ++m) {
+        const double value = moves.values[static_cast<size_t>(m)];
+        if (!(value >= 0.0 && value < static_cast<double>(slotIds) && value <= 2147483647.0))
+          return reject("slot id outside the payload slot space");
+        const LongType id = static_cast<LongType>(value);
+        if (value != static_cast<double>(id)) return reject("nonintegral slot id");
+        if (m >= q.moveCount) {
+          if (seenDest[static_cast<size_t>(id)] != 0) return reject("destination slot is written twice");
+          seenDest[static_cast<size_t>(id)] = 1;
+        }
+      }
+    }
+    plans.push_back(std::move(q));
+  }
+  if (argument != s.iArgs.size()) return reject("unexpected trailing dimension arguments");
+
+  graph = RowGraph{};
+  graph.opLabel = "large_tad_slot_move";
+  graph.realInputs = 3 * count;
+  graph.realOutputs = 2 * count;
+  graph.rank = -1;
+  for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+  auto& nodes = graph.nodes;
+  const ArgBinding asI64 = litI(static_cast<LongType>(DataType::INT64));
+
+  std::vector<RowValue> outXNodes(static_cast<size_t>(count));
+  std::vector<RowValue> outZNodes(static_cast<size_t>(count));
+
+  for (int pair = 0; pair < count; ++pair) {
+    const PairPlan& q = plans[static_cast<size_t>(pair)];
+    const RowValue xIn = RowValue::input(pair);
+    const RowValue zIn = RowValue::input(count + pair);
+    const RowValue movesIn = RowValue::input(2 * count + pair);
+    const ArgBinding asT = litI(static_cast<LongType>(q.storage));
+
+    if (q.elements == 0 || q.moveCount == 0) {
+      outXNodes[static_cast<size_t>(pair)] = emitNode(nodes, "cast", {xIn}, {asT});
+      outZNodes[static_cast<size_t>(pair)] = emitNode(nodes, "cast", {zIn}, {asT});
+      continue;
+    }
+
+    const int rank = static_cast<int>(q.shape.size());
+    std::vector<int> perm;
+    perm.reserve(static_cast<size_t>(rank));
+    for (int a = 0; a < rank; ++a) {
+      if (std::find(q.axes.begin(), q.axes.end(), a) == q.axes.end()) perm.push_back(a);
+    }
+    for (int a = 0; a < rank; ++a) {
+      if (std::find(q.axes.begin(), q.axes.end(), a) != q.axes.end()) perm.push_back(a);
+    }
+    bool needPerm = false;
+    for (int i = 0; i < rank; ++i) {
+      if (perm[static_cast<size_t>(i)] != i) {
+        needPerm = true;
+        break;
+      }
+    }
+    std::vector<ArgBinding> permArgs, invPermArgs, outerInnerShapeArgs;
+    if (needPerm) {
+      std::vector<int> invPerm(static_cast<size_t>(rank), 0);
+      for (int i = 0; i < rank; ++i) {
+        permArgs.push_back(litI(perm[static_cast<size_t>(i)]));
+        invPerm[static_cast<size_t>(perm[static_cast<size_t>(i)])] = i;
+      }
+      for (int i = 0; i < rank; ++i) invPermArgs.push_back(litI(invPerm[static_cast<size_t>(i)]));
+    }
+    for (int a : perm) outerInnerShapeArgs.push_back(litI(q.shape[static_cast<size_t>(a)]));
+
+    const RowValue xPerm = needPerm ? emitNode(nodes, "permute", {xIn}, permArgs) : xIn;
+    const RowValue x2d = emitNode(nodes, "reshape", {xPerm}, {litI(q.slots), litI(q.innerElems)});
+    RowValue pool = x2d;
+    const LongType P = q.onePayload ? q.slots : 2 * q.slots;
+    if (!q.onePayload) {
+      const RowValue zPerm = needPerm ? emitNode(nodes, "permute", {zIn}, permArgs) : zIn;
+      const RowValue z2d = emitNode(nodes, "reshape", {zPerm}, {litI(q.slots), litI(q.innerElems)});
+      pool = emitNode(nodes, "concat", {x2d, z2d}, {litI(0)});
+    }
+
+    const LongType M = q.moveCount;
+    const RowValue srcs32 = emitSlice1d(nodes, movesIn, 0, M);
+    const RowValue dsts32 = emitSlice1d(nodes, movesIn, M, M);
+    const RowValue srcs64 = emitNode(nodes, "cast", {srcs32}, {asI64});
+    const RowValue dsts64 = emitNode(nodes, "cast", {dsts32}, {asI64});
+    RowValue sortedDsts = dsts64;
+    RowValue sortedSrcs = srcs64;
+    if (M > 1) {
+      const auto sorted = emitStableAscSortInt64(nodes, dsts64, M);
+      sortedDsts = sorted.first;
+      sortedSrcs = emitNode(nodes, "gather", {srcs64, sorted.second}, {litI(0)}, {}, {litB(false)});
+    }
+    const RowValue zerosM = emitNode(nodes, "zeros_as", {dsts64});
+    const RowValue zero1 = emitSlice1d(nodes, zerosM, 0, 1);
+    const RowValue one1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(1.0)});
+    const RowValue m1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(M))});
+    const RowValue mMinus1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(M - 1))});
+    const RowValue pRange = emitIota1d(nodes, one1, P);
+    const RowValue pos = emitBinarySearchLoop(nodes, sortedDsts, pRange, M, /*upperBound=*/false);
+    const RowValue clampedPos = emitNode(nodes, "minimum", {pos, mMinus1});
+    const RowValue foundDst = emitNode(nodes, "gather", {sortedDsts, clampedPos}, {litI(0)}, {}, {litB(false)});
+    const RowValue matched = emitNode(
+        nodes, "boolean_and",
+        {emitNode(nodes, "less", {pos, m1}), emitNode(nodes, "equals", {foundDst, pRange})});
+    const RowValue candSrc = emitNode(nodes, "gather", {sortedSrcs, clampedPos}, {litI(0)}, {}, {litB(false)});
+    const RowValue gatherIdx = emitNode(nodes, "Where", {matched, candSrc, pRange});
+
+    // Write gathered rows into scratch before any pair writes back to in-place outputs.
+    const RowValue outPool = emitNode(nodes, "gather", {pool, gatherIdx}, {litI(0)}, {}, {litB(false)});
+    auto unpack = [&](RowValue slice2d) -> RowValue {
+      const RowValue shaped = emitNode(nodes, "reshape", {slice2d}, outerInnerShapeArgs);
+      return needPerm ? emitNode(nodes, "permute", {shaped}, invPermArgs) : shaped;
+    };
+    if (q.onePayload) {
+      const RowValue resX = unpack(outPool);
+      outXNodes[static_cast<size_t>(pair)] = resX;
+      outZNodes[static_cast<size_t>(pair)] = resX;
+    } else {
+      const RowValue outX2d =
+          emitNode(nodes, "slice", {outPool}, {litI(0), litI(0), litI(q.slots), litI(q.innerElems)});
+      const RowValue outZ2d =
+          emitNode(nodes, "slice", {outPool}, {litI(q.slots), litI(0), litI(q.slots), litI(q.innerElems)});
+      outXNodes[static_cast<size_t>(pair)] = unpack(outX2d);
+      outZNodes[static_cast<size_t>(pair)] = unpack(outZ2d);
+    }
+  }
+
+  for (int pair = 0; pair < count; ++pair) {
+    const ArgBinding asT = litI(static_cast<LongType>(plans[static_cast<size_t>(pair)].storage));
+    nodes.push_back(RowGraphNode{"cast", {outXNodes[static_cast<size_t>(pair)]}, RowValue::output(pair), {asT}, {}, {}});
+    nodes.push_back(
+        RowGraphNode{"cast", {outZNodes[static_cast<size_t>(pair)]}, RowValue::output(count + pair), {asT}, {}, {}});
+  }
+  return true;
+}
+
+}  // namespace large_indexed
+
 void describeScatterIndex(RowDispatch& d) {
   d.kind = RowProgramKind::SCATTER_INDEX;
   const ScatterIndexProgram program = dispatchScatterIndexProgram(d);
-  if (!program.supported()) return decline(d, program.reason);
+  if (!program.supported()) {
+    if (program.reason.find("past its bound of ") != std::string::npos) {
+      const IndexMovement& movement = d.movementOverride != nullptr ? *d.movementOverride : d.row->indexMovement;
+      RowGraph largeGraph;
+      if (large_indexed::buildLargeScatterIndexRowGraph(d.slot, movement, largeGraph)) {
+        RowDispatch attempt;
+        attempt.slot = d.slot;
+        attempt.row = d.row;
+        attempt.movementOverride = d.movementOverride;
+        describeRowGraph(attempt, d.row, largeGraph);
+        if (attempt.nativeReason.empty()) {
+          d = std::move(attempt);
+          return;
+        }
+      }
+    }
+    return decline(d, program.reason);
+  }
   // ADR-0194: a row-shaped segment program reads its extents and its segment
   // count (segment_softmax's iArg 0; a GRADIENT reads its gradient's extent 0)
   // from the dispatch's SHAPE_TABLE, so its artifact holds no size.
@@ -3852,7 +5409,12 @@ void describeKvScatterDynamic(RowDispatch& d, const KernelSpec* row) {
   // group's storage; each group's stage binds its own (KvCacheStageHooks.h familyLaneTypes).
   d.kvScatterDynamic = admitKvScatterDynamic(facts);
   if (!d.kvScatterDynamic.ok()) return decline(d, row->name + ": " + d.kvScatterDynamic.reason);
-  bindTypes(d, facts.dtypes[0], facts.dtypes[0]);
+  const DataType kvCompute =
+      (facts.dtypes[0] == DataType::HALF || facts.dtypes[0] == DataType::BFLOAT16 ||
+       facts.dtypes[0] == DataType::FLOAT8 || facts.dtypes[0] == DataType::FLOAT8_E5M2)
+          ? DataType::FLOAT32
+          : facts.dtypes[0];
+  bindTypes(d, kvCompute, facts.dtypes[0]);
 }
 
 // Paged append's output 0 is the key-pool view; the value-pool mutation is
@@ -4162,6 +5724,26 @@ void describeSelectedProgram(RowProgramSelector selector, RowDispatch& d) {
       outputTypes.push_back(operand.type);
     }
     d.linalg = describeLinalgContract(row->linalgOp, inputShapes, inputTypesOf(s), outputShapes, outputTypes, flags);
+    if (!d.linalg.supported() && row->linalgOp == LinalgOpKind::QR &&
+        s.device.engine == "vulkan" &&
+        !inputShapes.empty() && inputShapes[0].size() >= 2 &&
+        outputShapes.size() == 2 && !s.inputs.empty() && s.outputs.size() == 2 &&
+        DataTypeUtils::isR(s.inputs[0].type) &&
+        s.inputs[0].type != DataType::FLOAT8 && s.inputs[0].type != DataType::FLOAT8_E5M2 &&
+        s.outputs[0].type == s.inputs[0].type && s.outputs[1].type == s.inputs[0].type) {
+      // On CPU/CUDA, describeLinalgContract declines reduced wide (m < n) and full tall (m > n) QR so
+      // vendor libraries (cuSOLVER/Accelerate) do not run where native leaves trailing elements unwritten.
+      // On device-only Vulkan, LinalgTemplates::qrFactor executes native qrSingle's exact modified
+      // Gram-Schmidt into Q's first k columns and R's first k rows, so admit directly.
+      const LongType m = inputShapes[0][inputShapes[0].size() - 2];
+      const LongType n = inputShapes[0][inputShapes[0].size() - 1];
+      if ((!flags.fullMatrices && m < n) || (flags.fullMatrices && m > n)) {
+        d.linalg.reason.clear();
+        d.linalg.factorRawBuffer = false;
+        d.linalg.normalizeRSigns = true;
+        d.linalg.workspaceQuery = true;
+      }
+    }
     if (!d.linalg.supported()) return decline(d, "LINALG: " + d.linalg.reason);
     return bindTypes(d, d.linalg.work, d.linalg.storage);
   }
@@ -4195,6 +5777,144 @@ void describeSelectedProgram(RowProgramSelector selector, RowDispatch& d) {
     d.kind = RowProgramKind::EINSUM;
     d.einsum = describeEinsumContract(s, inputTypesOf(s), outputTypeOf(s));
     if (!d.einsum.reason.empty()) return decline(d, d.einsum.reason);
+    // Single-input scalar-output einsum (e.g. trace "ii->", whole sum "ij->"): lower to a parallel GPU
+    // RowGraph on Vulkan so CarriedStageHooks's contraction > 1 && outElements == 1 decline does not block
+    // trace / whole reduction.
+    if (s.device.engine == "vulkan" && s.inputs.size() == 1 && s.outputs.size() == 1 &&
+        d.einsum.equation.inputSubs.size() == 1 && d.einsum.equation.outputSub.empty() &&
+        s.outputs[0].elements() == 1 && !s.inputs[0].shape.empty() && s.inputs[0].elements() > 0 &&
+        !DataTypeUtils::isS(s.inputs[0].type) && !DataTypeUtils::isS(s.outputs[0].type)) {
+      const auto& inShape = s.inputs[0].shape;
+      const int inRank = static_cast<int>(inShape.size());
+      const std::string& sub = d.einsum.equation.inputSubs[0];
+      if (static_cast<int>(sub.size()) == inRank) {
+        const bool is2dTrace = (inRank == 2 && sub[0] == sub[1] && inShape[0] == inShape[1]);
+        bool allDistinct = true;
+        for (int a = 0; a < inRank && allDistinct; ++a)
+          for (int b = a + 1; b < inRank; ++b)
+            if (sub[a] == sub[b]) allDistinct = false;
+        if (is2dTrace || allDistinct) {
+          RowGraph graph;
+          graph.opLabel = "einsum_scalar_reduce";
+          graph.realInputs = 1;
+          graph.realOutputs = 1;
+          graph.rank = -1;
+          auto& nodes = graph.nodes;
+          auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                          std::vector<ArgBinding> bArgs = {}) {
+            const int id = static_cast<int>(nodes.size());
+            nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs), {},
+                                         std::move(bArgs)});
+            return RowValue::node(id);
+          };
+          const DataType outType = s.outputs[0].type;
+          RowValue src = (s.inputs[0].type == outType)
+                             ? RowValue::input(0)
+                             : emit("cast", {RowValue::input(0)}, {ArgBinding::literal(static_cast<LongType>(outType))});
+          if (is2dTrace) {
+            src = emit("matrix_diag_part", {src});
+          } else {
+            src = emit("reshape", {src}, {ArgBinding::literal(s.inputs[0].elements())});
+          }
+          if (s.outputs[0].shape.empty()) {
+            nodes.push_back(RowGraphNode{"reduce_sum", {src}, RowValue::output(0),
+                                         {ArgBinding::literal(static_cast<LongType>(0))}, {},
+                                         {ArgBinding::literalBoolArg(false)}});
+          } else {
+            const RowValue sum = emit("reduce_sum", {src}, {ArgBinding::literal(static_cast<LongType>(0))},
+                                      {ArgBinding::literalBoolArg(false)});
+            std::vector<ArgBinding> outShapeArgs;
+            for (LongType ext : s.outputs[0].shape) outShapeArgs.push_back(ArgBinding::literal(ext));
+            nodes.push_back(RowGraphNode{"reshape", {sum}, RowValue::output(0), std::move(outShapeArgs), {}, {}});
+          }
+          describeRowGraph(d, row, graph);
+          return;
+        }
+      }
+    }
+    // Two-operand einsum contraction on Vulkan when storage/output is outside Vulkan's f32 spirv.Dot CONTRACT
+    // coverage (e.g. DOUBLE or integer): lower via permute + reshape + matmul + reshape + permute so MATMUL's
+    // ordered expansion handles DOUBLE/integer cleanly.
+    if (s.device.engine == "vulkan" && d.einsum.kind == EinsumKind::TWO_OPERAND_CONTRACTION &&
+        s.inputs.size() == 2 && s.outputs.size() == 1 && !d.einsum.hasActiveBroadcast &&
+        s.inputs[0].elements() > 0 && s.inputs[1].elements() > 0 && s.outputs[0].elements() > 0 &&
+        !DataTypeUtils::isS(s.inputs[0].type) && !DataTypeUtils::isS(s.inputs[1].type) &&
+        !DataTypeUtils::isS(s.outputs[0].type)) {
+      const DataType outType = s.outputs[0].type;
+      const bool needsMatmulExpansion =
+          outType == DataType::DOUBLE || s.inputs[0].type == DataType::DOUBLE ||
+          s.inputs[1].type == DataType::DOUBLE || DataTypeUtils::isZ(outType);
+      const EinsumPairwiseRoles& roles = d.einsum.twoOperand;
+      const auto& shapeA = s.inputs[0].shape;
+      const auto& shapeB = s.inputs[1].shape;
+      if (needsMatmulExpansion && !roles.contractLabels.empty() &&
+          roles.subA == d.einsum.equation.inputSubs[0] && roles.subB == d.einsum.equation.inputSubs[1] &&
+          roles.permA.size() == shapeA.size() && roles.permB.size() == shapeB.size()) {
+        std::map<char, LongType> labelExtent;
+        for (size_t i = 0; i < shapeA.size(); ++i) labelExtent[roles.subA[i]] = shapeA[i];
+        for (size_t i = 0; i < shapeB.size(); ++i) labelExtent[roles.subB[i]] = shapeB[i];
+        auto prodOf = [&](const std::vector<char>& labels) -> LongType {
+          LongType p = 1;
+          for (char c : labels) p *= labelExtent[c];
+          return p;
+        };
+        const LongType batchProd = prodOf(roles.batchLabels);
+        const LongType mProd = prodOf(roles.freeALabels);
+        const LongType nProd = prodOf(roles.freeBLabels);
+        const LongType kProd = prodOf(roles.contractLabels);
+        RowGraph graph;
+        graph.opLabel = "einsum_two_operand_matmul";
+        graph.realInputs = 2;
+        graph.realOutputs = 1;
+        graph.rank = -1;
+        graph.anyRankInputs = {1};
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), {}});
+          return RowValue::node(id);
+        };
+        auto lit = [](LongType v) { return ArgBinding::literal(v); };
+        const ArgBinding asOut = lit(static_cast<LongType>(outType));
+        RowValue aVal = (s.inputs[0].type == outType) ? RowValue::input(0) : emit("cast", {RowValue::input(0)}, {asOut});
+        RowValue bVal = (s.inputs[1].type == outType) ? RowValue::input(1) : emit("cast", {RowValue::input(1)}, {asOut});
+        if (!roles.permAIsIdentity) {
+          std::vector<ArgBinding> pArgs;
+          for (int ax : roles.permA) pArgs.push_back(lit(static_cast<LongType>(ax)));
+          aVal = emit("permute", {aVal}, std::move(pArgs));
+        }
+        if (!roles.permBIsIdentity) {
+          std::vector<ArgBinding> pArgs;
+          for (int ax : roles.permB) pArgs.push_back(lit(static_cast<LongType>(ax)));
+          bVal = emit("permute", {bVal}, std::move(pArgs));
+        }
+        if (roles.batchLabels.empty()) {
+          aVal = emit("reshape", {aVal}, {lit(mProd), lit(kProd)});
+          bVal = emit("reshape", {bVal}, {lit(kProd), lit(nProd)});
+        } else {
+          aVal = emit("reshape", {aVal}, {lit(batchProd), lit(mProd), lit(kProd)});
+          bVal = emit("reshape", {bVal}, {lit(batchProd), lit(kProd), lit(nProd)});
+        }
+        const RowValue mm =
+            emit("matmul", {aVal, bVal}, {lit(0), lit(0), lit(0)}, {ArgBinding::literal(1.0)});
+        if (roles.outputPermute.empty()) {
+          std::vector<ArgBinding> outShapeArgs;
+          for (LongType ext : s.outputs[0].shape) outShapeArgs.push_back(lit(ext));
+          nodes.push_back(RowGraphNode{"reshape", {mm}, RowValue::output(0), std::move(outShapeArgs), {}, {}});
+        } else {
+          std::vector<ArgBinding> resShapeArgs;
+          for (char c : roles.resultLabels) resShapeArgs.push_back(lit(labelExtent[c]));
+          const RowValue mmReshaped = emit("reshape", {mm}, std::move(resShapeArgs));
+          std::vector<ArgBinding> outPermArgs;
+          for (int ax : roles.outputPermute) outPermArgs.push_back(lit(static_cast<LongType>(ax)));
+          nodes.push_back(RowGraphNode{"permute", {mmReshaped}, RowValue::output(0), std::move(outPermArgs), {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return;
+      }
+    }
     return bindTypes(d, outputTypeOf(s), outputTypeOf(s));
   }
   if (selector == RowProgramSelector::DROPOUT) return describeRandomRowLocal(d, row);
@@ -4384,9 +6104,297 @@ bool describeMixedTypePredicateCall(RowDispatch& d, const KernelSpec* row) {
   return true;
 }
 
+// True when a legacy scalar or scalar-bool call has mixed operand/output dtypes that native's
+// LegacyScalarOp / LegacyScalarBoolOp executes by widening x and scalar to
+// scalar_operands::scalarKernelType(scalar[Bool]OpComputeType(...)), running the uniform scalar
+// kernel there, and narrowing the result once to z.
+bool describeMixedTypeLegacyScalarCall(RowDispatch& d, const KernelSpec* row) {
+  const SlotDescriptor& s = d.slot;
+  if (!isLegacyScalarFamily(row->legacyFamily)) return false;
+  if ((s.inputs.size() != 1 && s.inputs.size() != 2) || s.outputs.size() != 1 || !s.dArgs.empty() || !s.sArgs.empty())
+    return false;
+  const SlotOperand& x = s.inputs[0];
+  const SlotOperand& z = s.outputs[0];
+  const bool isBool = row->legacyFamily == graph::LEGACY_SCALAR_BOOL;
+  DataType operandType = DataType::UNKNOWN;
+  if (s.inputs.size() == 2) {
+    const SlotOperand& y = s.inputs[1];
+    operandType = isBool ? scalar_operands::scalarBoolOpComputeType(x.type, y.type)
+                         : scalar_operands::scalarOpComputeType(x.type, y.type, z.type);
+  } else {
+    if (s.tArgs.empty()) return false;
+    const DataType scalarValueType =
+        DataTypeUtils::isR(x.type) || scalar_operands::holdsExactly(x.type, s.tArgs[0]) ? x.type : DataType::DOUBLE;
+    operandType = isBool ? scalar_operands::scalarBoolOpComputeType(x.type, scalarValueType)
+                         : scalar_operands::scalarOpComputeType(x.type, scalarValueType, z.type);
+  }
+  const DataType compute = scalar_operands::scalarKernelType(operandType);
+  if (s.inputs.size() == 2) {
+    const SlotOperand& y = s.inputs[1];
+    if (x.type == compute && y.type == compute && (isBool || z.type == compute)) return false;
+    // Keep same-type FP8 scalar ops on the single-kernel FP8 legalization path.
+    if (x.type == y.type && isFp8StorageType(x.type) && (isBool || z.type == x.type)) return false;
+  } else {
+    if (x.type == compute && (isBool || z.type == compute)) return false;
+    // Keep WidenedScalarSignature and same-type FP8 legalization on their single-kernel MAP paths.
+    if ((DataTypeUtils::isZ(x.type) || DataTypeUtils::isB(x.type)) && compute == DataType::DOUBLE &&
+        (isBool || z.type == x.type))
+      return false;
+    if (isFp8StorageType(x.type) && (isBool || z.type == x.type)) return false;
+  }
+  if (x.elements() == 0 || z.elements() == 0) return false;
+  if (s.inputs.size() == 2 && s.inputs[1].elements() == 0) return false;
+
+  RowGraph graph;
+  graph.opLabel = row->name.c_str();
+  graph.realInputs = static_cast<int>(s.inputs.size());
+  graph.realOutputs = 1;
+  for (const SlotOperand& in : s.inputs) graph.inputRanks.push_back(static_cast<int>(in.shape.size()));
+  const auto castTo = [&graph](const RowValue& value, DataType type) {
+    RowGraphNode node;
+    node.rowName = "cast";
+    node.operands = {value};
+    node.result = RowValue::node(static_cast<int>(graph.nodes.size()));
+    node.iArgs = {ArgBinding::literal(static_cast<LongType>(type))};
+    const RowValue result = node.result;
+    graph.nodes.push_back(std::move(node));
+    return result;
+  };
+  RowValue a = RowValue::input(0);
+  if (x.type != compute) a = castTo(a, compute);
+  std::vector<RowValue> callOperands = {a};
+  if (s.inputs.size() == 2) {
+    const SlotOperand& y = s.inputs[1];
+    RowValue b = RowValue::input(1);
+    DataType bType = y.type;
+    if (operandType != compute && bType != operandType) {
+      b = castTo(b, operandType);
+      bType = operandType;
+    }
+    if (bType != compute) b = castTo(b, compute);
+    callOperands.push_back(b);
+  }
+  const bool castOutput = !isBool && z.type != compute;
+  RowGraphNode call;
+  call.rowName = row->name;
+  call.operands = std::move(callOperands);
+  call.result = castOutput ? RowValue::node(static_cast<int>(graph.nodes.size())) : RowValue::output(0);
+  for (const LongType value : s.iArgs) call.iArgs.push_back(ArgBinding::literal(value));
+  for (const double value : s.tArgs) call.tArgs.push_back(ArgBinding::literal(value));
+  for (const uint8_t value : s.bArgs) call.bArgs.push_back(ArgBinding::literalBoolArg(value != 0));
+  const RowValue callResult = call.result;
+  graph.nodes.push_back(std::move(call));
+  if (castOutput) {
+    RowGraphNode outCast;
+    outCast.rowName = "cast";
+    outCast.operands = {callResult};
+    outCast.result = RowValue::output(0);
+    outCast.iArgs = {ArgBinding::literal(static_cast<LongType>(z.type))};
+    graph.nodes.push_back(std::move(outCast));
+  }
+  describeRowGraph(d, row, graph);
+  return true;
+}
+
+// Broadcast assign(x, y) -> z with FP8 or mixed operand/output types (assign.cpp:95-126):
+// convert y into z's type once (cast), then broadcast-copy into z (over UINT8 byte views when z is FP8
+// so every FP8 code is copied bit for bit without a value round trip).
+bool describeMixedTypeBroadcastAssign(RowDispatch& d, const KernelSpec* row) {
+  const SlotDescriptor& s = d.slot;
+  if (row->name != "assign" || s.inputs.size() != 2 || s.outputs.size() != 1 || !s.dArgs.empty() || !s.sArgs.empty())
+    return false;
+  const SlotOperand& x = s.inputs[0];
+  const SlotOperand& y = s.inputs[1];
+  const SlotOperand& z = s.outputs[0];
+  if (!isFp8StorageType(z.type) && x.type == z.type && y.type == z.type) return false;
+  KernelExprRead read;
+  if (kernelExprCopyRead(y.shape, z.shape, read).empty()) return false;
+  if (x.elements() == 0 || y.elements() == 0 || z.elements() == 0) return false;
+
+  RowGraph graph;
+  graph.opLabel = row->name.c_str();
+  graph.realInputs = 2;
+  graph.realOutputs = 1;
+  graph.inputRanks = {static_cast<int>(x.shape.size()), static_cast<int>(y.shape.size())};
+  const auto emitUnaryType = [&graph](const char* opName, const RowValue& value, DataType type) {
+    RowGraphNode node;
+    node.rowName = opName;
+    node.operands = {value};
+    node.result = RowValue::node(static_cast<int>(graph.nodes.size()));
+    node.iArgs = {ArgBinding::literal(static_cast<LongType>(type))};
+    const RowValue result = node.result;
+    graph.nodes.push_back(std::move(node));
+    return result;
+  };
+  RowValue yTyped = RowValue::input(1);
+  if (y.type != z.type) yTyped = emitUnaryType("cast", yTyped, z.type);
+  if (isFp8StorageType(z.type)) {
+    const RowValue yBytes = emitUnaryType("bitcast", yTyped, DataType::UINT8);
+    RowValue xBytes = RowValue::input(0);
+    if (x.type != DataType::UINT8) {
+      xBytes = emitUnaryType(isFp8StorageType(x.type) ? "bitcast" : "cast", xBytes, DataType::UINT8);
+    }
+    RowGraphNode copy;
+    copy.rowName = "assign";
+    copy.operands = {xBytes, yBytes};
+    copy.result = RowValue::node(static_cast<int>(graph.nodes.size()));
+    const RowValue zBytes = copy.result;
+    graph.nodes.push_back(std::move(copy));
+    RowGraphNode outCast;
+    outCast.rowName = "bitcast";
+    outCast.operands = {zBytes};
+    outCast.result = RowValue::output(0);
+    outCast.iArgs = {ArgBinding::literal(static_cast<LongType>(z.type))};
+    graph.nodes.push_back(std::move(outCast));
+  } else {
+    RowValue xTyped = RowValue::input(0);
+    if (x.type != z.type) xTyped = emitUnaryType("cast", xTyped, z.type);
+    RowGraphNode copy;
+    copy.rowName = "assign";
+    copy.operands = {xTyped, yTyped};
+    copy.result = RowValue::output(0);
+    graph.nodes.push_back(std::move(copy));
+  }
+  describeRowGraph(d, row, graph);
+  return true;
+}
+
 bool describeSpecializedRowCall(RowDispatch& d, const KernelSpec* row) {
   const SlotDescriptor& s = d.slot;
   const auto lit = [](LongType v) { return ArgBinding::literal(v); };
+
+  // onnx_multi_head_attention with mixed float operand dtypes in concat mode (onnx_multi_head_attention.cpp:262-292):
+  // native widens every present float operand to the join dtype (output 0's dtype) before running attention.
+  if (row->name == "onnx_multi_head_attention" && s.inputs.size() >= 3 && s.outputs.size() >= 1 &&
+      s.outputs.size() <= 3 && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool inPlace = s.inputs.size() > 6 && s.inputs[6].elements() > 0 && s.inputs[4].elements() > 0 &&
+                         s.inputs[5].elements() > 0;
+    const DataType targetType = s.outputs[0].type;
+    if (!inPlace && isNativeFloatStorage(targetType)) {
+      const size_t floatBound = std::min<size_t>(s.inputs.size(), 6u);
+      bool needsCast = false;
+      bool allFloat = true;
+      for (size_t i = 0; i < floatBound; ++i) {
+        const SlotOperand& in = s.inputs[i];
+        const bool present = in.elements() > 0 && (i < 3 || !in.shape.empty());
+        if (!present) continue;
+        if (!isNativeFloatStorage(in.type)) {
+          allFloat = false;
+          break;
+        }
+        if (in.type != targetType) needsCast = true;
+      }
+      if (allFloat && needsCast) {
+        RowGraph graph;
+        graph.opLabel = "onnx_multi_head_attention";
+        graph.realInputs = static_cast<int>(s.inputs.size());
+        graph.realOutputs = static_cast<int>(s.outputs.size());
+        for (const SlotOperand& in : s.inputs) graph.inputRanks.push_back(static_cast<int>(in.shape.size()));
+        std::vector<RowValue> operands;
+        operands.reserve(s.inputs.size());
+        for (size_t i = 0; i < s.inputs.size(); ++i) {
+          const SlotOperand& in = s.inputs[i];
+          const bool present = i < floatBound && in.elements() > 0 && (i < 3 || !in.shape.empty());
+          if (present && in.type != targetType) {
+            const int castIdx = static_cast<int>(graph.nodes.size());
+            graph.nodes.push_back(RowGraphNode{"cast", {RowValue::input(static_cast<int>(i))},
+                                               RowValue::node(castIdx), {lit(static_cast<LongType>(targetType))}, {},
+                                               {}});
+            operands.push_back(RowValue::node(castIdx));
+          } else {
+            operands.push_back(RowValue::input(static_cast<int>(i)));
+          }
+        }
+        RowGraphNode call;
+        call.rowName = "onnx_multi_head_attention";
+        call.operands = std::move(operands);
+        call.result = RowValue::output(0);
+        const int callNodeIdx = static_cast<int>(graph.nodes.size());
+        // DECLARE_SHAPE_FN(onnx_multi_head_attention) always produces 3 results: output, present_key, present_value.
+        for (size_t o = 1; o < 3; ++o) {
+          if (o < s.outputs.size()) {
+            call.moreResults.push_back(RowValue::output(static_cast<int>(o)));
+          } else {
+            call.moreResults.push_back(RowValue::node(callNodeIdx + static_cast<int>(o)));
+          }
+        }
+        for (const LongType value : s.iArgs) call.iArgs.push_back(lit(value));
+        for (const double value : s.tArgs) call.tArgs.push_back(ArgBinding::literal(value));
+        for (const uint8_t value : s.bArgs) call.bArgs.push_back(ArgBinding::literalBoolArg(value != 0));
+        graph.nodes.push_back(std::move(call));
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // fp8_quantize per-group mode (mode == 2, fp8_quantize.cpp:83-86): pad hiddenDim to a multiple of
+  // groupSize with 0.0 (zero never affects per-group AMax, NaN-first preserved), reshape to
+  // [T * numGroups, groupSize], compute per-group FP8 scale and quantized INT8 bytes, reshape scales
+  // to [T, numGroups] and slice quantized codes back to [T, hiddenDim].
+  if (row->name == "fp8_quantize" && s.inputs.size() == 1 && s.outputs.size() == 2 &&
+      !s.iArgs.empty() && s.iArgs[0] == 2 && s.inputs[0].shape.size() == 2 &&
+      s.inputs[0].shape[0] > 0 && s.inputs[0].shape[1] > 0) {
+    const LongType groupSize = s.iArgs.size() > 1 ? s.iArgs[1] : 128;
+    const LongType format = s.iArgs.size() > 2 ? s.iArgs[2] : 0;
+    if (groupSize > 0 && groupSize <= std::numeric_limits<int>::max() && (format == 0 || format == 1)) {
+      const LongType numTokens = s.inputs[0].shape[0];
+      const LongType hiddenDim = s.inputs[0].shape[1];
+      const LongType numGroups = (hiddenDim + groupSize - 1) / groupSize;
+      const LongType paddedDim = numGroups * groupSize;
+      const LongType padCols = paddedDim - hiddenDim;
+      const DataType fp8Type = format == 0 ? DataType::FLOAT8 : DataType::FLOAT8_E5M2;
+      const double fp8Max = format == 0 ? 448.0 : 57344.0;
+
+      RowGraph graph;
+      graph.opLabel = "fp8_quantize";
+      graph.realInputs = 1;
+      graph.realOutputs = 2;
+      graph.rank = 2;
+      auto emitNode = [&](std::string opName, std::vector<RowValue> operands, std::vector<ArgBinding> iArgs = {},
+                          std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int idx = static_cast<int>(graph.nodes.size());
+        graph.nodes.push_back(
+            RowGraphNode{std::move(opName), std::move(operands), RowValue::node(idx), std::move(iArgs),
+                         std::move(tArgs), std::move(bArgs)});
+        return idx;
+      };
+      RowValue source = RowValue::input(0);
+      if (padCols > 0) {
+        const int col0 = emitNode("slice", {source}, {lit(0), lit(0), lit(numTokens), lit(1)});
+        const int zeroCol = emitNode("zeros_as", {RowValue::node(col0)});
+        const int padBlock =
+            padCols == 1 ? zeroCol : emitNode("tile", {RowValue::node(zeroCol)}, {lit(1), lit(padCols)});
+        source = RowValue::node(emitNode("concat", {source, RowValue::node(padBlock)}, {lit(1)}));
+      }
+      const int grouped = emitNode("reshape", {source}, {lit(numTokens * numGroups), lit(groupSize)});
+      const int absMax = emitNode("reduce_same/AMax", {RowValue::node(grouped)}, {lit(1)}, {},
+                                  {ArgBinding::literalBoolArg(true)});
+      const int absMaxF32 = emitNode("cast", {RowValue::node(absMax)}, {lit(static_cast<LongType>(DataType::FLOAT32))});
+      const int rawScale = emitNode("div_scalar", {RowValue::node(absMaxF32)}, {}, {ArgBinding::literal(fp8Max)});
+      const int isZero = emitNode("equals_scalar", {RowValue::node(rawScale)}, {}, {ArgBinding::literal(0.0)});
+      const int one = emitNode("ones_as", {RowValue::node(rawScale)});
+      const int scale2d = emitNode("Where", {RowValue::node(isZero), RowValue::node(one), RowValue::node(rawScale)});
+      graph.nodes.push_back(RowGraphNode{"reshape", {RowValue::node(scale2d)}, RowValue::output(1),
+                                         {lit(numTokens), lit(numGroups)}, {}, {}});
+      const int xF32 = emitNode("cast", {RowValue::node(grouped)}, {lit(static_cast<LongType>(DataType::FLOAT32))});
+      const int scaled = emitNode("divide", {RowValue::node(xF32), RowValue::node(scale2d)});
+      const int clamped =
+          emitNode("clipbyvalue", {RowValue::node(scaled)}, {}, {ArgBinding::literal(-fp8Max), ArgBinding::literal(fp8Max)});
+      const int asFp8 = emitNode("cast", {RowValue::node(clamped)}, {lit(static_cast<LongType>(fp8Type))});
+      const int codesGrouped = emitNode("bitcast", {RowValue::node(asFp8)}, {lit(static_cast<LongType>(DataType::INT8))});
+      if (padCols > 0) {
+        const int codesPadded = emitNode("reshape", {RowValue::node(codesGrouped)}, {lit(numTokens), lit(paddedDim)});
+        graph.nodes.push_back(RowGraphNode{"slice", {RowValue::node(codesPadded)}, RowValue::output(0),
+                                           {lit(0), lit(0), lit(numTokens), lit(hiddenDim)}, {}, {}});
+      } else {
+        graph.nodes.push_back(RowGraphNode{"reshape", {RowValue::node(codesGrouped)}, RowValue::output(0),
+                                           {lit(numTokens), lit(hiddenDim)}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
 
   // bits_hamming_distance accepts two equal-length inputs of differing shapes by walking both in
   // logical C order; reshape input 1 to input 0's shape so the coequal REDUCE contract holds.
@@ -4736,6 +6744,6800 @@ bool describeSpecializedRowCall(RowDispatch& d, const KernelSpec* row) {
     }
   }
 
+  // dynamic_stitch (transforms/dynamic_stitch.cpp:32-128): K integer index inputs followed by K data inputs.
+  // Output [max(index) + 1, row...] with output[index[k][j]] = data[k][j], last partition/entry wins on
+  // duplicate indices, unnamed rows zero-filled. Lowered centrally for any K >= 1, mixed dtypes, BOOL,
+  // and bit-exact FP8 (via UINT8 bitcast).
+  if (row->name == "dynamic_stitch" && s.inputs.size() >= 2 && (s.inputs.size() % 2) == 0 && s.outputs.size() == 1 &&
+      !s.outputs[0].shape.empty()) {
+    const size_t kParts = s.inputs.size() / 2;
+    const DataType outType = s.outputs[0].type;
+    bool typesOk = outType != DataType::UNKNOWN && !DataTypeUtils::isS(outType);
+    for (size_t e = 0; e < kParts && typesOk; ++e) {
+      if (!DataTypeUtils::isZ(s.inputs[e].type)) typesOk = false;
+      if (s.inputs[kParts + e].type == DataType::UNKNOWN || DataTypeUtils::isS(s.inputs[kParts + e].type))
+        typesOk = false;
+      if (s.inputs[kParts + e].shape.size() < s.inputs[e].shape.size()) typesOk = false;
+      for (size_t dIdx = 0; dIdx < s.inputs[e].shape.size() && typesOk; ++dIdx) {
+        if (s.inputs[kParts + e].shape[dIdx] != s.inputs[e].shape[dIdx]) typesOk = false;
+      }
+    }
+    if (typesOk) {
+      const LongType outElems = s.outputs[0].elements();
+      const LongType numRows = s.outputs[0].shape[0];
+      std::vector<size_t> nonEmpty;
+      for (size_t e = 0; e < kParts; ++e) {
+        if (s.inputs[e].elements() > 0 && s.inputs[kParts + e].elements() > 0) nonEmpty.push_back(e);
+      }
+      if (outElems == 0 || numRows <= 0 || nonEmpty.empty()) {
+        d.kind = RowProgramKind::FILL;
+        d.fill = FillContract{};
+        d.fill.outputType = outType;
+        d.fill.hasDefinedValue = true;
+        d.fill.fillValue = 0.0;
+        bindTypes(d, outType, outType);
+        return true;
+      }
+      const LongType rowElems = outElems / numRows;
+      const bool outIsFp8 = (outType == DataType::FLOAT8 || outType == DataType::FLOAT8_E5M2);
+      const bool outIsBool = (outType == DataType::BOOL);
+      RowGraph graph;
+      graph.opLabel = "dynamic_stitch";
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      const ArgBinding asInt64 = lit(static_cast<LongType>(DataType::INT64));
+      const ArgBinding asUint8 = lit(static_cast<LongType>(DataType::UINT8));
+      const ArgBinding asOut = lit(static_cast<LongType>(outType));
+      const ArgBinding unchecked = ArgBinding::literalBoolArg(false);
+      std::vector<RowValue> flatIdxs;
+      std::vector<RowValue> flatDatas;
+      flatIdxs.reserve(nonEmpty.size());
+      flatDatas.reserve(nonEmpty.size());
+      for (size_t e : nonEmpty) {
+        const RowValue idxCast = s.inputs[e].type == DataType::INT64
+                                     ? RowValue::input(static_cast<int>(e))
+                                     : emit("cast", {RowValue::input(static_cast<int>(e))}, {asInt64});
+        flatIdxs.push_back(emit("reshape", {idxCast}, {lit(-1)}));
+        const int dataIn = static_cast<int>(kParts + e);
+        const DataType dType = s.inputs[kParts + e].type;
+        RowValue dataVal = RowValue::input(dataIn);
+        if (outIsFp8) {
+          if (dType != outType) dataVal = emit("cast", {dataVal}, {asOut});
+          dataVal = emit("bitcast", {dataVal}, {asUint8});
+        } else if (outIsBool) {
+          if (dType != DataType::BOOL) dataVal = emit("cast", {dataVal}, {asOut});
+          dataVal = emit("cast", {dataVal}, {asUint8});
+        } else if (dType != outType) {
+          dataVal = emit("cast", {dataVal}, {asOut});
+        }
+        flatDatas.push_back(emit("reshape", {dataVal}, {lit(-1), lit(rowElems)}));
+      }
+      const RowValue idxCat = flatIdxs.size() == 1 ? flatIdxs[0] : emit("concat", std::move(flatIdxs), {lit(0)});
+      const RowValue dataCat = flatDatas.size() == 1 ? flatDatas[0] : emit("concat", std::move(flatDatas), {lit(0)});
+      const RowValue flatData = emit("reshape", {dataCat}, {lit(-1)});
+      const RowValue firstEl = emit("slice", {flatData}, {lit(0), lit(1)});
+      const RowValue zeroEl = emit("zeros_as", {firstEl});
+      const RowValue zero2d = emit("reshape", {zeroEl}, {lit(1), lit(1)});
+      const RowValue base = emit("tile", {zero2d}, {lit(numRows), lit(rowElems)});
+      const RowValue scattered = emit("scatter_upd", {base, idxCat, dataCat}, {}, {}, {unchecked, unchecked});
+      if (outIsFp8) {
+        const RowValue reshaped = emit("reshape", {scattered}, {ArgBinding::dimsOfOutput(0)});
+        nodes.push_back(RowGraphNode{"bitcast", {reshaped}, RowValue::output(0), {asOut}, {}, {}});
+      } else if (outIsBool) {
+        const RowValue reshaped = emit("reshape", {scattered}, {ArgBinding::dimsOfOutput(0)});
+        nodes.push_back(RowGraphNode{"cast", {reshaped}, RowValue::output(0), {asOut}, {}, {}});
+      } else {
+        nodes.push_back(
+            RowGraphNode{"reshape", {scattered}, RowValue::output(0), {ArgBinding::dimsOfOutput(0)}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // dynamic_partition_bp with empty partitions, empty data, or > 4 partitions (kDynamicPartitionBp*Graph handles
+  // 2..4 non-empty partitions).
+  if (row->name == "dynamic_partition_bp" && s.inputs.size() >= 3 && !s.iArgs.empty() && s.iArgs[0] >= 1 &&
+      s.inputs.size() == static_cast<size_t>(s.iArgs[0] + 2) && s.outputs.size() == 1) {
+    const int kParts = static_cast<int>(s.iArgs[0]);
+    const auto& dataShape = s.inputs[0].shape;
+    const auto& idxShape = s.inputs[1].shape;
+    const DataType storage = s.inputs[0].type;
+    const DataType outType = s.outputs[0].type;
+    bool ok = storage != DataType::UNKNOWN && !DataTypeUtils::isS(storage) && storage != DataType::FLOAT8 &&
+              storage != DataType::FLOAT8_E5M2 && outType == storage && DataTypeUtils::isZ(s.inputs[1].type) &&
+              idxShape.size() <= dataShape.size() && s.outputs[0].shape == dataShape;
+    for (size_t di = 0; di < idxShape.size() && ok; ++di) {
+      if (idxShape[di] != dataShape[di]) ok = false;
+    }
+    const size_t sliceRank = ok ? (dataShape.size() - idxShape.size()) : 0;
+    std::vector<int> nonEmptyParts;
+    bool hasEmptyPart = false;
+    for (int p = 0; p < kParts && ok; ++p) {
+      const auto& g = s.inputs[static_cast<size_t>(p + 2)];
+      if (g.type != storage || g.shape.size() != sliceRank + 1) {
+        ok = false;
+        break;
+      }
+      for (size_t di = 0; di < sliceRank && ok; ++di) {
+        if (g.shape[di + 1] != dataShape[idxShape.size() + di]) ok = false;
+      }
+      if (g.elements() == 0)
+        hasEmptyPart = true;
+      else
+        nonEmptyParts.push_back(p);
+    }
+    if (ok && (hasEmptyPart || kParts < 2 || kParts > 4 || s.inputs[0].elements() == 0)) {
+      if (s.inputs[0].elements() == 0 || nonEmptyParts.empty()) {
+        d.kind = RowProgramKind::FILL;
+        d.fill = FillContract{};
+        d.fill.outputType = outType;
+        d.fill.hasDefinedValue = true;
+        d.fill.fillValue = 0.0;
+        bindTypes(d, outType, outType);
+        return true;
+      }
+      RowGraph graph;
+      graph.opLabel = "dynamic_partition_bp";
+      graph.realInputs = kParts + 2;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      for (int input = 1; input < kParts + 2; ++input) graph.anyRankInputs.push_back(input);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      const ArgBinding d0 = lit(0);
+      const ArgBinding d1 = lit(1);
+      const ArgBinding minusOne = lit(-1);
+      const ArgBinding asInt64 = lit(static_cast<LongType>(DataType::INT64));
+      const RowValue indices64 = emit("cast", {RowValue::input(1)}, {asInt64});
+      const RowValue flat = emit("reshape", {indices64}, {minusOne});
+      const RowValue zeros = emit("zeros_as", {flat});
+      const RowValue ones = emit("ones_as", {flat});
+      ArgBinding zerosDims;
+      zerosDims.kind = ArgBinding::Kind::SHAPE;
+      zerosDims.shapeValueNode = zeros.index;
+      zerosDims.allDims = true;
+      RowValue result = zeros;
+      bool haveResult = false;
+      for (int p : nonEmptyParts) {
+        const RowValue partition = emit("set_scalar", {zeros}, {}, {ArgBinding::literal(static_cast<double>(p))});
+        const RowValue member = emit("equals", {flat, partition});
+        const RowValue memberCount = emit("cast", {member}, {asInt64});
+        const RowValue running = emit("cumsum", {memberCount}, {d0, d0});
+        const RowValue position = emit("subtract", {running, ones});
+        const RowValue at = emit("Where", {member, position, zeros});
+        const RowValue pickedRaw = emit("gather", {RowValue::input(p + 2), at}, {d0});
+        const RowValue picked = emit("reshape", {pickedRaw}, {zerosDims, minusOne});
+        const RowValue column = emit("reshape", {member}, {minusOne, d1});
+        if (!haveResult) {
+          result = emit("zeros_as", {picked});
+          haveResult = true;
+        }
+        result = emit("Where", {column, picked, result});
+      }
+      nodes.push_back(RowGraphNode{"reshape", {result}, RowValue::output(0), {ArgBinding::dimsOfOutput(0)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // dynamic_partition specialization for FP8 bit-exact moves (UINT8 bitcast), mixed output dtypes,
+  // numPartitions > 4, or large index counts (> 16384, where per-partition scatter_add would exceed
+  // kScatterIndexOwnerWork and splice large_scatter numParts times).
+  if (row->name == "dynamic_partition" && s.inputs.size() == 2 && !s.iArgs.empty() && s.iArgs[0] >= 1 &&
+      s.outputs.size() == static_cast<size_t>(s.iArgs[0])) {
+    const LongType numParts = s.iArgs[0];
+    const DataType dataType = s.inputs[0].type;
+    const DataType idxType = s.inputs[1].type;
+    const bool dataIsFp8 = (dataType == DataType::FLOAT8 || dataType == DataType::FLOAT8_E5M2);
+    bool hasMixedOut = false;
+    bool typesOk = dataType != DataType::UNKNOWN && !DataTypeUtils::isS(dataType) && DataTypeUtils::isZ(idxType);
+    for (size_t p = 0; p < s.outputs.size() && typesOk; ++p) {
+      if (s.outputs[p].type == DataType::UNKNOWN || DataTypeUtils::isS(s.outputs[p].type)) typesOk = false;
+      if (s.outputs[p].type != dataType) hasMixedOut = true;
+    }
+    const auto& dataShape = s.inputs[0].shape;
+    const auto& idxShape = s.inputs[1].shape;
+    const LongType idxElems = s.inputs[1].elements();
+    const bool useSingleSort = idxElems > 16384;
+    if (typesOk && (dataIsFp8 || hasMixedOut || numParts > 4 || useSingleSort) && s.inputs[0].elements() > 0 &&
+        idxElems > 0 && idxShape.size() <= dataShape.size()) {
+      bool prefixOk = true;
+      for (size_t dIdx = 0; dIdx < idxShape.size(); ++dIdx) {
+        if (idxShape[dIdx] != dataShape[dIdx]) prefixOk = false;
+      }
+      if (prefixOk) {
+        RowGraph graph;
+        graph.opLabel = "dynamic_partition";
+        graph.realInputs = 2;
+        graph.realOutputs = static_cast<int>(numParts);
+        graph.rank = -1;
+        graph.anyRankInputs = {1};
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        const ArgBinding d0 = lit(0);
+        const ArgBinding minusOne = lit(-1);
+        const ArgBinding asInt64 = lit(static_cast<LongType>(DataType::INT64));
+        const ArgBinding asUint8 = lit(static_cast<LongType>(DataType::UINT8));
+        const ArgBinding unchecked = ArgBinding::literalBoolArg(false);
+
+        const RowValue flat = emit("reshape", {emit("cast", {RowValue::input(1)}, {asInt64})}, {minusOne});
+        const RowValue zeros = emit("zeros_as", {flat});
+        ArgBinding sliceCount;
+        sliceCount.kind = ArgBinding::Kind::SHAPE;
+        sliceCount.shapeValueNode = flat.index;
+        sliceCount.allDims = true;
+        const RowValue dataView = dataIsFp8 ? emit("bitcast", {RowValue::input(0)}, {asUint8}) : RowValue::input(0);
+        const RowValue rows = emit("reshape", {dataView}, {sliceCount, minusOne});
+        if (useSingleSort) {
+          // O(N log N) single-top_k stable partition: clamp out-of-range ids to numParts, sort ascending
+          // stably once via top_k(neg(clampedKey), N, sorted=true), then slice each partition p at its
+          // prefix offset [runningOffset, runningOffset + partCount).
+          const RowValue partBound = emit("set_scalar", {zeros}, {}, {ArgBinding::literal(static_cast<double>(numParts))});
+          const RowValue ge0 = emit("greater_equal", {flat, zeros});
+          const RowValue ltP = emit("less", {flat, partBound});
+          const RowValue valid = emit("boolean_and", {ge0, ltP});
+          const RowValue clampedKey = emit("Where", {valid, flat, partBound});
+          const RowValue order = large_indexed::emitStableAscSortInt64(nodes, clampedKey, idxElems).second;
+          LongType runningOffset = 0;
+          for (int p = 0; p < static_cast<int>(numParts); ++p) {
+            const LongType partCount =
+                s.outputs[static_cast<size_t>(p)].shape.empty() ? 0 : s.outputs[static_cast<size_t>(p)].shape[0];
+            const LongType beginPos = partCount > 0 ? runningOffset : 0;
+            runningOffset += partCount;
+            const RowValue picks =
+                partCount == 1 ? large_indexed::emitSlice1d(nodes, order, beginPos, 1)
+                               : emit("slice", {order}, {lit(beginPos), lit(partCount)});
+            const RowValue picked = emit("gather", {rows, picks}, {d0}, {}, {unchecked});
+            const DataType outType = s.outputs[static_cast<size_t>(p)].type;
+            if (dataIsFp8 && outType == dataType) {
+              const RowValue reshaped = emit("reshape", {picked}, {ArgBinding::dimsOfOutput(p)});
+              nodes.push_back(RowGraphNode{"bitcast", {reshaped}, RowValue::output(p),
+                                           {lit(static_cast<LongType>(outType))}, {}, {}});
+            } else if (dataIsFp8) {
+              const RowValue asFp8 = emit("bitcast", {picked}, {lit(static_cast<LongType>(dataType))});
+              const RowValue castOut = emit("cast", {asFp8}, {ArgBinding::typeOfOutput(p)});
+              nodes.push_back(
+                  RowGraphNode{"reshape", {castOut}, RowValue::output(p), {ArgBinding::dimsOfOutput(p)}, {}, {}});
+            } else if (outType != dataType) {
+              const RowValue castOut = emit("cast", {picked}, {ArgBinding::typeOfOutput(p)});
+              nodes.push_back(
+                  RowGraphNode{"reshape", {castOut}, RowValue::output(p), {ArgBinding::dimsOfOutput(p)}, {}, {}});
+            } else {
+              nodes.push_back(
+                  RowGraphNode{"reshape", {picked}, RowValue::output(p), {ArgBinding::dimsOfOutput(p)}, {}, {}});
+            }
+          }
+        } else {
+          const RowValue ones = emit("ones_as", {flat});
+          const RowValue iota = emit("subtract", {emit("cumsum", {ones}, {d0, d0}), ones});
+          const RowValue count = emit("size_at", {flat}, {d0});
+          const RowValue fromEnd = emit("add", {emit("subtract", {zeros, emit("add", {iota, ones})}), count});
+          for (int p = 0; p < static_cast<int>(numParts); ++p) {
+            const RowValue partition = emit("set_scalar", {zeros}, {}, {ArgBinding::literal(static_cast<double>(p))});
+            const RowValue member = emit("equals", {flat, partition});
+            const RowValue running = emit("cumsum", {emit("cast", {member}, {asInt64})}, {d0, d0});
+            const RowValue inside = emit("subtract", {running, ones});
+            const RowValue outside = emit("add", {fromEnd, running});
+            const RowValue at = emit("Where", {member, inside, outside});
+            const RowValue order =
+                emit("scatter_add", {emit("zeros_as", {flat}), at, iota}, {}, {}, {unchecked, unchecked});
+            ArgBinding members;
+            members.kind = ArgBinding::Kind::SHAPE;
+            members.shapeValueOutput = p;
+            members.loAxis = 0;
+            members.hiAxis = 1;
+            const RowValue picks = emit("slice", {order}, {d0, members});
+            const RowValue picked = emit("gather", {rows, picks}, {d0}, {}, {unchecked});
+            const DataType outType = s.outputs[static_cast<size_t>(p)].type;
+            if (dataIsFp8 && outType == dataType) {
+              const RowValue reshaped = emit("reshape", {picked}, {ArgBinding::dimsOfOutput(p)});
+              nodes.push_back(RowGraphNode{"bitcast", {reshaped}, RowValue::output(p),
+                                           {lit(static_cast<LongType>(outType))}, {}, {}});
+            } else if (dataIsFp8) {
+              const RowValue asFp8 = emit("bitcast", {picked}, {lit(static_cast<LongType>(dataType))});
+              const RowValue castOut = emit("cast", {asFp8}, {ArgBinding::typeOfOutput(p)});
+              nodes.push_back(
+                  RowGraphNode{"reshape", {castOut}, RowValue::output(p), {ArgBinding::dimsOfOutput(p)}, {}, {}});
+            } else if (outType != dataType) {
+              const RowValue castOut = emit("cast", {picked}, {ArgBinding::typeOfOutput(p)});
+              nodes.push_back(
+                  RowGraphNode{"reshape", {castOut}, RowValue::output(p), {ArgBinding::dimsOfOutput(p)}, {}, {}});
+            } else {
+              nodes.push_back(
+                  RowGraphNode{"reshape", {picked}, RowValue::output(p), {ArgBinding::dimsOfOutput(p)}, {}, {}});
+            }
+          }
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // barnes_symmetrized above kMaxTransposeRankMatrix (1 << 20): O(E log^2 E) GPU RowGraph over
+  // top_k stable sort + O(log N) binary search, avoiding N*N pair tables and [2E, N] dense rank masks.
+  if (row->name == "barnes_symmetrized" && s.inputs.size() == 3 && s.outputs.size() == 3 &&
+      s.inputs[0].shape.size() == 1 && s.inputs[1].shape.size() == 1 && s.inputs[2].shape.size() == 1 &&
+      s.inputs[0].type == DataType::INT32 && s.inputs[1].type == DataType::INT32 &&
+      s.outputs[0].type == DataType::INT32 && s.outputs[1].type == DataType::INT32) {
+    const LongType n = s.inputs[0].shape[0] - 1;
+    const LongType edges = s.inputs[1].shape[0];
+    const DataType valT = s.inputs[2].type;
+    const bool numericVal = (DataTypeUtils::isR(valT) && valT != DataType::FLOAT8 && valT != DataType::FLOAT8_E5M2) ||
+                            (DataTypeUtils::isIntegerType(valT) && valT != DataType::BOOL);
+    const LongType len = s.outputs[2].elements();
+    constexpr LongType kDenseBound = LongType{1} << 20;
+    if (n > 0 && edges > 0 && s.inputs[2].shape[0] == edges && numericVal && s.outputs[2].type == valT &&
+        (s.iArgs.empty() || s.iArgs[0] == n) && s.outputs[0].elements() == n + 1 &&
+        s.outputs[1].elements() == len && len > 0 && len <= 2 * edges &&
+        (n > kDenseBound / n || n > kDenseBound / (2 * edges))) {
+      RowGraph graph;
+      graph.opLabel = "barnes_symmetrized_large";
+      graph.realInputs = 3;
+      graph.realOutputs = 3;
+      graph.rank = 1;
+      graph.inputRanks = {1, 1, 1};
+      auto& nodes = graph.nodes;
+      using namespace large_indexed;
+      const ArgBinding asI64 = litI(static_cast<LongType>(DataType::INT64));
+      const ArgBinding asI32 = litI(static_cast<LongType>(DataType::INT32));
+
+      const RowValue rowP64 = emitNode(nodes, "cast", {RowValue::input(0)}, {asI64});
+      const RowValue colIdx = emitNode(nodes, "cast", {RowValue::input(1)}, {asI64});
+      const RowValue zerosE = emitNode(nodes, "zeros_as", {colIdx});
+      const RowValue zero1 = emitSlice1d(nodes, zerosE, 0, 1);
+      const RowValue one1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(1.0)});
+      const RowValue rows1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(static_cast<double>(n))});
+      const RowValue negOne1 = emitNode(nodes, "set_scalar", {zero1}, {}, {litD(-1.0)});
+      const RowValue edgeIota = emitIota1d(nodes, one1, edges);
+
+      // row(i) = upper_bound(rowP, i) - 1 (rowP is sorted non-decreasing of length N + 1).
+      const RowValue rowIds =
+          emitNode(nodes, "subtract", {emitBinarySearchLoop(nodes, rowP64, edgeIota, n + 1, /*upperBound=*/true), one1});
+
+      // Reverse edge lookup: sort pair = row * N + col stably, binary-search reversed = col * N + row.
+      const RowValue pair = emitNode(nodes, "add", {emitNode(nodes, "multiply", {rowIds, rows1}), colIdx});
+      const RowValue reversed = emitNode(nodes, "add", {emitNode(nodes, "multiply", {colIdx, rows1}), rowIds});
+      RowValue sortedPair = pair;
+      RowValue pairOrder = edgeIota;
+      if (edges > 1) {
+        const auto sp = emitStableAscSortInt64(nodes, pair, edges);
+        sortedPair = sp.first;
+        pairOrder = sp.second;
+      }
+      const RowValue ubRev = emitBinarySearchLoop(nodes, sortedPair, reversed, edges, /*upperBound=*/true);
+      const RowValue posRev = emitNode(nodes, "maximum", {emitNode(nodes, "subtract", {ubRev, one1}), zero1});
+      const RowValue foundPair = emitNode(nodes, "gather", {sortedPair, posRev}, {litI(0)}, {}, {litB(false)});
+      const RowValue present = emitNode(
+          nodes, "boolean_and",
+          {emitNode(nodes, "greater", {ubRev, zero1}), emitNode(nodes, "equals", {foundPair, reversed})});
+      const RowValue absent = emitNode(nodes, "boolean_not", {present});
+      const RowValue mLast = emitNode(
+          nodes, "Where",
+          {present, emitNode(nodes, "gather", {pairOrder, posRev}, {litI(0)}, {}, {litB(false)}), negOne1});
+
+      const RowValue partner = emitNode(
+          nodes, "gather", {RowValue::input(2), emitNode(nodes, "Where", {present, mLast, zerosE})},
+          {litI(0)}, {}, {litB(false)});
+      const RowValue summed = emitNode(
+          nodes, "Where", {present, emitNode(nodes, "add", {RowValue::input(2), partner}), RowValue::input(2)});
+      const RowValue two = emitNode(nodes, "set_scalar", {emitNode(nodes, "zeros_as", {summed})}, {}, {litD(2.0)});
+      const RowValue value = emitNode(nodes, "divide", {summed, two});
+      const RowValue emits = emitNode(nodes, "boolean_or", {absent, emitNode(nodes, "less_equal", {rowIds, colIdx})});
+      const RowValue mirrored = emitNode(nodes, "boolean_and", {emits, emitNode(nodes, "not_equals", {rowIds, colIdx})});
+
+      auto interleaved = [&](RowValue own, RowValue mirror) {
+        const RowValue ownCol = emitNode(nodes, "reshape", {own}, {litI(edges), litI(1)});
+        const RowValue mirrorCol = emitNode(nodes, "reshape", {mirror}, {litI(edges), litI(1)});
+        return emitNode(nodes, "reshape", {emitNode(nodes, "concat", {ownCol, mirrorCol}, {litI(1)})},
+                        {litI(2 * edges)});
+      };
+      const RowValue entryRow = interleaved(rowIds, colIdx);
+      const RowValue entryCol = interleaved(colIdx, rowIds);
+      const RowValue entryStored =
+          interleaved(emitNode(nodes, "cast", {emits}, {asI64}), emitNode(nodes, "cast", {mirrored}, {asI64}));
+      const RowValue entryValue = interleaved(value, value);
+
+      // Row counts: outgoing edges per row + absent incoming edges per column.
+      const RowValue nRange = emitIota1d(nodes, one1, n + 1);
+      const RowValue perRow =
+          emitNode(nodes, "subtract", {emitSlice1d(nodes, rowP64, 1, n), emitSlice1d(nodes, rowP64, 0, n)});
+      const RowValue absentCol = emitNode(nodes, "Where", {absent, colIdx, rows1});
+      RowValue sortedAbsCol = absentCol;
+      if (edges > 1) sortedAbsCol = emitStableAscSortInt64(nodes, absentCol, edges).first;
+      const RowValue absBounds = emitBinarySearchLoop(nodes, sortedAbsCol, nRange, edges, /*upperBound=*/false);
+      const RowValue mirroredIn =
+          emitNode(nodes, "subtract", {emitSlice1d(nodes, absBounds, 1, n), emitSlice1d(nodes, absBounds, 0, n)});
+      const RowValue counts = emitNode(nodes, "add", {perRow, mirroredIn});
+      const RowValue offsets =
+          emitNode(nodes, "cumsum", {emitNode(nodes, "concat", {counts, zero1}, {litI(0)})}, {litI(1), litI(0)});
+
+      // Stably sort the 2E candidates by (stored ? row : N); top_k breaks ties by original candidate ordinal,
+      // producing exact sequential store order for every row.
+      const RowValue candKey =
+          emitNode(nodes, "Where", {emitNode(nodes, "greater", {entryStored, zero1}), entryRow, rows1});
+      const RowValue sortedCandOrd = emitStableAscSortInt64(nodes, candKey, 2 * edges).second;
+      const RowValue picks = emitSlice1d(nodes, sortedCandOrd, 0, len);
+
+      const RowValue rowsOut = emitNode(nodes, "cast", {offsets}, {asI32});
+      nodes.push_back(RowGraphNode{"reshape", {rowsOut}, RowValue::output(0), {ArgBinding::dimsOfOutput(0)}, {}, {}});
+      const RowValue colsOut =
+          emitNode(nodes, "cast", {emitNode(nodes, "gather", {entryCol, picks}, {litI(0)}, {}, {litB(false)})}, {asI32});
+      nodes.push_back(RowGraphNode{"reshape", {colsOut}, RowValue::output(1), {ArgBinding::dimsOfOutput(1)}, {}, {}});
+      const RowValue valsOut = emitNode(nodes, "gather", {entryValue, picks}, {litI(0)}, {}, {litB(false)});
+      nodes.push_back(RowGraphNode{"reshape", {valsOut}, RowValue::output(2), {ArgBinding::dimsOfOutput(2)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // dropout_bp: when keepProb >= 1.0 (or inverted && p <= 0.0), native returns gradOut directly
+  // without multiplying by mask (dropout.cpp:155-176).
+  if (row->name == "dropout_bp" && s.inputs.size() == 3 && s.outputs.size() == 1 && !s.tArgs.empty()) {
+    const double p = s.tArgs[0];
+    const bool inverted = !s.bArgs.empty() && s.bArgs[0] != 0;
+    if (inverted ? (p <= 0.0) : (p >= 1.0)) {
+      RowGraph graph;
+      graph.opLabel = "dropout_bp";
+      graph.realInputs = 3;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2};
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(2)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // fused_layer_norm / fused_rms_norm_swiglu into a caller-provided output of another non-FP8 float dtype:
+  // compute in the input's float dtype and cast once to the output's dtype.
+  if ((row->name == "fused_layer_norm" || row->name == "fused_rms_norm_swiglu") && !s.inputs.empty() &&
+      s.outputs.size() == 1) {
+    const DataType inType = s.inputs[0].type;
+    const DataType outType = s.outputs[0].type;
+    auto isPlainFloat = [](DataType dt) {
+      return DataTypeUtils::isR(dt) && dt != DataType::FLOAT8 && dt != DataType::FLOAT8_E5M2;
+    };
+    if (inType != outType && isPlainFloat(inType) && isPlainFloat(outType)) {
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+      std::vector<RowValue> ins;
+      ins.reserve(s.inputs.size());
+      for (int idx = 0; idx < graph.realInputs; ++idx) ins.push_back(RowValue::input(idx));
+      std::vector<ArgBinding> iArgs;
+      for (LongType v : s.iArgs) iArgs.push_back(lit(v));
+      std::vector<ArgBinding> tArgs;
+      for (double v : s.tArgs) tArgs.push_back(ArgBinding::literal(v));
+      std::vector<ArgBinding> bArgs;
+      for (uint8_t v : s.bArgs) bArgs.push_back(ArgBinding::literalBoolArg(v != 0));
+      graph.nodes.push_back(
+          RowGraphNode{row->name, std::move(ins), RowValue::node(0), std::move(iArgs), std::move(tArgs), std::move(bArgs)});
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::node(0)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  auto isPlainFloat = [](DataType dt) {
+    return DataTypeUtils::isR(dt) && dt != DataType::FLOAT8 && dt != DataType::FLOAT8_E5M2;
+  };
+
+  // clip_by_global_norm variadic N-input form (N >= 2 inputs -> N + 1 outputs).
+  if (row->name == "clip_by_global_norm" && s.inputs.size() >= 2 && s.outputs.size() == s.inputs.size() + 1 &&
+      !s.tArgs.empty()) {
+    const int n = static_cast<int>(s.inputs.size());
+    bool valid = true;
+    for (int i = 0; i < n && valid; ++i) {
+      if (DataTypeUtils::isS(s.inputs[static_cast<size_t>(i)].type) ||
+          !isPlainFloat(s.outputs[static_cast<size_t>(i)].type) ||
+          s.inputs[static_cast<size_t>(i)].elements() == 0)
+        valid = false;
+    }
+    if (valid && isPlainFloat(s.outputs[static_cast<size_t>(n)].type)) {
+      RowGraph graph;
+      graph.opLabel = "clip_by_global_norm";
+      graph.realInputs = n;
+      graph.realOutputs = n + 1;
+      graph.rank = -1;
+      for (int i = 1; i < n; ++i) graph.anyRankInputs.push_back(i);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      const ArgBinding doubleType = lit(static_cast<LongType>(DataType::DOUBLE));
+      const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+      std::vector<RowValue> zs(static_cast<size_t>(n));
+      RowValue sumSq = RowValue::node(0);
+      for (int i = 0; i < n; ++i) {
+        const ArgBinding outT = ArgBinding::typeOfOutput(i);
+        zs[static_cast<size_t>(i)] = emit("cast", {RowValue::input(i)}, {outT});
+        const RowValue norm = emit("reduce_norm2", {zs[static_cast<size_t>(i)]}, {}, {}, {keepFalse});
+        const RowValue normD = emit("cast", {norm}, {doubleType});
+        const RowValue sq = emit("multiply", {normD, normD});
+        sumSq = (i == 0) ? sq : emit("add", {sumSq, sq});
+      }
+      const RowValue globalNorm = emit("sqrt", {sumSq});
+      nodes.push_back(RowGraphNode{"cast", {globalNorm}, RowValue::output(n), {ArgBinding::typeOfOutput(n)}, {}, {}});
+      const RowValue zero = emit("zeros_as", {globalNorm});
+      const RowValue clip = emit("set_scalar", {zero}, {}, {ArgBinding::parentTArg(0, 0.0)});
+      const RowValue factorD = emit("divide", {clip, globalNorm});
+      const RowValue kept = emit("less_equal", {globalNorm, clip});
+      for (int i = 0; i < n; ++i) {
+        const RowValue factor = emit("cast", {factorD}, {ArgBinding::typeOfOutput(i)});
+        const RowValue scaled = emit("multiply", {zs[static_cast<size_t>(i)], factor});
+        nodes.push_back(
+            RowGraphNode{"Where", {kept, zs[static_cast<size_t>(i)], scaled}, RowValue::output(i), {}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // normalize_moments with non-floating / mixed inputs (ADR-0131 value-input cast before 2-output MAP call).
+  if (row->name == "normalize_moments" && s.inputs.size() == 3 && s.outputs.size() == 2 &&
+      isPlainFloat(s.outputs[0].type)) {
+    const DataType targetType = s.outputs[0].type;
+    bool needsCast = false;
+    for (const SlotOperand& in : s.inputs) {
+      if (in.type != targetType) needsCast = true;
+    }
+    if (needsCast) {
+      RowGraph graph;
+      graph.opLabel = "normalize_moments";
+      graph.realInputs = 3;
+      graph.realOutputs = 2;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2};
+      auto& nodes = graph.nodes;
+      std::vector<RowValue> ins;
+      ins.reserve(3);
+      for (int i = 0; i < 3; ++i) {
+        if (s.inputs[static_cast<size_t>(i)].type != targetType) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{"cast", {RowValue::input(i)}, RowValue::node(id),
+                                       {lit(static_cast<LongType>(targetType))}, {}, {}});
+          ins.push_back(RowValue::node(id));
+        } else {
+          ins.push_back(RowValue::input(i));
+        }
+      }
+      std::vector<ArgBinding> tArgs;
+      for (double v : s.tArgs) tArgs.push_back(ArgBinding::literal(v));
+      RowGraphNode call;
+      call.rowName = "normalize_moments";
+      call.operands = std::move(ins);
+      call.result = RowValue::output(0);
+      call.moreResults.push_back(RowValue::output(1));
+      call.tArgs = std::move(tArgs);
+      nodes.push_back(std::move(call));
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // Adapter backward ops (lora_matmul_bp, lokr_matmul_bp, loha_matmul_bp, dora_matmul_bp) with mixed/non-floating
+  // operands (widened_gradient_operands.h + ValueInputStage in the operands' joined floating type). Inline/flatten
+  // row->composite directly between input casts and output casts (describeRowGraph does not nest composite row-calls).
+  if ((row->name == "lora_matmul_bp" || row->name == "lokr_matmul_bp" || row->name == "loha_matmul_bp" ||
+       row->name == "dora_matmul_bp") &&
+      row->composite != nullptr && !s.inputs.empty() && !s.outputs.empty() && s.dArgs.empty() && s.sArgs.empty()) {
+    bool uniformPlainFloat = isPlainFloat(s.outputs[0].type);
+    const DataType firstOut = s.outputs[0].type;
+    for (const SlotOperand& in : s.inputs) uniformPlainFloat = uniformPlainFloat && in.type == firstOut;
+    for (const SlotOperand& out : s.outputs) uniformPlainFloat = uniformPlainFloat && out.type == firstOut;
+    if (!uniformPlainFloat) {
+      bool hasDouble = false, hasFloat = false, hasHalf = false, hasBf16 = false, hasFp8 = false;
+      auto scan = [&](DataType dt) {
+        if (dt == DataType::DOUBLE) hasDouble = true;
+        else if (dt == DataType::FLOAT32) hasFloat = true;
+        else if (dt == DataType::HALF) hasHalf = true;
+        else if (dt == DataType::BFLOAT16) hasBf16 = true;
+        else if (dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2) hasFp8 = true;
+      };
+      for (const SlotOperand& in : s.inputs) scan(in.type);
+      for (const SlotOperand& out : s.outputs) scan(out.type);
+      const DataType joinType = hasDouble                                      ? DataType::DOUBLE
+                                : (hasFloat || hasFp8 || (hasHalf && hasBf16)) ? DataType::FLOAT32
+                                : hasBf16                                      ? DataType::BFLOAT16
+                                : hasHalf                                      ? DataType::HALF
+                                                                               : DataType::FLOAT32;
+      const RowGraph& baseGraph = *row->composite;
+      std::vector<int> castNode(s.inputs.size(), -1);
+      int casts = 0;
+      for (size_t i = 0; i < s.inputs.size(); ++i) {
+        if (s.inputs[i].type != joinType) castNode[i] = casts++;
+      }
+      auto convertedInput = [&](const RowValue& v) -> int {
+        if (v.kind != RowValue::Kind::INPUT) return -1;
+        const int idx = v.resolveInputIndex(s);
+        return (idx >= 0 && static_cast<size_t>(idx) < castNode.size() && castNode[static_cast<size_t>(idx)] >= 0)
+                   ? idx
+                   : -1;
+      };
+      std::vector<RowValue> source(s.inputs.size());
+      for (size_t i = 0; i < s.inputs.size(); ++i) source[i] = RowValue::input(static_cast<int>(i));
+      for (const RowGraphNode& node : baseGraph.nodes) {
+        for (const RowValue& operand : node.operands) {
+          const int idx = convertedInput(operand);
+          if (idx < 0) continue;
+          RowValue& read = source[static_cast<size_t>(idx)];
+          read.liftRank = read.liftRank || operand.liftRank;
+          read.foldLeadingRank = read.foldLeadingRank || operand.foldLeadingRank;
+        }
+      }
+      RowGraph graph = baseGraph;
+      graph.nodes.clear();
+      graph.nodes.reserve(baseGraph.nodes.size() + static_cast<size_t>(casts) + s.outputs.size());
+      for (size_t i = 0; i < s.inputs.size(); ++i) {
+        if (castNode[i] < 0) continue;
+        RowGraphNode cast;
+        cast.rowName = "cast";
+        cast.operands = {source[i]};
+        cast.result = RowValue::node(castNode[i]);
+        cast.iArgs = {lit(static_cast<LongType>(joinType))};
+        graph.nodes.push_back(std::move(cast));
+      }
+      auto moved = [&](RowValue v) {
+        if (v.kind == RowValue::Kind::NODE) {
+          v.index += casts;
+          if (v.guardArgIndex >= 0) v.guardAltIndex += casts;
+          return v;
+        }
+        const int idx = convertedInput(v);
+        return idx < 0 ? v : RowValue::node(castNode[static_cast<size_t>(idx)]);
+      };
+      const std::function<void(ArgBinding&)> shiftBinding = [&](ArgBinding& binding) {
+        if (binding.kind == ArgBinding::Kind::SHAPE && binding.shapeValueNode >= 0) binding.shapeValueNode += casts;
+        for (ArgBinding& term : binding.arithTerms) shiftBinding(term);
+      };
+      struct PendingOutCast {
+        RowValue src;
+        int outIdx;
+        DataType dstType;
+      };
+      std::vector<PendingOutCast> pendingOutputCasts;
+      for (const RowGraphNode& node : baseGraph.nodes) {
+        RowGraphNode copy = node;
+        const int nodeIdx = static_cast<int>(graph.nodes.size());
+        for (RowValue& operand : copy.operands) operand = moved(operand);
+        if (copy.result.kind == RowValue::Kind::NODE) {
+          copy.result.index += casts;
+        } else if (copy.result.kind == RowValue::Kind::OUTPUT && copy.result.index >= 0 &&
+                   static_cast<size_t>(copy.result.index) < s.outputs.size() &&
+                   s.outputs[static_cast<size_t>(copy.result.index)].type != joinType) {
+          const int outIdx = copy.result.index;
+          copy.result = RowValue::node(nodeIdx);
+          pendingOutputCasts.push_back({RowValue::node(nodeIdx), outIdx, s.outputs[static_cast<size_t>(outIdx)].type});
+        }
+        for (size_t m = 0; m < copy.moreResults.size(); ++m) {
+          RowValue& extra = copy.moreResults[m];
+          if (extra.kind == RowValue::Kind::NODE) {
+            extra.index += casts;
+          } else if (extra.kind == RowValue::Kind::OUTPUT && extra.index >= 0 &&
+                     static_cast<size_t>(extra.index) < s.outputs.size() &&
+                     s.outputs[static_cast<size_t>(extra.index)].type != joinType) {
+            const int outIdx = extra.index;
+            extra = RowValue::nodeResult(nodeIdx, static_cast<int>(m) + 1);
+            pendingOutputCasts.push_back(
+                {RowValue::nodeResult(nodeIdx, static_cast<int>(m) + 1), outIdx,
+                 s.outputs[static_cast<size_t>(outIdx)].type});
+          }
+        }
+        for (ArgBinding& binding : copy.iArgs) shiftBinding(binding);
+        for (ArgBinding& binding : copy.storeCoords) shiftBinding(binding);
+        graph.nodes.push_back(std::move(copy));
+      }
+      for (const PendingOutCast& outCast : pendingOutputCasts) {
+        RowGraphNode cast;
+        cast.rowName = "cast";
+        cast.operands = {outCast.src};
+        cast.result = RowValue::output(outCast.outIdx);
+        cast.iArgs = {lit(static_cast<LongType>(outCast.dstType))};
+        graph.nodes.push_back(std::move(cast));
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // Mixed-dtype / non-floating convolution and convolution-gradient calls (WidenedGradientOperands + ADR-0131).
+  // Compute in the promotion join of all value inputs and outputs, then round each output once to its target type.
+  // Exclude quantized forward deconv2d ((UINT8|INT8) x INT8 -> float) so describeQuantizedConvolution enforces the
+  // int32 accumulation term bound and FLOAT32 output/bias contract.
+  const bool quantizedForwardDeconv2d =
+      row->name == "deconv2d" && s.inputs.size() >= 2 &&
+      isQuantizedConvolutionPair(s.inputs[0].type, s.inputs[1].type);
+  if ((row->name == "conv1d_bp" || row->name == "conv2d_bp" || row->name == "conv2d_input_bp" ||
+       row->name == "conv3dnew_bp" || row->name == "depthwise_conv2d_bp" ||
+       (row->name == "deconv2d" && !quantizedForwardDeconv2d) ||
+       row->name == "deconv2d_bp" || row->name == "deconv2d_tf" || row->name == "deconv3d_bp" ||
+       row->name == "deconv3d_tf") &&
+      !s.inputs.empty() && !s.outputs.empty() && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool hasShapeInput0 =
+        (row->name == "conv2d_input_bp" || row->name == "deconv2d_tf" || row->name == "deconv3d_tf");
+    bool allOutPlainFloat = true;
+    for (const SlotOperand& out : s.outputs) allOutPlainFloat = allOutPlainFloat && isPlainFloat(out.type);
+    bool hasDouble = false, hasFloat = false, hasHalf = false, hasBf16 = false, hasFp8 = false, hasString = false;
+    auto scanConv = [&](DataType dt) {
+      if (dt == DataType::DOUBLE) hasDouble = true;
+      else if (dt == DataType::FLOAT32) hasFloat = true;
+      else if (dt == DataType::HALF) hasHalf = true;
+      else if (dt == DataType::BFLOAT16) hasBf16 = true;
+      else if (dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2) hasFp8 = true;
+      else if (DataTypeUtils::isS(dt)) hasString = true;
+    };
+    for (size_t i = hasShapeInput0 ? 1u : 0u; i < s.inputs.size(); ++i) scanConv(s.inputs[i].type);
+    for (const SlotOperand& out : s.outputs) scanConv(out.type);
+    const DataType joinType = hasDouble                                      ? DataType::DOUBLE
+                              : (hasFloat || hasFp8 || (hasHalf && hasBf16)) ? DataType::FLOAT32
+                              : hasBf16                                      ? DataType::BFLOAT16
+                              : hasHalf                                      ? DataType::HALF
+                                                                             : DataType::FLOAT32;
+    bool needsCast = false;
+    for (size_t i = hasShapeInput0 ? 1u : 0u; i < s.inputs.size(); ++i) {
+      if (s.inputs[i].type != joinType) needsCast = true;
+    }
+    for (const SlotOperand& out : s.outputs) {
+      if (out.type != joinType) needsCast = true;
+    }
+    if (allOutPlainFloat && needsCast && !hasString) {
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = static_cast<int>(s.outputs.size());
+      graph.rank = -1;
+      for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+      auto& nodes = graph.nodes;
+      std::vector<RowValue> ins;
+      ins.reserve(s.inputs.size());
+      for (size_t i = 0; i < s.inputs.size(); ++i) {
+        if ((!hasShapeInput0 || i > 0) && s.inputs[i].type != joinType) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{"cast", {RowValue::input(static_cast<int>(i))}, RowValue::node(id),
+                                       {lit(static_cast<LongType>(joinType))}, {}, {}});
+          ins.push_back(RowValue::node(id));
+        } else {
+          ins.push_back(RowValue::input(static_cast<int>(i)));
+        }
+      }
+      const int callId = static_cast<int>(nodes.size());
+      struct OutCast {
+        RowValue src;
+        int outIdx;
+        DataType dstType;
+      };
+      std::vector<OutCast> outCasts;
+      RowGraphNode call;
+      call.rowName = row->name;
+      call.operands = std::move(ins);
+      if (s.outputs[0].type != joinType) {
+        call.result = RowValue::node(callId);
+        outCasts.push_back({RowValue::node(callId), 0, s.outputs[0].type});
+      } else {
+        call.result = RowValue::output(0);
+      }
+      for (size_t o = 1; o < s.outputs.size(); ++o) {
+        if (s.outputs[o].type != joinType) {
+          call.moreResults.push_back(RowValue::nodeResult(callId, static_cast<int>(o)));
+          outCasts.push_back({RowValue::nodeResult(callId, static_cast<int>(o)), static_cast<int>(o),
+                              s.outputs[o].type});
+        } else {
+          call.moreResults.push_back(RowValue::output(static_cast<int>(o)));
+        }
+      }
+      for (LongType v : s.iArgs) call.iArgs.push_back(lit(v));
+      for (double v : s.tArgs) call.tArgs.push_back(ArgBinding::literal(v));
+      for (uint8_t v : s.bArgs) call.bArgs.push_back(ArgBinding::literalBoolArg(v != 0));
+      nodes.push_back(std::move(call));
+      for (const OutCast& oc : outCasts) {
+        nodes.push_back(RowGraphNode{"cast", {oc.src}, RowValue::output(oc.outIdx),
+                                     {lit(static_cast<LongType>(oc.dstType))}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // cumsum / cumprod with floating input into an integer or bool output: native converts each input element to the
+  // output type (truncating floats with NaN -> 0) before scanning in the output type. Running cast first avoids
+  // SIMT WIDEN(float -> INTEGRAL) truthiness semantics (CountNonZero).
+  if ((row->name == "cumsum" || row->name == "cumprod") && !s.inputs.empty() && s.outputs.size() == 1 &&
+      DataTypeUtils::isR(s.inputs[0].type) &&
+      (DataTypeUtils::isZ(s.outputs[0].type) || s.outputs[0].type == DataType::BOOL) &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    RowGraph graph;
+    graph.opLabel = row->name.c_str();
+    graph.realInputs = static_cast<int>(s.inputs.size());
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+    graph.nodes.push_back(RowGraphNode{"cast", {RowValue::input(0)}, RowValue::node(0),
+                                       {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+    RowGraphNode call;
+    call.rowName = row->name;
+    call.operands.push_back(RowValue::node(0));
+    for (size_t i = 1; i < s.inputs.size(); ++i) call.operands.push_back(RowValue::input(static_cast<int>(i)));
+    call.result = RowValue::output(0);
+    for (LongType v : s.iArgs) call.iArgs.push_back(lit(v));
+    for (double v : s.tArgs) call.tArgs.push_back(ArgBinding::literal(v));
+    for (uint8_t v : s.bArgs) call.bArgs.push_back(ArgBinding::literalBoolArg(v != 0));
+    graph.nodes.push_back(std::move(call));
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // draw_bounding_boxes with zero boxes / empty images (copy images) or empty color table (DefaultColorTable(C)).
+  if (row->name == "draw_bounding_boxes" && s.inputs.size() == 3 && s.outputs.size() == 1) {
+    const auto& img = s.inputs[0].shape;
+    const auto& boxes = s.inputs[1].shape;
+    const auto& colors = s.inputs[2].shape;
+    const DataType imgT = s.inputs[0].type;
+    const DataType boxT = s.inputs[1].type;
+    const DataType colT = s.inputs[2].type;
+    const bool validBasic = img.size() == 4 && boxes.size() == 3 && colors.size() == 2 &&
+                            img[0] >= 0 && img[1] >= 0 && img[2] >= 0 && (img[3] == 1 || img[3] == 3 || img[3] == 4) &&
+                            boxes[0] == img[0] && boxes[1] >= 0 && boxes[2] == 4 && colors[0] >= 0 &&
+                            s.outputs[0].shape == img && s.outputs[0].type == imgT &&
+                            DataTypeUtils::isR(imgT) && DataTypeUtils::isR(boxT) && DataTypeUtils::isR(colT) &&
+                            imgT != DataType::FLOAT8 && imgT != DataType::FLOAT8_E5M2 &&
+                            boxT != DataType::FLOAT8 && boxT != DataType::FLOAT8_E5M2 &&
+                            colT != DataType::FLOAT8 && colT != DataType::FLOAT8_E5M2;
+    if (validBasic && (boxes[1] == 0 || img[0] == 0 || img[1] == 0 || img[2] == 0)) {
+      d.kind = RowProgramKind::CAST;
+      d.castPairs = {RowDispatch::CastPair{0, CastProgram{CastStep::IDENTITY, imgT, imgT}}};
+      bindTypes(d, imgT, imgT);
+      return true;
+    }
+    if (validBasic && img[0] > 0 && img[1] > 0 && img[2] > 0 && boxes[1] > 0 && colors[0] == 0) {
+      const LongType C = img[3];
+      const bool kBoxesDouble = (boxT == DataType::DOUBLE);
+      RowGraph graph;
+      graph.opLabel = "draw_bounding_boxes";
+      graph.realInputs = 3;
+      graph.realOutputs = 1;
+      graph.rank = 4;
+      graph.inputRanks = {4, 3, 2};
+      auto& nodes = graph.nodes;
+      auto emit = [&](const char* op, std::vector<RowValue> ins, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{op, std::move(ins), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      const ArgBinding d0 = lit(0), d1 = lit(1), d2 = lit(2), d3 = lit(3);
+      const ArgBinding i64Type = lit(static_cast<LongType>(DataType::INT64));
+      const ArgBinding outTypeArg = lit(static_cast<LongType>(imgT));
+      const ArgBinding boxAccType =
+          lit(static_cast<LongType>(kBoxesDouble ? DataType::DOUBLE : DataType::FLOAT32));
+      const ArgBinding B = ArgBinding::shapeOfInput(0, 0, 1);
+      const ArgBinding H = ArgBinding::shapeOfInput(0, 1, 2);
+      const ArgBinding W = ArgBinding::shapeOfInput(0, 2, 3);
+      const ArgBinding N = ArgBinding::shapeOfInput(1, 1, 2);
+
+      const RowValue hSize = emit("size_at", {RowValue::input(0)}, {d1});
+      const RowValue wSize = emit("size_at", {RowValue::input(0)}, {d2});
+      const RowValue nSize = emit("size_at", {RowValue::input(1)}, {d1});
+      const RowValue zero64 = emit("subtract", {hSize, hSize});
+      const RowValue one64 = emit("divide", {hSize, hSize});
+      const RowValue negOne64 = emit("subtract", {zero64, one64});
+      const RowValue hM1 = emit("cast", {emit("subtract", {hSize, one64})}, {boxAccType});
+      const RowValue wM1 = emit("cast", {emit("subtract", {wSize, one64})}, {boxAccType});
+
+      const RowValue boxesAcc = emit("cast", {RowValue::input(1)}, {boxAccType});
+      const RowValue yMinF = emit("slice", {boxesAcc}, {d0, d0, d0, B, N, d1});
+      const RowValue xMinF = emit("slice", {boxesAcc}, {d0, d0, d1, B, N, d1});
+      const RowValue yMaxF = emit("slice", {boxesAcc}, {d0, d0, d2, B, N, d1});
+      const RowValue xMaxF = emit("slice", {boxesAcc}, {d0, d0, d3, B, N, d1});
+
+      const RowValue rowStart = emit("reshape", {emit("cast", {emit("multiply", {yMinF, hM1})}, {i64Type})}, {B, d1, d1, N});
+      const RowValue colStart = emit("reshape", {emit("cast", {emit("multiply", {xMinF, wM1})}, {i64Type})}, {B, d1, d1, N});
+      const RowValue rowEnd = emit("reshape", {emit("cast", {emit("multiply", {yMaxF, hM1})}, {i64Type})}, {B, d1, d1, N});
+      const RowValue colEnd = emit("reshape", {emit("cast", {emit("multiply", {xMaxF, wM1})}, {i64Type})}, {B, d1, d1, N});
+
+      const RowValue v12 = emit("boolean_and", {emit("less_equal", {rowStart, rowEnd}),
+                                                emit("less_equal", {colStart, colEnd})});
+      const RowValue v34 = emit("boolean_and", {emit("less", {rowStart, hSize}),
+                                                emit("greater_equal", {rowEnd, zero64})});
+      const RowValue v56 = emit("boolean_and", {emit("less", {colStart, wSize}),
+                                                emit("greater_equal", {colEnd, zero64})});
+      const RowValue valid = emit("boolean_and", {emit("boolean_and", {v12, v34}), v56});
+
+      const RowValue hGrid = emit("reshape", {emit("range", {zero64, hSize, one64})}, {d1, H, d1, d1});
+      const RowValue wGrid = emit("reshape", {emit("range", {zero64, wSize, one64})}, {d1, d1, W, d1});
+      const RowValue inRowBand = emit("boolean_and", {emit("greater_equal", {hGrid, rowStart}),
+                                                      emit("less_equal", {hGrid, rowEnd})});
+      const RowValue inColBand = emit("boolean_and", {emit("greater_equal", {wGrid, colStart}),
+                                                      emit("less_equal", {wGrid, colEnd})});
+      const RowValue onRowEdge = emit("boolean_or", {emit("equals", {hGrid, rowStart}),
+                                                     emit("equals", {hGrid, rowEnd})});
+      const RowValue onColEdge = emit("boolean_or", {emit("equals", {wGrid, colStart}),
+                                                     emit("equals", {wGrid, colEnd})});
+      const RowValue hit = emit("boolean_and", {valid, emit("boolean_or", {emit("boolean_and", {onRowEdge, inColBand}),
+                                                                           emit("boolean_and", {onColEdge, inRowBand})})});
+
+      const RowValue boxIdx = emit("reshape", {emit("range", {zero64, nSize, one64})}, {d1, d1, d1, N});
+      const RowValue hitIdx = emit("Where", {hit, boxIdx, negOne64});
+      const RowValue winner = emit("reduce_max", {hitIdx}, {d3}, {}, {ArgBinding::literalBoolArg(false)});
+      const RowValue hasHit = emit("greater_equal", {winner, zero64});
+      const RowValue hasHit4 = emit("reshape", {hasHit}, {B, H, W, d1});
+      RowValue picked = RowValue::node(0);
+      if (C == 1) {
+        picked = emit("ones_as", {RowValue::input(0)});
+      } else {
+        // DefaultColorTable(C) from helpers/cpu/image_draw_bounding_boxes.cpp:105-124.
+        static constexpr double kDefaultColors[10][4] = {
+            {1.0, 1.0, 0.0, 1.0}, {0.0, 0.0, 1.0, 1.0}, {1.0, 0.0, 0.0, 1.0}, {0.0, 1.0, 0.0, 1.0},
+            {0.5, 0.0, 0.5, 1.0}, {0.5, 0.5, 0.0, 1.0}, {0.5, 0.0, 0.0, 1.0}, {0.0, 0.0, 0.5, 1.0},
+            {0.0, 1.0, 1.0, 1.0}, {1.0, 0.0, 1.0, 1.0}};
+        const RowValue safeWinner = emit("Where", {hasHit, winner, zero64});
+        const RowValue ten64 = emit("add_scalar", {zero64}, {}, {ArgBinding::literal(10.0)});
+        const RowValue colorIdx = emit("floormod", {safeWinner, ten64});
+        const RowValue zeroMap = emit("zeros_as", {colorIdx});
+        const RowValue zeroOut = emit("cast", {zeroMap}, {outTypeArg});
+        const RowValue oneOut = emit("add_scalar", {zeroOut}, {}, {ArgBinding::literal(1.0)});
+        const RowValue halfOut = emit("add_scalar", {zeroOut}, {}, {ArgBinding::literal(0.5)});
+        std::vector<RowValue> eqRow(10, RowValue::node(0));
+        for (int r = 0; r < 10; ++r) {
+          const RowValue rScalar = emit("add_scalar", {zero64}, {}, {ArgBinding::literal(static_cast<double>(r))});
+          eqRow[static_cast<size_t>(r)] = emit("equals", {colorIdx, rScalar});
+        }
+        std::vector<RowValue> chPlanes;
+        chPlanes.reserve(static_cast<size_t>(C));
+        for (LongType ch = 0; ch < C; ++ch) {
+          RowValue plane = (ch == 3) ? oneOut : zeroOut;
+          if (ch < 3) {
+            for (int r = 0; r < 10; ++r) {
+              const double v = kDefaultColors[r][static_cast<size_t>(ch)];
+              if (v == 0.0) continue;
+              const RowValue cVal = (v == 1.0) ? oneOut : halfOut;
+              plane = emit("Where", {eqRow[static_cast<size_t>(r)], cVal, plane});
+            }
+          }
+          chPlanes.push_back(emit("reshape", {plane}, {B, H, W, d1}));
+        }
+        picked = emit("concat", std::move(chPlanes), {d3});
+      }
+      nodes.push_back(RowGraphNode{"Where", {hasHit4, picked, RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // fused_rms_norm_swiglu with zero hidden width (empty contraction -> zero-filled output).
+  if (row->name == "fused_rms_norm_swiglu" && s.inputs.size() == 4 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() >= 2 && s.inputs[1].shape.size() == 1 && s.inputs[2].shape.size() == 2 &&
+      s.inputs[3].shape.size() == 2 && s.inputs[0].shape.back() == 0 && s.inputs[1].shape[0] == 0 &&
+      s.inputs[2].shape[0] == 0 && s.inputs[3].shape[0] == 0 && s.inputs[2].shape[1] == s.inputs[3].shape[1] &&
+      DataTypeUtils::isR(s.outputs[0].type)) {
+    d.kind = RowProgramKind::FILL;
+    d.fill = FillContract{};
+    d.fill.outputType = s.outputs[0].type;
+    d.fill.hasDefinedValue = true;
+    d.fill.fillValue = 0.0;
+    bindTypes(d, s.outputs[0].type, s.outputs[0].type);
+    return true;
+  }
+
+  // fused_rms_norm_swiglu_bp with empty rows, zero hidden width, or zero intermediate width -> zero-filled gradients.
+  if (row->name == "fused_rms_norm_swiglu_bp" && s.inputs.size() == 5 && s.outputs.size() == 4) {
+    const auto& x = s.inputs[0].shape;
+    const auto& gamma = s.inputs[1].shape;
+    const auto& wGate = s.inputs[2].shape;
+    const auto& wUp = s.inputs[3].shape;
+    const auto& gradOut = s.inputs[4].shape;
+    bool validZero = x.size() >= 2 && gradOut.size() == x.size() && gamma.size() == 1 && wGate.size() == 2 &&
+                     wUp.size() == 2 && gamma[0] == x.back() && wGate[0] == x.back() && wUp[0] == x.back() &&
+                     wGate[1] == gradOut.back() && wUp[1] == gradOut.back() &&
+                     s.outputs[0].shape == x && s.outputs[1].shape == gamma && s.outputs[2].shape == wGate &&
+                     s.outputs[3].shape == wUp;
+    for (size_t di = 0; validZero && di + 1 < x.size(); ++di) {
+      if (x[di] < 0 || x[di] != gradOut[di]) validZero = false;
+    }
+    for (size_t i = 0; validZero && i < 5; ++i) {
+      if (!DataTypeUtils::isR(s.inputs[i].type)) validZero = false;
+    }
+    for (size_t o = 0; validZero && o < 4; ++o) {
+      if (!DataTypeUtils::isR(s.outputs[o].type)) validZero = false;
+    }
+    if (validZero && (s.inputs[0].elements() == 0 || s.inputs[4].elements() == 0)) {
+      RowGraph graph;
+      graph.opLabel = "fused_rms_norm_swiglu_bp";
+      graph.realInputs = 5;
+      graph.realOutputs = 4;
+      graph.rank = -1;
+      for (int idx = 1; idx < 5; ++idx) graph.anyRankInputs.push_back(idx);
+      for (int o = 0; o < 4; ++o) {
+        if (s.outputs[static_cast<size_t>(o)].type == s.inputs[static_cast<size_t>(o)].type) {
+          graph.nodes.push_back(RowGraphNode{"zeros_as", {RowValue::input(o)}, RowValue::output(o), {}, {}, {}});
+        } else {
+          const int zId = static_cast<int>(graph.nodes.size());
+          graph.nodes.push_back(RowGraphNode{"zeros_as", {RowValue::input(o)}, RowValue::node(zId), {}, {}, {}});
+          graph.nodes.push_back(RowGraphNode{"cast", {RowValue::node(zId)}, RowValue::output(o),
+                                             {lit(static_cast<LongType>(s.outputs[static_cast<size_t>(o)].type))},
+                                             {}, {}});
+        }
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // tensormmul_bp for arbitrary ranks / axes / dtypes / layouts (tensormmul.cpp:279-377).
+  if (row->name == "tensormmul_bp" && s.inputs.size() == 4 && s.outputs.size() == 2 && s.iArgs.size() >= 2) {
+    const LongType numAxesA = s.iArgs[0];
+    if (numAxesA >= 0 && static_cast<size_t>(numAxesA + 2) <= s.iArgs.size()) {
+      const LongType numAxesB = s.iArgs[static_cast<size_t>(numAxesA + 1)];
+      if (numAxesB == numAxesA && static_cast<size_t>(numAxesA + numAxesB + 2) <= s.iArgs.size()) {
+        const auto& aShapeOrig = s.inputs[0].shape;
+        const auto& bShapeOrig = s.inputs[1].shape;
+        const auto& cShape = s.inputs[2].shape;
+        const auto& dCShapeOrig = s.inputs[3].shape;
+        const bool transposeA = !s.bArgs.empty() && s.bArgs[0] != 0;
+        const bool transposeB = s.bArgs.size() > 1 && s.bArgs[1] != 0;
+        const bool transposeC = s.bArgs.size() > 2 && s.bArgs[2] != 0;
+        const int aRank = static_cast<int>(aShapeOrig.size());
+        const int bRank = static_cast<int>(bShapeOrig.size());
+        const bool needsGeneral = (aRank != 2 || bRank != 2 || transposeA || transposeB || transposeC ||
+                                   s.inputs[0].type != s.inputs[1].type || s.inputs[0].type != s.inputs[3].type ||
+                                   s.outputs[0].type != s.inputs[0].type || s.outputs[1].type != s.inputs[0].type ||
+                                   s.inputs[0].order != 'c' || s.inputs[1].order != 'c' || s.inputs[3].order != 'c' ||
+                                   s.inputs[0].elements() == 0 || s.inputs[1].elements() == 0 ||
+                                   s.inputs[3].elements() == 0);
+        if (needsGeneral && aRank >= 1 && bRank >= 1 &&
+            DataTypeUtils::isR(s.inputs[0].type) && DataTypeUtils::isR(s.inputs[1].type) &&
+            DataTypeUtils::isR(s.inputs[3].type) && DataTypeUtils::isR(s.outputs[0].type) &&
+            DataTypeUtils::isR(s.outputs[1].type) &&
+            s.outputs[0].shape == aShapeOrig && s.outputs[1].shape == bShapeOrig) {
+          std::vector<LongType> aShape = aShapeOrig;
+          std::vector<LongType> bShape = bShapeOrig;
+          if (transposeA) std::reverse(aShape.begin(), aShape.end());
+          if (transposeB) std::reverse(bShape.begin(), bShape.end());
+          std::vector<int> axesA(static_cast<size_t>(numAxesA));
+          std::vector<int> axesB(static_cast<size_t>(numAxesB));
+          std::vector<uint8_t> inA(static_cast<size_t>(aRank), 0);
+          std::vector<uint8_t> inB(static_cast<size_t>(bRank), 0);
+          bool axesOk = true;
+          for (LongType e = 0; e < numAxesA && axesOk; ++e) {
+            LongType axA = s.iArgs[static_cast<size_t>(e + 1)];
+            LongType axB = s.iArgs[static_cast<size_t>(e + numAxesA + 2)];
+            if (axA < 0) axA += aRank;
+            if (axB < 0) axB += bRank;
+            if (axA < 0 || axA >= aRank || axB < 0 || axB >= bRank ||
+                inA[static_cast<size_t>(axA)] || inB[static_cast<size_t>(axB)] ||
+                aShape[static_cast<size_t>(axA)] != bShape[static_cast<size_t>(axB)]) {
+              axesOk = false;
+              break;
+            }
+            inA[static_cast<size_t>(axA)] = 1;
+            inB[static_cast<size_t>(axB)] = 1;
+            axesA[static_cast<size_t>(e)] = static_cast<int>(axA);
+            axesB[static_cast<size_t>(e)] = static_cast<int>(axB);
+          }
+          if (axesOk) {
+            std::vector<int> freeA, freeB;
+            LongType faSize = 1, fbSize = 1, kSize = 1;
+            for (int i = 0; i < aRank; ++i) {
+              if (!inA[static_cast<size_t>(i)]) {
+                freeA.push_back(i);
+                faSize *= aShape[static_cast<size_t>(i)];
+              }
+            }
+            for (int i = 0; i < bRank; ++i) {
+              if (!inB[static_cast<size_t>(i)]) {
+                freeB.push_back(i);
+                fbSize *= bShape[static_cast<size_t>(i)];
+              }
+            }
+            for (int ax : axesA) kSize *= aShape[static_cast<size_t>(ax)];
+            const LongType cLen = faSize * fbSize;
+            const LongType dCLen = s.inputs[3].elements();
+            if (dCLen == cLen || dCLen == 1) {
+              RowGraph graph;
+              graph.opLabel = "tensormmul_bp";
+              graph.realInputs = 4;
+              graph.realOutputs = 2;
+              graph.rank = -1;
+              graph.anyRankInputs = {1, 2, 3};
+              auto& nodes = graph.nodes;
+              auto emit = [&](const char* op, std::vector<RowValue> ins, std::vector<ArgBinding> iArgs = {},
+                              std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+                const int id = static_cast<int>(nodes.size());
+                nodes.push_back(RowGraphNode{op, std::move(ins), RowValue::node(id), std::move(iArgs),
+                                             std::move(tArgs), std::move(bArgs)});
+                return RowValue::node(id);
+              };
+              if (cLen == 0 || kSize == 0 || dCLen == 0) {
+                for (int o = 0; o < 2; ++o) {
+                  if (s.outputs[static_cast<size_t>(o)].type == s.inputs[static_cast<size_t>(o)].type) {
+                    nodes.push_back(RowGraphNode{"zeros_as", {RowValue::input(o)}, RowValue::output(o), {}, {}, {}});
+                  } else {
+                    const RowValue z = emit("zeros_as", {RowValue::input(o)});
+                    nodes.push_back(RowGraphNode{"cast", {z}, RowValue::output(o),
+                                                 {lit(static_cast<LongType>(s.outputs[static_cast<size_t>(o)].type))},
+                                                 {}, {}});
+                  }
+                }
+                describeRowGraph(d, row, graph);
+                return true;
+              }
+              auto reversePerm = [&](int rank) {
+                std::vector<ArgBinding> p;
+                p.reserve(static_cast<size_t>(rank));
+                for (int i = rank - 1; i >= 0; --i) p.push_back(lit(i));
+                return p;
+              };
+              auto isIdentityPerm = [](const std::vector<int>& p) {
+                for (size_t i = 0; i < p.size(); ++i)
+                  if (p[i] != static_cast<int>(i)) return false;
+                return true;
+              };
+              auto permBindings = [&](const std::vector<int>& p) {
+                std::vector<ArgBinding> out;
+                out.reserve(p.size());
+                for (int ax : p) out.push_back(lit(ax));
+                return out;
+              };
+              auto invertPerm = [](const std::vector<int>& p) {
+                std::vector<int> inv(p.size(), 0);
+                for (size_t i = 0; i < p.size(); ++i) inv[static_cast<size_t>(p[i])] = static_cast<int>(i);
+                return inv;
+              };
+              RowValue aVal = (transposeA && aRank > 1) ? emit("permute", {RowValue::input(0)}, reversePerm(aRank))
+                                                        : RowValue::input(0);
+              RowValue bVal = (transposeB && bRank > 1) ? emit("permute", {RowValue::input(1)}, reversePerm(bRank))
+                                                        : RowValue::input(1);
+              RowValue dCVal = RowValue::input(3);
+              if (dCLen == 1 && cLen > 1) {
+                const RowValue zC = emit("zeros_as", {RowValue::input(2)});
+                dCVal = emit("add", {zC, dCVal});
+              } else if (transposeC && dCShapeOrig.size() > 1) {
+                dCVal = emit("permute", {dCVal}, reversePerm(static_cast<int>(dCShapeOrig.size())));
+              }
+              const RowValue dCMat = emit("reshape", {dCVal}, {lit(faSize), lit(fbSize)});
+
+              // B_mat = permute(B, freeB ++ axesB) -> [FB, K]
+              std::vector<int> bPerm = freeB;
+              bPerm.insert(bPerm.end(), axesB.begin(), axesB.end());
+              const RowValue bPermed = isIdentityPerm(bPerm) ? bVal : emit("permute", {bVal}, permBindings(bPerm));
+              const RowValue bMat = emit("reshape", {bPermed}, {lit(fbSize), lit(kSize)});
+
+              // A_mat = permute(A, axesA ++ freeA) -> [K, FA]
+              std::vector<int> aPerm = axesA;
+              aPerm.insert(aPerm.end(), freeA.begin(), freeA.end());
+              const RowValue aPermed = isIdentityPerm(aPerm) ? aVal : emit("permute", {aVal}, permBindings(aPerm));
+              const RowValue aMat = emit("reshape", {aPermed}, {lit(kSize), lit(faSize)});
+
+              const std::vector<ArgBinding> mmIArgs = {lit(0), lit(0), lit(0)};
+              const std::vector<ArgBinding> mmTArgs = {ArgBinding::literal(1.0)};
+
+              // gradA: dC_mat [FA, FB] * B_mat [FB, K] -> [FA, K] -> reshape(freeA ++ axesA) -> invert(freeA ++ axesA)
+              const RowValue dAMat = emit("matmul", {dCMat, bMat}, mmIArgs, mmTArgs);
+              std::vector<int> gradAPerm = freeA;
+              gradAPerm.insert(gradAPerm.end(), axesA.begin(), axesA.end());
+              std::vector<ArgBinding> gradAPermShape;
+              gradAPermShape.reserve(static_cast<size_t>(aRank));
+              for (int ax : gradAPerm) gradAPermShape.push_back(lit(aShape[static_cast<size_t>(ax)]));
+              RowValue dA = emit("reshape", {dAMat}, std::move(gradAPermShape));
+              const std::vector<int> invA = invertPerm(gradAPerm);
+              if (!isIdentityPerm(invA)) dA = emit("permute", {dA}, permBindings(invA));
+              if (transposeA && aRank > 1) dA = emit("permute", {dA}, reversePerm(aRank));
+              nodes.push_back(RowGraphNode{"cast", {dA}, RowValue::output(0),
+                                           {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+
+              // gradB: A_mat [K, FA] * dC_mat [FA, FB] -> [K, FB] -> reshape(axesB ++ freeB) -> invert(axesB ++ freeB)
+              const RowValue dBMat = emit("matmul", {aMat, dCMat}, mmIArgs, mmTArgs);
+              std::vector<int> gradBPerm = axesB;
+              gradBPerm.insert(gradBPerm.end(), freeB.begin(), freeB.end());
+              std::vector<ArgBinding> gradBPermShape;
+              gradBPermShape.reserve(static_cast<size_t>(bRank));
+              for (int ax : gradBPerm) gradBPermShape.push_back(lit(bShape[static_cast<size_t>(ax)]));
+              RowValue dB = emit("reshape", {dBMat}, std::move(gradBPermShape));
+              const std::vector<int> invB = invertPerm(gradBPerm);
+              if (!isIdentityPerm(invB)) dB = emit("permute", {dB}, permBindings(invB));
+              if (transposeB && bRank > 1) dB = emit("permute", {dB}, reversePerm(bRank));
+              nodes.push_back(RowGraphNode{"cast", {dB}, RowValue::output(1),
+                                           {lit(static_cast<LongType>(s.outputs[1].type))}, {}, {}});
+              (void)cShape;
+              describeRowGraph(d, row, graph);
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  auto joinPlainFloatTypes = [](const std::vector<DataType>& dts, bool promoteInt32WithFloat32 = false) -> DataType {
+    bool hasDouble = false, hasFloat = false, hasHalf = false, hasBf16 = false, hasFp8 = false, hasWideInt = false;
+    for (DataType dt : dts) {
+      if (dt == DataType::DOUBLE) hasDouble = true;
+      else if (dt == DataType::FLOAT32) hasFloat = true;
+      else if (dt == DataType::HALF) hasHalf = true;
+      else if (dt == DataType::BFLOAT16) hasBf16 = true;
+      else if (dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2) hasFp8 = true;
+      else if (dt == DataType::INT32 || dt == DataType::UINT32 || dt == DataType::INT64 || dt == DataType::UINT64)
+        hasWideInt = true;
+    }
+    if (hasDouble) return DataType::DOUBLE;
+    if (promoteInt32WithFloat32 && hasWideInt && (hasFloat || hasHalf || hasBf16 || hasFp8)) return DataType::DOUBLE;
+    if (hasFloat || hasFp8 || (hasHalf && hasBf16)) return DataType::FLOAT32;
+    if (hasBf16) return DataType::BFLOAT16;
+    if (hasHalf) return DataType::HALF;
+    return DataType::FLOAT32;
+  };
+
+  // prelu / prelu_bp with non-floating inputs or widened alpha/dLdA types (prelu.cpp:56-68, :129-145).
+  if (row->name == "prelu" && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      isPlainFloat(s.outputs[0].type) && !DataTypeUtils::isS(s.inputs[0].type) &&
+      !DataTypeUtils::isS(s.inputs[1].type) &&
+      (!isPlainFloat(s.inputs[0].type) || !isPlainFloat(s.inputs[1].type)) &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const DataType outT = s.outputs[0].type;
+    RowGraph graph;
+    graph.opLabel = "prelu";
+    graph.realInputs = 2;
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    graph.anyRankInputs = {1};
+    auto& nodes = graph.nodes;
+    RowValue xVal = RowValue::input(0);
+    if (s.inputs[0].type != outT) {
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{"cast", {xVal}, RowValue::node(id), {lit(static_cast<LongType>(outT))}, {}, {}});
+      xVal = RowValue::node(id);
+    }
+    RowValue aVal = RowValue::input(1);
+    if (!isPlainFloat(s.inputs[1].type)) {
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{"cast", {aVal}, RowValue::node(id), {lit(static_cast<LongType>(outT))}, {}, {}});
+      aVal = RowValue::node(id);
+    }
+    RowGraphNode call{"prelu", {xVal, aVal}, RowValue::output(0), {}, {}, {}};
+    for (LongType v : s.iArgs) call.iArgs.push_back(lit(v));
+    nodes.push_back(std::move(call));
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+  if (row->name == "prelu_bp" && s.inputs.size() == 3 && s.outputs.size() == 2 &&
+      isPlainFloat(s.outputs[0].type) && isPlainFloat(s.outputs[1].type) &&
+      !DataTypeUtils::isS(s.inputs[0].type) && !DataTypeUtils::isS(s.inputs[1].type) &&
+      !DataTypeUtils::isS(s.inputs[2].type) &&
+      (s.inputs[0].type != s.outputs[0].type || s.inputs[2].type != s.outputs[0].type ||
+       !isPlainFloat(s.inputs[1].type) || s.inputs[1].type != s.outputs[1].type) &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const DataType out0T = s.outputs[0].type;
+    const DataType out1T = s.outputs[1].type;
+    RowGraph graph;
+    graph.opLabel = "prelu_bp";
+    graph.realInputs = 3;
+    graph.realOutputs = 2;
+    graph.rank = -1;
+    graph.anyRankInputs = {1, 2};
+    auto& nodes = graph.nodes;
+    auto castIf = [&](int inIdx, DataType target) -> RowValue {
+      if (s.inputs[static_cast<size_t>(inIdx)].type == target) return RowValue::input(inIdx);
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{"cast", {RowValue::input(inIdx)}, RowValue::node(id),
+                                   {lit(static_cast<LongType>(target))}, {}, {}});
+      return RowValue::node(id);
+    };
+    const RowValue xVal = castIf(0, out0T);
+    const RowValue aVal = castIf(1, out1T);
+    const RowValue dVal = castIf(2, out0T);
+    RowGraphNode call{"prelu_bp", {xVal, aVal, dVal}, RowValue::output(0), {}, {}, {}};
+    call.moreResults.push_back(RowValue::output(1));
+    for (LongType v : s.iArgs) call.iArgs.push_back(lit(v));
+    nodes.push_back(std::move(call));
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // static_bidirectional_rnn with optional h0FW, h0BW, and/or maxTimeStep (8, 9, or 10 inputs;
+  // staticBidirectionalRNN.cpp:50-180, helpers/impl/rnn.cpp:85-130): direct primitive LOOP-based
+  // Elman forward + backward passes without nesting staged composites.
+  if (row->name == "static_bidirectional_rnn" && s.inputs.size() >= 8 && s.inputs.size() <= 10 &&
+      s.outputs.size() == 3 && s.dArgs.empty() && s.sArgs.empty()) {
+    const auto& xSh = s.inputs[0].shape;
+    const auto& wxFwSh = s.inputs[1].shape;
+    const auto& whFwSh = s.inputs[2].shape;
+    const auto& bFwSh = s.inputs[3].shape;
+    const auto& wxBwSh = s.inputs[4].shape;
+    const auto& whBwSh = s.inputs[5].shape;
+    const auto& bBwSh = s.inputs[6].shape;
+    const bool hasH0 = s.inputs.size() >= 9;
+    const bool hasSeqLen = s.inputs.size() == 8 || s.inputs.size() == 10;
+    const int seqLenIdx = s.inputs.size() == 8 ? 7 : 9;
+    bool valid = xSh.size() == 3 && wxFwSh.size() == 2 && whFwSh.size() == 2 && bFwSh.size() == 1 &&
+                 wxBwSh.size() == 2 && whBwSh.size() == 2 && bBwSh.size() == 1 &&
+                 isPlainFloat(s.outputs[0].type) && isPlainFloat(s.outputs[1].type) &&
+                 isPlainFloat(s.outputs[2].type);
+    if (valid) {
+      const LongType T = xSh[0], B = xSh[1], inSize = xSh[2], nUFW = wxFwSh[1], nUBW = wxBwSh[1];
+      if (T <= 0 || B <= 0 || inSize <= 0 || nUFW <= 0 || nUBW <= 0 || wxFwSh[0] != inSize ||
+          whFwSh[0] != nUFW || whFwSh[1] != nUFW || bFwSh[0] != 2 * nUFW || wxBwSh[0] != inSize ||
+          whBwSh[0] != nUBW || whBwSh[1] != nUBW || bBwSh[0] != 2 * nUBW) {
+        valid = false;
+      }
+      if (valid && hasH0) {
+        if (s.inputs[7].shape != std::vector<LongType>{B, nUFW} ||
+            s.inputs[8].shape != std::vector<LongType>{B, nUBW}) {
+          valid = false;
+        }
+      }
+      if (valid && hasSeqLen) {
+        const DataType lenT = s.inputs[static_cast<size_t>(seqLenIdx)].type;
+        if (s.inputs[static_cast<size_t>(seqLenIdx)].shape != std::vector<LongType>{B} ||
+            (!DataTypeUtils::isZ(lenT) && !isPlainFloat(lenT))) {
+          valid = false;
+        }
+      }
+      bool hasDouble = false, hasFloat = false, hasHalf = false, hasBf16 = false;
+      for (size_t i = 0; valid && i < s.inputs.size(); ++i) {
+        if (hasSeqLen && static_cast<int>(i) == seqLenIdx) continue;
+        const DataType dt = s.inputs[i].type;
+        if (!isPlainFloat(dt) && !DataTypeUtils::isZ(dt) && dt != DataType::BOOL) valid = false;
+        if (dt == DataType::DOUBLE) hasDouble = true;
+        else if (dt == DataType::FLOAT32) hasFloat = true;
+        else if (dt == DataType::HALF) hasHalf = true;
+        else if (dt == DataType::BFLOAT16) hasBf16 = true;
+      }
+      if (valid) {
+        const DataType computeT = hasDouble ? DataType::DOUBLE
+                                : hasFloat  ? DataType::FLOAT32
+                                : (hasHalf && hasBf16) ? DataType::FLOAT32
+                                : hasHalf   ? DataType::HALF
+                                : hasBf16   ? DataType::BFLOAT16
+                                            : DataType::FLOAT32;
+        const DataType wideT =
+            (computeT == DataType::HALF || computeT == DataType::BFLOAT16) ? DataType::FLOAT32 : computeT;
+        const ArgBinding computeB = lit(static_cast<LongType>(computeT));
+        const ArgBinding wideB = lit(static_cast<LongType>(wideT));
+        const ArgBinding floatB = lit(static_cast<LongType>(DataType::FLOAT32));
+        const ArgBinding boolB = lit(static_cast<LongType>(DataType::BOOL));
+        const ArgBinding falseArg = ArgBinding::literalBoolArg(false);
+        const ArgBinding alphaOne = ArgBinding::literal(1.0);
+
+        auto makeStepBody = [&](bool backward, LongType nU) -> RowGraph {
+          RowGraph body;
+          body.opLabel = backward ? "static_birnn_bw_step_body" : "static_birnn_fw_step_body";
+          const int ordIdx = backward ? 9 : 7;
+          body.realInputs = ordIdx + 1;
+          body.realOutputs = 1;
+          body.rank = 3;
+          auto& bn = body.nodes;
+          auto bPush = [&](const char* op, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                           std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) -> int {
+            const int idx = static_cast<int>(bn.size());
+            bn.push_back(RowGraphNode{op, std::move(ops), RowValue::node(idx), std::move(iArgs), std::move(tArgs),
+                                      std::move(bArgs)});
+            return idx;
+          };
+          const int hSeq = bPush("slice", {RowValue::input(0)}, {lit(0), lit(0), lit(0), lit(T), lit(B), lit(nU)});
+          const int hPrev3 = bPush("slice", {RowValue::input(0)}, {lit(T), lit(0), lit(0), lit(1), lit(B), lit(nU)});
+          const int hPrev = bPush("reshape", {RowValue::node(hPrev3)}, {lit(B), lit(nU)});
+          const int live = bPush("greater", {RowValue::input(6), RowValue::input(ordIdx)});
+          const int liveF = bPush("cast", {RowValue::node(live)}, {floatB});
+          const int liveF2 = bPush("reshape", {RowValue::node(liveF)}, {lit(1), lit(B)});
+
+          int xt = -1;
+          int writeMask = -1;
+          if (!backward) {
+            const int xtG = bPush("gather", {RowValue::input(1), RowValue::input(ordIdx)}, {lit(0)}, {}, {falseArg});
+            xt = bPush("reshape", {RowValue::node(xtG)}, {lit(B), lit(inSize)});
+            const int tOh = bPush("onehot", {RowValue::input(ordIdx)}, {lit(0), lit(T)});
+            const int writeF = bPush("multiply", {RowValue::node(tOh), RowValue::node(liveF2)});
+            const int writeB = bPush("cast", {RowValue::node(writeF)}, {boolB});
+            writeMask = bPush("reshape", {RowValue::node(writeB)}, {lit(T), lit(B), lit(1)});
+          } else {
+            const int srcT = bPush("subtract", {RowValue::input(7), RowValue::input(ordIdx)});
+            const int srcOh = bPush("onehot", {RowValue::node(srcT)}, {lit(0), lit(T)});
+            const int srcBool = bPush("cast", {RowValue::node(srcOh)}, {boolB});
+            const int srcBool3 = bPush("reshape", {RowValue::node(srcBool)}, {lit(T), lit(B), lit(1)});
+            const int xPicked = bPush("Where", {RowValue::node(srcBool3), RowValue::input(1), RowValue::input(8)});
+            xt = bPush("reduce_sum", {RowValue::node(xPicked)}, {lit(0)}, {}, {falseArg});
+            const int writeF = bPush("multiply", {RowValue::node(srcOh), RowValue::node(liveF2)});
+            const int writeB = bPush("cast", {RowValue::node(writeF)}, {boolB});
+            writeMask = bPush("reshape", {RowValue::node(writeB)}, {lit(T), lit(B), lit(1)});
+          }
+
+          const RowValue xtW =
+              (wideT == computeT) ? RowValue::node(xt) : RowValue::node(bPush("cast", {RowValue::node(xt)}, {wideB}));
+          const RowValue wxW = (wideT == computeT) ? RowValue::input(2)
+                                                   : RowValue::node(bPush("cast", {RowValue::input(2)}, {wideB}));
+          const RowValue hpW = (wideT == computeT) ? RowValue::node(hPrev)
+                                                   : RowValue::node(bPush("cast", {RowValue::node(hPrev)}, {wideB}));
+          const RowValue whW = (wideT == computeT) ? RowValue::input(3)
+                                                   : RowValue::node(bPush("cast", {RowValue::input(3)}, {wideB}));
+          const int z = bPush("matmul", {xtW, wxW}, {lit(0), lit(0), lit(0)}, {alphaOne});
+          const int zH = bPush("matmul", {hpW, whW}, {lit(0), lit(0), lit(0)}, {alphaOne});
+          const int s1 = bPush("add", {RowValue::node(z), RowValue::input(4)});
+          const int s2 = bPush("add", {RowValue::node(s1), RowValue::node(zH)});
+          const int s3 = bPush("add", {RowValue::node(s2), RowValue::input(5)});
+          const int th = bPush("tanh", {RowValue::node(s3)});
+          const int ht = (wideT == computeT) ? th : bPush("cast", {RowValue::node(th)}, {computeB});
+          const int ht3 = bPush("reshape", {RowValue::node(ht)}, {lit(1), lit(B), lit(nU)});
+          const int newSeq = bPush("Where", {RowValue::node(writeMask), RowValue::node(ht3), RowValue::node(hSeq)});
+          const int live2 = bPush("reshape", {RowValue::node(live)}, {lit(B), lit(1)});
+          const int hNext = bPush("Where", {RowValue::node(live2), RowValue::node(ht), RowValue::node(hPrev)});
+          const int hNext3 = bPush("reshape", {RowValue::node(hNext)}, {lit(1), lit(B), lit(nU)});
+          bn.push_back(RowGraphNode{"concat", {RowValue::node(newSeq), RowValue::node(hNext3)}, RowValue::output(0),
+                                    {lit(0)}, {}, {}});
+          body.inputRanks = backward ? std::vector<int>{3, 3, 2, 2, 1, 1, 1, 1, 3, 1}
+                                     : std::vector<int>{3, 3, 2, 2, 1, 1, 1, 1};
+          return body;
+        };
+
+        RowGraph graph;
+        graph.opLabel = "static_bidirectional_rnn";
+        graph.realInputs = static_cast<int>(s.inputs.size());
+        graph.realOutputs = 3;
+        for (const SlotOperand& in : s.inputs) graph.inputRanks.push_back(static_cast<int>(in.shape.size()));
+        auto& nodes = graph.nodes;
+        auto pushNode = [&](const char* op, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                            std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) -> int {
+          const int idx = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{op, std::move(ops), RowValue::node(idx), std::move(iArgs), std::move(tArgs),
+                                       std::move(bArgs)});
+          return idx;
+        };
+        auto asCompute = [&](int inputIdx) -> RowValue {
+          if (s.inputs[static_cast<size_t>(inputIdx)].type == computeT) return RowValue::input(inputIdx);
+          return RowValue::node(pushNode("cast", {RowValue::input(inputIdx)}, {computeB}));
+        };
+        const RowValue xV = asCompute(0);
+        const RowValue wxFwV = asCompute(1), whFwV = asCompute(2), bFwV = asCompute(3);
+        const RowValue wxBwV = asCompute(4), whBwV = asCompute(5), bBwV = asCompute(6);
+        auto splitBiasWide = [&](RowValue bVal, LongType offset, LongType len) -> RowValue {
+          const int sl = pushNode("slice", {bVal}, {lit(offset), lit(len)});
+          if (wideT == computeT) return RowValue::node(sl);
+          return RowValue::node(pushNode("cast", {RowValue::node(sl)}, {wideB}));
+        };
+        const RowValue bFW1 = splitBiasWide(bFwV, 0, nUFW);
+        const RowValue bFW2 = splitBiasWide(bFwV, nUFW, nUFW);
+        const RowValue bBW1 = splitBiasWide(bBwV, 0, nUBW);
+        const RowValue bBW2 = splitBiasWide(bBwV, nUBW, nUBW);
+
+        const int zerosX = pushNode("zeros_as", {xV});
+        const int xOne = pushNode("slice", {xV}, {lit(0), lit(0), lit(0), lit(1), lit(1), lit(1)});
+        const int zScalar = pushNode("zeros_as", {RowValue::node(xOne)});
+        int fwInit = -1;
+        int bwInit = -1;
+        if (hasH0) {
+          const int fwZeros = pushNode("tile", {RowValue::node(zScalar)}, {lit(T), lit(B), lit(nUFW)});
+          const int h0Fw3 = pushNode("reshape", {asCompute(7)}, {lit(1), lit(B), lit(nUFW)});
+          fwInit = pushNode("concat", {RowValue::node(fwZeros), RowValue::node(h0Fw3)}, {lit(0)});
+          const int bwZeros = pushNode("tile", {RowValue::node(zScalar)}, {lit(T), lit(B), lit(nUBW)});
+          const int h0Bw3 = pushNode("reshape", {asCompute(8)}, {lit(1), lit(B), lit(nUBW)});
+          bwInit = pushNode("concat", {RowValue::node(bwZeros), RowValue::node(h0Bw3)}, {lit(0)});
+        } else {
+          fwInit = pushNode("tile", {RowValue::node(zScalar)}, {lit(T + 1), lit(B), lit(nUFW)});
+          bwInit = pushNode("tile", {RowValue::node(zScalar)}, {lit(T + 1), lit(B), lit(nUBW)});
+        }
+
+        RowValue seqLenV = RowValue::input(0);
+        if (hasSeqLen) {
+          if (s.inputs[static_cast<size_t>(seqLenIdx)].type == DataType::INT64) {
+            seqLenV = RowValue::input(seqLenIdx);
+          } else {
+            seqLenV = RowValue::node(
+                pushNode("cast", {RowValue::input(seqLenIdx)}, {lit(static_cast<LongType>(DataType::INT64))}));
+          }
+        } else {
+          const int tSize = pushNode("size_at", {xV}, {lit(0)});
+          const int t1 = pushNode("reshape", {RowValue::node(tSize)}, {lit(1)});
+          seqLenV = RowValue::node(pushNode("tile", {RowValue::node(t1)}, {lit(B)}));
+        }
+        const int seqLenM1 = pushNode("add_scalar", {seqLenV}, {}, {ArgBinding::literal(-1.0)});
+
+        const int fwLoop = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{"",
+                                     {RowValue::node(fwInit), xV, wxFwV, whFwV, bFW1, bFW2, seqLenV},
+                                     RowValue::node(fwLoop),
+                                     {lit(T)},
+                                     {},
+                                     {},
+                                     RowGraphNode::Kind::LOOP,
+                                     {makeStepBody(false, nUFW)},
+                                     /*carriedInputs=*/1,
+                                     /*carriedOutputs=*/1,
+                                     /*ordinalInput=*/7});
+
+        const int bwLoop = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{
+            "",
+            {RowValue::node(bwInit), xV, wxBwV, whBwV, bBW1, bBW2, seqLenV, RowValue::node(seqLenM1),
+             RowValue::node(zerosX)},
+            RowValue::node(bwLoop),
+            {lit(T)},
+            {},
+            {},
+            RowGraphNode::Kind::LOOP,
+            {makeStepBody(true, nUBW)},
+            /*carriedInputs=*/1,
+            /*carriedOutputs=*/1,
+            /*ordinalInput=*/9});
+
+        const int hFW = pushNode("slice", {RowValue::node(fwLoop)}, {lit(0), lit(0), lit(0), lit(T), lit(B), lit(nUFW)});
+        const int hFWFin3 =
+            pushNode("slice", {RowValue::node(fwLoop)}, {lit(T), lit(0), lit(0), lit(1), lit(B), lit(nUFW)});
+        const int hFWFin = pushNode("reshape", {RowValue::node(hFWFin3)}, {lit(B), lit(nUFW)});
+        const int hBW = pushNode("slice", {RowValue::node(bwLoop)}, {lit(0), lit(0), lit(0), lit(T), lit(B), lit(nUBW)});
+        const int hBWFin3 =
+            pushNode("slice", {RowValue::node(bwLoop)}, {lit(T), lit(0), lit(0), lit(1), lit(B), lit(nUBW)});
+        const int hBWFin = pushNode("reshape", {RowValue::node(hBWFin3)}, {lit(B), lit(nUBW)});
+        const int hCat = pushNode("concat", {RowValue::node(hFW), RowValue::node(hBW)}, {lit(2)});
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(hCat)}, RowValue::output(0),
+                                     {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(hFWFin)}, RowValue::output(1),
+                                     {lit(static_cast<LongType>(s.outputs[1].type))}, {}, {}});
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(hBWFin)}, RowValue::output(2),
+                                     {lit(static_cast<LongType>(s.outputs[2].type))}, {}, {}});
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // shared_kv_attention with causal masking, sliding window, and/or optional external mask
+  // (shared_kv_attention.cpp, helpers/cpu/shared_kv_attention.cpp:133-262, attention_mask_semantics.h).
+  if (row->name == "shared_kv_attention" && s.inputs.size() >= 3 && s.inputs.size() <= 4 &&
+      s.outputs.size() == 1 && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool causal = s.iArgs.size() > 2 && s.iArgs[2] != 0;
+    const LongType slidingWindow = s.iArgs.size() > 3 ? s.iArgs[3] : 0;
+    const bool hasMask = s.inputs.size() == 4 && !s.inputs[3].empty();
+    if (causal || slidingWindow > 0 || hasMask || s.inputs.size() == 4) {
+      const auto& qSh = s.inputs[0].shape;
+      const auto& kSh = s.inputs[1].shape;
+      const auto& vSh = s.inputs[2].shape;
+      const DataType T = s.inputs[0].type;
+      bool valid = qSh.size() == 4 && kSh.size() == 4 && vSh.size() == 4 && isPlainFloat(T) &&
+                   s.inputs[1].type == T && s.inputs[2].type == T && s.outputs[0].type == T &&
+                   s.outputs[0].shape == qSh;
+      if (valid) {
+        const LongType B = qSh[0], H = qSh[1], Sq = qSh[2], D = qSh[3];
+        const LongType Hkv = kSh[1], Skv = kSh[2];
+        const LongType numHeads = s.iArgs.size() > 0 ? s.iArgs[0] : H;
+        const LongType numKvHeads = s.iArgs.size() > 1 ? s.iArgs[1] : Hkv;
+        if (B <= 0 || H <= 0 || Sq <= 0 || D <= 0 || Hkv <= 0 || Skv <= 0 || kSh[0] != B || vSh[0] != B ||
+            kSh[3] != D || vSh[3] != D || vSh[1] != Hkv || vSh[2] != Skv || numHeads != H || numKvHeads != Hkv ||
+            H % Hkv != 0) {
+          valid = false;
+        }
+        if (valid && hasMask) {
+          if (s.inputs[3].shape != std::vector<LongType>{B, 1, Sq, Skv} || s.inputs[3].type != T) valid = false;
+        }
+        if (valid) {
+          const DataType accT = (T == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+          const double negInf = (T == DataType::HALF)       ? -65504.0
+                                : (T == DataType::BFLOAT16) ? -3.3895313892515355e+38
+                                                            : -3.4028234663852886e+38;
+          const double maskThresh = (T == DataType::HALF) ? -65504.0 : -1.0e30;
+          const double scaleVal =
+              (!s.tArgs.empty() && s.tArgs[0] != 0.0) ? s.tArgs[0] : (1.0 / std::sqrt(static_cast<double>(D)));
+          const ArgBinding keepTrue = ArgBinding::literalBoolArg(true);
+          const ArgBinding accBind = lit(static_cast<LongType>(accT));
+          const ArgBinding int64Bind = lit(static_cast<LongType>(DataType::INT64));
+
+          RowGraph graph;
+          graph.opLabel = "shared_kv_attention";
+          graph.realInputs = static_cast<int>(s.inputs.size());
+          graph.realOutputs = 1;
+          graph.rank = -1;
+          auto& nodes = graph.nodes;
+          auto pushNode = [&](const char* op, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                              std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) -> int {
+            const int idx = static_cast<int>(nodes.size());
+            nodes.push_back(RowGraphNode{op, std::move(ops), RowValue::node(idx), std::move(iArgs), std::move(tArgs),
+                                         std::move(bArgs)});
+            return idx;
+          };
+          const int qAcc = pushNode("cast", {RowValue::input(0)}, {accBind});
+          const int kAcc = pushNode("cast", {RowValue::input(1)}, {accBind});
+          const int vAcc = pushNode("cast", {RowValue::input(2)}, {accBind});
+          int khT = -1, vh = -1;
+          if (H == Hkv) {
+            khT = pushNode("permute", {RowValue::node(kAcc)}, {lit(0), lit(1), lit(3), lit(2)});
+            vh = vAcc;
+          } else {
+            const LongType group = H / Hkv;
+            const int k5 = pushNode("reshape", {RowValue::node(kAcc)}, {lit(B), lit(Hkv), lit(1), lit(Skv), lit(D)});
+            const int kT5 = pushNode("tile", {RowValue::node(k5)}, {lit(1), lit(1), lit(group), lit(1), lit(1)});
+            const int kh4 = pushNode("reshape", {RowValue::node(kT5)}, {lit(B), lit(H), lit(Skv), lit(D)});
+            khT = pushNode("permute", {RowValue::node(kh4)}, {lit(0), lit(1), lit(3), lit(2)});
+            const int v5 = pushNode("reshape", {RowValue::node(vAcc)}, {lit(B), lit(Hkv), lit(1), lit(Skv), lit(D)});
+            const int vT5 = pushNode("tile", {RowValue::node(v5)}, {lit(1), lit(1), lit(group), lit(1), lit(1)});
+            vh = pushNode("reshape", {RowValue::node(vT5)}, {lit(B), lit(H), lit(Skv), lit(D)});
+          }
+          const int rawScores =
+              pushNode("matmul", {RowValue::node(qAcc), RowValue::node(khT)}, {lit(0), lit(0), lit(0)},
+                       {ArgBinding::literal(1.0)});
+          int scores = pushNode("mul_scalar", {RowValue::node(rawScores)}, {}, {ArgBinding::literal(scaleVal)});
+          const int negInfT = pushNode("fill_as", {RowValue::node(scores)}, {}, {ArgBinding::literal(negInf)});
+          if (causal || slidingWindow > 0) {
+            const int sqAt = pushNode("size_at", {RowValue::input(0)}, {lit(2)});
+            const int skvAt = pushNode("size_at", {RowValue::input(1)}, {lit(2)});
+            const int zero64 = pushNode("subtract", {RowValue::node(sqAt), RowValue::node(sqAt)});
+            const int one64 = pushNode("divide", {RowValue::node(sqAt), RowValue::node(sqAt)});
+            const int qRange = pushNode("range", {RowValue::node(zero64), RowValue::node(sqAt), RowValue::node(one64)});
+            const int kRange = pushNode("range", {RowValue::node(zero64), RowValue::node(skvAt), RowValue::node(one64)});
+            const int qCol = pushNode("reshape", {RowValue::node(qRange)}, {lit(1), lit(1), lit(Sq), lit(1)});
+            const int kRow = pushNode("reshape", {RowValue::node(kRange)}, {lit(1), lit(1), lit(1), lit(Skv)});
+            int structM = -1;
+            if (causal) structM = pushNode("greater", {RowValue::node(kRow), RowValue::node(qCol)});
+            if (slidingWindow > 0) {
+              const int diff = pushNode("subtract", {RowValue::node(qCol), RowValue::node(kRow)});
+              const int winRaw = pushNode("fill", {RowValue::node(one64)}, {lit(slidingWindow)});
+              const int win64 = pushNode("cast", {RowValue::node(winRaw)}, {int64Bind});
+              const int winM = pushNode("greater", {RowValue::node(diff), RowValue::node(win64)});
+              structM = (structM < 0) ? winM : pushNode("boolean_or", {RowValue::node(structM), RowValue::node(winM)});
+            }
+            const int structM4 = pushNode("tile", {RowValue::node(structM)}, {lit(B), lit(H), lit(1), lit(1)});
+            scores = pushNode("select", {RowValue::node(structM4), RowValue::node(negInfT), RowValue::node(scores)});
+          }
+          if (hasMask) {
+            const int mAcc = pushNode("cast", {RowValue::input(3)}, {accBind});
+            const int m4 = (H == 1) ? mAcc : pushNode("tile", {RowValue::node(mAcc)}, {lit(1), lit(H), lit(1), lit(1)});
+            const int threshT = pushNode("fill_as", {RowValue::node(m4)}, {}, {ArgBinding::literal(maskThresh)});
+            const int isMasked =
+                pushNode(T == DataType::HALF ? "less_equal" : "less", {RowValue::node(m4), RowValue::node(threshT)});
+            const int added = pushNode("add", {RowValue::node(scores), RowValue::node(m4)});
+            scores = pushNode("select", {RowValue::node(isMasked), RowValue::node(negInfT), RowValue::node(added)});
+          }
+          const int maxScore = pushNode("reduce_max", {RowValue::node(scores)}, {lit(3)}, {}, {keepTrue});
+          const int shifted = pushNode("subtract", {RowValue::node(scores), RowValue::node(maxScore)});
+          const int exps = pushNode("exp", {RowValue::node(shifted)});
+          const int sumExp = pushNode("reduce_sum", {RowValue::node(exps)}, {lit(3)}, {}, {keepTrue});
+          const int probs = pushNode("divide", {RowValue::node(exps), RowValue::node(sumExp)});
+          const int outHeads =
+              pushNode("matmul", {RowValue::node(probs), RowValue::node(vh)}, {lit(0), lit(0), lit(0)},
+                       {ArgBinding::literal(1.0)});
+          nodes.push_back(RowGraphNode{"cast", {RowValue::node(outHeads)}, RowValue::output(0),
+                                       {lit(static_cast<LongType>(T))}, {}, {}});
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      }
+    }
+  }
+
+  // windowed_attention with optional bias (may be empty), optional mask (input 4), and/or attentionWeights output 1
+  // (windowed_attention.cpp, helpers/cpu/windowed_attention.cpp:205-303, attention_mask_semantics.h).
+  if (row->name == "windowed_attention" && s.inputs.size() >= 3 && s.inputs.size() <= 5 &&
+      s.outputs.size() >= 1 && s.outputs.size() <= 2 && s.iArgs.size() >= 3 && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool biasPresent = s.inputs.size() > 3 && !s.inputs[3].empty();
+    const bool maskPresent = s.inputs.size() > 4 && !s.inputs[4].empty();
+    if (s.inputs.size() == 5 || s.outputs.size() == 2 || (s.inputs.size() == 4 && !biasPresent)) {
+      const auto& qSh = s.inputs[0].shape;
+      const auto& kSh = s.inputs[1].shape;
+      const auto& vSh = s.inputs[2].shape;
+      const DataType T = s.inputs[0].type;
+      const LongType windowSize = s.iArgs[0];
+      const LongType numHeads = s.iArgs[1];
+      const LongType shiftSize = s.iArgs[2];
+      bool valid = qSh.size() == 4 && kSh == qSh && vSh == qSh && isPlainFloat(T) &&
+                   s.inputs[1].type == T && s.inputs[2].type == T && s.outputs[0].type == T &&
+                   s.outputs[0].shape == qSh && windowSize > 0 && numHeads > 0 && numHeads == qSh[2];
+      if (valid) {
+        const LongType B = qSh[0], S = qSh[1], H = qSh[2], D = qSh[3];
+        if (B <= 0 || S <= 0 || H <= 0 || D <= 0) valid = false;
+        if (valid && biasPresent) {
+          if (s.inputs[3].shape != std::vector<LongType>{H, windowSize, windowSize} || s.inputs[3].type != T)
+            valid = false;
+        }
+        if (valid && maskPresent) {
+          if (s.inputs[4].shape != std::vector<LongType>{B, S, S} || s.inputs[4].type != T) valid = false;
+        }
+        if (valid && s.outputs.size() == 2) {
+          if (s.outputs[1].shape != std::vector<LongType>{B, H, S, S} || s.outputs[1].type != T) valid = false;
+        }
+        if (valid) {
+          const DataType accT = (T == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+          const double negInf = (T == DataType::HALF)       ? -65504.0
+                                : (T == DataType::BFLOAT16) ? -3.3895313892515355e+38
+                                                            : -3.4028234663852886e+38;
+          const double maskThresh = (T == DataType::HALF) ? -65504.0 : -1.0e30;
+          const double scaleVal =
+              (!s.tArgs.empty() && s.tArgs[0] != 0.0) ? s.tArgs[0] : (1.0 / std::sqrt(static_cast<double>(D)));
+          const ArgBinding keepTrue = ArgBinding::literalBoolArg(true);
+          const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+          const ArgBinding accBind = lit(static_cast<LongType>(accT));
+          const ArgBinding int64Bind = lit(static_cast<LongType>(DataType::INT64));
+
+          RowGraph graph;
+          graph.opLabel = "windowed_attention";
+          graph.realInputs = static_cast<int>(s.inputs.size());
+          graph.realOutputs = static_cast<int>(s.outputs.size());
+          for (const SlotOperand& in : s.inputs) graph.inputRanks.push_back(static_cast<int>(in.shape.size()));
+          auto& nodes = graph.nodes;
+          auto pushNode = [&](const char* op, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                              std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) -> int {
+            const int idx = static_cast<int>(nodes.size());
+            nodes.push_back(RowGraphNode{op, std::move(ops), RowValue::node(idx), std::move(iArgs), std::move(tArgs),
+                                         std::move(bArgs)});
+            return idx;
+          };
+          const int qAcc = pushNode("cast", {RowValue::input(0)}, {accBind});
+          const int kAcc = pushNode("cast", {RowValue::input(1)}, {accBind});
+          const int vAcc = pushNode("cast", {RowValue::input(2)}, {accBind});
+          const int qh = pushNode("permute", {RowValue::node(qAcc)}, {lit(0), lit(2), lit(1), lit(3)});
+          const int khT = pushNode("permute", {RowValue::node(kAcc)}, {lit(0), lit(2), lit(3), lit(1)});
+          const int vh = pushNode("permute", {RowValue::node(vAcc)}, {lit(0), lit(2), lit(1), lit(3)});
+          const int rawScores =
+              pushNode("matmul", {RowValue::node(qh), RowValue::node(khT)}, {lit(0), lit(0), lit(0)},
+                       {ArgBinding::literal(1.0)});
+          int scores = pushNode("mul_scalar", {RowValue::node(rawScores)}, {}, {ArgBinding::literal(scaleVal)});
+
+          const int sAt = pushNode("size_at", {RowValue::input(0)}, {lit(1)});
+          const int zero64 = pushNode("subtract", {RowValue::node(sAt), RowValue::node(sAt)});
+          const int one64 = pushNode("divide", {RowValue::node(sAt), RowValue::node(sAt)});
+          const int two64 = pushNode("add", {RowValue::node(one64), RowValue::node(one64)});
+          const int winRaw = pushNode("fill", {RowValue::node(one64)}, {lit(windowSize)});
+          const int win64 = pushNode("cast", {RowValue::node(winRaw)}, {int64Bind});
+          const int halfWin = pushNode("divide", {RowValue::node(win64), RowValue::node(two64)});
+          const int shiftRaw = pushNode("fill", {RowValue::node(one64)}, {lit(shiftSize > 0 ? shiftSize : 0)});
+          const int shift64 = pushNode("cast", {RowValue::node(shiftRaw)}, {int64Bind});
+          const int sRange = pushNode("range", {RowValue::node(zero64), RowValue::node(sAt), RowValue::node(one64)});
+          if (biasPresent) {
+            const int biasAcc = pushNode("cast", {RowValue::input(3)}, {accBind});
+            const int sMod = pushNode("mod", {RowValue::node(sRange), RowValue::node(win64)});
+            const int biasQ = pushNode("gather", {RowValue::node(biasAcc), RowValue::node(sMod)}, {lit(1)}, {}, {keepFalse});
+            const int biasQK = pushNode("gather", {RowValue::node(biasQ), RowValue::node(sMod)}, {lit(2)}, {}, {keepFalse});
+            const int bias4 = pushNode("reshape", {RowValue::node(biasQK)}, {lit(1), lit(H), lit(S), lit(S)});
+            scores = pushNode("add", {RowValue::node(scores), RowValue::node(bias4)});
+          }
+          if (maskPresent) {
+            const int mAcc = pushNode("cast", {RowValue::input(4)}, {accBind});
+            const int m4u = pushNode("reshape", {RowValue::node(mAcc)}, {lit(B), lit(1), lit(S), lit(S)});
+            const int m4 = (H == 1) ? m4u : pushNode("tile", {RowValue::node(m4u)}, {lit(1), lit(H), lit(1), lit(1)});
+            const int threshT = pushNode("fill_as", {RowValue::node(m4)}, {}, {ArgBinding::literal(maskThresh)});
+            const int isMasked =
+                pushNode(T == DataType::HALF ? "less_equal" : "less", {RowValue::node(m4), RowValue::node(threshT)});
+            const int negInfT = pushNode("fill_as", {RowValue::node(scores)}, {}, {ArgBinding::literal(negInf)});
+            scores = pushNode("select", {RowValue::node(isMasked), RowValue::node(negInfT), RowValue::node(scores)});
+          }
+          const int shiftedQ =
+              pushNode("mod", {RowValue::node(pushNode("add", {RowValue::node(sRange), RowValue::node(shift64)})),
+                               RowValue::node(sAt)});
+          const int winLo = pushNode("subtract", {RowValue::node(shiftedQ), RowValue::node(halfWin)});
+          const int winHi =
+              pushNode("add", {RowValue::node(pushNode("add", {RowValue::node(shiftedQ), RowValue::node(halfWin)})),
+                               RowValue::node(one64)});
+          const int qLoCol = pushNode("reshape", {RowValue::node(winLo)}, {lit(S), lit(1)});
+          const int qHiCol = pushNode("reshape", {RowValue::node(winHi)}, {lit(S), lit(1)});
+          const int qCenterCol = pushNode("reshape", {RowValue::node(shiftedQ)}, {lit(S), lit(1)});
+          const int kRow = pushNode("reshape", {RowValue::node(sRange)}, {lit(1), lit(S)});
+          const int geLo = pushNode("greater_equal", {RowValue::node(kRow), RowValue::node(qLoCol)});
+          const int ltHi = pushNode("less", {RowValue::node(kRow), RowValue::node(qHiCol)});
+          const int inWin2 = pushNode("boolean_and", {RowValue::node(geLo), RowValue::node(ltHi)});
+          const int inWin4 =
+              pushNode("tile", {RowValue::node(pushNode("reshape", {RowValue::node(inWin2)}, {lit(1), lit(1), lit(S), lit(S)}))},
+                       {lit(B), lit(H), lit(1), lit(1)});
+          const int isCenter2 = pushNode("equals", {RowValue::node(kRow), RowValue::node(qCenterCol)});
+          const int isCenter4 = pushNode(
+              "tile", {RowValue::node(pushNode("reshape", {RowValue::node(isCenter2)}, {lit(1), lit(1), lit(S), lit(S)}))},
+              {lit(B), lit(H), lit(1), lit(1)});
+          const int zeroScores = pushNode("zeros_as", {RowValue::node(scores)});
+          const int centerOnly =
+              pushNode("select", {RowValue::node(isCenter4), RowValue::node(scores), RowValue::node(zeroScores)});
+          const int seedMax = pushNode("reduce_sum", {RowValue::node(centerOnly)}, {lit(3)}, {}, {keepTrue});
+          const int seedTile = pushNode("tile", {RowValue::node(seedMax)}, {lit(1), lit(1), lit(1), lit(S)});
+          const int scoresForMax =
+              pushNode("select", {RowValue::node(inWin4), RowValue::node(scores), RowValue::node(seedTile)});
+          const int maxInWin = pushNode("reduce_max", {RowValue::node(scoresForMax)}, {lit(3)}, {}, {keepTrue});
+          const int diff = pushNode("subtract", {RowValue::node(scores), RowValue::node(maxInWin)});
+          const int shifted = pushNode("select", {RowValue::node(inWin4), RowValue::node(diff), RowValue::node(zeroScores)});
+          const int rawExps = pushNode("exp", {RowValue::node(shifted)});
+          const int exps = pushNode("select", {RowValue::node(inWin4), RowValue::node(rawExps), RowValue::node(zeroScores)});
+          const int sumExp = pushNode("reduce_sum", {RowValue::node(exps)}, {lit(3)}, {}, {keepTrue});
+          const int probs = pushNode("divide", {RowValue::node(exps), RowValue::node(sumExp)});
+          const int outHeads =
+              pushNode("matmul", {RowValue::node(probs), RowValue::node(vh)}, {lit(0), lit(0), lit(0)},
+                       {ArgBinding::literal(1.0)});
+          const int outSeq = pushNode("permute", {RowValue::node(outHeads)}, {lit(0), lit(2), lit(1), lit(3)});
+          nodes.push_back(RowGraphNode{"cast", {RowValue::node(outSeq)}, RowValue::output(0),
+                                       {lit(static_cast<LongType>(T))}, {}, {}});
+          if (s.outputs.size() == 2) {
+            nodes.push_back(RowGraphNode{"cast", {RowValue::node(probs)}, RowValue::output(1),
+                                         {lit(static_cast<LongType>(T))}, {}, {}});
+          }
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      }
+    }
+  }
+
+  // mergeadd with BOOL or mixed inputs; mergeavg with non-floating or mixed inputs (ADR-0131 VALUE inputs).
+  if ((row->name == "mergeadd" || row->name == "mergeavg") && s.inputs.size() >= 2 && s.outputs.size() == 1 &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const DataType outT = s.outputs[0].type;
+    const bool validOut =
+        row->name == "mergeavg"
+            ? isPlainFloat(outT)
+            : (!DataTypeUtils::isS(outT) && outT != DataType::FLOAT8 && outT != DataType::FLOAT8_E5M2 &&
+               outT != DataType::UNKNOWN);
+    bool anyString = false;
+    bool needsWrap = (row->name == "mergeadd" && outT == DataType::BOOL);
+    for (const SlotOperand& in : s.inputs) {
+      if (DataTypeUtils::isS(in.type) || in.type == DataType::UNKNOWN) anyString = true;
+      if (in.type != outT) needsWrap = true;
+    }
+    if (validOut && !anyString && needsWrap) {
+      const DataType computeT = (outT == DataType::BOOL) ? DataType::INT32 : outT;
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      auto& nodes = graph.nodes;
+      std::vector<RowValue> ins;
+      ins.reserve(s.inputs.size());
+      for (size_t i = 0; i < s.inputs.size(); ++i) {
+        if (s.inputs[i].type != computeT) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{"cast", {RowValue::input(static_cast<int>(i))}, RowValue::node(id),
+                                       {lit(static_cast<LongType>(computeT))}, {}, {}});
+          ins.push_back(RowValue::node(id));
+        } else {
+          ins.push_back(RowValue::input(static_cast<int>(i)));
+        }
+      }
+      const int callId = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{row->name, std::move(ins),
+                                   (outT == computeT) ? RowValue::output(0) : RowValue::node(callId), {}, {}, {}});
+      if (outT != computeT) {
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(callId)}, RowValue::output(0),
+                                     {lit(static_cast<LongType>(outT))}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // batched_gemm_bp for arbitrary batch size B >= 3 (static RowGraphs cover B=1 and B=2).
+  if (row->name == "batched_gemm_bp" && s.inputs.size() >= 11 && (s.inputs.size() - 2) % 3 == 0 &&
+      s.iArgs.size() >= 2 && s.dArgs.empty() && s.sArgs.empty()) {
+    const int B = static_cast<int>((s.inputs.size() - 2) / 3);
+    if (s.outputs.size() == static_cast<size_t>(2 + 2 * B)) {
+      const bool transA = s.iArgs[0] != 0;
+      const bool transB = s.iArgs[1] != 0;
+      const SlotOperand& alphaOp = s.inputs[0];
+      const SlotOperand& betaOp = s.inputs[1];
+      const bool alphaIsVec = !alphaOp.empty() && alphaOp.shape.size() == 1 && alphaOp.shape[0] == B;
+      const bool alphaIsScalar = !alphaOp.empty() && alphaOp.elements() == 1 && !alphaIsVec;
+      const bool betaOk = betaOp.empty() || betaOp.shape.empty() ||
+                          (betaOp.shape.size() == 1 && (betaOp.shape[0] == 1 || betaOp.shape[0] == B));
+      const DataType matType = s.inputs[2].type;
+      bool valid = (alphaIsVec || alphaIsScalar) && betaOk && isPlainFloat(matType) &&
+                   s.outputs[0].type == alphaOp.type && s.outputs[1].type == betaOp.type;
+      for (int i = 0; valid && i < B; ++i) {
+        const auto& a = s.inputs[static_cast<size_t>(2 + i)];
+        const auto& b = s.inputs[static_cast<size_t>(2 + B + i)];
+        const auto& dc = s.inputs[static_cast<size_t>(2 + 2 * B + i)];
+        const auto& dA = s.outputs[static_cast<size_t>(2 + i)];
+        const auto& dB = s.outputs[static_cast<size_t>(2 + B + i)];
+        if (a.shape.size() != 2 || b.shape.size() != 2 || dc.shape.size() != 2 ||
+            a.type != matType || b.type != matType || dc.type != matType ||
+            dA.type != matType || dB.type != matType) {
+          valid = false;
+          break;
+        }
+        const LongType m = transA ? a.shape[1] : a.shape[0];
+        const LongType k = transA ? a.shape[0] : a.shape[1];
+        const LongType kB = transB ? b.shape[1] : b.shape[0];
+        const LongType n = transB ? b.shape[0] : b.shape[1];
+        if (k != kB || dc.shape[0] != m || dc.shape[1] != n || m <= 0 || k <= 0 || n <= 0) valid = false;
+      }
+      if (valid) {
+        RowGraph graph;
+        graph.opLabel = "batched_gemm_bp";
+        graph.realInputs = 2 + 3 * B;
+        graph.realOutputs = 2 + 2 * B;
+        graph.rank = 2;
+        graph.inputRanks.reserve(static_cast<size_t>(graph.realInputs));
+        graph.inputRanks.push_back(static_cast<int>(alphaOp.shape.size()));
+        graph.inputRanks.push_back(static_cast<int>(betaOp.shape.size()));
+        for (int i = 0; i < 3 * B; ++i) graph.inputRanks.push_back(2);
+        auto& nodes = graph.nodes;
+        auto emit = [&](const char* op, std::vector<RowValue> ins, RowValue res,
+                        std::vector<ArgBinding> iArgs = {}, std::vector<ArgBinding> tArgs = {},
+                        std::vector<ArgBinding> bArgs = {}) -> RowValue {
+          const int idx = static_cast<int>(nodes.size());
+          if (res.kind == RowValue::Kind::NODE) res = RowValue::node(idx);
+          nodes.push_back(RowGraphNode{op, std::move(ins), res, std::move(iArgs), std::move(tArgs), std::move(bArgs)});
+          return res;
+        };
+        auto transIArgs = [&](bool tL, bool tR) -> std::vector<ArgBinding> {
+          return {lit(static_cast<LongType>(tL ? 1 : 0)), lit(static_cast<LongType>(tR ? 1 : 0)), lit(0)};
+        };
+        const ArgBinding alphaScalar = ArgBinding::inputScalar(0);
+        std::vector<RowValue> sums(static_cast<size_t>(B));
+        for (int i = 0; i < B; ++i) {
+          const RowValue a = RowValue::input(2 + i);
+          const RowValue b = RowValue::input(2 + B + i);
+          const RowValue dc = RowValue::input(2 + 2 * B + i);
+          const RowValue dAOut = RowValue::output(2 + i);
+          const RowValue dBOut = RowValue::output(2 + B + i);
+          if (alphaIsScalar) {
+            if (!transA)
+              emit("matmul", {dc, b}, dAOut, transIArgs(false, !transB), {alphaScalar});
+            else
+              emit("matmul", {b, dc}, dAOut, transIArgs(transB, true), {alphaScalar});
+            if (!transB)
+              emit("matmul", {a, dc}, dBOut, transIArgs(!transA, false), {alphaScalar});
+            else
+              emit("matmul", {dc, a}, dBOut, transIArgs(true, transA), {alphaScalar});
+          } else {
+            const RowValue aSlice = emit("slice", {RowValue::input(0)}, RowValue::node(0), {lit(i), lit(1)});
+            const RowValue aCast = emit("cast", {aSlice}, RowValue::node(0), {ArgBinding::typeOfOutput(2 + i)});
+            const RowValue rawA = !transA
+                                      ? emit("matmul", {dc, b}, RowValue::node(0), transIArgs(false, !transB),
+                                             {ArgBinding::literal(1.0)})
+                                      : emit("matmul", {b, dc}, RowValue::node(0), transIArgs(transB, true),
+                                             {ArgBinding::literal(1.0)});
+            emit("multiply", {rawA, aCast}, dAOut);
+            const RowValue rawB = !transB
+                                      ? emit("matmul", {a, dc}, RowValue::node(0), transIArgs(!transA, false),
+                                             {ArgBinding::literal(1.0)})
+                                      : emit("matmul", {dc, a}, RowValue::node(0), transIArgs(true, transA),
+                                             {ArgBinding::literal(1.0)});
+            emit("multiply", {rawB, aCast}, dBOut);
+          }
+          const RowValue prod =
+              emit("matmul", {a, b}, RowValue::node(0), transIArgs(transA, transB), {ArgBinding::literal(1.0)});
+          const RowValue mul = emit("multiply", {prod, dc}, RowValue::node(0));
+          sums[static_cast<size_t>(i)] =
+              emit("reduce_sum", {mul}, RowValue::node(0), {lit(0), lit(1)}, {}, {ArgBinding::literalBoolArg(false)});
+        }
+        if (alphaIsScalar) {
+          RowValue total = sums[0];
+          for (int i = 1; i < B; ++i) total = emit("add", {total, sums[static_cast<size_t>(i)]}, RowValue::node(0));
+          if (!s.outputs[0].shape.empty()) {
+            total = emit("reshape", {total}, RowValue::node(0), {ArgBinding::dimsOfOutput(0)});
+          }
+          emit("cast", {total}, RowValue::output(0), {ArgBinding::typeOfOutput(0)});
+        } else {
+          std::vector<RowValue> pieces;
+          pieces.reserve(static_cast<size_t>(B));
+          for (int i = 0; i < B; ++i) {
+            pieces.push_back(emit("reshape", {sums[static_cast<size_t>(i)]}, RowValue::node(0), {lit(1)}));
+          }
+          const RowValue cat = emit("concat", std::move(pieces), RowValue::node(0), {lit(0)});
+          emit("cast", {cat}, RowValue::output(0), {ArgBinding::typeOfOutput(0)});
+        }
+        emit("zeros_as", {RowValue::input(1)}, RowValue::output(1));
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // crelu_bp with mixed input/gradient/output types (generic/nn/activations/crelu.cpp:113-155):
+  // native casts input 0 to gradO's float type, computes the difference in gradO's type, and casts to output.
+  if (row->name == "crelu_bp" && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const DataType inT = s.inputs[0].type;
+    const DataType gradT = s.inputs[1].type;
+    const DataType outT = s.outputs[0].type;
+    const bool inAllowed = isPlainFloat(inT) || DataTypeUtils::isZ(inT) || inT == DataType::BOOL;
+    if ((inT != gradT || outT != gradT) && inAllowed && isPlainFloat(gradT) && isPlainFloat(outT) &&
+        !s.inputs[0].shape.empty() && s.inputs[0].shape.size() == s.inputs[1].shape.size() &&
+        s.outputs[0].shape == s.inputs[0].shape) {
+      RowGraph graph;
+      graph.opLabel = "crelu_bp";
+      graph.realInputs = 2;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      auto& nodes = graph.nodes;
+      RowValue xVal = RowValue::input(0);
+      if (inT != gradT) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{"cast", {xVal}, RowValue::node(id), {lit(static_cast<LongType>(gradT))}, {}, {}});
+        xVal = RowValue::node(id);
+      }
+      const int bpId = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{"crelu_bp", {xVal, RowValue::input(1)},
+                                   (outT == gradT) ? RowValue::output(0) : RowValue::node(bpId), {}, {}, {}});
+      if (outT != gradT) {
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(bpId)}, RowValue::output(0),
+                                     {lit(static_cast<LongType>(outT))}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // dual_rope with a floating scalar position input (generic/nn/dual_rope.cpp:62-78):
+  // native truncates the scalar position to INT64 before computing angles.
+  if (row->name == "dual_rope" && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const DataType xT = s.inputs[0].type;
+    const DataType posT = s.inputs[1].type;
+    const DataType outT = s.outputs[0].type;
+    if (DataTypeUtils::isR(posT) && isPlainFloat(xT) && outT == xT &&
+        s.inputs[0].shape.size() == 4 && s.inputs[1].shape.empty()) {
+      RowGraph graph;
+      graph.opLabel = "dual_rope";
+      graph.realInputs = 2;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1};
+      auto& nodes = graph.nodes;
+      nodes.push_back(RowGraphNode{"cast", {RowValue::input(1)}, RowValue::node(0),
+                                   {lit(static_cast<LongType>(DataType::INT64))}, {}, {}});
+      std::vector<ArgBinding> iBindings;
+      iBindings.reserve(s.iArgs.size());
+      for (LongType v : s.iArgs) iBindings.push_back(lit(v));
+      std::vector<ArgBinding> tBindings;
+      tBindings.reserve(s.tArgs.size());
+      for (double v : s.tArgs) tBindings.push_back(ArgBinding::literal(v));
+      nodes.push_back(RowGraphNode{"dual_rope", {RowValue::input(0), RowValue::node(0)}, RowValue::output(0),
+                                   std::move(iBindings), std::move(tBindings), {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // mergeadd_bp / mergeavg_bp / mergemax_bp with mixed/non-floating inputs or mixed outputs (merge_*.cpp).
+  if ((row->name == "mergeadd_bp" || row->name == "mergeavg_bp" || row->name == "mergemax_bp") &&
+      s.outputs.size() >= 1 && s.inputs.size() == s.outputs.size() + 1 && s.dArgs.empty() && s.sArgs.empty()) {
+    const size_t n = s.outputs.size();
+    const DataType gradT = s.inputs[n].type;
+    bool uniformPlainFloat = isPlainFloat(gradT) && n >= 2;
+    bool allOutPlainFloat = true;
+    bool anyString = DataTypeUtils::isS(gradT);
+    for (size_t i = 0; i < n; ++i) {
+      if (DataTypeUtils::isS(s.inputs[i].type) || DataTypeUtils::isS(s.outputs[i].type)) anyString = true;
+      allOutPlainFloat = allOutPlainFloat && isPlainFloat(s.outputs[i].type);
+      uniformPlainFloat = uniformPlainFloat && s.inputs[i].type == gradT && s.outputs[i].type == gradT;
+    }
+    if (!anyString && !uniformPlainFloat) {
+      if (row->name == "mergeadd_bp" || (row->name == "mergemax_bp" && n == 1)) {
+        bool allOutValid = true;
+        for (const SlotOperand& out : s.outputs) {
+          if (out.type == DataType::UNKNOWN || out.type == DataType::FLOAT8 || out.type == DataType::FLOAT8_E5M2)
+            allOutValid = false;
+        }
+        if (allOutValid) {
+          RowGraph graph;
+          graph.opLabel = "mergeadd_bp";
+          graph.realInputs = static_cast<int>(n + 1);
+          graph.realOutputs = static_cast<int>(n);
+          graph.rank = -1;
+          for (size_t i = 0; i < n; ++i) {
+            graph.nodes.push_back(RowGraphNode{"cast", {RowValue::input(static_cast<int>(n))},
+                                               RowValue::output(static_cast<int>(i)),
+                                               {lit(static_cast<LongType>(s.outputs[i].type))}, {}, {}});
+          }
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      } else if (row->name == "mergeavg_bp" && allOutPlainFloat) {
+        std::vector<DataType> dts;
+        dts.push_back(DataTypeUtils::pickFloatingType(gradT));
+        for (const SlotOperand& out : s.outputs) dts.push_back(out.type);
+        const DataType computeT = joinPlainFloatTypes(dts);
+        RowGraph graph;
+        graph.opLabel = "mergeavg_bp";
+        graph.realInputs = static_cast<int>(n + 1);
+        graph.realOutputs = static_cast<int>(n);
+        graph.rank = -1;
+        auto& nodes = graph.nodes;
+        RowValue gVal = RowValue::input(static_cast<int>(n));
+        if (gradT != computeT) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{"cast", {gVal}, RowValue::node(id),
+                                       {lit(static_cast<LongType>(computeT))}, {}, {}});
+          gVal = RowValue::node(id);
+        }
+        const int shareId = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{"scalar/Divide", {gVal}, RowValue::node(shareId), {},
+                                     {ArgBinding::literal(static_cast<double>(n))}, {}});
+        const RowValue share = RowValue::node(shareId);
+        for (size_t i = 0; i < n; ++i) {
+          nodes.push_back(RowGraphNode{"cast", {share}, RowValue::output(static_cast<int>(i)),
+                                       {lit(static_cast<LongType>(s.outputs[i].type))}, {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      } else if (row->name == "mergemax_bp" && n >= 2 && allOutPlainFloat) {
+        // Two-pass routing (merge_max.cpp:118-145): exact max winner index in Pass 1, then route grad in computeT.
+        bool allFwdSame = true;
+        bool allFwdPlainFloat = true;
+        bool allFwdInt = true;
+        const DataType fwd0 = s.inputs[0].type;
+        for (size_t i = 0; i < n; ++i) {
+          const DataType t = s.inputs[i].type;
+          if (t != fwd0) allFwdSame = false;
+          if (!isPlainFloat(t)) allFwdPlainFloat = false;
+          if (!DataTypeUtils::isZ(t)) allFwdInt = false;
+        }
+        DataType cmpT = DataType::DOUBLE;
+        if (allFwdSame && (isPlainFloat(fwd0) || DataTypeUtils::isZ(fwd0))) {
+          cmpT = fwd0;
+        } else if (allFwdPlainFloat) {
+          std::vector<DataType> fts;
+          for (size_t i = 0; i < n; ++i) fts.push_back(s.inputs[i].type);
+          cmpT = joinPlainFloatTypes(fts);
+        } else if (allFwdInt) {
+          cmpT = DataType::INT64;
+        }
+        std::vector<DataType> gdts = {gradT};
+        for (const SlotOperand& out : s.outputs) gdts.push_back(out.type);
+        const DataType computeT = joinPlainFloatTypes(gdts);
+        RowGraph graph;
+        graph.opLabel = "mergemax_bp";
+        graph.realInputs = static_cast<int>(n + 1);
+        graph.realOutputs = static_cast<int>(n);
+        graph.rank = -1;
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        std::vector<RowValue> cmpIns;
+        cmpIns.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (s.inputs[i].type != cmpT) {
+            cmpIns.push_back(emit("cast", {RowValue::input(static_cast<int>(i))},
+                                  {lit(static_cast<LongType>(cmpT))}));
+          } else {
+            cmpIns.push_back(RowValue::input(static_cast<int>(i)));
+          }
+        }
+        const RowValue winners = emit("mergemaxindex", std::move(cmpIns));
+        const RowValue gVal = (gradT == computeT)
+                                  ? RowValue::input(static_cast<int>(n))
+                                  : emit("cast", {RowValue::input(static_cast<int>(n))},
+                                         {lit(static_cast<LongType>(computeT))});
+        const RowValue zeros = emit("zeros_as", {gVal});
+        const RowValue zIdx = emit("zeros_as", {winners});
+        for (size_t i = 0; i < n; ++i) {
+          const RowValue idxConst = emit("set_scalar", {zIdx}, {}, {ArgBinding::literal(static_cast<double>(i))});
+          const RowValue mask = emit("equals", {winners, idxConst});
+          if (s.outputs[i].type == computeT) {
+            nodes.push_back(RowGraphNode{"Where", {mask, gVal, zeros}, RowValue::output(static_cast<int>(i)), {}, {}, {}});
+          } else {
+            const RowValue routed = emit("Where", {mask, gVal, zeros});
+            nodes.push_back(RowGraphNode{"cast", {routed}, RowValue::output(static_cast<int>(i)),
+                                         {lit(static_cast<LongType>(s.outputs[i].type))}, {}, {}});
+          }
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // maximum_bp / minimum_bp / Pow_bp with mixed float or non-floating operands (WidenedGradientOperands).
+  if ((row->name == "maximum_bp" || row->name == "minimum_bp" || row->name == "Pow_bp") &&
+      s.inputs.size() == 3 && s.outputs.size() == 2 && isPlainFloat(s.outputs[0].type) &&
+      isPlainFloat(s.outputs[1].type) && s.dArgs.empty() && s.sArgs.empty()) {
+    const DataType t0 = s.inputs[0].type;
+    const DataType t1 = s.inputs[1].type;
+    const DataType t2 = s.inputs[2].type;
+    const DataType o0 = s.outputs[0].type;
+    const DataType o1 = s.outputs[1].type;
+    const bool anyString = DataTypeUtils::isS(t0) || DataTypeUtils::isS(t1) || DataTypeUtils::isS(t2);
+    const bool alreadyDirect =
+        row->name == "Pow_bp"
+            ? (isPlainFloat(t0) && isPlainFloat(t1) && isPlainFloat(t2) && o0 == t0 && o1 == t1)
+            : (isPlainFloat(t0) && t0 == t1 && t0 == t2 && t0 == o0 && t0 == o1);
+    if (!anyString && !alreadyDirect) {
+      const DataType joinT =
+          joinPlainFloatTypes({t0, t1, t2, o0, o1}, /*promoteInt32WithFloat32=*/row->name != "Pow_bp");
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = 3;
+      graph.realOutputs = 2;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2};
+      auto& nodes = graph.nodes;
+      std::vector<RowValue> ins;
+      for (int i = 0; i < 3; ++i) {
+        if (s.inputs[static_cast<size_t>(i)].type != joinT) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{"cast", {RowValue::input(i)}, RowValue::node(id),
+                                       {lit(static_cast<LongType>(joinT))}, {}, {}});
+          ins.push_back(RowValue::node(id));
+        } else {
+          ins.push_back(RowValue::input(i));
+        }
+      }
+      const int callId = static_cast<int>(nodes.size());
+      RowGraphNode call{row->name,
+                        std::move(ins),
+                        (o0 == joinT) ? RowValue::output(0) : RowValue::node(callId),
+                        {},
+                        {},
+                        {}};
+      call.moreResults.push_back((o1 == joinT) ? RowValue::output(1) : RowValue::nodeResult(callId, 1));
+      nodes.push_back(std::move(call));
+      if (o0 != joinT) {
+        nodes.push_back(RowGraphNode{"cast", {RowValue::node(callId)}, RowValue::output(0),
+                                     {lit(static_cast<LongType>(o0))}, {}, {}});
+      }
+      if (o1 != joinT) {
+        nodes.push_back(RowGraphNode{"cast", {RowValue::nodeResult(callId, 1)}, RowValue::output(1),
+                                     {lit(static_cast<LongType>(o1))}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // tile_bp / tile_to_shape_bp with mixed/non-floating operands or rank > 4 (tile.cpp:128-173, tile_to_shape.cpp:78-96).
+  if ((row->name == "tile_bp" || row->name == "tile_to_shape_bp") && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      isPlainFloat(s.outputs[0].type) && !DataTypeUtils::isS(s.inputs[1].type) && s.dArgs.empty() && s.sArgs.empty()) {
+    const auto& xShape = s.inputs[0].shape;
+    const auto& gShape = s.inputs[1].shape;
+    const int rank = static_cast<int>(xShape.size());
+    const bool alreadyUniform = isPlainFloat(s.inputs[0].type) && s.inputs[0].type == s.inputs[1].type &&
+                                s.inputs[0].type == s.outputs[0].type && rank >= 1 && rank <= 4;
+    if (!alreadyUniform && rank >= 1 && static_cast<int>(gShape.size()) == rank && s.inputs[0].elements() > 0) {
+      const bool repsFromIArgs = (row->name == "tile_bp");
+      bool validExtents = !repsFromIArgs || static_cast<int>(s.iArgs.size()) == rank;
+      for (int ax = 0; validExtents && ax < rank; ++ax) {
+        const size_t u = static_cast<size_t>(ax);
+        if (repsFromIArgs) {
+          validExtents = (xShape[u] > 0 && s.iArgs[u] > 0 && gShape[u] == xShape[u] * s.iArgs[u]);
+        } else {
+          validExtents = (xShape[u] == 1 || xShape[u] == gShape[u]) && gShape[u] > 0;
+        }
+      }
+      if (validExtents) {
+        const DataType joinT = joinPlainFloatTypes({s.inputs[1].type, s.outputs[0].type});
+        RowGraph graph;
+        graph.opLabel = row->name.c_str();
+        graph.realInputs = 2;
+        graph.realOutputs = 1;
+        graph.rank = rank;
+        auto& nodes = graph.nodes;
+        RowValue gVal = RowValue::input(1);
+        if (s.inputs[1].type != joinT) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{"cast", {gVal}, RowValue::node(id),
+                                       {lit(static_cast<LongType>(joinT))}, {}, {}});
+          gVal = RowValue::node(id);
+        }
+        std::vector<ArgBinding> split;
+        std::vector<ArgBinding> repeatAxes;
+        for (int ax = 0; ax < rank; ++ax) {
+          const size_t u = static_cast<size_t>(ax);
+          split.push_back(lit(gShape[u] / xShape[u]));
+          split.push_back(lit(xShape[u]));
+          repeatAxes.push_back(lit(2 * ax));
+        }
+        const int tilesId = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{"reshape", {gVal}, RowValue::node(tilesId), std::move(split), {}, {}});
+        const int sumId = static_cast<int>(nodes.size());
+        const bool needOutCast = (s.outputs[0].type != joinT);
+        nodes.push_back(RowGraphNode{"reduce_sum", {RowValue::node(tilesId)},
+                                     needOutCast ? RowValue::node(sumId) : RowValue::output(0),
+                                     std::move(repeatAxes), {}, {ArgBinding::literalBoolArg(false)}});
+        if (needOutCast) {
+          nodes.push_back(RowGraphNode{"cast", {RowValue::node(sumId)}, RowValue::output(0),
+                                       {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // concat_bp with mixed/non-floating operands, rank > 4, or > 3 forward inputs (concat.cpp:499-551).
+  if (row->name == "concat_bp" && s.outputs.size() >= 1 && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool axisTensor = !s.bArgs.empty() && s.bArgs[0] != 0;
+    const size_t numOrig = s.outputs.size();
+    const size_t expectedIns = numOrig + 1 + (axisTensor ? 1 : 0);
+    if (s.inputs.size() == expectedIns) {
+      const SlotOperand& grad = s.inputs[numOrig];
+      const int rank = static_cast<int>(grad.shape.size());
+      bool allOutPlainFloat = true;
+      bool uniformPlainFloat = isPlainFloat(grad.type) && rank >= 1 && rank <= 4 && numOrig <= 3;
+      for (size_t i = 0; i < numOrig; ++i) {
+        allOutPlainFloat = allOutPlainFloat && isPlainFloat(s.outputs[i].type);
+        uniformPlainFloat = uniformPlainFloat && s.inputs[i].type == grad.type && s.outputs[i].type == grad.type;
+      }
+      if (allOutPlainFloat && !DataTypeUtils::isS(grad.type) &&
+          (!uniformPlainFloat || (axisTensor && numOrig != 2)) && rank >= 1) {
+        LongType axis = 0;
+        bool hasAxis = false;
+        if (!axisTensor && !s.iArgs.empty()) {
+          axis = s.iArgs[0];
+          hasAxis = true;
+        } else if (axisTensor && s.inputs[numOrig + 1].valuesKnown && !s.inputs[numOrig + 1].values.empty()) {
+          axis = static_cast<LongType>(s.inputs[numOrig + 1].values[0]);
+          hasAxis = true;
+        }
+        if (hasAxis) {
+          if (axis < 0) axis += rank;
+          bool valid = axis >= 0 && axis < rank;
+          for (int ax = 0; valid && ax < rank; ++ax) {
+            const size_t u = static_cast<size_t>(ax);
+            if (ax == axis) {
+              LongType sum = 0;
+              for (size_t i = 0; i < numOrig; ++i) {
+                if (static_cast<int>(s.inputs[i].shape.size()) != rank || s.inputs[i].shape[u] < 0) {
+                  valid = false;
+                  break;
+                }
+                sum += s.inputs[i].shape[u];
+              }
+              if (sum != grad.shape[u]) valid = false;
+            } else {
+              for (size_t i = 0; i < numOrig; ++i) {
+                if (static_cast<int>(s.inputs[i].shape.size()) != rank || s.inputs[i].shape[u] != grad.shape[u]) {
+                  valid = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (valid) {
+            RowGraph graph;
+            graph.opLabel = "concat_bp";
+            graph.realInputs = static_cast<int>(expectedIns);
+            graph.realOutputs = static_cast<int>(numOrig);
+            graph.rank = -1;
+            if (axisTensor) graph.anyRankInputs = {static_cast<int>(numOrig + 1)};
+            auto& nodes = graph.nodes;
+            LongType offset = 0;
+            for (size_t i = 0; i < numOrig; ++i) {
+              std::vector<ArgBinding> sliceArgs;
+              sliceArgs.reserve(static_cast<size_t>(2 * rank));
+              for (int ax = 0; ax < rank; ++ax) sliceArgs.push_back(lit(ax == axis ? offset : 0));
+              for (int ax = 0; ax < rank; ++ax) sliceArgs.push_back(lit(s.inputs[i].shape[static_cast<size_t>(ax)]));
+              offset += s.inputs[i].shape[static_cast<size_t>(axis)];
+              const bool needCast = (s.outputs[i].type != grad.type);
+              const int sliceId = static_cast<int>(nodes.size());
+              nodes.push_back(RowGraphNode{"slice", {RowValue::input(static_cast<int>(numOrig))},
+                                           needCast ? RowValue::node(sliceId) : RowValue::output(static_cast<int>(i)),
+                                           std::move(sliceArgs), {}, {}});
+              if (needCast) {
+                nodes.push_back(RowGraphNode{"cast", {RowValue::node(sliceId)}, RowValue::output(static_cast<int>(i)),
+                                             {lit(static_cast<LongType>(s.outputs[i].type))}, {}, {}});
+              }
+            }
+            describeRowGraph(d, row, graph);
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // standardize_bp (mixed/integer), clipbynorm / clipbyavgnorm (3-arg axes operand or non-float),
+  // clipbynorm_bp / clipbyavgnorm_bp (mixed/integer or 4-arg axes operand).
+  if ((row->name == "standardize_bp" || row->name == "clipbynorm" || row->name == "clipbynorm_bp" ||
+       row->name == "clipbyavgnorm" || row->name == "clipbyavgnorm_bp") &&
+      row->composite != nullptr && !s.inputs.empty() && s.outputs.size() == 1 && isPlainFloat(s.outputs[0].type) &&
+      s.inputs[0].elements() > 0 && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool isStd = (row->name == "standardize_bp");
+    const bool isClipFwd = (row->name == "clipbynorm" || row->name == "clipbyavgnorm");
+    const bool isClipBp = (row->name == "clipbynorm_bp" || row->name == "clipbyavgnorm_bp");
+    const bool hasAxesTensor = (isClipFwd && s.inputs.size() == 3) || (isClipBp && s.inputs.size() == 4);
+    const int axesTensorIdx = isClipFwd ? 2 : 3;
+    const bool useClipOperand =
+        !isStd && s.tArgs.empty() && ((isClipFwd && s.inputs.size() >= 2) || (isClipBp && s.inputs.size() >= 3));
+    const size_t valueInputCount = isStd ? 2u : (isClipFwd ? (useClipOperand ? 2u : 1u) : (useClipOperand ? 3u : 2u));
+    const bool arityOk = isStd ? (s.inputs.size() == 2)
+                               : (isClipFwd ? (s.inputs.size() >= valueInputCount && s.inputs.size() <= 3)
+                                            : (s.inputs.size() >= valueInputCount && s.inputs.size() <= 4));
+    const bool altOk = !useClipOperand || !row->compositeAlternatives.empty();
+    if (arityOk && altOk) {
+      bool anyString = false;
+      bool uniformOut = true;
+      std::vector<DataType> dts = {s.outputs[0].type};
+      for (size_t i = 0; i < valueInputCount; ++i) {
+        if (DataTypeUtils::isS(s.inputs[i].type)) anyString = true;
+        if (s.inputs[i].type != s.outputs[0].type) uniformOut = false;
+        dts.push_back(s.inputs[i].type);
+      }
+      if (!anyString && (hasAxesTensor || !uniformOut)) {
+        const DataType joinT = joinPlainFloatTypes(dts);
+        const DataType accT = (joinT == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+        const RowGraph& baseGraph = useClipOperand ? *row->compositeAlternatives[0] : *row->composite;
+        std::vector<int> castNode(valueInputCount, -1);
+        int casts = 0;
+        for (size_t i = 0; i < valueInputCount; ++i) {
+          if (s.inputs[i].type != joinT) castNode[i] = casts++;
+        }
+        RowGraph graph = baseGraph;
+        graph.realInputs = static_cast<int>(s.inputs.size());
+        graph.anyRankInputs.clear();
+        for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+        graph.nodes.clear();
+        graph.operandExtent = nullptr;
+        for (size_t i = 0; i < valueInputCount; ++i) {
+          if (castNode[i] < 0) continue;
+          graph.nodes.push_back(RowGraphNode{"cast", {RowValue::input(static_cast<int>(i))},
+                                             RowValue::node(castNode[i]), {lit(static_cast<LongType>(joinT))}, {}, {}});
+        }
+        auto moved = [&](RowValue v) {
+          if (v.kind == RowValue::Kind::NODE) {
+            v.index += casts;
+            if (v.guardArgIndex >= 0) v.guardAltIndex += casts;
+            return v;
+          }
+          if (v.kind == RowValue::Kind::INPUT) {
+            const int idx = v.resolveInputIndex(s);
+            if (idx >= 0 && static_cast<size_t>(idx) < castNode.size() && castNode[static_cast<size_t>(idx)] >= 0)
+              return RowValue::node(castNode[static_cast<size_t>(idx)]);
+          }
+          return v;
+        };
+        const std::function<void(ArgBinding&)> rewriteBinding = [&](ArgBinding& b) {
+          if (b.kind == ArgBinding::Kind::SHAPE && b.shapeValueNode >= 0) b.shapeValueNode += casts;
+          if (b.kind == ArgBinding::Kind::DTYPE && !b.typeMaximum && b.typeCodec == nullptr) {
+            b = lit(static_cast<LongType>(b.typeAccumulator ? accT : joinT));
+            return;
+          }
+          if (b.kind == ArgBinding::Kind::AXIS_SET && hasAxesTensor && s.iArgs.empty()) {
+            b.axisSource = AxisSetSource::valuesOfInput(axesTensorIdx, AxisSetSource::WhenEmpty::ALL_AXES);
+          }
+          for (ArgBinding& term : b.arithTerms) rewriteBinding(term);
+        };
+        const bool needOutCast = (s.outputs[0].type != joinT);
+        RowValue finalResult = RowValue::output(0);
+        for (const RowGraphNode& node : baseGraph.nodes) {
+          RowGraphNode copy = node;
+          const int nodeIdx = static_cast<int>(graph.nodes.size());
+          for (RowValue& op : copy.operands) op = moved(op);
+          if (copy.result.kind == RowValue::Kind::NODE) {
+            copy.result.index += casts;
+          } else if (copy.result.kind == RowValue::Kind::OUTPUT && copy.result.index == 0 && needOutCast) {
+            copy.result = RowValue::node(nodeIdx);
+            finalResult = RowValue::node(nodeIdx);
+          }
+          for (ArgBinding& b : copy.iArgs) rewriteBinding(b);
+          for (ArgBinding& b : copy.storeCoords) rewriteBinding(b);
+          graph.nodes.push_back(std::move(copy));
+        }
+        if (needOutCast) {
+          graph.nodes.push_back(RowGraphNode{"cast", {finalResult}, RowValue::output(0),
+                                             {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // fused_rope / rope with an output of another plain float type: native helpers stage the rotation in input 0's
+  // storage type and convert once to the output's type (FusedLlmOpsLayoutTest.outputsOfAnotherTypeHoldTheStagedResult).
+  if ((row->name == "fused_rope" || row->name == "rope") && !s.inputs.empty() && s.outputs.size() == 1 &&
+      isPlainFloat(s.inputs[0].type) && isPlainFloat(s.outputs[0].type) &&
+      s.inputs[0].type != s.outputs[0].type && s.dArgs.empty() && s.sArgs.empty()) {
+    RowGraph graph;
+    graph.opLabel = row->name.c_str();
+    graph.realInputs = static_cast<int>(s.inputs.size());
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+    RowGraphNode call;
+    call.rowName = row->name;
+    for (int idx = 0; idx < graph.realInputs; ++idx) call.operands.push_back(RowValue::input(idx));
+    call.result = RowValue::node(0);
+    for (LongType v : s.iArgs) call.iArgs.push_back(lit(v));
+    for (double v : s.tArgs) call.tArgs.push_back(ArgBinding::literal(v));
+    graph.nodes.push_back(std::move(call));
+    graph.nodes.push_back(RowGraphNode{"cast", {RowValue::node(0)}, RowValue::output(0),
+                                       {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // csr_segment_max / csr_segment_max_bp (sparse/csr_segment_max*.cpp).
+  if ((row->name == "csr_segment_max" && s.inputs.size() == 3 && s.outputs.size() == 1) ||
+      (row->name == "csr_segment_max_bp" && s.inputs.size() == 4 && s.outputs.size() == 1)) {
+    const bool isBp = (row->name == "csr_segment_max_bp");
+    const bool idxOk = DataTypeUtils::isZ(s.inputs[0].type) && DataTypeUtils::isZ(s.inputs[1].type);
+    const bool xOk = s.inputs[2].shape.size() == 2 && isPlainFloat(s.inputs[2].type);
+    const bool outOk = s.outputs[0].shape.size() == 2 && isPlainFloat(s.outputs[0].type);
+    const bool gOk = !isBp || (s.inputs[3].shape.size() == 2 && isPlainFloat(s.inputs[3].type));
+    if (idxOk && xOk && outOk && gOk && !s.iArgs.empty() && s.iArgs[0] > 0 && s.dArgs.empty() && s.sArgs.empty()) {
+      const LongType rows = s.iArgs[0];
+      const LongType nnz = s.inputs[0].elements();
+      const LongType nNodes = s.inputs[2].shape[0];
+      const LongType feats = s.inputs[2].shape[1];
+      const DataType outT = s.outputs[0].type;
+      if (nnz == 0) {
+        d.kind = RowProgramKind::FILL;
+        d.fill = FillContract{};
+        d.fill.outputType = outT;
+        d.fill.hasDefinedValue = true;
+        d.fill.fillValue = 0.0;
+        bindTypes(d, outT, outT);
+        return true;
+      }
+      if (nnz > 0 && nNodes > 0 && feats > 0 && s.inputs[1].elements() == rows + 1) {
+        const DataType workT = isBp ? joinPlainFloatTypes({s.inputs[2].type, s.inputs[3].type, outT})
+                                    : joinPlainFloatTypes({s.inputs[2].type, outT});
+        RowGraph graph;
+        graph.opLabel = row->name.c_str();
+        graph.realInputs = static_cast<int>(s.inputs.size());
+        graph.realOutputs = 1;
+        graph.rank = -1;
+        for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        const ArgBinding dim0 = lit(0);
+        const ArgBinding int64Arg = lit(static_cast<LongType>(DataType::INT64));
+        const ArgBinding noCheck = ArgBinding::literalBoolArg(false);
+        const RowValue col64 = (s.inputs[0].type == DataType::INT64)
+                                   ? RowValue::input(0)
+                                   : emit("cast", {RowValue::input(0)}, {int64Arg});
+        const RowValue rp64 = (s.inputs[1].type == DataType::INT64)
+                                  ? RowValue::input(1)
+                                  : emit("cast", {RowValue::input(1)}, {int64Arg});
+        const RowValue nnzAt = emit("size_at", {RowValue::input(0)}, {dim0});
+        const RowValue rowsPlus1 = emit("size_at", {RowValue::input(1)}, {dim0});
+        const RowValue one = emit("divide", {rowsPlus1, rowsPlus1});
+        const RowValue zero = emit("subtract", {rowsPlus1, rowsPlus1});
+        const RowValue nnzIota = emit("range", {zero, nnzAt, one});
+        const RowValue onesRp = emit("cast", {emit("ones_as", {RowValue::input(1)})}, {int64Arg});
+        const RowValue hist = emit("unsorted_segment_sum", {onesRp, rp64}, {lit(nnz + 1)});
+        const RowValue scan = emit("cumsum", {hist}, {dim0, dim0});
+        const RowValue rowIdAll = emit("subtract", {scan, one});
+        const RowValue rowIds = emit("gather", {rowIdAll, nnzIota}, {dim0}, {}, {noCheck});
+        const RowValue xVal = (s.inputs[2].type == workT)
+                                  ? RowValue::input(2)
+                                  : emit("cast", {RowValue::input(2)}, {lit(static_cast<LongType>(workT))});
+        const RowValue xEdge = emit("gather", {xVal, col64}, {dim0}, {}, {noCheck});
+        const RowValue segMax = emit("unsorted_segment_max", {xEdge, rowIds}, {lit(rows)});
+        if (!isBp) {
+          const RowValue rowsScalar = emit("subtract", {rowsPlus1, one});
+          const RowValue rowIota = emit("range", {zero, rowsScalar, one});
+          const RowValue nextIota = emit("add", {rowIota, one});
+          const RowValue deg = emit("subtract", {emit("gather", {rp64, nextIota}, {dim0}, {}, {noCheck}),
+                                                 emit("gather", {rp64, rowIota}, {dim0}, {}, {noCheck})});
+          const RowValue hasEdge = emit("reshape", {emit("greater", {deg, zero})}, {lit(rows), lit(1)});
+          const RowValue zeros = emit("zeros_as", {segMax});
+          if (outT == workT) {
+            nodes.push_back(RowGraphNode{"Where", {hasEdge, segMax, zeros}, RowValue::output(0), {}, {}, {}});
+          } else {
+            const RowValue masked = emit("Where", {hasEdge, segMax, zeros});
+            nodes.push_back(RowGraphNode{"cast", {masked}, RowValue::output(0),
+                                         {lit(static_cast<LongType>(outT))}, {}, {}});
+          }
+        } else {
+          const RowValue gVal = (s.inputs[3].type == workT)
+                                    ? RowValue::input(3)
+                                    : emit("cast", {RowValue::input(3)}, {lit(static_cast<LongType>(workT))});
+          const RowValue rowMaxEdge = emit("gather", {segMax, rowIds}, {dim0}, {}, {noCheck});
+          const RowValue isMax = emit("equals", {xEdge, rowMaxEdge});
+          const RowValue edgeIdx2d = emit("reshape", {nnzIota}, {lit(nnz), lit(1)});
+          const RowValue zeroGrid = emit("cast", {emit("zeros_as", {xEdge})}, {int64Arg});
+          const RowValue edgeIdxGrid = emit("add", {zeroGrid, edgeIdx2d});
+          const RowValue hugeGrid = emit("set_scalar", {zeroGrid}, {}, {ArgBinding::literal(static_cast<double>(nnz))});
+          const RowValue candIdx = emit("Where", {isMax, edgeIdxGrid, hugeGrid});
+          const RowValue winEdgeRow = emit("unsorted_segment_min", {candIdx, rowIds}, {lit(rows)});
+          const RowValue winEdgeAtK = emit("gather", {winEdgeRow, rowIds}, {dim0}, {}, {noCheck});
+          const RowValue isWinner = emit("equals", {edgeIdxGrid, winEdgeAtK});
+          const RowValue gradEdge = emit("gather", {gVal, rowIds}, {dim0}, {}, {noCheck});
+          const RowValue contrib = emit("Where", {isWinner, gradEdge, emit("zeros_as", {gradEdge})});
+          if (outT == workT) {
+            nodes.push_back(RowGraphNode{"unsorted_segment_sum", {contrib, col64}, RowValue::output(0),
+                                         {lit(nNodes)}, {}, {}});
+          } else {
+            const RowValue dX = emit("unsorted_segment_sum", {contrib, col64}, {lit(nNodes)});
+            nodes.push_back(RowGraphNode{"cast", {dX}, RowValue::output(0),
+                                         {lit(static_cast<LongType>(outT))}, {}, {}});
+          }
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // graph_disjoint_union(X_0..X_{K-1}, vals_0..vals_{K-1}, colIdx_0..colIdx_{K-1}, rowPtr_0..rowPtr_{K-1}) -> 5 outputs.
+  if (row->name == "graph_disjoint_union" && !s.iArgs.empty() && s.iArgs[0] >= 1 && s.outputs.size() == 5 &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const LongType K = s.iArgs[0];
+    if (static_cast<LongType>(s.inputs.size()) == 4 * K) {
+      bool valid = true;
+      for (int o = 0; o < 5; ++o) {
+        if (DataTypeUtils::isS(s.outputs[static_cast<size_t>(o)].type) ||
+            s.outputs[static_cast<size_t>(o)].type == DataType::FLOAT8 ||
+            s.outputs[static_cast<size_t>(o)].type == DataType::FLOAT8_E5M2)
+          valid = false;
+      }
+      for (LongType k = 0; valid && k < K; ++k) {
+        const auto& xs = s.inputs[static_cast<size_t>(k)].shape;
+        const auto& vs = s.inputs[static_cast<size_t>(K + k)].shape;
+        const auto& cs = s.inputs[static_cast<size_t>(2 * K + k)].shape;
+        const auto& rps = s.inputs[static_cast<size_t>(3 * K + k)].shape;
+        if (xs.size() != 2 || vs.size() != 1 || cs.size() != 1 || rps.size() != 1 ||
+            xs[0] <= 0 || rps[0] != xs[0] + 1 || vs[0] != cs[0])
+          valid = false;
+      }
+      if (valid) {
+        const DataType xOutT = s.outputs[0].type;
+        const DataType vOutT = s.outputs[1].type;
+        const DataType cOutT = s.outputs[2].type;
+        const DataType rpOutT = s.outputs[3].type;
+        const DataType bvOutT = s.outputs[4].type;
+        RowGraph graph;
+        graph.opLabel = "graph_disjoint_union";
+        graph.realInputs = static_cast<int>(4 * K);
+        graph.realOutputs = 5;
+        graph.rank = -1;
+        for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        std::vector<RowValue> xParts, vParts, cParts, rpParts, bvParts;
+        LongType cumNodes = 0;
+        LongType cumNnz = 0;
+        for (LongType k = 0; k < K; ++k) {
+          const int xi = static_cast<int>(k);
+          const int vi = static_cast<int>(K + k);
+          const int ci = static_cast<int>(2 * K + k);
+          const int rpi = static_cast<int>(3 * K + k);
+          const LongType nK = s.inputs[static_cast<size_t>(xi)].shape[0];
+          const LongType nnzK = s.inputs[static_cast<size_t>(vi)].shape[0];
+          xParts.push_back(s.inputs[static_cast<size_t>(xi)].type == xOutT
+                               ? RowValue::input(xi)
+                               : emit("cast", {RowValue::input(xi)}, {lit(static_cast<LongType>(xOutT))}));
+          if (nnzK > 0) {
+            vParts.push_back(s.inputs[static_cast<size_t>(vi)].type == vOutT
+                                 ? RowValue::input(vi)
+                                 : emit("cast", {RowValue::input(vi)}, {lit(static_cast<LongType>(vOutT))}));
+            RowValue cVal = s.inputs[static_cast<size_t>(ci)].type == cOutT
+                                ? RowValue::input(ci)
+                                : emit("cast", {RowValue::input(ci)}, {lit(static_cast<LongType>(cOutT))});
+            if (cumNodes > 0) {
+              const RowValue shift =
+                  emit("set_scalar", {emit("zeros_as", {cVal})}, {}, {ArgBinding::literal(static_cast<double>(cumNodes))});
+              cVal = emit("add", {cVal, shift});
+            }
+            cParts.push_back(cVal);
+          }
+          RowValue rpCast = s.inputs[static_cast<size_t>(rpi)].type == rpOutT
+                                ? RowValue::input(rpi)
+                                : emit("cast", {RowValue::input(rpi)}, {lit(static_cast<LongType>(rpOutT))});
+          if (k == 0) {
+            rpParts.push_back(rpCast);
+          } else {
+            RowValue rpTail = emit("slice", {rpCast}, {lit(1), lit(nK)});
+            if (cumNnz > 0) {
+              const RowValue shift =
+                  emit("set_scalar", {emit("zeros_as", {rpTail})}, {}, {ArgBinding::literal(static_cast<double>(cumNnz))});
+              rpTail = emit("add", {rpTail, shift});
+            }
+            rpParts.push_back(rpTail);
+          }
+          RowValue bvBase = emit("zeros_as", {emit("cast", {emit("slice", {rpCast}, {lit(0), lit(nK)})},
+                                                   {lit(static_cast<LongType>(bvOutT))})});
+          if (k > 0) {
+            bvBase = emit("set_scalar", {bvBase}, {}, {ArgBinding::literal(static_cast<double>(k))});
+          }
+          bvParts.push_back(bvBase);
+          cumNodes += nK;
+          cumNnz += nnzK;
+        }
+        auto emitCatOrCopy = [&](std::vector<RowValue> parts, int outIdx, DataType outT) {
+          if (parts.size() == 1) {
+            nodes.push_back(RowGraphNode{"cast", {parts[0]}, RowValue::output(outIdx),
+                                         {lit(static_cast<LongType>(outT))}, {}, {}});
+          } else {
+            nodes.push_back(RowGraphNode{"concat", std::move(parts), RowValue::output(outIdx), {lit(0)}, {}, {}});
+          }
+        };
+        if (!vParts.empty() && !cParts.empty()) {
+          emitCatOrCopy(std::move(xParts), 0, xOutT);
+          emitCatOrCopy(std::move(vParts), 1, vOutT);
+          emitCatOrCopy(std::move(cParts), 2, cOutT);
+          emitCatOrCopy(std::move(rpParts), 3, rpOutT);
+          emitCatOrCopy(std::move(bvParts), 4, bvOutT);
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      }
+    }
+  }
+
+  // Legacy reduce3 (EuclideanDistance / ManhattanDistance / CosineSimilarity / CosineDistance / Dot /
+  // SimpleHammingDistance / JaccardDistance / EqualsWithEps) with allPairs or each-TAD-against-whole-Y shapes.
+  if ((row->name == "reduce3/EuclideanDistance" || row->name == "reduce3/ManhattanDistance" ||
+       row->name == "reduce3/CosineSimilarity" || row->name == "reduce3/CosineDistance" ||
+       row->name == "reduce3/Dot" || row->name == "reduce3/SimpleHammingDistance" ||
+       row->name == "reduce3/JaccardDistance" || row->name == "reduce3/EqualsWithEps") &&
+      s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      isPlainFloat(s.outputs[0].type) &&
+      !DataTypeUtils::isS(s.inputs[0].type) && !DataTypeUtils::isS(s.inputs[1].type) &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const bool allPairs = s.bArgs.size() >= 2 && s.bArgs[1] != 0;
+    if (allPairs || s.inputs[0].shape != s.inputs[1].shape) {
+      const auto& xShape = s.inputs[0].shape;
+      const auto& yShape = s.inputs[1].shape;
+      const int xRank = static_cast<int>(xShape.size());
+      const int yRank = static_cast<int>(yShape.size());
+      const bool keepDims = !s.bArgs.empty() && s.bArgs[0] != 0;
+      const bool isEuclid = (row->name == "reduce3/EuclideanDistance");
+      const bool isManhat = (row->name == "reduce3/ManhattanDistance");
+      const bool isCosSim = (row->name == "reduce3/CosineSimilarity");
+      const bool isCosDist = (row->name == "reduce3/CosineDistance");
+      const bool isDot = (row->name == "reduce3/Dot");
+      const bool isHamming = (row->name == "reduce3/SimpleHammingDistance");
+      const bool isJaccard = (row->name == "reduce3/JaccardDistance");
+      const bool isEps = (row->name == "reduce3/EqualsWithEps");
+      const double epsVal = s.tArgs.size() > 2 ? s.tArgs[2] : (s.tArgs.size() == 1 ? s.tArgs[0] : 1e-5);
+      const DataType outType = s.outputs[0].type;
+      const ArgBinding asOut = lit(static_cast<LongType>(outType));
+      std::vector<int> axes;
+      for (LongType a : s.iArgs) {
+        if (a == DataTypeUtils::max<int>()) continue;
+        int ax = static_cast<int>(a);
+        if (ax < 0) ax += xRank;
+        if (ax >= 0 && ax < xRank) axes.push_back(ax);
+      }
+      std::sort(axes.begin(), axes.end());
+      axes.erase(std::unique(axes.begin(), axes.end()), axes.end());
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = 2;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1};
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      if (allPairs && xRank == 2 && yRank == 2 && axes.size() == 1 &&
+          ((axes[0] == 1 && xShape[1] == yShape[1]) || (axes[0] == 0 && xShape[0] == yShape[0]))) {
+        const RowValue xIn =
+            (s.inputs[0].type == outType) ? RowValue::input(0) : emit("cast", {RowValue::input(0)}, {asOut});
+        const RowValue yIn =
+            (s.inputs[1].type == outType) ? RowValue::input(1) : emit("cast", {RowValue::input(1)}, {asOut});
+        const LongType xTads = (axes[0] == 1) ? xShape[0] : xShape[1];
+        const LongType yTads = (axes[0] == 1) ? yShape[0] : yShape[1];
+        const LongType kLen = (axes[0] == 1) ? xShape[1] : xShape[0];
+        const bool useTiled =
+            xTads > 0 && yTads > 0 && kLen > 1 && (xTads * yTads > 4000000LL / std::max<LongType>(1, kLen));
+
+        if (isDot || isCosSim || isCosDist) {
+          const RowValue x2 = (axes[0] == 1) ? xIn : emit("permute", {xIn}, {lit(1), lit(0)});
+          const RowValue y2 = (axes[0] == 1) ? yIn : emit("permute", {yIn}, {lit(1), lit(0)});
+          const RowValue dot = emit("matmul", {x2, y2}, {lit(0), lit(1), lit(0)}, {ArgBinding::literal(1.0)});
+          if (isDot) {
+            nodes.push_back(RowGraphNode{"identity", {dot}, RowValue::output(0), {}, {}, {}});
+          } else {
+            const RowValue xSq = emit("multiply", {xIn, xIn});
+            const RowValue ySq = emit("multiply", {yIn, yIn});
+            const RowValue xNormFlat =
+                emit("sqrt", {emit("reduce_sum", {xSq}, {lit(axes[0])}, {}, {ArgBinding::literalBoolArg(false)})});
+            const RowValue yNormFlat =
+                emit("sqrt", {emit("reduce_sum", {ySq}, {lit(axes[0])}, {}, {ArgBinding::literalBoolArg(false)})});
+            const RowValue xNorm = emit("reshape", {xNormFlat}, {lit(xTads), lit(1)});
+            const RowValue yNorm = emit("reshape", {yNormFlat}, {lit(1), lit(yTads)});
+            const RowValue denom = emit("multiply", {xNorm, yNorm});
+            if (isCosSim) {
+              nodes.push_back(RowGraphNode{"divide", {dot, denom}, RowValue::output(0), {}, {}, {}});
+            } else {
+              const RowValue sim = emit("divide", {dot, denom});
+              const RowValue ones = emit("ones_as", {sim});
+              nodes.push_back(RowGraphNode{"subtract", {ones, sim}, RowValue::output(0), {}, {}, {}});
+            }
+          }
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+
+        if (useTiled && (isEuclid || isManhat || isHamming || isEps)) {
+          const RowValue x2 = (axes[0] == 1) ? xIn : emit("permute", {xIn}, {lit(1), lit(0)});
+          const RowValue y2 = (axes[0] == 1) ? yIn : emit("permute", {yIn}, {lit(1), lit(0)});
+          const LongType chunkK =
+              std::max<LongType>(1, std::min<LongType>(kLen, 4000000LL / std::max<LongType>(1, xTads * yTads)));
+          const LongType numTiles = (kLen + chunkK - 1) / chunkK;
+          const bool hasTail = (numTiles * chunkK != kLen);
+
+          const RowValue xCol0 = emit("slice", {x2}, {lit(0), lit(0), lit(xTads), lit(1)});
+          const RowValue yRow0 =
+              emit("reshape", {emit("slice", {y2}, {lit(0), lit(0), lit(yTads), lit(1)})}, {lit(1), lit(yTads)});
+          const RowValue zeroGrid = emit("add", {emit("zeros_as", {xCol0}), emit("zeros_as", {yRow0})});
+          const RowValue accInit = isEps ? emit("ones_as", {zeroGrid}) : zeroGrid;
+
+          const RowValue kSz = emit("size_at", {x2}, {lit(1)});
+          const RowValue oneI = emit("divide", {kSz, kSz});
+          const RowValue zeroI = emit("subtract", {kSz, kSz});
+          const RowValue tStart0 = emit("reshape", {zeroI}, {lit(1)});
+          const RowValue one1 = emit("reshape", {oneI}, {lit(1)});
+          const RowValue onesChunk = emit("tile", {one1}, {lit(chunkK)});
+          const RowValue iotaK = emit("cumsum", {onesChunk}, {lit(1), lit(0), lit(0)});
+          const RowValue kLen1 = emit("reshape", {kSz}, {lit(1)});
+          const RowValue kMax1 = emit("subtract", {kLen1, one1});
+          const RowValue chunkK1 =
+              emit("reduce_sum", {onesChunk}, {lit(0)}, {}, {ArgBinding::literalBoolArg(true)});
+
+          RowGraph body;
+          body.opLabel = "reduce3_tiled_step";
+          body.realInputs = 8;
+          body.realOutputs = 1;
+          body.rank = -1;
+          body.anyRankInputs = {0, 1, 2, 3, 4, 5, 6, 7};
+          auto& bn = body.nodes;
+          auto bEmit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                           std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+            const int id = static_cast<int>(bn.size());
+            bn.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                      std::move(tArgs), std::move(bArgs)});
+            return RowValue::node(id);
+          };
+          const RowValue bAcc = RowValue::input(0);
+          const RowValue bStep = RowValue::input(1);
+          const RowValue bX = RowValue::input(2);
+          const RowValue bY = RowValue::input(3);
+          const RowValue bIota = RowValue::input(4);
+          const RowValue bKLen = RowValue::input(5);
+          const RowValue bKMax = RowValue::input(6);
+          const RowValue bChunkK = RowValue::input(7);
+
+          const RowValue kRaw = bEmit("add", {bEmit("multiply", {bStep, bChunkK}), bIota});
+          const RowValue kClamped = hasTail ? bEmit("minimum", {kRaw, bKMax}) : kRaw;
+          const RowValue xTile2 = bEmit("gather", {bX, kClamped}, {lit(1)}, {}, {ArgBinding::literalBoolArg(false)});
+          const RowValue yTile2 = bEmit("gather", {bY, kClamped}, {lit(1)}, {}, {ArgBinding::literalBoolArg(false)});
+          const RowValue xTile3 = bEmit("reshape", {xTile2}, {lit(xTads), lit(1), lit(chunkK)});
+          const RowValue yTile3 = bEmit("reshape", {yTile2}, {lit(1), lit(yTads), lit(chunkK)});
+          if (isEuclid || isManhat) {
+            const RowValue diff = bEmit("subtract", {xTile3, yTile3});
+            RowValue term = isEuclid ? bEmit("multiply", {diff, diff}) : bEmit("abs", {diff});
+            if (hasTail) {
+              const RowValue validF =
+                  bEmit("reshape", {bEmit("cast", {bEmit("less", {kRaw, bKLen})}, {asOut})}, {lit(1), lit(1), lit(chunkK)});
+              term = bEmit("multiply", {term, validF});
+            }
+            const RowValue tileSum =
+                bEmit("reduce_sum", {term}, {lit(2)}, {}, {ArgBinding::literalBoolArg(false)});
+            bn.push_back(RowGraphNode{"add", {bAcc, tileSum}, RowValue::output(0), {}, {}, {}});
+          } else if (isHamming) {
+            RowValue term = bEmit("cast", {bEmit("not_equals", {xTile3, yTile3})}, {asOut});
+            if (hasTail) {
+              const RowValue validF =
+                  bEmit("reshape", {bEmit("cast", {bEmit("less", {kRaw, bKLen})}, {asOut})}, {lit(1), lit(1), lit(chunkK)});
+              term = bEmit("multiply", {term, validF});
+            }
+            const RowValue tileSum =
+                bEmit("reduce_sum", {term}, {lit(2)}, {}, {ArgBinding::literalBoolArg(false)});
+            bn.push_back(RowGraphNode{"add", {bAcc, tileSum}, RowValue::output(0), {}, {}, {}});
+          } else {
+            const RowValue diff = bEmit("abs", {bEmit("subtract", {xTile3, yTile3})});
+            const RowValue epsArr = bEmit("mul_scalar", {bEmit("ones_as", {diff})}, {}, {ArgBinding::literal(epsVal)});
+            RowValue withinF = bEmit("cast", {bEmit("less_equal", {diff, epsArr})}, {asOut});
+            if (hasTail) {
+              const RowValue validB = bEmit("reshape", {bEmit("less", {kRaw, bKLen})}, {lit(1), lit(1), lit(chunkK)});
+              withinF = bEmit("Where", {validB, withinF, bEmit("ones_as", {withinF})});
+            }
+            const RowValue tileProd =
+                bEmit("reduce_prod", {withinF}, {lit(2)}, {}, {ArgBinding::literalBoolArg(false)});
+            bn.push_back(RowGraphNode{"multiply", {bAcc, tileProd}, RowValue::output(0), {}, {}, {}});
+          }
+
+          const int loopId = static_cast<int>(nodes.size());
+          RowGraphNode loopNode{"",
+                                {accInit, tStart0, x2, y2, iotaK, kLen1, kMax1, chunkK1},
+                                RowValue::node(loopId),
+                                {lit(numTiles)},
+                                {},
+                                {},
+                                RowGraphNode::Kind::LOOP,
+                                {std::move(body)},
+                                /*carriedInputs=*/1,
+                                /*carriedOutputs=*/1,
+                                /*ordinalInput=*/1};
+          nodes.push_back(std::move(loopNode));
+          const RowValue loopOut = RowValue::node(loopId);
+          if (isEuclid) {
+            nodes.push_back(RowGraphNode{"sqrt", {loopOut}, RowValue::output(0), {}, {}, {}});
+          } else if (isHamming) {
+            nodes.push_back(RowGraphNode{"mul_scalar", {loopOut}, RowValue::output(0), {},
+                                         {ArgBinding::literal(1.0 / static_cast<double>(kLen))}, {}});
+          } else {
+            nodes.push_back(RowGraphNode{"identity", {loopOut}, RowValue::output(0), {}, {}, {}});
+          }
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+
+        RowValue x3, y3;
+        int redAxis = 0;
+        if (axes[0] == 1) {
+          x3 = emit("reshape", {xIn}, {lit(xShape[0]), lit(1), lit(xShape[1])});
+          y3 = emit("reshape", {yIn}, {lit(1), lit(yShape[0]), lit(yShape[1])});
+          redAxis = 2;
+        } else {
+          x3 = emit("reshape", {xIn}, {lit(xShape[0]), lit(xShape[1]), lit(1)});
+          y3 = emit("reshape", {yIn}, {lit(yShape[0]), lit(1), lit(yShape[1])});
+          redAxis = 0;
+        }
+        if (isEuclid || isManhat) {
+          const RowValue diff = emit("subtract", {x3, y3});
+          const RowValue term = isEuclid ? emit("multiply", {diff, diff}) : emit("abs", {diff});
+          if (isEuclid) {
+            const RowValue sum = emit("reduce_sum", {term}, {lit(redAxis)}, {}, {ArgBinding::literalBoolArg(false)});
+            nodes.push_back(RowGraphNode{"sqrt", {sum}, RowValue::output(0), {}, {}, {}});
+          } else {
+            nodes.push_back(RowGraphNode{"reduce_sum", {term}, RowValue::output(0), {lit(redAxis)}, {},
+                                         {ArgBinding::literalBoolArg(false)}});
+          }
+        } else if (isHamming) {
+          const RowValue neq = emit("cast", {emit("not_equals", {x3, y3})}, {asOut});
+          nodes.push_back(RowGraphNode{"reduce_mean", {neq}, RowValue::output(0), {lit(redAxis)}, {},
+                                       {ArgBinding::literalBoolArg(false)}});
+        } else if (isJaccard) {
+          const RowValue num = emit("reduce_sum", {emit("minimum", {x3, y3})}, {lit(redAxis)}, {},
+                                    {ArgBinding::literalBoolArg(false)});
+          const RowValue den = emit("reduce_sum", {emit("maximum", {x3, y3})}, {lit(redAxis)}, {},
+                                    {ArgBinding::literalBoolArg(false)});
+          const RowValue ratio = emit("divide", {num, den});
+          const RowValue ones = emit("ones_as", {ratio});
+          nodes.push_back(RowGraphNode{"subtract", {ones, ratio}, RowValue::output(0), {}, {}, {}});
+        } else if (isEps) {
+          const RowValue diff = emit("abs", {emit("subtract", {x3, y3})});
+          const RowValue epsArr = emit("mul_scalar", {emit("ones_as", {diff})}, {}, {ArgBinding::literal(epsVal)});
+          const RowValue withinF = emit("cast", {emit("less_equal", {diff, epsArr})}, {asOut});
+          nodes.push_back(RowGraphNode{"reduce_prod", {withinF}, RowValue::output(0), {lit(redAxis)}, {},
+                                       {ArgBinding::literalBoolArg(false)}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+      if (!allPairs && xRank >= 1) {
+        std::vector<int> effAxes = axes;
+        if (effAxes.empty()) {
+          effAxes.reserve(static_cast<size_t>(xRank));
+          for (int ax = 0; ax < xRank; ++ax) effAxes.push_back(ax);
+        }
+        const bool effKeepDims = axes.empty() ? !s.outputs[0].shape.empty() : keepDims;
+        LongType reducedProd = 1;
+        for (int ax : effAxes) reducedProd *= xShape[static_cast<size_t>(ax)];
+        if (s.inputs[1].elements() == reducedProd && reducedProd > 0) {
+          const RowValue xIn =
+              (s.inputs[0].type == outType) ? RowValue::input(0) : emit("cast", {RowValue::input(0)}, {asOut});
+          const RowValue yIn =
+              (s.inputs[1].type == outType) ? RowValue::input(1) : emit("cast", {RowValue::input(1)}, {asOut});
+          std::vector<ArgBinding> bcastShape;
+          std::vector<ArgBinding> redAxes;
+          for (int ax = 0; ax < xRank; ++ax) {
+            const bool inAxes = std::binary_search(effAxes.begin(), effAxes.end(), ax);
+            bcastShape.push_back(lit(inAxes ? xShape[static_cast<size_t>(ax)] : 1));
+          }
+          for (int ax : effAxes) redAxes.push_back(lit(ax));
+          const RowValue yBcast = emit("reshape", {yIn}, std::move(bcastShape));
+          if (isEuclid || isManhat) {
+            const RowValue diff = emit("subtract", {xIn, yBcast});
+            const RowValue term = isEuclid ? emit("multiply", {diff, diff}) : emit("abs", {diff});
+            if (isEuclid) {
+              const RowValue sum =
+                  emit("reduce_sum", {term}, std::move(redAxes), {}, {ArgBinding::literalBoolArg(effKeepDims)});
+              nodes.push_back(RowGraphNode{"sqrt", {sum}, RowValue::output(0), {}, {}, {}});
+            } else {
+              nodes.push_back(RowGraphNode{"reduce_sum", {term}, RowValue::output(0), std::move(redAxes), {},
+                                           {ArgBinding::literalBoolArg(effKeepDims)}});
+            }
+          } else if (isDot) {
+            const RowValue prod = emit("multiply", {xIn, yBcast});
+            nodes.push_back(RowGraphNode{"reduce_sum", {prod}, RowValue::output(0), std::move(redAxes), {},
+                                         {ArgBinding::literalBoolArg(effKeepDims)}});
+          } else if (isHamming) {
+            const RowValue neq = emit("cast", {emit("not_equals", {xIn, yBcast})}, {asOut});
+            nodes.push_back(RowGraphNode{"reduce_mean", {neq}, RowValue::output(0), std::move(redAxes), {},
+                                         {ArgBinding::literalBoolArg(effKeepDims)}});
+          } else if (isJaccard) {
+            const RowValue num = emit("reduce_sum", {emit("minimum", {xIn, yBcast})}, redAxes, {},
+                                      {ArgBinding::literalBoolArg(effKeepDims)});
+            const RowValue den = emit("reduce_sum", {emit("maximum", {xIn, yBcast})}, redAxes, {},
+                                      {ArgBinding::literalBoolArg(effKeepDims)});
+            const RowValue ratio = emit("divide", {num, den});
+            const RowValue ones = emit("ones_as", {ratio});
+            nodes.push_back(RowGraphNode{"subtract", {ones, ratio}, RowValue::output(0), {}, {}, {}});
+          } else if (isEps) {
+            const RowValue diff = emit("abs", {emit("subtract", {xIn, yBcast})});
+            const RowValue epsArr = emit("mul_scalar", {emit("ones_as", {diff})}, {}, {ArgBinding::literal(epsVal)});
+            const RowValue withinF = emit("cast", {emit("less_equal", {diff, epsArr})}, {asOut});
+            nodes.push_back(RowGraphNode{"reduce_prod", {withinF}, RowValue::output(0), std::move(redAxes), {},
+                                         {ArgBinding::literalBoolArg(effKeepDims)}});
+          } else if (isCosSim || isCosDist) {
+            const RowValue prod = emit("multiply", {xIn, yBcast});
+            const RowValue dot = emit("reduce_sum", {prod}, redAxes, {}, {ArgBinding::literalBoolArg(effKeepDims)});
+            const RowValue xNorm = emit("sqrt", {emit("reduce_sum", {emit("multiply", {xIn, xIn})}, redAxes, {},
+                                                      {ArgBinding::literalBoolArg(effKeepDims)})});
+            const RowValue yNorm = emit("sqrt", {emit("reduce_sum", {emit("multiply", {yBcast, yBcast})}, redAxes, {},
+                                                      {ArgBinding::literalBoolArg(effKeepDims)})});
+            const RowValue denom = emit("multiply", {xNorm, yNorm});
+            if (isCosSim) {
+              nodes.push_back(RowGraphNode{"divide", {dot, denom}, RowValue::output(0), {}, {}, {}});
+            } else {
+              const RowValue sim = emit("divide", {dot, denom});
+              const RowValue ones = emit("ones_as", {sim});
+              nodes.push_back(RowGraphNode{"subtract", {ones, sim}, RowValue::output(0), {}, {}, {}});
+            }
+          }
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      }
+    }
+  }
+
+  // meshgrid (broadcastable/meshgrid.cpp): N 1-D vectors -> N rank-N grids of their product shape,
+  // with axes 0 and 1 swapped when swapFirst2Dims (iArgs.empty() ? true : iArgs[0] != 0) is set.
+  if (row->name == "meshgrid" && !s.inputs.empty() && s.outputs.size() == s.inputs.size() &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const int n = static_cast<int>(s.inputs.size());
+    const bool swapFirst2 = s.iArgs.empty() ? true : (s.iArgs[0] != 0);
+    bool ok = true;
+    std::vector<LongType> gridShape(static_cast<size_t>(n), 0);
+    for (int k = 0; k < n; ++k) {
+      if (DataTypeUtils::isS(s.inputs[static_cast<size_t>(k)].type) ||
+          DataTypeUtils::isS(s.outputs[static_cast<size_t>(k)].type) ||
+          s.inputs[static_cast<size_t>(k)].elements() <= 0) {
+        ok = false;
+        break;
+      }
+      gridShape[static_cast<size_t>(k)] = s.inputs[static_cast<size_t>(k)].elements();
+    }
+    if (ok && swapFirst2 && n >= 2) std::swap(gridShape[0], gridShape[1]);
+    for (int k = 0; k < n && ok; ++k) {
+      if (s.outputs[static_cast<size_t>(k)].shape != gridShape) ok = false;
+    }
+    if (ok) {
+      RowGraph graph;
+      graph.opLabel = "meshgrid";
+      graph.realInputs = n;
+      graph.realOutputs = n;
+      graph.rank = -1;
+      for (int idx = 1; idx < n; ++idx) graph.anyRankInputs.push_back(idx);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs), {}, {}});
+        return RowValue::node(id);
+      };
+      if (n == 1) {
+        nodes.push_back(RowGraphNode{"cast", {RowValue::input(0)}, RowValue::output(0),
+                                     {lit(static_cast<LongType>(s.outputs[0].type))}, {}, {}});
+      } else {
+        for (int k = 0; k < n; ++k) {
+          const int axisOfK = (swapFirst2 && k < 2) ? (1 - k) : k;
+          const DataType outT = s.outputs[static_cast<size_t>(k)].type;
+          const RowValue src = (s.inputs[static_cast<size_t>(k)].type == outT)
+                                   ? RowValue::input(k)
+                                   : emit("cast", {RowValue::input(k)}, {lit(static_cast<LongType>(outT))});
+          std::vector<ArgBinding> reshapeDims;
+          std::vector<ArgBinding> tileReps;
+          reshapeDims.reserve(static_cast<size_t>(n));
+          tileReps.reserve(static_cast<size_t>(n));
+          for (int axis = 0; axis < n; ++axis) {
+            reshapeDims.push_back(lit(axis == axisOfK ? s.inputs[static_cast<size_t>(k)].elements() : 1));
+            tileReps.push_back(lit(axis == axisOfK ? 1 : gridShape[static_cast<size_t>(axis)]));
+          }
+          const RowValue oriented = emit("reshape", {src}, std::move(reshapeDims));
+          nodes.push_back(RowGraphNode{"tile", {oriented}, RowValue::output(k), std::move(tileReps), {}, {}});
+        }
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // create_view (tensor/create_view.cpp): materializes a strided view of input 0 under the NDIndex spec
+  // value vectors in inputs[1..N-1] via an INPUT_GATHER MAP over input 0's own axes.
+  if (row->name == "create_view" && s.inputs.size() >= 2 && s.outputs.size() == 1 &&
+      !DataTypeUtils::isS(s.inputs[0].type) && s.inputs[0].type == s.outputs[0].type &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    bool allSpecsKnown = true;
+    for (size_t i = 1; i < s.inputs.size(); ++i) {
+      if (!s.inputs[i].holdsValues() || s.inputs[i].values.size() < 3) {
+        allSpecsKnown = false;
+        break;
+      }
+    }
+    if (allSpecsKnown) {
+      const auto& inShape = s.inputs[0].shape;
+      const int inRank = static_cast<int>(inShape.size());
+      std::vector<std::vector<LongType>> specs;
+      specs.reserve(s.inputs.size() - 1 + static_cast<size_t>(inRank));
+      std::vector<LongType> inclusive;
+      int numNewAxis = 0;
+      int numPoint = 0;
+      bool validSpecs = true;
+      for (size_t i = 1; i < s.inputs.size(); ++i) {
+        std::vector<LongType> vec;
+        vec.reserve(s.inputs[i].values.size());
+        for (double v : s.inputs[i].values) vec.push_back(static_cast<LongType>(std::llround(v)));
+        const LongType idxType = vec[0];
+        if (idxType == 0) {  // POINT_TYPE
+          ++numPoint;
+          inclusive.push_back(1);
+        } else if (idxType == 1) {  // INTERVAL_TYPE
+          inclusive.push_back(vec.back());
+        } else if (idxType == 2) {  // ALL_TYPE
+          inclusive.push_back(1);
+        } else if (idxType == 3) {  // NEW_AXIS
+          ++numNewAxis;
+          inclusive.push_back(1);
+        } else {
+          validSpecs = false;
+          break;
+        }
+        specs.push_back(std::move(vec));
+      }
+      if (validSpecs && inRank + numNewAxis - numPoint >= 0) {
+        const size_t numIndices = specs.size();
+        if (numIndices - static_cast<size_t>(numNewAxis) < static_cast<size_t>(inRank)) {
+          for (size_t e = numIndices; e < static_cast<size_t>(inRank + numNewAxis); ++e) {
+            specs.push_back({2, 0, 1, 1});  // ALL_TYPE
+            inclusive.push_back(1);
+          }
+        }
+        struct AxisMap {
+          bool isPoint = false;
+          int outAxis = -1;
+          LongType start = 0;
+          LongType step = 1;
+        };
+        std::vector<AxisMap> axisMaps(static_cast<size_t>(inRank));
+        std::vector<LongType> computedOutShape(static_cast<size_t>(inRank + numNewAxis - numPoint), 0);
+        int inIdx = 0;
+        int outIdx = 0;
+        for (size_t i = 0; i < specs.size() && validSpecs; ++i) {
+          const auto& vec = specs[i];
+          const LongType idxType = vec[0];
+          const LongType hdrStride = vec[2];
+          if (idxType == 0) {  // POINT_TYPE
+            if (inIdx >= inRank || vec.size() < 4) {
+              validSpecs = false;
+              break;
+            }
+            LongType pt = vec[3];
+            if (pt < 0) pt += inShape[static_cast<size_t>(inIdx)];
+            if (pt < 0 || pt >= inShape[static_cast<size_t>(inIdx)]) {
+              validSpecs = false;
+              break;
+            }
+            axisMaps[static_cast<size_t>(inIdx)] = AxisMap{true, -1, pt, 0};
+            ++inIdx;
+          } else if (idxType == 2) {  // ALL_TYPE
+            if (inIdx >= inRank || outIdx >= static_cast<int>(computedOutShape.size())) {
+              validSpecs = false;
+              break;
+            }
+            axisMaps[static_cast<size_t>(inIdx)] = AxisMap{false, outIdx, 0, 1};
+            computedOutShape[static_cast<size_t>(outIdx)] = inShape[static_cast<size_t>(inIdx)];
+            ++inIdx;
+            ++outIdx;
+          } else if (idxType == 1) {  // INTERVAL_TYPE
+            if (inIdx >= inRank || outIdx >= static_cast<int>(computedOutShape.size()) || vec.size() < 5) {
+              validSpecs = false;
+              break;
+            }
+            LongType start = vec[3];
+            LongType end = vec[4];
+            const LongType intervalStride = vec.size() > 5 ? vec[5] : hdrStride;
+            const LongType dimSize = inShape[static_cast<size_t>(inIdx)];
+            if (intervalStride == 0) {
+              validSpecs = false;
+              break;
+            }
+            if (start < 0) start += dimSize;
+            if (start < 0) start = 0;
+            if (start > dimSize) start = dimSize;
+            if (end < 0) end = dimSize;
+            if (end > dimSize) end = dimSize;
+            const LongType endInc = end - (inclusive[i] > 0 ? 0 : 1);
+            if (endInc > dimSize) {
+              validSpecs = false;
+              break;
+            }
+            const LongType len = (endInc - start) / intervalStride + 1;
+            if (len < 0) {
+              validSpecs = false;
+              break;
+            }
+            axisMaps[static_cast<size_t>(inIdx)] = AxisMap{false, outIdx, start, intervalStride};
+            computedOutShape[static_cast<size_t>(outIdx)] = len;
+            ++inIdx;
+            ++outIdx;
+          } else if (idxType == 3) {  // NEW_AXIS
+            if (outIdx >= static_cast<int>(computedOutShape.size())) {
+              validSpecs = false;
+              break;
+            }
+            computedOutShape[static_cast<size_t>(outIdx)] = 1;
+            ++outIdx;
+          }
+        }
+        if (validSpecs && inIdx == inRank && computedOutShape == s.outputs[0].shape) {
+          ExprGraph g;
+          std::vector<Expr> coords;
+          coords.reserve(static_cast<size_t>(inRank));
+          std::ostringstream key;
+          key << "create_view:r=" << inRank;
+          for (int a = 0; a < inRank; ++a) {
+            const AxisMap& am = axisMaps[static_cast<size_t>(a)];
+            if (am.isPoint) {
+              coords.push_back(g.c(static_cast<double>(am.start)));
+              key << ":p" << am.start;
+            } else {
+              Expr c = g.outputCoord(am.outAxis);
+              if (am.step != 1) c = c * g.c(static_cast<double>(am.step));
+              if (am.start != 0) c = g.c(static_cast<double>(am.start)) + c;
+              coords.push_back(c);
+              key << ":a" << am.outAxis << '@' << am.start << ':' << am.step;
+            }
+          }
+          g.setRoot(g.inputGather(0, std::move(coords)));
+          if (g.validate().empty()) {
+            KernelSpec resolved = *row;
+            resolved.category = KernelCategory::DATA_MOVEMENT;
+            resolved.dtypes = KDT_COMMON_TYPES;
+            resolved.signatures.clear();
+            resolved.body = std::move(g);
+            resolved.hasBody = true;
+            resolved.numInputs = 1;
+            resolved.alignments = {KernelOperandAlignment::GATHERED};
+            const KernelSpec* spec = internProgramSpec(spellKey(row, key.str()), resolved);
+            const std::vector<DataType> types = {s.inputs[0].type};
+            const std::vector<std::vector<LongType>> shapes = {s.inputs[0].shape};
+            const std::vector<char> orders = {s.inputs[0].order};
+            const std::vector<DataType> outputTypes = {s.outputs[0].type};
+            const std::vector<std::vector<LongType>> outputShapes = {s.outputs[0].shape};
+            bool* bArgs = new bool[s.bArgs.empty() ? 1 : s.bArgs.size()];
+            for (size_t i = 0; i < s.bArgs.size(); ++i) bArgs[i] = s.bArgs[i] != 0;
+            d.map = planKernelExprMap(spec, types, shapes, orders, outputTypes, outputShapes, s.tArgs.data(),
+                                      static_cast<int>(s.tArgs.size()), s.iArgs.data(), static_cast<int>(s.iArgs.size()),
+                                      bArgs, static_cast<int>(s.bArgs.size()), slotFp8CallMode(s), std::nullopt);
+            delete[] bArgs;
+            d.programSpec = spec;
+            d.kind = RowProgramKind::MAP;
+            if (!d.map.admitted()) {
+              decline(d, d.map.rejection.empty() ? d.map.invocation.rejection : d.map.rejection);
+            } else {
+              bindTypes(d, d.map.invocation.compute, d.map.invocation.storage);
+              d.scalars = d.map.invocation.scalars;
+            }
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // ctc_greedy_decoder (nn/ctc_greedy_decoder.cpp, helpers/cpu/ctc_decode.cpp):
+  // Per-frame ADR-0182 argmax (first NaN wins) + float/double log-prob sum + parallel CTC collapse/pack.
+  if (row->name == "ctc_greedy_decoder" && (s.inputs.size() == 1 || s.inputs.size() == 2) &&
+      s.outputs.size() == 2 && s.inputs[0].shape.size() == 3 && isPlainFloat(s.inputs[0].type) &&
+      DataTypeUtils::isZ(s.outputs[0].type) && s.outputs[1].type == s.inputs[0].type &&
+      s.dArgs.empty() && s.sArgs.empty()) {
+    const LongType B = s.inputs[0].shape[0];
+    const LongType T = s.inputs[0].shape[1];
+    const LongType C = s.inputs[0].shape[2];
+    const bool hasSeqLen = (s.inputs.size() == 2);
+    const bool seqOk = !hasSeqLen || (s.inputs[1].shape.size() == 1 && s.inputs[1].shape[0] == B &&
+                                      DataTypeUtils::isZ(s.inputs[1].type));
+    const bool outOk = s.outputs[0].shape == std::vector<LongType>{B, T} &&
+                       s.outputs[1].shape == std::vector<LongType>{B};
+    const bool mergeRepeated = s.iArgs.empty() ? true : (s.iArgs[0] != 0);
+    const LongType rawBlank = s.iArgs.size() > 1 ? s.iArgs[1] : -1;
+    const LongType blankIdx = rawBlank < 0 ? (C - 1) : rawBlank;
+    if (B > 0 && T > 0 && C > 0 && seqOk && outOk && blankIdx >= 0 && blankIdx < C) {
+      const DataType workT = (s.inputs[0].type == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+      const DataType out0T = s.outputs[0].type;
+      const DataType out1T = s.outputs[1].type;
+      const ArgBinding i64Arg = lit(static_cast<LongType>(DataType::INT64));
+      const ArgBinding workArg = lit(static_cast<LongType>(workT));
+      const ArgBinding out0Arg = lit(static_cast<LongType>(out0T));
+      const ArgBinding out1Arg = lit(static_cast<LongType>(out1T));
+      const ArgBinding noCheck = ArgBinding::literalBoolArg(false);
+      RowGraph graph;
+      graph.opLabel = "ctc_greedy_decoder";
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 2;
+      graph.rank = -1;
+      if (hasSeqLen) graph.anyRankInputs = {1};
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      const RowValue bSz = emit("size_at", {RowValue::input(0)}, {lit(0)});
+      const RowValue tSz = emit("size_at", {RowValue::input(0)}, {lit(1)});
+      const RowValue cSz = emit("size_at", {RowValue::input(0)}, {lit(2)});
+      const RowValue oneI = emit("divide", {cSz, cSz});
+      const RowValue zeroI = emit("subtract", {cSz, cSz});
+      const RowValue btSz = emit("multiply", {bSz, tSz});
+
+      // Output 1: per-frame winner value accumulated in workT (float for half/bf16/float, double for double).
+      const RowValue bestIdx =
+          emit("argmax", {RowValue::input(0)}, {lit(2)}, {}, {ArgBinding::literalBoolArg(false)});
+      const RowValue logitsWork = (s.inputs[0].type == workT)
+                                      ? RowValue::input(0)
+                                      : emit("cast", {RowValue::input(0)}, {workArg});
+      const RowValue flatLogits = emit("reshape", {logitsWork}, {lit(B * T * C)});
+      const RowValue btIota = emit("range", {zeroI, btSz, oneI});
+      const RowValue flatIdx =
+          emit("add", {emit("multiply", {btIota, cSz}), emit("reshape", {bestIdx}, {lit(B * T)})});
+      const RowValue bestVal =
+          emit("reshape", {emit("gather", {flatLogits, flatIdx}, {lit(0)}, {}, {noCheck})}, {lit(B), lit(T)});
+
+      RowValue validMask;
+      if (hasSeqLen) {
+        const RowValue tIota = emit("reshape", {emit("range", {zeroI, tSz, oneI})}, {lit(1), lit(T)});
+        const RowValue seq64 = (s.inputs[1].type == DataType::INT64)
+                                   ? RowValue::input(1)
+                                   : emit("cast", {RowValue::input(1)}, {i64Arg});
+        const RowValue seqCol = emit("reshape", {seq64}, {lit(B), lit(1)});
+        validMask = emit("less", {tIota, seqCol});
+      }
+
+      const RowValue maskedVal = hasSeqLen ? emit("Where", {validMask, bestVal, emit("zeros_as", {bestVal})}) : bestVal;
+      if (workT == out1T) {
+        nodes.push_back(RowGraphNode{"reduce_sum", {maskedVal}, RowValue::output(1), {lit(1)}, {},
+                                     {ArgBinding::literalBoolArg(false)}});
+      } else {
+        const RowValue sumVal =
+            emit("reduce_sum", {maskedVal}, {lit(1)}, {}, {ArgBinding::literalBoolArg(false)});
+        nodes.push_back(RowGraphNode{"cast", {sumVal}, RowValue::output(1), {out1Arg}, {}, {}});
+      }
+
+      // Output 0: collapse consecutive repeats (if mergeRepeated), strip blank, pack left with -1 padding.
+      const RowValue onesBTF = emit("ones_as", {bestVal});
+      const RowValue blankArr =
+          emit("cast", {emit("mul_scalar", {onesBTF}, {}, {ArgBinding::literal(static_cast<double>(blankIdx))})},
+               {i64Arg});
+      const RowValue tok = hasSeqLen ? emit("Where", {validMask, bestIdx, blankArr}) : bestIdx;
+      const RowValue notBlank = emit("not_equals", {tok, blankArr});
+      RowValue emitMask = notBlank;
+      if (mergeRepeated && T > 1) {
+        const RowValue blankCol = emit("slice", {blankArr}, {lit(0), lit(0), lit(B), lit(1)});
+        const RowValue tokPrev = emit("slice", {tok}, {lit(0), lit(0), lit(B), lit(T - 1)});
+        const RowValue shifted = emit("concat", {blankCol, tokPrev}, {lit(1)});
+        emitMask = emit("boolean_and", {notBlank, emit("not_equals", {tok, shifted})});
+      }
+      const RowValue emitI64 = emit("cast", {emitMask}, {i64Arg});
+      const RowValue pos = emit("subtract", {emit("cumsum", {emitI64}, {lit(0), lit(0), lit(1)}), oneI});
+      const RowValue bBase =
+          emit("reshape", {emit("multiply", {emit("range", {zeroI, bSz, oneI}), tSz})}, {lit(B), lit(1)});
+      const RowValue dstIdx2d = emit("Where", {emitMask, emit("add", {bBase, pos}), btSz});
+      const RowValue payload2d = emit("Where", {emitMask, emit("add", {tok, oneI}), zeroI});
+      const RowValue packed =
+          emit("unsorted_segment_sum",
+               {emit("reshape", {payload2d}, {lit(B * T)}), emit("reshape", {dstIdx2d}, {lit(B * T)})},
+               {lit(B * T + 1)});
+      const RowValue sliced = emit("slice", {packed}, {lit(0), lit(B * T)});
+      const RowValue decoded64 = emit("subtract", {emit("reshape", {sliced}, {lit(B), lit(T)}), oneI});
+      if (out0T == DataType::INT64) {
+        nodes.push_back(RowGraphNode{"identity", {decoded64}, RowValue::output(0), {}, {}, {}});
+      } else {
+        nodes.push_back(RowGraphNode{"cast", {decoded64}, RowValue::output(0), {out0Arg}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // ctc_beam (decoder/ctc_beam_op.cpp, helpers/impl/ctcBeam.cpp):
+  // Exact CTC prefix beam search lowered as an O(1)-IR-size RowGraph LOOP over timesteps t = 0..T-1.
+  if (row->name == "ctc_beam" && s.inputs.size() == 2 && s.outputs.size() == 3 &&
+      s.inputs[0].shape.size() == 3 && s.inputs[1].shape.size() == 1 &&
+      isPlainFloat(s.inputs[0].type) && DataTypeUtils::isZ(s.inputs[1].type) &&
+      DataTypeUtils::isZ(s.outputs[0].type) && s.outputs[1].type == s.inputs[0].type &&
+      DataTypeUtils::isZ(s.outputs[2].type) && s.dArgs.empty() && s.sArgs.empty()) {
+    const LongType B = s.inputs[0].shape[0];
+    const LongType T = s.inputs[0].shape[1];
+    const LongType C = s.inputs[0].shape[2];
+    const bool normalizeLogits = !s.bArgs.empty() && s.bArgs[0] != 0;
+    const LongType rawBlank = !s.iArgs.empty() ? s.iArgs[0] : -1;
+    const LongType K = s.iArgs.size() > 1 ? s.iArgs[1] : 25;
+    const LongType nbest = s.iArgs.size() > 2 ? s.iArgs[2] : 1;
+    const LongType blankIdx = normalizeCtcBlankIndex(rawBlank, C);
+    const bool shapesOk = B > 0 && T > 0 && C > 0 && K > 0 && nbest > 0 && nbest <= K &&
+                          s.inputs[1].shape[0] == B &&
+                          s.outputs[0].shape == std::vector<LongType>{B, nbest, T} &&
+                          s.outputs[1].shape == std::vector<LongType>{B, nbest} &&
+                          s.outputs[2].shape == std::vector<LongType>{B, nbest};
+    if (shapesOk) {
+      const DataType workT = (s.inputs[0].type == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+      const DataType out0T = s.outputs[0].type;
+      const DataType out1T = s.outputs[1].type;
+      const DataType out2T = s.outputs[2].type;
+      const ArgBinding i64Arg = lit(static_cast<LongType>(DataType::INT64));
+      const ArgBinding workArg = lit(static_cast<LongType>(workT));
+      const ArgBinding out0Arg = lit(static_cast<LongType>(out0T));
+      const ArgBinding out1Arg = lit(static_cast<LongType>(out1T));
+      const ArgBinding out2Arg = lit(static_cast<LongType>(out2T));
+      const ArgBinding noCheck = ArgBinding::literalBoolArg(false);
+      const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+      RowGraph graph;
+      graph.opLabel = "ctc_beam";
+      graph.realInputs = 2;
+      graph.realOutputs = 3;
+      graph.rank = -1;
+      graph.anyRankInputs = {1};
+      auto& nodes = graph.nodes;
+      auto emitTo = [](std::vector<RowGraphNode>& target, std::string name, std::vector<RowValue> ops,
+                       std::vector<ArgBinding> iArgs = {}, std::vector<ArgBinding> tArgs = {},
+                       std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(target.size());
+        target.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                      std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        return emitTo(nodes, std::move(name), std::move(ops), std::move(iArgs), std::move(tArgs), std::move(bArgs));
+      };
+      auto emitLogAddExp = [&](std::vector<RowGraphNode>& target, RowValue a, RowValue b, RowValue negInf1,
+                               RowValue one1F) {
+        const RowValue m = emitTo(target, "maximum", {a, b});
+        const RowValue diff = emitTo(target, "abs", {emitTo(target, "subtract", {a, b})});
+        const RowValue sumExp = emitTo(target, "add", {one1F, emitTo(target, "exp", {emitTo(target, "neg", {diff})})});
+        const RowValue lse = emitTo(target, "add", {m, emitTo(target, "log", {sumExp})});
+        return emitTo(target, "Where", {emitTo(target, "less_equal", {m, negInf1}), negInf1, lse});
+      };
+
+      const RowValue logitsWork = (s.inputs[0].type == workT)
+                                      ? RowValue::input(0)
+                                      : emit("cast", {RowValue::input(0)}, {workArg});
+      const RowValue lpAll = normalizeLogits ? emit("log_softmax", {logitsWork}, {lit(-1)}) : logitsWork;
+      const RowValue seqLen64 = (s.inputs[1].type == DataType::INT64)
+                                    ? RowValue::input(1)
+                                    : emit("cast", {RowValue::input(1)}, {i64Arg});
+
+      const RowValue bSz = emit("size_at", {RowValue::input(0)}, {lit(0)});
+      const RowValue tSz = emit("size_at", {RowValue::input(0)}, {lit(1)});
+      const RowValue cSz = emit("size_at", {RowValue::input(0)}, {lit(2)});
+      const RowValue oneI = emit("divide", {cSz, cSz});
+      const RowValue zeroI = emit("subtract", {cSz, cSz});
+      const RowValue negOneI = emit("subtract", {zeroI, oneI});
+      const RowValue tIota = emit("range", {zeroI, tSz, oneI});
+      const RowValue bIota = emit("range", {zeroI, bSz, oneI});
+      const RowValue zero1F = emit("slice", {emit("reshape", {emit("zeros_as", {lpAll})}, {lit(B * T * C)})},
+                                   {lit(0), lit(1)});
+      const RowValue one1F = emit("ones_as", {zero1F});
+      const RowValue negInf1 = emit("log", {zero1F});
+
+      if (C == 1) {
+        // Only the blank class exists: empty sequence of length 0 with total log-prob over valid frames.
+        const RowValue lp2d = emit("reshape", {lpAll}, {lit(B), lit(T)});
+        const RowValue valid =
+            emit("less", {emit("reshape", {tIota}, {lit(1), lit(T)}), emit("reshape", {seqLen64}, {lit(B), lit(1)})});
+        const RowValue masked = emit("Where", {valid, lp2d, emit("zeros_as", {lp2d})});
+        const RowValue totB = emit("reshape", {emit("reduce_sum", {masked}, {lit(1)}, {}, {keepFalse})},
+                                   {lit(B), lit(1)});
+        const RowValue probsWork =
+            (nbest == 1) ? totB
+                         : emit("concat", {totB, emit("tile", {emit("reshape", {negInf1}, {lit(1), lit(1)})},
+                                                      {lit(B), lit(nbest - 1)})},
+                                {lit(1)});
+        const RowValue zerosSeq = emit("tile", {emit("reshape", {zeroI}, {lit(1), lit(1), lit(1)})},
+                                       {lit(B), lit(nbest), lit(T)});
+        const RowValue zerosLen = emit("tile", {emit("reshape", {zeroI}, {lit(1), lit(1)})}, {lit(B), lit(nbest)});
+        nodes.push_back(RowGraphNode{"cast", {zerosSeq}, RowValue::output(0), {out0Arg}, {}, {}});
+        nodes.push_back(RowGraphNode{"cast", {probsWork}, RowValue::output(1), {out1Arg}, {}, {}});
+        nodes.push_back(RowGraphNode{"cast", {zerosLen}, RowValue::output(2), {out2Arg}, {}, {}});
+      } else {
+        const LongType NC = C - 1;
+        const LongType M = K * C;
+        const RowValue one1I = emit("reshape", {oneI}, {lit(1)});
+        const RowValue kIota = large_indexed::emitIota1d(nodes, one1I, K);
+        const RowValue ncIota = large_indexed::emitIota1d(nodes, one1I, NC);
+        const RowValue blank1I =
+            emit("cast", {emit("mul_scalar", {one1F}, {}, {ArgBinding::literal(static_cast<double>(blankIdx))})},
+                 {i64Arg});
+        const RowValue nonBlankCls =
+            emit("Where", {emit("less", {ncIota, blank1I}), ncIota, emit("add", {ncIota, oneI})});
+
+        // Initial carried states (state 0 is the packed output returned to the outer graph):
+        //   0: outPack [B, K, T + 2] (workT): [seq[0..T-1], len, pTotal]
+        //   1: seq [B, K, T] (INT64) = -1
+        //   2: len [B, K] (INT64) = 0
+        //   3: pBlank [B, K] (workT) = [0.0, -inf, ..., -inf]
+        //   4: pNonBlank [B, K] (workT) = -inf
+        const RowValue initSeq =
+            emit("tile", {emit("reshape", {negOneI}, {lit(1), lit(1), lit(1)})}, {lit(B), lit(K), lit(T)});
+        const RowValue initLen = emit("tile", {emit("reshape", {zeroI}, {lit(1), lit(1)})}, {lit(B), lit(K)});
+        const RowValue kIs0 = emit("equals", {emit("reshape", {kIota}, {lit(1), lit(K)}), zeroI});
+        const RowValue initPBlank = emit("tile", {emit("Where", {kIs0, zero1F, negInf1})}, {lit(B), lit(1)});
+        const RowValue initPNB = emit("tile", {emit("reshape", {negInf1}, {lit(1), lit(1)})}, {lit(B), lit(K)});
+        const RowValue initPack =
+            emit("concat",
+                 {emit("cast", {initSeq}, {workArg}), emit("reshape", {emit("cast", {initLen}, {workArg})}, {lit(B), lit(K), lit(1)}),
+                  emit("reshape", {initPBlank}, {lit(B), lit(K), lit(1)})},
+                 {lit(2)});
+        const RowValue kConst1 =
+            emit("cast", {emit("mul_scalar", {one1F}, {}, {ArgBinding::literal(static_cast<double>(K))})}, {i64Arg});
+        const RowValue ncConst1 =
+            emit("cast", {emit("mul_scalar", {one1F}, {}, {ArgBinding::literal(static_cast<double>(NC))})}, {i64Arg});
+        const RowValue mConst1 =
+            emit("cast", {emit("mul_scalar", {one1F}, {}, {ArgBinding::literal(static_cast<double>(M))})}, {i64Arg});
+        const RowValue tStart0 = emit("reshape", {zeroI}, {lit(1)});
+
+        // LOOP body inputs:
+        //  0: outPack [B, K, T+2] 1: seq [B, K, T]   2: len [B, K]        3: pBlank [B, K]
+        //  4: pNonBlank [B, K]    5: tIdx [1] (ord)  6: lpAll [B, T, C]   7: seqLen64 [B]
+        //  8: nonBlankCls [NC]    9: tIota [T]      10: kIota [K]        11: bIota [B]
+        // 12: blank1I [1]        13: oneI           14: zeroI            15: negOneI
+        // 16: negInf1 [1]        17: one1F [1]      18: kConst1 [1]      19: ncConst1 [1]
+        // 20: mConst1 [1]        21: cSz            22: tSz
+        RowGraph body;
+        body.opLabel = "ctc_beam_step";
+        body.realInputs = 23;
+        body.realOutputs = 5;
+        body.rank = -1;
+        for (int idx = 1; idx < 23; ++idx) body.anyRankInputs.push_back(idx);
+        auto& bn = body.nodes;
+        auto bEmit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                         std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          return emitTo(bn, std::move(name), std::move(ops), std::move(iArgs), std::move(tArgs), std::move(bArgs));
+        };
+
+        const RowValue outPack = RowValue::input(0);
+        const RowValue seq = RowValue::input(1);
+        const RowValue len = RowValue::input(2);
+        const RowValue pBlank = RowValue::input(3);
+        const RowValue pNB = RowValue::input(4);
+        const RowValue tIdx = RowValue::input(5);
+        const RowValue lpAllB = RowValue::input(6);
+        const RowValue seqLenB = RowValue::input(7);
+        const RowValue nbClsB = RowValue::input(8);
+        const RowValue tIotaB = RowValue::input(9);
+        const RowValue kIotaB = RowValue::input(10);
+        const RowValue bIotaB = RowValue::input(11);
+        const RowValue blank1B = RowValue::input(12);
+        const RowValue oneIB = RowValue::input(13);
+        const RowValue zeroIB = RowValue::input(14);
+        const RowValue negOneIB = RowValue::input(15);
+        const RowValue negInfB = RowValue::input(16);
+        const RowValue one1FB = RowValue::input(17);
+        const RowValue kConstB = RowValue::input(18);
+        const RowValue ncConstB = RowValue::input(19);
+        const RowValue mConstB = RowValue::input(20);
+        const RowValue cSzB = RowValue::input(21);
+        const RowValue tSzB = RowValue::input(22);
+
+        // Current frame log-probs [B, C]
+        const RowValue lpT = bEmit("reshape", {bEmit("gather", {lpAllB, tIdx}, {lit(1)}, {}, {noCheck})},
+                                   {lit(B), lit(C)});
+        const RowValue lpBlank = bEmit("reshape", {bEmit("gather", {lpT, blank1B}, {lit(1)}, {}, {noCheck})},
+                                       {lit(B), lit(1)});
+        const RowValue lpNB = bEmit("gather", {lpT, nbClsB}, {lit(1)}, {}, {noCheck});  // [B, NC]
+
+        const RowValue pTot = emitLogAddExp(bn, pBlank, pNB, negInfB, one1FB);
+        const RowValue alive = bEmit("greater", {pTot, negInfB});
+        const RowValue hasLast = bEmit("greater", {len, zeroIB});
+        const RowValue lastPos = bEmit("maximum", {bEmit("subtract", {len, oneIB}), zeroIB});
+
+        // Gather lastChar [B, K] from seq [B, K, T]
+        const RowValue bkBase =
+            bEmit("add", {bEmit("multiply", {bEmit("reshape", {bIotaB}, {lit(B), lit(1)}), kConstB}),
+                          bEmit("reshape", {kIotaB}, {lit(1), lit(K)})});  // [B, K]
+        const RowValue seqFlatIdx =
+            bEmit("reshape", {bEmit("add", {bEmit("multiply", {bkBase, tSzB}), lastPos})}, {lit(B * K)});
+        const RowValue lastChar =
+            bEmit("reshape",
+                  {bEmit("gather", {bEmit("reshape", {seq}, {lit(B * K * T)}), seqFlatIdx}, {lit(0)}, {}, {noCheck})},
+                  {lit(B), lit(K)});
+        const RowValue safeLast = bEmit("Where", {hasLast, lastChar, zeroIB});
+        const RowValue lpLastIdx =
+            bEmit("reshape",
+                  {bEmit("add", {bEmit("multiply", {bEmit("reshape", {bIotaB}, {lit(B), lit(1)}), cSzB}), safeLast})},
+                  {lit(B * K)});
+        const RowValue lpLast =
+            bEmit("reshape",
+                  {bEmit("gather", {bEmit("reshape", {lpT}, {lit(B * C)}), lpLastIdx}, {lit(0)}, {}, {noCheck})},
+                  {lit(B), lit(K)});
+
+        // Stay candidates [B, K]
+        const RowValue stayBlank = bEmit("Where", {alive, bEmit("add", {pTot, lpBlank}), negInfB});
+        const RowValue stayNB =
+            bEmit("Where", {bEmit("boolean_and", {alive, hasLast}), bEmit("add", {pNB, lpLast}), negInfB});
+
+        // Extension candidates [B, K, NC]
+        const RowValue isRep =
+            bEmit("boolean_and",
+                  {bEmit("reshape", {hasLast}, {lit(B), lit(K), lit(1)}),
+                   bEmit("equals", {bEmit("reshape", {lastChar}, {lit(B), lit(K), lit(1)}),
+                                    bEmit("reshape", {nbClsB}, {lit(1), lit(1), lit(NC)})})});
+        const RowValue extBase =
+            bEmit("Where", {isRep, bEmit("reshape", {pBlank}, {lit(B), lit(K), lit(1)}),
+                            bEmit("reshape", {pTot}, {lit(B), lit(K), lit(1)})});
+        const RowValue extNB =
+            bEmit("Where",
+                  {bEmit("reshape", {alive}, {lit(B), lit(K), lit(1)}),
+                   bEmit("add", {extBase, bEmit("reshape", {lpNB}, {lit(B), lit(1), lit(NC)})}), negInfB});
+
+        // Prefix-overlap merge: extension (k1, ci) collides with existing beam k2 iff
+        // alive[k1] & alive[k2] & len[k2] == len[k1] + 1 & seq[k1, 0..len[k1]-1] == seq[k2, 0..len[k1]-1]
+        // & lastChar[k2] == nonBlankCls[ci].
+        const RowValue bothAlive =
+            bEmit("boolean_and", {bEmit("reshape", {alive}, {lit(B), lit(K), lit(1)}),
+                                  bEmit("reshape", {alive}, {lit(B), lit(1), lit(K)})});
+        const RowValue lenMatch =
+            bEmit("equals", {bEmit("add", {bEmit("reshape", {len}, {lit(B), lit(K), lit(1)}), oneIB}),
+                             bEmit("reshape", {len}, {lit(B), lit(1), lit(K)})});
+        const RowValue pastPrefix =
+            bEmit("greater_equal", {bEmit("reshape", {tIotaB}, {lit(1), lit(1), lit(1), lit(T)}),
+                                    bEmit("reshape", {len}, {lit(B), lit(K), lit(1), lit(1)})});
+        const RowValue tokEq =
+            bEmit("boolean_or",
+                  {pastPrefix, bEmit("equals", {bEmit("reshape", {seq}, {lit(B), lit(K), lit(1), lit(T)}),
+                                                bEmit("reshape", {seq}, {lit(B), lit(1), lit(K), lit(T)})})});
+        const RowValue allTokEq =
+            bEmit("equals", {bEmit("reduce_sum", {bEmit("cast", {tokEq}, {i64Arg})}, {lit(3)}, {}, {keepFalse}), tSzB});
+        const RowValue isParent = bEmit("boolean_and", {bothAlive, bEmit("boolean_and", {lenMatch, allTokEq})});
+        const RowValue matches =
+            bEmit("boolean_and",
+                  {bEmit("reshape", {isParent}, {lit(B), lit(K), lit(K), lit(1)}),
+                   bEmit("equals", {bEmit("reshape", {lastChar}, {lit(B), lit(1), lit(K), lit(1)}),
+                                    bEmit("reshape", {nbClsB}, {lit(1), lit(1), lit(1), lit(NC)})})});  // [B, K, K, NC]
+        const RowValue matchedAnyK2 =
+            bEmit("greater", {bEmit("reduce_sum", {bEmit("cast", {matches}, {i64Arg})}, {lit(2)}, {}, {keepFalse}),
+                              zeroIB});  // [B, K, NC]
+        const RowValue maskedExt =
+            bEmit("Where", {matches, bEmit("reshape", {extNB}, {lit(B), lit(K), lit(1), lit(NC)}), negInfB});
+        const RowValue mergedForK2 =
+            bEmit("reduce_max", {maskedExt}, {lit(1), lit(3)}, {}, {keepFalse});  // [B, K]
+        const RowValue stayNBMerged = emitLogAddExp(bn, stayNB, mergedForK2, negInfB, one1FB);
+        const RowValue extNBDedup = bEmit("Where", {matchedAnyK2, negInfB, extNB});
+
+        // Concatenate all M = K * C candidates and pick top K by total log-prob.
+        const RowValue negInfExt =
+            bEmit("tile", {bEmit("reshape", {negInfB}, {lit(1), lit(1)})}, {lit(B), lit(K * NC)});
+        const RowValue candBlank = bEmit("concat", {stayBlank, negInfExt}, {lit(1)});  // [B, M]
+        const RowValue candNB =
+            bEmit("concat", {stayNBMerged, bEmit("reshape", {extNBDedup}, {lit(B), lit(K * NC)})}, {lit(1)});
+        const RowValue candTot = emitLogAddExp(bn, candBlank, candNB, negInfB, one1FB);
+
+        const int tkId = static_cast<int>(bn.size());
+        RowGraphNode tkNode{"top_k", {candTot}, RowValue::node(tkId), {lit(K)}, {}, {ArgBinding::literalBoolArg(true)}};
+        tkNode.moreResults = {RowValue::nodeResult(tkId, 1)};
+        bn.push_back(std::move(tkNode));
+        const RowValue topIdx = bEmit("cast", {RowValue::nodeResult(tkId, 1)}, {i64Arg});  // [B, K]
+
+        const RowValue topFlatM =
+            bEmit("reshape",
+                  {bEmit("add", {bEmit("multiply", {bEmit("reshape", {bIotaB}, {lit(B), lit(1)}), mConstB}), topIdx})},
+                  {lit(B * K)});
+        const RowValue nextPBlank =
+            bEmit("reshape",
+                  {bEmit("gather", {bEmit("reshape", {candBlank}, {lit(B * M)}), topFlatM}, {lit(0)}, {}, {noCheck})},
+                  {lit(B), lit(K)});
+        const RowValue nextPNB =
+            bEmit("reshape",
+                  {bEmit("gather", {bEmit("reshape", {candNB}, {lit(B * M)}), topFlatM}, {lit(0)}, {}, {noCheck})},
+                  {lit(B), lit(K)});
+        const RowValue nextPTot = emitLogAddExp(bn, nextPBlank, nextPNB, negInfB, one1FB);
+
+        // Reconstruct nextSeq [B, K, T] and nextLen [B, K] from topIdx.
+        const RowValue isExt = bEmit("greater_equal", {topIdx, kConstB});
+        const RowValue extFlat = bEmit("Where", {isExt, bEmit("subtract", {topIdx, kConstB}), zeroIB});
+        const RowValue extParentK = bEmit("divide", {extFlat, ncConstB});
+        const RowValue extCi = bEmit("subtract", {extFlat, bEmit("multiply", {extParentK, ncConstB})});
+        const RowValue parentK = bEmit("Where", {isExt, extParentK, topIdx});
+        const RowValue addedChar =
+            bEmit("Where",
+                  {isExt,
+                   bEmit("reshape",
+                         {bEmit("gather", {nbClsB, bEmit("reshape", {extCi}, {lit(B * K)})}, {lit(0)}, {}, {noCheck})},
+                         {lit(B), lit(K)}),
+                   negOneIB});
+        const RowValue parentBK =
+            bEmit("reshape",
+                  {bEmit("add", {bEmit("multiply", {bEmit("reshape", {bIotaB}, {lit(B), lit(1)}), kConstB}), parentK})},
+                  {lit(B * K)});
+        const RowValue parentSeq =
+            bEmit("reshape",
+                  {bEmit("gather", {bEmit("reshape", {seq}, {lit(B * K), lit(T)}), parentBK}, {lit(0)}, {}, {noCheck})},
+                  {lit(B), lit(K), lit(T)});
+        const RowValue parentLen =
+            bEmit("reshape",
+                  {bEmit("gather", {bEmit("reshape", {len}, {lit(B * K)}), parentBK}, {lit(0)}, {}, {noCheck})},
+                  {lit(B), lit(K)});
+        const RowValue atAppend =
+            bEmit("boolean_and",
+                  {bEmit("reshape", {isExt}, {lit(B), lit(K), lit(1)}),
+                   bEmit("equals", {bEmit("reshape", {tIotaB}, {lit(1), lit(1), lit(T)}),
+                                    bEmit("reshape", {parentLen}, {lit(B), lit(K), lit(1)})})});
+        const RowValue nextSeq =
+            bEmit("Where", {atAppend, bEmit("reshape", {addedChar}, {lit(B), lit(K), lit(1)}), parentSeq});
+        const RowValue nextLen = bEmit("Where", {isExt, bEmit("add", {parentLen, oneIB}), parentLen});
+
+        const RowValue nextPack =
+            bEmit("concat",
+                  {bEmit("cast", {nextSeq}, {workArg}),
+                   bEmit("reshape", {bEmit("cast", {nextLen}, {workArg})}, {lit(B), lit(K), lit(1)}),
+                   bEmit("reshape", {nextPTot}, {lit(B), lit(K), lit(1)})},
+                  {lit(2)});
+
+        // Freeze batch elements with t >= seqLen[b].
+        const RowValue activeB = bEmit("less", {tIdx, bEmit("reshape", {seqLenB}, {lit(B), lit(1)})});
+        const RowValue activeB3 = bEmit("reshape", {activeB}, {lit(B), lit(1), lit(1)});
+        bn.push_back(RowGraphNode{"Where", {activeB3, nextPack, outPack}, RowValue::output(0), {}, {}, {}});
+        bn.push_back(RowGraphNode{"Where", {activeB3, nextSeq, seq}, RowValue::output(1), {}, {}, {}});
+        bn.push_back(RowGraphNode{"Where", {activeB, nextLen, len}, RowValue::output(2), {}, {}, {}});
+        bn.push_back(RowGraphNode{"Where", {activeB, nextPBlank, pBlank}, RowValue::output(3), {}, {}, {}});
+        bn.push_back(RowGraphNode{"Where", {activeB, nextPNB, pNB}, RowValue::output(4), {}, {}, {}});
+
+        const int loopId = static_cast<int>(nodes.size());
+        RowGraphNode loopNode{"",
+                              {initPack, initSeq, initLen, initPBlank, initPNB, tStart0, lpAll, seqLen64, nonBlankCls,
+                               tIota, kIota, bIota, blank1I, oneI, zeroI, negOneI, negInf1, one1F, kConst1,
+                               ncConst1, mConst1, cSz, tSz},
+                              RowValue::node(loopId),
+                              {lit(T)},
+                              {},
+                              {},
+                              RowGraphNode::Kind::LOOP,
+                              {std::move(body)},
+                              /*carriedInputs=*/5,
+                              /*carriedOutputs=*/5,
+                              /*ordinalInput=*/5};
+        nodes.push_back(std::move(loopNode));
+
+        const RowValue finPack = RowValue::node(loopId);
+        const RowValue finSeq =
+            emit("cast", {emit("slice", {finPack}, {lit(0), lit(0), lit(0), lit(B), lit(K), lit(T)})}, {i64Arg});
+        const RowValue finLen =
+            emit("cast",
+                 {emit("reshape", {emit("slice", {finPack}, {lit(0), lit(0), lit(T), lit(B), lit(K), lit(1)})},
+                       {lit(B), lit(K)})},
+                 {i64Arg});
+        const RowValue finTot =
+            emit("reshape", {emit("slice", {finPack}, {lit(0), lit(0), lit(T + 1), lit(B), lit(K), lit(1)})},
+                 {lit(B), lit(K)});
+
+        // Zero unused tail entries past finLen (matching ctcBeam.cpp writing only 0..seq_size-1).
+        const RowValue finSeqClean =
+            emit("Where",
+                 {emit("less", {emit("reshape", {tIota}, {lit(1), lit(1), lit(T)}),
+                                emit("reshape", {finLen}, {lit(B), lit(K), lit(1)})}),
+                  finSeq, zeroI});
+        const RowValue outSeq64 =
+            (nbest == K) ? finSeqClean : emit("slice", {finSeqClean}, {lit(0), lit(0), lit(0), lit(B), lit(nbest), lit(T)});
+        const RowValue outProbW =
+            (nbest == K) ? finTot : emit("slice", {finTot}, {lit(0), lit(0), lit(B), lit(nbest)});
+        const RowValue outLen64 =
+            (nbest == K) ? finLen : emit("slice", {finLen}, {lit(0), lit(0), lit(B), lit(nbest)});
+        nodes.push_back(RowGraphNode{"cast", {outSeq64}, RowValue::output(0), {out0Arg}, {}, {}});
+        if (workT == out1T) {
+          nodes.push_back(RowGraphNode{"identity", {outProbW}, RowValue::output(1), {}, {}, {}});
+        } else {
+          nodes.push_back(RowGraphNode{"cast", {outProbW}, RowValue::output(1), {out1Arg}, {}, {}});
+        }
+        nodes.push_back(RowGraphNode{"cast", {outLen64}, RowValue::output(2), {out2Arg}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // cosine_distance_loss / mean_pairwssqerr_loss with tileToShape-sliced weights:
+  // native cosineDistance.cpp:95 and meanPairWsSqErr.cpp:141 allow weights whose rank matches
+  // (or is <=) E when ShapeUtils::areShapesBroadcastable(weights, E), calling
+  // weights->tileToShape(E.shapeInfo()) which reads index 0 along any axis where E has extent 1
+  // and weights has extent > 1 (shape::subArrayOffset). Static Unit-J RowGraphs only admit
+  // weights broadcastable into E (weights[i] == 1 || weights[i] == E[i]), so handle the
+  // slice-then-broadcast case here.
+  if ((row->name == "cosine_distance_loss" || row->name == "mean_pairwssqerr_loss") &&
+      s.inputs.size() == 3 && s.outputs.size() == 1 && isPlainFloat(s.outputs[0].type) &&
+      !DataTypeUtils::isS(s.inputs[0].type) && !DataTypeUtils::isS(s.inputs[1].type) &&
+      !DataTypeUtils::isS(s.inputs[2].type) && s.dArgs.empty() && s.sArgs.empty()) {
+    const bool isCosine = (row->name == "cosine_distance_loss");
+    const auto& preds = s.inputs[0].shape;
+    const auto& wShape = s.inputs[1].shape;
+    const auto& labels = s.inputs[2].shape;
+    const LongType mode = s.iArgs.empty() ? 0 : s.iArgs[0];
+    const LongType totalLen = s.inputs[0].elements();
+    const LongType wLen = s.inputs[1].elements();
+    if (preds == labels && !preds.empty() && totalLen > 0 && wLen > 1 && mode >= 0 && mode <= 3) {
+      bool validOp = false;
+      std::vector<LongType> eShape;
+      int cosDim = 0;
+      LongType pairN = 0;
+      if (isCosine) {
+        LongType dim = s.iArgs.size() > 1 ? s.iArgs[1] : 1;
+        if (dim < 0) dim += static_cast<LongType>(preds.size());
+        if (dim >= 0 && dim < static_cast<LongType>(preds.size())) {
+          cosDim = static_cast<int>(dim);
+          eShape = preds;
+          eShape[static_cast<size_t>(cosDim)] = 1;
+          validOp = true;
+        }
+      } else if (preds.size() >= 2 && preds[0] > 0 && (totalLen / preds[0]) > 1) {
+        pairN = totalLen / preds[0];
+        eShape.assign(preds.size(), 1);
+        eShape[0] = preds[0];
+        validOp = true;
+      }
+      const bool requireSameRank = (!isCosine || mode == 0);
+      if (validOp && (requireSameRank ? (wShape.size() == eShape.size()) : (wShape.size() <= eShape.size()))) {
+        const size_t lead = eShape.size() - wShape.size();
+        bool compat = true;
+        bool needsSlice = false;
+        for (size_t i = 0; i < wShape.size(); ++i) {
+          const LongType wd = wShape[i];
+          const LongType ed = eShape[lead + i];
+          if (wd != 1 && ed != 1 && wd != ed) {
+            compat = false;
+            break;
+          }
+          if (wd > 1 && ed == 1) needsSlice = true;
+        }
+        if (compat && needsSlice) {
+          const DataType outType = s.outputs[0].type;
+          const ArgBinding asOut = lit(static_cast<LongType>(outType));
+          RowGraph graph;
+          graph.opLabel = row->name.c_str();
+          graph.realInputs = 3;
+          graph.realOutputs = 1;
+          graph.rank = -1;
+          graph.anyRankInputs = {1};
+          auto& nodes = graph.nodes;
+          auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                          std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+            const int id = static_cast<int>(nodes.size());
+            nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                         std::move(tArgs), std::move(bArgs)});
+            return RowValue::node(id);
+          };
+          const RowValue pCast =
+              (s.inputs[0].type == outType) ? RowValue::input(0) : emit("cast", {RowValue::input(0)}, {asOut});
+          const RowValue wCast =
+              (s.inputs[1].type == outType) ? RowValue::input(1) : emit("cast", {RowValue::input(1)}, {asOut});
+          const RowValue lCast =
+              (s.inputs[2].type == outType) ? RowValue::input(2) : emit("cast", {RowValue::input(2)}, {asOut});
+          RowValue e;
+          if (isCosine) {
+            const RowValue prod = emit("multiply", {pCast, lCast});
+            const RowValue dot =
+                emit("reduce_sum", {prod}, {lit(cosDim)}, {}, {ArgBinding::literalBoolArg(true)});
+            e = emit("rsub_scalar", {dot}, {}, {ArgBinding::literal(1.0)});
+          } else {
+            const LongType batch = preds[0];
+            const RowValue p2 = emit("reshape", {pCast}, {lit(batch), lit(pairN)});
+            const RowValue l2 = emit("reshape", {lCast}, {lit(batch), lit(pairN)});
+            const RowValue diffs = emit("subtract", {p2, l2});
+            const RowValue sumSq =
+                emit("reduce_sum", {emit("multiply", {diffs, diffs})}, {lit(1)}, {}, {ArgBinding::literalBoolArg(true)});
+            const RowValue sumD =
+                emit("reduce_sum", {diffs}, {lit(1)}, {}, {ArgBinding::literalBoolArg(true)});
+            const RowValue sqSum = emit("multiply", {sumD, sumD});
+            const double pairScale = 2.0 / (static_cast<double>(pairN) * static_cast<double>(pairN - 1));
+            const RowValue numE =
+                emit("subtract", {emit("mul_scalar", {sumSq}, {}, {ArgBinding::literal(static_cast<double>(pairN))}),
+                                  sqSum});
+            const RowValue e2 = emit("mul_scalar", {numE}, {}, {ArgBinding::literal(pairScale)});
+            std::vector<ArgBinding> eDims;
+            for (LongType dVal : eShape) eDims.push_back(lit(dVal));
+            e = emit("reshape", {e2}, std::move(eDims));
+          }
+          std::vector<ArgBinding> sliceArgs;
+          sliceArgs.reserve(wShape.size() * 2);
+          for (size_t i = 0; i < wShape.size(); ++i) sliceArgs.push_back(lit(0));
+          for (size_t i = 0; i < wShape.size(); ++i) {
+            sliceArgs.push_back(lit(std::min(wShape[i], eShape[lead + i])));
+          }
+          const RowValue wSliced = emit("slice", {wCast}, std::move(sliceArgs));
+          const RowValue wBroad = emit("add", {emit("zeros_as", {e}), wSliced});
+          const RowValue ew = emit("multiply", {e, wBroad});
+          if (mode == 0) {
+            nodes.push_back(RowGraphNode{"reshape", {ew}, RowValue::output(0), {ArgBinding::dimsOfOutput(0)}, {}, {}});
+          } else if (mode == 1) {
+            const RowValue flat = emit("reshape", {ew}, {lit(-1)});
+            nodes.push_back(RowGraphNode{"reduce_sum", {flat}, RowValue::output(0), {lit(0)}, {},
+                                         {ArgBinding::literalBoolArg(false)}});
+          } else {
+            const RowValue ewFlat = emit("reshape", {ew}, {lit(-1)});
+            const RowValue num = emit("reduce_sum", {ewFlat}, {lit(0)}, {}, {ArgBinding::literalBoolArg(false)});
+            RowValue den;
+            if (mode == 2) {
+              const RowValue wFlat = emit("reshape", {wBroad}, {lit(-1)});
+              den = emit("reduce_sum", {wFlat}, {lit(0)}, {}, {ArgBinding::literalBoolArg(false)});
+            } else {
+              const RowValue nz = emit("cast", {emit("not_equals", {wBroad, emit("zeros_as", {wBroad})})}, {asOut});
+              const RowValue nzFlat = emit("reshape", {nz}, {lit(-1)});
+              den = emit("reduce_sum", {nzFlat}, {lit(0)}, {}, {ArgBinding::literalBoolArg(false)});
+            }
+            const RowValue z0 = emit("zeros_as", {den});
+            const RowValue isZero = emit("equals", {den, z0});
+            const RowValue safeDen = emit("Where", {isZero, emit("ones_as", {den}), den});
+            const RowValue q = emit("divide", {num, safeDen});
+            nodes.push_back(RowGraphNode{"Where", {isZero, z0, q}, RowValue::output(0), {}, {}, {}});
+          }
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      }
+    }
+  }
+
+  // dft: [..., N, ..., 2] complex [real, imag] discrete Fourier transform along normalized axis
+  // (iArgs: [0]=axis default -2, [1]=inverse default 0, [2]=onesided default 0).
+  if (row->name == "dft" && s.inputs.size() == 1 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() >= 2 && s.inputs[0].shape.back() == 2 &&
+      s.outputs[0].shape.size() == s.inputs[0].shape.size() &&
+      DataTypeUtils::isR(operandLiveType(s.inputs[0])) &&
+      DataTypeUtils::isR(operandLiveType(s.outputs[0])) &&
+      s.inputs[0].elements() > 0 && s.outputs[0].elements() > 0) {
+    const auto& inShape = s.inputs[0].shape;
+    const auto& outShape = s.outputs[0].shape;
+    const int rank = static_cast<int>(inShape.size());
+    LongType axis = s.iArgs.size() > 0 ? s.iArgs[0] : -2;
+    if (axis < 0) axis += rank;
+    const bool inverse = s.iArgs.size() > 1 && s.iArgs[1] != 0;
+    const bool onesided = s.iArgs.size() > 2 && s.iArgs[2] != 0;
+    if (axis >= 0 && axis < rank - 1) {
+      const LongType N = inShape[static_cast<size_t>(axis)];
+      const LongType M = onesided ? (N / 2 + 1) : N;
+      bool shapeMatches = (N > 0 && M > 0 && outShape[static_cast<size_t>(axis)] == M && outShape.back() == 2);
+      for (int i = 0; shapeMatches && i < rank - 1; ++i) {
+        if (i != static_cast<int>(axis) && outShape[static_cast<size_t>(i)] != inShape[static_cast<size_t>(i)])
+          shapeMatches = false;
+      }
+      if (shapeMatches) {
+        LongType outer = 1;
+        for (int i = 0; i < static_cast<int>(axis); ++i) outer *= inShape[static_cast<size_t>(i)];
+        LongType inner = 1;
+        for (int i = static_cast<int>(axis) + 1; i < rank - 1; ++i) inner *= inShape[static_cast<size_t>(i)];
+        const LongType batch = outer * inner;
+        const DataType inType = operandLiveType(s.inputs[0]);
+        const DataType outType = operandLiveType(s.outputs[0]);
+        const DataType accType =
+            (inType == DataType::DOUBLE || outType == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+        RowGraph graph;
+        graph.opLabel = "dft";
+        graph.realInputs = 1;
+        graph.realOutputs = 1;
+        graph.rank = -1;
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        const RowValue xAcc =
+            (inType == accType) ? RowValue::input(0)
+                                : emit("cast", {RowValue::input(0)}, {lit(static_cast<LongType>(accType))});
+        const RowValue x4 = emit("reshape", {xAcc}, {lit(outer), lit(N), lit(inner), lit(2)});
+        const RowValue xT = (inner == 1) ? x4 : emit("transpose", {x4}, {lit(0), lit(2), lit(1), lit(3)});
+        const RowValue x3 = emit("reshape", {xT}, {lit(batch), lit(N), lit(2)});
+        const RowValue reIn =
+            emit("reshape", {emit("slice", {x3}, {lit(0), lit(0), lit(0), lit(batch), lit(N), lit(1)})},
+                 {lit(batch), lit(N)});
+        const RowValue imIn =
+            emit("reshape", {emit("slice", {x3}, {lit(0), lit(0), lit(1), lit(batch), lit(N), lit(1)})},
+                 {lit(batch), lit(N)});
+        // Construct n = [0..N-1] and k = [0..M-1] in accType without host constant buffers.
+        const RowValue row0 = emit("reshape", {emit("slice", {reIn}, {lit(0), lit(0), lit(1), lit(N)})}, {lit(N)});
+        const RowValue onesN = emit("ones_as", {row0});
+        const RowValue n1d = emit("subtract", {emit("cumsum", {onesN}, {lit(0), lit(0)}), onesN});
+        const RowValue nCol = emit("reshape", {n1d}, {lit(N), lit(1)});
+        const RowValue k1d = (M == N) ? n1d : emit("slice", {n1d}, {lit(0), lit(M)});
+        const RowValue kRow = emit("reshape", {k1d}, {lit(1), lit(M)});
+        const double angleCoeff =
+            (inverse ? 2.0 : -2.0) * 3.14159265358979323846 / static_cast<double>(N);
+        const RowValue angle =
+            emit("mul_scalar", {emit("multiply", {nCol, kRow})}, {}, {ArgBinding::literal(angleCoeff)});
+        RowValue cMat = emit("cos", {angle});
+        RowValue sMat = emit("sin", {angle});
+        if (inverse && N > 1) {
+          const double invN = 1.0 / static_cast<double>(N);
+          cMat = emit("mul_scalar", {cMat}, {}, {ArgBinding::literal(invN)});
+          sMat = emit("mul_scalar", {sMat}, {}, {ArgBinding::literal(invN)});
+        }
+        const std::vector<ArgBinding> mmNoTrans = {lit(0), lit(0)};
+        const RowValue reOut =
+            emit("subtract", {emit("matmul", {reIn, cMat}, mmNoTrans), emit("matmul", {imIn, sMat}, mmNoTrans)});
+        const RowValue imOut =
+            emit("add", {emit("matmul", {reIn, sMat}, mmNoTrans), emit("matmul", {imIn, cMat}, mmNoTrans)});
+        const RowValue reCol = emit("reshape", {reOut}, {lit(batch), lit(M), lit(1)});
+        const RowValue imCol = emit("reshape", {imOut}, {lit(batch), lit(M), lit(1)});
+        const RowValue out3 = emit("concat", {reCol, imCol}, {lit(2)});
+        const RowValue out4 = emit("reshape", {out3}, {lit(outer), lit(inner), lit(M), lit(2)});
+        const RowValue out4T = (inner == 1) ? out4 : emit("transpose", {out4}, {lit(0), lit(2), lit(1), lit(3)});
+        std::vector<ArgBinding> outDims;
+        outDims.reserve(static_cast<size_t>(rank));
+        for (LongType ext : outShape) outDims.push_back(lit(ext));
+        if (accType == outType) {
+          nodes.push_back(RowGraphNode{"reshape", {out4T}, RowValue::output(0), std::move(outDims), {}, {}});
+        } else {
+          const RowValue reshaped = emit("reshape", {out4T}, std::move(outDims));
+          nodes.push_back(
+              RowGraphNode{"cast", {reshaped}, RowValue::output(0), {lit(static_cast<LongType>(outType))}, {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // Empty-sparsity and one-side-empty sparse conversions/ops:
+  // When nnz == 0 (or one operand of csr_add is empty), the static dense-scatter RowGraphs in RowGraph.cpp
+  // cannot touch 0-length tensors, so synthesize a minimal zero/copy RowGraph directly.
+  if (row->name == "csr_to_dense" || row->name == "csc_to_dense" || row->name == "bsr_to_dense") {
+    if (s.inputs.size() == 3 && s.outputs.size() == 1 && s.inputs[0].elements() == 0 && s.inputs[2].elements() > 0 &&
+        s.outputs[0].shape.size() == 2 && s.outputs[0].elements() > 0) {
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = 3;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2};
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs), {}, {}});
+        return RowValue::node(id);
+      };
+      const RowValue z1 =
+          emit("cast", {emit("zeros_as", {emit("reshape", {emit("slice", {RowValue::input(2)}, {lit(0), lit(1)})}, {lit(1)})})},
+               {ArgBinding::typeOfOutput(0)});
+      const RowValue z2d = emit("reshape", {z1}, {lit(1), lit(1)});
+      nodes.push_back(RowGraphNode{"tile", {z2d}, RowValue::output(0),
+                                   {lit(s.outputs[0].shape[0]), lit(s.outputs[0].shape[1])}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+  if (row->name == "csr_add" && s.inputs.size() == 6 && s.outputs.size() == 3 &&
+      (s.inputs[0].elements() == 0 || s.inputs[3].elements() == 0)) {
+    const LongType annz = s.inputs[0].elements();
+    const LongType bnnz = s.inputs[3].elements();
+    if (annz == 0 && bnnz > 0 && s.outputs[0].elements() == bnnz) {
+      RowGraph graph;
+      graph.opLabel = "csr_add";
+      graph.realInputs = 6;
+      graph.realOutputs = 3;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2, 3, 4, 5};
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(3)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(4)}, RowValue::output(1), {ArgBinding::typeOfOutput(1)}, {}, {}});
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(5)}, RowValue::output(2), {ArgBinding::typeOfOutput(2)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+    if (bnnz == 0 && annz > 0 && s.outputs[0].elements() == annz) {
+      RowGraph graph;
+      graph.opLabel = "csr_add";
+      graph.realInputs = 6;
+      graph.realOutputs = 3;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2, 3, 4, 5};
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(0)}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(1)}, RowValue::output(1), {ArgBinding::typeOfOutput(1)}, {}, {}});
+      graph.nodes.push_back(
+          RowGraphNode{"cast", {RowValue::input(2)}, RowValue::output(2), {ArgBinding::typeOfOutput(2)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+  if ((row->name == "csr_to_csc" || row->name == "coo_to_csr" || row->name == "csr_add" ||
+       row->name == "csr_to_bsr" || row->name == "csr_spgemm" || row->name == "csr_subgraph_extract") &&
+      s.outputs.size() == 3 && s.outputs[0].elements() == 0 && s.outputs[1].elements() == 0 &&
+      s.outputs[2].shape.size() == 1 && s.outputs[2].elements() > 0) {
+    int seedInput = -1;
+    for (size_t i = 0; i < s.inputs.size(); ++i) {
+      if (!s.inputs[i].shape.empty()) {
+        seedInput = static_cast<int>(i);
+        if (s.inputs[i].elements() > 0) break;
+      }
+    }
+    if (seedInput >= 0) {
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 3;
+      graph.rank = -1;
+      for (int i = 1; i < graph.realInputs; ++i) graph.anyRankInputs.push_back(i);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs), {}, {}});
+        return RowValue::node(id);
+      };
+      const RowValue zeroScalar = emit("zeros_as", {emit("size_at", {RowValue::input(seedInput)}, {lit(0)})});
+      const RowValue zeroVec1 = emit("reshape", {zeroScalar}, {lit(1)});
+      const RowValue z0 = emit("cast", {zeroVec1}, {ArgBinding::typeOfOutput(0)});
+      nodes.push_back(RowGraphNode{"slice", {z0}, RowValue::output(0), {lit(0), lit(0)}, {}, {}});
+      const RowValue z1 = emit("cast", {zeroVec1}, {ArgBinding::typeOfOutput(1)});
+      nodes.push_back(RowGraphNode{"slice", {z1}, RowValue::output(1), {lit(0), lit(0)}, {}, {}});
+      const LongType ptrLen = s.outputs[2].elements();
+      if (ptrLen == 1) {
+        nodes.push_back(RowGraphNode{"cast", {zeroVec1}, RowValue::output(2), {ArgBinding::typeOfOutput(2)}, {}, {}});
+      } else {
+        const RowValue z2 = emit("cast", {zeroVec1}, {ArgBinding::typeOfOutput(2)});
+        nodes.push_back(RowGraphNode{"tile", {z2}, RowValue::output(2), {lit(ptrLen)}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+  if (row->name == "csr_spgemm_bp" && s.inputs.size() == 9 && s.outputs.size() == 2 &&
+      (s.inputs[0].elements() == 0 || s.inputs[3].elements() == 0 || s.inputs[8].elements() == 0)) {
+    auto lit = [](LongType v) { return ArgBinding::literal(v); };
+    RowGraph graph;
+    graph.opLabel = "csr_spgemm_bp";
+    graph.realInputs = 9;
+    graph.realOutputs = 2;
+    graph.rank = -1;
+    graph.anyRankInputs = {1, 2, 3, 4, 5, 6, 7, 8};
+    auto& nodes = graph.nodes;
+    auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {}) {
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs), {}, {}});
+      return RowValue::node(id);
+    };
+    const RowValue zeroScalar = emit("zeros_as", {emit("size_at", {RowValue::input(2)}, {lit(0)})});
+    const RowValue zeroVec1 = emit("reshape", {zeroScalar}, {lit(1)});
+    for (int o = 0; o < 2; ++o) {
+      const int inIdx = (o == 0) ? 0 : 3;
+      if (s.outputs[static_cast<size_t>(o)].elements() == 0) {
+        const RowValue z = emit("cast", {zeroVec1}, {ArgBinding::typeOfOutput(o)});
+        nodes.push_back(RowGraphNode{"slice", {z}, RowValue::output(o), {lit(0), lit(0)}, {}, {}});
+      } else {
+        const RowValue c = emit("cast", {RowValue::input(inIdx)}, {ArgBinding::typeOfOutput(o)});
+        nodes.push_back(RowGraphNode{"zeros_as", {c}, RowValue::output(o), {}, {}, {}});
+      }
+    }
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+  if (row->name == "csr_subgraph_extract_bp" && s.inputs.size() == 5 && s.outputs.size() == 1 &&
+      (s.inputs[0].elements() == 0 || s.inputs[3].elements() == 0 || s.inputs[4].elements() == 0)) {
+    auto lit = [](LongType v) { return ArgBinding::literal(v); };
+    RowGraph graph;
+    graph.opLabel = "csr_subgraph_extract_bp";
+    graph.realInputs = 5;
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    graph.anyRankInputs = {1, 2, 3, 4};
+    auto& nodes = graph.nodes;
+    auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {}) {
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs), {}, {}});
+      return RowValue::node(id);
+    };
+    if (s.outputs[0].elements() == 0) {
+      const RowValue zeroScalar = emit("zeros_as", {emit("size_at", {RowValue::input(2)}, {lit(0)})});
+      const RowValue zeroVec1 = emit("reshape", {zeroScalar}, {lit(1)});
+      const RowValue z = emit("cast", {zeroVec1}, {ArgBinding::typeOfOutput(0)});
+      nodes.push_back(RowGraphNode{"slice", {z}, RowValue::output(0), {lit(0), lit(0)}, {}, {}});
+    } else {
+      const RowValue c = emit("cast", {RowValue::input(0)}, {ArgBinding::typeOfOutput(0)});
+      nodes.push_back(RowGraphNode{"zeros_as", {c}, RowValue::output(0), {}, {}, {}});
+    }
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // compat_sparse_to_dense(indices, shape, values[, default]) -> dense scatter_nd_update over default/zero base.
+  if (row->name == "compat_sparse_to_dense" && (s.inputs.size() == 3 || s.inputs.size() == 4) &&
+      s.outputs.size() == 1) {
+    const auto& idxShape = s.inputs[0].shape;
+    const auto& valShape = s.inputs[2].shape;
+    const auto& outShape = s.outputs[0].shape;
+    const DataType outType = s.outputs[0].type;
+    const int outRank = static_cast<int>(outShape.size());
+    const LongType numTuples = idxShape.empty() ? 1 : idxShape[0];
+    const bool validIdx = (idxShape.size() == 2 && idxShape[1] == outRank) ||
+                          (idxShape.size() <= 1 && outRank == 1);
+    const bool scalarVal = valShape.empty() || (valShape.size() == 1 && valShape[0] == 1 && numTuples != 1);
+    const bool validVal = scalarVal || (valShape.size() == 1 && valShape[0] == numTuples);
+    if (validIdx && validVal && outRank >= 1 && s.outputs[0].elements() > 0 && !DataTypeUtils::isS(outType)) {
+      RowGraph graph;
+      graph.opLabel = "compat_sparse_to_dense";
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      for (int i = 1; i < graph.realInputs; ++i) graph.anyRankInputs.push_back(i);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      std::vector<ArgBinding> onesRank(static_cast<size_t>(outRank), lit(1));
+      std::vector<ArgBinding> outDims;
+      for (LongType ext : outShape) outDims.push_back(lit(ext));
+      RowValue base = RowValue::node(0);
+      if (s.inputs.size() == 4) {
+        const RowValue defCast = s.inputs[3].type == outType ? RowValue::input(3)
+                                                             : emit("cast", {RowValue::input(3)}, {lit(static_cast<LongType>(outType))});
+        const RowValue defRank = emit("reshape", {defCast}, onesRank);
+        base = emit("tile", {defRank}, outDims);
+      } else {
+        const RowValue seed = emit("size_at", {emit("reshape", {RowValue::input(1)}, {lit(-1)})}, {lit(0)});
+        const RowValue z1 = emit("cast", {emit("zeros_as", {seed})}, {lit(static_cast<LongType>(outType))});
+        const RowValue zRank = emit("reshape", {z1}, onesRank);
+        base = emit("tile", {zRank}, outDims);
+      }
+      if (numTuples == 0) {
+        nodes.push_back(RowGraphNode{"identity", {base}, RowValue::output(0), {}, {}, {}});
+      } else {
+        const RowValue idx64 = s.inputs[0].type == DataType::INT64
+                                   ? RowValue::input(0)
+                                   : emit("cast", {RowValue::input(0)}, {lit(static_cast<LongType>(DataType::INT64))});
+        const RowValue idx2d = emit("reshape", {idx64}, {lit(numTuples), lit(outRank)});
+        RowValue vals = s.inputs[2].type == outType
+                            ? RowValue::input(2)
+                            : emit("cast", {RowValue::input(2)}, {lit(static_cast<LongType>(outType))});
+        if (scalarVal) {
+          vals = emit("tile", {emit("reshape", {vals}, {lit(1)})}, {lit(numTuples)});
+        } else {
+          vals = emit("reshape", {vals}, {lit(numTuples)});
+        }
+        nodes.push_back(RowGraphNode{"scatter_nd_update", {base, idx2d, vals}, RowValue::output(0), {}, {},
+                                     {ArgBinding::literalBoolArg(true), ArgBinding::literalBoolArg(true)}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // hashcode: 32-element tree of r = 31 * r + longBytes(x) (wrapping INT64) via exact cumprod powers of 31.
+  if (row->name == "hashcode" && s.inputs.size() == 1 && s.outputs.size() == 1 &&
+      s.outputs[0].type == DataType::INT64 && s.outputs[0].shape.empty() && !DataTypeUtils::isS(s.inputs[0].type)) {
+    const LongType n = s.inputs[0].elements();
+    const DataType inType = s.inputs[0].type;
+    RowGraph graph;
+    graph.opLabel = "hashcode";
+    graph.realInputs = 1;
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    auto& nodes = graph.nodes;
+    auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                    std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                   std::move(tArgs), std::move(bArgs)});
+      return RowValue::node(id);
+    };
+    const ArgBinding int64Type = lit(static_cast<LongType>(DataType::INT64));
+    const ArgBinding int32Type = lit(static_cast<LongType>(DataType::INT32));
+    const ArgBinding float32Type = lit(static_cast<LongType>(DataType::FLOAT32));
+    if (n == 0) {
+      const RowValue zeroScalar =
+          emit("zeros_as", {emit("size_at", {RowValue::input(0)}, {lit(0)})});
+      nodes.push_back(RowGraphNode{"add_scalar", {zeroScalar}, RowValue::output(0), {}, {ArgBinding::literal(1.0)}, {}});
+    } else {
+      const RowValue flat = emit("reshape", {RowValue::input(0)}, {lit(n)});
+      RowValue cur = flat;
+      if (inType == DataType::DOUBLE) {
+        cur = emit("bitcast", {flat}, {int64Type});
+      } else if (inType == DataType::FLOAT32) {
+        cur = emit("cast", {emit("bitcast", {flat}, {int32Type})}, {int64Type});
+      } else if (inType == DataType::HALF || inType == DataType::BFLOAT16 || inType == DataType::FLOAT8 ||
+                 inType == DataType::FLOAT8_E5M2) {
+        cur = emit("cast", {emit("bitcast", {emit("cast", {flat}, {float32Type})}, {int32Type})}, {int64Type});
+      } else if (inType != DataType::INT64) {
+        cur = emit("cast", {flat}, {int64Type});
+      }
+      // Build exact wrapping INT64 powers weights32 = [31^31, 31^30, ..., 31^0] and bias32 = 31^32.
+      // Note: slice on 1D with size 1 returns a rank-0 scalar (slice.cpp:269), so reshape thirtyOne1 to [1]
+      // before tile({32}) and guard rem == 1 without a rank-0 reduce_sum.
+      const RowValue zeroScalar = emit("zeros_as", {emit("slice", {cur}, {lit(0), lit(1)})});
+      const RowValue thirtyOneScalar = emit("add_scalar", {zeroScalar}, {}, {ArgBinding::literal(31.0)});
+      const RowValue thirtyOne1 = emit("reshape", {thirtyOneScalar}, {lit(1)});
+      const RowValue thirtyOnes32 = emit("tile", {thirtyOne1}, {lit(32)});
+      const RowValue weights32 = emit("cumprod", {thirtyOnes32}, {lit(1), lit(1), lit(0)});
+      const RowValue weights32Row = emit("reshape", {weights32}, {lit(1), lit(32)});
+      const RowValue bias32 = emit("multiply", {emit("slice", {weights32}, {lit(0), lit(1)}), thirtyOneScalar});
+      const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+      const ArgBinding keepTrue = ArgBinding::literalBoolArg(true);
+      LongType count = n;
+      bool firstLevel = true;
+      while (count > 1 || firstLevel) {
+        firstLevel = false;
+        const LongType fullBlocks = count / 32;
+        const LongType rem = count % 32;
+        RowValue fullHashes = RowValue::node(0);
+        if (fullBlocks > 0) {
+          const RowValue fullSlice = (rem == 0) ? cur : emit("slice", {cur}, {lit(0), lit(fullBlocks * 32)});
+          const RowValue full2d = emit("reshape", {fullSlice}, {lit(fullBlocks), lit(32)});
+          const RowValue prod = emit("multiply", {full2d, weights32Row});
+          const RowValue sum = emit("reduce_sum", {prod}, {lit(1)}, {}, {keepFalse});
+          fullHashes = emit("add", {sum, bias32});
+        }
+        if (rem > 0) {
+          const RowValue tailSlice = (fullBlocks == 0) ? cur : emit("slice", {cur}, {lit(fullBlocks * 32), lit(rem)});
+          const RowValue wTail = emit("slice", {weights32}, {lit(32 - rem), lit(rem)});
+          const RowValue biasTail = emit("slice", {weights32}, {lit(31 - rem), lit(1)});
+          RowValue tailHash = RowValue::node(0);
+          if (rem == 1) {
+            const RowValue tail1 = emit("reshape", {tailSlice}, {lit(1)});
+            tailHash = emit("add", {tail1, biasTail});
+          } else {
+            const RowValue prod = emit("multiply", {tailSlice, wTail});
+            const RowValue sum = emit("reduce_sum", {prod}, {lit(0)}, {}, {keepTrue});
+            tailHash = emit("reshape", {emit("add", {sum, biasTail})}, {lit(1)});
+          }
+          cur = (fullBlocks > 0) ? emit("concat", {fullHashes, tailHash}, {lit(0)}) : tailHash;
+        } else {
+          cur = fullHashes;
+        }
+        count = fullBlocks + (rem > 0 ? 1 : 0);
+      }
+      // slice(cur, {0, 1}) on 1D [1] produces a rank-0 scalar (slice.cpp:269).
+      nodes.push_back(RowGraphNode{"slice", {cur}, RowValue::output(0), {lit(0), lit(1)}, {}, {}});
+    }
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // broadcastgradientargs(s0, s1) -> (r0, r1): TF BroadcastGradientArgs over constant/keyed shape vectors.
+  if (row->name == "broadcastgradientargs" && s.inputs.size() == 2 && s.outputs.size() == 2 &&
+      s.inputs[0].holdsValues() && s.inputs[1].holdsValues()) {
+    const auto& v0 = s.inputs[0].values;
+    const auto& v1 = s.inputs[1].values;
+    const LongType rank0 = static_cast<LongType>(v0.size());
+    const LongType rank1 = static_cast<LongType>(v1.size());
+    const LongType rank = rank0 > rank1 ? rank0 : rank1;
+    std::vector<LongType> axes[2];
+    bool ok = true;
+    for (LongType ax = 0; ax < rank && ok; ++ax) {
+      const double d0 = ax < rank - rank0 ? 1.0 : v0[static_cast<size_t>(ax - (rank - rank0))];
+      const double d1 = ax < rank - rank1 ? 1.0 : v1[static_cast<size_t>(ax - (rank - rank1))];
+      const LongType e0 = static_cast<LongType>(d0);
+      const LongType e1 = static_cast<LongType>(d1);
+      if (std::floor(d0) != d0 || std::floor(d1) != d1 || e0 < 0 || e1 < 0 || (e0 != 1 && e1 != 1 && e0 != e1)) {
+        ok = false;
+      } else {
+        if (e0 == 1) axes[0].push_back(ax);
+        if (e1 == 1) axes[1].push_back(ax);
+      }
+    }
+    if (ok && static_cast<LongType>(axes[0].size()) == s.outputs[0].elements() &&
+        static_cast<LongType>(axes[1].size()) == s.outputs[1].elements()) {
+      RowGraph graph;
+      graph.opLabel = "broadcastgradientargs";
+      graph.realInputs = 2;
+      graph.realOutputs = 2;
+      graph.rank = -1;
+      graph.anyRankInputs = {1};
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      if (rank0 == 0 && rank1 == 0) {
+        nodes.push_back(RowGraphNode{"cast", {RowValue::input(0)}, RowValue::output(0),
+                                     {ArgBinding::typeOfOutput(0)}, {}, {}});
+        nodes.push_back(RowGraphNode{"cast", {RowValue::input(0)}, RowValue::output(1),
+                                     {ArgBinding::typeOfOutput(1)}, {}, {}});
+      } else {
+        const int nonEmptyInput = rank0 > 0 ? 0 : 1;
+        const LongType nonEmptyRank = rank0 > 0 ? rank0 : rank1;
+        const RowValue zeroScalar = emit(
+            "zeros_as", {emit("size_at", {emit("reshape", {RowValue::input(nonEmptyInput)}, {lit(nonEmptyRank)})},
+                              {lit(0)})});
+        const RowValue zeroVec1 = emit("reshape", {zeroScalar}, {lit(1)});
+        for (int o = 0; o < 2; ++o) {
+          const ArgBinding outType = ArgBinding::typeOfOutput(o);
+          const RowValue z1 = emit("cast", {zeroVec1}, {outType});
+          if (axes[o].empty()) {
+            nodes.push_back(RowGraphNode{"slice", {z1}, RowValue::output(o), {lit(0), lit(0)}, {}, {}});
+          } else if (axes[o].size() == 1) {
+            nodes.push_back(RowGraphNode{"add_scalar", {z1}, RowValue::output(o), {},
+                                         {ArgBinding::literal(static_cast<double>(axes[o][0]))}, {}});
+          } else {
+            std::vector<RowValue> elems;
+            elems.reserve(axes[o].size());
+            for (LongType ax : axes[o]) {
+              elems.push_back(emit("add_scalar", {z1}, {}, {ArgBinding::literal(static_cast<double>(ax))}));
+            }
+            while (elems.size() > 1) {
+              std::vector<RowValue> next;
+              for (size_t k = 0; k + 1 < elems.size(); k += 2) {
+                if (elems.size() == 2) {
+                  nodes.push_back(
+                      RowGraphNode{"concat", {elems[k], elems[k + 1]}, RowValue::output(o), {lit(0)}, {}, {}});
+                  next.clear();
+                  break;
+                }
+                next.push_back(emit("concat", {elems[k], elems[k + 1]}, {lit(0)}));
+              }
+              if (!next.empty() && elems.size() % 2 == 1) next.push_back(elems.back());
+              elems = std::move(next);
+            }
+          }
+        }
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // histogram_fixed_width: 3-input (values, range, nbins) form for float/integer, and 2-input integer form.
+  // Exact integer binning matches helpers/histogramFixedWidth.h (histogramFixedWidthIntegerBin):
+  // value < left -> 0; value >= right -> nbins - 1; else floor((uint64(value) - uint64(left)) * nbins /
+  // (uint64(right) - uint64(left))), using exact 64-bit math for <=32-bit storage and exact 96-bit (hi, lo)
+  // double-seeded refinement for INT64/UINT64.
+  if (row->name == "histogram_fixed_width" && (s.inputs.size() == 2 || s.inputs.size() == 3) &&
+      s.outputs.size() == 1 && s.inputs[0].elements() > 0 && s.inputs[1].shape.size() == 1 &&
+      s.inputs[1].shape[0] == 2 && s.outputs[0].shape.size() == 1 && s.outputs[0].shape[0] >= 1) {
+    const DataType in0 = s.inputs[0].type;
+    const DataType in1 = s.inputs[1].type;
+    const DataType out0 = s.outputs[0].type;
+    const LongType nbins = s.outputs[0].shape[0];
+    const bool isIntIn = DataTypeUtils::isZ(in0) && in0 != DataType::BOOL;
+    const bool isFloatIn =
+        in0 == DataType::HALF || in0 == DataType::BFLOAT16 || in0 == DataType::FLOAT32 || in0 == DataType::DOUBLE;
+    const bool validRange =
+        in1 != DataType::BOOL && in1 != DataType::FLOAT8 && in1 != DataType::FLOAT8_E5M2 &&
+        (DataTypeUtils::isR(in1) || DataTypeUtils::isZ(in1));
+    const bool validOut = DataTypeUtils::isZ(out0) && out0 != DataType::BOOL;
+    if ((isIntIn || (isFloatIn && s.inputs.size() == 3)) && validRange && validOut &&
+        nbins <= 2147483647LL) {
+      RowGraph graph;
+      graph.opLabel = "histogram_fixed_width";
+      graph.realInputs = static_cast<int>(s.inputs.size());
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      for (int idx = 1; idx < graph.realInputs; ++idx) graph.anyRankInputs.push_back(idx);
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {},
+                      RowGraphNode::Kind nodeKind = RowGraphNode::Kind::CALL) {
+        const int id = static_cast<int>(nodes.size());
+        RowGraphNode node{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                          std::move(tArgs), std::move(bArgs)};
+        node.nodeKind = nodeKind;
+        nodes.push_back(std::move(node));
+        return RowValue::node(id);
+      };
+      const ArgBinding int64Type = lit(static_cast<LongType>(DataType::INT64));
+      const ArgBinding uint64Type = lit(static_cast<LongType>(DataType::UINT64));
+      const ArgBinding doubleType = lit(static_cast<LongType>(DataType::DOUBLE));
+      const ArgBinding in0Type = lit(static_cast<LongType>(in0));
+      const ArgBinding numBinsDim = ArgBinding::dimsOfOutput(0);
+
+      const RowValue xFlat = emit("reshape", {RowValue::input(0)}, {lit(-1)});
+      const RowValue zero64 = emit("cast", {emit("zeros_as", {xFlat})}, {int64Type});
+      const RowValue ones64 = emit("add_scalar", {zero64}, {}, {ArgBinding::literal(1.0)});
+      RowValue keys = zero64;
+      if (nbins > 1) {
+        const RowValue rangeC =
+            (in1 == in0) ? RowValue::input(1) : emit("cast", {RowValue::input(1)}, {in0Type});
+        const RowValue range2d = emit("reshape", {rangeC}, {lit(2), lit(1)});
+        const RowValue left = emit("reshape", {emit("slice", {range2d}, {lit(0), lit(0), lit(1), lit(1)})}, {lit(1)});
+        const RowValue right = emit("reshape", {emit("slice", {range2d}, {lit(1), lit(0), lit(1), lit(1)})}, {lit(1)});
+        const RowValue lastBin64 =
+            emit("add_scalar", {zero64}, {}, {ArgBinding::literal(static_cast<double>(nbins - 1))});
+        if (isFloatIn) {
+          const RowValue nbinsScalar =
+              emit("cast",
+                   {emit("add_scalar", {emit("cast", {emit("zeros_as", {left})}, {int64Type})}, {},
+                         {ArgBinding::literal(static_cast<double>(nbins))})},
+                   {in0Type});
+          const RowValue span = emit("subtract", {right, left});
+          const RowValue binWidth = emit("divide", {span, nbinsScalar});
+          const RowValue secondEdge = emit("add", {left, binWidth});
+          const RowValue lastButOne = emit("subtract", {right, binWidth});
+          const RowValue offset = emit("subtract", {xFlat, left});
+          const RowValue scaled = emit("divide", {offset, binWidth});
+          const RowValue floored = emit("Floor", {scaled});
+          const RowValue rawBin = emit("cast", {floored}, {int64Type});
+          const RowValue isHigh = emit("greater_equal", {xFlat, lastButOne});
+          const RowValue clampedHigh = emit("Where", {isHigh, lastBin64, rawBin});
+          const RowValue isLow = emit("less", {xFlat, secondEdge});
+          keys = emit("Where", {isLow, zero64, clampedHigh});
+        } else {
+          const RowValue isLow = emit("less", {xFlat, left});
+          const RowValue isHigh = emit("greater_equal", {xFlat, right});
+          const RowValue inMid =
+              emit("boolean_and", {emit("greater_equal", {xFlat, left}), emit("less", {xFlat, right})});
+          const RowValue zeroU64_1 = emit("cast", {emit("zeros_as", {left})}, {uint64Type});
+          const RowValue oneU64_1 = emit("add_scalar", {zeroU64_1}, {}, {ArgBinding::literal(1.0)});
+          const RowValue nbinsU64_1 =
+              emit("add_scalar", {zeroU64_1}, {}, {ArgBinding::literal(static_cast<double>(nbins))});
+          const RowValue zeroU64_N = emit("cast", {zero64}, {uint64Type});
+          RowValue offsetRaw = zeroU64_N;
+          RowValue spanRaw = oneU64_1;
+          if (in0 == DataType::INT64) {
+            const RowValue xU = emit("bitcast", {xFlat}, {uint64Type});
+            const RowValue lU = emit("bitcast", {left}, {uint64Type});
+            const RowValue rU = emit("bitcast", {right}, {uint64Type});
+            offsetRaw = emit("subtract", {xU, lU});
+            spanRaw = emit("subtract", {rU, lU});
+          } else if (in0 == DataType::UINT64) {
+            offsetRaw = emit("subtract", {xFlat, left});
+            spanRaw = emit("subtract", {right, left});
+          } else if (in0 == DataType::INT8 || in0 == DataType::INT16 || in0 == DataType::INT32) {
+            const RowValue x64 = emit("cast", {xFlat}, {int64Type});
+            const RowValue l64 = emit("cast", {left}, {int64Type});
+            const RowValue r64 = emit("cast", {right}, {int64Type});
+            offsetRaw = emit("bitcast", {emit("subtract", {x64, l64})}, {uint64Type});
+            spanRaw = emit("bitcast", {emit("subtract", {r64, l64})}, {uint64Type});
+          } else {
+            const RowValue xU = emit("cast", {xFlat}, {uint64Type});
+            const RowValue lU = emit("cast", {left}, {uint64Type});
+            const RowValue rU = emit("cast", {right}, {uint64Type});
+            offsetRaw = emit("subtract", {xU, lU});
+            spanRaw = emit("subtract", {rU, lU});
+          }
+          const RowValue offsetU64 = emit("Where", {inMid, offsetRaw, zeroU64_N});
+          const RowValue spanSafe = emit("Where", {emit("greater", {spanRaw, zeroU64_1}), spanRaw, oneU64_1});
+          RowValue qU64 = zeroU64_N;
+          if (DataTypeUtils::sizeOf(in0) <= 4) {
+            qU64 = emit("divide", {emit("multiply", {offsetU64, nbinsU64_1}), spanSafe});
+          } else {
+            // Exact 96-bit (hi, lo) refinement around the double estimate for INT64/UINT64.
+            const RowValue two32 = emit("add_scalar", {zeroU64_1}, {}, {ArgBinding::literal(4294967296.0)});
+            const RowValue offsetDbl = emit("cast", {offsetU64}, {doubleType});
+            const RowValue nbinsDbl = emit("cast", {nbinsU64_1}, {doubleType});
+            const RowValue spanDbl = emit("cast", {spanSafe}, {doubleType});
+            const RowValue qEstDbl = emit("Floor", {emit("divide", {emit("multiply", {offsetDbl, nbinsDbl}), spanDbl})});
+            const RowValue zeroDbl = emit("cast", {zero64}, {doubleType});
+            const RowValue maxBinDbl =
+                emit("add_scalar", {zeroDbl}, {}, {ArgBinding::literal(static_cast<double>(nbins - 1))});
+            const RowValue qEstGe0 = emit("Where", {emit("less", {qEstDbl, zeroDbl}), zeroDbl, qEstDbl});
+            const RowValue qEstClamped = emit("Where", {emit("greater", {qEstGe0, maxBinDbl}), maxBinDbl, qEstGe0});
+            const RowValue q0 = emit("cast", {qEstClamped}, {uint64Type});
+            auto mul96 = [&](RowValue x, RowValue k) -> std::pair<RowValue, RowValue> {
+              const RowValue xHi = emit("divide", {x, two32});
+              const RowValue xLo = emit("subtract", {x, emit("multiply", {xHi, two32})});
+              const RowValue pLo = emit("multiply", {xLo, k});
+              const RowValue carry = emit("divide", {pLo, two32});
+              const RowValue lo = emit("subtract", {pLo, emit("multiply", {carry, two32})});
+              const RowValue hi = emit("add", {emit("multiply", {xHi, k}), carry});
+              return {hi, lo};
+            };
+            const auto rhs = mul96(offsetU64, nbinsU64_1);
+            const auto lhs0 = mul96(spanSafe, q0);
+            const RowValue gt0 =
+                emit("boolean_or",
+                     {emit("greater", {lhs0.first, rhs.first}),
+                      emit("boolean_and",
+                           {emit("equals", {lhs0.first, rhs.first}), emit("greater", {lhs0.second, rhs.second})})});
+            const RowValue tooHigh = emit("boolean_and", {emit("greater", {q0, zeroU64_1}), gt0});
+            const RowValue q1 = emit("Where", {tooHigh, emit("subtract", {q0, oneU64_1}), q0});
+            const RowValue q1Plus = emit("add", {q1, oneU64_1});
+            const auto lhs1 = mul96(spanSafe, q1Plus);
+            const RowValue le1 =
+                emit("boolean_or",
+                     {emit("less", {lhs1.first, rhs.first}),
+                      emit("boolean_and",
+                           {emit("equals", {lhs1.first, rhs.first}), emit("less_equal", {lhs1.second, rhs.second})})});
+            const RowValue canInc = emit("boolean_and", {emit("less", {q1Plus, nbinsU64_1}), le1});
+            qU64 = emit("Where", {canInc, q1Plus, q1});
+          }
+          const RowValue q64 = emit("cast", {qU64}, {int64Type});
+          keys = emit("Where", {isLow, zero64, emit("Where", {isHigh, lastBin64, q64})});
+        }
+      }
+      const RowValue folded =
+          emit("", {ones64, keys}, {numBinsDim, lit(0), int64Type}, {}, {}, RowGraphNode::Kind::KEYED_FOLD);
+      nodes.push_back(
+          RowGraphNode{"cast", {folded}, RowValue::output(0), {ArgBinding::typeOfOutput(0)}, {}, {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // awq_matmul AutoAWQ 4-byte INT32 word layout (numBits == 4, 8 nibbles per INT32 word in order {0,2,4,6,1,3,5,7}).
+  if (row->name == "awq_matmul" && s.inputs.size() >= 3 && s.inputs.size() <= 5 && s.outputs.size() == 1 &&
+      DataTypeUtils::isZ(s.inputs[1].type) && DataTypeUtils::sizeOf(s.inputs[1].type) == 4) {
+    const LongType groupSize = !s.iArgs.empty() ? s.iArgs[0] : 128;
+    const LongType numBits = s.iArgs.size() > 1 ? s.iArgs[1] : 4;
+    const auto& xShape = s.inputs[0].shape;
+    const auto& qwShape = s.inputs[1].shape;
+    const auto& scShape = s.inputs[2].shape;
+    if (groupSize > 0 && numBits == 4 && !xShape.empty() && qwShape.size() == 2 && scShape.size() == 2) {
+      const LongType depth = xShape.back();
+      const LongType nWords = qwShape[1];
+      const LongType cols = nWords * 8;
+      const LongType groups = (depth + groupSize - 1) / groupSize;
+      LongType rows = 1;
+      for (size_t i = 0; i + 1 < xShape.size(); ++i) rows *= xShape[i];
+      if (rows > 0 && depth > 0 && cols > 0 && qwShape[0] == depth && scShape[0] == groups && scShape[1] == cols) {
+        int zerosIdx = -1;
+        int biasIdx = -1;
+        bool zerosIsWord = false;
+        bool shapeOk = true;
+        for (size_t i = 3; i < s.inputs.size(); ++i) {
+          if (s.inputs[i].elements() == 0) continue;
+          if (s.inputs[i].shape.size() == 2 && zerosIdx < 0) {
+            zerosIdx = static_cast<int>(i);
+            zerosIsWord = DataTypeUtils::isZ(s.inputs[i].type) && DataTypeUtils::sizeOf(s.inputs[i].type) == 4 &&
+                          s.inputs[i].shape[0] == groups && s.inputs[i].shape[1] == nWords;
+            if (!zerosIsWord && !(DataTypeUtils::isR(s.inputs[i].type) && s.inputs[i].shape == scShape))
+              shapeOk = false;
+          } else if (s.inputs[i].shape.size() == 1 && s.inputs[i].shape[0] == cols && biasIdx < 0) {
+            biasIdx = static_cast<int>(i);
+          } else {
+            shapeOk = false;
+          }
+        }
+        if (shapeOk && isPlainFloat(s.inputs[0].type) && isPlainFloat(s.inputs[2].type) &&
+            isPlainFloat(s.outputs[0].type)) {
+          const DataType accDt = (s.outputs[0].type == DataType::DOUBLE || s.inputs[0].type == DataType::DOUBLE)
+                                     ? DataType::DOUBLE
+                                     : DataType::FLOAT32;
+          const ArgBinding accType = lit(static_cast<LongType>(accDt));
+          const ArgBinding u32Type = lit(static_cast<LongType>(DataType::UINT32));
+          RowGraph graph;
+          graph.opLabel = "awq_matmul";
+          graph.realInputs = static_cast<int>(s.inputs.size());
+          graph.realOutputs = 1;
+          graph.rank = -1;
+          for (int i = 1; i < graph.realInputs; ++i) graph.anyRankInputs.push_back(i);
+          auto& nodes = graph.nodes;
+          auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                          std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+            const int id = static_cast<int>(nodes.size());
+            nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                         std::move(tArgs), std::move(bArgs)});
+            return RowValue::node(id);
+          };
+          auto unpackAutoAwq = [&](int inputIdx, LongType rCount) -> RowValue {
+            const RowValue u32 = emit("bitcast", {RowValue::input(inputIdx)}, {u32Type});
+            const RowValue z = emit("zeros_as", {u32});
+            const RowValue mask = emit("add_scalar", {z}, {}, {ArgBinding::literal(15.0)});
+            // AutoAWQ stores channel {0, 2, 4, 6, 1, 3, 5, 7}[nib] in nibble nib, so channel c sits at nibble order[c].
+            static constexpr int kNibbleForChannel[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+            std::vector<RowValue> chans;
+            chans.reserve(8);
+            for (int c = 0; c < 8; ++c) {
+              const int nib = kNibbleForChannel[c];
+              RowValue v = u32;
+              if (nib > 0) {
+                const RowValue sh = emit("add_scalar", {z}, {}, {ArgBinding::literal(static_cast<double>(nib * 4))});
+                v = emit("rshift_bits", {u32, sh});
+              }
+              if (nib < 7) v = emit("bitwise_and", {v, mask});
+              chans.push_back(emit("reshape", {v}, {lit(rCount), lit(nWords), lit(1)}));
+            }
+            while (chans.size() > 1) {
+              std::vector<RowValue> next;
+              for (size_t k = 0; k + 1 < chans.size(); k += 2)
+                next.push_back(emit("concat", {chans[k], chans[k + 1]}, {lit(2)}));
+              if (chans.size() % 2 == 1) next.push_back(chans.back());
+              chans = std::move(next);
+            }
+            return emit("cast", {emit("reshape", {chans[0]}, {lit(rCount), lit(cols)})}, {accType});
+          };
+          auto expandGroups = [&](RowValue gMat) -> RowValue {
+            const RowValue as3d = emit("reshape", {gMat}, {lit(groups), lit(1), lit(cols)});
+            const RowValue tiled = emit("tile", {as3d}, {lit(1), lit(groupSize), lit(1)});
+            const RowValue flat = emit("reshape", {tiled}, {lit(groups * groupSize), lit(cols)});
+            return (groups * groupSize == depth) ? flat
+                                                 : emit("slice", {flat}, {lit(0), lit(0), lit(depth), lit(cols)});
+          };
+          const RowValue codesAcc = unpackAutoAwq(1, depth);
+          const RowValue scalesAcc = emit("cast", {RowValue::input(2)}, {accType});
+          const RowValue scalesExp = expandGroups(scalesAcc);
+          RowValue shifted = RowValue::node(0);
+          if (zerosIdx >= 0) {
+            const RowValue zerosAcc = zerosIsWord ? unpackAutoAwq(zerosIdx, groups)
+                                                  : emit("cast", {RowValue::input(zerosIdx)}, {accType});
+            shifted = emit("subtract", {codesAcc, expandGroups(zerosAcc)});
+          } else {
+            shifted = emit("add_scalar", {codesAcc}, {}, {ArgBinding::literal(-8.0)});
+          }
+          const RowValue weights = emit("multiply", {shifted, scalesExp});
+          const RowValue x2d = emit("cast", {emit("reshape", {RowValue::input(0)}, {lit(rows), lit(depth)})}, {accType});
+          RowValue accOut = emit("matmul", {x2d, weights},
+                                 {ArgBinding::literalBoolArg(false), ArgBinding::literalBoolArg(false),
+                                  ArgBinding::literalBoolArg(false)},
+                                 {ArgBinding::literal(1.0)});
+          if (biasIdx >= 0) {
+            const RowValue bRow = emit("reshape", {emit("cast", {RowValue::input(biasIdx)}, {accType})},
+                                       {lit(1), lit(cols)});
+            accOut = emit("add", {accOut, bRow});
+          }
+          const RowValue castOut = emit("cast", {accOut}, {ArgBinding::typeOfOutput(0)});
+          nodes.push_back(RowGraphNode{"reshape", {castOut}, RowValue::output(0), {ArgBinding::dimsOfOutput(0)}, {}, {}});
+          describeRowGraph(d, row, graph);
+          return true;
+        }
+      }
+    }
+  }
+
+  // Word2Vec in-place training and inference rounds (skipgram, skipgram_inference, cbow, cbow_inference;
+  // nlp/skipgram.cpp, nlp/cbow.cpp, helpers/cpu/sg_cb.cpp). Lowered centrally as nested RowGraph LOOPs
+  // with device-checked index gathers before any mutation (zero host readback, O(1) MLIR size).
+  if ((row->name == "skipgram" || row->name == "skipgram_inference" || row->name == "cbow" ||
+       row->name == "cbow_inference") &&
+      s.inputs.size() == s.outputs.size()) {
+    const bool isCbow = (row->name == "cbow" || row->name == "cbow_inference");
+    const bool isInfOp = (row->name == "skipgram_inference" || row->name == "cbow_inference");
+    const size_t expectedArity = isInfOp ? 6u : (isCbow ? 15u : 12u);
+    if (s.inputs.size() == expectedArity) {
+      const size_t syn0Idx = isInfOp ? 0u : (isCbow ? 5u : 4u);
+      const size_t syn1Idx = syn0Idx + 1u;
+      const size_t syn1NegIdx = syn0Idx + 2u;
+      const size_t expIdx = syn0Idx + 3u;
+      const size_t negIdx = syn0Idx + 4u;
+      const size_t infIdx = isInfOp ? 5u : (isCbow ? 14u : 11u);
+
+      const SlotOperand& syn0Op = s.inputs[syn0Idx];
+      const SlotOperand& syn1Op = s.inputs[syn1Idx];
+      const SlotOperand& syn1NegOp = s.inputs[syn1NegIdx];
+      const SlotOperand& expOp = s.inputs[expIdx];
+      const SlotOperand& negOp = s.inputs[negIdx];
+      const SlotOperand& infOp = s.inputs[infIdx];
+
+      auto opLen = [](const SlotOperand& op) -> LongType { return op.empty() ? 0 : op.elements(); };
+      const DataType tableType = syn0Op.type;
+      const bool hasSyn1 = !syn1Op.empty();
+      const bool hasSyn1Neg = !syn1NegOp.empty();
+      const bool hasNegTable = !negOp.empty();
+      const bool hasInf = !infOp.empty();
+
+      bool valid = isNativeFloatStorage(tableType) && syn0Op.shape.size() == 2 && !syn0Op.empty() &&
+                   syn1Op.type == tableType && syn1NegOp.type == tableType && expOp.type == tableType &&
+                   !expOp.empty();
+      const LongType V = valid ? syn0Op.shape[0] : 0;
+      const LongType D = valid ? syn0Op.shape[1] : 0;
+      const LongType expLen = valid ? opLen(expOp) : 0;
+      const LongType negLen = hasNegTable ? opLen(negOp) : 0;
+      if (valid && hasSyn1 && (syn1Op.shape.size() != 2 || syn1Op.shape[0] < V || syn1Op.shape[1] != D)) valid = false;
+      if (valid && hasSyn1Neg && (syn1NegOp.shape.size() != 2 || syn1NegOp.shape[0] < V || syn1NegOp.shape[1] != D))
+        valid = false;
+      if (valid && hasInf && (infOp.type != tableType || opLen(infOp) != D)) valid = false;
+
+      LongType nsRounds = 0;
+      LongType iterations = 1;
+      double minLearningRate = isCbow ? 1e-3 : 1e-4;
+      bool trainWords = true;
+      bool isBatch = false;
+      LongType B = 1;
+      LongType hsRounds = 0;
+      LongType contextWidth = 0;
+      LongType lockedWidth = 0;
+
+      // Host-packed iArgs/tArgs for *_inference ops
+      std::vector<LongType> infCodes, infIndices, infContext, infLocked;
+      LongType infTarget = -1, infNgStarter = -1, infNumLabels = 0, infRandomValue = 0;
+      double infAlpha = 0.025;
+
+      if (valid && isInfOp && !isCbow) {
+        // skipgram_inference: [numCodes, numIndices, iterations, codes..., indices..., target, ngStarter, randomValue, numWorkers?, nsRounds?]
+        if (s.iArgs.size() < 6 || s.tArgs.empty()) {
+          valid = false;
+        } else {
+          const LongType numCodes = s.iArgs[0];
+          const LongType numIndices = s.iArgs[1];
+          iterations = s.iArgs[2];
+          const LongType numMin = 3 + numCodes + numIndices + 3;
+          if (numCodes < 0 || numIndices < 0 || iterations <= 0 ||
+              static_cast<LongType>(s.iArgs.size()) < numMin) {
+            valid = false;
+          } else {
+            size_t cur = 3;
+            for (LongType i = 0; i < numCodes; ++i) infCodes.push_back(s.iArgs[cur++]);
+            for (LongType i = 0; i < numIndices; ++i) infIndices.push_back(s.iArgs[cur++]);
+            infTarget = s.iArgs[cur++];
+            infNgStarter = s.iArgs[cur++];
+            infRandomValue = s.iArgs[cur++];
+            if (static_cast<LongType>(s.iArgs.size()) > numMin) ++cur;  // numWorkers
+            nsRounds = static_cast<LongType>(s.iArgs.size()) > numMin + 1 ? s.iArgs[cur++] : 0;
+            infAlpha = s.tArgs[0];
+            hsRounds = hasSyn1 ? numCodes : 0;
+            if (hsRounds > numIndices) valid = false;
+            if (!hasInf && (infTarget < 0 || infTarget >= V)) valid = false;
+            if (nsRounds > 0 && (infNgStarter < 0 || infNgStarter >= V)) valid = false;
+          }
+        }
+      } else if (valid && isInfOp && isCbow) {
+        // cbow_inference: [numCodes, numIndices, numContext, numLocked, iterations, numWorkers, nsRounds,
+        //                  codes..., indices..., context..., locked..., target, ngStarter, numLabels, randomValue]
+        if (s.iArgs.size() < 11 || s.tArgs.empty()) {
+          valid = false;
+        } else {
+          const LongType numCodes = s.iArgs[0];
+          const LongType numIndices = s.iArgs[1];
+          const LongType numContext = s.iArgs[2];
+          const LongType numLocked = s.iArgs[3];
+          iterations = s.iArgs[4];
+          nsRounds = s.iArgs[6];
+          const LongType needed = 11 + numCodes + numIndices + numContext + numLocked;
+          if (numCodes < 0 || numIndices < 0 || numContext < 0 || numLocked < 0 || iterations <= 0 ||
+              static_cast<LongType>(s.iArgs.size()) < needed) {
+            valid = false;
+          } else {
+            size_t cur = 7;
+            for (LongType i = 0; i < numCodes; ++i) infCodes.push_back(s.iArgs[cur++]);
+            for (LongType i = 0; i < numIndices; ++i) infIndices.push_back(s.iArgs[cur++]);
+            for (LongType i = 0; i < numContext; ++i) infContext.push_back(s.iArgs[cur++]);
+            for (LongType i = 0; i < numLocked; ++i) infLocked.push_back(s.iArgs[cur++]);
+            infTarget = s.iArgs[cur++];
+            infNgStarter = s.iArgs[cur++];
+            infNumLabels = s.iArgs[cur++];
+            infRandomValue = s.iArgs[cur++];
+            infAlpha = s.tArgs[0];
+            minLearningRate = s.tArgs.size() > 1 ? s.tArgs[1] : 1e-3;
+            trainWords = s.bArgs.empty() ? true : (s.bArgs[0] != 0);
+            contextWidth = numContext;
+            lockedWidth = numLocked;
+            hsRounds = hasSyn1 ? numCodes : 0;
+            if (hsRounds > numIndices) valid = false;
+            if (nsRounds > 0 && (infNgStarter < 0 || infNgStarter >= V)) valid = false;
+            for (LongType c : infContext)
+              if (c >= V) valid = false;
+            for (LongType h = 0; h < hsRounds; ++h)
+              if (infIndices[static_cast<size_t>(h)] >= 0 && infCodes[static_cast<size_t>(h)] >= 0 &&
+                  infIndices[static_cast<size_t>(h)] >= V)
+                valid = false;
+          }
+        }
+      } else if (valid && !isInfOp && !isCbow) {
+        // skipgram: target=0, ngStarter=1, indices=2, codes=3, syn0=4, syn1=5, syn1Neg=6, exp=7, neg=8, alpha=9, rng=10, inf=11
+        nsRounds = s.iArgs.size() > 1 ? s.iArgs[1] : 0;
+        iterations = s.iArgs.size() > 2 ? s.iArgs[2] : 1;
+        minLearningRate = !s.tArgs.empty() ? s.tArgs[0] : 1e-4;
+        if (iterations <= 0) valid = false;
+        const SlotOperand& targetOp = s.inputs[0];
+        const SlotOperand& ngOp = s.inputs[1];
+        const SlotOperand& idxOp = s.inputs[2];
+        const SlotOperand& codeOp = s.inputs[3];
+        const SlotOperand& alphaOp = s.inputs[9];
+        const SlotOperand& rngOp = s.inputs[10];
+        const bool targetScalar = !targetOp.empty() && targetOp.shape.empty();
+        const bool ngScalar = !ngOp.empty() && ngOp.shape.empty();
+        const bool targetVec = !targetOp.empty() && targetOp.shape.size() == 1;
+        const bool ngVec = !ngOp.empty() && ngOp.shape.size() == 1;
+        if (valid) {
+          if (ngScalar || targetScalar) {
+            isBatch = false;
+            B = 1;
+            hsRounds = (hasSyn1 && !codeOp.empty()) ? opLen(codeOp) : 0;
+            if (hsRounds > opLen(idxOp)) valid = false;
+            if (opLen(alphaOp) < 1 || opLen(rngOp) < 1) valid = false;
+            if (nsRounds > 0 && ngOp.empty()) valid = false;
+          } else if (ngVec || targetVec) {
+            isBatch = true;
+            B = !targetOp.empty() ? opLen(targetOp) : opLen(ngOp);
+            if (B <= 0 || opLen(alphaOp) < B || opLen(rngOp) < B) valid = false;
+            if (hasSyn1 && !codeOp.empty()) {
+              if (codeOp.shape.size() != 2 || idxOp.shape.size() != 2 || codeOp.shape[0] < B || idxOp.shape[0] < B ||
+                  idxOp.shape[1] < codeOp.shape[1]) {
+                valid = false;
+              } else {
+                hsRounds = codeOp.shape[1];
+              }
+            }
+            if (nsRounds > 0 && opLen(ngOp) < B) valid = false;
+          } else {
+            valid = false;
+          }
+        }
+      } else if (valid && !isInfOp && isCbow) {
+        // cbow: target=0, ngStarter=1, context=2, indices=3, codes=4, syn0=5, syn1=6, syn1Neg=7, exp=8, neg=9,
+        //       alpha=10, rng=11, numLabels=12, lockedWords=13, inf=14
+        nsRounds = s.iArgs.size() > 1 ? s.iArgs[1] : 0;
+        iterations = s.iArgs.size() > 2 ? s.iArgs[2] : 1;
+        trainWords = s.bArgs.empty() ? true : (s.bArgs[0] != 0);
+        minLearningRate = !s.tArgs.empty() ? s.tArgs[0] : 1e-3;
+        if (iterations <= 0) valid = false;
+        const SlotOperand& ngOp = s.inputs[1];
+        const SlotOperand& ctxOp = s.inputs[2];
+        const SlotOperand& idxOp = s.inputs[3];
+        const SlotOperand& codeOp = s.inputs[4];
+        const SlotOperand& alphaOp = s.inputs[10];
+        const SlotOperand& rngOp = s.inputs[11];
+        const SlotOperand& lockedOp = s.inputs[13];
+        if (valid) {
+          if ((ctxOp.empty() || ctxOp.shape.size() <= 1) && (idxOp.empty() || idxOp.shape.size() <= 1)) {
+            isBatch = false;
+            B = 1;
+            contextWidth = opLen(ctxOp);
+            lockedWidth = opLen(lockedOp);
+            hsRounds = (hasSyn1 && !codeOp.empty()) ? opLen(codeOp) : 0;
+            if (hsRounds > opLen(idxOp)) valid = false;
+            if (nsRounds > 0 && ngOp.empty()) valid = false;
+          } else if (!ctxOp.empty() && ctxOp.shape.size() == 2 && (idxOp.empty() || idxOp.shape.size() == 2)) {
+            isBatch = true;
+            B = ctxOp.shape[0];
+            contextWidth = ctxOp.shape[1];
+            lockedWidth = (!lockedOp.empty() && lockedOp.shape.size() == 2 && lockedOp.shape[0] >= B) ? lockedOp.shape[1] : 0;
+            if (B <= 0 || opLen(alphaOp) < B) valid = false;
+            if (nsRounds > 0 && (opLen(ngOp) < B || opLen(rngOp) < B)) valid = false;
+            if (hasSyn1 && !codeOp.empty() && !idxOp.empty()) {
+              if (codeOp.shape.size() != 2 || idxOp.shape.size() != 2 || codeOp.shape[0] < B || idxOp.shape[0] < B ||
+                  idxOp.shape[1] < codeOp.shape[1]) {
+                valid = false;
+              } else {
+                hsRounds = codeOp.shape[1];
+              }
+            }
+          } else {
+            valid = false;
+          }
+        }
+      }
+
+      if (valid && nsRounds > 0 && (!hasSyn1Neg || !hasNegTable || negOp.type != tableType || V <= 1)) valid = false;
+
+      if (valid) {
+        const bool useHs = hasSyn1 && hsRounds > 0;
+        const bool useNs = nsRounds > 0 && hasSyn1Neg && hasNegTable;
+        const LongType outerIters = (isBatch && !hasInf) ? 1 : iterations;
+        const LongType V1 = hasSyn1 ? syn1Op.shape[0] : 1;
+        const LongType V2 = hasSyn1Neg ? syn1NegOp.shape[0] : 1;
+        const LongType offSyn0 = 0;
+        const LongType offSyn1 = V;
+        const LongType offSyn1Neg = V + V1;
+        const LongType offInf = V + V1 + V2;
+
+        // Exact LCG state transition for nsRounds steps: r' = r * lcgA + lcgC (mod 2^64).
+        uint64_t lcgA = 1ULL;
+        uint64_t lcgC = 0ULL;
+        for (LongType k = 0; k < nsRounds; ++k) {
+          lcgA = lcgA * 25214903917ULL;
+          lcgC = lcgC * 25214903917ULL + 11ULL;
+        }
+
+        RowGraph graph;
+        graph.opLabel = row->name.c_str();
+        graph.realInputs = static_cast<int>(expectedArity);
+        graph.realOutputs = static_cast<int>(expectedArity);
+        graph.rank = -1;
+        for (int i = 1; i < static_cast<int>(expectedArity); ++i) graph.anyRankInputs.push_back(i);
+        auto& nodes = graph.nodes;
+
+        const ArgBinding d0 = lit(0);
+        const ArgBinding d1 = lit(1);
+        const ArgBinding minusOne = lit(-1);
+        const ArgBinding asT = lit(static_cast<LongType>(tableType));
+        const ArgBinding asF64 = lit(static_cast<LongType>(DataType::DOUBLE));
+        const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+        const ArgBinding asU64 = lit(static_cast<LongType>(DataType::UINT64));
+        const ArgBinding bTrue = ArgBinding::literalBoolArg(true);
+        const ArgBinding bFalse = ArgBinding::literalBoolArg(false);
+
+        auto emitTo = [&](std::vector<RowGraphNode>& targetNodes, std::string name, std::vector<RowValue> ops,
+                          std::vector<ArgBinding> iA = {}, std::vector<ArgBinding> tA = {},
+                          std::vector<ArgBinding> bA = {}) {
+          const int id = static_cast<int>(targetNodes.size());
+          targetNodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iA),
+                                             std::move(tA), std::move(bA)});
+          return RowValue::node(id);
+        };
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iA = {},
+                        std::vector<ArgBinding> tA = {}, std::vector<ArgBinding> bA = {}) {
+          return emitTo(nodes, std::move(name), std::move(ops), std::move(iA), std::move(tA), std::move(bA));
+        };
+        auto sliceRowsIn = [&](std::vector<RowGraphNode>& tn, RowValue mat, LongType startRow, LongType numRows) {
+          return emitTo(tn, "slice", {mat}, {lit(startRow), d0, lit(numRows), lit(D)});
+        };
+        auto constI64In = [&](std::vector<RowGraphNode>& tn, RowValue z1_i64, LongType v) {
+          constexpr LongType kExactDoubleMax = (1LL << 52);
+          if (v >= -kExactDoubleMax && v <= kExactDoubleMax) {
+            return emitTo(tn, "set_scalar", {z1_i64}, {}, {ArgBinding::literal(static_cast<double>(v))});
+          }
+          const uint64_t uv = static_cast<uint64_t>(v);
+          const LongType lo = static_cast<LongType>(uv & 0xFFFFFFFFULL);
+          const LongType hi = static_cast<LongType>(uv >> 32);
+          const RowValue hiVal = emitTo(tn, "set_scalar", {z1_i64}, {}, {ArgBinding::literal(static_cast<double>(hi))});
+          const RowValue loVal = emitTo(tn, "set_scalar", {z1_i64}, {}, {ArgBinding::literal(static_cast<double>(lo))});
+          const RowValue sh32 = emitTo(tn, "set_scalar", {z1_i64}, {}, {ArgBinding::literal(32.0)});
+          const RowValue hiShift = emitTo(tn, "shift_bits", {hiVal, sh32});
+          return emitTo(tn, "add", {hiShift, loVal});
+        };
+        auto constI64Vec = [&](RowValue z1_i64, const std::vector<LongType>& vals) {
+          std::vector<RowValue> elems;
+          elems.reserve(vals.size());
+          for (LongType v : vals) elems.push_back(constI64In(nodes, z1_i64, v));
+          if (elems.size() == 1) return elems[0];
+          return emit("concat", std::move(elems), {d0});
+        };
+
+        // Scalar/vector zero seeds derived from syn0 (guaranteed non-empty [V, D] of tableType).
+        const RowValue syn0FlatZ = emit("reshape", {emit("zeros_as", {RowValue::input(static_cast<int>(syn0Idx))})},
+                                        {minusOne});
+        const RowValue zero1T = large_indexed::emitSlice1d(nodes, syn0FlatZ, 0, 1);
+        const RowValue zero1I64 = emit("cast", {zero1T}, {asI64});
+        const RowValue zero1F64 = emit("cast", {zero1T}, {asF64});
+        const RowValue one1T = emit("set_scalar", {zero1T}, {}, {ArgBinding::literal(1.0)});
+        const RowValue zero1D = emit("tile", {emit("reshape", {zero1T}, {d1, d1})}, {d1, lit(D)});
+        const RowValue oneVT = emit("tile", {one1T}, {lit(V)});
+
+        const RowValue expFlat = emit("reshape", {RowValue::input(static_cast<int>(expIdx))}, {lit(expLen)});
+        const RowValue negFlat =
+            useNs ? emit("reshape", {RowValue::input(static_cast<int>(negIdx))}, {lit(negLen)}) : zero1T;
+
+        // Materialize normalized control tensors:
+        //   targetVec [B] INT64, ngVec [B] INT64, alphaVec [B] DOUBLE, rngVec [B] INT64,
+        //   hsIdxMat [B, hsRounds] INT64, hsCodeMat [B, hsRounds] INT64,
+        //   ctxMat [B, contextWidth] INT64, lockedMat [B, contextWidth] INT64, numLabelsVec [B] INT64
+        RowValue targetVec = zero1I64;
+        RowValue ngVec = zero1I64;
+        RowValue alphaVec = zero1F64;
+        RowValue rngVec = zero1I64;
+        RowValue hsIdxMat = zero1I64;
+        RowValue hsCodeMat = zero1I64;
+        RowValue ctxMat = zero1I64;
+        RowValue lockedMat = zero1I64;
+        RowValue numLabelsVec = zero1I64;
+
+        if (isInfOp) {
+          targetVec = constI64In(nodes, zero1I64, infTarget);
+          ngVec = constI64In(nodes, zero1I64, infNgStarter);
+          alphaVec = emit("set_scalar", {zero1F64}, {}, {ArgBinding::literal(infAlpha)});
+          rngVec = constI64In(nodes, zero1I64, infRandomValue);
+          if (useHs) {
+            std::vector<LongType> idxTrim(infIndices.begin(), infIndices.begin() + hsRounds);
+            std::vector<LongType> codeTrim(infCodes.begin(), infCodes.begin() + hsRounds);
+            hsIdxMat = emit("reshape", {constI64Vec(zero1I64, idxTrim)}, {d1, lit(hsRounds)});
+            hsCodeMat = emit("reshape", {constI64Vec(zero1I64, codeTrim)}, {d1, lit(hsRounds)});
+          }
+          if (isCbow) {
+            numLabelsVec = constI64In(nodes, zero1I64, infNumLabels);
+            if (contextWidth > 0) {
+              ctxMat = emit("reshape", {constI64Vec(zero1I64, infContext)}, {d1, lit(contextWidth)});
+              std::vector<LongType> padLocked(static_cast<size_t>(contextWidth), 0);
+              for (LongType c = 0; c < contextWidth && c < lockedWidth; ++c)
+                padLocked[static_cast<size_t>(c)] = infLocked[static_cast<size_t>(c)];
+              lockedMat = emit("reshape", {constI64Vec(zero1I64, padLocked)}, {d1, lit(contextWidth)});
+            }
+          }
+        } else {
+          auto norm1dI64 = [&](int inIdx, LongType len) {
+            const LongType total = opLen(s.inputs[static_cast<size_t>(inIdx)]);
+            const RowValue flat = emit("reshape", {emit("cast", {RowValue::input(inIdx)}, {asI64})}, {lit(total)});
+            if (total == len) return flat;
+            return large_indexed::emitSlice1d(nodes, flat, 0, len);
+          };
+          if (!isCbow && !hasInf) targetVec = norm1dI64(0, B);
+          if (useNs) ngVec = norm1dI64(1, B);
+          const int alphaIn = isCbow ? 10 : 9;
+          const int rngIn = isCbow ? 11 : 10;
+          if (!s.inputs[static_cast<size_t>(alphaIn)].empty()) {
+            const LongType aTotal = opLen(s.inputs[static_cast<size_t>(alphaIn)]);
+            const RowValue aFlat = emit("reshape", {emit("cast", {RowValue::input(alphaIn)}, {asF64})}, {lit(aTotal)});
+            alphaVec = (aTotal == B) ? aFlat : large_indexed::emitSlice1d(nodes, aFlat, 0, B);
+          } else {
+            alphaVec = emit("tile", {emit("set_scalar", {zero1F64}, {}, {ArgBinding::literal(0.025)})}, {lit(B)});
+          }
+          if (useNs) {
+            rngVec = (opLen(s.inputs[static_cast<size_t>(rngIn)]) >= B)
+                         ? norm1dI64(rngIn, B)
+                         : emit("tile", {constI64In(nodes, zero1I64, -1)}, {lit(B)});
+          }
+          const int idxIn = isCbow ? 3 : 2;
+          const int codeIn = isCbow ? 4 : 3;
+          if (useHs) {
+            if (!isBatch) {
+              hsIdxMat = emit("reshape", {norm1dI64(idxIn, hsRounds)}, {d1, lit(hsRounds)});
+              hsCodeMat = emit("reshape", {norm1dI64(codeIn, hsRounds)}, {d1, lit(hsRounds)});
+            } else {
+              const RowValue idxCast = emit("cast", {RowValue::input(idxIn)}, {asI64});
+              const RowValue codeCast = emit("cast", {RowValue::input(codeIn)}, {asI64});
+              hsIdxMat = (s.inputs[static_cast<size_t>(idxIn)].shape[0] == B &&
+                          s.inputs[static_cast<size_t>(idxIn)].shape[1] == hsRounds)
+                             ? idxCast
+                             : emit("slice", {idxCast}, {d0, d0, lit(B), lit(hsRounds)});
+              hsCodeMat = (s.inputs[static_cast<size_t>(codeIn)].shape[0] == B &&
+                           s.inputs[static_cast<size_t>(codeIn)].shape[1] == hsRounds)
+                              ? codeCast
+                              : emit("slice", {codeCast}, {d0, d0, lit(B), lit(hsRounds)});
+            }
+          }
+          if (isCbow) {
+            if (opLen(s.inputs[12]) >= B) {
+              numLabelsVec = norm1dI64(12, B);
+            } else if (!s.inputs[12].empty()) {
+              numLabelsVec = emit("tile", {norm1dI64(12, 1)}, {lit(B)});
+            } else {
+              numLabelsVec = emit("tile", {zero1I64}, {lit(B)});
+            }
+            if (contextWidth > 0) {
+              if (!isBatch) {
+                ctxMat = emit("reshape", {norm1dI64(2, contextWidth)}, {d1, lit(contextWidth)});
+                if (lockedWidth >= contextWidth) {
+                  lockedMat = emit("reshape", {norm1dI64(13, contextWidth)}, {d1, lit(contextWidth)});
+                } else if (lockedWidth > 0) {
+                  const RowValue lk = norm1dI64(13, lockedWidth);
+                  const RowValue pad = emit("tile", {zero1I64}, {lit(contextWidth - lockedWidth)});
+                  lockedMat = emit("reshape", {emit("concat", {lk, pad}, {d0})}, {d1, lit(contextWidth)});
+                } else {
+                  lockedMat = emit("tile", {emit("reshape", {zero1I64}, {d1, d1})}, {d1, lit(contextWidth)});
+                }
+              } else {
+                ctxMat = emit("cast", {RowValue::input(2)}, {asI64});
+                if (lockedWidth >= contextWidth) {
+                  const RowValue lkCast = emit("cast", {RowValue::input(13)}, {asI64});
+                  lockedMat = (s.inputs[13].shape[0] == B && s.inputs[13].shape[1] == contextWidth)
+                                  ? lkCast
+                                  : emit("slice", {lkCast}, {d0, d0, lit(B), lit(contextWidth)});
+                } else if (lockedWidth > 0) {
+                  const RowValue lkCast = emit("cast", {RowValue::input(13)}, {asI64});
+                  const RowValue lkB = (s.inputs[13].shape[0] == B)
+                                           ? lkCast
+                                           : emit("slice", {lkCast}, {d0, d0, lit(B), lit(lockedWidth)});
+                  const RowValue pad = emit("tile", {emit("reshape", {zero1I64}, {d1, d1})},
+                                            {lit(B), lit(contextWidth - lockedWidth)});
+                  lockedMat = emit("concat", {lkB, pad}, {d1});
+                } else {
+                  lockedMat = emit("tile", {emit("reshape", {zero1I64}, {d1, d1})}, {lit(B), lit(contextWidth)});
+                }
+              }
+            }
+          }
+        }
+
+        // Device-checked index guards BEFORE any update so out-of-range targets/ngStarters/context/hsIndices
+        // raise KERNEL_STATUS_GATHER_INDEX before VulkanEagerExecutor copies staged outputs back.
+        RowValue guardZero = zero1T;  // guaranteed +0.0 after reading all checked gathers
+        auto addIndexGuard = [&](RowValue idxVec1d) {
+          const RowValue chk = emit("gather", {oneVT, idxVec1d}, {d0});  // default bArgs: checked=true
+          const RowValue chkFirst = large_indexed::emitSlice1d(nodes, chk, 0, 1);
+          const RowValue chkNaN = emit("not_equals", {chkFirst, chkFirst});
+          const RowValue z = emit("Where", {chkNaN, zero1T, zero1T});
+          guardZero = emit("add", {guardZero, z});
+        };
+        if (!isInfOp) {
+          if (!isCbow && !hasInf) addIndexGuard(targetVec);
+          if (useNs) addIndexGuard(ngVec);
+          if (isCbow && contextWidth > 0) {
+            const RowValue ctxFlat = emit("reshape", {ctxMat}, {lit(B * contextWidth)});
+            const RowValue ctxSafeNeg = emit("Where", {emit("less", {ctxFlat, zero1I64}), zero1I64, ctxFlat});
+            addIndexGuard(ctxSafeNeg);
+          }
+          if (isCbow && useHs) {
+            const RowValue hsIFlat = emit("reshape", {hsIdxMat}, {lit(B * hsRounds)});
+            const RowValue hsCFlat = emit("reshape", {hsCodeMat}, {lit(B * hsRounds)});
+            const RowValue hsCheckMask =
+                emit("boolean_and", {emit("greater_equal", {hsIFlat, zero1I64}),
+                                     emit("greater_equal", {hsCFlat, zero1I64})});
+            addIndexGuard(emit("Where", {hsCheckMask, hsIFlat, zero1I64}));
+          }
+        }
+
+        // Helper: emits the HS LOOP (trips = hsRounds) inside `parentNodes`.
+        // Packs {neu1e [1,D], syn1 [V1,D]} into carried state 0 when !hasInf (LOOP returns carried 0 only).
+        auto emitHsLoop = [&](std::vector<RowGraphNode>& pn, RowValue neu1eIn, RowValue syn1In, RowValue vecIn,
+                              RowValue expIn, RowValue alphaTIn, RowValue hsIdxRowIn, RowValue hsCodeRowIn,
+                              RowValue z1T) -> std::pair<RowValue, RowValue> {
+          RowGraph hsBody;
+          hsBody.opLabel = "w2v_hs_step";
+          hsBody.realInputs = hasInf ? 9 : 8;
+          hsBody.realOutputs = 1;
+          hsBody.rank = -1;
+          for (int i = 1; i < hsBody.realInputs; ++i) hsBody.anyRankInputs.push_back(i);
+          auto& hn = hsBody.nodes;
+          RowValue bNeu1e = RowValue::input(0);
+          RowValue bSyn1 = RowValue::input(1);
+          int argBase = 2;
+          if (!hasInf) {
+            bNeu1e = sliceRowsIn(hn, RowValue::input(0), 0, 1);
+            bSyn1 = sliceRowsIn(hn, RowValue::input(0), 1, V1);
+            argBase = 1;
+          }
+          const RowValue bVec = RowValue::input(argBase + 0);
+          const RowValue bExp = RowValue::input(argBase + 1);
+          const RowValue bAlphaT = RowValue::input(argBase + 2);
+          const RowValue bHsIdx = RowValue::input(argBase + 3);
+          const RowValue bHsCode = RowValue::input(argBase + 4);
+          const RowValue bZ1T = RowValue::input(argBase + 5);
+          const RowValue bH = RowValue::input(argBase + 6);
+
+          const RowValue bZ1I = emitTo(hn, "cast", {bZ1T}, {asI64});
+          const RowValue bV = constI64In(hn, bZ1I, V);
+          const RowValue bE = constI64In(hn, bZ1I, expLen);
+          const RowValue pt = emitTo(hn, "gather", {bHsIdx, bH}, {d0}, {}, {bFalse});
+          const RowValue cd = emitTo(hn, "gather", {bHsCode, bH}, {d0}, {}, {bFalse});
+          const RowValue ptGe0 = emitTo(hn, "greater_equal", {pt, bZ1I});
+          const RowValue ptLtV = emitTo(hn, "less", {pt, bV});
+          const RowValue cdGe0 = emitTo(hn, "greater_equal", {cd, bZ1I});
+          const RowValue validPt = emitTo(hn, "boolean_and", {emitTo(hn, "boolean_and", {ptGe0, ptLtV}), cdGe0});
+          const RowValue safePt = emitTo(hn, "Where", {validPt, pt, bZ1I});
+          const RowValue syn1Row = emitTo(hn, "gather", {bSyn1, safePt}, {d0}, {}, {bFalse});
+          const RowValue dot = emitTo(hn, "reduce_sum", {emitTo(hn, "multiply", {bVec, syn1Row})}, {d1}, {}, {bTrue});
+          const RowValue six = emitTo(hn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(6.0)});
+          const RowValue negSix = emitTo(hn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(-6.0)});
+          const RowValue scale =
+              emitTo(hn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(static_cast<double>(expLen) / 12.0)});
+          const RowValue dot1d = emitTo(hn, "reshape", {dot}, {d1});
+          const RowValue inRng = emitTo(hn, "boolean_and",
+                                        {emitTo(hn, "greater_equal", {dot1d, negSix}),
+                                         emitTo(hn, "less", {dot1d, six})});
+          const RowValue idxF = emitTo(hn, "multiply", {emitTo(hn, "add", {dot1d, six}), scale});
+          const RowValue idxI = emitTo(hn, "cast", {idxF}, {asI64});
+          const RowValue idxOk = emitTo(hn, "boolean_and",
+                                        {inRng, emitTo(hn, "boolean_and",
+                                                       {emitTo(hn, "greater_equal", {idxI, bZ1I}),
+                                                        emitTo(hn, "less", {idxI, bE})})});
+          const RowValue stepOk = emitTo(hn, "boolean_and", {validPt, idxOk});
+          const RowValue safeIdx = emitTo(hn, "Where", {idxOk, idxI, bZ1I});
+          const RowValue fVal = emitTo(hn, "gather", {bExp, safeIdx}, {d0}, {}, {bFalse});
+          const RowValue oneT = emitTo(hn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(1.0)});
+          const RowValue cdT = emitTo(hn, "cast", {cd}, {asT});
+          const RowValue gRaw =
+              emitTo(hn, "multiply", {emitTo(hn, "subtract", {emitTo(hn, "subtract", {oneT, cdT}), fVal}), bAlphaT});
+          const RowValue g = emitTo(hn, "reshape", {emitTo(hn, "Where", {stepOk, gRaw, bZ1T})}, {d1, d1});
+          const RowValue neu1eNext = emitTo(hn, "add", {bNeu1e, emitTo(hn, "multiply", {g, syn1Row})});
+          if (hasInf) {
+            hn.push_back(RowGraphNode{"identity", {neu1eNext}, RowValue::output(0), {}, {}, {}});
+          } else {
+            const RowValue deltaSyn1 = emitTo(hn, "multiply", {g, bVec});
+            const RowValue syn1Next =
+                emitTo(hn, "scatter_add", {bSyn1, safePt, deltaSyn1}, {}, {}, {bFalse, bFalse});
+            hn.push_back(RowGraphNode{"concat", {neu1eNext, syn1Next}, RowValue::output(0), {d0}, {}, {}});
+          }
+          std::vector<RowValue> loopOps;
+          if (hasInf) {
+            loopOps = {neu1eIn, syn1In, vecIn, expIn, alphaTIn, hsIdxRowIn, hsCodeRowIn, z1T};
+          } else {
+            const RowValue packIn = emitTo(pn, "concat", {neu1eIn, syn1In}, {d0});
+            loopOps = {packIn, vecIn, expIn, alphaTIn, hsIdxRowIn, hsCodeRowIn, z1T};
+          }
+          const int loopId = static_cast<int>(pn.size());
+          pn.push_back(RowGraphNode{"",
+                                    std::move(loopOps),
+                                    RowValue::node(loopId),
+                                    {lit(hsRounds)},
+                                    {},
+                                    {},
+                                    RowGraphNode::Kind::LOOP,
+                                    {std::move(hsBody)},
+                                    /*carriedInputs=*/1,
+                                    /*carriedOutputs=*/1,
+                                    /*ordinalInput=*/hasInf ? 8 : 7});
+          const RowValue outPack = RowValue::node(loopId);
+          if (hasInf) return {outPack, syn1In};
+          return {sliceRowsIn(pn, outPack, 0, 1), sliceRowsIn(pn, outPack, 1, V1)};
+        };
+
+        // Helper: emits the NS LOOP (trips = nsRounds + 1) inside `parentNodes`.
+        // Packs {neu1e [1,D], syn1Neg [V2,D]} into carried state 0 when !hasInf; carries rng [1] in state 1.
+        auto emitNsLoop = [&](std::vector<RowGraphNode>& pn, RowValue neu1eIn, RowValue rngIn, RowValue syn1NegIn,
+                              RowValue vecIn, RowValue expIn, RowValue negIn, RowValue alphaTIn, RowValue ngStartIn,
+                              RowValue z1T) -> std::pair<RowValue, RowValue> {
+          RowGraph nsBody;
+          nsBody.opLabel = "w2v_ns_step";
+          nsBody.realInputs = hasInf ? 10 : 9;
+          nsBody.realOutputs = 2;
+          nsBody.rank = -1;
+          for (int i = 1; i < nsBody.realInputs; ++i) nsBody.anyRankInputs.push_back(i);
+          auto& nn = nsBody.nodes;
+          RowValue bNeu1e = RowValue::input(0);
+          const RowValue bRng = RowValue::input(1);
+          RowValue bSyn1Neg = RowValue::input(2);
+          int argBase = 3;
+          if (!hasInf) {
+            bNeu1e = sliceRowsIn(nn, RowValue::input(0), 0, 1);
+            bSyn1Neg = sliceRowsIn(nn, RowValue::input(0), 1, V2);
+            argBase = 2;
+          }
+          const RowValue bVec = RowValue::input(argBase + 0);
+          const RowValue bExp = RowValue::input(argBase + 1);
+          const RowValue bNeg = RowValue::input(argBase + 2);
+          const RowValue bAlphaT = RowValue::input(argBase + 3);
+          const RowValue bNgStart = RowValue::input(argBase + 4);
+          const RowValue bZ1T = RowValue::input(argBase + 5);
+          const RowValue bR = RowValue::input(argBase + 6);
+
+          const RowValue bZ1I = emitTo(nn, "cast", {bZ1T}, {asI64});
+          const RowValue bOneI = constI64In(nn, bZ1I, 1);
+          const RowValue bV = constI64In(nn, bZ1I, V);
+          const RowValue bE = constI64In(nn, bZ1I, expLen);
+          const RowValue bNegLen = constI64In(nn, bZ1I, negLen);
+          const RowValue isPos = emitTo(nn, "equals", {bR, bZ1I});
+
+          const RowValue lcgMul = constI64In(nn, bZ1I, 25214903917LL);
+          const RowValue lcgAdd = constI64In(nn, bZ1I, 11LL);
+          const RowValue rngAdv = emitTo(nn, "add", {emitTo(nn, "multiply", {bRng, lcgMul}), lcgAdd});
+          const RowValue sh16 = constI64In(nn, bZ1I, 16LL);
+          const RowValue shifted = emitTo(nn, "rshift_bits", {rngAdv, sh16});
+          const RowValue rem = emitTo(nn, "mod", {shifted, bNegLen});
+          const RowValue negIdx = emitTo(nn, "Where", {emitTo(nn, "less", {rem, bZ1I}), emitTo(nn, "neg", {rem}), rem});
+          const RowValue safeNegIdx = emitTo(nn, "Where", {emitTo(nn, "less", {negIdx, bNegLen}), negIdx, bZ1I});
+          const RowValue drawnF = emitTo(nn, "gather", {bNeg, safeNegIdx}, {d0}, {}, {bFalse});
+          const RowValue drawnI = emitTo(nn, "cast", {drawnF}, {asI64});
+          const RowValue drawnOk = emitTo(nn, "boolean_and",
+                                          {emitTo(nn, "greater_equal", {drawnI, bZ1I}),
+                                           emitTo(nn, "less", {drawnI, bV})});
+          const RowValue rngU64 = emitTo(nn, "bitcast", {rngAdv}, {asU64});
+          const RowValue vm1U64 = emitTo(nn, "cast", {constI64In(nn, bZ1I, V - 1)}, {asU64});
+          const RowValue fbI = emitTo(nn, "add", {emitTo(nn, "cast", {emitTo(nn, "mod", {rngU64, vm1U64})}, {asI64}), bOneI});
+          const RowValue negRow = emitTo(nn, "Where", {drawnOk, drawnI, fbI});
+          const RowValue irow = emitTo(nn, "Where", {isPos, bNgStart, negRow});
+          const RowValue active = emitTo(nn, "boolean_or", {isPos, emitTo(nn, "not_equals", {negRow, bNgStart})});
+          const RowValue rowOk = emitTo(nn, "boolean_and",
+                                        {emitTo(nn, "greater_equal", {irow, bZ1I}), emitTo(nn, "less", {irow, bV})});
+          const RowValue safeRow = emitTo(nn, "Where", {rowOk, irow, bZ1I});
+          const RowValue oneT = emitTo(nn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(1.0)});
+          const RowValue labelT = emitTo(nn, "Where", {isPos, oneT, bZ1T});
+          const RowValue syn1NegRow = emitTo(nn, "gather", {bSyn1Neg, safeRow}, {d0}, {}, {bFalse});
+          const RowValue dot = emitTo(nn, "reduce_sum", {emitTo(nn, "multiply", {bVec, syn1NegRow})}, {d1}, {}, {bTrue});
+          const RowValue dot1d = emitTo(nn, "reshape", {dot}, {d1});
+          const RowValue six = emitTo(nn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(6.0)});
+          const RowValue negSix = emitTo(nn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(-6.0)});
+          const RowValue scale =
+              emitTo(nn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(static_cast<double>(expLen) / 12.0)});
+          const RowValue gt6 = emitTo(nn, "greater", {dot1d, six});
+          const RowValue ltNeg6 = emitTo(nn, "less", {dot1d, negSix});
+          const RowValue idxF = emitTo(nn, "multiply", {emitTo(nn, "add", {dot1d, six}), scale});
+          const RowValue idxI = emitTo(nn, "cast", {idxF}, {asI64});
+          const RowValue idxOk = emitTo(nn, "boolean_and",
+                                        {emitTo(nn, "greater_equal", {idxI, bZ1I}), emitTo(nn, "less", {idxI, bE})});
+          const RowValue safeIdx = emitTo(nn, "Where", {idxOk, idxI, bZ1I});
+          const RowValue fVal = emitTo(nn, "gather", {bExp, safeIdx}, {d0}, {}, {bFalse});
+          const RowValue gHigh = emitTo(nn, "multiply", {emitTo(nn, "subtract", {labelT, oneT}), bAlphaT});
+          const RowValue gLow = emitTo(nn, "multiply", {labelT, bAlphaT});
+          const RowValue gMid = emitTo(nn, "Where",
+                                       {idxOk, emitTo(nn, "multiply", {emitTo(nn, "subtract", {labelT, fVal}), bAlphaT}),
+                                        bZ1T});
+          const RowValue gRaw = emitTo(nn, "Where", {gt6, gHigh, emitTo(nn, "Where", {ltNeg6, gLow, gMid})});
+          const RowValue g = emitTo(nn, "reshape", {emitTo(nn, "Where", {emitTo(nn, "boolean_and", {active, rowOk}), gRaw, bZ1T})},
+                                    {d1, d1});
+
+          const RowValue neu1eNext = emitTo(nn, "add", {bNeu1e, emitTo(nn, "multiply", {g, syn1NegRow})});
+          if (hasInf) {
+            nn.push_back(RowGraphNode{"identity", {neu1eNext}, RowValue::output(0), {}, {}, {}});
+          } else {
+            const RowValue deltaNeg = emitTo(nn, "multiply", {g, bVec});
+            const RowValue syn1NegNext =
+                emitTo(nn, "scatter_add", {bSyn1Neg, safeRow, deltaNeg}, {}, {}, {bFalse, bFalse});
+            nn.push_back(RowGraphNode{"concat", {neu1eNext, syn1NegNext}, RowValue::output(0), {d0}, {}, {}});
+          }
+          nn.push_back(RowGraphNode{"Where", {isPos, bRng, rngAdv}, RowValue::output(1), {}, {}, {}});
+          std::vector<RowValue> loopOps;
+          if (hasInf) {
+            loopOps = {neu1eIn, rngIn, syn1NegIn, vecIn, expIn, negIn, alphaTIn, ngStartIn, z1T};
+          } else {
+            const RowValue packIn = emitTo(pn, "concat", {neu1eIn, syn1NegIn}, {d0});
+            loopOps = {packIn, rngIn, vecIn, expIn, negIn, alphaTIn, ngStartIn, z1T};
+          }
+          const int loopId = static_cast<int>(pn.size());
+          pn.push_back(RowGraphNode{"",
+                                    std::move(loopOps),
+                                    RowValue::node(loopId),
+                                    {lit(nsRounds + 1)},
+                                    {},
+                                    {},
+                                    RowGraphNode::Kind::LOOP,
+                                    {std::move(nsBody)},
+                                    /*carriedInputs=*/2,
+                                    /*carriedOutputs=*/2,
+                                    /*ordinalInput=*/hasInf ? 9 : 8});
+          const RowValue outPack = RowValue::node(loopId);
+          if (hasInf) return {outPack, syn1NegIn};
+          return {sliceRowsIn(pn, outPack, 0, 1), sliceRowsIn(pn, outPack, 1, V2)};
+        };
+
+        // Initial mutable state packed into [packRows, D] = concat({syn0, syn1, syn1Neg, inf}).
+        const RowValue guardZero2d = emit("reshape", {guardZero}, {d1, d1});
+        const RowValue syn0State = emit("add", {RowValue::input(static_cast<int>(syn0Idx)), guardZero2d});
+        const RowValue syn1State = hasSyn1 ? RowValue::input(static_cast<int>(syn1Idx)) : zero1D;
+        const RowValue syn1NegState = hasSyn1Neg ? RowValue::input(static_cast<int>(syn1NegIdx)) : zero1D;
+        const RowValue infState =
+            hasInf ? emit("add", {emit("reshape", {RowValue::input(static_cast<int>(infIdx))}, {d1, lit(D)}), guardZero2d})
+                   : zero1D;
+        const RowValue packInit = emit("concat", {syn0State, syn1State, syn1NegState, infState}, {d0});
+        const RowValue rngState = useNs ? rngVec : zero1I64;
+        const RowValue alphaState = alphaVec;
+
+        // Outer iteration LOOP (trips = outerIters) containing inner batch LOOP (trips = B).
+        // Carried in outer LOOP: 0:pack [packRows,D], 1:rngVec [useNs?B:1], 2:alphaVec [B]
+        // Non-carried in outer LOOP: 3:expFlat, 4:negFlat, 5:targetVec, 6:ngVec, 7:hsIdxMat, 8:hsCodeMat,
+        //                            9:ctxMat, 10:lockedMat, 11:numLabelsVec, 12:zero1T, 13:zero1D
+        // Ordinal in outer LOOP: 14:iterIdx [1] INT64
+        RowGraph iterBody;
+        iterBody.opLabel = "w2v_iter";
+        iterBody.realInputs = 15;
+        iterBody.realOutputs = 3;
+        iterBody.rank = -1;
+        for (int i = 1; i < iterBody.realInputs; ++i) iterBody.anyRankInputs.push_back(i);
+        auto& in = iterBody.nodes;
+        const RowValue iPack = RowValue::input(0);
+        const RowValue iRng = RowValue::input(1);
+        const RowValue iAlpha = RowValue::input(2);
+        const RowValue iExp = RowValue::input(3);
+        const RowValue iNeg = RowValue::input(4);
+        const RowValue iTarget = RowValue::input(5);
+        const RowValue iNg = RowValue::input(6);
+        const RowValue iHsIdx = RowValue::input(7);
+        const RowValue iHsCode = RowValue::input(8);
+        const RowValue iCtx = RowValue::input(9);
+        const RowValue iLocked = RowValue::input(10);
+        const RowValue iNumLbl = RowValue::input(11);
+        const RowValue iZ1T = RowValue::input(12);
+        const RowValue iZ1D = RowValue::input(13);
+        const RowValue iIter = RowValue::input(14);
+
+        const RowValue iSyn0 = sliceRowsIn(in, iPack, offSyn0, V);
+        const RowValue iSyn1 = sliceRowsIn(in, iPack, offSyn1, V1);
+        const RowValue iSyn1Neg = sliceRowsIn(in, iPack, offSyn1Neg, V2);
+        const RowValue iInf = sliceRowsIn(in, iPack, offInf, 1);
+
+        // Inner batch LOOP (trips = B):
+        // Carried: 0:bPack [packRows,D] (inf slot holds sumNeu1e when skipgramInfSum else live inf)
+        // Non-carried: 1:fixedInf [1,D], 2:rngVec [useNs?B:1], 3:alphaVec [B], 4:expFlat, 5:negFlat, 6:targetVec,
+        //              7:ngVec, 8:hsIdxMat, 9:hsCodeMat, 10:ctxMat, 11:lockedMat, 12:numLabelsVec, 13:zero1T, 14:zero1D
+        // Ordinal: 15:tIdx [1] INT64
+        const bool skipgramInfSum = (!isCbow && hasInf);
+        RowGraph batchBody;
+        batchBody.opLabel = "w2v_batch_item";
+        batchBody.realInputs = 16;
+        batchBody.realOutputs = 1;
+        batchBody.rank = -1;
+        for (int i = 1; i < batchBody.realInputs; ++i) batchBody.anyRankInputs.push_back(i);
+        auto& bn = batchBody.nodes;
+        const RowValue bPack = RowValue::input(0);
+        const RowValue bFixedInf = RowValue::input(1);
+        const RowValue bRngVec = RowValue::input(2);
+        const RowValue bAlphaVec = RowValue::input(3);
+        const RowValue bExp = RowValue::input(4);
+        const RowValue bNeg = RowValue::input(5);
+        const RowValue bTarget = RowValue::input(6);
+        const RowValue bNg = RowValue::input(7);
+        const RowValue bHsIdx = RowValue::input(8);
+        const RowValue bHsCode = RowValue::input(9);
+        const RowValue bCtx = RowValue::input(10);
+        const RowValue bLocked = RowValue::input(11);
+        const RowValue bNumLbl = RowValue::input(12);
+        const RowValue bZ1T = RowValue::input(13);
+        const RowValue bZ1D = RowValue::input(14);
+        const RowValue bT = RowValue::input(15);
+
+        const RowValue bSyn0 = sliceRowsIn(bn, bPack, offSyn0, V);
+        const RowValue bSyn1 = sliceRowsIn(bn, bPack, offSyn1, V1);
+        const RowValue bSyn1Neg = sliceRowsIn(bn, bPack, offSyn1Neg, V2);
+        const RowValue bInfOrSum = sliceRowsIn(bn, bPack, offInf, 1);
+
+        const RowValue bZ1I = emitTo(bn, "cast", {bZ1T}, {asI64});
+        const RowValue alphaD = emitTo(bn, "gather", {bAlphaVec, bT}, {d0}, {}, {bFalse});
+        const RowValue alphaT = emitTo(bn, "cast", {alphaD}, {asT});
+        RowValue vec = bZ1D;
+        RowValue targetRow1d = bZ1I;
+        RowValue ctxRow1d = bZ1I;
+        RowValue lockedRow1d = bZ1I;
+        if (!isCbow) {
+          if (hasInf) {
+            vec = bFixedInf;
+          } else {
+            targetRow1d = emitTo(bn, "gather", {bTarget, bT}, {d0}, {}, {bFalse});
+            vec = emitTo(bn, "gather", {bSyn0, targetRow1d}, {d0}, {}, {bFalse});
+          }
+        } else {
+          RowValue neu1Sum = bZ1D;
+          RowValue cntT = bZ1T;
+          if (contextWidth > 0) {
+            ctxRow1d = emitTo(bn, "reshape", {emitTo(bn, "gather", {bCtx, bT}, {d0}, {}, {bFalse})}, {lit(contextWidth)});
+            lockedRow1d =
+                emitTo(bn, "reshape", {emitTo(bn, "gather", {bLocked, bT}, {d0}, {}, {bFalse})}, {lit(contextWidth)});
+            const RowValue ctxValid = emitTo(bn, "greater_equal", {ctxRow1d, bZ1I});
+            const RowValue safeCtx = emitTo(bn, "Where", {ctxValid, ctxRow1d, bZ1I});
+            const RowValue ctxVecs = emitTo(bn, "gather", {bSyn0, safeCtx}, {d0}, {}, {bFalse});
+            const RowValue ctxMask2d = emitTo(bn, "reshape", {ctxValid}, {lit(contextWidth), d1});
+            const RowValue maskedCtx = emitTo(bn, "Where", {ctxMask2d, ctxVecs, bZ1T});
+            neu1Sum = emitTo(bn, "reduce_sum", {maskedCtx}, {d0}, {}, {bTrue});
+            cntT = emitTo(bn, "reduce_sum", {emitTo(bn, "cast", {ctxValid}, {asT})}, {d0}, {}, {bTrue});
+          }
+          if (hasInf) {
+            neu1Sum = emitTo(bn, "add", {neu1Sum, bInfOrSum});
+            cntT = emitTo(bn, "add", {cntT, emitTo(bn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(1.0)})});
+          }
+          const RowValue oneT = emitTo(bn, "set_scalar", {bZ1T}, {}, {ArgBinding::literal(1.0)});
+          const RowValue divDen = emitTo(bn, "reshape", {emitTo(bn, "maximum", {cntT, oneT})}, {d1, d1});
+          vec = emitTo(bn, "divide", {neu1Sum, divDen});
+        }
+
+        RowValue neu1eCur = bZ1D;
+        RowValue syn1Cur = bSyn1;
+        RowValue syn1NegCur = bSyn1Neg;
+        if (useHs) {
+          const RowValue hsIdxRow =
+              emitTo(bn, "reshape", {emitTo(bn, "gather", {bHsIdx, bT}, {d0}, {}, {bFalse})}, {lit(hsRounds)});
+          const RowValue hsCodeRow =
+              emitTo(bn, "reshape", {emitTo(bn, "gather", {bHsCode, bT}, {d0}, {}, {bFalse})}, {lit(hsRounds)});
+          auto hsRes = emitHsLoop(bn, neu1eCur, syn1Cur, vec, bExp, alphaT, hsIdxRow, hsCodeRow, bZ1T);
+          neu1eCur = hsRes.first;
+          syn1Cur = hsRes.second;
+        }
+        if (useNs) {
+          const RowValue ngStart1d = emitTo(bn, "gather", {bNg, bT}, {d0}, {}, {bFalse});
+          const RowValue rng1d = emitTo(bn, "gather", {bRngVec, bT}, {d0}, {}, {bFalse});
+          auto nsRes = emitNsLoop(bn, neu1eCur, rng1d, syn1NegCur, vec, bExp, bNeg, alphaT, ngStart1d, bZ1T);
+          neu1eCur = nsRes.first;
+          syn1NegCur = nsRes.second;
+        }
+
+        RowValue syn0Next = bSyn0;
+        RowValue infOrSumNext = bInfOrSum;
+        if (hasInf) {
+          infOrSumNext = emitTo(bn, "add", {bInfOrSum, neu1eCur});
+        } else if (!isCbow) {
+          syn0Next = emitTo(bn, "scatter_add", {bSyn0, targetRow1d, neu1eCur}, {}, {}, {bFalse, bFalse});
+        } else if (contextWidth > 0) {
+          const RowValue oneI = constI64In(bn, bZ1I, 1);
+          const RowValue cIdx = large_indexed::emitIota1d(bn, oneI, contextWidth);
+          const RowValue ctxGe0 = emitTo(bn, "greater_equal", {ctxRow1d, bZ1I});
+          const RowValue notLocked = emitTo(bn, "not_equals", {lockedRow1d, oneI});
+          RowValue updMask = emitTo(bn, "boolean_and", {ctxGe0, notLocked});
+          if (!trainWords) {
+            const RowValue nl = emitTo(bn, "gather", {bNumLbl, bT}, {d0}, {}, {bFalse});
+            const RowValue cw = constI64In(bn, bZ1I, contextWidth);
+            const RowValue rawStart = emitTo(bn, "subtract", {cw, nl});
+            const RowValue starter = emitTo(bn, "maximum", {rawStart, bZ1I});
+            updMask = emitTo(bn, "boolean_and", {updMask, emitTo(bn, "greater_equal", {cIdx, starter})});
+          }
+          const RowValue safeCtx = emitTo(bn, "Where", {ctxGe0, ctxRow1d, bZ1I});
+          const RowValue tiledErr = emitTo(bn, "tile", {neu1eCur}, {lit(contextWidth), d1});
+          const RowValue updMask2d = emitTo(bn, "reshape", {updMask}, {lit(contextWidth), d1});
+          const RowValue deltas = emitTo(bn, "Where", {updMask2d, tiledErr, bZ1T});
+          syn0Next = emitTo(bn, "scatter_add", {bSyn0, safeCtx, deltas}, {}, {}, {bFalse, bFalse});
+        }
+
+        bn.push_back(
+            RowGraphNode{"concat", {syn0Next, syn1Cur, syn1NegCur, infOrSumNext}, RowValue::output(0), {d0}, {}, {}});
+
+        const RowValue batchPackInit =
+            skipgramInfSum ? emitTo(in, "concat", {iSyn0, iSyn1, iSyn1Neg, iZ1D}, {d0}) : iPack;
+        const int batchLoopId = static_cast<int>(in.size());
+        in.push_back(RowGraphNode{"",
+                                  {batchPackInit, iInf, iRng, iAlpha, iExp, iNeg, iTarget, iNg, iHsIdx, iHsCode, iCtx,
+                                   iLocked, iNumLbl, iZ1T, iZ1D},
+                                  RowValue::node(batchLoopId),
+                                  {lit(B)},
+                                  {},
+                                  {},
+                                  RowGraphNode::Kind::LOOP,
+                                  {std::move(batchBody)},
+                                  /*carriedInputs=*/1,
+                                  /*carriedOutputs=*/1,
+                                  /*ordinalInput=*/15});
+
+        RowValue afterPack = RowValue::node(batchLoopId);
+        if (skipgramInfSum) {
+          const RowValue aSyn0 = sliceRowsIn(in, afterPack, offSyn0, V);
+          const RowValue aSyn1 = sliceRowsIn(in, afterPack, offSyn1, V1);
+          const RowValue aSyn1Neg = sliceRowsIn(in, afterPack, offSyn1Neg, V2);
+          const RowValue aSum = sliceRowsIn(in, afterPack, offInf, 1);
+          const RowValue aInf = emitTo(in, "add", {iInf, aSum});
+          afterPack = emitTo(in, "concat", {aSyn0, aSyn1, aSyn1Neg, aInf}, {d0});
+        }
+        RowValue afterRng = iRng;
+        if (useNs) {
+          const RowValue iZ1I = emitTo(in, "cast", {iZ1T}, {asI64});
+          const RowValue aConst = constI64In(in, iZ1I, static_cast<LongType>(lcgA));
+          const RowValue cConst = constI64In(in, iZ1I, static_cast<LongType>(lcgC));
+          afterRng = emitTo(in, "add", {emitTo(in, "multiply", {iRng, aConst}), cConst});
+        }
+
+        // Learning rate decay: alpha = (alpha - minLearningRate) / (iterations - iter) + minLearningRate
+        const RowValue iZ1F64 = emitTo(in, "cast", {iZ1T}, {asF64});
+        const RowValue minLr = emitTo(in, "set_scalar", {iZ1F64}, {}, {ArgBinding::literal(minLearningRate)});
+        const RowValue itersF64 =
+            emitTo(in, "set_scalar", {iZ1F64}, {}, {ArgBinding::literal(static_cast<double>(iterations))});
+        const RowValue iterF64 = emitTo(in, "cast", {iIter}, {asF64});
+        const RowValue denom = emitTo(in, "subtract", {itersF64, iterF64});
+        const RowValue alphaNext =
+            emitTo(in, "add", {emitTo(in, "divide", {emitTo(in, "subtract", {iAlpha, minLr}), denom}), minLr});
+
+        in.push_back(RowGraphNode{"identity", {afterPack}, RowValue::output(0), {}, {}, {}});
+        in.push_back(RowGraphNode{"identity", {afterRng}, RowValue::output(1), {}, {}, {}});
+        in.push_back(RowGraphNode{"identity", {alphaNext}, RowValue::output(2), {}, {}, {}});
+
+        const int iterLoopId = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{"",
+                                     {packInit, rngState, alphaState, expFlat, negFlat, targetVec, ngVec, hsIdxMat,
+                                      hsCodeMat, ctxMat, lockedMat, numLabelsVec, zero1T, zero1D},
+                                     RowValue::node(iterLoopId),
+                                     {lit(outerIters)},
+                                     {},
+                                     {},
+                                     RowGraphNode::Kind::LOOP,
+                                     {std::move(iterBody)},
+                                     /*carriedInputs=*/3,
+                                     /*carriedOutputs=*/3,
+                                     /*ordinalInput=*/14});
+
+        const RowValue finalPack = RowValue::node(iterLoopId);
+        const RowValue finalSyn0 = sliceRowsIn(nodes, finalPack, offSyn0, V);
+        const RowValue finalSyn1 = sliceRowsIn(nodes, finalPack, offSyn1, V1);
+        const RowValue finalSyn1Neg = sliceRowsIn(nodes, finalPack, offSyn1Neg, V2);
+        const RowValue finalInf = sliceRowsIn(nodes, finalPack, offInf, 1);
+
+        // Bind all outputs (mutated tables receive updated values; empty outputs receive zeros_as;
+        // unmodified non-empty outputs pass through cleanly for VulkanEagerExecutor alias staging).
+        for (size_t o = 0; o < expectedArity; ++o) {
+          const int oi = static_cast<int>(o);
+          if (s.outputs[o].empty()) {
+            nodes.push_back(RowGraphNode{"zeros_as", {RowValue::input(oi)}, RowValue::output(oi), {}, {}, {}});
+          } else if (o == syn0Idx && !hasInf) {
+            nodes.push_back(RowGraphNode{"identity", {finalSyn0}, RowValue::output(oi), {}, {}, {}});
+          } else if (o == syn1Idx && useHs && !hasInf) {
+            nodes.push_back(RowGraphNode{"identity", {finalSyn1}, RowValue::output(oi), {}, {}, {}});
+          } else if (o == syn1NegIdx && useNs && !hasInf) {
+            nodes.push_back(RowGraphNode{"identity", {finalSyn1Neg}, RowValue::output(oi), {}, {}, {}});
+          } else if (o == infIdx && hasInf) {
+            nodes.push_back(RowGraphNode{"reshape", {finalInf}, RowValue::output(oi), {ArgBinding::dimsOfOutput(oi)}, {}, {}});
+          } else {
+            nodes.push_back(RowGraphNode{"identity", {RowValue::input(oi)}, RowValue::output(oi), {}, {}, {}});
+          }
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // matmul_bp with one rank-2 operand and one rank > 2 operand (generic/blas/matmul.cpp:448-482):
+  // the rank-2 operand's gradient sums over the batch via a single flat^T * flat GEMM (matmulBatchSummedGradient).
+  if (row->name == "matmul_bp" && s.inputs.size() == 3 && s.outputs.size() == 2 &&
+      !s.inputs[0].empty() && !s.inputs[1].empty() && !s.inputs[2].empty() &&
+      (s.iArgs.size() < 4 || s.iArgs[3] == 0) &&
+      DataTypeUtils::isR(s.inputs[0].type) && DataTypeUtils::isR(s.inputs[1].type) &&
+      DataTypeUtils::isR(s.inputs[2].type) && DataTypeUtils::isR(s.outputs[0].type) &&
+      DataTypeUtils::isR(s.outputs[1].type)) {
+    const int xRank = static_cast<int>(s.inputs[0].shape.size());
+    const int yRank = static_cast<int>(s.inputs[1].shape.size());
+    const int epsRank = static_cast<int>(s.inputs[2].shape.size());
+    if (epsRank > 2 && ((xRank == 2 && yRank > 2) || (xRank > 2 && yRank == 2))) {
+      const bool transX = s.iArgs.size() > 0 && s.iArgs[0] != 0;
+      const bool transY = s.iArgs.size() > 1 && s.iArgs[1] != 0;
+      const bool transZ = s.iArgs.size() > 2 && s.iArgs[2] != 0;
+      const double alpha = !s.tArgs.empty() ? s.tArgs[0] : 1.0;
+      RowGraph graph;
+      graph.opLabel = "matmul_bp_batch_summed";
+      graph.realInputs = 3;
+      graph.realOutputs = 2;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2};
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), {}});
+        return RowValue::node(id);
+      };
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      auto swapLastTwo = [&](RowValue val, const std::vector<LongType>& sh, std::vector<LongType>& outSh) {
+        outSh = sh;
+        const size_t r = sh.size();
+        std::swap(outSh[r - 2], outSh[r - 1]);
+        std::vector<ArgBinding> perm;
+        perm.reserve(r);
+        for (size_t i = 0; i + 2 < r; ++i) perm.push_back(lit(static_cast<LongType>(i)));
+        perm.push_back(lit(static_cast<LongType>(r - 1)));
+        perm.push_back(lit(static_cast<LongType>(r - 2)));
+        return emit("permute", {val}, std::move(perm));
+      };
+      auto foldRows = [&](RowValue val, const std::vector<LongType>& sh) {
+        LongType rows = 1;
+        for (size_t i = 0; i + 1 < sh.size(); ++i) rows *= sh[i];
+        return emit("reshape", {val}, {lit(rows), lit(sh.back())});
+      };
+      const ArgBinding alphaArg = ArgBinding::literal(alpha);
+      if (xRank == 2 && yRank > 2) {
+        std::vector<LongType> gradTSh = s.inputs[2].shape;
+        RowValue gradT = transZ ? RowValue::input(2) : swapLastTwo(RowValue::input(2), s.inputs[2].shape, gradTSh);
+        std::vector<LongType> opYTSh = s.inputs[1].shape;
+        RowValue opYT = transY ? RowValue::input(1) : swapLastTwo(RowValue::input(1), s.inputs[1].shape, opYTSh);
+        const RowValue gFlat = foldRows(gradT, gradTSh);
+        const RowValue yFlat = foldRows(opYT, opYTSh);
+        nodes.push_back(RowGraphNode{"matmul",
+                                     {transX ? yFlat : gFlat, transX ? gFlat : yFlat},
+                                     RowValue::output(0),
+                                     {lit(1), lit(0), lit(0)},
+                                     {alphaArg},
+                                     {}});
+        std::vector<ArgBinding> xBroadSh;
+        std::vector<ArgBinding> xTileReps;
+        for (int i = 0; i + 2 < epsRank; ++i) {
+          xBroadSh.push_back(lit(1));
+          xTileReps.push_back(lit(s.inputs[2].shape[static_cast<size_t>(i)]));
+        }
+        xBroadSh.push_back(lit(s.inputs[0].shape[0]));
+        xBroadSh.push_back(lit(s.inputs[0].shape[1]));
+        xTileReps.push_back(lit(1));
+        xTileReps.push_back(lit(1));
+        const RowValue xBatched =
+            emit("tile", {emit("reshape", {RowValue::input(0)}, std::move(xBroadSh))}, std::move(xTileReps));
+        nodes.push_back(RowGraphNode{"matmul",
+                                     {xBatched, RowValue::input(2)},
+                                     RowValue::output(1),
+                                     {lit(transX ? 0 : 1), lit(transZ ? 1 : 0), lit(transY ? 1 : 0)},
+                                     {alphaArg},
+                                     {}});
+      } else {
+        std::vector<LongType> gradSh = s.inputs[2].shape;
+        RowValue grad = transZ ? swapLastTwo(RowValue::input(2), s.inputs[2].shape, gradSh) : RowValue::input(2);
+        const RowValue gFlat = foldRows(grad, gradSh);
+        const RowValue dxFlat = emit("matmul", {gFlat, RowValue::input(1)},
+                                     {lit(0), lit(transY ? 0 : 1), lit(0)}, {alphaArg});
+        std::vector<LongType> dxLogSh = gradSh;
+        dxLogSh.back() = transY ? s.inputs[1].shape[1] : s.inputs[1].shape[0];
+        std::vector<ArgBinding> dxLogArgs;
+        for (LongType ext : dxLogSh) dxLogArgs.push_back(lit(ext));
+        if (!transX) {
+          nodes.push_back(RowGraphNode{"reshape", {dxFlat}, RowValue::output(0), std::move(dxLogArgs), {}, {}});
+        } else {
+          const RowValue dxLog = emit("reshape", {dxFlat}, std::move(dxLogArgs));
+          std::vector<ArgBinding> perm;
+          const size_t r = dxLogSh.size();
+          for (size_t i = 0; i + 2 < r; ++i) perm.push_back(lit(static_cast<LongType>(i)));
+          perm.push_back(lit(static_cast<LongType>(r - 1)));
+          perm.push_back(lit(static_cast<LongType>(r - 2)));
+          nodes.push_back(RowGraphNode{"permute", {dxLog}, RowValue::output(0), std::move(perm), {}, {}});
+        }
+        std::vector<LongType> opXSh = s.inputs[0].shape;
+        RowValue opX = transX ? swapLastTwo(RowValue::input(0), s.inputs[0].shape, opXSh) : RowValue::input(0);
+        const RowValue xFlat = foldRows(opX, opXSh);
+        nodes.push_back(RowGraphNode{"matmul",
+                                     {transY ? gFlat : xFlat, transY ? xFlat : gFlat},
+                                     RowValue::output(1),
+                                     {lit(1), lit(0), lit(0)},
+                                     {alphaArg},
+                                     {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // moe_weighted_sum flat mode (mode == 1, 3 inputs: expertOutputs [totalRows, D], weights [T, topK],
+  // rowIndex [totalRows, 2] INT32/INT64 -> output [T, D]). Out-of-range {token, k} rows contribute nothing.
+  if (row->name == "moe_weighted_sum" && s.inputs.size() == 3 && s.outputs.size() == 1 &&
+      !s.iArgs.empty() && s.iArgs[0] == 1 &&
+      DataTypeUtils::isR(s.inputs[0].type) && DataTypeUtils::isR(s.inputs[1].type) &&
+      (s.inputs[2].type == DataType::INT32 || s.inputs[2].type == DataType::INT64) &&
+      DataTypeUtils::isR(s.outputs[0].type) &&
+      s.inputs[0].shape.size() == 2 && s.inputs[1].shape.size() == 2 && s.inputs[2].shape.size() == 2 &&
+      s.outputs[0].shape.size() == 2 && s.inputs[2].shape[1] == 2 &&
+      s.inputs[0].shape[0] == s.inputs[2].shape[0] &&
+      s.outputs[0].shape[0] == s.inputs[1].shape[0] && s.outputs[0].shape[1] == s.inputs[0].shape[1]) {
+    const LongType totalRows = s.inputs[0].shape[0];
+    const LongType D = s.inputs[0].shape[1];
+    const LongType T = s.inputs[1].shape[0];
+    const LongType topK = s.inputs[1].shape[1];
+    const DataType eoType = s.inputs[0].type;
+    const DataType outType = s.outputs[0].type;
+    if (T == 0 || D == 0 || totalRows == 0 || topK == 0) {
+      d.kind = RowProgramKind::FILL;
+      d.fill = FillContract{};
+      d.fill.outputType = outType;
+      d.fill.hasDefinedValue = true;
+      d.fill.fillValue = 0.0;
+      bindTypes(d, outType, outType);
+      return true;
+    }
+    const DataType accType = (eoType == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+    RowGraph graph;
+    graph.opLabel = "moe_weighted_sum_flat";
+    graph.realInputs = 3;
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    graph.anyRankInputs = {1, 2};
+    auto& nodes = graph.nodes;
+    auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                    std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+      const int id = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                   std::move(tArgs), std::move(bArgs)});
+      return RowValue::node(id);
+    };
+    auto lit = [](LongType v) { return ArgBinding::literal(v); };
+    const ArgBinding d0 = lit(0);
+    const ArgBinding d1 = lit(1);
+    const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+    const ArgBinding asAcc = lit(static_cast<LongType>(accType));
+    const ArgBinding asEo = lit(static_cast<LongType>(eoType));
+    const ArgBinding asOut = lit(static_cast<LongType>(outType));
+    const RowValue ri64 = (s.inputs[2].type == DataType::INT64) ? RowValue::input(2)
+                                                                : emit("cast", {RowValue::input(2)}, {asI64});
+    const RowValue tok = emit("reshape", {emit("slice", {ri64}, {d0, d0, lit(totalRows), d1})}, {lit(totalRows)});
+    const RowValue kIdx = emit("reshape", {emit("slice", {ri64}, {d0, d1, lit(totalRows), d1})}, {lit(totalRows)});
+    const RowValue z1I = emit("zeros_as", {emit("slice", {tok}, {d0, d1})});
+    const RowValue tI = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(static_cast<double>(T))});
+    const RowValue topKI = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(static_cast<double>(topK))});
+    const RowValue validTok =
+        emit("boolean_and", {emit("greater_equal", {tok, z1I}), emit("less", {tok, tI})});
+    const RowValue validK =
+        emit("boolean_and", {emit("greater_equal", {kIdx, z1I}), emit("less", {kIdx, topKI})});
+    const RowValue valid = emit("boolean_and", {validTok, validK});
+    const RowValue safeTok = emit("Where", {valid, tok, z1I});
+    const RowValue safeK = emit("Where", {valid, kIdx, z1I});
+    const RowValue flatWIdx = emit("add", {emit("multiply", {safeTok, topKI}), safeK});
+    const RowValue wAcc =
+        (s.inputs[1].type == accType) ? RowValue::input(1) : emit("cast", {RowValue::input(1)}, {asAcc});
+    const RowValue wFlat = emit("reshape", {wAcc}, {lit(T * topK)});
+    const RowValue wGath = emit("gather", {wFlat, flatWIdx}, {d0}, {}, {ArgBinding::literalBoolArg(false)});
+    const RowValue eoAcc =
+        (eoType == accType) ? RowValue::input(0) : emit("cast", {RowValue::input(0)}, {asAcc});
+    const RowValue prod = emit("multiply", {eoAcc, emit("reshape", {wGath}, {lit(totalRows), d1})});
+    const RowValue scaled =
+        emit("Where", {emit("reshape", {valid}, {lit(totalRows), d1}), prod, emit("zeros_as", {eoAcc})});
+    const RowValue summed = emit("unsorted_segment_sum", {scaled, safeTok}, {lit(T)});
+    if (eoType == outType) {
+      if (accType == outType) {
+        nodes.push_back(RowGraphNode{"identity", {summed}, RowValue::output(0), {}, {}, {}});
+      } else {
+        nodes.push_back(RowGraphNode{"cast", {summed}, RowValue::output(0), {asOut}, {}, {}});
+      }
+    } else {
+      const RowValue rounded = (accType == eoType) ? summed : emit("cast", {summed}, {asEo});
+      nodes.push_back(RowGraphNode{"cast", {rounded}, RowValue::output(0), {asOut}, {}, {}});
+    }
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // Adaptive pooling with non-divisible spatial extents (adaptive_pooling.cpp:108-120):
+  // stride = floor(in / out), kernel = in - (out - 1) * stride, VALID mode (isSameMode = 0),
+  // layout = isNCHW ? 0 : 1.
+  if ((row->name == "adaptive_avgpool2d" || row->name == "adaptive_maxpool2d" ||
+       row->name == "adaptive_avgpool2d_bp" || row->name == "adaptive_maxpool2d_bp") &&
+      s.outputs.size() == 1 && s.iArgs.size() >= 2 &&
+      !s.inputs.empty() && s.inputs[0].shape.size() == 4) {
+    const bool backward = (row->name == "adaptive_avgpool2d_bp" || row->name == "adaptive_maxpool2d_bp");
+    const size_t expectedIn = backward ? 2u : 1u;
+    const bool isNchw = s.iArgs.size() > 2 ? (s.iArgs[2] != 0) : true;
+    const LongType outH = s.iArgs[0];
+    const LongType outW = s.iArgs[1];
+    const auto& inSh = s.inputs[0].shape;
+    const LongType b = inSh[0];
+    const LongType c = isNchw ? inSh[1] : inSh[3];
+    const LongType inH = isNchw ? inSh[2] : inSh[1];
+    const LongType inW = isNchw ? inSh[3] : inSh[2];
+    const std::vector<LongType> pooledSh =
+        isNchw ? std::vector<LongType>{b, c, outH, outW} : std::vector<LongType>{b, outH, outW, c};
+    const bool shapesOk = s.inputs.size() == expectedIn && b > 0 && c > 0 && inH > 0 && inW > 0 &&
+                          outH > 0 && outW > 0 && inH >= outH && inW >= outW &&
+                          (backward ? (s.inputs[1].shape == pooledSh && s.outputs[0].shape == inSh)
+                                    : (s.outputs[0].shape == pooledSh));
+    const bool isGlobalFwd = !backward && outH == 1 && outW == 1;
+    if (shapesOk && !isGlobalFwd && (inH % outH != 0 || inW % outW != 0)) {
+      const LongType sH = inH / outH;
+      const LongType sW = inW / outW;
+      const LongType kH = inH - (outH - 1) * sH;
+      const LongType kW = inW - (outW - 1) * sW;
+      const char* innerOp =
+          (row->name == "adaptive_avgpool2d") ? "avgpool2d"
+          : (row->name == "adaptive_maxpool2d") ? "maxpool2d"
+          : (row->name == "adaptive_avgpool2d_bp") ? "avgpool2d_bp" : "maxpool2d_bp";
+      RowGraph graph;
+      graph.opLabel = row->name.c_str();
+      graph.realInputs = static_cast<int>(expectedIn);
+      graph.realOutputs = 1;
+      graph.rank = 4;
+      graph.inputRanks.assign(expectedIn, 4);
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      std::vector<RowValue> ops = {RowValue::input(0)};
+      if (backward) ops.push_back(RowValue::input(1));
+      graph.nodes.push_back(RowGraphNode{
+          innerOp,
+          std::move(ops),
+          RowValue::output(0),
+          {lit(kH), lit(kW), lit(sH), lit(sW), lit(0), lit(0), lit(1), lit(1), lit(0), lit(0), lit(isNchw ? 0 : 1)},
+          {},
+          {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  if (row->name == "adaptive_avgpool3d" && s.inputs.size() == 1 && s.outputs.size() == 1 &&
+      s.iArgs.size() >= 3 && s.inputs[0].shape.size() == 5) {
+    const bool isNcdhw = s.iArgs.size() > 3 ? (s.iArgs[3] != 0) : true;
+    const LongType outD = s.iArgs[0];
+    const LongType outH = s.iArgs[1];
+    const LongType outW = s.iArgs[2];
+    const auto& inSh = s.inputs[0].shape;
+    const LongType b = inSh[0];
+    const LongType c = isNcdhw ? inSh[1] : inSh[4];
+    const LongType inD = isNcdhw ? inSh[2] : inSh[1];
+    const LongType inH = isNcdhw ? inSh[3] : inSh[2];
+    const LongType inW = isNcdhw ? inSh[4] : inSh[3];
+    const std::vector<LongType> pooledSh =
+        isNcdhw ? std::vector<LongType>{b, c, outD, outH, outW}
+                : std::vector<LongType>{b, outD, outH, outW, c};
+    if (b > 0 && c > 0 && inD > 0 && inH > 0 && inW > 0 && outD > 0 && outH > 0 && outW > 0 &&
+        inD >= outD && inH >= outH && inW >= outW && !(outD == 1 && outH == 1 && outW == 1) &&
+        s.outputs[0].shape == pooledSh && (inD % outD != 0 || inH % outH != 0 || inW % outW != 0)) {
+      const LongType sD = inD / outD;
+      const LongType sH = inH / outH;
+      const LongType sW = inW / outW;
+      const LongType kD = inD - (outD - 1) * sD;
+      const LongType kH = inH - (outH - 1) * sH;
+      const LongType kW = inW - (outW - 1) * sW;
+      RowGraph graph;
+      graph.opLabel = "adaptive_avgpool3d_nondiv";
+      graph.realInputs = 1;
+      graph.realOutputs = 1;
+      graph.rank = 5;
+      graph.inputRanks = {5};
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      graph.nodes.push_back(RowGraphNode{
+          "avgpool3dnew",
+          {RowValue::input(0)},
+          RowValue::output(0),
+          {lit(kD), lit(kH), lit(kW), lit(sD), lit(sH), lit(sW), lit(0), lit(0), lit(0),
+           lit(1), lit(1), lit(1), lit(0), lit(0), lit(isNcdhw ? 0 : 1)},
+          {},
+          {}});
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // check_numerics (parity_ops/check_numerics.cpp): verifies every element of input 0 is finite (raising
+  // KERNEL_STATUS_GATHER_INDEX on any NaN or Inf via a device-checked gather) and forwards input 0 bit-for-bit.
+  // Optional input 1 (UTF8 message) is unread and bound via VulkanSegmentRecorder's unread-input placeholder.
+  if (row->name == "check_numerics" && (s.inputs.size() == 1 || s.inputs.size() == 2) && s.outputs.size() == 1 &&
+      DataTypeUtils::isR(s.inputs[0].type) && s.outputs[0].type == s.inputs[0].type &&
+      s.outputs[0].shape == s.inputs[0].shape) {
+    const LongType nElems = s.inputs[0].empty() ? 0 : s.inputs[0].elements();
+    RowGraph graph;
+    graph.opLabel = "check_numerics";
+    graph.realInputs = static_cast<int>(s.inputs.size());
+    graph.realOutputs = 1;
+    graph.rank = -1;
+    if (s.inputs.size() > 1) graph.anyRankInputs = {1};
+    auto& nodes = graph.nodes;
+    if (nElems <= 0) {
+      nodes.push_back(RowGraphNode{"identity", {RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+    } else {
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), {}});
+        return RowValue::node(id);
+      };
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      const ArgBinding d0 = lit(0);
+      const ArgBinding d1 = lit(1);
+      const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+      const RowValue fin = emit("isfinite", {RowValue::input(0)});
+      const RowValue flatIn = emit("reshape", {RowValue::input(0)}, {lit(nElems)});
+      const RowValue firstElem = large_indexed::emitSlice1d(nodes, flatIn, 0, 1);
+      const RowValue z1T = emit("zeros_as", {firstElem});
+      const RowValue one1T = emit("add_scalar", {z1T}, {}, {ArgBinding::literal(1.0)});
+      const RowValue z1I = emit("cast", {z1T}, {asI64});
+      const RowValue m1I = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(-1.0)});
+      const RowValue flatFin = emit("reshape", {fin}, {lit(nElems)});
+      const RowValue idx = emit("Where", {flatFin, z1I, m1I});
+      const RowValue chk = emit("gather", {one1T, idx}, {d0});  // default bArgs: checked=true
+      const RowValue chk0 = large_indexed::emitSlice1d(nodes, chk, 0, 1);
+      const RowValue chkFlag = emit("not_equals", {chk0, chk0});  // always false when finite; keeps chk live
+      RowValue cond = chkFlag;
+      if (!s.inputs[0].shape.empty()) {
+        std::vector<ArgBinding> bcastShape(s.inputs[0].shape.size(), d1);
+        cond = emit("reshape", {chkFlag}, std::move(bcastShape));
+      } else {
+        cond = emit("squeeze", {chkFlag}, {d0});
+      }
+      const RowValue zeroIn = emit("zeros_as", {RowValue::input(0)});
+      nodes.push_back(RowGraphNode{"Where", {cond, zeroIn, RowValue::input(0)}, RowValue::output(0), {}, {}, {}});
+    }
+    describeRowGraph(d, row, graph);
+    return true;
+  }
+
+  // mixture_of_experts & moe_shared_experts: handles positive capacityFactor (> 0), optional 1-output or
+  // 4-output (returnRouterLogits) mixture_of_experts calls, and mixed floating weight/bias/output types.
+  if ((row->name == "mixture_of_experts" || row->name == "moe_shared_experts") &&
+      !s.inputs.empty() && !s.outputs.empty()) {
+    const bool isShared = (row->name == "moe_shared_experts");
+    const size_t minIn = isShared ? 6u : 3u;
+    const size_t maxIn = isShared ? 7u : 4u;
+    const bool validArity =
+        s.inputs.size() >= minIn && s.inputs.size() <= maxIn &&
+        (isShared ? (s.outputs.size() == 3) : (s.outputs.size() == 1 || s.outputs.size() == 3 || s.outputs.size() == 4));
+    const double capacityFactor = !s.tArgs.empty() ? s.tArgs[0] : 0.0;
+    const bool useSoftmaxGating = isShared || s.bArgs.empty() || s.bArgs[0] != 0;
+    const bool returnRouterLogits = !isShared && s.bArgs.size() > 1 && s.bArgs[1] != 0;
+    bool typesOk = validArity && useSoftmaxGating && !std::isnan(capacityFactor) &&
+                   (!returnRouterLogits || s.outputs.size() >= 4) &&
+                   s.iArgs.size() >= (isShared ? 3u : 2u);
+    if (typesOk) {
+      for (size_t i = 0; i < s.inputs.size(); ++i)
+        if (!DataTypeUtils::isR(s.inputs[i].type)) typesOk = false;
+      if (!DataTypeUtils::isR(s.outputs[0].type)) typesOk = false;
+      if (s.outputs.size() > 1 && !DataTypeUtils::isR(s.outputs[1].type)) typesOk = false;
+      if (s.outputs.size() > 2 && !DataTypeUtils::isZ(s.outputs[2].type)) typesOk = false;
+      if (s.outputs.size() > 3 && !DataTypeUtils::isR(s.outputs[3].type)) typesOk = false;
+    }
+    bool mixedWeightTypes = false;
+    if (typesOk) {
+      const DataType baseT = s.inputs[0].type;
+      for (size_t i = 1; i < s.inputs.size(); ++i)
+        if (s.inputs[i].type != baseT) mixedWeightTypes = true;
+      if (s.outputs[0].type != baseT) mixedWeightTypes = true;
+      if (s.outputs.size() > 1 && s.outputs[1].type != baseT) mixedWeightTypes = true;
+      if (s.outputs.size() > 2 && s.outputs[2].type != DataType::INT64) mixedWeightTypes = true;
+      if (s.outputs.size() > 3 && s.outputs[3].type != baseT) mixedWeightTypes = true;
+    }
+    const bool needsSpecialized =
+        capacityFactor > 0.0 || s.outputs.size() != 3 || returnRouterLogits || mixedWeightTypes;
+    if (typesOk && needsSpecialized &&
+        s.inputs[0].shape.size() == 3 && s.inputs[1].shape.size() == 2 && s.inputs[2].shape.size() == 3) {
+      const auto& inSh = s.inputs[0].shape;
+      const auto& gateSh = s.inputs[1].shape;
+      const auto& expSh = s.inputs[2].shape;
+      const LongType B = inSh[0], S = inSh[1], H = inSh[2];
+      const LongType E = gateSh[1];
+      const LongType numExpertsArg = s.iArgs[0];
+      const LongType topK = s.iArgs[1];
+      const bool normalizeProbs = s.iArgs.size() > 2 && s.iArgs[2] != 0;
+      const bool hasBias = s.inputs.size() == maxIn;
+      const int biasIdx = hasBias ? static_cast<int>(maxIn - 1) : -1;
+      bool shapesOk = B > 0 && S > 0 && H > 0 && E > 0 && numExpertsArg == E && topK > 0 && topK <= E &&
+                      gateSh[0] == H && expSh[0] == E && expSh[1] == H && expSh[2] == H &&
+                      s.outputs[0].shape == std::vector<LongType>{B, S, H};
+      if (shapesOk && s.outputs.size() > 1 && s.outputs[1].shape != std::vector<LongType>{B, S, E}) shapesOk = false;
+      if (shapesOk && s.outputs.size() > 2 && s.outputs[2].shape != std::vector<LongType>{B, S, topK}) shapesOk = false;
+      if (shapesOk && s.outputs.size() > 3 && s.outputs[3].shape != std::vector<LongType>{B, S, E}) shapesOk = false;
+      if (shapesOk && hasBias &&
+          (s.inputs[static_cast<size_t>(biasIdx)].shape != std::vector<LongType>{E, H}))
+        shapesOk = false;
+      LongType sharedInter = 0;
+      if (shapesOk && isShared) {
+        const auto& gSh = s.inputs[3].shape;
+        const auto& uSh = s.inputs[4].shape;
+        const auto& dSh = s.inputs[5].shape;
+        if (gSh.size() != 2 || uSh.size() != 2 || dSh.size() != 2 || gSh[0] != H || uSh[0] != H ||
+            uSh[1] != gSh[1] || dSh[0] != gSh[1] || dSh[1] != H || gSh[1] <= 0)
+          shapesOk = false;
+        else
+          sharedInter = gSh[1];
+      }
+      if (shapesOk) {
+        const LongType T = B * S;
+        const DataType computeT = s.inputs[0].type;
+        const DataType accT = (computeT == DataType::DOUBLE) ? DataType::DOUBLE : DataType::FLOAT32;
+        LongType capacity = T;
+        if (capacityFactor > 0.0) {
+          const double perExpert = std::ceil(capacityFactor * static_cast<double>(T * topK) / static_cast<double>(E));
+          if (perExpert < static_cast<double>(T)) capacity = perExpert < 1.0 ? 1 : static_cast<LongType>(perExpert);
+        }
+        const bool limited = (capacityFactor > 0.0 && capacity < T);
+
+        RowGraph graph;
+        graph.opLabel = isShared ? "moe_shared_experts_dyn" : "mixture_of_experts_dyn";
+        graph.realInputs = static_cast<int>(s.inputs.size());
+        graph.realOutputs = static_cast<int>(s.outputs.size());
+        graph.rank = -1;
+        for (int i = 1; i < graph.realInputs; ++i) graph.anyRankInputs.push_back(i);
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        auto lit = [](LongType v) { return ArgBinding::literal(v); };
+        const ArgBinding d0 = lit(0);
+        const ArgBinding d1 = lit(1);
+        const ArgBinding minusOne = lit(-1);
+        const ArgBinding asComp = lit(static_cast<LongType>(computeT));
+        const ArgBinding asAcc = lit(static_cast<LongType>(accT));
+        const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+        const ArgBinding keepTrue = ArgBinding::literalBoolArg(true);
+        const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+        const ArgBinding alphaOne = ArgBinding::literal(1.0);
+        auto toAcc = [&](int inIdx) -> RowValue {
+          RowValue v = RowValue::input(inIdx);
+          if (s.inputs[static_cast<size_t>(inIdx)].type != computeT) v = emit("cast", {v}, {asComp});
+          if (accT != computeT) v = emit("cast", {v}, {asAcc});
+          return v;
+        };
+        auto storeFloatOut = [&](RowValue valAcc, int outIdx) {
+          const DataType outT = s.outputs[static_cast<size_t>(outIdx)].type;
+          RowValue cur = valAcc;
+          if (accT != computeT) cur = emit("cast", {cur}, {asComp});
+          if (outT == computeT) {
+            nodes.push_back(RowGraphNode{"identity", {cur}, RowValue::output(outIdx), {}, {}, {}});
+          } else {
+            nodes.push_back(RowGraphNode{"cast", {cur}, RowValue::output(outIdx),
+                                         {lit(static_cast<LongType>(outT))}, {}, {}});
+          }
+        };
+
+        const RowValue inAcc = toAcc(0);
+        const RowValue gateWAcc = toAcc(1);
+        const RowValue expWAcc = toAcc(2);
+        const RowValue in2d = emit("reshape", {inAcc}, {lit(T), lit(H)});
+
+        // Router logits + stable softmax + top_k in AccT.
+        const RowValue logits2d = emit("matmul", {in2d, gateWAcc}, {d0, d0, d0}, {alphaOne});
+        const RowValue maxLogit = emit("reduce_max", {logits2d}, {d1}, {}, {keepTrue});
+        const RowValue shifted = emit("subtract", {logits2d, maxLogit});
+        const RowValue expLogits = emit("exp", {shifted});
+        const RowValue eZero = emit("zeros_as", {emit("slice", {gateWAcc}, {d0, d0, d1, lit(E)})});
+        const RowValue onesERow = emit("add_scalar", {eZero}, {}, {alphaOne});
+        const RowValue onesECol = emit("reshape", {onesERow}, {lit(E), d1});
+        const RowValue sumExp = emit("matmul", {expLogits, onesECol}, {d0, d0, d0}, {alphaOne});
+        const RowValue probs2d = emit("divide", {expLogits, sumExp});
+
+        const int topKId = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{"top_k", {probs2d}, RowValue::node(topKId), {lit(topK)}, {}, {keepTrue}});
+        nodes[static_cast<size_t>(topKId)].moreResults = {RowValue::nodeResult(topKId, 1)};
+        const RowValue topKVals = RowValue::node(topKId);
+        const RowValue topKIdx = RowValue::nodeResult(topKId, 1);
+
+        const RowValue kZero = emit("zeros_as", {emit("slice", {topKVals}, {d0, d0, d1, lit(topK)})});
+        const RowValue onesKRow = emit("add_scalar", {kZero}, {}, {alphaOne});
+        RowValue scores = topKVals;
+        if (normalizeProbs) {
+          const RowValue onesKCol = emit("reshape", {onesKRow}, {lit(topK), d1});
+          const RowValue scoreSum = emit("matmul", {topKVals, onesKCol}, {d0, d0, d0}, {alphaOne});
+          const RowValue z1 = emit("zeros_as", {scoreSum});
+          const RowValue pos = emit("greater", {scoreSum, z1});
+          const RowValue safeSum = emit("Where", {pos, scoreSum, emit("add_scalar", {z1}, {}, {alphaOne})});
+          scores = emit("Where", {pos, emit("divide", {topKVals, safeSum}), topKVals});
+        }
+
+        const RowValue flatIdx = emit("reshape", {topKIdx}, {lit(T * topK)});
+        RowValue kept3d = RowValue::node(-1);
+        if (limited) {
+          const RowValue onesE1dI = emit("cast", {emit("reshape", {onesERow}, {lit(E)})}, {asI64});
+          const RowValue eRange1E = emit("reshape",
+                                         {emit("subtract", {emit("cumsum", {onesE1dI}, {d0, d0}), onesE1dI})},
+                                         {d1, lit(E)});
+          const RowValue ohBool = emit("equals", {emit("reshape", {flatIdx}, {lit(T * topK), d1}), eRange1E});
+          const RowValue ohInt = emit("cast", {ohBool}, {asI64});
+          const RowValue cum = emit("cumsum", {ohInt}, {d0, d0, d0});
+          const RowValue posInExp = emit("reduce_sum", {emit("multiply", {cum, ohInt})}, {d1}, {}, {keepFalse});
+          const RowValue capScalar = emit("add_scalar", {emit("zeros_as", {large_indexed::emitSlice1d(nodes, onesE1dI, 0, 1)})}, {},
+                                          {ArgBinding::literal(static_cast<double>(capacity))});
+          const RowValue keptFlat = emit("less_equal", {posInExp, capScalar});
+          const RowValue kept2d = emit("reshape", {keptFlat}, {lit(T), lit(topK)});
+          scores = emit("Where", {kept2d, scores, emit("zeros_as", {scores})});
+          kept3d = emit("reshape", {keptFlat}, {lit(T), lit(topK), d1});
+        }
+
+        const RowValue wGathered = emit("gather", {expWAcc, flatIdx}, {d0}, {}, {keepFalse});
+        const RowValue in3d = emit("reshape", {in2d}, {lit(T), d1, lit(H)});
+        const RowValue inTiled = emit("tile", {in3d}, {d1, lit(topK), d1});
+        const RowValue inBatched = emit("reshape", {inTiled}, {lit(T * topK), d1, lit(H)});
+        const RowValue expertOutFlat = emit("matmul", {inBatched, wGathered}, {d0, d0, d0}, {alphaOne});
+        RowValue expertOut = emit("reshape", {expertOutFlat}, {lit(T), lit(topK), lit(H)});
+        if (hasBias) {
+          const RowValue biasAcc = toAcc(biasIdx);
+          const RowValue bGathered = emit("gather", {biasAcc, flatIdx}, {d0}, {}, {keepFalse});
+          const RowValue b3d = emit("reshape", {bGathered}, {lit(T), lit(topK), lit(H)});
+          expertOut = emit("add", {expertOut, b3d});
+        }
+        if (limited) {
+          expertOut = emit("Where", {kept3d, expertOut, emit("zeros_as", {expertOut})});
+        }
+        const RowValue scores3d = emit("reshape", {scores}, {lit(T), lit(topK), d1});
+        const RowValue weighted = emit("multiply", {expertOut, scores3d});
+        const RowValue onesK3 = emit("tile", {emit("reshape", {onesKRow}, {d1, d1, lit(topK)})}, {lit(T), d1, d1});
+        const RowValue routed3d = emit("matmul", {onesK3, weighted}, {d0, d0, d0}, {alphaOne});
+        RowValue out2d = emit("reshape", {routed3d}, {lit(T), lit(H)});
+        if (isShared) {
+          (void)sharedInter;
+          const RowValue sGateW = toAcc(3);
+          const RowValue sUpW = toAcc(4);
+          const RowValue sDownW = toAcc(5);
+          const RowValue gateOut = emit("matmul", {in2d, sGateW}, {d0, d0, d0}, {alphaOne});
+          const RowValue upOut = emit("matmul", {in2d, sUpW}, {d0, d0, d0}, {alphaOne});
+          const RowValue denom = emit("add_scalar", {emit("exp", {emit("neg", {gateOut})})}, {}, {alphaOne});
+          const RowValue silu = emit("divide", {gateOut, denom});
+          const RowValue gated = emit("multiply", {silu, upOut});
+          const RowValue sharedOut = emit("matmul", {gated, sDownW}, {d0, d0, d0}, {alphaOne});
+          out2d = emit("add", {out2d, sharedOut});
+        }
+        const RowValue out3d = emit("reshape", {out2d}, {lit(B), lit(S), lit(H)});
+        storeFloatOut(out3d, 0);
+        if (s.outputs.size() > 1) {
+          storeFloatOut(emit("reshape", {probs2d}, {lit(B), lit(S), lit(E)}), 1);
+        }
+        if (s.outputs.size() > 2) {
+          const RowValue idx3d = emit("reshape", {topKIdx}, {lit(B), lit(S), lit(topK)});
+          if (s.outputs[2].type == DataType::INT64) {
+            nodes.push_back(RowGraphNode{"identity", {idx3d}, RowValue::output(2), {}, {}, {}});
+          } else {
+            nodes.push_back(RowGraphNode{"cast", {idx3d}, RowValue::output(2),
+                                         {lit(static_cast<LongType>(s.outputs[2].type))}, {}, {}});
+          }
+        }
+        if (s.outputs.size() > 3) {
+          storeFloatOut(emit("reshape", {logits2d}, {lit(B), lit(S), lit(E)}), 3);
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // linear_attention_decode (generic/nn/linear_attention_decode.cpp):
+  //   state_new = exp(-decay[h]) * state + v (x) k  (mutates input 4 in place via kv_scatter_dynamic mode 2)
+  //   output    = q @ state_new
+  if (row->name == "linear_attention_decode" && s.inputs.size() == 5 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() == 4 && s.inputs[1].shape.size() == 4 && s.inputs[2].shape.size() == 4 &&
+      s.inputs[3].shape.size() == 1 && s.inputs[4].shape.size() == 4 && s.outputs[0].shape.size() == 4 &&
+      DataTypeUtils::isR(s.inputs[0].type) && DataTypeUtils::isR(s.inputs[1].type) &&
+      DataTypeUtils::isR(s.inputs[2].type) && DataTypeUtils::isR(s.inputs[3].type) &&
+      DataTypeUtils::isR(s.inputs[4].type) && DataTypeUtils::isR(s.outputs[0].type)) {
+    const auto& qSh = s.inputs[0].shape;
+    const auto& kSh = s.inputs[1].shape;
+    const auto& vSh = s.inputs[2].shape;
+    const auto& dSh = s.inputs[3].shape;
+    const auto& stSh = s.inputs[4].shape;
+    const auto& oSh = s.outputs[0].shape;
+    const LongType B = qSh[0], H = qSh[2], Dk = qSh[3], Dv = vSh[3];
+    if (B > 0 && qSh[1] == 1 && H > 0 && Dk > 0 && Dv > 0 &&
+        kSh == std::vector<LongType>{B, 1, H, Dk} &&
+        vSh == std::vector<LongType>{B, 1, H, Dv} &&
+        dSh == std::vector<LongType>{H} &&
+        stSh == std::vector<LongType>{B, H, Dv, Dk} &&
+        oSh == std::vector<LongType>{B, 1, H, Dv}) {
+      const DataType qType = s.inputs[0].type;
+      const DataType stType = s.inputs[4].type;
+      const DataType dType = s.inputs[3].type;
+      const DataType outType = s.outputs[0].type;
+      const DataType accType =
+          (qType == DataType::DOUBLE || stType == DataType::DOUBLE || dType == DataType::DOUBLE)
+              ? DataType::DOUBLE : DataType::FLOAT32;
+      RowGraph graph;
+      graph.opLabel = "linear_attention_decode";
+      graph.realInputs = 5;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2, 3, 4};
+      auto& nodes = graph.nodes;
+      auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}) {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                     std::move(tArgs), {}});
+        return RowValue::node(id);
+      };
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      const ArgBinding d0 = lit(0);
+      const ArgBinding d1 = lit(1);
+      const ArgBinding asQ = lit(static_cast<LongType>(qType));
+      const ArgBinding asAcc = lit(static_cast<LongType>(accType));
+      const ArgBinding asSt = lit(static_cast<LongType>(stType));
+      const ArgBinding asOut = lit(static_cast<LongType>(outType));
+      const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+      auto qkvToAcc = [&](int idx) -> RowValue {
+        RowValue v = RowValue::input(idx);
+        if (s.inputs[static_cast<size_t>(idx)].type != qType) v = emit("cast", {v}, {asQ});
+        if (accType != qType) v = emit("cast", {v}, {asAcc});
+        return v;
+      };
+      const RowValue qAcc = qkvToAcc(0);
+      const RowValue kAcc = qkvToAcc(1);
+      const RowValue vAcc = qkvToAcc(2);
+      const RowValue dAcc = (dType == accType) ? RowValue::input(3) : emit("cast", {RowValue::input(3)}, {asAcc});
+      const RowValue stAcc = (stType == accType) ? RowValue::input(4) : emit("cast", {RowValue::input(4)}, {asAcc});
+      const RowValue decayScale = emit("reshape", {emit("exp", {emit("neg", {dAcc})})}, {d1, lit(H), d1, d1});
+      const RowValue k4 = emit("reshape", {kAcc}, {lit(B), lit(H), d1, lit(Dk)});
+      const RowValue v4 = emit("reshape", {vAcc}, {lit(B), lit(H), lit(Dv), d1});
+      const RowValue q4 = emit("reshape", {qAcc}, {lit(B), lit(H), lit(Dk), d1});
+      const RowValue stNewAcc = emit("add", {emit("multiply", {decayScale, stAcc}), emit("multiply", {v4, k4})});
+      const RowValue stNewStored = (stType == accType) ? stNewAcc : emit("cast", {stNewAcc}, {asSt});
+      const RowValue zeroPos1d = emit("cast", {emit("zeros_as", {large_indexed::emitSlice1d(nodes, dAcc, 0, 1)})}, {asI64});
+      const RowValue scatterStatus =
+          emit("kv_scatter_dynamic", {RowValue::input(4), stNewStored, zeroPos1d}, {lit(2)});
+      const RowValue outAcc4 =
+          emit("matmul", {stNewAcc, q4}, {d0, d0, d0}, {ArgBinding::literal(1.0)});
+      RowValue outReshaped = emit("reshape", {outAcc4}, {lit(B), d1, lit(H), lit(Dv)});
+      // Keep kv_scatter_dynamic live on the data-flow graph without altering finite/zero values.
+      const RowValue st0 = large_indexed::emitSlice1d(nodes, scatterStatus, 0, 1);
+      const RowValue stFlag = emit("reshape", {emit("not_equals", {st0, st0})}, {d1, d1, d1, d1});
+      outReshaped = emit("Where", {stFlag, emit("zeros_as", {outReshaped}), outReshaped});
+      RowValue outQ = (accType == qType) ? outReshaped : emit("cast", {outReshaped}, {asQ});
+      if (outType == qType) {
+        nodes.push_back(RowGraphNode{"identity", {outQ}, RowValue::output(0), {}, {}, {}});
+      } else {
+        nodes.push_back(RowGraphNode{"cast", {outQ}, RowValue::output(0), {asOut}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // lightning_attention (generic/nn/lightning_attention_ops.cpp):
+  //   q,k,v,out [B, L, H, D], decay [H], state [B, H, D, D] updated in place via kv_scatter_dynamic mode 2.
+  if (row->name == "lightning_attention" && s.inputs.size() == 5 && s.outputs.size() == 1 &&
+      s.inputs[0].shape.size() == 4 && s.inputs[1].shape.size() == 4 && s.inputs[2].shape.size() == 4 &&
+      s.inputs[3].shape.size() == 1 && s.inputs[4].shape.size() == 4 && s.outputs[0].shape.size() == 4 &&
+      DataTypeUtils::isR(s.inputs[0].type) && DataTypeUtils::isR(s.inputs[1].type) &&
+      DataTypeUtils::isR(s.inputs[2].type) && DataTypeUtils::isR(s.inputs[3].type) &&
+      DataTypeUtils::isR(s.inputs[4].type) && DataTypeUtils::isR(s.outputs[0].type)) {
+    const auto& qSh = s.inputs[0].shape;
+    const LongType B = qSh[0], L = qSh[1], H = qSh[2], D = qSh[3];
+    const bool isCausal = s.iArgs.empty() || s.iArgs[0] != 0;
+    if (B > 0 && L > 0 && H > 0 && D > 0 && isCausal &&
+        s.inputs[1].shape == qSh && s.inputs[2].shape == qSh &&
+        s.inputs[3].shape == std::vector<LongType>{H} &&
+        s.inputs[4].shape == std::vector<LongType>{B, H, D, D} &&
+        s.outputs[0].shape == qSh) {
+      const DataType stType = s.inputs[4].type;
+      const DataType outType = s.outputs[0].type;
+      const bool anyDouble = s.inputs[0].type == DataType::DOUBLE || s.inputs[1].type == DataType::DOUBLE ||
+                             s.inputs[2].type == DataType::DOUBLE || s.inputs[3].type == DataType::DOUBLE ||
+                             stType == DataType::DOUBLE || outType == DataType::DOUBLE;
+      const DataType accType = anyDouble ? DataType::DOUBLE : DataType::FLOAT32;
+      RowGraph graph;
+      graph.opLabel = "lightning_attention";
+      graph.realInputs = 5;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1, 2, 3, 4};
+      auto& nodes = graph.nodes;
+      auto emitTo = [](std::vector<RowGraphNode>& ns, std::string name, std::vector<RowValue> ops,
+                       std::vector<ArgBinding> iArgs = {}, std::vector<ArgBinding> tArgs = {},
+                       std::vector<ArgBinding> bArgs = {}) {
+        const int id = static_cast<int>(ns.size());
+        ns.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                  std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      auto lit = [](LongType v) { return ArgBinding::literal(v); };
+      const ArgBinding d0 = lit(0);
+      const ArgBinding d1 = lit(1);
+      const ArgBinding d2 = lit(2);
+      const ArgBinding d3 = lit(3);
+      const ArgBinding asAcc = lit(static_cast<LongType>(accType));
+      const ArgBinding asSt = lit(static_cast<LongType>(stType));
+      const ArgBinding asOut = lit(static_cast<LongType>(outType));
+      const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+      const ArgBinding bFalse = ArgBinding::literalBoolArg(false);
+      auto toAcc = [&](int idx) -> RowValue {
+        return (s.inputs[static_cast<size_t>(idx)].type == accType)
+                   ? RowValue::input(idx)
+                   : emitTo(nodes, "cast", {RowValue::input(idx)}, {asAcc});
+      };
+      const RowValue qAcc = toAcc(0);
+      const RowValue kAcc = toAcc(1);
+      const RowValue vAcc = toAcc(2);
+      const RowValue dAcc = toAcc(3);
+      const RowValue stAcc = toAcc(4);
+      const RowValue qBHLD = emitTo(nodes, "permute", {qAcc}, {d0, d2, d1, d3});
+      const RowValue kBHLD = emitTo(nodes, "permute", {kAcc}, {d0, d2, d1, d3});
+      const RowValue vBHLD = emitTo(nodes, "permute", {vAcc}, {d0, d2, d1, d3});
+      const RowValue decayScale =
+          emitTo(nodes, "reshape", {emitTo(nodes, "exp", {emitTo(nodes, "neg", {dAcc})})}, {d1, lit(H), d1, d1});
+      const RowValue outInit = emitTo(nodes, "zeros_as", {qAcc});
+      const RowValue z1I = emitTo(nodes, "cast",
+                                  {emitTo(nodes, "zeros_as", {large_indexed::emitSlice1d(nodes, dAcc, 0, 1)})},
+                                  {asI64});
+      const RowValue one1I = emitTo(nodes, "add_scalar", {z1I}, {}, {ArgBinding::literal(1.0)});
+      const RowValue onesL = emitTo(nodes, "tile", {one1I}, {lit(L)});
+      const RowValue tRange = emitTo(nodes, "reshape",
+                                     {emitTo(nodes, "subtract", {emitTo(nodes, "cumsum", {onesL}, {d0, d0}), onesL})},
+                                     {d1, lit(L), d1, d1});
+
+      const LongType sRows = B * H * D;
+      const LongType oRows = B * L * H;
+      const RowValue packInit = emitTo(nodes, "concat",
+                                       {emitTo(nodes, "reshape", {stAcc}, {lit(sRows), lit(D)}),
+                                        emitTo(nodes, "reshape", {outInit}, {lit(oRows), lit(D)})},
+                                       {d0});
+
+      RowGraph stepBody;
+      stepBody.opLabel = "lightning_attn_step";
+      stepBody.realInputs = 7;
+      stepBody.realOutputs = 1;
+      stepBody.rank = -1;
+      for (int i = 1; i < 7; ++i) stepBody.anyRankInputs.push_back(i);
+      auto& bn = stepBody.nodes;
+      // Inputs: 0:pack [sRows+oRows, D], 1:qBHLD, 2:kBHLD, 3:vBHLD, 4:decayScale, 5:tRange, 6:t [1]
+      const RowValue bPack = RowValue::input(0);
+      const RowValue bS = emitTo(bn, "reshape", {emitTo(bn, "slice", {bPack}, {d0, d0, lit(sRows), lit(D)})},
+                                 {lit(B), lit(H), lit(D), lit(D)});
+      const RowValue bOut = emitTo(bn, "reshape", {emitTo(bn, "slice", {bPack}, {lit(sRows), d0, lit(oRows), lit(D)})},
+                                   {lit(B), lit(L), lit(H), lit(D)});
+      const RowValue bT = RowValue::input(6);
+      const RowValue qt = emitTo(bn, "gather", {RowValue::input(1), bT}, {d2}, {}, {bFalse});
+      const RowValue kt = emitTo(bn, "gather", {RowValue::input(2), bT}, {d2}, {}, {bFalse});
+      const RowValue vt = emitTo(bn, "gather", {RowValue::input(3), bT}, {d2}, {}, {bFalse});
+      const RowValue ktCol = emitTo(bn, "reshape", {kt}, {lit(B), lit(H), lit(D), d1});
+      const RowValue sNew =
+          emitTo(bn, "add", {emitTo(bn, "multiply", {RowValue::input(4), bS}), emitTo(bn, "multiply", {ktCol, vt})});
+      const RowValue ot = emitTo(bn, "matmul", {qt, sNew}, {d0, d0, d0}, {ArgBinding::literal(1.0)});
+      const RowValue otBLHD = emitTo(bn, "reshape", {ot}, {lit(B), d1, lit(H), lit(D)});
+      const RowValue isStep = emitTo(bn, "equals", {RowValue::input(5), emitTo(bn, "reshape", {bT}, {d1, d1, d1, d1})});
+      const RowValue outNext = emitTo(bn, "Where", {isStep, otBLHD, bOut});
+      bn.push_back(RowGraphNode{"concat",
+                                {emitTo(bn, "reshape", {sNew}, {lit(sRows), lit(D)}),
+                                 emitTo(bn, "reshape", {outNext}, {lit(oRows), lit(D)})},
+                                RowValue::output(0),
+                                {d0},
+                                {},
+                                {}});
+
+      const int loopId = static_cast<int>(nodes.size());
+      nodes.push_back(RowGraphNode{"",
+                                   {packInit, qBHLD, kBHLD, vBHLD, decayScale, tRange},
+                                   RowValue::node(loopId),
+                                   {lit(L)},
+                                   {},
+                                   {},
+                                   RowGraphNode::Kind::LOOP,
+                                   {std::move(stepBody)},
+                                   /*carriedInputs=*/1,
+                                   /*carriedOutputs=*/1,
+                                   /*ordinalInput=*/6});
+
+      const RowValue finalPack = RowValue::node(loopId);
+      const RowValue finalS = emitTo(nodes, "reshape", {emitTo(nodes, "slice", {finalPack}, {d0, d0, lit(sRows), lit(D)})},
+                                     {lit(B), lit(H), lit(D), lit(D)});
+      RowValue finalOut = emitTo(nodes, "reshape", {emitTo(nodes, "slice", {finalPack}, {lit(sRows), d0, lit(oRows), lit(D)})},
+                                 {lit(B), lit(L), lit(H), lit(D)});
+      const RowValue finalSStored = (stType == accType) ? finalS : emitTo(nodes, "cast", {finalS}, {asSt});
+      const RowValue scatterStatus =
+          emitTo(nodes, "kv_scatter_dynamic", {RowValue::input(4), finalSStored, z1I}, {d2});
+      const RowValue st0 = large_indexed::emitSlice1d(nodes, scatterStatus, 0, 1);
+      const RowValue stFlag = emitTo(nodes, "reshape", {emitTo(nodes, "not_equals", {st0, st0})}, {d1, d1, d1, d1});
+      finalOut = emitTo(nodes, "Where", {stFlag, emitTo(nodes, "zeros_as", {finalOut}), finalOut});
+      if (outType == accType) {
+        nodes.push_back(RowGraphNode{"identity", {finalOut}, RowValue::output(0), {}, {}, {}});
+      } else {
+        nodes.push_back(RowGraphNode{"cast", {finalOut}, RowValue::output(0), {asOut}, {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
+  // image_resize with Lanczos3 / Lanczos5 / Gaussian span filters: separable 2D RowGraph (Y pass then X pass)
+  // reproducing computeSpans + LanczosKernelFunc / GaussianKernelFunc in ResizeWorkType<Z> with O(1) MLIR size.
+  if (row->name == "image_resize" && !s.inputs.empty() && s.outputs.size() == 1) {
+    const WindowInvocation w = describeWindowInvocation(s);
+    const bool lanczosOrGaussianRejection =
+        w.rejection.empty() || w.rejection.find("Lanczos/Gaussian") != std::string::npos;
+    if (!w.pooling && lanczosOrGaussianRejection && w.resize.span() &&
+        (w.resize.spanKernel == ResizeSpanKernel::LANCZOS3 ||
+         w.resize.spanKernel == ResizeSpanKernel::LANCZOS5 ||
+         w.resize.spanKernel == ResizeSpanKernel::GAUSSIAN) &&
+        w.resize.inputShape.size() == 4 && w.resize.outputShape.size() == 4 &&
+        w.resize.inputShape[0] == w.resize.outputShape[0] &&
+        w.resize.inputShape[3] == w.resize.outputShape[3] &&
+        w.resize.inputShape[1] >= 1 && w.resize.inputShape[2] >= 1 &&
+        w.resize.outputShape[1] >= 1 && w.resize.outputShape[2] >= 1 &&
+        ops::helpers::imageResizeTypesValid(w.resize.inputType, w.resize.outputType, false)) {
+      const ResizeProgram& p = w.resize;
+      const LongType B = p.inputShape[0];
+      const LongType Hin = p.inputShape[1], Win = p.inputShape[2], C = p.inputShape[3];
+      const LongType Hout = p.outputShape[1], Wout = p.outputShape[2];
+      const DataType compT = p.computeType();
+      const DataType outT = p.outputType;
+      const bool isDouble = (compT == DataType::DOUBLE);
+      const SpanAxisConstants kY = spanAxisConstants(p, 1);
+      const SpanAxisConstants kX = spanAxisConstants(p, 2);
+      if (kY.spanSize >= 1 && kX.spanSize >= 1) {
+        RowGraph graph;
+        graph.opLabel = "image_resize_span_separable";
+        graph.realInputs = static_cast<int>(s.inputs.size());
+        graph.realOutputs = 1;
+        graph.rank = -1;
+        for (int i = 1; i < graph.realInputs; ++i) graph.anyRankInputs.push_back(i);
+        auto& nodes = graph.nodes;
+        auto emit = [&](std::string name, std::vector<RowValue> ops, std::vector<ArgBinding> iArgs = {},
+                        std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
+          const int id = static_cast<int>(nodes.size());
+          nodes.push_back(RowGraphNode{std::move(name), std::move(ops), RowValue::node(id), std::move(iArgs),
+                                       std::move(tArgs), std::move(bArgs)});
+          return RowValue::node(id);
+        };
+        auto lit = [](LongType v) { return ArgBinding::literal(v); };
+        auto litD = [&](double v) {
+          return ArgBinding::literal(isDouble ? v : static_cast<double>(static_cast<float>(v)));
+        };
+        const ArgBinding d0 = lit(0);
+        const ArgBinding d1 = lit(1);
+        const ArgBinding d2 = lit(2);
+        const ArgBinding d3 = lit(3);
+        const ArgBinding asComp = lit(static_cast<LongType>(compT));
+        const ArgBinding asOut = lit(static_cast<LongType>(outT));
+        const ArgBinding asI64 = lit(static_cast<LongType>(DataType::INT64));
+        const ArgBinding bTrue = ArgBinding::literalBoolArg(true);
+        const ArgBinding bFalse = ArgBinding::literalBoolArg(false);
+
+        RowValue inComp =
+            (p.inputType == compT) ? RowValue::input(0) : emit("cast", {RowValue::input(0)}, {asComp});
+        if (s.inputs[0].shape.size() == 3) {
+          inComp = emit("reshape", {inComp}, {lit(B), lit(Hin), lit(Win), lit(C)});
+        }
+        const RowValue elem0 =
+            large_indexed::emitSlice1d(nodes, emit("reshape", {inComp}, {lit(B * Hin * Win * C)}), 0, 1);
+        const RowValue z1C = emit("zeros_as", {elem0});
+        const RowValue one1C = emit("add_scalar", {z1C}, {}, {litD(1.0)});
+        const RowValue half1C = emit("add_scalar", {z1C}, {}, {litD(0.5)});
+        const RowValue z1I = emit("cast", {z1C}, {asI64});
+        const RowValue one1I = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(1.0)});
+
+        auto constC = [&](double v) { return emit("add_scalar", {z1C}, {}, {litD(v)}); };
+
+        auto buildSpanAxis = [&](LongType inSize, LongType outSize, const SpanAxisConstants& k)
+            -> std::pair<RowValue, RowValue> {
+          const LongType spanSz = static_cast<LongType>(k.spanSize);
+          const RowValue onesOutC = emit("tile", {one1C}, {lit(outSize)});
+          const RowValue outCoordC =
+              emit("reshape", {emit("subtract", {emit("cumsum", {onesOutC}, {d0, d0}), onesOutC})}, {lit(outSize), d1});
+          const RowValue onesTapI = emit("tile", {one1I}, {lit(spanSz)});
+          const RowValue tapI =
+              emit("reshape", {emit("subtract", {emit("cumsum", {onesTapI}, {d0, d0}), onesTapI})}, {d1, lit(spanSz)});
+
+          const RowValue column = emit("add", {outCoordC, half1C});
+          const RowValue sample =
+              emit("add_scalar", {emit("multiply", {column, constC(k.invScale)})}, {}, {litD(k.invTranslate)});
+          const RowValue inSizeC = constC(static_cast<double>(inSize));
+          const RowValue outside =
+              emit("boolean_or", {emit("less", {sample, z1C}), emit("greater", {sample, inSizeC})});
+          const RowValue radPlusHalf = constC(k.radiusScaled);
+          const RowValue startRaw =
+              emit("cast", {emit("ceil", {emit("subtract", {emit("subtract", {sample, radPlusHalf}), half1C})})},
+                   {asI64});
+          const RowValue endRaw =
+              emit("cast", {emit("Floor", {emit("subtract", {emit("add", {sample, radPlusHalf}), half1C})})}, {asI64});
+          const RowValue lastI = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(static_cast<double>(inSize - 1))});
+          const RowValue inSizeI = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(static_cast<double>(inSize))});
+          const RowValue spanSzI = emit("add_scalar", {z1I}, {}, {ArgBinding::literal(static_cast<double>(spanSz))});
+          const RowValue start = emit("maximum", {z1I, emit("minimum", {lastI, startRaw})});
+          const RowValue end = emit("add", {emit("maximum", {z1I, emit("minimum", {lastI, endRaw})}), one1I});
+          const RowValue count = emit("subtract", {end, start});
+          const RowValue live = emit("less", {tapI, count});
+
+          const RowValue srcCoordC = emit("cast", {emit("add", {start, tapI})}, {asComp});
+          const RowValue kernelPos = emit("subtract", {emit("add", {srcCoordC, half1C}), sample});
+          const RowValue sVal = emit("multiply", {kernelPos, constC(k.invKernelScale)});
+          const RowValue a = emit("abs", {sVal});
+          const RowValue zGrid = emit("zeros_as", {a});
+          RowValue raw = zGrid;
+          if (p.spanKernel == ResizeSpanKernel::GAUSSIAN) {
+            const double rVal = 1.5;
+            const double sigma = isDouble ? (1.5 / 3.0) : static_cast<double>(1.5f / 3.0f);
+            const double twoSigmaSq =
+                isDouble ? (2.0 * sigma * sigma)
+                         : static_cast<double>(2.0f * static_cast<float>(sigma) * static_cast<float>(sigma));
+            const RowValue rC = constC(rVal);
+            const RowValue negSq = emit("neg", {emit("multiply", {a, a})});
+            const RowValue expVal = emit("exp", {emit("divide", {negSq, constC(twoSigmaSq)})});
+            raw = emit("Where", {emit("greater_equal", {a, rC}), zGrid, expVal});
+          } else {
+            const double rVal = (p.spanKernel == ResizeSpanKernel::LANCZOS3) ? 3.0 : 5.0;
+            const double piVal = 3.141592653589793;
+            const RowValue rC = constC(rVal);
+            const RowValue epsC = constC(1.0e-3);
+            const RowValue piA = emit("multiply", {a, constC(piVal)});
+            const RowValue piAOverR = emit("divide", {piA, rC});
+            const RowValue num = emit("multiply",
+                                      {emit("multiply", {emit("sin", {piA}), rC}), emit("sin", {piAOverR})});
+            const RowValue denom = emit("multiply", {emit("multiply", {a, constC(piVal * piVal)}), a});
+            const RowValue nearZero = emit("less_equal", {a, epsC});
+            const RowValue safeDenom = emit("Where", {nearZero, one1C, denom});
+            const RowValue val = emit("divide", {num, safeDenom});
+            raw = emit("Where", {emit("greater", {a, rC}), zGrid, emit("Where", {nearZero, one1C, val})});
+          }
+
+          const RowValue rawLive = emit("Where", {live, raw, zGrid});
+          const RowValue total = emit("reduce_sum", {rawLive}, {d1}, {}, {bTrue});
+          const RowValue threshC = emit("add_scalar", {z1C}, {}, {litD(k.normThreshold)});
+          const RowValue normalizes = emit("greater_equal", {emit("abs", {total}), threshC});
+          const RowValue safeTotal = emit("Where", {normalizes, total, one1C});
+          const RowValue invTotal = emit("divide", {one1C, safeTotal});
+          const RowValue weighted =
+              emit("Where", {emit("boolean_and", {live, normalizes}), emit("multiply", {raw, invTotal}), zGrid});
+          RowValue wAxis = emit("Where", {outside, zGrid, weighted});
+          const RowValue effStart = emit("Where", {outside, z1I, start});
+          const RowValue realSpan =
+              emit("subtract", {emit("minimum", {emit("add", {effStart, spanSzI}), inSizeI}), effStart});
+          wAxis = emit("Where", {emit("less", {tapI, realSpan}), wAxis, zGrid});
+          const RowValue idxAxis = emit("minimum", {lastI, emit("add", {effStart, tapI})});
+          return {idxAxis, wAxis};
+        };
+
+        const auto ySpan = buildSpanAxis(Hin, Hout, kY);
+        const auto xSpan = buildSpanAxis(Win, Wout, kX);
+        const LongType spanY = static_cast<LongType>(kY.spanSize);
+        const LongType spanX = static_cast<LongType>(kX.spanSize);
+
+        // Y pass: [B, Hin, Win, C] -> [B, Hout, Win, C]
+        const RowValue idxYFlat = emit("reshape", {ySpan.first}, {lit(Hout * spanY)});
+        const RowValue gY = emit("gather", {inComp, idxYFlat}, {d1}, {}, {bFalse});
+        const RowValue gY5 = emit("reshape", {gY}, {lit(B), lit(Hout), lit(spanY), lit(Win), lit(C)});
+        const RowValue wY5 = emit("reshape", {ySpan.second}, {d1, lit(Hout), lit(spanY), d1, d1});
+        const RowValue yPass = emit("reduce_sum", {emit("multiply", {gY5, wY5})}, {d2}, {}, {bFalse});
+
+        // X pass: [B, Hout, Win, C] -> [B, Hout, Wout, C]
+        const RowValue idxXFlat = emit("reshape", {xSpan.first}, {lit(Wout * spanX)});
+        const RowValue gX = emit("gather", {yPass, idxXFlat}, {d2}, {}, {bFalse});
+        const RowValue gX5 = emit("reshape", {gX}, {lit(B), lit(Hout), lit(Wout), lit(spanX), lit(C)});
+        const RowValue wX5 = emit("reshape", {xSpan.second}, {d1, d1, lit(Wout), lit(spanX), d1});
+        RowValue xPass = emit("reduce_sum", {emit("multiply", {gX5, wX5})}, {d3}, {}, {bFalse});
+        if (s.outputs[0].shape.size() == 3) {
+          xPass = emit("reshape", {xPass}, {lit(Hout), lit(Wout), lit(C)});
+        }
+
+        if (outT == compT) {
+          nodes.push_back(RowGraphNode{"identity", {xPass}, RowValue::output(0), {}, {}, {}});
+        } else {
+          nodes.push_back(RowGraphNode{"cast", {xPass}, RowValue::output(0), {asOut}, {}, {}});
+        }
+        describeRowGraph(d, row, graph);
+        return true;
+      }
+    }
+  }
+
+  // reverse_sequence for arbitrary rank >= 2 and arbitrary (batchDim, seqDim) beyond the four
+  // static rank-2/3 (0,1)/(1,0) variants: permute (batchDim, seqDim) to axes (0, 1), fold
+  // trailing dimensions into rank 3 [B, T, inner], invoke the rank-3 (seqDim=1, batchDim=0)
+  // RowGraph, then unreshape and inverse-permute back.
+  if (row->name == "reverse_sequence" && s.inputs.size() == 2 && s.outputs.size() == 1 &&
+      !DataTypeUtils::isS(s.inputs[0].type) && s.inputs[0].type == s.outputs[0].type &&
+      s.inputs[0].shape.size() >= 2 && s.outputs[0].shape == s.inputs[0].shape &&
+      s.inputs[1].shape.size() == 1) {
+    const auto& xShape = s.inputs[0].shape;
+    const int rank = static_cast<int>(xShape.size());
+    LongType seqDim = !s.iArgs.empty() ? s.iArgs[0] : 1;
+    LongType batchDim = s.iArgs.size() > 1 ? s.iArgs[1] : 0;
+    if (seqDim < 0) seqDim += rank;
+    if (batchDim < 0) batchDim += rank;
+    const bool handledStatically =
+        (rank == 2 || rank == 3) && ((batchDim == 0 && seqDim == 1) || (batchDim == 1 && seqDim == 0));
+    bool nonEmpty = true;
+    for (LongType dim : xShape) nonEmpty = nonEmpty && dim > 0;
+    if (!handledStatically && nonEmpty && seqDim >= 0 && seqDim < rank && batchDim >= 0 && batchDim < rank &&
+        seqDim != batchDim && s.inputs[1].shape[0] == xShape[static_cast<size_t>(batchDim)]) {
+      const auto lit = [](LongType v) { return ArgBinding{ArgBinding::Kind::LITERAL, v, 0.0, false}; };
+      std::vector<int> perm;
+      perm.reserve(static_cast<size_t>(rank));
+      perm.push_back(static_cast<int>(batchDim));
+      perm.push_back(static_cast<int>(seqDim));
+      for (int ax = 0; ax < rank; ++ax) {
+        if (ax != static_cast<int>(batchDim) && ax != static_cast<int>(seqDim)) perm.push_back(ax);
+      }
+      std::vector<int> invPerm(static_cast<size_t>(rank), 0);
+      bool isIdentity = true;
+      for (int k = 0; k < rank; ++k) {
+        invPerm[static_cast<size_t>(perm[static_cast<size_t>(k)])] = k;
+        if (perm[static_cast<size_t>(k)] != k) isIdentity = false;
+      }
+      std::vector<LongType> permShape(static_cast<size_t>(rank), 1);
+      for (int k = 0; k < rank; ++k) permShape[static_cast<size_t>(k)] = xShape[static_cast<size_t>(perm[static_cast<size_t>(k)])];
+      const LongType B = permShape[0];
+      const LongType T = permShape[1];
+      LongType inner = 1;
+      for (int k = 2; k < rank; ++k) inner *= permShape[static_cast<size_t>(k)];
+
+      RowGraph graph;
+      graph.opLabel = "reverse_sequence";
+      graph.realInputs = 2;
+      graph.realOutputs = 1;
+      graph.rank = -1;
+      graph.anyRankInputs = {1};
+      auto& nodes = graph.nodes;
+      auto emit = [&](const char* opName, std::vector<RowValue> ins, std::vector<ArgBinding> iArgs = {},
+                      std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) -> RowValue {
+        const int id = static_cast<int>(nodes.size());
+        nodes.push_back(
+            RowGraphNode{opName, std::move(ins), RowValue::node(id), std::move(iArgs), std::move(tArgs), std::move(bArgs)});
+        return RowValue::node(id);
+      };
+      const ArgBinding d0 = ArgBinding::literal(static_cast<LongType>(0));
+      const ArgBinding d1 = ArgBinding::literal(static_cast<LongType>(1));
+      const ArgBinding negOne = ArgBinding::literal(static_cast<LongType>(-1));
+      const ArgBinding keepFalse = ArgBinding::literalBoolArg(false);
+      const ArgBinding int64Type = ArgBinding::literal(static_cast<LongType>(DataType::INT64));
+      const ArgBinding bLit = lit(B);
+      const ArgBinding tLit = lit(T);
+
+      RowValue cur = RowValue::input(0);
+      if (!isIdentity) {
+        std::vector<ArgBinding> pArgs;
+        pArgs.reserve(static_cast<size_t>(rank));
+        for (int p : perm) pArgs.push_back(lit(p));
+        cur = emit("permute", {cur}, std::move(pArgs));
+      }
+      const RowValue x3d = emit("reshape", {cur}, {lit(-99), bLit, tLit, lit(inner)});
+      const RowValue bAt = emit("size_at", {x3d}, {d0});
+      const RowValue sAt = emit("size_at", {x3d}, {d1});
+      const RowValue zero = emit("subtract", {sAt, sAt});
+      const RowValue one = emit("divide", {sAt, sAt});
+      const RowValue len64 = emit("cast", {RowValue::input(1)}, {int64Type});
+      const RowValue lenTile = emit("tile", {emit("reshape", {len64}, {bLit, d1})}, {d1, tLit});
+      const RowValue bRange = emit("range", {zero, bAt, one});
+      const RowValue bTile = emit("tile", {emit("reshape", {bRange}, {bLit, d1})}, {d1, tLit});
+      const RowValue sRange = emit("range", {zero, sAt, one});
+      const RowValue sTile = emit("tile", {emit("reshape", {sRange}, {d1, tLit})}, {bLit, d1});
+      const RowValue inRev = emit("less", {sTile, lenTile});
+      const RowValue oneTile = emit("tile", {emit("reshape", {one}, {d1, d1})}, {bLit, tLit});
+      const RowValue revT = emit("subtract", {emit("subtract", {lenTile, oneTile}), sTile});
+      const RowValue srcT = emit("Where", {inRev, revT, sTile});
+      const RowValue sAtTile = emit("tile", {emit("reshape", {sAt}, {d1, d1})}, {bLit, tLit});
+      const RowValue flatMat = emit("add", {emit("multiply", {bTile, sAtTile}), srcT});
+      const RowValue flatIdx = emit("reshape", {flatMat}, {negOne});
+      const RowValue xFlat = emit("reshape", {x3d}, {negOne, lit(inner)});
+      const RowValue gathered = emit("gather", {xFlat, flatIdx}, {d0}, {}, {keepFalse});
+
+      std::vector<ArgBinding> rArgs;
+      rArgs.reserve(static_cast<size_t>(rank) + 1);
+      rArgs.push_back(lit(-99));
+      for (LongType dim : permShape) rArgs.push_back(lit(dim));
+      if (isIdentity) {
+        nodes.push_back(RowGraphNode{"reshape", {gathered}, RowValue::output(0), std::move(rArgs), {}, {}});
+      } else {
+        const RowValue unflat = emit("reshape", {gathered}, std::move(rArgs));
+        std::vector<ArgBinding> ipArgs;
+        ipArgs.reserve(static_cast<size_t>(rank));
+        for (int p : invPerm) ipArgs.push_back(lit(p));
+        nodes.push_back(RowGraphNode{"permute", {unflat}, RowValue::output(0), std::move(ipArgs), {}, {}});
+      }
+      describeRowGraph(d, row, graph);
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -4746,6 +13548,8 @@ void selectProgram(RowDispatch& d) {
   if (hasCompactionProgram(s)) return describeCompaction(d);
   if (describeConvertedRowCall(d, row)) return;
   if (describeMixedTypePredicateCall(d, row)) return;
+  if (describeMixedTypeLegacyScalarCall(d, row)) return;
+  if (describeMixedTypeBroadcastAssign(d, row)) return;
   if (describeSpecializedRowCall(d, row)) return;
   // A selector the row declares names its program whatever the row's category is. The selectors and
   // their precedence are declared once (rowProgramSelectors, RowProgramSelector.h): the first one the
@@ -4814,7 +13618,29 @@ void selectProgram(RowDispatch& d) {
     // route here was missing, so every such row fell through to the generic
     // "declares no primitive program" decline below.
     d.kind = RowProgramKind::WINDOW;
-    d.window = describeWindowInvocation(s);
+    if (row->name == "resize_images" && s.inputs.size() >= 2) {
+      // resize_images.cpp:39-54: when size is passed as input 1, method comes from
+      // scalar integer input 2 (if width > 2) or iArgs[0] (if numI == 1), not iArgs[2].
+      bool adjustedOk = s.inputs.size() == 2;
+      LongType method = 0;
+      if (s.inputs.size() == 3 && DataTypeUtils::isZ(s.inputs[2].type) && s.inputs[2].shape.empty() &&
+          s.inputs[2].holdsValues() && !s.inputs[2].values.empty()) {
+        method = static_cast<LongType>(s.inputs[2].values[0]);
+        adjustedOk = true;
+      } else if (s.inputs.size() == 2 && s.iArgs.size() == 1) {
+        method = s.iArgs[0];
+      }
+      if (adjustedOk) {
+        SlotDescriptor adjusted = s;
+        adjusted.iArgs = {0, 0, method};
+        if (adjusted.inputs.size() > 2) adjusted.inputs.resize(2);
+        d.window = describeWindowInvocation(adjusted);
+      } else {
+        d.window = describeWindowInvocation(s);
+      }
+    } else {
+      d.window = describeWindowInvocation(s);
+    }
     if (!d.window.rejection.empty()) return decline(d, d.window.rejection);
     return bindTypes(d, outputTypeOf(s), outputTypeOf(s));
   }
@@ -4823,6 +13649,12 @@ void selectProgram(RowDispatch& d) {
   if (row->category == KernelCategory::DATA_MOVEMENT && row->colorSpaceExpansion != ColorSpaceExpansion::NONE)
     return describeColorSpace(d, row);
   if (row->category == KernelCategory::DATA_MOVEMENT && row->tadSlotMoves) {
+    if (large_indexed::tadSlotMoveNeedsLargeGraph(s)) {
+      RowGraph largeGraph;
+      std::string reason;
+      if (!large_indexed::buildLargeTadSlotMoveRowGraph(s, largeGraph, reason)) return decline(d, reason);
+      return describeRowGraph(d, row, largeGraph);
+    }
     const auto program = tad_slot_move::describe(s);
     if (!program.reason.empty()) return decline(d, program.reason);
     d.kind = RowProgramKind::TAD_SLOT_MOVE;
@@ -6480,7 +15312,8 @@ std::string RowGraphMaterializer::loop(size_t i, const RowGraphNode& node, const
 }
 }  // namespace
 
-static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const RowGraph& graph) {
+static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const RowGraph& graph,
+                                  bool expandLargeIndexed = true) {
   // U7 rowgraph-loop (ADR-0184 decision 3): a composite whose graph carries a
   // LOOP lowers through the generic stage-loop materializer below
   // (RowGraphMaterializer::loop), like every other node -- ctc_loss's
@@ -6605,6 +15438,73 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
   const RowGraphWalkResult walk = walkRowGraph(graph, s, policy, walkOutputs);
   if (!walk.ok()) return decline(d, row->name + " " + walk.reason);
 
+  // If any KEYED_FOLD or single-output SCATTER_INDEX ROW_CALL node exceeds kScatterIndexOwnerWork,
+  // splice its O(N log N) GPU RowGraph flat into this graph (back-to-front so earlier node indices stay
+  // valid) and re-walk once.
+  if (expandLargeIndexed) {
+    RowGraph expanded = graph;
+    bool anyExpanded = false;
+    for (size_t i = n; i-- > 0;) {
+      const RowGraphNode& node = graph.nodes[i];
+      const RowGraphNodeRecord& rec = records[i];
+      if (!node.moreResults.empty()) continue;
+      const bool toOutput = (node.result.kind == RowValue::Kind::OUTPUT);
+      if (rec.family == RowGraphNodeFamily::KEYED_FOLD) {
+        if (rec.operands.size() == 2 && rec.operands[0].shape.size() == 1 &&
+            rec.operands[1].shape == rec.operands[0].shape && rec.keyAxis == 0 &&
+            rec.keyClassCount > 0 && rec.shape.size() == 1) {
+          const LongType rows = rec.operands[0].shape[0];
+          const LongType classes = rec.keyClassCount;
+          if (rows > 0 && classes > kScatterIndexOwnerWork / rows) {
+            IndexMovement km;
+            km.direction = IndexDirection::SCATTER;
+            km.monoid = IndexMonoid::REPLACE;
+            km.indexOperand = 1;
+            km.updatesOperand = 0;
+            km.axis = 0;
+            km.segment = SegmentReduction::SUM;
+            km.keyDomain = SegmentKeyDomain::DROP_OUTSIDE;
+            const SlotOperand outOp = toOutput ? s.outputs.at(static_cast<size_t>(node.result.index))
+                                               : matmulScratchOperand(rec.shape, rec.type);
+            RowGraph sub;
+            if (large_indexed::buildLargeSegmentRowGraph(rec.operands, outOp, km, rec.type, sub)) {
+              expanded = large_indexed::spliceSubgraphIntoRowGraph(expanded, i, sub);
+              anyExpanded = true;
+            }
+          }
+        }
+      } else if (rec.family == RowGraphNodeFamily::ROW_CALL) {
+        const KernelSpec* nodeRow = KernelSpecRegistry::getInstance().find(node.rowName);
+        if (nodeRow != nullptr && isScatterIndexRow(nodeRow)) {
+          RowDispatch probe;
+          probe.row = nodeRow;
+          probe.slot.opName = nodeRow->name;
+          probe.slot.inputs = rec.operands;
+          probe.slot.outputs = {toOutput ? s.outputs.at(static_cast<size_t>(node.result.index))
+                                         : matmulScratchOperand(rec.shape, rec.type)};
+          probe.slot.iArgs = rec.iArgs;
+          probe.slot.tArgs = rec.tArgs;
+          probe.slot.bArgs.reserve(rec.bArgs.size());
+          for (bool b : rec.bArgs) probe.slot.bArgs.push_back(b ? 1 : 0);
+          probe.slot.device = s.device;
+          probe.slot.opTraits = nodeCalls[i].opTraits;
+          const ScatterIndexProgram prog = dispatchScatterIndexProgram(probe);
+          if (!prog.supported() && prog.reason.find("past its bound of ") != std::string::npos) {
+            RowGraph sub;
+            if (large_indexed::buildLargeScatterIndexRowGraph(probe.slot, nodeRow->indexMovement, sub)) {
+              expanded = large_indexed::spliceSubgraphIntoRowGraph(expanded, i, sub);
+              anyExpanded = true;
+            }
+          }
+        }
+      }
+    }
+    if (anyExpanded) {
+      describeRowGraphNodes(d, row, expanded, /*expandLargeIndexed=*/false);
+      return;
+    }
+  }
+
   // Pass 2: materialize every record in declared order -- a GEMM record as
   // a GEMM part, a REDUCE record as a REDUCE part, any other record
   // (ROW_CALL) as a row-call part running its own central program; an
@@ -6651,7 +15551,8 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
   // Hoist a single RNG part's GENERATOR runtime state onto the composite dispatch so every lane stages the generator
   // operand and advances the context generator after execution.
   bool sawGeneratorPart = false;
-  for (const RowDispatch& part : d.matmulParts) {
+  for (size_t partIdx = 0; partIdx < d.matmulParts.size(); ++partIdx) {
+    const RowDispatch& part = d.matmulParts[partIdx];
     bool partHasGenerator = false;
     for (size_t state = 0; state < part.runtimeState.size(); ++state) {
       if (runtimeStateContent(part, state) == RuntimeStateContent::GENERATOR) partHasGenerator = true;
@@ -6659,8 +15560,22 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
     if (!partHasGenerator) continue;
     if (sawGeneratorPart)
       return decline(d, row->name + ": row graph has more than one GENERATOR part");
-    if (!d.matmulLoops.empty())
-      return decline(d, row->name + ": row graph cannot combine a GENERATOR part with a LOOP");
+    // A GENERATOR part inside a LOOP would read and advance the generator `trips` times instead of once;
+    // a GENERATOR part outside every LOOP runs once per call and is valid.
+    bool insideLoop = false;
+    for (const RowDispatch::StageLoop& loop : d.matmulLoops) {
+      for (int sIdx = loop.first; sIdx < loop.first + loop.count; ++sIdx) {
+        if (sIdx >= 0 && static_cast<size_t>(sIdx) < materializer.steps.size() &&
+            !materializer.steps[static_cast<size_t>(sIdx)].first &&
+            materializer.steps[static_cast<size_t>(sIdx)].second == static_cast<int>(partIdx)) {
+          insideLoop = true;
+          break;
+        }
+      }
+      if (insideLoop) break;
+    }
+    if (insideLoop)
+      return decline(d, row->name + ": row graph cannot place a GENERATOR part inside a LOOP");
     sawGeneratorPart = true;
     d.randomStateSource = part.randomStateSource;
     d.randomDrawCount = part.randomDrawCount;

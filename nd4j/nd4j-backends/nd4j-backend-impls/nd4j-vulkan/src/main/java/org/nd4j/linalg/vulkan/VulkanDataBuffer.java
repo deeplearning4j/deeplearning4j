@@ -24,6 +24,7 @@ import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.Deallocatable;
 import org.nd4j.linalg.api.memory.Deallocator;
 import org.nd4j.linalg.api.memory.enums.MemoryKind;
+import org.nd4j.linalg.api.memory.enums.MirroringPolicy;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.MultiBackendWorkspace;
 import org.nd4j.linalg.api.memory.pointers.PagedPointer;
@@ -120,12 +121,13 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         this.underlyingLength = length;
         this.allocationMode = AllocationMode.MIXED_DATA_TYPES;
         MappedByteBuffer mmapBacking = special == null ? OpaqueDataBuffer.currentMmapHostBacking() : null;
+        DataType nativeAllocType = isStringType(dataType) ? DataType.INT8 : dataType;
         if (mmapBacking != null) {
             this.ptrDataBuffer = OpaqueDataBuffer.mmapHostDataBuffer(
-                    mmapBacking, primary, length, dataType, false, VulkanRuntime.getInstance());
+                    mmapBacking, primary, length, nativeAllocType, false, VulkanRuntime.getInstance().bufferOwner());
         } else {
             this.ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(
-                    length, dataType, primary, special, VulkanRuntime.getInstance());
+                    length, nativeAllocType, primary, special, VulkanRuntime.getInstance().bufferOwner());
         }
         updateDeallocator();
         if (suppliedIndexer != null) {
@@ -134,7 +136,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         } else {
             bindPrimaryPointer();
         }
-        nativeOps.dbTickHostWrite(ptrDataBuffer);
+        if (special == null || special.isNull()) {
+            nativeOps.dbTickHostWrite(ptrDataBuffer);
+        }
         // Mirrors BaseCudaDataBuffer's contract: ownerDevice always identifies the
         // owning GPU device, regardless of which side (host/device) was written
         // most recently — EXCEPT for explicit host-only mmap spillover buffers which
@@ -199,43 +203,57 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         this.length = physicalLength;
         this.underlyingLength = physicalLength;
 
+        DataType nativeAllocType = isStringType(dataType) ? DataType.INT8 : dataType;
         if (workspace == null) {
             ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(
-                    physicalLength, dataType, true, VulkanRuntime.getInstance());
+                    physicalLength, nativeAllocType, true, VulkanRuntime.getInstance().bufferOwner());
             updateDeallocator();
+            bindPrimaryPointer();
+            boolean hostOnlySpillover = ptrDataBuffer.allocationDevice() != null
+                    && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU;
+            if (hostOnlySpillover) {
+                if (initialize && physicalLength > 0) {
+                    Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
+                    hostWritten();
+                }
+                ownerDevice = DeviceDescriptor.cpu();
+            } else {
+                if (initialize && physicalLength > 0) {
+                    Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
+                    hostWritten();
+                    ptrDataBuffer.syncToSpecial();
+                } else if (physicalLength > 0) {
+                    // Nothing has written either view of a buffer that was only allocated, so the host
+                    // view is as current as the device view. Left unrecorded, the first host write
+                    // (put, setData, indexer) synchronizes the host view first: a blocking
+                    // device-to-host copy of memory that holds no value.
+                    nativeOps.dbTickHostRead(ptrDataBuffer);
+                }
+                ownerDevice = vulkanDevice(targetDevice());
+            }
         } else {
             long bytes = Math.multiplyExact(physicalLength, getElementSize());
-            Pointer primary = workspace.alloc(bytes, MemoryKind.HOST, dataType, initialize);
-            Pointer special = workspace.alloc(bytes, MemoryKind.DEVICE, dataType, false);
-            ptrDataBuffer = OpaqueDataBuffer.workspaceDataBuffer(
-                    physicalLength, dataType, primary, special, VulkanRuntime.getInstance());
-            attached = true;
-            parentWorkspace = workspace;
-            workspaceGenerationId = workspace.getGenerationId();
-        }
-
-        bindPrimaryPointer();
-        boolean hostOnlySpillover = ptrDataBuffer.allocationDevice() != null
-                && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU;
-        if (hostOnlySpillover) {
-            if (initialize && physicalLength > 0) {
-                Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
-                hostWritten();
+            boolean hostOnly = workspace.getWorkspaceConfiguration().getPolicyMirroring() == MirroringPolicy.HOST_ONLY;
+            if (hostOnly) {
+                Pointer primary = workspace.alloc(bytes, MemoryKind.HOST, nativeAllocType, initialize);
+                ptrDataBuffer = OpaqueDataBuffer.workspaceDataBuffer(
+                        physicalLength, nativeAllocType, primary, null, VulkanRuntime.getInstance().bufferOwner());
+                attached = true;
+                parentWorkspace = workspace;
+                workspaceGenerationId = workspace.getGenerationId();
+                bindPrimaryPointer();
+                ownerDevice = vulkanDevice(targetDevice());
+            } else {
+                Pointer special = workspace.alloc(bytes, MemoryKind.DEVICE, nativeAllocType, initialize);
+                ptrDataBuffer = OpaqueDataBuffer.workspaceDataBuffer(
+                        physicalLength, nativeAllocType, null, special, VulkanRuntime.getInstance().bufferOwner());
+                attached = true;
+                parentWorkspace = workspace;
+                workspaceGenerationId = workspace.getGenerationId();
+                this.pointer = null;
+                this.indexer = null;
+                ownerDevice = vulkanDevice(targetDevice());
             }
-            ownerDevice = DeviceDescriptor.cpu();
-        } else {
-            if (initialize && physicalLength > 0) {
-                Pointer.memset(pointer, 0, Math.multiplyExact(physicalLength, getElementSize()));
-                hostWritten();
-                ptrDataBuffer.syncToSpecial();
-            } else if (physicalLength > 0) {
-                // Nothing has written either view of a buffer that was only allocated, so the host
-                // view is as current as the device view. Left unrecorded, the first host write
-                // (put, setData, indexer) synchronizes the host view first: a blocking
-                // device-to-host copy of memory that holds no value.
-                nativeOps.dbTickHostRead(ptrDataBuffer);
-            }
-            ownerDevice = vulkanDevice(targetDevice());
         }
     }
 
@@ -386,7 +404,7 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         }
         ptrDataBuffer.syncToPrimary();
         Pointer primary = ptrDataBuffer.primaryBuffer();
-        if (pointer == null || pointer.address() != primary.address()) {
+        if (pointer == null || primary == null || pointer.address() != primary.address()) {
             bindPrimaryPointer();
         }
     }
@@ -441,8 +459,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         this.type = currentType;
         initTypeAndSize();
         if (ptrDataBuffer == null) {
+            DataType nativeAllocType = isStringType(currentType) ? DataType.INT8 : currentType;
             ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(
-                    length, currentType, true, VulkanRuntime.getInstance());
+                    length, nativeAllocType, true, VulkanRuntime.getInstance().bufferOwner());
             updateDeallocator();
         }
         bindPrimaryPointer();
@@ -716,6 +735,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(byte[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();
@@ -723,6 +745,9 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public void put(long[] values) {
+        if (values == null || values.length == 0) {
+            return;
+        }
         beforeHostWrite();
         super.put(values);
         hostWritten();
@@ -773,18 +798,25 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
             }
         }
 
+        nativeOps.clearLastError();
         ensureAvailableOn(vulkanDevice(sourceDevice));
         checkNativeError("preparing source buffer for device copy");
 
         int previousDevice = affinityManager.getDeviceForCurrentThread();
         VulkanDataBuffer result;
+        MemoryWorkspace workspace;
         try {
             if (previousDevice != destinationDevice) {
                 affinityManager.setDeviceForCurrentThread(destinationDevice);
             }
+            workspace = runtime.memoryManager().getCurrentWorkspace();
+            if (workspace instanceof VulkanWorkspace
+                    && ((VulkanWorkspace) workspace).workspaceDeviceId() != destinationDevice) {
+                workspace = null;
+            }
             result = isStringType(type)
-                    ? new VulkanDataBuffer(type, length, false, null, true)
-                    : new VulkanDataBuffer(type, length, false);
+                    ? new VulkanDataBuffer(type, length, false, workspace, true)
+                    : new VulkanDataBuffer(type, length, false, workspace);
             result.numWords = numWords;
         } finally {
             if (previousDevice != destinationDevice) {
@@ -792,6 +824,19 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
             }
         }
 
+        if (workspace != null
+                && workspace.getWorkspaceConfiguration().getPolicyMirroring() == MirroringPolicy.HOST_ONLY) {
+            long bytes = Math.multiplyExact(length, getElementSize());
+            if (bytes > 0) {
+                synchronizeHostView();
+                Pointer.memcpy(result.ptrDataBuffer.primaryBuffer(), ptrDataBuffer.primaryBuffer(), bytes);
+                result.hostWritten();
+            }
+            result.ownerDevice = vulkanDevice(destinationDevice);
+            return result;
+        }
+
+        nativeOps.clearLastError();
         nativeOps.dbAsyncCrossDeviceCopy(result.ptrDataBuffer, ptrDataBuffer, null);
         checkNativeError("copying Vulkan buffer from device " + sourceDevice
                 + " to device " + destinationDevice);
@@ -804,18 +849,37 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         if (newLength < 0) {
             throw new IllegalArgumentException("Length must be >= 0");
         }
-        if (attached) {
-            throw new UnsupportedOperationException(
-                    "Workspace-owned Vulkan buffers cannot be reallocated in place");
-        }
         long oldLength = this.length;
-        // Native expand copies only the host copy into the new allocation, so a device-side write that never
+        // Native expand and workspace reallocation copy from the host view, so a device-side write that never
         // reached the host would be lost. Graph execution skips the download, so refuse rather than copy stale data.
         synchronizeHostView();
         Pointer special = ptrDataBuffer.specialBuffer();
         if (oldLength > 0 && special != null && !special.isNull() && nativeOps.dbLocality(ptrDataBuffer) > 0) {
             throw new IllegalStateException(
                     "reallocate: the host copy could not be synchronized (graph execution in progress)");
+        }
+        if (attached) {
+            MemoryWorkspace workspace = getParentWorkspace();
+            long keptBytes = Math.multiplyExact(Math.min(oldLength, newLength), getElementSize());
+            long capacity = Math.multiplyExact(newLength, getElementSize());
+            Pointer oldHost = ptrDataBuffer.primaryBuffer();
+            // initialize=true zeroes the block so a grown tail never exposes recycled workspace bytes.
+            Pointer newHost = workspace.alloc(capacity, MemoryKind.HOST, type, true);
+            if (keptBytes > 0 && oldHost != null && !oldHost.isNull()) {
+                Pointer.memcpy(newHost, oldHost, keptBytes);
+            }
+            // HOST_ONLY workspaces return null for DEVICE; setSpecialBuffer(null, ...) must run BEFORE
+            // setPrimaryBuffer so any lazily owned special allocation is released before resizing primary.
+            Pointer newSpecial = workspace.alloc(capacity, MemoryKind.DEVICE, type, false);
+            ptrDataBuffer.setSpecialBuffer(newSpecial, newLength);
+            ptrDataBuffer.setPrimaryBuffer(newHost, newLength);
+            this.length = newLength;
+            this.underlyingLength = newLength;
+            bindPrimaryPointer();
+            if (newLength > 0) {
+                hostWritten();
+            }
+            return this;
         }
         ptrDataBuffer.expand(newLength);
         this.length = newLength;
@@ -886,7 +950,7 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public int targetDevice() {
-        if (ptrDataBuffer == null) {
+        if (released.get() || ptrDataBuffer == null || ptrDataBuffer.isNull()) {
             return affinityManager.getDeviceForCurrentThread();
         }
         int device = ptrDataBuffer.deviceId();
@@ -900,6 +964,11 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public DeviceDescriptor getOwnerDevice() {
+        if (released.get() || (ptrDataBuffer != null && ptrDataBuffer.isNull())) {
+            throw new IllegalStateException(
+                    "BUFFER_LIFECYCLE: getOwnerDevice() called on a CLOSED DataBuffer. " +
+                    "length=" + length + ", type=" + type);
+        }
         if (ownerDevice == null && ptrDataBuffer != null
                 && ptrDataBuffer.allocationDevice() != null
                 && ptrDataBuffer.allocationDevice().getDeviceType() == DeviceType.CPU) {

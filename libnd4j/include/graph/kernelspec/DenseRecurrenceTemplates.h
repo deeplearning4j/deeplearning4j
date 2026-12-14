@@ -1039,15 +1039,17 @@ void emitDenseRecurrenceScalarProgram(Region& g, const DenseRecurrenceProgram& p
     return;
   }
 
-  // ── runtime loop: LOOP sums, recurrent-state ring and LSTM c slot ──────
-  // Scratch layout: `passCount` independent [2-slot h ring (+ 1 c slot for
-  // lstm)] regions, back to back (DenseRecurrenceContract.cpp's
-  // scratchRequest.slotCount == 6 for bidirectional lstmLayer, 3 otherwise/
-  // 2 for gru/sru -- see describeLstmLayer/describeGru/describeSru).
+  // ── runtime loop: LOOP sums, recurrent-state ring and auxiliary slot ────
+  // Scratch layout: `passCount` independent [2-slot h ring (+ 1 aux slot for
+  // lstm's c state or gru's linearBeforeReset==false reset-gated h state)]
+  // regions, back to back (DenseRecurrenceContract.cpp's scratchRequest.slotCount:
+  // 6 for bidirectional lstmLayer, 3 for unidirectional lstmLayer or gru with
+  // linearBeforeReset==false, 2 for linearBeforeReset==true gru / sru / elman).
   const Index units = at(H);
   const Index ringRow = g.mul(batch, units);
   const Index batchCount = at(s.batch);
-  const LongType slotsPerPass = 2 + (lstm ? 1 : 0);
+  const bool hasResetScratch = gru && program.hasCandidateRecurrentProjection;
+  const LongType slotsPerPass = 2 + ((lstm || hasResetScratch) ? 1 : 0);
   const auto passBase = [&](int pass) { return at(static_cast<LongType>(pass) * slotsPerPass * s.batch * H); };
   const auto ringAt = [&](int pass, const Index& slot, const Index& k) {
     return g.add(passBase(pass), g.add(g.mul(g.add(g.mul(slot, batchCount), batch), units), k));
@@ -1087,8 +1089,7 @@ void emitDenseRecurrenceScalarProgram(Region& g, const DenseRecurrenceProgram& p
     const auto hSide = [&](const Index& t, const Index& slot, LongType gate, const Index& h, bool gated,
                            bool addBRc) {
       Value acc = sumOver(H, [&](const Index& k, const Value& carried) {
-        Value prev = g.scratchLoad(ringAt(pass, slot, k));
-        if (gated) prev = stored(g.apply(mul, Values{prev, resetAt(t, slot, k)}, none));
+        Value prev = gated ? g.scratchLoad(cAt(pass, k)) : g.scratchLoad(ringAt(pass, slot, k));
         return g.apply(mac, Values{prev, recurrentWeight(gate, h, k, pass), carried}, none);
       });
       if (addBRc && s.bRc >= 0) acc = g.apply(add, Values{acc, bRcValue(h, pass)}, none);
@@ -1123,6 +1124,12 @@ void emitDenseRecurrenceScalarProgram(Region& g, const DenseRecurrenceProgram& p
         const Value z = g.apply(add, Values{xSide(at_, gate, h), hSide(at_, slot, gate, h, false, false)}, none);
         return biasAfterRecurrent ? withBias(z, biasRowOf(gate), h, pass) : z;
       };
+      if (hasResetScratch) {
+        eachUnit([&](const Index& k) {
+          const Value prev = g.scratchLoad(ringAt(pass, slot, k));
+          g.scratchStore(cAt(pass, k), stored(g.apply(mul, Values{prev, resetAt(at_, slot, k)}, none)));
+        });
+      }
       eachUnit([&](const Index& h) {
         Value state;
         Value output;

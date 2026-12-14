@@ -354,6 +354,12 @@ public class Mmul extends DynamicCustomOp {
 
 
     @Override
+    public boolean requiresZeroedOutput() {
+        double effectiveBeta = numTArguments() > 1 ? getTArgument(1) : beta;
+        return Double.isNaN(effectiveBeta) || effectiveBeta != 0.0;
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> gradients) {
         Preconditions.checkState(arithmetic() == Arithmetic.LEGACY,
                 "SERIAL_FMA is an inference arithmetic contract; its rounded recurrence has no matmul_bp contract");
@@ -544,7 +550,9 @@ public class Mmul extends DynamicCustomOp {
                 : promoteMatmulOutputDataType(a.dataType(), b.dataType());
         char order = serial && (a.ordering() != 'c' || b.ordering() != 'c') ? 'f' : 'c';
         long[] strides = Nd4j.getStrides(outputShape, order);
-        boolean isEmpty = serial && (a.isEmpty() || b.isEmpty());
+        // Decide emptiness from outputShape alone (matching matmul.cpp DECLARE_SHAPE_FN):
+        // K == 0 with non-zero M and N produces a non-empty zero-filled [M, N] output.
+        boolean isEmpty = false;
         for (long dim : outputShape) {
             if (dim == 0) { isEmpty = true; break; }
         }

@@ -165,6 +165,7 @@ DECLARE_TYPES(csr_spgemm) {
 
   // The shape function counts the product's non-zeros from the index operands' values.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->setShapeValueInputs({1, 2, 4, 5});
 }
 
 }  // namespace ops

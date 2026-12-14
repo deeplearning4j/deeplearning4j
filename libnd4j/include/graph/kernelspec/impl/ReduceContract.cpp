@@ -1354,7 +1354,9 @@ static ReduceContract describeReduceContractFor(const SlotDescriptor& slot, int 
     const std::string sourceReason = reduceAxesAdmissionReason(slot);
     if (!sourceReason.empty()) return sourceReason;
     const SlotOperand& axes = slot.inputs[1];
-    if (!DataTypeUtils::isZ(operandLiveType(axes))) return "the axes input is not an integer array";
+    const DataType axesType = operandLiveType(axes);
+    if (!DataTypeUtils::isZ(axesType) && !DataTypeUtils::isR(axesType) && axesType != DataType::BOOL)
+      return "the axes input is not a numeric or boolean array";
     c.axesFromInput = true;
     c.axesSrc = 1;
     if (axes.empty()) return "";
@@ -1457,6 +1459,16 @@ static ReduceContract describeReduceContractFor(const SlotDescriptor& slot, int 
       describeReduceContractCore(programRow, c.inputType, inputShape, raw, emptyIsIdentity, c.keepDims,
                                   biasCorrected, index, legacyStats, lastAxis, expectedIndexType,
                                   operandLiveType(out), out.shape, outLength);
+  if (core.supported() && !core.identity && data.flaggedEmpty && core.count > 0) {
+    // A rank-0 ARRAY_EMPTY input (Nd4j.empty) has empty shape {} whose extent product is 1,
+    // but holds 0 elements; reducing it must fold 0 elements to the monoid identity.
+    core.count = 0;
+    const ReduceExpansion exp = programRow->reduceArgs.expansion;
+    if (index || reduceExpansionIsIndex(exp)) {
+      const bool matchFold = exp == ReduceExpansion::FIRST_MATCH || exp == ReduceExpansion::LAST_MATCH;
+      if (outLength > 0 && !matchFold) return reject("the native index reduction fails on an empty slice");
+    }
+  }
   core.dataSrcs = c.dataSrcs;
   core.outSlot = c.outSlot;
   core.axesFromInput = c.axesFromInput;

@@ -79,7 +79,7 @@ void appendAttentionAuxStages(KernelStages& plan, const AttentionContract& c) {
   const LongType curRows = static_cast<LongType>(c.batch) * c.kvHeads * c.curSeq;
   const LongType curKeyElems = curRows * c.headDim;
   const LongType curValElems = curRows * c.valueDim;
-  if (c.gguf) {
+  if (c.gguf && c.curSeq > 0) {
     // Native writes the cache (kvInPlaceWriteBSHD_, kv_scatter.cpp:332-379) before attending over
     // it (dot_product_attention_v2.cpp:333-334 precede :337-341's keys=keyCache/values=
     // valueCache read), so these two stages must run before the primary stage (part == -1,
@@ -93,10 +93,16 @@ void appendAttentionAuxStages(KernelStages& plan, const AttentionContract& c) {
                        KernelStage{attention_family::kAttentionCacheWriteValuePart, -1, curValElems, 0, {}});
     plan.stages.insert(plan.stages.begin(),
                        KernelStage{attention_family::kAttentionCacheWriteKeyPart, -1, curKeyElems, 0, {}});
+  } else if (c.gguf && c.curSeq == 0) {
+    // Empty current KV window (curSeq == 0): no cache elements to write, but the 1-row
+    // key-stage window check must still run to record KERNEL_STATUS_ATTENTION_CACHE_WINDOW
+    // whenever cache_position lies outside [0, cacheMaxSeq].
+    plan.stages.insert(plan.stages.begin(),
+                       KernelStage{attention_family::kAttentionCacheWriteKeyPart, -1, 1, 0, {}});
   }
-  if (c.presentKeySlot >= 0) plan.stages.push_back(KernelStage{1, -1, curKeyElems, 0, {}});
-  if (c.presentValueSlot >= 0) plan.stages.push_back(KernelStage{2, -1, curValElems, 0, {}});
-  if (c.dualBuffer) {
+  if (c.presentKeySlot >= 0 && curKeyElems > 0) plan.stages.push_back(KernelStage{1, -1, curKeyElems, 0, {}});
+  if (c.presentValueSlot >= 0 && curValElems > 0) plan.stages.push_back(KernelStage{2, -1, curValElems, 0, {}});
+  if (c.dualBuffer || (!c.gguf && c.pastSeq > 0)) {
     const LongType pastRows = static_cast<LongType>(c.batch) * c.kvHeads * c.pastSeq;
     if (c.presentKeySlot >= 0) plan.stages.push_back(KernelStage{3, -1, pastRows * c.headDim, 0, {}});
     if (c.presentValueSlot >= 0) plan.stages.push_back(KernelStage{4, -1, pastRows * c.valueDim, 0, {}});
@@ -273,9 +279,9 @@ std::string attentionDeviceRowRejection(const RowDispatch& d, const LaneTableTra
   const attention_family::AttentionHostRowOperands operands = attention_family::attentionHostRowOperands(d);
   if (!operands.ok()) return operands.reason;
   const bool packed = d.row != nullptr && d.row->attentionArgs.packedHeads;
-  if (!packed && operands.queryRank != 4 && operands.queryRank != 3)
+  if (!packed && operands.queryRank != 4 && operands.queryRank != 3 && operands.queryRank != 2)
     return name + ": a rank-" + std::to_string(operands.queryRank) +
-           " attention operand is neither the packed [B,S,H*D] nor the [B,S,H,D] layout a device lane addresses";
+           " attention operand is neither rank-2 [S,D], packed [B,S,H*D], nor [B,S,H,D]";
   // A native-float bias of any width is read in its own storage and widened to compute (emitDeviceBlockRows'
   // readBias), matching native's <T, B> fused kernels; any other bias storage native casts first.
   if (operands.bias >= 0) {
@@ -494,15 +500,20 @@ AttentionHostRowGraphs attentionHostRowGraphs(const AttentionContract& c) {
 // position expression `pos`, the ONE formula both entry points below evaluate.
 static Expr attentionCacheExclusion(const AttentionContract& c, ExprGraph& graph, const Expr& pos) {
   const Expr key = graph.input(1);
+  // Whole-window refusal rule (helpers/AttentionCacheWindow.h): a window [pos, pos + curSeq) outside
+  // [0, cacheMaxSeq] attends no key (every row is a zero-mass row -> all-zero output).
+  const Expr refused = logicalOr(pos < graph.c(0.0), pos > graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
   // FlashAttentionHelper.cpp:174's unconditional hard prefix cap: keys at or past
   // min(pos + curSeq, cacheMaxSeq) are never read, independent of the causal diagonal below.
   const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
-  Expr excluded = key >= cap;
-  // FlashAttentionHelper.cpp:263's causal diagonal: queryPosition = pos + qi, added only for a causal call. The
-  // hard prefix cap above applies to EVERY in-place cache call (every caller gates on c.causal || c.window > 0 ||
-  // c.gguf), so a non-causal call attends exactly the written prefix, as native does, and the rows past it are
-  // never left to the bias.
-  if (c.causal) excluded = logicalOr(excluded, key > pos + graph.input(0));
+  Expr excluded = logicalOr(refused, key >= cap);
+  // Causal diagonal: right-aligned query row qi sits at max(pos + curSeq - seqQ, 0) + qi.
+  // For curSeq == seqQ (standard write), this simplifies to pos + qi (when pos >= 0);
+  // for curSeq == 0 (empty current window over cache prefix [0, pos)), it gives max(pos - seqQ, 0) + qi.
+  if (c.causal) {
+    const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
+    excluded = logicalOr(excluded, key > qBase + graph.input(0));
+  }
   return excluded;
 }
 
@@ -533,9 +544,13 @@ ExprGraph attentionKeyExcludedGraph(const AttentionContract& c) {
 
 Expr attentionCacheInclusion(const AttentionContract& c, ExprGraph& graph, const Expr& pos) {
   const Expr key = graph.input(1);
+  const Expr fits = logicalAnd(pos >= graph.c(0.0), pos <= graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
   const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
-  Expr included = key < cap;
-  if (c.causal) included = logicalAnd(included, key <= pos + graph.input(0));
+  Expr included = logicalAnd(fits, key < cap);
+  if (c.causal) {
+    const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
+    included = logicalAnd(included, key <= qBase + graph.input(0));
+  }
   return included;
 }
 
@@ -566,9 +581,13 @@ ExprGraph attentionSplitKeyExcludedGraph(const AttentionContract& c) {
     if (c.gguf) {
       const Expr pos =
           graph.inputGather(c.cachePosSrc, std::vector<Expr>(static_cast<size_t>(c.cachePosRank), graph.c(0.0)));
+      const Expr refused = logicalOr(pos < graph.c(0.0), pos > graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
       const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
-      excluded = logicalOr(excluded, key >= cap);
-      if (c.causal) excluded = logicalOr(excluded, key > pos + graph.input(0));
+      excluded = logicalOr(excluded, logicalOr(refused, key >= cap));
+      if (c.causal) {
+        const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
+        excluded = logicalOr(excluded, key > qBase + graph.input(0));
+      }
       return excluded;
     }
     const Expr position =
@@ -590,9 +609,13 @@ ExprGraph attentionSplitKeyIncludedGraph(const AttentionContract& c) {
     if (c.gguf) {
       const Expr pos =
           graph.inputGather(c.cachePosSrc, std::vector<Expr>(static_cast<size_t>(c.cachePosRank), graph.c(0.0)));
+      const Expr fits = logicalAnd(pos >= graph.c(0.0), pos <= graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
       const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
-      included = logicalAnd(included, key < cap);
-      if (c.causal) included = logicalAnd(included, key <= pos + graph.input(0));
+      included = logicalAnd(included, logicalAnd(fits, key < cap));
+      if (c.causal) {
+        const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
+        included = logicalAnd(included, key <= qBase + graph.input(0));
+      }
       return included;
     }
     const Expr position =
@@ -1120,7 +1143,7 @@ Plan planOf(const RowDispatch& d) {
   if (p.dual) {
     p.pastKey = o.pastKey;
     p.pastValue = o.pastValue;
-    if (c.curSeq < 1 || c.pastSeq + c.curSeq != c.seqK)
+    if (c.curSeq < 0 || c.pastSeq + c.curSeq != c.seqK)
       return decline("the split KV buffer's past and current rows do not make up the key extent");
   }
   const auto input = [&](int ordinal) -> const SlotOperand& { return d.slot.inputs.at(static_cast<size_t>(ordinal)); };
@@ -1158,7 +1181,7 @@ Plan planOf(const RowDispatch& d) {
     // it is read (AttentionWholeTemplates.h's positionGrid, the INPUT_GATHERs of the cache-write graphs).
     if (!isIntegerScalarType(input(p.position).type) || elements(input(p.position).shape) != 1)
       return decline("the in-place cache's position is not one integer element");
-    if (c.curSeq < 1 || c.cacheMaxSeq != c.seqK)
+    if (c.curSeq < 0 || c.cacheMaxSeq != c.seqK)
       return decline("the in-place cache's window or length differs from the key extent");
   }
   for (int ordinal : {p.key, p.value, p.pastKey, p.pastValue, p.bias, p.curKey, p.curValue, p.wq, p.wk, p.wv, p.wo})
@@ -1215,6 +1238,9 @@ Plan planOf(const RowDispatch& d) {
     p.biasRank = static_cast<int>(shape.size());
     const auto fits = [](LongType extent, LongType expected) { return extent == 1 || extent == expected; };
     if (p.biasRank < 1 || p.biasRank > 4) return decline("an attention bias is rank 1, 2, 3 or 4");
+    if (p.seqQ != p.seqK && p.biasRank >= 2 && shape[static_cast<size_t>(p.biasRank - 2)] == p.seqK &&
+        shape.back() == p.seqQ)
+      return decline("transposed [.., tv, tq] attention bias runs through the row/device-block attention stages");
     p.biasColumns = shape.back();
     if (p.biasColumns != 1 && p.biasColumns < p.seqK)
       return decline("the bias's column extent " + std::to_string(p.biasColumns) + " is narrower than the key extent " +

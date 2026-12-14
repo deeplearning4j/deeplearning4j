@@ -108,7 +108,7 @@ class VulkanSpirvArtifactIdentityTest {
         assertTrue(lines.contains("capsDenormPreserveMask=5"), "meta: " + lines);
         assertTrue(lines.contains("capsSignedZeroInfNanPreserveMask=3"), "meta: " + lines);
         assertTrue(lines.contains("cacheAbi=" + ops.vulkanSpirvDiskCacheAbi()), "meta: " + lines);
-        assertEquals("vulkan-spirv-disk-cache-v11", ops.vulkanSpirvDiskCacheAbi());
+        assertEquals("vulkan-spirv-disk-cache-v12", ops.vulkanSpirvDiskCacheAbi());
     }
 
     @Test

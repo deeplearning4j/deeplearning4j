@@ -395,6 +395,7 @@ bool registerVLRows(std::string* err) {
                 .alignments({KernelOperandAlignment::SAME_SHAPE})
                 .iArgDefault("height", 0, 2)
                 .iArgDefault("width", 1, 2)
+                .scalar("temperature", 0, 10000.0)
                 .operandExtent(+[](const OperandExtentCall& call) -> std::string {
                   if (call.inputShapes.size() != 1)
                     return "vlm_2d_position_encode: expected 1 input";
@@ -405,15 +406,15 @@ bool registerVLRows(std::string* err) {
                     return "vlm_2d_position_encode: omitted iArgs use native default height=width=14";
                   if (call.iArgs[0] <= 0 || call.iArgs[1] <= 0)
                     return "vlm_2d_position_encode: height and width must be positive";
-                  if (call.numTArgs > 0 && call.tArg(0, 10000.0) != 10000.0)
-                    return "vlm_2d_position_encode: non-default temperature declines to native to preserve double precision";
+                  if (call.tArg(0, 10000.0) <= 0.0)
+                    return "vlm_2d_position_encode: temperature must be positive";
                   if (call.outputShape != in)
                     return "vlm_2d_position_encode: output must match input shape";
                   return "";
                 })
                 .sampleInputShapes(std::vector<std::vector<int64_t>>{{1, 4, 8}})
                 .alternativeSampleCall(std::vector<std::vector<int64_t>>{{1, 5, 10}}, {2, 2})
-                .notes("vlm_2d_position_encode: DOUBLE-scoped 2D sinusoidal delta added in PROMOTED for default temperature=10000.0")
+                .notes("vlm_2d_position_encode: DOUBLE-scoped 2D sinusoidal delta added in PROMOTED for any positive temperature")
                 .body([](ExprGraph& g) {
                   const Expr hRaw = g.argParam(ExprArgSource::IARG, 0);
                   const Expr wRaw = g.argParam(ExprArgSource::IARG, 1);
@@ -452,12 +453,10 @@ bool registerVLRows(std::string* err) {
                   const Expr px = g.binary(ExprOp::SUB, p, g.binary(ExprOp::MUL, py, w));
                   const Expr pos = select(isWidth, px, py);
 
-                  // -9.210340371976184 is -std::log(10000.0): exact DOUBLE base for 1 / 10000^(2*i/quarterDim).
-                  const Expr exponent =
-                      g.binary(ExprOp::DIV,
-                               g.binary(ExprOp::MUL, g.binary(ExprOp::MUL, g.c(-9.210340371976184), g.c(2.0)), iIdx),
-                               safeQ);
-                  const Expr freq = g.unary(ExprOp::EXP, exponent);
+                  // Native: double freq = 1.0 / std::pow(temperature, (2.0 * i) / quarterDim).
+                  const Expr temp = g.scalarParam(0);
+                  const Expr expArg = g.binary(ExprOp::DIV, g.binary(ExprOp::MUL, g.c(2.0), iIdx), safeQ);
+                  const Expr freq = g.binary(ExprOp::DIV, g.c(1.0), g.binary(ExprOp::POW, temp, expArg));
                   const Expr angle = g.binary(ExprOp::MUL, pos, freq);
                   const Expr rawTrig = select(isCos, g.unary(ExprOp::COS, angle), g.unary(ExprOp::SIN, angle));
                   const int32_t end = static_cast<int32_t>(g.nodes().size());
@@ -525,17 +524,26 @@ bool registerVLRows(std::string* err) {
                   const LongType fmt = call.iArg(0, 0);
                   if (fmt != 0 && fmt != 1) return "vlm_image_preprocess: dataFormat must be 0 (NCHW) or 1 (NHWC)";
                   const LongType channels = fmt == 1 ? in[3] : in[1];
-                  if (channels != 3)
-                    return "vlm_image_preprocess: MAP body covers 3-channel RGB (non-3-channel averaged branch runs native)";
-                  if (call.tArg(3, 0.229) == 0.0 || call.tArg(4, 0.224) == 0.0 || call.tArg(5, 0.225) == 0.0)
-                    return "vlm_image_preprocess: standard deviations must be non-zero";
+                  if (channels <= 0)
+                    return "vlm_image_preprocess: channel extent must be positive";
+                  const double sR = call.tArg(3, 0.229);
+                  const double sG = call.tArg(4, 0.224);
+                  const double sB = call.tArg(5, 0.225);
+                  if (channels == 3) {
+                    if (sR == 0.0 || sG == 0.0 || sB == 0.0)
+                      return "vlm_image_preprocess: standard deviations must be non-zero";
+                  } else {
+                    const double stdAvg = (sR + sG + sB) / 3.0f;
+                    if (stdAvg == 0.0)
+                      return "vlm_image_preprocess: mean of standard deviations must be non-zero";
+                  }
                   if (call.outputShape != in) return "vlm_image_preprocess: output must match input shape";
                   return "";
                 })
                 .sampleInputShapes(std::vector<std::vector<int64_t>>{{1, 3, 2, 2}})
                 .alternativeSampleCall(std::vector<std::vector<int64_t>>{{1, 2, 2, 3}}, {1})
                 .alternativeSampleCall(std::vector<std::vector<int64_t>>{{1, 2, 2, 2}}, {0})
-                .notes("vlm_image_preprocess: 3-channel RGB per-channel (x - mean_c) / std_c for NCHW and NHWC")
+                .notes("vlm_image_preprocess: 3-channel RGB per-channel and non-3-channel averaged (x - mean) / std for NCHW and NHWC")
                 .body([](ExprGraph& g) {
                   const auto idx = [&g](Expr node) {
                     g.setNodePolicy(node, DataType::INT64, false);
@@ -543,12 +551,25 @@ bool registerVLRows(std::string* err) {
                   };
                   const Expr zeroI = idx(g.c(0.0));
                   const Expr oneI = idx(g.c(1.0));
+                  const Expr threeI = idx(g.c(3.0));
                   const Expr isNhwc = idx(g.binary(ExprOp::CMP_EQ, idx(g.argParam(ExprArgSource::IARG, 0)), oneI));
+                  const Expr cExtent = idx(select(isNhwc, idx(g.outputExtent(3)), idx(g.outputExtent(1))));
+                  const Expr isRgb = idx(g.binary(ExprOp::CMP_EQ, cExtent, threeI));
                   const Expr c = idx(select(isNhwc, idx(g.outputCoord(3)), idx(g.outputCoord(1))));
                   const Expr isC0 = idx(g.binary(ExprOp::CMP_EQ, c, zeroI));
                   const Expr isC1 = idx(g.binary(ExprOp::CMP_EQ, c, oneI));
-                  const Expr mean = select(isC0, g.scalarParam(0), select(isC1, g.scalarParam(1), g.scalarParam(2)));
-                  const Expr stdv = select(isC0, g.scalarParam(3), select(isC1, g.scalarParam(4), g.scalarParam(5)));
+                  const Expr mR = g.scalarParam(0);
+                  const Expr mG = g.scalarParam(1);
+                  const Expr mB = g.scalarParam(2);
+                  const Expr sR = g.scalarParam(3);
+                  const Expr sG = g.scalarParam(4);
+                  const Expr sB = g.scalarParam(5);
+                  const Expr meanRgb = select(isC0, mR, select(isC1, mG, mB));
+                  const Expr stdRgb = select(isC0, sR, select(isC1, sG, sB));
+                  const Expr meanAvg = g.binary(ExprOp::DIV, g.binary(ExprOp::ADD, g.binary(ExprOp::ADD, mR, mG), mB), g.c(3.0));
+                  const Expr stdAvg = g.binary(ExprOp::DIV, g.binary(ExprOp::ADD, g.binary(ExprOp::ADD, sR, sG), sB), g.c(3.0));
+                  const Expr mean = select(isRgb, meanRgb, meanAvg);
+                  const Expr stdv = select(isRgb, stdRgb, stdAvg);
                   const Expr centered = storageRound(g.binary(ExprOp::SUB, g.input(0), mean));
                   return g.binary(ExprOp::DIV, centered, stdv);
                 })

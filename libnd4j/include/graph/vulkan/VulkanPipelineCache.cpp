@@ -1576,9 +1576,11 @@ VkPipeline VulkanPipelineCache::createComputePipeline(
   // a VkPipelineCache holding only this entry's data: seeded from
   // <key>.<deviceTag>.vkpc when that file was built from exactly these
   // inputs, and written back when the creation added driver data (a compile).
-  // Per-entry files have no budget and no generation retirement; they are
-  // purged and reported with the other cache tiers. With binaries off, the
-  // device-lifetime in-memory cache serves (VK_NULL_HANDLE when absent).
+  // Per-entry files obey the shared KernelArtifactStore LRU budget
+  // (Environment::dspKernelArtifactCacheMaxBytes) and hit-recency refresh,
+  // matching Triton and Tier-1 SPIR-V, and are purged and reported with the
+  // other cache tiers. With binaries off, the device-lifetime in-memory cache
+  // serves (VK_NULL_HANDLE when absent).
   const bool persistBinary =
       !artifactKey.empty() && VulkanSpirvDiskCache::pipelineBinariesActive();
   std::string deviceTag;

@@ -93,7 +93,13 @@ DECLARE_TYPES(dynamic_stitch) {
   // DYNAMIC_OUTPUT_SIZE: output dim0 is reduceNumber(Max) + 1 over every index input -- a full
   // scan of the main index payloads (not a tiny control) -- so the output size is genuine
   // runtime-data sizing, never shape-cacheable, never CUDA-graph capturable.
+  // Inputs 0..numPartitions-1 hold the partition indices whose max determines output dim 0;
+  // index p is an index input iff numInputs >= 2 * (p + 1).
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->setShapeValueInputs({0});
+  for (int p = 1; p < 16; ++p) {
+    getOpDescriptor()->addShapeValueInputs({p}, 2 * (p + 1));
+  }
 }
 
 DECLARE_SHAPE_FN(dynamic_stitch) {

@@ -7585,12 +7585,30 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             String[] requestedGradVars = null;
             if (gradientVars != null) {
                 List<String> filtered = new ArrayList<>();
+                List<String> requestedPlaceholders = new ArrayList<>();
                 for (String gv : gradientVars) {
                     Variable v = variables.get(gv);
                     if (v != null && v.getVariable() != null && v.getVariable().dataType().isFPType()
-                            && v.getVariable().getVariableType() != VariableType.CONSTANT
-                            && v.getVariable().getVariableType() != VariableType.PLACEHOLDER) {
-                        filtered.add(gv);
+                            && v.getVariable().getVariableType() != VariableType.CONSTANT) {
+                        if (v.getVariable().getVariableType() == VariableType.PLACEHOLDER) {
+                            requestedPlaceholders.add(gv);
+                        } else {
+                            filtered.add(gv);
+                        }
+                    }
+                }
+                if (filtered.isEmpty() && !requestedPlaceholders.isEmpty()) {
+                    boolean hasTrainableFpVar = false;
+                    for (Variable v : variables.values()) {
+                        if (v != null && v.getVariable() != null
+                                && v.getVariable().getVariableType() == VariableType.VARIABLE
+                                && v.getVariable().dataType().isFPType()) {
+                            hasTrainableFpVar = true;
+                            break;
+                        }
+                    }
+                    if (!hasTrainableFpVar) {
+                        filtered.addAll(requestedPlaceholders);
                     }
                 }
                 requestedGradVars = filtered.isEmpty() ? null : filtered.toArray(new String[0]);

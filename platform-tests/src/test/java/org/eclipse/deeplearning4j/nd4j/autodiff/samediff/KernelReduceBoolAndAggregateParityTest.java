@@ -298,7 +298,7 @@ class KernelReduceBoolAndAggregateParityTest {
     @MethodSource("boolCases")
     @Order(1)
     void boolSameModeReductionCpuMlirBitExact(BoolCase c) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR lane targets the native CPU backend");
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "CPU-MLIR lane targets the native CPU backend");
 
         INDArray input = fromBoolData(c.data, c.shape);
         try {
@@ -418,7 +418,7 @@ class KernelReduceBoolAndAggregateParityTest {
     @Test
     @Order(5)
     void everyBoolReductionRowLaneRan() {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR lane targets the native CPU backend");
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "CPU-MLIR lane targets the native CPU backend");
         Set<String> expectedRows = new HashSet<>(Arrays.asList("reduce_sum", "reduce_prod", "reduce_max", "reduce_min"));
         Set<String> missing = new HashSet<>(expectedRows);
         missing.removeAll(LANE_GENERATED_ROWS);
@@ -587,7 +587,7 @@ class KernelReduceBoolAndAggregateParityTest {
     @MethodSource("aggCases")
     @Order(3)
     void aggregateComputeCpuMlirBitExact(AggCase c) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR lane targets the native CPU backend");
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "CPU-MLIR lane targets the native CPU backend");
 
         INDArray input = fromAggBits(c.inputDtype, c.data, c.shape);
         try {
@@ -728,7 +728,7 @@ class KernelReduceBoolAndAggregateParityTest {
     @Test
     @Order(6)
     void everyAggregateReductionRowLaneRan() {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR lane targets the native CPU backend");
+        assumeTrue(Nd4j.getEnvironment().isCPU(), "CPU-MLIR lane targets the native CPU backend");
         Set<String> expectedRows = new HashSet<>(Arrays.asList(
                 "reduce_mean", "reduce_norm1", "reduce_norm2", "reduce_sqnorm", "reduce_norm_max"));
         Set<String> missing = new HashSet<>(expectedRows);

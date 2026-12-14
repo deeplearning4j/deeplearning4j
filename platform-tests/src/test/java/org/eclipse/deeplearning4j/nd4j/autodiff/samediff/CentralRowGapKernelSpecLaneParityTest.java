@@ -721,6 +721,8 @@ class CentralRowGapKernelSpecLaneParityTest {
     @MethodSource("distillationDeclineCases")
     void distillationDeclinedCallsRunNative(LaneUnderTest lane) throws Exception {
         lane.requireRunnable();
+        assumeTrue(lane != LaneUnderTest.VULKAN,
+                "Vulkan is device-only and has no non-KernelSpec native fallback for intentionally declined calls");
         INDArray student = distillationLogits(DataType.FLOAT, new long[] {3, 7}, 0, 0.7, SPREAD, false);
         INDArray teacher = distillationLogits(DataType.FLOAT, new long[] {3, 7}, 5, 0.45, SPREAD, true);
         INDArray[] wideLabel = new INDArray[] {student, teacher,

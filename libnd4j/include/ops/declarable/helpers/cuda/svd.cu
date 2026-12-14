@@ -570,6 +570,43 @@ void svd(LaunchContext* context, NDArray* x, const std::vector<NDArray*>& outArr
   NDArray* U = outArrs[1];
   NDArray* V = outArrs[2];
 
+  // cuSolver gesvdj supports FLOAT32 and DOUBLE directly; promote narrow float types
+  // (e.g. HALF, BFLOAT16) to FLOAT32 work buffers and narrow results back on device.
+  if (x->dataType() != FLOAT32 && x->dataType() != DOUBLE) {
+    NDArray* xWork = x->cast(FLOAT32);
+    std::vector<LongType> sShape(S->shapeOf(), S->shapeOf() + S->rankOf());
+    NDArray* sWork = new NDArray(S->ordering(), sShape, FLOAT32, context);
+    NDArray* uWork = nullptr;
+    NDArray* vWork = nullptr;
+    if (calcUV && U != nullptr) {
+      std::vector<LongType> uShape(U->shapeOf(), U->shapeOf() + U->rankOf());
+      uWork = new NDArray(U->ordering(), uShape, FLOAT32, context);
+    }
+    if (calcUV && V != nullptr) {
+      std::vector<LongType> vShape(V->shapeOf(), V->shapeOf() + V->rankOf());
+      vWork = new NDArray(V->ordering(), vShape, FLOAT32, context);
+    }
+    try {
+      svd(context, xWork, {sWork, uWork, vWork}, fullUV, calcUV, switchNum);
+      S->assign(sWork);
+      if (calcUV) {
+        if (U != nullptr) U->assign(uWork);
+        if (V != nullptr) V->assign(vWork);
+      }
+    } catch (...) {
+      delete xWork;
+      delete sWork;
+      delete uWork;
+      delete vWork;
+      throw;
+    }
+    delete xWork;
+    delete sWork;
+    delete uWork;
+    delete vWork;
+    return;
+  }
+
   NDArray::prepareSpecialUse({S, U, V}, {x});
 
   if (x->rankOf() == 2) {

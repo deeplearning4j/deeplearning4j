@@ -54,9 +54,7 @@
 #include <system/config/DispatchEpoch.h>
 #include <graph/DspStreamGuard.h>
 #include <execution/LaunchContext.h>
-#if !defined(SD_VULKAN)
 #include <graph/cpu/FunctionalReplayHandle.h>
-#endif
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
 #include <ops/declarable/helpers/rms_norm.h>
 #include <ops/declarable/helpers/layer_norm.h>
@@ -2244,6 +2242,20 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         std::any_of(chain.begin(), chain.end(), [&request](GraphBackend* candidate) {
           return candidate != nullptr && candidate->planningPolicy(request).supportsDataDependentExtents;
         })));
+  // A segment rebuilt after freeze (shapeKeyState.neverCompiled() with executionCount > 0)
+  // behind a dynamic boundary can still hold stale outputSlots_ extents from the prior call
+  // while its boundary input already carries this call's live extent. Refresh its extents
+  // via slot-by-slot warmup before rejecting admission on the stale (live-in, stale-out) pair.
+  const bool unprovenDynamicRefresh =
+      admitted.empty() && !admissionAwaitsExtents &&
+      seg.def.hasDynamicBoundaryInputs &&
+      seg.def.shapeKeyState.neverCompiled() &&
+      seg.exec.executionCount > 0 &&
+      std::any_of(chain.begin(), chain.end(), [&request](GraphBackend* candidate) {
+        return candidate != nullptr && candidate->isAvailable() &&
+               candidate->isResolvable(request) &&
+               candidate->planningPolicy(request).supportsDataDependentExtents;
+      });
   auto rejectUnadmitted = [&]() -> DspExecutionResult {
     std::string tried;
     for (size_t i = 0; i < chain.size(); i++) {
@@ -2332,6 +2344,17 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
               std::to_string(static_cast<int>(graphExecutionMode_)) + ": " + reasons);
       return Status::KERNEL_FAILURE;
     }
+    if (graphExecutionMode_ == GraphExecutionMode::GEM_PORTABLE_REPLAY &&
+        ModeContract::forMode(graphExecutionMode_).allowsFallback) {
+      seg.resetGraphBackend();
+      seg.def.selectedBackend = SelectedBackend::EMULATED_REPLAY;
+      SegmentLifecycle::prepareFunctionalReplayHandoff(
+          seg.exec, seg.def.startSlot, seg.def.endSlot);
+      DSP_DIAG(BACKEND,
+               "cascade: PORTABLE_REPLAY admission declined seg[%d-%d]; ownership -> explicit replay (%s)",
+               seg.def.startSlot, seg.def.endSlot, reasons.c_str());
+      return executeSegmentEmulatedReplay(seg, externalArrays, numExt, stream);
+    }
     SegmentLifecycle::markNotFusible(seg.exec, "cascade_admission_rejected",
                                      seg.def.startSlot, seg.def.endSlot);
     DSP_DIAG(BACKEND,
@@ -2379,7 +2402,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
       sealedDriftRefresh = true;
     }
   }
-  if (admitted.empty() && !admissionAwaitsExtents) return rejectUnadmitted();
+  if (admitted.empty() && !admissionAwaitsExtents && !unprovenDynamicRefresh) return rejectUnadmitted();
 
   // ADR-0167 observability: "which backend won and why" per segment. The
   // structured, test-queryable form of this same answer is
@@ -2503,8 +2526,14 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
 
   // Warmup must happen before any backend tries to compile (needs output shapes)
   bool warmedUpThisCall = false;
-  if (seg.exec.executionCount == 0) {
-    auto warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+  if (seg.exec.executionCount == 0 || unprovenDynamicRefresh) {
+    Status warmupStatus = Status::OK;
+    if (unprovenDynamicRefresh) {
+      ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
+      warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+    } else {
+      warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+    }
     DSP_DIAG(EXECUTE, "executeSegmentWithGraphBackend: warmup %s for seg[%d-%d], executionCount→%d",
              warmupStatus == Status::OK ? "OK" : "FAILED",
              seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount);
@@ -2519,8 +2548,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
   }
 
   // The warmup recorded the output extents the first admission lacked
-  // (admissionAwaitsExtents above): decide admission again from them.
-  if (admissionAwaitsExtents) {
+  // (admissionAwaitsExtents / unprovenDynamicRefresh above): decide admission again from them.
+  if (admissionAwaitsExtents || unprovenDynamicRefresh) {
     admitted.clear();
     if (GraphBackend* firstAdmitted = GraphBackendResolver::resolveFirstAdmitted(
             request, chain, slots_, seg.def.startSlot, seg.def.endSlot,
@@ -2529,6 +2558,35 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     }
     expandedAllAdmitted = admitted.empty();
     if (admitted.empty()) return rejectUnadmitted();
+  }
+
+  // Portable replay promises a FunctionalReplay handoff for zero-device-work
+  // (identity/view-only) segments, matching CUDA's empty-graph handoff while
+  // keeping buildSegments()'s materialized segment count intact and never
+  // violating ADR-0141 by rejecting after backend admission.
+  if (graphExecutionMode_ == GraphExecutionMode::GEM_PORTABLE_REPLAY &&
+      ModeContract::forMode(graphExecutionMode_).allowsFallback &&
+      !request.explicitSegmentOverride && !seg.exec.segPhase.isSealed()) {
+    bool hasDeviceWork = false;
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+      if (slotRecordsDeviceWork(slots_[s])) {
+        hasDeviceWork = true;
+        break;
+      }
+    }
+    if (!hasDeviceWork) {
+      seg.resetGraphBackend();
+      seg.def.selectedBackend = SelectedBackend::EMULATED_REPLAY;
+      SegmentLifecycle::prepareFunctionalReplayHandoff(
+          seg.exec, seg.def.startSlot, seg.def.endSlot);
+      DSP_DIAG(BACKEND,
+               "cascade: PORTABLE_REPLAY zero-device-work seg[%d-%d]; ownership -> explicit replay",
+               seg.def.startSlot, seg.def.endSlot);
+      if (warmedUpThisCall) {
+        return DspExecutionResult(Status::OK, false, true);
+      }
+      return executeSegmentEmulatedReplay(seg, externalArrays, numExt, stream);
+    }
   }
 
   // Try each admitted backend in shared resolver order.
@@ -3924,8 +3982,6 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   backend->clearNativeSlotExecutor();
 #endif
 
-  if (status == Status::OK) recordBackendExecution(seg);
-
   DSP_DIAG(EXECUTE, "POST-EXECUTE: seg[%d-%d] backend=%s status=%s (%d)",
            seg.def.startSlot, seg.def.endSlot, backendName,
            statusName_seg(status), static_cast<int>(status));
@@ -3952,6 +4008,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     // artifact is its steady-state executable; it reaches SEALED without being
     // mislabeled as, or wrapped in, a platform replay handle.
     seg.setResolvedGraphBackend(backend, request);
+    recordBackendExecution(seg);
     // ADR-0141: a sealed segment never binds a written input that partially overlaps one of its outputs.
     if (!seg.exec.segPhase.isSealed())
       sd::graph::requireSegmentWrittenInputsDisjoint(slots_, seg.def.startSlot, seg.def.endSlot, externalArrays, numExt,
@@ -5092,7 +5149,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 #endif
   };
 
-#if !defined(SD_VULKAN)
   auto* functionalHandle =
       dynamic_cast<FunctionalReplayHandle*>(seg.exec.replayHandle.get());
   auto recordFunctionalCommand =
@@ -5289,7 +5345,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     functionalReplayCompleted = true;
   }
-#endif
 
   const bool sbsProfileTiming =
       DSP_DIAG_ENABLED(TIMING) && dspDiagLevel() == DSP_LEVEL_FULL &&
@@ -5534,7 +5589,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
           if (batchStatus == Status::OK) {
             noteBatchedGemmGroupDispatched(bgIdx, stepIdx, seg);
-#if !defined(SD_VULKAN)
             if (!recordFunctionalCommand(
                     FunctionalReplayCommandType::EXECUTE_BATCHED_GEMM,
                     stepIdx, bgIdx)) {
@@ -5543,7 +5597,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                        bgIdx, stepIdx);
               return Status::BAD_GRAPH;
             }
-#endif
             for (int groupSlot : bgGroup.slotIndices) {
               recordSlotOpSanity(
                   "SLOT_BY_SLOT_BATCH", seg.def.startSlot, groupSlot,
@@ -5564,7 +5617,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           // Non-first member: output already computed by this invocation's batch call.
           // The program still records the slot, so a replay re-reads whether the
           // batch ran before it skips.
-#if !defined(SD_VULKAN)
           if (!recordFunctionalCommand(
                   FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx)) {
             DSP_DIAG(EXECUTE,
@@ -5572,7 +5624,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                      stepIdx);
             return Status::BAD_GRAPH;
           }
-#endif
           stepIdx++;
           continue;
         }
@@ -5626,7 +5677,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             }
           }
           slot.bumpGeneration();
-#if !defined(SD_VULKAN)
           if (!recordFunctionalCommand(
                   FunctionalReplayCommandType::FORWARD_IDENTITY,
                   stepIdx)) {
@@ -5635,7 +5685,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                      stepIdx);
             return Status::BAD_GRAPH;
           }
-#endif
           recordSlotOpSanity(
               "SLOT_BY_SLOT_IDENTITY", seg.def.startSlot, stepIdx,
               slots_, outputSlots_, totalOutputSlots_, diagnosticExecuteCount(),
@@ -6095,9 +6144,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-#if !defined(SD_VULKAN)
-    // Functional replay is a host backend. Vulkan records complete hardware
-    // segments through VulkanSegmentRecorder and never enters this slot path.
     bool skipFunctionalRecord =
         slot.frozenConstantSlot() || slot.fusedChain.isFusedChainTail;
     if (!skipFunctionalRecord &&
@@ -6108,7 +6154,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                stepIdx, slot.ident.opName.c_str());
       return Status::BAD_GRAPH;
     }
-#endif
 
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
     if (reclaimCpuIntermediates) {
@@ -6399,7 +6444,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 // replay failures without needing actual CUDA graph capture.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-#if !defined(SD_VULKAN)
 namespace {
 
 FunctionalReplayPointerBinding snapshotFunctionalReplayPointer(
@@ -6581,7 +6625,6 @@ Status buildFunctionalReplayPointerSnapshot(
 }
 
 }  // namespace
-#endif
 
 LongType NativeDynamicShapePlan::computeSegmentInputAddrKeyPortable(
     GraphSegment& seg, NDArray** externalInputs, int numExt) {
@@ -7120,7 +7163,6 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   bool functionalProgramReady = false;
   bool functionalCaptureStarted = false;
   bool functionalReplayExpected = false;
-#if !defined(SD_VULKAN)
   int functionalReplayCountBefore = 0;
   int functionalReplayDelta = 0;
   // Re-entrancy-safe thread-local scratch reuse for pointer snapshots (avoids 91+ malloc/free per token).
@@ -7215,7 +7257,6 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
       return pointerStatus;
     }
   }
-#endif
 
   const bool diagEmulated = DSP_DIAG_ENABLED(EMULATED_REPLAY);
   const auto tSlotStart =
@@ -7250,7 +7291,6 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
           seg, externalArrays, numExt, stream);
     }
   } catch (...) {
-#if !defined(SD_VULKAN)
     if (functionalCaptureStarted && functionalHandle != nullptr) {
       functionalHandle->abortCapture();
     }
@@ -7261,7 +7301,6 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
               ? "functional_replay_capture_exception"
               : "functional_replay_execution_exception");
     }
-#endif
     throw;
   }
 
@@ -7302,7 +7341,6 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
     DSP_DIAG(EMULATED_REPLAY,
              "  ** EXECUTION FAILED: status=%s (%d)",
              statusName_seg(status), static_cast<int>(status));
-#if !defined(SD_VULKAN)
     if (functionalCaptureStarted && functionalHandle != nullptr) {
       functionalHandle->abortCapture();
     }
@@ -7313,11 +7351,9 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
               ? "functional_replay_capture_failed"
               : "functional_replay_execution_failed");
     }
-#endif
     return status;
   }
 
-#if !defined(SD_VULKAN)
   if (functionalCaptureStarted) {
     if (!functionalHandle->endCapture(nullptr) ||
         !functionalHandle->finalize()) {
@@ -7401,7 +7437,6 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
     seg.exec.lastReplayExecCount = executeCount_;
     totalGraphReplays_ += functionalReplayDelta;
   }
-#endif
 
   // ── EMULATED_REPLAY segPhase lifecycle transitions ─────────────────────
   // The first pass warms the segment. The second pass records and publishes an

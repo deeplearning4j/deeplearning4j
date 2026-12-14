@@ -223,15 +223,19 @@ class SD_LIB_EXPORT VulkanSpirvDiskCache {
   // size the pipeline was created from), uint32 opName length, the opName
   // bytes, uint64 driver-data length, the driver data. An entry whose input
   // hash differs from the pipeline being created is never handed to the
-  // driver; it is overwritten after the compile. There is no size budget and
-  // no generation retirement: entries are as numerous as Tier-1 entries and
-  // are purged with them (purge/report, VulkanDiskCacheInventory).
+  // driver; it is overwritten after the compile. Tier 2 obeys the exact same
+  // KernelArtifactStore LRU size budget (Environment::dspKernelArtifactCacheMaxBytes,
+  // ND4J_KERNEL_ARTIFACT_CACHE_MAX_BYTES) and hit-recency refresh rules as Triton
+  // and Tier 1 (spirv_cache).
 
   /** Tier 2 enabled AND not bypassed by alwaysCompile. */
   static bool pipelineBinariesActive();
 
   /** configured pipelineCacheDir → ~/.kompile/cache/vulkan/pipeline_cache. */
   static std::string pipelineBinaryDir();
+
+  /** The Tier-2 pipeline-binary tier as a KernelArtifactStore layout (shared LRU budget + hit recency). */
+  static KernelArtifactLayout pipelineBinaryLayout();
 
   /** <pipelineBinaryDir>/<key>.<deviceTag>.vkpc */
   static std::string pipelineBinaryPath(const std::string& key, const std::string& deviceTag);

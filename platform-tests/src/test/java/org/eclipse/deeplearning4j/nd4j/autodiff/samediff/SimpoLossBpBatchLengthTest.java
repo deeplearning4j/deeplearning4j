@@ -111,12 +111,12 @@ class SimpoLossBpBatchLengthTest {
 
         final boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
         LaneUnderTest.LanePin pin = null;
-        try (SameDiff sd = SameDiff.create()) {
+        try (DspDiagnostics.Scope diagScope = DspDiagnostics.scope(
+                     DspDiagnostics.COMPILE | DspDiagnostics.FUSION | DspDiagnostics.JIT
+                             | DspDiagnostics.FALLBACK | DspDiagnostics.GRAPH_REPLAY);
+             SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
             DspDiagnostics.clear();
-            DspDiagnostics.setCategories(
-                    DspDiagnostics.COMPILE | DspDiagnostics.FUSION | DspDiagnostics.JIT | DspDiagnostics.FALLBACK);
-            DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
 
             build(sd, c.gradLength);
             sd.setGraphExecutionMode(c.lane.mode);

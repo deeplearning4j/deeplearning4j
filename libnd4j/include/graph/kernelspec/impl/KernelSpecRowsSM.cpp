@@ -248,6 +248,7 @@ bool registerSMRows(std::string* err) {
     extern const RowGraph kTopKRenormGraph;
     extern const RowGraph kTopKRenormRank1Graph;
     extern const RowGraph kTopKRenormNoFilterGraph;
+    extern const RowGraph kTopKRenormRank1NoFilterGraph;
     require(KernelSpecBuilder("top_k_renorm")
                 .category(KernelCategory::FUSED_LLM)
                 .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
@@ -256,7 +257,8 @@ bool registerSMRows(std::string* err) {
                 .iArgDefault("k", 0, 3)
                 .sampleInputShapes({{3, 7}})
                 .composite(&kTopKRenormGraph)
-                .compositeAlternatives({&kTopKRenormRank1Graph, &kTopKRenormNoFilterGraph})
+                .compositeAlternatives({&kTopKRenormRank1Graph, &kTopKRenormNoFilterGraph,
+                                        &kTopKRenormRank1NoFilterGraph})
                 .registerSpec(&rowErr));
   }
 #endif

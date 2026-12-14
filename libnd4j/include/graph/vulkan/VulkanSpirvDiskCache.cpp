@@ -96,10 +96,14 @@ namespace {
 // execution modes. v10 keys omitted them, so two devices that differed only in float controls shared an entry, and a
 // flushing device could be served SPIR-V lowered without the subnormal pass (INC-35b88cdc0bb9). v10 entries and
 // bundles must not be served.
+// v12: VulkanWideIntegerDivisionPass keeps the 64-bit fallback in a separate branch using exact software
+// shift-subtract division (zero 64-bit OpSDiv/OpUDiv/OpSRem/OpUMod in SPIR-V): NVIDIA's Vulkan driver miscompiles
+// chained 64-bit divisions even behind an arith.select (observed on trace [1000, 2, 5] matrix_diag_part). v11
+// cached shaders that still hold 64-bit OpSDiv/OpUDiv must not be served.
 // This literal must equal SdxModelCompiler.VULKAN_SPIRV_CACHE_ABI (nd4j-sdx-model); the SDX compiler admits
 // prebuilt Vulkan bundles only at that ABI, and
 // org.nd4j.dsp.model.SdxVulkanCacheAbiContractTest (platform-tests) lints the two in lockstep.
-constexpr const char* VULKAN_SPIRV_DISK_CACHE_ABI = "vulkan-spirv-disk-cache-v11";
+constexpr const char* VULKAN_SPIRV_DISK_CACHE_ABI = "vulkan-spirv-disk-cache-v12";
 constexpr uint32_t SPIRV_MAGIC = 0x07230203u;
 // Vulkan version encoding is VK_MAKE_API_VERSION(0, major, minor, 0). Keep
 // these local so this portable cache helper has no Vulkan-header dependency.
@@ -436,6 +440,15 @@ std::string VulkanSpirvDiskCache::pipelineBinaryDir() {
       sd::config::VulkanConfig::getInstance().pipelineCacheDir(), "pipeline_cache");
 }
 
+KernelArtifactLayout VulkanSpirvDiskCache::pipelineBinaryLayout() {
+  KernelArtifactLayout layout;
+  layout.tier = "vulkan_pipeline_binary";
+  layout.filePrefix = "";
+  layout.payloadExtension = ".vkpc";
+  layout.cacheDir = pipelineBinaryDir();
+  return layout;
+}
+
 std::string VulkanSpirvDiskCache::pipelineBinaryPath(const std::string& key,
                                                      const std::string& deviceTag) {
   return pipelineBinaryDir() + "/" + key + "." + deviceTag + ".vkpc";
@@ -467,6 +480,7 @@ bool VulkanSpirvDiskCache::loadPipelineBinary(const std::string& key, const std:
       driverData.clear();
       return false;
     }
+    KernelArtifactStore::touchCacheEntry(pipelineBinaryLayout(), dir, path);
     return true;
   }
 
@@ -504,6 +518,7 @@ bool VulkanSpirvDiskCache::loadPipelineBinary(const std::string& key, const std:
                 base->bytes.data() + static_cast<size_t>(header.baseOffset),
                 static_cast<size_t>(header.baseLength));
   }
+  KernelArtifactStore::touchCacheEntry(pipelineBinaryLayout(), dir, path);
   return true;
 }
 
@@ -513,6 +528,8 @@ bool VulkanSpirvDiskCache::storePipelineBinary(const std::string& key, const std
   if (key.empty() || deviceTag.empty() || driverData == nullptr || bytes == 0) return false;
   const std::string dir = pipelineBinaryDir();
   if (!KernelArtifactStore::ensureDir(dir)) return false;
+  const KernelArtifactLayout layout = pipelineBinaryLayout();
+  const std::string finalPath = dir + "/" + key + "." + deviceTag + ".vkpc";
   const uint32_t opNameBytes = static_cast<uint32_t>(std::min<size_t>(opName.size(), 4096u));
   const uint64_t driverBytes = static_cast<uint64_t>(bytes);
   const char* raw = static_cast<const char*>(driverData);
@@ -552,7 +569,7 @@ bool VulkanSpirvDiskCache::storePipelineBinary(const std::string& key, const std
       file.append(reinterpret_cast<const char*>(&suffixBytes), sizeof(suffixBytes));
       if (prefixBytes > 0) file.append(raw, static_cast<size_t>(prefixBytes));
       if (suffixBytes > 0) file.append(raw + match.dstOffset + match.length, static_cast<size_t>(suffixBytes));
-      return KernelArtifactStore::atomicWrite(dir + "/" + key + "." + deviceTag + ".vkpc", file.data(), file.size());
+      return KernelArtifactStore::writeCachePayloadAndTrim(layout, dir, key, finalPath, file.data(), file.size());
     }
   }
 
@@ -565,7 +582,7 @@ bool VulkanSpirvDiskCache::storePipelineBinary(const std::string& key, const std
   file.append(opName.data(), opNameBytes);
   file.append(reinterpret_cast<const char*>(&driverBytes), sizeof(driverBytes));
   file.append(raw, bytes);
-  return KernelArtifactStore::atomicWrite(dir + "/" + key + "." + deviceTag + ".vkpc", file.data(), file.size());
+  return KernelArtifactStore::writeCachePayloadAndTrim(layout, dir, key, finalPath, file.data(), file.size());
 }
 
 std::string VulkanSpirvDiskCache::pipelineBinaryOpName(const std::string& path) {

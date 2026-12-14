@@ -411,6 +411,29 @@ bool KernelArtifactStore::atomicWrite(const std::string& finalPath, const void* 
   return atomicWriteImpl(finalPath, data, bytes, /*durableSync=*/false);
 }
 
+void KernelArtifactStore::touchCacheEntry(const KernelArtifactLayout& layout, const std::string& dir,
+                                          const std::string& path) {
+  if (!isCacheDirectory(layout, dir) || path.empty()) return;
+  std::error_code touchEc;
+  fs::last_write_time(path, fs::file_time_type::clock::now(), touchEc);
+}
+
+bool KernelArtifactStore::writeCachePayloadAndTrim(const KernelArtifactLayout& layout, const std::string& dir,
+                                                   const std::string& key, const std::string& finalPath,
+                                                   const void* data, size_t bytes) {
+  if (dir.empty() || key.empty() || finalPath.empty() || data == nullptr || bytes == 0) return false;
+  if (!ensureDir(dir)) return false;
+  const bool cacheDirectory = isCacheDirectory(layout, dir);
+  const int64_t replacedBytes = cacheDirectory ? existingBytes(finalPath) : 0;
+  if (!atomicWrite(finalPath, data, bytes)) return false;
+  if (cacheDirectory) {
+    const int64_t storedBytes = static_cast<int64_t>(bytes);
+    keepCacheDirectoryWithinBudget(layout, normalizedDir(dir), key, storedBytes - replacedBytes, storedBytes,
+                                   static_cast<int64_t>(sd::Environment::getInstance().dspKernelArtifactCacheMaxBytes()));
+  }
+  return true;
+}
+
 std::string KernelArtifactStore::basePath(const KernelArtifactLayout& layout, const std::string& dir,
                                           const std::string& key) {
   return normalizedDir(dir) + "/" + layout.filePrefix + key;
@@ -485,11 +508,7 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
     return miss("payload-digest");
   }
   // A served cache-directory entry is recently used: the size budget's trim removes least recently used first.
-  if (isCacheDirectory(layout, dir)) {
-    std::error_code touchEc;
-    fs::last_write_time(hasMeta ? metaPath : base + layout.payloadExtension, fs::file_time_type::clock::now(),
-                        touchEc);
-  }
+  touchCacheEntry(layout, dir, hasMeta ? metaPath : base + layout.payloadExtension);
   if (reason != nullptr) reason->clear();
   return true;
 }

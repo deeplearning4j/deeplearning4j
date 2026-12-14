@@ -494,6 +494,12 @@ bool dispatchReadsInputElements(const kernelspec::RowDispatch& dispatch, int inp
       return false;
     case kernelspec::RowProgramKind::SCALAR_FILL:
       return input == dispatch.scalarFill.tensorValueInput;
+    case kernelspec::RowProgramKind::LAYOUT: {
+      if (!dispatch.layout.supported()) return true;
+      const int src = input;
+      return std::find(dispatch.layout.dataSrcs.begin(), dispatch.layout.dataSrcs.end(), src) !=
+             dispatch.layout.dataSrcs.end();
+    }
     default:
       break;
   }
@@ -1053,7 +1059,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // INDEPENDENT_COPY: "no ExprGraph, fold or value conversion runs in a pure
   // storage transport"), so it never enters stage admission and bypasses
   // kernel dispatch entirely, exactly like the alias no-op below.
-  if (dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES) {
+  if (dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+      dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES) {
     if (numIn < 1) return fail("a raw byte copy has no source input to copy from");
     if (numOut < 1) return fail("a raw byte copy has no output to copy into");
     if (inputs[0] == nullptr) return fail("the raw byte copy's source input is null");
@@ -1124,6 +1131,152 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder::recordOp opName=%s: recorded a %lld-byte raw DataBuffer copy",
              opName.c_str(), static_cast<long long>(copyBytes));
     return true;
+  }
+  // Contiguous leading-axis CONCAT/STACK fast path: when every axis before
+  // `dispatch.layout.axis` has extent 1 and the output plus every non-empty
+  // data operand are dense C-order with matching dtype and zero offset, each
+  // operand maps to one contiguous byte slice of the output DataBuffer.
+  // Recording hardware DMA vkCmdCopyBuffer regions avoids compiling an N-input
+  // shader (which hits Vulkan descriptor limits and O(N^2) MLIR canonicalizer
+  // blowup on large-fanin concats such as 20,000-input concat).
+  if (dispatch.kind == kernelspec::RowProgramKind::LAYOUT && dispatch.hasProgram() &&
+      (dispatch.layout.expansion == kernelspec::LayoutExpansion::CONCAT ||
+       dispatch.layout.expansion == kernelspec::LayoutExpansion::STACK) &&
+      numOut == 1 && outputs[0] != nullptr && !outputs[0]->isEmpty() && outputs[0]->dataBuffer() != nullptr &&
+      outputs[0]->offset() >= 0 && !outputs[0]->isS() &&
+      dispatch.layout.inputType == dispatch.layout.outputType &&
+      dispatch.layout.outputType == outputs[0]->dataType() &&
+      !dispatch.layout.dataSrcs.empty()) {
+    auto isDenseContiguousC = [](NDArray* arr) -> bool {
+      if (arr == nullptr || arr->isEmpty()) return false;
+      const int r = arr->rankOf();
+      sd::LongType expected = 1;
+      for (int d = r - 1; d >= 0; --d) {
+        const sd::LongType sz = arr->sizeAt(d);
+        if (sz != 1 && arr->strideAt(d) != expected) return false;
+        expected *= sz;
+      }
+      return true;
+    };
+    const int outRank = outputs[0]->rankOf();
+    const int concatAxis = dispatch.layout.axis;
+    bool leadingUnit = (concatAxis >= 0 && concatAxis <= outRank);
+    for (int d = 0; leadingUnit && d < concatAxis; ++d) {
+      if (outputs[0]->sizeAt(d) != 1) leadingUnit = false;
+    }
+    const sd::LongType elemBytes = DataTypeUtils::sizeOf(outputs[0]->dataType());
+    const sd::LongType outOffsetBytes = outputs[0]->offset() * elemBytes;
+    const sd::LongType outTotalBytes = outputs[0]->lengthOf() * elemBytes;
+    bool canDmaConcat = leadingUnit && elemBytes > 0 && outOffsetBytes >= 0 && outTotalBytes > 0 &&
+                        isDenseContiguousC(outputs[0]) &&
+                        outOffsetBytes + outTotalBytes <= outputs[0]->dataBuffer()->getLenInBytes();
+    std::vector<int> srcInputIndices;
+    if (canDmaConcat) {
+      srcInputIndices.reserve(dispatch.layout.dataSrcs.size());
+      sd::LongType sumBytes = 0;
+      for (int inIdx : dispatch.layout.dataSrcs) {
+        if (inIdx < 0 || inIdx >= numIn) {
+          canDmaConcat = false;
+          break;
+        }
+        NDArray* srcArr = inputs[inIdx];
+        if (srcArr == nullptr) {
+          canDmaConcat = false;
+          break;
+        }
+        if (srcArr->isEmpty() || srcArr->lengthOf() == 0) continue;
+        if (srcArr->dataBuffer() == nullptr || srcArr->dataBuffer() == outputs[0]->dataBuffer() ||
+            srcArr->dataType() != outputs[0]->dataType() || srcArr->offset() < 0 || !isDenseContiguousC(srcArr)) {
+          canDmaConcat = false;
+          break;
+        }
+        const sd::LongType srcOffsetBytes = srcArr->offset() * elemBytes;
+        const sd::LongType srcBytes = srcArr->lengthOf() * elemBytes;
+        if (srcBytes <= 0 || srcOffsetBytes < 0 || srcOffsetBytes + srcBytes > srcArr->dataBuffer()->getLenInBytes()) {
+          canDmaConcat = false;
+          break;
+        }
+        sumBytes += srcBytes;
+        srcInputIndices.push_back(inIdx);
+      }
+      if (sumBytes != outTotalBytes || srcInputIndices.empty()) canDmaConcat = false;
+    }
+    if (canDmaConcat) {
+      std::unordered_map<const DataBuffer*, size_t> dbToBinding;
+      dbToBinding.reserve(bindings_.size() + srcInputIndices.size() + 1);
+      for (size_t bi = 0; bi < bindings_.size(); ++bi) {
+        if (bindings_[bi].dataBuffer != nullptr) dbToBinding.emplace(bindings_[bi].dataBuffer, bi);
+      }
+
+      const bool preservesDst = outOffsetBytes > 0 || outTotalBytes < outputs[0]->dataBuffer()->getLenInBytes();
+      size_t dstIdx = 0;
+      auto dstIt = dbToBinding.find(outputs[0]->dataBuffer());
+      if (dstIt != dbToBinding.end()) {
+        dstIdx = dstIt->second;
+        if (preservesDst && !bindings_[dstIdx].writtenBySegment) bindings_[dstIdx].readBeforeWrite = true;
+      } else {
+        dstIdx = bindings_.size();
+        bindings_.emplace_back();
+        if (!allocateBinding(outputs[0], preservesDst, bindings_[dstIdx])) {
+          const std::string cause = lastRecordFailureReason_;
+          bindings_.pop_back();
+          return fail("binding DMA concat output failed: " + cause);
+        }
+        if (slot.wiring.outputSlotIndices != nullptr && slot.wiring.numOutputs > 0)
+          bindings_[dstIdx].internalSourceSlotIndex = slot.wiring.outputSlotIndices[0];
+        dbToBinding.emplace(outputs[0]->dataBuffer(), dstIdx);
+      }
+
+      std::vector<VkBuffer> srcBuffers;
+      std::vector<VkDeviceSize> srcOffsets;
+      std::vector<VkDeviceSize> dstOffsets;
+      std::vector<VkDeviceSize> copySizes;
+      srcBuffers.reserve(srcInputIndices.size());
+      srcOffsets.reserve(srcInputIndices.size());
+      dstOffsets.reserve(srcInputIndices.size());
+      copySizes.reserve(srcInputIndices.size());
+
+      VkDeviceSize curDstOffset = static_cast<VkDeviceSize>(outOffsetBytes);
+      for (int inIdx : srcInputIndices) {
+        NDArray* srcArr = inputs[inIdx];
+        size_t srcIdx = 0;
+        auto srcIt = dbToBinding.find(srcArr->dataBuffer());
+        if (srcIt != dbToBinding.end()) {
+          srcIdx = srcIt->second;
+          if (!bindings_[srcIdx].writtenBySegment) bindings_[srcIdx].readBeforeWrite = true;
+        } else {
+          srcIdx = bindings_.size();
+          bindings_.emplace_back();
+          if (!allocateBinding(srcArr, /*readBeforeWrite=*/true, bindings_[srcIdx])) {
+            const std::string cause = lastRecordFailureReason_;
+            bindings_.pop_back();
+            return fail("binding DMA concat source failed: " + cause);
+          }
+          if (slot.wiring.inputSourceIndices != nullptr && inIdx < slot.wiring.numInputs) {
+            const int source = slot.wiring.inputSourceIndices[inIdx];
+            if (source < 0) bindings_[srcIdx].externalInputIndex = -(source + 1);
+            else bindings_[srcIdx].internalSourceSlotIndex = source;
+          }
+          dbToBinding.emplace(srcArr->dataBuffer(), srcIdx);
+        }
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(srcArr->lengthOf() * elemBytes);
+        srcBuffers.push_back(bindings_[srcIdx].buffer);
+        srcOffsets.push_back(static_cast<VkDeviceSize>(srcArr->offset() * elemBytes));
+        dstOffsets.push_back(curDstOffset);
+        copySizes.push_back(bytes);
+        curDstOffset += bytes;
+      }
+
+      if (!handle_->recordBufferCopyRegions(srcBuffers.data(), srcOffsets.data(), dstOffsets.data(),
+                                            copySizes.data(), srcBuffers.size(), bindings_[dstIdx].buffer)) {
+        return fail("recording DMA concat copy regions failed");
+      }
+      bindings_[dstIdx].writtenBySegment = true;
+      DSP_DIAG(GRAPH_REPLAY,
+               "VulkanSegmentRecorder::recordOp opName=%s: recorded %zu DMA concat copy regions (%lld bytes)",
+               opName.c_str(), srcBuffers.size(), static_cast<long long>(outTotalBytes));
+      return true;
+    }
   }
   if (!dispatch.hasProgram()) return reject("no primitive program: " + dispatch.nativeReason);
   // The admission tables every Vulkan build registers, MLIR or not.
@@ -1281,26 +1434,26 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
 
   for (int i = 0; i < numIn; ++i) {
     NDArray* array = inputs[i];
-    if (array == nullptr) return fail("input " + std::to_string(i) + " is null");
     const bool inputWritten = writtenInputOrdinals[static_cast<size_t>(i)] != 0;
     // The memref element type is the KERNEL operand's: a storage-view operand
     // reads the live array's bytes as an equal-width integer, so the shader
     // loads and stores raw bits (no numeric conversion), exactly as the
     // admission probe emitted it.
     const kernelspec::SlotOperand& inputOperand = kernel.inputs[static_cast<size_t>(i)];
-    if (!kernelspec::operandBindsLive(inputOperand, array->dataType()))
-      return fail("input " + std::to_string(i) + " is " + DataTypeUtils::asString(array->dataType()) +
-                  " but the kernel operand is " + DataTypeUtils::asString(inputOperand.type));
     const std::string element = elementOf(inputOperand.type);
-    if (!inputWritten && !dispatchReadsInputElements(dispatch, i)) {
+    if (!inputWritten && (!dispatchReadsInputElements(dispatch, i) || (array == nullptr && inputOperand.empty()))) {
+      if (array != nullptr && !kernelspec::operandBindsLive(inputOperand, array->dataType()))
+        return fail("input " + std::to_string(i) + " is " + DataTypeUtils::asString(array->dataType()) +
+                    " but the kernel operand is " + DataTypeUtils::asString(inputOperand.type));
       // The program reads no element of this operand. size_at, for example,
       // reads only its source's shape, which the compiled literal already
       // holds. Its storage need not exist: the shape prepass materializes
-      // such a producer over a payload-less placeholder, and metadata donors
-      // such as UTF8 strings have no Vulkan storage element type at all.
-      // Bind the placeholder (using i32 when the donor has no Vulkan storage
-      // type), so the declared block never exceeds the bound range and no
-      // unread value is staged to the device.
+      // such a producer over a payload-less placeholder, optional OpContext
+      // gaps (e.g. absent attn_bias) pass nullptr, and metadata donors such as
+      // UTF8 strings have no Vulkan storage element type at all. Bind the
+      // placeholder (using i32 when the donor has no Vulkan storage type), so
+      // the declared block never exceeds the bound range and no unread value
+      // is staged to the device.
       const DataType phType = element.empty() ? DataType::INT32 : inputOperand.type;
       const std::string phElement = element.empty() ? std::string("i32") : element;
       argumentTypes.push_back(placeholderMemrefBody(phType, phElement));
@@ -1313,6 +1466,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       argumentOffsetSources.push_back(OperandOffsetSource{});
       continue;
     }
+    if (array == nullptr) return fail("input " + std::to_string(i) + " is null");
+    if (!kernelspec::operandBindsLive(inputOperand, array->dataType()))
+      return fail("input " + std::to_string(i) + " is " + DataTypeUtils::asString(array->dataType()) +
+                  " but the kernel operand is " + DataTypeUtils::asString(inputOperand.type));
     if (element.empty()) return reject("Vulkan stores no " + DataTypeUtils::asString(inputOperand.type) + " (input " +
                                        std::to_string(i) + ")");
     argumentWrites.push_back(inputWritten ? 1 : 0);
@@ -1600,6 +1757,20 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     stageTiers.assign(1, std::string());
   }
   std::vector<uint8_t> stageDigested(stages.stages.size(), 0);
+  // Memoize per-unique-stage compiled pipeline and projected bindings across
+  // launchOrder so repeated ROW_GRAPH loop stages (e.g. skipgram/cbow) encode
+  // the carrier and acquire the pipeline once per unique stage instead of once
+  // per unrolled loop trip.
+  struct PreparedStage {
+    bool ready = false;
+    VulkanResolvedPipeline resolved;
+    std::vector<OperandBinding*> capturedOperands;
+    std::vector<uint8_t> capturedWrites;
+    uint32_t groupX = 1;
+    std::string pipelineKey;
+    std::string label;
+  };
+  std::vector<PreparedStage> preparedStages(stages.stages.size());
   ContentDigest programArtifact;
   bool reusedEveryStage = true;
   bool recordedAnyStage = false;
@@ -1611,6 +1782,23 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     // launch loop does (JitGraphBackendCommon.cu).
     if (stage.rows == 0) {
       stageTiers[s] = "no launch: the stage has 0 rows";
+      continue;
+    }
+    if (preparedStages[s].ready) {
+      const PreparedStage& p = preparedStages[s];
+      const auto* savedWrites = declaredDispatchWrites_;
+      declaredDispatchWrites_ = &p.capturedWrites;
+      if (handle_ != nullptr && DSP_DIAG_ENABLED(TIMING)) {
+        handle_->setNextDispatchLabel(tlsVulkanProfileLabelOverride_.empty() ? p.pipelineKey
+                                                                            : tlsVulkanProfileLabelOverride_);
+      }
+      tlsVulkanProfileLabelOverride_.clear();
+      const bool recorded = recordDispatch(p.resolved.pipeline, p.resolved.layout, p.resolved.descSetLayout,
+                                           p.resolved.descriptorBindings, p.capturedOperands, p.groupX, 1u, 1u,
+                                           p.resolved.bufferAddresses);
+      declaredDispatchWrites_ = savedWrites;
+      if (!recorded) return fail(p.label + ": recordDispatch failed: " + lastRecordFailureReason_);
+      recordedAnyStage = true;
       continue;
     }
     std::vector<OperandBinding*> operands = arguments;
@@ -1663,10 +1851,11 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))
       return fail("stage " + std::to_string(s) + " has no launchable grid (" + std::to_string(stage.rows) + " rows)");
     const std::string label = "stage " + std::to_string(s) + " of " + std::to_string(stages.stages.size());
+    const std::string pipelineKey = "rowdispatch:" + kernel.name + ":" + std::to_string(s);
     declaredDispatchWrites_ = &writes;
     VulkanResolvedPipeline compiled;
     const bool recorded =
-        recordCarrierStageDispatch(label, "rowdispatch:" + kernel.name + ":" + std::to_string(s), module,
+        recordCarrierStageDispatch(label, pipelineKey, module,
                                    static_cast<uint32_t>(schedule.gridX), 1u, operands, 1u, &compiled);
     declaredDispatchWrites_ = nullptr;
     if (!recorded) return fail(lastRecordFailureReason_);
@@ -1684,6 +1873,18 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
     reusedEveryStage = reusedEveryStage && compiled.cacheReused;
     recordedAnyStage = true;
+    PreparedStage& prepared = preparedStages[s];
+    prepared.capturedOperands.reserve(compiled.descriptorBindings.size());
+    prepared.capturedWrites.reserve(compiled.descriptorBindings.size());
+    for (uint32_t binding : compiled.descriptorBindings) {
+      prepared.capturedOperands.push_back(operands[binding]);
+      prepared.capturedWrites.push_back(writes[binding]);
+    }
+    prepared.groupX = static_cast<uint32_t>(schedule.gridX);
+    prepared.pipelineKey = pipelineKey;
+    prepared.label = label;
+    prepared.resolved = std::move(compiled);
+    prepared.ready = true;
   }
   if (!stages.stages.empty()) {
     ProgramEvidence evidence;
@@ -1757,11 +1958,13 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
   // recordOp-derived byte copy (or publication guard) records separately.
   for (size_t m = 0; m < members.size(); ++m) {
     const kernelspec::RowDispatch& member = members[m];
-    if (member.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES)
+    if (member.kind == kernelspec::RowProgramKind::LAYOUT &&
+        member.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES)
       return reject("fused range member " + std::to_string(m) + " ('" + member.slot.opName +
                     "') resolves to a raw DataBuffer byte copy: a storage transport is not a stage of a "
                     "fused range, so the range must split here and its copy records through recordOp");
-    if (member.layout.storageAction == kernelspec::LayoutStorageAction::MUTATE_INPUT_DESCRIPTOR)
+    if (member.kind == kernelspec::RowProgramKind::LAYOUT &&
+        member.layout.storageAction == kernelspec::LayoutStorageAction::MUTATE_INPUT_DESCRIPTOR)
       return reject("fused range member " + std::to_string(m) + " ('" + member.slot.opName +
                     "') mutates an input descriptor: reshape publication is plan-owned and cannot ride "
                     "a fused range, so the range must split here and record the member through recordOp");

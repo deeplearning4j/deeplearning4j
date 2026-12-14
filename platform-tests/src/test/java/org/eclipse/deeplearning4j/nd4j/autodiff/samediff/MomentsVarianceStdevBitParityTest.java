@@ -723,6 +723,8 @@ public class MomentsVarianceStdevBitParityTest {
     private static Pin pinCpuMlirIfHost(SameDiff sd, String context) {
         LaneUnderTest.LanePin lanePin = Nd4j.backends().isCudaAvailable()
                 ? LaneUnderTest.TRITON.pinOpsToBackend(sd, "Triton GPU", context)
+                : Nd4j.getBackend().getClass().getSimpleName().contains("Vulkan")
+                ? LaneUnderTest.VULKAN.pinBeforeFirstCompile(sd, context)
                 : LaneUnderTest.CPU_MLIR.pinBeforeFirstCompile(sd, context);
         return lanePin::close;
     }
@@ -749,8 +751,11 @@ public class MomentsVarianceStdevBitParityTest {
                 + "back to native/slot-by-slot execution, which would make the preceding "
                 + "bit-exact check a false pass");
         boolean cuda = Nd4j.backends().isCudaAvailable();
+        boolean vulkan = Nd4j.getBackend().getClass().getSimpleName().contains("Vulkan");
         String[] expectedTokens = cuda
                 ? new String[]{"NVRTC", "PTX", "Triton"}
+                : vulkan
+                ? new String[]{"Vulkan"}
                 : new String[]{"MLIR CPU JIT", "CPU-MLIR"};
         int segments = handle.numSegments();
         boolean foundExpected = false;

@@ -700,10 +700,6 @@ class EinsumTrsmLaneParityTest {
         LaneUnderTest lane = LaneUnderTest.CPU_MLIR;
         lane.requireRunnable();
 
-        DspDiagnostics.enableCategories(DspDiagnostics.COMPILE | DspDiagnostics.BACKEND);
-        DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
-        DspDiagnostics.clear();
-
         INDArray a = Nd4j.createFromArray(new float[]{1f, 2f, 3f, 4f, 5f, 6f}).reshape(2, 3);
         INDArray b = Nd4j.createFromArray(new float[]{7f, 8f, 9f, 10f, 11f, 12f}).reshape(3, 2);
         INDArray expected = Nd4j.linalg().einsum(new INDArray[]{a, b}, "ij,jk->ik");
@@ -711,7 +707,11 @@ class EinsumTrsmLaneParityTest {
         boolean previousLocalDsp = InferenceSession.isDynamicShapePlanEnabled();
         Runnable restoreEnvironment = lane.applyEnvironment();
         InferenceSession.setDynamicShapePlanEnabled(true);
-        try (SameDiff sd = SameDiff.create()) {
+        try (SameDiff sd = SameDiff.create();
+             DspDiagnostics.Scope ignored = DspDiagnostics.scope(
+                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | lane.proofDiagnosticCategories())) {
+            DspDiagnostics.clear();
+            DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
             SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3);
             SDVariable y = sd.placeHolder("y", DataType.FLOAT, 3, 2);
             sd.linalg().einsum("out", new SDVariable[]{x, y}, "ij,jk->ik");
@@ -799,10 +799,6 @@ class EinsumTrsmLaneParityTest {
         LaneUnderTest lane = LaneUnderTest.VULKAN;
         lane.requireRunnable();
 
-        DspDiagnostics.enableCategories(DspDiagnostics.COMPILE | DspDiagnostics.BACKEND);
-        DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
-        DspDiagnostics.clear();
-
         INDArray a = Nd4j.createFromArray(new float[]{1f, 2f, 3f, 4f, 5f, 6f}).reshape(2, 3);
         INDArray b = Nd4j.createFromArray(new float[]{7f, 8f, 9f, 10f, 11f, 12f}).reshape(3, 2);
         INDArray expected = Nd4j.linalg().einsum(new INDArray[]{a, b}, "ij,jk->ik");
@@ -810,7 +806,11 @@ class EinsumTrsmLaneParityTest {
         boolean previousLocalDsp = InferenceSession.isDynamicShapePlanEnabled();
         Runnable restoreEnvironment = lane.applyEnvironment();
         InferenceSession.setDynamicShapePlanEnabled(true);
-        try (SameDiff sd = SameDiff.create()) {
+        try (SameDiff sd = SameDiff.create();
+             DspDiagnostics.Scope ignored = DspDiagnostics.scope(
+                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | lane.proofDiagnosticCategories())) {
+            DspDiagnostics.clear();
+            DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
             SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3);
             SDVariable y = sd.placeHolder("y", DataType.FLOAT, 3, 2);
             sd.linalg().einsum("out", new SDVariable[]{x, y}, "ij,jk->ik");

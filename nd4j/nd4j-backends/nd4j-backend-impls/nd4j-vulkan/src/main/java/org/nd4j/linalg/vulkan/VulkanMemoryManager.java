@@ -24,6 +24,7 @@ import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.memory.BasicMemoryManager;
 import org.nd4j.linalg.api.memory.AllocationsTracker;
+import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.enums.AllocationKind;
 import org.nd4j.linalg.api.memory.enums.MemoryKind;
 import org.nd4j.linalg.api.device.DeviceContext;
@@ -58,6 +59,9 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class VulkanMemoryManager extends BasicMemoryManager {
     private static final int INFER_DEVICE_FROM_ALLOCATION = -1;
+    // Shared across VulkanRuntime.memoryManager() and Nd4j's reflectively-instantiated
+    // VulkanMemoryManager so workspace scope enter/exit is visible everywhere on the thread.
+    private static final ThreadLocal<MemoryWorkspace> currentWorkspace = new ThreadLocal<>();
 
     private final Nd4jVulkan nativeOps;
     private final VulkanAffinityManager affinityManager;
@@ -78,6 +82,16 @@ public class VulkanMemoryManager extends BasicMemoryManager {
         this.nativeOps = nativeOps;
         this.affinityManager = affinityManager;
         this.executioner = executioner;
+    }
+
+    @Override
+    public MemoryWorkspace getCurrentWorkspace() {
+        return currentWorkspace.get();
+    }
+
+    @Override
+    public void setCurrentWorkspace(MemoryWorkspace workspace) {
+        currentWorkspace.set(workspace);
     }
 
     /**

@@ -177,7 +177,7 @@ public class VulkanWorkspace extends Nd4jWorkspace {
     public synchronized PagedPointer alloc(
             long requiredMemory, MemoryKind kind, DataType type, boolean initialize) {
         if (kind == MemoryKind.HOST) {
-            return super.alloc(requiredMemory, kind, type, initialize);
+            return allocHost(requiredMemory, type, initialize);
         }
         if (kind != MemoryKind.DEVICE) {
             throw new ND4JIllegalStateException("Unknown MemoryKind: " + kind);
@@ -196,6 +196,9 @@ public class VulkanWorkspace extends Nd4jWorkspace {
                         id,
                         disabledCounter.get());
             }
+            AllocationsTracker.getInstance()
+                    .getTracker(id)
+                    .allocateExternal(type, kind, numElements, requiredMemory);
             return allocateExternalDevice(requiredMemory, numElements, initialize, false);
         }
 
@@ -248,6 +251,9 @@ public class VulkanWorkspace extends Nd4jWorkspace {
             AllocationsTracker.getInstance()
                     .getTracker(id)
                     .allocateSpilled(type, kind, numElements, requiredMemory);
+            AllocationsTracker.getInstance()
+                    .getTracker(id)
+                    .allocateExternal(type, kind, numElements, requiredMemory);
         } else {
             pinnedAllocationsSize.addAndGet(requiredMemory);
             AllocationsTracker.getInstance()
@@ -264,6 +270,79 @@ public class VulkanWorkspace extends Nd4jWorkspace {
             default:
                 throw new ND4JIllegalStateException(
                         "Vulkan workspace [" + id + "] is full");
+        }
+    }
+
+    private PagedPointer allocHost(long requiredMemory, DataType type, boolean initialize) {
+        long numElements = requiredMemory / type.width();
+        requiredMemory = alignMemory(requiredMemory);
+        AllocationsTracker.getInstance()
+                .getTracker(id)
+                .allocate(type, MemoryKind.HOST, numElements, requiredMemory);
+
+        if (!isUsed.get()) {
+            if (disabledCounter.incrementAndGet() % 10 == 0) {
+                log.warn(
+                        "Workspace [{}] was disabled and remained disabled for {} allocations",
+                        id,
+                        disabledCounter.get());
+            }
+            PagedPointer ptr = new PagedPointer(
+                    memoryManager.allocate(requiredMemory, MemoryKind.HOST, initialize), numElements);
+            externalCount.incrementAndGet();
+            externalAllocations.add(new PointersPair(null, null, ptr, null));
+            return ptr;
+        }
+
+        boolean trimmer =
+                (workspaceConfiguration.getPolicyReset() == ResetPolicy.ENDOFBUFFER_REACHED
+                                && requiredMemory + cycleAllocations.get()
+                                        > initialBlockSize.get()
+                                && initialBlockSize.get() > 0)
+                        || trimmedMode.get();
+
+        // Host allocations are staging mirrors for the paired DEVICE allocation (which accounts for
+        // cycleAllocations / spilledAllocationsSize / pinnedAllocationsSize), matching CudaWorkspace.
+        if (workspace.getHostPointer() != null
+                && hostOffset.get() + requiredMemory <= currentSize.get()
+                && !trimmer
+                && workspaceDebugMode() != DebugMode.SPILL_EVERYTHING) {
+            long prevOffset = hostOffset.getAndAdd(requiredMemory);
+            PagedPointer ptr = workspace.getHostPointer().withOffset(prevOffset, numElements);
+            if (initialize && requiredMemory > 0) {
+                Pointer.memset(ptr, 0, requiredMemory);
+            }
+            return ptr;
+        }
+
+        if (workspaceConfiguration.getPolicyReset() == ResetPolicy.ENDOFBUFFER_REACHED
+                && currentSize.get() > 0
+                && workspace.getHostPointer() != null
+                && !trimmer
+                && workspaceDebugMode() != DebugMode.SPILL_EVERYTHING) {
+            hostOffset.set(0);
+            resetPlanned.set(true);
+            return allocHost(requiredMemory, type, initialize);
+        }
+
+        switch (workspaceConfiguration.getPolicySpill()) {
+            case REALLOCATE:
+            case EXTERNAL: {
+                PagedPointer ptr = new PagedPointer(
+                        memoryManager.allocate(requiredMemory, MemoryKind.HOST, initialize), numElements);
+                if (!trimmer) {
+                    externalCount.incrementAndGet();
+                    externalAllocations.add(new PointersPair(null, null, ptr, null));
+                } else {
+                    ptr.setLeaked(true);
+                    pinnedCount.incrementAndGet();
+                    pinnedAllocations.add(new PointersPair(stepsCount.get(), null, ptr, null));
+                }
+                return ptr;
+            }
+            case FAIL:
+            default:
+                throw new ND4JIllegalStateException("Vulkan workspace [" + id + "] is full");
         }
     }
 

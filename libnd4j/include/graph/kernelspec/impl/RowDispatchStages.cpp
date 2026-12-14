@@ -348,6 +348,7 @@ static std::string appendPartStages(const RowDispatch& part, const KernelStages&
       combined.push_back(reindex[static_cast<size_t>(ordinal)]);
     }
     stage.scratch = std::move(combined);
+    if (stage.gridPartials > 0) stage.gridPartialsOffset += static_cast<int>(touched.size());
     // The part's own index space. An empty `space` selects the stage's declared output through
     // stageOutputShape(kernel, stage), and `kernel` is now the COMPOSING row's: with `.part` rewritten to
     // partIndex just below, it would name the composite's outputs[partIndex] (else outputs[0]), not this part's
@@ -669,10 +670,24 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
           ": the program repeats a stage range (a RowGraph LOOP body), which this lane's executor does not run "
           "(LaneTableTraits::stageLoops)");
     // A runtime-state binding advances its generator once per execution, at the one stage that last reads it;
-    // a repeated range would read or advance it again every round. A SHAPE_TABLE is read, never advanced
-    // (dispatchDrawsRuntimeState), so it repeats with the range.
-    if (!d.matmulLoops.empty() && dispatchDrawsRuntimeState(d))
-      return failedStages(row_dispatch::memberName(d) + ": a program that repeats a stage range carries no runtime state");
+    // a repeated range would read or advance it again every round if a drawing part sits inside the loop.
+    // A SHAPE_TABLE is read, never advanced (dispatchDrawsRuntimeState), and a drawing part outside every loop
+    // executes once per call.
+    if (!d.matmulLoops.empty() && dispatchDrawsRuntimeState(d)) {
+      const std::vector<int> execOrder = matmulExecutionOrder(d);
+      for (const RowDispatch::StageLoop& loop : d.matmulLoops) {
+        for (int sIdx = loop.first; sIdx < loop.first + loop.count; ++sIdx) {
+          if (sIdx >= 0 && static_cast<size_t>(sIdx) < execOrder.size()) {
+            const int entry = execOrder[static_cast<size_t>(sIdx)];
+            if (entry >= 0 && static_cast<size_t>(entry) < d.matmulParts.size() &&
+                dispatchDrawsRuntimeState(d.matmulParts[static_cast<size_t>(entry)])) {
+              return failedStages(row_dispatch::memberName(d) +
+                                  ": a repeated stage range carries no generator runtime state");
+            }
+          }
+        }
+      }
+    }
     KernelStages result;
     result.staged = true;
     if (d.matmulScratchTypes.size() != d.matmulScratchElements.size())
@@ -1262,6 +1277,11 @@ bool dispatchInputIsUnreadMetadataDonor(const RowDispatch& d, size_t input) {
       return true;
     case RowProgramKind::SCALAR_FILL:
       return static_cast<int>(input) != d.scalarFill.tensorValueInput;
+    case RowProgramKind::LAYOUT: {
+      if (!d.layout.supported()) return false;
+      const int src = static_cast<int>(input);
+      return std::find(d.layout.dataSrcs.begin(), d.layout.dataSrcs.end(), src) == d.layout.dataSrcs.end();
+    }
     default:
       return false;
   }

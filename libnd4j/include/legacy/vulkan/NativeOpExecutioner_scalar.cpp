@@ -10,6 +10,7 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <array/ArrayOptions.h>
+#include <array/NDArray.h>
 #include <array/ScalarOperandTypes.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <legacy/NativeOpExecutioner.h>
@@ -89,8 +90,23 @@ void executeVulkanLegacyScalar(
   // dense C-order value per TAD, so viewing them at x's rank -- unit extents on
   // the TAD dimensions, x's extents elsewhere -- covers the same elements and
   // turns the operation into an ordinary broadcast of that view against x,
-  // which the tuple's row program reads directly.
+  // which the tuple's row program reads directly. If the caller passed a
+  // strided or F-order scalars view, materialize a contiguous C-order copy so
+  // the broadcast view reads scalars in their logical C order.
+  auto isContiguousCOrder = [](const sd::LongType* shapeInfo) -> bool {
+    const int r = shape::rank(shapeInfo);
+    if (r <= 0) return true;
+    const sd::LongType* shp = shape::shapeOf(shapeInfo);
+    const sd::LongType* str = shape::stride(shapeInfo);
+    sd::LongType expectedStride = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      if (shp[d] > 1 && str[d] != expectedStride) return false;
+      expectedStride *= shp[d];
+    }
+    return true;
+  };
   VulkanLegacyTensor effectiveScalars = scalars;
+  sd::NDArray* denseScalars = nullptr;
   if (dimensionLength > 0) {
     if (sd::scalar_operands::validateAlongDimension("Vulkan legacy scalar", x.hostShapeInfo,
                                                     scalars.hostShapeInfo, z.hostShapeInfo, dimensions,
@@ -105,8 +121,13 @@ void executeVulkanLegacyScalar(
     }
     auto* view = sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(
         sd::ArrayOptions::dataType(scalars.hostShapeInfo), 'c', broadcastShape);
-    effectiveScalars.hostShapeInfo = view->primary();
-    effectiveScalars.deviceShapeInfo = view->special();
+    if (scalars.array != nullptr && !isContiguousCOrder(scalars.hostShapeInfo)) {
+      denseScalars = new sd::NDArray(const_cast<sd::NDArray*>(scalars.array)->dup('c'));
+      effectiveScalars = vulkanLegacyTensor(denseScalars, view->primary(), view->special());
+    } else {
+      effectiveScalars.hostShapeInfo = view->primary();
+      effectiveScalars.deviceShapeInfo = view->special();
+    }
   }
 
   VulkanLegacyInvocation invocation(family, opNum);
@@ -118,7 +139,13 @@ void executeVulkanLegacyScalar(
   appendVulkanLegacyFloatingArguments(
       family, opNum, extraParameters,
       sd::ArrayOptions::dataType(x.hostShapeInfo), invocation);
-  requireVulkanLegacyExecution(launchContext, invocation);
+  try {
+    requireVulkanLegacyExecution(launchContext, invocation);
+  } catch (...) {
+    delete denseScalars;
+    throw;
+  }
+  delete denseScalars;
 }
 
 }  // namespace graph

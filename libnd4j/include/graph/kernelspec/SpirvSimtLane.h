@@ -388,7 +388,20 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     mlir::OpBuilder& b = builder();
     const mlir::Location l = loc();
     ctx_.schedule = spirvStageSchedule(stage.rows, stage.lanes, !stage.rowExtents.empty(), device_);
-    launch_ = spirvCreateGpuLaunch(b, l, spirvIdxConst(b, l, ctx_.schedule.gridX), ctx_.schedule.blockSize);
+    // ADR-0194: when a stage counts its rows dynamically from SHAPE_TABLE,
+    // stage.rows is canonicalized (often <= 4 -> schedule.gridX == 1). Passing a
+    // constant gridX to gpu.launch lets MLIR FoldLaunchArguments fold
+    // launch_.getBlockIds().x to 0 (when gridX == 1) and launch_.getGridSize().x
+    // to the constant before gpu-kernel-outlining runs, truncating every dynamic
+    // launch to the first workgroup. Feed a non-constant index value on the host
+    // launch operand so outlining emits live gpu.block_id x / gpu.grid_dim x
+    // matching the runtime vkCmdDispatch grid (the host wrapper is discarded).
+    mlir::Value launchGridX = spirvIdxConst(b, l, ctx_.schedule.gridX);
+    if (!stage.rowExtents.empty() && offsetsArg_) {
+      const mlir::Value rawGrid = b.create<mlir::memref::LoadOp>(l, offsetsArg_, mlir::ValueRange{spirvIdxConst(b, l, 0)});
+      launchGridX = b.create<mlir::arith::IndexCastOp>(l, b.getIndexType(), rawGrid);
+    }
+    launch_ = spirvCreateGpuLaunch(b, l, launchGridX, ctx_.schedule.blockSize);
     afterLaunch_ = b.saveInsertionPoint();
     ctx_.entry = &launch_.getBody().front();
     b.setInsertionPointToEnd(ctx_.entry);
@@ -450,9 +463,20 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     // KernelTemplates.h's GRID hook: a publishing stage writes pass
     // stage.gridPass's block partials (one scratch per pass); the merge stage
     // reads every pass's. Each row of a GRID stage is one block.
-    gridPartials_ = scratchArgs_;
-    gridStage_ = stage.publishes() ? stage.gridPass
-                                   : (stage.scratch.empty() ? -1 : static_cast<int>(stage.scratch.size()));
+    // appendFoldStages places the `stage.gridPartials` GRID partial buffers at
+    // `stage.gridPartialsOffset` (0 uncomposed, where a family like
+    // LossStageHooks may append trailing `finished` scratch after them;
+    // `touched.size()` when appendPartStages prepends composed scratch).
+    gridPartials_.clear();
+    if (stage.gridPartials > 0 && stage.gridPartialsOffset >= 0 &&
+        static_cast<size_t>(stage.gridPartialsOffset + stage.gridPartials) <= scratchArgs_.size()) {
+      gridPartials_.assign(scratchArgs_.begin() + stage.gridPartialsOffset,
+                           scratchArgs_.begin() + stage.gridPartialsOffset + stage.gridPartials);
+      gridStage_ = stage.publishes() ? stage.gridPass
+                                     : (stage.gridPass == stage.gridPartials ? stage.gridPartials : -1);
+    } else {
+      gridStage_ = -1;
+    }
     gridPassIndex_ = 0;
     gridProgram_ = ctx_.row;
     return "";

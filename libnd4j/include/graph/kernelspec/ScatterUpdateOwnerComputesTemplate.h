@@ -45,6 +45,26 @@ typename Regions::Value emitScatterUpdateOwnerComputes(Regions& r, const Scatter
   Value result = index.take(r.input(p.data), at.at(0), shape, p.storage);
   if (!p.folds()) return result;
   auto value = r.at(p.compute, p.storage);
+  if (p.looped) {
+    auto table = r.at(p.index, p.shapeTableType);
+    const auto chain = index.loop(p.entries, {result}, [&](const std::vector<Value>& carried, const Value& round) {
+      const Value u = index.broadcast(round, shape);
+      const Value tableAt = index.map(p.tablePos, {u}, shape);
+      const Value rawTarget = table.take(r.input(p.shapeTableInput), tableAt, shape, p.shapeTableType);
+      const Value targetTad =
+          p.shapeTableType == p.index ? rawTarget : table.narrowFrom(rawTarget, p.index, p.shapeTableType);
+      const auto step = index.mapAll(p.loopStep, {position, u, targetTad}, shape, boolean);
+      const Value update = index.take(r.input(p.updates), step.at(0), shape, p.storage);
+      Value next = update;
+      if (p.opCode != 6) {
+        const Value folded =
+            value.map(p.fold, {value.widen(carried[0], p.storage), value.widen(update, p.storage)}, shape);
+        next = value.narrow(folded, p.storage);
+      }
+      return std::vector<Value>{index.select(step.at(1), next, carried[0])};
+    });
+    return chain[0];
+  }
   const size_t groups = p.groupEntries.size();
   size_t entry = 1 + groups;
   for (size_t group = 0; group < groups; ++group) {

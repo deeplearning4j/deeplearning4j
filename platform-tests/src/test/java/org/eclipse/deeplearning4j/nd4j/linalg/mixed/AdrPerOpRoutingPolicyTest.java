@@ -221,6 +221,7 @@ public class AdrPerOpRoutingPolicyTest {
             case "accelerate": return HelperEngineTiming.ACCELERATE;
             case "mps": return HelperEngineTiming.MPS;
             case "mlir": return HelperEngineTiming.MLIR;
+            case "vulkan": return HelperEngineTiming.VULKAN;
             default: throw new IllegalArgumentException("No HelperEngineTiming spelling for '" + canonicalName + "'");
         }
     }

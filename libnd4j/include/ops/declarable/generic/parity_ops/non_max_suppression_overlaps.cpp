@@ -44,7 +44,7 @@ DECLARE_TYPES(non_max_suppression_overlaps) {
       ->setAllowedInputTypes(3, {ALL_FLOATS})
       ->setAllowedInputTypes(4, {ALL_FLOATS})
       ->setAllowedOutputTypes({INT32});
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

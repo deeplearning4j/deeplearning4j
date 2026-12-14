@@ -214,6 +214,7 @@ LegacyScalarBoolOp::LegacyScalarBoolOp() : LegacyOp(1) {
       OP_TRAIT_FULLY_WRITING | OP_TRAIT_FIRST_ELEMENT_OPERANDS);
   // Shape fn casts input(0)'s shapeInfo to BOOL; the scalar operand's value never shapes the output.
   this->getOpDescriptor()->setShapeValueInputs({});
+  this->getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
 }
 
 LegacyScalarBoolOp::LegacyScalarBoolOp(int opNum) : LegacyOp(1, opNum) {
@@ -222,6 +223,7 @@ LegacyScalarBoolOp::LegacyScalarBoolOp(int opNum) : LegacyOp(1, opNum) {
       OP_TRAIT_FULLY_WRITING | OP_TRAIT_FIRST_ELEMENT_OPERANDS);
   // Shape fn casts input(0)'s shapeInfo to BOOL; the scalar operand's value never shapes the output.
   this->getOpDescriptor()->setShapeValueInputs({});
+  this->getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
 }
 
 LegacyOp *LegacyScalarBoolOp::clone() {
@@ -235,6 +237,7 @@ LegacyScalarBoolOp::LegacyScalarBoolOp(int opNum, NDArray &scalar) : LegacyOp(1,
       OP_TRAIT_FULLY_WRITING | OP_TRAIT_FIRST_ELEMENT_OPERANDS);
   // Shape fn casts input(0)'s shapeInfo to BOOL; the scalar operand's value never shapes the output.
   this->getOpDescriptor()->setShapeValueInputs({});
+  this->getOpDescriptor()->setFp8Legalization(Fp8Legalization::WIDEN_COMPUTE);
   _scalar = scalar.dup(scalar.ordering(), false);
 }
 

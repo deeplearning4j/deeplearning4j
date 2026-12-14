@@ -226,7 +226,7 @@ class BackpropLossLaneParityTest {
     }
 
     private static boolean tritonAvailable() {
-        return Nd4j.getNativeOps().isTritonAvailable();
+        return !isVulkanBackend() && Nd4j.getNativeOps().isTritonAvailable();
     }
 
     // ---------------------------------------------------------------------- execution + compare
@@ -423,7 +423,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "add_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void addBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (long[][] shapes : BROADCAST_SHAPES) {
             INDArray[] expected = nativeEager(sd -> addBpOutputs(sd, dtype, shapes[0], shapes[1]));
             INDArray[] actual = runAuto(sd -> addBpOutputs(sd, dtype, shapes[0], shapes[1]));
@@ -467,7 +467,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "subtract_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void subtractBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (long[][] shapes : BROADCAST_SHAPES) {
             INDArray[] expected = nativeEager(sd -> subtractBpOutputs(sd, dtype, shapes[0], shapes[1]));
             INDArray[] actual = runAuto(sd -> subtractBpOutputs(sd, dtype, shapes[0], shapes[1]));
@@ -511,7 +511,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "multiply_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void multiplyBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (long[][] shapes : BROADCAST_SHAPES) {
             INDArray[] expected = nativeEager(sd -> multiplyBpOutputs(sd, dtype, shapes[0], shapes[1]));
             INDArray[] actual = runAuto(sd -> multiplyBpOutputs(sd, dtype, shapes[0], shapes[1]));
@@ -559,7 +559,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "maximum_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void maximumBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (boolean tie : new boolean[]{false, true}) {
             INDArray[] expected = nativeEager(sd -> maximumBpOutputs(sd, dtype, tie));
             INDArray[] actual = runAuto(sd -> maximumBpOutputs(sd, dtype, tie));
@@ -604,7 +604,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "minimum_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void minimumBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (boolean tie : new boolean[]{false, true}) {
             INDArray[] expected = nativeEager(sd -> minimumBpOutputs(sd, dtype, tie));
             INDArray[] actual = runAuto(sd -> minimumBpOutputs(sd, dtype, tie));
@@ -649,7 +649,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "biasadd_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void biasAddBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (boolean nchw : new boolean[]{false, true}) {
             INDArray[] expected = nativeEager(sd -> biasAddBpOutputs(sd, dtype, nchw));
             INDArray[] actual = runAuto(sd -> biasAddBpOutputs(sd, dtype, nchw));
@@ -688,7 +688,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "identity_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void identityBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         INDArray[] expected = nativeEager(sd -> identityBpOutputs(sd, dtype));
         INDArray[] actual = runAuto(sd -> identityBpOutputs(sd, dtype));
         compareAll(expected, actual, "identity_bp CPU-MLIR dtype=" + dtype);
@@ -779,7 +779,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "reverse_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void reverseBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (long[] dims : new long[][]{{0}, {1}, {0, 1}}) {
             INDArray[] expected = nativeEager(sd -> reverseBpOutputs(sd, dtype, dims));
             boolean dspWasEnabled = InferenceSession.isDynamicShapePlanEnabled();
@@ -908,7 +908,7 @@ class BackpropLossLaneParityTest {
      * (nativeEager()).
      */
     private static void reduceBpCpuMlir(String op, ReduceBpBuilder builder, DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (ReduceBpCase c : REDUCE_BP_CASES) {
             INDArray[] expected = nativeEager(sd -> builder.build(sd, dtype, c));
             boolean dspWasEnabled = InferenceSession.isDynamicShapePlanEnabled();
@@ -1060,7 +1060,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "softmax_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void softmaxBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         INDArray[] expected = nativeEager(sd -> softmaxBpOutputs(sd, dtype));
         boolean dspWasEnabled = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
@@ -1239,7 +1239,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "matmul_bp CPU-MLIR dtype={0} transA={1} transB={2} transZ={3}")
     @MethodSource("matmulBpTransposeSweep")
     void matmulBpCpuMlirTransposeSweep(DataType dtype, boolean transA, boolean transB, boolean transZ) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         INDArray[] expected = nativeEager(sd -> matmulBpTransposeOutputs(sd, dtype, transA, transB, transZ));
         boolean dspWasEnabled = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
@@ -1335,7 +1335,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "get_rows_bp CPU-MLIR {0}")
     @MethodSource("dtypes")
     void getRowsBpCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (DataType indexDtype : new DataType[]{DataType.INT32, DataType.INT64}) {
             INDArray[] expected = nativeEager(sd -> getRowsBpOutputs(sd, dtype, indexDtype));
             boolean dspWasEnabled = InferenceSession.isDynamicShapePlanEnabled();
@@ -1636,7 +1636,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "cumsum_bp CPU-MLIR dtype={0} exclusive={1} reverse={2}")
     @MethodSource("cumsumBpCpuMlirSweep")
     void cumsumBpCpuMlir(DataType dtype, boolean exclusive, boolean reverse) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         INDArray[] expected = nativeEager(sd -> cumsumBpOutputs(sd, dtype, exclusive, reverse));
         boolean dspWasEnabled = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
@@ -1734,7 +1734,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "mean_sqerr_loss CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void meanSqErrLossCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "mean_sqerr_loss CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> mseLossOutputs(sd, dtype, reduce));
@@ -1834,7 +1834,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "mean_sqerr_loss GRID CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossGridCases")
     void meanSqErrLossGridCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "mean_sqerr_loss GRID CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> mseLossGridOutputs(sd, dtype, reduce));
@@ -1869,7 +1869,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "mean_sqerr_loss CPU-MLIR integer predictions/labels dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirIntegerCases")
     void meanSqErrLossCpuMlirIntegerInputs(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "mean_sqerr_loss CPU-MLIR predLabelDtype=" + dtype + " reduce=" + reduce,
                 sd -> mseLossOutputsMixed(sd, dtype, reduce));
@@ -1939,7 +1939,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "mean_sqerr_loss_grad CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void meanSqErrLossGradCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "mean_sqerr_loss_grad CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> mseLossBpOutputs(sd, dtype, reduce));
@@ -1990,7 +1990,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "absolute_difference_loss CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void absoluteDifferenceLossCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "absolute_difference_loss CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> absDiffLossOutputs(sd, dtype, reduce));
@@ -2009,7 +2009,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "absolute_difference_loss CPU-MLIR integer predictions/labels dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirIntegerCases")
     void absoluteDifferenceLossCpuMlirIntegerInputs(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "absolute_difference_loss CPU-MLIR predLabelDtype=" + dtype + " reduce=" + reduce,
                 sd -> absDiffLossOutputsMixed(sd, dtype, reduce));
@@ -2100,7 +2100,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "absolute_difference_loss_grad CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void absoluteDifferenceLossGradCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "absolute_difference_loss_grad CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> absDiffLossBpOutputs(sd, dtype, reduce));
@@ -2158,7 +2158,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "hinge_loss CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void hingeLossCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, "hinge_loss CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> hingeLossOutputs(sd, dtype, reduce));
     }
@@ -2192,7 +2192,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "hinge_loss_grad CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void hingeLossGradCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, "hinge_loss_grad CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> hingeLossBpOutputs(sd, dtype, reduce));
     }
@@ -2257,7 +2257,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "huber_loss CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void huberLossCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, "huber_loss CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> huberLossOutputs(sd, dtype, reduce));
     }
@@ -2287,7 +2287,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "huber_loss_grad CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void huberLossGradCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, "huber_loss_grad CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> huberLossBpOutputs(sd, dtype, reduce));
     }
@@ -2353,7 +2353,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "log_loss CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void logLossCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, "log_loss CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> logLossOutputs(sd, dtype, reduce));
     }
@@ -2387,7 +2387,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "log_loss_grad CPU-MLIR dtype={0} reduce={1}")
     @MethodSource("meanSqErrLossCpuMlirCases")
     void logLossGradCpuMlir(DataType dtype, LossReduce reduce) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, "log_loss_grad CPU-MLIR dtype=" + dtype + " reduce=" + reduce,
                 sd -> logLossBpOutputs(sd, dtype, reduce));
     }
@@ -2486,7 +2486,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "{0} CPU-MLIR SCALAR-weights dtype={2}")
     @MethodSource("weightsShapeForwardRows")
     void lossWeightsShapeScalarCpuMlir(String opLabel, LossRowOutputs builder, DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, opLabel + " CPU-MLIR SCALAR-weights dtype=" + dtype,
                 sd -> builder.build(sd, dtype, scalarWeight(sd, dtype)));
     }
@@ -2494,7 +2494,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "{0} CPU-MLIR BROADCAST-weights dtype={2}")
     @MethodSource("weightsShapeForwardRows")
     void lossWeightsShapeBroadcastCpuMlir(String opLabel, LossRowOutputs builder, DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, opLabel + " CPU-MLIR BROADCAST-weights dtype=" + dtype,
                 sd -> builder.build(sd, dtype, broadcastWeight(sd, dtype)));
     }
@@ -2594,7 +2594,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "{0} CPU-MLIR BROADCAST-weights dLdw raw-bit dtype={2}")
     @MethodSource("weightsShapeGradRows")
     void lossGradBroadcastWeightsCpuMlir(String opLabel, LossRowOutputs builder, DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR, opLabel + " CPU-MLIR BROADCAST-weights dLdw dtype=" + dtype,
                 sd -> builder.build(sd, dtype, broadcastWeight(sd, dtype)));
     }
@@ -2751,7 +2751,7 @@ class BackpropLossLaneParityTest {
     @MethodSource("weightsShapeGradAxisGeneralRows")
     void lossGradBroadcastWeightsAxisGeneralCpuMlir(String opLabel, Function<SameDiff, SDVariable[]> build,
                                                      DataType dtype, String shapeLabel) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 opLabel + " CPU-MLIR BROADCAST[" + shapeLabel + "] dLdw dtype=" + dtype, build);
     }
@@ -2838,7 +2838,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "mean_sqerr_loss_grad GRID-BROADCAST CPU-MLIR dtype={0}")
     @MethodSource("dtypes")
     void meanSqErrLossGradGridBroadcastCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                 "mean_sqerr_loss_grad GRID-BROADCAST CPU-MLIR dtype=" + dtype,
                 sd -> mseLossGradGridBroadcastOutputs(sd, dtype));
@@ -2912,7 +2912,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "distillation_kl_loss CPU-MLIR {0}")
     @MethodSource("dtypes")
     void distillationKlLossCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (double[] ta : DISTILL_TEMP_ALPHA) {
             runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                     "distillation_kl_loss CPU-MLIR dtype=" + dtype + distillAxis(ta),
@@ -2972,7 +2972,7 @@ class BackpropLossLaneParityTest {
     @ParameterizedTest(name = "distillation_kl_loss_grad CPU-MLIR {0}")
     @MethodSource("dtypes")
     void distillationKlLossGradCpuMlir(DataType dtype) {
-        assumeTrue(!Nd4j.backends().isCudaAvailable(), "CPU-MLIR: targets the native CPU backend");
+        assumeTrue(!Nd4j.backends().isCudaAvailable() && !isVulkanBackend(), "CPU-MLIR: targets the native CPU backend");
         for (double[] ta : DISTILL_TEMP_ALPHA) {
             runLaneAndAssertEmitted(LaneUnderTest.CPU_MLIR,
                     "distillation_kl_loss_grad CPU-MLIR dtype=" + dtype + distillAxis(ta),

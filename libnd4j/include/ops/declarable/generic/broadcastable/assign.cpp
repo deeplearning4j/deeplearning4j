@@ -167,6 +167,7 @@ DECLARE_TYPES(assign) {
     getOpDescriptor()->setAllowedInputTypes(0, fp8)->setAllowedInputTypes(1, fp8)->setAllowedOutputTypes(0, fp8);
   }
 #endif
+  getOpDescriptor()->addInputRole(InputRole::SHAPE, {0}, 2, 2);
   getOpDescriptor()->addTraits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 

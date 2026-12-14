@@ -753,11 +753,12 @@ inline mlir::Value kexprInputGather(SpirvExprLane& lane, const SpirvExprArgs& ar
 // compute type holds the node in its operand's type, as the plan does when the
 // compute type is no float.
 inline mlir::Value kexprStorageRound(SpirvExprLane& lane, const SpirvExprArgs& args) {
-  if (lane.integral || !lane.storage) return *args.a;
+  const DataType storageDt = lane.storage ? kspecFloatDataType(lane.storage) : lane.boundStorage;
+  if (lane.integral || storageDt == DataType::UNKNOWN || !elementTypeInfo(storageDt).isFloat()) return *args.a;
   auto held = llvm::cast<mlir::FloatType>(args.a->getType());
   VulkanNarrowConversionLane conv(lane.b, lane.loc, held, args.a->getType());
   const DataType compute = lane.compute ? kspecFloatDataType(lane.compute) : kspecFloatDataType(held);
-  return composeStorageRoundFrom(conv, *args.a, kspecFloatDataType(held), kspecFloatDataType(lane.storage), compute);
+  return composeStorageRoundFrom(conv, *args.a, kspecFloatDataType(held), storageDt, compute);
 }
 
 }  // namespace kernelspec

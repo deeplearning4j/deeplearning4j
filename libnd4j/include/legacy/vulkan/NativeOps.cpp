@@ -1722,9 +1722,12 @@ void vulkanShutdown() {
   // scratch / sentinel / no-history buffers) are freed while streams, the
   // pool and the device contexts that own their memory are still alive.
   sd::graph::VulkanDeviceContext::releaseResidentCaches();
-  sd::graph::VulkanExecutionEvent::destroyAll();
+  // Drain and tear down streams while execution events are still valid:
+  // VulkanExecutionStream::destroyAll() detaches live events and marks them
+  // completed before pool teardown and final event destruction.
   sd::graph::VulkanExecutionStream::destroyAll();
   sd::graph::VulkanMemoryPool::getInstance().shutdown();
+  sd::graph::VulkanExecutionEvent::destroyAll();
   sd::graph::VulkanDeviceContext::destroyAll();
   sd::graph::VulkanDeviceManager::getInstance().shutdown();
 }

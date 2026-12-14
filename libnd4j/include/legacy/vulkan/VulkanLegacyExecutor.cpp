@@ -21,6 +21,7 @@
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/LegacyExtraParams.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
 #include <helpers/shape.h>
 #include <helpers/ShapeUtils.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
@@ -29,9 +30,11 @@
 
 #include <legacy/NativeOpExecutioner.h>
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 namespace sd {
 namespace graph {
@@ -229,10 +232,30 @@ Status executeDescriptorHash(
 void appendVulkanLegacyFloatingArguments(int legacyType, int opNum, const void* extraParams,
                                          sd::DataType extraParamsDataType,
                                          VulkanInvocationArguments& invocation) {
+  if (extraParams == nullptr) return;
+  // ExtraArguments::argumentsAsT() allocates a VulkanMemoryPool device token rather
+  // than a host pointer. Stage pool-owned extraParams back to host memory before decoding.
+  const void* hostExtraParams = extraParams;
+  std::vector<uint8_t> stagedHost;
+  VulkanAllocRecord record;
+  if (VulkanMemoryPool::getInstance().queryRecord(const_cast<void*>(extraParams), record)) {
+    const size_t bytes = static_cast<size_t>(record.logicalSize);
+    if (bytes > 0) {
+      if (auto* stream = VulkanExecutionStream::currentOrDefault(record.deviceId);
+          stream != nullptr && stream->isActive()) {
+        stream->synchronize();
+      }
+      stagedHost.resize(bytes);
+      if (!VulkanMemoryPool::getInstance().copyDeviceToHost(stagedHost.data(), const_cast<void*>(extraParams), bytes)) {
+        THROW_EXCEPTION("Vulkan legacy execution: failed to read device-owned extraParams");
+      }
+      hostExtraParams = stagedHost.data();
+    }
+  }
   // The shared sizing every legacy lane uses (kernelspec/LegacyExtraParams.h): exactly the tArg
   // prefix the tuple's KernelSpec row reads.
   const std::vector<double> tArgs =
-      kernelspec::legacyExtraParamsAsTArgs(legacyType, opNum, extraParams, extraParamsDataType);
+      kernelspec::legacyExtraParamsAsTArgs(legacyType, opNum, hostExtraParams, extraParamsDataType);
   invocation.floatingArguments.insert(invocation.floatingArguments.end(), tArgs.begin(), tArgs.end());
 }
 

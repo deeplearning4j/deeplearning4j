@@ -1911,9 +1911,9 @@ public abstract class BaseDataBuffer implements DataBuffer {
         // keep the existing epsilon-based comparison via the Eps op. The comparison's own BOOL output is closed here;
         // the two wrappers share this buffer and the other one, so they are not closed. A failing Eps propagates: an
         // exact host comparison in its place would answer a different question than this one.
-        try (INDArray elementwiseEqual = Nd4j.createUninitialized(DataType.BOOL, length())) {
-            INDArray arr1 = Nd4j.create(d);
-            INDArray arr2 = Nd4j.create(this);
+        INDArray arr1 = Nd4j.create(d);
+        INDArray arr2 = Nd4j.create(this);
+        try (INDArray elementwiseEqual = Nd4j.createUninitialized(DataType.BOOL, arr1.shape())) {
             INDArray exec = Nd4j.getExecutioner().exec(new Eps(arr1, arr2, elementwiseEqual));
             return exec.all();
         }

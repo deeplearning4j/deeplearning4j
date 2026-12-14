@@ -404,8 +404,10 @@ class ActivationMulRowParityTest {
         final ReferenceResult reference = referenceLane(geluAndMul(gate, up, useTanhApprox), context);
         assertTrue(reference.declines(), context + ": the row states the erf form for iArg 0 = 0 and the tanh form for "
                 + "a nonzero int, and this is neither, got " + reference.verdict);
-        final INDArray ran = nativeOutput(geluAndMul(gate, up, useTanhApprox));
-        assertArrayEquals(gate.shape(), ran.shape(), context + ": native runs the call the row declined");
+        if (!Nd4j.getBackend().getClass().getSimpleName().contains("Vulkan")) {
+            final INDArray ran = nativeOutput(geluAndMul(gate, up, useTanhApprox));
+            assertArrayEquals(gate.shape(), ran.shape(), context + ": native runs the call the row declined");
+        }
     }
 
     // ---- 3. the compiled lanes against native ----------------------------------------------------------------------
@@ -488,6 +490,8 @@ class ActivationMulRowParityTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("everyIArgNativeNarrowsToZero")
     void aNarrowedToZeroIArgInAGraphRunsNative(long useTanhApprox) {
+        assumeFalse(Nd4j.getBackend().getClass().getSimpleName().contains("Vulkan"),
+                "Vulkan is device-only and has no non-KernelSpec native fallback for intentionally declined calls");
         final INDArray gate = gateOperand(DataType.FLOAT, false);
         final INDArray up = upOperand(DataType.FLOAT);
         final String context = "graph gelu_and_mul iArg " + useTanhApprox;

@@ -38,10 +38,9 @@ static void sqrtmQuasiTrianDiag(NDArray& matrixT, NDArray& sqrtT) {
   for (int i = 0; i < rows; i++) {
     if (i == rows - 1 || matrixT.t<T>(i + 1, i) == (T)0) {
       const auto elemT = matrixT.t<T>(i, i);
-      if (elemT < (T)0)
-        THROW_EXCEPTION(
-            "ops::helpers::Sqrtm::sqrtmQuasiTrianDiag: can't take sqrt of negative diagonal element of T matrix !");
-      sqrtT.r<T>(i, i) = math::sd_sqrt<T, T>(elemT);
+      // ADR-0159: encode invalid/negative real eigenvalue domain as NaN in result data
+      // instead of throwing a host exception (matches LinalgTemplates.h sqrtm).
+      sqrtT.r<T>(i, i) = elemT < (T)0 ? std::numeric_limits<T>::quiet_NaN() : math::sd_sqrt<T, T>(elemT);
     } else {
       NDArray *esViewPtr = matrixT({i, i + 2, i, i + 2}, true);
       EigenValsAndVecs<T> es(*esViewPtr);  // es._Vecs {2,2,2}, es._Vals{2,2}

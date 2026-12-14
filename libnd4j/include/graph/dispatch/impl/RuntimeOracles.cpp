@@ -330,7 +330,10 @@ ops::InputRole liveInputRole(LongType hash, int index, int numInputs, int numIAr
 template <typename LegacyOp, typename Result, typename Read>
 Result readLegacyWrapper(int opNum, const Read& read) {
   // The real wrapper, including its per-op-number descriptor policy (addTraits(), VALUE inputs, FP8 legalization).
+  // Run initializeDescriptor() so wrappers that declare types in registerTypes() (e.g. LegacyTransformFloatOp)
+  // receive the same registered types and FP8 default legalization DeclarableOp::execute sees at runtime.
   LegacyOp op(opNum);
+  op.initializeDescriptor();
   return read(*op.getOpDescriptor());
 }
 

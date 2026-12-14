@@ -21,6 +21,12 @@
 #include <graph/DspAnalysisUtils.h>
 #include <graph/cpu/FunctionalReplayHandle.h>
 #include <graph/DspDeviceDispatch.h>
+#if defined(SD_VULKAN)
+// MainBuildFlow.cmake excludes FunctionalReplayHandle.cpp from SD_VULKAN's common list;
+// FunctionalReplayHandle is pure slot-command recording (no CPU math) so compile it here
+// to support GraphExecutionMode::EMULATED_REPLAY and PORTABLE_REPLAY identity handoff.
+#include <graph/impl/FunctionalReplayHandle.cpp>
+#endif
 
 // Include every compiled handle independently. Selection happens through the
 // capability matrix below; macro ordering must never choose a handle that the
@@ -145,9 +151,7 @@ void GraphReplayHandle::freeHostPointers() {
 ReplayCapabilityMatrix GraphReplayFactory::capabilities() {
   ReplayCapabilityMatrix matrix;
 
-#if !defined(SD_VULKAN)
   matrix.functional = {true, true};
-#endif
 
 #if defined(SD_CUDA)
   matrix.cuda.handleAvailable = true;
@@ -285,15 +289,9 @@ std::unique_ptr<GraphReplayHandle> GraphReplayFactory::create(
 }
 
 std::unique_ptr<GraphReplayHandle> GraphReplayFactory::createFunctional() {
-#if defined(SD_VULKAN)
-  DSP_DIAG(GRAPH_REPLAY,
-           "GraphReplayFactory::createFunctional: unavailable in Vulkan-only builds");
-  return nullptr;
-#else
   DSP_DIAG(GRAPH_REPLAY,
            "GraphReplayFactory::createFunctional: creating FunctionalReplayHandle");
   return std::make_unique<FunctionalReplayHandle>();
-#endif
 }
 
 bool GraphReplayFactory::hasHardwareReplay() {

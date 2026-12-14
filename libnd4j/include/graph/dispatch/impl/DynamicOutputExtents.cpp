@@ -70,9 +70,10 @@ bool hostShapesDataDependentExtent(const graph::NativeSlot& slot) {
   const IndexCheckGuard guard = describeIndexCheckGuard(slot);
   if (guard.segment != SegmentReduction::NONE) {
     return guard.guardCase == IndexCheckGuardCase::FROZEN_CONSTANT ||
-           guard.guardCase == IndexCheckGuardCase::EXTERNAL_INPUT;
+           guard.guardCase == IndexCheckGuardCase::EXTERNAL_INPUT ||
+           guard.guardCase == IndexCheckGuardCase::DEVICE_PRODUCED;
   }
-  if (row->composite == nullptr && row->compositeAlternatives.empty()) return false;
+  if (row->composite == nullptr && row->compositeAlternatives.empty() && row->name != "dynamic_stitch") return false;
   const ops::OpDescriptor* descriptor = slot.ident.op->getOpDescriptor();
   return descriptor != nullptr && descriptor->declaresShapeValueInputs();
 }

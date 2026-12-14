@@ -211,9 +211,11 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_coo_to_csr)
   {
     // coo_to_csr.cpp: (indices[nnz, 2], values[nnz]) -> (values, colIdx, rowPtr); iArgs rows, cols. The shape
-    // function coalesces duplicate pairs from the indices' values.
+    // function coalesces duplicate pairs from the indices' values. Composite: kCooToCsrGraph (RowGraph.cpp).
+    extern const RowGraph kCooToCsrGraph;
     auto row = sparseRow("coo_to_csr", 2, KDT_FLOAT_TYPES);
-    row.iArgDefault("rows", 0, kRows).iArgDefault("cols", 1, kCols).sampleInputShapes({{kANnz, 2}, {kANnz}});
+    row.iArgDefault("rows", 0, kRows).iArgDefault("cols", 1, kCols).sampleInputShapes({{kANnz, 2}, {kANnz}})
+        .composite(&kCooToCsrGraph);
     pin(row, 0, kACoo, {kANnz, 2});
     require(row.registerSpec(&rowErr));
   }
@@ -264,10 +266,12 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_to_bsr)
   {
     // csr_to_bsr.cpp: (csrValues, csrColIdx, csrRowPtr) -> (bsrValues, bsrColIdx, bsrRowPtr); iArgs rows, cols,
-    // blockDim (rows and cols divisible by it). The shape function counts the nonzero blocks from the indices.
+    // blockDim (rows and cols divisible by it). Composite: kCsrToBsrGraph (RowGraph.cpp).
+    extern const RowGraph kCsrToBsrGraph;
     auto row = sparseRow("csr_to_bsr", 3, KDT_FLOAT_TYPES);
     row.iArgDefault("rows", 0, kRows).iArgDefault("cols", 1, kCols).iArgDefault("blockDim", 2, kBlockDim)
-        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}});
+        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}})
+        .composite(&kCsrToBsrGraph);
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     require(row.registerSpec(&rowErr));
@@ -440,10 +444,12 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_add)
   {
     // csr_add.cpp: CUSTOM_OP_IMPL(csr_add, 6, 3, false, 0, 2): (aValues, aColIdx, aRowPtr, bValues, bColIdx,
-    // bRowPtr) -> C = A + B in CSR (per-row column union); iArgs m, n.
+    // bRowPtr) -> C = A + B in CSR (per-row column union); iArgs m, n. Composite: kCsrAddGraph (RowGraph.cpp).
+    extern const RowGraph kCsrAddGraph;
     auto row = sparseRow("csr_add", 6, KDT_FLOAT_TYPES);
     row.iArgDefault("m", 0, kRows).iArgDefault("n", 1, kCols)
-        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kBNnz}, {kBNnz}, {kRows + 1}});
+        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kBNnz}, {kBNnz}, {kRows + 1}})
+        .composite(&kCsrAddGraph);
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     pin(row, 4, kBColIdx);
@@ -544,10 +550,12 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_spgemm)
   {
     // csr_spgemm.cpp: (aValues, aColIdx, aRowPtr[m + 1], bValues, bColIdx, bRowPtr[k + 1]) -> C = A . B in CSR;
-    // iArgs m, k, n.
+    // iArgs m, k, n. Composite: kCsrSpgemmGraph (RowGraph.cpp).
+    extern const RowGraph kCsrSpgemmGraph;
     auto row = sparseRow("csr_spgemm", 6, KDT_FLOAT_TYPES);
     row.iArgDefault("m", 0, kRows).iArgDefault("k", 1, kCols).iArgDefault("n", 2, kCols)
-        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kBNnz}, {kBNnz}, {kCols + 1}});
+        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kBNnz}, {kBNnz}, {kCols + 1}})
+        .composite(&kCsrSpgemmGraph);
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     pin(row, 4, kBColIdx);
@@ -559,10 +567,13 @@ bool registerSPRows(std::string* err) {
   {
     // csr_spgemm_bp.cpp: CUSTOM_OP_IMPL(csr_spgemm_bp, 9, 2, false, 0, 3): (aValues, aColIdx, aRowPtr, bValues,
     // bColIdx, bRowPtr, cColIdx, cRowPtr, gradCValues) -> (dAValues, dBValues); iArgs m, k, n. C is A . B's pattern.
+    // Composite: kCsrSpgemmBpGraph (RowGraph.cpp).
+    extern const RowGraph kCsrSpgemmBpGraph;
     auto row = sparseRow("csr_spgemm_bp", 9, KDT_FLOAT_TYPES);
     row.iArgDefault("m", 0, kRows).iArgDefault("k", 1, kCols).iArgDefault("n", 2, kCols)
         .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {kBNnz}, {kBNnz}, {kCols + 1}, {kProdNnz}, {kRows + 1},
-                            {kProdNnz}});
+                            {kProdNnz}})
+        .composite(&kCsrSpgemmBpGraph);
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     pin(row, 4, kBColIdx);
@@ -727,31 +738,29 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_edge_aggregate)
   {
     // csr_edge_aggregate.cpp: (rowPtr[rows + 1], edgeMsg[nnz, F]) -> out[rows, F]; iArgs rows, mode (0 SUM, 1
-    // MEAN, 2 MAX), here SUM. Row 2 is empty, so its 0 fill runs. SUM and MEAN lower as real graphs (a segment sum
-    // over the row of each edge, MEAN then divided by a degree floored at 1); MAX stays body-less: a first-greater
-    // segment max with an empty row of 0 has no exact row primitive, and the extent refuses it by name.
+    // MEAN, 2 MAX), here SUM. Row 2 is empty, so its 0 fill runs.
     extern const RowGraph kCsrEdgeAggregateSumGraph;
     extern const RowGraph kCsrEdgeAggregateMeanGraph;
+    extern const RowGraph kCsrEdgeAggregateMaxGraph;
     auto row = sparseRow("csr_edge_aggregate", 2, KDT_FLOAT_TYPES);
     row.iArgDefault("rows", 0, kRows).iArgDefault("mode", 1, 0).sampleInputShapes({{kRows + 1}, {kANnz, kFeatures}})
         .composite(&kCsrEdgeAggregateSumGraph)
-        .compositeAlternatives({&kCsrEdgeAggregateMeanGraph});
+        .compositeAlternatives({&kCsrEdgeAggregateMeanGraph, &kCsrEdgeAggregateMaxGraph});
     pin(row, 0, kARowPtr);
     require(row.registerSpec(&rowErr));
   }
 #endif
 #if NOT_EXCLUDED(OP_csr_edge_aggregate_bp)
   {
-    // csr_edge_aggregate_bp.cpp: (rowPtr, edgeMsg[nnz, F], gradOut[rows, F]) -> dEdgeMsg; iArgs rows, mode. SUM
-    // writes gradOut[row(e)] into every edge of the row (a pure gather); MEAN divides by the degree in the
-    // gradient's own type; MAX (mode 2) recomputes the first-greater argmax edge and stays body-less by name.
+    // csr_edge_aggregate_bp.cpp: (rowPtr, edgeMsg[nnz, F], gradOut[rows, F]) -> dEdgeMsg; iArgs rows, mode.
     extern const RowGraph kCsrEdgeAggregateBpSumGraph;
     extern const RowGraph kCsrEdgeAggregateBpMeanGraph;
+    extern const RowGraph kCsrEdgeAggregateBpMaxGraph;
     auto row = sparseRow("csr_edge_aggregate_bp", 3, KDT_FLOAT_TYPES);
     row.iArgDefault("rows", 0, kRows).iArgDefault("mode", 1, 0)
         .sampleInputShapes({{kRows + 1}, {kANnz, kFeatures}, {kRows, kFeatures}})
         .composite(&kCsrEdgeAggregateBpSumGraph)
-        .compositeAlternatives({&kCsrEdgeAggregateBpMeanGraph});
+        .compositeAlternatives({&kCsrEdgeAggregateBpMeanGraph, &kCsrEdgeAggregateBpMaxGraph});
     pin(row, 0, kARowPtr);
     require(row.registerSpec(&rowErr));
   }
@@ -773,11 +782,9 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_row_softmax)
   {
     // csr_row_softmax.cpp: (values[nnz], rowPtr[rows + 1]) -> per-row softmax over the row's nonzeros; iArg rows.
-    // Body-less on purpose: native runs the softmax op's own row primitives (RowSoftmaxTemplates.h: a NaN-skipping
-    // max combine, the bounded exponential and the sum floor) over CSR row windows, and no row primitive in this
-    // vocabulary lowers a runtime-bounded window softmax exactly.
+    extern const RowGraph kCsrRowSoftmaxGraph;
     auto row = sparseRow("csr_row_softmax", 2, KDT_FLOAT_TYPES);
-    row.iArgDefault("rows", 0, kRows).sampleInputShapes({{kANnz}, {kRows + 1}});
+    row.iArgDefault("rows", 0, kRows).sampleInputShapes({{kANnz}, {kRows + 1}}).composite(&kCsrRowSoftmaxGraph);
     pin(row, 1, kARowPtr);
     require(row.registerSpec(&rowErr));
   }
@@ -819,9 +826,11 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_subgraph_extract)
   {
     // csr_subgraph_extract.cpp: (values, colIdx, rowPtr[N + 1], nodeIdx[K] sorted) -> the induced subgraph's CSR;
-    // iArgs N, K. Nodes {0, 3} keep edges (0, 3) and (3, 3) and drop the rest.
+    // iArgs N, K. Nodes {0, 3} keep edges (0, 3) and (3, 3) and drop the rest. Composite: kCsrSubgraphExtractGraph.
+    extern const RowGraph kCsrSubgraphExtractGraph;
     auto row = sparseRow("csr_subgraph_extract", 4, KDT_FLOAT_TYPES);
-    row.iArgDefault("N", 0, kRows).iArgDefault("K", 1, 2).sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {2}});
+    row.iArgDefault("N", 0, kRows).iArgDefault("K", 1, 2).sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {2}})
+        .composite(&kCsrSubgraphExtractGraph);
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     pin(row, 3, {0, 3});
@@ -831,10 +840,12 @@ bool registerSPRows(std::string* err) {
 #if NOT_EXCLUDED(OP_csr_subgraph_extract_bp)
   {
     // csr_subgraph_extract_bp.cpp: (values, colIdx, rowPtr, nodeIdx, dNewValues[nnz']) -> dValues; iArgs N, K. The
-    // forward sample keeps two edges.
+    // forward sample keeps two edges. Composite: kCsrSubgraphExtractBpGraph.
+    extern const RowGraph kCsrSubgraphExtractBpGraph;
     auto row = sparseRow("csr_subgraph_extract_bp", 5, KDT_FLOAT_TYPES);
     row.iArgDefault("N", 0, kRows).iArgDefault("K", 1, 2)
-        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {2}, {2}});
+        .sampleInputShapes({{kANnz}, {kANnz}, {kRows + 1}, {2}, {2}})
+        .composite(&kCsrSubgraphExtractBpGraph);
     pin(row, 1, kAColIdx);
     pin(row, 2, kARowPtr);
     pin(row, 3, {0, 3});

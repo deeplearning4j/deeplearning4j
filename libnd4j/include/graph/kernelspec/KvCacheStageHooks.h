@@ -479,7 +479,10 @@ class Walk {
         const int presentOrdinal = 3 * group + 1;
         const int positionOrdinal = 3 * group + 2;
         const DataType cacheType = d_.slot.inputs.at(static_cast<size_t>(staticOrdinal)).type;
-        const DataType valueCompute = DataTypeUtils::isR(cacheType) ? cacheType : DataType::INT64;
+        const DataType valueCompute =
+            DataTypeUtils::isR(cacheType)
+                ? floatAccumulatorOf(cacheType, FloatAccumulatorPolicy::DOUBLE_OR_FLOAT32)
+                : DataType::INT64;
         const LongType winLen = d_.kvScatterDynamic.lastPresentPos.at(static_cast<size_t>(group)) + 1;
 
         ExprGraph winG;

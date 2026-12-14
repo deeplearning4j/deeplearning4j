@@ -62,7 +62,8 @@ class SelectDeviceLaneRegressionTest {
         boolean previous = InferenceSession.isDynamicShapePlanEnabled();
         int previousLevel = Nd4j.getNativeOps().dspDiagGetLevel();
         try (DspDiagnostics.Scope scope = DspDiagnostics.scope(DspDiagnostics.COMPILE
-                | DspDiagnostics.FUSION | DspDiagnostics.JIT | DspDiagnostics.BACKEND);
+                | DspDiagnostics.FUSION | DspDiagnostics.JIT | DspDiagnostics.BACKEND
+                | lane.proofDiagnosticCategories());
              SameDiff sd = SameDiff.create()) {
             DspDiagnostics.setLevel(Math.max(previousLevel, DspDiagnostics.LEVEL_DETAILED));
             InferenceSession.setDynamicShapePlanEnabled(true);

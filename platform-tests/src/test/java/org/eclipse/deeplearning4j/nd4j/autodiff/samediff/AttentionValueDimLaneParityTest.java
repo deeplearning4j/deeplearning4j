@@ -310,7 +310,7 @@ class AttentionValueDimLaneParityTest {
         double scale = 1.0 / Math.sqrt(headDim);
         try (DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
                 DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
-                        | DspDiagnostics.SEGMENT);
+                        | DspDiagnostics.SEGMENT | lane.proofDiagnosticCategories());
              SameDiff nativeSd = SameDiff.create();
              SameDiff laneSd = SameDiff.create();
              INDArray nativeKeyCache = Nd4j.zeros(dtype, batch, cacheMaxSeq, kvHeads, headDim);
@@ -1052,7 +1052,8 @@ class AttentionValueDimLaneParityTest {
                 Nd4j.exec(nativeOp, ctx);
             }
             try (SameDiff sd = SameDiff.create(); DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
-                    DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
+                    DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
+                            | lane.proofDiagnosticCategories())) {
                 InferenceSession.setDynamicShapePlanEnabled(true);
                 DspDiagnostics.clear();
                 SDVariable[] variables = new SDVariable[sample.inputs.size()];

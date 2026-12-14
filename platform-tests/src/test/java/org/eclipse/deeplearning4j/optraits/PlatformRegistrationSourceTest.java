@@ -472,15 +472,17 @@ class PlatformRegistrationSourceTest {
 
     @Test
     void accelerateLegacyTransformsUseTypedFamilyRegistrations() throws IOException {
-        assertNoHelpers(List.of("truncate", "log10"));
+        assertNoHelpers(List.of("truncate"));
         List<String> legacyNames = List.of("tan", "asin", "acos", "atan", "sinh", "cosh", "atanh", "asinh", "acosh",
-                "sign", "ceil", "floor", "round", "reciprocal", "rsqrt", "log1p", "expm1");
+                "sign", "ceil", "floor", "round", "reciprocal", "rsqrt", "log1p", "log10", "expm1");
         Set<String> nativeNames = nativeNames();
         for (String name : legacyNames)
-            if (!name.equals("floor") && !name.equals("log1p")) assertFalse(nativeNames.contains(name), name);
-        // floor/log1p are DECLARE_SYN aliases that carry Floor's/Log1p's descriptor hash.
+            if (!name.equals("floor") && !name.equals("log1p") && !name.equals("log10"))
+                assertFalse(nativeNames.contains(name), name);
+        // floor/log1p/log10 are DECLARE_SYN aliases that carry Floor's/Log1p's/Log10's descriptor hash.
         assertTrue(source("generic/transforms/floor.cpp").contains("DECLARE_SYN(floor, Floor)"));
         assertTrue(source("generic/linalg/log1p.cpp").contains("DECLARE_SYN(log1p, Log1p)"));
+        assertTrue(source("generic/transforms/log10.cpp").contains("DECLARE_SYN(log10, Log10)"));
         Path accelerate = root().resolve("libnd4j/include/ops/declarable/platform/accelerate");
         try (Stream<Path> paths = Files.walk(accelerate)) {
             for (Path path : (Iterable<Path>) paths.filter(Files::isRegularFile)::iterator) {

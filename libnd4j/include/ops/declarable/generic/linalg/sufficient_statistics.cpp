@@ -69,7 +69,9 @@ DECLARE_TYPES(sufficient_statistics) {
   getOpDescriptor()->setAllowedOutputTypes(0, INHERIT);
   getOpDescriptor()->setAllowedOutputTypes(1, INHERIT);
   getOpDescriptor()->setAllowedOutputTypes(2, INHERIT);
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  getOpDescriptor()->setShapeValueInputs({1});
+  getOpDescriptor()->setValueInputs({0});
 }
 
 DECLARE_SHAPE_FN(sufficient_statistics) {

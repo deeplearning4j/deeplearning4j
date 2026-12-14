@@ -21,7 +21,9 @@ import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ndarray.INDArrayStatistics;
 import org.nd4j.linalg.api.ops.BaseReduceOp;
 import org.nd4j.linalg.api.ops.BroadcastOp;
 import org.nd4j.linalg.api.ops.CustomOp;
@@ -133,13 +135,13 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     }
 
     void purgeTadCache() {
-        checkNativeError();
+        nativeOps.clearLastError();
         nativeOps.clearTADCache();
         checkNativeError();
     }
 
     long tadCachedBytes() {
-        checkNativeError();
+        nativeOps.clearLastError();
         long bytes = nativeOps.getTADCachedBytes();
         checkNativeError();
         return bytes;
@@ -823,9 +825,9 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             // Respect ops that explicitly registered a host-only write (e.g. checkpoint_offload_d2h,
             // get_seed) so a blind device-dirty tick does not overwrite the host buffer on read.
             if (op.isInplaceCall() && vulkanContext.getOutputArrays().isEmpty()) {
-                markDeviceWrittenUnlessHostOnly(vulkanContext.getInputArrays());
+                markDeviceWrittenUnlessHostOnly(vulkanContext.getInputArrays(), Collections.emptyList());
             } else {
-                markDeviceWrittenUnlessHostOnly(vulkanContext.getOutputArrays());
+                markDeviceWrittenUnlessHostOnly(vulkanContext.getOutputArrays(), vulkanContext.getInputArrays());
             }
             publishRuntimeSizedOutputs(op, vulkanContext);
             return vulkanContext.getOutputArrays().toArray(new INDArray[0]);
@@ -937,16 +939,49 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         }
     }
 
-    private void markDeviceWrittenUnlessHostOnly(List<INDArray> arrays) {
+    private void markDeviceWrittenUnlessHostOnly(List<INDArray> arrays, List<INDArray> inputs) {
         if (arrays == null) {
             return;
         }
         for (INDArray array : arrays) {
             VulkanDataBuffer buffer = requireVulkanBuffer(array, "result");
-            if (buffer != null && !buffer.isHostDirty()) {
-                buffer.markDeviceDirty();
+            if (buffer == null || buffer.isHostDirty()) {
+                continue;
+            }
+            // Zero-copy view/identity ops (reshape, squeeze, permute, identity, ...) return an alias
+            // of an input DataBuffer without running a device kernel. Native VulkanSegmentRecorder
+            // already calls writeSpecial() (making isDeviceDirty() == true) on any buffer actually
+            // written on the GPU, so an aliased buffer that is still host-actual (!isDeviceDirty())
+            // was not modified on the device and must keep its host actuality intact.
+            if (!buffer.isDeviceDirty() && aliasesAnyInput(buffer, inputs)) {
+                continue;
+            }
+            buffer.markDeviceDirty();
+        }
+    }
+
+    private boolean aliasesAnyInput(VulkanDataBuffer outputBuffer, List<INDArray> inputs) {
+        if (inputs == null || inputs.isEmpty()) {
+            return false;
+        }
+        Pointer outPointer = outputBuffer.opaqueBuffer();
+        if (outPointer == null) {
+            return false;
+        }
+        long targetAddress = outPointer.address();
+        for (INDArray input : inputs) {
+            if (input != null && input.data() instanceof VulkanDataBuffer) {
+                VulkanDataBuffer inputBuffer = (VulkanDataBuffer) input.data();
+                if (inputBuffer == outputBuffer) {
+                    return true;
+                }
+                Pointer inPointer = inputBuffer.opaqueBuffer();
+                if (inPointer != null && inPointer.address() == targetAddress) {
+                    return true;
+                }
             }
         }
+        return false;
     }
 
     private boolean initializeOutputs(CustomOp op, VulkanOpContext context) {
@@ -1023,6 +1058,17 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     @Override
     public OpContext buildContext() {
         return new VulkanOpContext(VulkanRuntime.forNativeOps(nativeOps));
+    }
+
+    @Override
+    public INDArrayStatistics inspectArray(INDArray array) {
+        if (array != null && !array.isEmpty()) {
+            VulkanDataBuffer buffer = requireVulkanBuffer(array, "inspectArray");
+            if (buffer != null) {
+                buffer.syncToPrimary();
+            }
+        }
+        return Nd4j.getStatsProvider().inspectArray(array);
     }
 
     @Override
@@ -1209,7 +1255,6 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     @Override
     public DataBuffer createShapeInfo(
             long[] shape, long[] stride, long elementWiseStride, char order, DataType dataType, boolean empty) {
-        checkNativeError();
         long extras = ArrayOptionsHelper.composeTypicalChecks(
                 empty, dataType, false, false, false, false, false);
         return createShapeInfo(shape, stride, elementWiseStride, order, dataType, extras);
@@ -1219,7 +1264,6 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     public DataBuffer createShapeInfo(
             long[] shape, long[] stride, long elementWiseStride, char order,
             DataType dataType, boolean empty, boolean view) {
-        checkNativeError();
         long extras = ArrayOptionsHelper.composeTypicalChecks(
                 empty, dataType, false, false, view, false, false);
         return createShapeInfo(shape, stride, elementWiseStride, order, dataType, extras);
@@ -1229,6 +1273,7 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     public DataBuffer createShapeInfo(
             long[] shape, long[] stride, long elementWiseStride, char order,
             DataType dataType, long extras) {
+        nativeOps.clearLastError();
         OpaqueConstantShapeBuffer shapeBuffer;
         // shapeBufferEx builds its descriptor from copies of shape and stride
         try (LongPointer shapePointer = new LongPointer(shape);
@@ -1277,7 +1322,7 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
 
     @Override
     public TadPack tadShapeInfoAndOffsets(INDArray array, long[] dimensions) {
-        checkNativeError();
+        nativeOps.clearLastError();
         OpaqueTadPack nativePack;
         // tadForDimensions copies the axes, so the pointer can be freed right after the call
         try (LongPointer dims = new LongPointer(ArrayUtil.toLongArray(dimensions))) {
@@ -1328,14 +1373,15 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         DataType dataType = Shape.dataType(shapeInfo);
         // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
         if (!Shape.isEmpty(shapeInfo)) {
-            array.setData(dataBufferFactory.create(dataType, Shape.length(shapeInfo), zeroed));
+            MemoryWorkspace workspace = VulkanRuntime.getInstance().memoryManager().getCurrentWorkspace();
+            array.setData(dataBufferFactory.create(dataType, Shape.length(shapeInfo), zeroed, workspace));
         }
         return array;
     }
 
     @Override
     public DataBuffer createConstantBuffer(long[] values, DataType desiredType) {
-        checkNativeError();
+        nativeOps.clearLastError();
         OpaqueConstantDataBuffer constant = nativeOps.constantBufferLong(
                 desiredType.toInt(), new LongPointer(values), values.length);
         constant.retainReference();
@@ -1353,7 +1399,7 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
 
     @Override
     public DataBuffer createConstantBuffer(double[] values, DataType desiredType) {
-        checkNativeError();
+        nativeOps.clearLastError();
         OpaqueConstantDataBuffer constant = nativeOps.constantBufferDouble(
                 desiredType.toInt(), new DoublePointer(values), values.length);
         constant.retainReference();

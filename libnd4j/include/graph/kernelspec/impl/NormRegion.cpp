@@ -234,8 +234,8 @@ bool projectNormRegion(const RowDispatch& d, DispatchProgramMetadata& result) {
   // and NORM/1 states no conversion of its own: the same answer
   // ElementwiseBinaryRegion.cpp gives a MAP input under the OUTPUT compute
   // rule. The row's shared program still runs on the lane.
-  if (contract.convertsOperand()) {
-    result.reason = "a NORM operand its op converts to the output's type before reading has no central NORM/1 projection";
+  if (contract.convertsOperand() || contract.inputType != contract.outputType) {
+    result.reason = "a NORM operand its op converts or stages to another output type has no central NORM/1 projection";
     return false;
   }
   LongType totalElements = 1;

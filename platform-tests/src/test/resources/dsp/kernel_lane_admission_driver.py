@@ -5,8 +5,10 @@ Never invokes Maven/CMake/make, never changes backend build output or cache.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -24,6 +26,26 @@ entries = json.loads((build / 'compile_commands.json').read_text())
 entry = next(e for e in entries if e['file'].endswith('/impl/NativeDynamicShapePlan.cpp'))
 output = root / 'platform-tests/target/failclosed-native' / args.backend
 binary = output / 'admission-invariant'
+
+def find_jvm_dir():
+    cache = build / 'CMakeCache.txt'
+    if cache.is_file():
+        for line in cache.read_text(errors='ignore').splitlines():
+            if line.startswith('JVM_LIBRARY:FILEPATH='):
+                p = Path(line.split('=', 1)[1].strip()).resolve()
+                if p.parent.is_dir():
+                    return p.parent
+    java_home = os.environ.get('JAVA_HOME')
+    if not java_home:
+        java_bin = shutil.which('java')
+        if java_bin:
+            java_home = str(Path(java_bin).resolve().parents[1])
+    if java_home:
+        d = Path(java_home) / 'lib' / 'server'
+        if d.is_dir():
+            return d
+    return None
+
 if args.prepare:
     libraries = sorted(build.rglob('libnd4j' + args.backend + '.so'))
     if not libraries:
@@ -45,7 +67,11 @@ if args.prepare:
         if arg in ('-c', '-MD', '-MMD', '-fsyntax-only'):
             continue
         filtered.append(str(fixture) if arg == entry['file'] else arg)
-    filtered += [str(library), '-Wl,-rpath,' + str(library.parent), '-o', str(binary)]
+    extra_rpaths = ['-Wl,-rpath,' + str(library.parent)]
+    jvm_dir = find_jvm_dir()
+    if jvm_dir is not None:
+        extra_rpaths += ['-L' + str(jvm_dir), '-Wl,-rpath,' + str(jvm_dir)]
+    filtered += [str(library)] + extra_rpaths + ['-o', str(binary)]
     output.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(filtered, cwd=entry['directory'], capture_output=True, text=True)
     (output / 'prepare.log').write_text(shlex.join(filtered) + '\n' + result.stdout + result.stderr)
@@ -56,7 +82,12 @@ if args.prepare:
 elif args.lane:
     if not binary.is_file():
         raise SystemExit('Run --prepare first')
-    result = subprocess.run([str(binary), args.lane], capture_output=True, text=True)
+    env = dict(os.environ)
+    jvm_dir = find_jvm_dir()
+    if jvm_dir is not None:
+        prev = env.get('LD_LIBRARY_PATH', '')
+        env['LD_LIBRARY_PATH'] = str(jvm_dir) + (':' + prev if prev else '')
+    result = subprocess.run([str(binary), args.lane], capture_output=True, text=True, env=env)
     print(result.stdout + result.stderr)
     raise SystemExit(result.returncode)
 else:

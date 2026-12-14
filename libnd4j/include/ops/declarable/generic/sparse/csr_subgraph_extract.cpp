@@ -158,6 +158,7 @@ DECLARE_TYPES(csr_subgraph_extract) {
 
   // The shape function counts the kept edges from colIdx, rowPtr and nodeIdx values.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->setShapeValueInputs({1, 2, 3});
 }
 
 }  // namespace ops

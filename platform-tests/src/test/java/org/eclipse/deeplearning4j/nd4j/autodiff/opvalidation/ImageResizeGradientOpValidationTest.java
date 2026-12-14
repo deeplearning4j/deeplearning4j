@@ -210,8 +210,8 @@ public class ImageResizeGradientOpValidationTest extends BaseNd4jTestWithBackend
         assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN,
                 "Requires the Vulkan artifact");
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-        assertEquals(0, NativeOpsHolder.getInstance().getVulkanNativeOps().vulkanIsFp64Supported(device),
-                "Run with -Dnd4j.environment.vulkanDisableShaderFloat64=true before creating the Vulkan device");
+        assumeTrue(NativeOpsHolder.getInstance().getVulkanNativeOps().vulkanIsFp64Supported(device) == 0,
+                "Requires a Vulkan device without shaderFloat64 (run with -Dnd4j.environment.vulkanDisableShaderFloat64=true)");
         String coverage = Nd4j.getNativeOps().kernelSpecRowSweepReport("resize_images");
         assertTrue(coverage.contains("COVERAGE vulkan resize_images F32 CENTRAL_TYPED_ADMISSION"), coverage);
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();

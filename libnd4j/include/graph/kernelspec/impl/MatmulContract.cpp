@@ -508,19 +508,21 @@ std::vector<double> matmulGemmPriorOutputScalars(double alpha, double beta) {
   return scalars;
 }
 
-MatmulProgram matmulGemmPriorOutputProgram(double alpha, DataType computeType) {
+MatmulProgram matmulGemmPriorOutputProgram(double alpha, DataType computeType, bool serialFma = false) {
   MatmulProgram program;
   const bool alphaActive = alpha != 1.0;
   // The output's current element is the program's one epilogue parameter
   // (MatmulProgram::epilogueParams): bound after the accumulator, read at
   // the output's own coordinates. MmulHelper's generic GEMM computes
   // alpha*acc + beta*z with each product rounded in AccT before the sum
-  // (cpu/MmulHelper.cpp usualGemm); the epilogue policy keeps that order.
+  // (cpu/MmulHelper.cpp usualGemm); SERIAL_FMA (matmulSerialElement,
+  // matmul.h:109) combines beta*z + alpha*acc with one fused multiply-add.
   program.numParams = 1;
   program.epilogue = exprGraphOf([=](ExprGraph& g) {
     Expr value = g.input(0);
     int scalar = 0;
     if (alphaActive) value = value * g.scalarParam(scalar++);
+    if (serialFma) return g.ternary(ExprOp::FMA, g.scalarParam(scalar), g.input(1), value);
     return value + g.scalarParam(scalar) * g.input(1);
   });
   // The element table's (ElementTypeTable.h) float kind at >=32 bits is
@@ -812,11 +814,6 @@ MatmulContract describeMatmulContract(const SlotDescriptor& slot, const std::vec
         // A caller-supplied output: beta multiplies its current content, not
         // the +0 a framework-allocated output holds (matmulReadsPriorOutput
         // guarantees beta != 0 here).
-        if (c.kind == MatmulProgramKind::SERIAL_FMA) {
-          c.reason = row.name + " SERIAL_FMA applies beta to the prior output with one fused multiply-add "
-                     "(matmulSerialElement); the separately rounded epilogue does not reproduce it";
-          return c;
-        }
         const int prior = static_cast<int>(wired);
         if (inputTypes[static_cast<size_t>(prior)] != outputType) {
           c.reason = row.name + " prior-output operand holds " + typeName(inputTypes[static_cast<size_t>(prior)]) +
@@ -825,7 +822,8 @@ MatmulContract describeMatmulContract(const SlotDescriptor& slot, const std::vec
         }
         c.priorOutputInput = prior;
         c.scalars = matmulGemmPriorOutputScalars(c.alpha, c.beta);
-        c.program = matmulGemmPriorOutputProgram(c.alpha, c.accumulatorType);
+        c.program = matmulGemmPriorOutputProgram(c.alpha, c.accumulatorType,
+                                                 c.kind == MatmulProgramKind::SERIAL_FMA);
         c.numParams = c.program.numParams;
         // Role order: the left operand, the epilogue parameter, the right.
         c.operandInputs.insert(c.operandInputs.begin() + 1, prior);

@@ -128,33 +128,51 @@ struct ScatterUpdateOperands {
   std::vector<LongType> dataShape, updatesShape, outputShape;
   std::vector<LongType> updatesStrides, outputStrides;
   std::vector<LongType> iArgs;
+  int shapeTableInput = -1;
+  int32_t shapeTableBase = 0;
+  DataType shapeTableType = DataType::INT32;
 };
 
 struct ScatterUpdateProgram {
   std::string reason;
   bool noOpFold = false;
+  bool looped = false;
+  LongType entries = 0;
   int data = 0, updates = 1, output = 0;
+  int shapeTableInput = -1;
   int64_t opCode = 6;
   DataType storage = DataType::UNKNOWN;
   DataType compute = DataType::UNKNOWN;
   DataType index = DataType::INT32;
+  DataType shapeTableType = DataType::INT32;
   std::vector<LongType> shape;
   // (P) -> [P, hit_0 .. hit_{G-1}, the update position of every applied
-  // entry, group by group, in application order]
+  // entry, group by group, in application order] (unrolled form), or (P) -> [P] (looped form).
   ExprGraph address;
+  // Looped form (> kScatterUpdateUnrolledEntries):
+  // tablePos: (round) -> [shapeTableBase + round]
+  // loopStep: (P, round, targetTad) -> [updatePos, hit]
+  ExprGraph tablePos;
+  ExprGraph loopStep;
   // (current, update) -> the opcode's result, in `compute`
   ExprGraph fold;
-  // Per group, how many entries the address graph lists for it.
+  // Per group, how many entries the address graph lists for it (unrolled form).
   std::vector<int> groupEntries;
 
   bool supported() const { return reason.empty(); }
-  bool folds() const { return !noOpFold && !groupEntries.empty(); }
+  bool folds() const { return !noOpFold && (looped || !groupEntries.empty()); }
 
   ProgramStageUse use() const {
     ProgramStageUse u;
     u.region(index, storage);
     u.take(storage);
     u.graph("scatter_update address", address, 1, false, index, storage);
+    if (looped) {
+      u.region(index, shapeTableType);
+      u.take(shapeTableType);
+      u.graph("scatter_update tablePos", tablePos, 1, false, index, storage);
+      u.graph("scatter_update loopStep", loopStep, 3, false, index, storage);
+    }
     if (folds() && opCode != 6) u.graph("scatter_update fold", fold, 2, false, compute, storage);
     return u;
   }
@@ -260,6 +278,25 @@ inline Expr tadElement(ExprGraph& g, const std::vector<LongType>& shape, const s
   return base == 0 ? position : position + exactIndexLiteral(g, base);
 }
 
+// The logical row-major position of element `k` (an Expr) of TAD `t` (an Expr)
+// of an operand: outer digits of t, TAD digits of k.
+inline Expr tadElementDynamic(ExprGraph& g, const std::vector<LongType>& shape, const std::vector<int>& axes, Expr t,
+                              Expr k) {
+  std::vector<LongType> inner, outer;
+  for (size_t a = 0; a < shape.size(); ++a) (isAxis(axes, a) ? inner : outer).push_back(shape[a]);
+  const auto weights = rowMajorWeights(shape);
+  const auto innerDigits = indexDigits(g, k, inner);
+  const auto outerDigits = indexDigits(g, t, outer);
+  Expr position = g.c(0.0);
+  size_t i = 0, o = 0;
+  for (size_t a = 0; a < shape.size(); ++a) {
+    const Expr digit = isAxis(axes, a) ? innerDigits[i++] : outerDigits[o++];
+    if (std::max<LongType>(1, shape[a]) != 1)
+      position = position + (weights[a] == 1 ? digit : digit * exactIndexLiteral(g, weights[a]));
+  }
+  return position;
+}
+
 // sd_quotient<T>(a, b) under `compute`: a floating plain divide; an integral
 // x / 0 = 0 and, for a signed type, x / -1 = the wrapped negation. The
 // divisor is made safe first, so no lane evaluates a trapping division.
@@ -276,7 +313,8 @@ inline Expr quotient(ExprGraph& g, Expr a, Expr b, DataType compute) {
 
 }  // namespace scatter_update_templates
 
-// Entries above this many are not host-unrolled into one address graph.
+// Entries above this many are not host-unrolled into one address graph; they
+// loop over the indices carried in the SHAPE_TABLE runtime state.
 constexpr int64_t kScatterUpdateUnrolledEntries = 1024;
 
 inline ScatterUpdateProgram scatterUpdateProgramOf(const ScatterUpdateTadFold& fold,
@@ -298,7 +336,8 @@ inline ScatterUpdateProgram scatterUpdateProgramOf(const ScatterUpdateTadFold& f
   const bool folding = !fold.noOpFold && fold.groupStarts.size() > 1;
   if (folding) {
     const auto entries = static_cast<int64_t>(fold.order.size());
-    if (entries > kScatterUpdateUnrolledEntries)
+    const bool useLoop = entries > kScatterUpdateUnrolledEntries;
+    if (useLoop && operands.shapeTableInput < 0)
       return reject("scatter_update folds " + std::to_string(entries) + " entries; the address graph unrolls at most " +
                     std::to_string(kScatterUpdateUnrolledEntries));
     if (operands.updatesStrides.size() != operands.updatesShape.size() ||
@@ -320,24 +359,47 @@ inline ScatterUpdateProgram scatterUpdateProgramOf(const ScatterUpdateTadFold& f
     for (size_t a = 0; a < operands.updatesShape.size(); ++a)
       if (isAxis(yAxes, a)) yInner.push_back(operands.updatesShape[a]);
 
-    ExprGraph& g = p.address;
-    const Expr position = g.input(0);
-    const auto digits = indexDigits(g, position, operands.outputShape);
-    std::vector<Expr> outerDigits, innerDigits;
-    for (size_t a = 0; a < digits.size(); ++a) (isAxis(xAxes, a) ? innerDigits : outerDigits).push_back(digits[a]);
-    const Expr tad = indexCompose(g, outerDigits, rowMajorWeights(xOuter));
-    const Expr k = indexCompose(g, innerDigits, rowMajorWeights(xInner));
-    g.setRoot(position + g.c(0.0));
-    const size_t groups = fold.groupStarts.size() - 1;
-    for (size_t group = 0; group < groups; ++group)
-      g.addOutput(eq(tad, exactIndexLiteral(g, fold.groupTargetTad[group])));
-    for (size_t group = 0; group < groups; ++group) {
-      // An assign chain leaves the last entry's update; earlier ones are dead.
-      LongType first = fold.groupStarts[group], last = fold.groupStarts[group + 1];
-      if (p.opCode == 6) first = last - 1;
-      p.groupEntries.push_back(static_cast<int>(last - first));
-      for (LongType at = first; at < last; ++at)
-        g.addOutput(tadElement(g, operands.updatesShape, yAxes, fold.order[static_cast<size_t>(at)], k));
+    if (useLoop) {
+      p.looped = true;
+      p.entries = entries;
+      p.shapeTableInput = operands.shapeTableInput;
+      p.shapeTableType = operands.shapeTableType;
+      if (p.shapeTableType == DataType::INT64) p.index = DataType::INT64;
+      p.address.setRoot(p.address.input(0) + p.address.c(0.0));
+      p.tablePos.setRoot(p.tablePos.input(0) + exactIndexLiteral(p.tablePos, operands.shapeTableBase));
+      ExprGraph& step = p.loopStep;
+      const Expr position = step.input(0);
+      const Expr u = step.input(1);
+      const Expr targetTad = step.input(2);
+      const auto digits = indexDigits(step, position, operands.outputShape);
+      std::vector<Expr> outerDigits, innerDigits;
+      for (size_t a = 0; a < digits.size(); ++a) (isAxis(xAxes, a) ? innerDigits : outerDigits).push_back(digits[a]);
+      const Expr tad = indexCompose(step, outerDigits, rowMajorWeights(xOuter));
+      const Expr k = indexCompose(step, innerDigits, rowMajorWeights(xInner));
+      const Expr updatePos = tadElementDynamic(step, operands.updatesShape, yAxes, u, k);
+      const Expr hit = eq(tad, targetTad);
+      step.setRoot(updatePos + step.c(0.0));
+      step.addOutput(hit);
+    } else {
+      ExprGraph& g = p.address;
+      const Expr position = g.input(0);
+      const auto digits = indexDigits(g, position, operands.outputShape);
+      std::vector<Expr> outerDigits, innerDigits;
+      for (size_t a = 0; a < digits.size(); ++a) (isAxis(xAxes, a) ? innerDigits : outerDigits).push_back(digits[a]);
+      const Expr tad = indexCompose(g, outerDigits, rowMajorWeights(xOuter));
+      const Expr k = indexCompose(g, innerDigits, rowMajorWeights(xInner));
+      g.setRoot(position + g.c(0.0));
+      const size_t groups = fold.groupStarts.size() - 1;
+      for (size_t group = 0; group < groups; ++group)
+        g.addOutput(eq(tad, exactIndexLiteral(g, fold.groupTargetTad[group])));
+      for (size_t group = 0; group < groups; ++group) {
+        // An assign chain leaves the last entry's update; earlier ones are dead.
+        LongType first = fold.groupStarts[group], last = fold.groupStarts[group + 1];
+        if (p.opCode == 6) first = last - 1;
+        p.groupEntries.push_back(static_cast<int>(last - first));
+        for (LongType at = first; at < last; ++at)
+          g.addOutput(tadElement(g, operands.updatesShape, yAxes, fold.order[static_cast<size_t>(at)], k));
+      }
     }
     if (p.opCode != 6) {
       ExprGraph& f = p.fold;

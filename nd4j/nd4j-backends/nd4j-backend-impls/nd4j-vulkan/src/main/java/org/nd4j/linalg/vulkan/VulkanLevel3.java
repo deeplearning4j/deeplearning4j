@@ -8,6 +8,7 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.custom.TriangularSolve;
 import org.nd4j.linalg.api.ops.custom.Triu;
+import org.nd4j.linalg.api.ops.executioner.OpExecutionerUtil;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -34,7 +35,15 @@ final class VulkanLevel3 implements Level3 {
 
     private static INDArray scaledUpdate(INDArray c, INDArray value,
                                          double alpha, double beta) {
-        c.assign(value.mul(alpha).add(c.mul(beta)));
+        INDArray scaled = alpha == 0.0 ? Nd4j.zerosLike(value)
+                : (alpha == 1.0 ? value : value.mul(alpha));
+        if (beta == 0.0) {
+            // BLAS contract: beta == 0 must not read c (which may be uninitialized and hold NaN/Inf bit patterns).
+            c.assign(scaled);
+        } else {
+            c.assign(scaled.add(beta == 1.0 ? c : c.mul(beta)));
+        }
+        OpExecutionerUtil.checkForAny(c);
         return c;
     }
 
@@ -53,6 +62,7 @@ final class VulkanLevel3 implements Level3 {
         mmul(a, b, c, alpha, beta,
                 transA == 'T' || transA == 't' || transA == 'C' || transA == 'c',
                 transB == 'T' || transB == 't' || transB == 'C' || transB == 'c');
+        OpExecutionerUtil.checkForAny(c);
     }
 
     @Override
@@ -60,6 +70,7 @@ final class VulkanLevel3 implements Level3 {
                      boolean transposeA, boolean transposeB,
                      double alpha, double beta) {
         mmul(a, b, c, alpha, beta, transposeA, transposeB);
+        OpExecutionerUtil.checkForAny(c);
     }
 
     @Override

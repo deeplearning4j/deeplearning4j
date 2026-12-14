@@ -134,6 +134,7 @@ DECLARE_TYPES(csr_to_bsr) {
       ->setAllowedOutputTypes(2, {ALL_INTS});   // bsrRowPtr
 
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->setShapeValueInputs({1, 2});
 }
 
 }  // namespace ops

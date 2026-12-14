@@ -291,7 +291,12 @@ public class VulkanEnvironment implements Environment {
 
     @Override
     public void setDisabledHelperEngines(String names) {
-        e.setDisabledHelperEngines(names == null ? "" : names);
+        try {
+            e.setDisabledHelperEngines(names == null ? "" : names);
+        } catch (RuntimeException ex) {
+            VulkanRuntime.getInstance().nativeOps().clearLastError();
+            throw ex;
+        }
     }
 
     @Override
@@ -302,7 +307,12 @@ public class VulkanEnvironment implements Environment {
 
     @Override
     public void setHelperEnginePriority(String names) {
-        e.setHelperEnginePriority(names == null ? "" : names);
+        try {
+            e.setHelperEnginePriority(names == null ? "" : names);
+        } catch (RuntimeException ex) {
+            VulkanRuntime.getInstance().nativeOps().clearLastError();
+            throw ex;
+        }
     }
 
     @Override
@@ -326,7 +336,12 @@ public class VulkanEnvironment implements Environment {
 
     @Override
     public void setOpHelperPriority(String rules) {
-        e.core().setOpHelperPriority(rules == null ? "" : rules);
+        try {
+            e.core().setOpHelperPriority(rules == null ? "" : rules);
+        } catch (RuntimeException ex) {
+            VulkanRuntime.getInstance().nativeOps().clearLastError();
+            throw ex;
+        }
     }
 
     @Override
@@ -342,7 +357,12 @@ public class VulkanEnvironment implements Environment {
 
     @Override
     public void setDspOpBackendPriority(String rules) {
-        e.core().setDspOpBackendPriority(rules == null ? "" : rules);
+        try {
+            e.core().setDspOpBackendPriority(rules == null ? "" : rules);
+        } catch (RuntimeException ex) {
+            VulkanRuntime.getInstance().nativeOps().clearLastError();
+            throw ex;
+        }
     }
 
     @Override
@@ -364,7 +384,12 @@ public class VulkanEnvironment implements Environment {
 
     @Override
     public void setDspOpLaneRoute(String rules) {
-        e.core().setDspOpLaneRoute(rules == null ? "" : rules);
+        try {
+            e.core().setDspOpLaneRoute(rules == null ? "" : rules);
+        } catch (RuntimeException ex) {
+            VulkanRuntime.getInstance().nativeOps().clearLastError();
+            throw ex;
+        }
     }
 
     @Override

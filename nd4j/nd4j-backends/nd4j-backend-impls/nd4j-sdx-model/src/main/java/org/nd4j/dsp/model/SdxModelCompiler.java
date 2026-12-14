@@ -42,7 +42,7 @@ import java.util.stream.Stream;
 public final class SdxModelCompiler {
     public static final String COMPILER_ABI = "sdx-model-compiler-v6";
     /** Must equal VULKAN_SPIRV_DISK_CACHE_ABI in libnd4j's VulkanSpirvDiskCache.cpp. */
-    public static final String VULKAN_SPIRV_CACHE_ABI = "vulkan-spirv-disk-cache-v11";
+    public static final String VULKAN_SPIRV_CACHE_ABI = "vulkan-spirv-disk-cache-v12";
 
     private final SdxModelCache cache;
 

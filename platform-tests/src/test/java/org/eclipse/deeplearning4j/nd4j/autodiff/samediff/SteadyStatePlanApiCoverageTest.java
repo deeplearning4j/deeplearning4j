@@ -205,7 +205,7 @@ class SteadyStatePlanApiCoverageTest {
         assertTrue(cmake.contains("./include/legacy/cuda/*.cu"));
         String vulkan = source("libnd4j/include/legacy/vulkan/NativeOps_dsp_plan.cpp");
         assertTrue(vulkan.contains("VulkanExecutionStreamGuard streamGuard(executionStream)"));
-        assertTrue(vulkan.contains("executionStream->synchronize()"));
+        assertTrue(vulkan.contains("plan->executeSteadyState("));
         String header = source("libnd4j/include/dsp/runtime/dsp_runtime_c.h");
         String runtime = source("libnd4j/include/legacy/impl/DspRuntimeC.cpp");
         for (String name : new String[]{"sdxRunSteadyState", "sdxRunSteadyStateAllocating"}) {

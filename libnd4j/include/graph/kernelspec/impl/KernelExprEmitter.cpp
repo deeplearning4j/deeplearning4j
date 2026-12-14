@@ -1157,7 +1157,8 @@ static KernelExprInvocation admitKernelExprWithCall(const KernelSpec* spec, cons
   const auto carry = [&](const KernelSpec& row, std::vector<DataType>& operands, std::vector<DataType>& outputs,
                          std::string& reason) {
     if (!fp8CarriedTuple(row, tensorTypes, outputTypes, fp8CallMode, bArgs, operands, outputs, reason)) return false;
-    operands.insert(operands.end(), inputTypes.begin() + tensorTypes.size(), inputTypes.end());
+    for (size_t i = tensorTypes.size(); i < inputTypes.size(); ++i)
+      operands.push_back(isFp8StorageType(inputTypes[i]) ? DataType::FLOAT32 : inputTypes[i]);
     return true;
   };
   KernelExprInvocation invocation;
@@ -1633,7 +1634,18 @@ std::string alignKernelExprOperands(const KernelSpec& spec, const std::vector<st
   // coordinates it computes (KernelSpec::operandExtent, OperandExtent.h). A call short of it declines with the
   // rule's reason and native runs it and raises its own error, instead of a lane computing where native raises.
   if (spec.operandExtent != nullptr) {
-    const std::string extent = spec.operandExtent(OperandExtentCall{inputShapes, space, iArgs, numIArgs});
+    OperandExtentCall extentCall{inputShapes, space, iArgs, numIArgs};
+    extentCall.inputOrders = &inputOrders;
+    extentCall.tArgs = tArgs;
+    extentCall.numTArgs = numTArgs;
+    std::vector<uint8_t> bArgBytes;
+    if (bArgs != nullptr && numBArgs > 0) {
+      bArgBytes.resize(static_cast<size_t>(numBArgs));
+      for (int b = 0; b < numBArgs; ++b) bArgBytes[static_cast<size_t>(b)] = bArgs[b] ? 1 : 0;
+      extentCall.bArgs = bArgBytes.data();
+      extentCall.numBArgs = numBArgs;
+    }
+    const std::string extent = spec.operandExtent(extentCall);
     if (!extent.empty()) return spec.name + "'s operands: " + extent;
   }
   aligned.assign(inputShapes.size(), KernelExprAlignedOperand());
@@ -1644,9 +1656,18 @@ std::string alignKernelExprOperands(const KernelSpec& spec, const std::vector<st
     KernelExprAlignedOperand& operand = aligned[i];
     const std::string where = spec.name + " input " + std::to_string(i) + " " + shapeName(own) + " (" +
                               kernelOperandAlignmentName(rule) + ")";
-    if (rule == KernelOperandAlignment::FIRST_ELEMENT ||
-        std::find(spec.scalarBoundInputs.begin(), spec.scalarBoundInputs.end(), static_cast<int>(i)) !=
-            spec.scalarBoundInputs.end()) {
+    // Along-dimension legacy scalar ops pass one scalar per TAD viewed at x's
+    // rank (unit extents on TAD axes, x's extents elsewhere). Those multi-element
+    // scalar operands broadcast via TRAILING alignment rather than reading index 0.
+    const bool legacyScalarAlongDim =
+        spec.identity == KernelIdentityKind::LEGACY &&
+        (spec.legacyFamily == graph::LEGACY_SCALAR || spec.legacyFamily == graph::LEGACY_SCALAR_BOOL ||
+         spec.legacyFamily == graph::LEGACY_SCALAR_INT) &&
+        i == 1 && shapeLength(own) > 1;
+    if ((rule == KernelOperandAlignment::FIRST_ELEMENT && !legacyScalarAlongDim) ||
+        (shapeLength(own) <= 1 &&
+         std::find(spec.scalarBoundInputs.begin(), spec.scalarBoundInputs.end(), static_cast<int>(i)) !=
+             spec.scalarBoundInputs.end())) {
       // The native op reads element 0 of a one-value operand or of a bound
       // wired as a tensor.
       if (shapeLength(own) < 1) return where + " is a one-value operand with no element";
@@ -1664,7 +1685,7 @@ std::string alignKernelExprOperands(const KernelSpec& spec, const std::vector<st
     }
     operand.shape = own;
     operand.reshapeOrder = inputOrders[i];
-    switch (rule) {
+    switch (legacyScalarAlongDim ? KernelOperandAlignment::TRAILING : rule) {
       case KernelOperandAlignment::TRAILING:
         break;
       case KernelOperandAlignment::SCALAR_OR_SAME_SHAPE:

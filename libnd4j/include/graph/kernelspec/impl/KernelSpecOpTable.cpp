@@ -2064,7 +2064,7 @@ void registerOpTableKernelSpecs() {
                                           {{"normalization", 0, 1}}),
                                 {{1, 4, 3}, {1, 4, 5}, {1, 4, 5}, {2, 4, 4}, {2, 4, 4}, {2, 4, 4}, {8, 6}, {1, 6, 3}}),
               {{1, 4, 3}, {1, 4, 5}, {1, 4, 5}, {2, 4, 4}, {2, 4, 4}, {2, 4, 4}, {8, 6}, {1, 6, 3}, {1, 5}}),
-          {false, 0, 1, 2, false, false, -1, -1, -1, -1, -1, -1, -1, -1, -1, 8, true,
+          {false, 0, 1, 2, false, false, -1, -1, -1, -1, -1, -1, 8, -1, -1, 9, true,
            AttentionBpKind::MULTI_HEAD_PROJECTED}),
 #endif
 
@@ -3214,6 +3214,18 @@ void registerOpTableKernelSpecs() {
               // input [..., H], bias [H] (TRAILING broadcast), residual the input shape: the
               // only geometry native accepts, so the probe and every harness build it.
               .sampleInputShapes({{4, 64}, {64}, {4, 64}})
+              .operandExtent(+[](const OperandExtentCall& call) -> std::string {
+                if (call.inputShapes.size() < 3) return "fused_bias_dropout_residual: requires 3 inputs";
+                const std::vector<LongType>& x = call.inputShapes[0];
+                const std::vector<LongType>& bias = call.inputShapes[1];
+                const std::vector<LongType>& residual = call.inputShapes[2];
+                if (x.empty()) return "fused_bias_dropout_residual: input must have rank >= 1";
+                if (bias.size() != 1 || bias[0] != x.back())
+                  return "fused_bias_dropout_residual: bias must be a 1D vector matching input's last dimension";
+                if (residual != x) return "fused_bias_dropout_residual: residual shape must equal input shape";
+                if (call.outputShape != x) return "fused_bias_dropout_residual: output shape must equal input shape";
+                return "";
+              })
               .randomLocalRootSeedStream(sd::ops::helpers::DROPOUT_ROOT_SEED, 0)
               .stochasticBiasSum([](ExprGraph& g) { return g.input(0) + g.input(1) + g.input(2); })
               .registerSpec(&err));
@@ -10182,7 +10194,8 @@ void registerOpTableKernelSpecs() {
               .traits(ops::OP_TRAIT_BINARY_ELEMENTWISE | ops::OP_TRAIT_VARIADIC_ELEMENTWISE |
                       ops::OP_TRAIT_FULLY_WRITING)
               .dtypes(KDT_FLOAT_TYPES | KDT_INTEGER_TYPES | KDT_BOOL)
-              .variadicFold(2, [](ExprGraph& g, int32_t arity, DataType /*computeType*/) {
+              .variadicFold(1, [](ExprGraph& g, int32_t arity, DataType /*computeType*/) {
+                if (arity == 1) return g.input(0);
                 // Native's exact fold (helpers/cpu/merge.cpp mergeMax_ /
                 // helpers/cuda/merge.cu mergeMaxCudaLauncher): acc seeds with
                 // input 0 (no sentinel), then each subsequent operand displaces
@@ -10245,7 +10258,8 @@ void registerOpTableKernelSpecs() {
               .traits(ops::OP_TRAIT_BINARY_ELEMENTWISE | ops::OP_TRAIT_VARIADIC_ELEMENTWISE |
                       ops::OP_TRAIT_FULLY_WRITING)
               .dtypes(KDT_FLOAT_TYPES | KDT_INTEGER_TYPES)
-              .variadicFold(2, [](ExprGraph& g, int32_t arity, DataType /*computeType*/) {
+              .variadicFold(1, [](ExprGraph& g, int32_t arity, DataType /*computeType*/) {
+                if (arity == 1) return g.input(0);
                 Expr acc = g.c(0.0);
                 for (int32_t i = 0; i < arity; ++i) acc = acc + g.input(i);
                 return acc;
@@ -10295,7 +10309,8 @@ void registerOpTableKernelSpecs() {
               .traits(ops::OP_TRAIT_BINARY_ELEMENTWISE | ops::OP_TRAIT_VARIADIC_ELEMENTWISE |
                       ops::OP_TRAIT_FULLY_WRITING)
               .dtypes(KDT_FLOAT_TYPES)
-              .variadicFold(2, [](ExprGraph& g, int32_t arity, DataType /*computeType*/) {
+              .variadicFold(1, [](ExprGraph& g, int32_t arity, DataType /*computeType*/) {
+                if (arity == 1) return g.input(0);
                 Expr acc = g.c(0.0);
                 for (int32_t i = 0; i < arity; ++i) acc = acc + g.input(i);
                 return acc / static_cast<double>(arity);

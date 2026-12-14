@@ -10,6 +10,7 @@ import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueNDArrayDeallocator;
 import org.nd4j.linalg.api.memory.pointers.PagedPointer;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
@@ -194,6 +195,9 @@ public class OpaqueNDArray extends Pointer {
             if (array != null) {
                 array.retainReference();
             }
+        } catch (RuntimeException e) {
+            ops.clearLastError();
+            throw e;
         } finally {
             if (switchedDevice) {
                 owner.setDevice(currentDevice);
@@ -201,6 +205,7 @@ public class OpaqueNDArray extends Pointer {
         }
 
         if (array == null || array.isNull()) {
+            ops.clearLastError();
             throw new IllegalStateException("Backend failed to create OpaqueNDArray");
         }
 
@@ -724,11 +729,23 @@ public class OpaqueNDArray extends Pointer {
             bufferLength = Math.max(length, maxReach + 1);
         }
 
-        // Create LongShapeDescriptor (offset 0 because bufferPtr/specialBufferPtr are already offset-adjusted)
+        long viewOffset = 0;
+        long nativeOffset = opaqueArray.getOffset();
+        if (nativeOffset > 0 && specialBufferPtr != null && !specialBufferPtr.isNull()
+                && bufferPtr != null && !bufferPtr.isNull()
+                && Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN) {
+            // Vulkan special buffers are unshifted opaque allocation tokens; keep the view offset on
+            // the descriptor and unshift the host pointer back to element 0 so host and device agree.
+            bufferPtr = new PagedPointer(bufferPtr.address() - Math.multiplyExact(nativeOffset, dataType.width()));
+            bufferLength = Math.addExact(nativeOffset, bufferLength);
+            viewOffset = nativeOffset;
+        }
+
+        // Create LongShapeDescriptor (offset 0 when bufferPtr/specialBufferPtr are already offset-adjusted)
         LongShapeDescriptor descriptor = LongShapeDescriptor.builder()
                 .shape(shape)
                 .stride(stride)
-                .offset(0)
+                .offset(viewOffset)
                 .ews(ews)
                 .order(order)
                 .extras(extras)

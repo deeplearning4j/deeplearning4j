@@ -525,14 +525,10 @@ public class MultiBackendWorkspaceManagerNativeBackingTest extends BaseNd4jTestW
     }
 
     /**
-     * Two Vulkan GPUs share no copy path (see {@code MultiBackendWorkspace.h}'s transferTo contract
-     * and {@code VulkanMultiBackendWorkspaceTest}'s PEER_COPY_REFUSED), so transferTo between them
-     * must surface that native refusal through the public API rather than silently succeeding with
-     * wrong data or throwing DefaultMultiBackendWorkspace's generic "not implemented" message.
-     *
-     * <p>Predicted red against DefaultMultiBackendWorkspace: throws, but with the wrong message
-     * ("DefaultMultiBackendWorkspace does not implement data movement...") instead of the native
-     * Vulkan cross-device refusal.</p>
+     * Two Vulkan GPUs without peer memory sharing transfer via host-staged transport
+     * (see {@code MultiBackendWorkspace.cpp} and {@code VulkanMultiBackendWorkspaceTest}),
+     * mirroring the allocation onto {@code vulkan1} as {@link CoherenceState#SHARED} and
+     * preserving the exact payload when restored back after invalidating {@code vulkan0}.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -545,16 +541,25 @@ public class MultiBackendWorkspaceManagerNativeBackingTest extends BaseNd4jTestW
                 .maxSize(4 * MIB)
                 .primaryDevice(vulkan0)
                 .build();
-        String id = "mbw-manager-vulkan-refused-" + UUID.randomUUID();
+        String id = "mbw-manager-vulkan-cross-gpu-" + UUID.randomUUID();
         MultiBackendWorkspaceManager manager = Nd4j.getMultiBackendWorkspaceManager();
         MultiBackendWorkspace ws = manager.createWorkspace(config, id);
         try {
             PagedPointer ptr = ws.allocOnDevice(BLOCK, DataType.BYTE, vulkan0, false);
-            writeDevice(ops, ptr, filled(BLOCK, 0x33));
+            byte[] payload = filled(BLOCK, 0x33);
+            writeDevice(ops, ptr, payload);
 
-            RuntimeException e = assertThrows(RuntimeException.class, () -> ws.transferTo(vulkan0, vulkan1));
-            assertTrue(String.valueOf(e.getMessage()).contains("cross-device copy is unsupported"),
-                    "Expected the native Vulkan cross-device refusal, got: " + e.getMessage());
+            ws.transferTo(vulkan0, vulkan1);
+            assertEquals(CoherenceState.SHARED, ws.getCoherenceState(vulkan0, 0));
+            assertEquals(CoherenceState.SHARED, ws.getCoherenceState(vulkan1, 0));
+
+            writeDevice(ops, ptr, filled(BLOCK, 0x00));
+            ws.invalidateDevice(vulkan0);
+            assertEquals(CoherenceState.INVALID, ws.getCoherenceState(vulkan0, 0));
+
+            ws.prefetchTo(vulkan0);
+            assertArrayEquals(payload, readDevice(ops, ptr, BLOCK),
+                    "prefetchTo must restore vulkan0 from vulkan1's host-staged SHARED copy");
         } finally {
             manager.destroyWorkspace(ws);
             clearLastErrorOnEveryDevice(ops);

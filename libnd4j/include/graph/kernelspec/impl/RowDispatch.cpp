@@ -3719,12 +3719,14 @@ SeparableConvolutionParts dispatchSeparableConvolutionParts(const RowDispatch& d
   const LongType inChannels = channelsFirst ? x.shape[1] : x.shape[rank - 1];
   const LongType depthC = inChannels * static_cast<LongType>(c.depthMultiplier);
   const DataType type = x.type;
+  const DataType gradType = backward ? d.slot.inputs[static_cast<size_t>(b.gradient)].type : type;
   // z_dw's type. Forward: native sconv2d's outputDepth -- the depthwise product's type (matmulOutputType), joined, when
   // it is floating, with the pointwise weights and the bias (convolution_output_type.h convolutionComputeType) -- so
   // the pointwise stage reads the depthwise product at that precision and rounds into the output once. The gradient's
-  // recompute passes neither (sconv2d_bp's own sconv2d call), so its z_dw keeps the data's type.
+  // recompute (sconv2d_bp) runs in the upstream gradient / weight float type so non-floating data inputs widen at the
+  // depthwise gather (ConvolutionSchedule.cpp forwardScheduleOf + isGradientDataType).
   const DataType depthType =
-      backward ? type
+      backward ? gradType
                : ops::helpers::convolutionComputeType(
                      ops::helpers::matmulOutputType(type, d.slot.inputs[static_cast<size_t>(b.weights)].type),
                      {d.slot.inputs[static_cast<size_t>(b.pointwise)].type,
@@ -3791,7 +3793,7 @@ SeparableConvolutionParts dispatchSeparableConvolutionParts(const RowDispatch& d
     pb.weightGradientOutput = 0;
     RowDispatch part = separableConvolutionPart(
         d, pointwise, pb,
-        {separableScratchRole(0, depthShape, type), separableRealRole(b.pointwise), separableRealRole(b.gradient)},
+        {separableScratchRole(0, depthShape, depthType), separableRealRole(b.pointwise), separableRealRole(b.gradient)},
         d.slot.outputs[static_cast<size_t>(b.pointwiseGradientOutput)], /*fillsScratch=*/-1,
         /*realOutput=*/b.pointwiseGradientOutput);
     parts.push_back(std::move(part));
@@ -3812,7 +3814,7 @@ SeparableConvolutionParts dispatchSeparableConvolutionParts(const RowDispatch& d
     pb.biasGradientOutput = 0;
     RowDispatch part = separableConvolutionPart(
         d, pointwise, pb,
-        {separableScratchRole(0, depthShape, type), separableRealRole(b.pointwise), separableRealRole(b.gradient)},
+        {separableScratchRole(0, depthShape, depthType), separableRealRole(b.pointwise), separableRealRole(b.gradient)},
         d.slot.outputs[static_cast<size_t>(b.biasGradientOutput)], /*fillsScratch=*/-1,
         /*realOutput=*/b.biasGradientOutput);
     parts.push_back(std::move(part));
@@ -3832,12 +3834,12 @@ SeparableConvolutionParts dispatchSeparableConvolutionParts(const RowDispatch& d
     pb.dataGradientOutput = 0;
     RowDispatch part = separableConvolutionPart(d, pointwise, pb,
                                                 {separableRealRole(b.pointwise), separableRealRole(b.gradient)},
-                                                matmulScratchOperand(depthShape, type), /*fillsScratch=*/1,
+                                                matmulScratchOperand(depthShape, gradType), /*fillsScratch=*/1,
                                                 /*realOutput=*/-1);
     parts.push_back(std::move(part));
   }
   scratchElements.push_back(separableElementsOf(depthShape));
-  scratchTypes.push_back(type);
+  scratchTypes.push_back(gradType);
 
   // Part 4: gradI, the depthwise DATA view (upstream = scratch 1, weights =
   // wD) -- writes the real dataGradientOutput, self-referencing its own
@@ -3850,7 +3852,7 @@ SeparableConvolutionParts dispatchSeparableConvolutionParts(const RowDispatch& d
     pb.gradient = 1;
     pb.dataGradientOutput = 0;
     RowDispatch part = separableConvolutionPart(
-        d, depthwise, pb, {separableRealRole(b.weights), separableScratchRole(1, depthShape, type)},
+        d, depthwise, pb, {separableRealRole(b.weights), separableScratchRole(1, depthShape, gradType)},
         d.slot.outputs[static_cast<size_t>(b.dataGradientOutput)], /*fillsScratch=*/-1,
         /*realOutput=*/b.dataGradientOutput);
     parts.push_back(std::move(part));
@@ -3867,7 +3869,7 @@ SeparableConvolutionParts dispatchSeparableConvolutionParts(const RowDispatch& d
     pb.weightGradientOutput = 0;
     RowDispatch part = separableConvolutionPart(
         d, depthwise, pb,
-        {separableRealRole(b.data), separableRealRole(b.weights), separableScratchRole(1, depthShape, type)},
+        {separableRealRole(b.data), separableRealRole(b.weights), separableScratchRole(1, depthShape, gradType)},
         d.slot.outputs[static_cast<size_t>(b.weightGradientOutput)], /*fillsScratch=*/-1,
         /*realOutput=*/b.weightGradientOutput);
     parts.push_back(std::move(part));

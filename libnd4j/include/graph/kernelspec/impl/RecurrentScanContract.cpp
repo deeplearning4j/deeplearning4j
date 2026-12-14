@@ -659,24 +659,19 @@ RecurrentScanContract describeRecurrentScanContractFromShapes(
       c.r = sizeAt(0, 3);  // D_k
       c.c = sizeAt(2, 3);  // D_v
 
-      // Native dispatches to the chunked WY-representation prefill path
-      // (useChunked in both helpers/cpu/gated_delta_rule.cpp and
-      // helpers/cuda/gated_delta_rule.cu) whenever seqLen is at least the
-      // chunk size AND no actualLen is present -- CPU's condition
-      // (L >= GDN_CHUNK_CPU=64 && actualLen==nullptr) is the broader of the
-      // two backends' gates. This function never implements the chunked
-      // algorithm, so admission must honestly reject any shape that would
-      // hit it rather than silently running the sequential algorithm and
-      // producing a result that disagrees with native. This rejection lives
-      // here ONLY -- every caller (DSP plan, Vulkan, Triton) shares it by
-      // calling this function instead of re-deriving it.
-      static constexpr LongType kGatedDeltaChunkThreshold = 64;
-      if (c.seqLen >= kGatedDeltaChunkThreshold && !c.hasActualLen) {
-        return reject(
-            "gated_delta_rule: seqLen >= chunk threshold with no actualLen "
-            "takes native's chunked WY-representation prefill path, which "
-            "this contract's sequential-recurrence lanes do not implement");
+      if (c.hasStateIn) {
+        if (sizeAt(c.stateInIdx, 0) != c.batch || sizeAt(c.stateInIdx, 1) != c.heads ||
+            sizeAt(c.stateInIdx, 2) != c.r || sizeAt(c.stateInIdx, 3) != c.c)
+          return reject("gated_delta_rule: stateIn shape does not match [B, Hv, Dk, Dv]");
       }
+
+      const DataType qType = dtypeOf(0);
+      for (int i = 1; i < 5; ++i) {
+        if (dtypeOf(i) != qType)
+          return reject("gated_delta_rule: Q, K, V, beta and gate must share one floating storage type");
+      }
+      if (c.hasStateIn && dtypeOf(c.stateInIdx) != qType)
+        return reject("gated_delta_rule: stateIn must match Q's floating storage type");
 
       c.decayIdx = 4;       // gate
       c.rowIdx = 1;         // K (read at head index outputHead / qkGroup)
@@ -684,8 +679,8 @@ RecurrentScanContract describeRecurrentScanContractFromShapes(
       c.outWeightIdx = 0;   // Q (read at head index outputHead / qkGroup)
       c.betaIdx = 3;
 
-      c.inputType = dtypeOf(0);
-      c.outputType = dtypeOf(0);
+      c.inputType = qType;
+      c.outputType = qType;
       break;
     }
     case RecurrentScanExpansion::RWKV_WKV6: {

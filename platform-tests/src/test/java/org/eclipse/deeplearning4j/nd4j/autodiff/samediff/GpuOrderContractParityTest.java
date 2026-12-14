@@ -196,7 +196,8 @@ class GpuOrderContractParityTest {
         Runnable restore=c.lane.applyEnvironment();
         try(SameDiff sd=SameDiff.create();
             DspDiagnostics.Scope diagnostics=DspDiagnostics.scope(
-                    DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT)) {
+                    DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT
+                            | c.lane.proofDiagnosticCategories())) {
             InferenceSession.setDynamicShapePlanEnabled(true);
             DspDiagnostics.clear();
             DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);

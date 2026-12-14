@@ -20,6 +20,7 @@
 #include <graph/kernelspec/ActivationMulSignature.h>
 #include <graph/kernelspec/FmaSumContraction.h>
 #include <graph/kernelspec/KernelSpec.h>
+#include <graph/kernelspec/PromotedValueOutputSignature.h>
 #include <graph/kernelspec/ReduceContract.h>
 #include <graph/kernelspec/RuntimeOracles.h>
 #include <graph/kernelspec/impl/KernelSpecBuiltinRegistration.h>
@@ -269,9 +270,11 @@ void registerAll() {
   require(withMixedOperandSignatures(KernelSpecBuilder("multiply")
               .category(KernelCategory::BINARY_ELEMENTWISE)
               .traits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING)
-              .dtypes(kFloatTypes | KDT_INTEGER_TYPES)
+              .dtypes(kFloatTypes | KDT_INTEGER_TYPES | KDT_BOOL)
               .signature(builtinNativeFloatSignature(2))
-              .signature(builtinIntegerSignature(2)))
+              .signature(builtinIntegerSignature(2))
+              .signature(builtinDescribedBoolSignature(
+                  2, "bool * bool == a && b via exprBoolComputeComposition")))
               // sd_multiply is sd_wrapping_mul (templatemath.h): an integer product wraps modulo 2^bits.
               .integerOverflow(IntegerOverflow::MODULAR)
               .body([](ExprGraph& g) { return g.input(0) * g.input(1); })
@@ -328,22 +331,25 @@ void registerAll() {
                        .category(KernelCategory::BINARY_ELEMENTWISE)
                        .traits(OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING)
                        .dtypes(kFloatTypes)
-                       .signature(builtinNativeFloatSignature(2))
+                       .signature(builtinPromotedValueOutputSignature(2))
                        .signature(builtinIntegralSignature(2, kBuiltinIntegralFunctor))
                        .integerOverflow(IntegerOverflow::SATURATE)
                        .body([](ExprGraph& g) { return pow(g.input(0), g.input(1)); });
     constexpr uint32_t kPowOperandTypes = KDT_FLOAT_TYPES | KDT_INTEGER_TYPES;
     for (uint32_t bit = 1u; bit <= static_cast<uint32_t>(KDT_U64); bit <<= 1) {
       if ((kPowOperandTypes & bit) == 0) continue;
+      const uint32_t otherMask =
+          (bit & KDT_FLOAT_TYPES) != 0 ? KDT_INTEGER_TYPES : (kPowOperandTypes & ~bit);
+      if (otherMask == 0) continue;
       KernelTypeSignature mixed;
-      mixed.inputs = {bit, kPowOperandTypes & ~bit};
+      mixed.inputs = {bit, otherMask};
       mixed.sameInputTypes = false;
       mixed.output = KDT_FLOAT_TYPES;
       mixed.outputRule = KernelOutputRule::ANY_IN_MASK;
       mixed.compute = KernelComputeType::OUTPUT;
       mixed.bodyDescribes = true;
-      mixed.note = "operands of different dtypes: each is cast to the float output type, then pow runs in that type's "
-                   "NATIVE_FLOAT contract (broadcastable op's x->cast(z->dataType()))";
+      mixed.note = "operands with at least one integer dtype: each is cast to the float output type, then pow runs in "
+                   "that type's NATIVE_FLOAT contract (broadcastable op's x->cast(z->dataType()))";
       powSpec.signature(mixed);
     }
     require(powSpec.registerSpec(&err));

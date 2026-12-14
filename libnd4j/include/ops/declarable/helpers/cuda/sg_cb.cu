@@ -661,11 +661,6 @@ void cbow_(LaunchContext *lc, void *vsyn0, void *vsyn1, void *vsyn1Neg, void *ve
   auto negTable = reinterpret_cast<T *>(vnegTable);
   auto infVector = reinterpret_cast<T *>(vinfVector);
   auto stream = lc->getCudaStream();
-  // The context-validity flag below is read back on the host to decide whether to throw. Under
-  // CUDA graph capture recorded work has not run, so that readback is impossible: reject capture.
-  if (sd::DebugHelper::streamIsBeingCaptured(stream))
-    THROW_EXCEPTION("cbow: context validation reads a device-produced flag on the host and cannot run under "
-                    "CUDA graph capture");
 
   std::vector<sd::LongType> neuShape = {vectorLength};
   NDArray neu1Arr('c', neuShape, DataTypeUtils::fromT<T>(), lc);

@@ -176,7 +176,9 @@ class PeftMatmulLaneParityTest {
     private static INDArray[] runLane(LaneUnderTest lane, Function<SameDiff, SDVariable[]> build, String opLabel) {
         lane.requireRunnable();
         Runnable restoreEnvironment = lane.applyEnvironment();
-        try (SameDiff sd = SameDiff.create()) {
+        try (SameDiff sd = SameDiff.create();
+             DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
+                     DspDiagnostics.COMPILE | lane.proofDiagnosticCategories())) {
             SDVariable[] outs = build.apply(sd);
             sd.setGraphExecutionMode(lane.mode);
             return runPinnedLane(sd, outs, lane, opLabel);

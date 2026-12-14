@@ -92,6 +92,23 @@ class SD_LIB_EXPORT KernelArtifactStore {
   /** Atomic write: <finalPath>.tmp.<pid>.<tid> + rename. False on any IO failure (the temp file is removed). */
   static bool atomicWrite(const std::string& finalPath, const void* data, size_t bytes);
 
+  /**
+   * Refresh the LRU recency timestamp of `path` when `dir` is `layout`'s active cache directory. Used by both
+   * loadFromDirectory() and self-framed binary tiers (Vulkan Tier-2 .vkpc) so every kernel cache tier obeys the
+   * exact same recency rule.
+   */
+  static void touchCacheEntry(const KernelArtifactLayout& layout, const std::string& dir, const std::string& path);
+
+  /**
+   * Atomic write of a single-file cache payload at `finalPath`, followed by the shared LRU budget trim on `dir`
+   * (Environment::dspKernelArtifactCacheMaxBytes) when `dir` is `layout`'s active cache directory. Preserves `key`
+   * during the trim. Used by tiers whose metadata lives inside the payload (Vulkan Tier-2 .vkpc) so they share the
+   * exact same budget and LRU eviction rules as Triton and Vulkan Tier-1.
+   */
+  static bool writeCachePayloadAndTrim(const KernelArtifactLayout& layout, const std::string& dir,
+                                       const std::string& key, const std::string& finalPath, const void* data,
+                                       size_t bytes);
+
   /** <dir>/<prefix><key>: the payload and .meta paths append their extensions. */
   static std::string basePath(const KernelArtifactLayout& layout, const std::string& dir, const std::string& key);
 

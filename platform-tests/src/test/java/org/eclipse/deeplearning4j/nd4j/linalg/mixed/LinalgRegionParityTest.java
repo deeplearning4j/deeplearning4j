@@ -158,16 +158,24 @@ public class LinalgRegionParityTest {
                                            INDArray[] inputs, boolean[] bArgs, long[] iArgs) {
         String vendor = Nd4j.getEnvironment().isCPU() ? HelperEngineTiming.ACCELERATE : HelperEngineTiming.CUDA;
         INDArray[][] helperOut = new INDArray[1][];
-        boolean ran = helperRanOn(op, vendor, () -> helperOut[0] = execWith(true, op, inputs, bArgs, iArgs));
+        HelperEngineTiming.Row row =
+                HelperEngineTiming.observe(op, () -> helperOut[0] = execWith(true, op, inputs, bArgs, iArgs));
         String what = op + " " + type + " " + Arrays.toString(inputs[0].shape());
-        assertFalse(ran, what + ": the " + vendor + " engine ran an op it has no row for");
+        assertFalse(row.ranOn(vendor), what + ": the " + vendor + " engine ran an op it has no row for");
         assertEquals(nativeOut.length, helperOut[0].length, what + ": output count with helpers on");
+        boolean mlirRan = row.ranOn(HelperEngineTiming.MLIR);
         for (int i = 0; i < nativeOut.length; i++) {
             assertEquals(nativeOut[i].dataType(), helperOut[0][i].dataType(), what + ": output " + i + " dtype");
             assertArrayEquals(nativeOut[i].shape(), helperOut[0][i].shape(), what + ": output " + i + " shape");
-            if (compareValues)
-                assertArrayEquals(values(nativeOut[i]), values(helperOut[0][i]),
-                        what + ": output " + i + " with helpers on equals the native result");
+            if (compareValues) {
+                if (mlirRan) {
+                    assertAllClose(values(nativeOut[i]), values(helperOut[0][i]), tolerance(type),
+                            what + ": output " + i + " with MLIR eager helper matches the native result");
+                } else {
+                    assertArrayEquals(values(nativeOut[i]), values(helperOut[0][i]),
+                            what + ": output " + i + " with helpers on equals the native result");
+                }
+            }
         }
     }
 

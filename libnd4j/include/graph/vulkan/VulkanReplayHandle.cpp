@@ -895,6 +895,58 @@ bool VulkanReplayHandle::recordBufferCopy(VkBuffer src, VkBuffer dst, VkDeviceSi
   return true;
 }
 
+bool VulkanReplayHandle::recordBufferCopyRegions(const VkBuffer* srcs, const VkDeviceSize* srcOffsets,
+                                                 const VkDeviceSize* dstOffsets, const VkDeviceSize* sizes,
+                                                 size_t count, VkBuffer dst) {
+  if (state_ != ReplayState::CAPTURING) {
+    sd_printf("VulkanReplayHandle: recordBufferCopyRegions called outside of capture\n", 0);
+    return false;
+  }
+  if (dst == VK_NULL_HANDLE || srcs == nullptr || srcOffsets == nullptr || dstOffsets == nullptr ||
+      sizes == nullptr || count == 0) {
+    sd_printf("VulkanReplayHandle: recordBufferCopyRegions called with an empty copy batch\n", 0);
+    return false;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (srcs[i] == VK_NULL_HANDLE || sizes[i] == 0) {
+      sd_printf("VulkanReplayHandle: recordBufferCopyRegions called with an invalid region\n", 0);
+      return false;
+    }
+  }
+
+  VkMemoryBarrier copySourceOrder = {};
+  copySourceOrder.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  copySourceOrder.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  copySourceOrder.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  vkCmdPipelineBarrier(cmdBuffer_,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &copySourceOrder, 0, nullptr,
+                       0, nullptr);
+  numBarriers_++;
+
+  for (size_t i = 0; i < count; ++i) {
+    VkBufferCopy region = {};
+    region.srcOffset = srcOffsets[i];
+    region.dstOffset = dstOffsets[i];
+    region.size = sizes[i];
+    vkCmdCopyBuffer(cmdBuffer_, srcs[i], dst, 1, &region);
+  }
+  numDispatches_++;
+  numBufferCopies_ += static_cast<int>(count);
+
+  VkMemoryBarrier copyResultOrder = {};
+  copyResultOrder.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  copyResultOrder.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  copyResultOrder.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cmdBuffer_,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                       1, &copyResultOrder, 0, nullptr, 0, nullptr);
+  numBarriers_++;
+  return true;
+}
+
 // ── State & Statistics ───────────────────────────────────────────────────────
 
 ReplayState VulkanReplayHandle::getState() const {

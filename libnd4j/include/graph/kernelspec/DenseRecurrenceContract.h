@@ -98,20 +98,12 @@ namespace kernelspec {
 // compares it against this budget instead of comparing hidden/input to a
 // per-dimension constant.
 //
-// Budget derivation: kDenseRecurrenceMaxUnrolledTermsPerStep is 64*64 = 4096,
-// one fully-unrolled hidden-by-(input-or-hidden) contraction plane at the old
-// per-dimension cap (64), i.e. exactly what the old per-dimension check
-// implicitly bounded for a SINGLE gate sum. Every bounded-path row this
-// contract's own registered KernelSpec sample/test dims exercise today (every
-// DenseRecurrence*LaneParityTest and SruCentralContractParityTest fixture
-// below the old 64 cap: hidden in {4, 5, 8}, input in {3, 5, 8}) stays at or
-// under a few hundred terms per gate and is unaffected by this budget; only
-// configurations whose GATE COUNT multiplies the per-dimension product past
-// one full contraction plane (SRU's 3-gate 64x64 case: 3*4096 = 12,288; any
-// kind with a recurrent GEMM at a comparable hidden size) now correctly
-// route to the runtime-loop schedule instead of emitting a multi-thousand-term
-// unrolled step body.
-inline constexpr int64_t kDenseRecurrenceMaxUnrolledTermsPerStep = 64 * 64;
+// Budget derivation: kDenseRecurrenceMaxUnrolledTermsPerStep is 512, keeping small
+// bounded fixtures (hidden <= 8: up to 4*8*(5+8) = 416 terms) unrolled in registers
+// while routing larger cells (e.g. Elman hidden=45: 4050 terms, SRU 64x64: 12,288
+// terms) to the O(1)-IR-size runtime-loop schedule so MLIR Canonicalizer / SPIR-V
+// passes never choke on tens of thousands of unrolled SSA ops in one basic block.
+inline constexpr int64_t kDenseRecurrenceMaxUnrolledTermsPerStep = 512;
 // denseRecurrenceUnrolledTermCount (the function this budget is compared
 // against) is declared further down, after struct DenseRecurrenceProgram --
 // it reads program.numGates/program.hasRecurrentProjection, so it cannot be

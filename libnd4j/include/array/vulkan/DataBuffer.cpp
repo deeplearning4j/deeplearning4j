@@ -489,9 +489,11 @@ void DataBuffer::deleteSpecial() {
   if (_isOwnerSpecial && _specialBuffer != nullptr && getLenInBytes() != 0) {
     auto& pool = sd::graph::VulkanMemoryPool::getInstance();
     // If the allocation was already invalidated by vulkanSuspend() or
-    // DeviceManager::shutdown() (suspendRelease), release its tombstone cleanly
-    // without throwing from ~DataBuffer() (noexcept).
-    if (pool.releaseInvalidated(_specialBuffer)) {
+    // DeviceManager::shutdown() (suspendRelease), or the Vulkan runtime has
+    // already shut down (vulkanShutdown() reclaimed pool memory and events),
+    // clear our bookkeeping cleanly without throwing from ~DataBuffer() (noexcept).
+    if (pool.releaseInvalidated(_specialBuffer) ||
+        !sd::graph::VulkanDeviceManager::getInstance().isInitialized()) {
       _writeEvent = nullptr;
       _writeEventRecorded.store(false, std::memory_order_release);
       _writeEventDeviceId.store(-1, std::memory_order_release);

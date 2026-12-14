@@ -169,6 +169,10 @@ class UpdaterScatterLaneParityTest {
             "scatter_upd", "scatter_update", "scatter_nd_add", "scatter_nd_sub");
 
     private static boolean isTritonAvailable() {
+        // Vulkan is a device-only descriptor backend: segments always compile on Vulkan, never Triton.
+        if (isVulkanBackend()) {
+            return false;
+        }
         // Triton is multi-backend (CPU builds run with -Dlibnd4j.triton=ON too); coupling this to
         // Nd4j.backends().isCudaAvailable() wrongly skips every Triton row on CPU-only builds.
         // Nd4j.getNativeOps().isTritonAvailable() is the only correct gate.

@@ -14,9 +14,11 @@
 #include <system/selective_rendering/float_types.h>
 #include <system/selective_rendering/bfloat_types.h>
 
+#include <execution/vulkan/VulkanExecutionStream.h>
 #include <graph/RandomGenerator.h>
 #include <graph/kernelspec/LegacyExtraParams.h>
 #include <graph/kernelspec/RandomGenerationContract.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
 #include <helpers/helper_generator.h>
 #include <helpers/shape.h>
 #include <legacy/NativeOpExecutioner.h>
@@ -26,6 +28,7 @@
 #include <system/op_boilerplate.h>
 #include <types/types.h>
 
+#include <cstdint>
 #include <vector>
 
 namespace sd {
@@ -92,9 +95,26 @@ void executeRandom(
     if (extraArguments == nullptr) {
       THROW_EXCEPTION("Vulkan random execution requires the op's extra arguments");
     }
+    const void* hostExtraArguments = extraArguments;
+    std::vector<uint8_t> stagedHost;
+    graph::VulkanAllocRecord record;
+    if (graph::VulkanMemoryPool::getInstance().queryRecord(extraArguments, record)) {
+      const size_t bytes = static_cast<size_t>(record.logicalSize);
+      if (bytes > 0) {
+        if (auto* stream = graph::VulkanExecutionStream::currentOrDefault(record.deviceId);
+            stream != nullptr && stream->isActive()) {
+          stream->synchronize();
+        }
+        stagedHost.resize(bytes);
+        if (!graph::VulkanMemoryPool::getInstance().copyDeviceToHost(stagedHost.data(), extraArguments, bytes)) {
+          THROW_EXCEPTION("Vulkan random execution: failed to read device-owned extraArguments");
+        }
+        hostExtraArguments = stagedHost.data();
+      }
+    }
     const auto zType = sd::ArrayOptions::dataType(output.hostShapeInfo);
     const std::vector<double> tArgs = kernelspec::legacyExtraParamsPrefix(
-        extraArguments, zType, static_cast<size_t>(wiring.extraArguments));
+        hostExtraArguments, zType, static_cast<size_t>(wiring.extraArguments));
     invocation.floatingArguments.insert(invocation.floatingArguments.end(), tArgs.begin(), tArgs.end());
   }
 

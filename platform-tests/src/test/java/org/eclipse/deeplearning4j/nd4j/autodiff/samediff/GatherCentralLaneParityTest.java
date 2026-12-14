@@ -62,8 +62,19 @@ class GatherCentralLaneParityTest {
         return cells.stream();
     }
 
+    private static volatile String cachedGatherSweepReport;
+
+    private static String gatherSweepReport() {
+        String report = cachedGatherSweepReport;
+        if (report == null) {
+            report = Nd4j.getNativeOps().kernelSpecRowSweepReport("gather");
+            cachedGatherSweepReport = report;
+        }
+        return report;
+    }
+
     private static boolean present(LaneUnderTest lane, TestReporter reporter) {
-        String report = Nd4j.getNativeOps().kernelSpecRowSweepReport("gather");
+        String report = gatherSweepReport();
         boolean present = report.contains("COVERAGE " + lane.coverageEngineName + " ");
         boolean cpuLane = lane == LaneUnderTest.CPU_MLIR || lane == LaneUnderTest.OPENVINO
                 || lane == LaneUnderTest.MLX || lane == LaneUnderTest.ONEDNN_GRAPH;

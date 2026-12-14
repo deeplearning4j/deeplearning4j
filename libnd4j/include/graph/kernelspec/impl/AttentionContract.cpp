@@ -143,7 +143,12 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
   c.kSrc = src(kIn);
   c.vSrc = src(vIn);
   c.outSlot = n;
-  if (lenOf(binding.queryInput) == 0 || lenOf(kIn) == 0 || lenOf(vIn) == 0) return reject("Q, K or V is empty");
+  const bool emptyCurrentWithPast =
+      binding.packedHeads && (lenOf(kIn) == 0 || lenOf(vIn) == 0) &&
+      lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) > 0 &&
+      lenOf(binding.valueCacheInput) > 0 && rankOf(binding.valueCacheInput) > 0;
+  if (lenOf(binding.queryInput) == 0 || (!emptyCurrentWithPast && (lenOf(kIn) == 0 || lenOf(vIn) == 0)))
+    return reject("Q, K or V is empty");
   const DataType qType = resolveDtype(c.qSrc);
   if (!isNativeFloatStorage(qType)) return reject("Q dtype " + DataTypeUtils::asString(qType) + " is not a float type");
   const auto qDims = dimsOf(binding.queryInput);
@@ -152,7 +157,11 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
   LongType batch = 0, qHeads = 1, kvHeads = 1, seqQ = 0, seqK = 0, headDim = 0, valueDim = 0;
   LongType pastSeq = 0, curSeq = 0;
   double scale = 0.0;
-  std::vector<int> operands = {c.kSrc, c.vSrc};  // share Q's dtype
+  std::vector<int> operands;
+  if (!emptyCurrentWithPast) {
+    operands.push_back(c.kSrc);
+    operands.push_back(c.vSrc);
+  }
 
   // Bias, read through native's broadcast-safe logical [batch, head, query, key] mapping
   // (FlashAttentionHelper.cu gqaBiasStrides4D, the directBiasReadable rule of
@@ -172,7 +181,9 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     auto fits = [](LongType extent, LongType full) { return extent == 1 || extent == full; };
     const LongType columns = b[r - 1];
     const bool columnsFit = columns == 1 || (allowWider ? columns >= cols : columns == cols);
-    if (!columnsFit || (r >= 2 && !fits(b[r - 2], seqQ))) {
+    const bool normalFits = columnsFit && (r < 2 || fits(b[r - 2], seqQ));
+    const bool transposedFits = r >= 2 && seqQ != cols && b[r - 2] == cols && columns == seqQ;
+    if (!normalFits && !transposedFits) {
       return what + " does not broadcast over [.., " + std::to_string(seqQ) + ", " + std::to_string(cols) + "]";
     }
     const bool indexable = r == 4 ? fits(b[0], batch) && fits(b[1], qHeads) : r == 3 ? fits(b[0], batch) : true;
@@ -256,7 +267,16 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
       c.channelFirst = true;
       return {};
     }
-    if (qDims.size() == 3) {
+    if (qDims.size() == 2) {
+      if (kDims.size() != 2 || vDims.size() != 2 || kDims[0] != vDims[0] || kDims[1] != qDims[1])
+        return "rank-2 K/V must match Q [S, D]";
+      batch = 1;
+      seqQ = qDims[0];
+      seqK = kDims[0];
+      headDim = qDims[1];
+      valueDim = vDims[1];
+      return {};
+    } else if (qDims.size() == 3) {
       if (kDims.size() != 3 || vDims.size() != 3 || kDims[0] != vDims[0] || kDims[1] != vDims[1])
         return "rank-3 K/V must share batch and sequence axes";
       valueDim = vDims[2];
@@ -297,7 +317,13 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     // causal mask): the compiled lanes carry no quantised-cache reader, so this admission declines the whole form
     // rather than lowering it to a float attention over INT8 bytes. It is a lane scope, not a single-token guard.
     if (lenOf(binding.keyScaleInput) > 0 || lenOf(binding.valueScaleInput) > 0) return reject("INT8 KV scale caches");
-    if (lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) >= 2 && resolveDtype(src(binding.keyCacheInput)) == INT8) return reject("INT8 KV cache");
+    const bool hasKeyCache = lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) >= 2;
+    if (hasKeyCache && resolveDtype(src(binding.keyCacheInput)) == INT8) return reject("INT8 KV cache");
+    if (slot.iArgs.size() > 1) {
+      const LongType kvFmt = slot.iArgs[1];
+      if (kvFmt < 0 || kvFmt > 3) return reject("unsupported KV quantization format");
+      if (hasKeyCache && kvFmt != 0) return reject("non-zero KV quantization format");
+    }
     c.causal = !slot.bArgs.empty() && slot.bArgs[0] != 0;
     scale = !slot.tArgs.empty() ? slot.tArgs[0] : 1.0;
 
@@ -353,10 +379,18 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     if (caches && lenOf(binding.positionInput) > 0) {
       const auto kc = dimsOf(binding.keyCacheInput);
       const auto vc = dimsOf(binding.valueCacheInput);
-      if (qDims.size() != 4) return reject("KV-cache attention with rank-3 Q");
-      if (kc.size() != 4 || vc.size() != 4 || kc[0] != batch || kc[2] != kvHeads || kc[3] != headDim ||
-          vc[0] != batch || vc[1] != kc[1] || vc[2] != kvHeads || vc[3] != valueDim) {
-        return reject("KV caches " + dimsStr(kc) + " / " + dimsStr(vc) + " are not [B, C, kvH, D]");
+      if (qDims.size() == 3) {
+        if (kc.size() != 3 || vc.size() != 3 || kc[0] != batch || kc[2] != headDim ||
+            vc[0] != batch || vc[1] != kc[1] || vc[2] != valueDim) {
+          return reject("KV caches " + dimsStr(kc) + " / " + dimsStr(vc) + " are not [B, C, D]");
+        }
+      } else if (qDims.size() == 4) {
+        if (kc.size() != 4 || vc.size() != 4 || kc[0] != batch || kc[2] != kvHeads || kc[3] != headDim ||
+            vc[0] != batch || vc[1] != kc[1] || vc[2] != kvHeads || vc[3] != valueDim) {
+          return reject("KV caches " + dimsStr(kc) + " / " + dimsStr(vc) + " are not [B, C, kvH, D]");
+        }
+      } else {
+        return reject("KV-cache attention requires rank-3 or rank-4 Q");
       }
       // Every integer position native takes (kv_window.h: isIntegerScalarType, read as INT64 through
       // integerScalarAsLong); each compiled read WIDENs it into the INT64 index region (an INPUT_GATHER's
@@ -390,54 +424,81 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
         if (!biasWhy.empty()) return reject(biasWhy);
       }
     } else {
-      // Input 5 is a bias when input 6 is absent and it is [.., tq, tv].
+      // Input 5 is a bias when input 6 is absent and it is [.., tq, tv] (broadcast-safe or wider) or ONNX [.., tv, tq].
       if (!(lenOf(binding.valueCacheInput) > 0 && rankOf(binding.valueCacheInput) >= 2) && lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) >= 2) {
         const auto b = dimsOf(binding.keyCacheInput);
         const LongType rows = b[b.size() - 2], cols = b.back();
-        if (rows == seqQ && cols == seqK) {
-          const std::string biasWhy = takeBias(binding.keyCacheInput, seqK, false);
+        const bool normalFits = (rows == seqQ || rows == 1) && (cols == seqK || cols == 1 || cols > seqK);
+        const bool transposedFits = seqQ != seqK && rows == seqK && cols == seqQ;
+        if (normalFits || transposedFits) {
+          const std::string biasWhy = takeBias(binding.keyCacheInput, seqK, normalFits);
           if (!biasWhy.empty()) return reject(biasWhy);
-        } else if (rows == seqK && cols == seqQ) {
-          return reject("bias input 5 is [.., tv, tq], which native applies untransposed");
         }
       }
-      // Otherwise input 8, sliced to the key count when wider. Native ignores a
-      // narrower one.
-      if (!c.hasBias && lenOf(binding.biasInput) > 0 && rankOf(binding.biasInput) >= 2 && dimsOf(binding.biasInput).back() >= seqK) {
-        const std::string biasWhy = takeBias(binding.biasInput, seqK, true);
-        if (!biasWhy.empty()) return reject(biasWhy);
+      // Otherwise input 8, sliced to the key count when wider (or ONNX [.., tv, tq]). Native ignores a narrower one.
+      if (!c.hasBias && lenOf(binding.biasInput) > 0 && rankOf(binding.biasInput) >= 2) {
+        const auto b8 = dimsOf(binding.biasInput);
+        if (b8.back() >= seqK || (seqQ != seqK && b8[b8.size() - 2] == seqK && b8.back() == seqQ)) {
+          const std::string biasWhy = takeBias(binding.biasInput, seqK, true);
+          if (!biasWhy.empty()) return reject(biasWhy);
+        }
       }
     }
   } else if (binding.packedHeads) {
     if (slot.iArgs.size() < 2 || slot.iArgs[0] <= 0) return reject("head count or causal arg missing");
-    if (qDims.size() != 3 || kDims.size() != 3 || vDims.size() != 3 || kDims[0] != qDims[0] ||
-        vDims[0] != qDims[0] || vDims[1] != kDims[1]) {
-      return reject("Q " + dimsStr(qDims) + " / K " + dimsStr(kDims) + " / V " + dimsStr(vDims) +
-                    " are not rank 3 with common batch and KV sequence axes");
-    }
-    batch = qDims[0];
-    seqQ = qDims[1];
-    qHeads = slot.iArgs[0];
-    headDim = qDims[2] / qHeads;
-    if (headDim <= 0) return reject("query head dimension is not positive");
-    if (qDims[2] % qHeads != 0 || kDims[2] % headDim != 0) return reject("hidden sizes do not split into heads");
-    kvHeads = kDims[2] / headDim;
-    if (kvHeads <= 0 || qHeads % kvHeads != 0 || vDims[2] % kvHeads != 0) {
-      return reject(std::to_string(qHeads) + " query heads do not group over " + std::to_string(kvHeads) +
-                    " KV heads");
-    }
-    valueDim = vDims[2] / kvHeads;
-    c.causal = slot.iArgs[1] != 0;
-    scale = !slot.tArgs.empty() ? slot.tArgs[0] : 0.0;
-    curSeq = kDims[1];
-    // Past K/V [B, kvH, pastSeq, D] (BHSD) precede the current keys. Native
-    // (onnx_multi_head_attention.cpp) treats an empty or rank-0 input as absent
-    // and any rank >= 1 past as present, one element ([1,1,1,1]) included.
-    // An active in-place KV cache (the position input): the past K/V are its BHSD caches, written at row P, not a split past buffer.
     const bool inPlace = lenOf(binding.positionInput) > 0;
     const bool pastK = lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) > 0;
     const bool pastV = lenOf(binding.valueCacheInput) > 0 && rankOf(binding.valueCacheInput) > 0;
     if (pastK != pastV) return reject("only one of past K/V is set");
+    if (emptyCurrentWithPast) {
+      if (qDims.size() != 3) {
+        return reject("Q " + dimsStr(qDims) + " is not rank 3");
+      }
+      batch = qDims[0];
+      seqQ = qDims[1];
+      qHeads = slot.iArgs[0];
+      headDim = qDims[2] / qHeads;
+      if (headDim <= 0) return reject("query head dimension is not positive");
+      if (qDims[2] % qHeads != 0) return reject("hidden sizes do not split into heads");
+      const auto pk = dimsOf(binding.keyCacheInput);
+      const auto pv = dimsOf(binding.valueCacheInput);
+      if (pk.size() != 4 || pv.size() != 4 || pk[0] != batch || pv[0] != batch || pk[1] != pv[1] ||
+          pk[2] != pv[2] || pk[3] != headDim) {
+        return reject("past K/V " + dimsStr(pk) + " / " + dimsStr(pv) + " are not [B, kvH, S, D]");
+      }
+      kvHeads = pk[1];
+      valueDim = pv[3];
+      if (kvHeads <= 0 || valueDim <= 0 || qHeads % kvHeads != 0) {
+        return reject(std::to_string(qHeads) + " query heads do not group over " + std::to_string(kvHeads) +
+                      " KV heads");
+      }
+      curSeq = 0;
+    } else {
+      if (qDims.size() != 3 || kDims.size() != 3 || vDims.size() != 3 || kDims[0] != qDims[0] ||
+          vDims[0] != qDims[0] || vDims[1] != kDims[1]) {
+        return reject("Q " + dimsStr(qDims) + " / K " + dimsStr(kDims) + " / V " + dimsStr(vDims) +
+                      " are not rank 3 with common batch and KV sequence axes");
+      }
+      batch = qDims[0];
+      seqQ = qDims[1];
+      qHeads = slot.iArgs[0];
+      headDim = qDims[2] / qHeads;
+      if (headDim <= 0) return reject("query head dimension is not positive");
+      if (qDims[2] % qHeads != 0 || kDims[2] % headDim != 0) return reject("hidden sizes do not split into heads");
+      kvHeads = kDims[2] / headDim;
+      if (kvHeads <= 0 || qHeads % kvHeads != 0 || vDims[2] % kvHeads != 0) {
+        return reject(std::to_string(qHeads) + " query heads do not group over " + std::to_string(kvHeads) +
+                      " KV heads");
+      }
+      valueDim = vDims[2] / kvHeads;
+      curSeq = kDims[1];
+    }
+    c.causal = slot.iArgs[1] != 0;
+    scale = !slot.tArgs.empty() ? slot.tArgs[0] : 0.0;
+    // Past K/V [B, kvH, pastSeq, D] (BHSD) precede the current keys. Native
+    // (onnx_multi_head_attention.cpp) treats an empty or rank-0 input as absent
+    // and any rank >= 1 past as present, one element ([1,1,1,1]) included.
+    // An active in-place KV cache (the position input): the past K/V are its BHSD caches, written at row P, not a split past buffer.
     if (pastK) {
       const auto pk = dimsOf(binding.keyCacheInput);
       const auto pv = dimsOf(binding.valueCacheInput);
@@ -447,10 +508,12 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
       }
       if (inPlace) {
         // onnx_multi_head_attention's in-place KV cache (onnx_multi_head_attention.cpp:306-353): the current K/V rows
-        // [B, S, kvH * D] are written into the BHSD caches at row P (input 6) and attention runs over the caches with
-        // seqK = C. S must equal the query rows; attentionCacheExclusion / attentionSplitKeyExcludedGraph anchor query
-        // row qi at pos + qi and cap keys at min(pos + curSeq, cacheMaxSeq) for any seqQ >= 1.
-        if (curSeq != seqQ) return reject("in-place KV cache writes " + std::to_string(curSeq) + " rows for " + std::to_string(seqQ) + " query rows");
+        // [B, S, kvH * D] (or an empty 0-row window) are written into the BHSD caches at row P (input 6) and attention
+        // runs over the caches with seqK = C.
+        if (curSeq != seqQ && curSeq != 0) {
+          return reject("in-place KV cache writes " + std::to_string(curSeq) + " rows for " + std::to_string(seqQ) +
+                        " query rows");
+        }
         // The position is one integer element, the same rule dot_product_attention_v2 applies to its cache position.
         if (lenOf(binding.positionInput) != 1 || !isIntegerScalarType(resolveDtype(src(binding.positionInput))))
           return reject("cache position is not one integer element");
@@ -464,6 +527,20 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
         seqK = pk[2];
         operands.push_back(c.keyCacheSrc);
         operands.push_back(c.valueCacheSrc);
+      } else if (curSeq == 0) {
+        // Concat mode with empty current K/V and non-empty past: attend directly over BHSD pastK/pastV
+        // without touching the empty current K/V operands, and copy pastK/pastV to present_key/present_value.
+        c.dualBuffer = false;
+        c.cacheBhsd = true;
+        c.kIsBSHD = false;
+        c.kSrc = src(binding.keyCacheInput);
+        c.vSrc = src(binding.valueCacheInput);
+        c.pastKSrc = src(binding.keyCacheInput);
+        c.pastVSrc = src(binding.valueCacheInput);
+        pastSeq = pk[2];
+        operands.push_back(c.pastKSrc);
+        operands.push_back(c.pastVSrc);
+        seqK = pastSeq;
       } else {
         c.dualBuffer = true;
         c.kIsBSHD = false;
@@ -772,9 +849,12 @@ AttentionBpContract describeAttentionBpContract(AttentionBpKind kind, const Slot
     // dQ/dK/dV (0,1,2, this ABI's own qOutput/kOutput/vOutput defaults) are this contract's.
     if (slot.iArgs.empty()) return reject("multi-head attention backward needs its normalization argument");
     c.gradInput = 7;
-    if (inputs.size() != 8 || outputs.size() != 7) {
-      return reject("multi-head attention backward needs 8 inputs and 7 outputs");
+    if ((inputs.size() != 8 && inputs.size() != 9) || outputs.size() != 7) {
+      return reject("multi-head attention backward needs 8 or 9 inputs and 7 outputs");
     }
+    c.valueMaskInput = optional(8);
+    if (c.valueMaskInput >= 0 && inputs[static_cast<size_t>(c.valueMaskInput)].shape.size() != 2)
+      return reject("multi-head attention backward mask must be [batch,keys]");
   } else {
     const size_t maximum = kind == AttentionBpKind::FLASH ? 6 : c.legacy ? 5 : 4;
     if (inputs.size() < 4 || inputs.size() > maximum || outputs.size() != 3)

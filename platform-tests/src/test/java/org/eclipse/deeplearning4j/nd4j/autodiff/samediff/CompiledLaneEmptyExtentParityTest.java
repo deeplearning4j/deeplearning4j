@@ -209,8 +209,10 @@ public class CompiledLaneEmptyExtentParityTest {
     }
 
     private static void assumeTritonAvailable() {
-        // Triton is multi-backend (not CUDA-only): the only gate is NativeOps.isTritonAvailable().
-        assumeTrue(Nd4j.getNativeOps().isTritonAvailable(), "Triton unavailable -- skipping");
+        // Triton CPU/CUDA lanes are not present on the standalone Vulkan backend.
+        assumeTrue(Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.VULKAN
+                        && Nd4j.getNativeOps().isTritonAvailable(),
+                "Triton unavailable -- skipping");
     }
 
     private static void assumeVulkanActive() {

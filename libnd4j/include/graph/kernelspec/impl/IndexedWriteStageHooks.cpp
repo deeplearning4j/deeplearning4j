@@ -70,6 +70,7 @@ int orderPrimaryOutput(const RowDispatch& d) {
 }
 
 DataType scatterUpdateIndexType(const RowDispatch& d) {
+  if (!d.runtimeState.empty()) return DataType::INT64;
   std::vector<std::vector<LongType>> shapes;
   for (const SlotOperand& operand : d.slot.inputs) shapes.push_back(operand.shape);
   for (const SlotOperand& operand : d.slot.outputs) shapes.push_back(operand.shape);
@@ -120,8 +121,18 @@ ScatterUpdateProgram dispatchScatterUpdateProgram(const RowDispatch& d) {
   operands.outputShape = output.shape;
   operands.outputStrides = output.strides;
   operands.iArgs = d.slot.iArgs;
+  for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+    if (runtimeStateContent(d, state) != RuntimeStateContent::SHAPE_TABLE) continue;
+    operands.shapeTableInput = static_cast<int>(d.slot.inputs.size() + state);
+    operands.shapeTableType = d.runtimeState[state].type;
+    const RuntimeShapeTableLayout layout = RuntimeShapeTableLayout::of(d.slot, shapeTableArgumentCount(d));
+    if (layout.arguments() > 0) operands.shapeTableBase = layout.argumentWord(0);
+  }
   ScatterUpdateProgram program = scatterUpdateProgramOf(d.scatterUpdate, operands);
-  if (program.supported()) program.index = scatterUpdateIndexType(d);
+  if (program.supported()) {
+    const DataType idxType = scatterUpdateIndexType(d);
+    program.index = (program.looped && program.shapeTableType == DataType::INT64) ? DataType::INT64 : idxType;
+  }
   return program;
 }
 
@@ -270,8 +281,11 @@ std::vector<TensorOp> compactionStageTokens(const CompactionProgram& program, Co
       add({TensorOp::TAKE, TensorOp::WIDEN, TensorOp::NARROW, TensorOp::LOOP});
       if (kind == Kind::UNIQUE_COUNTS) add({TensorOp::SELECT, TensorOp::BROADCAST});
       break;
-    case CompactionPart::NMS:
+    case CompactionPart::NMS_RANK:
       add({TensorOp::LOOP, TensorOp::WIDEN, TensorOp::NARROW, TensorOp::BROADCAST});
+      break;
+    case CompactionPart::NMS:
+      add({TensorOp::LOOP, TensorOp::WHEN, TensorOp::WIDEN, TensorOp::NARROW, TensorOp::BROADCAST});
       break;
   }
   return tokens;
@@ -422,7 +436,7 @@ void familyLaneTypes(FamilyTag<RowProgramKind::SCATTER_INDEX>, const RowDispatch
 void familyLaneTypes(FamilyTag<RowProgramKind::COMPACTION>, const RowDispatch& d, const KernelStage& stage,
                      LaneTypes& types) {
   const CompactionPart part = compactionPartOf(stage.part);
-  if (part == CompactionPart::NMS) {
+  if (part == CompactionPart::NMS || part == CompactionPart::NMS_RANK) {
     const DataType work = (!d.compaction.inputTypes.empty() && d.compaction.inputTypes.at(0) == DataType::DOUBLE)
                               ? DataType::DOUBLE
                               : DataType::FLOAT32;
@@ -442,7 +456,8 @@ void familyLaneTypes(FamilyTag<RowProgramKind::COMPACTION>, const RowDispatch& d
     case CompactionPart::SELECT:
     case CompactionPart::MEMBERSHIP:
     case CompactionPart::REPLACE: storage = outputTypeAt(d, 0); break;
-    case CompactionPart::NMS: break;
+    case CompactionPart::NMS:
+    case CompactionPart::NMS_RANK: break;
   }
   // SELECT (where/select's 3-input ternary form -- CompactionTemplates.h's own
   // header doc: "the selection forms ... are one SELECT ... stage with no

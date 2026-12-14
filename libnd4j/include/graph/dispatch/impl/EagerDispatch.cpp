@@ -192,9 +192,20 @@ void bindEagerWiring(graph::NativeSlot& slot, int numInputs, int numOutputs, int
   // fill values) are bound as constants, so every contract reads them as the
   // plan does once it has marked the same inputs.
   if (slot.ident.op == nullptr || slot.ident.op->getOpDescriptor() == nullptr) return;
-  slot.flags.outputShapeDependsOnInputValues = slot.ident.op->getOpDescriptor()->hasShapeValueInputs(
-      numInputs, slot.args.iArgs != nullptr ? slot.args.numIArgs : 0, slot.args.bArgs,
-      slot.args.bArgs != nullptr ? slot.args.numBArgs : 0);
+  // OpDescriptor::hasShapeValueInputs defaults to true whenever the op did not enumerate
+  // specific shape-value inputs (!declaresShapeValueInputs), so only consult it for ops
+  // that actually declare VALUE_DEPENDENT_SHAPE or explicit shape-value inputs (matching
+  // NativePlanCompiler / NativeDynamicShapePlan). Otherwise every non-value-dependent
+  // eager op with >= 1 input is falsely marked value-dependent, blocking converted row
+  // calls (describeConvertedRowCall) in evaluateOpOnReferenceLane and eager executors.
+  const auto* descriptor = slot.ident.op->getOpDescriptor();
+  const bool mayDependOnInputValues =
+      slot.hasOpTrait(ops::OP_TRAIT_VALUE_DEPENDENT_SHAPE) || descriptor->declaresShapeValueInputs();
+  slot.flags.outputShapeDependsOnInputValues =
+      slot.hasDynamicOutputSize() ||
+      (mayDependOnInputValues &&
+       descriptor->hasShapeValueInputs(numInputs, slot.args.iArgs != nullptr ? slot.args.numIArgs : 0, slot.args.bArgs,
+                                       slot.args.bArgs != nullptr ? slot.args.numBArgs : 0));
 }
 
 int bindEagerPriorOutputs(graph::NativeSlot& slot, int numOutputs) {

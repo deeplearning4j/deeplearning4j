@@ -179,7 +179,8 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
         DataType dataType = Shape.dataType(shapeInfo);
         // Empty descriptors carry their shape and dtype in shape info and have no data buffer.
         if (!Shape.isEmpty(shapeInfo)) {
-            array.setData(dataBufferFactory.create(dataType, Shape.length(shapeInfo), false));
+            MemoryWorkspace workspace = runtime.memoryManager().getCurrentWorkspace();
+            array.setData(dataBufferFactory.create(dataType, Shape.length(shapeInfo), false, workspace));
         }
         return array;
     }
@@ -389,7 +390,7 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     @Override
     public INDArray create(float[] data, long[] shape, long[] stride,
                            char ordering, DataType dataType) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, runtime.memoryManager().getCurrentWorkspace());
         return new VulkanNDArray(buffer, shape, stride, ordering, dataType);
     }
 
@@ -415,70 +416,70 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     @Override
     public INDArray create(long[] data, long[] shape, long[] stride,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, order(), dataType);
     }
 
     @Override
     public INDArray create(int[] data, long[] shape, long[] stride,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, order(), dataType);
     }
 
     @Override
     public INDArray create(short[] data, long[] shape, long[] stride,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, order(), dataType);
     }
 
     @Override
     public INDArray create(byte[] data, long[] shape, long[] stride,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, order(), dataType);
     }
 
     @Override
     public INDArray create(boolean[] data, long[] shape, long[] stride,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, order(), dataType);
     }
 
     @Override
     public INDArray create(long[] data, long[] shape, long[] stride, char ordering,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, ordering, dataType);
     }
 
     @Override
     public INDArray create(int[] data, long[] shape, long[] stride, char ordering,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, ordering, dataType);
     }
 
     @Override
     public INDArray create(short[] data, long[] shape, long[] stride, char ordering,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, ordering, dataType);
     }
 
     @Override
     public INDArray create(byte[] data, long[] shape, long[] stride, char ordering,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, ordering, dataType);
     }
 
     @Override
     public INDArray create(boolean[] data, long[] shape, long[] stride, char ordering,
                            DataType dataType, MemoryWorkspace workspace) {
-        DataBuffer buffer = createTypedBuffer(data, dataType, null);
+        DataBuffer buffer = createTypedBuffer(data, dataType, workspace);
         return new VulkanNDArray(buffer, shape, stride, ordering, dataType);
     }
 
@@ -937,7 +938,7 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     private void executeShuffle(
             INDArray[] arrays, INDArray dimensions, OpaqueNDArray shuffleMap) {
         try (OpaqueNDArrayArr arrayPointers =
-                     OpaqueNDArrayArr.createFrom(runtime, arrays);
+                     OpaqueNDArrayArr.createFrom(runtime.bufferOwner(), arrays);
              OpaqueNDArray dimensionOpaque =
                      OpaqueNDArray.fromINDArrayUncached(runtime, dimensions)) {
             invokeNative("Vulkan shuffle", () -> runtime.nativeOps().shuffle(

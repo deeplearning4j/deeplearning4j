@@ -88,6 +88,7 @@ std::vector<Index> attentionBshdIndices(IO& io, int rank, LongType heads, LongTy
     return {batch, feature, row};
   }
   if (rank == 4) return {batch, row, head, feature};
+  if (rank == 2) return {row, feature};
   if (heads == 1) return {batch, row, feature};
   return {batch, row, io.add(io.multiply(head, io.constant(features)), feature)};
 }

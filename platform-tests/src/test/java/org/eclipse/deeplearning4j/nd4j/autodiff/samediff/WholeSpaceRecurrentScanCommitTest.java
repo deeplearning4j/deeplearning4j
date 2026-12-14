@@ -74,7 +74,8 @@ class WholeSpaceRecurrentScanCommitTest {
         try (SameDiff reference = SameDiff.create();
              SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
-                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
+                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
+                             | lane.proofDiagnosticCategories())) {
             reference.setDspAutoCompileEnabled(false);
             reference.setDspNativeAutoCompileEnabled(false);
             build(reference, false);
@@ -138,7 +139,8 @@ class WholeSpaceRecurrentScanCommitTest {
         try (SameDiff reference = SameDiff.create();
              SameDiff sd = SameDiff.create();
              DspDiagnostics.Scope diagnostics = DspDiagnostics.scope(
-                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK)) {
+                     DspDiagnostics.COMPILE | DspDiagnostics.BACKEND | DspDiagnostics.JIT | DspDiagnostics.FALLBACK
+                             | lane.proofDiagnosticCategories())) {
             reference.setDspAutoCompileEnabled(false);
             reference.setDspNativeAutoCompileEnabled(false);
             build(reference, true);

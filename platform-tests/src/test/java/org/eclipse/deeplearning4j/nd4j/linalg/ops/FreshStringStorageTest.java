@@ -69,7 +69,8 @@ public class FreshStringStorageTest extends BaseNd4jTestWithBackends {
     /** The generated JavaCPP binding of sd::NDArray, one per backend; the first that loads is the active one. */
     private static final String[] NATIVE_ARRAY_BINDINGS = {
             "org.nd4j.linalg.cpu.nativecpu.bindings.Nd4jCpu$NDArray",
-            "org.nd4j.linalg.jcublas.bindings.Nd4jCuda$NDArray"};
+            "org.nd4j.linalg.jcublas.bindings.Nd4jCuda$NDArray",
+            "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan$NDArray"};
 
     @Override
     public char ordering() {

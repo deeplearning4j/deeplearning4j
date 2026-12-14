@@ -98,6 +98,7 @@
 #endif
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 #include <graph/vulkan/VulkanEagerExecutor.h>
+#include <graph/vulkan/VulkanGraphBackend.h>
 #endif
 
 namespace sd {
@@ -147,6 +148,9 @@ GraphBackend* backendForEngine(const std::string& engine) {
 #endif
 #ifdef HAVE_HEXAGON_MLIR
   if (engine == kEngineHexagon) return &HexagonGraphBackend::getInstance();
+#endif
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  if (engine == kEngineVulkan) return &VulkanGraphBackend::getInstance();
 #endif
   return nullptr;
 }

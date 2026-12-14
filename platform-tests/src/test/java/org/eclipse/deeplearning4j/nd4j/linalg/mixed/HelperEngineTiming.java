@@ -56,6 +56,7 @@ public final class HelperEngineTiming {
     public static final String ONEDNN = "oneDNN";
     public static final String ARM = "ARM";
     public static final String MLIR = "MLIR";
+    public static final String VULKAN = "Vulkan";
 
     private static final int CALLS_COLUMN = 2;
     private static final int HELPER_PCT_COLUMN = 8;

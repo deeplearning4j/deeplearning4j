@@ -273,7 +273,7 @@ class Fp8ConversionLaneParityTest {
     }
 
     private static boolean tritonAvailable() {
-        return Nd4j.getNativeOps().isTritonAvailable();
+        return !isVulkanBackend() && Nd4j.getNativeOps().isTritonAvailable();
     }
 
     // ── Graph construction + execution ──────────────────────────────────────────

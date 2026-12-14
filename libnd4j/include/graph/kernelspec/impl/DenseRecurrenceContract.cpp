@@ -63,7 +63,7 @@ DataType resolveAccumulatorType(const std::vector<DataType>& inputTypes) {
 
 bool denseRecurrenceActivationNeedsAggregate(int opId, double alpha, double beta) {
   if (opId != static_cast<int>(DenseRecurrenceActivationId::HARD_SIGMOID)) return false;
-  return std::abs(alpha - 0.2) > 1e-9 || std::abs(beta - 0.5) > 1e-9;
+  return static_cast<float>(alpha) != 0.2f || static_cast<float>(beta) != 0.5f;
 }
 
 // Every case binds the same named equation its native functor's own
@@ -331,9 +331,16 @@ DenseRecurrenceContract describeLstmLayer(const SlotDescriptor& slot, const std:
   // so DenseRecurrenceTemplates.h knows to inject the Wpi/Wpf/Wpo terms.
 
   const double cellClip = args.cellClip;
-  const double gateAlpha = args.gateAlpha, gateBeta = args.gateBeta;
-  const double cellAlpha = args.cellAlpha, cellBeta = args.cellBeta;
-  const double outAlpha = args.outAlpha, outBeta = args.outBeta;
+  // Native helpers/impl/lstmLayer.cpp applyActivation / lstmHardSigmoid_ holds
+  // activation alpha/beta as `const float` (matching RowGraph.cpp's lstmLayer_bp
+  // and LstmLayerActivationRegressionTest); round to float once here so DOUBLE
+  // lstmLayer forward agrees bit-for-bit with native and lstmLayer_bp.
+  const double gateAlpha = static_cast<double>(static_cast<float>(args.gateAlpha));
+  const double gateBeta = static_cast<double>(static_cast<float>(args.gateBeta));
+  const double cellAlpha = static_cast<double>(static_cast<float>(args.cellAlpha));
+  const double cellBeta = static_cast<double>(static_cast<float>(args.cellBeta));
+  const double outAlpha = static_cast<double>(static_cast<float>(args.outAlpha));
+  const double outBeta = static_cast<double>(static_cast<float>(args.outBeta));
 
   DenseRecurrenceContract c;
   c.row = row;
@@ -492,8 +499,10 @@ DenseRecurrenceContract describeGru(const SlotDescriptor& slot, const std::vecto
   const DataType accType = resolveAccumulatorType(inputTypes);
   p.accumulatorType = accType;
   p.outputType = outputType;
-  // Physical runtime scratch: two ping-pong slots for GRU's h state.
-  p.scratchRequest.slotCount = 2;
+  // Physical runtime scratch: two ping-pong slots for GRU's h state, plus one
+  // per-step reset-gated h slot when linearBeforeReset == false so candidate
+  // hSide reads r_k * h_{t-1,k} in O(1) instead of recomputing resetAt per (h, k).
+  p.scratchRequest.slotCount = linearBeforeReset ? 2 : 3;
   p.scratchRequest.dtype = accType;
 
   p.inputProjection = matmulGemmProgram(1.0, 0.0, accType);

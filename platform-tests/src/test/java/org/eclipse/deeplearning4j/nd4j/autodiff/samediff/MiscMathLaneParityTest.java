@@ -304,7 +304,7 @@ class MiscMathLaneParityTest {
     }
 
     private static boolean tritonAvailable() {
-        return Nd4j.getNativeOps().isTritonAvailable();
+        return !isVulkanBackend() && Nd4j.getNativeOps().isTritonAvailable();
     }
 
     // ---------------------------------------------------------------------- execution + compare

@@ -112,6 +112,7 @@ DECLARE_TYPES(coo_to_csr) {
 
   // The shape function counts the distinct (row, col) pairs from the index operand's values.
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
+  getOpDescriptor()->setShapeValueInputs({0});
 }
 
 }  // namespace ops

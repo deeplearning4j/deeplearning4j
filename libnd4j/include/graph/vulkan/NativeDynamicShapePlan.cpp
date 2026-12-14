@@ -34,9 +34,11 @@
 #include <graph/kernelspec/ArithmeticSequenceContract.h>
 #include <graph/dispatch/ArithmeticSequenceContractSlot.h>
 #include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/LegacyIdentityKeys.h>
 #include <graph/dispatch/DynamicOutputExtents.h>
 #include <graph/dispatch/LaneSegmentAdmission.h>
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/profiling/OpTimingTracker.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
@@ -976,6 +978,32 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
       continue;
     }
 
+    if (graphExecutionMode_ == GraphExecutionMode::GEM_PORTABLE_REPLAY &&
+        ModeContract::forMode(graphExecutionMode_).allowsFallback) {
+      const GraphBackendRequest portableRequest = makeSegmentGraphBackendRequest(seg);
+      if (!portableRequest.explicitSegmentOverride) {
+        bool hasDeviceWorkSlot = false;
+        for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+          const NativeSlot& slot = slots_[s];
+          const bool resolvedIdentityAlias = slot.isIdentityOp() && !slot.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD);
+          if (!slot.slotPhase.isViewProducer && !resolvedIdentityAlias) {
+            hasDeviceWorkSlot = true;
+            break;
+          }
+        }
+        if (!hasDeviceWorkSlot) {
+          seg.def.selectedBackend = SelectedBackend::EMULATED_REPLAY;
+          seg.setResolvedGraphBackend(nullptr, portableRequest);
+          SegmentLifecycle::prepareFunctionalReplayHandoff(seg.exec, seg.def.startSlot, seg.def.endSlot);
+          DSP_DIAG(COMPILE,
+                   "platformPrecompileSegments: seg[%d-%d] has zero device-work slots under GEM_PORTABLE_REPLAY; "
+                   "handing off to FunctionalReplay (EMULATED_REPLAY)",
+                   seg.def.startSlot, seg.def.endSlot);
+          continue;
+        }
+      }
+    }
+
     if (!platformBindSegmentDevice(seg)) {
       DSP_DIAG(COMPILE,
                "platformPrecompileSegments: seg[%d-%d] could not bind target Vulkan device, skipping",
@@ -1380,7 +1408,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // never staged, matching CUDA's staging passthrough: a staging copy would
     // receive the kernel's write while the caller's buffer kept the old bytes,
     // and the next execute would re-stage those old bytes over the update.
-    if (isDeviceManagedExternalInput(index, source)) {
+    if (isDeviceManagedExternalInput(index, source) || isExternalInputWrittenInPlace(index)) {
       effectiveExternals_[index] = source;
       continue;
     }
@@ -1540,6 +1568,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
         i < static_cast<int>(externalInputIsVariable_.size()) &&
         externalInputIsVariable_[static_cast<size_t>(i)] &&
         !isDeviceManagedExternalInput(i, externalArrays[i]) &&
+        !isExternalInputWrittenInPlace(i) &&
         !(i < static_cast<int>(deviceWritePending_.size()) && deviceWritePending_[i]) &&
         existingStagingTable != nullptr && static_cast<size_t>(i) < existingStagingCap) {
       NDArray* stg = existingStagingTable[i];
@@ -2185,6 +2214,45 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
 
   auto* stream = resolveExecutionStream(nullptr, slot.targetDeviceId);
   if (stream == nullptr) return Status::VALIDATION;
+
+  auto& timingTracker = graph::OpTimingTracker::getInstance();
+  const bool doTiming = timingTracker.isEnabled();
+  std::chrono::high_resolution_clock::time_point timingStart;
+  graph::OpTimingRecord timingRecord;
+  if (doTiming) {
+    const std::string* namePtr =
+        sd::kernelspec::nativeCoverageLegacyLabelFor(slot.legacy.legacyOpType, slot.legacy.legacyOpNum);
+    sd::LongType recHash = slot.ident.opHash;
+    if (namePtr != nullptr) {
+      recHash = static_cast<sd::LongType>(
+          sd::graph::legacyOpIdentityHash(slot.legacy.legacyOpType, slot.legacy.legacyOpNum));
+    } else if (!slot.ident.opName.empty()) {
+      namePtr = &slot.ident.opName;
+    }
+    timingRecord.hash = recHash;
+    if (namePtr != nullptr) {
+      const size_t copyLen = std::min(namePtr->length(), graph::OP_NAME_MAX_LEN - 1);
+      std::memcpy(timingRecord.name, namePtr->c_str(), copyLen);
+      timingRecord.name[copyLen] = '\0';
+    }
+    timingRecord.threadId = std::this_thread::get_id();
+    timingRecord.timestampNanos = timingTracker.getTraceTimestamp();
+    timingStart = std::chrono::high_resolution_clock::now();
+  }
+  struct LegacyTimingScope {
+    graph::OpTimingTracker& tracker;
+    graph::OpTimingRecord& record;
+    const std::chrono::high_resolution_clock::time_point& start;
+    bool open;
+    ~LegacyTimingScope() {
+      if (!open) return;
+      record.phaseNanos[static_cast<int>(graph::OpPhase::TOTAL)] =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::high_resolution_clock::now() - start)
+              .count();
+      tracker.record(record);
+    }
+  } timingScope{timingTracker, timingRecord, timingStart, doTiming};
 
   return VulkanEagerExecutor::execute(
       slot.legacy.legacyOpType, slot.legacy.legacyOpNum, context, *stream,

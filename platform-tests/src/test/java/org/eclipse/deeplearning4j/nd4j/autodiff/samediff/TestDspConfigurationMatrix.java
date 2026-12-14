@@ -527,6 +527,22 @@ public class TestDspConfigurationMatrix {
                     configName, compiledSegments, report.numSegments);
             return;
         }
+        if (Nd4j.getBackend().getClass().getSimpleName().contains("Vulkan")) {
+            int compiledSegments = 0;
+            for (int seg = 0; seg < report.numSegments; seg++) {
+                String backend = sd.dsp().segmentCompiledBackend(seg);
+                String audit = sd.dsp().segmentCompilationAudit(seg);
+                if (backend != null && backend.contains("Vulkan")
+                        && audit != null && audit.contains("\"wasCompiled\":true")) {
+                    compiledSegments++;
+                }
+            }
+            assertTrue(compiledSegments > 0, configName + ": no Vulkan MLIR/SPIR-V segment compiled across "
+                    + report.numSegments + " segment(s) — every slot ran natively, so this config did not exercise compiled execution");
+            log.info("[{}] Vulkan compiled segments: {} across {} segment(s)",
+                    configName, compiledSegments, report.numSegments);
+            return;
+        }
         int islands = 0;
         for (int seg = 0; seg < report.numSegments; seg++) {
             islands += DspPlanAssertions.getSegmentIslandUnitCount(sd, seg);

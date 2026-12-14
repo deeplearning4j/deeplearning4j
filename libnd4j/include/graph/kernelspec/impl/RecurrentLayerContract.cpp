@@ -112,12 +112,21 @@ LstmLayerContract decodeLstmLayerContract(const LongType* iArgs, int numIArgs, c
     return tArgs[at];
   };
   c.cellClip = tArgs[0];
-  c.gateAlpha = c.gateAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.2) : (gateActHasAlpha ? nextT() : 0.0);
-  c.gateBeta = c.gateAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.5) : (gateActHasBeta ? nextT() : 0.0);
-  c.cellAlpha = c.cellAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.2) : (cellActHasAlpha ? nextT() : 0.0);
-  c.cellBeta = c.cellAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.5) : (cellActHasBeta ? nextT() : 0.0);
-  c.outAlpha = c.outAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.2) : (outActHasAlpha ? nextT() : 0.0);
-  c.outBeta = c.outAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.5) : (outActHasBeta ? nextT() : 0.0);
+  // helpers/impl/lstmLayer.cpp (applyActivation / lstmHardSigmoid_) stores activation
+  // alpha/beta parameters as float; narrow here so DOUBLE evaluation matches native bit-for-bit.
+  auto asFloatParam = [](double v) -> double { return static_cast<double>(static_cast<float>(v)); };
+  c.gateAlpha = asFloatParam(c.gateAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.2)
+                                                      : (gateActHasAlpha ? nextT() : 0.0));
+  c.gateBeta = asFloatParam(c.gateAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.5)
+                                                     : (gateActHasBeta ? nextT() : 0.0));
+  c.cellAlpha = asFloatParam(c.cellAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.2)
+                                                      : (cellActHasAlpha ? nextT() : 0.0));
+  c.cellBeta = asFloatParam(c.cellAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.5)
+                                                     : (cellActHasBeta ? nextT() : 0.0));
+  c.outAlpha = asFloatParam(c.outAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.2)
+                                                    : (outActHasAlpha ? nextT() : 0.0));
+  c.outBeta = asFloatParam(c.outAct == hardSigmoid ? (hasHardSigmoidParams ? nextT() : 0.5)
+                                                   : (outActHasBeta ? nextT() : 0.0));
   if (tArgsShort) {
     c.reason = "lstmLayer: the selected activations read " + std::to_string(count) + " tArgs, got " +
                std::to_string(numTArgs);

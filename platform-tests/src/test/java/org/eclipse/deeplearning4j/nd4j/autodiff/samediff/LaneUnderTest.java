@@ -1212,12 +1212,23 @@ public enum LaneUnderTest {
         String text = chain.toString();
         if (!text.contains("complete graph lowering required") || !text.contains("no_backend_admitted_segment"))
             throw new AssertionError(what + " failed, but not for want of a lowering: " + text, failure);
-        String quote = "op '" + opName + "' " + completeLoweringBackendName() + ": ";
-        int at = text.indexOf(quote);
-        if (at < 0)
+        String backendPrefix = completeLoweringBackendName() + ": ";
+        String directQuote = "op '" + opName + "' " + backendPrefix;
+        int at = text.indexOf(directQuote);
+        int reasonStart = at >= 0 ? at + directQuote.length() : -1;
+        if (reasonStart < 0) {
+            int opAt = text.indexOf("op '" + opName + "'");
+            if (opAt >= 0) {
+                int semiBackend = text.indexOf("; " + backendPrefix, opAt);
+                if (semiBackend >= 0) {
+                    reasonStart = semiBackend + 2 + backendPrefix.length();
+                }
+            }
+        }
+        if (reasonStart < 0)
             throw new AssertionError(what + ": the failure quotes no decline of op '" + opName + "' by "
                     + completeLoweringBackendName() + ": " + text, failure);
-        String laneReason = text.substring(at + quote.length());
+        String laneReason = text.substring(reasonStart);
         for (String end : new String[] {"; slot ", " [executeDynamicShapePlan", "\n"}) {
             int cut = laneReason.indexOf(end);
             if (cut >= 0) laneReason = laneReason.substring(0, cut);

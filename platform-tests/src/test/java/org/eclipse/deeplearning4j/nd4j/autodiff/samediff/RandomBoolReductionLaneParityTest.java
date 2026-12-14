@@ -83,7 +83,7 @@ class RandomBoolReductionLaneParityTest {
         InferenceSession.setDynamicShapePlanEnabled(true);
         int level = Nd4j.getNativeOps().dspDiagGetLevel();
         diagnostics = DspDiagnostics.scope(DspDiagnostics.COMPILE | DspDiagnostics.FUSION
-                | DspDiagnostics.JIT | DspDiagnostics.FALLBACK);
+                | DspDiagnostics.JIT | DspDiagnostics.FALLBACK | LaneUnderTest.VULKAN.proofDiagnosticCategories());
         DspDiagnostics.setLevel(Math.max(level, DspDiagnostics.LEVEL_DETAILED));
     }
 

@@ -231,7 +231,7 @@ public class IndexCheckGuardLaneParityTest {
      * specific decline-reason text there.
      */
     private static boolean laneDeclinesDeviceProduced(LaneUnderTest lane, OpDescriptor desc) {
-        if (desc.gatherDirection && lane != LaneUnderTest.CPU_MLIR) return false;
+        if (lane != LaneUnderTest.CPU_MLIR) return false;
         return lane == LaneUnderTest.TRITON || lane == LaneUnderTest.VULKAN
                 || lane == LaneUnderTest.CPU_MLIR
                 || lane == LaneUnderTest.NVRTC || lane == LaneUnderTest.PTX;

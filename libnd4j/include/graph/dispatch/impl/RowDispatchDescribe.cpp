@@ -647,12 +647,19 @@ void fillDeclaredSampleOperands(const KernelSpec* row, NDArray* const* arrays, i
   for (size_t operand = 0; operand < row->sampleInputValues.size(); ++operand) {
     const auto& values = row->sampleInputValues[operand];
     if (values.empty()) continue;
-    if (operand >= static_cast<size_t>(n) || arrays[operand] == nullptr ||
-        arrays[operand]->lengthOf() != static_cast<LongType>(values.size()))
+    if (operand >= static_cast<size_t>(n) || arrays[operand] == nullptr) {
+      if (!row->compositeAlternatives.empty()) continue;
       throw std::runtime_error(row->name + ": runtime sample values do not match the bound operand shape");
+    }
     NDArray* array = arrays[operand];
-    for (LongType d = 0; d < array->lengthOf(); ++d)
-      writeDoubleElement(array, d, values[static_cast<size_t>(d)]);
+    if (array->lengthOf() == static_cast<LongType>(values.size())) {
+      for (LongType d = 0; d < array->lengthOf(); ++d)
+        writeDoubleElement(array, d, values[static_cast<size_t>(d)]);
+    } else if (values.size() == 1 && array->lengthOf() > 0 && !row->compositeAlternatives.empty()) {
+      for (LongType d = 0; d < array->lengthOf(); ++d) writeDoubleElement(array, d, values[0]);
+    } else {
+      throw std::runtime_error(row->name + ": runtime sample values do not match the bound operand shape");
+    }
   }
   if (row->sourceCoordKind == SourceCoordKind::INDIRECT && row->indexMovement.dataOperand < 0 &&
       row->indexMovement.shapeOperand >= 0 && row->indexMovement.shapeOperand < n) {
@@ -702,12 +709,13 @@ bool deviceIndexRecordAdmitted(const DeviceProfile& device, const graph::NativeS
   if (guard.indexOperand < 0 || guard.indexOperand >= slot.wiring.numInputs) return false;
   if (planSourceCaseOf(slot, guard.indexOperand) != IndexCheckGuardCase::DEVICE_PRODUCED) return false;
   const IndexMovement& movement = row->indexMovement;
-  if (movement.direction == IndexDirection::GATHER)
+  if (movement.direction == IndexDirection::GATHER ||
+      (movement.direction == IndexDirection::SCATTER && movement.segment == SegmentReduction::NONE))
     return guard.axisOperand < 0 || planSourceCaseOf(slot, guard.axisOperand) != IndexCheckGuardCase::DEVICE_PRODUCED;
-  const bool unsortedSegment = movement.segment != SegmentReduction::NONE &&
-                               movement.segmentRows == SegmentRowForm::NONE && !movement.sortedSegments &&
-                               movement.keyDomain == SegmentKeyDomain::VALIDATE;
-  if (!unsortedSegment) return false;
+  const bool validatedSegment = movement.segment != SegmentReduction::NONE &&
+                                movement.segmentRows == SegmentRowForm::NONE &&
+                                movement.keyDomain == SegmentKeyDomain::VALIDATE;
+  if (!validatedSegment) return false;
   return guard.countOperand < 0 || planSourceCaseOf(slot, guard.countOperand) != IndexCheckGuardCase::DEVICE_PRODUCED;
 }
 
@@ -802,12 +810,17 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     // the compile-step value across subsequent CUDA-graph replays (LayoutContract's
     // sliceBeginInput loads runtime begin tensors on device instead).
     const bool runtimeInPlanSource = src >= 0 && !constantSource;
-    const bool shapeValue = !runtimeInPlanSource && slot.hasValueDependentShape() &&
+    const bool runtimeSliceBegin =
+        runtimeInPlanSource && row != nullptr &&
+        row->layoutExpansion == LayoutExpansion::SLICE &&
+        row->layoutSliceArgs == LayoutSliceArgs::BEGIN_SIZE &&
+        row->layoutDataInput == 0;
+    const bool shapeValue = !runtimeSliceBegin && slot.hasValueDependentShape() &&
         declaredShapeValueInput(slot, i, slot.wiring.numInputs);
     // Keyed: a constant, a constant/external declared shape-value input, a constant/external
     // declared CONTROL operand (such as slice_bp/strided_slice_bp's tensor window controls),
     // or an external shape control whose values are part of the segment identity.
-    const bool controlInput = !runtimeInPlanSource && operand.inputRole == sd::ops::InputRole::CONTROL;
+    const bool controlInput = !runtimeSliceBegin && operand.inputRole == sd::ops::InputRole::CONTROL;
     const bool keyed = constantSource || shapeValue || controlInput || graph::dsp::isExternalShapeControlInput(slot, i);
     if (keyed) {
       if (constantSource || shapeValue || controlInput) readHostValues(liveArray, operand, shapeValue || controlInput);
@@ -919,9 +932,20 @@ static SlotDescriptor describeBoundOperands(const DeviceProfile& device, const g
   d.device = device;
   copySlotIdentity(slot, d);
   for (int i = 0; i < numInputs; ++i) {
-    if (inputs == nullptr || inputs[i] == nullptr) {
+    if (inputs == nullptr) {
       d.rejection = "bound input " + std::to_string(i) + " is null";
       return d;
+    }
+    if (inputs[i] == nullptr) {
+      // Optional null gap in a bound OpContext (e.g. onnx_multi_head_attention with absent attn_bias):
+      // keep later inputs at their declared positions by pushing an absent empty SlotOperand with a
+      // valid placeholder dtype so device storage validation passes while empty() remains true.
+      SlotOperand absent;
+      absent.type = DataType::FLOAT32;
+      absent.flaggedEmpty = true;
+      absent.inputRole = declaredInputRole(slot, i, numInputs);
+      d.inputs.push_back(std::move(absent));
+      continue;
     }
     SlotOperand operand = operandOfShapeInfo(inputs[i]->shapeInfo());
     operand.offset = inputs[i]->offset();
@@ -935,9 +959,10 @@ static SlotDescriptor describeBoundOperands(const DeviceProfile& device, const g
     // (ADR-0159) is read from its array by valueBakedCacheKeySuffix /
     // resolveValueBakedClamp, never from this description.
     const bool shapeValue = declaredShapeValueInput(slot, i, numInputs);
+    const bool controlInput = operand.inputRole == sd::ops::InputRole::CONTROL;
     const bool placeholder =
         slot.wiring.inputSourceTypes != nullptr && slot.wiring.inputSourceTypes[i] == graph::SOURCE_PLACEHOLDER;
-    if (!placeholder || shapeValue) readHostValues(inputs[i], operand, shapeValue);
+    if (!placeholder || shapeValue || controlInput) readHostValues(inputs[i], operand, shapeValue || controlInput);
     d.inputs.push_back(std::move(operand));
   }
   for (int k = 0; k < numOutputs; ++k) {

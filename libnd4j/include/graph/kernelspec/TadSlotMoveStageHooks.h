@@ -62,13 +62,14 @@ inline Program describe(const SlotDescriptor& s) {
     }
     // The native rank-one form addresses individual elements, not a full-vector TAD.
     if (x.shape.size() == 1) axes.clear();
-    if (moves.type != DataType::INT32 || moves.shape.size() > 1 || moves.elements() % 2 != 0)
+    const LongType moveElements = moves.empty() ? 0 : moves.elements();
+    if (moves.type != DataType::INT32 || moves.shape.size() > 1 || moveElements % 2 != 0)
       return reject("slot moves must be an even-length INT32 vector");
     Pair q;
     q.x = pair;
     q.z = count + pair;
     q.shape = x.shape;
-    q.elements = x.elements();
+    q.elements = x.empty() ? 0 : x.elements();
     q.storage = x.type;
     if (!fitsInt32Positions({{2, q.elements}})) p.index = DataType::INT64;
     std::vector<LongType> inner, outer;
@@ -80,14 +81,14 @@ inline Program describe(const SlotDescriptor& s) {
     for (const auto& views : s.sameInputViews)
       if (views.first == pair && views.second == count + pair) onePayload = true;
     const LongType slotIds = onePayload ? slots : 2 * slots;
-    const LongType moveCount = moves.elements() / 2;
+    const LongType moveCount = moveElements / 2;
     if (q.elements != 0 && moveCount != 0 &&
-        (!moves.valuesKnown || moves.values.size() != static_cast<size_t>(moves.elements())))
+        (!moves.valuesKnown || moves.values.size() != static_cast<size_t>(moveElements)))
       return reject("move plan must be a described constant so bounds and unique destinations can be validated");
     if (q.elements != 0 && moveCount > slotIds) return reject("more moves than payload slots");
     std::vector<LongType> sources, destinations;
     if (q.elements != 0) {
-      for (LongType m = 0; m < moves.elements(); ++m) {
+      for (LongType m = 0; m < moveElements; ++m) {
         const double value = moves.values[static_cast<size_t>(m)];
         if (!(value >= 0 && value < static_cast<double>(slotIds) && value <= 2147483647.0))
           return reject("slot id outside the payload slot space");

@@ -32,7 +32,6 @@
 // carries its complete recurrent state and outputs in its while tuple instead.
 
 #include <graph/kernelspec/RowDispatch.h>
-#include <graph/kernelspec/ArtifactKind.h>
 #include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/kernelspec/DenseRecurrenceTemplates.h>
@@ -211,33 +210,6 @@ std::string linalgReason(const RowDispatch& d) {
   if (d.row == nullptr) return "no KernelSpec row describes the invocation";
   if (!d.linalg.supported()) return d.linalg.reason;
   const LinalgContract& c = d.linalg;
-  // The ops whose native arithmetic no central program states. Each reason names the native code that fixes
-  // the arithmetic, so the decline stays a fact about that code.
-  // matrix_inverse's and lstsq's products are native's GEMM wherever a native kernel exists; a descriptor artifact
-  // links none (ArtifactKind.h), every eager op runs on its own lane there, and the central program is the op.
-  if (c.op == LinalgOpKind::INVERSE && !kDescriptorArtifact)
-    return "matrix_inverse multiplies its triangular inverses through MmulHelper::mmul (helpers/cpu/lup.cpp:698-699), "
-           "which calls the linked BLAS sgemm / dgemm for FLOAT32 and DOUBLE (helpers/cpu/MmulHelper.cpp:486-496, "
-           "563-571) and usualGemm for every other type; no central contraction order states that association: the "
-           "linked BLAS's GEMM is a VENDOR-ordered contraction (ContractionUlpBounds.h ContractionOrder, ADR-0184 "
-           "decision 5), which no lane reproduces bit for bit";
-  if (c.op == LinalgOpKind::SVD && !kDescriptorArtifact)
-    return "svd runs SVD<T>::evalData (helpers/cpu/svd.cpp:1029-1100): JacobiSVD sweeps up to the switch size "
-           "(helpers/impl/jacobiSVD.cpp) and BiDiagonalUp with DivideAndConquer above it (svd.cpp:739), whose "
-           "secular-equation root search (svd.cpp:514) and deflation are data-dependent iterations with data-dependent "
-           "output order; no central program states that sequence";
-  if (c.op == LinalgOpKind::EIG && !kDescriptorArtifact)
-    return "eig runs EigenValsAndVecs / HessenbergAndSchur on host primary buffers (helpers/impl/EigenValsAndVecs.cpp); "
-           "on non-descriptor artifacts native runs the op";
-  if (c.op == LinalgOpKind::SQRTM && !kDescriptorArtifact)
-    return "sqrtm runs Sqrtm / HessenbergAndSchur on host primary buffers (helpers/impl/Sqrtm.cpp); "
-           "on non-descriptor artifacts native runs the op";
-  if (c.op == LinalgOpKind::LSTSQ && !kDescriptorArtifact)
-    return "lstsq multiplies through MmulHelper::matmul (helpers/cpu/lstsq.cpp:80 and :84 for the normal equations, "
-           ":127 for Q^T b), which calls the linked BLAS sgemm / dgemm for FLOAT32 and DOUBLE and usualGemm for every "
-           "other type; no central contraction order states that association: the linked BLAS's GEMM is a "
-           "VENDOR-ordered contraction (ContractionUlpBounds.h ContractionOrder, ADR-0184 decision 5), which no lane "
-           "reproduces bit for bit";
   if (c.op == LinalgOpKind::NONE) return "no LINALG op";
   const bool binary = c.op == LinalgOpKind::SOLVE || c.op == LinalgOpKind::LSTSQ;
   if (d.slot.inputs.size() < (binary ? 2u : 1u))

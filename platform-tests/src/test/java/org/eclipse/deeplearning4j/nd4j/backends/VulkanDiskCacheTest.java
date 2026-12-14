@@ -45,6 +45,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,8 +66,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Tier 2: the driver's compiled pipeline persisted per pipeline and physical
  * device as <key>.<deviceTag>.vkpc (VulkanPipelineCache::createComputePipeline),
  * so a fresh process skips the driver's SPIR-V -> ISA compile without relying
- * on any driver-private shader cache. No budget: size is reported and purged
- * through {@link DiskCaches}.
+ * on any driver-private shader cache. Both Tier 1 and Tier 2 obey the shared
+ * {@code KernelArtifactStore} LRU budget ({@code dspKernelArtifactCacheMaxBytes} /
+ * {@code ND4J_KERNEL_ARTIFACT_CACHE_MAX_BYTES}) and hit-recency refresh rules,
+ * matching Triton, and are reported and purged through {@link DiskCaches}.
  *
  * Cache behavior is observed through the VulkanConfig counters surfaced on
  * {@link Environment} (native sd_printf output cannot be intercepted from
@@ -843,5 +846,84 @@ public class VulkanDiskCacheTest {
             env.setVulkanKernelDump(prevKernelDump);
             env.setVulkanSpirvCacheDir(prevSpirvDir);
         }
+    }
+
+    @Test
+    @DisplayName("Tier-1 SPIR-V and Tier-2 pipeline_cache enforce the shared KernelArtifactStore LRU budget")
+    void testVulkanCacheLruBudgetMatchesTriton() throws Exception {
+        requireVulkanMlir();
+        Environment env = Nd4j.getEnvironment();
+        Path spirvDir = Files.createTempDirectory("vk-spirv-lru-test");
+        Path pipeDir = Files.createTempDirectory("vk-pipe-lru-test");
+        String prevSpirvDir = env.vulkanSpirvCacheDir();
+        String prevPipeDir = env.vulkanPipelineCacheDir();
+        long prevBudget = env.dspKernelArtifactCacheMaxBytes();
+
+        final long mib = 1024L * 1024L;
+        final long plantBytes = 4L * mib;
+        final long budget = 7L * mib;
+        byte[] plantPayload = new byte[(int) plantBytes];
+        long now = System.currentTimeMillis();
+        FileTime olderTime = FileTime.fromMillis(now - 2L * 3600_000L);
+        FileTime newerTime = FileTime.fromMillis(now - 3600_000L);
+
+        // Plant two 4 MiB entries in each tier (8 MiB > 7 MiB budget). With 1/8 headroom (target 6.125 MiB),
+        // the first real store overflows the budget, trims the older 4 MiB plant, and stops while keeping the
+        // newer 4 MiB plant and every real entry the workload stores.
+        Path olderSpv = spirvDir.resolve("spv_0000000000000001.spv");
+        Path olderMeta = spirvDir.resolve("spv_0000000000000001.meta");
+        Path newerSpv = spirvDir.resolve("spv_0000000000000002.spv");
+        Path newerMeta = spirvDir.resolve("spv_0000000000000002.meta");
+        Files.write(olderSpv, plantPayload);
+        Files.writeString(olderMeta, "cacheAbi=test\n");
+        Files.setLastModifiedTime(olderSpv, olderTime);
+        Files.setLastModifiedTime(olderMeta, olderTime);
+        Files.write(newerSpv, plantPayload);
+        Files.writeString(newerMeta, "cacheAbi=test\n");
+        Files.setLastModifiedTime(newerSpv, newerTime);
+        Files.setLastModifiedTime(newerMeta, newerTime);
+
+        Path olderVkpc = pipeDir.resolve("0000000000000001.0000000000000001.vkpc");
+        Path newerVkpc = pipeDir.resolve("0000000000000002.0000000000000001.vkpc");
+        Files.write(olderVkpc, plantPayload);
+        Files.setLastModifiedTime(olderVkpc, olderTime);
+        Files.write(newerVkpc, plantPayload);
+        Files.setLastModifiedTime(newerVkpc, newerTime);
+
+        try {
+            env.setVulkanSpirvCacheDir(spirvDir.toString());
+            env.setVulkanPipelineCacheDir(pipeDir.toString());
+            env.setDspKernelArtifactCacheMaxBytes(budget);
+            assertEquals(budget, env.dspKernelArtifactCacheMaxBytes(),
+                    "the budget must reach the native KernelArtifactStore config");
+            NativeOpsHolder.getInstance().getDeviceNativeOps().invalidateTritonCache();
+            env.clearVulkanCacheCounters();
+            eagerWorkload();
+        } finally {
+            env.setDspKernelArtifactCacheMaxBytes(prevBudget);
+            env.setVulkanSpirvCacheDir(prevSpirvDir);
+            env.setVulkanPipelineCacheDir(prevPipeDir);
+        }
+
+        // Tier 1 (spirv_cache)
+        assertFalse(Files.exists(olderSpv) || Files.exists(olderMeta),
+                "Tier-1 LRU must evict the older planted entry once stores overflow the budget");
+        assertTrue(Files.exists(newerSpv) && Files.exists(newerMeta),
+                "Tier-1 LRU must stop once the tier fits: the newer planted entry survives");
+        long spirvTotal = totalBytes(spirvDir);
+        assertTrue(spirvTotal <= budget, "Tier-1 total bytes must fit budget: " + spirvTotal);
+
+        // Tier 2 (pipeline_cache)
+        assertFalse(Files.exists(olderVkpc),
+                "Tier-2 pipeline_cache LRU must evict the older planted .vkpc once stores overflow the budget");
+        assertTrue(Files.exists(newerVkpc),
+                "Tier-2 pipeline_cache LRU must stop once the tier fits: the newer planted .vkpc survives");
+        List<Path> realVkpc = listFiles(pipeDir, ".vkpc").stream()
+                .filter(p -> !p.equals(newerVkpc))
+                .collect(Collectors.toList());
+        assertFalse(realVkpc.isEmpty(), "every real .vkpc stored by the workload must survive the trim");
+        long vkpcTotal = 0;
+        for (Path p : listFiles(pipeDir, ".vkpc")) vkpcTotal += Files.size(p);
+        assertTrue(vkpcTotal <= budget, "Tier-2 .vkpc bytes must fit budget: " + vkpcTotal);
     }
 }

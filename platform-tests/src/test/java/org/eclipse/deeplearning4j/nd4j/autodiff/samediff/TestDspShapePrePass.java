@@ -31,6 +31,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -70,6 +71,8 @@ public class TestDspShapePrePass {
     public void testAutoProducerShapesBeforeFirstAdmission() {
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
         boolean previousCompileAll = Nd4j.getEnvironment().tritonCompileAll();
+        String previousModeProp = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
         try (SameDiff sd = SameDiff.create();
              INDArray x = Nd4j.linspace(DataType.FLOAT, -16.0, 1.0, 32)) {
             InferenceSession.setDynamicShapePlanEnabled(true);
@@ -115,6 +118,11 @@ public class TestDspShapePrePass {
                 assertTrue(expected.equalsWithEps(sd.output(Map.of("x", x), "out").get("out"), 1e-6));
             }
         } finally {
+            if (previousModeProp != null) {
+                System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, previousModeProp);
+            } else {
+                System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+            }
             Nd4j.getEnvironment().setTritonCompileAll(previousCompileAll);
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
@@ -124,6 +132,8 @@ public class TestDspShapePrePass {
     @DisplayName("AUTO prepares internal producers even with no external inputs")
     public void testAutoPrepassWithoutExternalInputs() {
         boolean previousDsp = InferenceSession.isDynamicShapePlanEnabled();
+        String previousModeProp = System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+        System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
         try (SameDiff sd = SameDiff.create()) {
             InferenceSession.setDynamicShapePlanEnabled(true);
             sd.setDspAutoCompileEnabled(true);
@@ -144,6 +154,11 @@ public class TestDspShapePrePass {
                         () -> "second execute out=" + second + " expected=" + expected);
             }
         } finally {
+            if (previousModeProp != null) {
+                System.setProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE, previousModeProp);
+            } else {
+                System.clearProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE);
+            }
             InferenceSession.setDynamicShapePlanEnabled(previousDsp);
         }
     }

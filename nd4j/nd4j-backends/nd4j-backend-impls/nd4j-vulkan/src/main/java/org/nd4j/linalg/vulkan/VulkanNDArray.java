@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.any.Assign;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.workspace.WorkspaceUtils;
 
 import java.util.List;
 
@@ -347,6 +348,7 @@ public class VulkanNDArray extends BaseNDArray {
 
     @Override
     public INDArray unsafeDuplication(boolean blocking) {
+        WorkspaceUtils.assertValidArray(this, "Cannot duplicate array");
         VulkanRuntime runtime = VulkanRuntime.getInstance();
         INDArray copy = runtime.affinityManager().replicateToDevice(
                 runtime.affinityManager().getDeviceForCurrentThread(), this);
@@ -358,11 +360,12 @@ public class VulkanNDArray extends BaseNDArray {
 
     @Override
     public INDArray dup() {
-        return dup(ordering());
+        return dup(Nd4j.order());
     }
 
     @Override
     public INDArray dup(char order) {
+        WorkspaceUtils.assertValidArray(this, "Cannot duplicate array");
         Shape.assertValidOrder(order);
         // An empty array has no data buffer (createFromDescriptor) and so no device; its copy is
         // the same empty shape, as in BaseNDArray.dup(order).
@@ -436,6 +439,12 @@ public class VulkanNDArray extends BaseNDArray {
 
     @Override
     public boolean equals(Object other) {
+        if (this == other) {
+            return true;
+        }
+        if (wasClosed()) {
+            return false;
+        }
         synchronizeHostView();
         return super.equals(other);
     }

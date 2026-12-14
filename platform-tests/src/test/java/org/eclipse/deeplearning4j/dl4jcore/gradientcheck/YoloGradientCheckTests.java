@@ -202,8 +202,6 @@ public class YoloGradientCheckTests extends BaseDL4JTest {
     @ParameterizedTest
     @MethodSource("params")
     public void yoloGradientCheckRealData(CNN2DFormat format,Nd4jBackend backend) throws Exception {
-        Nd4j.getExecutioner().enableDebugMode(true);
-        Nd4j.getExecutioner().enableVerboseMode(true);
         Nd4j.getRandom().setSeed(12345);
        InputStream is1 = new ClassPathResource("yolo/VOC_TwoImage/JPEGImages/2007_009346.jpg").getInputStream();
         InputStream is2 = new ClassPathResource("yolo/VOC_TwoImage/Annotations/2007_009346.xml").getInputStream();

@@ -282,12 +282,92 @@ class VulkanWideIntegerDivisionPass final
       return b.create<mlir::arith::AndIOp>(loc, b.create<mlir::arith::CmpIOp>(loc, P::sge, v, constant(wide, kMin32)),
                                            b.create<mlir::arith::CmpIOp>(loc, P::sle, v, constant(wide, kMax32)));
     };
-    const mlir::Value low = same(b.create<mlir::arith::TruncIOp>(loc, narrow, a),
-                                 b.create<mlir::arith::TruncIOp>(loc, narrow, d));
-    const mlir::Value widened = isSigned ? mlir::Value(b.create<mlir::arith::ExtSIOp>(loc, wide, low))
-                                         : mlir::Value(b.create<mlir::arith::ExtUIOp>(loc, wide, low));
-    mlir::Value result = widened;
-    if (!provenNarrow) {
+    auto emitSoftwareWideDivRem = [&](mlir::OpBuilder& sb, mlir::Value x, mlir::Value y) -> mlir::Value {
+      const mlir::Type i64 = sb.getI64Type();
+      auto c64 = [&](int64_t v) -> mlir::Value {
+        return sb.create<mlir::arith::ConstantOp>(loc, sb.getIntegerAttr(i64, v));
+      };
+      const mlir::Value zero = c64(0);
+      const mlir::Value one = c64(1);
+      const mlir::Value c63 = c64(63);
+      mlir::Value ua = x;
+      mlir::Value ud = y;
+      mlir::Value aNeg;
+      mlir::Value dNeg;
+      if (isSigned) {
+        aNeg = sb.create<mlir::arith::CmpIOp>(loc, P::slt, x, zero);
+        dNeg = sb.create<mlir::arith::CmpIOp>(loc, P::slt, y, zero);
+        ua = sb.create<mlir::arith::SelectOp>(loc, aNeg, sb.create<mlir::arith::SubIOp>(loc, zero, x), x);
+        ud = sb.create<mlir::arith::SelectOp>(loc, dNeg, sb.create<mlir::arith::SubIOp>(loc, zero, y), y);
+      }
+      const mlir::Value c0Idx = sb.create<mlir::arith::ConstantIndexOp>(loc, 0);
+      const mlir::Value c1Idx = sb.create<mlir::arith::ConstantIndexOp>(loc, 1);
+      const mlir::Value c64Idx = sb.create<mlir::arith::ConstantIndexOp>(loc, 64);
+      auto loop = sb.create<mlir::scf::ForOp>(
+          loc, c0Idx, c64Idx, c1Idx, mlir::ValueRange{zero, zero},
+          [&](mlir::OpBuilder& lb, mlir::Location lloc, mlir::Value iv, mlir::ValueRange iterArgs) {
+            const mlir::Value q = iterArgs[0];
+            const mlir::Value r = iterArgs[1];
+            const mlir::Value iv64 = lb.create<mlir::arith::IndexCastUIOp>(lloc, i64, iv);
+            const mlir::Value shift = lb.create<mlir::arith::SubIOp>(lloc, c63, iv64);
+            const mlir::Value shifted = lb.create<mlir::arith::ShRUIOp>(lloc, ua, shift);
+            const mlir::Value bit = lb.create<mlir::arith::AndIOp>(lloc, shifted, one);
+            const mlir::Value rShifted =
+                lb.create<mlir::arith::OrIOp>(lloc, lb.create<mlir::arith::ShLIOp>(lloc, r, one), bit);
+            const mlir::Value ge = lb.create<mlir::arith::CmpIOp>(lloc, P::uge, rShifted, ud);
+            const mlir::Value rSub = lb.create<mlir::arith::SubIOp>(lloc, rShifted, ud);
+            const mlir::Value rNext = lb.create<mlir::arith::SelectOp>(lloc, ge, rSub, rShifted);
+            const mlir::Value ge64 = lb.create<mlir::arith::ExtUIOp>(lloc, i64, ge);
+            const mlir::Value qNext =
+                lb.create<mlir::arith::OrIOp>(lloc, lb.create<mlir::arith::ShLIOp>(lloc, q, one), ge64);
+            lb.create<mlir::scf::YieldOp>(lloc, mlir::ValueRange{qNext, rNext});
+          });
+      const bool isRem = llvm::isa<mlir::arith::RemSIOp, mlir::arith::RemUIOp>(op);
+      mlir::Value out = isRem ? loop.getResult(1) : loop.getResult(0);
+      if (isSigned) {
+        const mlir::Value negOut = isRem ? aNeg : mlir::Value(sb.create<mlir::arith::XOrIOp>(loc, aNeg, dNeg));
+        out = sb.create<mlir::arith::SelectOp>(loc, negOut, sb.create<mlir::arith::SubIOp>(loc, zero, out), out);
+      }
+      const mlir::Value dZero = sb.create<mlir::arith::CmpIOp>(loc, P::eq, ud, zero);
+      return sb.create<mlir::arith::SelectOp>(loc, dZero, zero, out);
+    };
+
+    mlir::Value result;
+    if (provenNarrow) {
+      const mlir::Value low = same(b.create<mlir::arith::TruncIOp>(loc, narrow, a),
+                                   b.create<mlir::arith::TruncIOp>(loc, narrow, d));
+      result = isSigned ? mlir::Value(b.create<mlir::arith::ExtSIOp>(loc, wide, low))
+                        : mlir::Value(b.create<mlir::arith::ExtUIOp>(loc, wide, low));
+    } else if (!llvm::isa<mlir::ShapedType>(resultType)) {
+      mlir::Value fits = b.create<mlir::arith::AndIOp>(loc, held(a), held(d));
+      if (isSigned) {
+        const mlir::Value overflow =
+            b.create<mlir::arith::AndIOp>(loc, b.create<mlir::arith::CmpIOp>(loc, P::eq, a, constant(wide, kMin32)),
+                                          b.create<mlir::arith::CmpIOp>(loc, P::eq, d, constant(wide, -1)));
+        fits =
+            b.create<mlir::arith::AndIOp>(loc, fits, b.create<mlir::arith::XOrIOp>(loc, overflow, constant(truth, 1)));
+      }
+      // Keep the 64-bit fallback in a separate branch with exact software division (zero 64-bit OpSDiv/OpUDiv
+      // instructions in the SPIR-V module): NVIDIA's Vulkan driver miscompiles chained 64-bit OpSDiv/OpUDiv even
+      // when their outputs are dead behind a SelectOp.
+      auto ifOp = b.create<mlir::scf::IfOp>(loc, mlir::TypeRange{wide}, fits, /*withElseRegion=*/true);
+      {
+        mlir::OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(ifOp.thenBlock());
+        const mlir::Value low = same(b.create<mlir::arith::TruncIOp>(loc, narrow, a),
+                                     b.create<mlir::arith::TruncIOp>(loc, narrow, d));
+        const mlir::Value widened = isSigned ? mlir::Value(b.create<mlir::arith::ExtSIOp>(loc, wide, low))
+                                             : mlir::Value(b.create<mlir::arith::ExtUIOp>(loc, wide, low));
+        b.create<mlir::scf::YieldOp>(loc, widened);
+        b.setInsertionPointToStart(ifOp.elseBlock());
+        b.create<mlir::scf::YieldOp>(loc, emitSoftwareWideDivRem(b, a, d));
+      }
+      result = ifOp.getResult(0);
+    } else {
+      const mlir::Value low = same(b.create<mlir::arith::TruncIOp>(loc, narrow, a),
+                                   b.create<mlir::arith::TruncIOp>(loc, narrow, d));
+      const mlir::Value widened = isSigned ? mlir::Value(b.create<mlir::arith::ExtSIOp>(loc, wide, low))
+                                           : mlir::Value(b.create<mlir::arith::ExtUIOp>(loc, wide, low));
       mlir::Value fits = b.create<mlir::arith::AndIOp>(loc, held(a), held(d));
       if (isSigned) {
         const mlir::Value overflow =
