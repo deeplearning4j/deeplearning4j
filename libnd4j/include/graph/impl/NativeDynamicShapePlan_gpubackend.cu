@@ -6434,16 +6434,24 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                      }
                    }
                   if (gapStatus != Status::OK) {
+                    const char* slotError =
+                        LaunchContext::defaultContext()->errorReference()->errorMessage();
                     DSP_DIAG(EXECUTE,
-                             "MERGED_CAPTURE: gap slot %d FAILED status=%s (%d)",
+                             "MERGED_CAPTURE: gap slot %d FAILED status=%s (%d) error=%s",
                              s, statusName_gpu(gapStatus),
-                             static_cast<int>(gapStatus));
+                             static_cast<int>(gapStatus),
+                             (slotError != nullptr && slotError[0] != '\0') ? slotError : "<none>");
                     gapOk = false;
-                    setCompositeCaptureFailureDetail(
+                    std::string gapDetail =
                         "captured gap slot=" + std::to_string(s) + " op=" +
                         slots_[s].ident.opName + " returned " +
                         statusName_gpu(gapStatus) + " (" +
-                        std::to_string(static_cast<int>(gapStatus)) + ")");
+                        std::to_string(static_cast<int>(gapStatus)) + ")";
+                    if (slotError != nullptr && slotError[0] != '\0') {
+                      gapDetail += ": ";
+                      gapDetail += slotError;
+                    }
+                    setCompositeCaptureFailureDetail(gapDetail);
                     break;
                   }
                   // Per-slot capture audit: a "capture-safe" gap slot can

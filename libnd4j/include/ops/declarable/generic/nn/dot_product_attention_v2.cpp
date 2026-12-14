@@ -756,27 +756,65 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
                                        hostPos + currentKeyWindow->sizeAt(1))
           : static_cast<LongType>(0);
 #endif
-  if (keys->dataType() != queries->dataType()) {
-#if !defined(SD_CUDA) && !defined(SD_VULKAN)
-    if (canPrefixHostCast && kernelspec::isNativeFloatStorage(keys->dataType())) {
-      keys = castInPlaceKvPrefixHost_(keys, queries->dataType(), hostWrittenKV, block.launchContext(), false);
-    } else
+#if defined(SD_CUDA)
+  // CAPTURE SAFETY: a call-local keys->cast()/values->cast() allocates a fresh temporary buffer on
+  // every call (and frees it via MmulHelper::deleteTemporary at op exit). Under CUDA graph capture
+  // (e.g. LFM2/GGUF FP16 KV caches with FP32 FusedRoPE queries), casting full KV caches overflows
+  // tl_captureWorkspace and/or bakes freed temporary addresses into the graph. Use a persistent,
+  // shape-qualified AttentionWorkspace buffer instead — warmed up before capture, zero allocations
+  // during capture, and kept alive for the plan stream scope.
+  auto castKvViaWorkspace = [&](NDArray* src, const char* prefix) -> NDArray* {
+    auto* workspace = AttentionWorkspace::getInstance();
+    std::vector<sd::LongType> shape(src->shapeOf(), src->shapeOf() + src->rankOf());
+    std::string key(prefix);
+    for (sd::LongType dim : shape) {
+      key += '_';
+      key += std::to_string(dim);
+    }
+    NDArray* castBuf = workspace->getBuffer(key, shape, queries->dataType(), block.launchContext());
+    castBuf->assign(src);
+    return castBuf;
+  };
 #endif
-    {
+  if (keys->dataType() != queries->dataType()) {
+#if defined(SD_CUDA)
+    if (!keys->isEmpty()) {
+      keys = castKvViaWorkspace(keys, "dpa_v2_keyCast");
+    } else {
       keysCastOwner = keys->cast(queries->dataType());
       keys = keysCastOwner;
     }
+#elif !defined(SD_VULKAN)
+    if (canPrefixHostCast && kernelspec::isNativeFloatStorage(keys->dataType())) {
+      keys = castInPlaceKvPrefixHost_(keys, queries->dataType(), hostWrittenKV, block.launchContext(), false);
+    } else {
+      keysCastOwner = keys->cast(queries->dataType());
+      keys = keysCastOwner;
+    }
+#else
+    keysCastOwner = keys->cast(queries->dataType());
+    keys = keysCastOwner;
+#endif
   }
   if (values->dataType() != queries->dataType()) {
-#if !defined(SD_CUDA) && !defined(SD_VULKAN)
-    if (canPrefixHostCast && kernelspec::isNativeFloatStorage(values->dataType())) {
-      values = castInPlaceKvPrefixHost_(values, queries->dataType(), hostWrittenKV, block.launchContext(), true);
-    } else
-#endif
-    {
+#if defined(SD_CUDA)
+    if (!values->isEmpty()) {
+      values = castKvViaWorkspace(values, "dpa_v2_valueCast");
+    } else {
       valuesCastOwner = values->cast(queries->dataType());
       values = valuesCastOwner;
     }
+#elif !defined(SD_VULKAN)
+    if (canPrefixHostCast && kernelspec::isNativeFloatStorage(values->dataType())) {
+      values = castInPlaceKvPrefixHost_(values, queries->dataType(), hostWrittenKV, block.launchContext(), true);
+    } else {
+      valuesCastOwner = values->cast(queries->dataType());
+      values = valuesCastOwner;
+    }
+#else
+    valuesCastOwner = values->cast(queries->dataType());
+    values = valuesCastOwner;
+#endif
   }
 
   // One contract on every route (CPU, CUDA; the oneDNN sdpa helper matches it):

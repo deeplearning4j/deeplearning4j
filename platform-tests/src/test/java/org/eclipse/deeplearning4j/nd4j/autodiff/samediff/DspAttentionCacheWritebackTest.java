@@ -150,6 +150,127 @@ public class DspAttentionCacheWritebackTest extends BaseND4JTest {
         }
     }
 
+    /**
+     * Regression for LFM2.5/GGUF FP16 KV caches paired with FP32 queries (from FusedRoPE) during
+     * chunked-prefill merged CUDA graph capture. Previously dot_product_attention_v2 called
+     * keys->cast()/values->cast(), allocating temporary full-cache FP32 buffers inside capture and
+     * overflowing tl_captureWorkspace (COMPOSITE_CAPTURE_FAILED ... returned KERNEL_FAILURE (50)).
+     */
+    @Test
+    void mixedFloatQueryWithHalfKvCacheCapturesAndReplaysCleanly() {
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA and Triton");
+        var environment = Nd4j.getEnvironment();
+        boolean dynamicPlans = InferenceSession.isDynamicShapePlanEnabled();
+        boolean sectionFusion = environment.tritonSectionFusion();
+        boolean graphCapture = environment.tritonGraphCapture();
+        boolean compileAll = environment.tritonCompileAll();
+        boolean consolidatedArgs = environment.tritonConsolidatedArgTable();
+        boolean dirtyTracking = environment.tritonArgDirtyTracking();
+        boolean mergeSegments = environment.dspFreezeMergeSegments();
+        int captureMinExec = environment.tritonCaptureMinExec();
+        String forceRecompile = System.getProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+        System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, "true");
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            environment.setTritonSectionFusion(true);
+            environment.setTritonGraphCapture(true);
+            environment.setTritonCompileAll(true);
+            environment.setTritonConsolidatedArgTable(true);
+            environment.setTritonArgDirtyTracking(true);
+            environment.setDspFreezeMergeSegments(true);
+            environment.setTritonCaptureMinExec(1);
+
+            final int chunkLen = 16;
+            final int maxKvLen = 8192;
+            final int numQHeads = 8;
+            final int numKvHeads = 8;
+            final int headDim = 64;
+
+            try (SameDiff replay = SameDiff.create();
+                 SameDiff reference = SameDiff.create();
+                 INDArray query = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numQHeads, headDim).muli(0.25f);
+                 INDArray key = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+                 INDArray value = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+                 INDArray position = Nd4j.scalar(DataType.LONG, 0L);
+                 INDArray bias = Nd4j.zeros(DataType.FLOAT, 1, 1, chunkLen, maxKvLen);
+                 INDArray replayKeys = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+                 INDArray replayValues = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+                 INDArray refKeys = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+                 INDArray refValues = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim)) {
+                for (SameDiff sd : new SameDiff[]{replay, reference}) {
+                    SDVariable q = sd.placeHolder("q", DataType.FLOAT, 1, chunkLen, numQHeads, headDim);
+                    SDVariable k = sd.placeHolder("k", DataType.FLOAT, 1, chunkLen, numKvHeads, headDim);
+                    SDVariable v = sd.placeHolder("v", DataType.FLOAT, 1, chunkLen, numKvHeads, headDim);
+                    SDVariable keys = sd.placeHolder("keys", DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+                    SDVariable values = sd.placeHolder("values", DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+                    SDVariable pos = sd.placeHolder("position", DataType.LONG);
+                    SDVariable mask = sd.placeHolder("bias", DataType.FLOAT, 1, 1, chunkLen, maxKvLen);
+                    SDVariable scaledQ = q.mul("scaled_q", 1.0f).add("shifted_q", 0.0f);
+                    SDVariable attn = sd.nn.dotProductAttentionV2("attn", scaledQ, v, k, null, null,
+                            keys, values, pos, mask, 0.0, 0.0, false, false);
+                    attn.mul("out", 1.0f);
+                }
+
+                replay.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+                replay.setDspAutoCompileEnabled(true);
+                replay.setDspNativeAutoCompileEnabled(true);
+                replay.compileDynamicShapePlan("out");
+                replay.compileNativeDynamicShapePlan("out");
+
+                reference.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+                reference.setDspAutoCompileEnabled(false);
+                reference.setDspNativeAutoCompileEnabled(false);
+
+                Map<String, INDArray> replayFeeds = new HashMap<>(Map.of(
+                        "q", query, "k", key, "v", value,
+                        "keys", replayKeys, "values", replayValues,
+                        "position", position, "bias", bias));
+                Map<String, INDArray> refFeeds = new HashMap<>(Map.of(
+                        "q", query, "k", key, "v", value,
+                        "keys", refKeys, "values", refValues,
+                        "position", position, "bias", bias));
+
+                // Step 0: warmup (chunkOffset=0), Step 1: merged CUDA graph capture (chunkOffset=16),
+                // Steps 2-4: steady-state CUDA graph replay (chunkOffset=32, 48, 64).
+                for (int step = 0; step < 5; step++) {
+                    long chunkOffset = (long) step * chunkLen;
+                    position.assign(chunkOffset);
+                    position.syncToDevice();
+                    Map<String, INDArray> actual = replay.output(replayFeeds, "out");
+                    Map<String, INDArray> expected = reference.output(refFeeds, "out");
+                    try {
+                        float[] expectedFloats = expected.get("out").data().asFloat();
+                        float[] actualFloats = actual.get("out").data().asFloat();
+                        assertArrayEquals(expectedFloats, actualFloats, 1e-3f,
+                                "mixed FP32-query/FP16-KV attention mismatch at chunkOffset=" + chunkOffset);
+                    } finally {
+                        actual.values().forEach(INDArray::close);
+                        expected.values().forEach(INDArray::close);
+                    }
+                }
+                DspPlanAssertions.assertNoCaptureFailures(replay, "mixed FP32-query/FP16-KV capture");
+                DspPlanAssertions.assertTotalGraphReplaysAtLeast(replay, 1,
+                        "mixed FP32-query/FP16-KV chunked prefill must reach CUDA graph replay");
+                DspPlanAssertions.assertFullyReplaying(replay, "mixed FP32-query/FP16-KV chunked prefill");
+            }
+        } finally {
+            environment.setTritonCaptureMinExec(captureMinExec);
+            environment.setDspFreezeMergeSegments(mergeSegments);
+            environment.setTritonArgDirtyTracking(dirtyTracking);
+            environment.setTritonConsolidatedArgTable(consolidatedArgs);
+            environment.setTritonCompileAll(compileAll);
+            environment.setTritonGraphCapture(graphCapture);
+            environment.setTritonSectionFusion(sectionFusion);
+            InferenceSession.setDynamicShapePlanEnabled(dynamicPlans);
+            if (forceRecompile == null) {
+                System.clearProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+            } else {
+                System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, forceRecompile);
+            }
+            Nd4j.getExecutioner().commit();
+        }
+    }
+
     private static void assignAttentionInputs(INDArray query, INDArray key, INDArray value, boolean useA) {
         query.putScalar(0, useA ? 0.4 : -0.6);
         query.putScalar(1, useA ? -0.2 : 0.9);
