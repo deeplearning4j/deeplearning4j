@@ -59,13 +59,12 @@ class LayerNormalization: PreImportHook {
         val axis = (attributes.getOrDefault("axis", -1) as Number).toInt()
         val epsilon = (attributes.getOrDefault("epsilon", 1e-5) as Number).toDouble()
 
-        // Use built-in layerNorm op - C++ standardize now correctly implements
-        // (x - mean) / sqrt(variance + epsilon)
-        val result = if (bias != null) {
-            sd.nn().layerNorm(outputNames[0], input, scale, bias, false, axis.toLong())
+        val effectiveBias = bias ?: sd.zerosLike(scale)
+        val result = if (axis == -1) {
+            // fusedLayerNorm honors the exact ONNX epsilon attribute (e.g. 1e-12 for BERT/ALBERT)
+            sd.nn().fusedLayerNorm(outputNames[0], input, scale, effectiveBias, epsilon)
         } else {
-            val zeroBias = sd.zerosLike(scale)
-            sd.nn().layerNorm(outputNames[0], input, scale, zeroBias, false, axis.toLong())
+            sd.nn().layerNorm(outputNames[0], input, scale, effectiveBias, false, axis.toLong())
         }
 
         val outputs = mutableMapOf<String, List<SDVariable>>()

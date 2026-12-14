@@ -37,6 +37,15 @@ import java.util.Objects;
  */
 public final class PcmWavFileWriter {
 
+    public enum OutOfRangeBehavior {
+        /** Throw IllegalArgumentException if any finite sample lies outside [-1, 1]. */
+        REJECT,
+        /** Clamp finite samples to [-1, 1] before PCM16 quantization (common for neural vocoders). */
+        CLAMP,
+        /** If the maximum absolute amplitude exceeds 1.0, scale the waveform by 1/peak. */
+        PEAK_NORMALIZE
+    }
+
     public static final String MEDIA_TYPE = "audio/wav";
     public static final String SAMPLE_FORMAT = "pcm_s16le";
 
@@ -47,8 +56,13 @@ public final class PcmWavFileWriter {
 
     private final int sampleRateHz;
     private final long maxSamples;
+    private final OutOfRangeBehavior outOfRangeBehavior;
 
     public PcmWavFileWriter(int sampleRateHz, long maxSamples) {
+        this(sampleRateHz, maxSamples, OutOfRangeBehavior.REJECT);
+    }
+
+    public PcmWavFileWriter(int sampleRateHz, long maxSamples, OutOfRangeBehavior outOfRangeBehavior) {
         if (sampleRateHz <= 0) {
             throw new IllegalArgumentException("sampleRateHz must be positive");
         }
@@ -57,6 +71,7 @@ public final class PcmWavFileWriter {
         }
         this.sampleRateHz = sampleRateHz;
         this.maxSamples = maxSamples;
+        this.outOfRangeBehavior = Objects.requireNonNull(outOfRangeBehavior, "outOfRangeBehavior");
     }
 
     /**
@@ -163,13 +178,41 @@ public final class PcmWavFileWriter {
     }
 
     private void writeSamples(FileChannel channel, INDArray waveform) throws IOException {
+        double scale = 1.0d;
+        if (outOfRangeBehavior == OutOfRangeBehavior.PEAK_NORMALIZE) {
+            double peak = 0.0d;
+            for (long index = 0; index < waveform.length(); index++) {
+                double sample = waveform.getDouble(index);
+                if (!Double.isFinite(sample)) {
+                    throw new IllegalArgumentException("waveform sample " + index + " must be finite");
+                }
+                double abs = Math.abs(sample);
+                if (abs > peak) {
+                    peak = abs;
+                }
+            }
+            if (peak > 1.0d) {
+                scale = 1.0d / peak;
+            }
+        }
+
         ByteBuffer buffer = ByteBuffer.allocateDirect(STREAM_BUFFER_BYTES)
                 .order(ByteOrder.LITTLE_ENDIAN);
         for (long index = 0; index < waveform.length(); index++) {
             double sample = waveform.getDouble(index);
-            if (!Double.isFinite(sample) || sample < -1.0d || sample > 1.0d) {
+            if (!Double.isFinite(sample)) {
                 throw new IllegalArgumentException(
                         "waveform sample " + index + " must be finite and between -1 and 1");
+            }
+            if (outOfRangeBehavior == OutOfRangeBehavior.REJECT) {
+                if (sample < -1.0d || sample > 1.0d) {
+                    throw new IllegalArgumentException(
+                            "waveform sample " + index + " must be finite and between -1 and 1");
+                }
+            } else if (outOfRangeBehavior == OutOfRangeBehavior.CLAMP) {
+                sample = Math.max(-1.0d, Math.min(1.0d, sample));
+            } else {
+                sample = Math.max(-1.0d, Math.min(1.0d, sample * scale));
             }
             if (buffer.remaining() < BYTES_PER_SAMPLE) {
                 buffer.flip();

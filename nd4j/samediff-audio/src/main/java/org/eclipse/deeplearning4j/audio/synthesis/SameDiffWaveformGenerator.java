@@ -20,6 +20,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,8 +28,10 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -62,7 +65,7 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
         SameDiff loaded = null;
         Tokenizer loadedTokenizer = null;
         try {
-            loaded = SameDiff.load(config.modelFile.toFile(), true);
+            loaded = loadGraph(config.modelFile);
             requireVariable(loaded, config.tokenIdsInput, "tokenIdsInput");
             requireOptionalVariable(loaded, config.attentionMaskInput, "attentionMaskInput");
             requireOptionalVariable(loaded, config.tokenLengthsInput, "tokenLengthsInput");
@@ -73,7 +76,8 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
             }
             this.sameDiff = loaded;
             this.tokenizer = loadedTokenizer;
-            this.writer = new PcmWavFileWriter(config.sampleRateHz, config.maxOutputSamples);
+            this.writer = new PcmWavFileWriter(config.sampleRateHz, config.maxOutputSamples,
+                    config.outOfRangeBehavior);
         } catch (Exception | Error failure) {
             closeAfterFailedLoad(loadedTokenizer, loaded, failure);
             throw failure;
@@ -128,7 +132,7 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
 
         Map<String, Object> evidence = new LinkedHashMap<>();
         evidence.put("generator", "samediff_waveform");
-        evidence.put("tokenizerType", config.tokenizerType.name().toLowerCase(java.util.Locale.ROOT));
+        evidence.put("tokenizerType", config.tokenizerType.name().toLowerCase(Locale.ROOT));
         evidence.put("tokenIdsInput", config.tokenIdsInput);
         evidence.put("waveformOutput", config.waveformOutput);
         evidence.put("sampleRateHz", config.sampleRateHz);
@@ -230,6 +234,15 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
         }
     }
 
+    private static SameDiff loadGraph(Path modelFile) throws Exception {
+        String lowerName = modelFile.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (lowerName.endsWith(".onnx")) {
+            OnnxFrameworkImporter importer = new OnnxFrameworkImporter();
+            return importer.runImport(modelFile.toAbsolutePath().toString(), Collections.emptyMap(), false, false);
+        }
+        return SameDiff.load(modelFile.toFile(), true);
+    }
+
     private static void requireVariable(SameDiff sameDiff, String variable, String field) {
         if (!sameDiff.getVariables().containsKey(variable)) {
             throw new IllegalArgumentException(
@@ -299,6 +312,7 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
         private String modelVersion;
         private String configurationVersion;
         private double defaultConfidence = 1.0d;
+        private PcmWavFileWriter.OutOfRangeBehavior outOfRangeBehavior = PcmWavFileWriter.OutOfRangeBehavior.REJECT;
         private Map<String, Object> configurationEvidence = Map.of();
 
         private Builder() {
@@ -396,6 +410,11 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
 
         public Builder defaultConfidence(double value) {
             this.defaultConfidence = value;
+            return this;
+        }
+
+        public Builder outOfRangeBehavior(PcmWavFileWriter.OutOfRangeBehavior value) {
+            this.outOfRangeBehavior = Objects.requireNonNull(value, "outOfRangeBehavior");
             return this;
         }
 

@@ -52,8 +52,8 @@ class SequenceEmpty : PreImportHook  {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val outputVarName = outputNames[0]
-        val dataType = if(attributes.containsKey("dtype")) attributes["dtype"] as Int else {
-            onnx.Onnx.TensorProto.DataType.FLOAT.ordinal
+        val dataType = if (attributes.containsKey("dtype")) (attributes["dtype"] as Number).toInt() else {
+            onnx.Onnx.TensorProto.DataType.FLOAT.number
         }
 
         val convertOnnxDataType = OnnxIRDataType(Onnx.TensorProto.DataType.forNumber(dataType)).nd4jDataType()

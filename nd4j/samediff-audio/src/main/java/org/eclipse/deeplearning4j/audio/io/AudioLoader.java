@@ -117,7 +117,9 @@ public class AudioLoader {
                 float channelSample;
                 switch (bytesPerSample) {
                     case 1:
-                        channelSample = (buffer.get() & 0xFF - 128) / 128.0f;
+                        channelSample = format.getEncoding() == AudioFormat.Encoding.PCM_UNSIGNED
+                                ? ((buffer.get() & 0xFF) - 128) / 128.0f
+                                : buffer.get() / 128.0f;
                         break;
                     case 2:
                         channelSample = buffer.getShort() / 32768.0f;

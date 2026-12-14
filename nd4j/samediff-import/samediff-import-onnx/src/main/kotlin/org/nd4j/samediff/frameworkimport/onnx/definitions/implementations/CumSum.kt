@@ -52,15 +52,25 @@ class CumSum : PreImportHook  {
         // https://github.com/onnx/onnx/blob/master/docs/Operators.md#cumsum
 
         var inputVariable = sd.getVariable(op.inputsToOp[0])
-        val exclusive = attributes.getOrDefault("exclusive",false) as Boolean
-        val reverse = attributes.getOrDefault("reverse",false) as Boolean
+        val exclusive = parseBoolAttr(attributes["exclusive"])
+        val reverse = parseBoolAttr(attributes["reverse"])
 
-        // Get axis value from dynamicVariables (ONNX TensorProto)
+        // Get axis value from dynamicVariables (ONNX TensorProto) or constant SDVariable
         val axisVarName = op.inputsToOp[1]
-        val axisValue = getLongFromTensorProto(dynamicVariables, axisVarName) ?: 0L
+        val axisValue = getLongFromTensorProto(dynamicVariables, axisVarName)
+            ?: sd.getVariable(axisVarName)?.arr?.let { if (it.length() > 0) it.getLong(0) else null }
+            ?: 0L
 
-        val outputVar = sd.cumsum(outputNames[0],inputVariable,exclusive,reverse,axisValue)
+        val outputVar = sd.cumsum(outputNames[0], inputVariable, exclusive, reverse, axisValue)
         return mapOf(outputVar.name() to listOf(outputVar))
+    }
+
+    private fun parseBoolAttr(raw: Any?): Boolean {
+        return when (raw) {
+            is Boolean -> raw
+            is Number -> raw.toInt() != 0
+            else -> false
+        }
     }
 
     /**

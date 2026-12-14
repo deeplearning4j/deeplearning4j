@@ -23,8 +23,11 @@ import org.nd4j.autodiff.samediff.SDIndex
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.enums.CoordinateTransformationMode
 import org.nd4j.enums.ImageResizeMethod
+import org.nd4j.enums.NearestMode
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.ops.impl.image.ImageResize
 import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
@@ -32,16 +35,15 @@ import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
 import org.nd4j.samediff.frameworkimport.registry.OpMappingRegistry
 import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
-import java.lang.IllegalArgumentException
 
 /**
- * A port of resize.py from onnx tensorflow for samediff:
- * https://github.com/onnx/onnx-tensorflow/blob/master/onnx_tf/handlers/backend/resize.py#L195
+ * ONNX Resize operation supporting both 3D ([N, C, L]) and 4D ([N, C, H, W]) dynamic tensors,
+ * scales/sizes inputs, coordinate transformation modes, and nearest rounding modes.
  *
  * @author Adam Gibson
  */
-@PreHookRule(nodeNames = [],opNames = ["Resize"],frameworkName = "onnx")
-class Resize : PreImportHook  {
+@PreHookRule(nodeNames = [], opNames = ["Resize"], frameworkName = "onnx")
+class Resize : PreImportHook {
 
     override fun doImport(
         sd: SameDiff,
@@ -52,166 +54,167 @@ class Resize : PreImportHook  {
         importGraph: ImportGraph<GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, ProtocolMessageEnum>,
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
-        // Parameter docs below are from the onnx operator docs:
-        // https://github.com/onnx/onnx/blob/master/docs/Operators.md#resize
-        var inputVariable = sd.getVariable(op.inputsToOp[0])
-        val inputShape = sd.shape(inputVariable)
+        val opName = op.name
+        val origInput = sd.getVariable(op.inputsToOp[0])
+        val inputShape = sd.shape("${opName}_inShape", origInput)
         val roi = if (op.inputsToOp.size > 1 && op.inputsToOp[1].isNotEmpty()) sd.getVariable(op.inputsToOp[1]) else null
         val scales = if (op.inputsToOp.size > 2 && op.inputsToOp[2].isNotEmpty()) sd.getVariable(op.inputsToOp[2]) else null
-        val sizes = sizes(sd,op)
-        /**
-         *
-         * If coordinate_transformation_mode is "half_pixel",
-        x_original = (x_resized + 0.5) / scale - 0.5,
+        val sizes = if (op.inputsToOp.size > 3 && op.inputsToOp[3].isNotEmpty()) sd.getVariable(op.inputsToOp[3]) else null
 
-        if coordinate_transformation_mode is "pytorch_half_pixel",
-        x_original = length_resized > 1 ? (x_resized + 0.5) / scale - 0.5 : 0,
+        val coordTransformationMode = (attributes.getOrDefault("coordinate_transformation_mode", "half_pixel") as? String) ?: "half_pixel"
+        val extrapolationValue = (attributes.getOrDefault("extrapolation_value", 0.0) as Number).toDouble()
+        val mode = (attributes.getOrDefault("mode", "nearest") as? String) ?: "nearest"
+        val nearestModeStr = (attributes.getOrDefault("nearest_mode", "round_prefer_floor") as? String) ?: "round_prefer_floor"
+        val cubicCoeff = (attributes.getOrDefault("cubic_coeff_a", -0.75) as Number).toDouble()
 
-        if coordinate_transformation_mode is "align_corners",
-        x_original = x_resized * (length_original - 1) / (length_resized - 1),
-
-        if coordinate_transformation_mode is "asymmetric",
-        x_original = x_resized / scale,
-
-        if coordinate_transformation_mode is "tf_crop_and_resize",
-        x_original = length_resized > 1 ? start_x * (length_original - 1) + x_resized * (end_x - start_x) * (length_original - 1) / (length_resized - 1) : 0.5 * (start_x + end_x) * (length_original - 1).
-         */
-        val coordTransformationMode = attributes.getOrDefault("coordinate_transformation_mode","half_pixel") as String
-        val extrapolationValue = attributes.getOrDefault("extrapolation_value",0.0) as Double
-        /**
-         * Three interpolation modes: nearest (default), linear and cubic. The "linear" mode includes linear
-         * interpolation for 1D tensor and N-linear interpolation for N-D tensor (for example, bilinear interpolation for 2D tensor).
-         * The "cubic" mode includes cubic interpolation for 1D tensor
-         * and N-cubic interpolation for N-D tensor (for example, bicubic interpolation for 2D tensor).
-         */
-        val mode = attributes.getOrDefault("mode","nearest") as String
-
+        val rank = inferRank(origInput, scales, sizes)
         val outputVarName = outputNames[0]
-        val outputSize = outputSize(sd, op, inputVariable, scales, sizes,inputShape)!!
+        val outputSize = computeOutputSize(sd, opName, rank, inputShape, scales, sizes)
 
-        //switch to NHWC (tensorflow format) and then back to NCHW (onnx format)
-        inputVariable = sd.permute(inputVariable,0,2,3,1)
+        // Lift 3D [N, C, L] to 4D [N, C, 1, L], then permute NCHW -> NHWC
+        val in4d = if (rank == 3) sd.expandDims("${opName}_in4d", origInput, 2) else origInput
+        val inputNhwc = sd.permute("${opName}_nhwc", in4d, 0, 2, 3, 1)
 
-        // Resize operates on images which are 4D (NCHW or NHWC)
-        // We use constant rank since ONNX Resize is defined for 4D tensors
-        val defaultRank = 4
-
-        var result: SDVariable? = null
-        when (coordTransformationMode) {
+        val resizedNhwc: SDVariable = when (coordTransformationMode) {
             "tf_crop_and_resize" -> {
+                val roiVar = roi ?: throw IllegalArgumentException("Resize ($opName): tf_crop_and_resize requires roi input")
                 val indices = mutableListOf<Int>()
-                // Resize operates on 4D tensors
-                for(i in 2 until defaultRank) {
-                    indices.add(i - 2,i)
-                    indices.add(i,i + defaultRank)
+                for (i in 2 until rank) {
+                    indices.add(i - 2, i)
+                    indices.add(i, i + rank)
                 }
-
-                val boxes = sd.expandDims(sd.gather(roi,indices.toIntArray(),0),0)
-                // Get batch size from input shape using SameDiff
-                val inputShapeVar = sd.shape(inputVariable)
-                val batchSizeVar = inputShapeVar.get(SDIndex.point(0)).castTo(DataType.DOUBLE)
+                val boxes = sd.expandDims(sd.gather(roiVar, indices.toIntArray(), 0), 0)
+                val batchSizeVar = inputShape.get(SDIndex.point(0)).castTo(DataType.DOUBLE)
                 val boxIndices = sd.range(sd.constant(0.0), batchSizeVar, sd.constant(1.0), DataType.INT64)
-                result =  sd.image().cropAndResize(inputVariable,boxes,boxIndices,outputSize,extrapolationValue)
+                sd.image().cropAndResize(inputNhwc, boxes, boxIndices, outputSize, extrapolationValue)
             }
             "align_corners" -> {
-                result =  invokeResize(mode, sd, inputVariable, outputSize, true, false)
-            }
-            "asymmetric" -> {
-                result = invokeResize(mode, sd, inputVariable, outputSize, false, false)
+                when (mode) {
+                    "linear" -> invokeImageResize(sd, inputNhwc, outputSize, ImageResizeMethod.ResizeBilinear,
+                        CoordinateTransformationMode.HALF_PIXEL, parseNearestMode(nearestModeStr), cubicCoeff)
+                    "cubic" -> sd.image().resizeBiCubic(inputNhwc, outputSize, true, false)
+                    "nearest" -> invokeImageResize(sd, inputNhwc, outputSize, ImageResizeMethod.ResizeNearest,
+                        CoordinateTransformationMode.ASYMMETRIC, parseNearestMode(nearestModeStr), cubicCoeff)
+                    else -> throw IllegalArgumentException("Resize ($opName): unsupported mode $mode")
+                }
             }
             else -> {
-                when(mode) {
-                    "nearest" -> {
-                        result = sd.image().imageResize(inputVariable,outputSize,false,false,ImageResizeMethod.ResizeNearest)
-                    }
-                    "cubic" -> {
-                        result = sd.image().imageResize(inputVariable,outputSize,false,false,ImageResizeMethod.ResizeBicubic)
-                    }
-                    "linear" -> {
-                        result = sd.image().imageResize(inputVariable,outputSize,false,false,ImageResizeMethod.ResizeBilinear)
-
-                    }
+                val coorMode = when (coordTransformationMode) {
+                    "asymmetric" -> CoordinateTransformationMode.ASYMMETRIC
+                    "half_pixel", "pytorch_half_pixel" -> CoordinateTransformationMode.HALF_PIXEL
+                    else -> CoordinateTransformationMode.HALF_PIXEL
                 }
-
-                if(result == null) {
-                    throw IllegalArgumentException("Illegal mode found $mode")
+                val resizeMethod = when (mode) {
+                    "nearest" -> ImageResizeMethod.ResizeNearest
+                    "linear" -> ImageResizeMethod.ResizeBilinear
+                    "cubic" -> ImageResizeMethod.ResizeBicubic
+                    else -> throw IllegalArgumentException("Resize ($opName): unsupported mode $mode")
                 }
+                invokeImageResize(sd, inputNhwc, outputSize, resizeMethod, coorMode, parseNearestMode(nearestModeStr), cubicCoeff)
             }
         }
 
-        val finalOutput = sd.permute(outputVarName,result,0,3,1,2)
-        return mapOf(finalOutput.name() to listOf(finalOutput))
-    }
-
-    fun invokeResize(
-        type: String,
-        sd: SameDiff,
-        input: SDVariable,
-        size: SDVariable,
-        alignCorners: Boolean,
-        halfPixelCenters: Boolean
-    ): SDVariable? {
-        return when (type) {
-            "linear" -> {
-                // Use imageResize which handles dynamic sizes via SDVariable
-                sd.image().imageResize(input, size, alignCorners, halfPixelCenters, ImageResizeMethod.ResizeBilinear)
-            }
-            "cubic" -> {
-                sd.image().resizeBiCubic(input, size, alignCorners, halfPixelCenters)
-            }
-            else -> {
-                sd.image().imageResize(input, size, true, true, ImageResizeMethod.ResizeNearest)
-            }
-        }
-    }
-
-    fun outputSize(
-        sd: SameDiff,
-        op: SameDiffOp,
-        input: SDVariable,
-        scales: SDVariable?,
-        sizes: SDVariable,
-        inputVariableShape: SDVariable
-    ): SDVariable?  {
-        // Check if we have 4 inputs (sizes provided) and sizes is not empty
-        val hasSizes = op.inputsToOp.size >= 4 && sizes.getArr() != null && sizes.getArr()!!.length() > 0
-        return if (!hasSizes) {
-            // Scales-based resize: output_size = input_size * scales
-            // For 4D input [N, C, H, W], scales is [sN, sC, sH, sW]
-            // We need output [outH, outW]
-            val inputShapeArr = input.shape ?: throw IllegalStateException("Resize requires static input shape")
-            val h = inputShapeArr[2].toInt()
-            val w = inputShapeArr[3].toInt()
-
-            // Get scale values from INDArray
-            val scalesArr = scales?.getArr()
-            val hScale = if (scalesArr != null) scalesArr.getFloat(2).toDouble() else 1.0
-            val wScale = if (scalesArr != null) scalesArr.getFloat(3).toDouble() else 1.0
-
-            val outH = (h * hScale).toInt()
-            val outW = (w * wScale).toInt()
-
-            sd.constant(Nd4j.createFromArray(outH.toLong(), outW.toLong()))
+        val resizedNchw = sd.permute("${opName}_nchw", resizedNhwc, 0, 3, 1, 2)
+        val finalOutput = if (rank == 3) {
+            sd.squeeze(outputVarName, resizedNchw, 2)
         } else {
-            // Sizes-based resize: use sizes directly
-            // sizes is [N, C, H, W], we need [H, W]
-            val sizesArr = sizes.getArr() ?: throw IllegalStateException("Sizes array is null")
-            val h = sizesArr.getInt(2)
-            val w = sizesArr.getInt(3)
-            sd.constant(Nd4j.createFromArray(h.toLong(), w.toLong()))
+            sd.updateVariableNameAndReference(resizedNchw, outputVarName)
+        }
+        return mapOf(outputVarName to listOf(finalOutput))
+    }
+
+    private fun inferRank(input: SDVariable, scales: SDVariable?, sizes: SDVariable?): Int {
+        val scalesArr = scales?.getArr()
+        if (scalesArr != null && scalesArr.length() > 0) {
+            return scalesArr.length().toInt()
+        }
+        val scalesShape = scales?.shape
+        if (scalesShape != null && scalesShape.size == 1 && scalesShape[0] > 0) {
+            return scalesShape[0].toInt()
+        }
+        val sizesArr = sizes?.getArr()
+        if (sizesArr != null && sizesArr.length() > 0) {
+            return sizesArr.length().toInt()
+        }
+        val sizesShape = sizes?.shape
+        if (sizesShape != null && sizesShape.size == 1 && sizesShape[0] > 0) {
+            return sizesShape[0].toInt()
+        }
+        val inShape = input.shape
+        if (inShape != null && inShape.size >= 3) {
+            return inShape.size
+        }
+        return 4
+    }
+
+    private fun computeOutputSize(
+        sd: SameDiff,
+        opName: String,
+        rank: Int,
+        inputShape: SDVariable,
+        scales: SDVariable?,
+        sizes: SDVariable?
+    ): SDVariable {
+        val hasSizes = sizes != null && (sizes.getArr() == null || sizes.getArr()!!.length() > 0)
+        if (hasSizes && sizes != null) {
+            return if (rank == 3) {
+                val outW = sizes.get(SDIndex.point(2)).reshape(1).castTo(DataType.INT32)
+                val one = sd.constant(Nd4j.createFromArray(1))
+                sd.concat("${opName}_outSize", 0, one, outW)
+            } else {
+                val outH = sizes.get(SDIndex.point(2)).reshape(1).castTo(DataType.INT32)
+                val outW = sizes.get(SDIndex.point(3)).reshape(1).castTo(DataType.INT32)
+                sd.concat("${opName}_outSize", 0, outH, outW)
+            }
+        }
+
+        val scalesVar = scales ?: throw IllegalStateException("Resize ($opName): neither scales nor sizes provided")
+        return if (rank == 3) {
+            val inL = inputShape.get(SDIndex.point(2)).reshape(1).castTo(DataType.DOUBLE)
+            val scaleL = scalesVar.get(SDIndex.point(2)).reshape(1).castTo(DataType.DOUBLE)
+            val outW = sd.math.floor(inL.mul(scaleL)).castTo(DataType.INT32)
+            val one = sd.constant(Nd4j.createFromArray(1))
+            sd.concat("${opName}_outSize", 0, one, outW)
+        } else {
+            val inH = inputShape.get(SDIndex.point(2)).reshape(1).castTo(DataType.DOUBLE)
+            val inW = inputShape.get(SDIndex.point(3)).reshape(1).castTo(DataType.DOUBLE)
+            val scaleH = scalesVar.get(SDIndex.point(2)).reshape(1).castTo(DataType.DOUBLE)
+            val scaleW = scalesVar.get(SDIndex.point(3)).reshape(1).castTo(DataType.DOUBLE)
+            val outH = sd.math.floor(inH.mul(scaleH)).castTo(DataType.INT32)
+            val outW = sd.math.floor(inW.mul(scaleW)).castTo(DataType.INT32)
+            sd.concat("${opName}_outSize", 0, outH, outW)
         }
     }
 
-    fun alignCornersFor(coordTransformationMode: String): Boolean {
-        //note this includes the coordTransformationMode == "asymmetric"
-        return coordTransformationMode == "align_corners"
+    private fun invokeImageResize(
+        sd: SameDiff,
+        inputNhwc: SDVariable,
+        size: SDVariable,
+        method: ImageResizeMethod,
+        coorMode: CoordinateTransformationMode,
+        nearestMode: NearestMode,
+        cubicCoeff: Double
+    ): SDVariable {
+        val resizeOp = if (method == ImageResizeMethod.ResizeBicubic) {
+            ImageResize(sd, inputNhwc, size, cubicCoeff, false, false)
+        } else {
+            ImageResize(sd, inputNhwc, size, false, false, method)
+        }
+        resizeOp.addIArgument(coorMode.index.toLong())
+        if (method == ImageResizeMethod.ResizeNearest) {
+            resizeOp.addIArgument(nearestMode.index.toLong())
+        }
+        resizeOp.configureFromArguments()
+        return resizeOp.outputVariable()
     }
 
-    fun sizes(sd: SameDiff,op: SameDiffOp): SDVariable {
-        if(op.inputsToOp.size == 4)
-            return sd.getVariable(op.inputsToOp[3])
-        else
-            return sd.constant(Nd4j.empty())
+    private fun parseNearestMode(mode: String): NearestMode {
+        return when (mode.lowercase()) {
+            "floor" -> NearestMode.FLOOR
+            "ceil" -> NearestMode.CEIL
+            "round_prefer_ceil" -> NearestMode.ROUND_PREFER_CEIL
+            "round_prefer_floor" -> NearestMode.ROUND_PREFER_FLOOR
+            else -> NearestMode.FLOOR
+        }
     }
-
 }

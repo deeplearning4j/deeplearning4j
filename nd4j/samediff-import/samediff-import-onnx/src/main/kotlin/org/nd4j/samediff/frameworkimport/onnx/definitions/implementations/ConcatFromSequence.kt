@@ -62,18 +62,21 @@ class ConcatFromSequence : PreImportHook {
         // Get axis attribute
         val axis = (attributes.getOrDefault("axis", 0L) as Number).toInt()
         val newAxis = (attributes.getOrDefault("new_axis", 0L) as Number).toInt()
-        
-        // Get all inputs from the sequence
+
         val inputs = op.inputsToOp.map { sd.getVariable(it) }
-        
-        val output = if (newAxis == 1) {
-            // Stack along new axis
+
+        val output = if (inputs.size == 1) {
+            // ONNX sequence is backed by a SameDiff TensorArray flow (from SequenceEmpty / SequenceInsert / Loop)
+            val seqVar = inputs[0]
+            val ta = sd.tensorArray(seqVar)
+            val combined = if (newAxis == 1) ta.stack(seqVar) else ta.concat(seqVar)
+            sd.updateVariableNameAndReference(combined, outputNames[0])
+        } else if (newAxis == 1) {
             sd.stack(outputNames[0], axis, *inputs.toTypedArray())
         } else {
-            // Concatenate along existing axis
             sd.concat(outputNames[0], axis, *inputs.toTypedArray())
         }
-        
+
         return mapOf(outputNames[0] to listOf(output))
     }
 }

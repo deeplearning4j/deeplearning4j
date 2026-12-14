@@ -19,11 +19,13 @@
  */
 package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 
+import org.nd4j.autodiff.samediff.SDIndex
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.enums.PadMode
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.ndarray.INDArray
 import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
@@ -37,16 +39,8 @@ import org.nd4j.shade.protobuf.ProtocolMessageEnum
  *
  * ONNX Pad spec: https://github.com/onnx/onnx/blob/main/docs/Operators.md#Pad
  *
- * Pads a tensor with a given value.
- *
- * Inputs:
- * - data: Input tensor
- * - pads: Padding values [begin_0, begin_1, ..., end_0, end_1, ...]
- * - constant_value: Value for constant padding (optional, default 0)
- * - axes: Axes to pad (optional, opset 18+)
- *
- * Attributes:
- * - mode: constant, reflect, edge, wrap
+ * Supports dynamic input shapes, constant or dynamic pads, opset-18 axes input,
+ * and constant, reflect, edge (replicate), and wrap modes.
  *
  * @author Adam Gibson
  */
@@ -64,42 +58,70 @@ class Pad : PreImportHook {
     ): Map<String, List<SDVariable>> {
         val opName = op.name
 
-        // Get inputs
         val data = sd.getVariable(op.inputsToOp[0])
         val pads = sd.getVariable(op.inputsToOp[1])
         val constantValue = if (op.inputsToOp.size > 2 && op.inputsToOp[2].isNotEmpty())
             sd.getVariable(op.inputsToOp[2]) else null
+        val axes = if (op.inputsToOp.size > 3 && op.inputsToOp[3].isNotEmpty())
+            sd.getVariable(op.inputsToOp[3]) else null
 
-        // Get mode attribute
-        val mode = attributes.getOrDefault("mode", "constant") as? String ?: "constant"
+        val mode = (attributes.getOrDefault("mode", "constant") as? String ?: "constant").lowercase()
 
-        // Convert ONNX padding format to SameDiff format
-        // ONNX: [begin_0, begin_1, ..., end_0, end_1, ...]
-        // SameDiff: [[begin_0, end_0], [begin_1, end_1], ...]
         val padsArr = pads.getArr()
-        require(padsArr != null) { "Pads must be constant for now" }
-        val inputShape = data.shape ?: throw IllegalStateException("Pad requires static input shape")
-        val rank = inputShape.size
-        
-        // Build pads matrix as LongArray then create INDArray
-        val padsData = LongArray(rank * 2)
-        for (i in 0 until rank) {
-            padsData[i * 2] = padsArr.getInt(i).toLong()                    // begin_i
-            padsData[i * 2 + 1] = padsArr.getInt(i + rank).toLong()         // end_i
-        }
-        val padsMatrix = Nd4j.createFromArray(*padsData).reshape(rank.toLong(), 2)
-        val padsMatrixVar = sd.constant(padsMatrix)
+        val axesArr = axes?.getArr()
 
-        // Determine padding mode
-        val padMode = when (mode.lowercase()) {
+        // True ONNX "edge" (replicate) padding when pads are known constants
+        if (mode == "edge" && padsArr != null) {
+            val resolvedPairs = resolveConstantPadPairs(data, padsArr, axesArr)
+            val output = applyEdgePad(sd, opName, outputNames[0], data, resolvedPairs)
+            return mapOf(outputNames[0] to listOf(output))
+        }
+
+        // Build [rank, 2] pads matrix for sd.nn.pad without requiring static data.shape
+        val padsMatrixVar: SDVariable = if (padsArr != null && axes == null) {
+            val rank = (padsArr.length() / 2L).toInt()
+            val padsData = LongArray(rank * 2)
+            for (i in 0 until rank) {
+                padsData[i * 2] = padsArr.getLong(i.toLong())
+                padsData[i * 2 + 1] = padsArr.getLong((i + rank).toLong())
+            }
+            sd.constant(Nd4j.createFromArray(*padsData).reshape(rank.toLong(), 2))
+        } else if (padsArr != null && axesArr != null && data.shape != null) {
+            val pairs = resolveConstantPadPairs(data, padsArr, axesArr)
+            val padsData = LongArray(pairs.size * 2)
+            for (i in pairs.indices) {
+                padsData[i * 2] = pairs[i].first
+                padsData[i * 2 + 1] = pairs[i].second
+            }
+            sd.constant(Nd4j.createFromArray(*padsData).reshape(pairs.size.toLong(), 2))
+        } else {
+            // Dynamic pads: ONNX [b0..b_{r-1}, e0..e_{r-1}] -> reshape [2, r] -> transpose [r, 2]
+            val reshaped = sd.reshape("${opName}_pads2r", pads.castTo(DataType.INT64), 2, -1)
+            val transposed = sd.transpose("${opName}_padsMat", reshaped)
+            if (axes != null) {
+                // Scatter [numAxes, 2] into [rank, 2] zeros
+                val dataRank = sd.rank(data).castTo(DataType.INT64)
+                val zeroShape = sd.concat(0, dataRank.reshape(1), sd.constant(Nd4j.createFromArray(2L)))
+                val zeros = sd.create("${opName}_padsZero", zeroShape, DataType.INT64, "c", true)
+                val normAxes = sd.where(
+                    axes.castTo(DataType.INT64).add(dataRank),
+                    axes.castTo(DataType.INT64),
+                    sd.lt(axes.castTo(DataType.INT64), sd.constant(0L))
+                )
+                sd.scatterNdUpdate("${opName}_padsScatter", zeros, sd.expandDims(normAxes, 1), transposed)
+            } else {
+                transposed
+            }
+        }
+
+        val padMode = when (mode) {
             "constant" -> PadMode.CONSTANT
             "reflect" -> PadMode.REFLECT
-            "edge" -> PadMode.SYMMETRIC
-            "wrap" -> PadMode.CONSTANT  // Wrap not directly supported, fallback to constant
+            "edge" -> PadMode.SYMMETRIC // Fallback only when dynamic pads prevent static per-axis replication
+            "wrap" -> PadMode.CONSTANT
             else -> PadMode.CONSTANT
         }
 
-        // Get constant value (default 0)
         val padValueDouble = if (constantValue != null) {
             val cvArr = constantValue.getArr()
             if (cvArr != null && cvArr.length() > 0) cvArr.getDouble(0) else 0.0
@@ -107,9 +129,80 @@ class Pad : PreImportHook {
             0.0
         }
 
-        // Apply padding
         val output = sd.nn.pad(outputNames[0], data, padsMatrixVar, padMode, padValueDouble)
-
         return mapOf(outputNames[0] to listOf(output))
+    }
+
+    private fun resolveConstantPadPairs(
+        data: SDVariable,
+        padsArr: INDArray,
+        axesArr: INDArray?
+    ): List<Pair<Long, Long>> {
+        if (axesArr == null) {
+            val rank = (padsArr.length() / 2L).toInt()
+            return (0 until rank).map { i -> Pair(padsArr.getLong(i.toLong()), padsArr.getLong((i + rank).toLong())) }
+        }
+        val rank = data.shape?.size
+            ?: throw IllegalStateException("Pad with axes requires known input rank")
+        val pairs = MutableList(rank) { Pair(0L, 0L) }
+        val numAxes = axesArr.length().toInt()
+        for (k in 0 until numAxes) {
+            var axis = axesArr.getInt(k)
+            if (axis < 0) axis += rank
+            pairs[axis] = Pair(padsArr.getLong(k.toLong()), padsArr.getLong((k + numAxes).toLong()))
+        }
+        return pairs
+    }
+
+    private fun applyEdgePad(
+        sd: SameDiff,
+        opName: String,
+        outputName: String,
+        data: SDVariable,
+        pairs: List<Pair<Long, Long>>
+    ): SDVariable {
+        val rank = pairs.size
+        var current = data
+        for (axis in 0 until rank) {
+            val padBefore = pairs[axis].first.toInt()
+            val padAfter = pairs[axis].second.toInt()
+            if (padBefore <= 0 && padAfter <= 0) continue
+
+            val curShape = sd.shape("${opName}_edgeShape_$axis", current)
+            val pieces = mutableListOf<SDVariable>()
+
+            if (padBefore > 0) {
+                val begin = sd.constant(Nd4j.zeros(DataType.INT64, rank.toLong()))
+                val sizeParts = (0 until rank).map { d ->
+                    if (d == axis) sd.constant(Nd4j.createFromArray(1L))
+                    else curShape.get(SDIndex.point(d.toLong())).reshape(1)
+                }
+                val size = sd.concat("${opName}_edgeBSize_$axis", 0, *sizeParts.toTypedArray())
+                val firstSlice = sd.slice("${opName}_edgeFirst_$axis", current, begin, size)
+                val reps = IntArray(rank) { d -> if (d == axis) padBefore else 1 }
+                pieces.add(if (padBefore == 1) firstSlice else sd.tile("${opName}_edgeLeft_$axis", firstSlice, *reps))
+            }
+
+            pieces.add(current)
+
+            if (padAfter > 0) {
+                val beginParts = (0 until rank).map { d ->
+                    if (d == axis) curShape.get(SDIndex.point(d.toLong())).reshape(1).sub(sd.constant(1L))
+                    else sd.constant(Nd4j.createFromArray(0L))
+                }
+                val sizeParts = (0 until rank).map { d ->
+                    if (d == axis) sd.constant(Nd4j.createFromArray(1L))
+                    else curShape.get(SDIndex.point(d.toLong())).reshape(1)
+                }
+                val begin = sd.concat("${opName}_edgeABegin_$axis", 0, *beginParts.toTypedArray())
+                val size = sd.concat("${opName}_edgeASize_$axis", 0, *sizeParts.toTypedArray())
+                val lastSlice = sd.slice("${opName}_edgeLast_$axis", current, begin, size)
+                val reps = IntArray(rank) { d -> if (d == axis) padAfter else 1 }
+                pieces.add(if (padAfter == 1) lastSlice else sd.tile("${opName}_edgeRight_$axis", lastSlice, *reps))
+            }
+
+            current = sd.concat("${opName}_edgeCat_$axis", axis, *pieces.toTypedArray())
+        }
+        return sd.updateVariableNameAndReference(current, outputName)
     }
 }

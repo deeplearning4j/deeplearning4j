@@ -1144,6 +1144,12 @@
     "allDeclaredFields": true
   },
   {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.Mod",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.MultiHeadAttention",
     "allDeclaredConstructors": true,
     "allPublicMethods": true,

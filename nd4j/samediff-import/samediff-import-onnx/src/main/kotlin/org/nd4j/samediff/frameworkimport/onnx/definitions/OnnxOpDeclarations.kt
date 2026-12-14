@@ -313,10 +313,8 @@ val round = OnnxMappingProcess(
 )
 
 val mod = OnnxMappingProcess(
-        opName = "mod",
+        opName = "noop",
         inputFrameworkOpName = "Mod",
-        tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("input" to "A","y" to "B"))),
-        attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0),
         opMappingRegistry = onnxOpRegistry
 )
 
