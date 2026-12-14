@@ -25,8 +25,8 @@ pinned=(
 # Everything else the worker needs, at the current build. gdb completes what the
 # mingw-w64-x86_64-toolchain group used to provide.
 unpinned=(
-  base-devel git tar pkg-config unzip p7zip zip autoconf autoconf-archive automake patch
-  mingw-w64-x86_64-gdb mingw-w64-x86_64-gnupg mingw-w64-x86_64-make mingw-w64-x86_64-cmake
+  base-devel git tar pkg-config unzip p7zip zip autoconf autoconf-archive automake patch gnupg
+  mingw-w64-x86_64-gdb mingw-w64-x86_64-make mingw-w64-x86_64-cmake
   mingw-w64-x86_64-nasm mingw-w64-x86_64-libtool mingw-w64-x86_64-ragel
   mingw-w64-x86_64-vulkan-headers mingw-w64-x86_64-vulkan-loader
 )
