@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.DspCompilationMode;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
@@ -1062,6 +1063,83 @@ class TestLFM2Architecture {
                 "Should discover input_ids");
         assertEquals("lm_logits", ioConfig.getLogitsOutputName(),
                 "Should discover lm_logits as output");
+    }
+
+    @Test
+    @DisplayName("DSP replay of LFM2 lm_logits_last dynamic in-plan slice updates begin across varying actual_sequence_length")
+    void testDynamicInPlanSliceReplayAcrossLengths() {
+        int seqLen = 64;
+        int hidden = 128;
+        int vocab = 256;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, seqLen, hidden);
+        SDVariable actualLen = sd.placeHolder("actual_len", DataType.INT64);
+        SDVariable lmHead = sd.constant("lm_head", Nd4j.randn(DataType.FLOAT, hidden, vocab).mul(0.05));
+        SDVariable zero = sd.constant("zero", Nd4j.scalar(DataType.INT64, 0L));
+        SDVariable one = sd.constant("one", Nd4j.scalar(DataType.INT64, 1L));
+        SDVariable lastIdx = actualLen.sub("actual_last", one);
+        SDVariable begin = sd.stack("lm_last_begin", 0, zero, lastIdx, zero);
+        SDVariable size = sd.constant("lm_last_size", Nd4j.createFromArray(new long[]{1L, 1L, hidden}));
+        SDVariable sliced = sd.slice("hidden_last", x, begin, size);
+        SDVariable logits = sd.linalg().mmul("logits", sliced, lmHead);
+        assertNotNull(logits);
+
+        sd.setDspAutoCompileEnabled(true);
+        sd.setDspNativeAutoCompileEnabled(true);
+        sd.setDspCompilationPolicy(DspCompilationMode.MAX_AUTOTUNE);
+
+        INDArray xArr = Nd4j.zeros(DataType.FLOAT, 1, seqLen, hidden);
+        for (int t = 0; t < seqLen; t++) {
+            xArr.get(org.nd4j.linalg.indexing.NDArrayIndex.point(0),
+                            org.nd4j.linalg.indexing.NDArrayIndex.point(t),
+                            org.nd4j.linalg.indexing.NDArrayIndex.all())
+                    .assign(Nd4j.linspace(DataType.FLOAT, (t + 1) * 0.05, (t + 1) * 0.05 + 0.5, hidden));
+        }
+        xArr.syncToDevice();
+
+        INDArray lmHeadHost = lmHead.getArr().dup();
+        INDArray xFloat = xArr.dup();
+
+        long[] lens = {64, 64, 5, 64, 64, 5, 64, 37, 1, 19};
+        try {
+            for (int step = 0; step < lens.length; step++) {
+                long al = lens[step];
+                INDArray alArr = Nd4j.scalar(DataType.INT64, al);
+                Map<String, INDArray> out = sd.output(Map.of("x", xArr, "actual_len", alArr), "logits", "hidden_last");
+                float[] actual = out.get("logits").data().asFloat();
+                float[] slicedVals = out.get("hidden_last").data().asFloat();
+
+                INDArray expectedRow = xFloat.get(
+                                org.nd4j.linalg.indexing.NDArrayIndex.point(0),
+                                org.nd4j.linalg.indexing.NDArrayIndex.point(al - 1),
+                                org.nd4j.linalg.indexing.NDArrayIndex.all())
+                        .dup().reshape(1, hidden);
+                float[] expSlice = expectedRow.data().asFloat();
+                float[] expected = expectedRow.mmul(lmHeadHost).data().asFloat();
+
+                double sliceDiff = 0.0;
+                for (int i = 0; i < slicedVals.length; i++) {
+                    sliceDiff = Math.max(sliceDiff, Math.abs(slicedVals[i] - expSlice[i]));
+                }
+                double logitDiff = 0.0;
+                for (int i = 0; i < actual.length; i++) {
+                    logitDiff = Math.max(logitDiff, Math.abs(actual[i] - expected[i]));
+                }
+                assertTrue(sliceDiff < 1e-5, "Step " + step + " (al=" + al + ") sliceDiff=" + sliceDiff);
+                assertTrue(logitDiff < 1e-2, "Step " + step + " (al=" + al + ") logitDiff=" + logitDiff);
+
+                expectedRow.close();
+                out.get("logits").close();
+                out.get("hidden_last").close();
+                alArr.close();
+            }
+        } finally {
+            lmHeadHost.close();
+            xFloat.close();
+            xArr.close();
+            sd.close();
+        }
     }
 
     // =========================================================================

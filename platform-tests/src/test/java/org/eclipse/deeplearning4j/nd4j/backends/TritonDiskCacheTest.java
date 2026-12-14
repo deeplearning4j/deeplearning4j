@@ -23,6 +23,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
@@ -131,6 +132,92 @@ public class TritonDiskCacheTest {
     private static final String BUNDLE_DIR = "bundle";
     private static final String RESIDENT_BUNDLE_DIR = "bundle-resident";
     private static final String EMPTY_BUNDLE_DIR = "bundle-empty";
+
+    @Test
+    @DisplayName("Repeated identical layers deduplicate GPU Triton compilation across slots and concurrent workers")
+    void repeatedIdenticalLayersDeduplicateGpuTritonCompilation(@TempDir Path dir) throws Exception {
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA
+                        && Nd4j.getNativeOps().isTritonAvailable(),
+                "GPU Triton deduplication test requires CUDA + Triton");
+
+        System.setProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, "true");
+        InferenceSession.setDynamicShapePlanEnabled(true);
+
+        Environment env = Nd4j.getEnvironment();
+        String prevCacheDir = env.tritonCacheDir();
+        boolean prevCacheEnabled = env.tritonCacheEnabled();
+        boolean prevAlwaysCompile = env.tritonAlwaysCompile();
+        int prevBuildThreads = env.tritonBuildThreads();
+        try {
+            env.setTritonCacheDir(dir.toString());
+            env.setTritonCacheEnabled(true);
+            env.setTritonAlwaysCompile(false);
+            env.setTritonBuildThreads(4);
+            env.clearModuleResidencyEvictionCounters();
+
+            final int layers = 6;
+            Nd4j.getRandom().setSeed(SEED + 1);
+            SameDiff sd = SameDiff.create();
+            try {
+                SDVariable h = sd.placeHolder("x", DataType.FLOAT, ROWS, COLS);
+                for (int l = 0; l < layers; l++) {
+                    SDVariable w = sd.var("w_" + l, Nd4j.randn(DataType.FLOAT, COLS, COLS).muli(0.05));
+                    SDVariable b = sd.var("b_" + l, Nd4j.randn(DataType.FLOAT, ROWS, COLS).muli(0.1));
+                    SDVariable s = sd.var("s_" + l, Nd4j.randn(DataType.FLOAT, ROWS, COLS).muli(0.1).addi(1.0));
+                    // Native cuBLAS matmul separates each layer into its own Triton range at distinct slots.
+                    h = sd.mmul("mm_" + l, h, w);
+                    SDVariable shifted = h.add("add_" + l, b);
+                    SDVariable act = sd.math.tanh("tanh_" + l, shifted);
+                    h = act.mul("mul_" + l, s);
+                }
+                SDVariable wOut = sd.var("w_out", Nd4j.randn(DataType.FLOAT, COLS, COLS).muli(0.05));
+                sd.mmul("y", h, wOut);
+                sd.setOutputs("y");
+                sd.setDspAutoCompileEnabled(true);
+                sd.setDspNativeAutoCompileEnabled(true);
+
+                Map<String, INDArray> in = new LinkedHashMap<>();
+                in.put("x", Nd4j.randn(DataType.FLOAT, ROWS, COLS).muli(0.5));
+                INDArray last = null;
+                try {
+                    for (int i = 0; i < RUNS; i++) {
+                        if (last != null) last.close();
+                        last = sd.output(in, "y").get("y").dup();
+                    }
+                    Nd4j.getExecutioner().commit();
+                    for (float v : last.data().asFloat()) {
+                        assertTrue(Float.isFinite(v), "output must remain finite");
+                    }
+                } finally {
+                    if (last != null) last.close();
+                }
+            } finally {
+                sd.close();
+            }
+
+            List<Path> ptx = listFiles(dir, ".ptx");
+            List<Path> meta = listFiles(dir, ".meta");
+            log.info("repeated-layers dedup: ptxCount={} {}", ptx.size(), counters(env));
+            assertEquals(1, ptx.size(),
+                    "6 identical layers at distinct slots must deduplicate to 1 Triton disk cache entry; "
+                            + counters(env));
+            assertEquals(1, meta.size(), "expected 1 .meta sidecar alongside the deduplicated .ptx");
+            assertEquals(1L, env.moduleResidencyCompileCount(),
+                    "single-flight dedup must compile the shared kernel exactly once across concurrent workers; "
+                            + counters(env));
+            assertTrue(env.moduleResidencySharedHitCount() >= layers - 1,
+                    "remaining " + (layers - 1) + " layers must reuse the shared resident module; "
+                            + counters(env));
+            String kernelName = readMeta(meta.get(0)).getOrDefault("kernelName", "");
+            assertFalse(kernelName.matches("^dsp_\\d+_\\d+_.*"),
+                    "kernelName must be slot-independent, got: " + kernelName);
+        } finally {
+            env.setTritonCacheDir(prevCacheDir);
+            env.setTritonCacheEnabled(prevCacheEnabled);
+            env.setTritonAlwaysCompile(prevAlwaysCompile);
+            env.setTritonBuildThreads(prevBuildThreads);
+        }
+    }
 
     @Test
     @DisplayName("Cross-JVM phases: cold store / rebuild with a foreign native build still hits")

@@ -1896,12 +1896,23 @@ bool kernelExprReadIsIndex(const std::vector<LongType>& own, const KernelExprRea
 KernelExprPosition kernelExprPosition(const std::vector<LongType>& space, const std::vector<LongType>& scales) {
   KernelExprPosition position;
   const std::vector<LongType> strides = denseStrides(space, 'c');
-  position.atIndex = scales.size() == space.size();
+  // An empty or all-unit-extent space has no varying axis: its folded position
+  // is always 0 (never the caller's lane/row index). Treating scales.size() ==
+  // space.size() == 0 (or all space[d] == 1) as atIndex causes OFFSET({}, {}, b)
+  // and broadcast scalar READs to return lane.index + b instead of b.
+  bool hasVaryingAxis = false;
+  for (LongType extent : space) {
+    if (extent > 1) {
+      hasVaryingAxis = true;
+      break;
+    }
+  }
+  position.atIndex = hasVaryingAxis && scales.size() == space.size();
   for (size_t d = 0; position.atIndex && d < space.size(); ++d)
     position.atIndex = space[d] == 1 || scales[d] == strides[d];
   if (position.atIndex) return position;
   for (size_t d = 0; d < space.size() && d < scales.size(); ++d) {
-    if (space[d] == 1 || scales[d] == 0) continue;
+    if (space[d] <= 1 || scales[d] == 0) continue;
     position.terms.push_back({strides[d], space[d], scales[d]});
   }
   return position;

@@ -47,13 +47,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace sd {
@@ -273,8 +276,56 @@ TritonGraphBackend::CompiledKernel TritonGraphBackend::compileToGpuBinary(
   // never served to another kernel (installed under a private key).
   const bool shareModule = !env.tritonKernelOverride() && !env.tritonAlwaysCompile();
 
+  // Single-flight deduplication per (device, content key): when parallel compile workers
+  // emit identical layer kernels concurrently (same cacheHash after slot-independent naming),
+  // only the first worker compiles / loads from disk and calls cuModuleLoadDataEx; concurrent
+  // workers wait for it to install the shared module and then take an instant shared hit.
+  struct SingleFlightSlot {
+    static std::mutex& mutex() {
+      static std::mutex m;
+      return m;
+    }
+    static std::condition_variable& cv() {
+      static std::condition_variable c;
+      return c;
+    }
+    static std::unordered_set<std::string>& inFlight() {
+      static auto* s = new std::unordered_set<std::string>();
+      return *s;
+    }
+
+    std::string key;
+    bool owned = false;
+
+    void release() {
+      if (!owned) return;
+      {
+        std::lock_guard<std::mutex> lock(mutex());
+        inFlight().erase(key);
+      }
+      owned = false;
+      cv().notify_all();
+    }
+    ~SingleFlightSlot() { release(); }
+  };
+
+  SingleFlightSlot singleFlight;
   if (shareModule) {
-    result.module = acquireSharedModule(moduleDevice, cacheHash);
+    const std::string flightKey = std::to_string(moduleDevice) + ":" + cacheHash;
+    for (;;) {
+      result.module = acquireSharedModule(moduleDevice, cacheHash);
+      if (result.module) break;
+      std::unique_lock<std::mutex> lock(SingleFlightSlot::mutex());
+      if (SingleFlightSlot::inFlight().count(flightKey) == 0) {
+        SingleFlightSlot::inFlight().insert(flightKey);
+        singleFlight.key = flightKey;
+        singleFlight.owned = true;
+        break;
+      }
+      SingleFlightSlot::cv().wait(lock, [&]() {
+        return SingleFlightSlot::inFlight().count(flightKey) == 0;
+      });
+    }
     // ADR-0194 phase-4 witness (ArtifactCacheWitness.h, triton): the shared module cache, keyed by device + content.
     kernelspec::witnessSharedModuleLookup(kernelspec::kEngineTriton, startSlot, endSlot, moduleDevice, cacheHash,
                                           result.module != nullptr);
@@ -519,6 +570,7 @@ TritonGraphBackend::CompiledKernel TritonGraphBackend::compileToGpuBinary(
       rejectLoadedModule();
       return result;
     }
+    singleFlight.release();
   }
 
   // Set launch config

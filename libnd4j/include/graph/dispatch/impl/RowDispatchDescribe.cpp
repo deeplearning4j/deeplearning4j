@@ -795,14 +795,19 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
     // A constant source's values are fixed for the artifact, as are declared
     // shape controls after the shape pre-pass. Read only host-current arrays.
     const bool constantSource = isConstantSourceAdmitted(slots, slotIdx, i);
-    // A declared shape-value operand is drained and keyed by the shape pre-pass,
-    // including when its producer is an in-plan computation rather than a constant.
-    const bool shapeValue = slot.hasValueDependentShape() &&
+    // An in-plan computation whose producer is not a constant/frozen-constant slot
+    // (e.g. LFM2's lm_last_begin = stack(0, actual_sequence_length - 1, 0)) can change
+    // values call to call without changing output shapes or re-keying a captured segment.
+    // Never read or key its runtime values here: baking them into a compiled kernel freezes
+    // the compile-step value across subsequent CUDA-graph replays (LayoutContract's
+    // sliceBeginInput loads runtime begin tensors on device instead).
+    const bool runtimeInPlanSource = src >= 0 && !constantSource;
+    const bool shapeValue = !runtimeInPlanSource && slot.hasValueDependentShape() &&
         declaredShapeValueInput(slot, i, slot.wiring.numInputs);
-    // Keyed: a constant, a declared shape-value input, a declared CONTROL operand (such as
-    // slice_bp/strided_slice_bp's tensor window controls), or an external shape control whose
-    // values are part of the segment identity.
-    const bool controlInput = operand.inputRole == sd::ops::InputRole::CONTROL;
+    // Keyed: a constant, a constant/external declared shape-value input, a constant/external
+    // declared CONTROL operand (such as slice_bp/strided_slice_bp's tensor window controls),
+    // or an external shape control whose values are part of the segment identity.
+    const bool controlInput = !runtimeInPlanSource && operand.inputRole == sd::ops::InputRole::CONTROL;
     const bool keyed = constantSource || shapeValue || controlInput || graph::dsp::isExternalShapeControlInput(slot, i);
     if (keyed) {
       if (constantSource || shapeValue || controlInput) readHostValues(liveArray, operand, shapeValue || controlInput);

@@ -643,8 +643,13 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
       const auto rangeStart = std::chrono::steady_clock::now();
       try {
         TritonStagedDispatch staged;
-        const std::string prefix = "dsp_" + std::to_string(range.first) + "_" + std::to_string(range.last);
-        range.failure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, prefix, staged);
+        // Slot-independent prefix: every stage owns its own MLIR module and CUmodule keyed by
+        // content hash (`cacheHash` in sharedModules_ and KernelArtifactStore). Baking plan-local
+        // slot indices (`dsp_<first>_<last>`) into the MLIR symbol name defeated both in-process
+        // shared-module reuse across repeated transformer layers and cross-plan disk cache hits
+        // whenever slot numbers shifted.
+        static const std::string kStagePrefix = "dsp";
+        range.failure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kStagePrefix, staged);
         if (range.failure.empty() && staged.stages.empty())
           range.failure = "central emission returned no stage kernels";
         if (range.failure.empty()) {

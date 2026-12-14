@@ -371,7 +371,10 @@ public class BenchmarkConfigApplier {
             case "BALANCED":
                 // The MAX_AUTOTUNE compiler knobs: every kernel keeps the warps and stages
                 // its IR builder chose. A config's explicit fields override them in apply().
+                // Preserve tritonDisableLineInfo=true set above (matching Environment.applyOptimalLLMConfig())
+                // so cuModuleLoadDataEx does not emit DWARF line info or split the Triton disk cache key.
                 SameDiff.applyDspCompilationPreset(DspCompilationMode.MAX_AUTOTUNE);
+                env.setTritonDisableLineInfo(true);
                 env.setTritonNumCTAs(1);
                 env.setTritonVerbose(true);
                 env.setTritonDumpSections(false);
@@ -383,6 +386,7 @@ public class BenchmarkConfigApplier {
                 break;
             default: // MAX_PERF / MAX_AUTOTUNE
                 SameDiff.applyDspCompilationPreset(DspCompilationMode.MAX_AUTOTUNE);
+                env.setTritonDisableLineInfo(true);
                 env.setTritonNumCTAs(1);
                 env.setTritonVerbose(false);
                 env.setTritonDumpSections(false);

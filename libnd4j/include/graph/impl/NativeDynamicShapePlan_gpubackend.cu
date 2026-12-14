@@ -1607,7 +1607,16 @@ static bool valueDepGapSlotFastEligible(const NativeSlot& slot,
                                         NDArray** effectiveExternals,
                                         int numExt, bool* tickOnly) {
   *tickOnly = false;
-  if (slot.flags.isDynamicShape || slot.hasDynamicOutputSize()) return false;
+  // Runtime-controlled slice-family ops (e.g. slice(hidden, begin, size) where begin varies
+  // per call even though the output extent is fixed) and live-host ops read device-produced
+  // control tensors on the host inside op->execute(). Bypassing executeSlot() skips the
+  // pre-read producer stream sync (NativeDynamicShapePlan_slotexec.cpp), causing a cross-stream
+  // D2H race that reads stale control values from the prior replay step.
+  if (slot.flags.isDynamicShape || slot.hasDynamicOutputSize() ||
+      slot.requiresLiveHostExecution() ||
+      (slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) && slot.hasValueDependentShape())) {
+    return false;
+  }
   if (!slot.shapeCacheValid() || slot.shapeCache.cachedOutputShapes.empty() ||
       slot.shapeCache.cachedOutputShapes[0] == nullptr) {
     return false;

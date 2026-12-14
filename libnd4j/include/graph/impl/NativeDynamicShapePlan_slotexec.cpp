@@ -8031,6 +8031,8 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
   // list, identity, fused-chain, and control-flow slots here as defense-in-depth.
   if (slot.flags.ltEpilogueType > 0 || slot.flags.isDynamicShape ||
       slot.hasDynamicOutputSize() || slot.frozenConstantSlot() ||
+      slot.requiresLiveHostExecution() ||
+      (slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) && slot.hasValueDependentShape()) ||
       slot.isListOp() || slot.isIdentityOp() ||
       slot.fusedChain.isFusedChainHead || slot.fusedChain.isFusedChainTail ||
       slot.cf.controlFlowType != CF_NONE) {
