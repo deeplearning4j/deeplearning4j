@@ -1958,6 +1958,434 @@ static void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t*
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// FlashAttention-2 Q-Tiled GQA Prefill Kernel
+// For multi-row prefill (seqQ >= 32), fusedGQADecodeKernel launches one block
+// per query row, causing every query row to independently re-read the entire
+// KV cache from global memory (64x-2048x redundant global memory traffic).
+// This kernel tiles GQA_PREFILL_BQ = 64 query rows per block against shared
+// GQA_PREFILL_BKV = 32 KV tiles (64x less K/V global-memory traffic).
+//
+// Thread mapping: 256 threads = 8 warps = 64 query rows * 4 threads/query row.
+// Each 4-thread sub-warp holds its Q row and running output accumulator in
+// registers (compile-time unrolled via MAX_DIM_PER_LANE) and reduces Q@K^T
+// dot products and online-softmax sums with warp-only shuffles.
+// All cache-window bounds, sliding-window exclusions, online-softmax math,
+// and kernel-status recording match fusedGQADecodeKernel.
+//////////////////////////////////////////////////////////////////////////////
+constexpr int GQA_PREFILL_BQ = 64;
+constexpr int GQA_PREFILL_BKV = 32;
+constexpr int GQA_PREFILL_THREADS_PER_Q = 4;
+constexpr int GQA_PREFILL_THREADS = GQA_PREFILL_BQ * GQA_PREFILL_THREADS_PER_Q;
+constexpr int GQA_PREFILL_WARPS = GQA_PREFILL_THREADS / WARP_SIZE;
+
+// Division-free warp-coalesced K/V staging into shared memory [rows, PADDED_DIM].
+// Zero-pads [dim, PADDED_DIM) so inner Q@K^T and P@V loops use unguarded 16-byte
+// float4 (LDS.128) loads even for odd headDim/valueDim values.
+template <typename T, int PADDED_DIM>
+static SD_DEVICE SD_INLINE void stageGqaPrefillRows(
+    float* __restrict__ sKV, const int rows, const LongType firstKv, const int dim,
+    const T* __restrict__ cacheBase, const LongType cacheRowStride, const LongType cacheDimStride,
+    const T* __restrict__ windowBase, const LongType windowRowStride, const LongType windowDimStride,
+    const bool validWindow, const LongType windowStart, const LongType windowSeq) {
+  const int warpId = static_cast<int>(threadIdx.x) >> 5;
+  const int laneId = static_cast<int>(threadIdx.x) & 31;
+  for (int r = warpId; r < rows; r += GQA_PREFILL_WARPS) {
+    const LongType kvIdx = firstKv + r;
+    const LongType windowIndex = kvIdx - windowStart;
+    const bool fromWindow = validWindow && windowIndex >= 0 && windowIndex < windowSeq;
+    const T* rowSrc = fromWindow ? (windowBase + windowIndex * windowRowStride)
+                                 : (cacheBase + kvIdx * cacheRowStride);
+    const LongType dStride = fromWindow ? windowDimStride : cacheDimStride;
+    float* dst = sKV + r * PADDED_DIM;
+    if (dStride == 1) {
+#pragma unroll
+      for (int d = laneId; d < PADDED_DIM; d += WARP_SIZE) {
+        dst[d] = (d < dim) ? static_cast<float>(rowSrc[d]) : 0.0f;
+      }
+    } else {
+#pragma unroll
+      for (int d = laneId; d < PADDED_DIM; d += WARP_SIZE) {
+        dst[d] = (d < dim) ? static_cast<float>(rowSrc[static_cast<LongType>(d) * dStride]) : 0.0f;
+      }
+    }
+  }
+}
+
+template <typename T, typename B, int MAX_DIM_PER_LANE>
+SD_KERNEL __launch_bounds__(GQA_PREFILL_THREADS, 1) void fusedGQAPrefillKernel(
+    const T* __restrict__ query,
+    const T* __restrict__ key,
+    const T* __restrict__ value,
+    const T* __restrict__ currentKeyWindow,
+    const T* __restrict__ currentValueWindow,
+    const LongType* __restrict__ currentKvPosition,
+    const LongType currentSeq,
+    const B* __restrict__ attnBias,
+    T* __restrict__ output,
+    const LongType batch,
+    const LongType seqQ,
+    const LongType seqKV,
+    const LongType numQHeads,
+    const LongType numKvHeads,
+    const LongType headDim,
+    const LongType valueDim,
+    const LongType headsPerKvHead,
+    const double scale,
+    const bool isCausal,
+    const int windowSize,
+    const LongType qStride0, const LongType qStride1,
+    const LongType qStride2, const LongType qStride3,
+    const LongType kStride0, const LongType kStride1,
+    const LongType kStride2, const LongType kStride3,
+    const LongType vStride0, const LongType vStride1,
+    const LongType vStride2, const LongType vStride3,
+    const LongType currentKStride0, const LongType currentKStride1,
+    const LongType currentKStride2, const LongType currentKStride3,
+    const LongType currentVStride0, const LongType currentVStride1,
+    const LongType currentVStride2, const LongType currentVStride3,
+    const LongType oStride0, const LongType oStride1,
+    const LongType oStride2, const LongType oStride3,
+    const LongType biasStride0, const LongType biasStride1,
+    const LongType biasStride2, const LongType biasStride3,
+    int32_t* __restrict__ status) {
+  constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
+  constexpr int PADDED_DIM = MAX_DIM_PER_LANE * GQA_PREFILL_THREADS_PER_Q;
+  constexpr int VECS_PER_LANE = MAX_DIM_PER_LANE / 4;
+  constexpr int sPPitch = GQA_PREFILL_BKV + 1;
+
+  const LongType qHead = static_cast<LongType>(blockIdx.x);
+  const LongType batchIdx = static_cast<LongType>(blockIdx.y);
+  const LongType qTileStart = static_cast<LongType>(blockIdx.z) * GQA_PREFILL_BQ;
+  if (batchIdx >= batch || qHead >= numQHeads || qTileStart >= seqQ) return;
+
+  const LongType kvHead = qHead / headsPerKvHead;
+  if (kvHead >= numKvHeads) return;
+
+  const int qi = static_cast<int>(threadIdx.x) / GQA_PREFILL_THREADS_PER_Q;
+  const int lane4 = static_cast<int>(threadIdx.x) & (GQA_PREFILL_THREADS_PER_Q - 1);
+  const int subwarpBase = (static_cast<int>(threadIdx.x) & (WARP_SIZE - 1)) & ~(GQA_PREFILL_THREADS_PER_Q - 1);
+  const LongType queryIdx = qTileStart + qi;
+  const bool validQ = queryIdx < seqQ;
+  const int hDim = static_cast<int>(headDim);
+  const int vDim = static_cast<int>(valueDim);
+
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  if (cacheWindow.positionOutOfRange && status != nullptr &&
+      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+    recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
+  }
+
+  const T* Q = validQ ? (query + batchIdx * qStride0 + queryIdx * qStride1 + qHead * qStride2) : nullptr;
+  T* O = validQ ? (output + batchIdx * oStride0 + queryIdx * oStride1 + qHead * oStride2) : nullptr;
+  const B* biasRow = (validQ && attnBias != nullptr)
+      ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + queryIdx * biasStride2)
+      : nullptr;
+
+  const T* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+  const T* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+  const T* currentKBase = validCurrentWindow
+      ? (currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2)
+      : nullptr;
+  const T* currentVBase = validCurrentWindow
+      ? (currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2)
+      : nullptr;
+
+  const LongType writtenKV = cacheWindow.writtenKV;
+  const LongType queryPosition = validQ ? cacheWindow.queryPosition(queryIdx) : 0;
+  const LongType firstValidQ = qTileStart;
+  const LongType lastValidQ = min(qTileStart + static_cast<LongType>(GQA_PREFILL_BQ), seqQ) - 1;
+
+  LongType blockMinKV = 0;
+  LongType blockMaxKV = writtenKV;
+  if (isCausal) {
+    const LongType causalEnd = cacheWindow.queryPosition(lastValidQ) + 1;
+    if (causalEnd < blockMaxKV) blockMaxKV = causalEnd;
+  } else if (windowSize > 0) {
+    const LongType bandEnd = cacheWindow.queryPosition(lastValidQ) + windowSize;
+    if (bandEnd < blockMaxKV) blockMaxKV = bandEnd;
+  }
+  if (windowSize > 0) {
+    const LongType bandStart = cacheWindow.queryPosition(firstValidQ) - windowSize + 1;
+    if (bandStart > blockMinKV) blockMinKV = bandStart;
+  }
+  if (blockMaxKV < 0) blockMaxKV = 0;
+
+  extern __shared__ char sharedMem[];
+  float* sKV = reinterpret_cast<float*>(sharedMem);
+  float* sP = sKV + GQA_PREFILL_BKV * PADDED_DIM;
+
+  float4 qReg[VECS_PER_LANE];
+  float4 oReg[VECS_PER_LANE];
+#pragma unroll
+  for (int v = 0; v < VECS_PER_LANE; v++) {
+    const int d0 = (v * GQA_PREFILL_THREADS_PER_Q + lane4) * 4;
+    qReg[v] = make_float4(
+        (validQ && d0 + 0 < hDim) ? static_cast<float>(Q[(d0 + 0) * qStride3]) : 0.0f,
+        (validQ && d0 + 1 < hDim) ? static_cast<float>(Q[(d0 + 1) * qStride3]) : 0.0f,
+        (validQ && d0 + 2 < hDim) ? static_cast<float>(Q[(d0 + 2) * qStride3]) : 0.0f,
+        (validQ && d0 + 3 < hDim) ? static_cast<float>(Q[(d0 + 3) * qStride3]) : 0.0f);
+    oReg[v] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  const FlashSoftmaxLane<float> softmax{};
+  const float masked = kernelspec::softmaxMaskedScore(softmax);
+  const float scaleF = static_cast<float>(scale);
+  float rowMax = masked;
+  float rowSum = 0.0f;
+
+  const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
+  const bool fullBlockQ = (qTileStart + GQA_PREFILL_BQ <= seqQ);
+
+  for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += GQA_PREFILL_BKV) {
+    const int tileSize = static_cast<int>(min(static_cast<LongType>(GQA_PREFILL_BKV), blockMaxKV - kvStart));
+
+    // Step 1: Cooperatively stage tileSize K rows into shared memory [tileSize, PADDED_DIM].
+    stageGqaPrefillRows<T, PADDED_DIM>(sKV, tileSize, kvStart, hDim,
+                                       Kbase, kStride1, kStride3,
+                                       currentKBase, currentKStride1, currentKStride3,
+                                       validCurrentWindow, currentStart, currentSeq);
+    __syncthreads();
+
+    // Step 2: Compute Q @ K^T scores for all 64 query rows against this KV tile.
+    // Uniform block-level check: when all 64 Q rows in the block attend all 32 keys
+    // (true for >95% of tiles in long-context causal prefill), unroll 4 K rows at a time
+    // with zero per-key mask branches and 16-byte LDS.128 loads.
+    const bool blockTileFullyUnmasked =
+        fullBlockQ && (tileSize == GQA_PREFILL_BKV) && (kvStart + GQA_PREFILL_BKV <= writtenKV) &&
+        (!isCausal || kvStart + GQA_PREFILL_BKV - 1 <= firstQPos) &&
+        (windowSize <= 0 || kvStart > firstQPos - windowSize);
+
+    float tileMax = masked;
+    if (blockTileFullyUnmasked) {
+      for (int r = 0; r < GQA_PREFILL_BKV; r += 4) {
+        const float4* k0 = reinterpret_cast<const float4*>(sKV + (r + 0) * PADDED_DIM);
+        const float4* k1 = reinterpret_cast<const float4*>(sKV + (r + 1) * PADDED_DIM);
+        const float4* k2 = reinterpret_cast<const float4*>(sKV + (r + 2) * PADDED_DIM);
+        const float4* k3 = reinterpret_cast<const float4*>(sKV + (r + 3) * PADDED_DIM);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+        for (int v = 0; v < VECS_PER_LANE; v++) {
+          const int idx = v * GQA_PREFILL_THREADS_PER_Q + lane4;
+          const float4 qv = qReg[v];
+          const float4 kv0 = k0[idx];
+          const float4 kv1 = k1[idx];
+          const float4 kv2 = k2[idx];
+          const float4 kv3 = k3[idx];
+          d0 += qv.x * kv0.x + qv.y * kv0.y + qv.z * kv0.z + qv.w * kv0.w;
+          d1 += qv.x * kv1.x + qv.y * kv1.y + qv.z * kv1.z + qv.w * kv1.w;
+          d2 += qv.x * kv2.x + qv.y * kv2.y + qv.z * kv2.z + qv.w * kv2.w;
+          d3 += qv.x * kv3.x + qv.y * kv3.y + qv.z * kv3.z + qv.w * kv3.w;
+        }
+        d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
+        d0 += __shfl_xor_sync(0xffffffffu, d0, 2);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, 1);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, 2);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, 1);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, 2);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, 1);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, 2);
+
+        if (lane4 == 0) {
+          float s0 = d0 * scaleF;
+          float s1 = d1 * scaleF;
+          float s2 = d2 * scaleF;
+          float s3 = d3 * scaleF;
+          if (biasRow != nullptr) {
+            const LongType kvIdx = kvStart + r;
+            s0 += static_cast<float>(biasRow[(kvIdx + 0) * biasStride3]);
+            s1 += static_cast<float>(biasRow[(kvIdx + 1) * biasStride3]);
+            s2 += static_cast<float>(biasRow[(kvIdx + 2) * biasStride3]);
+            s3 += static_cast<float>(biasRow[(kvIdx + 3) * biasStride3]);
+          }
+          tileMax = kernelspec::softmaxRowMax(softmax, tileMax, s0);
+          tileMax = kernelspec::softmaxRowMax(softmax, tileMax, s1);
+          tileMax = kernelspec::softmaxRowMax(softmax, tileMax, s2);
+          tileMax = kernelspec::softmaxRowMax(softmax, tileMax, s3);
+          float* pDst = sP + qi * sPPitch + r;
+          pDst[0] = s0;
+          pDst[1] = s1;
+          pDst[2] = s2;
+          pDst[3] = s3;
+        }
+      }
+    } else {
+      for (int r = 0; r < tileSize; r++) {
+        const LongType kvIdx = kvStart + r;
+        const bool activeKey =
+            validQ && kvIdx < writtenKV && !flashWindowKeyExcluded(queryPosition, kvIdx, isCausal, windowSize);
+        float dot = 0.0f;
+        if (activeKey) {
+          const float4* kRow = reinterpret_cast<const float4*>(sKV + r * PADDED_DIM);
+#pragma unroll
+          for (int v = 0; v < VECS_PER_LANE; v++) {
+            const float4 qv = qReg[v];
+            const float4 kv = kRow[v * GQA_PREFILL_THREADS_PER_Q + lane4];
+            dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+          }
+        }
+        dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+
+        if (lane4 == 0) {
+          float score = masked;
+          if (activeKey) {
+            score = dot * scaleF;
+            if (biasRow != nullptr) {
+              score += static_cast<float>(biasRow[kvIdx * biasStride3]);
+            }
+            tileMax = kernelspec::softmaxRowMax(softmax, tileMax, score);
+          }
+          sP[qi * sPPitch + r] = score;
+        }
+      }
+    }
+
+    // Broadcast tileMax from lane4 == 0 to all 4 lanes of query row qi and publish sP within the warp.
+    tileMax = __shfl_sync(0xffffffffu, tileMax, subwarpBase);
+    __syncwarp(0xffffffffu);
+
+    // Step 3: Online softmax frame update, exp(score - max), and sum reduction across the 4 lanes.
+    const bool rowHasActiveKey = validQ && (tileMax != masked);
+    const kernelspec::OnlineSoftmaxFrame<float> frame = rowHasActiveKey
+        ? kernelspec::onlineSoftmaxFrame(softmax, rowMax, rowSum, tileMax)
+        : kernelspec::OnlineSoftmaxFrame<float>{rowMax, rowSum, 1.0f};
+
+    float tileSum = 0.0f;
+    if (rowHasActiveKey) {
+      for (int r = lane4; r < tileSize; r += GQA_PREFILL_THREADS_PER_Q) {
+        const float expScore = kernelspec::softmaxWeight(softmax, sP[qi * sPPitch + r], frame.max);
+        sP[qi * sPPitch + r] = expScore;
+        tileSum += expScore;
+      }
+    }
+    tileSum += __shfl_xor_sync(0xffffffffu, tileSum, 1);
+    tileSum += __shfl_xor_sync(0xffffffffu, tileSum, 2);
+
+    if (rowHasActiveKey) {
+      const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, normalizeBeforePv);
+      rowMax = frame.max;
+      rowSum = blend.mass;
+      if (normalizeBeforePv) {
+        for (int r = lane4; r < tileSize; r += GQA_PREFILL_THREADS_PER_Q) {
+          sP[qi * sPPitch + r] *= blend.weightScale;
+        }
+      }
+      if (blend.accumulatorWeight != 1.0f) {
+        const float aw = blend.accumulatorWeight;
+#pragma unroll
+        for (int v = 0; v < VECS_PER_LANE; v++) {
+          oReg[v].x *= aw;
+          oReg[v].y *= aw;
+          oReg[v].z *= aw;
+          oReg[v].w *= aw;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Step 4: Cooperatively stage tileSize V rows into sKV and accumulate P @ V into oReg via LDS.128.
+    stageGqaPrefillRows<T, PADDED_DIM>(sKV, tileSize, kvStart, vDim,
+                                       Vbase, vStride1, vStride3,
+                                       currentVBase, currentVStride1, currentVStride3,
+                                       validCurrentWindow, currentStart, currentSeq);
+    __syncthreads();
+
+    if (rowHasActiveKey) {
+      const float* pRow = sP + qi * sPPitch;
+      int r = 0;
+      for (; r + 3 < tileSize; r += 4) {
+        const float p0 = pRow[r + 0];
+        const float p1 = pRow[r + 1];
+        const float p2 = pRow[r + 2];
+        const float p3 = pRow[r + 3];
+        if (p0 != 0.0f || p1 != 0.0f || p2 != 0.0f || p3 != 0.0f) {
+          const float4* v0 = reinterpret_cast<const float4*>(sKV + (r + 0) * PADDED_DIM);
+          const float4* v1 = reinterpret_cast<const float4*>(sKV + (r + 1) * PADDED_DIM);
+          const float4* v2 = reinterpret_cast<const float4*>(sKV + (r + 2) * PADDED_DIM);
+          const float4* v3 = reinterpret_cast<const float4*>(sKV + (r + 3) * PADDED_DIM);
+#pragma unroll
+          for (int v = 0; v < VECS_PER_LANE; v++) {
+            const int idx = v * GQA_PREFILL_THREADS_PER_Q + lane4;
+            const float4 vv0 = v0[idx];
+            const float4 vv1 = v1[idx];
+            const float4 vv2 = v2[idx];
+            const float4 vv3 = v3[idx];
+            oReg[v].x += p0 * vv0.x + p1 * vv1.x + p2 * vv2.x + p3 * vv3.x;
+            oReg[v].y += p0 * vv0.y + p1 * vv1.y + p2 * vv2.y + p3 * vv3.y;
+            oReg[v].z += p0 * vv0.z + p1 * vv1.z + p2 * vv2.z + p3 * vv3.z;
+            oReg[v].w += p0 * vv0.w + p1 * vv1.w + p2 * vv2.w + p3 * vv3.w;
+          }
+        }
+      }
+      for (; r < tileSize; r++) {
+        const float p = pRow[r];
+        if (p != 0.0f) {
+          const float4* vRow = reinterpret_cast<const float4*>(sKV + r * PADDED_DIM);
+#pragma unroll
+          for (int v = 0; v < VECS_PER_LANE; v++) {
+            const float4 vv = vRow[v * GQA_PREFILL_THREADS_PER_Q + lane4];
+            oReg[v].x += p * vv.x;
+            oReg[v].y += p * vv.y;
+            oReg[v].z += p * vv.z;
+            oReg[v].w += p * vv.w;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Step 5: Finalize output scale and store to O.
+  if (validQ) {
+    const float outputScale = kernelspec::onlineSoftmaxOutputScale(softmax, rowSum, normalizeBeforePv);
+#pragma unroll
+    for (int v = 0; v < VECS_PER_LANE; v++) {
+      const int d0 = (v * GQA_PREFILL_THREADS_PER_Q + lane4) * 4;
+      if (d0 + 0 < vDim) O[(d0 + 0) * oStride3] = static_cast<T>(oReg[v].x * outputScale);
+      if (d0 + 1 < vDim) O[(d0 + 1) * oStride3] = static_cast<T>(oReg[v].y * outputScale);
+      if (d0 + 2 < vDim) O[(d0 + 2) * oStride3] = static_cast<T>(oReg[v].z * outputScale);
+      if (d0 + 3 < vDim) O[(d0 + 3) * oStride3] = static_cast<T>(oReg[v].w * outputScale);
+    }
+  }
+}
+
+template <typename T, typename B, int MAX_DIM_PER_LANE>
+static void launchFusedGQAPrefill(
+    const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
+    const T* query, const T* key, const T* value,
+    const T* currentKeyWindow, const T* currentValueWindow,
+    const LongType* currentKvPosition, LongType currentSeq,
+    const B* attnBias, T* output,
+    LongType batch, LongType seqQ, LongType seqKV,
+    LongType numQHeads, LongType numKvHeads,
+    LongType headDim, LongType valueDim, LongType headsPerKvHead, double scale, bool isCausal, int windowSize,
+    LongType qStride0, LongType qStride1, LongType qStride2, LongType qStride3,
+    LongType kStride0, LongType kStride1, LongType kStride2, LongType kStride3,
+    LongType vStride0, LongType vStride1, LongType vStride2, LongType vStride3,
+    LongType currentKStride0, LongType currentKStride1, LongType currentKStride2, LongType currentKStride3,
+    LongType currentVStride0, LongType currentVStride1, LongType currentVStride2, LongType currentVStride3,
+    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
+    LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
+    int32_t* status) {
+  fusedGQAPrefillKernel<T, B, MAX_DIM_PER_LANE><<<prefillGrid, GQA_PREFILL_THREADS, prefillSmem, *stream>>>(
+      query, key, value,
+      currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+      attnBias, output,
+      batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+      headsPerKvHead, scale, isCausal, windowSize,
+      qStride0, qStride1, qStride2, qStride3,
+      kStride0, kStride1, kStride2, kStride3,
+      vStride0, vStride1, vStride2, vStride3,
+      currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+      currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+      oStride0, oStride1, oStride2, oStride3,
+      biasStride0, biasStride1, biasStride2, biasStride3,
+      status);
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Launcher for fused GQA decode — uses void* params + BUILD_DOUBLE_SELECTOR (query, bias dtypes)
 //////////////////////////////////////////////////////////////////////////////
 template <typename T, typename B>
@@ -1995,9 +2423,87 @@ static void fusedGQADecodeLauncher(
  auto attnBias = vAttnBias != nullptr ? reinterpret_cast<const B*>(vAttnBias) : nullptr;
  auto output = reinterpret_cast<T*>(vOutput);
 
- validateFusedGQADecodeGrid(numQHeads, batch, seqQ);
-
  using AccT = typename FlashAccType<T>::type;
+
+ // FlashAttention-2 Q-tiled prefill fast path (seqQ >= 32, float accumulator, dim <= 256).
+ // Keeps seqQ == 1 decode and small MTP verification (seqQ < 32) on the decode kernels,
+ // and respects explicit BLOCK_SIZE_FUSED_GQA_DECODE overrides by falling back to the decode kernel.
+ if constexpr (sizeof(AccT) == sizeof(float)) {
+   const LongType maxDim = headDim > valueDim ? headDim : valueDim;
+   const LongType qTiles = (seqQ + GQA_PREFILL_BQ - 1) / GQA_PREFILL_BQ;
+   if (seqQ >= 32 &&
+       headDim > 0 && headDim <= 256 &&
+       valueDim > 0 && valueDim <= 256 &&
+       numQHeads <= 65535 && batch <= 65535 && qTiles <= 65535 &&
+       static_cast<int>(getLaunchDims("fused_gqa_decode").y) <= 0) {
+     const LongType paddedDim = maxDim <= 64 ? 64 : (maxDim <= 128 ? 128 : 256);
+     const size_t layoutSmem = static_cast<size_t>(
+         GQA_PREFILL_BKV * paddedDim + GQA_PREFILL_BQ * (GQA_PREFILL_BKV + 1)) * sizeof(float);
+     const size_t prefillSmem = layoutSmem > static_cast<size_t>(sharedMem)
+         ? layoutSmem
+         : static_cast<size_t>(sharedMem);
+     if (prefillSmem <= 48 * 1024) {
+       const dim3 prefillGrid(static_cast<unsigned int>(numQHeads),
+                              static_cast<unsigned int>(batch),
+                              static_cast<unsigned int>(qTiles));
+       if (maxDim <= 64) {
+         launchFusedGQAPrefill<T, B, 16>(
+             prefillGrid, prefillSmem, stream,
+             query, key, value,
+             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+             attnBias, output,
+             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+             headsPerKvHead, scale, isCausal, windowSize,
+             qStride0, qStride1, qStride2, qStride3,
+             kStride0, kStride1, kStride2, kStride3,
+             vStride0, vStride1, vStride2, vStride3,
+             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+             oStride0, oStride1, oStride2, oStride3,
+             biasStride0, biasStride1, biasStride2, biasStride3,
+             status);
+       } else if (maxDim <= 128) {
+         launchFusedGQAPrefill<T, B, 32>(
+             prefillGrid, prefillSmem, stream,
+             query, key, value,
+             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+             attnBias, output,
+             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+             headsPerKvHead, scale, isCausal, windowSize,
+             qStride0, qStride1, qStride2, qStride3,
+             kStride0, kStride1, kStride2, kStride3,
+             vStride0, vStride1, vStride2, vStride3,
+             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+             oStride0, oStride1, oStride2, oStride3,
+             biasStride0, biasStride1, biasStride2, biasStride3,
+             status);
+       } else {
+         launchFusedGQAPrefill<T, B, 64>(
+             prefillGrid, prefillSmem, stream,
+             query, key, value,
+             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+             attnBias, output,
+             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+             headsPerKvHead, scale, isCausal, windowSize,
+             qStride0, qStride1, qStride2, qStride3,
+             kStride0, kStride1, kStride2, kStride3,
+             vStride0, vStride1, vStride2, vStride3,
+             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+             oStride0, oStride1, oStride2, oStride3,
+             biasStride0, biasStride1, biasStride2, biasStride3,
+             status);
+       }
+       if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
+         DebugHelper::checkGlobalErrorCode("fusedGQAPrefill failed");
+       }
+       return;
+     }
+   }
+ }
+
+ validateFusedGQADecodeGrid(numQHeads, batch, seqQ);
 
  // Flash-Decoding Split-KV fast path for single-query decode with long KV caches.
  if (seqQ == 1 && seqKV >= 512 && headDim >= 32 && headDim <= 256 && valueDim >= 32 && valueDim <= 256 &&
