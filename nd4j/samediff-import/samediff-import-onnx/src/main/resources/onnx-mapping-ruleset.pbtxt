@@ -1779,40 +1779,8 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "mod"
+  opName: "noop"
   inputFrameworkOpName: "Mod"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Mod"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Mod"
-  }
 }
 mappings {
   frameworkName: "onnx"
