@@ -23,6 +23,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <array/DataTypeUtils.h>
 #include <helpers/BlasDelegation.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
@@ -33,9 +34,39 @@
 #include <ops/declarable/helpers/weight_dequant.h>
 #include <ops/op_types.h>
 
+extern SD_TLS_EXPORT thread_local bool tl_cublasGapStreamReady;
+
 namespace sd {
 namespace ops {
 namespace helpers {
+
+struct MarlinDequantScratchSlot {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+static void* ensureMarlinDequantScratch(int device, size_t neededBytes, cudaStream_t* stream, bool capturing) {
+    static thread_local MarlinDequantScratchSlot tl_scratch[16] = {};
+    if (device < 0 || device >= 16 || neededBytes == 0) return nullptr;
+    if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
+        return tl_scratch[device].ptr;
+    }
+    if (capturing) return nullptr;
+    if (tl_scratch[device].ptr != nullptr) {
+        cudaStreamSynchronize(*stream);
+        cudaFree(tl_scratch[device].ptr);
+        tl_scratch[device].ptr = nullptr;
+        tl_scratch[device].bytes = 0;
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, neededBytes) != cudaSuccess || p == nullptr) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureMarlinDequantScratch");
+        return nullptr;
+    }
+    tl_scratch[device].ptr = p;
+    tl_scratch[device].bytes = neededBytes;
+    return p;
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // AWQ group dequantization kernel
@@ -84,7 +115,9 @@ static void awqDequantizeLauncher_(LaunchContext* context, NDArray* packedWeight
       zeros != nullptr ? static_cast<const S*>(zeros->specialBuffer()) : nullptr,
       zeros != nullptr ? zeros->specialShapeInfo() : nullptr, static_cast<Z*>(output->specialBuffer()),
       output->specialShapeInfo(), groupSize, numBits);
-  DebugHelper::checkGlobalErrorCode("awqDequantize launch failed");
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
+    DebugHelper::checkGlobalErrorCode("awqDequantize launch failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -143,7 +176,9 @@ static void awqDequantizeWordsLauncher_(LaunchContext* context, NDArray* packedW
       zeroWords ? static_cast<const uint32_t*>(zeros->specialBuffer()) : nullptr,
       zeros != nullptr ? zeros->specialShapeInfo() : nullptr, static_cast<Z*>(output->specialBuffer()),
       output->specialShapeInfo(), groupSize);
-  DebugHelper::checkGlobalErrorCode("awqDequantize launch failed");
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
+    DebugHelper::checkGlobalErrorCode("awqDequantize launch failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -339,7 +374,9 @@ void gptqDequantize(LaunchContext* context,
                            output->specialBuffer(), outFeatures, inFeatures, groupSize, bits, dims, *stream),
                           SD_FLOAT_TYPES);
 
-    DebugHelper::checkGlobalErrorCode("gptqDequantize failed");
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+        DebugHelper::checkGlobalErrorCode("gptqDequantize failed");
+    }
     NDArray::registerSpecialUse({output}, {packedWeights, scales});
     if (zeros != nullptr) NDArray::registerSpecialUse({}, {zeros});
     if (gIdx != nullptr) NDArray::registerSpecialUse({}, {gIdx});
@@ -348,7 +385,8 @@ void gptqDequantize(LaunchContext* context,
 //////////////////////////////////////////////////////////////////////////////
 // Public: marlinGemm
 // Functional baseline: dequantize + cuBLAS GEMM (HALF operands and result with an FP32 accumulator).
-// A fused kernel with dequant-in-register + TC math would be the next step.
+// Uses caller-supplied workspace or persistent thread-local per-device scratch to avoid per-call
+// allocations and remain CUDA graph capture-safe.
 //////////////////////////////////////////////////////////////////////////////
 void marlinGemm(LaunchContext* context,
                  NDArray* input,
@@ -361,7 +399,7 @@ void marlinGemm(LaunchContext* context,
     const LongType K = input->sizeAt(1);
     const LongType N = output->sizeAt(1);
 
-    // Everything that can throw runs before the first prepareSpecialUse and before the `dequantized` temporary exists.
+    // Everything that can throw runs before the first prepareSpecialUse and before any temporary exists.
     // The GEMM below is cublasGemmEx (HALF) / cublasSgemm (FLOAT32), so only HALF and FLOAT32 are supported.
     // Geometry: registry key "weight_dequant" (same as gptq).
     const auto dtype = input->dataType();
@@ -370,83 +408,117 @@ void marlinGemm(LaunchContext* context,
     }
     const dim3 dequantDims = getGridStrideLaunchDims("weight_dequant", K * N);
 
-    NDArray::prepareSpecialUse({output}, {input, marlinWeights, scales});
+    if (M <= 0 || N <= 0 || K <= 0) return;
 
     auto stream = context->getCudaStream();
+    const bool capturing = DebugHelper::streamIsBeingCaptured(stream);
 
-    // Step 1: Dequantize Marlin-packed weights to FP16/FP32. The buffer content is row-major, W(k, n) at flat
-    // k * N + n (marlinDequantizeKernel's write, the CPU reference's read), so the array is created 'c' to match.
-    std::vector<sd::LongType> dequantShape = {K, N};
-    auto dequantized = NDArrayFactory::create_('c', dequantShape, dtype, context);
-    NDArray::prepareSpecialUse({dequantized}, {marlinWeights, scales});
+    NDArray::prepareSpecialUse({output}, {input, marlinWeights, scales});
+
+    const size_t dequantBytes = static_cast<size_t>(K) * static_cast<size_t>(N) * DataTypeUtils::sizeOf(dtype);
+    const bool delegationOff = sd::blasDelegationOff();
+
+    // Reuse caller workspace or persistent per-device scratch on the fast cuBLAS path (zero alloc / capture-safe).
+    void* dequantPtr = nullptr;
+    bool usingWorkspace = false;
+    NDArray* dequantized = nullptr;
+    if (!delegationOff) {
+        if (workspace != nullptr &&
+            static_cast<size_t>(workspace->lengthOf()) * workspace->sizeOfT() >= dequantBytes) {
+            NDArray::prepareSpecialUse({workspace}, {});
+            dequantPtr = workspace->specialBuffer();
+            usingWorkspace = true;
+        } else {
+            dequantPtr = ensureMarlinDequantScratch(context->getDeviceID(), dequantBytes, stream, capturing);
+        }
+    }
+    if (dequantPtr == nullptr) {
+        std::vector<sd::LongType> dequantShape = {K, N};
+        dequantized = NDArrayFactory::create_('c', dequantShape, dtype, context);
+        NDArray::prepareSpecialUse({dequantized}, {marlinWeights, scales});
+        dequantPtr = dequantized->specialBuffer();
+    }
 
     BUILD_SINGLE_SELECTOR(dtype, marlinDequantizeLauncher_,
-                          (marlinWeights->specialBuffer(), scales->specialBuffer(), dequantized->specialBuffer(), K, N,
+                          (marlinWeights->specialBuffer(), scales->specialBuffer(), dequantPtr, K, N,
                            groupSize, dequantDims, *stream),
                           SD_FLOAT_TYPES);
 
-    NDArray::registerSpecialUse({dequantized}, {marlinWeights, scales});
-
-    // Step 2: GEMM via cuBLAS: output = input * dequantized
-    NDArray::prepareSpecialUse({output}, {input, dequantized});
+    if (dequantized != nullptr) {
+        NDArray::registerSpecialUse({dequantized}, {marlinWeights, scales});
+        NDArray::prepareSpecialUse({output}, {input, dequantized});
+    }
 
     cublasStatus_t gemmStatus = CUBLAS_STATUS_SUCCESS;
-    if (sd::blasDelegationOff()) {
+    if (delegationOff) {
         // cuBLAS is a vendor GEMM, off under SD_BLAS_FALLBACK or a BlasHelper::ThreadDelegationOff exactly as host
         // BLAS is: MmulHelper's own zero-seeded serial fold computes Z = X . W instead (it, too, keeps cuBLAS off).
         MmulHelper::mmul(input, dequantized, output, 1.0, 0.0, 'c');
     } else {
-    cublasHandle_t handle = *reinterpret_cast<cublasHandle_t*>(context->getCublasHandle());
-    cublasSetStream(handle, *stream);
+        cublasHandle_t handle = *reinterpret_cast<cublasHandle_t*>(context->getCublasHandle());
+        if (!tl_cublasGapStreamReady && !DebugHelper::inCaptureRegion() &&
+            DebugHelper::currentCaptureStream() == nullptr) {
+            const cublasStatus_t streamStatus = cublasSetStream(handle, *stream);
+            if (streamStatus != CUBLAS_STATUS_SUCCESS) {
+                if (dequantized != nullptr) {
+                    NDArray::registerSpecialUse({output}, {input, dequantized});
+                    MmulHelper::deleteTemporary(dequantized);
+                }
+                if (usingWorkspace) NDArray::registerSpecialUse({workspace}, {});
+                NDArray::registerSpecialUse({output}, {input, marlinWeights, scales});
+                std::string msg = "marlinGemm cuda failed [cublasSetStream]; Error code: [" +
+                                  std::to_string(streamStatus) + "]";
+                THROW_EXCEPTION(msg.c_str());
+            }
+        }
 
-    // Row-major operands through column-major cuBLAS: the dequantized buffer holds W(k, n) at flat k * N + n (the
-    // dequantize kernel's write), the input X(m, k) at flat m * K + k and the output Z(m, n) at flat m * N + n.
-    // With opA = OP_N, opB = OP_N, m = N, n = M, k = K and the leading dimensions below, A(j, k) = buffer[j + k * N]
-    // = W(k, j), B(k, m) = buffer[k + m * K] = X(m, k) and C(j, m) = buffer[j + m * N] = Z(m, j), so the call computes
-    // Z = X . W exactly. (The previous OP_T / lda = K form read A(i, j) at flat i + j * K, which equals W(k, j) only
-    // when K == 1 or N == 1: a latent transposition of every multi-K multi-N call.)
-    if (dtype == DataType::HALF) {
-        // HALF operands and result with an FP32 accumulator (CUBLAS_COMPUTE_32F) and FP32 alpha/beta, the contract of
-        // MmulHelper's HALF GEMM and of native: cublasHgemm sums the K products in FP16, whose running sum stops
-        // absorbing addends once it is 2^11 times larger than they are. The algorithm is MmulHelper's choice too:
-        // the plain one while a DSP plan holds the handle in deterministic mode, the tensor-op one otherwise.
-        float alpha = 1.0f;
-        float beta = 0.0f;
-        gemmStatus = cublasGemmEx(handle,
-                     CUBLAS_OP_N, CUBLAS_OP_N,
-                     N, M, K,
-                     &alpha,
-                     dequantized->specialBuffer(), CUDA_R_16F, N,
-                     input->specialBuffer(), CUDA_R_16F, K,
-                     &beta,
-                     output->specialBuffer(), CUDA_R_16F, N,
-                     CUBLAS_COMPUTE_32F,
-                     tl_cublasLtDisabled ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    } else {
-        float alpha = 1.0f;
-        float beta = 0.0f;
-        gemmStatus = cublasSgemm(handle,
-                     CUBLAS_OP_N, CUBLAS_OP_N,
-                     N, M, K,
-                     &alpha,
-                     reinterpret_cast<const float*>(dequantized->specialBuffer()), N,
-                     reinterpret_cast<const float*>(input->specialBuffer()), K,
-                     &beta,
-                     reinterpret_cast<float*>(output->specialBuffer()), N);
+        // Row-major operands through column-major cuBLAS: dequantPtr holds W(k, n) at flat k * N + n,
+        // input X(m, k) at flat m * K + k, output Z(m, n) at flat m * N + n -> C_cm = W_cm * X_cm (OP_N, OP_N).
+        if (dtype == DataType::HALF) {
+            float alpha = 1.0f;
+            float beta = 0.0f;
+            gemmStatus = cublasGemmEx(handle,
+                         CUBLAS_OP_N, CUBLAS_OP_N,
+                         N, M, K,
+                         &alpha,
+                         dequantPtr, CUDA_R_16F, N,
+                         input->specialBuffer(), CUDA_R_16F, K,
+                         &beta,
+                         output->specialBuffer(), CUDA_R_16F, N,
+                         CUBLAS_COMPUTE_32F,
+                         tl_cublasLtDisabled ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        } else {
+            float alpha = 1.0f;
+            float beta = 0.0f;
+            gemmStatus = cublasSgemm(handle,
+                         CUBLAS_OP_N, CUBLAS_OP_N,
+                         N, M, K,
+                         &alpha,
+                         reinterpret_cast<const float*>(dequantPtr), N,
+                         reinterpret_cast<const float*>(input->specialBuffer()), K,
+                         &beta,
+                         reinterpret_cast<float*>(output->specialBuffer()), N);
+        }
     }
+
+    if (dequantized != nullptr) {
+        NDArray::registerSpecialUse({output}, {input, dequantized});
+        // the GEMM above reads the dequantized weights: retire them on the stream, not by a plain delete
+        MmulHelper::deleteTemporary(dequantized);
     }
-
-    NDArray::registerSpecialUse({output}, {input, dequantized});
-
-    // the GEMM above reads the dequantized weights: retire them on the stream, not by a plain delete
-    MmulHelper::deleteTemporary(dequantized);
+    if (usingWorkspace) {
+        NDArray::registerSpecialUse({workspace}, {});
+    }
 
     if (gemmStatus != CUBLAS_STATUS_SUCCESS) {
+        NDArray::registerSpecialUse({output}, {input, marlinWeights, scales});
         std::string msg = "marlinGemm cuda failed [cublas gemm]; Error code: [" + std::to_string(gemmStatus) + "]";
         THROW_EXCEPTION(msg.c_str());
     }
 
-    DebugHelper::checkGlobalErrorCode("marlinGemm failed");
+    if (!capturing) {
+        DebugHelper::checkGlobalErrorCode("marlinGemm failed");
+    }
     NDArray::registerSpecialUse({output}, {input, marlinWeights, scales});
 }
 
