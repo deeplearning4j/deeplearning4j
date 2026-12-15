@@ -233,7 +233,19 @@ if ($Shard -match 'cuda-(12-([69])|13-1)' -or $Shard -match 'zluda') {
     $installer = Join-Path $env:RUNNER_TEMP 'install_cuda_windows.ps1'
     Invoke-WebRequest 'https://raw.githubusercontent.com/KonduitAI/cuda-install/1bd33888dea7d372de612ec9ecc87343ec8dba4a/.github/actions/install-cuda-windows/install_cuda_windows.ps1' -OutFile $installer -UseBasicParsing
     $env:CUDA_VERSION = $cudaVersion
-    & $installer
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+      try {
+        & $installer
+        break
+      } catch {
+        if ($attempt -ge $maxAttempts) {
+          throw
+        }
+        Write-Warning "Windows CUDA $cudaVersion installer failed on attempt $attempt/$maxAttempts ($($_.Exception.Message)); retrying in 15s..."
+        Start-Sleep -Seconds 15
+      }
+    }
   }
 
   if (-not (Test-Path -LiteralPath (Join-Path $cudaPath 'bin\nvcc.exe'))) {

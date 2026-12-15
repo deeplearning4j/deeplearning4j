@@ -548,16 +548,20 @@ endif()
 if(NOT SD_SANITIZE AND NOT DEFINED CMAKE_JOB_POOL_COMPILE)
     cmake_host_system_information(RESULT TOTAL_MEMORY_MB QUERY TOTAL_PHYSICAL_MEMORY)
     # Conservative estimate: each template instantiation compilation uses ~3GB peak on Linux/macOS,
-    # while MSVC + nvcc on Windows CUDA template-heavy files (assign.cu, addBias.cu, image_resize.cu)
-    # peak at ~5-6GB per cl.exe process, causing fatal error C1060 on 16GB runners at -j 4.
+    # while MSVC cl.exe (/Zc:preprocessor + nvcc) on Windows CUDA double-template files
+    # (NDArray_tile.cu, NDArray_repeat.cu, assign.cu, addBias.cu, image_resize.cu) peaks at
+    # ~8-10GB per cl.exe process, causing fatal error C1060 on 16GB runners even at -j 2.
     # Reserve 4GB for system + linker.
     if(WIN32 AND SD_CUDA)
-        math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 6000")
+        math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 10000")
+        if(AVAILABLE_FOR_COMPILE LESS 1)
+            set(AVAILABLE_FOR_COMPILE 1)
+        endif()
     else()
         math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 3000")
-    endif()
-    if(AVAILABLE_FOR_COMPILE LESS 2)
-        set(AVAILABLE_FOR_COMPILE 2)
+        if(AVAILABLE_FOR_COMPILE LESS 2)
+            set(AVAILABLE_FOR_COMPILE 2)
+        endif()
     endif()
     # Cap at 12 to avoid diminishing returns and I/O bottlenecks
     if(AVAILABLE_FOR_COMPILE GREATER 12)
