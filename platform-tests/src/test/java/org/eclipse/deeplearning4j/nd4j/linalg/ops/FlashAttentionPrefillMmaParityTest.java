@@ -19,20 +19,30 @@
 
 package org.eclipse.deeplearning4j.nd4j.linalg.ops;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -172,14 +182,28 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
         INDArray v = Nd4j.create(vData, new long[]{batch, seqKV, numKvHeads, headDim}, DataType.FLOAT).castTo(kvType);
         INDArray out = Nd4j.create(DataType.FLOAT, batch, seqQ, numQHeads, headDim);
 
-        // dot_product_attention_v2 input order: (query, value, key)
+        // dot_product_attention_v2 input order: (query, value, key).
+        // Use OpContext with shapeFunctionOverride(true) and a single output so
+        // DeclarableOp::prepareOutputs does NOT allocate quadratic [B, H, seqQ, seqKV]
+        // attentionScores/attentionLogits buffers — forcing the output-only FlashAttention
+        // MMA / split-K decode path (fusedGQAPrefillMmaKernel / fusedGQADecodeCuda) with
+        // zero-cast HALF/BFLOAT16 KV reads.
         DynamicCustomOp op = DynamicCustomOp.builder("dot_product_attention_v2")
                 .addInputs(q, v, k)
                 .addOutputs(out)
                 .addFloatingPointArguments(scale, 0.0)
                 .addBooleanArguments(causal)
                 .build();
-        Nd4j.exec(op);
+        try (OpContext ctx = Nd4j.getExecutioner().buildContext()) {
+            ctx.setInputArrays(q, v, k);
+            ctx.setOutputArrays(out);
+            ctx.setTArguments(scale, 0.0);
+            ctx.setBArguments(causal);
+            ctx.shapeFunctionOverride(true);
+            Nd4j.getExecutioner().exec(op, ctx);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
 
         double[] kQuant = toDouble(k.castTo(DataType.FLOAT).data().asFloat());
         double[] vQuant = toDouble(v.castTo(DataType.FLOAT).data().asFloat());
@@ -262,5 +286,162 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
                 label + ": maxAbsDiff=" + maxAbs + " > tol=" + tol + " at idx=" + worstIdx
                         + " expected=" + (worstIdx >= 0 ? expected[worstIdx] : 0)
                         + " actual=" + (worstIdx >= 0 ? actual[worstIdx] : 0));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Benchmark LFM2.5 SameDiff DSP REPLAYING chunked prefill: MMA+HALF KV vs SIMT+HALF KV vs SIMT+FP32 KV")
+    public void benchmarkLfm25PrefillMmaVsSimt(Nd4jBackend backend) {
+        Assumptions.assumeTrue(Boolean.getBoolean("dl4j.bench.flashAttention"),
+                "Enable with -Ddl4j.bench.flashAttention=true");
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+
+        final int chunkLen = Integer.getInteger("dl4j.bench.chunkLen", 2048);
+        final int numChunks = Integer.getInteger("dl4j.bench.chunks", 25); // 25 * 2048 = 51,200 tokens
+        final int maxKvLen = chunkLen * (numChunks + 1);
+        final int numQHeads = 32;
+        final int numKvHeads = 8;
+        final int headDim = 64;
+
+        var environment = Nd4j.getEnvironment();
+        boolean prevTf32 = environment.cublasTf32Enabled();
+        boolean dynamicPlans = InferenceSession.isDynamicShapePlanEnabled();
+        boolean sectionFusion = environment.tritonSectionFusion();
+        boolean graphCapture = environment.tritonGraphCapture();
+        boolean compileAll = environment.tritonCompileAll();
+        boolean consolidatedArgs = environment.tritonConsolidatedArgTable();
+        boolean dirtyTracking = environment.tritonArgDirtyTracking();
+        boolean mergeSegments = environment.dspFreezeMergeSegments();
+        int captureMinExec = environment.tritonCaptureMinExec();
+        String forceRecompile = System.getProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+        System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, "true");
+
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            environment.setTritonSectionFusion(true);
+            environment.setTritonGraphCapture(true);
+            environment.setTritonCompileAll(true);
+            environment.setTritonConsolidatedArgTable(true);
+            environment.setTritonArgDirtyTracking(true);
+            environment.setDspFreezeMergeSegments(true);
+            environment.setTritonCaptureMinExec(1);
+
+            environment.setCublasTf32Enabled(true);
+            double[] mmaHalfMs = runDspReplayChunkedPrefillBench(
+                    DataType.HALF, chunkLen, maxKvLen, numChunks, numQHeads, numKvHeads, headDim, "MMA+HALF_KV");
+
+            environment.setCublasTf32Enabled(false);
+            double[] simtHalfMs = runDspReplayChunkedPrefillBench(
+                    DataType.HALF, chunkLen, maxKvLen, numChunks, numQHeads, numKvHeads, headDim, "SIMT+HALF_KV");
+
+            environment.setCublasTf32Enabled(false);
+            double[] simtF32Ms = runDspReplayChunkedPrefillBench(
+                    DataType.FLOAT, chunkLen, maxKvLen, numChunks, numQHeads, numKvHeads, headDim, "SIMT+FP32_KV");
+
+            System.out.println("=== LFM2.5 SameDiff DSP REPLAYING Chunked Prefill Benchmark "
+                    + "(B=1, chunk=" + chunkLen + ", Hq=32, Hkv=8, D=64, causal=true, CUDA_GRAPHS) ===");
+            System.out.println(String.format("%-6s | %-8s | %12s | %12s | %12s | %9s | %10s",
+                    "chunk", "seqKV", "SIMT+F32(ms)", "SIMT+F16(ms)", "MMA+F16(ms)", "Speedup", "MMA TFLOP/s"));
+            double totalSimtF32 = 0.0;
+            double totalSimtF16 = 0.0;
+            double totalMmaF16 = 0.0;
+            // Steps 0 (warmup) & 1 (CUDA graph capture) excluded from steady-state replay totals.
+            for (int step = 2; step < numChunks; step++) {
+                long seqKV = (long) (step + 1) * chunkLen;
+                double avgKv = seqKV - 0.5 * chunkLen;
+                double flops = 4.0 * numQHeads * chunkLen * avgKv * headDim;
+                double tflops = (flops / (mmaHalfMs[step] * 1e-3)) / 1e12;
+                double speedup = simtF32Ms[step] / mmaHalfMs[step];
+                totalSimtF32 += simtF32Ms[step];
+                totalSimtF16 += simtHalfMs[step];
+                totalMmaF16 += mmaHalfMs[step];
+                if (step == 2 || step == 3 || step == 7 || step == 15 || step == numChunks - 1) {
+                    System.out.println(String.format("%-6d | %-8d | %12.3f | %12.3f | %12.3f | %8.2fx | %10.2f",
+                            step, seqKV, simtF32Ms[step], simtHalfMs[step], mmaHalfMs[step], speedup, tflops));
+                }
+            }
+            System.out.println(String.format("TOTAL (chunks 2..%d): SIMT+F32=%.1f ms | SIMT+F16=%.1f ms | MMA+F16=%.1f ms | Speedup=%.2fx",
+                    numChunks - 1, totalSimtF32, totalSimtF16, totalMmaF16, totalSimtF32 / totalMmaF16));
+            System.out.flush();
+        } finally {
+            environment.setCublasTf32Enabled(prevTf32);
+            environment.setTritonCaptureMinExec(captureMinExec);
+            environment.setDspFreezeMergeSegments(mergeSegments);
+            environment.setTritonArgDirtyTracking(dirtyTracking);
+            environment.setTritonConsolidatedArgTable(consolidatedArgs);
+            environment.setTritonCompileAll(compileAll);
+            environment.setTritonGraphCapture(graphCapture);
+            environment.setTritonSectionFusion(sectionFusion);
+            InferenceSession.setDynamicShapePlanEnabled(dynamicPlans);
+            if (forceRecompile == null) {
+                System.clearProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+            } else {
+                System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, forceRecompile);
+            }
+        }
+    }
+
+    private static double[] runDspReplayChunkedPrefillBench(
+            DataType kvCacheType, int chunkLen, int maxKvLen, int numChunks,
+            int numQHeads, int numKvHeads, int headDim, String label) {
+        double[] chunkMs = new double[numChunks];
+        try (SameDiff sd = SameDiff.create();
+             INDArray query = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numQHeads, headDim).muli(0.25f);
+             INDArray key = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+             INDArray value = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+             INDArray position = Nd4j.scalar(DataType.LONG, 0L);
+             INDArray keyCache = Nd4j.zeros(kvCacheType, 1, maxKvLen, numKvHeads, headDim);
+             INDArray valueCache = Nd4j.zeros(kvCacheType, 1, maxKvLen, numKvHeads, headDim)) {
+            SDVariable q = sd.placeHolder("q", DataType.FLOAT, 1, chunkLen, numQHeads, headDim);
+            SDVariable k = sd.placeHolder("k", DataType.FLOAT, 1, chunkLen, numKvHeads, headDim);
+            SDVariable v = sd.placeHolder("v", DataType.FLOAT, 1, chunkLen, numKvHeads, headDim);
+            SDVariable keys = sd.placeHolder("keys", kvCacheType, 1, maxKvLen, numKvHeads, headDim);
+            SDVariable values = sd.placeHolder("values", kvCacheType, 1, maxKvLen, numKvHeads, headDim);
+            SDVariable pos = sd.placeHolder("position", DataType.LONG);
+            SDVariable scaledQ = q.mul("scaled_q", 1.0f);
+            SDVariable attn = sd.nn.dotProductAttentionV2("attn", scaledQ, v, k, null, null,
+                    keys, values, pos, null, 0.0, 0.0, true, false);
+            attn.mul("out", 1.0f);
+
+            sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            sd.compileDynamicShapePlan("out");
+            sd.compileNativeDynamicShapePlan("out");
+
+            Map<String, INDArray> feeds = new HashMap<>(Map.of(
+                    "q", query, "k", key, "v", value,
+                    "keys", keyCache, "values", valueCache,
+                    "position", position));
+
+            for (int step = 0; step < numChunks; step++) {
+                long chunkOffset = (long) step * chunkLen;
+                position.assign(chunkOffset);
+                position.syncToDevice();
+                Nd4j.getExecutioner().commit();
+                long t0 = System.nanoTime();
+                Map<String, INDArray> out = sd.output(feeds, "out");
+                Nd4j.getExecutioner().commit();
+                long t1 = System.nanoTime();
+                chunkMs[step] = (t1 - t0) / 1e6;
+                try {
+                    if (step == 0 || step == 2 || step == numChunks - 1) {
+                        INDArray arr = out.get("out");
+                        float first = arr.getFloat(0, 0, 0, 0);
+                        float last = arr.getFloat(0, chunkLen - 1, numQHeads - 1, headDim - 1);
+                        assertFalse(Float.isNaN(first) || Float.isInfinite(first)
+                                || Float.isNaN(last) || Float.isInfinite(last),
+                                label + ": non-finite output at step=" + step);
+                    }
+                } finally {
+                    out.values().forEach(INDArray::close);
+                }
+            }
+            DspPlanAssertions.assertNoCaptureFailures(sd, label + " capture");
+            DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, Math.max(1, numChunks - 2),
+                    label + " must reach steady-state CUDA graph replay");
+            DspPlanAssertions.assertFullyReplaying(sd, label + " must stay REPLAYING");
+        }
+        return chunkMs;
     }
 }

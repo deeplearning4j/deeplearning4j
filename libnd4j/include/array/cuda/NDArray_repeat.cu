@@ -1,5 +1,5 @@
 /* ******************************************************************************
- * NDArray_repeat.cu - Repeat operations (BUILD_DOUBLE_TEMPLATE = 169 instantiations)
+ * NDArray_repeat.cu - Repeat operations (single-template: 13 instantiations)
  * Split from NDArray.cu to reduce object file size for large binary builds
  ******************************************************************************/
 
@@ -8,17 +8,18 @@
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 #include <helpers/DebugHelper.h>
+#include <memory>
 #include "execution/cuda/LaunchDims.h"
 
 namespace sd {
 
 ////////////////////////////////////////////////////////////////////////
-template <typename X, typename Z>
+template <typename T>
 SD_KERNEL static void repeatCuda(const void* vx, const LongType* xShapeInfo, void* vz,
                                  const LongType* zShapeInfo, const LongType* repeats, const LongType repSize,
                                  const int axis) {
-  const X* x = reinterpret_cast<const X*>(vx);
-  Z* z = reinterpret_cast<Z*>(vz);
+  const T* x = reinterpret_cast<const T*>(vx);
+  T* z = reinterpret_cast<T*>(vz);
 
   __shared__ LongType rank, *sharedMem;
   __shared__ LongType zLen, totalThreads;
@@ -64,19 +65,14 @@ SD_KERNEL static void repeatCuda(const void* vx, const LongType* xShapeInfo, voi
 }
 
 //////////////////////////////////////////////////////////////////////////
-template <typename X, typename Z>
+template <typename T>
 static void repeatCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo, void* vz,
                                const LongType* zShapeInfo, const LongType* repeats, const LongType repSize, const LongType axis) {
-  repeatCuda<X, Z>
+  repeatCuda<T>
   <<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, repeats, repSize, axis);
   DebugHelper::checkGlobalErrorCode("NDArray repeat cuda failed(...) failed");
 }
-BUILD_DOUBLE_TEMPLATE(void repeatCudaLauncher,
-                      (const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                          const cudaStream_t* stream, const void* vx, const sd::LongType* xShapeInfo, void* vz,
-                          const sd::LongType* zShapeInfo, const sd::LongType* repeats, const sd::LongType repSize, const sd::LongType axis),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
 
 //////////////////////////////////////////////////////////////////////////
 // create new array by repeating it the number of times given by repeats
@@ -91,7 +87,7 @@ NDArray NDArray::repeat(const int axis, const std::vector<LongType>& repeats) {
   const LongType* reps = reinterpret_cast<LongType*>(manager.replicatePointer(repeats.data(), repeats.size() * sizeof(LongType)));
 
   prepareSpecialUse({&output}, {this});
-  BUILD_SINGLE_SELECTOR_TWICE(
+  BUILD_SINGLE_SELECTOR(
       dataType(), repeatCudaLauncher,
       (launchDims.y, launchDims.x, launchDims.z, getContext()->getCudaStream(), specialBuffer(), specialShapeInfo(),
           output.specialBuffer(), output.specialShapeInfo(), reps, repeats.size(), axis),
@@ -119,15 +115,20 @@ void NDArray::repeat(const int axis, const std::vector<LongType>& repeats, NDArr
   PointersManager manager(getContext(), "NDArray::repeat(const int axis, const std::vector<int>& repeats)");
 
   const LongType* reps = reinterpret_cast<LongType*>(manager.replicatePointer(repeats.data(), repeats.size() * sizeof(LongType)));
-  auto targetDataType = target.dataType();
-  auto selfDType = dataType();
-  prepareSpecialUse({&target}, {this});
-  BUILD_DOUBLE_SELECTOR(
-      dataType(), target.dataType(), repeatCudaLauncher,
-      (launchDims.y, launchDims.x, launchDims.z, getContext()->getCudaStream(), specialBuffer(), specialShapeInfo(),
+  const DataType targetDataType = target.dataType();
+  std::unique_ptr<NDArray> casted;
+  NDArray* src = this;
+  if (dataType() != targetDataType) {
+    casted.reset(this->cast(targetDataType));
+    src = casted.get();
+  }
+  prepareSpecialUse({&target}, {src});
+  BUILD_SINGLE_SELECTOR(
+      targetDataType, repeatCudaLauncher,
+      (launchDims.y, launchDims.x, launchDims.z, getContext()->getCudaStream(), src->specialBuffer(), src->specialShapeInfo(),
           target.specialBuffer(), target.specialShapeInfo(), reps, repeats.size(), axis),
-      SD_COMMON_TYPES, SD_COMMON_TYPES);
-  registerSpecialUse({&target}, {this});
+      SD_COMMON_TYPES);
+  registerSpecialUse({&target}, {src});
   // No host wait: `reps` is a PointersManager temporary freed stream-ordered at scope exit.
 }
 

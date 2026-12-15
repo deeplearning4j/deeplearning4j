@@ -757,6 +757,24 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
           : static_cast<LongType>(0);
 #endif
 #if defined(SD_CUDA)
+  // On CUDA output-only paths (no masks, no dropout, no materialized scores/logits),
+  // FlashAttentionHelper::forward4D / fusedGQADecodeCuda natively reads HALF/BFLOAT16 KV
+  // caches with FLOAT32 queries (both in-place KV cache and direct GQA/prefill/decode),
+  // avoiding full [B, maxKvLen, kvHeads, D] HALF->FLOAT32 workspace casts on every call
+  // and preventing those casts from being baked into DSP CUDA graphs.
+  const bool validGqaHeads =
+      isRank4 && config.numKvHeads > 0 && config.numHeads > 0 && (config.numHeads % config.numKvHeads == 0);
+  const LongType hpk = validGqaHeads ? (config.numHeads / config.numKvHeads) : 0;
+  const bool supportedMixedDirect =
+      useInPlaceKv || queries->sizeAt(1) == 1 || hpk > 1 || queries->sizeAt(1) >= 32;
+  const bool nativeMixedKvCuda =
+      validGqaHeads && supportedMixedDirect && !hasInputMasks && !applyDropout &&
+      attentionScores == nullptr && attentionLogits == nullptr &&
+      queries->dataType() == DataType::FLOAT32 && applyScoresOut->dataType() == DataType::FLOAT32 &&
+      keys->dataType() == values->dataType() &&
+      (keys->dataType() == DataType::HALF || keys->dataType() == DataType::BFLOAT16) &&
+      !keys->isEmpty() && !values->isEmpty();
+
   // CAPTURE SAFETY: a call-local keys->cast()/values->cast() allocates a fresh temporary buffer on
   // every call (and frees it via MmulHelper::deleteTemporary at op exit). Under CUDA graph capture
   // (e.g. LFM2/GGUF FP16 KV caches with FP32 FusedRoPE queries), casting full KV caches overflows
@@ -778,11 +796,13 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
 #endif
   if (keys->dataType() != queries->dataType()) {
 #if defined(SD_CUDA)
-    if (!keys->isEmpty()) {
-      keys = castKvViaWorkspace(keys, "dpa_v2_keyCast");
-    } else {
-      keysCastOwner = keys->cast(queries->dataType());
-      keys = keysCastOwner;
+    if (!nativeMixedKvCuda) {
+      if (!keys->isEmpty()) {
+        keys = castKvViaWorkspace(keys, "dpa_v2_keyCast");
+      } else {
+        keysCastOwner = keys->cast(queries->dataType());
+        keys = keysCastOwner;
+      }
     }
 #elif !defined(SD_VULKAN)
     if (canPrefixHostCast && kernelspec::isNativeFloatStorage(keys->dataType())) {
@@ -798,11 +818,13 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   }
   if (values->dataType() != queries->dataType()) {
 #if defined(SD_CUDA)
-    if (!values->isEmpty()) {
-      values = castKvViaWorkspace(values, "dpa_v2_valueCast");
-    } else {
-      valuesCastOwner = values->cast(queries->dataType());
-      values = valuesCastOwner;
+    if (!nativeMixedKvCuda) {
+      if (!values->isEmpty()) {
+        values = castKvViaWorkspace(values, "dpa_v2_valueCast");
+      } else {
+        valuesCastOwner = values->cast(queries->dataType());
+        values = valuesCastOwner;
+      }
     }
 #elif !defined(SD_VULKAN)
     if (canPrefixHostCast && kernelspec::isNativeFloatStorage(values->dataType())) {

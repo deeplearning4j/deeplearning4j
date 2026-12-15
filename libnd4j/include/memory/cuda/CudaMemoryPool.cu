@@ -1818,6 +1818,21 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       // there (preferred location CPU) and pre-establish the GPU mapping
       // (SetAccessedBy), so consumer kernels do PCIe reads with NO page
       // faults — pinned-host semantics with managed bookkeeping.
+      // Because pages are host-resident (/dev/nvidia-uvm backed by system RAM),
+      // enforce the same host-fallback budget as Step 3 so runaway allocations
+      // cannot exhaust system RAM and trigger Linux OOM / kernel compaction bugs.
+      const size_t hostFallbackLimit = pinnedHostBytesLimit_.load();
+      const size_t hostFallbackUsed =
+          pinnedHostBytesUsed_.load() + managedHostFailoverBytesUsed_.load();
+      size_t managedHostGroupUsed = 0;
+      const HostFallbackVerdict managedVerdict = checkHostFallbackLimits(
+          kWho, currentDeviceId, size, hostFallbackUsed, hostFallbackLimit, &managedHostGroupUsed);
+      if (managedVerdict != HostFallbackVerdict::ALLOWED) {
+        DSP_DIAG(MEMORY,
+                 "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=managed-host-resident-budget-exceeded verdict=%d bytes=%zu hostFallbackUsed=%zu limit=%zu",
+                 d, static_cast<int>(managedVerdict), size, hostFallbackUsed, hostFallbackLimit);
+        continue;
+      }
       void* ptr = nullptr;
       cudaError_t err = cudaMallocManaged(&ptr, size, cudaMemAttachGlobal);
       if (err == cudaSuccess && ptr != nullptr) {
@@ -1844,7 +1859,12 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
         sd_debug("CudaMemoryPool::allocateFailover: Succeeded via cudaMallocManaged "
                   "(host-resident, mapped for device %d) for %zu bytes\n",
                   currentDeviceId, size);
-        registerDirectAllocation(ptr, size);
+        {
+          std::lock_guard<std::mutex> lock(directAllocMutex_);
+          directAllocations_[ptr] = size;
+          managedHostFailoverAllocations_[ptr] = size;
+        }
+        managedHostFailoverBytesUsed_.fetch_add(size);
         if (actualDeviceId) *actualDeviceId = currentDeviceId;
         logFailoverChosenHostResident(kWho, failoverReason, "managed-host-resident", currentDeviceId, d,
                                       currentDeviceId, size, candidate.freeMem);
@@ -1865,9 +1885,9 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   // can still access pinned host memory. The hostAllocations_ map tracks these pointers
   // and sizes for correct deallocation via cudaFreeHost.
 
-  // Check pinned host memory budget before allocating
+  // Check pinned host memory budget before allocating (include host-resident managed failover bytes)
   size_t limit = pinnedHostBytesLimit_.load();
-  size_t currentUsage = pinnedHostBytesUsed_.load();
+  size_t currentUsage = pinnedHostBytesUsed_.load() + managedHostFailoverBytesUsed_.load();
 
   // Also check host-side memory (MemoryCounter HOST group + pinned fallback) —
   // checkHostFallbackLimits() prints the limit / WARNING line.
@@ -2178,6 +2198,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   // returns "invalid argument" and leaks the memory.
   {
     bool isDirect = false;
+    bool isManagedHostFailover = false;
     size_t freedSize = 0;
     {
       std::lock_guard<std::mutex> lock(directAllocMutex_);
@@ -2186,6 +2207,11 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
         isDirect = true;
         freedSize = directIt->second;
         directAllocations_.erase(directIt);
+        auto managedIt = managedHostFailoverAllocations_.find(ptr);
+        if (managedIt != managedHostFailoverAllocations_.end()) {
+          isManagedHostFailover = true;
+          managedHostFailoverAllocations_.erase(managedIt);
+        }
       }
     }
     if (isDirect) {
@@ -2200,7 +2226,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
       // cascade). NO host sync here (WS-N mandate): defer the free
       // behind an event recorded on the consumer stream; it is reaped by
       // drainDeferredDirectFrees() once cudaEventQuery reports completion.
-      deferDirectFree(ptr, freedSize, deviceId, /*isHostAlloc=*/false, freeStream);
+      deferDirectFree(ptr, freedSize, deviceId, /*isHostAlloc=*/false, freeStream, isManagedHostFailover);
       if (needDeviceRestore) cudaSetDevice(savedDev);
       return;
     }
@@ -3152,11 +3178,12 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
   return ptr;
 }
 
-void CudaMemoryPool::immediateDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc) {
+void CudaMemoryPool::immediateDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc,
+                                         bool isManagedHostFailover) {
   // Reachable unprotected (no try/catch) from ~CudaMemoryPool() via releaseAll() ->
   // drainDeferredDirectFrees() -- never throw from here (destructor is implicitly noexcept).
-  DSP_DIAG(MEMORY, "IMMEDIATE_DIRECT_FREE: ptr=%p size=%zu dev=%d host=%d",
-           ptr, size, deviceId, (int)isHostAlloc);
+  DSP_DIAG(MEMORY, "IMMEDIATE_DIRECT_FREE: ptr=%p size=%zu dev=%d host=%d managedHost=%d",
+           ptr, size, deviceId, (int)isHostAlloc, (int)isManagedHostFailover);
   if (isHostAlloc) {
     cudaError_t err = cudaFreeHost(ptr);
     if (err != cudaSuccess) {
@@ -3175,11 +3202,20 @@ void CudaMemoryPool::immediateDirectFree(void* ptr, size_t size, int deviceId, b
               ptr, size, cudaGetErrorString(err));
     cudaGetLastError();
   }
+  if (isManagedHostFailover && size > 0) {
+    size_t cur = managedHostFailoverBytesUsed_.load(std::memory_order_relaxed);
+    while (cur > 0) {
+      size_t next = (cur > size) ? (cur - size) : 0;
+      if (managedHostFailoverBytesUsed_.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  }
   if (restore) cudaSetDevice(savedDev);
 }
 
 void CudaMemoryPool::deferDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc,
-                                     cudaStream_t orderStream) {
+                                     cudaStream_t orderStream, bool isManagedHostFailover) {
   // Called from CudaMemoryPool::free(), itself reachable unprotected from ~DataBuffer()
   // (implicitly noexcept) — never throw from here.
   // Async-only ordering (no host sync): record an event on the consumer stream
@@ -3208,18 +3244,19 @@ void CudaMemoryPool::deferDirectFree(void* ptr, size_t size, int deviceId, bool 
     // No orderable stream (teardown edge, capture guard) — legacy immediate free.
     DSP_DIAG(MEMORY, "DEFER_DIRECT_FREE: no orderable stream (capture=%d) — immediate free ptr=%p size=%zu",
              (int)tl_graphExecutionActive, ptr, size);
-    immediateDirectFree(ptr, size, deviceId, isHostAlloc);
+    immediateDirectFree(ptr, size, deviceId, isHostAlloc, isManagedHostFailover);
     return;
   }
   int pending;
   {
     std::lock_guard<std::mutex> lock(deferredFreeMutex_);
-    deferredDirectFrees_.push_back({ptr, size, deviceId, static_cast<void*>(evt), isHostAlloc});
+    deferredDirectFrees_.push_back({ptr, size, deviceId, static_cast<void*>(evt), isHostAlloc, {},
+                                    isManagedHostFailover});
     pending = static_cast<int>(deferredDirectFrees_.size());
   }
   deferredFreeCount_.fetch_add(1, std::memory_order_release);
-  DSP_DIAG(MEMORY, "DEFER_DIRECT_FREE: ptr=%p size=%zu dev=%d host=%d orderStream=%p pending=%d",
-           ptr, size, deviceId, (int)isHostAlloc, (void*)orderStream, pending);
+  DSP_DIAG(MEMORY, "DEFER_DIRECT_FREE: ptr=%p size=%zu dev=%d host=%d managedHost=%d orderStream=%p pending=%d",
+           ptr, size, deviceId, (int)isHostAlloc, (int)isManagedHostFailover, (void*)orderStream, pending);
 }
 
 void CudaMemoryPool::drainDeferredDirectFrees(bool force) {
@@ -3270,7 +3307,7 @@ void CudaMemoryPool::drainDeferredDirectFrees(bool force) {
     for (void* extra : e.extraReadyEvents) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(extra));
     DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
         "CudaMemoryPool::drainDeferredDirectFrees: cudaEventDestroy failed");
-    immediateDirectFree(e.ptr, e.size, e.deviceId, e.isHostAlloc);
+    immediateDirectFree(e.ptr, e.size, e.deviceId, e.isHostAlloc, e.isManagedHostFailover);
   }
 }
 
@@ -3476,6 +3513,8 @@ void CudaMemoryPool::releaseAll() {
         }
       }
       directAllocations_.clear();
+      managedHostFailoverAllocations_.clear();
+      managedHostFailoverBytesUsed_.store(0);
 
       // Free persistent capture-safe allocations from allocateDirect() on their
       // dedicated streams (pool memory → cudaFreeAsync), then destroy the streams.

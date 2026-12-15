@@ -62,6 +62,7 @@
 #include <ops/ops.h>
 #include <types/saturating_cast.h>
 
+#include <memory>
 #include <string>
 
 #include "execution/cuda/LaunchDims.h"
@@ -275,13 +276,6 @@ static void prefixScan_(LaunchContext* context, scalar::Ops op, const void* vx, 
   sd::DebugHelper::checkErrorCode(stream, "prefixScanKernel failed");
 }
 
-BUILD_DOUBLE_TEMPLATE(void prefixScan_,
-                      (LaunchContext * context, scalar::Ops op, const void* vx, const LongType* xLineShapeInfo,
-                       const LongType* xLineOffsets, void* vz, const LongType* zLineShapeInfo,
-                       const LongType* zLineOffsets, LongType numLines, LongType lineLength, bool exclusive,
-                       bool reverse),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
-
 ///////////////////////////////////////////////////////////////////
 // The input and output types are independent: the kernel converts each input element into the output's accumulator.
 static void prefixValidate(scalar::Ops op, NDArray* x, NDArray* z) {
@@ -291,20 +285,76 @@ static void prefixValidate(scalar::Ops op, NDArray* x, NDArray* z) {
     THROW_EXCEPTION("prefix (cumsum/cumprod): input and output lengths must be equal");
 }
 
+template <typename Z>
+static void prefixDispatchWhole_(LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, bool exclusive,
+                                 bool reverse) {
+  using AggT = typename simdOps::AggregateType<Z>::type;
+  const LongType length = x->lengthOf();
+  if (x->dataType() == z->dataType()) {
+    NDArray::prepareSpecialUse({z}, {x});
+    prefixScan_<Z, Z>(context, op, x->specialBuffer(), x->specialShapeInfo(), nullptr, z->specialBuffer(),
+                      z->specialShapeInfo(), nullptr, 1, length, exclusive, reverse);
+    NDArray::registerSpecialUse({z}, {x});
+    return;
+  }
+  const DataType aggType = DataTypeUtils::fromT<AggT>();
+  std::unique_ptr<NDArray> castX;
+  NDArray* src = x;
+  if (x->dataType() != aggType) {
+    castX.reset(x->cast(aggType));
+    src = castX.get();
+  }
+  NDArray::prepareSpecialUse({z}, {src});
+  prefixScan_<AggT, Z>(context, op, src->specialBuffer(), src->specialShapeInfo(), nullptr, z->specialBuffer(),
+                       z->specialShapeInfo(), nullptr, 1, length, exclusive, reverse);
+  NDArray::registerSpecialUse({z}, {src});
+}
+
+template <typename Z>
+static void prefixDispatchDims_(LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z,
+                                const std::vector<LongType>& dims, bool exclusive, bool reverse) {
+  using AggT = typename simdOps::AggregateType<Z>::type;
+  const bool sameType = (x->dataType() == z->dataType());
+  const DataType aggType = DataTypeUtils::fromT<AggT>();
+  std::unique_ptr<NDArray> castX;
+  NDArray* src = x;
+  if (!sameType && x->dataType() != aggType) {
+    castX.reset(x->cast(aggType));
+    src = castX.get();
+  }
+
+  std::vector<LongType> xDims(dims);
+  std::vector<LongType> zDims(dims);
+  auto xPack = ConstantTadHelper::getInstance().tadForDimensions(src->shapeInfo(), xDims.data(),
+                                                                 static_cast<LongType>(xDims.size()));
+  auto zPack = ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(), zDims.data(),
+                                                                 static_cast<LongType>(zDims.size()));
+  const LongType numLines = xPack->numberOfTads();
+  const LongType lineLength = shape::length(xPack->primaryShapeInfo());
+  if (zPack->numberOfTads() != numLines || shape::length(zPack->primaryShapeInfo()) != lineLength)
+    THROW_EXCEPTION("prefix (cumsum/cumprod): input and output TADs along the scan dimensions differ");
+  if (numLines == 0 || lineLength == 0) return;
+
+  NDArray::prepareSpecialUse({z}, {src});
+  const LongType* xLineShapeInfo = xPack->specialShapeInfo();
+  const LongType* xLineOffsets = xPack->specialOffsets();
+  const LongType* zLineShapeInfo = zPack->specialShapeInfo();
+  const LongType* zLineOffsets = zPack->specialOffsets();
+  if (sameType) {
+    prefixScan_<Z, Z>(context, op, src->specialBuffer(), xLineShapeInfo, xLineOffsets, z->specialBuffer(),
+                      zLineShapeInfo, zLineOffsets, numLines, lineLength, exclusive, reverse);
+  } else {
+    prefixScan_<AggT, Z>(context, op, src->specialBuffer(), xLineShapeInfo, xLineOffsets, z->specialBuffer(),
+                         zLineShapeInfo, zLineOffsets, numLines, lineLength, exclusive, reverse);
+  }
+  NDArray::registerSpecialUse({z}, {src});
+}
+
 void prefix(LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse) {
   prefixValidate(op, x, z);
   const LongType length = x->lengthOf();
   if (length == 0) return;
-
-  NDArray::prepareSpecialUse({z}, {x});
-  const LongType* xShapeInfo = x->specialShapeInfo();
-  const LongType* zShapeInfo = z->specialShapeInfo();
-  const LongType numLines = 1;
-  BUILD_DOUBLE_SELECTOR(x->dataType(), z->dataType(), prefixScan_,
-                        (context, op, x->specialBuffer(), xShapeInfo, nullptr, z->specialBuffer(), zShapeInfo, nullptr,
-                         numLines, length, exclusive, reverse),
-                        SD_COMMON_TYPES, SD_COMMON_TYPES);
-  NDArray::registerSpecialUse({z}, {x});
+  BUILD_SINGLE_SELECTOR(z->dataType(), prefixDispatchWhole_, (context, op, x, z, exclusive, reverse), SD_COMMON_TYPES);
 }
 
 void prefix(LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, const std::vector<LongType>& dims,
@@ -316,29 +366,8 @@ void prefix(LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, cons
   }
   prefixValidate(op, x, z);
   if (x->lengthOf() == 0) return;
-
-  std::vector<LongType> xDims(dims);
-  std::vector<LongType> zDims(dims);
-  auto xPack = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), xDims.data(),
-                                                                 static_cast<LongType>(xDims.size()));
-  auto zPack = ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(), zDims.data(),
-                                                                 static_cast<LongType>(zDims.size()));
-  const LongType numLines = xPack->numberOfTads();
-  const LongType lineLength = shape::length(xPack->primaryShapeInfo());
-  if (zPack->numberOfTads() != numLines || shape::length(zPack->primaryShapeInfo()) != lineLength)
-    THROW_EXCEPTION("prefix (cumsum/cumprod): input and output TADs along the scan dimensions differ");
-  if (numLines == 0 || lineLength == 0) return;
-
-  NDArray::prepareSpecialUse({z}, {x});
-  const LongType* xLineShapeInfo = xPack->specialShapeInfo();
-  const LongType* xLineOffsets = xPack->specialOffsets();
-  const LongType* zLineShapeInfo = zPack->specialShapeInfo();
-  const LongType* zLineOffsets = zPack->specialOffsets();
-  BUILD_DOUBLE_SELECTOR(x->dataType(), z->dataType(), prefixScan_,
-                        (context, op, x->specialBuffer(), xLineShapeInfo, xLineOffsets, z->specialBuffer(),
-                         zLineShapeInfo, zLineOffsets, numLines, lineLength, exclusive, reverse),
-                        SD_COMMON_TYPES, SD_COMMON_TYPES);
-  NDArray::registerSpecialUse({z}, {x});
+  BUILD_SINGLE_SELECTOR(z->dataType(), prefixDispatchDims_, (context, op, x, z, dims, exclusive, reverse),
+                        SD_COMMON_TYPES);
 }
 
 ///////////////////////////////////////////////////////////////////

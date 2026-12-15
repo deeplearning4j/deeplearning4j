@@ -579,6 +579,7 @@ class SD_LIB_EXPORT CudaMemoryPool {
   mutable std::mutex fallbackAllocMutex_;  // mutable for isPinnedHostAllocation() const
   std::atomic<size_t> pinnedHostBytesUsed_{0};   // cumulative pinned host bytes currently allocated
   std::atomic<size_t> pinnedHostBytesLimit_{0};   // max allowed pinned host bytes (0 = unlimited)
+  std::atomic<size_t> managedHostFailoverBytesUsed_{0};  // cumulative host-resident UVM failover bytes (Step 2)
 
   // Streams that have had cudaFreeAsync issued on them, per device, with the generation of every
   // thread that issued a free there (kSharedDirtyOwner = the pool's own never-captured allocation
@@ -637,6 +638,11 @@ class SD_LIB_EXPORT CudaMemoryPool {
   // from reclaiming freed intermediate memory).
   mutable std::mutex directAllocMutex_;
   std::unordered_map<void*, size_t> directAllocations_;
+  // Subset of directAllocations_ created by allocateFailover() Step 2 (cudaMallocManaged
+  // with cudaMemAdviseSetPreferredLocation(cudaCpuDeviceId)). Guarded by directAllocMutex_.
+  // Tracked separately from GPU-resident direct weights so host-budget accounting only
+  // counts host-resident failover bytes and releases them when cudaFree actually runs.
+  std::unordered_map<void*, size_t> managedHostFailoverAllocations_;
 
   // Persistent capture-safe allocations from allocateDirect(): ptr → {size, deviceId}.
   // Allocated via cudaMallocAsync on a dedicated non-capturing stream so they survive
@@ -664,6 +670,7 @@ class SD_LIB_EXPORT CudaMemoryPool {
     bool isHostAlloc;   // true → cudaFreeHost, false → cudaFree
     // Further events that must also complete (deferPinnedHostFree: one per other device in use).
     std::vector<void*> extraReadyEvents;
+    bool isManagedHostFailover = false;
   };
   std::vector<DeferredDirectFree> deferredDirectFrees_;
   std::mutex deferredFreeMutex_;
@@ -672,12 +679,14 @@ class SD_LIB_EXPORT CudaMemoryPool {
   std::vector<void*> pinnedHostFreesAwaitingEvents_;
   // Enqueue a deferred free ordered after orderStream's current work; frees
   // immediately (legacy behavior) when no orderable stream exists.
-  void deferDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc, cudaStream_t orderStream);
+  void deferDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc, cudaStream_t orderStream,
+                       bool isManagedHostFailover = false);
   // Reap deferred entries whose events completed; force=true frees everything
   // regardless of event state (teardown only).
   void drainDeferredDirectFrees(bool force = false);
   // The raw synchronous free (device-switch guard + error handling).
-  void immediateDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc);
+  void immediateDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc,
+                           bool isManagedHostFailover = false);
 
   // Dedicated per-device allocation streams used ONLY by allocateDirect()/its frees.
   // Created lazily, NEVER passed into a CUDA graph capture, so cudaMallocAsync on them

@@ -43,6 +43,7 @@ limitations under the License.
 #include "execution/cuda/LaunchDims.h"
 #include <system/selective_rendering.h>
 
+#include <memory>
 #include <type_traits>
 
 namespace sd {
@@ -332,15 +333,22 @@ Status resizeNeighborFunctor(LaunchContext* context, NDArray * images, int const
                                  NDArray* output) {
   if (!imageResizeTypesValid(images, output, true))
     return Logger::logStatusMsg(Status::BAD_INPUT, "resize_nearest_neighbor: invalid input/output dtype pair");
-  // A copy: an integer image also resizes into integer storage (its own type by default), exactly.
+  // Nearest-neighbor resize copies pixels with zero arithmetic; pre-cast mixed-dtype inputs once
+  // to output->dataType() (zero-copy when same type) so we instantiate 12x3 instead of 112x3 kernels.
+  std::unique_ptr<NDArray> castedImages;
+  NDArray* src = images;
+  if (images->dataType() != output->dataType()) {
+    castedImages.reset(images->cast(output->dataType()));
+    src = castedImages.get();
+  }
   if (output->isZ()) {
-    BUILD_DOUBLE_SELECTOR(images->dataType(), output->dataType(), return resizeNeighborFunctor_,
-                          (context, images, width, height, coorMode, nearestMode, alignCorner, output),
-                          SD_INTEGER_TYPES, SD_INTEGER_TYPES);
+    BUILD_SINGLE_SELECTOR_TWICE(output->dataType(), return resizeNeighborFunctor_,
+                                (context, src, width, height, coorMode, nearestMode, alignCorner, output),
+                                SD_INTEGER_TYPES);
   } else {
-    BUILD_DOUBLE_SELECTOR(images->dataType(), output->dataType(), return resizeNeighborFunctor_,
-                          (context, images, width, height, coorMode, nearestMode, alignCorner, output),
-                          SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
+    BUILD_SINGLE_SELECTOR_TWICE(output->dataType(), return resizeNeighborFunctor_,
+                                (context, src, width, height, coorMode, nearestMode, alignCorner, output),
+                                SD_FLOAT_TYPES);
   }
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeNeighbor: unsupported data type.");
 }
@@ -797,18 +805,51 @@ void cropAndResizeFunctor_(LaunchContext* context, NDArray * images, NDArray * b
   NDArray::registerSpecialUse({crops}, {images, boxes, indices});
 }
 
+template <typename T>
+static void cropAndResizeFloatBoxes_(LaunchContext* context, NDArray* images, NDArray* boxes,
+                                     NDArray* indices, NDArray* cropSize, int method, double extrapolationVal,
+                                     NDArray* crops) {
+  cropAndResizeFunctor_<T, float, LongType>(context, images, boxes, indices, cropSize, method, extrapolationVal, crops);
+}
+
+template <typename T>
+static void cropAndResizeDoubleBoxes_(LaunchContext* context, NDArray* images, NDArray* boxes,
+                                      NDArray* indices, NDArray* cropSize, int method, double extrapolationVal,
+                                      NDArray* crops) {
+  cropAndResizeFunctor_<T, double, LongType>(context, images, boxes, indices, cropSize, method, extrapolationVal, crops);
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 void cropAndResizeFunctor(LaunchContext* context, NDArray * images, NDArray * boxes,
                           NDArray * indices, NDArray * cropSize, int method, double extrapolationVal,
                           NDArray* crops) {
-  BUILD_TRIPLE_SELECTOR(images->dataType(), boxes->dataType(), indices->dataType(), cropAndResizeFunctor_,
-                        (context, images, boxes, indices, cropSize, method, extrapolationVal, crops), SD_NUMERIC_TYPES,
-                        SD_FLOAT_TYPES, SD_INTEGER_TYPES);
+  // Normalize the small [numBoxes] integer index array to INT64 (lossless for all SD_INTEGER_TYPES)
+  // and [numBoxes, 4] box coords to FLOAT32 unless DOUBLE (preserving PosT bit-for-bit across all
+  // SD_FLOAT_TYPES). Reduces 12 x 4 x 8 = 384 triple-template instantiations to 24 (16x smaller),
+  // eliminating MSVC fatal error C1060 on 16 GiB Windows CUDA runners.
+  std::unique_ptr<NDArray> idx64;
+  NDArray* idxSrc = indices;
+  if (indices->dataType() != DataType::INT64) {
+    idx64.reset(indices->cast(DataType::INT64));
+    idxSrc = idx64.get();
+  }
+
+  if (boxes->dataType() == DataType::DOUBLE) {
+    BUILD_SINGLE_SELECTOR(images->dataType(), cropAndResizeDoubleBoxes_,
+                          (context, images, boxes, idxSrc, cropSize, method, extrapolationVal, crops),
+                          SD_NUMERIC_TYPES);
+  } else {
+    std::unique_ptr<NDArray> boxesF32;
+    NDArray* boxSrc = boxes;
+    if (boxes->dataType() != DataType::FLOAT32) {
+      boxesF32.reset(boxes->cast(DataType::FLOAT32));
+      boxSrc = boxesF32.get();
+    }
+    BUILD_SINGLE_SELECTOR(images->dataType(), cropAndResizeFloatBoxes_,
+                          (context, images, boxSrc, idxSrc, cropSize, method, extrapolationVal, crops),
+                          SD_NUMERIC_TYPES);
+  }
 }
-BUILD_TRIPLE_TEMPLATE( void cropAndResizeFunctor_,
-                      (sd::LaunchContext * context, NDArray * images, NDArray * boxes, NDArray * indices,
-                       NDArray * cropSize, int method, double extrapolationVal, NDArray* crops),
-                      SD_NUMERIC_TYPES, SD_FLOAT_TYPES, SD_INTEGER_TYPES);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

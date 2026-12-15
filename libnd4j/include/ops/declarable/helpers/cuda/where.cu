@@ -25,6 +25,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <memory>
 #include <ops/declarable/helpers/where.h>
 #include <ops/declarable/helpers/prefix.h>
 #include <system/op_boilerplate.h>
@@ -124,12 +125,11 @@ SD_KERNEL static void computeFlagsKernel(const void* vx, const LongType* xShapeI
 //////////////////////////////////////////////////////////////////////////
 // Kernel to write coordinates using pre-computed positions from prefix sum.
 // positions[i] gives the output row index for element i (if it's a true element).
-template <typename T, typename Z>
-SD_KERNEL static void writeOrderedCoordinatesKernel(const void* vx, const LongType* xShapeInfo,
+template <typename Z>
+SD_KERNEL static void writeOrderedCoordinatesKernel(const LongType* xShapeInfo,
                                                      void* vz, const LongType* zShapeInfo,
                                                      const LongType* positions,
                                                      const LongType* flags, int axis) {
-    const auto x = reinterpret_cast<const T*>(vx);
     auto z = reinterpret_cast<Z*>(vz);
 
     __shared__ LongType xLen;
@@ -364,24 +364,24 @@ static void computeFlagsLauncher(const cudaStream_t* stream, const void* vx,
 
 //////////////////////////////////////////////////////////////////////////
 // Host launcher for writing ordered coordinates
-template <typename T, typename Z>
-static void writeOrderedCoordinatesLauncher(const cudaStream_t* stream, const void* vx,
+template <typename Z>
+static void writeOrderedCoordinatesLauncher(const cudaStream_t* stream,
                                              const LongType* xShapeInfo, void* vz,
                                              const LongType* zShapeInfo,
                                              const LongType* positions,
                                              const LongType* flags,
                                              LongType length, int axis) {
     dim3 whereDims = getLaunchDims("where");
-    writeOrderedCoordinatesKernel<T, Z><<<whereDims.x, whereDims.y, whereDims.z, *stream>>>(
-        vx, xShapeInfo, vz, zShapeInfo, positions, flags, axis);
+    writeOrderedCoordinatesKernel<Z><<<whereDims.x, whereDims.y, whereDims.z, *stream>>>(
+        xShapeInfo, vz, zShapeInfo, positions, flags, axis);
     if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream)))
         DebugHelper::checkGlobalErrorCode("writeOrderedCoordinatesKernel failed");
 }
 
 #if NOT_EXCLUDED(OP_Where) || NOT_EXCLUDED(OP_select)
 //////////////////////////////////////////////////////////////////////////
-// Host launcher for element-wise where
-template <typename T, typename X>
+// Host launcher for element-wise where (condition normalized to BOOL)
+template <typename X>
 static void whereElementWiseLauncher(const cudaStream_t* stream,
                                       const void* vcond, const LongType* condShapeInfo,
                                       const void* vx, const LongType* xShapeInfo,
@@ -391,15 +391,15 @@ static void whereElementWiseLauncher(const cudaStream_t* stream,
     dim3 whereDims = getLaunchDims("where");
     if (whereDims.x == 0 || whereDims.y == 0 || whereDims.y > SD_MAX_NUM_THREADS)
         THROW_EXCEPTION("where/select: invalid where launch dimensions");
-    whereElementWiseKernel<T, X><<<whereDims.x, whereDims.y, whereDims.z, *stream>>>(
+    whereElementWiseKernel<bool, X><<<whereDims.x, whereDims.y, whereDims.z, *stream>>>(
         vcond, condShapeInfo, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, selectSlices);
     if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream)))
         DebugHelper::checkGlobalErrorCode("whereElementWiseKernel failed");
 }
 
 //////////////////////////////////////////////////////////////////////////
-// Host launcher for TAD-based where
-template <typename T, typename X>
+// Host launcher for TAD-based where (condition normalized to BOOL)
+template <typename X>
 static void whereTadLauncher(const cudaStream_t* stream,
                               const void* vcond, const LongType* condShapeInfo,
                               const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
@@ -407,7 +407,7 @@ static void whereTadLauncher(const cudaStream_t* stream,
                               void* vz, const LongType* zTadShapeInfo, const LongType* zTadOffsets,
                               LongType numTads, LongType tadLen) {
     dim3 whereDims = getLaunchDims("where");
-    whereTadKernel<T, X><<<whereDims.x, whereDims.y, whereDims.z, *stream>>>(
+    whereTadKernel<bool, X><<<whereDims.x, whereDims.y, whereDims.z, *stream>>>(
         vcond, condShapeInfo, vx, xTadShapeInfo, xTadOffsets,
         vy, yTadShapeInfo, yTadOffsets, vz, zTadShapeInfo, zTadOffsets,
         numTads, tadLen);
@@ -456,12 +456,12 @@ void _where(LaunchContext* context, NDArray& condition, NDArray& output, memory:
     NDArray positions('c', tempShape, INT64, context);
     wherePositions(context, condition, flags, positions);
     NDArray::prepareSpecialUse({&output}, {&condition, &flags, &positions});
-    BUILD_DOUBLE_SELECTOR(condition.dataType(), output.dataType(), writeOrderedCoordinatesLauncher,
-                          (stream, condition.specialBuffer(), condition.specialShapeInfo(),
+    BUILD_SINGLE_SELECTOR(output.dataType(), writeOrderedCoordinatesLauncher,
+                          (stream, condition.specialShapeInfo(),
                            output.specialBuffer(), output.specialShapeInfo(),
                            reinterpret_cast<const LongType*>(positions.specialBuffer()),
                            reinterpret_cast<const LongType*>(flags.specialBuffer()), xLen, -1),
-                          SD_COMMON_TYPES, SD_NUMERIC_TYPES);
+                          SD_NUMERIC_TYPES);
     NDArray::registerSpecialUse({&output}, {&condition, &flags, &positions});
 }
 
@@ -474,21 +474,27 @@ void _whereElementWise(LaunchContext* context, NDArray& condition, NDArray& x, N
         return;
     }
 
-    NDArray::prepareSpecialUse({&output}, {&condition, &x, &y});
+    std::unique_ptr<NDArray> boolCond;
+    NDArray* condSrc = &condition;
+    if (condition.dataType() != DataType::BOOL) {
+        boolCond.reset(condition.cast(DataType::BOOL));
+        condSrc = boolCond.get();
+    }
 
-    auto condType = condition.dataType();
+    NDArray::prepareSpecialUse({&output}, {condSrc, &x, &y});
+
     auto xType = x.dataType();
 
-    BUILD_DOUBLE_SELECTOR(condType, xType, whereElementWiseLauncher,
+    BUILD_SINGLE_SELECTOR(xType, whereElementWiseLauncher,
                           (context->getCudaStream(),
-                           condition.specialBuffer(), condition.specialShapeInfo(),
+                           condSrc->specialBuffer(), condSrc->specialShapeInfo(),
                            x.specialBuffer(), x.specialShapeInfo(),
                            y.specialBuffer(), y.specialShapeInfo(),
                            output.specialBuffer(), output.specialShapeInfo(),
                            output.lengthOf(), selectSlices),
-                          SD_COMMON_TYPES, SD_COMMON_TYPES);
+                          SD_COMMON_TYPES);
 
-    NDArray::registerSpecialUse({&output}, {&condition, &x, &y});
+    NDArray::registerSpecialUse({&output}, {condSrc, &x, &y});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -516,22 +522,28 @@ void _whereTad(LaunchContext* context, NDArray& condition, NDArray& x, NDArray& 
         THROW_EXCEPTION("where TAD selection: one condition element per TAD is required");
     }
 
-    NDArray::prepareSpecialUse({&output}, {&condition, &x, &y});
+    std::unique_ptr<NDArray> boolCond;
+    NDArray* condSrc = &condition;
+    if (condition.dataType() != DataType::BOOL) {
+        boolCond.reset(condition.cast(DataType::BOOL));
+        condSrc = boolCond.get();
+    }
 
-    auto condType = condition.dataType();
+    NDArray::prepareSpecialUse({&output}, {condSrc, &x, &y});
+
     auto xType = x.dataType();
 
     // Launch TAD kernel using launcher
-    BUILD_DOUBLE_SELECTOR(condType, xType, whereTadLauncher,
+    BUILD_SINGLE_SELECTOR(xType, whereTadLauncher,
                           (context->getCudaStream(),
-                           condition.specialBuffer(), condition.specialShapeInfo(),
+                           condSrc->specialBuffer(), condSrc->specialShapeInfo(),
                            x.specialBuffer(), packX->specialShapeInfo(), packX->specialOffsets(),
                            y.specialBuffer(), packY->specialShapeInfo(), packY->specialOffsets(),
                            output.specialBuffer(), packZ->specialShapeInfo(), packZ->specialOffsets(),
                            numTads, tadLen),
-                          SD_COMMON_TYPES, SD_COMMON_TYPES);
+                          SD_COMMON_TYPES);
 
-    NDArray::registerSpecialUse({&output}, {&condition, &x, &y});
+    NDArray::registerSpecialUse({&output}, {condSrc, &x, &y});
 }
 
 #endif  // OP_Where
@@ -621,30 +633,33 @@ SD_KERNEL static void whereNpSelectKernel(const bool* condition, const LongType*
     }
 }
 
-template <typename X, typename Y>
+template <typename X>
 static void whereNpSelectLauncher(LaunchContext* context, NDArray& condition, NDArray& x, NDArray& y,
                                    NDArray& output, const LongType* positions, bool rowMask) {
     const auto dims = getLaunchDims("where");
     if (dims.x == 0 || dims.y == 0 || dims.y > SD_MAX_NUM_THREADS)
         THROW_EXCEPTION("where_np: invalid where launch dimensions");
     auto stream = context->getCudaStream();
-    whereNpSelectKernel<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(
+    whereNpSelectKernel<X, X><<<dims.x, dims.y, dims.z, *stream>>>(
         reinterpret_cast<const bool*>(condition.specialBuffer()), condition.specialShapeInfo(),
         reinterpret_cast<const X*>(x.specialBuffer()), x.specialShapeInfo(),
-        y.isEmpty() ? nullptr : reinterpret_cast<const Y*>(y.specialBuffer()), y.specialShapeInfo(),
+        y.isEmpty() ? nullptr : reinterpret_cast<const X*>(y.specialBuffer()), y.specialShapeInfo(),
         reinterpret_cast<X*>(output.specialBuffer()), output.specialShapeInfo(), positions, rowMask, y.isScalar());
     if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("where_np selection failed");
 }
-BUILD_DOUBLE_TEMPLATE(void whereNpSelectLauncher,
-                      (LaunchContext* context, NDArray& condition, NDArray& x, NDArray& y, NDArray& output,
-                       const LongType* positions, bool rowMask), SD_COMMON_TYPES, SD_COMMON_TYPES);
 
 static void whereNpSelect(LaunchContext* context, NDArray& condition, NDArray& x, NDArray& y,
                            NDArray& output, const LongType* positions, bool rowMask) {
-    NDArray::prepareSpecialUse({&output}, {&condition, &x, &y});
-    BUILD_DOUBLE_SELECTOR(x.dataType(), y.dataType(), whereNpSelectLauncher,
-                          (context, condition, x, y, output, positions, rowMask), SD_COMMON_TYPES, SD_COMMON_TYPES);
-    NDArray::registerSpecialUse({&output}, {&condition, &x, &y});
+    std::unique_ptr<NDArray> typedY;
+    NDArray* ySrc = &y;
+    if (!y.isEmpty() && y.dataType() != x.dataType()) {
+        typedY.reset(y.cast(x.dataType()));
+        ySrc = typedY.get();
+    }
+    NDArray::prepareSpecialUse({&output}, {&condition, &x, ySrc});
+    BUILD_SINGLE_SELECTOR(x.dataType(), whereNpSelectLauncher,
+                          (context, condition, x, *ySrc, output, positions, rowMask), SD_COMMON_TYPES);
+    NDArray::registerSpecialUse({&output}, {&condition, &x, ySrc});
 }
 
 void _whereNpScalarBroadcast(LaunchContext* context, NDArray& condition, NDArray& x,
@@ -680,7 +695,7 @@ void _whereNpCoordinates(LaunchContext* context, NDArray& condition, const std::
     wherePositions(context, condition, flags, positions);
     NDArray::prepareSpecialUse(outputs, {&condition, &flags, &positions});
     for (int axis = 0; axis < condition.rankOf(); ++axis) {
-        writeOrderedCoordinatesLauncher<bool, LongType>(context->getCudaStream(), condition.specialBuffer(),
+        writeOrderedCoordinatesLauncher<LongType>(context->getCudaStream(),
             condition.specialShapeInfo(), outputs[axis]->specialBuffer(), outputs[axis]->specialShapeInfo(),
             reinterpret_cast<const LongType*>(positions.specialBuffer()),
             reinterpret_cast<const LongType*>(flags.specialBuffer()), condition.lengthOf(), axis);
@@ -695,37 +710,10 @@ BUILD_SINGLE_TEMPLATE(void computeFlagsLauncher,
                        LongType* flags, LongType length),
                       SD_COMMON_TYPES);
 
-BUILD_DOUBLE_TEMPLATE(void writeOrderedCoordinatesLauncher,
-                      (const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
-                       void* vz, const LongType* zShapeInfo, const LongType* positions,
-                       const LongType* flags, LongType length, int axis),
-                      SD_COMMON_TYPES, SD_NUMERIC_TYPES);
-
-#if NOT_EXCLUDED(OP_Where) || NOT_EXCLUDED(OP_select)
-BUILD_DOUBLE_TEMPLATE(void whereElementWiseLauncher,
-                      (const cudaStream_t* stream, const void* vcond, const LongType* condShapeInfo,
-                       const void* vx, const LongType* xShapeInfo, const void* vy, const LongType* yShapeInfo,
-                       void* vz, const LongType* zShapeInfo, LongType length, bool selectSlices),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
-
-#endif
-
 BUILD_SINGLE_TEMPLATE(void countTrueElementsLauncher,
                       (const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
                        LongType* count, LongType length),
                       SD_COMMON_TYPES);
-
-#if NOT_EXCLUDED(OP_Where)
-BUILD_DOUBLE_TEMPLATE(void whereTadLauncher,
-                      (const cudaStream_t* stream,
-                       const void* vcond, const LongType* condShapeInfo,
-                       const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
-                       const void* vy, const LongType* yTadShapeInfo, const LongType* yTadOffsets,
-                       void* vz, const LongType* zTadShapeInfo, const LongType* zTadOffsets,
-                       LongType numTads, LongType tadLen),
-                      SD_COMMON_TYPES, SD_COMMON_TYPES);
-
-#endif
 
 }  // namespace helpers
 }  // namespace ops
