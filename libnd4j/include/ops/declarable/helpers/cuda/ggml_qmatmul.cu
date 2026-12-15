@@ -47,6 +47,8 @@
 #include <helpers/BlasDelegation.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
+#include <helpers/cublasHelper.h>
+#include <execution/ZludaRuntime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <graph/kernelspec/VendorTensorLayout.h>
 #include <system/Environment.h>
@@ -514,13 +516,36 @@ static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t 
     return p;
 }
 
-static bool qmatmulSupportsCublasTypes(DataType actType, DataType outType,
+static int qmatmulDeviceSmMajor(int device) {
+    static int cachedMajor[16] = {};
+    if (device < 0 || device >= 16) return 0;
+    int major = cachedMajor[device];
+    if (major <= 0) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || major <= 0) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "qmatmulDeviceSmMajor");
+            major = 0;
+        }
+        cachedMajor[device] = major;
+    }
+    return major;
+}
+
+static bool qmatmulSupportsCublasTypes(DataType actType, DataType outType, int device,
                                        cudaDataType* wAndACudaType, cudaDataType* outCudaType,
                                        cublasComputeType_t* computeType) {
     if (actType == DataType::FLOAT32 && outType == DataType::FLOAT32) {
         *wAndACudaType = CUDA_R_32F;
         *outCudaType = CUDA_R_32F;
-        *computeType = CUBLAS_COMPUTE_32F;
+        // cublasGemmEx with explicit CUBLAS_COMPUTE_32F ignores handle-level
+        // CUBLAS_TF32_TENSOR_OP_MATH and forces SIMT SGEMM. Use FAST_TF32 when
+        // the caller opted into cublasTf32Enabled() (e.g. applyOptimalLLMConfig),
+        // we are outside a deterministic window, and the GPU has sm_80+ Tensor Cores.
+        const bool allowTf32 = !tl_cublasLtDisabled &&
+                               !CublasHelper::inDeterministicWindow() &&
+                               sd::Environment::getInstance().cublasTf32Enabled() &&
+                               !zluda::isZludaRuntimeAvailable() &&
+                               qmatmulDeviceSmMajor(device) >= 8;
+        *computeType = allowTf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
         return true;
     }
     if (actType == DataType::HALF && (outType == DataType::HALF || outType == DataType::FLOAT32)) {
@@ -555,7 +580,8 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
     cudaDataType wAndACudaType = CUDA_R_32F;
     cudaDataType outCudaType = CUDA_R_32F;
     cublasComputeType_t computeType = CUBLAS_COMPUTE_32F;
-    if (!qmatmulSupportsCublasTypes(actType, outType, &wAndACudaType, &outCudaType, &computeType)) {
+    if (!qmatmulSupportsCublasTypes(actType, outType, context->getDeviceID(),
+                                    &wAndACudaType, &outCudaType, &computeType)) {
         return false;
     }
 

@@ -540,6 +540,7 @@ static void detectBufferAliasing(int ki,
         }
       }
     }
+    int dbAliasCount = 0;
     for (int si = 0; si < totalOutputSlots; si++) {
       const int producerOp = dsp::findSegmentOutputProducer(
           slots, segEndSlot + 1, skStartSlot, skEndSlot,
@@ -548,18 +549,12 @@ static void detectBufferAliasing(int ki,
       if (!outputSlots[si] || !outputSlots[si]->dataBuffer()) continue;
       auto it = outputDbSlots.find(outputSlots[si]->dataBuffer());
       if (it != outputDbSlots.end()) {
-        DSP_DIAG(VERIFY, "DATABUFFER ALIAS: subK[%d] [%d-%d] output slot %d and "
-                 "external slot %d (%s) share same DataBuffer %p",
-                 ki, skStartSlot, skEndSlot,
-                 it->second, si,
-                 [&]() {
-                   const int producerOp = dsp::findSegmentOutputProducer(
-                       slots, segEndSlot + 1, skStartSlot, skEndSlot,
-                       totalOutputSlots, si);
-                   return producerOp >= 0 ? slots[producerOp].ident.opName.c_str() : "?";
-                 }(),
-                 static_cast<void*>(outputSlots[si]->dataBuffer()));
+        dbAliasCount++;
       }
+    }
+    if (dbAliasCount > 0) {
+      DSP_DIAG(VERIFY, "DATABUFFER ALIAS SUMMARY: subK[%d] [%d-%d] %d aliased external slots",
+               ki, skStartSlot, skEndSlot, dbAliasCount);
     }
   }
 }

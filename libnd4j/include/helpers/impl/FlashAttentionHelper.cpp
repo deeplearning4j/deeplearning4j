@@ -5049,8 +5049,14 @@ void FlashAttentionHelper::forward4D(
 
     // Window rows of another dtype are cast on the device (workspace) so the kernels read them in
     // the query dtype, like the cache they were scattered into.
-    NDArray* k = inQueryType(key, "forward4d_windowKeyCast");
-    NDArray* v = inQueryType(value, "forward4d_windowValueCast");
+    // On CUDA output-only paths (no aux scores/logits), fusedGQADecodeCuda natively reads
+    // HALF/BFLOAT16 KV caches with FLOAT32 queries without materializing full maxKvLen casts.
+    const bool nativeMixedKvCuda =
+        cudaBuild && !needScores && !needLogits && qType == DataType::FLOAT32 &&
+        key->dataType() == value->dataType() &&
+        (key->dataType() == DataType::HALF || key->dataType() == DataType::BFLOAT16);
+    NDArray* k = nativeMixedKvCuda ? key : inQueryType(key, "forward4d_windowKeyCast");
+    NDArray* v = nativeMixedKvCuda ? value : inQueryType(value, "forward4d_windowValueCast");
     // A window without rows has no row to read, so nothing to cast.
     if (!curK->isEmpty()) curK = inQueryType(curK, "forward4d_curKCast");
     if (!curV->isEmpty()) curV = inQueryType(curV, "forward4d_curVCast");
@@ -5162,8 +5168,12 @@ void FlashAttentionHelper::forward4D(
     // both are required here (the bias is cast; a transposed bias was flipped above).
     bool isDecode = (seqLenQ == 1);
     bool directGqaRows = seqLenQ > 1 && headsPerKvHead > 1;
-    if (supportedType && validGqaLayout && directKernelTypes && directBiasReadable
-        && (isDecode || directGqaRows) && !needScores && !needLogits) {
+    bool nativeMixedKvDirect =
+        qType == DataType::FLOAT32 && output->dataType() == DataType::FLOAT32 &&
+        key->dataType() == value->dataType() &&
+        (key->dataType() == DataType::HALF || key->dataType() == DataType::BFLOAT16);
+    if (supportedType && validGqaLayout && (directKernelTypes || nativeMixedKvDirect) && directBiasReadable
+        && (isDecode || directGqaRows || (nativeMixedKvDirect && seqLenQ >= 32)) && !needScores && !needLogits) {
       fusedGQADecodeCuda(
           query, key, value, output, scale, config.isCausal,
           context, directBiasInKernelType(), nullptr, nullptr, nullptr, config.windowSize);
