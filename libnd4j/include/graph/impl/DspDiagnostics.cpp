@@ -531,6 +531,25 @@ void dspDiagRecord(uint32_t category, int slotId, int segmentId, int deviceId, c
   va_end(args);
 }
 
+static std::atomic<int64_t> gLastStdoutFlushUs{0};
+static constexpr int64_t kStdoutFlushIntervalUs = 10000;  // 10 ms
+
+static void writeDiagLineStdout(const char* line, size_t len, bool forceFlush) {
+  if (len == 0) return;
+  fwrite(line, 1, len, stdout);
+  if (forceFlush) {
+    fflush(stdout);
+    gLastStdoutFlushUs.store(nowUs(), std::memory_order_relaxed);
+    return;
+  }
+  const int64_t now = nowUs();
+  int64_t prev = gLastStdoutFlushUs.load(std::memory_order_relaxed);
+  if (now - prev >= kStdoutFlushIntervalUs &&
+      gLastStdoutFlushUs.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+    fflush(stdout);
+  }
+}
+
 void DspDiagnostics::recordEventV(uint32_t category, int slotId, int segmentId,
                                    int deviceId, const char* opName,
                                    int64_t timingUs, const char* fmt, va_list args) {
@@ -546,15 +565,19 @@ void DspDiagnostics::recordEventV(uint32_t category, int slotId, int segmentId,
     char probeBuf[DSP_DIAG_MSG_LEN];
     vsnprintf(probeBuf, DSP_DIAG_MSG_LEN, fmt, args);
     probeBuf[DSP_DIAG_MSG_LEN - 1] = '\0';
-    fprintf(stdout, "[DSP_DIAG] [REGISTRATION_PROBE] [%s] ",
-            probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN");
-    if (opName && opName[0]) fprintf(stdout, "(%s) ", opName);
-    fprintf(stdout, "%s\n", probeBuf);
-    fflush(stdout);
+    char lineBuf[DSP_DIAG_MSG_LEN + 256];
+    int n = (opName && opName[0])
+        ? snprintf(lineBuf, sizeof(lineBuf), "[DSP_DIAG] [REGISTRATION_PROBE] [%s] (%s) %s\n",
+                   probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN", opName, probeBuf)
+        : snprintf(lineBuf, sizeof(lineBuf), "[DSP_DIAG] [REGISTRATION_PROBE] [%s] %s\n",
+                   probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN", probeBuf);
+    if (n > 0) {
+      writeDiagLineStdout(lineBuf, static_cast<size_t>(n) < sizeof(lineBuf) ? static_cast<size_t>(n) : sizeof(lineBuf) - 1, false);
+    }
     return;
   }
   // A census or report probe on this thread (KernelSpecCensusProbeScope, held only by the report entry points): its
-  // events are not plan-execution events. Withhold them from the ring and its category stats, count them, and echo them
+  // events are not plan-execution events. Withhold them from the ring and its category stats, count them, and echo it
   // tagged CENSUS_PROBE when the operator asked for every event. The scope's depth is thread-local, so a production
   // compile on any other thread records as before.
   // VERIFY events (e.g., RowDispatchDescribe's SAMPLE_DESCRIBE_EQUIVALENCE) are only emitted when a caller explicitly
@@ -568,10 +591,15 @@ void DspDiagnostics::recordEventV(uint32_t category, int slotId, int segmentId,
     char probeBuf[DSP_DIAG_MSG_LEN];
     vsnprintf(probeBuf, DSP_DIAG_MSG_LEN, fmt, args);
     probeBuf[DSP_DIAG_MSG_LEN - 1] = '\0';
-    fprintf(stdout, "[DSP_DIAG] [CENSUS_PROBE] [%s] ", probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN");
-    if (opName && opName[0]) fprintf(stdout, "(%s) ", opName);
-    fprintf(stdout, "%s\n", probeBuf);
-    fflush(stdout);
+    char lineBuf[DSP_DIAG_MSG_LEN + 256];
+    int n = (opName && opName[0])
+        ? snprintf(lineBuf, sizeof(lineBuf), "[DSP_DIAG] [CENSUS_PROBE] [%s] (%s) %s\n",
+                   probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN", opName, probeBuf)
+        : snprintf(lineBuf, sizeof(lineBuf), "[DSP_DIAG] [CENSUS_PROBE] [%s] %s\n",
+                   probeCatIdx >= 0 ? sCategoryNames[probeCatIdx] : "UNKNOWN", probeBuf);
+    if (n > 0) {
+      writeDiagLineStdout(lineBuf, static_cast<size_t>(n) < sizeof(lineBuf) ? static_cast<size_t>(n) : sizeof(lineBuf) - 1, false);
+    }
     return;
   }
 
@@ -621,17 +649,32 @@ void DspDiagnostics::recordEventV(uint32_t category, int slotId, int segmentId,
   }
 
   // Echo to stdout if FULL level OR if debug+verbose is enabled
-  // (stdout is captured by surefire; stderr is not)
+  // (stdout is captured by surefire; stderr is not).
+  // Format into a single stack line and coalesce fflush(stdout) over 10ms intervals
+  // (always flushing immediately on FALLBACK/LIFECYCLE and plan boundaries) so
+  // FULL-level diagnostics do not burn hundreds of ms/step on per-line write syscalls.
   if (getLevel() == DSP_LEVEL_FULL || sd::Environment::getInstance().isDebugAndVerbose()) {
     int catIdx = categoryIndex(category);
     const char* catName = (catIdx >= 0) ? sCategoryNames[catIdx] : "UNKNOWN";
-    fprintf(stdout, "[DSP_DIAG] [%s] ", catName);
-    if (segmentId >= 0) fprintf(stdout, "seg[%d] ", segmentId);
-    if (slotId >= 0)    fprintf(stdout, "slot %d ", slotId);
-    if (opName && opName[0]) fprintf(stdout, "(%s) ", opName);
-    if (timingUs > 0)   fprintf(stdout, "%lldus ", static_cast<long long>(timingUs));
-    fprintf(stdout, "%s\n", msgBuf);
-    fflush(stdout);
+    char lineBuf[DSP_DIAG_MSG_LEN + 256];
+    size_t pos = 0;
+    const size_t cap = sizeof(lineBuf);
+    auto append = [&](const char* f, auto... a) {
+      if (pos + 1 >= cap) return;
+      int w = snprintf(lineBuf + pos, cap - pos, f, a...);
+      if (w > 0) {
+        size_t adv = static_cast<size_t>(w);
+        pos += (adv < cap - pos) ? adv : (cap - pos - 1);
+      }
+    };
+    append("[DSP_DIAG] [%s] ", catName);
+    if (segmentId >= 0) append("seg[%d] ", segmentId);
+    if (slotId >= 0)    append("slot %d ", slotId);
+    if (opName && opName[0]) append("(%s) ", opName);
+    if (timingUs > 0)   append("%lldus ", static_cast<long long>(timingUs));
+    append("%s\n", msgBuf);
+    const bool forceFlush = (category == DSP_DIAG_FALLBACK || category == DSP_DIAG_LIFECYCLE);
+    writeDiagLineStdout(lineBuf, pos, forceFlush);
   }
 }
 
@@ -647,9 +690,14 @@ void DspDiagnostics::beginPlanExecution(int numSlots, int numSegments) {
 }
 
 void DspDiagnostics::endPlanExecution() {
-  std::lock_guard<std::mutex> lock(eventMutex_);
-  if (planStartUs_ > 0) {
-    planTotalUs_ = nowUs() - planStartUs_;
+  {
+    std::lock_guard<std::mutex> lock(eventMutex_);
+    if (planStartUs_ > 0) {
+      planTotalUs_ = nowUs() - planStartUs_;
+    }
+  }
+  if (getLevel() == DSP_LEVEL_FULL || sd::Environment::getInstance().isDebugAndVerbose()) {
+    fflush(stdout);
   }
 }
 

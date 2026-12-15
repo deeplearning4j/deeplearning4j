@@ -1,0 +1,501 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.llm.generation;
+
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.common.tests.tags.NativeTag;
+import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.BaseNd4jTestWithBackends;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.factory.Nd4jBackend;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Verifies {@link GenerationPipeline}'s native causal-mask elision and in-place KV chunked-prefill
+ * optimizations against the materialized {@code _causal_mask} reference under SameDiff DSP CUDA
+ * graph replay.
+ */
+@NativeTag
+@Tag(TagNames.SAMEDIFF)
+public class ChunkedPrefillCausalMaskElisionTest extends BaseNd4jTestWithBackends {
+
+    @Override
+    public char ordering() {
+        return 'c';
+    }
+
+    private static SameDiff buildAttentionGraph(
+            int numQHeads, int numKvHeads, int headDim, boolean extraMaskConsumer) {
+        SameDiff sd = SameDiff.create();
+        SDVariable q = sd.placeHolder("q", DataType.FLOAT, 1, -1, numQHeads, headDim);
+        SDVariable k = sd.placeHolder("k_rope_0", DataType.FLOAT, 1, -1, numKvHeads, headDim);
+        SDVariable v = sd.placeHolder("v_heads_0", DataType.FLOAT, 1, -1, numKvHeads, headDim);
+        SDVariable kCache = sd.placeHolder("past_key_values.0.key", DataType.HALF, 1, -1, numKvHeads, headDim);
+        SDVariable vCache = sd.placeHolder("past_key_values.0.value", DataType.HALF, 1, -1, numKvHeads, headDim);
+        SDVariable cachePos = sd.placeHolder("cache_position", DataType.INT64);
+        SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, 1, 1, -1, -1);
+
+        SDVariable scaledQ = q.mul("scaled_q", 1.0f);
+        // Mirrors LFM2Architecture / GGUF converters: useCausalMask=false, attentionBias=_causal_mask.
+        SDVariable attnOut = sd.nn().dotProductAttentionV2(
+                "attn_out_0", scaledQ, v, k, null, null,
+                kCache, vCache, cachePos, causalMask,
+                0.0, 0.0, false, false);
+        SDVariable out = attnOut.mul("out", 1.0f);
+        if (extraMaskConsumer) {
+            sd.math().add("mask_side_use", causalMask, 0.0);
+        }
+        sd.setOutputs(out.name());
+        return sd;
+    }
+
+    @Test
+    @DisplayName("Elision gate admits pure causal DotProductAttentionV2 decoders and rejects unsafe configs")
+    public void elisionGateContract() {
+        GenerationPipelineConfig standard = GenerationPipelineConfig.builder()
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .prefillChunkSize(2048)
+                .build();
+        GenerationPipelineConfig rotating = GenerationPipelineConfig.builder()
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .rotatingKvEnabled(true)
+                .build();
+
+        try (SameDiff sd = buildAttentionGraph(32, 8, 64, false)) {
+            assertTrue(GenerationPipeline.canElideMaterializedCausalMask(
+                    sd, "_causal_mask", standard, false, false, 1));
+            assertFalse(GenerationPipeline.canElideMaterializedCausalMask(
+                    sd, "_causal_mask", rotating, false, false, 1));
+            assertFalse(GenerationPipeline.canElideMaterializedCausalMask(
+                    sd, "_causal_mask", standard, true, false, 1));
+            assertFalse(GenerationPipeline.canElideMaterializedCausalMask(
+                    sd, "_causal_mask", standard, false, true, 1));
+            assertFalse(GenerationPipeline.canElideMaterializedCausalMask(
+                    sd, "_causal_mask", standard, false, false, 2));
+
+            ModelIOConfig.KVCacheNames kvNames = new ModelIOConfig.KVCacheNames(
+                    Collections.singletonList("past_key_values.0.key"),
+                    Collections.singletonList("past_key_values.0.value"));
+            assertTrue(GenerationPipeline.canSkipChunkedKvReadback(sd, kvNames, "cache_position"));
+            assertFalse(GenerationPipeline.canSkipChunkedKvReadback(sd, kvNames, "other_pos"));
+
+            int updated = GenerationPipeline.enableNativeCausalMaskOnDecoder(sd, "_causal_mask");
+            assertEquals(1, updated);
+            DotProductAttentionV2 op = (DotProductAttentionV2) sd.getVariable("attn_out_0")
+                    .getCreator();
+            assertNotNull(op);
+            assertTrue(op.isUseCausalMask());
+            assertTrue(op.bArgs()[0]);
+        }
+
+        try (SameDiff sdExtra = buildAttentionGraph(32, 8, 64, true)) {
+            assertFalse(GenerationPipeline.canElideMaterializedCausalMask(
+                    sdExtra, "_causal_mask", standard, false, false, 1));
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("CUDA DSP REPLAYING multi-chunk prefill (with partial last chunk) + decode parity: elided vs materialized _causal_mask")
+    public void chunkedPrefillAndDecodeElidedMaskMatchesMaterializedMask(Nd4jBackend backend) {
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+
+        final int chunkLen = 64;
+        final int actualPrefillLen = 2 * chunkLen + 37; // 2 full chunks + 1 partial padded chunk
+        final int maxKvLen = 256;
+        final int numQHeads = 32;
+        final int numKvHeads = 8;
+        final int headDim = 64;
+
+        Nd4j.getRandom().setSeed(12345L);
+        INDArray[] chunkQs = new INDArray[3];
+        INDArray[] chunkKs = new INDArray[3];
+        INDArray[] chunkVs = new INDArray[3];
+        for (int c = 0; c < 3; c++) {
+            chunkQs[c] = Nd4j.randn(DataType.FLOAT, 1, chunkLen, numQHeads, headDim).muli(0.25f);
+            chunkKs[c] = Nd4j.randn(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+            chunkVs[c] = Nd4j.randn(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+        }
+        INDArray[] decodeQs = new INDArray[2];
+        INDArray[] decodeKs = new INDArray[2];
+        INDArray[] decodeVs = new INDArray[2];
+        for (int d = 0; d < 2; d++) {
+            decodeQs[d] = Nd4j.randn(DataType.FLOAT, 1, 1, numQHeads, headDim).muli(0.25f);
+            decodeKs[d] = Nd4j.randn(DataType.FLOAT, 1, 1, numKvHeads, headDim).muli(0.25f);
+            decodeVs[d] = Nd4j.randn(DataType.FLOAT, 1, 1, numKvHeads, headDim).muli(0.25f);
+        }
+
+        var env = Nd4j.getEnvironment();
+        boolean prevTf32 = env.cublasTf32Enabled();
+        boolean prevDsp = InferenceSession.isDynamicShapePlanEnabled();
+        boolean prevGraphCapture = env.tritonGraphCapture();
+        int prevMinExec = env.tritonCaptureMinExec();
+        String prevForce = System.getProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+        System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, "true");
+
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            env.setCublasTf32Enabled(true);
+            env.setTritonGraphCapture(true);
+            env.setTritonCaptureMinExec(1);
+
+            float[][] refChunkOuts = new float[3][];
+            float[][] refDecodeOuts = new float[2][];
+            runChunkedAndDecode(false, chunkLen, actualPrefillLen, maxKvLen, numQHeads, numKvHeads, headDim,
+                    chunkQs, chunkKs, chunkVs, decodeQs, decodeVs, decodeKs, refChunkOuts, refDecodeOuts);
+
+            float[][] optChunkOuts = new float[3][];
+            float[][] optDecodeOuts = new float[2][];
+            runChunkedAndDecode(true, chunkLen, actualPrefillLen, maxKvLen, numQHeads, numKvHeads, headDim,
+                    chunkQs, chunkKs, chunkVs, decodeQs, decodeVs, decodeKs, optChunkOuts, optDecodeOuts);
+
+            final int rowStride = numQHeads * headDim;
+            for (int c = 0; c < 3; c++) {
+                int realRows = Math.min(chunkLen, actualPrefillLen - c * chunkLen);
+                int realElems = realRows * rowStride;
+                assertClose(refChunkOuts[c], optChunkOuts[c], realElems, 1e-4, "chunk=" + c);
+            }
+            for (int d = 0; d < 2; d++) {
+                assertClose(refDecodeOuts[d], optDecodeOuts[d], rowStride, 1e-4, "decode=" + d);
+            }
+        } finally {
+            for (int c = 0; c < 3; c++) {
+                chunkQs[c].close();
+                chunkKs[c].close();
+                chunkVs[c].close();
+            }
+            for (int d = 0; d < 2; d++) {
+                decodeQs[d].close();
+                decodeKs[d].close();
+                decodeVs[d].close();
+            }
+            env.setCublasTf32Enabled(prevTf32);
+            env.setTritonGraphCapture(prevGraphCapture);
+            env.setTritonCaptureMinExec(prevMinExec);
+            InferenceSession.setDynamicShapePlanEnabled(prevDsp);
+            if (prevForce == null) {
+                System.clearProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+            } else {
+                System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, prevForce);
+            }
+        }
+    }
+
+    private static void runChunkedAndDecode(
+            boolean elideMask, int chunkLen, int actualPrefillLen, int maxKvLen,
+            int numQHeads, int numKvHeads, int headDim,
+            INDArray[] chunkQs, INDArray[] chunkKs, INDArray[] chunkVs,
+            INDArray[] decodeQs, INDArray[] decodeVs, INDArray[] decodeKs,
+            float[][] chunkOuts, float[][] decodeOuts) {
+        try (SameDiff sd = buildAttentionGraph(numQHeads, numKvHeads, headDim, false);
+             INDArray qBuf = Nd4j.zeros(DataType.FLOAT, 1, chunkLen, numQHeads, headDim);
+             INDArray kBuf = Nd4j.zeros(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim);
+             INDArray vBuf = Nd4j.zeros(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim);
+             INDArray kCache = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+             INDArray vCache = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+             INDArray cachePos = Nd4j.scalar(DataType.INT64, 0L);
+             INDArray prefillMask = elideMask
+                     ? Nd4j.empty(DataType.FLOAT)
+                     : Nd4j.zeros(DataType.FLOAT, 1, 1, chunkLen, maxKvLen);
+             INDArray decMask = elideMask
+                     ? Nd4j.empty(DataType.FLOAT)
+                     : Nd4j.zeros(DataType.FLOAT, 1, 1, 1, maxKvLen)) {
+
+            if (elideMask) {
+                assertEquals(1, GenerationPipeline.enableNativeCausalMaskOnDecoder(sd, "_causal_mask"));
+            }
+            sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            sd.compileDynamicShapePlan("out");
+            sd.compileNativeDynamicShapePlan("out");
+
+            Map<String, INDArray> prefillInputs = new HashMap<>();
+            prefillInputs.put("q", qBuf);
+            prefillInputs.put("k_rope_0", kBuf);
+            prefillInputs.put("v_heads_0", vBuf);
+            prefillInputs.put("past_key_values.0.key", kCache);
+            prefillInputs.put("past_key_values.0.value", vCache);
+            prefillInputs.put("cache_position", cachePos);
+            prefillInputs.put("_causal_mask", prefillMask);
+
+            for (int c = 0; c < 3; c++) {
+                int chunkOffset = c * chunkLen;
+                int actualChunkLen = Math.min(chunkLen, actualPrefillLen - chunkOffset);
+                qBuf.assign(chunkQs[c]);
+                kBuf.assign(chunkKs[c]);
+                vBuf.assign(chunkVs[c]);
+                cachePos.assign((long) chunkOffset);
+                if (!elideMask) {
+                    try (INDArray built = GenerationPipeline.buildChunkedPrefillCausalMask(
+                            chunkOffset, actualChunkLen, chunkLen, maxKvLen, DataType.FLOAT)) {
+                        prefillMask.assign(built);
+                    }
+                }
+                Nd4j.getExecutioner().commit();
+                qBuf.syncToDevice();
+                kBuf.syncToDevice();
+                vBuf.syncToDevice();
+                cachePos.syncToDevice();
+                if (!elideMask) prefillMask.syncToDevice();
+
+                Map<String, INDArray> out = sd.output(prefillInputs, "out");
+                INDArray attn = out.get("out");
+                chunkOuts[c] = attn.data().asFloat().clone();
+                attn.close();
+            }
+
+            // Decode steps directly after chunked prefill (no Java K/V re-scatter: relies on in-place kvInPlaceWriteBSHD).
+            for (int d = 0; d < 2; d++) {
+                int decodePos = actualPrefillLen + d;
+                cachePos.assign((long) decodePos);
+                if (!elideMask) {
+                    try (INDArray built = DecoderInputBuilder.buildInGraphDecodeMask(
+                            decodePos, maxKvLen, DataType.FLOAT)) {
+                        decMask.assign(built);
+                    }
+                }
+                Nd4j.getExecutioner().commit();
+                cachePos.syncToDevice();
+                if (!elideMask) decMask.syncToDevice();
+
+                Map<String, INDArray> decInputs = new HashMap<>();
+                decInputs.put("q", decodeQs[d]);
+                decInputs.put("k_rope_0", decodeKs[d]);
+                decInputs.put("v_heads_0", decodeVs[d]);
+                decInputs.put("past_key_values.0.key", kCache);
+                decInputs.put("past_key_values.0.value", vCache);
+                decInputs.put("cache_position", cachePos);
+                decInputs.put("_causal_mask", decMask);
+
+                Map<String, INDArray> out = sd.output(decInputs, "out");
+                INDArray attn = out.get("out");
+                decodeOuts[d] = attn.data().asFloat().clone();
+                attn.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Benchmark LFM2.5 [1,2048,32,64] maxKv=128000 chunked prefill: materialized 1.05GB _causal_mask vs elided native isCausal")
+    public void benchmarkElidedVsMaterializedCausalMaskDspReplay(Nd4jBackend backend) {
+        Assumptions.assumeTrue(Boolean.getBoolean("dl4j.bench.chunkedMask"),
+                "Enable with -Ddl4j.bench.chunkedMask=true");
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+
+        final int chunkLen = Integer.getInteger("dl4j.bench.chunkLen", 2048);
+        final int numChunks = Integer.getInteger("dl4j.bench.chunks", 15);
+        final int maxKvLen = Integer.getInteger("dl4j.bench.maxKvLen", 128000);
+        final int numQHeads = 32;
+        final int numKvHeads = 8;
+        final int headDim = 64;
+
+        var env = Nd4j.getEnvironment();
+        boolean prevTf32 = env.cublasTf32Enabled();
+        boolean prevDsp = InferenceSession.isDynamicShapePlanEnabled();
+        boolean prevFusion = env.tritonSectionFusion();
+        boolean prevCapture = env.tritonGraphCapture();
+        boolean prevCompileAll = env.tritonCompileAll();
+        boolean prevArgTable = env.tritonConsolidatedArgTable();
+        boolean prevDirty = env.tritonArgDirtyTracking();
+        boolean prevMerge = env.dspFreezeMergeSegments();
+        int prevMinExec = env.tritonCaptureMinExec();
+        String prevForce = System.getProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+        System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, "true");
+
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            env.setCublasTf32Enabled(true);
+            env.setTritonSectionFusion(true);
+            env.setTritonGraphCapture(true);
+            env.setTritonCompileAll(true);
+            env.setTritonConsolidatedArgTable(true);
+            env.setTritonArgDirtyTracking(true);
+            env.setDspFreezeMergeSegments(true);
+            env.setTritonCaptureMinExec(1);
+
+            BenchResult before = runBench(false, chunkLen, maxKvLen, numChunks, numQHeads, numKvHeads, headDim);
+            BenchResult after = runBench(true, chunkLen, maxKvLen, numChunks, numQHeads, numKvHeads, headDim);
+
+            System.out.println("=== LFM2.5 Chunked Prefill Causal Mask Benchmark (B=1, chunk=" + chunkLen
+                    + ", maxKv=" + maxKvLen + ", Hq=32, Hkv=8, D=64, 1 attn layer, CUDA_GRAPHS REPLAYING) ===");
+            System.out.println(String.format("%-6s | %-8s | %11s | %11s | %11s | %11s | %8s",
+                    "chunk", "seqKV", "OLD prep", "OLD exec", "NEW prep", "NEW exec", "Speedup"));
+            double oldPrepSum = 0, oldExecSum = 0, newPrepSum = 0, newExecSum = 0;
+            for (int c = 2; c < numChunks; c++) {
+                oldPrepSum += before.prepMs[c];
+                oldExecSum += before.execMs[c];
+                newPrepSum += after.prepMs[c];
+                newExecSum += after.execMs[c];
+                if (c == 2 || c == 5 || c == 9 || c == numChunks - 1) {
+                    double oldTot = before.prepMs[c] + before.execMs[c];
+                    double newTot = after.prepMs[c] + after.execMs[c];
+                    System.out.println(String.format("%-6d | %-8d | %9.2fms | %9.2fms | %9.2fms | %9.2fms | %7.2fx",
+                            c, (c + 1) * chunkLen,
+                            before.prepMs[c], before.execMs[c],
+                            after.prepMs[c], after.execMs[c],
+                            oldTot / newTot));
+                }
+            }
+            System.out.println(String.format(
+                    "STEADY TOTAL (chunks 2..%d): OLD=%.1fms (prep=%.1fms + exec=%.1fms) | "
+                            + "NEW=%.1fms (prep=%.1fms + exec=%.1fms) | Total Speedup=%.2fx | Exec Speedup=%.2fx",
+                    numChunks - 1,
+                    oldPrepSum + oldExecSum, oldPrepSum, oldExecSum,
+                    newPrepSum + newExecSum, newPrepSum, newExecSum,
+                    (oldPrepSum + oldExecSum) / (newPrepSum + newExecSum),
+                    oldExecSum / newExecSum));
+            System.out.flush();
+        } finally {
+            env.setCublasTf32Enabled(prevTf32);
+            env.setTritonCaptureMinExec(prevMinExec);
+            env.setDspFreezeMergeSegments(prevMerge);
+            env.setTritonArgDirtyTracking(prevDirty);
+            env.setTritonConsolidatedArgTable(prevArgTable);
+            env.setTritonCompileAll(prevCompileAll);
+            env.setTritonGraphCapture(prevCapture);
+            env.setTritonSectionFusion(prevFusion);
+            InferenceSession.setDynamicShapePlanEnabled(prevDsp);
+            if (prevForce == null) {
+                System.clearProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE);
+            } else {
+                System.setProperty(ND4JSystemProperties.DSP_PLAN_CACHE_FORCE_RECOMPILE, prevForce);
+            }
+        }
+    }
+
+    private static final class BenchResult {
+        final double[] prepMs;
+        final double[] execMs;
+
+        BenchResult(int n) {
+            this.prepMs = new double[n];
+            this.execMs = new double[n];
+        }
+    }
+
+    private static BenchResult runBench(
+            boolean elideMask, int chunkLen, int maxKvLen, int numChunks,
+            int numQHeads, int numKvHeads, int headDim) {
+        BenchResult res = new BenchResult(numChunks);
+        try (SameDiff sd = buildAttentionGraph(numQHeads, numKvHeads, headDim, false);
+             INDArray qBuf = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numQHeads, headDim).muli(0.25f);
+             INDArray kBuf = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+             INDArray vBuf = Nd4j.rand(DataType.FLOAT, 1, chunkLen, numKvHeads, headDim).muli(0.25f);
+             INDArray kCache = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+             INDArray vCache = Nd4j.zeros(DataType.HALF, 1, maxKvLen, numKvHeads, headDim);
+             INDArray cachePos = Nd4j.scalar(DataType.INT64, 0L);
+             INDArray prefillMask = elideMask
+                     ? Nd4j.empty(DataType.FLOAT)
+                     : Nd4j.zeros(DataType.FLOAT, 1, 1, chunkLen, maxKvLen)) {
+
+            if (elideMask) {
+                GenerationPipeline.enableNativeCausalMaskOnDecoder(sd, "_causal_mask");
+            }
+            sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            sd.compileDynamicShapePlan("out");
+            sd.compileNativeDynamicShapePlan("out");
+
+            Map<String, INDArray> inputs = new HashMap<>();
+            inputs.put("q", qBuf);
+            inputs.put("k_rope_0", kBuf);
+            inputs.put("v_heads_0", vBuf);
+            inputs.put("past_key_values.0.key", kCache);
+            inputs.put("past_key_values.0.value", vCache);
+            inputs.put("cache_position", cachePos);
+            inputs.put("_causal_mask", prefillMask);
+
+            for (int c = 0; c < numChunks; c++) {
+                int chunkOffset = c * chunkLen;
+                long t0 = System.nanoTime();
+                cachePos.assign((long) chunkOffset);
+                if (!elideMask) {
+                    try (INDArray built = GenerationPipeline.buildChunkedPrefillCausalMask(
+                            chunkOffset, chunkLen, chunkLen, maxKvLen, DataType.FLOAT)) {
+                        prefillMask.assign(built);
+                    }
+                }
+                Nd4j.getExecutioner().commit();
+                cachePos.syncToDevice();
+                if (!elideMask) prefillMask.syncToDevice();
+                long t1 = System.nanoTime();
+
+                Map<String, INDArray> out = sd.output(inputs, "out");
+                Nd4j.getExecutioner().commit();
+                long t2 = System.nanoTime();
+                out.get("out").close();
+
+                res.prepMs[c] = (t1 - t0) / 1e6;
+                res.execMs[c] = (t2 - t1) / 1e6;
+            }
+            String label = elideMask ? "elided" : "materialized";
+            DspPlanAssertions.assertNoCaptureFailures(sd, label + " capture");
+            DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, Math.max(1, numChunks - 2),
+                    label + " must reach steady-state CUDA graph replay");
+            DspPlanAssertions.assertFullyReplaying(sd, label + " must stay REPLAYING");
+        }
+        return res;
+    }
+
+    private static void assertClose(float[] expected, float[] actual, int len, double tol, String label) {
+        double maxAbs = 0.0;
+        int worstIdx = -1;
+        for (int i = 0; i < len; i++) {
+            assertFalse(Float.isNaN(actual[i]) || Float.isInfinite(actual[i]),
+                    label + ": non-finite at idx=" + i + " got=" + actual[i]);
+            double diff = Math.abs(expected[i] - actual[i]);
+            if (diff > maxAbs) {
+                maxAbs = diff;
+                worstIdx = i;
+            }
+        }
+        assertTrue(maxAbs <= tol,
+                label + ": maxAbsDiff=" + maxAbs + " > tol=" + tol + " at idx=" + worstIdx
+                        + " expected=" + (worstIdx >= 0 ? expected[worstIdx] : 0)
+                        + " actual=" + (worstIdx >= 0 ? actual[worstIdx] : 0));
+    }
+}

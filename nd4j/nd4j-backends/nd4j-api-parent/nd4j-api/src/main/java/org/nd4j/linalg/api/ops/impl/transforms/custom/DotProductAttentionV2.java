@@ -363,6 +363,36 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     }
 
     /**
+     * @return whether native built-in causal masking is enabled on this attention op (B_ARG(0))
+     */
+    public boolean isUseCausalMask() {
+        return useCausalMask;
+    }
+
+    /**
+     * Enable or disable native built-in causal masking on this attention op (B_ARG(0)).
+     * Used by {@code GenerationPipeline} when a decoder's {@code _causal_mask} placeholder is
+     * consumed solely as {@code attentionBias} by {@code dot_product_attention_v2} ops so the
+     * op can apply exact causal bounds via {@code cachePosition + q} without materializing a
+     * dense {@code [1, 1, seqQ, maxKvLen]} mask tensor.
+     *
+     * @param useCausalMask whether built-in causal masking should be active
+     * @return this op
+     */
+    public DotProductAttentionV2 setUseCausalMask(boolean useCausalMask) {
+        this.useCausalMask = useCausalMask;
+        // B_ARG order: useCausalMask, training, useFlashAttention
+        if (bArguments.isEmpty()) {
+            bArguments.add(useCausalMask);
+            bArguments.add(this.training);
+            bArguments.add(true);
+        } else {
+            bArguments.set(0, useCausalMask);
+        }
+        return this;
+    }
+
+    /**
      * @return the code format of the quantised key/value caches, a {@link KVCacheQuantize} {@code FORMAT_*} id
      */
     public int getKvQuantFormat() {
