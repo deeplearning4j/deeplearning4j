@@ -86,9 +86,30 @@ struct Float {
   SD_HOST_DEVICE Float(float x = 0) : value(x) {}
   SD_HOST_DEVICE operator float() const { return value; }
 };
-SD_HOST_DEVICE SD_INLINE Float operator+(Float x, Float y) { volatile float z = x.value + y.value; return Float(z); }
-SD_HOST_DEVICE SD_INLINE Float operator-(Float x, Float y) { volatile float z = x.value - y.value; return Float(z); }
-SD_HOST_DEVICE SD_INLINE Float operator*(Float x, Float y) { volatile float z = x.value * y.value; return Float(z); }
+SD_HOST_DEVICE SD_INLINE Float operator+(Float x, Float y) {
+#if defined(__CUDA_ARCH__)
+  return Float(__fadd_rn(x.value, y.value));
+#else
+  volatile float z = x.value + y.value;
+  return Float(z);
+#endif
+}
+SD_HOST_DEVICE SD_INLINE Float operator-(Float x, Float y) {
+#if defined(__CUDA_ARCH__)
+  return Float(__fsub_rn(x.value, y.value));
+#else
+  volatile float z = x.value - y.value;
+  return Float(z);
+#endif
+}
+SD_HOST_DEVICE SD_INLINE Float operator*(Float x, Float y) {
+#if defined(__CUDA_ARCH__)
+  return Float(__fmul_rn(x.value, y.value));
+#else
+  volatile float z = x.value * y.value;
+  return Float(z);
+#endif
+}
 SD_HOST_DEVICE SD_INLINE Float operator+(Float x, float y) { return x + Float(y); }
 SD_HOST_DEVICE SD_INLINE Float operator*(Float x, float y) { return x * Float(y); }
 

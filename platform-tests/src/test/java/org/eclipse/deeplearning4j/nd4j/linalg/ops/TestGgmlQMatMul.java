@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
@@ -657,5 +658,166 @@ public class TestGgmlQMatMul {
         Assertions.assertTrue(maxRelErr <= effectiveTol,
             String.format("Max relative error %.6f exceeds tolerance %.6f (quantType=%d M=%d K=%d N=%d outDtype=%s maxAbsErr=%.6f)",
                 maxRelErr, effectiveTol, quantType, M, K, N, outDtype, maxAbsErr));
+    }
+
+    @Test
+    void testPrefillLargeM_Q4K_TiledN_And_HalfBfloat16() {
+        Random rng = new Random(0x50F1L);
+
+        // 1. Multi-tile N > 64 MiB dequant scratch: N=10000, K=2048 -> 81.92 MiB FP32 weights (forces >=2 N-tiles).
+        {
+            int M = 32, K = 2048, N = 10000;
+            int numBlocksPerRow = K / ELEMS_Q4_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q4_K];
+            int[] scalesRaw = new int[8];
+            int[] nibbles = new int[256];
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    float d = 0.01f + rng.nextFloat() * 0.02f;
+                    float dmin = rng.nextFloat() * 0.01f;
+                    for (int i = 0; i < 8; i++) scalesRaw[i] = 1 + rng.nextInt(8);
+                    for (int i = 0; i < 256; i++) nibbles[i] = rng.nextInt(16);
+                    buildQ4_KBlock(packed, (n * numBlocksPerRow + b) * BLOCK_Q4_K, d, dmin, scalesRaw, nibbles);
+                }
+            }
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray act = Nd4j.rand(DataType.FLOAT, M, K).subi(0.5f);
+                 INDArray deqW = Nd4j.exec(new GGMLDequantize(packedArr, QUANT_Q4_K, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray ref = act.mmul(deqW.transpose());
+                 INDArray actual = GgmlQMatMul.exec(act, packedArr, QUANT_Q4_K, N, K, GgmlQMatMul.OUTPUT_FLOAT32)) {
+                Assertions.assertArrayEquals(new long[]{M, N}, actual.shape());
+                INDArray diff = Transforms.abs(actual.sub(ref));
+                float maxAbs = diff.maxNumber().floatValue();
+                float maxRef = Transforms.abs(ref).maxNumber().floatValue();
+                Assertions.assertTrue(maxAbs <= 1e-3f * Math.max(1.0f, maxRef),
+                    String.format("Tiled-N Q4_K prefill mismatch: maxAbs=%.6f maxRef=%.6f", maxAbs, maxRef));
+            }
+        }
+
+        // 2. HALF / BFLOAT16 / DOUBLE prefill cublasGemmEx dtype pairs at M=32 (>= 16).
+        {
+            int M = 32, K = 256, N = 64;
+            int numBlocksPerRow = K / ELEMS_Q4_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q4_K];
+            int[] scalesRaw = new int[8];
+            int[] nibbles = new int[256];
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    float d = 0.02f + rng.nextFloat() * 0.03f;
+                    float dmin = rng.nextFloat() * 0.02f;
+                    for (int i = 0; i < 8; i++) scalesRaw[i] = 1 + rng.nextInt(8);
+                    for (int i = 0; i < 256; i++) nibbles[i] = rng.nextInt(16);
+                    buildQ4_KBlock(packed, (n * numBlocksPerRow + b) * BLOCK_Q4_K, d, dmin, scalesRaw, nibbles);
+                }
+            }
+            DataType[][] pairs = new DataType[][]{
+                {DataType.HALF, DataType.HALF},
+                {DataType.HALF, DataType.FLOAT},
+                {DataType.BFLOAT16, DataType.BFLOAT16},
+                {DataType.BFLOAT16, DataType.FLOAT},
+                {DataType.DOUBLE, DataType.DOUBLE}
+            };
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray actF32 = Nd4j.rand(DataType.FLOAT, M, K).subi(0.5f);
+                 INDArray deqW = Nd4j.exec(new GGMLDequantize(packedArr, QUANT_Q4_K, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray refF32 = actF32.mmul(deqW.transpose())) {
+                float maxRef = Transforms.abs(refF32).maxNumber().floatValue();
+                for (DataType[] pair : pairs) {
+                    DataType actDt = pair[0];
+                    DataType outDt = pair[1];
+                    try (INDArray actCast = actF32.castTo(actDt);
+                         INDArray out = GgmlQMatMul.exec(actCast, packedArr, QUANT_Q4_K, N, K,
+                             GGMLDequantize.outputCode(outDt));
+                         INDArray outF32 = out.castTo(DataType.FLOAT)) {
+                        Assertions.assertEquals(outDt, out.dataType());
+                        Assertions.assertArrayEquals(new long[]{M, N}, out.shape());
+                        float maxAbs = Transforms.abs(outF32.sub(refF32)).maxNumber().floatValue();
+                        float tol = (actDt == DataType.BFLOAT16 || outDt == DataType.BFLOAT16)
+                            ? 0.03f : (actDt == DataType.HALF || outDt == DataType.HALF ? 0.01f : 1e-4f);
+                        Assertions.assertTrue(maxAbs <= tol * Math.max(1.0f, maxRef),
+                            String.format("Prefill dtype pair %s->%s mismatch: maxAbs=%.6f maxRef=%.6f",
+                                actDt, outDt, maxAbs, maxRef));
+                    }
+                }
+            }
+        }
+
+        // 3. Exact LFM2.5 FFN prefill shape [2048, 2048] x Q4_K [8192, 2048] + decode [1, 2048] timing sanity.
+        {
+            int M = 2048, K = 2048, N = 8192;
+            int numBlocksPerRow = K / ELEMS_Q4_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q4_K];
+            int[] scalesRaw = {3, 2, 4, 1, 2, 3, 1, 2};
+            int[] nibbles = new int[256];
+            for (int i = 0; i < 256; i++) nibbles[i] = i & 0x0F;
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    buildQ4_KBlock(packed, (n * numBlocksPerRow + b) * BLOCK_Q4_K, 0.01f, 0.005f, scalesRaw, nibbles);
+                }
+            }
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray actPrefill = Nd4j.rand(DataType.FLOAT, M, K).subi(0.5f);
+                 INDArray actDecode = Nd4j.rand(DataType.FLOAT, 1, K).subi(0.5f);
+                 INDArray prefillOut = Nd4j.create(DataType.FLOAT, M, N);
+                 INDArray decodeOut = Nd4j.create(DataType.FLOAT, 1, N);
+                 INDArray deqW = Nd4j.exec(new GGMLDequantize(packedArr, QUANT_Q4_K, DataType.FLOAT, new long[]{N, K}))[0]) {
+                GgmlQMatMul prefillOp = new GgmlQMatMul(actPrefill, packedArr, QUANT_Q4_K, N, K, GgmlQMatMul.OUTPUT_FLOAT32);
+                prefillOp.addOutputArgument(prefillOut);
+                GgmlQMatMul decodeOp = new GgmlQMatMul(actDecode, packedArr, QUANT_Q4_K, N, K, GgmlQMatMul.OUTPUT_FLOAT32);
+                decodeOp.addOutputArgument(decodeOut);
+
+                // Warmup + measure M=2048 prefill (5 iters, pre-allocated output)
+                Nd4j.exec(prefillOp);
+                Nd4j.getExecutioner().commit();
+                long t0 = System.nanoTime();
+                for (int it = 0; it < 5; it++) Nd4j.exec(prefillOp);
+                Nd4j.getExecutioner().commit();
+                double prefillMs = (System.nanoTime() - t0) / (5.0 * 1e6);
+
+                // Warmup + measure pure cuBLAS reference on pre-dequantized weights
+                INDArray deqWT = deqW.transpose();
+                actPrefill.mmul(deqWT, prefillOut);
+                Nd4j.getExecutioner().commit();
+                long tc = System.nanoTime();
+                for (int it = 0; it < 5; it++) actPrefill.mmul(deqWT, prefillOut);
+                Nd4j.getExecutioner().commit();
+                double cublasMs = (System.nanoTime() - tc) / (5.0 * 1e6);
+
+                // Warmup + measure M=1 decode (20 iters, pre-allocated output)
+                Nd4j.exec(decodeOp);
+                Nd4j.getExecutioner().commit();
+                long t1 = System.nanoTime();
+                for (int it = 0; it < 20; it++) Nd4j.exec(decodeOp);
+                Nd4j.getExecutioner().commit();
+                double decodeMs = (System.nanoTime() - t1) / (20.0 * 1e6);
+
+                // Re-run prefill once for accuracy check against deqW
+                Nd4j.exec(prefillOp);
+                Nd4j.getExecutioner().commit();
+
+                log.info("Q4_K [2048x2048]x[8192x2048] prefill={} ms (pure cuBLAS={} ms), decode(M=1)={} ms",
+                    String.format("%.2f", prefillMs), String.format("%.2f", cublasMs), String.format("%.3f", decodeMs));
+
+                try (INDArray refDecode = actDecode.mmul(deqWT)) {
+                    float maxAbs = Transforms.abs(decodeOut.sub(refDecode)).maxNumber().floatValue();
+                    float maxRef = Transforms.abs(refDecode).maxNumber().floatValue();
+                    Assertions.assertTrue(maxAbs <= 1e-3f * Math.max(1.0f, maxRef),
+                        String.format("M=1 Q4_K decode mismatch: maxAbs=%.6f maxRef=%.6f", maxAbs, maxRef));
+                }
+            }
+        }
+    }
+
+    @Test
+    void testBlasDisabledExactSerialFallback() {
+        boolean prevBlas = Nd4j.getEnvironment().isEnableBlas();
+        Nd4j.getEnvironment().setEnableBlas(false);
+        try {
+            runQ8_0Test(33, 256, 64, false, DataType.FLOAT);
+            runQ4KTest(33, 256, 64, false, DataType.FLOAT);
+            runQ6KTest(33, 256, 64, false, DataType.FLOAT);
+        } finally {
+            Nd4j.getEnvironment().setEnableBlas(prevBlas);
+        }
     }
 }
