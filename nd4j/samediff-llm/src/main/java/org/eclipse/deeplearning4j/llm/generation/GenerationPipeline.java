@@ -60,6 +60,7 @@ import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.autodiff.samediff.execution.DspCompilationMode;
 import org.nd4j.autodiff.samediff.execution.DspDebugger;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
@@ -68,6 +69,7 @@ import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor.NativeExecutionBinding;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor.BindingCaptureException;
 import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
+import org.nd4j.autodiff.samediff.execution.PipelinedDecodeFeedbackController;
 import org.nd4j.autodiff.samediff.execution.PlanPhase;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
@@ -224,6 +226,61 @@ public class GenerationPipeline implements AutoCloseable {
     /** Return the resolved runtime sizing envelope for this pipeline. */
     public GenerationRuntimeBudget.RuntimeEnvelope getRuntimeEnvelope() {
         return runtimeEnvelope;
+    }
+
+    /** Return the pre-allocation {@link AutoFitAdmissionPlanner.AdmissionReceipt} for this pipeline. */
+    public AutoFitAdmissionPlanner.AdmissionReceipt getAdmissionReceipt() {
+        return runtimeEnvelope != null ? runtimeEnvelope.getAdmissionReceipt() : null;
+    }
+
+    /** Statistics from the most recent {@link PipelinedDecodeFeedbackController} execution. */
+    private volatile PipelinedDecodeFeedbackController.Stats lastPipelinedDecodeStats;
+
+    /** Return stats from the most recent pipelined decode run (or {@code null} if none yet). */
+    public PipelinedDecodeFeedbackController.Stats getLastPipelinedDecodeStats() {
+        return lastPipelinedDecodeStats;
+    }
+
+    /**
+     * Create a {@link PipelinedDecodeFeedbackController} for the given decode lanes using this
+     * pipeline's configured {@code decodePipelineDepth} (at least 1).
+     */
+    public PipelinedDecodeFeedbackController createPipelinedDecodeController(
+            List<PipelinedDecodeFeedbackController.LaneSpec> lanes) {
+        Objects.requireNonNull(lanes, "lanes");
+        int depth = config != null ? Math.max(1, config.getDecodePipelineDepth()) : 1;
+        return new PipelinedDecodeFeedbackController(
+                lanes.toArray(new PipelinedDecodeFeedbackController.LaneSpec[0]), depth);
+    }
+
+    /**
+     * Run multi-lane pipelined decode with lagged async token collection and deterministic
+     * overrun rollback using this pipeline's configured {@code decodePipelineDepth}.
+     */
+    public List<PipelinedDecodeFeedbackController.CommittedToken> runPipelinedDecode(
+            List<PipelinedDecodeFeedbackController.LaneSpec> lanes,
+            PipelinedDecodeFeedbackController.StepBackend backend) {
+        int depth = config != null ? Math.max(1, config.getDecodePipelineDepth()) : 1;
+        return runPipelinedDecode(lanes, depth, backend);
+    }
+
+    /**
+     * Run multi-lane pipelined decode with an explicit {@code pipelineDepth}, recording
+     * controller stats onto {@link #getLastPipelinedDecodeStats()}.
+     */
+    public List<PipelinedDecodeFeedbackController.CommittedToken> runPipelinedDecode(
+            List<PipelinedDecodeFeedbackController.LaneSpec> lanes,
+            int pipelineDepth,
+            PipelinedDecodeFeedbackController.StepBackend backend) {
+        Objects.requireNonNull(lanes, "lanes");
+        Objects.requireNonNull(backend, "backend");
+        PipelinedDecodeFeedbackController controller = new PipelinedDecodeFeedbackController(
+                lanes.toArray(new PipelinedDecodeFeedbackController.LaneSpec[0]),
+                Math.max(1, pipelineDepth));
+        List<PipelinedDecodeFeedbackController.CommittedToken> committed =
+                controller.runToCompletion(backend);
+        lastPipelinedDecodeStats = controller.getStats();
+        return committed;
     }
 
     /** Declared model context window length in tokens (0 if unknown). */
@@ -928,6 +985,19 @@ public class GenerationPipeline implements AutoCloseable {
                         config.getMaxKvCacheLength(),
                         config.getPrefillChunkSize(),
                         config.isAutoSizeRuntimeEnvelope());
+        if (config.isFailClosedMemoryAdmission()) {
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = runtimeEnvelope.getAdmissionReceipt();
+            if (receipt == null || !receipt.isAdmitted()) {
+                String reason = receipt != null ? receipt.getRefusalReason() : "admission receipt unavailable";
+                throw new IllegalStateException("Fail-closed memory admission refused before allocation: " + reason);
+            }
+            log.info("Fail-closed memory admission passed: ctx={} streams={} required={}MB available={}MB headroom={}MB",
+                    receipt.getContextTokens(),
+                    receipt.getParallelStreams(),
+                    receipt.getTotalRequiredBytes() / (1024L * 1024L),
+                    receipt.getAvailableDeviceBytes() / (1024L * 1024L),
+                    receipt.getHeadroomBytes() / (1024L * 1024L));
+        }
         GenerationPipelineConfig effectiveConfig = config;
         if (config.isAutoSizeRuntimeEnvelope()) {
             effectiveConfig = config.toBuilder()

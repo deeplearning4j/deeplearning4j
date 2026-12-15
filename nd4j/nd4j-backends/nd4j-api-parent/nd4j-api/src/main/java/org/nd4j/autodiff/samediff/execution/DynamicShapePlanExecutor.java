@@ -7342,4 +7342,45 @@ public class DynamicShapePlanExecutor implements Closeable {
             nativeExecLock.unlock();
         }
     }
+
+    // ── ADR-0103 Verify-Then-Race Execution-Mode Auction (opt-in) ──────────
+
+    private volatile ExecutionModeLedger executionModeLedger;
+    private volatile ExecutionModeAuction executionModeAuction;
+
+    /**
+     * Returns this executor's ADR-0103 performance ledger, creating it lazily
+     * on first access.
+     */
+    public ExecutionModeLedger getExecutionModeLedger() {
+        ExecutionModeLedger ledger = executionModeLedger;
+        if (ledger == null) {
+            synchronized (this) {
+                ledger = executionModeLedger;
+                if (ledger == null) {
+                    ledger = new ExecutionModeLedger();
+                    executionModeLedger = ledger;
+                }
+            }
+        }
+        return ledger;
+    }
+
+    /**
+     * Returns this executor's ADR-0103 verify-then-race execution-mode auction,
+     * backed by {@link #getExecutionModeLedger()}.
+     */
+    public ExecutionModeAuction getExecutionModeAuction() {
+        ExecutionModeAuction auction = executionModeAuction;
+        if (auction == null) {
+            synchronized (this) {
+                auction = executionModeAuction;
+                if (auction == null) {
+                    auction = new ExecutionModeAuction(getExecutionModeLedger());
+                    executionModeAuction = auction;
+                }
+            }
+        }
+        return auction;
+    }
 }

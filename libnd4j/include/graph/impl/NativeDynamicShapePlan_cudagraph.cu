@@ -48,6 +48,7 @@
 #include <ops/declarable/OpDescriptor.h>
 #include <graph/cuda/CudaGraphReplayHandle.h>
 #include <graph/cuda/CudaGraphCaptureHeadroom.h>
+#include <graph/CaptureSightingPolicy.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/MmulHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -1061,6 +1062,30 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
     return warmupResult;
   }
 
+  // Adaptive sighting-threshold churn gate: when this plan family has
+  // previously experienced low-replay evictions (need > 1), require the shape
+  // key to be sighted `need` times before paying CUDA graph capture cost.
+  // Normal non-churning workloads stay at need == 1 and proceed immediately.
+  {
+    auto& sightingPolicy = CaptureSightingPolicy::instance();
+    const uint64_t famKey = sightingPolicy.familyKeyForPlan(
+        this, CaptureSightingPolicy::familyKey(
+                  static_cast<uint64_t>(numSlots_), static_cast<int>(graphExecutionMode_)));
+    if (sightingPolicy.needForFamily(famKey) > 1u &&
+        !sightingPolicy.admitCapture(famKey, static_cast<uint64_t>(segShapeKey))) {
+      DSP_DIAG_SEG(EXECUTE, seg.def.startSlot,
+                   "CAPTURE_SIGHTING_DEFERRED seg[%d-%d] shapeKey=%lld need=%u (churn backoff)",
+                   seg.def.startSlot, seg.def.endSlot, (long long)segShapeKey,
+                   (unsigned)sightingPolicy.needForFamily(famKey));
+      SyncOverride deferredSightingSync(*this, "capture_sighting_deferred_sbs");
+      auto deferredStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+      if (deferredStatus == Status::OK) {
+        dspSegIncrementExecCount(seg, "cuda-graph-sighting-deferred");
+      }
+      return deferredStatus;
+    }
+  }
+
   // Lifecycle: warmup complete → advance segPhase to CAPTURING.
   // CUDA_GRAPHS mode skips the compile step (no JIT), so we go directly
   // from WARMUP → CAPTURING via skipCompileToCapturing(). The post-capture
@@ -1984,6 +2009,20 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
 
   // This recorder captures native slots, not the JIT artifact the segment
   // may have owned before a capture-only invalidation.
+  // Preserve any prior CUDA replay handle's executable graph across recapture
+  // so instantiateOrUpdateFrom() can patch it in place via cudaGraphExecUpdate
+  // when topology matches (release its large workspace first to avoid doubling
+  // peak GPU memory during capture).
+  std::unique_ptr<GraphReplayHandle> priorReplayHandleForUpdate;
+  if (seg.exec.replayHandle != nullptr) {
+    auto* priorCudaReplay = dynamic_cast<CudaGraphReplayHandle*>(seg.exec.replayHandle.get());
+    if (priorCudaReplay != nullptr && priorCudaReplay->getDeviceId() == currentDevice &&
+        priorCudaReplay->getNativeHandle() != nullptr &&
+        priorCudaReplay->getNativeHandle()->getGraphExec() != nullptr) {
+      priorCudaReplay->releaseWorkspace(nullptr, seg.def.startSlot);
+      priorReplayHandleForUpdate = std::move(seg.exec.replayHandle);
+    }
+  }
   seg.emittedReplayArtifactOwner = nullptr;
   seg.exec.replayHandle = GraphReplayFactory::create(ReplayBackend::CUDA, currentDevice);
   auto* cudaReplay = static_cast<CudaGraphReplayHandle*>(seg.exec.replayHandle.get());
@@ -2899,7 +2938,13 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   std::string sealDetail;
   watchSealCandidates(seg, captureExternals, numExt, sealWindow);
 
-  if (!handle->instantiate()) {
+  auto* priorCudaHandle = priorReplayHandleForUpdate
+      ? static_cast<CudaGraphReplayHandle*>(priorReplayHandleForUpdate.get())->getNativeHandle()
+      : nullptr;
+  const bool instantiated = handle->instantiateOrUpdateFrom(priorCudaHandle);
+  // Done with the prior replay handle (its exec was either adopted in place or destroyed).
+  priorReplayHandleForUpdate.reset();
+  if (!instantiated) {
     // platformCleanupSegmentForRebuild() below destroys the replay handle. Keep
     // the native error snapshot now so the diagnostic never dereferences it after cleanup.
     const int instantiateError = handle->getLastInstantiateError();
@@ -3012,8 +3057,9 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   }
 
   // Instantiate just succeeded (the failure branch above already returned);
-  // this is a success-path hygiene clear, so a non-success result here is a
-  // surprise worth logging rather than a known/expected code.
+  // pre-upload the executable graph so the first replay launch pays no upload
+  // stall, then sweep any unexpected residue.
+  handle->upload(resolvedCaptureStream);
   DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
       "cuda_graph_instantiate: pending CUDA error after successful instantiate");
 

@@ -23,6 +23,8 @@ package org.eclipse.deeplearning4j.llm.generation;
 import lombok.Builder;
 import lombok.Getter;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
+import org.nd4j.autodiff.samediff.execution.PipelinedDecodeFeedbackController;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
@@ -143,6 +145,24 @@ public class GenerationPipelineConfig {
      */
     @Builder.Default
     private final boolean autoSizeRuntimeEnvelope = false;
+
+    /**
+     * When {@code true}, {@link GenerationPipeline#create} enforces fail-closed
+     * pre-allocation admission via {@link AutoFitAdmissionPlanner}
+     * before allocating KV buffers or compiling DSP plans, refusing with an explicit
+     * {@link IllegalStateException} when the priced model/KV/scratch budget does not fit.
+     */
+    @Builder.Default
+    private final boolean failClosedMemoryAdmission = false;
+
+    /**
+     * Pipeline depth for {@link PipelinedDecodeFeedbackController}
+     * during Java-driven step-by-step and multi-lane decode. {@code 1} (default) runs synchronously;
+     * values {@code > 1} keep up to {@code decodePipelineDepth} steps in flight with deterministic
+     * KV/state rollback on stop-token or max-token overrun.
+     */
+    @Builder.Default
+    private final int decodePipelineDepth = 1;
 
     /**
      * Default total continuation capacity, in new tokens, for

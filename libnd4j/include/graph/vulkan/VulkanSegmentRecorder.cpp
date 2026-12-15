@@ -137,8 +137,12 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   // recorder-local descriptors and buffers.
   if (handle_->waitForReplayIdle() != VK_SUCCESS) return;
 
-  // Destroy the exactly-sized per-dispatch pools. Each destruction also frees
-  // the descriptor set allocated from that pool.
+  // Destroy the chunked descriptor pools. Each destruction also frees every
+  // cached and uncached descriptor set allocated from that pool.
+  descriptorSetCache_.clear();
+  activeDescriptorPool_ = VK_NULL_HANDLE;
+  activeDescriptorPoolSetsRemaining_ = 0u;
+  activeDescriptorPoolDescriptorsRemaining_ = 0u;
   for (VkDescriptorPool pool : descriptorPools_) {
     if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, nullptr);
   }
@@ -719,7 +723,9 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
   // descriptor map as the bindings, rather than conservatively treating
   // read-only inputs (including runtime-state words) as writes.
   const auto* signatureWrites = declaredDispatchWrites_;
+  const auto* signatureRanges = declaredDispatchRanges_;
   std::vector<uint8_t> capturedWrites;
+  std::vector<std::pair<VkDeviceSize, VkDeviceSize>> capturedRanges;
   if (signatureWrites != nullptr) {
     if (signatureWrites->size() != operands.size()) {
       lastRecordFailureReason_ = label + ": write declaration does not match the carrier signature";
@@ -727,6 +733,10 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
     }
     for (uint32_t binding : descriptorBindings) capturedWrites.push_back((*signatureWrites)[binding]);
     declaredDispatchWrites_ = &capturedWrites;
+  }
+  if (signatureRanges != nullptr && signatureRanges->size() == operands.size()) {
+    for (uint32_t binding : descriptorBindings) capturedRanges.push_back((*signatureRanges)[binding]);
+    declaredDispatchRanges_ = &capturedRanges;
   }
   if (handle_ != nullptr && DSP_DIAG_ENABLED(TIMING)) {
     handle_->setNextDispatchLabel(tlsVulkanProfileLabelOverride_.empty() ? pipelineKey
@@ -736,6 +746,7 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
   const bool recorded = recordDispatch(pipeline, pipelineLayout, descSetLayout, descriptorBindings,
                                       capturedOperands, groupX, groupY, groupZ, resolved.bufferAddresses);
   declaredDispatchWrites_ = signatureWrites;
+  declaredDispatchRanges_ = signatureRanges;
   if (!recorded) {
     const std::string cause = lastRecordFailureReason_;
     lastRecordFailureReason_ = label + ": recordDispatch failed: " + cause;
@@ -858,89 +869,78 @@ bool VulkanSegmentRecorder::recordDispatch(
     }
   }
 
-  // Allocate exactly the descriptors declared by this shader interface.
-  VkDescriptorPoolSize poolSize = {};
-  poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  poolSize.descriptorCount = static_cast<uint32_t>(deviceOperands.size());
-
-
-  VkDescriptorPoolCreateInfo poolInfo = {};
-  poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-  poolInfo.maxSets = 1;
-  // An empty shader interface still uses a real empty set/layout, but Vulkan
-  // forbids a pool-size entry whose descriptorCount is zero.
-  poolInfo.poolSizeCount = deviceOperands.empty() ? 0u : 1u;
-  poolInfo.pPoolSizes = deviceOperands.empty() ? nullptr : &poolSize;
-
-  VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-  const VkResult poolResult =
-      vkCreateDescriptorPool(dev, &poolInfo, nullptr, &descriptorPool);
-  if (poolResult != VK_SUCCESS) {
-    lastRecordFailureReason_ = "vkCreateDescriptorPool failed (result=" +
-                               std::to_string(static_cast<int>(poolResult)) +
-                               ")";
-    return false;
+  // Build the immutable descriptor-set cache key (generation guards against
+  // ABA VkBuffer handle reuse). Word-pad storage-buffer range to 4 bytes so
+  // robustBufferAccess devices cover partial trailing byte-typed elements.
+  DescriptorSetCacheKey cacheKey;
+  cacheKey.layout = descSetLayout;
+  cacheKey.parts.resize(deviceOperands.size());
+  for (size_t i = 0; i < deviceOperands.size(); ++i) {
+    const VkDeviceSize paddedRange =
+        (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
+    cacheKey.parts[i] = DescriptorBindingPart{
+        deviceBindings[i], deviceOperands[i]->buffer, deviceOperands[i]->generation, 0u, paddedRange};
   }
-
-  VkDescriptorSetAllocateInfo dsAllocInfo = {};
-  dsAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-  dsAllocInfo.descriptorPool = descriptorPool;
-  dsAllocInfo.descriptorSetCount = 1;
-  dsAllocInfo.pSetLayouts = &descSetLayout;
 
   VkDescriptorSet ds = VK_NULL_HANDLE;
-  const VkResult setResult = vkAllocateDescriptorSets(dev, &dsAllocInfo, &ds);
-  if (setResult != VK_SUCCESS) {
-    lastRecordFailureReason_ = "vkAllocateDescriptorSets failed (result=" +
-                               std::to_string(static_cast<int>(setResult)) +
-                               ")";
-    vkDestroyDescriptorPool(dev, descriptorPool, nullptr);
-    return false;
+  auto cacheIt = descriptorSetCache_.find(cacheKey);
+  if (cacheIt != descriptorSetCache_.end()) {
+    ds = cacheIt->second;
+    ++descriptorCacheHits_;
+  } else {
+    ++descriptorCacheMisses_;
+    ds = allocateDescriptorSetFromChunks(dev, descSetLayout, static_cast<uint32_t>(deviceOperands.size()));
+    if (ds == VK_NULL_HANDLE) {
+      return false;
+    }
+
+    if (!deviceOperands.empty()) {
+      std::vector<VkDescriptorBufferInfo> bufInfos(deviceOperands.size());
+      std::vector<VkWriteDescriptorSet> writes(deviceOperands.size());
+      for (size_t i = 0; i < deviceOperands.size(); ++i) {
+        bufInfos[i].buffer = cacheKey.parts[i].buffer;
+        bufInfos[i].offset = cacheKey.parts[i].offset;
+        bufInfos[i].range = cacheKey.parts[i].range;
+
+        writes[i] = {};
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = cacheKey.parts[i].binding;
+        writes[i].dstArrayElement = 0;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &bufInfos[i];
+      }
+      vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()),
+                             writes.data(), 0, nullptr);
+    }
+
+    if (descriptorSetCache_.size() < kMaxCachedDescriptorSets) {
+      descriptorSetCache_.emplace(std::move(cacheKey), ds);
+    }
   }
-  descriptorPools_.push_back(descriptorPool);
 
-  std::vector<VkDescriptorBufferInfo> bufInfos(deviceOperands.size());
-  std::vector<VkWriteDescriptorSet> writes(deviceOperands.size());
-  for (size_t i = 0; i < deviceOperands.size(); ++i) {
-    bufInfos[i].buffer = deviceOperands[i]->buffer;
-    bufInfos[i].offset = 0;
-    // The kernels address byte-typed arrays (BOOL, INT8, UINT8) as 32-bit words, and VulkanMemoryPool pads every
-    // VkBuffer to a multiple of four bytes, so the descriptor spans whole words. With the array's exact byte length
-    // the last partial word lies outside the descriptor's range, and a device that bounds-checks storage buffers
-    // (robustBufferAccess, llvmpipe) reads 0 from it and drops the writes and atomics to it: the last one to three
-    // elements of a BOOL result, such as the last two of the 42 comparisons of a 6 x 7 array, would be lost.
-    //
-    // Index deviceOperands (not operands): when bufferAddresses collapses the
-    // real operand list behind a single address-table buffer, operands and
-    // deviceOperands do not share an index space, and operands[i] would
-    // read the wrong buffer's size for i >= 1.
-    bufInfos[i].range = (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
-
-    writes[i] = {};
-    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[i].dstSet = ds;
-    writes[i].dstBinding = deviceBindings[i];
-    writes[i].dstArrayElement = 0;
-    writes[i].descriptorCount = 1;
-    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[i].pBufferInfo = &bufInfos[i];
-  }
-  vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()),
-                         writes.data(), 0, nullptr);
-
-  // Dependency-aware ordering against earlier dispatches in this command
-  // buffer (the explicit form of CUDA's in-order stream semantics).
+  // Dependency-aware byte-range ordering against earlier dispatches in this
+  // command buffer (the explicit form of CUDA's in-order stream semantics).
   if (bufferAddresses) {
     auto tracked = operands;
     tracked.push_back(addressOperands.front());
     auto* savedWrites = declaredDispatchWrites_;
+    auto* savedRanges = declaredDispatchRanges_;
     std::vector<uint8_t> writes;
     if (savedWrites != nullptr && savedWrites->size() == operands.size()) writes = *savedWrites;
     else writes.assign(operands.size(), 1u);
     writes.push_back(0u);  // The address table is read-only.
+    std::vector<std::pair<VkDeviceSize, VkDeviceSize>> ranges;
+    if (savedRanges != nullptr && savedRanges->size() == operands.size()) {
+      ranges = *savedRanges;
+      ranges.emplace_back(0u, addressOperands.front()->bytes);
+      declaredDispatchRanges_ = &ranges;
+    }
     declaredDispatchWrites_ = &writes;
     recordHazardBarriers(tracked);
     declaredDispatchWrites_ = savedWrites;
+    declaredDispatchRanges_ = savedRanges;
   } else {
     recordHazardBarriers(operands);
   }
@@ -954,60 +954,137 @@ bool VulkanSegmentRecorder::recordDispatch(
   return true;
 }
 
+VkDescriptorSet VulkanSegmentRecorder::allocateDescriptorSetFromChunks(
+    VkDevice dev, VkDescriptorSetLayout descSetLayout, uint32_t descriptorCount) {
+  // Empty shader interfaces require a pool with poolSizeCount == 0 (Vulkan
+  // forbids descriptorCount == 0 in VkDescriptorPoolSize); handle them via a
+  // tiny dedicated pool when no chunk can serve a 0-descriptor allocation, or
+  // allocate from the active chunk pool when it has room.
+  if (descriptorCount == 0u) {
+    VkDescriptorPoolCreateInfo poolInfo = {};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = 1u;
+    poolInfo.poolSizeCount = 0u;
+    poolInfo.pPoolSizes = nullptr;
+    VkDescriptorPool emptyPool = VK_NULL_HANDLE;
+    const VkResult poolResult = vkCreateDescriptorPool(dev, &poolInfo, nullptr, &emptyPool);
+    if (poolResult != VK_SUCCESS) {
+      lastRecordFailureReason_ = "vkCreateDescriptorPool failed (result=" +
+                                 std::to_string(static_cast<int>(poolResult)) + ")";
+      return VK_NULL_HANDLE;
+    }
+    VkDescriptorSetAllocateInfo dsAllocInfo = {};
+    dsAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsAllocInfo.descriptorPool = emptyPool;
+    dsAllocInfo.descriptorSetCount = 1u;
+    dsAllocInfo.pSetLayouts = &descSetLayout;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    const VkResult setResult = vkAllocateDescriptorSets(dev, &dsAllocInfo, &ds);
+    if (setResult != VK_SUCCESS) {
+      lastRecordFailureReason_ = "vkAllocateDescriptorSets failed (result=" +
+                                 std::to_string(static_cast<int>(setResult)) + ")";
+      vkDestroyDescriptorPool(dev, emptyPool, nullptr);
+      return VK_NULL_HANDLE;
+    }
+    descriptorPools_.push_back(emptyPool);
+    return ds;
+  }
+
+  if (activeDescriptorPool_ == VK_NULL_HANDLE ||
+      activeDescriptorPoolSetsRemaining_ == 0u ||
+      activeDescriptorPoolDescriptorsRemaining_ < descriptorCount) {
+    const uint32_t chunkSets = kDescriptorPoolChunkSets;
+    const uint32_t chunkDescriptors =
+        (descriptorCount > kDescriptorPoolChunkDescriptors) ? descriptorCount : kDescriptorPoolChunkDescriptors;
+
+    VkDescriptorPoolSize poolSize = {};
+    poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    poolSize.descriptorCount = chunkDescriptors;
+
+    VkDescriptorPoolCreateInfo poolInfo = {};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = chunkSets;
+    poolInfo.poolSizeCount = 1u;
+    poolInfo.pPoolSizes = &poolSize;
+
+    VkDescriptorPool newPool = VK_NULL_HANDLE;
+    const VkResult poolResult = vkCreateDescriptorPool(dev, &poolInfo, nullptr, &newPool);
+    if (poolResult != VK_SUCCESS) {
+      lastRecordFailureReason_ = "vkCreateDescriptorPool failed (result=" +
+                                 std::to_string(static_cast<int>(poolResult)) + ")";
+      return VK_NULL_HANDLE;
+    }
+    descriptorPools_.push_back(newPool);
+    activeDescriptorPool_ = newPool;
+    activeDescriptorPoolSetsRemaining_ = chunkSets;
+    activeDescriptorPoolDescriptorsRemaining_ = chunkDescriptors;
+  }
+
+  VkDescriptorSetAllocateInfo dsAllocInfo = {};
+  dsAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  dsAllocInfo.descriptorPool = activeDescriptorPool_;
+  dsAllocInfo.descriptorSetCount = 1u;
+  dsAllocInfo.pSetLayouts = &descSetLayout;
+
+  VkDescriptorSet ds = VK_NULL_HANDLE;
+  const VkResult setResult = vkAllocateDescriptorSets(dev, &dsAllocInfo, &ds);
+  if (setResult != VK_SUCCESS) {
+    lastRecordFailureReason_ = "vkAllocateDescriptorSets failed (result=" +
+                               std::to_string(static_cast<int>(setResult)) + ")";
+    return VK_NULL_HANDLE;
+  }
+  --activeDescriptorPoolSetsRemaining_;
+  activeDescriptorPoolDescriptorsRemaining_ -= descriptorCount;
+  return ds;
+}
+
 void VulkanSegmentRecorder::recordHazardBarriers(
     const std::vector<OperandBinding*>& operands) {
   // A new capture starts with no dispatch in flight inside the command buffer
   // (the handle's leading barrier orders it after earlier queue work).
   if (hazardEpoch_ != handle_->captureEpoch()) {
     hazardEpoch_ = handle_->captureEpoch();
-    hazardWrites_.clear();
-    hazardReads_.clear();
+    hazardTracker_.clear();
   }
   const std::vector<uint8_t>* declared = declaredDispatchWrites_;
   const bool exact = declared != nullptr && declared->size() == operands.size();
+  const auto* declaredRanges = declaredDispatchRanges_;
+  const bool hasRanges = declaredRanges != nullptr && declaredRanges->size() == operands.size();
 
-  auto contains = [](const std::vector<VkBuffer>& set, VkBuffer buffer) {
-    return std::find(set.begin(), set.end(), buffer) != set.end();
-  };
+  std::vector<VulkanHazardTracker::Range> reads;
+  std::vector<VulkanHazardTracker::Range> writes;
+  reads.reserve(operands.size());
+  writes.reserve(operands.size());
 
-  std::vector<VkBuffer> rawOrWaw;  // earlier writes this dispatch touches
-  bool war = false;                // this dispatch overwrites an earlier read
   for (size_t i = 0; i < operands.size(); ++i) {
     const OperandBinding* operand = operands[i];
     if (operand == nullptr || operand->buffer == VK_NULL_HANDLE) continue;
+    const uint64_t bufHandle = reinterpret_cast<uint64_t>(operand->buffer);
+    VkDeviceSize start = 0u;
+    VkDeviceSize end = operand->bytes > 0u ? operand->bytes : 1u;
+    if (hasRanges) {
+      const auto& r = (*declaredRanges)[i];
+      if (r.second > r.first) {
+        start = r.first;
+        end = r.second;
+      }
+    }
+    const VulkanHazardTracker::Range range{bufHandle, static_cast<uint64_t>(start), static_cast<uint64_t>(end)};
     // Undeclared dispatches (carrier and sampler stages) are treated as
     // writing every operand: correct for any stage, never under-ordered.
-    const bool writes = exact ? (*declared)[i] != 0 : true;
-    if (contains(hazardWrites_, operand->buffer)) {
-      if (!contains(rawOrWaw, operand->buffer)) rawOrWaw.push_back(operand->buffer);
-    } else if (writes && contains(hazardReads_, operand->buffer)) {
-      war = true;
+    const bool isWrite = exact ? (*declared)[i] != 0 : true;
+    if (isWrite) {
+      writes.push_back(range);
+    } else {
+      reads.push_back(range);
     }
   }
 
-  if (!rawOrWaw.empty()) {
-    // RAW / WAW: emit one global compute write -> read|write memory barrier.
-    // On GPU hardware a compute-stage pipeline barrier drains earlier compute
-    // work and makes ALL prior shader writes available and visible at once;
-    // clearing the entire hazardWrites_ set avoids cascading redundant barriers
-    // for every sibling buffer produced before this point (e.g. parallel
-    // Q/K/V, gate/up, or a/b/z/qkv projections consumed by independent ops).
+  const VulkanHazardTracker::BarrierKind barrier = hazardTracker_.checkAndRecord(reads, writes);
+  if (barrier == VulkanHazardTracker::BarrierKind::MEMORY) {
     handle_->recordComputeBarrier();
-    hazardWrites_.clear();
-    hazardReads_.clear();
-  } else if (war) {
-    // WAR only: an execution dependency suffices (no cache operation).
-    // Earlier writes are not made visible by it, so they stay tracked.
+  } else if (barrier == VulkanHazardTracker::BarrierKind::EXECUTION) {
     handle_->recordHazardBarrier(nullptr, 0, false);
-    hazardReads_.clear();
-  }
-
-  for (size_t i = 0; i < operands.size(); ++i) {
-    const OperandBinding* operand = operands[i];
-    if (operand == nullptr || operand->buffer == VK_NULL_HANDLE) continue;
-    const bool writes = exact ? (*declared)[i] != 0 : true;
-    std::vector<VkBuffer>& set = writes ? hazardWrites_ : hazardReads_;
-    if (!contains(set, operand->buffer)) set.push_back(operand->buffer);
   }
 }
 

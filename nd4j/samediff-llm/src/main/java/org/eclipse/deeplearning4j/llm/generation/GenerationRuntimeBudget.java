@@ -22,6 +22,7 @@ package org.eclipse.deeplearning4j.llm.generation;
 
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -84,6 +85,7 @@ public final class GenerationRuntimeBudget {
         private final long availableMemoryBytes;
         private final SizingMode sizingMode;
         private final String summary;
+        private final AutoFitAdmissionPlanner.AdmissionReceipt admissionReceipt;
 
         public RuntimeEnvelope(
                 int declaredContextLength,
@@ -96,6 +98,23 @@ public final class GenerationRuntimeBudget {
                 long availableMemoryBytes,
                 SizingMode sizingMode,
                 String summary) {
+            this(declaredContextLength, maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    estimatedWeightBytes, estimatedKvBytes, estimatedPrefillActivationBytes,
+                    availableMemoryBytes, sizingMode, summary, null);
+        }
+
+        public RuntimeEnvelope(
+                int declaredContextLength,
+                int maxPrefillLength,
+                int maxKvCacheLength,
+                int prefillChunkSize,
+                long estimatedWeightBytes,
+                long estimatedKvBytes,
+                long estimatedPrefillActivationBytes,
+                long availableMemoryBytes,
+                SizingMode sizingMode,
+                String summary,
+                AutoFitAdmissionPlanner.AdmissionReceipt admissionReceipt) {
             this.declaredContextLength = Math.max(0, declaredContextLength);
             this.maxPrefillLength = Math.max(0, maxPrefillLength);
             this.maxKvCacheLength = Math.max(0, maxKvCacheLength);
@@ -106,6 +125,12 @@ public final class GenerationRuntimeBudget {
             this.availableMemoryBytes = Math.max(0L, availableMemoryBytes);
             this.sizingMode = sizingMode == null ? SizingMode.UNBOUNDED : sizingMode;
             this.summary = summary == null ? "" : summary;
+            this.admissionReceipt = admissionReceipt;
+        }
+
+        /** Pre-allocation auto-fit admission receipt computed by {@link AutoFitAdmissionPlanner}. */
+        public AutoFitAdmissionPlanner.AdmissionReceipt getAdmissionReceipt() {
+            return admissionReceipt;
         }
 
         public int getDeclaredContextLength() {
@@ -274,10 +299,14 @@ public final class GenerationRuntimeBudget {
             int estTokens = declaredCtx > 0 ? declaredCtx : 0;
             long kvEst = estTokens > 0 ? safeMul(kvBytesPerToken, estTokens) : 0L;
             String summary = formatSummary(SizingMode.UNBOUNDED, declaredCtx, 0, 0, 0, weightBytes, kvEst, 0L, availableMemoryBytes);
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = evaluateAdmission(
+                    meta, strategy, kvQuantFormat, turboQuantBits,
+                    availableMemoryBytes, availableIncludesWeights,
+                    0, 0L, 1, 0L);
             return new RuntimeEnvelope(
                     declaredCtx, 0, 0, 0,
                     weightBytes, kvEst, 0L, availableMemoryBytes,
-                    SizingMode.UNBOUNDED, summary);
+                    SizingMode.UNBOUNDED, summary, receipt);
         }
 
         long usableRuntimeBytes = computeUsableRuntimeBytes(availableMemoryBytes, weightBytes, availableIncludesWeights);
@@ -296,10 +325,14 @@ public final class GenerationRuntimeBudget {
             long actBytes = stepLen > 0 ? estimatePrefillActivationBytes(meta, stepLen, Math.max(kvForEstimate, stepLen)) : 0L;
             String summary = formatSummary(SizingMode.MANUAL, declaredCtx, effPrefill, effKv, effChunk,
                     weightBytes, kvBytes, actBytes, availableMemoryBytes);
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = evaluateAdmission(
+                    meta, strategy, kvQuantFormat, turboQuantBits,
+                    availableMemoryBytes, availableIncludesWeights,
+                    effKv, 0L, 1, actBytes);
             return new RuntimeEnvelope(
                     declaredCtx, effPrefill, effKv, effChunk,
                     weightBytes, kvBytes, actBytes, availableMemoryBytes,
-                    SizingMode.MANUAL, summary);
+                    SizingMode.MANUAL, summary, receipt);
         }
 
         // Auto-sizing active (with optional partial or full manual overrides).
@@ -322,10 +355,14 @@ public final class GenerationRuntimeBudget {
             long actBytes = estimatePrefillActivationBytes(meta, stepLen, effKv);
             String summary = formatSummary(SizingMode.MANUAL, declaredCtx, effPrefill, effKv, effChunk,
                     weightBytes, kvBytes, actBytes, availableMemoryBytes);
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = evaluateAdmission(
+                    meta, strategy, kvQuantFormat, turboQuantBits,
+                    availableMemoryBytes, availableIncludesWeights,
+                    effKv, 0L, 1, actBytes);
             return new RuntimeEnvelope(
                     declaredCtx, effPrefill, effKv, effChunk,
                     weightBytes, kvBytes, actBytes, availableMemoryBytes,
-                    SizingMode.MANUAL, summary);
+                    SizingMode.MANUAL, summary, receipt);
         }
 
         if (reqPrefill > 0) {
@@ -341,10 +378,14 @@ public final class GenerationRuntimeBudget {
             long actBytes = estimatePrefillActivationBytes(meta, stepLen, effKv);
             String summary = formatSummary(SizingMode.MANUAL, declaredCtx, reqPrefill, effKv, effChunk,
                     weightBytes, kvBytes, actBytes, availableMemoryBytes);
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = evaluateAdmission(
+                    meta, strategy, kvQuantFormat, turboQuantBits,
+                    availableMemoryBytes, availableIncludesWeights,
+                    effKv, 0L, 1, actBytes);
             return new RuntimeEnvelope(
                     declaredCtx, reqPrefill, effKv, effChunk,
                     weightBytes, kvBytes, actBytes, availableMemoryBytes,
-                    SizingMode.MANUAL, summary);
+                    SizingMode.MANUAL, summary, receipt);
         }
 
         // Pure AUTO mode (optionally with an explicit prefillChunkSize override).
@@ -391,10 +432,91 @@ public final class GenerationRuntimeBudget {
 
         String summary = formatSummary(mode, declaredCtx, chosenPrefill, chosenKv, chosenChunk,
                 weightBytes, chosenKvBytes, chosenActBytes, availableMemoryBytes);
+        AutoFitAdmissionPlanner.AdmissionReceipt receipt = evaluateAdmission(
+                meta, strategy, kvQuantFormat, turboQuantBits,
+                availableMemoryBytes, availableIncludesWeights,
+                0, 0L, 1, chosenActBytes);
         return new RuntimeEnvelope(
                 declaredCtx, chosenPrefill, chosenKv, chosenChunk,
                 weightBytes, chosenKvBytes, chosenActBytes, availableMemoryBytes,
-                mode, summary);
+                mode, summary, receipt);
+    }
+
+    /**
+     * Evaluate fail-closed pre-allocation memory admission via {@link AutoFitAdmissionPlanner}.
+     *
+     * <p>Prices weights (when {@code availableIncludesWeights}), KV cache per token,
+     * hybrid recurrent state, prefill activation scratch, optional prompt-prefix cache,
+     * and runtime reserve against {@code availableMemoryBytes}.</p>
+     */
+    public static AutoFitAdmissionPlanner.AdmissionReceipt evaluateAdmission(
+            GenerationPipeline.ModelMetadata metadata,
+            KvCacheStrategy kvStrategy,
+            int kvQuantFormat,
+            int turboQuantBits,
+            long availableMemoryBytes,
+            boolean availableIncludesWeights,
+            int fixedContextTokens,
+            long promptCacheBytes,
+            int parallelStreams,
+            long executionScratchBytes) {
+        GenerationPipeline.ModelMetadata meta = metadata == null ? GenerationPipeline.ModelMetadata.empty() : metadata;
+        KvCacheStrategy strategy = kvStrategy == null ? KvCacheStrategy.STATIC : kvStrategy;
+        int declaredCtx = Math.max(0, meta.getContextLength());
+        int upperCap = declaredCtx > 0 ? declaredCtx : DEFAULT_FALLBACK_DECLARED_CONTEXT;
+
+        long weightBytes = availableIncludesWeights ? Math.max(0L, meta.getModelBytes()) : 0L;
+        long kvPerToken = estimateKvBytesPerToken(meta, strategy, kvQuantFormat, turboQuantBits);
+        long recurrentBytes = estimateRecurrentStateBytes(meta);
+        long scratch = Math.max(0L, executionScratchBytes);
+        long reserve = safeAdd(
+                availableIncludesWeights ? PRE_LOAD_MIN_RESERVE_BYTES : MIN_SAFETY_RESERVE_BYTES,
+                RUNTIME_OVERHEAD_BYTES);
+
+        AutoFitAdmissionPlanner.CostProfile profile = new AutoFitAdmissionPlanner.CostProfile(
+                "GenerationPipeline",
+                weightBytes,
+                kvPerToken,
+                recurrentBytes,
+                scratch,
+                reserve,
+                null);
+
+        int[] ascBuckets = candidateBucketsForCap(upperCap);
+        int[] descBuckets = new int[ascBuckets.length];
+        for (int i = 0; i < ascBuckets.length; i++) {
+            descBuckets[i] = ascBuckets[ascBuckets.length - 1 - i];
+        }
+        int streams = Math.max(1, parallelStreams);
+        long promptBytes = Math.max(0L, promptCacheBytes);
+        AutoFitAdmissionPlanner.FitRequest request = new AutoFitAdmissionPlanner.FitRequest(
+                availableMemoryBytes,
+                fixedContextTokens > 0 ? fixedContextTokens : null,
+                streams,
+                promptBytes > 0L ? promptBytes : null,
+                descBuckets,
+                new int[]{streams},
+                0L);
+        return AutoFitAdmissionPlanner.plan(profile, request);
+    }
+
+    /**
+     * Estimate per-stream recurrent state memory (GDN / SSM / conv state) for hybrid models.
+     */
+    static long estimateRecurrentStateBytes(GenerationPipeline.ModelMetadata meta) {
+        if (meta == null) {
+            return 0L;
+        }
+        int totalLayers = Math.max(0, meta.getNumLayers());
+        int attnLayers = Math.max(0, meta.getAttentionLayers());
+        int recurrentLayers = Math.max(0, totalLayers - attnLayers);
+        if (recurrentLayers == 0) {
+            return 0L;
+        }
+        long hidden = meta.getHiddenSize() > 0 ? meta.getHiddenSize() : 4096L;
+        long headDim = meta.getHeadDim() > 0 ? meta.getHeadDim() : 128L;
+        // Recurrent state matrix [heads, headDim, headDim] + conv window per recurrent layer in FP32
+        return safeMul(safeMul(recurrentLayers, hidden), safeMul(headDim, 4L));
     }
 
     /**

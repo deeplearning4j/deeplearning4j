@@ -1028,6 +1028,9 @@ static bool instantiateAndStoreMergedCapture(
   }
 
   bool instOk = nativeHandle->instantiate();
+  if (instOk) {
+    nativeHandle->upload(cudaStr);
+  }
   if (!instOk) {
     // instantiate() clears the sticky error and destroys the rejected graph.
     // Its saved result, not cudaGetLastError(), is the authoritative cause.
@@ -7989,6 +7992,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
 
         bool instantiateOk = endOk && allKernelsValid && handle->instantiate();
         if (instantiateOk) {
+          handle->upload(ctx.cudaStr);
           DSP_DIAG(EXECUTE, "Triton graph instantiated OK (graphExec=%p), about to launch...",
                    handle->getGraphExec());
         }

@@ -18,6 +18,7 @@
  ******************************************************************************/
 
 #include <graph/NativePlanCache.h>
+#include <graph/CaptureSightingPolicy.h>
 #include <graph/DspBufferPool.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/logger.h>
@@ -35,6 +36,36 @@ namespace graph {
 // Defined in NativeDynamicShapePlan.cpp: marks this thread's plan teardowns as those
 // of a collected graph, whose arrays other deallocator threads are freeing.
 SD_LIB_EXPORT void setPlanTeardownForCollectedOwner(bool collected);
+
+namespace {
+void judgePlanCaptureChurn(const NativePlanCache::Key& key, const NativeDynamicShapePlan* plan,
+                           bool unbind) {
+  if (plan == nullptr) return;
+  const uint64_t famKey = CaptureSightingPolicy::familyKey(key.outputSetHash, key.graphExecutionMode);
+  bool hadCapture = false;
+  uint64_t maxReplays = 0u;
+  for (const auto& seg : plan->getSegments()) {
+    if (seg.exec.replayHandle != nullptr && seg.exec.replayHandle->isReady()) {
+      hadCapture = true;
+      const auto stats = seg.exec.replayHandle->getStatistics();
+      if (stats.replayCount > 0 && static_cast<uint64_t>(stats.replayCount) > maxReplays) {
+        maxReplays = static_cast<uint64_t>(stats.replayCount);
+      }
+    }
+  }
+  auto& policy = CaptureSightingPolicy::instance();
+  const uint8_t prevNeed = policy.needForFamily(famKey);
+  const uint8_t newNeed = policy.judgeEviction(famKey, maxReplays, hadCapture);
+  if (newNeed != prevNeed) {
+    DSP_DIAG(EXECUTE, "CAPTURE_SIGHTING_JUDGE outputSetHash=%llu mode=%d replays=%llu need=%u->%u",
+             (unsigned long long)key.outputSetHash, key.graphExecutionMode,
+             (unsigned long long)maxReplays, (unsigned)prevNeed, (unsigned)newNeed);
+  }
+  if (unbind) {
+    policy.unbindPlanFamily(plan);
+  }
+}
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Static members
@@ -308,6 +339,8 @@ NativeDynamicShapePlan* NativePlanCache::getOrInsert(
       lru_.emplace_front(key, plan);
       map_[key] = lru_.begin();
       pinCounts_[plan] = 1;
+      CaptureSightingPolicy::instance().bindPlanFamily(
+          plan, CaptureSightingPolicy::familyKey(key.outputSetHash, key.graphExecutionMode));
       logPlanCacheMemoryState(
           "INSERT_BEFORE_BUDGET", &key, plan, lru_.size(), pinCounts_.size());
 
@@ -527,6 +560,7 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
              (long long)victim->first.phCount,
              (unsigned long long)victim->first.phShapeContentHash);
     NativeDynamicShapePlan* plan = victim->second;
+    judgePlanCaptureChurn(victim->first, plan, true);
     map_.erase(victim->first);
     lru_.erase(victim);
     victims.push_back(plan);
@@ -567,6 +601,7 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
                  totalCacheBytes / (1024 * 1024),
                  (void*)plan,
                  planCost / (1024 * 1024));
+        judgePlanCaptureChurn(candidate->first, plan, false);
         plan->passivate();
         totalCacheBytes -= planCost;
       }
@@ -613,6 +648,7 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
                  victimCost / (1024 * 1024));
         totalCacheBytes -= victimCost;
         NativeDynamicShapePlan* plan = victim->second;
+        judgePlanCaptureChurn(victim->first, plan, true);
         map_.erase(victim->first);
         lru_.erase(victim);
         victims.push_back(plan);

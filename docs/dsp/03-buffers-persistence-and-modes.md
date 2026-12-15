@@ -11,7 +11,7 @@ number and anchor; a heading here carries the anchor text literally, and the
 |---|---|---|
 | ADR-0094 | DSP Buffer Coloring, Pooling, and Passivation | Implemented |
 | ADR-0093 | DSP Plan Disk Persistence | Implemented |
-| ADR-0103 | DSP Execution-Mode Auction and Per-Unit Performance Ledger | Proposed |
+| ADR-0103 | DSP Execution-Mode Auction and Per-Unit Performance Ledger | Implemented |
 
 ## DSP Buffer Coloring, Pooling, and Passivation (ADR-0094)
 

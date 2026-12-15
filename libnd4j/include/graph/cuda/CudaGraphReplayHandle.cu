@@ -29,6 +29,7 @@
 #include <graph/gpu/CapturedModuleRegistry.h>
 #include <graph/gpu/GpuKernelLauncher.h>
 #include <execution/LaunchContext.h>
+#include <execution/cuda/CudaMemoryReceipts.h>
 
 #include <exception>
 
@@ -49,6 +50,7 @@ CudaGraphReplayHandle::~CudaGraphReplayHandle() {
     // Unregister from CudaMemoryPool so free() no longer skips interior pointers
     memory::CudaMemoryPool::getInstance().unregisterCaptureWorkspace(captureWorkspacePtr_);
     memory::CudaMemoryPool::getInstance().free(captureWorkspacePtr_, deviceId_);
+    sd::cuda::CudaMemoryReceipts::instance().recordDeviceFree(captureWorkspaceBytes_);
     captureWorkspacePtr_ = nullptr;
     captureWorkspaceBytes_ = 0;
   } else if (workspaceIsExternal_) {
@@ -250,6 +252,13 @@ bool CudaGraphReplayHandle::allocateWorkspace(size_t bytes, int deviceId,
     captureWorkspaceBytes_ = bytes;
     // Register so CudaMemoryPool::free() skips interior pointers from this workspace
     memory::CudaMemoryPool::getInstance().registerCaptureWorkspace(captureWorkspacePtr_, bytes);
+    sd::cuda::CudaMemoryReceipts::instance().recordDeviceAlloc(bytes);
+    if (sd::cuda::CudaMemoryReceipts::receiptsEnvEnabled()) {
+      auto snap = sd::cuda::CudaMemoryReceipts::instance().takeUsage(false);
+      auto line = sd::cuda::CudaMemoryReceipts::instance().formatReceiptJson(
+          deviceId, sd::cuda::CudaMemoryReceipts::Phase::LOAD_END, false, snap);
+      DSP_DIAG(MEMORY, "%s", line.c_str());
+    }
     DSP_DIAG(MEMORY, "CudaGraphReplayHandle: allocateDirect %zuMB workspace (seg %d, device %d)",
              bytes / (1024 * 1024), segIdx, deviceId);
     return true;
@@ -294,6 +303,13 @@ void CudaGraphReplayHandle::releaseWorkspace(void* registryPtr, int segIdx) {
              "(any TAD-offset interior ptrs from this workspace are now invalid if not standalone)",
              wsBasePtr, wsBytes);
   }
+  sd::cuda::CudaMemoryReceipts::instance().recordDeviceFree(wsBytes);
+  if (sd::cuda::CudaMemoryReceipts::receiptsEnvEnabled()) {
+    auto snap = sd::cuda::CudaMemoryReceipts::instance().takeUsage(false);
+    auto line = sd::cuda::CudaMemoryReceipts::instance().formatReceiptJson(
+        deviceId_, sd::cuda::CudaMemoryReceipts::Phase::CLEANUP_END, false, snap);
+    DSP_DIAG(MEMORY, "%s", line.c_str());
+  }
   captureWorkspacePtr_ = nullptr;
   captureWorkspaceBytes_ = 0;
 }
@@ -301,9 +317,31 @@ void CudaGraphReplayHandle::releaseWorkspace(void* registryPtr, int segIdx) {
 void CudaGraphReplayHandle::freeHostPointers() {
   // H2D memcpy nodes retain pinned source addresses and kernel nodes retain
   // CUmodule functions. Neither may be released while the graph is alive.
-  destroyGraphBeforeCapturedResources();
-  for (auto* ptr : capturedHostPtrs_) {
-    if (ptr != nullptr) cudaFreeHost(ptr);
+  bool retirementProven = true;
+  try {
+    destroyGraphBeforeCapturedResources();
+  } catch (const std::exception& e) {
+    retirementProven = false;
+    DSP_DIAG_DEV(MEMORY, deviceId_,
+                 "CudaGraphReplayHandle::freeHostPointers: graph retirement failed (%s) — "
+                 "quarantining %zu pinned host source(s) instead of freeing under active GPU work",
+                 e.what(), capturedHostPtrs_.size());
+  }
+  if (retirementProven) {
+    for (auto* ptr : capturedHostPtrs_) {
+      if (ptr != nullptr) cudaFreeHost(ptr);
+    }
+    // Proven completion on this handle also lets any prior quarantined sources
+    // for the default/unscoped stream be reaped safely once drained.
+  } else {
+    auto& custody = sd::cuda::CudaCopySourceCustody::instance();
+    for (auto* ptr : capturedHostPtrs_) {
+      if (ptr != nullptr) {
+        custody.quarantinePinned(ptr, 4096u, nullptr, [](void* p) {
+          if (p != nullptr) cudaFreeHost(p);
+        });
+      }
+    }
   }
   capturedHostPtrs_.clear();
   // Captured modules die WITH the graph: only now are the baked kernel nodes

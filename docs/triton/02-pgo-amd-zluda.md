@@ -59,21 +59,12 @@ hardcoded to 32; and `cuFuncSetAttribute` ran on HIP handles. The fix stays in t
 - The >48KB dynamic-shared opt-in is skipped on non-NVIDIA targets (`TritonTargetDispatch::detectTarget()` guard).
   The shared-memory limit check still applies.
 
-### HIP graph replay (ADR-0117 addendum)
+### HIP graph replay (ADR-0117 addendum — superseded by ZLUDA CUDA-graph path)
 
-- `GEM_HIP_GRAPHS` selects `HipGraphBackend`; AUTO tries it after TPU and Hexagon when `isAvailable()` holds.
-- Gates widened from `SD_HIP` to `SD_HIP || ZLUDA_TARGET_AMD || HAVE_MIOPEN`.
-- `ModeContract` case 9 sets `needsJitBackend`; without it the dispatcher returned nullptr.
-- Stream capture under ZLUDA+AMD replaces the "no graph replay under ZLUDA" limit. The stream-identity
-  assumption is unvalidated.
-
-**Implementation state:** Implemented and target-gated; NVIDIA builds are unaffected. Untested on real AMD
-hardware. Unsupported sections fall back to native ordered execution. Grid-sync sections fall back to standard
-launch on AMD. CUDA-graph modes remain unavailable under ZLUDA.
-
-**Open work:** Validate the stream-identity assumption and port the CUDA replay invariants review if gaps
-surface. First bring-up runs `run-dsp-matrix.sh` and `TritonOrderedReductionCorrectnessTest` on an RDNA card
-under ZLUDA.
+- The standalone `HipGraphBackend` / `ReplayBackend::HIP` lane was removed (`ModeContract` case 9 / `GEM_HIP_GRAPHS`
+  is reserved and fails closed). AMD GPUs run through the ZLUDA CUDA build, which compiles the shared monolithic CUDA
+  graph recorder (`CudaGraphReplayHandle` / `NativeDynamicShapePlan_cudagraph.cu`) and routes graph capture, update,
+  upload, and launch through ZLUDA's CUDA-to-HIP translation (`GraphReplayFactory.cpp:156-163,229-232`).
 
 ## ZLUDA Transpiler Support for AMD and Intel GPUs (ADR-0087)
 

@@ -103,16 +103,37 @@ public class NcclCommunicator implements CollectiveCommunicator {
     }
 
     /**
-     * Create NCCL communicators for all GPUs in a single process.
+     * Create NCCL communicators for all GPUs in a single process and run the
+     * mandatory peer-fabric integrity admission probe before returning.
      *
      * @param deviceIds array of CUDA device IDs to use
-     * @return array of communicators, one per device
+     * @return array of verified communicators, one per device
      */
     public static NcclCommunicator[] createAll(int[] deviceIds) {
         int n = deviceIds.length;
         NcclCommunicator[] comms = new NcclCommunicator[n];
         for (int i = 0; i < n; i++) {
             comms[i] = create(n, i, deviceIds[i]);
+        }
+        if (n > 1) {
+            try {
+                PeerFabricAdmission.verifyGroup(comms);
+            } catch (PeerFabricAdmission.PeerFabricException e) {
+                // On timeout a pending GPU transfer may still reference buffers;
+                // close only on non-timeout failures.
+                if (e.getFailureCode() != PeerFabricAdmission.FailureCode.PEER_FABRIC_TIMEOUT) {
+                    for (NcclCommunicator c : comms) {
+                        if (c != null) {
+                            try {
+                                c.close();
+                            } catch (Exception ignored) {
+                                // Best-effort teardown on failed admission
+                            }
+                        }
+                    }
+                }
+                throw e;
+            }
         }
         return comms;
     }

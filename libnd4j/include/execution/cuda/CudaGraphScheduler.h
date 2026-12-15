@@ -334,6 +334,42 @@ public:
     bool instantiate();
     bool reInstantiate();    // Destroy old exec, create fresh one from same graph
     bool updateFromGraph();  // Update exec from modified graph
+    /**
+     * Try to update an existing prior executable graph in place via
+     * cudaGraphExecUpdate when topology matches; falls back cleanly to a full
+     * instantiate() on mismatch or when no compatible prior handle exists.
+     * Drains any in-flight launches on priorHandle before detaching its exec.
+     */
+    bool instantiateOrUpdateFrom(CudaGraphHandle* priorHandle);
+    /**
+     * Pre-upload the instantiated executable graph to the device on `stream`
+     * via cudaGraphUpload so the first replay launch pays no upload latency.
+     * Gracefully treats cudaErrorNotSupported (e.g. ZLUDA/older runtimes) as
+     * a no-op success.
+     */
+    bool upload(cudaStream_t stream);
+    /**
+     * Patch a single kernel node's parameters in-place in the executable graph
+     * without re-capturing or re-instantiating.
+     */
+    bool updateKernelNodeParams(cudaGraphNode_t node, const cudaKernelNodeParams& params);
+    bool wasLastInstantiateInPlaceUpdate() const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _lastInstantiateInPlaceUpdate;
+    }
+    /**
+     * Device-side GPU execution time (in milliseconds) of the most recently
+     * completed timed replay (populated when DSP_DIAG_ENABLED(TIMING) is active;
+     * 0.0 otherwise). Never triggers a blocking synchronization.
+     */
+    double lastReplayDeviceMs() const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _lastReplayDeviceMs;
+    }
+    double averageReplayDeviceMs() const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _timedReplayCount > 0 ? (_cumulativeReplayDeviceMs / static_cast<double>(_timedReplayCount)) : 0.0;
+    }
 
     // Execution
     bool launch(cudaStream_t stream);
@@ -475,6 +511,13 @@ private:
     // therefore subsumes all earlier ones. Drain before replacing the exec.
     cudaEvent_t _launchCompletion = nullptr;
     bool _launchPending = false;
+    // Opt-in device timing attribution pair (allocated only when DSP_DIAG_ENABLED(TIMING)).
+    cudaEvent_t _timingStartEvent = nullptr;
+    cudaEvent_t _timingEndEvent = nullptr;
+    bool _timingSamplePending = false;
+    double _lastReplayDeviceMs = 0.0;
+    double _cumulativeReplayDeviceMs = 0.0;
+    uint64_t _timedReplayCount = 0;
 
     // Capture-stream claim taken by beginCapture (CaptureStateGuard::beginStreamCapture claims the stream in the memory pool before
     // the real begin). Released by endCapture once cudaStreamEndCapture returned, or by cleanup() when the capture was ended externally
@@ -494,6 +537,7 @@ private:
     // Last CUDA error from instantiate() — used by caller to detect OOM vs other failures
     int _lastInstantiateError = 0;  // cudaSuccess
     int _lastCaptureError = 0;      // beginCapture/endCapture failure; cudaSuccess when none
+    bool _lastInstantiateInPlaceUpdate = false;
 
     // Persistent pinned host buffers used during graph capture for H2D copies.
     // These must persist for the lifetime of the graph because graph replay

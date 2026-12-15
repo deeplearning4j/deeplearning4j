@@ -23,13 +23,19 @@ package org.nd4j.ggml.architecture;
 import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.ExpertResidencyCache;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * Routed mixture-of-experts feed-forward of the DeepSeek-V2/V3 and GLM-4.5 families, built from the
@@ -57,13 +63,280 @@ import java.util.Map;
  * <p>Stacked expert tensors must be dense: a GGML block-packed expert stack cannot be sliced per expert
  * and is rejected with the tensor name rather than approximated.</p>
  */
-final class RoutedMoeFfn {
+public final class RoutedMoeFfn {
 
     /** HF/vLLM add this to the selected-weight sum before normalizing. */
     private static final float WEIGHT_SUM_EPS = 1e-20f;
 
     /** Finite stand-in for the -infinity llama.cpp/vLLM mask out-of-group scores with (avoids 0 * inf). */
     private static final double MASKED_SCORE_OFFSET = 1.0e30;
+
+    /** Resident gate/up/down weight slabs for a single routed expert. */
+    public static final class ExpertSlabs implements AutoCloseable {
+        private final INDArray gate;
+        private final INDArray up;
+        private final INDArray down;
+
+        ExpertSlabs(INDArray gate, INDArray up, INDArray down) {
+            this.gate = Objects.requireNonNull(gate, "gate");
+            this.up = Objects.requireNonNull(up, "up");
+            this.down = Objects.requireNonNull(down, "down");
+        }
+
+        public INDArray getGate() {
+            return gate;
+        }
+
+        public INDArray getUp() {
+            return up;
+        }
+
+        public INDArray getDown() {
+            return down;
+        }
+
+        public long byteSize() {
+            return (gate.length() * gate.dataType().width())
+                    + (up.length() * up.dataType().width())
+                    + (down.length() * down.dataType().width());
+        }
+
+        @Override
+        public void close() {
+            if (!gate.wasClosed()) gate.close();
+            if (!up.wasClosed()) up.close();
+            if (!down.wasClosed()) down.close();
+        }
+    }
+
+    private static final class LayerStacks {
+        final INDArray fusedExperts;
+        final INDArray gateExperts;
+        final INDArray upExperts;
+        final INDArray downExperts;
+        final int numExperts;
+        final int ffnWidth;
+
+        LayerStacks(INDArray fusedExperts,
+                    INDArray gateExperts,
+                    INDArray upExperts,
+                    INDArray downExperts,
+                    int numExperts,
+                    int ffnWidth) {
+            this.fusedExperts = fusedExperts;
+            this.gateExperts = gateExperts;
+            this.upExperts = upExperts;
+            this.downExperts = downExperts;
+            this.numExperts = numExperts;
+            this.ffnWidth = ffnWidth;
+        }
+    }
+
+    /**
+     * Fluid Subgraph Residency (FSR) expert bank for {@link RoutedMoeFfn}, backed by
+     * {@link ExpertResidencyCache}.
+     *
+     * <p>Maintains a fixed budget of {@code capacitySlots} resident {@link ExpertSlabs}
+     * across MoE layers, leasing the active window's exact routed expert union before
+     * CLOCK eviction, supporting bounded next-layer speculative prefetch, and executing
+     * sparse active-union SwiGLU numerically identical to {@link RoutedMoeFfn#build}.</p>
+     */
+    public static final class ResidentExpertBank implements AutoCloseable {
+        private final ExpertResidencyCache cache;
+        private final ExpertSlabs[] residentSlots;
+        private final Map<Integer, LayerStacks> registeredLayers = new HashMap<>();
+
+        private ResidentExpertBank(int capacitySlots, long bytesPerExpert) {
+            this.cache = new ExpertResidencyCache(capacitySlots, bytesPerExpert);
+            this.residentSlots = new ExpertSlabs[capacitySlots];
+        }
+
+        /** Create a resident expert bank bounded to {@code capacitySlots} expert slots. */
+        public static ResidentExpertBank create(int capacitySlots, long bytesPerExpert) {
+            return new ResidentExpertBank(capacitySlots, bytesPerExpert);
+        }
+
+        /** Register stacked expert weight tensors for {@code layerIdx} as the cold backing store. */
+        public void registerLayer(int layerIdx, ArchitectureConfig config, Map<String, INDArray> weights) {
+            LayerStacks stacks = validateAndResolveLayerStacks(layerIdx, config, weights);
+            registeredLayers.put(layerIdx, stacks);
+        }
+
+        /** Lease the deduplicated union of {@code expertIndices} for {@code layerIdx}. */
+        public ExpertResidencyCache.WindowLease leaseExperts(int layerIdx, int[] expertIndices) {
+            Objects.requireNonNull(expertIndices, "expertIndices");
+            long[] keys = new long[expertIndices.length];
+            for (int i = 0; i < expertIndices.length; i++) {
+                keys[i] = ExpertResidencyCache.expertKey(layerIdx, expertIndices[i]);
+            }
+            return cache.acquireWindow(keys, this::loadExpertIntoSlot);
+        }
+
+        /** Speculatively prefetch {@code forecastExperts} for {@code nextLayerIdx} into unleased slots. */
+        public int prefetchNextLayer(int nextLayerIdx, int[] forecastExperts) {
+            if (forecastExperts == null || forecastExperts.length == 0) {
+                return 0;
+            }
+            return prefetchNextLayer(nextLayerIdx, forecastExperts, forecastExperts.length);
+        }
+
+        /** Speculatively prefetch up to {@code maxLoads} experts for {@code nextLayerIdx}. */
+        public int prefetchNextLayer(int nextLayerIdx, int[] forecastExperts, int maxLoads) {
+            if (forecastExperts == null || forecastExperts.length == 0 || maxLoads <= 0) {
+                return 0;
+            }
+            long[] keys = new long[forecastExperts.length];
+            for (int i = 0; i < forecastExperts.length; i++) {
+                keys[i] = ExpertResidencyCache.expertKey(nextLayerIdx, forecastExperts[i]);
+            }
+            return cache.prefetchForecast(keys, maxLoads, this::loadExpertIntoSlot);
+        }
+
+        /** Return the resident {@link ExpertSlabs} currently stored in physical {@code slotIndex}. */
+        public ExpertSlabs residentSlabsAtSlot(int slotIndex) {
+            return residentSlots[slotIndex];
+        }
+
+        /** Return live working-set, hit/miss, prefetch, and cold-byte telemetry. */
+        public ExpertResidencyCache.LocalityReport localityReport() {
+            return cache.localityReport();
+        }
+
+        /**
+         * Execute routed MoE layer {@code layerIdx} on {@code input} ({@code [batch, seq, hidden]}),
+         * leasing only the active routed expert union through {@link ExpertResidencyCache}.
+         */
+        public INDArray executeRoutedLayer(INDArray input,
+                                           int layerIdx,
+                                           ArchitectureConfig config,
+                                           Map<String, INDArray> weights,
+                                           DataType dtype) {
+            Objects.requireNonNull(input, "input");
+            Objects.requireNonNull(config, "config");
+            Objects.requireNonNull(weights, "weights");
+            LayerStacks stacks = registeredLayers.get(layerIdx);
+            if (stacks == null) {
+                stacks = validateAndResolveLayerStacks(layerIdx, config, weights);
+                registeredLayers.put(layerIdx, stacks);
+            }
+
+            String prefix = "blk." + layerIdx;
+            String routerKey = prefix + ".ffn_gate_inp.weight";
+            INDArray routerWeight = requireTensor(weights, routerKey);
+            int numExperts = stacks.numExperts;
+            int expertsPerToken = config.getNumExpertsPerToken();
+
+            // 1. Run authoritative routing graph to determine exact top-k active expert union.
+            INDArray routingValues;
+            try (SameDiff routerSd = SameDiff.create()) {
+                SDVariable inVar = routerSd.placeHolder("in", input.dataType(), input.shape());
+                SDVariable routingVar = buildRouting(routerSd, inVar, layerIdx, config, weights, dtype,
+                        routerKey, routerWeight, numExperts, expertsPerToken);
+                Map<String, INDArray> out = routerSd.output(Collections.singletonMap("in", input), routingVar.name());
+                routingValues = out.get(routingVar.name()).dup();
+                out.get(routingVar.name()).close();
+            }
+
+            // 2. Collect deduplicated active experts across every [batch, seq] position in the window.
+            int[] activeExperts = extractActiveExperts(routingValues, numExperts);
+
+            // 3. Lease the whole-window expert union before any eviction and run only active experts.
+            try (ExpertResidencyCache.WindowLease lease = leaseExperts(layerIdx, activeExperts);
+                 SameDiff execSd = SameDiff.create()) {
+                SDVariable inVar = execSd.placeHolder("in", input.dataType(), input.shape());
+                SDVariable routingConst = execSd.placeHolder("routing", routingValues.dataType(), routingValues.shape());
+                String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
+
+                SDVariable combined = null;
+                for (int e : activeExperts) {
+                    long key = ExpertResidencyCache.expertKey(layerIdx, e);
+                    int slot = lease.slotForExpert(key);
+                    ExpertSlabs slabs = residentSlots[slot];
+                    String suffix = "_" + layerIdx + "_e" + e;
+
+                    SDVariable wGate = execSd.var(mlpPrefix + "experts." + e + ".gate_proj.weight", slabs.getGate().dup());
+                    SDVariable wUp = execSd.var(mlpPrefix + "experts." + e + ".up_proj.weight", slabs.getUp().dup());
+                    SDVariable wDown = execSd.var(mlpPrefix + "experts." + e + ".down_proj.weight", slabs.getDown().dup());
+
+                    SDVariable gate = QuantizedLinear.matMul(execSd, "moe_gate" + suffix, inVar, wGate, weights, null, dtype);
+                    SDVariable up = QuantizedLinear.matMul(execSd, "moe_up" + suffix, inVar, wUp, weights, null, dtype);
+                    SDVariable activated = execSd.nn().swish(gate).mul("moe_swiglu" + suffix, up);
+                    SDVariable expertOut = QuantizedLinear.matMul(execSd, "moe_down" + suffix, activated, wDown, weights, null, dtype);
+
+                    SDVariable expertWeight = routingConst.get(SDIndex.all(), SDIndex.all(), SDIndex.point(e, true));
+                    expertWeight = GGMLDTypePolicy.castTo(expertWeight, "moe_weight_cast" + suffix, expertOut.dataType());
+                    SDVariable weighted = expertOut.mul("moe_weighted" + suffix, expertWeight);
+                    combined = combined == null ? weighted : combined.add("moe_combine" + suffix, weighted);
+                }
+
+                if (combined == null) {
+                    combined = execSd.zerosLike("moe_zero_" + layerIdx, inVar);
+                }
+
+                combined = addOptionalSharedExperts(execSd, inVar, combined, layerIdx, config, weights, dtype);
+                Map<String, INDArray> feeds = new HashMap<>();
+                feeds.put("in", input);
+                feeds.put("routing", routingValues);
+                Map<String, INDArray> out = execSd.output(feeds, combined.name());
+                INDArray result = out.get(combined.name()).dup();
+                out.get(combined.name()).close();
+                return result;
+            } finally {
+                if (!routingValues.wasClosed()) {
+                    routingValues.close();
+                }
+            }
+        }
+
+        private boolean loadExpertIntoSlot(long expertKey, int slotIndex) {
+            int layerIdx = (int) (expertKey >>> 32);
+            int expertIdx = (int) (expertKey & 0xFFFFFFFFL);
+            LayerStacks stacks = registeredLayers.get(layerIdx);
+            if (stacks == null || expertIdx < 0 || expertIdx >= stacks.numExperts) {
+                return false;
+            }
+            ExpertSlabs loaded = extractExpertSlabs(
+                    stacks.fusedExperts, stacks.gateExperts, stacks.upExperts, stacks.downExperts,
+                    stacks.ffnWidth, expertIdx);
+            ExpertSlabs prior = residentSlots[slotIndex];
+            residentSlots[slotIndex] = loaded;
+            if (prior != null) {
+                prior.close();
+            }
+            return true;
+        }
+
+        private static int[] extractActiveExperts(INDArray routingValues, int numExperts) {
+            long batch = routingValues.size(0);
+            long seq = routingValues.size(1);
+            Set<Integer> active = new LinkedHashSet<>();
+            for (long b = 0; b < batch; b++) {
+                for (long s = 0; s < seq; s++) {
+                    for (int e = 0; e < numExperts; e++) {
+                        if (routingValues.getDouble(b, s, e) != 0.0) {
+                            active.add(e);
+                        }
+                    }
+                }
+            }
+            int[] result = new int[active.size()];
+            int idx = 0;
+            for (int e : active) {
+                result[idx++] = e;
+            }
+            return result;
+        }
+
+        @Override
+        public void close() {
+            for (int i = 0; i < residentSlots.length; i++) {
+                if (residentSlots[i] != null) {
+                    residentSlots[i].close();
+                    residentSlots[i] = null;
+                }
+            }
+        }
+    }
 
     private RoutedMoeFfn() {
     }
@@ -82,6 +355,42 @@ final class RoutedMoeFfn {
 
         String routerKey = prefix + ".ffn_gate_inp.weight";
         INDArray routerWeight = requireTensor(weights, routerKey);
+        LayerStacks stacks = validateAndResolveLayerStacks(layerIdx, config, weights);
+        int numExperts = stacks.numExperts;
+        int expertsPerToken = config.getNumExpertsPerToken();
+
+        SDVariable routing = buildRouting(sd, input, layerIdx, config, weights, dtype, routerKey, routerWeight,
+                numExperts, expertsPerToken);
+
+        SDVariable combined = null;
+        for (int e = 0; e < numExperts; e++) {
+            String suffix = "_" + layerIdx + "_e" + e;
+            ExpertSlabs slabs = extractExpertSlabs(
+                    stacks.fusedExperts, stacks.gateExperts, stacks.upExperts, stacks.downExperts,
+                    stacks.ffnWidth, e);
+
+            SDVariable wGate = sd.var(mlpPrefix + "experts." + e + ".gate_proj.weight", slabs.getGate());
+            SDVariable wUp = sd.var(mlpPrefix + "experts." + e + ".up_proj.weight", slabs.getUp());
+            SDVariable wDown = sd.var(mlpPrefix + "experts." + e + ".down_proj.weight", slabs.getDown());
+
+            SDVariable gate = QuantizedLinear.matMul(sd, "moe_gate" + suffix, input, wGate, weights, null, dtype);
+            SDVariable up = QuantizedLinear.matMul(sd, "moe_up" + suffix, input, wUp, weights, null, dtype);
+            SDVariable activated = sd.nn().swish(gate).mul("moe_swiglu" + suffix, up);
+            SDVariable expertOut = QuantizedLinear.matMul(sd, "moe_down" + suffix, activated, wDown, weights,
+                    null, dtype);
+
+            SDVariable expertWeight = routing.get(SDIndex.all(), SDIndex.all(), SDIndex.point(e, true));
+            expertWeight = GGMLDTypePolicy.castTo(expertWeight, "moe_weight_cast" + suffix, expertOut.dataType());
+            SDVariable weighted = expertOut.mul("moe_weighted" + suffix, expertWeight);
+            combined = combined == null ? weighted : combined.add("moe_combine" + suffix, weighted);
+        }
+
+        return addOptionalSharedExperts(sd, input, combined, layerIdx, config, weights, dtype);
+    }
+
+    private static LayerStacks validateAndResolveLayerStacks(int layerIdx, ArchitectureConfig config,
+            Map<String, INDArray> weights) {
+        String prefix = "blk." + layerIdx;
         String downKey = prefix + ".ffn_down_exps.weight";
         INDArray downExperts = requireDenseStack(weights, downKey);
         String fusedKey = prefix + ".ffn_gate_up_exps.weight";
@@ -124,43 +433,35 @@ final class RoutedMoeFfn {
             throw new IllegalStateException(gateKey + " / " + upKey + " must be [experts=" + numExperts + ", ff="
                     + ffnWidth + ", hidden]");
         }
+        return new LayerStacks(fusedExperts, gateExperts, upExperts, downExperts, numExperts, ffnWidth);
+    }
 
-        SDVariable routing = buildRouting(sd, input, layerIdx, config, weights, dtype, routerKey, routerWeight,
-                numExperts, expertsPerToken);
-
-        SDVariable combined = null;
-        for (int e = 0; e < numExperts; e++) {
-            String suffix = "_" + layerIdx + "_e" + e;
-            INDArray gateSlab;
-            INDArray upSlab;
-            if (fusedExperts != null) {
-                // llama.cpp build_moe_ffn: the fused tensor stores gate then up along the ff axis.
-                gateSlab = fusedExperts.get(NDArrayIndex.point(e), NDArrayIndex.interval(0, ffnWidth),
-                        NDArrayIndex.all()).dup();
-                upSlab = fusedExperts.get(NDArrayIndex.point(e), NDArrayIndex.interval(ffnWidth, 2L * ffnWidth),
-                        NDArrayIndex.all()).dup();
-            } else {
-                gateSlab = gateExperts.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).dup();
-                upSlab = upExperts.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).dup();
-            }
-            INDArray downSlab = downExperts.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).dup();
-
-            SDVariable wGate = sd.var(mlpPrefix + "experts." + e + ".gate_proj.weight", gateSlab);
-            SDVariable wUp = sd.var(mlpPrefix + "experts." + e + ".up_proj.weight", upSlab);
-            SDVariable wDown = sd.var(mlpPrefix + "experts." + e + ".down_proj.weight", downSlab);
-
-            SDVariable gate = QuantizedLinear.matMul(sd, "moe_gate" + suffix, input, wGate, weights, null, dtype);
-            SDVariable up = QuantizedLinear.matMul(sd, "moe_up" + suffix, input, wUp, weights, null, dtype);
-            SDVariable activated = sd.nn().swish(gate).mul("moe_swiglu" + suffix, up);
-            SDVariable expertOut = QuantizedLinear.matMul(sd, "moe_down" + suffix, activated, wDown, weights,
-                    null, dtype);
-
-            SDVariable expertWeight = routing.get(SDIndex.all(), SDIndex.all(), SDIndex.point(e, true));
-            expertWeight = GGMLDTypePolicy.castTo(expertWeight, "moe_weight_cast" + suffix, expertOut.dataType());
-            SDVariable weighted = expertOut.mul("moe_weighted" + suffix, expertWeight);
-            combined = combined == null ? weighted : combined.add("moe_combine" + suffix, weighted);
+    static ExpertSlabs extractExpertSlabs(INDArray fusedExperts,
+                                          INDArray gateExperts,
+                                          INDArray upExperts,
+                                          INDArray downExperts,
+                                          int ffnWidth,
+                                          int expertIdx) {
+        INDArray gateSlab;
+        INDArray upSlab;
+        if (fusedExperts != null) {
+            // llama.cpp build_moe_ffn: the fused tensor stores gate then up along the ff axis.
+            gateSlab = fusedExperts.get(NDArrayIndex.point(expertIdx), NDArrayIndex.interval(0, ffnWidth),
+                    NDArrayIndex.all()).dup();
+            upSlab = fusedExperts.get(NDArrayIndex.point(expertIdx), NDArrayIndex.interval(ffnWidth, 2L * ffnWidth),
+                    NDArrayIndex.all()).dup();
+        } else {
+            gateSlab = gateExperts.get(NDArrayIndex.point(expertIdx), NDArrayIndex.all(), NDArrayIndex.all()).dup();
+            upSlab = upExperts.get(NDArrayIndex.point(expertIdx), NDArrayIndex.all(), NDArrayIndex.all()).dup();
         }
+        INDArray downSlab = downExperts.get(NDArrayIndex.point(expertIdx), NDArrayIndex.all(), NDArrayIndex.all()).dup();
+        return new ExpertSlabs(gateSlab, upSlab, downSlab);
+    }
 
+    private static SDVariable addOptionalSharedExperts(SameDiff sd, SDVariable input, SDVariable combined,
+            int layerIdx, ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
+        String prefix = "blk." + layerIdx;
+        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
         String sharedGateKey = prefix + ".ffn_gate_shexp.weight";
         String sharedUpKey = prefix + ".ffn_up_shexp.weight";
         String sharedDownKey = prefix + ".ffn_down_shexp.weight";

@@ -41,6 +41,7 @@
 #include <graph/kernelspec/LayoutContract.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/dispatch/RuntimeStateStaging.h>
+#include <graph/vulkan/VulkanHazardTracker.h>
 
 namespace sd {
 class DataBuffer;
@@ -661,23 +662,81 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
   // recordOp() calls that recorded nothing on purpose (deliberateNoOpCount).
   int deliberateNoOps_ = 0;
 
-  // One exactly-sized descriptor pool per recorded dispatch. Capture is finite,
-  // and retaining the pools keeps all descriptor sets alive through replay.
+  // Chunked descriptor pools retained for the recorder's lifetime so every
+  // recorded and cached VkDescriptorSet stays valid across replays.
+  static constexpr uint32_t kDescriptorPoolChunkSets = 64u;
+  static constexpr uint32_t kDescriptorPoolChunkDescriptors = 512u;
   std::vector<VkDescriptorPool> descriptorPools_;
+  VkDescriptorPool activeDescriptorPool_ = VK_NULL_HANDLE;
+  uint32_t activeDescriptorPoolSetsRemaining_ = 0u;
+  uint32_t activeDescriptorPoolDescriptorsRemaining_ = 0u;
 
-  // ── Dependency-aware barriers (CUDA in-order stream semantics) ──────────
-  // Buffers written / read by dispatches recorded since the last barrier that
-  // ordered them. recordHazardBarriers() emits a buffer memory barrier only
-  // for RAW/WAW on a tracked write and an execution-only barrier for WAR,
-  // instead of a full barrier after every dispatch. Reset whenever the
-  // handle starts a new capture (captureEpoch).
+  // Immutable per-recorder VkDescriptorSet cache keyed by
+  // (descSetLayout, [(binding, buffer, generation, offset, range)]).
+  // `generation` prevents ABA hits on recycled VkBuffer handles.
+  struct DescriptorBindingPart {
+    uint32_t     binding    = 0u;
+    VkBuffer     buffer     = VK_NULL_HANDLE;
+    uint64_t     generation = 0u;
+    VkDeviceSize offset     = 0u;
+    VkDeviceSize range      = 0u;
+
+    bool operator==(const DescriptorBindingPart& o) const noexcept {
+      return binding == o.binding && buffer == o.buffer &&
+             generation == o.generation && offset == o.offset && range == o.range;
+    }
+  };
+  struct DescriptorSetCacheKey {
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    std::vector<DescriptorBindingPart> parts;
+
+    bool operator==(const DescriptorSetCacheKey& o) const noexcept {
+      return layout == o.layout && parts == o.parts;
+    }
+  };
+  struct DescriptorSetCacheKeyHash {
+    size_t operator()(const DescriptorSetCacheKey& k) const noexcept {
+      uint64_t h = 14695981039346656037ULL;
+      auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+      };
+      mix(reinterpret_cast<uint64_t>(k.layout));
+      mix(static_cast<uint64_t>(k.parts.size()));
+      for (const auto& p : k.parts) {
+        mix(p.binding);
+        mix(reinterpret_cast<uint64_t>(p.buffer));
+        mix(p.generation);
+        mix(static_cast<uint64_t>(p.offset));
+        mix(static_cast<uint64_t>(p.range));
+      }
+      return static_cast<size_t>(h);
+    }
+  };
+  static constexpr size_t kMaxCachedDescriptorSets = 512u;
+  std::unordered_map<DescriptorSetCacheKey, VkDescriptorSet, DescriptorSetCacheKeyHash> descriptorSetCache_;
+  uint64_t descriptorCacheHits_ = 0u;
+  uint64_t descriptorCacheMisses_ = 0u;
+
+  VkDescriptorSet allocateDescriptorSetFromChunks(VkDevice dev,
+                                                  VkDescriptorSetLayout descSetLayout,
+                                                  uint32_t descriptorCount);
+
+  // ── Dependency-aware byte-range barriers (CUDA in-order stream semantics) ─
+  // Tracks [start, end) byte ranges read/written since the last barrier.
+  // Disjoint slices of the same VkBuffer overlap without a barrier; overlapping
+  // RAW/WAW emits a compute memory barrier and WAR-only emits an execution
+  // barrier. Reset whenever the handle starts a new capture (captureEpoch).
   void recordHazardBarriers(const std::vector<OperandBinding*>& operands);
-  std::vector<VkBuffer> hazardWrites_;
-  std::vector<VkBuffer> hazardReads_;
+  VulkanHazardTracker hazardTracker_;
   uint64_t hazardEpoch_ = 0;
   // Per-descriptor write flags of the dispatch being recorded; null means
   // "undeclared": every operand is treated as written.
   const std::vector<uint8_t>* declaredDispatchWrites_ = nullptr;
+  // Optional per-descriptor stationary byte ranges [start, end) for the
+  // dispatch being recorded; null or [0, 0) entries fall back conservatively
+  // to [0, operand->bytes).
+  const std::vector<std::pair<VkDeviceSize, VkDeviceSize>>* declaredDispatchRanges_ = nullptr;
 
   // Steady-state pool validation cache: records the exact generation bands
   // covering every captured binding + staged buffer along with their pool

@@ -177,8 +177,37 @@ cudaError_t CudaGraphHandle::launchTracked(cudaStream_t stream) {
         requireGraphLifetime(cudaEventCreateWithFlags(&_launchCompletion, cudaEventDisableTiming),
                              "CUDA graph completion allocation");
     }
+    const bool recordDeviceTiming = !capturing && DSP_DIAG_ENABLED(TIMING);
+    if (recordDeviceTiming) {
+        if (_timingStartEvent == nullptr || _timingEndEvent == nullptr) {
+            GraphLifetimeDevice device(_deviceId);
+            if (_timingStartEvent == nullptr) cudaEventCreate(&_timingStartEvent);
+            if (_timingEndEvent == nullptr) cudaEventCreate(&_timingEndEvent);
+        } else if (_timingSamplePending && cudaEventQuery(_timingEndEvent) == cudaSuccess) {
+            float elapsedMs = 0.0f;
+            if (cudaEventElapsedTime(&elapsedMs, _timingStartEvent, _timingEndEvent) == cudaSuccess) {
+                _lastReplayDeviceMs = static_cast<double>(elapsedMs);
+                _cumulativeReplayDeviceMs += _lastReplayDeviceMs;
+                ++_timedReplayCount;
+                DSP_DIAG_DEV(TIMING, _deviceId,
+                             "GRAPH_REPLAY_DEVICE_TIMING graphExec=%p lastMs=%.3f avgMs=%.3f count=%llu",
+                             (void*)_graphExec, _lastReplayDeviceMs,
+                             _cumulativeReplayDeviceMs / static_cast<double>(_timedReplayCount),
+                             (unsigned long long)_timedReplayCount);
+            }
+            _timingSamplePending = false;
+        }
+        if (_timingStartEvent != nullptr && !_timingSamplePending) {
+            cudaEventRecord(_timingStartEvent, stream);
+        }
+    }
     cudaError_t status = cudaGraphLaunch(_graphExec, stream);
     if (status != cudaSuccess || capturing) return status;
+    if (recordDeviceTiming && _timingEndEvent != nullptr && !_timingSamplePending) {
+        if (cudaEventRecord(_timingEndEvent, stream) == cudaSuccess) {
+            _timingSamplePending = true;
+        }
+    }
     _launchPending = true;
     const cudaError_t recorded = cudaEventRecord(_launchCompletion, stream);
     if (recorded != cudaSuccess) {
@@ -250,6 +279,16 @@ void CudaGraphHandle::cleanup() {
         requireGraphLifetime(cudaEventDestroy(_launchCompletion), "CUDA graph completion destruction");
         _launchCompletion = nullptr;
     }
+
+    if (_timingStartEvent != nullptr) {
+        cudaEventDestroy(_timingStartEvent);
+        _timingStartEvent = nullptr;
+    }
+    if (_timingEndEvent != nullptr) {
+        cudaEventDestroy(_timingEndEvent);
+        _timingEndEvent = nullptr;
+    }
+    _timingSamplePending = false;
 
     // Free pinned host buffers that were used for H2D copies during capture.
     // These persist for graph lifetime so replay can read from them.
@@ -415,6 +454,7 @@ bool CudaGraphHandle::instantiate() {
 
     // Store the error code for the caller to inspect (OOM detection)
     _lastInstantiateError = static_cast<int>(err);
+    _lastInstantiateInPlaceUpdate = false;
 
     // Restore device
     if (_deviceId != prevDevice) {
@@ -565,14 +605,17 @@ bool CudaGraphHandle::reInstantiate() {
 }
 
 bool CudaGraphHandle::updateFromGraph() {
-    std::lock_guard<std::mutex> lock(_mutex);
+    std::unique_lock<std::mutex> lock(_mutex);
 
     if (_graphExec == nullptr || _graph == nullptr) {
         return false;
     }
 
-    cudaGraphExecUpdateResult updateResult;
-    cudaGraphNode_t errorNode;
+    GraphLifetimeDevice lifetimeDevice(_deviceId);
+    awaitLaunches();
+
+    cudaGraphExecUpdateResult updateResult = cudaGraphExecUpdateError;
+    cudaGraphNode_t errorNode = nullptr;
 
     cudaError_t err = cudaGraphExecUpdate(_graphExec, _graph, &errorNode, &updateResult);
 
@@ -582,9 +625,140 @@ bool CudaGraphHandle::updateFromGraph() {
         // re-instantiate), so the error it left pending must be drained at this
         // site before any unrelated CUDA call inherits it.
         DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::updateFromGraph: cudaGraphExecUpdate failed");
+        _lastInstantiateInPlaceUpdate = false;
+        lock.unlock();
+        return reInstantiate();
+    }
+
+    _lastInstantiateError = static_cast<int>(cudaSuccess);
+    _lastInstantiateInPlaceUpdate = true;
+    return true;
+}
+
+bool CudaGraphHandle::instantiateOrUpdateFrom(CudaGraphHandle* priorHandle) {
+    if (priorHandle == nullptr || priorHandle == this) {
         return instantiate();
     }
 
+    cudaGraphExec_t priorExec = nullptr;
+    {
+        std::lock_guard<std::mutex> priorLock(priorHandle->_mutex);
+        if (priorHandle->_deviceId == _deviceId && priorHandle->_graphExec != nullptr) {
+            GraphLifetimeDevice lifetimeDevice(_deviceId);
+            priorHandle->awaitLaunches();
+            priorExec = priorHandle->_graphExec;
+            priorHandle->_graphExec = nullptr;
+            if (priorHandle->_state == GraphState::INSTANTIATED ||
+                priorHandle->_state == GraphState::COMPLETED) {
+                priorHandle->_state = (priorHandle->_graph != nullptr)
+                    ? GraphState::CAPTURED
+                    : GraphState::EMPTY;
+            }
+        }
+    }
+
+    if (priorExec == nullptr) {
+        return instantiate();
+    }
+
+    bool updatedInPlace = false;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_graph == nullptr || _state != GraphState::CAPTURED) {
+            GraphLifetimeDevice lifetimeDevice(_deviceId);
+            cudaError_t destroyErr = cudaGraphExecDestroy(priorExec);
+            if (destroyErr != cudaSuccess) {
+                DebugHelper::clearExpectedCudaError(
+                    destroyErr, "CudaGraphHandle::instantiateOrUpdateFrom: destroy unused priorExec");
+            }
+            priorExec = nullptr;
+        } else {
+            double startTime = std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+            GraphLifetimeDevice lifetimeDevice(_deviceId);
+            cudaGraphExecUpdateResult updateResult = cudaGraphExecUpdateError;
+            cudaGraphNode_t errorNode = nullptr;
+            cudaError_t err = cudaGraphExecUpdate(priorExec, _graph, &errorNode, &updateResult);
+            if (err == cudaSuccess && updateResult == cudaGraphExecUpdateSuccess) {
+                _graphExec = priorExec;
+                priorExec = nullptr;
+                _state = GraphState::INSTANTIATED;
+                _lastInstantiateError = static_cast<int>(cudaSuccess);
+                _lastInstantiateInPlaceUpdate = true;
+                double endTime = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+                _instantiateTimeMs = endTime - startTime;
+                DSP_DIAG_DEV(GRAPH_REPLAY, _deviceId,
+                             "GRAPH_EXEC_UPDATE_HIT graphExec=%p updateMs=%.2f",
+                             (void*)_graphExec, _instantiateTimeMs);
+                updatedInPlace = true;
+            } else {
+                DSP_DIAG_DEV(GRAPH_REPLAY, _deviceId,
+                             "GRAPH_EXEC_UPDATE_MISS err=%d (%s) updateResult=%d -> falling back to instantiate()",
+                             (int)err, cudaGetErrorString(err), (int)updateResult);
+                DebugHelper::clearExpectedCudaError(
+                    err, "CudaGraphHandle::instantiateOrUpdateFrom: cudaGraphExecUpdate mismatch");
+                cudaError_t destroyErr = cudaGraphExecDestroy(priorExec);
+                if (destroyErr != cudaSuccess) {
+                    DebugHelper::clearExpectedCudaError(
+                        destroyErr, "CudaGraphHandle::instantiateOrUpdateFrom: destroy mismatched priorExec");
+                }
+                priorExec = nullptr;
+                _lastInstantiateInPlaceUpdate = false;
+            }
+        }
+    }
+
+    if (updatedInPlace) {
+        return true;
+    }
+    return instantiate();
+}
+
+bool CudaGraphHandle::upload(cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_graphExec == nullptr || _state != GraphState::INSTANTIATED) {
+        return false;
+    }
+    if (DebugHelper::streamIsBeingCaptured(&stream)) {
+        return false;
+    }
+    GraphLifetimeDevice lifetimeDevice(_deviceId);
+    cudaError_t err = cudaGraphUpload(_graphExec, stream);
+    if (err == cudaSuccess) {
+        DSP_DIAG_DEV(GRAPH_REPLAY, _deviceId,
+                     "GRAPH_UPLOAD_OK graphExec=%p stream=%p",
+                     (void*)_graphExec, (void*)stream);
+        return true;
+    }
+    if (err == cudaErrorNotSupported) {
+        // Upload is a latency hint; ZLUDA and older runtimes may not implement it.
+        DebugHelper::clearExpectedCudaError(
+            err, "CudaGraphHandle::upload: cudaGraphUpload unsupported on runtime");
+        return true;
+    }
+    DSP_DIAG_DEV(GRAPH_REPLAY, _deviceId,
+                 "GRAPH_UPLOAD_FAILED graphExec=%p err=%d (%s)",
+                 (void*)_graphExec, (int)err, cudaGetErrorString(err));
+    DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::upload failed");
+    return false;
+}
+
+bool CudaGraphHandle::updateKernelNodeParams(cudaGraphNode_t node, const cudaKernelNodeParams& params) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_graphExec == nullptr || node == nullptr || _state != GraphState::INSTANTIATED) {
+        return false;
+    }
+    GraphLifetimeDevice lifetimeDevice(_deviceId);
+    awaitLaunches();
+    cudaError_t err = cudaGraphExecKernelNodeSetParams(_graphExec, node, &params);
+    if (err != cudaSuccess) {
+        DSP_DIAG_DEV(GRAPH_REPLAY, _deviceId,
+                     "GRAPH_NODE_SET_PARAMS_FAILED graphExec=%p node=%p err=%d (%s)",
+                     (void*)_graphExec, (void*)node, (int)err, cudaGetErrorString(err));
+        DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::updateKernelNodeParams failed");
+        return false;
+    }
     return true;
 }
 
