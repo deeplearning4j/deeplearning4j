@@ -1368,12 +1368,17 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("--- a/src/cache/http_client.rs", retry_patch)
         self.assertIn("connect_timeout(Duration::from_secs(10))", retry_patch)
         self.assertIn("timeout(Duration::from_secs(30))", retry_patch)
+        self.assertIn("--- a/src/compiler/nvcc.rs", retry_patch)
+        self.assertIn("SCCACHE_NVCC_CACHE_OUTER", retry_patch)
+        self.assertIn("-U__CUDA_ARCH__", retry_patch)
+        self.assertIn("nvcc_outer_cache_plan", retry_patch)
         for operating_system in ("linux", "windows", "macos"):
             action = (
                 ROOT / f".github/actions/setup-sccache-{operating_system}/action.yml"
             ).read_text()
             self.assertIn("--features gha,azure,s3 --no-default-features", action)
             self.assertIn("gha-azure-s3", action)
+            self.assertIn("sccache.patch-sha256", action)
         linux_action = (
             ROOT / ".github/actions/setup-sccache-linux/action.yml"
         ).read_text()

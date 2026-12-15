@@ -925,6 +925,8 @@ class ReleaseValidationTest(unittest.TestCase):
             self.assertEqual("false", environment["DL4J_SCCACHE_SNAPSHOT_RESTORED"])
             self.assertEqual("true", environment["DL4J_SCCACHE_SNAPSHOT_SEEDING"])
             self.assertEqual("disk,s3", environment["SCCACHE_MULTILEVEL_CHAIN"])
+            self.assertEqual("true", environment["SCCACHE_DIRECT"])
+            self.assertEqual("1", environment["SCCACHE_NVCC_CACHE_OUTER"])
             bounded_launcher = Path(environment["DL4J_COMPILER_CACHE"])
             self.assertEqual("sccache", bounded_launcher.name)
             self.assertEqual(cache_dir / "bounded-launcher", bounded_launcher.parent)
@@ -1089,6 +1091,78 @@ class ReleaseValidationTest(unittest.TestCase):
                         source,
                         {},
                     )
+
+    def test_ensure_cached_sccache_fetches_patched_binary_from_r2_and_builds_on_miss(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache_dir = root / "cache"
+            patch_file = root / "sccache-retry.patch"
+            patch_file.write_text("--- a/src/compiler/nvcc.rs\n+++ b/src/compiler/nvcc.rs\n", encoding="utf-8")
+            patch_sha = hashlib.sha256(patch_file.read_bytes()).hexdigest()
+            env = {"DL4J_SCCACHE_PATCH_FILE": str(patch_file)}
+            expected_dest = cache_dir / "tools" / f"sccache-{build_platform.SCCACHE_VERSION}-{patch_sha[:16]}"
+            expected_identity = build_platform.toolchain_cache_identity(
+                "sccache",
+                {
+                    "version": build_platform.SCCACHE_VERSION,
+                    "platform": "linux",
+                    "architecture": "x86_64",
+                    "features": build_platform.SCCACHE_CARGO_FEATURES,
+                    "patchSha256": patch_sha,
+                    "runtimeAbi": "glibc-2.35",
+                },
+            )
+
+            # 1. R2 cache hit returns restored binary without building or publishing.
+            def fake_restore(config, env_arg, *, name, identity, destination):
+                self.assertEqual("sccache", name)
+                self.assertEqual(expected_identity, identity)
+                self.assertEqual(expected_dest, destination)
+                destination.mkdir(parents=True, exist_ok=True)
+                (destination / "sccache").write_text("#!/bin/sh\n", encoding="utf-8")
+                return True
+
+            with patch.object(build_platform, "host_platform", return_value=("linux", "x86_64")), \
+                 patch.object(build_platform, "_linux_runtime_abi", return_value="glibc-2.35"), \
+                 patch.object(build_platform, "_executable_matches_sccache_version", side_effect=lambda p: p.is_file()), \
+                 patch.object(build_platform, "restore_toolchain_dependency", side_effect=fake_restore) as restore, \
+                 patch.object(build_platform, "_build_patched_sccache") as build_fn, \
+                 patch.object(build_platform, "publish_toolchain_dependency") as publish:
+                executable = build_platform.ensure_cached_sccache(cache_dir, {}, env)
+            self.assertEqual(str(expected_dest / "sccache"), executable)
+            restore.assert_called_once()
+            build_fn.assert_not_called()
+            publish.assert_not_called()
+
+            # 2. R2 cache miss + no matching patched system binary -> builds reproducibly and publishes to R2.
+            cache_dir_miss = root / "cache-miss"
+            expected_dest_miss = cache_dir_miss / "tools" / f"sccache-{build_platform.SCCACHE_VERSION}-{patch_sha[:16]}"
+
+            def fake_build(pf, sha, destination, env_arg):
+                self.assertEqual(patch_file, pf)
+                self.assertEqual(patch_sha, sha)
+                destination.mkdir(parents=True, exist_ok=True)
+                exe = destination / "sccache"
+                exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                return exe
+
+            with patch.object(build_platform, "host_platform", return_value=("linux", "x86_64")), \
+                 patch.object(build_platform, "_linux_runtime_abi", return_value="glibc-2.35"), \
+                 patch.object(build_platform, "_executable_matches_sccache_version", side_effect=lambda p: p.is_file()), \
+                 patch.object(build_platform, "restore_toolchain_dependency", return_value=False), \
+                 patch.object(build_platform, "_matching_patched_system_sccache", return_value=None), \
+                 patch.object(build_platform, "_build_patched_sccache", side_effect=fake_build) as build_fn, \
+                 patch.object(build_platform, "publish_toolchain_dependency") as publish:
+                executable = build_platform.ensure_cached_sccache(cache_dir_miss, {}, env)
+            self.assertEqual(str(expected_dest_miss / "sccache"), executable)
+            build_fn.assert_called_once()
+            publish.assert_called_once_with(
+                {},
+                env,
+                name="sccache",
+                identity=expected_identity,
+                source=expected_dest_miss,
+            )
 
     def test_expanded_smoke_selector_keeps_single_variant(self):
         plan = release.load_plan(Path(__file__).with_name("release-plan.json"))

@@ -28,11 +28,14 @@ runs:
       run: |
         PATCH_FILE="${GITHUB_WORKSPACE}/.github/patches/sccache-retry.patch"
         if [ -f "$PATCH_FILE" ]; then
-          HASH=$(sha256sum "$PATCH_FILE" | cut -c1-16)
+          FULL_HASH=$(sha256sum "$PATCH_FILE" | cut -d' ' -f1)
+          HASH=$(printf '%s' "$FULL_HASH" | cut -c1-16)
         else
+          FULL_HASH="no-patch"
           HASH="no-patch"
         fi
         echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+        echo "full_hash=$FULL_HASH" >> "$GITHUB_OUTPUT"
 
     # ---------------------------------------------------------------
     # 2. Check GHA cache for a previously-built patched binary.
@@ -100,6 +103,7 @@ runs:
         $patchedBin = "C:\sccache-patched-bin\sccache.exe"
         if (Test-Path $patchedBin) {
           Copy-Item $patchedBin "$installDir\sccache.exe" -Force
+          Set-Content -Path "$installDir\sccache.patch-sha256" -Value '${{ steps.patch-hash.outputs.full_hash }}' -NoNewline
           Write-Host "Installed patched sccache (with RetryLayer):"
           & "$installDir\sccache.exe" --version
         } else {

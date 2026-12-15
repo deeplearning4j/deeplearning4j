@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -942,6 +943,8 @@ def configure_compiler_cache(
             "SCCACHE_CACHE_SIZE": "100G",
             "SCCACHE_IDLE_TIMEOUT": "0",
             "SCCACHE_BASEDIRS": str(source.resolve()),
+            "SCCACHE_DIRECT": "true",
+            "SCCACHE_NVCC_CACHE_OUTER": "1",
             "SCCACHE_ERROR_LOG": str(cache_dir / "sccache-error.log"),
             "SCCACHE_MULTILEVEL_CHAIN": (
                 f"disk,{backend}" if use_live_remote else "disk"
@@ -2010,15 +2013,201 @@ def publish_toolchain_dependency(
     subprocess.run(command, env=env, check=True)
 
 
+SCCACHE_REPO_URL = "https://github.com/mozilla/sccache.git"
+SCCACHE_CARGO_FEATURES = "gha,azure,s3"
+SCCACHE_PATCH_MARKER_NAME = "sccache.patch-sha256"
+
+
+def _resolve_sccache_patch_file(env: dict[str, str]) -> Path | None:
+    candidates: list[Path] = []
+    explicit = env.get("DL4J_SCCACHE_PATCH_FILE", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    workspace = env.get("GITHUB_WORKSPACE", "").strip()
+    if workspace:
+        candidates.append(Path(workspace) / ".github" / "patches" / "sccache-retry.patch")
+    script_path = Path(__file__).resolve()
+    if len(script_path.parents) >= 3:
+        candidates.append(script_path.parents[2] / ".github" / "patches" / "sccache-retry.patch")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _linux_runtime_abi() -> str:
+    if host_platform()[0] != "linux":
+        return ""
+    result = subprocess.run(
+        ["getconf", "GNU_LIBC_VERSION"], check=False, capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        return ""
+    raw = result.stdout.strip()
+    return re.sub(r"[^A-Za-z0-9._-]", "-", raw) if raw else ""
+
+
+def _executable_matches_sccache_version(executable: Path) -> bool:
+    if not executable.is_file():
+        return False
+    result = subprocess.run(
+        [str(executable), "--version"], check=False, capture_output=True, text=True
+    )
+    version = (result.stdout + result.stderr).strip()
+    return result.returncode == 0 and f"sccache {SCCACHE_VERSION}" in version
+
+
+def _matching_patched_system_sccache(expected_patch_sha256: str) -> str | None:
+    candidate = _matching_system_sccache()
+    if not candidate:
+        return None
+    marker = Path(candidate).parent / SCCACHE_PATCH_MARKER_NAME
+    if not marker.is_file():
+        return None
+    if marker.read_text(encoding="utf-8").strip() != expected_patch_sha256:
+        return None
+    return candidate
+
+
+def _build_patched_sccache(
+    patch_file: Path,
+    patch_sha256: str,
+    destination: Path,
+    env: dict[str, str],
+) -> Path:
+    operating_system, _ = host_platform()
+    executable_name = "sccache.exe" if operating_system == "windows" else "sccache"
+    destination.mkdir(parents=True, exist_ok=True)
+    build_env = env.copy()
+    if operating_system == "linux":
+        distro_pkg = (
+            "/usr/lib/x86_64-linux-gnu/pkgconfig:"
+            "/usr/lib/aarch64-linux-gnu/pkgconfig:"
+            "/usr/lib64/pkgconfig:/usr/share/pkgconfig"
+        )
+        existing_pkg = build_env.get("PKG_CONFIG_PATH", "")
+        build_env["PKG_CONFIG_PATH"] = (
+            f"{distro_pkg}:{existing_pkg}" if existing_pkg else distro_pkg
+        )
+    print(
+        f"[dl4j-cache] building patched sccache v{SCCACHE_VERSION} "
+        f"(patch={patch_sha256[:16]}) from {SCCACHE_REPO_URL}",
+        flush=True,
+    )
+    with tempfile.TemporaryDirectory(
+        prefix="sccache-build-", dir=destination.parent
+    ) as temporary:
+        src_dir = Path(temporary) / "sccache-src"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                f"v{SCCACHE_VERSION}",
+                SCCACHE_REPO_URL,
+                str(src_dir),
+            ],
+            env=build_env,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(src_dir), "apply", str(patch_file.resolve())],
+            env=build_env,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--features",
+                SCCACHE_CARGO_FEATURES,
+                "--no-default-features",
+            ],
+            cwd=src_dir,
+            env=build_env,
+            check=True,
+        )
+        built = src_dir / "target" / "release" / executable_name
+        if not built.is_file():
+            raise RuntimeError(f"patched sccache build did not produce {built}")
+        executable = destination / executable_name
+        staged = executable.with_name(executable.name + ".new")
+        shutil.copy2(built, staged)
+        if operating_system != "windows":
+            staged.chmod(0o755)
+        os.replace(staged, executable)
+        (destination / SCCACHE_PATCH_MARKER_NAME).write_text(
+            f"{patch_sha256}\n", encoding="utf-8"
+        )
+        if not _executable_matches_sccache_version(executable):
+            raise RuntimeError(f"built patched sccache failed verification: {executable}")
+        return executable
+
+
 def ensure_cached_sccache(
     cache_dir: Path, config: dict, env: dict[str, str]
 ) -> str:
+    operating_system, architecture = host_platform()
+    executable_name = "sccache.exe" if operating_system == "windows" else "sccache"
+    patch_file = _resolve_sccache_patch_file(env)
+    if patch_file is not None:
+        patch_sha256 = hashlib.sha256(patch_file.read_bytes()).hexdigest()
+        runtime_abi = _linux_runtime_abi()
+        destination = (
+            cache_dir / "tools" / f"sccache-{SCCACHE_VERSION}-{patch_sha256[:16]}"
+        )
+        executable = destination / executable_name
+        identity = toolchain_cache_identity(
+            "sccache",
+            {
+                "version": SCCACHE_VERSION,
+                "platform": operating_system,
+                "architecture": architecture,
+                "features": SCCACHE_CARGO_FEATURES,
+                "patchSha256": patch_sha256,
+                "runtimeAbi": runtime_abi,
+            },
+        )
+        if _executable_matches_sccache_version(executable):
+            return str(executable)
+        restored = restore_toolchain_dependency(
+            config,
+            env,
+            name="sccache",
+            identity=identity,
+            destination=destination,
+        )
+        if restored and _executable_matches_sccache_version(executable):
+            return str(executable)
+        system_patched = _matching_patched_system_sccache(patch_sha256)
+        if system_patched is not None:
+            destination.mkdir(parents=True, exist_ok=True)
+            staged = executable.with_name(executable.name + ".new")
+            shutil.copy2(system_patched, staged)
+            if operating_system != "windows":
+                staged.chmod(0o755)
+            os.replace(staged, executable)
+            (destination / SCCACHE_PATCH_MARKER_NAME).write_text(
+                f"{patch_sha256}\n", encoding="utf-8"
+            )
+        else:
+            _build_patched_sccache(patch_file, patch_sha256, destination, env)
+        publish_toolchain_dependency(
+            config,
+            env,
+            name="sccache",
+            identity=identity,
+            source=destination,
+        )
+        return str(executable)
+
     existing = _matching_system_sccache()
     if existing:
         return existing
     archive_name, archive_digest = pinned_sccache_asset()
-    operating_system, architecture = host_platform()
-    executable_name = "sccache.exe" if operating_system == "windows" else "sccache"
     destination = cache_dir / "tools" / f"sccache-{SCCACHE_VERSION}"
     identity = toolchain_cache_identity(
         "sccache",

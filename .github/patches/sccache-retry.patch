@@ -85,3 +85,557 @@
              .layer(HttpClientLayer::new(set_user_agent()))
              .layer(LoggingLayer::default())
              .finish();
+
+--- a/src/compiler/nvcc.rs
++++ b/src/compiler/nvcc.rs
+@@ -166,6 +166,13 @@ impl CCompilerImpl for Nvcc {
+     where
+         T: CommandCreatorSync,
+     {
++        let outer_plan = nvcc_outer_cache_plan(parsed_args, env_vars);
++        let has_outer_plan = outer_plan.is_some();
++        // Always keep `#line` markers when outer caching is active so cache keys are identical
++        // across direct (`SCCACHE_DIRECT=true`) and non-direct (`SCCACHE_DIRECT=false`) clients,
++        // enabling 100% cache sharing between disk+remote and remote-only workers.
++        let preserve_line_markers = has_outer_plan;
++
+         let env_vars = env_vars
+             .iter()
+             .filter(|(k, _)| k != "NVCC_PREPEND_FLAGS" && k != "NVCC_APPEND_FLAGS")
+@@ -184,14 +191,14 @@ impl CCompilerImpl for Nvcc {
+         // Resolve compiler avoiding ccache wrappers to prevent double-caching.
+         let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env_vars);
+ 
+-        let initialize_cmd_and_args = || {
++        let initialize_cmd_and_args = |common_args: &[OsString]| {
+             let mut command = creator.clone().new_command_sync(&resolved_executable);
+             command
+                 .current_dir(cwd)
+                 .env_clear()
+                 .envs(env_vars.clone())
+                 .args(&parsed_args.preprocessor_args)
+-                .args(&parsed_args.common_args)
++                .args(common_args)
+                 .arg("-x")
+                 .arg(language)
+                 .arg(&parsed_args.input);
+@@ -202,7 +209,7 @@ impl CCompilerImpl for Nvcc {
+             // NVCC doesn't support generating both the dependency information
+             // and the preprocessor output at the same time. So if we have
+             // need for both, we need separate compiler invocations
+-            let mut dependency_cmd = initialize_cmd_and_args();
++            let mut dependency_cmd = initialize_cmd_and_args(&parsed_args.common_args);
+             dependency_cmd.args(
+                 &parsed_args
+                     .dependency_args
+@@ -235,18 +242,29 @@ impl CCompilerImpl for Nvcc {
+             dependency_cmd
+         };
+ 
+-        let preprocessor_command = || {
+-            let mut preprocess_cmd = initialize_cmd_and_args();
++        let preprocessor_command = |common_args: &[OsString], extra_args: &[&str]| {
++            let mut preprocess_cmd = initialize_cmd_and_args(common_args);
+             // NVCC only supports `-E` when it comes after preprocessor and common flags.
+             preprocess_cmd.arg("-E");
+-            preprocess_cmd.arg(match self.host_compiler {
+-                // nvc/nvc++ don't support eliding line numbers
+-                NvccHostCompiler::Nvhpc => "",
+-                // msvc requires the `-EP` flag to elide line numbers
+-                NvccHostCompiler::Msvc => "-Xcompiler=-EP",
+-                // other host compilers are presumed to match `gcc` behavior
+-                NvccHostCompiler::Gcc => "-Xcompiler=-P",
+-            });
++            preprocess_cmd.args(extra_args);
++            if !preserve_line_markers {
++                match self.host_compiler {
++                    // nvc/nvc++ don't support eliding line numbers
++                    NvccHostCompiler::Nvhpc => {
++                        if !has_outer_plan {
++                            preprocess_cmd.arg("");
++                        }
++                    }
++                    // msvc requires the `-EP` flag to elide line numbers
++                    NvccHostCompiler::Msvc => {
++                        preprocess_cmd.arg("-Xcompiler=-EP");
++                    }
++                    // other host compilers are presumed to match `gcc` behavior
++                    NvccHostCompiler::Gcc => {
++                        preprocess_cmd.arg("-Xcompiler=-P");
++                    }
++                }
++            }
+             if log_enabled!(Trace) {
+                 let output_file_name = &parsed_args
+                     .outputs
+@@ -271,7 +289,64 @@ impl CCompilerImpl for Nvcc {
+             run_input_output(dependencies_command(), None).await?;
+         }
+ 
+-        run_input_output(preprocessor_command(), None).await
++        if let Some(plan) = outer_plan {
++            if parsed_args.language == Language::Cuda {
++                let mut passes: Vec<(String, _)> =
++                    Vec::with_capacity(2 + plan.extra_arch_common_args.len());
++                // Pass 0: default device pass (first target architecture + full __CUDA_ARCH_LIST__).
++                passes.push((
++                    String::new(),
++                    preprocessor_command(&parsed_args.common_args, &[]),
++                ));
++                // Pass 1: host pass (`-U__CUDA_ARCH__`) so `#ifndef __CUDA_ARCH__` / `#else`
++                // branches and host-only includes are captured in both the hash key and direct mode.
++                passes.push((
++                    "\n/* sccache:nvcc:host */\n".to_owned(),
++                    preprocessor_command(&parsed_args.common_args, &["-U__CUDA_ARCH__"]),
++                ));
++                // Passes 2..N: each additional unique target `-gencode` architecture rotated to
++                // the front so nvcc defines its exact `__CUDA_ARCH__` and arch-specific feature
++                // macros while preserving `__CUDA_ARCH_LIST__`.
++                for (idx, arch_common_args) in plan.extra_arch_common_args.iter().enumerate() {
++                    passes.push((
++                        format!("\n/* sccache:nvcc:arch:{idx} */\n"),
++                        preprocessor_command(arch_common_args, &[]),
++                    ));
++                }
++
++                let results: Vec<(String, process::Output)> = futures::stream::iter(
++                    passes.into_iter().map(|(marker, cmd)| async move {
++                        let out = run_input_output(cmd, None).await?;
++                        Ok::<_, Error>((marker, out))
++                    }),
++                )
++                .buffered(4)
++                .try_collect()
++                .await?;
++
++                let mut combined_stdout = Vec::new();
++                let mut status = None;
++                let mut stderr = Vec::new();
++                for (idx, (marker, out)) in results.into_iter().enumerate() {
++                    if idx == 0 {
++                        status = Some(out.status);
++                        stderr = out.stderr;
++                    }
++                    if !marker.is_empty() {
++                        combined_stdout.extend_from_slice(marker.as_bytes());
++                    }
++                    combined_stdout.extend_from_slice(&out.stdout);
++                }
++
++                return Ok(process::Output {
++                    status: status.unwrap_or_else(|| exit_status(0 as ExitStatusValue)),
++                    stdout: combined_stdout,
++                    stderr,
++                });
++            }
++        }
++
++        run_input_output(preprocessor_command(&parsed_args.common_args, &[]), None).await
+     }
+ 
+     fn generate_compile_commands<T>(
+@@ -451,6 +526,12 @@ pub fn generate_compile_commands(
+         .into(),
+     );
+ 
++    let cacheable = if nvcc_outer_cache_plan(parsed_args, &env_vars).is_some() {
++        Cacheable::Yes
++    } else {
++        Cacheable::No
++    };
++
+     let command = NvccCompileCommand {
+         temp_dir,
+         keep_dir,
+@@ -468,19 +549,219 @@ pub fn generate_compile_commands(
+     Ok((
+         command,
+         None,
+-        // Never assume the outer `nvcc` call is cacheable. We must decompose the nvcc call into
+-        // its constituent subcommands with `--dryrun` and only cache the final build product.
+-        //
+-        // Always decomposing `nvcc --dryrun` is the only way to ensure caching nvcc invocations
+-        // is fully sound, because the `nvcc -E` preprocessor output is not sufficient to detect
+-        // all source code changes.
+-        //
+-        // Specifically, `nvcc -E` always defines __CUDA_ARCH__, which means changes to host-only
+-        // code guarded by an `#ifndef __CUDA_ARCH__` will _not_ be captured in `nvcc -E` output.
+-        Cacheable::No,
++        // By default, do not assume the outer `nvcc` call is cacheable (decompose via `--dryrun`).
++        // When `SCCACHE_NVCC_CACHE_OUTER` is enabled and target architectures are statically
++        // enumerable, `Nvcc::preprocess` runs sound multi-pass preprocessing covering the host
++        // (`-U__CUDA_ARCH__`) and every distinct target architecture, making the final `.cu.o`
++        // (and optional depfile) safe to cache directly.
++        cacheable,
+     ))
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct NvccOuterCachePlan {
++    extra_arch_common_args: Vec<Vec<OsString>>,
++}
++
++fn nvcc_cache_outer_enabled(env_vars: &[(OsString, OsString)]) -> bool {
++    let raw = env_vars
++        .iter()
++        .rev()
++        .find(|(k, _)| k == "SCCACHE_NVCC_CACHE_OUTER")
++        .map(|(_, v)| v.clone())
++        .or_else(|| std::env::var_os("SCCACHE_NVCC_CACHE_OUTER"));
++    raw.and_then(|v| v.into_string().ok())
++        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
++        .unwrap_or(false)
++}
++
++fn has_keep_flag(unhashed_args: &[OsString]) -> bool {
++    unhashed_args.iter().any(|arg| {
++        matches!(
++            arg.to_str(),
++            Some("-keep" | "--keep" | "-save-temps" | "--save-temps")
++        )
++    })
++}
++
++fn is_cacheable_outer_compilation_flag(flag: &OsStr) -> bool {
++    matches!(
++        flag.to_str(),
++        Some(
++            "-c" | "--compile"
++                | "-dc"
++                | "--device-c"
++                | "-dw"
++                | "--device-w"
++                | "-ptx"
++                | "--ptx"
++                | "-cubin"
++                | "--cubin"
++                | "-fatbin"
++                | "--fatbin"
++                | "-optix-ir"
++                | "--optix-ir"
++        )
++    )
++}
++
++fn is_valid_cuda_arch_spec(spec: &str) -> bool {
++    let Some(rest) = spec.strip_prefix("compute_").or_else(|| spec.strip_prefix("sm_")) else {
++        return false;
++    };
++    let bytes = rest.as_bytes();
++    let digit_count = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
++    if digit_count < 2 {
++        return false;
++    }
++    bytes[digit_count..].iter().all(|b| b.is_ascii_alphabetic())
++}
++
++fn has_dynamic_cuda_arch_token(val: &str) -> bool {
++    val.split(['=', ',', '[', ']']).any(|tok| {
++        matches!(
++            tok.trim().to_ascii_lowercase().as_str(),
++            "all" | "all-major" | "native" | "real" | "virtual"
++        )
++    })
++}
++
++fn extract_gencode_arch_spec(val: &str) -> Option<String> {
++    if has_dynamic_cuda_arch_token(val) {
++        return None;
++    }
++    for part in val.split(',') {
++        let part = part.trim();
++        if let Some(arch_val) = part.strip_prefix("arch=") {
++            let arch_val = arch_val.trim();
++            return is_valid_cuda_arch_spec(arch_val).then(|| arch_val.to_owned());
++        }
++    }
++    None
++}
++
++fn parse_nvcc_flag_value<'a>(
++    args: &'a [OsString],
++    idx: usize,
++    names: &[&str],
++) -> Option<(usize, &'a OsStr)> {
++    let arg = args.get(idx)?.to_str()?;
++    for name in names {
++        if arg == *name {
++            let val = args.get(idx + 1)?.as_os_str();
++            return Some((2, val));
++        }
++        if let Some(rest) = arg.strip_prefix(name) {
++            if let Some(val) = rest.strip_prefix('=') {
++                return Some((1, OsStr::new(val)));
++            }
++        }
++    }
++    None
++}
++
++fn nvcc_outer_cache_plan(
++    parsed_args: &ParsedArguments,
++    env_vars: &[(OsString, OsString)],
++) -> Option<NvccOuterCachePlan> {
++    if !nvcc_cache_outer_enabled(env_vars) {
++        return None;
++    }
++    if has_keep_flag(&parsed_args.unhashed_args) {
++        return None;
++    }
++    if !parsed_args.outputs.contains_key("obj") {
++        return None;
++    }
++    if !is_cacheable_outer_compilation_flag(&parsed_args.compilation_flag) {
++        return None;
++    }
++    if parsed_args.language != Language::Cuda {
++        return Some(NvccOuterCachePlan {
++            extra_arch_common_args: vec![],
++        });
++    }
++
++    let args = &parsed_args.common_args;
++    let mut gencode_spans: Vec<(usize, usize, String)> = Vec::new();
++    let mut has_arch_flag = false;
++    let mut has_code_flag = false;
++
++    let mut idx = 0;
++    while idx < args.len() {
++        if let Some((len, raw_val)) =
++            parse_nvcc_flag_value(args, idx, &["-gencode", "--generate-code"])
++        {
++            let val = raw_val.to_str()?;
++            let arch_spec = extract_gencode_arch_spec(val)?;
++            gencode_spans.push((idx, len, arch_spec));
++            idx += len;
++            continue;
++        }
++        if let Some((len, raw_val)) =
++            parse_nvcc_flag_value(args, idx, &["-arch", "--gpu-architecture"])
++        {
++            let val = raw_val.to_str()?;
++            if has_dynamic_cuda_arch_token(val) || !is_valid_cuda_arch_spec(val.trim()) {
++                return None;
++            }
++            has_arch_flag = true;
++            idx += len;
++            continue;
++        }
++        if let Some((len, raw_val)) = parse_nvcc_flag_value(args, idx, &["-code", "--gpu-code"]) {
++            let val = raw_val.to_str()?;
++            if has_dynamic_cuda_arch_token(val) {
++                return None;
++            }
++            has_code_flag = true;
++            idx += len;
++            continue;
++        }
++        idx += 1;
++    }
++
++    // Fail closed if `-gencode` is combined with `-arch`/`-code` or if an arch flag appeared
++    // inside `arch_args` unexpectedly.
++    if !gencode_spans.is_empty() && (has_arch_flag || has_code_flag) {
++        return None;
++    }
++    if parsed_args.arch_args.iter().any(|a| {
++        a.to_str().is_some_and(|s| {
++            s.starts_with("-gencode")
++                || s.starts_with("--generate-code")
++                || s.starts_with("-arch")
++                || s.starts_with("--gpu-architecture")
++                || s.starts_with("-code")
++                || s.starts_with("--gpu-code")
++        })
++    }) {
++        return None;
++    }
++
++    let mut extra_arch_common_args = Vec::new();
++    if let Some((first_idx, _, first_arch)) = gencode_spans.first() {
++        let first_idx = *first_idx;
++        let mut seen_arches = vec![first_arch.clone()];
++        for (span_idx, span_len, arch_spec) in gencode_spans.iter().skip(1) {
++            if seen_arches.contains(arch_spec) {
++                continue;
++            }
++            seen_arches.push(arch_spec.clone());
++            let mut rotated = Vec::with_capacity(args.len());
++            rotated.extend_from_slice(&args[..first_idx]);
++            rotated.extend_from_slice(&args[*span_idx..*span_idx + *span_len]);
++            rotated.extend_from_slice(&args[first_idx..*span_idx]);
++            rotated.extend_from_slice(&args[*span_idx + *span_len..]);
++            extra_arch_common_args.push(rotated);
++        }
++    }
++
++    Some(NvccOuterCachePlan {
++        extra_arch_common_args,
++    })
++}
++
+ #[derive(Clone, Debug)]
+ pub struct NvccCompileCommand {
+     pub temp_dir: PathBuf,
+@@ -2071,4 +2352,161 @@ mod test {
+             );
+         }
+     }
++
++    #[test]
++    fn test_nvcc_outer_cache_plan_disabled_by_default() {
++        let parsed = match parse_arguments_gcc(stringvec![
++            "-gencode=arch=compute_80,code=sm_80",
++            "-c",
++            "foo.cu",
++            "-o",
++            "foo.o"
++        ]) {
++            CompilerArguments::Ok(p) => p,
++            other => panic!("unexpected parse result: {other:?}"),
++        };
++        assert_eq!(None, nvcc_outer_cache_plan(&parsed, &[]));
++        assert_eq!(
++            None,
++            nvcc_outer_cache_plan(&parsed, &[("SCCACHE_NVCC_CACHE_OUTER".into(), "0".into())])
++        );
++    }
++
++    #[test]
++    fn test_nvcc_outer_cache_plan_multi_gencode_rotation_and_dedup() {
++        let parsed = match parse_arguments_gcc(stringvec![
++            "-O3",
++            "-gencode=arch=compute_80,code=sm_80",
++            "-gencode=arch=compute_80,code=compute_80",
++            "-gencode",
++            "arch=compute_90a,code=sm_90a",
++            "--generate-code=arch=compute_120,code=sm_120",
++            "-c",
++            "foo.cu",
++            "-o",
++            "foo.o"
++        ]) {
++            CompilerArguments::Ok(p) => p,
++            other => panic!("unexpected parse result: {other:?}"),
++        };
++        let env = vec![("SCCACHE_NVCC_CACHE_OUTER".into(), "1".into())];
++        let plan = nvcc_outer_cache_plan(&parsed, &env).expect("expected outer cache plan");
++        // compute_80 is covered by Pass 0 and deduplicated; compute_90a and compute_120 each get
++        // one rotated common_args slice with that -gencode moved before the first -gencode.
++        assert_eq!(2, plan.extra_arch_common_args.len());
++        assert_eq!(
++            ovec![
++                "-O3",
++                "-gencode",
++                "arch=compute_90a,code=sm_90a",
++                "-gencode",
++                "arch=compute_80,code=sm_80",
++                "-gencode",
++                "arch=compute_80,code=compute_80",
++                "--generate-code",
++                "arch=compute_120,code=sm_120",
++                "-c"
++            ],
++            plan.extra_arch_common_args[0]
++        );
++        assert_eq!(
++            ovec![
++                "-O3",
++                "--generate-code",
++                "arch=compute_120,code=sm_120",
++                "-gencode",
++                "arch=compute_80,code=sm_80",
++                "-gencode",
++                "arch=compute_80,code=compute_80",
++                "-gencode",
++                "arch=compute_90a,code=sm_90a",
++                "-c"
++            ],
++            plan.extra_arch_common_args[1]
++        );
++    }
++
++    #[test]
++    fn test_nvcc_outer_cache_plan_fails_closed_on_dynamic_arch_or_keep() {
++        let env = vec![("SCCACHE_NVCC_CACHE_OUTER".into(), "1".into())];
++        for args in [
++            stringvec!["-arch=all", "-c", "foo.cu", "-o", "foo.o"],
++            stringvec!["-arch=all-major", "-c", "foo.cu", "-o", "foo.o"],
++            stringvec!["-arch=native", "-c", "foo.cu", "-o", "foo.o"],
++            stringvec!["-keep", "-arch=sm_80", "-c", "foo.cu", "-o", "foo.o"],
++            stringvec![
++                "-arch=sm_80",
++                "-gencode=arch=compute_90,code=sm_90",
++                "-c",
++                "foo.cu",
++                "-o",
++                "foo.o"
++            ],
++        ] {
++            let parsed = match parse_arguments_gcc(args.clone()) {
++                CompilerArguments::Ok(p) => p,
++                other => panic!("unexpected parse result for {args:?}: {other:?}"),
++            };
++            assert_eq!(
++                None,
++                nvcc_outer_cache_plan(&parsed, &env),
++                "expected fail-closed None for {args:?}"
++            );
++        }
++
++        // Single concrete `-arch=sm_80` succeeds with 0 extra arch passes.
++        let single_arch = match parse_arguments_gcc(stringvec![
++            "-arch=sm_80",
++            "-c",
++            "foo.cu",
++            "-o",
++            "foo.o"
++        ]) {
++            CompilerArguments::Ok(p) => p,
++            other => panic!("unexpected parse result: {other:?}"),
++        };
++        assert_eq!(
++            Some(NvccOuterCachePlan {
++                extra_arch_common_args: vec![],
++            }),
++            nvcc_outer_cache_plan(&single_arch, &env)
++        );
++    }
++
++    #[test]
++    fn test_generate_compile_commands_outer_cacheable() {
++        let tempdir = tempfile::tempdir().unwrap();
++        let input = tempdir.path().join("foo.cu");
++        std::fs::write(&input, "__global__ void k() {}\n").unwrap();
++        let parsed = match parse_arguments_gcc(stringvec![
++            "-gencode=arch=compute_80,code=sm_80",
++            "-c",
++            input.to_str().unwrap(),
++            "-o",
++            "foo.o"
++        ]) {
++            CompilerArguments::Ok(p) => p,
++            other => panic!("unexpected parse result: {other:?}"),
++        };
++
++        let (_, _, default_cacheable) = generate_compile_commands(
++            &parsed,
++            Path::new("/usr/local/cuda/bin/nvcc"),
++            tempdir.path(),
++            &[],
++            &NvccHostCompiler::Gcc,
++        )
++        .unwrap();
++        assert_eq!(Cacheable::No, default_cacheable);
++
++        let (_, _, enabled_cacheable) = generate_compile_commands(
++            &parsed,
++            Path::new("/usr/local/cuda/bin/nvcc"),
++            tempdir.path(),
++            &[("SCCACHE_NVCC_CACHE_OUTER".into(), "1".into())],
++            &NvccHostCompiler::Gcc,
++        )
++        .unwrap();
++        assert_eq!(Cacheable::Yes, enabled_cacheable);
++    }
+ }
