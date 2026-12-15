@@ -547,13 +547,14 @@ if(CMAKE_JOB_POOL_COMPILE STREQUAL "heavy_compile")
 endif()
 if(NOT SD_SANITIZE AND NOT DEFINED CMAKE_JOB_POOL_COMPILE)
     cmake_host_system_information(RESULT TOTAL_MEMORY_MB QUERY TOTAL_PHYSICAL_MEMORY)
-    # Conservative estimate: each template instantiation compilation uses ~3GB peak on Linux/macOS,
-    # while MSVC cl.exe (/Zc:preprocessor + nvcc) on Windows CUDA double-template files
-    # (NDArray_tile.cu, NDArray_repeat.cu, assign.cu, addBias.cu, image_resize.cu) peaks at
-    # ~8-10GB per cl.exe process, causing fatal error C1060 on 16GB runners even at -j 2.
+    # Conservative estimate: each template instantiation compilation uses ~3GB peak on Linux/macOS.
+    # On Windows CUDA, all 13 double-template .cu TUs (NDArray_tile/repeat, assign, addBias,
+    # image_resize, prefix, where, tileKernel, fused_qk_norm_rope, one_hot, sequence_mask,
+    # transforms, vision_embedding_merge) were trimmed ~8x, so 5GB/job allows 2 concurrent .cu
+    # compiles on 16GB runners while .cpp TUs use light_compile (full NPROC) via Ninja fixup.
     # Reserve 4GB for system + linker.
     if(WIN32 AND SD_CUDA)
-        math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 10000")
+        math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 5000")
         if(AVAILABLE_FOR_COMPILE LESS 1)
             set(AVAILABLE_FOR_COMPILE 1)
         endif()

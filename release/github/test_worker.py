@@ -1825,7 +1825,7 @@ class WorkerConfigTests(unittest.TestCase):
         self.assertEqual("R2_SECRET_ACCESS_KEY", remote["secretAccessKeyEnv"])
         self.assertNotIn("secretAccessKey", remote)
         self.assertEqual("azure", remote["snapshotIdentityBackend"])
-        self.assertEqual("ccache-l0", remote["localSnapshot"]["name"])
+        self.assertNotIn("localSnapshot", remote)
         self.assertEqual("deeplearning4j/releases/compiler-cache/v1", remote["keyPrefix"])
         self.assertEqual("deeplearning4j/releases/toolchain-cache/v1", remote["toolchainCache"]["keyPrefix"])
         self.assertNotIn("account", remote)
@@ -1842,22 +1842,27 @@ class WorkerConfigTests(unittest.TestCase):
         self.assertEqual("1.0.0-M3", config["releaseVersion"])
         self.assertEqual("1.0.0-SNAPSHOT", config["snapshotVersion"])
 
-    def test_dgx_cross_config_uses_refreshable_local_compiler_snapshot(self):
+    def test_all_r2_shards_use_unified_sccache_without_ccache_l0_snapshot(self):
         with patch.object(prepare_worker, "load_r2_dependency_cache", return_value={}):
-            config = prepare_worker.worker_config(
-                self.args(
-                    shard="linux-arm64-cuda-13-1",
-                    variant="base",
-                    build_threads="",
-                    maven_flags="",
-                    r2_cache=True,
+            for shard_id in (
+                "linux-arm64-cuda-13-1",
+                "linux-x86_64-cuda-13-1",
+                "linux-x86_64-cuda-12-9",
+                "windows-x86_64-cuda-13-1",
+                "windows-x86_64-cuda-12-9",
+                "linux-x86_64-cpu",
+            ):
+                config = prepare_worker.worker_config(
+                    self.args(
+                        shard=shard_id,
+                        variant="base",
+                        build_threads="",
+                        maven_flags="",
+                        r2_cache=True,
+                    )
                 )
-            )
-        self.assertEqual(
-            {"schemaVersion": 1, "name": "ccache-l0", "refresh": True},
-            config["compilerCache"]["localSnapshot"],
-        )
-        self.assertRegex(config["shard"]["contractDigest"], r"^[0-9a-f]{64}$")
+                self.assertNotIn("localSnapshot", config["compilerCache"], msg=shard_id)
+                self.assertRegex(config["shard"]["contractDigest"], r"^[0-9a-f]{64}$")
 
     def test_legacy_direct_zluda_variant_is_normalized(self):
         config = prepare_worker.worker_config(
