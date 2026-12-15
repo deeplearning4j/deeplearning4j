@@ -186,14 +186,21 @@ void visionEmbeddingMerge(
     sd::LongType targetTokenId,
     LaunchContext* context) {
 
-    NDArray::prepareSpecialUse({output}, {textEmbeddings, visionEmbeddings, tokenIds});
+    std::unique_ptr<NDArray> castedIds;
+    NDArray* idsSrc = tokenIds;
+    if (tokenIds->dataType() != DataType::INT32 && tokenIds->dataType() != DataType::INT64) {
+        castedIds.reset(tokenIds->cast(DataType::INT64));
+        idsSrc = castedIds.get();
+    }
 
-    BUILD_TRIPLE_SELECTOR(textEmbeddings->dataType(), visionEmbeddings->dataType(), tokenIds->dataType(),
+    NDArray::prepareSpecialUse({output}, {textEmbeddings, visionEmbeddings, idsSrc});
+
+    BUILD_TRIPLE_SELECTOR(textEmbeddings->dataType(), visionEmbeddings->dataType(), idsSrc->dataType(),
         visionEmbeddingMerge_,
-        (textEmbeddings, visionEmbeddings, tokenIds, output, targetTokenId, context),
-        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INTEGER_TYPES);
+        (textEmbeddings, visionEmbeddings, idsSrc, output, targetTokenId, context),
+        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
-    NDArray::registerSpecialUse({output}, {textEmbeddings, visionEmbeddings, tokenIds});
+    NDArray::registerSpecialUse({output}, {textEmbeddings, visionEmbeddings, idsSrc});
 }
 
 }  // namespace helpers

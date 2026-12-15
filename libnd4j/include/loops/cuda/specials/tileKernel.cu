@@ -195,40 +195,8 @@
     }
   }
 
-  // Note: CUDA __global__ kernel functions are implicitly instantiated when called
-  // from host wrapper functions. Explicit template instantiation is not supported
-  // for __global__ functions.
-
-  // The host wrapper for tileKernelDouble
-  template <typename X, typename Y>
-  void tileKernelHH(void const* inputBuffer,
-                    LongType const* inputShape,
-                    void* outputBuffer,
-                    LongType const* outputShape,
-                    LongType resultLength,
-                    cudaStream_t* stream) {
-
-    dim3 launchDims = getLaunchDims("tile");
-    tileKernelDouble<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-        inputBuffer, inputShape, outputBuffer, outputShape, resultLength);
-
-    DebugHelper::checkErrorCode(stream, "tileKernelDouble(...) failed");
-  }
-
-  // Must stay a full X x Y cross product (BUILD_DOUBLE_TEMPLATE), not BUILD_SINGLE_TEMPLATE_TWICE:
-  // the source (input) and target (output) dtypes are independent -- NDArray::tile(target)/
-  // tile(reps, target) can tile a source into a target of a different dtype, and the call sites
-  // in NDArray_tile.cu now dispatch via BUILD_DOUBLE_SELECTOR(target.dataType(), this->dataType(), ...)
-  // to match. TYPES_A/TYPES_B order here must mirror that call: TYPE_A binds to X (output), TYPE_B to
-  // Y (input). See array/cuda/NDArray_repeat.cu for the same double-template convention (169 insts).
-  BUILD_DOUBLE_TEMPLATE(
-       void tileKernelHH,
-      (void const* inputBuffer,
-       sd::LongType const* inputShape,
-       void* outputBuffer,
-       sd::LongType const* outputShape,
-       sd::LongType resultLength,
-       cudaStream_t* stream),
-      SD_COMMON_TYPES, SD_COMMON_TYPES);
+  // tileKernelDouble / tileKernelHH (169-instantiation double template) removed:
+  // NDArray::tile in array/cuda/NDArray_tile.cu now pre-casts mixed-dtype sources and
+  // dispatches single-type tileKernelH (13 instantiations), eliminating MSVC C1060 pressure.
 
 }  // namespace sd

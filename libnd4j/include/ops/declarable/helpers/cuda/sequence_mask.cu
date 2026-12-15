@@ -76,12 +76,39 @@ static void sequenceMask_(LaunchContext* context, NDArray* input, NDArray* outpu
   NDArray::registerSpecialUse({output}, {input});
 }
 
+template <typename B>
+static void sequenceMaskSigned_(LaunchContext* context, NDArray* input, NDArray* output, LongType width) {
+  sequenceMask_<LongType, B>(context, input, output, width);
+}
+
+template <typename B>
+static void sequenceMaskUnsigned_(LaunchContext* context, NDArray* input, NDArray* output, LongType width) {
+  sequenceMask_<UnsignedLong, B>(context, input, output, width);
+}
+
 // The width of the mask is the last dimension of the output (the shape function owns the contract); maxIndex is the
 // same number.
 void sequenceMask(LaunchContext* context, NDArray* input, NDArray* output, int maxIndex) {
   const LongType width = output->sizeAt(output->rankOf() - 1);
-  BUILD_DOUBLE_SELECTOR(input->dataType(), output->dataType(), sequenceMask_, (context, input, output, width),
-                        SD_INTEGER_TYPES, SD_COMMON_TYPES_EXTENDED);
+  // Widen narrower integer lengths to INT64 (signed) or UINT64 (unsigned) so signed/unsigned
+  // comparison semantics stay bit-identical while cutting 120 -> 30 CUDA kernel instantiations.
+  const DataType inType = input->dataType();
+  const bool isUnsigned =
+      inType == DataType::UINT8 || inType == DataType::UINT16 || inType == DataType::UINT32 || inType == DataType::UINT64;
+  const DataType wideType = isUnsigned ? DataType::UINT64 : DataType::INT64;
+  std::unique_ptr<NDArray> casted;
+  NDArray* lenSrc = input;
+  if (inType != wideType) {
+    casted.reset(input->cast(wideType));
+    lenSrc = casted.get();
+  }
+  if (isUnsigned) {
+    BUILD_SINGLE_SELECTOR(output->dataType(), sequenceMaskUnsigned_, (context, lenSrc, output, width),
+                          SD_COMMON_TYPES_EXTENDED);
+  } else {
+    BUILD_SINGLE_SELECTOR(output->dataType(), sequenceMaskSigned_, (context, lenSrc, output, width),
+                          SD_COMMON_TYPES_EXTENDED);
+  }
 }
 
 }  // namespace helpers

@@ -164,13 +164,20 @@ SD_KERNEL static void traceCuda(const void* vx, const LongType* xShapeInfo, void
  }
 }
 ///////////////////////////////////////////////////////////////////
-template <typename X, typename Z>
-static void traceCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                             const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo, void* vz,
-                             const LongType* zShapeInfo, const LongType diagLen) {
- traceCuda<X, Z><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diagLen);
+template <typename T>
+static void traceSameTypeCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                                      const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo, void* vz,
+                                      const LongType* zShapeInfo, const LongType diagLen) {
+ traceCuda<T, T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diagLen);
  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "traceCuda failed");
+}
 
+template <typename Z>
+static void traceFromDoubleCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                                        const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+                                        void* vz, const LongType* zShapeInfo, const LongType diagLen) {
+ traceCuda<double, Z><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diagLen);
+ sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "traceCuda failed");
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -180,12 +187,30 @@ void trace(LaunchContext* context, NDArray& input, NDArray& output) {
  dim3 traceDims2 = traceDims(output.lengthOf());
  // the kernel sums a matrix's diagonal in a static array of SD_CUDA_BLOCK_SIZE partials
  if (traceDims2.y > SD_CUDA_BLOCK_SIZE) traceDims2.y = SD_CUDA_BLOCK_SIZE;
- NDArray::prepareSpecialUse({&output}, {&input});
- BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), traceCudaLauncher,
-                       (traceDims2.x, traceDims2.y, traceDims2.z, context->getCudaStream(), input.specialBuffer(),
-                        input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), diagLen),
-                       SD_COMMON_TYPES, SD_COMMON_TYPES);
- NDArray::registerSpecialUse({&output}, {&input});
+
+ // traceCuda already widens every element to double; keep zero-copy same-dtype (13) and
+ // pre-cast mixed-dtype inputs to DOUBLE (13) instead of 169 double-template instantiations.
+ if (input.dataType() == output.dataType()) {
+   NDArray::prepareSpecialUse({&output}, {&input});
+   BUILD_SINGLE_SELECTOR(output.dataType(), traceSameTypeCudaLauncher,
+                         (traceDims2.x, traceDims2.y, traceDims2.z, context->getCudaStream(), input.specialBuffer(),
+                          input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), diagLen),
+                         SD_COMMON_TYPES);
+   NDArray::registerSpecialUse({&output}, {&input});
+ } else {
+   std::unique_ptr<NDArray> casted;
+   NDArray* src = &input;
+   if (input.dataType() != DataType::DOUBLE) {
+     casted.reset(input.cast(DataType::DOUBLE));
+     src = casted.get();
+   }
+   NDArray::prepareSpecialUse({&output}, {src});
+   BUILD_SINGLE_SELECTOR(output.dataType(), traceFromDoubleCudaLauncher,
+                         (traceDims2.x, traceDims2.y, traceDims2.z, context->getCudaStream(), src->specialBuffer(),
+                          src->specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), diagLen),
+                         SD_COMMON_TYPES);
+   NDArray::registerSpecialUse({&output}, {src});
+ }
 }
 
 ///////////////////////////////////////////////////////////////////

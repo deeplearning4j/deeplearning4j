@@ -126,13 +126,21 @@ void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDA
                      LongType positionOffset, int ropeType, LongType rotaryDims, double epsilon, double freqBase,
                      double freqScale) {
   if (input->isEmpty()) return;
-  NDArray::prepareSpecialUse({output}, {input, gamma, position});
-  const auto positionType = position != nullptr ? position->dataType() : DataType::INT64;
+  // fusedQkNormRopeKernel reads position[0] as LongType; cast non-INT32/INT64 position
+  // scalars once to INT64 (zero-copy on INT32/INT64) to cut 192 -> 32 instantiations.
+  std::unique_ptr<NDArray> castedPos;
+  NDArray* posSrc = position;
+  if (position != nullptr && position->dataType() != DataType::INT32 && position->dataType() != DataType::INT64) {
+    castedPos.reset(position->cast(DataType::INT64));
+    posSrc = castedPos.get();
+  }
+  NDArray::prepareSpecialUse({output}, {input, gamma, posSrc});
+  const auto positionType = posSrc != nullptr ? posSrc->dataType() : DataType::INT64;
   BUILD_TRIPLE_SELECTOR(input->dataType(), gamma->dataType(), positionType, launchFusedQkNormRope,
-                        (context, input, gamma, position, output, positionOffset, ropeType, rotaryDims, epsilon,
+                        (context, input, gamma, posSrc, output, positionOffset, ropeType, rotaryDims, epsilon,
                          freqBase, freqScale),
-                        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_NUMERIC_TYPES);
-  NDArray::registerSpecialUse({output}, {input, gamma, position});
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+  NDArray::registerSpecialUse({output}, {input, gamma, posSrc});
 }
 
 }  // namespace helpers

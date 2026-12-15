@@ -69,92 +69,14 @@ SD_KERNEL static void assignKernel(const void* vx, const LongType* xShapeInfo, v
     z[zIndex] = sd::sd_cast<X, Z>(x[xIndex]);
   }
 }
-template <typename X, typename Z>
-SD_HOST static void assignCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                                       const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
-                                       void* vz, const LongType* zShapeInfo, const LongType xOffset, const LongType zOffset) {
-  assignKernel<X, Z><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, xOffset, zOffset);
+template <typename T>
+SD_HOST static void assignSameTypeCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
+                                               const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+                                               void* vz, const LongType* zShapeInfo, const LongType xOffset,
+                                               const LongType zOffset) {
+  assignKernel<T, T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, xOffset, zOffset);
   DebugHelper::checkGlobalErrorCode("assignKernel(...) failed");
 }
-
-template <typename X>
-SD_HOST static void assignToFloat8E4M3CudaLauncher(
-    const int blocksPerGrid, const int threadsPerBlock, const int sharedMem, const cudaStream_t* stream,
-    const void* vx, const LongType* xShapeInfo, void* vz, const LongType* zShapeInfo,
-    const LongType xOffset, const LongType zOffset) {
-  assignCudaLauncher<X, float8>(blocksPerGrid, threadsPerBlock, sharedMem, stream, vx, xShapeInfo, vz, zShapeInfo,
-                                xOffset, zOffset);
-}
-
-template <typename X>
-SD_HOST static void assignToFloat8E5M2CudaLauncher(
-    const int blocksPerGrid, const int threadsPerBlock, const int sharedMem, const cudaStream_t* stream,
-    const void* vx, const LongType* xShapeInfo, void* vz, const LongType* zShapeInfo,
-    const LongType xOffset, const LongType zOffset) {
-  assignCudaLauncher<X, float8_e5m2>(blocksPerGrid, threadsPerBlock, sharedMem, stream, vx, xShapeInfo, vz, zShapeInfo,
-                                     xOffset, zOffset);
-}
-
-template <typename Z>
-SD_HOST static void assignFromFloat8E4M3CudaLauncher(
-    const int blocksPerGrid, const int threadsPerBlock, const int sharedMem, const cudaStream_t* stream,
-    const void* vx, const LongType* xShapeInfo, void* vz, const LongType* zShapeInfo,
-    const LongType xOffset, const LongType zOffset) {
-  assignCudaLauncher<float8, Z>(blocksPerGrid, threadsPerBlock, sharedMem, stream, vx, xShapeInfo, vz, zShapeInfo,
-                                xOffset, zOffset);
-}
-
-template <typename Z>
-SD_HOST static void assignFromFloat8E5M2CudaLauncher(
-    const int blocksPerGrid, const int threadsPerBlock, const int sharedMem, const cudaStream_t* stream,
-    const void* vx, const LongType* xShapeInfo, void* vz, const LongType* zShapeInfo,
-    const LongType xOffset, const LongType zOffset) {
-  assignCudaLauncher<float8_e5m2, Z>(blocksPerGrid, threadsPerBlock, sharedMem, stream, vx, xShapeInfo, vz, zShapeInfo,
-                                     xOffset, zOffset);
-}
-
-#define ASSIGN_CUDA_ARGS                                                                                              \
-  (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(), source->specialBuffer(),                     \
-   source->specialShapeInfo(), target->specialBuffer(), target->specialShapeInfo(), source->offset(), target->offset())
-
-static bool assignFp8Cuda(DataType xType, DataType zType, dim3 launchDims, LaunchContext* context, NDArray* source,
-                          NDArray* target) {
-  if (zType == DataType::FLOAT8) {
-    if (xType == DataType::FLOAT8) {
-      assignCudaLauncher<float8, float8> ASSIGN_CUDA_ARGS;
-    } else if (xType == DataType::FLOAT8_E5M2) {
-      assignCudaLauncher<float8_e5m2, float8> ASSIGN_CUDA_ARGS;
-    } else {
-      BUILD_SINGLE_SELECTOR(xType, assignToFloat8E4M3CudaLauncher, ASSIGN_CUDA_ARGS, SD_COMMON_TYPES);
-    }
-    return true;
-  }
-
-  if (zType == DataType::FLOAT8_E5M2) {
-    if (xType == DataType::FLOAT8) {
-      assignCudaLauncher<float8, float8_e5m2> ASSIGN_CUDA_ARGS;
-    } else if (xType == DataType::FLOAT8_E5M2) {
-      assignCudaLauncher<float8_e5m2, float8_e5m2> ASSIGN_CUDA_ARGS;
-    } else {
-      BUILD_SINGLE_SELECTOR(xType, assignToFloat8E5M2CudaLauncher, ASSIGN_CUDA_ARGS, SD_COMMON_TYPES);
-    }
-    return true;
-  }
-
-  if (xType == DataType::FLOAT8) {
-    BUILD_SINGLE_SELECTOR(zType, assignFromFloat8E4M3CudaLauncher, ASSIGN_CUDA_ARGS, SD_COMMON_TYPES);
-    return true;
-  }
-
-  if (xType == DataType::FLOAT8_E5M2) {
-    BUILD_SINGLE_SELECTOR(zType, assignFromFloat8E5M2CudaLauncher, ASSIGN_CUDA_ARGS, SD_COMMON_TYPES);
-    return true;
-  }
-
-  return false;
-}
-
-#undef ASSIGN_CUDA_ARGS
 
 void assign(sd::LaunchContext* context, sd::NDArray* target, sd::NDArray* source) {
   if (target->lengthOf() != source->lengthOf()) {
@@ -166,23 +88,41 @@ void assign(sd::LaunchContext* context, sd::NDArray* target, sd::NDArray* source
     THROW_EXCEPTION(errorMsg.c_str());
   }
 
-  NDArray::prepareSpecialUse({target}, {source});
+  // Same-dtype copies run zero-copy via assignKernel<Z, Z>; mixed-dtype pre-casts
+  // source once via NDArray::cast (simdOps::Assign -> sd_cast<X, Z>, ADR-0154 compliant).
+  // Cuts 225 -> 15 CUDA kernel instantiations (fixes MSVC C1060 on 16 GiB CI runners).
+  const auto zType = target->dataType();
+  std::unique_ptr<NDArray> casted;
+  NDArray* src = source;
+  if (source->dataType() != zType) {
+    casted.reset(source->cast(zType));
+    src = casted.get();
+  }
 
-  auto xType = source->dataType();
-  auto zType = target->dataType();
+  NDArray::prepareSpecialUse({target}, {src});
 
   dim3 launchDims = traceDims(target->lengthOf());
 
-  if (!assignFp8Cuda(xType, zType, launchDims, context, source, target)) {
-    BUILD_DOUBLE_SELECTOR(xType, zType, assignCudaLauncher,
+  if (zType == DataType::FLOAT8) {
+    assignSameTypeCudaLauncher<float8>(launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(),
+                                       src->specialBuffer(), src->specialShapeInfo(),
+                                       target->specialBuffer(), target->specialShapeInfo(),
+                                       src->offset(), target->offset());
+  } else if (zType == DataType::FLOAT8_E5M2) {
+    assignSameTypeCudaLauncher<float8_e5m2>(launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(),
+                                            src->specialBuffer(), src->specialShapeInfo(),
+                                            target->specialBuffer(), target->specialShapeInfo(),
+                                            src->offset(), target->offset());
+  } else {
+    BUILD_SINGLE_SELECTOR(zType, assignSameTypeCudaLauncher,
                           (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(),
-                           source->specialBuffer(), source->specialShapeInfo(),
+                           src->specialBuffer(), src->specialShapeInfo(),
                            target->specialBuffer(), target->specialShapeInfo(),
-                           source->offset(), target->offset()),
-                          SD_COMMON_TYPES, SD_COMMON_TYPES);
+                           src->offset(), target->offset()),
+                          SD_COMMON_TYPES);
   }
 
-  NDArray::registerSpecialUse({target}, {source});
+  NDArray::registerSpecialUse({target}, {src});
 }
 
 }  // namespace helpers

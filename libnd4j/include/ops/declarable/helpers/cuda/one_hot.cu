@@ -94,32 +94,41 @@ SD_KERNEL static void onehotCuda(const void *vx, const LongType *xShapeInfo, voi
 
 
 ///////////////////////////////////////////////////////////////////
-template <typename X, typename Y>
+template <typename Y>
 static void onehotCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                                const cudaStream_t *stream, const void *vx, const LongType *xShapeInfo, void *vz,
                                const LongType *zShapeInfo, const LongType axis, const LongType depth,
                                const double on, const double off) {
-  onehotCuda<X, Y><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, axis, depth,
-                                                                           static_cast<Y>(on), static_cast<Y>(off));
+  onehotCuda<LongType, Y><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, axis,
+                                                                                  depth, static_cast<Y>(on),
+                                                                                  static_cast<Y>(off));
   sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "onehotCuda failed");
-
 }
 
 ///////////////////////////////////////////////////////////////////
 void onehot(const LaunchContext *context, NDArray *indices, NDArray *output, const LongType axis,
             const LongType depth, const double on, const double off) {
-  const auto xType = indices->dataType();
   const auto zType = output->dataType();
 
-  dim3 oneHotLaunch = oneHotDims(output->lengthOf(),output->rankOf(), sizeof(decltype(*output->shapeInfo())));
+  // onehotCuda converts indices to LongType via sd_cast<X, LongType>; pre-casting
+  // non-INT64 indices via NDArray::cast (same saturating sd_cast rule) cuts 169 -> 13
+  // CUDA kernel instantiations with zero-copy on INT64 indices.
+  std::unique_ptr<NDArray> castedIndices;
+  NDArray *idxSrc = indices;
+  if (indices->dataType() != DataType::INT64) {
+    castedIndices.reset(indices->cast(DataType::INT64));
+    idxSrc = castedIndices.get();
+  }
 
-  NDArray::prepareSpecialUse({output}, {indices});
-  BUILD_DOUBLE_SELECTOR(
-      xType, zType, onehotCudaLauncher,
-      (oneHotLaunch.y, oneHotLaunch.x, oneHotLaunch.z, context->getCudaStream(), indices->specialBuffer(),
-       indices->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(), axis, depth, on, off),
-      SD_COMMON_TYPES, SD_COMMON_TYPES);
-  NDArray::registerSpecialUse({output}, {indices});
+  dim3 oneHotLaunch = oneHotDims(output->lengthOf(), output->rankOf(), sizeof(decltype(*output->shapeInfo())));
+
+  NDArray::prepareSpecialUse({output}, {idxSrc});
+  BUILD_SINGLE_SELECTOR(
+      zType, onehotCudaLauncher,
+      (oneHotLaunch.y, oneHotLaunch.x, oneHotLaunch.z, context->getCudaStream(), idxSrc->specialBuffer(),
+       idxSrc->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(), axis, depth, on, off),
+      SD_COMMON_TYPES);
+  NDArray::registerSpecialUse({output}, {idxSrc});
 }
 
 }  // namespace helpers
