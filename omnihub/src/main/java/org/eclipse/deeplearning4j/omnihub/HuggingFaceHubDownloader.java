@@ -23,20 +23,20 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import org.apache.commons.io.FileUtils;
 import org.deeplearning4j.omnihub.OmnihubConfig;
+import org.nd4j.common.io.ResumableDownloader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -161,6 +161,8 @@ public class HuggingFaceHubDownloader {
         }
     }
 
+    private static final ResumableDownloader SHARED_DOWNLOADER = new ResumableDownloader();
+
     /**
      * Downloads a single file from a HuggingFace repo.
      */
@@ -168,33 +170,33 @@ public class HuggingFaceHubDownloader {
         String fileUrl = HF_RESOLVE_BASE + "/" + huggingFaceId + "/resolve/" + revision + "/" + filePath;
         log.info("Downloading {} -> {}", fileUrl, destFile.getAbsolutePath());
 
-        URL url = URI.create(fileUrl).toURL();
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        addAuthHeader(conn);
-        conn.setInstanceFollowRedirects(true);
-
-        int responseCode = conn.getResponseCode();
-        if (responseCode == 302 || responseCode == 301) {
-            String redirectUrl = conn.getHeaderField("Location");
-            conn.disconnect();
-            url = URI.create(redirectUrl).toURL();
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(true);
-        } else if (responseCode != 200) {
-            conn.disconnect();
-            throw new IOException("Failed to download " + fileUrl + ": HTTP " + responseCode);
+        Files.deleteIfExists(destFile.toPath());
+        ResumableDownloader.DownloadRequest.Builder reqBuilder = ResumableDownloader.DownloadRequest
+                .builder(URI.create(fileUrl), destFile.toPath())
+                .header("User-Agent", "DL4J-OmniHub/1.0");
+        String token = System.getenv("HF_TOKEN");
+        if (token != null && !token.isEmpty()) {
+            reqBuilder.header("Authorization", "Bearer " + token);
         }
-
-        long contentLength = conn.getContentLengthLong();
-        if (contentLength <= 0) {
-            contentLength = 1; // avoid division by zero in progress bar
-        }
-
-        try (InputStream is = new ProgressInputStream(new BufferedInputStream(conn.getInputStream()), contentLength)) {
-            FileUtils.copyInputStreamToFile(is, destFile);
-        } finally {
-            conn.disconnect();
-        }
+        ResumableDownloader.DownloadPolicy policy = ResumableDownloader.DownloadPolicy.builder()
+                .maxAttempts(4)
+                .connectTimeout(Duration.ofSeconds(30))
+                .readIdleTimeout(Duration.ofMinutes(2))
+                .attemptTimeout(Duration.ZERO)
+                .maxRedirects(10)
+                .build();
+        SHARED_DOWNLOADER.download(
+                reqBuilder.build(),
+                policy,
+                event -> {
+                    if (event.getType() == ResumableDownloader.EventType.PROGRESS && event.getTotalBytes() > 0) {
+                        log.debug("Downloading {}: {} / {} bytes ({} MB/s)",
+                                filePath, event.getBytesDownloaded(), event.getTotalBytes(),
+                                String.format(java.util.Locale.ROOT, "%.1f",
+                                        event.getBytesPerSecond() / (1024.0 * 1024.0)));
+                    }
+                },
+                new ResumableDownloader.CancellationHandle());
     }
 
     /**

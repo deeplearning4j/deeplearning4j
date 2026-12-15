@@ -24,20 +24,29 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
+import org.nd4j.common.io.ResumableDownloader;
 import org.nd4j.common.util.ArchiveUtils;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.FileLockInterruptionException;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 
 @Slf4j
 public class Downloader {
+    private static final ResumableDownloader SHARED_DOWNLOADER = new ResumableDownloader();
+    private static final int MD5_BUFFER_SIZE = 1024 * 1024;
     /**
      * Default connection timeout in milliseconds when using {@link FileUtils#copyURLToFile(URL, File, int, int)}
      */
@@ -78,7 +87,7 @@ public class Downloader {
             boolean isCorrectFile = f.exists() && f.isFile() && checkMD5OfFile(targetMD5, f);
             if (attempt < maxTries) {
                 if(!isCorrectFile) {
-                    FileUtils.copyURLToFile(url, f, connectionTimeout, readTimeout);
+                    downloadUrl(url, f, connectionTimeout, readTimeout);
                     if (!checkMD5OfFile(targetMD5, f)) {
                         f.delete();
                         download(name, url, f, targetMD5, maxTries, attempt + 1, connectionTimeout, readTimeout);
@@ -91,6 +100,35 @@ public class Downloader {
             }
         });
 
+    }
+
+    private static void downloadUrl(URL url, File f, int connectionTimeout, int readTimeout) throws IOException {
+        String protocol = url.getProtocol();
+        if ("http".equalsIgnoreCase(protocol) || "https".equalsIgnoreCase(protocol)) {
+            URI uri;
+            try {
+                uri = url.toURI();
+            } catch (URISyntaxException e) {
+                FileUtils.copyURLToFile(url, f, connectionTimeout, readTimeout);
+                return;
+            }
+            Path dest = f.toPath().toAbsolutePath().normalize();
+            Files.deleteIfExists(dest);
+            ResumableDownloader.DownloadPolicy policy = ResumableDownloader.DownloadPolicy.builder()
+                    .maxAttempts(3)
+                    .connectTimeout(Duration.ofMillis(Math.max(1000, connectionTimeout)))
+                    .readIdleTimeout(Duration.ofMillis(Math.max(1000, readTimeout)))
+                    .attemptTimeout(Duration.ZERO)
+                    .maxRedirects(10)
+                    .build();
+            SHARED_DOWNLOADER.download(
+                    ResumableDownloader.DownloadRequest.builder(uri, dest).build(),
+                    policy,
+                    event -> { },
+                    new ResumableDownloader.CancellationHandle());
+            return;
+        }
+        FileUtils.copyURLToFile(url, f, connectionTimeout, readTimeout);
     }
 
     /**
@@ -126,7 +164,7 @@ public class Downloader {
             boolean isCorrectFile = f.exists() && f.isFile() && checkMD5OfFile(targetMD5, f);
             if (attempt < maxTries) {
                 if(!isCorrectFile) {
-                    FileUtils.copyURLToFile(url, f, connectionTimeout, readTimeout);
+                    downloadUrl(url, f, connectionTimeout, readTimeout);
                     if (!checkMD5OfFile(targetMD5, f)) {
                         f.delete();
                         downloadAndExtract(attempt + 1, maxTries, name, url, f, extractToDir, targetMD5, connectionTimeout, readTimeout);
@@ -180,10 +218,10 @@ public class Downloader {
         if(targetMD5.isEmpty())
            return true;
 
-        InputStream in = FileUtils.openInputStream(file);
-        String trueMd5 = DigestUtils.md5Hex(in);
-        IOUtils.closeQuietly(in);
-        return (targetMD5.equals(trueMd5));
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(file.toPath()), MD5_BUFFER_SIZE)) {
+            String trueMd5 = DigestUtils.md5Hex(in);
+            return targetMD5.equals(trueMd5);
+        }
     }
 
     private static void doOrWait(File flagDir, IOCallable block) throws IOException {

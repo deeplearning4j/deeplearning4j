@@ -24,6 +24,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.common.io.ResumableDownloader;
 import org.nd4j.common.util.ND4JFileUtils;
 
 import java.io.*;
@@ -31,6 +32,8 @@ import java.net.HttpURLConnection;
 import java.net.ProtocolException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -39,6 +42,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.Properties;
 import java.util.Set;
@@ -57,6 +61,9 @@ public class ModelDownloader {
 
     private static final int MAX_ATTEMPTS = 4;
     private static final int MAX_REDIRECTS = 10;
+    private static final int TRANSFER_BUFFER_SIZE = 256 * 1024;
+    private static final long PARALLEL_THRESHOLD_BYTES = 8L * 1024L * 1024L;
+    private static final ResumableDownloader SHARED_DOWNLOADER = new ResumableDownloader();
     private static final Pattern CONTENT_RANGE = Pattern.compile("bytes ([0-9]+)-([0-9]+)/([0-9]+)");
     // Bounded lock storage; canonical destinations also share an OS lock across JVMs.
     private static final ReentrantLock[] DOWNLOAD_LOCKS = new ReentrantLock[64];
@@ -266,6 +273,15 @@ public class ModelDownloader {
                             : "partial has no matching resumable metadata");
                 }
                 offset = 0;
+                // Upgrade fresh large range-capable model transfers (>= 8 MiB with strong ETag)
+                // to ResumableDownloader's pooled parallel byte-range engine.
+                if (expected >= PARALLEL_THRESHOLD_BYTES
+                        && strongEtag(etag)
+                        && supportsByteRanges(connection.getHeaderField("Accept-Ranges"))) {
+                    connection.disconnect();
+                    downloadParallelWithResumable(original, target, partial, metadata, expected);
+                    return;
+                }
                 // Truncate BEFORE publishing new metadata: a crash must not label old bytes as new.
                 try (OutputStream ignored = Files.newOutputStream(partial)) {
                     // Create/truncate only after validating the full response headers.
@@ -282,10 +298,10 @@ public class ModelDownloader {
             } catch (IOException e) {
                 throw networkFailure(e);
             }
-            try (InputStream in = new BufferedInputStream(body);
+            try (InputStream in = body;
                  OutputStream out = new BufferedOutputStream(Files.newOutputStream(partial,
-                         StandardOpenOption.WRITE, StandardOpenOption.APPEND))) {
-                byte[] buffer = new byte[64 * 1024];
+                         StandardOpenOption.WRITE, StandardOpenOption.APPEND), TRANSFER_BUFFER_SIZE)) {
+                byte[] buffer = new byte[TRANSFER_BUFFER_SIZE];
                 long received = offset;
                 while (true) {
                     checkInterrupted();
@@ -438,6 +454,56 @@ public class ModelDownloader {
 
     private static Path sidecar(Path target, String suffix) {
         return target.resolveSibling(target.getFileName().toString() + suffix);
+    }
+
+    private static boolean supportsByteRanges(String acceptRanges) {
+        if (acceptRanges == null) return false;
+        for (String token : acceptRanges.split(",")) {
+            if ("bytes".equalsIgnoreCase(token.trim())) return true;
+        }
+        return false;
+    }
+
+    private static void downloadParallelWithResumable(URL original, Path target, Path partial,
+                                                      Path metadata, long expectedLength) throws IOException {
+        Files.deleteIfExists(partial);
+        Files.deleteIfExists(metadata);
+        URI uri;
+        try {
+            uri = original.toURI();
+        } catch (URISyntaxException e) {
+            throw new IOException("Invalid model download URI: " + original, e);
+        }
+        ResumableDownloader.DownloadRequest.Builder reqBuilder = ResumableDownloader.DownloadRequest
+                .builder(uri, partial)
+                .expectedLength(expectedLength)
+                .header("User-Agent", "DL4J-ModelDownloader/1.0")
+                .header("Accept-Encoding", "identity");
+        if (isHuggingFaceOrigin(original)) {
+            String token = System.getenv("HF_TOKEN");
+            if (token == null || token.isEmpty()) {
+                token = System.getProperty(ND4JSystemProperties.HF_TOKEN);
+            }
+            if (token != null && !token.isEmpty()) {
+                reqBuilder.header("Authorization", "Bearer " + token);
+            }
+        }
+        ResumableDownloader.DownloadPolicy policy = ResumableDownloader.DownloadPolicy.builder()
+                .maxAttempts(MAX_ATTEMPTS)
+                .connectTimeout(Duration.ofSeconds(30))
+                .readIdleTimeout(Duration.ofMinutes(2))
+                .attemptTimeout(Duration.ZERO)
+                .maxRedirects(MAX_REDIRECTS)
+                .progressInterval(Duration.ofSeconds(15))
+                .build();
+        ResumableDownloader.CancellationHandle cancel = new ResumableDownloader.CancellationHandle();
+        SHARED_DOWNLOADER.download(reqBuilder.build(), policy, event -> {
+            if (event.getType() == ResumableDownloader.EventType.PROGRESS) {
+                log.info("Downloading {}: {} / {} bytes ({} MB/s)",
+                        target.getFileName(), event.getBytesDownloaded(), event.getTotalBytes(),
+                        String.format(java.util.Locale.ROOT, "%.1f", event.getBytesPerSecond() / (1024.0 * 1024.0)));
+            }
+        }, cancel);
     }
 
     private static boolean strongEtag(String etag) {

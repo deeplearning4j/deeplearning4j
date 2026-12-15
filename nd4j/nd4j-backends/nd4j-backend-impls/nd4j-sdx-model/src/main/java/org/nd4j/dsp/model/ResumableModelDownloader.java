@@ -46,8 +46,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * failures. They are published only after length and optional SHA-256 validation.</p>
  */
 public final class ResumableModelDownloader {
-    private static final int BUFFER_SIZE = 64 * 1024;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final int SMALL_VERIFY_BUFFER_SIZE = 64 * 1024;
+    private static final int LARGE_VERIFY_BUFFER_SIZE = 1024 * 1024;
+    private static final long LARGE_VERIFY_THRESHOLD_BYTES = 512L * 1024L;
     private static final String META_VERSION = "1";
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     public interface ConnectionFactory {
         HttpURLConnection open(URI uri) throws IOException;
@@ -526,15 +530,21 @@ public final class ResumableModelDownloader {
         long startBytes = offset;
         long startNanos = clock.nanoTime();
         long lastEvent = startNanos;
+        long lastTimeoutCheck = startNanos;
+        long progressIntervalNanos = policy.getProgressInterval().toNanos();
         StandardOpenOption[] options = offset == 0
                 ? new StandardOpenOption[] { StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                                              StandardOpenOption.WRITE }
                 : new StandardOpenOption[] { StandardOpenOption.CREATE, StandardOpenOption.APPEND,
                                              StandardOpenOption.WRITE };
-        updateReadTimeout(connection, policy, deadline);
-        try (InputStream input = new BufferedInputStream(connection.getInputStream());
-             OutputStream output = new BufferedOutputStream(Files.newOutputStream(partial, options))) {
-            byte[] buffer = new byte[BUFFER_SIZE];
+        int currentReadTimeout = computeReadTimeoutMillis(policy, deadline, startNanos);
+        connection.setReadTimeout(currentReadTimeout);
+        int transferBufSize = (completionLength >= 0 && completionLength <= LARGE_VERIFY_THRESHOLD_BYTES)
+                ? SMALL_VERIFY_BUFFER_SIZE : BUFFER_SIZE;
+        try (InputStream input = connection.getInputStream();
+             OutputStream output = new BufferedOutputStream(
+                     Files.newOutputStream(partial, options), transferBufSize)) {
+            byte[] buffer = new byte[transferBufSize];
             while (true) {
                 checkCancelled(cancellation);
                 // A successful HTTP body is not required to close immediately. In particular,
@@ -544,7 +554,17 @@ public final class ResumableModelDownloader {
                 if (completionLength >= 0 && bytes == completionLength) {
                     break;
                 }
-                updateReadTimeout(connection, policy, deadline);
+                if (deadline != Long.MAX_VALUE) {
+                    long nowCheck = clock.nanoTime();
+                    if (nowCheck - lastTimeoutCheck >= Math.max(progressIntervalNanos, 250_000_000L)) {
+                        int nextTimeout = computeReadTimeoutMillis(policy, deadline, nowCheck);
+                        if (Math.abs(nextTimeout - currentReadTimeout) >= 1000) {
+                            connection.setReadTimeout(nextTimeout);
+                            currentReadTimeout = nextTimeout;
+                        }
+                        lastTimeoutCheck = nowCheck;
+                    }
+                }
                 int count;
                 try {
                     count = input.read(buffer);
@@ -564,7 +584,7 @@ public final class ResumableModelDownloader {
                 output.write(buffer, 0, count);
                 bytes += count;
                 long now = clock.nanoTime();
-                if (now - lastEvent >= policy.getProgressInterval().toNanos()) {
+                if (now - lastEvent >= progressIntervalNanos) {
                     double rate = rate(bytes - startBytes, now - startNanos);
                     emit(listener, progress(attempt, bytes, total, rate));
                     lastEvent = now;
@@ -603,13 +623,13 @@ public final class ResumableModelDownloader {
         connection.setReadTimeout(toTimeoutMillis(Math.min(millis(policy.getReadIdleTimeout()), remainingMillis)));
     }
 
-    private void updateReadTimeout(HttpURLConnection connection, DownloadPolicy policy,
-                                   long deadline) throws SocketTimeoutException {
-        long remaining = remainingMillis(deadline, clock.nanoTime());
+    private int computeReadTimeoutMillis(DownloadPolicy policy, long deadline, long nowNanos)
+            throws SocketTimeoutException {
+        long remaining = remainingMillis(deadline, nowNanos);
         if (remaining <= 0) {
             throw new SocketTimeoutException("Whole-attempt timeout");
         }
-        connection.setReadTimeout(toTimeoutMillis(Math.min(millis(policy.getReadIdleTimeout()), remaining)));
+        return toTimeoutMillis(Math.min(millis(policy.getReadIdleTimeout()), remaining));
     }
 
     private static void validateResumeResponse(HttpURLConnection connection, long offset,
@@ -1005,8 +1025,10 @@ public final class ResumableModelDownloader {
         long startNanos = clock.nanoTime();
         long lastEvent = startNanos;
         emit(listener, verificationProgress(attempt, 0, totalBytes, 0, message));
-        try (InputStream input = new BufferedInputStream(Files.newInputStream(path))) {
-            byte[] buffer = new byte[BUFFER_SIZE];
+        int verifyBufSize = totalBytes > LARGE_VERIFY_THRESHOLD_BYTES
+                ? LARGE_VERIFY_BUFFER_SIZE : SMALL_VERIFY_BUFFER_SIZE;
+        try (InputStream input = Files.newInputStream(path)) {
+            byte[] buffer = new byte[verifyBufSize];
             int count;
             while ((count = input.read(buffer)) >= 0) {
                 checkCancelled(cancellation);
@@ -1034,9 +1056,14 @@ public final class ResumableModelDownloader {
                 attempt, verifiedBytes, totalBytes,
                 rate(verifiedBytes, completedNanos - startNanos),
                 "SHA-256 calculated; comparing verification result"));
-        StringBuilder hex = new StringBuilder(64);
-        for (byte value : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", value & 0xff));
-        return hex.toString();
+        byte[] rawDigest = digest.digest();
+        char[] hex = new char[rawDigest.length * 2];
+        for (int i = 0; i < rawDigest.length; i++) {
+            int v = rawDigest[i] & 0xff;
+            hex[i * 2] = HEX_DIGITS[v >>> 4];
+            hex[i * 2 + 1] = HEX_DIGITS[v & 0x0f];
+        }
+        return new String(hex);
     }
 
     private static ProgressEvent verificationProgress(int attempt, long verifiedBytes,

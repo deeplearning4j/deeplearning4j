@@ -1,4 +1,5 @@
 open module nd4j.common {
+    requires java.net.http;
     requires commons.io;
     requires org.apache.commons.compress;
     requires org.apache.commons.lang3;
