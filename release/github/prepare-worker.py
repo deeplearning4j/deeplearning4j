@@ -493,7 +493,9 @@ def worker_config(args: argparse.Namespace) -> dict:
                 "keyPrefix": "deeplearning4j/releases/toolchain-cache/v1",
             },
         }
-        if shard["build"].get("crossCompileSbsa"):
+        if shard["build"].get("crossCompileSbsa") or (
+            shard.get("os") == "linux" and shard["build"].get("backend") == "cuda"
+        ):
             config["compilerCache"]["localSnapshot"] = {
                 "schemaVersion": 1,
                 "name": "ccache-l0",

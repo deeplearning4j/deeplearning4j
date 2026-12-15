@@ -1854,6 +1854,40 @@ class WorkerConfigTests(unittest.TestCase):
         )
         self.assertRegex(config["shard"]["contractDigest"], r"^[0-9a-f]{64}$")
 
+    def test_linux_cuda_shards_use_ccache_l0_snapshot_while_cpu_and_windows_keep_sccache(self):
+        with patch.object(prepare_worker, "load_r2_dependency_cache", return_value={}):
+            for shard_id in (
+                "linux-x86_64-cuda-12-6",
+                "linux-x86_64-cuda-12-9",
+                "linux-x86_64-cuda-13-1",
+                "linux-arm64-cuda-13-1",
+            ):
+                config = prepare_worker.worker_config(
+                    self.args(
+                        shard=shard_id,
+                        variant="base",
+                        build_threads="",
+                        maven_flags="",
+                        r2_cache=True,
+                    )
+                )
+                self.assertEqual(
+                    {"schemaVersion": 1, "name": "ccache-l0", "refresh": True},
+                    config["compilerCache"]["localSnapshot"],
+                    msg=shard_id,
+                )
+            for shard_id in ("linux-x86_64-cpu", "windows-x86_64-cuda-12-9"):
+                config = prepare_worker.worker_config(
+                    self.args(
+                        shard=shard_id,
+                        variant="base",
+                        build_threads="",
+                        maven_flags="",
+                        r2_cache=True,
+                    )
+                )
+                self.assertNotIn("localSnapshot", config["compilerCache"], msg=shard_id)
+
     def test_legacy_direct_zluda_variant_is_normalized(self):
         config = prepare_worker.worker_config(
             self.args(
