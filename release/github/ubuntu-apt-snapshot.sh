@@ -111,6 +111,12 @@ done
 if [ "${pinned}" -eq 0 ] && [ "${#live_ports[@]}" -eq 0 ]; then
   fail "no archive.ubuntu.com, security.ubuntu.com or ports.ubuntu.com source found under ${APT_DIR}"
 fi
+mkdir -p "${APT_DIR}/apt.conf.d"
+cat >"${APT_DIR}/apt.conf.d/99dl4j-snapshot-retries" <<'EOF'
+Acquire::Retries "8";
+Acquire::http::Timeout "60";
+Acquire::https::Timeout "60";
+EOF
 log "snapshot=${UBUNTU_APT_SNAPSHOT} pinned_sources=${pinned}"
 for file in "${live_ports[@]}"; do
   log "${file} uses ports.ubuntu.com, which has no snapshot service: these packages come from the live archive"

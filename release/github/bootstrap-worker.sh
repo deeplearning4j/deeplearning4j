@@ -15,6 +15,24 @@ as_root() {
   fi
 }
 
+apt_get_retry() {
+  local attempt=1 max_attempts=5 delay=10
+  while true; do
+    if as_root env DEBIAN_FRONTEND=noninteractive "$@"; then
+      return 0
+    fi
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      printf '[bootstrap-worker] ERROR: %s failed after %d attempts\n' "$*" "${max_attempts}" >&2
+      return 1
+    fi
+    printf '[bootstrap-worker] WARN: %s failed (attempt %d/%d); retrying in %ds\n' \
+      "$*" "${attempt}" "${max_attempts}" "${delay}" >&2
+    sleep "${delay}"
+    attempt=$((attempt + 1))
+    delay=$((delay + 10))
+  done
+}
+
 install_linux_packages() {
   # The exact compiler build (a gcc update changes every compiler-cache key).
   local compiler_specs compiler_pins
@@ -24,8 +42,8 @@ install_linux_packages() {
     # Install the toolchain from a fixed archive state, not whatever Ubuntu published
     # today.
     as_root bash "${script_dir}/ubuntu-apt-snapshot.sh"
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get update
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    apt_get_retry apt-get update
+    apt_get_retry apt-get install -y --no-install-recommends \
       "${compiler_pins[@]}" \
       autoconf automake build-essential ca-certificates ccache cmake curl gfortran git \
       gnupg jq libdwarf-dev libdw-dev libelf-dev libgomp1 libomp-dev libopenblas-dev \
@@ -224,7 +242,7 @@ ensure_cuda_sbsa_cross() {
     *) return 0 ;;
   esac
 
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  apt_get_retry apt-get install -y --no-install-recommends \
     gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
   work=$(mktemp -d)
@@ -234,7 +252,7 @@ ensure_cuda_sbsa_cross() {
     https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/cross-linux-sbsa/cuda-keyring_1.1-1_all.deb \
     -o "${work}/cuda-keyring.deb"
   as_root dpkg -i "${work}/cuda-keyring.deb"
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get update
+  apt_get_retry apt-get update
   # Triton/LLVM objects reference zlib symbols; the amd64-only zlib1g-dev
   # installed for the host toolchain does not satisfy the aarch64 cross
   # linker, which needs an arm64 libz in /usr/lib/aarch64-linux-gnu. A dpkg
@@ -265,7 +283,7 @@ ensure_cuda_sbsa_cross() {
   # a later CUDA 13.1 update move them. Every component is named at the build that
   # matches the container's CUDA 13.1.2 (nvcc 13.1.115); NVIDIA's repository keeps
   # superseded builds.
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  apt_get_retry apt-get install -y --no-install-recommends \
     cuda-cross-sbsa-13-1=13.1.2-1 \
     cuda-cccl-cross-sbsa-13-1=13.1.115-1 cuda-crt-cross-sbsa-13-1=13.1.115-1 \
     cuda-culibos-cross-sbsa-13-1=13.1.115-1 cuda-cupti-cross-sbsa-13-1=13.1.115-1 \
@@ -280,7 +298,7 @@ ensure_cuda_sbsa_cross() {
     libnvjpeg-cross-sbsa-13-1=13.0.3.75-1 libnvptxcompiler-cross-sbsa-13-1=13.1.115-1 \
     libnvvm-cross-sbsa-13-1=13.1.115-1
   if [ "${variant}" = cudnn ]; then
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    apt_get_retry apt-get install -y --no-install-recommends \
       cudnn9-cross-sbsa=9.19.1-1 libcudnn9-cross-sbsa-cuda-13=9.19.1.2-1
   fi
   trap - RETURN
