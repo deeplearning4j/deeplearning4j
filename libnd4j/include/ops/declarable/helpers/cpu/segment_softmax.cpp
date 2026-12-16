@@ -107,6 +107,10 @@ static void readIds_(NDArray& indices, LongType* dst) {
   const LongType rank = indices.rankOf();
   const LongType* shp = shape::shapeOf(indices.shapeInfo());
   const LongType* str = shape::stride(indices.shapeInfo());
+  if (rank == 1 && str[0] == 1) {
+    for (LongType i = 0; i < n; ++i) dst[i] = idToLong<I>(ids[i]);
+    return;
+  }
   for (LongType i = 0; i < n; ++i) dst[i] = idToLong<I>(ids[logicalOffset(i, rank, shp, str)]);
 }
 
@@ -138,8 +142,73 @@ static void segmentSoftmax_(LongType K, NDArray& logits, NDArray& segmentIds, ND
   const LongType* beginPtr = begin.data();
   const LongType* endPtr = end.data();
 
+  if (lm.innerStep == 1 && om.innerStep == 1 && inner >= 4) {
+    // L1-tiled q-outer, f-inner fast path: unit-stride sequential reads/writes along inner with exact ascending-q
+    // reduction order per feature (0-ULP identical).
+    constexpr LongType F_TILE = 256;
+    const LongType numFTiles = (inner + F_TILE - 1) / F_TILE;
+    const LongType totalTiles = K * numFTiles;
+    ssRunSpinOrParallel_(totalTiles, std::max<LongType>(K * inner, N * inner) * 4, [=](LongType start, LongType stop) {
+      static thread_local std::vector<A> tlExps;
+      A folded[F_TILE];
+      A maxVal[F_TILE];
+      A expSum[F_TILE];
+      const kernelspec::ScalarRowSoftmaxLane<A> lane{};
+
+      for (LongType tile = start; tile < stop; ++tile) {
+        const LongType s = tile / numFTiles;
+        const LongType f0 = (tile - s * numFTiles) * F_TILE;
+        const LongType first = beginPtr[s];
+        const LongType last = endPtr[s];
+        if (last <= first) continue;
+        const LongType segLen = last - first;
+        const LongType tileLen = std::min(F_TILE, inner - f0);
+
+        const size_t needed = static_cast<size_t>(segLen) * static_cast<size_t>(tileLen);
+        if (tlExps.size() < needed) tlExps.resize(needed);
+        A* expsPtr = tlExps.data();
+
+        std::fill_n(folded, tileLen, lane.negativeInfinity());
+        for (LongType q = first; q < last; ++q) {
+          const X* xRow = x + q * lm.rowStride + f0;
+          for (LongType t = 0; t < tileLen; ++t) {
+            folded[t] = kernelspec::rowSoftmaxMaxCombine(
+                lane, folded[t], kernelspec::rowSoftmaxMaxCandidate(lane, static_cast<A>(xRow[t])));
+          }
+        }
+        for (LongType t = 0; t < tileLen; ++t) {
+          maxVal[t] = kernelspec::rowSoftmaxMax(lane, folded[t]);
+          expSum[t] = static_cast<A>(0);
+        }
+
+        for (LongType q = first; q < last; ++q) {
+          const X* xRow = x + q * lm.rowStride + f0;
+          A* eRow = expsPtr + (q - first) * tileLen;
+          for (LongType t = 0; t < tileLen; ++t) {
+            const A e = kernelspec::rowSoftmaxExponential(lane, static_cast<A>(xRow[t]), maxVal[t]);
+            eRow[t] = e;
+            expSum[t] += e;
+          }
+        }
+        for (LongType t = 0; t < tileLen; ++t) {
+          expSum[t] = kernelspec::rowSoftmaxSumFloor(lane, expSum[t]);
+        }
+
+        for (LongType q = first; q < last; ++q) {
+          X* zRow = z + q * om.rowStride + f0;
+          const A* eRow = expsPtr + (q - first) * tileLen;
+          PRAGMA_OMP_SIMD
+          for (LongType t = 0; t < tileLen; ++t) {
+            zRow[t] = static_cast<X>(kernelspec::rowSoftmaxProbability(lane, eRow[t], expSum[t]));
+          }
+        }
+      }
+    });
+    return;
+  }
+
   ssRunSpinOrParallel_(K * inner, std::max<LongType>(K * inner, N * inner) * 4, [=](LongType start, LongType stop) {
-    std::vector<A> exps;
+    static thread_local std::vector<A> tlExps;
     for (LongType p = start; p < stop; ++p) {
       const LongType s = p / inner;
       const LongType f = p - s * inner;
@@ -147,8 +216,8 @@ static void segmentSoftmax_(LongType K, NDArray& logits, NDArray& segmentIds, ND
       const LongType last = endPtr[s];
       if (last <= first) continue;
       const LongType segLen = last - first;
-      if (static_cast<LongType>(exps.size()) < segLen) exps.resize(static_cast<size_t>(segLen));
-      A* expsPtr = exps.data();
+      if (static_cast<LongType>(tlExps.size()) < segLen) tlExps.resize(static_cast<size_t>(segLen));
+      A* expsPtr = tlExps.data();
 
       const LongType lc = lm.colOffset(f);
       const LongType oc = om.colOffset(f);
@@ -195,6 +264,45 @@ static void segmentSoftmaxBp_(LongType K, NDArray& logits, NDArray& segmentIds, 
   X* dl = dLogits.bufferAsT<X>();
   const LongType* beginPtr = begin.data();
   const LongType* endPtr = end.data();
+
+  if (fm.innerStep == 1 && gm.innerStep == 1 && dm.innerStep == 1 && inner >= 4) {
+    constexpr LongType F_TILE = 256;
+    const LongType numFTiles = (inner + F_TILE - 1) / F_TILE;
+    const LongType totalTiles = K * numFTiles;
+    ssRunSpinOrParallel_(totalTiles, std::max<LongType>(K * inner, N * inner) * 2, [=](LongType start, LongType stop) {
+      A dot[F_TILE];
+      const kernelspec::ScalarSoftmaxLane<A> lane{};
+      for (LongType tile = start; tile < stop; ++tile) {
+        const LongType s = tile / numFTiles;
+        const LongType f0 = (tile - s * numFTiles) * F_TILE;
+        const LongType first = beginPtr[s];
+        const LongType last = endPtr[s];
+        if (last <= first) continue;
+        const LongType tileLen = std::min(F_TILE, inner - f0);
+
+        std::fill_n(dot, tileLen, static_cast<A>(0));
+        for (LongType q = first; q < last; ++q) {
+          const X* fwdRow = fwd + q * fm.rowStride + f0;
+          const X* goRow = go + q * gm.rowStride + f0;
+          PRAGMA_OMP_SIMD
+          for (LongType t = 0; t < tileLen; ++t) {
+            dot[t] += static_cast<A>(goRow[t]) * static_cast<A>(fwdRow[t]);
+          }
+        }
+        for (LongType q = first; q < last; ++q) {
+          const X* fwdRow = fwd + q * fm.rowStride + f0;
+          const X* goRow = go + q * gm.rowStride + f0;
+          X* dlRow = dl + q * dm.rowStride + f0;
+          PRAGMA_OMP_SIMD
+          for (LongType t = 0; t < tileLen; ++t) {
+            dlRow[t] = static_cast<X>(
+                kernelspec::softmaxGradient(lane, static_cast<A>(fwdRow[t]), static_cast<A>(goRow[t]), dot[t]));
+          }
+        }
+      }
+    });
+    return;
+  }
 
   ssRunSpinOrParallel_(K * inner, std::max<LongType>(K * inner, N * inner) * 2, [=](LongType start, LongType stop) {
     for (LongType p = start; p < stop; ++p) {

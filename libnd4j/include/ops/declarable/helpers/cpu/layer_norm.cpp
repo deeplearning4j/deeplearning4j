@@ -25,6 +25,7 @@
 #include <execution/Threads.h>
 #include <graph/kernelspec/LayerNormTemplates.h>
 #include <graph/kernelspec/ReduceBlock.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/declarable/helpers/layer_norm.h>
@@ -559,19 +560,28 @@ static void layerNormBackward_(NDArray* input, const std::vector<double>& gain, 
   const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::layerNormRowBlock(), rowLen);
   const LayerNormLane<AccT> lane{};
 
+  const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool dyDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradOut->shapeInfo()).isDenseC();
+  const bool dxDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradInput->shapeInfo()).isDenseC();
+
   // Row statistics and row offsets, shared by both gradient passes. Stored
   // widened to double for a dtype-independent buffer -- AccT (float) ->
   // double -> AccT round-trips exactly, so narrowing back to AccT below
   // (columnFunc, inputGradFunc) reads the identical value layerNormRowStats
   // produced.
   std::vector<double> stats(2 * numRows);
-  std::vector<LongType> xOffsets(numRows), dyOffsets(numRows);
+  std::vector<LongType> xOffsets, dyOffsets;
+  if (!xDenseC) xOffsets.resize(static_cast<size_t>(numRows));
+  if (!dyDenseC) dyOffsets.resize(static_cast<size_t>(numRows));
+  LongType* xOffsetsPtr = xOffsets.data();
+  LongType* dyOffsetsPtr = dyOffsets.data();
   auto statsFunc = PRAGMA_THREADS_FOR {
     for (LongType row = start; row < stop; row += increment) {
-      xOffsets[row] = layerNormRowOffset(row, input->shapeInfo());
-      dyOffsets[row] = layerNormRowOffset(row, gradOut->shapeInfo());
+      const LongType xo = xDenseC ? row * rowLen : layerNormRowOffset(row, input->shapeInfo());
+      if (!xDenseC) xOffsetsPtr[row] = xo;
+      if (!dyDenseC) dyOffsetsPtr[row] = layerNormRowOffset(row, gradOut->shapeInfo());
       AccT mean, invStd;
-      layerNormRowStats<AccT>(x + xOffsets[row], xs, rowLen, block, epsilon, &mean, &invStd);
+      layerNormRowStats<AccT>(x + xo, xs, rowLen, block, epsilon, &mean, &invStd);
       stats[2 * row] = static_cast<double>(mean);
       stats[2 * row + 1] = static_cast<double>(invStd);
     }
@@ -586,33 +596,79 @@ static void layerNormBackward_(NDArray* input, const std::vector<double>& gain, 
   // LINEARLY in ascending chunk order (layerNormParamFinalKernel's own
   // order) -- the one association the native CUDA kernel and the KernelSpec
   // row's nativeNormParamOrder (through ReduceOrder::chunks) both resolve.
-  // Columns are still threaded; one column's chunk fold never touches
-  // another's, so the result does not depend on the thread split.
+  // L1-tiled chunk-outer -> row-middle -> col-inner loop preserves the exact
+  // chunk boundaries and ascending row order per column (0-ULP identical) while
+  // reading x and dy sequentially at unit stride.
   const LongType numParamChunks = kernelspec::layerNormParamChunks(numRows);
+  const bool colUnitStrides = (xs == 1 && dys == 1);
   auto columnFunc = PRAGMA_THREADS_FOR {
-    for (LongType col = start; col < stop; col += increment) {
-      AccT gain = AccT(0);
-      AccT bias = AccT(0);
-      for (LongType chunk = 0; chunk < numParamChunks; ++chunk) {
-        int64_t from = 0, to = 0;
-        samediff::ThreadsHelper::threadRange(0, numRows, 1, static_cast<uint64_t>(chunk),
-                                             static_cast<uint64_t>(numParamChunks), from, to);
-        AccT chunkGain = AccT(0);
-        AccT chunkBias = AccT(0);
-        for (LongType row = from; row < to; ++row) {
-          const T* xRow = x + xOffsets[row];
-          const T* dyRow = dy + dyOffsets[row];
-          const AccT mean = static_cast<AccT>(stats[2 * row]), invStd = static_cast<AccT>(stats[2 * row + 1]);
-          const AccT d = static_cast<AccT>(dyRow[col * dys]);
-          const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[col * xs]), mean, invStd);
-          chunkGain += kernelspec::layerNormGainGradientTerm(lane, d, xhat);
-          chunkBias += d;
+    if (colUnitStrides && increment == 1) {
+      constexpr LongType COL_TILE = 256;
+      AccT gainTile[COL_TILE];
+      AccT biasTile[COL_TILE];
+      AccT chunkGainTile[COL_TILE];
+      AccT chunkBiasTile[COL_TILE];
+      for (LongType c0 = start; c0 < stop; c0 += COL_TILE) {
+        const LongType tileLen = std::min(COL_TILE, stop - c0);
+        std::fill_n(gainTile, tileLen, AccT(0));
+        std::fill_n(biasTile, tileLen, AccT(0));
+        for (LongType chunk = 0; chunk < numParamChunks; ++chunk) {
+          int64_t from = 0, to = 0;
+          samediff::ThreadsHelper::threadRange(0, numRows, 1, static_cast<uint64_t>(chunk),
+                                               static_cast<uint64_t>(numParamChunks), from, to);
+          std::fill_n(chunkGainTile, tileLen, AccT(0));
+          std::fill_n(chunkBiasTile, tileLen, AccT(0));
+          for (LongType row = from; row < to; ++row) {
+            const LongType xo = xDenseC ? row * rowLen : xOffsetsPtr[row];
+            const LongType dyo = dyDenseC ? row * rowLen : dyOffsetsPtr[row];
+            const T* xRow = x + xo + c0;
+            const T* dyRow = dy + dyo + c0;
+            const AccT mean = static_cast<AccT>(stats[2 * row]);
+            const AccT invStd = static_cast<AccT>(stats[2 * row + 1]);
+            PRAGMA_OMP_SIMD
+            for (LongType t = 0; t < tileLen; ++t) {
+              const AccT d = static_cast<AccT>(dyRow[t]);
+              const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[t]), mean, invStd);
+              chunkGainTile[t] += kernelspec::layerNormGainGradientTerm(lane, d, xhat);
+              chunkBiasTile[t] += d;
+            }
+          }
+          PRAGMA_OMP_SIMD
+          for (LongType t = 0; t < tileLen; ++t) {
+            gainTile[t] += chunkGainTile[t];
+            biasTile[t] += chunkBiasTile[t];
+          }
         }
-        gain += chunkGain;
-        bias += chunkBias;
+        for (LongType t = 0; t < tileLen; ++t) {
+          gainSum[c0 + t] = static_cast<double>(gainTile[t]);
+          if (biasSum != nullptr) biasSum[c0 + t] = static_cast<double>(biasTile[t]);
+        }
       }
-      gainSum[col] = static_cast<double>(gain);
-      if (biasSum != nullptr) biasSum[col] = static_cast<double>(bias);
+    } else {
+      for (LongType col = start; col < stop; col += increment) {
+        AccT gain = AccT(0);
+        AccT bias = AccT(0);
+        for (LongType chunk = 0; chunk < numParamChunks; ++chunk) {
+          int64_t from = 0, to = 0;
+          samediff::ThreadsHelper::threadRange(0, numRows, 1, static_cast<uint64_t>(chunk),
+                                               static_cast<uint64_t>(numParamChunks), from, to);
+          AccT chunkGain = AccT(0);
+          AccT chunkBias = AccT(0);
+          for (LongType row = from; row < to; ++row) {
+            const T* xRow = x + (xDenseC ? row * rowLen : xOffsetsPtr[row]);
+            const T* dyRow = dy + (dyDenseC ? row * rowLen : dyOffsetsPtr[row]);
+            const AccT mean = static_cast<AccT>(stats[2 * row]), invStd = static_cast<AccT>(stats[2 * row + 1]);
+            const AccT d = static_cast<AccT>(dyRow[col * dys]);
+            const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[col * xs]), mean, invStd);
+            chunkGain += kernelspec::layerNormGainGradientTerm(lane, d, xhat);
+            chunkBias += d;
+          }
+          gain += chunkGain;
+          bias += chunkBias;
+        }
+        gainSum[col] = static_cast<double>(gain);
+        if (biasSum != nullptr) biasSum[col] = static_cast<double>(bias);
+      }
     }
   };
   samediff::Threads::parallel_for(columnFunc, 0, rowLen);
@@ -622,30 +678,53 @@ static void layerNormBackward_(NDArray* input, const std::vector<double>& gain, 
   // same way the forward moments do (rowBlockFold/rowBlockFoldPair above),
   // matching helpers/cuda/layer_norm.cu's layerNormInputGradKernel folding
   // both from the same per-element a/xhat via blockAllReduceSum.
+  const bool rowUnitStrides = (xs == 1 && dys == 1 && dxs == 1);
   auto inputGradFunc = PRAGMA_THREADS_FOR {
     for (LongType row = start; row < stop; row += increment) {
-      const T* xRow = x + xOffsets[row];
-      const T* dyRow = dy + dyOffsets[row];
-      T* dxRow = dx + layerNormRowOffset(row, gradInput->shapeInfo());
+      const T* xRow = x + (xDenseC ? row * rowLen : xOffsetsPtr[row]);
+      const T* dyRow = dy + (dyDenseC ? row * rowLen : dyOffsetsPtr[row]);
+      T* dxRow = dx + (dxDenseC ? row * rowLen : layerNormRowOffset(row, gradInput->shapeInfo()));
       const AccT mean = static_cast<AccT>(stats[2 * row]), invStd = static_cast<AccT>(stats[2 * row + 1]);
       AccT sumA, sumAX;
-      rowBlockFoldPair<AccT>(
-          rowLen, block,
-          [&](LongType i, AccT& v0, AccT& v1) {
-            const AccT a =
-                kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(dyRow[i * dys]), static_cast<AccT>(g[i]));
-            const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i * xs]), mean, invStd);
-            v0 = a;
-            v1 = kernelspec::layerNormNormalizedGradientMoment(lane, a, xhat);
-          },
-          &sumA, &sumAX);
-      const AccT meanA = kernelspec::layerNormMean(lane, sumA, static_cast<AccT>(rowLen));
-      const AccT meanAX = kernelspec::layerNormMean(lane, sumAX, static_cast<AccT>(rowLen));
-      for (LongType i = 0; i < rowLen; ++i) {
-        const AccT a =
-            kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(dyRow[i * dys]), static_cast<AccT>(g[i]));
-        const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i * xs]), mean, invStd);
-        dxRow[i * dxs] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a, xhat, meanA, meanAX, invStd));
+      if (rowUnitStrides) {
+        rowBlockFoldPair<AccT>(
+            rowLen, block,
+            [&](LongType i, AccT& v0, AccT& v1) {
+              const AccT a =
+                  kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(dyRow[i]), static_cast<AccT>(g[i]));
+              const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i]), mean, invStd);
+              v0 = a;
+              v1 = kernelspec::layerNormNormalizedGradientMoment(lane, a, xhat);
+            },
+            &sumA, &sumAX);
+        const AccT meanA = kernelspec::layerNormMean(lane, sumA, static_cast<AccT>(rowLen));
+        const AccT meanAX = kernelspec::layerNormMean(lane, sumAX, static_cast<AccT>(rowLen));
+        PRAGMA_OMP_SIMD
+        for (LongType i = 0; i < rowLen; ++i) {
+          const AccT a =
+              kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(dyRow[i]), static_cast<AccT>(g[i]));
+          const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i]), mean, invStd);
+          dxRow[i] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a, xhat, meanA, meanAX, invStd));
+        }
+      } else {
+        rowBlockFoldPair<AccT>(
+            rowLen, block,
+            [&](LongType i, AccT& v0, AccT& v1) {
+              const AccT a =
+                  kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(dyRow[i * dys]), static_cast<AccT>(g[i]));
+              const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i * xs]), mean, invStd);
+              v0 = a;
+              v1 = kernelspec::layerNormNormalizedGradientMoment(lane, a, xhat);
+            },
+            &sumA, &sumAX);
+        const AccT meanA = kernelspec::layerNormMean(lane, sumA, static_cast<AccT>(rowLen));
+        const AccT meanAX = kernelspec::layerNormMean(lane, sumAX, static_cast<AccT>(rowLen));
+        for (LongType i = 0; i < rowLen; ++i) {
+          const AccT a =
+              kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(dyRow[i * dys]), static_cast<AccT>(g[i]));
+          const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i * xs]), mean, invStd);
+          dxRow[i * dxs] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a, xhat, meanA, meanAX, invStd));
+        }
       }
     }
   };
