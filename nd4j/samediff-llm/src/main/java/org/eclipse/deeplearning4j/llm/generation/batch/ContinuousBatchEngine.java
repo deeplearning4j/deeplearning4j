@@ -38,6 +38,7 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.sampling.StopTokenSuppression;
 import org.eclipse.deeplearning4j.llm.generation.speculative.NgramSpeculator;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -526,6 +527,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
                             outs.add("k_rope_" + layer);
                             outs.add("v_heads_" + layer);
                         }
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_q", "blk." + layer + ".attn_q",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_k", "blk." + layer + ".attn_k",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_v", "blk." + layer + ".attn_v",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
                     }
 
                     Map<String, INDArray> results = pagedDecodeGraph.output(feeds, outs.toArray(new String[0]));
@@ -613,6 +623,68 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 }
             }
             return false;
+        }
+
+        private static void feedInGraphPerLayerLoraIfPresent(
+                SameDiff graph, Map<String, INDArray> feeds, List<INDArray> toClose,
+                String tag, String targetKey, int layerIdx, int bucketB, int activeCount,
+                String[] adapterIds, MultiLoraAdapterRegistry registry) {
+            String aName = tag + "_a." + layerIdx;
+            String bName = tag + "_b." + layerIdx;
+            if (!graph.hasVariable(aName) || !graph.hasVariable(bName)) {
+                return;
+            }
+            SDVariable aVar = graph.getVariable(aName);
+            SDVariable bVar = graph.getVariable(bName);
+            long[] aShape = aVar.getShape();
+            long[] bShape = bVar.getShape();
+            long inDim = aShape != null && aShape.length >= 2 && aShape[1] > 0 ? aShape[1] : 0L;
+            long outDim = bShape != null && bShape.length >= 3 && bShape[2] > 0 ? bShape[2] : 0L;
+            DataType factorDtype = aVar.dataType() != null ? aVar.dataType() : DataType.FLOAT;
+
+            int maxRank = 1;
+            if (registry != null && adapterIds != null) {
+                for (int i = 0; i < Math.min(activeCount, adapterIds.length); i++) {
+                    MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(adapterIds[i]);
+                    MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
+                    if (pair != null) {
+                        maxRank = Math.max(maxRank, (int) pair.getRank());
+                        if (inDim <= 0L) inDim = pair.getInputDim();
+                        if (outDim <= 0L) outDim = pair.getOutputDim();
+                    }
+                }
+            }
+            if (inDim <= 0L || outDim <= 0L) {
+                return;
+            }
+            INDArray batchA = Nd4j.zeros(factorDtype, bucketB, inDim, maxRank);
+            INDArray batchB = Nd4j.zeros(factorDtype, bucketB, maxRank, outDim);
+            if (registry != null && adapterIds != null) {
+                for (int i = 0; i < Math.min(activeCount, adapterIds.length); i++) {
+                    MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(adapterIds[i]);
+                    MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
+                    if (pair == null || pair.getInputDim() != inDim || pair.getOutputDim() != outDim) {
+                        continue;
+                    }
+                    long r = pair.getRank();
+                    INDArray aSrc = pair.getLoraA().dataType() == factorDtype
+                            ? pair.getLoraA() : pair.getLoraA().castTo(factorDtype);
+                    INDArray bScaled = pair.getLoraB().mul(pair.getScale());
+                    INDArray bSrc = bScaled.dataType() == factorDtype ? bScaled : bScaled.castTo(factorDtype);
+                    try {
+                        batchA.get(NDArrayIndex.point(i), NDArrayIndex.all(), NDArrayIndex.interval(0, r)).assign(aSrc);
+                        batchB.get(NDArrayIndex.point(i), NDArrayIndex.interval(0, r), NDArrayIndex.all()).assign(bSrc);
+                    } finally {
+                        if (aSrc != pair.getLoraA() && !aSrc.wasClosed()) aSrc.close();
+                        if (bSrc != bScaled && !bSrc.wasClosed()) bSrc.close();
+                        if (!bScaled.wasClosed()) bScaled.close();
+                    }
+                }
+            }
+            feeds.put(aName, batchA);
+            feeds.put(bName, batchB);
+            toClose.add(batchA);
+            toClose.add(batchB);
         }
 
         private static void applyGroupedLoraDeltas(INDArray activeLogits,

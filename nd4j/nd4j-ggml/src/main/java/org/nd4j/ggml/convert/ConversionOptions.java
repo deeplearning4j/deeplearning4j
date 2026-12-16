@@ -77,6 +77,15 @@ public class ConversionOptions {
     private int pagedKvBlockSize = 64;
 
     /**
+     * When {@code true}, paged decode graphs emit batched in-graph per-layer runtime LoRA factor
+     * placeholders ({@code lora_q_a.<L>}, {@code lora_q_b.<L>}, {@code lora_k_*}, {@code lora_v_*})
+     * so multiple concurrent tenant LoRA adapters execute in a single GPU forward pass without
+     * duplicating base weights.
+     */
+    @Builder.Default
+    private boolean enableRuntimeLoraHooks = false;
+
+    /**
      * Whether to preserve tokenizer information in metadata
      */
     @Builder.Default

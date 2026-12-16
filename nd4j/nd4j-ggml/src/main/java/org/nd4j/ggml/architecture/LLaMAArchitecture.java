@@ -419,7 +419,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
                     "model.layers." + layer + ".input_layernorm",
                     prefix + ".attn_norm", weights, config, dtype);
             SDVariable attnOut = buildPagedSeparateQKVAttention(sd, normed, layer, config, weights, dtype,
-                    ropeCos, ropeSin, pageTables, preContextLens, contextLens, keyPool, valPool, blockSize);
+                    ropeCos, ropeSin, pageTables, preContextLens, contextLens, keyPool, valPool, blockSize,
+                    options.isEnableRuntimeLoraHooks());
             SDVariable postAttn = hidden.add("post_attn_" + layer, attnOut);
 
             String postAttnNormKey = weights.containsKey(prefix + ".post_attention_norm.weight")
@@ -452,7 +453,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             SDVariable ropeCos, SDVariable ropeSin,
             SDVariable pageTables, SDVariable preContextLens, SDVariable contextLens,
-            SDVariable keyPool, SDVariable valPool, int blockSize) {
+            SDVariable keyPool, SDVariable valPool, int blockSize,
+            boolean enableRuntimeLoraHooks) {
 
         String prefix = "blk." + layerIdx;
         int numKVHeads = config.getNumKVHeads();
@@ -515,6 +517,13 @@ public class LLaMAArchitecture implements ModelArchitecture {
             if (vBias != null) v = v.add(sd.var(attnPrefix + "v_proj.bias", vBias));
         }
 
+        if (enableRuntimeLoraHooks) {
+            int hiddenSize = config.getHiddenSize();
+            q = applyInGraphRuntimeLora(sd, input, q, "lora_q", layerIdx, hiddenSize, actualNumHeads * headDim, dtype);
+            k = applyInGraphRuntimeLora(sd, input, k, "lora_k", layerIdx, hiddenSize, numKVHeads * headDim, dtype);
+            v = applyInGraphRuntimeLora(sd, input, v, "lora_v", layerIdx, hiddenSize, numKVHeads * headDim, dtype);
+        }
+
         SDVariable batchDim = sd.sizeAt(input, 0);
         SDVariable seqDim = sd.sizeAt(input, 1);
 
@@ -568,6 +577,20 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 sd.constant(Nd4j.scalar((long) attnOutDim)));
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
         return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
+    }
+
+    /**
+     * Batched in-graph per-lane LoRA injection: {@code baseOut + ((input @ loraA) @ loraB)} where
+     * {@code loraA} has shape {@code [batch, hiddenSize, rank]} and {@code loraB} has shape
+     * {@code [batch, rank, outDim]} (pre-scaled by {@code alpha / rank}, zeros for base lanes).
+     */
+    private static SDVariable applyInGraphRuntimeLora(SameDiff sd, SDVariable input, SDVariable baseOut,
+            String tag, int layerIdx, int hiddenSize, int outDim, DataType dtype) {
+        SDVariable loraA = sd.placeHolder(tag + "_a." + layerIdx, dtype, -1, hiddenSize, -1);
+        SDVariable loraB = sd.placeHolder(tag + "_b." + layerIdx, dtype, -1, -1, outDim);
+        SDVariable lowRank = sd.mmul(tag + "_low_" + layerIdx, input, loraA);
+        SDVariable delta = sd.mmul(tag + "_delta_" + layerIdx, lowRank, loraB);
+        return baseOut.add(tag + "_merged_" + layerIdx, delta);
     }
 
     /**

@@ -53,6 +53,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -732,6 +733,129 @@ public class ContinuousBatchServingBenchmarkTest {
             assertTrue(s.getCoBatchedSteps() > 0L, "Interleaved arrivals must co-batch into mixedStep");
             assertTrue(s.getAdapterRoutedTokens() > 0L, "Tenant-1 LoRA requests must route through SGMV delta path");
             assertEquals(0.0, engine.getKvPoolUtilization(), 1e-6, "All KV blocks must be reclaimed after soak");
+        } finally {
+            closeWeights(baseWeights);
+        }
+    }
+
+    @Test
+    @DisplayName("In-graph per-layer Q/K/V runtime LoRA hooks preserve base parity and steer mixed-rank concurrent tenants")
+    void inGraphPerLayerQkvRuntimeLoraMultiTenantParity() {
+        ArchitectureConfig archCfg = llamaConfig();
+        LLaMAArchitecture llama = new LLaMAArchitecture();
+        ConversionOptions baseConvOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(false)
+                .build();
+        ConversionOptions loraConvOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(true)
+                .build();
+        Map<String, INDArray> baseWeights = llamaWeights();
+
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(32)
+                .blockSize(BLOCK_SIZE)
+                .prefillChunkSize(8)
+                .enablePrefixSharing(false)
+                .ropeFreqBase(archCfg.getRopeFreqBase())
+                .ropeFreqScale(1.0)
+                .ropeRotaryDims(HEAD_DIM)
+                .build();
+
+        int[] prompt = new int[]{1, 2, 3, 4};
+        int maxNew = 5;
+        int[] refTokens;
+
+        try (SameDiff prefillRef = llama.buildGraph(archCfg, cloneWeights(baseWeights), baseConvOpts);
+             SameDiff decodeRef = llama.buildPagedDecodeGraph(archCfg, cloneWeights(baseWeights), baseConvOpts);
+             ContinuousBatchEngine refEngine = new ContinuousBatchEngine(
+                     cfg,
+                     new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                             prefillRef, decodeRef, NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                             archCfg.getRopeFreqBase(), 1.0, HEAD_DIM),
+                     null, GenerationPipeline.ModelMetadata.empty(),
+                     NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+            assertFalse(decodeRef.hasVariable("lora_q_a.0"),
+                    "Non-hooked paged decode graph must not emit runtime LoRA placeholders");
+            CompletableFuture<GenerationResult> fut = refEngine.submitTokenIds(
+                    prompt, maxNew, SamplingConfig.greedy(), null);
+            refEngine.drainAll();
+            refTokens = fut.join().getTokenIds();
+            assertEquals(maxNew, refTokens.length);
+        }
+
+        try (SameDiff prefill = llama.buildGraph(archCfg, cloneWeights(baseWeights), baseConvOpts);
+             SameDiff decodeHooked = llama.buildPagedDecodeGraph(archCfg, cloneWeights(baseWeights), loraConvOpts);
+             ContinuousBatchEngine hookedEngine = new ContinuousBatchEngine(
+                     cfg,
+                     new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                             prefill, decodeHooked, NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                             archCfg.getRopeFreqBase(), 1.0, HEAD_DIM),
+                     null, GenerationPipeline.ModelMetadata.empty(),
+                     NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+
+            assertTrue(decodeHooked.hasVariable("lora_q_a.0"));
+            assertTrue(decodeHooked.hasVariable("lora_q_b.0"));
+            assertTrue(decodeHooked.hasVariable("lora_k_a.0"));
+            assertTrue(decodeHooked.hasVariable("lora_k_b.0"));
+            assertTrue(decodeHooked.hasVariable("lora_v_a.0"));
+            assertTrue(decodeHooked.hasVariable("lora_v_b.0"));
+
+            int kvDim = NUM_KV_HEADS * HEAD_DIM;
+            int qDim = NUM_HEADS * HEAD_DIM;
+
+            // Tenant A (rank 2): per-layer Q/V adapters only (no lm_head adapter)
+            hookedEngine.getAdapterRegistry().register(
+                    MultiLoraAdapterRegistry.LoraAdapter.builder("tenant-qkv-pos", 2, 4.0f)
+                            .projection("blk.0.attn_q",
+                                    Nd4j.ones(DataType.FLOAT, HIDDEN, 2),
+                                    Nd4j.ones(DataType.FLOAT, 2, qDim).muli(4.0f))
+                            .projection("blk.0.attn_v",
+                                    Nd4j.ones(DataType.FLOAT, HIDDEN, 2),
+                                    Nd4j.ones(DataType.FLOAT, 2, kvDim).muli(6.0f))
+                            .build());
+
+            // Tenant B (rank 1, mixed rank in the same batch): opposite-sign per-layer V adapter
+            INDArray vB = Nd4j.zeros(DataType.FLOAT, 1, kvDim);
+            for (int i = 0; i < kvDim; i++) {
+                vB.putScalar(new int[]{0, i}, (i % 2 == 0) ? -8.0f : 8.0f);
+            }
+            hookedEngine.getAdapterRegistry().register(
+                    MultiLoraAdapterRegistry.LoraAdapter.builder("tenant-qkv-alt", 1, 2.0f)
+                            .projection("blk.0.attn_v",
+                                    Nd4j.ones(DataType.FLOAT, HIDDEN, 1),
+                                    vB)
+                            .build());
+
+            // Submit all three streams simultaneously on the exact same prompt
+            CompletableFuture<GenerationResult> fBase = hookedEngine.submitTokenIds(
+                    prompt, maxNew, SamplingConfig.greedy(), null, BatchRequestOptions.DEFAULT);
+            CompletableFuture<GenerationResult> fPos = hookedEngine.submitTokenIds(
+                    prompt, maxNew, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("tenant-qkv-pos").build());
+            CompletableFuture<GenerationResult> fAlt = hookedEngine.submitTokenIds(
+                    prompt, maxNew, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("tenant-qkv-alt").build());
+            hookedEngine.drainAll();
+
+            int[] baseTokens = fBase.join().getTokenIds();
+            int[] posTokens = fPos.join().getTokenIds();
+            int[] altTokens = fAlt.join().getTokenIds();
+
+            assertArrayEquals(refTokens, baseTokens,
+                    "Base lane in hooked paged decode graph must match non-hooked reference bit-identically");
+            assertFalse(Arrays.equals(baseTokens, posTokens) && Arrays.equals(baseTokens, altTokens),
+                    "Per-layer in-graph Q/K/V LoRA hooks must steer tenant decode tokens away from base");
+            assertFalse(Arrays.equals(posTokens, altTokens),
+                    "Distinct mixed-rank per-layer Q/K/V adapters in one batch must produce distinct outputs");
+            assertEquals(0.0, hookedEngine.getKvPoolUtilization(), 1e-6,
+                    "All KV blocks must be reclaimed after hooked multi-tenant batch");
         } finally {
             closeWeights(baseWeights);
         }
