@@ -16,14 +16,75 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <array/DataTypeUtils.h>
+#include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_blas_semiring.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
-#include <array/DataTypeUtils.h>
+
+#include <algorithm>
+#include <type_traits>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void semiringRunSpinOrParallel_(LongType items, LongType totalWork, Fn&& fn) {
+  if (items <= 0) return;
+  if (items <= 1 || totalWork < 8192) {
+    fn(0, items);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  if (physMax <= 1) {
+    fn(0, items);
+    return;
+  }
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType s = tid * base + (tid < rem ? tid : rem);
+    const LongType e = s + base + (tid < rem ? 1 : 0);
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalWork < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {items, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 8192)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, items, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {items, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 32768)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, items, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, items, 1, std::min<LongType>(items, physMax));
+}
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Semiring functor structs
@@ -97,8 +158,6 @@ template <typename X, typename I, typename SR>
 static void csrSpMVSemiringKernel_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
                                     NDArray& x, NDArray& y,
                                     sd::LongType rows) {
-  const I nrows = static_cast<I>(rows);
-
   const auto* vBuf  = values.bufferAsT<X>();
   const auto* ciBuf = colIdx.bufferAsT<I>();
   const auto* rpBuf = rowPtr.bufferAsT<I>();
@@ -107,16 +166,31 @@ static void csrSpMVSemiringKernel_(NDArray& values, NDArray& colIdx, NDArray& ro
 
   const LongType xStride0 = x.stridesOf()[0];
   const LongType yStride0 = y.stridesOf()[0];
+  if (rows <= 0) return;
 
-  for (I i = 0; i < nrows; ++i) {
-    typename SR::AccType acc = SR::identity();
-    const I start = rpBuf[i];
-    const I end   = rpBuf[i + 1];
-    for (I k = start; k < end; ++k) {
-      acc = SR::add(acc, SR::mul(vBuf[k], xBuf[static_cast<LongType>(ciBuf[k]) * xStride0]));
+  semiringRunSpinOrParallel_(rows, std::max<LongType>(rows, values.lengthOf()) * 2, [=](LongType rStart, LongType rStop) {
+    if (xStride0 == 1 && yStride0 == 1) {
+      for (LongType i = rStart; i < rStop; ++i) {
+        typename SR::AccType acc = SR::identity();
+        const I start = rpBuf[i];
+        const I end   = rpBuf[i + 1];
+        for (I k = start; k < end; ++k) {
+          acc = SR::add(acc, SR::mul(vBuf[k], xBuf[static_cast<LongType>(ciBuf[k])]));
+        }
+        yBuf[i] = static_cast<X>(acc);
+      }
+    } else {
+      for (LongType i = rStart; i < rStop; ++i) {
+        typename SR::AccType acc = SR::identity();
+        const I start = rpBuf[i];
+        const I end   = rpBuf[i + 1];
+        for (I k = start; k < end; ++k) {
+          acc = SR::add(acc, SR::mul(vBuf[k], xBuf[static_cast<LongType>(ciBuf[k]) * xStride0]));
+        }
+        yBuf[i * yStride0] = static_cast<X>(acc);
+      }
     }
-    yBuf[static_cast<LongType>(i) * yStride0] = static_cast<X>(acc);
-  }
+  });
 }
 
 // Dispatch function: switches on the runtime semiring code, then calls the
@@ -170,7 +244,6 @@ template <typename X, typename I, typename SR>
 static void csrSpMMSemiringKernel_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
                                     NDArray& B, NDArray& C,
                                     sd::LongType rows) {
-  const I nrows = static_cast<I>(rows);
   const LongType n = B.sizeAt(1);
 
   const auto* vBuf  = values.bufferAsT<X>();
@@ -183,20 +256,57 @@ static void csrSpMMSemiringKernel_(NDArray& values, NDArray& colIdx, NDArray& ro
   const LongType bStride1 = B.stridesOf()[1];
   const LongType cStride0 = C.stridesOf()[0];
   const LongType cStride1 = C.stridesOf()[1];
+  if (rows <= 0 || n <= 0) return;
 
-  for (I i = 0; i < nrows; ++i) {
-    const I start = rpBuf[i];
-    const I end   = rpBuf[i + 1];
-    for (LongType j = 0; j < n; ++j) {
-      typename SR::AccType acc = SR::identity();
-      for (I k = start; k < end; ++k) {
-        acc = SR::add(acc,
-                      SR::mul(vBuf[k],
-                              bBuf[static_cast<LongType>(ciBuf[k]) * bStride0 + j * bStride1]));
+  const LongType totalWork = std::max<LongType>(rows, values.lengthOf()) * n;
+  const bool unitCol = (bStride1 == 1 && cStride1 == 1);
+
+  // Parallel across rows + L1-tiled k-outer j-inner loop: unit-stride sequential reads of B with exact ascending-k
+  // semiring reduction order per (i, j) (0-ULP identical).
+  semiringRunSpinOrParallel_(rows, totalWork, [=](LongType rStart, LongType rStop) {
+    if (unitCol) {
+      constexpr LongType J_TILE = 256;
+      using AccType = typename SR::AccType;
+      AccType accTile[J_TILE];
+      const AccType idVal = SR::identity();
+      for (LongType i = rStart; i < rStop; ++i) {
+        const I start = rpBuf[i];
+        const I end   = rpBuf[i + 1];
+        X* cRow = cBuf + i * cStride0;
+        for (LongType j0 = 0; j0 < n; j0 += J_TILE) {
+          const LongType tileLen = std::min(J_TILE, n - j0);
+          std::fill_n(accTile, tileLen, idVal);
+          for (I k = start; k < end; ++k) {
+            const X v = vBuf[k];
+            const X* bRow = bBuf + static_cast<LongType>(ciBuf[k]) * bStride0 + j0;
+            PRAGMA_OMP_SIMD
+            for (LongType t = 0; t < tileLen; ++t) {
+              accTile[t] = SR::add(accTile[t], SR::mul(v, bRow[t]));
+            }
+          }
+          PRAGMA_OMP_SIMD
+          for (LongType t = 0; t < tileLen; ++t) {
+            cRow[j0 + t] = static_cast<X>(accTile[t]);
+          }
+        }
       }
-      cBuf[static_cast<LongType>(i) * cStride0 + j * cStride1] = static_cast<X>(acc);
+      return;
     }
-  }
+
+    for (LongType i = rStart; i < rStop; ++i) {
+      const I start = rpBuf[i];
+      const I end   = rpBuf[i + 1];
+      for (LongType j = 0; j < n; ++j) {
+        typename SR::AccType acc = SR::identity();
+        for (I k = start; k < end; ++k) {
+          acc = SR::add(acc,
+                        SR::mul(vBuf[k],
+                                bBuf[static_cast<LongType>(ciBuf[k]) * bStride0 + j * bStride1]));
+        }
+        cBuf[i * cStride0 + j * cStride1] = static_cast<X>(acc);
+      }
+    }
+  });
 }
 
 // Dispatch function: switches on the runtime semiring code.

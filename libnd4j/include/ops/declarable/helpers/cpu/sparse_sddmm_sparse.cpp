@@ -33,13 +33,74 @@
 //   I — index dtype (all CSR structural arrays, must be the same)
 //
 
+#include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_sddmm_sparse.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 
+#include <algorithm>
+#include <type_traits>
+
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+namespace {
+template <typename Fn>
+static void sddmmSparseRunSpinOrParallel_(LongType items, LongType totalWork, Fn&& fn) {
+  if (items <= 0) return;
+  if (items <= 1 || totalWork < 4096) {
+    fn(0, items);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  if (physMax <= 1) {
+    fn(0, items);
+    return;
+  }
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType s = tid * base + (tid < rem ? tid : rem);
+    const LongType e = s + base + (tid < rem ? 1 : 0);
+    if (s < e) (*c->fn)(s, e);
+  };
+  if (totalWork < 262144) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {items, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 4096)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, items, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {items, static_cast<LongType>(cap), std::max<LongType>(2, totalWork / 16384)}));
+    if (workers > 1) {
+      SpinCtx ctx{&fn, items, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, items, 1, std::min<LongType>(items, physMax));
+}
+}  // namespace
 
 template <typename X, typename I>
 static void csrSddmmSparse_(NDArray& targetRowPtr, NDArray& targetColIdx,
@@ -47,6 +108,7 @@ static void csrSddmmSparse_(NDArray& targetRowPtr, NDArray& targetColIdx,
                              NDArray& Mvalues,      NDArray& McolIdx, NDArray& MrowPtr,
                              NDArray& outValues,
                              sd::LongType P) {
+  if (P <= 0) return;
   // Raw host buffers — all arrays are 1D and contiguous after preparePrimaryUse.
   const I* tRpBuf  = targetRowPtr.bufferAsT<I>();
   const I* tCiBuf  = targetColIdx.bufferAsT<I>();
@@ -60,47 +122,49 @@ static void csrSddmmSparse_(NDArray& targetRowPtr, NDArray& targetColIdx,
   const I* mrpBuf  = MrowPtr.bufferAsT<I>();
 
   X* oBuf = outValues.bufferAsT<X>();
+  const sd::LongType tnnz = targetColIdx.lengthOf();
+  const sd::LongType avgL = (P > 0) ? std::max<sd::LongType>(1, Lvalues.lengthOf() / P) : 1;
 
-  // Outer loop: rows of the target matrix (= rows of L).
-  for (I p = 0; p < static_cast<I>(P); ++p) {
-    const I tStart = tRpBuf[p];
-    const I tEnd   = tRpBuf[p + 1];
+  // Parallel across target rows: each row owns disjoint target nonzeros [tRpBuf[p], tRpBuf[p+1]).
+  sddmmSparseRunSpinOrParallel_(P, tnnz * std::max<sd::LongType>(4, avgL * 2), [=](LongType pStart, LongType pStop) {
+    using AccT = kernelspec::DoubleOrFloat32AccT<X>;
+    for (sd::LongType p = pStart; p < pStop; ++p) {
+      const I tStart = tRpBuf[p];
+      const I tEnd   = tRpBuf[p + 1];
 
-    // L row p span.
-    const I lStart = lrpBuf[p];
-    const I lEnd   = lrpBuf[p + 1];
+      // L row p span.
+      const I lStart = lrpBuf[p];
+      const I lEnd   = lrpBuf[p + 1];
 
-    // Inner loop: each target nonzero in row p.
-    for (I t = tStart; t < tEnd; ++t) {
-      const I q = tCiBuf[t];
+      // Inner loop: each target nonzero in row p.
+      for (I t = tStart; t < tEnd; ++t) {
+        const I q = tCiBuf[t];
 
-      // M row q span.
-      const I mStart = mrpBuf[q];
-      const I mEnd   = mrpBuf[q + 1];
+        // M row q span.
+        const I mStart = mrpBuf[q];
+        const I mEnd   = mrpBuf[q + 1];
 
-      // Two-pointer merge-intersect of the two sorted column-index ranges.
-      // Both LcolIdx[lStart..lEnd) and McolIdx[mStart..mEnd) are ascending
-      // (standard CSR invariant).
-      using AccT = kernelspec::DoubleOrFloat32AccT<X>;
-      AccT acc = static_cast<AccT>(0);
-      I li = lStart;
-      I mi = mStart;
-      while (li < lEnd && mi < mEnd) {
-        const I lc = lciBuf[li];
-        const I mc = mciBuf[mi];
-        if (lc == mc) {
-          acc += static_cast<AccT>(lvBuf[li]) * static_cast<AccT>(mvBuf[mi]);
-          ++li;
-          ++mi;
-        } else if (lc < mc) {
-          ++li;
-        } else {
-          ++mi;
+        // Two-pointer merge-intersect of the two sorted column-index ranges.
+        AccT acc = static_cast<AccT>(0);
+        I li = lStart;
+        I mi = mStart;
+        while (li < lEnd && mi < mEnd) {
+          const I lc = lciBuf[li];
+          const I mc = mciBuf[mi];
+          if (lc == mc) {
+            acc += static_cast<AccT>(lvBuf[li]) * static_cast<AccT>(mvBuf[mi]);
+            ++li;
+            ++mi;
+          } else if (lc < mc) {
+            ++li;
+          } else {
+            ++mi;
+          }
         }
+        oBuf[t] = static_cast<X>(acc);
       }
-      oBuf[t] = static_cast<X>(acc);
     }
-  }
+  });
 }
 
 void csr_sddmm_sparse(NDArray& targetRowPtr, NDArray& targetColIdx,
