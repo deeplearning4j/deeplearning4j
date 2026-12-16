@@ -332,6 +332,22 @@ class InGraphKvState implements AutoCloseable {
     int promptTokenCount;   // value reported as GenerationResult.promptTokenCount
     DataType maskDtype;
 
+    // ── In-place multi-turn prefix continuation metadata ─────────────────────────────────────────
+    /**
+     * Exact token sequence whose KV rows currently occupy {@code [0 .. length - 1]} in
+     * {@link #staticKvBuffers} and whose sequential state currently resides in
+     * {@link #recurrentStateBuffers}. Null when rotating/quantized KV is active or invalidated.
+     */
+    int[] residentTokenIds;
+    /** Exact prompt tokens from the most recent completed prefill (length == actualPrefillLen). */
+    int[] residentPrefillTokenIds;
+    /**
+     * Snapshot of {@link #recurrentStateBuffers} captured right at the end of prefill (before
+     * decode advances them), so a follow-up turn matching the previous prefill prefix can resume
+     * in place even if post-prefill tokens diverged. Closed in {@link #close()}.
+     */
+    Map<String, INDArray> residentPrefillRecurrentSnapshot;
+
     // ── Rotating KV cache (StreamingLLM-style) ───────────────────────────────────────────────────
     /**
      * Non-null when rotating KV cache is enabled. Manages the global→physical slot mapping
@@ -479,6 +495,10 @@ class InGraphKvState implements AutoCloseable {
         safeClose(mtpRepairBatchPositionOffset);
         safeClose(mtpRepairBatchCachePosition);
         releaseRecurrentCopyDonors();
+        closeAll(residentPrefillRecurrentSnapshot);
+        residentPrefillRecurrentSnapshot = null;
+        residentTokenIds = null;
+        residentPrefillTokenIds = null;
         closeAll(mtpKvBuffers);
         closeAll(mtpPrefillInputMap);
         closeAll(recurrentStateBuffers);

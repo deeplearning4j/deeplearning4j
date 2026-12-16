@@ -2780,6 +2780,8 @@ public class GenerationPipeline implements AutoCloseable {
         Map<String, INDArray> staticKvBuffers = null;
         Map<String, INDArray> quantizedKvBuffers = null;
         Map<String, INDArray> recurrentStateBuffers = null;
+        Map<String, INDArray> prefillRecurrentSnapshot =
+                reuseState != null ? reuseState.residentPrefillRecurrentSnapshot : null;
         List<INDArray> prefillRecurrentCopyDonors = new ArrayList<>();
         boolean isQuantizedV2 = false;
         int kvQuantFormat = 0;
@@ -2788,6 +2790,15 @@ public class GenerationPipeline implements AutoCloseable {
             // ── CHUNKED FIXED-BUFFER PREFILL ─────────────────────────────────────────────────────
             // Freeze ONE constant [1, prefillSeqLen] prefill DSP plan and loop chunks in place over
             // pre-allocated staticKvBuffers [1, maxKvLen, kvH, headDim] and recurrentStateBuffers.
+            // When reuseState already holds a matching leading prefix in place (KV + exact recurrent
+            // state boundary when recurrent ops are present), skip straight to the suffix chunks.
+            InPlacePrefixReuse inPlaceReuse = (!useNativeMtp && !useNativeDraft)
+                    ? resolveInPlaceChunkedReuse(reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty())
+                    : InPlacePrefixReuse.NONE;
+            int reusePrefixLen = inPlaceReuse.reusePrefixLen;
+            if (reuseState != null) {
+                reuseState.residentTokenIds = null;
+            }
             staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
                     ? reuseState.staticKvBuffers : new LinkedHashMap<>();
             for (int i = 0; i < numLayers; i++) {
@@ -2795,7 +2806,9 @@ public class GenerationPipeline implements AutoCloseable {
                 String valName = kvInputNames.valueNames.get(i);
                 INDArray keyBuf = staticKvBuffers.get(keyName);
                 if (keyBuf != null) {
-                    keyBuf.assign(0);
+                    if (reusePrefixLen == 0) {
+                        keyBuf.assign(0);
+                    }
                 } else {
                     SDVariable keyVar = decoder.getVariable(keyName);
                     long[] shape = keyVar.getShape();
@@ -2806,7 +2819,9 @@ public class GenerationPipeline implements AutoCloseable {
                 }
                 INDArray valBuf = staticKvBuffers.get(valName);
                 if (valBuf != null) {
-                    valBuf.assign(0);
+                    if (reusePrefixLen == 0) {
+                        valBuf.assign(0);
+                    }
                 } else {
                     SDVariable valVar = decoder.getVariable(valName);
                     long[] shape = valVar.getShape();
@@ -2823,7 +2838,17 @@ public class GenerationPipeline implements AutoCloseable {
                 if (!decoder.hasVariable(pair.inputName)) continue;
                 INDArray existing = recurrentStateBuffers.get(pair.inputName);
                 if (existing != null) {
-                    existing.assign(0);
+                    if (reusePrefixLen == 0) {
+                        existing.assign(0);
+                    } else if (inPlaceReuse.restorePrefillRecurrentSnapshot) {
+                        INDArray snap = prefillRecurrentSnapshot != null
+                                ? prefillRecurrentSnapshot.get(pair.inputName) : null;
+                        if (snap == null || snap.wasClosed()) {
+                            throw new IllegalStateException(
+                                    "Missing prefill recurrent snapshot for " + pair.inputName);
+                        }
+                        existing.assign(snap);
+                    }
                 } else {
                     DataType dt = decoder.getVariable(pair.inputName).dataType();
                     long[] stateShape = requireRecurrentStateShape(decoder, pair);
@@ -2891,13 +2916,15 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
-            int totalChunks = (actualPrefillLen + prefillSeqLen - 1) / prefillSeqLen;
-            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} chunkSize={} chunks={} maxKvLen={} elideCausalMask={} skipKvReadback={}",
-                    actualPrefillLen, prefillSeqLen, totalChunks, maxKvLen, elideCausalMask, skipChunkedKvReadback);
+            int remainingPrefillLen = actualPrefillLen - reusePrefixLen;
+            int totalChunks = (remainingPrefillLen + prefillSeqLen - 1) / prefillSeqLen;
+            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} reusedPrefix={} suffixLen={} chunkSize={} chunks={} maxKvLen={} elideCausalMask={} skipKvReadback={}",
+                    actualPrefillLen, reusePrefixLen, remainingPrefillLen, prefillSeqLen, totalChunks, maxKvLen,
+                    elideCausalMask, skipChunkedKvReadback);
 
             long[] chunkTokenBuf = new long[prefillSeqLen];
             try {
-                for (int chunkOffset = 0; chunkOffset < actualPrefillLen; chunkOffset += prefillSeqLen) {
+                for (int chunkOffset = reusePrefixLen; chunkOffset < actualPrefillLen; chunkOffset += prefillSeqLen) {
                     int actualChunkLen = Math.min(prefillSeqLen, actualPrefillLen - chunkOffset);
                     boolean isLastChunk = (chunkOffset + actualChunkLen >= actualPrefillLen);
 
@@ -3042,6 +3069,10 @@ public class GenerationPipeline implements AutoCloseable {
                 if (ownsChunkIdsScratch && !chunkIdsScratch.wasClosed()) {
                     chunkIdsScratch.close();
                 }
+            }
+            if (!recurrentStates.isEmpty() && !config.isRotatingKvEnabled() && !useNativeMtp && !useNativeDraft) {
+                prefillRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
+                        recurrentStateBuffers, prefillRecurrentSnapshot);
             }
         } else {
             if (reuseState != null && reuseState.prefillInputMap != null) {
@@ -4179,6 +4210,17 @@ public class GenerationPipeline implements AutoCloseable {
         state.prefillSeqLen = prefillSeqLen;
         state.promptTokenCount = actualPrefillLen;
         state.maskDtype = maskDtype;
+        if (!config.isRotatingKvEnabled() && !isQuantizedV2 && staticKvBuffers != null
+                && !useNativeMtp && !useNativeDraft) {
+            state.residentPrefillTokenIds = (chunkedPrefill || recurrentStates.isEmpty())
+                    ? Arrays.copyOf(promptTokenIds, actualPrefillLen)
+                    : null;
+            state.residentPrefillRecurrentSnapshot = prefillRecurrentSnapshot;
+            updateResidentTokenIds(state);
+        } else {
+            state.residentPrefillTokenIds = null;
+            state.residentTokenIds = null;
+        }
         // ── Rotating KV cache wiring ──────────────────────────────────────────────────────────────
         // Only initialise when the config requests it AND when reuse is null (fresh state) — on the
         // fixed-buffer reuse path the slot map is already set on the retained state object.
@@ -6082,6 +6124,7 @@ public class GenerationPipeline implements AutoCloseable {
         if (!nativeTokens.isEmpty()) {
             state.lastGeneratedToken = nativeTokens.get(nativeTokens.size() - 1);
         }
+        updateResidentTokenIds(state);
         // The native loop leaves draft KV rows [0, currentPosition) valid; currentPosition is the new cachePosition.
         if (draftAdvancedNatively) state.draftModel.commitNative(state.cachePosition);
 
@@ -6324,6 +6367,7 @@ public class GenerationPipeline implements AutoCloseable {
                 && state.stopTokenIds.contains(tokenIds[tokenIds.length - 1]);
         boolean hitStopSequence = matchesConfiguredStopSequence(state.generatedSoFar);
         state.eosReached = state.eosReached || hitEos || hitStopSequence;
+        updateResidentTokenIds(state);
 
         String text = decodeGeneratedText(tokenIds, state.stopTokenIds);
         long timeMs = System.currentTimeMillis() - startTime;
@@ -6724,6 +6768,7 @@ public class GenerationPipeline implements AutoCloseable {
             for (int t : tokens) state.generatedSoFar.add(t);
             state.lastGeneratedToken = tokens[tokens.length - 1];
             if (state.stopTokenIds.contains(state.lastGeneratedToken)) state.eosReached = true;
+            updateResidentTokenIds(state);
         } finally {
             restoreDevice(restoreDevice, "session-append");
         }
@@ -7375,6 +7420,104 @@ public class GenerationPipeline implements AutoCloseable {
      */
     static INDArray nativeDecodeAttentionMask(INDArray decodeCausalMask) {
         return (decodeCausalMask != null && !decodeCausalMask.isEmpty()) ? decodeCausalMask : null;
+    }
+
+    static final class InPlacePrefixReuse {
+        static final InPlacePrefixReuse NONE = new InPlacePrefixReuse(0, false);
+        final int reusePrefixLen;
+        final boolean restorePrefillRecurrentSnapshot;
+
+        InPlacePrefixReuse(int reusePrefixLen, boolean restorePrefillRecurrentSnapshot) {
+            this.reusePrefixLen = reusePrefixLen;
+            this.restorePrefillRecurrentSnapshot = restorePrefillRecurrentSnapshot;
+        }
+    }
+
+    static int commonPrefixLength(int[] resident, int[] prompt, int maxLen) {
+        if (resident == null || prompt == null || maxLen <= 0) return 0;
+        int limit = Math.min(Math.min(resident.length, prompt.length), maxLen);
+        int i = 0;
+        while (i < limit && resident[i] == prompt[i]) {
+            i++;
+        }
+        return i;
+    }
+
+    static InPlacePrefixReuse resolveInPlaceChunkedReuse(
+            InGraphKvState reuseState, int[] promptTokenIds, int actualPrefillLen, boolean hasRecurrentStates) {
+        if (reuseState == null || reuseState.staticKvBuffers == null
+                || reuseState.isRotatingKvEnabled() || reuseState.isQuantizedV2
+                || promptTokenIds == null || actualPrefillLen <= 1) {
+            return InPlacePrefixReuse.NONE;
+        }
+        // Always leave at least 1 suffix token for the final chunk so prefill logits are produced.
+        int maxReusable = actualPrefillLen - 1;
+        if (!hasRecurrentStates) {
+            int lcp = commonPrefixLength(reuseState.residentTokenIds, promptTokenIds, maxReusable);
+            if (lcp <= 0) {
+                lcp = commonPrefixLength(reuseState.residentPrefillTokenIds, promptTokenIds, maxReusable);
+            }
+            return lcp > 0 ? new InPlacePrefixReuse(lcp, false) : InPlacePrefixReuse.NONE;
+        }
+        // Hybrid recurrent/conv models require an exact sequential state boundary:
+        // 1. Live post-decode state (zero copy: recurrentStateBuffers already sit at residentTokenIds.length)
+        int[] live = reuseState.residentTokenIds;
+        if (live != null && live.length > 0 && live.length <= maxReusable
+                && commonPrefixLength(live, promptTokenIds, live.length) == live.length) {
+            return new InPlacePrefixReuse(live.length, false);
+        }
+        // 2. Post-prefill recurrent snapshot (tiny ~240 KB restore: handles reply re-tokenization/edits)
+        int[] pre = reuseState.residentPrefillTokenIds;
+        if (pre != null && pre.length > 0 && pre.length <= maxReusable
+                && reuseState.residentPrefillRecurrentSnapshot != null
+                && !reuseState.residentPrefillRecurrentSnapshot.isEmpty()
+                && commonPrefixLength(pre, promptTokenIds, pre.length) == pre.length) {
+            return new InPlacePrefixReuse(pre.length, true);
+        }
+        return InPlacePrefixReuse.NONE;
+    }
+
+    private static Map<String, INDArray> snapshotRecurrentBuffersInPlace(
+            Map<String, INDArray> liveBuffers, Map<String, INDArray> existingSnapshot) {
+        if (liveBuffers == null || liveBuffers.isEmpty()) return existingSnapshot;
+        Map<String, INDArray> snap = existingSnapshot != null ? existingSnapshot : new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> entry : liveBuffers.entrySet()) {
+            INDArray src = entry.getValue();
+            if (src == null || src.wasClosed()) continue;
+            INDArray dst = snap.get(entry.getKey());
+            if (dst != null && !dst.wasClosed()
+                    && Arrays.equals(dst.shape(), src.shape())
+                    && dst.dataType() == src.dataType()) {
+                dst.assign(src);
+            } else {
+                if (dst != null && !dst.wasClosed()) dst.close();
+                snap.put(entry.getKey(), src.dup());
+            }
+        }
+        Nd4j.getExecutioner().commit();
+        return snap;
+    }
+
+    private static void updateResidentTokenIds(InGraphKvState state) {
+        if (state == null || state.isRotatingKvEnabled() || state.isQuantizedV2
+                || state.staticKvBuffers == null || state.residentPrefillTokenIds == null) {
+            if (state != null) state.residentTokenIds = null;
+            return;
+        }
+        int prefillLen = state.residentPrefillTokenIds.length;
+        int committedTotal = state.cachePosition;
+        int committedGen = committedTotal - prefillLen;
+        if (committedTotal < prefillLen || state.generatedSoFar == null
+                || committedGen < 0 || committedGen > state.generatedSoFar.size()) {
+            state.residentTokenIds = null;
+            return;
+        }
+        int[] resident = new int[committedTotal];
+        System.arraycopy(state.residentPrefillTokenIds, 0, resident, 0, prefillLen);
+        for (int i = 0; i < committedGen; i++) {
+            resident[prefillLen + i] = state.generatedSoFar.get(i);
+        }
+        state.residentTokenIds = resident;
     }
 
     static INDArray buildChunkedPrefillCausalMask(

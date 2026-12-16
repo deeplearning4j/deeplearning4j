@@ -21,6 +21,8 @@
 package org.eclipse.deeplearning4j.llm.generation;
 
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
@@ -45,11 +47,14 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -195,28 +200,32 @@ public class ChunkedPrefillCausalMaskElisionTest extends BaseNd4jTestWithBackend
     }
 
     private static Tokenizer decodingStubTokenizer(int[] promptIds) {
+        return decodingStubTokenizer(new AtomicReference<>(promptIds), 32);
+    }
+
+    private static Tokenizer decodingStubTokenizer(AtomicReference<int[]> promptRef, int vocabSize) {
         return new Tokenizer() {
             @Override public Set<Integer> getSpecialTokenIds() { return Collections.emptySet(); }
             @Override public Map<String, Integer> getAddedTokens() { return Collections.emptyMap(); }
             @Override public Encoding encode(String text, boolean addSpecialTokens) {
-                return Encoding.builder().ids(promptIds).build();
+                return Encoding.builder().ids(promptRef.get()).build();
             }
             @Override public Encoding encodePrompt(String prompt) {
-                return Encoding.builder().ids(promptIds).build();
+                return Encoding.builder().ids(promptRef.get()).build();
             }
             @Override public Encoding encodePrompt(String prompt, String chatTemplateOverride) {
-                return Encoding.builder().ids(promptIds).build();
+                return Encoding.builder().ids(promptRef.get()).build();
             }
             @Override public List<Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
                 return Collections.singletonList(encode(texts.get(0), addSpecialTokens));
             }
             @Override public String decode(int[] ids, boolean skipSpecialTokens) {
-                return java.util.Arrays.toString(ids);
+                return Arrays.toString(ids);
             }
             @Override public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
                 return Collections.singletonList(decode(idsBatch.get(0), skipSpecialTokens));
             }
-            @Override public int getVocabSize() { return 32; }
+            @Override public int getVocabSize() { return vocabSize; }
             @Override public Integer getTokenId(String token) { return null; }
             @Override public String getToken(int id) { return "t" + id; }
             @Override public String getChatTemplate() { return null; }
@@ -284,6 +293,138 @@ public class ChunkedPrefillCausalMaskElisionTest extends BaseNd4jTestWithBackend
                 "Expected full native decode generation without KV capacity=0 rejection");
         assertArrayEquals(materializedTokens, elidedTokens,
                 "Elided _causal_mask native AutoregressiveDecode tokens must match materialized reference");
+    }
+
+    @Test
+    @DisplayName("KvPrefixBlockPool skips unusable unaligned/oversized recurrent stores and clamps oversized attention stores without evicting root")
+    public void prefixBlockPoolSkipsOversizedAndUnalignedRecurrentStores() {
+        final int blockSize = 4;
+        // Each block: 2 layers (K+V) * [1, 4, 2, 4] FLOAT (4 bytes) = 2 * 32 * 4 = 256 bytes/block.
+        final long budgetBytes = 512L; // fits at most 2 blocks (8 tokens)
+        List<String> layers = Arrays.asList("past_key_values.0.key", "past_key_values.0.value");
+        int[] tokens10 = new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        int[] tokens12 = new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+
+        INDArray kBuf = Nd4j.ones(DataType.FLOAT, 1, 16, 2, 4);
+        INDArray vBuf = Nd4j.ones(DataType.FLOAT, 1, 16, 2, 4);
+        INDArray convBuf = Nd4j.ones(DataType.FLOAT, 1, 4, 3);
+        Map<String, INDArray> kv = new LinkedHashMap<>();
+        kv.put("past_key_values.0.key", kBuf);
+        kv.put("past_key_values.0.value", vBuf);
+        Map<String, INDArray> rec = Collections.singletonMap("past_conv_state.0", convBuf);
+
+        try (KvPrefixBlockPool pool = new KvPrefixBlockPool(blockSize, budgetBytes, 256L, 64)) {
+            // 1. Recurrent model with unaligned prefillLen=10 (10 % 4 != 0) must be skipped immediately.
+            pool.storeCompletedPrefill(tokens10, tokens10.length, kv, layers, rec);
+            assertEquals(0L, pool.getCurrentBytes(), "Unaligned recurrent prefill must not allocate pool blocks");
+
+            // 2. Recurrent model with block-aligned prefillLen=12 (3 blocks = 768B > 512B budget) must be skipped.
+            pool.storeCompletedPrefill(tokens12, tokens12.length, kv, layers, rec);
+            assertEquals(0L, pool.getCurrentBytes(), "Oversized recurrent prefill must not thrash pool budget");
+
+            // 3. Pure attention model with oversized prefillLen=12 (768B > 512B) clamps to 2 blocks (8 tokens)
+            //    so root block 0 is preserved instead of evicted mid-store.
+            pool.storeCompletedPrefill(tokens12, tokens12.length, kv, layers, null);
+            assertEquals(512L, pool.getCurrentBytes(), "Oversized attention prefill should clamp to fitting prefix");
+            PrefixLookupResult lookup = pool.getRadixCache().lookup(tokens12);
+            assertTrue(lookup.hasMatch(), "Root prefix blocks must remain intact after clamped store");
+            assertEquals(8, lookup.getMatchedTokenCount(), "Expected first 2 blocks (8 tokens) cached");
+        } finally {
+            kBuf.close();
+            vBuf.close();
+            convBuf.close();
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("CUDA multi-turn in-place chunked prefix continuation matches cold prefill token-for-token")
+    public void multiTurnInPlaceChunkedPrefixReuseMatchesColdPrefill(Nd4jBackend backend) throws Exception {
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+
+        final int vocabSize = 64;
+        final int numQHeads = 4;
+        final int numKvHeads = 2;
+        final int headDim = 16;
+        final int maxNewTokens = 4;
+
+        int[] promptTurn1 = new int[]{
+                3, 7, 11, 15, 19, 23, 27, 31,
+                5, 9, 13, 17, 21, 25, 29, 33,
+                4, 8, 12, 16
+        };
+        int[] userTurn2Suffix = new int[]{40, 41, 42, 43, 44};
+        int[] divergedTurn3Suffix = new int[]{50, 51, 52, 53, 54, 55};
+
+        GenerationPipelineConfig cfg = GenerationPipelineConfig.builder()
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .maxPrefillLength(48)
+                .prefillChunkSize(8)
+                .maxKvCacheLength(64)
+                .maxNewTokens(maxNewTokens)
+                .dspEnabled(true)
+                .autoSizeRuntimeEnvelope(false)
+                .samplingConfig(SamplingConfig.greedy().toBuilder()
+                        .eosTokenId(0)
+                        .maxNewTokens(maxNewTokens)
+                        .build())
+                .build();
+
+        AtomicReference<int[]> activePrompt = new AtomicReference<>(promptTurn1);
+        Tokenizer dynamicStub = decodingStubTokenizer(activePrompt, vocabSize);
+
+        int[] reusedTurn2Tokens;
+        int[] reusedTurn3Tokens;
+        int[] promptTurn2;
+        int[] promptTurn3;
+
+        try (SameDiff sdReused = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdReused);
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(sdReused, dynamicStub, io, cfg)) {
+                // Turn 1: cold 3-chunk prefill (20 tokens = 8+8+4) + 4 decode tokens
+                GenerationResult turn1 = pipeline.generate("t1", maxNewTokens, cfg.getSamplingConfig());
+                int[] t1Gen = turn1.getTokenIds();
+                assertEquals(maxNewTokens, t1Gen.length);
+
+                // Turn 2: prompt = turn1 prompt + turn1 reply + new user suffix (hits live post-decode prefix)
+                promptTurn2 = new int[promptTurn1.length + t1Gen.length + userTurn2Suffix.length];
+                System.arraycopy(promptTurn1, 0, promptTurn2, 0, promptTurn1.length);
+                System.arraycopy(t1Gen, 0, promptTurn2, promptTurn1.length, t1Gen.length);
+                System.arraycopy(userTurn2Suffix, 0, promptTurn2, promptTurn1.length + t1Gen.length, userTurn2Suffix.length);
+                activePrompt.set(promptTurn2);
+                reusedTurn2Tokens = pipeline.generate("t2", maxNewTokens, cfg.getSamplingConfig()).getTokenIds();
+
+                // Turn 3: diverges right after turn1 prompt with different suffix (hits common prefix)
+                promptTurn3 = new int[promptTurn1.length + divergedTurn3Suffix.length];
+                System.arraycopy(promptTurn1, 0, promptTurn3, 0, promptTurn1.length);
+                System.arraycopy(divergedTurn3Suffix, 0, promptTurn3, promptTurn1.length, divergedTurn3Suffix.length);
+                activePrompt.set(promptTurn3);
+                reusedTurn3Tokens = pipeline.generate("t3", maxNewTokens, cfg.getSamplingConfig()).getTokenIds();
+            }
+        }
+
+        // Compare Turn 2 and Turn 3 against fresh cold pipelines (0 reused prefix).
+        int[] coldTurn2Tokens;
+        try (SameDiff sdCold2 = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdCold2);
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(
+                    sdCold2, decodingStubTokenizer(promptTurn2), io, cfg)) {
+                coldTurn2Tokens = pipeline.generate("cold2", maxNewTokens, cfg.getSamplingConfig()).getTokenIds();
+            }
+        }
+        int[] coldTurn3Tokens;
+        try (SameDiff sdCold3 = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdCold3);
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(
+                    sdCold3, decodingStubTokenizer(promptTurn3), io, cfg)) {
+                coldTurn3Tokens = pipeline.generate("cold3", maxNewTokens, cfg.getSamplingConfig()).getTokenIds();
+            }
+        }
+
+        assertArrayEquals(coldTurn2Tokens, reusedTurn2Tokens,
+                "Multi-turn in-place chunked prefix continuation (Turn 2) must match cold prefill token-for-token");
+        assertArrayEquals(coldTurn3Tokens, reusedTurn3Tokens,
+                "Diverged-branch in-place chunked prefix reuse (Turn 3) must match cold prefill token-for-token");
     }
 
     @ParameterizedTest

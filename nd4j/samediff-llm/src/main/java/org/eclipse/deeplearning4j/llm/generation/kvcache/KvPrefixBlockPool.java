@@ -353,6 +353,34 @@ public class KvPrefixBlockPool implements AutoCloseable {
             log.debug("[KvPrefixBlockPool] prefillLen={} < blockSize={} — nothing to store", prefillLen, blockSize);
             return;
         }
+        boolean hasRecurrentState = recurrentState != null && !recurrentState.isEmpty();
+        if (hasRecurrentState && numFullBlocks * blockSize != prefillLen) {
+            log.debug("[KvPrefixBlockPool] skipping store for recurrent model: prefillLen={} is not block-aligned (blockSize={})",
+                    prefillLen, blockSize);
+            return;
+        }
+        long bytesPerBlockActual = 0L;
+        for (String layerName : layerNames) {
+            INDArray buf = staticKvBuffers.get(layerName);
+            if (buf != null && buf.rank() >= 4) {
+                bytesPerBlockActual += buf.size(0) * blockSize * buf.size(2) * buf.size(3) * buf.dataType().width();
+            }
+        }
+        if (maxByteBudget > 0 && bytesPerBlockActual > 0) {
+            long maxBlocksFitting = maxByteBudget / bytesPerBlockActual;
+            if (numFullBlocks > maxBlocksFitting) {
+                if (hasRecurrentState || maxBlocksFitting <= 0) {
+                    log.info("[KvPrefixBlockPool] skipping store: prefix KV ({}MB for {} blocks) exceeds pool budget ({}MB)",
+                            (numFullBlocks * bytesPerBlockActual) / (1024 * 1024),
+                            numFullBlocks,
+                            maxByteBudget / (1024 * 1024));
+                    return;
+                }
+                log.info("[KvPrefixBlockPool] clamping stored prefix from {} to {} blocks to fit {}MB pool budget without evicting root",
+                        numFullBlocks, maxBlocksFitting, maxByteBudget / (1024 * 1024));
+                numFullBlocks = (int) maxBlocksFitting;
+            }
+        }
         int numLayers = layerNames.size();
         List<Integer> allocatedBlockIds = new ArrayList<>();
 
