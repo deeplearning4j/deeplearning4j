@@ -23,7 +23,9 @@
 #include <cuda_runtime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/attention_distillation_loss.h>
@@ -65,33 +67,75 @@ struct AdMaps {
 // all-reduce ends in a barrier, so the shared scratch is safe to reuse across rows.
 template <typename X, typename Y>
 SD_KERNEL void adRowLossKernel(const X* student, const LongType* studentInfo, const Y* teacher,
-                               const LongType* teacherInfo, AdAccT<X, Y>* rowLoss, AdMaps maps) {
+                               const LongType* teacherInfo, AdAccT<X, Y>* rowLoss, AdMaps maps,
+                               bool studentDenseC, bool teacherDenseC) {
   using AccT = AdAccT<X, Y>;
   extern __shared__ double adShared[];
   AccT* scratch = reinterpret_cast<AccT*>(adShared);
   const LongType* studentStride = shape::stride(studentInfo);
   const LongType* teacherStride = shape::stride(teacherInfo);
   const LongType rows = maps.batch * maps.sHeads * maps.queries;
+  const LongType qCols = maps.queries * maps.columns;
+  const LongType tBatchStride = maps.tHeads * qCols;
 
   for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
-    const LongType query = row % maps.queries;
-    const LongType studentHead = (row / maps.queries) % maps.sHeads;
-    const LongType batchIndex = row / (maps.queries * maps.sHeads);
-    const LongType startHead = studentHead * maps.ratio;
-    const LongType endHead = startHead + maps.ratio < maps.tHeads ? startHead + maps.ratio : maps.tHeads;
-    const LongType studentBase =
-        batchIndex * studentStride[0] + studentHead * studentStride[1] + query * studentStride[2];
-    const LongType teacherBase = batchIndex * teacherStride[0] + query * teacherStride[2];
-
     AccT part = static_cast<AccT>(0);
-    for (LongType column = threadIdx.x; column < maps.columns; column += blockDim.x) {
-      const AccT studentValue = static_cast<AccT>(student[studentBase + column * studentStride[3]]);
-      AccT teacherMean = static_cast<AccT>(0);
-      for (LongType head = startHead; head < endHead; head++)
-        teacherMean += static_cast<AccT>(teacher[teacherBase + head * teacherStride[1] + column * teacherStride[3]]);
-      teacherMean /= static_cast<AccT>(endHead - startHead);
-      const AccT difference = studentValue - teacherMean;
-      part += difference * difference;
+    if (studentDenseC && teacherDenseC) {
+      const X* sRow = student + row * maps.columns;
+      if (maps.ratio == 1 && maps.tHeads == maps.sHeads) {
+        const Y* tRow = teacher + row * maps.columns;
+        for (LongType column = threadIdx.x; column < maps.columns; column += blockDim.x) {
+          const AccT difference = static_cast<AccT>(sRow[column]) - static_cast<AccT>(tRow[column]);
+          part += difference * difference;
+        }
+      } else {
+        const LongType query = row % maps.queries;
+        const LongType qDiv = row / maps.queries;
+        const LongType studentHead = qDiv % maps.sHeads;
+        const LongType batchIndex = qDiv / maps.sHeads;
+        const LongType startHead = studentHead * maps.ratio;
+        const LongType endHead = startHead + maps.ratio < maps.tHeads ? startHead + maps.ratio : maps.tHeads;
+        const LongType numHeads = endHead - startHead;
+        const Y* tBase = teacher + batchIndex * tBatchStride + startHead * qCols + query * maps.columns;
+        if (numHeads == 1) {
+          for (LongType column = threadIdx.x; column < maps.columns; column += blockDim.x) {
+            const AccT difference = static_cast<AccT>(sRow[column]) - static_cast<AccT>(tBase[column]);
+            part += difference * difference;
+          }
+        } else {
+          const AccT invHeads = static_cast<AccT>(numHeads);
+          for (LongType column = threadIdx.x; column < maps.columns; column += blockDim.x) {
+            const AccT studentValue = static_cast<AccT>(sRow[column]);
+            AccT teacherMean = static_cast<AccT>(0);
+            for (LongType h = 0; h < numHeads; ++h) {
+              teacherMean += static_cast<AccT>(tBase[h * qCols + column]);
+            }
+            teacherMean /= invHeads;
+            const AccT difference = studentValue - teacherMean;
+            part += difference * difference;
+          }
+        }
+      }
+    } else {
+      const LongType query = row % maps.queries;
+      const LongType qDiv = row / maps.queries;
+      const LongType studentHead = qDiv % maps.sHeads;
+      const LongType batchIndex = qDiv / maps.sHeads;
+      const LongType startHead = studentHead * maps.ratio;
+      const LongType endHead = startHead + maps.ratio < maps.tHeads ? startHead + maps.ratio : maps.tHeads;
+      const LongType studentBase =
+          batchIndex * studentStride[0] + studentHead * studentStride[1] + query * studentStride[2];
+      const LongType teacherBase = batchIndex * teacherStride[0] + query * teacherStride[2];
+
+      for (LongType column = threadIdx.x; column < maps.columns; column += blockDim.x) {
+        const AccT studentValue = static_cast<AccT>(student[studentBase + column * studentStride[3]]);
+        AccT teacherMean = static_cast<AccT>(0);
+        for (LongType head = startHead; head < endHead; head++)
+          teacherMean += static_cast<AccT>(teacher[teacherBase + head * teacherStride[1] + column * teacherStride[3]]);
+        teacherMean /= static_cast<AccT>(endHead - startHead);
+        const AccT difference = studentValue - teacherMean;
+        part += difference * difference;
+      }
     }
     const AccT rowSum = sd::device::blockAllReduceSum(part, scratch);
     if (threadIdx.x == 0) rowLoss[row] = rowSum;
@@ -116,15 +160,60 @@ SD_KERNEL void adLossKernel(const AccT* rowLoss, Z* output, LongType rows, doubl
 template <typename X, typename Y>
 SD_KERNEL void adGradKernel(const X* student, const LongType* studentInfo, const Y* teacher,
                             const LongType* teacherInfo, X* dLdStudent, const LongType* dStudentInfo,
-                            Y* dLdTeacher, const LongType* dTeacherInfo, AdMaps maps, double totalElements) {
+                            Y* dLdTeacher, const LongType* dTeacherInfo, AdMaps maps, double totalElements,
+                            bool allDenseC) {
   using AccT = AdAccT<X, Y>;
+  const AccT scale = static_cast<AccT>(2.0 / totalElements);
+  const LongType length = maps.batch * maps.sHeads * maps.queries * maps.columns;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+
+  if (allDenseC && maps.ratio == 1 && maps.tHeads == maps.sHeads) {
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < length; idx += step) {
+      const AccT gradient = (static_cast<AccT>(student[idx]) - static_cast<AccT>(teacher[idx])) * scale;
+      dLdStudent[idx] = static_cast<X>(gradient);
+      dLdTeacher[idx] = static_cast<Y>(-gradient);
+    }
+    return;
+  }
+
+  if (allDenseC) {
+    const LongType qCols = maps.queries * maps.columns;
+    const LongType sBatchStride = maps.sHeads * qCols;
+    const LongType tBatchStride = maps.tHeads * qCols;
+    for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linearIndex < length;
+         linearIndex += step) {
+      const LongType batchIndex = linearIndex / sBatchStride;
+      const LongType remBatch = linearIndex - batchIndex * sBatchStride;
+      const LongType studentHead = remBatch / qCols;
+      const LongType inHead = remBatch - studentHead * qCols;
+      const LongType startHead = studentHead * maps.ratio;
+      const LongType endHead = startHead + maps.ratio < maps.tHeads ? startHead + maps.ratio : maps.tHeads;
+      const LongType numHeads = endHead - startHead;
+      const LongType tBase = batchIndex * tBatchStride + startHead * qCols + inHead;
+
+      const AccT studentValue = static_cast<AccT>(student[linearIndex]);
+      AccT teacherMean = static_cast<AccT>(0);
+      for (LongType h = 0; h < numHeads; ++h) {
+        teacherMean += static_cast<AccT>(teacher[tBase + h * qCols]);
+      }
+      teacherMean /= static_cast<AccT>(numHeads);
+
+      const AccT gradient = (studentValue - teacherMean) * scale;
+      dLdStudent[linearIndex] = static_cast<X>(gradient);
+
+      const AccT teacherGradient = -gradient / static_cast<AccT>(numHeads);
+      const Y teacherGradOut = static_cast<Y>(teacherGradient);
+      for (LongType h = 0; h < numHeads; ++h) {
+        dLdTeacher[tBase + h * qCols] = teacherGradOut;
+      }
+    }
+    return;
+  }
+
   const LongType* studentStride = shape::stride(studentInfo);
   const LongType* teacherStride = shape::stride(teacherInfo);
   const LongType* dStudentStride = shape::stride(dStudentInfo);
   const LongType* dTeacherStride = shape::stride(dTeacherInfo);
-  const AccT scale = static_cast<AccT>(2.0 / totalElements);
-  const LongType length = maps.batch * maps.sHeads * maps.queries * maps.columns;
-  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linearIndex < length;
        linearIndex += step) {
@@ -209,9 +298,12 @@ static void adLaunchRows(LaunchContext* context, NDArray* student, NDArray* teac
   auto* stream = context->getCudaStream();
   const LongType rows = maps.batch * maps.sHeads * maps.queries;
   const dim3 dims = getAttentionDistillationRowsDims(rows, maps.columns, static_cast<int>(sizeof(AccT)));
+  const bool studentDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(student->shapeInfo()).isDenseC();
+  const bool teacherDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(teacher->shapeInfo()).isDenseC();
   adRowLossKernel<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(
       static_cast<const X*>(student->specialBuffer()), student->specialShapeInfo(),
-      static_cast<const Y*>(teacher->specialBuffer()), teacher->specialShapeInfo(), static_cast<AccT*>(rowLoss), maps);
+      static_cast<const Y*>(teacher->specialBuffer()), teacher->specialShapeInfo(), static_cast<AccT*>(rowLoss), maps,
+      studentDenseC, teacherDenseC);
   adCheck(stream, "attention_distillation_loss: adRowLossKernel failed");
 }
 
@@ -231,11 +323,16 @@ static void adLaunchGrad(LaunchContext* context, NDArray* student, NDArray* teac
                          NDArray* dLdTeacher, AdMaps maps, double totalElements) {
   auto* stream = context->getCudaStream();
   const dim3 dims = getAttentionDistillationGradDims(maps.batch * maps.sHeads * maps.queries * maps.columns);
+  const bool allDenseC =
+      kernelspec::VendorTensorLayout::fromShapeInfo(student->shapeInfo()).isDenseC() &&
+      kernelspec::VendorTensorLayout::fromShapeInfo(teacher->shapeInfo()).isDenseC() &&
+      kernelspec::VendorTensorLayout::fromShapeInfo(dLdStudent->shapeInfo()).isDenseC() &&
+      kernelspec::VendorTensorLayout::fromShapeInfo(dLdTeacher->shapeInfo()).isDenseC();
   adGradKernel<X, Y><<<dims.x, dims.y, dims.z, *stream>>>(
       static_cast<const X*>(student->specialBuffer()), student->specialShapeInfo(),
       static_cast<const Y*>(teacher->specialBuffer()), teacher->specialShapeInfo(),
       static_cast<X*>(dLdStudent->specialBuffer()), dLdStudent->specialShapeInfo(),
-      static_cast<Y*>(dLdTeacher->specialBuffer()), dLdTeacher->specialShapeInfo(), maps, totalElements);
+      static_cast<Y*>(dLdTeacher->specialBuffer()), dLdTeacher->specialShapeInfo(), maps, totalElements, allDenseC);
   adCheck(stream, "attention_distillation_loss_grad: adGradKernel failed");
 
   const LongType ungrouped = maps.batch * (maps.tHeads - maps.sHeads * maps.ratio) * maps.queries * maps.columns;
@@ -301,11 +398,11 @@ void attentionDistillationLossBp(NDArray* studentAttn, NDArray* teacherAttn, NDA
 
   if (dStudentTmp != nullptr) {
     dLdStudent->assign(dStudentTmp);
-    delete dStudentTmp;
+    MmulHelper::deleteTemporary(dStudentTmp);
   }
   if (dTeacherTmp != nullptr) {
     dLdTeacher->assign(dTeacherTmp);
-    delete dTeacherTmp;
+    MmulHelper::deleteTemporary(dTeacherTmp);
   }
 }
 

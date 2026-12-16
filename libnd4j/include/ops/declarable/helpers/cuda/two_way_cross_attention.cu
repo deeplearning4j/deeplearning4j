@@ -73,6 +73,8 @@ struct AccType<double> { using type = double; };
 
 // Kernel: Output = attnWeights @ V
 // output[i][d] = sum_j(attnWeights[i][j] * V[j][d])
+// Uses a 16x16 shared-memory tiled GEMM when blockDim.x == 256 (exact ascending j order = 0-ULP identical,
+// 16x fewer global HBM loads of attnWeights and V), with grid-stride scalar fallback for custom block sizes.
 template <typename T>
 SD_KERNEL void crossAttnOutputKernel(
     const typename AccType<T>::type* __restrict__ attnWeights,
@@ -84,11 +86,50 @@ SD_KERNEL void crossAttnOutputKernel(
 
     using AccT = typename AccType<T>::type;
 
+    if (blockDim.x == 256) {
+        constexpr int TILE = 16;
+        __shared__ AccT sA[TILE][TILE + 1];
+        __shared__ AccT sB[TILE][TILE + 1];
+
+        const int ty = static_cast<int>(threadIdx.x) >> 4;
+        const int tx = static_cast<int>(threadIdx.x) & 15;
+        const LongType tilesM = (qLen + TILE - 1) / TILE;
+        const LongType tilesN = (dim + TILE - 1) / TILE;
+        const LongType numTiles = tilesM * tilesN;
+
+        for (LongType tileIdx = blockIdx.x; tileIdx < numTiles; tileIdx += gridDim.x) {
+            const LongType tileRow = tileIdx / tilesN;
+            const LongType tileCol = tileIdx % tilesN;
+            const LongType i = tileRow * TILE + ty;
+            const LongType d = tileCol * TILE + tx;
+
+            AccT acc = static_cast<AccT>(0);
+            for (LongType jBase = 0; jBase < kLen; jBase += TILE) {
+                const LongType jA = jBase + tx;
+                sA[ty][tx] = (i < qLen && jA < kLen) ? attnWeights[i * kLen + jA] : static_cast<AccT>(0);
+                const LongType jB = jBase + ty;
+                sB[ty][tx] = (jB < kLen && d < dim) ? static_cast<AccT>(V[jB * dim + d]) : static_cast<AccT>(0);
+                __syncthreads();
+
+                const int tileK = (kLen - jBase < TILE) ? static_cast<int>(kLen - jBase) : TILE;
+                for (int k = 0; k < tileK; ++k) {
+                    acc += sA[ty][k] * sB[k][tx];
+                }
+                __syncthreads();
+            }
+
+            if (i < qLen && d < dim) {
+                output[i * dim + d] = static_cast<T>(acc);
+            }
+        }
+        return;
+    }
+
     const LongType total = qLen * dim;
     for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        const int i = idx / dim;
-        const int d = idx % dim;
+        const LongType i = idx / dim;
+        const LongType d = idx % dim;
 
         AccT acc = static_cast<AccT>(0);
         for (LongType j = 0; j < kLen; j++) {

@@ -26,6 +26,7 @@
 #include <graph/kernelspec/ReduceBlock.h>
 #include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <math/MaterializedArithmetic.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
@@ -123,21 +124,23 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
                                         typename RmsNormBackwardAcc<Tx, Tdy, Tg>::type* __restrict__ dx,
                                         typename RmsNormBackwardAcc<Tx, Tdy, Tg>::type* __restrict__ rOut,
                                         const LongType* xInfo, const LongType* dyInfo, const LongType* dxInfo,
-                                        LongType gs, LongType numRows, LongType rowLen, double epsilon) {
+                                        LongType gs, LongType numRows, LongType rowLen, double epsilon,
+                                        bool xDenseC, bool dyDenseC, bool dxDenseC) {
   using AccT = typename RmsNormBackwardAcc<Tx, Tdy, Tg>::type;
   extern __shared__ double rmsBpShared[];
   AccT* scratch = reinterpret_cast<AccT*>(rmsBpShared);
-  const LongType xs = shape::stride(xInfo)[shape::rank(xInfo) - 1];
-  const LongType dys = shape::stride(dyInfo)[shape::rank(dyInfo) - 1];
-  const LongType dxs = shape::stride(dxInfo)[shape::rank(dxInfo) - 1];
+  const LongType xs = xDenseC ? 1 : shape::stride(xInfo)[shape::rank(xInfo) - 1];
+  const LongType dys = dyDenseC ? 1 : shape::stride(dyInfo)[shape::rank(dyInfo) - 1];
+  const LongType dxs = dxDenseC ? 1 : shape::stride(dxInfo)[shape::rank(dxInfo) - 1];
+  const bool unitStrides = (xs == 1 && dys == 1 && dxs == 1 && (g == nullptr || gs == 1));
 
   constexpr int kRegCache = std::is_same<AccT, double>::value ? 4 : 8;
   const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
-    const LongType xo = rmsBackwardRowOffset(row, xInfo);
-    const LongType dyo = rmsBackwardRowOffset(row, dyInfo);
-    const LongType dxo = rmsBackwardRowOffset(row, dxInfo);
+    const LongType xo = xDenseC ? row * rowLen : rmsBackwardRowOffset(row, xInfo);
+    const LongType dyo = dyDenseC ? row * rowLen : rmsBackwardRowOffset(row, dyInfo);
+    const LongType dxo = dxDenseC ? row * rowLen : rmsBackwardRowOffset(row, dxInfo);
 
     if (useRegCache) {
       AccT xVals[kRegCache];
@@ -145,15 +148,41 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
       int nVals = 0;
       AccT threadSumSq = static_cast<AccT>(0);
       AccT threadDot = static_cast<AccT>(0);
-      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-        const AccT xi = static_cast<AccT>(x[xo + i * xs]);
-        const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
-                                     : static_cast<AccT>(dy[dyo + i * dys]);
-        xVals[nVals] = xi;
-        aVals[nVals] = ai;
-        ++nVals;
-        threadSumSq += xi * xi;
-        threadDot += ai * xi;
+      if (unitStrides) {
+        const Tx* xRow = x + xo;
+        const Tdy* dyRow = dy + dyo;
+        if (g != nullptr) {
+          for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+            const AccT xi = static_cast<AccT>(xRow[i]);
+            const AccT ai = static_cast<AccT>(dyRow[i]) * static_cast<AccT>(g[i]);
+            xVals[nVals] = xi;
+            aVals[nVals] = ai;
+            ++nVals;
+            threadSumSq += xi * xi;
+            threadDot += ai * xi;
+          }
+        } else {
+          for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+            const AccT xi = static_cast<AccT>(xRow[i]);
+            const AccT ai = static_cast<AccT>(dyRow[i]);
+            xVals[nVals] = xi;
+            aVals[nVals] = ai;
+            ++nVals;
+            threadSumSq += xi * xi;
+            threadDot += ai * xi;
+          }
+        }
+      } else {
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+          const AccT xi = static_cast<AccT>(x[xo + i * xs]);
+          const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                                       : static_cast<AccT>(dy[dyo + i * dys]);
+          xVals[nVals] = xi;
+          aVals[nVals] = ai;
+          ++nVals;
+          threadSumSq += xi * xi;
+          threadDot += ai * xi;
+        }
       }
       const AccT sumSq = sd::device::blockAllReduceSum<AccT>(threadSumSq, scratch);
       const AccT dot = sd::device::blockAllReduceSum<AccT>(threadDot, scratch);
@@ -164,8 +193,15 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
       const AccT coefficient = (dot * r3) / AccT(rowLen);
 
       int c = 0;
-      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-        dx[dxo + i * dxs] = sd::math::sd_add_materialized(aVals[c] * r, -(xVals[c] * coefficient));
+      if (dxs == 1) {
+        AccT* dxRow = dx + dxo;
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+          dxRow[i] = sd::math::sd_add_materialized(aVals[c] * r, -(xVals[c] * coefficient));
+        }
+      } else {
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+          dx[dxo + i * dxs] = sd::math::sd_add_materialized(aVals[c] * r, -(xVals[c] * coefficient));
+        }
       }
       __syncthreads();
       continue;
@@ -173,12 +209,32 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
 
     AccT threadSumSq = static_cast<AccT>(0);
     AccT threadDot = static_cast<AccT>(0);
-    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-      const AccT xi = static_cast<AccT>(x[xo + i * xs]);
-      const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
-                                   : static_cast<AccT>(dy[dyo + i * dys]);
-      threadSumSq += xi * xi;
-      threadDot += ai * xi;
+    if (unitStrides) {
+      const Tx* xRow = x + xo;
+      const Tdy* dyRow = dy + dyo;
+      if (g != nullptr) {
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+          const AccT xi = static_cast<AccT>(xRow[i]);
+          const AccT ai = static_cast<AccT>(dyRow[i]) * static_cast<AccT>(g[i]);
+          threadSumSq += xi * xi;
+          threadDot += ai * xi;
+        }
+      } else {
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+          const AccT xi = static_cast<AccT>(xRow[i]);
+          const AccT ai = static_cast<AccT>(dyRow[i]);
+          threadSumSq += xi * xi;
+          threadDot += ai * xi;
+        }
+      }
+    } else {
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT xi = static_cast<AccT>(x[xo + i * xs]);
+        const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                                     : static_cast<AccT>(dy[dyo + i * dys]);
+        threadSumSq += xi * xi;
+        threadDot += ai * xi;
+      }
     }
     // blockAllReduceSum broadcasts to every lane and ends with a barrier, so
     // scratch is safe to reuse immediately for the second fold.
@@ -190,11 +246,30 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
     const AccT r3 = r * r * r;
     const AccT coefficient = (dot * r3) / AccT(rowLen);
 
-    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-      const AccT xi = static_cast<AccT>(x[xo + i * xs]);
-      const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
-                                   : static_cast<AccT>(dy[dyo + i * dys]);
-      dx[dxo + i * dxs] = sd::math::sd_add_materialized(ai * r, -(xi * coefficient));
+    if (unitStrides) {
+      const Tx* xRow = x + xo;
+      const Tdy* dyRow = dy + dyo;
+      AccT* dxRow = dx + dxo;
+      if (g != nullptr) {
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+          const AccT xi = static_cast<AccT>(xRow[i]);
+          const AccT ai = static_cast<AccT>(dyRow[i]) * static_cast<AccT>(g[i]);
+          dxRow[i] = sd::math::sd_add_materialized(ai * r, -(xi * coefficient));
+        }
+      } else {
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+          const AccT xi = static_cast<AccT>(xRow[i]);
+          const AccT ai = static_cast<AccT>(dyRow[i]);
+          dxRow[i] = sd::math::sd_add_materialized(ai * r, -(xi * coefficient));
+        }
+      }
+    } else {
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT xi = static_cast<AccT>(x[xo + i * xs]);
+        const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                                     : static_cast<AccT>(dy[dyo + i * dys]);
+        dx[dxo + i * dxs] = sd::math::sd_add_materialized(ai * r, -(xi * coefficient));
+      }
     }
     // scratch/row-local state must not be reused until every lane finishes this row.
     __syncthreads();
@@ -303,12 +378,15 @@ static void launchRmsNormBackwardRow(LaunchContext* context, NDArray* input, NDA
   const auto* dyInfo = gradOut->specialShapeInfo();
   const auto* dxInfo = dxAcc->specialShapeInfo();
   const LongType gs = gamma != nullptr ? gamma->strideAt(0) : 1;
+  const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool dyDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradOut->shapeInfo()).isDenseC();
+  const bool dxDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(dxAcc->shapeInfo()).isDenseC();
 
   rmsNormBackwardRowKernel<Tx, Tdy, Tg><<<blocks, dims.y, shared, *stream>>>(
       static_cast<const Tx*>(input->specialBuffer()), static_cast<const Tdy*>(gradOut->specialBuffer()),
       gamma != nullptr ? static_cast<const Tg*>(gamma->specialBuffer()) : nullptr,
       static_cast<AccT*>(dxAcc->specialBuffer()), rPerRow != nullptr ? static_cast<AccT*>(rPerRow->specialBuffer()) : nullptr,
-      xInfo, dyInfo, dxInfo, gs, numRows, rowLen, epsilon);
+      xInfo, dyInfo, dxInfo, gs, numRows, rowLen, epsilon, xDenseC, dyDenseC, dxDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormBackwardRowKernel failed");
 
   if (gammaGradAcc != nullptr) {
@@ -316,8 +394,6 @@ static void launchRmsNormBackwardRow(LaunchContext* context, NDArray* input, NDA
     const LongType ggs = gammaGradAcc->strideAt(0);
     const unsigned int columnBlocks =
         static_cast<unsigned int>(std::min<LongType>(columnDims.x, (rowLen + columnDims.y - 1) / columnDims.y));
-    const bool dyDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradOut->shapeInfo()).isDenseC();
-    const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
     rmsNormBackwardGammaKernel<Tx, Tdy, AccT><<<columnBlocks, columnDims.y, 0, *stream>>>(
         static_cast<const Tdy*>(gradOut->specialBuffer()), static_cast<const Tx*>(input->specialBuffer()),
         static_cast<const AccT*>(rPerRow->specialBuffer()), dyInfo, xInfo, gradOut->strideAt(-1), input->strideAt(-1),
@@ -349,23 +425,55 @@ void rmsNormBackward(LaunchContext* context, NDArray* input, NDArray* gradOut, N
   if (gamma != nullptr) joinedType = DataTypeUtils::pickPairwiseResultType(joinedType, gamma->dataType());
   const DataType calcType = DataTypeUtils::accumulatorType(joinedType);
 
-  std::vector<LongType> shape(shape::shapeOf(input->shapeInfo()), shape::shapeOf(input->shapeInfo()) + rank);
-  NDArray dxAcc('c', shape, calcType, context);
-  std::vector<LongType> rShape{numRows};
-  NDArray rPerRow('c', rShape, calcType, context);
-  std::vector<LongType> gammaGradShape{rowLen};
-  NDArray gammaGradAcc('c', gammaGradShape, calcType, context);
+  const bool directDx =
+      gradIn->dataType() == calcType && gradIn->dataBuffer() != input->dataBuffer() &&
+      gradIn->dataBuffer() != gradOut->dataBuffer() && (gamma == nullptr || gradIn->dataBuffer() != gamma->dataBuffer());
+  const bool directGg =
+      gradGamma != nullptr && gradGamma->dataType() == calcType && gradGamma->dataBuffer() != input->dataBuffer() &&
+      gradGamma->dataBuffer() != gradOut->dataBuffer() &&
+      (gamma == nullptr || gradGamma->dataBuffer() != gamma->dataBuffer()) &&
+      gradGamma->dataBuffer() != gradIn->dataBuffer();
 
-  NDArray::prepareSpecialUse({&dxAcc, &rPerRow, &gammaGradAcc}, {input, gradOut, gamma});
+  NDArray* dxAccOwned = nullptr;
+  NDArray* rPerRowOwned = nullptr;
+  NDArray* gammaGradAccOwned = nullptr;
+  if (!directDx) {
+    std::vector<LongType> shape(shape::shapeOf(input->shapeInfo()), shape::shapeOf(input->shapeInfo()) + rank);
+    dxAccOwned = new NDArray('c', shape, calcType, context);
+  }
+  if (gradGamma != nullptr) {
+    std::vector<LongType> rShape{numRows};
+    rPerRowOwned = new NDArray('c', rShape, calcType, context);
+    if (!directGg) {
+      std::vector<LongType> gammaGradShape{rowLen};
+      gammaGradAccOwned = new NDArray('c', gammaGradShape, calcType, context);
+    }
+  }
+  NDArray* dxTarget = directDx ? gradIn : dxAccOwned;
+  NDArray* ggTarget = gradGamma != nullptr ? (directGg ? gradGamma : gammaGradAccOwned) : nullptr;
+
+  std::vector<NDArray*> writes = {dxTarget};
+  if (rPerRowOwned != nullptr) writes.push_back(rPerRowOwned);
+  if (ggTarget != nullptr) writes.push_back(ggTarget);
+
+  NDArray::prepareSpecialUse(writes, {input, gradOut, gamma});
   const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
   BUILD_TRIPLE_SELECTOR(input->dataType(), gradOut->dataType(), gammaType, launchRmsNormBackwardRow,
-                        (context, input, gradOut, gamma, &dxAcc, gradGamma != nullptr ? &rPerRow : nullptr,
-                         gradGamma != nullptr ? &gammaGradAcc : nullptr, rowLen, numRows, epsilon),
+                        (context, input, gradOut, gamma, dxTarget, rPerRowOwned, ggTarget, rowLen, numRows, epsilon),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
-  NDArray::registerSpecialUse({&dxAcc, &rPerRow, &gammaGradAcc}, {input, gradOut, gamma});
+  NDArray::registerSpecialUse(writes, {input, gradOut, gamma});
 
-  gradIn->assign(&dxAcc);
-  if (gradGamma != nullptr) gradGamma->assign(&gammaGradAcc);
+  if (dxAccOwned != nullptr) {
+    gradIn->assign(dxAccOwned);
+    MmulHelper::deleteTemporary(dxAccOwned);
+  }
+  if (gammaGradAccOwned != nullptr) {
+    gradGamma->assign(gammaGradAccOwned);
+    MmulHelper::deleteTemporary(gammaGradAccOwned);
+  }
+  if (rPerRowOwned != nullptr) {
+    MmulHelper::deleteTemporary(rPerRowOwned);
+  }
 }
 
 }  // namespace helpers

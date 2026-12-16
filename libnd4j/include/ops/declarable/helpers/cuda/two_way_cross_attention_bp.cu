@@ -106,6 +106,8 @@ SD_KERNEL void bpDLdAttnKernel(
 }
 
 // dL/dV = attnWeights^T @ gradOut => dLdV[j][d] = sum_i(attnWeights[i][j] * gradOut[i][d])
+// Uses a 16x16 shared-memory tiled GEMM (coalesced transpose load of attnWeights) when blockDim.x == 256,
+// preserving exact ascending i order (0-ULP identical) with 16x fewer global HBM reads.
 template <typename T>
 SD_KERNEL void bpDLdVKernel(
     const typename AccType<T>::type* __restrict__ attnWeights,
@@ -117,11 +119,51 @@ SD_KERNEL void bpDLdVKernel(
 
     using AccT = typename AccType<T>::type;
 
+    if (blockDim.x == 256) {
+        constexpr int TILE = 16;
+        __shared__ AccT sA[TILE][TILE + 1];  // sA[jLocal][iLocal] = attnWeights[iBase + iLocal, jBase + jLocal]
+        __shared__ AccT sB[TILE][TILE + 1];  // sB[iLocal][dLocal] = gradOut[iBase + iLocal, dBase + dLocal]
+
+        const int ty = static_cast<int>(threadIdx.x) >> 4;
+        const int tx = static_cast<int>(threadIdx.x) & 15;
+        const LongType tilesM = (kLen + TILE - 1) / TILE;
+        const LongType tilesN = (dim + TILE - 1) / TILE;
+        const LongType numTiles = tilesM * tilesN;
+
+        for (LongType tileIdx = blockIdx.x; tileIdx < numTiles; tileIdx += gridDim.x) {
+            const LongType jBase = (tileIdx / tilesN) * TILE;
+            const LongType dBase = (tileIdx % tilesN) * TILE;
+            const LongType j = jBase + ty;
+            const LongType d = dBase + tx;
+
+            AccT acc = static_cast<AccT>(0);
+            for (LongType iBase = 0; iBase < qLen; iBase += TILE) {
+                const LongType iLoad = iBase + ty;
+                const LongType jLoad = jBase + tx;
+                // Coalesced load along kLen, transposed into sA[tx][ty]
+                sA[tx][ty] = (iLoad < qLen && jLoad < kLen) ? attnWeights[iLoad * kLen + jLoad] : static_cast<AccT>(0);
+                sB[ty][tx] = (iLoad < qLen && d < dim) ? static_cast<AccT>(gradOut[iLoad * dim + d]) : static_cast<AccT>(0);
+                __syncthreads();
+
+                const int tileK = (qLen - iBase < TILE) ? static_cast<int>(qLen - iBase) : TILE;
+                for (int k = 0; k < tileK; ++k) {
+                    acc += sA[ty][k] * sB[k][tx];
+                }
+                __syncthreads();
+            }
+
+            if (j < kLen && d < dim) {
+                dLdV[j * dim + d] = static_cast<T>(acc);
+            }
+        }
+        return;
+    }
+
     const LongType total = kLen * dim;
     for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        const int j = idx / dim;
-        const int d = idx % dim;
+        const LongType j = idx / dim;
+        const LongType d = idx % dim;
 
         AccT acc = static_cast<AccT>(0);
         for (LongType i = 0; i < qLen; i++) {
@@ -185,11 +227,48 @@ SD_KERNEL void bpDLdQKernel(
 
     using AccT = typename AccType<T>::type;
 
+    if (blockDim.x == 256) {
+        constexpr int TILE = 16;
+        __shared__ AccT sA[TILE][TILE + 1];
+        __shared__ AccT sB[TILE][TILE + 1];
+
+        const int ty = static_cast<int>(threadIdx.x) >> 4;
+        const int tx = static_cast<int>(threadIdx.x) & 15;
+        const LongType tilesM = (qLen + TILE - 1) / TILE;
+        const LongType tilesN = (dim + TILE - 1) / TILE;
+        const LongType numTiles = tilesM * tilesN;
+
+        for (LongType tileIdx = blockIdx.x; tileIdx < numTiles; tileIdx += gridDim.x) {
+            const LongType i = (tileIdx / tilesN) * TILE + ty;
+            const LongType d = (tileIdx % tilesN) * TILE + tx;
+
+            AccT acc = static_cast<AccT>(0);
+            for (LongType jBase = 0; jBase < kLen; jBase += TILE) {
+                const LongType jA = jBase + tx;
+                sA[ty][tx] = (i < qLen && jA < kLen) ? dLdLogits[i * kLen + jA] : static_cast<AccT>(0);
+                const LongType jB = jBase + ty;
+                sB[ty][tx] = (jB < kLen && d < dim) ? static_cast<AccT>(K[jB * dim + d]) : static_cast<AccT>(0);
+                __syncthreads();
+
+                const int tileK = (kLen - jBase < TILE) ? static_cast<int>(kLen - jBase) : TILE;
+                for (int k = 0; k < tileK; ++k) {
+                    acc += sA[ty][k] * sB[k][tx];
+                }
+                __syncthreads();
+            }
+
+            if (i < qLen && d < dim) {
+                dLdQ[i * dim + d] = static_cast<T>(acc * static_cast<AccT>(scale));
+            }
+        }
+        return;
+    }
+
     const LongType total = qLen * dim;
     for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        const int i = idx / dim;
-        const int d = idx % dim;
+        const LongType i = idx / dim;
+        const LongType d = idx % dim;
 
         AccT acc = static_cast<AccT>(0);
         for (LongType j = 0; j < kLen; j++) {
@@ -212,11 +291,50 @@ SD_KERNEL void bpDLdKKernel(
 
     using AccT = typename AccType<T>::type;
 
+    if (blockDim.x == 256) {
+        constexpr int TILE = 16;
+        __shared__ AccT sA[TILE][TILE + 1];  // sA[jLocal][iLocal] = dLdLogits[iBase + iLocal, jBase + jLocal]
+        __shared__ AccT sB[TILE][TILE + 1];  // sB[iLocal][dLocal] = Q[iBase + iLocal, dBase + dLocal]
+
+        const int ty = static_cast<int>(threadIdx.x) >> 4;
+        const int tx = static_cast<int>(threadIdx.x) & 15;
+        const LongType tilesM = (kLen + TILE - 1) / TILE;
+        const LongType tilesN = (dim + TILE - 1) / TILE;
+        const LongType numTiles = tilesM * tilesN;
+
+        for (LongType tileIdx = blockIdx.x; tileIdx < numTiles; tileIdx += gridDim.x) {
+            const LongType jBase = (tileIdx / tilesN) * TILE;
+            const LongType dBase = (tileIdx % tilesN) * TILE;
+            const LongType j = jBase + ty;
+            const LongType d = dBase + tx;
+
+            AccT acc = static_cast<AccT>(0);
+            for (LongType iBase = 0; iBase < qLen; iBase += TILE) {
+                const LongType iLoad = iBase + ty;
+                const LongType jLoad = jBase + tx;
+                sA[tx][ty] = (iLoad < qLen && jLoad < kLen) ? dLdLogits[iLoad * kLen + jLoad] : static_cast<AccT>(0);
+                sB[ty][tx] = (iLoad < qLen && d < dim) ? static_cast<AccT>(Q[iLoad * dim + d]) : static_cast<AccT>(0);
+                __syncthreads();
+
+                const int tileK = (qLen - iBase < TILE) ? static_cast<int>(qLen - iBase) : TILE;
+                for (int k = 0; k < tileK; ++k) {
+                    acc += sA[ty][k] * sB[k][tx];
+                }
+                __syncthreads();
+            }
+
+            if (j < kLen && d < dim) {
+                dLdK[j * dim + d] = static_cast<T>(acc * static_cast<AccT>(scale));
+            }
+        }
+        return;
+    }
+
     const LongType total = kLen * dim;
     for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        const int j = idx / dim;
-        const int d = idx % dim;
+        const LongType j = idx / dim;
+        const LongType d = idx % dim;
 
         AccT acc = static_cast<AccT>(0);
         for (LongType i = 0; i < qLen; i++) {
