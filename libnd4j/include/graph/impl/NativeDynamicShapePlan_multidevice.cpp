@@ -47,6 +47,7 @@
 #include <system/common.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -59,6 +60,18 @@
 
 namespace sd {
 namespace graph {
+
+namespace {
+std::atomic<uint64_t> g_dspPlacementEpoch{1};
+}  // namespace
+
+uint64_t dspGetPlacementEpoch() {
+  return g_dspPlacementEpoch.load(std::memory_order_acquire);
+}
+
+void dspBumpPlacementEpoch() {
+  g_dspPlacementEpoch.fetch_add(1, std::memory_order_release);
+}
 
 namespace {
 
@@ -1048,6 +1061,7 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
              s <= mutableSeg.def.endSlot && s < numSlots_; s++) {
           slots_[s].targetDeviceId = sourceDevice;
         }
+        dspBumpPlacementEpoch();
         outputProducerStep.clear();  // placement changed; re-index producer devices
         // Rebind THIS segment's stream/workspace TLS to the new device too, so
         // the immediate re-run below and all later invocations land correctly.
@@ -1459,6 +1473,7 @@ void NativeDynamicShapePlan::platformCleanupMigratedInputs() {
                s <= segment.def.endSlot && s < numSlots_; s++) {
             slots_[s].targetDeviceId = sourceDevice;
           }
+          dspBumpPlacementEpoch();
         }
         segment.exec.captureRehomeSourceDevice = -1;
         segment.exec.captureRehomeTargetDevice = -1;
@@ -1741,6 +1756,7 @@ void NativeDynamicShapePlan::platformCleanupMigratedInputs() {
              s <= segment.def.endSlot && s < numSlots_; s++) {
           slots_[s].targetDeviceId = sourceDevice;
         }
+        dspBumpPlacementEpoch();
       }
       segment.exec.captureRehomeSourceDevice = -1;
       segment.exec.captureRehomeTargetDevice = -1;
@@ -1771,25 +1787,6 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
                   outputIdx, slotIdx, operation, detail.c_str());
     THROW_EXCEPTION(message);
   };
-  const int callerDevice = dspGetCurrentDevice();
-  if (callerDevice < 0) fail("get caller device", lastDispatchError());
-  NDArray* materializedView = nullptr;
-  // Restore the temporary and caller device on allocation/copy throws too.
-  // Delivery buffers themselves remain owned by the plan on every path.
-  struct DeliveryScope {
-    int device;
-    NDArray*& temporary;
-    ~DeliveryScope() {
-      delete temporary;
-      if (!selectDevice(device)) {
-        std::fprintf(stderr, "DSP output delivery device restore failed: %s\n",
-                     lastDispatchError().c_str());
-      }
-    }
-  } deliveryScope{callerDevice, materializedView};
-  auto restoreCallerDevice = [&]() {
-    if (!selectDevice(callerDevice)) fail("restore caller device", lastDispatchError());
-  };
 
   // Placement is a plan, not allocation provenance: boundary materialization
   // and views can reside elsewhere. Never migrate a captured source merely to
@@ -1802,15 +1799,53 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
   // Read before any device switch below. Requested outputs are delivered on the
   // plan's primary device: the device its caller executes on.
   const DspProducerStreams primaryProducers = platformPrimaryProducers();
-  const int deliveryDevice = primaryProducers.device >= 0 ? primaryProducers.device : callerDevice;
 
   // Only independent primary-device outputs can be delivered directly. Views
   // must be detached even on one device: replacing their internal slot after
   // capture invalidates the producer address baked into replay kernels.
-  if (sourceDevice == deliveryDevice && !arr->isView()) {
-    restoreCallerDevice();
+  // Check before querying/switching CUDA device: steady-state single-GPU plans
+  // deliver dozens of outputs per step with zero device switches.
+  const bool isView = arr->isView();
+  if (primaryProducers.device >= 0 && sourceDevice == primaryProducers.device && !isView) {
     return arr;
   }
+
+  const int callerDevice = dspGetCurrentDevice();
+  if (callerDevice < 0) fail("get caller device", lastDispatchError());
+  const int deliveryDevice = primaryProducers.device >= 0 ? primaryProducers.device : callerDevice;
+  if (sourceDevice == deliveryDevice && !isView) {
+    return arr;
+  }
+
+  NDArray* materializedView = nullptr;
+  int boundDevice = callerDevice;
+  // Restore the temporary and caller device on allocation/copy throws too.
+  // Delivery buffers themselves remain owned by the plan on every path.
+  struct DeliveryScope {
+    int device;
+    int& bound;
+    NDArray*& temporary;
+    ~DeliveryScope() {
+      delete temporary;
+      if (bound != device) {
+        if (!selectDevice(device)) {
+          std::fprintf(stderr, "DSP output delivery device restore failed: %s\n",
+                       lastDispatchError().c_str());
+        } else {
+          bound = device;
+        }
+      }
+    }
+  } deliveryScope{callerDevice, boundDevice, materializedView};
+  auto ensureBoundDevice = [&](int targetDevice, const char* op) {
+    if (boundDevice != targetDevice) {
+      if (!selectDevice(targetDevice)) fail(op, lastDispatchError());
+      boundDevice = targetDevice;
+    }
+  };
+  auto restoreCallerDevice = [&]() {
+    ensureBoundDevice(callerDevice, "restore caller device");
+  };
 
   // Delivery can change devices. Do not carry the caller's device-specific
   // DSP/gap stream across those switches. The producer ordering boundary
@@ -1822,7 +1857,7 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
   // 1. Switch to sourceDevice and order its transfer stream after the producers'
   // writes (device-side events, no host wait). Never drain the whole device
   // here: another plan may be capturing on it.
-  if (!selectDevice(sourceDevice)) fail("bind producer device", lastDispatchError());
+  ensureBoundDevice(sourceDevice, "bind producer device");
   const std::string producerError = platformOrderSourceProducers(sourceDevice, primaryProducers);
   if (!producerError.empty()) fail("order producer streams", producerError);
   {
@@ -1972,7 +2007,7 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
   // 2. Reuse one delivery allocation per requested output in this native plan.
   // Context output pointers are borrowed: Java copies them into separate arrays
   // and never deletes these NDArrays. A fresh allocation per call leaked here.
-  if (!selectDevice(deliveryDevice)) fail("bind delivery device", lastDispatchError());
+  ensureBoundDevice(deliveryDevice, "bind delivery device");
   if (outputIdx < 0 || outputIdx >= numRequestedOutputs_) {
     THROW_EXCEPTION("DSP output delivery failed: requested output index out of range");
   }

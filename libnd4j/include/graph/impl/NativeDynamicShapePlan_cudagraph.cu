@@ -564,6 +564,16 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
   // Wiring is immutable for a given (plan, slots_, numSlots_, totalOutputSlots_, startSlot, endSlot),
   // so caching eliminates the per-step O(numSlots) bitvector clear+rebuild and 2500-input scan
   // while producing a bit-identical FNV1A64 hash.
+  struct UniqueInputAddrSnap {
+    int srcIdx;
+    NDArray* arr;
+    DataBuffer* validDb;
+    void* special;
+    const LongType* shapeInfo;
+    LongType offset;
+    uint8_t isVar;
+    uint8_t isManaged;
+  };
   struct AddrKeySourceCacheEntry {
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
@@ -572,6 +582,13 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     int startSlot = 0;
     int endSlot = 0;
     std::vector<int> sources;
+    std::vector<int> uniqueSources;
+    bool snapValid = false;
+    bool snapCanClassify = false;
+    int snapNumExt = 0;
+    int snapVarSize = 0;
+    uint64_t snapKey = 0;
+    std::vector<UniqueInputAddrSnap> snapEntries;
   };
   static thread_local std::vector<AddrKeySourceCacheEntry> tl_addrKeyCache;
   AddrKeySourceCacheEntry* cached = nullptr;
@@ -603,12 +620,16 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     entry.totalOutputSlots = totalOutputSlots_;
     entry.startSlot = seg.def.startSlot;
     entry.endSlot = seg.def.endSlot;
+    std::unordered_set<int> seenSrc;
     for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
       NativeSlot& slot = slots_[s];
       for (int i = 0; i < slot.wiring.numInputs; i++) {
         int srcIdx = slot.wiring.inputSourceIndices[i];
         if (srcIdx < 0 || (srcIdx < totalOutputSlots_ && !isSegOutput[srcIdx])) {
           entry.sources.push_back(srcIdx);
+          if (seenSrc.insert(srcIdx).second) {
+            entry.uniqueSources.push_back(srcIdx);
+          }
         }
       }
     }
@@ -619,6 +640,52 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
 
   const bool canClassifyExternals = !externalInputIsVariable_.empty();
   const int varSize = static_cast<int>(externalInputIsVariable_.size());
+  if (cached->snapValid && cached->snapCanClassify == canClassifyExternals &&
+      cached->snapNumExt == numExt && cached->snapVarSize == varSize) {
+    bool exactMatch = true;
+    for (const auto& e : cached->snapEntries) {
+      NDArray* arr = nullptr;
+      uint8_t curVar = 0;
+      uint8_t curManaged = 0;
+      if (e.srcIdx < 0) {
+        if (canClassifyExternals) {
+          int extIdx = -(e.srcIdx + 1);
+          if (extIdx >= 0 && extIdx < numExt && extIdx < varSize) {
+            arr = externalInputs[extIdx];
+            if (arr != nullptr && externalInputIsVariable_[extIdx]) {
+              curVar = 1;
+              curManaged = isDeviceManagedExternalInput(extIdx, arr) ? 1 : 0;
+            }
+          }
+        }
+      } else if (e.srcIdx < totalOutputSlots_) {
+        arr = outputSlots_[e.srcIdx];
+      }
+      if (arr != e.arr || curVar != e.isVar || curManaged != e.isManaged) {
+        exactMatch = false;
+        break;
+      }
+      if (arr != nullptr && (!curVar || curManaged)) {
+        DataBuffer* db = arr->dataBuffer();
+        if (e.validDb == nullptr) {
+          if (db != nullptr && db->isValid()) {
+            exactMatch = false;
+            break;
+          }
+        } else {
+          if (db != e.validDb || !db->isValid() || db->special() != e.special ||
+              arr->shapeInfo() != e.shapeInfo || arr->offset() != e.offset) {
+            exactMatch = false;
+            break;
+          }
+        }
+      }
+    }
+    if (exactMatch) {
+      return cached->snapKey;
+    }
+  }
+
   for (int srcIdx : cached->sources) {
     if (srcIdx < 0) {
       if (!canClassifyExternals) continue;
@@ -639,6 +706,44 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
       }
     }
   }
+
+  cached->snapEntries.clear();
+  cached->snapEntries.reserve(cached->uniqueSources.size());
+  for (int srcIdx : cached->uniqueSources) {
+    UniqueInputAddrSnap s{};
+    s.srcIdx = srcIdx;
+    NDArray* arr = nullptr;
+    if (srcIdx < 0) {
+      if (canClassifyExternals) {
+        int extIdx = -(srcIdx + 1);
+        if (extIdx >= 0 && extIdx < numExt && extIdx < varSize) {
+          arr = externalInputs[extIdx];
+          if (arr != nullptr && externalInputIsVariable_[extIdx]) {
+            s.isVar = 1;
+            s.isManaged = isDeviceManagedExternalInput(extIdx, arr) ? 1 : 0;
+          }
+        }
+      }
+    } else if (srcIdx < totalOutputSlots_) {
+      arr = outputSlots_[srcIdx];
+    }
+    s.arr = arr;
+    if (arr != nullptr && (!s.isVar || s.isManaged)) {
+      DataBuffer* db = arr->dataBuffer();
+      if (db != nullptr && db->isValid()) {
+        s.validDb = db;
+        s.special = db->special();
+        s.shapeInfo = arr->shapeInfo();
+        s.offset = arr->offset();
+      }
+    }
+    cached->snapEntries.push_back(s);
+  }
+  cached->snapCanClassify = canClassifyExternals;
+  cached->snapNumExt = numExt;
+  cached->snapVarSize = varSize;
+  cached->snapKey = key;
+  cached->snapValid = true;
 
   return key;
 }
@@ -4824,9 +4929,23 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
 // in CUDA graph arg tables remain valid for the plan's lifetime regardless
 // of how Java allocates its input arrays.
 // ═══════════════════════════════════════════════════════════════════════════
+extern uint64_t dspGetPlacementEpoch();
+extern thread_local bool tl_preReplayLcAlreadyOrdered;
+extern thread_local cudaStream_t tl_preReplayOrderedLcStream;
+extern thread_local cudaStream_t tl_preReplayOrderedDspStream;
+extern thread_local bool tl_lastStagingIssuedDeviceWrites;
+
 DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     NDArray** externalArrays, int numExt, void* stream) {
+  const bool lcAlreadyOrderedHint = tl_preReplayLcAlreadyOrdered;
+  const cudaStream_t alreadyOrderedLcStream = tl_preReplayOrderedLcStream;
+  const cudaStream_t alreadyOrderedDspStream = tl_preReplayOrderedDspStream;
+  tl_preReplayLcAlreadyOrdered = false;
+  tl_preReplayOrderedLcStream = nullptr;
+  tl_preReplayOrderedDspStream = nullptr;
+  tl_lastStagingIssuedDeviceWrites = true;
   if (planLifecycle_.isSlotBySlot() || externalInputIsVariable_.empty() || numExt <= 0) {
+    tl_lastStagingIssuedDeviceWrites = false;
     return {externalArrays, DspStagingSyncStatus::NOT_REQUIRED, 0, false};
   }
 
@@ -4868,7 +4987,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
                 cudaErrorInvalidValue, "invalid_input_or_stream");
   }
 
-  const char* injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+  static const char* const injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
   auto faultRequested = [&](const char* name) {
     return injectedFault != nullptr && std::strcmp(injectedFault, name) == 0;
   };
@@ -4923,7 +5042,9 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     cudaStream_t captureProbe = cudaStr;
     auto* lcStreamPtr2 = LaunchContext::defaultContext()->getCudaStream();
     cudaStream_t lcStream2 = (lcStreamPtr2 != nullptr) ? *lcStreamPtr2 : nullptr;
-    if (lcStream2 != nullptr && lcStream2 != cudaStr &&
+    const bool skipRedundantLcOrder =
+        lcAlreadyOrderedHint && lcStream2 == alreadyOrderedLcStream && cudaStr == alreadyOrderedDspStream;
+    if (!skipRedundantLcOrder && lcStream2 != nullptr && lcStream2 != cudaStr &&
         !DebugHelper::streamIsBeingCaptured(&captureProbe)) {
       // An event belongs to the device current at its creation and cannot be
       // recorded on another device's stream; one thread stages for every GPU
@@ -5024,18 +5145,53 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // or staging an unrelated input can migrate a primary-only weight merely
   // by asking for specialBuffer(). Include shared inputs on each consumer
   // device; unassigned slots conservatively remain eligible on every device.
-  std::vector<bool> requiredOnDevice(static_cast<size_t>(numExt), false);
-  for (int s = 0; s < numSlots_; ++s) {
-    if (slots_[s].targetDeviceId >= 0 && slots_[s].targetDeviceId != currentDevice) continue;
-    const auto& wiring = slots_[s].wiring;
-    for (int j = 0; j < wiring.numInputs; ++j) {
-      const int source = wiring.inputSourceIndices[j];
-      if (source < 0) {
-        const int external = -(source + 1);
-        if (external >= 0 && external < numExt) requiredOnDevice[external] = true;
-      }
+  // Cache per (plan, slots_, numSlots_, numExt, currentDevice, placementEpoch)
+  // so steady-state replays do not scan 1,500+ slots on every step.
+  struct CachedRequiredOnDevice {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    int numSlots = 0;
+    int numExt = 0;
+    int device = -1;
+    uint64_t placementEpoch = 0;
+    std::vector<uint8_t> required;
+  };
+  static thread_local std::vector<CachedRequiredOnDevice> tl_requiredOnDeviceCache;
+  const uint64_t placementEpoch = dspGetPlacementEpoch();
+  const std::vector<uint8_t>* requiredOnDevicePtr = nullptr;
+  for (const auto& entry : tl_requiredOnDeviceCache) {
+    if (entry.plan == this && entry.slotsPtr == slots_ && entry.numSlots == numSlots_ &&
+        entry.numExt == numExt && entry.device == currentDevice &&
+        entry.placementEpoch == placementEpoch) {
+      requiredOnDevicePtr = &entry.required;
+      break;
     }
   }
+  if (requiredOnDevicePtr == nullptr) {
+    CachedRequiredOnDevice entry;
+    entry.plan = this;
+    entry.slotsPtr = slots_;
+    entry.numSlots = numSlots_;
+    entry.numExt = numExt;
+    entry.device = currentDevice;
+    entry.placementEpoch = placementEpoch;
+    entry.required.assign(static_cast<size_t>(numExt), 0);
+    for (int s = 0; s < numSlots_; ++s) {
+      if (slots_[s].targetDeviceId >= 0 && slots_[s].targetDeviceId != currentDevice) continue;
+      const auto& wiring = slots_[s].wiring;
+      for (int j = 0; j < wiring.numInputs; ++j) {
+        const int source = wiring.inputSourceIndices[j];
+        if (source < 0) {
+          const int external = -(source + 1);
+          if (external >= 0 && external < numExt) entry.required[static_cast<size_t>(external)] = 1;
+        }
+      }
+    }
+    if (tl_requiredOnDeviceCache.size() >= 64) tl_requiredOnDeviceCache.clear();
+    tl_requiredOnDeviceCache.push_back(std::move(entry));
+    requiredOnDevicePtr = &tl_requiredOnDeviceCache.back().required;
+  }
+  const std::vector<uint8_t>& requiredOnDevice = *requiredOnDevicePtr;
 
   if (faultRequested("allocation")) {
     return fail(DspStagingSyncStatus::ALLOCATION_FAILED,
@@ -5742,6 +5898,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
              static_cast<int>(cachedVariableExtIndices_.size()));
 
     stagingMaintainedThisExec_ = true;
+    tl_lastStagingIssuedDeviceWrites = (copiedCount > 0 || reboundCount > 0);
     return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, true};
   }
 

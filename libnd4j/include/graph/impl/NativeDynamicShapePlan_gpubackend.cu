@@ -2333,6 +2333,11 @@ static ReplaySchedule buildCompositeReplaySchedule(const GraphSegment& seg,
 }
 #endif  // HAVE_TRITON
 
+thread_local const NativeDynamicShapePlan* tl_verifiedSlotHashPlan = nullptr;
+thread_local int tl_verifiedSlotHashStartSlot = -1;
+thread_local int tl_verifiedSlotHashEndSlot = -1;
+thread_local LongType tl_verifiedSlotHashValue = 0;
+
 Status NativeDynamicShapePlan::compositeReplay(
     GraphSegment& seg, ReplaySchedule& sched,
     NDArray** externalArrays, int numExt, void* stream) {
@@ -2698,9 +2703,16 @@ Status NativeDynamicShapePlan::compositeReplay(
     // Same skip optimization for slot address hash (O(slotRange) per step).
     // Staging buffers isolate merged graphs from external address drift, so
     // the skip threshold works correctly regardless of merged graph presence.
-    bool skipSlotCheck = !mergedAddressValidationRequired &&
-                         (seg.exec.slotAddrStableCount >= kAddrStableSkipThreshold) &&
-                         ((seg.exec.executionCount % kAddrRecheckInterval) != 0);
+    const bool alreadyVerifiedByFastPath =
+        !mergedAddressValidationRequired &&
+        tl_verifiedSlotHashPlan == this &&
+        tl_verifiedSlotHashStartSlot == seg.def.startSlot &&
+        tl_verifiedSlotHashEndSlot == seg.def.endSlot &&
+        tl_verifiedSlotHashValue == seg.exec.capturedSlotAddrHash;
+    bool skipSlotCheck = alreadyVerifiedByFastPath ||
+                         (!mergedAddressValidationRequired &&
+                          (seg.exec.slotAddrStableCount >= kAddrStableSkipThreshold) &&
+                          ((seg.exec.executionCount % kAddrRecheckInterval) != 0));
     if (skipSlotCheck) {
       seg.exec.slotAddrStableCount++;
       slotAddressesVerified = true;

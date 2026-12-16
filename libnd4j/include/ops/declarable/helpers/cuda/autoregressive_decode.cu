@@ -277,6 +277,34 @@ static SD_KERNEL void updateAttentionMaskKernel(void* vMask,
     }
 }
 
+template <typename T>
+static SD_KERNEL void unmaskAttentionRangeKernel(void* vMask,
+                                                 LongType begin,
+                                                 LongType end,
+                                                 LongType maxKvLen) {
+    auto mask = reinterpret_cast<T*>(vMask);
+    begin = begin < 0 ? 0 : begin;
+    end = end > maxKvLen ? maxKvLen : end;
+    for (LongType position = begin + static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         position < end;
+         position += static_cast<LongType>(gridDim.x) * blockDim.x) {
+        mask[position] = static_cast<T>(1);
+    }
+}
+
+template <typename T>
+static void unmaskAttentionRangeLauncher(const cudaStream_t* stream,
+                                         void* vMask,
+                                         LongType begin,
+                                         LongType end,
+                                         LongType maxKvLen) {
+    begin = std::max<LongType>(0, begin);
+    end = std::min<LongType>(end, maxKvLen);
+    if (begin >= end) return;
+    const dim3 dims = getGridStrideLaunchDims("decode_mask_fill", end - begin);
+    unmaskAttentionRangeKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vMask, begin, end, maxKvLen);
+}
+
 /**
  * Launcher for updateAttentionMaskKernel - called via BUILD_SINGLE_SELECTOR.
  */
@@ -502,6 +530,20 @@ static void maskCausalRangeLauncher(const cudaStream_t* stream,
     float maskFill = (sizeof(T) == 2) ? -65504.0f : -1e9f;
     maskCausalRangeKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
         vMask, begin, end, maskLen, maskFill);
+}
+
+template <typename T>
+static void unmaskCausalRangeLauncher(const cudaStream_t* stream,
+                                      void* vMask,
+                                      LongType begin,
+                                      LongType end,
+                                      LongType maskLen) {
+    begin = std::max<LongType>(0, begin);
+    end = std::min<LongType>(end, maskLen);
+    if (begin >= end) return;
+    const dim3 dims = getGridStrideLaunchDims("decode_mask_fill", end - begin);
+    maskCausalRangeKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+        vMask, begin, end, maskLen, 0.0f);
 }
 
 /**
@@ -5937,35 +5979,41 @@ void autoregressiveDecode(
 
             // Advance and expose exactly the tokens that were actually stored. This
             // happens after rerun/state commit so rejected draft rows never become
-            // next-step inputs, even transiently.
-            decode::advancePositions(storedCount, currentPosition, config->planOwnsKvScatter,
-                [&](const decode::PositionUpdate& position) {
-                const LongType kvPos = position.written;
-                {
-                    const LongType cmPos = position.causal;
-                    if (causalMask != nullptr && cmPos >= 0 && cmPos < causalMaskLen) {
-                        NDArray::prepareSpecialUse({causalMask}, {causalMask});
-                        BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskLauncher,
-                                              (stream, causalMask->specialBuffer(), cmPos, causalMaskLen),
-                                              SD_FLOAT_TYPES);
-                        NDArray::registerSpecialUse({causalMask}, {causalMask});
-                    }
+            // next-step inputs, even transiently. Batch the contiguous range of
+            // storedCount positions into one launch per mask instead of up to
+            // 3*storedCount single-element launches.
+            if (storedCount > 0) {
+                const LongType writtenBegin = currentPosition;
+                const LongType writtenEnd = currentPosition + static_cast<LongType>(storedCount);
+                const LongType causalBegin = config->planOwnsKvScatter ? writtenBegin : (writtenBegin + 1);
+                const LongType causalEnd = config->planOwnsKvScatter ? writtenEnd : (writtenEnd + 1);
+                currentPosition = writtenEnd;
+
+                if (causalMask != nullptr && causalBegin < causalMaskLen && causalEnd > 0) {
+                    NDArray::prepareSpecialUse({causalMask}, {causalMask});
+                    BUILD_SINGLE_SELECTOR(causalMask->dataType(), unmaskCausalRangeLauncher,
+                                          (stream, causalMask->specialBuffer(),
+                                           causalBegin, causalEnd, causalMaskLen),
+                                          SD_FLOAT_TYPES);
+                    NDArray::registerSpecialUse({causalMask}, {causalMask});
                 }
-                if (!attnMaskAliasesCausal && kvPos >= 0 && kvPos < maxKvLen) {
+                if (!attnMaskAliasesCausal && writtenBegin < maxKvLen && writtenEnd > 0) {
                     NDArray::prepareSpecialUse({attentionMask}, {attentionMask});
-                    BUILD_SINGLE_SELECTOR(attentionMask->dataType(), updateAttentionMaskLauncher,
-                                          (stream, attentionMask->specialBuffer(), kvPos, maxKvLen),
+                    BUILD_SINGLE_SELECTOR(attentionMask->dataType(), unmaskAttentionRangeLauncher,
+                                          (stream, attentionMask->specialBuffer(),
+                                           writtenBegin, writtenEnd, maxKvLen),
                                           SD_COMMON_TYPES);
                     NDArray::registerSpecialUse({attentionMask}, {attentionMask});
                 }
-                if (attnMaskReformat != nullptr && kvPos >= 0 && kvPos < attnMaskReformatLen) {
+                if (attnMaskReformat != nullptr && writtenBegin < attnMaskReformatLen && writtenEnd > 0) {
                     NDArray::prepareSpecialUse({attnMaskReformat}, {attnMaskReformat});
-                    BUILD_SINGLE_SELECTOR(attnMaskReformat->dataType(), updateCausalMaskLauncher,
-                                          (stream, attnMaskReformat->specialBuffer(), kvPos, attnMaskReformatLen),
+                    BUILD_SINGLE_SELECTOR(attnMaskReformat->dataType(), unmaskCausalRangeLauncher,
+                                          (stream, attnMaskReformat->specialBuffer(),
+                                           writtenBegin, writtenEnd, attnMaskReformatLen),
                                           SD_FLOAT_TYPES);
                     NDArray::registerSpecialUse({attnMaskReformat}, {attnMaskReformat});
                 }
-                });
+            }
             // At a terminal boundary the window is no longer a verification
             // scratch mask: hide every unconsumed KV row, including accepted EOS.
             // Row zero now exposes exactly the committed prefix; publish it to

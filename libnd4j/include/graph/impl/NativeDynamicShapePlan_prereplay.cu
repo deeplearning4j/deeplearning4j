@@ -209,6 +209,11 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
 //                SBS_ON_LC_STREAM: execCtx->syncPhase == EXT_INPUTS_DONE; no
 //                  staging happened, so STAGING_DONE is never claimed for it.
 // ═══════════════════════════════════════════════════════════════════════════
+thread_local bool tl_preReplayLcAlreadyOrdered = false;
+thread_local cudaStream_t tl_preReplayOrderedLcStream = nullptr;
+thread_local cudaStream_t tl_preReplayOrderedDspStream = nullptr;
+thread_local bool tl_lastStagingIssuedDeviceWrites = true;
+
 DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
 
@@ -245,7 +250,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
                            target == ExecTarget::GRAPH_REPLAY);
   bool needsStaging     = (target == ExecTarget::GRAPH_CAPTURE ||
                            target == ExecTarget::GRAPH_REPLAY);
-  const char* injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
+  static const char* const injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
 
   // A single plan can dispatch adjacent graph segments on different CUDA
   // devices.  The per-execution sync phase is otherwise deduplicated across
@@ -307,6 +312,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   //
   // SBS_ON_LC_STREAM: ops execute on the LC stream — same as assign(). Same-
   // stream ordering is inherent, no cross-stream sync needed.
+  bool step1OrderedLcToDsp = false;
+  cudaStream_t step1OrderedLcStream = nullptr;
   if (needsCrossStream && !execCtx->isCrossStreamSynced()) {
     cudaStream_t defaultStream = nullptr;
     auto* defaultStreamPtr = LaunchContext::defaultContext()->getCudaStream();
@@ -340,10 +347,14 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
         return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
                 static_cast<int>(waitErr), false};
       }
+      step1OrderedLcToDsp = true;
+      step1OrderedLcStream = defaultStream;
       DSP_DIAG(STREAM_SYNC,
                "%s cross-stream sync: recordedOn=defaultStream=%p waitedOn=dspStream=%p",
                diagTag, (void*)defaultStream, (void*)cudaStr);
     } else if (defaultStream == cudaStr) {
+      step1OrderedLcToDsp = true;
+      step1OrderedLcStream = defaultStream;
       DSP_DIAG(STREAM_SYNC,
                "%s cross-stream sync: same stream=%p — no ordering needed",
                diagTag, (void*)defaultStream);
@@ -375,6 +386,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   // ── Step 2: Prepare external inputs through NDArray ownership ───────────
   // execute() owns normal H2D readiness. This path remains as a defensive
   // fallback for callers that enter replay preamble without that preparation.
+  bool step2AnyH2dNeeded = false;
   if (!execCtx->isExtInputsSynced()) {
     int prepared = 0, skipped = 0;
     std::vector<NDArray*> readList;
@@ -408,6 +420,10 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
           !externalInputIsPlaceholder_[idx] && db->deviceId() != execCtx->deviceId) {
         skipped++;
         return;
+      }
+      if (db == nullptr || !db->isSpecialActual() || db->special() == nullptr ||
+          (needsStaging && db->deviceId() != currentDevice)) {
+        step2AnyH2dNeeded = true;
       }
       readList.push_back(arr);
       prepared++;
@@ -489,8 +505,10 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     }
 
     if (!readList.empty()) {
-      NDArray::prepareSpecialUse({}, readList);
-      NDArray::registerSpecialUse({}, readList);
+      if (step2AnyH2dNeeded || executeCount_ < 2) {
+        NDArray::prepareSpecialUse({}, readList);
+        NDArray::registerSpecialUse({}, readList);
+      }
     }
     DSP_DIAG(EXECUTE, "%s: H2D prepare done — prepared=%d skipped=%d total=%d useVarFilter=%s execTarget=%s",
              diagTag, prepared, skipped, numExt,
@@ -510,6 +528,10 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   if (needsStaging && !execCtx->isStagingBuffersSynced()) {
     if (!planLifecycle_.isSlotBySlot() && !externalInputIsVariable_.empty()) {
       // A plan without external inputs stages nothing: its input array may be null.
+      tl_preReplayLcAlreadyOrdered = step1OrderedLcToDsp && !step2AnyH2dNeeded && (executeCount_ >= 2);
+      tl_preReplayOrderedLcStream = step1OrderedLcStream;
+      tl_preReplayOrderedDspStream = cudaStr;
+      tl_lastStagingIssuedDeviceWrites = true;
       DspStagingSyncResult stagingResult =
           ensureAndSyncStagingBuffers(externalArrays, numExt, activeStreamPtr);
       if (!stagingResult.ok() || (numExt > 0 && stagingResult.effectiveExternals == nullptr)) {
@@ -531,59 +553,65 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
             return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
                     static_cast<int>(cudaErrorUnknown), false};
           }
-          cudaStream_t readers[5] = {nullptr, nullptr, nullptr, nullptr, cudaStreamPerThread};
-          {
-            auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
-            readers[0] = lcStreamPtr != nullptr ? *lcStreamPtr : nullptr;
-          }
-          readers[1] = reinterpret_cast<cudaStream_t>(dspGetExecutionStream());
-          readers[2] = reinterpret_cast<cudaStream_t>(dspGetGapStream());
-          {
-            auto& launchBuffers = contextBuffersForCurrentDevice();
-            if (launchBuffers.isInitialized()) {
-              auto* launchStream = reinterpret_cast<cudaStream_t*>(launchBuffers.execStream());
-              readers[3] = launchStream != nullptr ? *launchStream : nullptr;
+          if (tl_lastStagingIssuedDeviceWrites) {
+            cudaStream_t readers[5] = {nullptr, nullptr, nullptr, nullptr, cudaStreamPerThread};
+            {
+              auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
+              readers[0] = lcStreamPtr != nullptr ? *lcStreamPtr : nullptr;
             }
-          }
-          cudaEvent_t orderEvt = orderEvent;
-          const bool ownsOrderEvt = orderEvt == nullptr;
-          cudaError_t orderErr = cudaSuccess;
-          int ordered = 0;
-          bool eventRecorded = false;
-          for (int r = 0; r < 5 && orderErr == cudaSuccess; r++) {
-            cudaStream_t reader = readers[r];
-            // nullptr would name the legacy stream, which implicitly orders against
-            // every blocking stream (and other threads' captures): never wait on it.
-            if (reader == nullptr || reader == cudaStr) continue;
-            bool duplicate = false;
-            for (int p = 0; p < r; p++) duplicate |= readers[p] == reader;
-            if (duplicate || DebugHelper::streamIsBeingCaptured(&reader)) continue;
-            if (!eventRecorded) {
-              if (ownsOrderEvt) orderErr = cudaEventCreateWithFlags(&orderEvt, cudaEventDisableTiming);
-              if (orderErr == cudaSuccess) orderErr = cudaEventRecord(orderEvt, cudaStr);
-              if (orderErr != cudaSuccess) break;
-              eventRecorded = true;
+            readers[1] = reinterpret_cast<cudaStream_t>(dspGetExecutionStream());
+            readers[2] = reinterpret_cast<cudaStream_t>(dspGetGapStream());
+            {
+              auto& launchBuffers = contextBuffersForCurrentDevice();
+              if (launchBuffers.isInitialized()) {
+                auto* launchStream = reinterpret_cast<cudaStream_t*>(launchBuffers.execStream());
+                readers[3] = launchStream != nullptr ? *launchStream : nullptr;
+              }
             }
-            orderErr = cudaStreamWaitEvent(reader, orderEvt, 0);
-            if (orderErr == cudaSuccess) ordered++;
-          }
-          if (ownsOrderEvt && orderEvt != nullptr) {
-            const cudaError_t destroyErr = cudaEventDestroy(orderEvt);
-            if (orderErr == cudaSuccess) orderErr = destroyErr;
-          }
-          if (orderErr != cudaSuccess) {
+            cudaEvent_t orderEvt = orderEvent;
+            const bool ownsOrderEvt = orderEvt == nullptr;
+            cudaError_t orderErr = cudaSuccess;
+            int ordered = 0;
+            bool eventRecorded = false;
+            for (int r = 0; r < 5 && orderErr == cudaSuccess; r++) {
+              cudaStream_t reader = readers[r];
+              // nullptr would name the legacy stream, which implicitly orders against
+              // every blocking stream (and other threads' captures): never wait on it.
+              if (reader == nullptr || reader == cudaStr) continue;
+              bool duplicate = false;
+              for (int p = 0; p < r; p++) duplicate |= readers[p] == reader;
+              if (duplicate || DebugHelper::streamIsBeingCaptured(&reader)) continue;
+              if (!eventRecorded) {
+                if (ownsOrderEvt) orderErr = cudaEventCreateWithFlags(&orderEvt, cudaEventDisableTiming);
+                if (orderErr == cudaSuccess) orderErr = cudaEventRecord(orderEvt, cudaStr);
+                if (orderErr != cudaSuccess) break;
+                eventRecorded = true;
+              }
+              orderErr = cudaStreamWaitEvent(reader, orderEvt, 0);
+              if (orderErr == cudaSuccess) ordered++;
+            }
+            if (ownsOrderEvt && orderEvt != nullptr) {
+              const cudaError_t destroyErr = cudaEventDestroy(orderEvt);
+              if (orderErr == cudaSuccess) orderErr = destroyErr;
+            }
+            if (orderErr != cudaSuccess) {
+              DSP_DIAG(STREAM_SYNC,
+                       "%s: staging stream ordering failed stream=%p err=%s",
+                       diagTag, (void*)cudaStr, cudaGetErrorString(orderErr));
+              DebugHelper::clearExpectedCudaError(orderErr,
+                  "NativeDynamicShapePlan_prereplay.cu: staging stream ordering failed");
+              stagingMaintainedThisExec_ = false;
+              return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
+                      static_cast<int>(orderErr), false};
+            }
             DSP_DIAG(STREAM_SYNC,
-                     "%s: staging stream ordering failed stream=%p err=%s",
-                     diagTag, (void*)cudaStr, cudaGetErrorString(orderErr));
-            DebugHelper::clearExpectedCudaError(orderErr,
-                "NativeDynamicShapePlan_prereplay.cu: staging stream ordering failed");
-            stagingMaintainedThisExec_ = false;
-            return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-                    static_cast<int>(orderErr), false};
+                     "%s: slot dispatch streams ordered after staging stream=%p (readers=%d, no host wait)",
+                     diagTag, (void*)cudaStr, ordered);
+          } else {
+            DSP_DIAG(STREAM_SYNC,
+                     "%s: staging issued zero D2D/rebound writes on stream=%p — reader stream wait skipped",
+                     diagTag, (void*)cudaStr);
           }
-          DSP_DIAG(STREAM_SYNC,
-                   "%s: slot dispatch streams ordered after staging stream=%p (readers=%d, no host wait)",
-                   diagTag, (void*)cudaStr, ordered);
         } else if (target == ExecTarget::GRAPH_CAPTURE) {
           DSP_DIAG(STREAM_SYNC,
                    "%s: GRAPH_CAPTURE: D2D staging ordered on capture stream=%p "

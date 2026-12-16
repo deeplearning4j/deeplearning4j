@@ -724,6 +724,11 @@ thread_local std::unordered_map<uint32_t, CrossDeviceRelayScratch> tl_crossDevic
 // Platform dispatch: Frozen graph fast path
 // ===============================================================================
 
+extern thread_local const NativeDynamicShapePlan* tl_verifiedSlotHashPlan;
+extern thread_local int tl_verifiedSlotHashStartSlot;
+extern thread_local int tl_verifiedSlotHashEndSlot;
+extern thread_local LongType tl_verifiedSlotHashValue;
+
 Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     NDArray** externalInputs, int numExternalInputs,
     NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
@@ -886,8 +891,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // but only when isShapesFrozen(). Once the plan enters REPLAYING, that guard
   // is false and the frozen fast path (this method) handles all execution -
   // so the refresh must happen here as well.
+  int totalRefreshedViews = 0;
   for (size_t ri = 0; ri < segments_.size(); ri++) {
-    refreshStaleViewWrappersInSegment(segments_[ri], syncResult.effectiveExternals, numExternalInputs);
+    totalRefreshedViews += refreshStaleViewWrappersInSegment(segments_[ri], syncResult.effectiveExternals, numExternalInputs);
   }
   tViewsRefreshed = stamp();
 
@@ -898,26 +904,42 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // NDArray objects backed by different DataBuffers), replaying the graph
   // would dereference stale device pointers -> CUDA error 700.
   //
-  // The normal (non-frozen) path in executeSegmentWithCudaGraph has this check
-  // and triggers recapture on drift. The frozen fast path must also check.
-  // On drift, return MAYBE to fall back to the normal path which handles
-  // invalidation and recapture properly.
+  // Match compositeReplay's stability contract (kAddrStableSkipThreshold=3,
+  // kAddrRecheckInterval=64): when refreshStaleViewWrappersInSegment made zero
+  // changes, no arg refresh is pending, and the segment's slot hash has already
+  // matched across >= 3 replays, skip the O(numSlots) hash except on every 64th
+  // execution. Any refreshed view or pending arg refresh always forces a full check.
+  static constexpr int kFastPathSlotStableSkipThreshold = 3;
+  static constexpr int kFastPathSlotRecheckInterval = 64;
   for (size_t segIdx = 0; segIdx < segments_.size(); segIdx++) {
     GraphSegment& seg = segments_[segIdx];
     if (seg.def.allFrozenConstants) continue;
     if (isTerminalOutcome(seg.exec.outcome) || !seg.def.isCapturable) continue;
     if (seg.exec.capturedSlotAddrHash == 0) continue;
 
-    LongType currentAddrHash = dspObservedSlotAddrHash(
-        slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
-        totalOutputSlots_);
-    if (seg.exec.slotAddrDrifted(currentAddrHash)) {
-      DSP_DIAG(EXECUTE,
-               "FROZEN_FAST_PATH: SLOT_ADDR_DRIFT for seg[%d-%d] "
-               "captured=0x%llx current=0x%llx - falling back to normal path for recapture",
-               seg.def.startSlot, seg.def.endSlot,
-               (long long)seg.exec.capturedSlotAddrHash, (long long)currentAddrHash);
-      return Status::MAYBE;
+    const bool skipSlotDriftCheck =
+        (totalRefreshedViews == 0) &&
+        !seg.exec.needsArgRefresh() &&
+        (seg.exec.slotAddrStableCount >= kFastPathSlotStableSkipThreshold) &&
+        ((seg.exec.executionCount % kFastPathSlotRecheckInterval) != 0);
+    if (!skipSlotDriftCheck) {
+      LongType currentAddrHash = dspObservedSlotAddrHash(
+          slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
+          totalOutputSlots_);
+      if (seg.exec.slotAddrDrifted(currentAddrHash)) {
+        seg.exec.slotAddrStableCount = 0;
+        DSP_DIAG(EXECUTE,
+                 "FROZEN_FAST_PATH: SLOT_ADDR_DRIFT for seg[%d-%d] "
+                 "captured=0x%llx current=0x%llx - falling back to normal path for recapture",
+                 seg.def.startSlot, seg.def.endSlot,
+                 (long long)seg.exec.capturedSlotAddrHash, (long long)currentAddrHash);
+        return Status::MAYBE;
+      }
+      // Monolithic segments do not enter compositeReplay, so advance their
+      // stability counter here once the hash matches.
+      if (seg.exec.replayHandle != nullptr && seg.exec.replayHandle->isReady()) {
+        seg.exec.slotAddrStableCount++;
+      }
     }
   }
 
@@ -1178,6 +1200,20 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         return Status::KERNEL_FAILURE;
       }
 
+      struct ScopedVerifiedSlotHash {
+        ScopedVerifiedSlotHash(const NativeDynamicShapePlan* plan, int startSlot, int endSlot, LongType hash) {
+          tl_verifiedSlotHashPlan = plan;
+          tl_verifiedSlotHashStartSlot = startSlot;
+          tl_verifiedSlotHashEndSlot = endSlot;
+          tl_verifiedSlotHashValue = hash;
+        }
+        ~ScopedVerifiedSlotHash() {
+          tl_verifiedSlotHashPlan = nullptr;
+          tl_verifiedSlotHashValue = 0;
+        }
+      } verifiedSlotHashGuard(
+          segIdx == 0 && seg.exec.capturedSlotAddrHash != 0 ? this : nullptr,
+          seg.def.startSlot, seg.def.endSlot, seg.exec.capturedSlotAddrHash);
       auto replayStatus = compositeReplay(seg, seg.exec.compositeReplaySchedule,
                                           externalInputs, numExternalInputs, stream);
       if (replayStatus == Status::MAYBE) {
