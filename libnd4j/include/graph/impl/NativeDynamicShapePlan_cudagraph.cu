@@ -574,6 +574,7 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     uint8_t isVar;
     uint8_t isManaged;
   };
+  extern uint64_t dspGetPlacementEpoch();
   struct AddrKeySourceCacheEntry {
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
@@ -581,6 +582,7 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     int totalOutputSlots = 0;
     int startSlot = 0;
     int endSlot = 0;
+    uint64_t placementEpoch = 0;
     std::vector<int> sources;
     std::vector<int> uniqueSources;
     bool snapValid = false;
@@ -591,11 +593,12 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     std::vector<UniqueInputAddrSnap> snapEntries;
   };
   static thread_local std::vector<AddrKeySourceCacheEntry> tl_addrKeyCache;
+  const uint64_t addrPlacementEpoch = dspGetPlacementEpoch();
   AddrKeySourceCacheEntry* cached = nullptr;
   for (auto& e : tl_addrKeyCache) {
     if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
         e.totalOutputSlots == totalOutputSlots_ && e.startSlot == seg.def.startSlot &&
-        e.endSlot == seg.def.endSlot) {
+        e.endSlot == seg.def.endSlot && e.placementEpoch == addrPlacementEpoch) {
       cached = &e;
       break;
     }
@@ -620,6 +623,7 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     entry.totalOutputSlots = totalOutputSlots_;
     entry.startSlot = seg.def.startSlot;
     entry.endSlot = seg.def.endSlot;
+    entry.placementEpoch = addrPlacementEpoch;
     std::unordered_set<int> seenSrc;
     for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
       NativeSlot& slot = slots_[s];
@@ -4083,12 +4087,15 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
     size_t auditSize = 0;
     int startSlot = 0;
     int endSlot = 0;
+    uint64_t placementEpoch = 0;
     bool coversRange = false;
     std::vector<int> outputSlotsToTick;
     std::vector<int> writtenInputSlots;
     std::vector<size_t> step2AuditIndices;
   };
+  extern uint64_t dspGetPlacementEpoch();
   static thread_local std::vector<CachedPostReplayFixupPlan> tl_fixupPlanCache;
+  const uint64_t fixupPlacementEpoch = dspGetPlacementEpoch();
   CachedPostReplayFixupPlan* cachedPlan = nullptr;
   if (audit != nullptr) {
     const ::sd::cuda::CaptureAuditEntry* auditData = audit->data();
@@ -4097,7 +4104,8 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       if (p.plan == this && p.slotsPtr == slots_ && p.numSlots == numSlots_ &&
           p.totalOutputSlots == totalOutputSlots_ && p.auditVec == audit &&
           p.auditData == auditData && p.auditSize == auditSize &&
-          p.startSlot == startSlot && p.endSlot == endSlot) {
+          p.startSlot == startSlot && p.endSlot == endSlot &&
+          p.placementEpoch == fixupPlacementEpoch) {
         cachedPlan = &p;
         break;
       }
@@ -4113,6 +4121,7 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       planEntry.auditSize = auditSize;
       planEntry.startSlot = startSlot;
       planEntry.endSlot = endSlot;
+      planEntry.placementEpoch = fixupPlacementEpoch;
 
       std::vector<uint8_t> seenStep(static_cast<size_t>(std::max(0, numSlots_)), 0);
       std::vector<uint8_t> seenOut(static_cast<size_t>(std::max(0, totalOutputSlots_)), 0);

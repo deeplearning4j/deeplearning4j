@@ -13259,6 +13259,10 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
       for (int s = segment.def.startSlot; s <= segment.def.endSlot; s++) {
         slots_[s].targetDeviceId = targetDevice;
       }
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
+      extern void dspBumpPlacementEpoch();
+      dspBumpPlacementEpoch();
+#endif
       segment.exec.captureRehomePending = true;
       segment.exec.captureRehomeCommitted = false;
 
@@ -13284,6 +13288,10 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
         for (int i = 0; i < segSlots && i < static_cast<int>(originalTargets.size()); i++) {
           slots_[segment.def.startSlot + i].targetDeviceId = originalTargets[i];
         }
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
+        extern void dspBumpPlacementEpoch();
+        dspBumpPlacementEpoch();
+#endif
         segment.exec.captureRehomePending = false;
         segment.exec.captureRehomeCommitted = false;
         segment.exec.captureRehomeSourceDevice = -1;

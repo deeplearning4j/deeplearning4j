@@ -2991,15 +2991,19 @@ void NativeDynamicShapePlan::platformCleanupSegmentForRebuild(GraphSegment& seg)
 // Platform dispatch: Plan resource cleanup (destructor)
 // ===============================================================================
 
+extern void dspBumpPlacementEpoch();
+
 void NativeDynamicShapePlan::platformFreePlanResources() {
   DSP_DIAG(MEMORY, "platformFreePlanResources: segments=%d slots=%d outputs=%d",
            (int)segments_.size(), numSlots_, totalOutputSlots_);
 
-  // This teardown frees the plan's constant DataBuffers; their heap addresses
-  // will be reused. Invalidate every thread's cast-cache skip-assign guards
-  // (pointer-identity keyed) so a successor plan's same-shape constant at a
-  // recycled address cannot silently reuse THIS plan's cast weight values.
+  // This teardown frees the plan's constant DataBuffers and slot arrays; their
+  // heap addresses will be reused. Invalidate every thread's cast-cache
+  // skip-assign guards and pointer-keyed placement/addr/fixup caches so a
+  // successor plan at a recycled address cannot silently reuse THIS plan's
+  // cached state.
   MmulHelper::bumpCastCacheEpoch();
+  dspBumpPlacementEpoch();
 
   // Drain any pending GPU work on the plan's owned stream BEFORE destroying
   // any resources.  Without this, in-flight kernels or CUDA graph replays
