@@ -3811,38 +3811,56 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
     }
     tl_cublasWorkspacePtr = cublasWorkspaceBuffer_;
     tl_cublasWorkspaceSize = cublasWorkspaceSize_;
-    // (1) Force bitwise-reproducible algorithms on the handle this thread already holds on
-    // the primary device. Entry must NOT create one: cublasCreate allocates device memory
-    // outside the memory pool (no failover), and the primary device may run no GEMM at all
-    // (multi-GPU placement moved them to another device). A handle acquired later in this
-    // execution gets PEDANTIC from CublasHelper::handle() (the deterministic window below is
-    // open by then) and the workspace from tl_cublasWorkspacePtr at every GEMM's
-    // cublasSetStream + reapply.
+    // The explicit fast-math opt-in (cublasTf32Enabled, e.g. applyOptimalLLMConfig)
+    // chooses Tensor Core throughput (TF32 / FP16xFP16->FP32 in ggml_qmatmul) over
+    // PEDANTIC bitwise determinism — matching CublasHelper::inDeterministicWindow().
+    // Keep the plan's pre-allocated cuBLAS workspace bound so CUDA graph capture still
+    // performs zero capture-time workspace allocations, without clamping handles to
+    // CUBLAS_PEDANTIC_MATH or setting tl_cublasLtDisabled=true (which blocked both
+    // CUBLAS_GEMM_DEFAULT_TENSOR_OP and ggml_qmatmul's FP16 Tensor Core prefill path).
+    const bool fastMathOptIn = sd::Environment::getInstance().cublasTf32Enabled();
     auto* handlePtr = reinterpret_cast<cublasHandle_t*>(CublasHelper::getInstance().existingHandle());
-    if (handlePtr != nullptr) {
-      // ZLUDA has no PEDANTIC math mode (supportsCublasPedanticMathMode): the set below returns
-      // NOT_SUPPORTED there, and the GEMM's VENDOR order (nativeContractionOrder) — never an
-      // assumed-deterministic one — is the contract.
-      if (!zluda::supportsCublasPedanticMathMode()) {
-        DSP_DIAG(EXECUTE, "CUBLAS_HANDLE_MODE: ZLUDA declines the plan's PEDANTIC math mode; the GEMMs run "
-                 "with the handle's previous mode while the plan executes");
+    if (!fastMathOptIn) {
+      // (1) Force bitwise-reproducible algorithms on the handle this thread already holds on
+      // the primary device. Entry must NOT create one: cublasCreate allocates device memory
+      // outside the memory pool (no failover), and the primary device may run no GEMM at all
+      // (multi-GPU placement moved them to another device). A handle acquired later in this
+      // execution gets PEDANTIC from CublasHelper::handle() (the deterministic window below is
+      // open by then) and the workspace from tl_cublasWorkspacePtr at every GEMM's
+      // cublasSetStream + reapply.
+      if (handlePtr != nullptr) {
+        // ZLUDA has no PEDANTIC math mode (supportsCublasPedanticMathMode): the set below returns
+        // NOT_SUPPORTED there, and the GEMM's VENDOR order (nativeContractionOrder) — never an
+        // assumed-deterministic one — is the contract.
+        if (!zluda::supportsCublasPedanticMathMode()) {
+          DSP_DIAG(EXECUTE, "CUBLAS_HANDLE_MODE: ZLUDA declines the plan's PEDANTIC math mode; the GEMMs run "
+                   "with the handle's previous mode while the plan executes");
+        }
+        cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_PEDANTIC_MATH));
+        cublasSetWorkspace(*handlePtr, cublasWorkspaceBuffer_, cublasWorkspaceSize_);
       }
-      cublasSetMathMode(*handlePtr, zluda::cublasHandleMathMode(CUBLAS_PEDANTIC_MATH));
-      cublasSetWorkspace(*handlePtr, cublasWorkspaceBuffer_, cublasWorkspaceSize_);
+      // (3) Force CUBLAS_GEMM_DEFAULT
+      tl_cublasLtDisabled = true;
+      // (4) Open the process-global deterministic window: cuBLAS handles are
+      // THREAD-LOCAL, so the PEDANTIC set above only covers THIS thread. Gap
+      // GEMMs dispatched from executor/pool threads acquire their own handles -
+      // CublasHelper::handle() applies PEDANTIC to any handle acquired while
+      // the window is open; otherwise off-thread GEMMs run DEFAULT/TF32 against
+      // the PEDANTIC reference, producing bit-identical batch-only drift.
+      CublasHelper::enterDeterministicWindow();
+      DSP_DIAG(EXECUTE, "platformBeginExecution: deterministic cuBLAS for mode=%d "
+               "(PEDANTIC_MATH + workspace=%p size=%zuMB + GEMM_DEFAULT + global window)",
+               static_cast<int>(graphExecutionMode_),
+               cublasWorkspaceBuffer_, cublasWorkspaceSize_ / (1024*1024));
+    } else {
+      if (handlePtr != nullptr) {
+        cublasSetWorkspace(*handlePtr, cublasWorkspaceBuffer_, cublasWorkspaceSize_);
+      }
+      DSP_DIAG(EXECUTE, "platformBeginExecution: fast-math cuBLAS for mode=%d "
+               "(cublasTf32Enabled=1, workspace=%p size=%zuMB, Tensor Cores enabled)",
+               static_cast<int>(graphExecutionMode_),
+               cublasWorkspaceBuffer_, cublasWorkspaceSize_ / (1024*1024));
     }
-    // (3) Force CUBLAS_GEMM_DEFAULT
-    tl_cublasLtDisabled = true;
-    // (4) Open the process-global deterministic window: cuBLAS handles are
-    // THREAD-LOCAL, so the PEDANTIC set above only covers THIS thread. Gap
-    // GEMMs dispatched from executor/pool threads acquire their own handles -
-    // CublasHelper::handle() applies PEDANTIC to any handle acquired while
-    // the window is open; otherwise off-thread GEMMs run DEFAULT/TF32 against
-    // the PEDANTIC reference, producing bit-identical batch-only drift.
-    CublasHelper::enterDeterministicWindow();
-    DSP_DIAG(EXECUTE, "platformBeginExecution: deterministic cuBLAS for mode=%d "
-             "(PEDANTIC_MATH + workspace=%p size=%zuMB + GEMM_DEFAULT + global window)",
-             static_cast<int>(graphExecutionMode_),
-             cublasWorkspaceBuffer_, cublasWorkspaceSize_ / (1024*1024));
   }
 
   // Reset FP16 cast-cache indices at plan execution boundary. This resets the

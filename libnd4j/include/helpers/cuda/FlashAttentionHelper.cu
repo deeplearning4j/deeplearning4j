@@ -1583,8 +1583,8 @@ constexpr int GQA_SPLITK_MAX_GROUP_VCOLS = 32;  // max G * ceil(valueDim / 32) i
 // increasing numSplits by Gx to saturate all SMs on long KV caches.
 // Outputs the exact same (partialOut, partialMax, partialSum) layout consumed by
 // fusedGQADecodeSplitCombineKernel.
-template <typename T, typename KV, typename B>
-SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKernel(
+template <typename T, typename KV, typename B, int kG = 0, int kDimCols = 0>
+SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKernel(
     const T* __restrict__ query,
     const KV* __restrict__ key,
     const KV* __restrict__ value,
@@ -1615,14 +1615,17 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
     const LongType biasStride0, const LongType biasStride1, const LongType biasStride3,
     int32_t* __restrict__ status) {
   using AccT = typename FlashAccType<T>::type;
+  constexpr int kMaxG = (kG > 0) ? kG : GQA_SPLITK_MAX_GROUP;
+  constexpr int kMaxCols = (kDimCols > 0) ? kDimCols : GQA_SPLITK_MAX_DIM_PER_LANE;
+  constexpr int kMaxGroupVCols = (kG > 0 && kDimCols > 0) ? (kG * kDimCols) : GQA_SPLITK_MAX_GROUP_VCOLS;
 
   const int splitIdx = static_cast<int>(blockIdx.x);
   const LongType kvHead = static_cast<LongType>(blockIdx.y);
   const LongType batchIdx = static_cast<LongType>(blockIdx.z);
   if (splitIdx >= numSplits || kvHead >= numKvHeads || batchIdx >= batch) return;
 
-  const int G = static_cast<int>(headsPerKvHead);
-  const LongType h0 = kvHead * headsPerKvHead;
+  const int G = (kG > 0) ? kG : static_cast<int>(headsPerKvHead);
+  const LongType h0 = kvHead * static_cast<LongType>(G);
 
   const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, 1);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
@@ -1667,8 +1670,8 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
       ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
       : nullptr;
 
-  const int qCols = static_cast<int>((headDim + WARP_SIZE - 1) / WARP_SIZE);
-  const int vCols = static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
+  const int qCols = (kDimCols > 0) ? kDimCols : static_cast<int>((headDim + WARP_SIZE - 1) / WARP_SIZE);
+  const int vCols = (kDimCols > 0) ? kDimCols : static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
 
   extern __shared__ char gqaSplitSharedMem[];
   AccT* qSmem = reinterpret_cast<AccT*>(gqaSplitSharedMem);
@@ -1692,11 +1695,14 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
   }
   __syncthreads();
 
-  AccT runMax[GQA_SPLITK_MAX_GROUP];
-  AccT runSum[GQA_SPLITK_MAX_GROUP];
-  for (int g = 0; g < G; ++g) {
-    runMax[g] = masked;
-    runSum[g] = static_cast<AccT>(0);
+  AccT runMax[kMaxG];
+  AccT runSum[kMaxG];
+#pragma unroll
+  for (int g = 0; g < kMaxG; ++g) {
+    if (g < G) {
+      runMax[g] = masked;
+      runSum[g] = static_cast<AccT>(0);
+    }
   }
 
   for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += GQA_SPLITK_TILE_KV) {
@@ -1708,8 +1714,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
       const LongType kvIdx = kvStart + r;
       if (flashWindowKeyExcluded(queryPosition, kvIdx, isCausal, windowSize)) {
         if (lane == 0) {
-          for (int g = 0; g < G; ++g) {
-            sharedScores[g * GQA_SPLITK_TILE_KV + r] = masked;
+#pragma unroll
+          for (int g = 0; g < kMaxG; ++g) {
+            if (g < G) sharedScores[g * GQA_SPLITK_TILE_KV + r] = masked;
           }
         }
         continue;
@@ -1717,41 +1724,58 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
 
       const LongType windowIndex = kvIdx - currentStart;
       const bool fromWindow = validCurrentWindow && windowIndex >= 0 && windowIndex < currentSeq;
-      AccT kReg[GQA_SPLITK_MAX_DIM_PER_LANE];
+      AccT kReg[kMaxCols];
       if (fromWindow) {
         const T* Krow = currentKBase + windowIndex * currentKStride1;
         if (currentKStride3 == 1) {
-          for (int c = 0; c < qCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            kReg[c] = (d < headDim) ? static_cast<AccT>(Krow[d]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < qCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              kReg[c] = (kDimCols > 0 || d < headDim) ? static_cast<AccT>(Krow[d]) : static_cast<AccT>(0);
+            }
           }
         } else {
-          for (int c = 0; c < qCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            kReg[c] = (d < headDim) ? static_cast<AccT>(Krow[d * currentKStride3]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < qCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              kReg[c] = (kDimCols > 0 || d < headDim) ? static_cast<AccT>(Krow[d * currentKStride3]) : static_cast<AccT>(0);
+            }
           }
         }
       } else {
         const KV* Krow = Kbase + kvIdx * kStride1;
         if (kStride3 == 1) {
-          for (int c = 0; c < qCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            kReg[c] = (d < headDim) ? static_cast<AccT>(Krow[d]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < qCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              kReg[c] = (kDimCols > 0 || d < headDim) ? static_cast<AccT>(Krow[d]) : static_cast<AccT>(0);
+            }
           }
         } else {
-          for (int c = 0; c < qCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            kReg[c] = (d < headDim) ? static_cast<AccT>(Krow[d * kStride3]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < qCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              kReg[c] = (kDimCols > 0 || d < headDim) ? static_cast<AccT>(Krow[d * kStride3]) : static_cast<AccT>(0);
+            }
           }
         }
       }
 
-      for (int g = 0; g < G; ++g) {
+#pragma unroll
+      for (int g = 0; g < kMaxG; ++g) {
+        if (g >= G) break;
         const AccT* qg = qSmem + static_cast<LongType>(g) * headDim;
         AccT dot = static_cast<AccT>(0);
-        for (int c = 0; c < qCols; ++c) {
-          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-          if (d < headDim) dot += qg[d] * kReg[c];
+#pragma unroll
+        for (int c = 0; c < kMaxCols; ++c) {
+          if (c < qCols) {
+            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+            if (kDimCols > 0 || d < headDim) dot += qg[d] * kReg[c];
+          }
         }
         for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
           dot += __shfl_down_sync(0xffffffff, dot, offset);
@@ -1769,7 +1793,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
     __syncthreads();
 
     // Step 2: Tile max across all 128 threads for all G heads (single barrier).
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kMaxG; ++g) {
+      if (g >= G) break;
       AccT localMax = (tid < tileSize) ? sharedScores[g * GQA_SPLITK_TILE_KV + tid] : masked;
       for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
         localMax = kernelspec::softmaxRowMax(softmax, localMax, __shfl_down_sync(0xffffffff, localMax, offset));
@@ -1779,8 +1805,10 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
     __syncthreads();
 
     // Step 3: Exp weights + tile sum across all 128 threads for all G heads (single barrier).
-    decltype(kernelspec::onlineSoftmaxFrame(softmax, runMax[0], runSum[0], runMax[0])) frames[GQA_SPLITK_MAX_GROUP];
-    for (int g = 0; g < G; ++g) {
+    decltype(kernelspec::onlineSoftmaxFrame(softmax, runMax[0], runSum[0], runMax[0])) frames[kMaxG];
+#pragma unroll
+    for (int g = 0; g < kMaxG; ++g) {
+      if (g >= G) break;
       AccT tileMax = warpMax[g * GQA_SPLITK_WARPS];
       for (int w = 1; w < GQA_SPLITK_WARPS; ++w) {
         tileMax = kernelspec::softmaxRowMax(softmax, tileMax, warpMax[g * GQA_SPLITK_WARPS + w]);
@@ -1798,9 +1826,11 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
     }
     __syncthreads();
 
-    AccT accWeight[GQA_SPLITK_MAX_GROUP];
-    AccT wScale[GQA_SPLITK_MAX_GROUP];
-    for (int g = 0; g < G; ++g) {
+    AccT accWeight[kMaxG];
+    AccT wScale[kMaxG];
+#pragma unroll
+    for (int g = 0; g < kMaxG; ++g) {
+      if (g >= G) break;
       const AccT tileSum = warpSum[g * GQA_SPLITK_WARPS + 0] + warpSum[g * GQA_SPLITK_WARPS + 1] +
                            warpSum[g * GQA_SPLITK_WARPS + 2] + warpSum[g * GQA_SPLITK_WARPS + 3];
       const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frames[g], tileSum, /*normalizeBeforePv=*/true);
@@ -1811,14 +1841,19 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
     }
 
     // Step 4: Warp-cooperative P @ V — load each V row ONCE for all G query heads.
-    AccT warpV[GQA_SPLITK_MAX_GROUP_VCOLS];
+    AccT warpV[kMaxGroupVCols];
     const int totalWarpV = G * vCols;
-    for (int i = 0; i < totalWarpV; ++i) warpV[i] = static_cast<AccT>(0);
+#pragma unroll
+    for (int i = 0; i < kMaxGroupVCols; ++i) {
+      if (i < totalWarpV) warpV[i] = static_cast<AccT>(0);
+    }
 
     for (int r = warpId; r < tileSize; r += GQA_SPLITK_WARPS) {
-      AccT w[GQA_SPLITK_MAX_GROUP];
+      AccT w[kMaxG];
       bool anyNonZero = false;
-      for (int g = 0; g < G; ++g) {
+#pragma unroll
+      for (int g = 0; g < kMaxG; ++g) {
+        if (g >= G) break;
         w[g] = sharedScores[g * GQA_SPLITK_TILE_KV + r] * wScale[g];
         if (w[g] != static_cast<AccT>(0)) anyNonZero = true;
       }
@@ -1827,48 +1862,70 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
       const LongType kvIdx = kvStart + r;
       const LongType windowIndex = kvIdx - currentStart;
       const bool fromWindow = validCurrentWindow && windowIndex >= 0 && windowIndex < currentSeq;
-      AccT vReg[GQA_SPLITK_MAX_DIM_PER_LANE];
+      AccT vReg[kMaxCols];
       if (fromWindow) {
         const T* Vrow = currentVBase + windowIndex * currentVStride1;
         if (currentVStride3 == 1) {
-          for (int c = 0; c < vCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            vReg[c] = (d < valueDim) ? static_cast<AccT>(Vrow[d]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < vCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              vReg[c] = (kDimCols > 0 || d < valueDim) ? static_cast<AccT>(Vrow[d]) : static_cast<AccT>(0);
+            }
           }
         } else {
-          for (int c = 0; c < vCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            vReg[c] = (d < valueDim) ? static_cast<AccT>(Vrow[d * currentVStride3]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < vCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              vReg[c] = (kDimCols > 0 || d < valueDim) ? static_cast<AccT>(Vrow[d * currentVStride3]) : static_cast<AccT>(0);
+            }
           }
         }
       } else {
         const KV* Vrow = Vbase + kvIdx * vStride1;
         if (vStride3 == 1) {
-          for (int c = 0; c < vCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            vReg[c] = (d < valueDim) ? static_cast<AccT>(Vrow[d]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < vCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              vReg[c] = (kDimCols > 0 || d < valueDim) ? static_cast<AccT>(Vrow[d]) : static_cast<AccT>(0);
+            }
           }
         } else {
-          for (int c = 0; c < vCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            vReg[c] = (d < valueDim) ? static_cast<AccT>(Vrow[d * vStride3]) : static_cast<AccT>(0);
+#pragma unroll
+          for (int c = 0; c < kMaxCols; ++c) {
+            if (c < vCols) {
+              const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+              vReg[c] = (kDimCols > 0 || d < valueDim) ? static_cast<AccT>(Vrow[d * vStride3]) : static_cast<AccT>(0);
+            }
           }
         }
       }
 
-      for (int g = 0; g < G; ++g) {
+#pragma unroll
+      for (int g = 0; g < kMaxG; ++g) {
+        if (g >= G) break;
         const AccT wg = w[g];
-        for (int c = 0; c < vCols; ++c) {
-          warpV[g * vCols + c] += wg * vReg[c];
+#pragma unroll
+        for (int c = 0; c < kMaxCols; ++c) {
+          if (c < vCols) {
+            warpV[g * vCols + c] += wg * vReg[c];
+          }
         }
       }
     }
 
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kMaxG; ++g) {
+      if (g >= G) break;
       AccT* dstWarp = warpBuf + (static_cast<LongType>(g) * GQA_SPLITK_WARPS + warpId) * valueDim;
-      for (int c = 0; c < vCols; ++c) {
-        const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-        if (d < valueDim) dstWarp[d] = warpV[g * vCols + c];
+#pragma unroll
+      for (int c = 0; c < kMaxCols; ++c) {
+        if (c < vCols) {
+          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+          if (kDimCols > 0 || d < valueDim) dstWarp[d] = warpV[g * vCols + c];
+        }
       }
     }
     __syncthreads();
@@ -1878,12 +1935,15 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 2) void fusedGQADecodeGqaSplitKe
       const AccT* headWarpBase = warpBuf + static_cast<LongType>(g) * GQA_SPLITK_WARPS * valueDim;
       AccT* headRunOut = runOutSmem + static_cast<LongType>(g) * valueDim;
       const AccT aw = accWeight[g];
-      for (int c = 0; c < vCols; ++c) {
-        const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-        if (d < valueDim) {
-          const AccT tileD = headWarpBase[d] + headWarpBase[valueDim + d] +
-                             headWarpBase[2 * valueDim + d] + headWarpBase[3 * valueDim + d];
-          headRunOut[d] = headRunOut[d] * aw + tileD;
+#pragma unroll
+      for (int c = 0; c < kMaxCols; ++c) {
+        if (c < vCols) {
+          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+          if (kDimCols > 0 || d < valueDim) {
+            const AccT tileD = headWarpBase[d] + headWarpBase[valueDim + d] +
+                               headWarpBase[2 * valueDim + d] + headWarpBase[3 * valueDim + d];
+            headRunOut[d] = headRunOut[d] * aw + tileD;
+          }
         }
       }
     }
@@ -2188,36 +2248,50 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
   const FlashSoftmaxLane<AccT> softmax{};
   const LongType headBase = (batchIdx * numQHeads + qHead) * static_cast<LongType>(numSplits);
 
-  if (numSplits <= 32 && blockDim.x >= 32) {
-    __shared__ AccT sWeights[32];
+  if (numSplits <= 64 && blockDim.x >= 32) {
+    __shared__ AccT sWeights[64];
     __shared__ AccT sGlobalSum;
     if (threadIdx.x < 32) {
       const int lane = static_cast<int>(threadIdx.x);
       const AccT masked = kernelspec::softmaxMaskedScore(softmax);
-      bool active = false;
-      AccT m_s = masked;
-      AccT l_s = static_cast<AccT>(0);
+      bool active0 = false, active1 = false;
+      AccT m0 = masked, l0 = static_cast<AccT>(0);
+      AccT m1 = masked, l1 = static_cast<AccT>(0);
       if (lane < numSplits) {
-        const LongType idx = headBase + static_cast<LongType>(lane);
-        m_s = partialMax[idx];
-        l_s = partialSum[idx];
-        active = !(l_s == static_cast<AccT>(0) && !sd::math::sd_isnan(m_s) && !sd::math::sd_isnan(l_s));
+        const LongType idx0 = headBase + static_cast<LongType>(lane);
+        m0 = partialMax[idx0];
+        l0 = partialSum[idx0];
+        active0 = !(l0 == static_cast<AccT>(0) && !sd::math::sd_isnan(m0) && !sd::math::sd_isnan(l0));
       }
-      AccT laneMax = active ? m_s : masked;
+      if (lane + 32 < numSplits) {
+        const LongType idx1 = headBase + static_cast<LongType>(lane + 32);
+        m1 = partialMax[idx1];
+        l1 = partialSum[idx1];
+        active1 = !(l1 == static_cast<AccT>(0) && !sd::math::sd_isnan(m1) && !sd::math::sd_isnan(l1));
+      }
+      AccT laneMax = active0 ? m0 : masked;
+      if (active1) {
+        if (sd::math::sd_isnan(m1) || (!sd::math::sd_isnan(laneMax) && m1 > laneMax)) {
+          laneMax = m1;
+        }
+      }
       for (int off = 16; off > 0; off >>= 1) {
         const AccT other = __shfl_xor_sync(0xffffffffu, laneMax, off);
         if (sd::math::sd_isnan(other) || (!sd::math::sd_isnan(laneMax) && other > laneMax)) {
           laneMax = other;
         }
       }
-      const AccT w = active ? (l_s * kernelspec::softmaxWeight(softmax, m_s, laneMax))
-                            : static_cast<AccT>(0);
-      AccT gSum = w;
+      const AccT w0 = active0 ? (l0 * kernelspec::softmaxWeight(softmax, m0, laneMax)) : static_cast<AccT>(0);
+      const AccT w1 = active1 ? (l1 * kernelspec::softmaxWeight(softmax, m1, laneMax)) : static_cast<AccT>(0);
+      AccT gSum = w0 + w1;
       for (int off = 16; off > 0; off >>= 1) {
         gSum += __shfl_xor_sync(0xffffffffu, gSum, off);
       }
       if (lane < numSplits) {
-        sWeights[lane] = (gSum > static_cast<AccT>(0)) ? (w / gSum) : static_cast<AccT>(0);
+        sWeights[lane] = (gSum > static_cast<AccT>(0)) ? (w0 / gSum) : static_cast<AccT>(0);
+      }
+      if (lane + 32 < numSplits) {
+        sWeights[lane + 32] = (gSum > static_cast<AccT>(0)) ? (w1 / gSum) : static_cast<AccT>(0);
       }
       if (lane == 0) {
         sGlobalSum = gSum;
@@ -3687,8 +3761,8 @@ static void fusedGQADecodeImplLauncher(
          numKvHeads <= 65535 &&
          gqaSmem > 0 && gqaSmem <= 48 * 1024;
      const LongType workUnits = useGqaGroupedSplit ? (numKvHeads * batch) : totalHeads;
-     const int targetBlocks = smCount * 4 > 64 ? smCount * 4 : 64;
-     const int maxBySeq = static_cast<int>(seqKV / 64 < 32 ? seqKV / 64 : 32);
+     const int targetBlocks = smCount * 8 > 128 ? smCount * 8 : 128;
+     const int maxBySeq = static_cast<int>(seqKV / 64 < 64 ? seqKV / 64 : 64);
      const int desired = static_cast<int>(targetBlocks / workUnits);
      const int numSplits = desired < maxBySeq ? desired : maxBySeq;
      if (numSplits >= 2) {
@@ -3704,18 +3778,31 @@ static void fusedGQADecodeImplLauncher(
            const dim3 gqaSplitGrid(static_cast<unsigned int>(numSplits),
                                    static_cast<unsigned int>(numKvHeads),
                                    static_cast<unsigned int>(batch));
-           fusedGQADecodeGqaSplitKernel<T, KV, B><<<gqaSplitGrid, GQA_SPLITK_THREADS, gqaSmem, *stream>>>(
-               query, key, value,
-               currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
-               attnBias, partialOut, partialMax, partialSum,
-               batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
-               headsPerKvHead, numSplits, scale, isCausal, windowSize,
-               qStride0, qStride2, qStride3,
-               kStride0, kStride1, kStride2, kStride3,
-               vStride0, vStride1, vStride2, vStride3,
-               currentKStride0, currentKStride1, currentKStride2, currentKStride3,
-               currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-               biasStride0, biasStride1, biasStride3, status);
+           auto launchGqaSplit = [&](auto kernelFn) {
+             kernelFn<<<gqaSplitGrid, GQA_SPLITK_THREADS, gqaSmem, *stream>>>(
+                 query, key, value,
+                 currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+                 attnBias, partialOut, partialMax, partialSum,
+                 batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+                 headsPerKvHead, numSplits, scale, isCausal, windowSize,
+                 qStride0, qStride2, qStride3,
+                 kStride0, kStride1, kStride2, kStride3,
+                 vStride0, vStride1, vStride2, vStride3,
+                 currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+                 currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+                 biasStride0, biasStride1, biasStride3, status);
+           };
+           if (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 2>);
+           } else if (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 4>);
+           } else if (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 4>);
+           } else if (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 8, 4>);
+           } else {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 0, 0>);
+           }
          } else {
            const size_t splitSmem = static_cast<size_t>(
                GQA_SPLITK_TILE_KV + 2 * GQA_SPLITK_WARPS + GQA_SPLITK_WARPS * valueDim) * sizeof(AccT);

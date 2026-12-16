@@ -102,14 +102,22 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @DisplayName("GQA-grouped Split-KV decode parity (LFM2.5 G=4 D=64, Qwen3 G=8 D=128, multi-batch)")
+    @DisplayName("GQA-grouped Split-KV decode parity (LFM2.5 G=4 D=64, Qwen3 G=2/4/8 D=128, 64-split, multi-batch)")
     public void gqaGroupedSplitDecodeLfm25AndQwen3Shapes(Nd4jBackend backend) {
-        // LFM2.5 shape: 32 Q heads, 8 KV heads (G=4), headDim=64, seqKV=2048
+        // LFM2.5 shape: 32 Q heads, 8 KV heads (G=4), headDim=64, seqKV=2048 -> (kG=4, kDimCols=2)
         runDirectMixedKv(DataType.FLOAT, 1, 1, 2048, 32, 8, 64, true, 1e-4, 4510L, "f32_gqa4_d64_2048");
         runDirectMixedKv(DataType.HALF, 1, 1, 2048, 32, 8, 64, true, 5e-3, 4511L, "half_gqa4_d64_2048");
-        // Qwen3 / Llama-3 8:1 GQA shape: 32 Q heads, 4 KV heads (G=8), headDim=128, seqKV=2048
+        // Qwen3-0.6B/1.7B/4B 2:1 GQA shape: 16 Q heads, 8 KV heads (G=2), headDim=128 -> (kG=2, kDimCols=4)
+        runDirectMixedKv(DataType.HALF, 1, 1, 2048, 16, 8, 128, true, 5e-3, 4515L, "half_gqa2_d128_2048");
+        // Llama3 / Qwen3-8B 4:1 GQA shape: 32 Q heads, 8 KV heads (G=4), headDim=128 -> (kG=4, kDimCols=4)
+        runDirectMixedKv(DataType.HALF, 1, 1, 2048, 32, 8, 128, true, 5e-3, 4516L, "half_gqa4_d128_2048");
+        // Qwen3 / Llama-3 8:1 GQA shape: 32 Q heads, 4 KV heads (G=8), headDim=128 -> (kG=8, kDimCols=4)
         runDirectMixedKv(DataType.FLOAT, 1, 1, 2048, 32, 4, 128, true, 1e-4, 4512L, "f32_gqa8_d128_2048");
         runDirectMixedKv(DataType.HALF, 1, 1, 2048, 32, 4, 128, true, 5e-3, 4513L, "half_gqa8_d128_2048");
+        // Long-KV 64-split path (seqKV=8192 -> numSplits in 33..64, exercises 2-element warp combine)
+        runDirectMixedKv(DataType.FLOAT, 1, 1, 8192, 32, 8, 64, true, 1e-4, 4517L, "f32_gqa4_d64_8192_64split");
+        runDirectMixedKv(DataType.HALF, 1, 1, 8192, 32, 8, 64, true, 5e-3, 4518L, "half_gqa4_d64_8192_64split");
+        runDirectMixedKv(DataType.HALF, 1, 1, 8192, 32, 4, 128, true, 5e-3, 4519L, "half_gqa8_d128_8192_64split");
         // Multi-batch GQA Split-KV decode
         runDirectMixedKv(DataType.FLOAT, 2, 1, 1024, 16, 4, 64, true, 1e-4, 4514L, "f32_b2_gqa4_d64_1024");
     }
