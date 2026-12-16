@@ -17,11 +17,13 @@
 
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+#include <algorithm>
 #include <vector>
 #include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
 #include <execution/Threads.h>
 #include <graph/kernelspec/ReduceBlock.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/declarable/helpers/rms_norm.h>
@@ -93,36 +95,89 @@ static void rmsNormBackwardRow_(NDArray* input, NDArray* gradOut, NDArray* gamma
   AccT* dx = dxAcc->bufferAsT<AccT>();
   const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::rmsNormRowBlock(), rowLen);
 
-  // r is needed per row for both dx and (optionally) gradGamma; staged in a
-  // flat per-row buffer so the column pass below can read every row's r
-  // after the row pass finishes, without refolding sumSq.
-  std::vector<AccT> rPerRow(static_cast<size_t>(numRows));
+  const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool dyDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradOut->shapeInfo()).isDenseC();
+  const bool dxDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(dxAcc->shapeInfo()).isDenseC();
+  const bool unitStrides = (xs == 1 && dys == 1 && dxs == 1 && (g == nullptr || gs == 1));
+
+  // r is needed per row for gradGamma; skip allocating it when gradGamma is absent.
+  std::vector<AccT> rPerRow;
+  if (gammaGradAcc != nullptr) {
+    rPerRow.resize(static_cast<size_t>(numRows));
+  }
+  AccT* rPerRowPtr = gammaGradAcc != nullptr ? rPerRow.data() : nullptr;
 
   auto rowFunc = PRAGMA_THREADS_FOR {
     for (LongType row = start; row < stop; row += increment) {
-      const LongType xo = rmsBackwardRowOffset(row, input->shapeInfo());
-      const LongType dyo = rmsBackwardRowOffset(row, gradOut->shapeInfo());
-      const LongType dxo = rmsBackwardRowOffset(row, dxAcc->shapeInfo());
+      const LongType xo = xDenseC ? row * rowLen : rmsBackwardRowOffset(row, input->shapeInfo());
+      const LongType dyo = dyDenseC ? row * rowLen : rmsBackwardRowOffset(row, gradOut->shapeInfo());
+      const LongType dxo = dxDenseC ? row * rowLen : rmsBackwardRowOffset(row, dxAcc->shapeInfo());
       AccT sumSq, dot;
-      rowBlockFoldPair<AccT>(
-          rowLen, block,
-          [&](LongType i, AccT& v0, AccT& v1) {
-            const AccT xi = static_cast<AccT>(x[xo + i * xs]);
-            const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
-                                         : static_cast<AccT>(dy[dyo + i * dys]);
-            v0 = xi * xi;
-            v1 = ai * xi;
-          },
-          &sumSq, &dot);
-      const AccT r = AccT(1) / math::sd_sqrt<AccT, AccT>(sumSq / AccT(rowLen) + AccT(epsilon));
-      rPerRow[static_cast<size_t>(row)] = r;
-      const AccT r3 = r * r * r;
-      const AccT coefficient = (dot * r3) / AccT(rowLen);
-      for (LongType i = 0; i < rowLen; ++i) {
-        const AccT xi = static_cast<AccT>(x[xo + i * xs]);
-        const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
-                                     : static_cast<AccT>(dy[dyo + i * dys]);
-        dx[dxo + i * dxs] = ai * r - xi * coefficient;
+      if (unitStrides) {
+        const Tx* xRow = x + xo;
+        const Tdy* dyRow = dy + dyo;
+        AccT* dxRow = dx + dxo;
+        if (g != nullptr) {
+          rowBlockFoldPair<AccT>(
+              rowLen, block,
+              [&](LongType i, AccT& v0, AccT& v1) {
+                const AccT xi = static_cast<AccT>(xRow[i]);
+                const AccT ai = static_cast<AccT>(dyRow[i]) * static_cast<AccT>(g[i]);
+                v0 = xi * xi;
+                v1 = ai * xi;
+              },
+              &sumSq, &dot);
+        } else {
+          rowBlockFoldPair<AccT>(
+              rowLen, block,
+              [&](LongType i, AccT& v0, AccT& v1) {
+                const AccT xi = static_cast<AccT>(xRow[i]);
+                const AccT ai = static_cast<AccT>(dyRow[i]);
+                v0 = xi * xi;
+                v1 = ai * xi;
+              },
+              &sumSq, &dot);
+        }
+        const AccT r = AccT(1) / math::sd_sqrt<AccT, AccT>(sumSq / AccT(rowLen) + AccT(epsilon));
+        if (rPerRowPtr != nullptr) rPerRowPtr[row] = r;
+        const AccT r3 = r * r * r;
+        const AccT coefficient = (dot * r3) / AccT(rowLen);
+        if (g != nullptr) {
+          PRAGMA_OMP_SIMD
+          for (LongType i = 0; i < rowLen; ++i) {
+            const AccT xi = static_cast<AccT>(xRow[i]);
+            const AccT ai = static_cast<AccT>(dyRow[i]) * static_cast<AccT>(g[i]);
+            dxRow[i] = ai * r - xi * coefficient;
+          }
+        } else {
+          PRAGMA_OMP_SIMD
+          for (LongType i = 0; i < rowLen; ++i) {
+            const AccT xi = static_cast<AccT>(xRow[i]);
+            const AccT ai = static_cast<AccT>(dyRow[i]);
+            dxRow[i] = ai * r - xi * coefficient;
+          }
+        }
+      } else {
+        rowBlockFoldPair<AccT>(
+            rowLen, block,
+            [&](LongType i, AccT& v0, AccT& v1) {
+              const AccT xi = static_cast<AccT>(x[xo + i * xs]);
+              const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                                           : static_cast<AccT>(dy[dyo + i * dys]);
+              v0 = xi * xi;
+              v1 = ai * xi;
+            },
+            &sumSq, &dot);
+        const AccT r = AccT(1) / math::sd_sqrt<AccT, AccT>(sumSq / AccT(rowLen) + AccT(epsilon));
+        if (rPerRowPtr != nullptr) rPerRowPtr[row] = r;
+        const AccT r3 = r * r * r;
+        const AccT coefficient = (dot * r3) / AccT(rowLen);
+        for (LongType i = 0; i < rowLen; ++i) {
+          const AccT xi = static_cast<AccT>(x[xo + i * xs]);
+          const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                                       : static_cast<AccT>(dy[dyo + i * dys]);
+          dx[dxo + i * dxs] = ai * r - xi * coefficient;
+        }
       }
     }
   };
@@ -131,16 +186,59 @@ static void rmsNormBackwardRow_(NDArray* input, NDArray* gradOut, NDArray* gamma
   if (gammaGradAcc != nullptr) {
     AccT* gg = gammaGradAcc->bufferAsT<AccT>();
     const LongType ggs = gammaGradAcc->strideAt(0);
+    std::vector<LongType> xRowOff;
+    std::vector<LongType> dyRowOff;
+    if (!xDenseC) {
+      xRowOff.resize(static_cast<size_t>(numRows));
+      for (LongType row = 0; row < numRows; ++row) {
+        xRowOff[static_cast<size_t>(row)] = rmsBackwardRowOffset(row, input->shapeInfo());
+      }
+    }
+    if (!dyDenseC) {
+      dyRowOff.resize(static_cast<size_t>(numRows));
+      for (LongType row = 0; row < numRows; ++row) {
+        dyRowOff[static_cast<size_t>(row)] = rmsBackwardRowOffset(row, gradOut->shapeInfo());
+      }
+    }
+    const LongType* xRowOffPtr = xRowOff.data();
+    const LongType* dyRowOffPtr = dyRowOff.data();
+    const bool colUnitStrides = (xs == 1 && dys == 1 && ggs == 1);
+
+    // L1-tiled row-outer, col-inner accumulation: exact ascending-row order per column (0-ULP identical),
+    // unit-stride sequential reads of x and dy, and O(numRows) instead of O(numRows * rowLen) row offset lookups.
     auto colFunc = PRAGMA_THREADS_FOR {
-      for (LongType col = start; col < stop; col += increment) {
-        AccT sum = AccT(0);
-        for (LongType row = 0; row < numRows; ++row) {
-          const LongType xo = rmsBackwardRowOffset(row, input->shapeInfo());
-          const LongType dyo = rmsBackwardRowOffset(row, gradOut->shapeInfo());
-          sum += static_cast<AccT>(dy[dyo + col * dys]) * static_cast<AccT>(x[xo + col * xs]) *
-                 rPerRow[static_cast<size_t>(row)];
+      if (colUnitStrides && increment == 1) {
+        constexpr LongType COL_TILE = 256;
+        AccT sumTile[COL_TILE];
+        for (LongType c0 = start; c0 < stop; c0 += COL_TILE) {
+          const LongType tileLen = std::min(COL_TILE, stop - c0);
+          std::fill_n(sumTile, tileLen, AccT(0));
+          for (LongType row = 0; row < numRows; ++row) {
+            const LongType xo = xDenseC ? row * rowLen : xRowOffPtr[row];
+            const LongType dyo = dyDenseC ? row * rowLen : dyRowOffPtr[row];
+            const Tdy* dyRow = dy + dyo + c0;
+            const Tx* xRow = x + xo + c0;
+            const AccT rRow = rPerRowPtr[row];
+            PRAGMA_OMP_SIMD
+            for (LongType t = 0; t < tileLen; ++t) {
+              sumTile[t] += static_cast<AccT>(dyRow[t]) * static_cast<AccT>(xRow[t]) * rRow;
+            }
+          }
+          PRAGMA_OMP_SIMD
+          for (LongType t = 0; t < tileLen; ++t) {
+            gg[c0 + t] = sumTile[t];
+          }
         }
-        gg[col * ggs] = sum;
+      } else {
+        for (LongType col = start; col < stop; col += increment) {
+          AccT sum = AccT(0);
+          for (LongType row = 0; row < numRows; ++row) {
+            const LongType xo = xDenseC ? row * rowLen : xRowOffPtr[row];
+            const LongType dyo = dyDenseC ? row * rowLen : dyRowOffPtr[row];
+            sum += static_cast<AccT>(dy[dyo + col * dys]) * static_cast<AccT>(x[xo + col * xs]) * rPerRowPtr[row];
+          }
+          gg[col * ggs] = sum;
+        }
       }
     };
     samediff::Threads::parallel_for(colFunc, 0, rowLen);
@@ -166,20 +264,45 @@ void rmsNormBackward(LaunchContext* context, NDArray* input, NDArray* gradOut, N
   if (gamma != nullptr) joinedType = DataTypeUtils::pickPairwiseResultType(joinedType, gamma->dataType());
   const DataType calcType = DataTypeUtils::accumulatorType(joinedType);
 
-  std::vector<LongType> shape(shape::shapeOf(input->shapeInfo()), shape::shapeOf(input->shapeInfo()) + rank);
-  NDArray dxAcc('c', shape, calcType, context);
-  std::vector<LongType> gammaGradShape{rowLen};
-  NDArray gammaGradAcc('c', gammaGradShape, calcType, context);
+  const bool directDx =
+      gradIn->dataType() == calcType && gradIn->dataBuffer() != input->dataBuffer() &&
+      gradIn->dataBuffer() != gradOut->dataBuffer() && (gamma == nullptr || gradIn->dataBuffer() != gamma->dataBuffer());
+  const bool directGg =
+      gradGamma != nullptr && gradGamma->dataType() == calcType && gradGamma->dataBuffer() != input->dataBuffer() &&
+      gradGamma->dataBuffer() != gradOut->dataBuffer() &&
+      (gamma == nullptr || gradGamma->dataBuffer() != gamma->dataBuffer()) &&
+      gradGamma->dataBuffer() != gradIn->dataBuffer();
 
-  NDArray::preparePrimaryUse({&dxAcc, &gammaGradAcc}, {input, gradOut, gamma});
+  NDArray* dxAccOwned = nullptr;
+  NDArray* gammaGradAccOwned = nullptr;
+  if (!directDx) {
+    std::vector<LongType> shape(shape::shapeOf(input->shapeInfo()), shape::shapeOf(input->shapeInfo()) + rank);
+    dxAccOwned = new NDArray('c', shape, calcType, context);
+  }
+  if (gradGamma != nullptr && !directGg) {
+    std::vector<LongType> gammaGradShape{rowLen};
+    gammaGradAccOwned = new NDArray('c', gammaGradShape, calcType, context);
+  }
+  NDArray* dxTarget = directDx ? gradIn : dxAccOwned;
+  NDArray* ggTarget = gradGamma != nullptr ? (directGg ? gradGamma : gammaGradAccOwned) : nullptr;
+
+  std::vector<NDArray*> writes = {dxTarget};
+  if (ggTarget != nullptr) writes.push_back(ggTarget);
+  NDArray::preparePrimaryUse(writes, {input, gradOut, gamma});
   const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
   BUILD_TRIPLE_SELECTOR(input->dataType(), gradOut->dataType(), gammaType, rmsNormBackwardRow_,
-                        (input, gradOut, gamma, &dxAcc, gradGamma != nullptr ? &gammaGradAcc : nullptr, epsilon),
+                        (input, gradOut, gamma, dxTarget, ggTarget, epsilon),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
-  NDArray::registerPrimaryUse({&dxAcc, &gammaGradAcc}, {input, gradOut, gamma});
+  NDArray::registerPrimaryUse(writes, {input, gradOut, gamma});
 
-  gradIn->assign(&dxAcc);
-  if (gradGamma != nullptr) gradGamma->assign(&gammaGradAcc);
+  if (dxAccOwned != nullptr) {
+    gradIn->assign(dxAccOwned);
+    delete dxAccOwned;
+  }
+  if (gammaGradAccOwned != nullptr) {
+    gradGamma->assign(gammaGradAccOwned);
+    delete gammaGradAccOwned;
+  }
 }
 
 }  // namespace helpers

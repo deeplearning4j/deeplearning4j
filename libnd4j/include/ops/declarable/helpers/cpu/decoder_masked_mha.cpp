@@ -33,6 +33,7 @@
 #include <system/type_boilerplate.h>
 
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 #if NOT_EXCLUDED(OP_decoder_masked_mha)
@@ -125,16 +126,18 @@ static void decoderMaskedMhaCpu_(
     T* updatedKBuf = updatedKeyCache->bufferAsT<T>();
     T* updatedVBuf = updatedValueCache->bufferAsT<T>();
 
-    // Copy existing cache to output cache
+    // Copy existing cache to output cache (skip when updated cache aliases input cache)
     const LongType kvCacheMaxSeq = keyCache->sizeAt(2);
     const LongType kvCacheSize = batch * numKvHeads * kvCacheMaxSeq * headDim;
-    dmhaRunSpinOrParallel_(kvCacheSize, kvCacheSize, [&](LongType start, LongType stop) {
-        PRAGMA_OMP_SIMD
-        for (LongType i = start; i < stop; ++i) {
-            updatedKBuf[i] = keyCacheBuf[i];
-            updatedVBuf[i] = valueCacheBuf[i];
-        }
-    });
+    const bool copyK = (updatedKBuf != keyCacheBuf);
+    const bool copyV = (updatedVBuf != valueCacheBuf);
+    if (copyK || copyV) {
+        dmhaRunSpinOrParallel_(kvCacheSize, kvCacheSize, [&](LongType start, LongType stop) {
+            const size_t bytes = static_cast<size_t>(stop - start) * sizeof(T);
+            if (copyK) std::memcpy(updatedKBuf + start, keyCacheBuf + start, bytes);
+            if (copyV) std::memcpy(updatedVBuf + start, valueCacheBuf + start, bytes);
+        });
+    }
 
     // Compute attention scale in the accumulator; a configured scale (a float) is widened, never narrowed.
     const AccT attScale = config.attScale != 0.0f
@@ -144,19 +147,35 @@ static void decoderMaskedMhaCpu_(
     const LongType totalQkvDim = 3 * hiddenDim;
 
     auto runBatchRange = [&](LongType bStart, LongType bStop, bool allowInnerParallel) {
-        for (LongType b = bStart; b < bStop; ++b) {
-            // Temporary storage for QKV projection result: [3 * hiddenDim]
-            std::vector<AccT> qkv(totalQkvDim, static_cast<AccT>(0));
+        static thread_local std::vector<AccT> tlQkv;
+        static thread_local std::vector<AccT> tlAttnOut;
+        if (static_cast<LongType>(tlQkv.size()) < totalQkvDim) {
+            tlQkv.resize(static_cast<size_t>(totalQkvDim));
+        }
+        if (static_cast<LongType>(tlAttnOut.size()) < static_cast<LongType>(numHeads) * headDim) {
+            tlAttnOut.resize(static_cast<size_t>(numHeads) * static_cast<size_t>(headDim));
+        }
+        AccT* qkvBuf = tlQkv.data();
+        AccT* attnOutBuf = tlAttnOut.data();
 
+        for (LongType b = bStart; b < bStop; ++b) {
             // Step 1: QKV projection: hidden [1, H] @ qkvWeight [H, 3H] -> qkv [3H]
+            // L1-tiled k-outer, j-inner loop: unit-stride sequential reads of qkvW with exact k-ascending order (0-ULP).
             const T* hRow = hiddenBuf + b * hiddenDim;
             auto projectQkvRange = [&](LongType start, LongType stop) {
-                for (LongType j = start; j < stop; ++j) {
-                    AccT sum = static_cast<AccT>(0);
+                constexpr LongType J_TILE = 256;
+                for (LongType j0 = start; j0 < stop; j0 += J_TILE) {
+                    const LongType tileLen = std::min(J_TILE, stop - j0);
+                    AccT* qTile = qkvBuf + j0;
+                    std::fill_n(qTile, tileLen, static_cast<AccT>(0));
                     for (LongType k = 0; k < hiddenDim; ++k) {
-                        sum += static_cast<AccT>(hRow[k]) * static_cast<AccT>(qkvW[k * totalQkvDim + j]);
+                        const AccT hk = static_cast<AccT>(hRow[k]);
+                        const T* wRow = qkvW + k * totalQkvDim + j0;
+                        PRAGMA_OMP_SIMD
+                        for (LongType t = 0; t < tileLen; ++t) {
+                            qTile[t] += hk * static_cast<AccT>(wRow[t]);
+                        }
                     }
-                    qkv[j] = sum;
                 }
             };
             if (allowInnerParallel) {
@@ -169,52 +188,60 @@ static void decoderMaskedMhaCpu_(
             // Q: [numHeads, headDim], K: [numKvHeads, headDim], V: [numKvHeads, headDim]
             const LongType qSize = numHeads * headDim;
             const LongType kvSize = numKvHeads * headDim;
-            AccT* qPtr = qkv.data();
-            AccT* kPtr = qkv.data() + qSize;
-            AccT* vPtr = qkv.data() + qSize + kvSize;
+            AccT* qPtr = qkvBuf;
+            AccT* kPtr = qkvBuf + qSize;
+            AccT* vPtr = qkvBuf + qSize + kvSize;
 
-            // Step 3: Apply RoPE if enabled
+            // Step 3: Apply RoPE if enabled (hoist ropeType branch outside SIMD loops)
             if (ropeType > 0 && cosBuf != nullptr && sinBuf != nullptr) {
                 const int halfDim = headDim / 2;
                 const T* cosRow = cosBuf + cachePosition * halfDim;
                 const T* sinRow = sinBuf + cachePosition * halfDim;
 
-                // Apply RoPE to Q heads
-                for (int h = 0; h < numHeads; ++h) {
-                    AccT* qHead = qPtr + h * headDim;
-                    PRAGMA_OMP_SIMD
-                    for (int i = 0; i < halfDim; ++i) {
-                        const AccT c = static_cast<AccT>(cosRow[i]);
-                        const AccT s = static_cast<AccT>(sinRow[i]);
-                        if (ropeType == 1) {
-                            // Standard RoPE: pair (i, i + halfDim)
+                if (ropeType == 1) {
+                    for (int h = 0; h < numHeads; ++h) {
+                        AccT* qHead = qPtr + h * headDim;
+                        PRAGMA_OMP_SIMD
+                        for (int i = 0; i < halfDim; ++i) {
+                            const AccT c = static_cast<AccT>(cosRow[i]);
+                            const AccT s = static_cast<AccT>(sinRow[i]);
                             const AccT x0 = qHead[i];
                             const AccT x1 = qHead[i + halfDim];
                             qHead[i] = x0 * c - x1 * s;
                             qHead[i + halfDim] = x0 * s + x1 * c;
-                        } else {
-                            // NeoX RoPE: pair (2i, 2i+1)
+                        }
+                    }
+                    for (int h = 0; h < numKvHeads; ++h) {
+                        AccT* kHead = kPtr + h * headDim;
+                        PRAGMA_OMP_SIMD
+                        for (int i = 0; i < halfDim; ++i) {
+                            const AccT c = static_cast<AccT>(cosRow[i]);
+                            const AccT s = static_cast<AccT>(sinRow[i]);
+                            const AccT x0 = kHead[i];
+                            const AccT x1 = kHead[i + halfDim];
+                            kHead[i] = x0 * c - x1 * s;
+                            kHead[i + halfDim] = x0 * s + x1 * c;
+                        }
+                    }
+                } else {
+                    for (int h = 0; h < numHeads; ++h) {
+                        AccT* qHead = qPtr + h * headDim;
+                        PRAGMA_OMP_SIMD
+                        for (int i = 0; i < halfDim; ++i) {
+                            const AccT c = static_cast<AccT>(cosRow[i]);
+                            const AccT s = static_cast<AccT>(sinRow[i]);
                             const AccT x0 = qHead[2 * i];
                             const AccT x1 = qHead[2 * i + 1];
                             qHead[2 * i] = x0 * c - x1 * s;
                             qHead[2 * i + 1] = x0 * s + x1 * c;
                         }
                     }
-                }
-
-                // Apply RoPE to K heads
-                for (int h = 0; h < numKvHeads; ++h) {
-                    AccT* kHead = kPtr + h * headDim;
-                    PRAGMA_OMP_SIMD
-                    for (int i = 0; i < halfDim; ++i) {
-                        const AccT c = static_cast<AccT>(cosRow[i]);
-                        const AccT s = static_cast<AccT>(sinRow[i]);
-                        if (ropeType == 1) {
-                            const AccT x0 = kHead[i];
-                            const AccT x1 = kHead[i + halfDim];
-                            kHead[i] = x0 * c - x1 * s;
-                            kHead[i + halfDim] = x0 * s + x1 * c;
-                        } else {
+                    for (int h = 0; h < numKvHeads; ++h) {
+                        AccT* kHead = kPtr + h * headDim;
+                        PRAGMA_OMP_SIMD
+                        for (int i = 0; i < halfDim; ++i) {
+                            const AccT c = static_cast<AccT>(cosRow[i]);
+                            const AccT s = static_cast<AccT>(sinRow[i]);
                             const AccT x0 = kHead[2 * i];
                             const AccT x1 = kHead[2 * i + 1];
                             kHead[2 * i] = x0 * c - x1 * s;
@@ -239,61 +266,67 @@ static void decoderMaskedMhaCpu_(
 
             // Step 5: Compute attention for each query head
             // attnOut: [numHeads, headDim]
-            std::vector<AccT> attnOut(numHeads * headDim, static_cast<AccT>(0));
-
             auto attendRange = [&](LongType start, LongType stop) {
-            for (LongType qh = start; qh < stop; ++qh) {
-                // GQA mapping: which KV head does this query head use
-                int kvh = static_cast<int>(qh) * numKvHeads / numHeads;
+                static thread_local std::vector<AccT> tlScores;
+                if (static_cast<LongType>(tlScores.size()) < seqLen) {
+                    tlScores.resize(static_cast<size_t>(seqLen));
+                }
+                AccT* scores = tlScores.data();
 
-                const AccT* qHead = qPtr + qh * headDim;
+                for (LongType qh = start; qh < stop; ++qh) {
+                    // GQA mapping: which KV head does this query head use
+                    const int kvh = static_cast<int>(qh) * numKvHeads / numHeads;
 
-                // Compute attention scores: Q @ K^T for all positions up to seqLen
-                std::vector<AccT> scores(seqLen);
-                AccT maxScore = static_cast<AccT>(-1e30);
+                    const AccT* qHead = qPtr + qh * headDim;
+                    const T* kBase = updatedKBuf + (b * numKvHeads + kvh) * kvCacheMaxSeq * headDim;
+                    const T* vBase = updatedVBuf + (b * numKvHeads + kvh) * kvCacheMaxSeq * headDim;
 
-                for (LongType pos = 0; pos < seqLen; ++pos) {
-                    LongType kOffset = ((b * numKvHeads + kvh) * kvCacheMaxSeq + pos) * headDim;
-                    AccT dot = static_cast<AccT>(0);
-                    PRAGMA_OMP_SIMD_ARGS(reduction(+ : dot))
-                    for (int d = 0; d < headDim; ++d) {
-                        dot += qHead[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
+                    // Compute attention scores: Q @ K^T for all positions up to seqLen
+                    AccT maxScore = static_cast<AccT>(-1e30);
+
+                    for (LongType pos = 0; pos < seqLen; ++pos) {
+                        const T* kPos = kBase + pos * headDim;
+                        AccT dot = static_cast<AccT>(0);
+                        PRAGMA_OMP_SIMD_ARGS(reduction(+ : dot))
+                        for (int d = 0; d < headDim; ++d) {
+                            dot += qHead[d] * static_cast<AccT>(kPos[d]);
+                        }
+                        dot *= attScale;
+
+                        // Apply mask if present
+                        if (maskBuf != nullptr) {
+                            // mask layout: [B, 1, 1, seqLen]
+                            dot += static_cast<AccT>(maskBuf[b * seqLen + pos]);
+                        }
+
+                        scores[pos] = dot;
+                        if (dot > maxScore) maxScore = dot;
                     }
-                    dot *= attScale;
 
-                    // Apply mask if present
-                    if (maskBuf != nullptr) {
-                        // mask layout: [B, 1, 1, seqLen]
-                        dot += static_cast<AccT>(maskBuf[b * seqLen + pos]);
+                    // Softmax
+                    AccT sumExp = static_cast<AccT>(0);
+                    for (LongType pos = 0; pos < seqLen; ++pos) {
+                        scores[pos] = sd::math::sd_exp<AccT, AccT>(scores[pos] - maxScore);
+                        sumExp += scores[pos];
                     }
-
-                    scores[pos] = dot;
-                    if (dot > maxScore) maxScore = dot;
-                }
-
-                // Softmax
-                AccT sumExp = static_cast<AccT>(0);
-                for (LongType pos = 0; pos < seqLen; ++pos) {
-                    scores[pos] = sd::math::sd_exp<AccT, AccT>(scores[pos] - maxScore);
-                    sumExp += scores[pos];
-                }
-                const AccT invSumExp = static_cast<AccT>(1) / sumExp;
-                PRAGMA_OMP_SIMD
-                for (LongType pos = 0; pos < seqLen; ++pos) {
-                    scores[pos] *= invSumExp;
-                }
-
-                // Weighted sum of values: attn_scores @ V
-                AccT* attnHead = attnOut.data() + qh * headDim;
-                for (LongType pos = 0; pos < seqLen; ++pos) {
-                    LongType vOffset = ((b * numKvHeads + kvh) * kvCacheMaxSeq + pos) * headDim;
-                    const AccT weight = scores[pos];
+                    const AccT invSumExp = static_cast<AccT>(1) / sumExp;
                     PRAGMA_OMP_SIMD
-                    for (int d = 0; d < headDim; ++d) {
-                        attnHead[d] += weight * static_cast<AccT>(updatedVBuf[vOffset + d]);
+                    for (LongType pos = 0; pos < seqLen; ++pos) {
+                        scores[pos] *= invSumExp;
+                    }
+
+                    // Weighted sum of values: attn_scores @ V
+                    AccT* attnHead = attnOutBuf + qh * headDim;
+                    std::fill_n(attnHead, headDim, static_cast<AccT>(0));
+                    for (LongType pos = 0; pos < seqLen; ++pos) {
+                        const T* vPos = vBase + pos * headDim;
+                        const AccT weight = scores[pos];
+                        PRAGMA_OMP_SIMD
+                        for (int d = 0; d < headDim; ++d) {
+                            attnHead[d] += weight * static_cast<AccT>(vPos[d]);
+                        }
                     }
                 }
-            }
             };
             if (allowInnerParallel) {
                 dmhaRunSpinOrParallel_(static_cast<LongType>(numHeads),
@@ -306,14 +339,26 @@ static void decoderMaskedMhaCpu_(
             // Step 6: Concatenate heads and output projection
             // attnOut is [numHeads * headDim] = [hiddenDim]
             // output = attnOut @ oWeight [H, H]
+            // L1-tiled k-outer, j-inner loop: unit-stride sequential reads of oW with exact k-ascending order (0-ULP).
             T* outRow = outputBuf + b * hiddenDim;
             auto projectOutRange = [&](LongType start, LongType stop) {
-                for (LongType j = start; j < stop; ++j) {
-                    AccT sum = static_cast<AccT>(0);
+                constexpr LongType J_TILE = 256;
+                AccT accTile[J_TILE];
+                for (LongType j0 = start; j0 < stop; j0 += J_TILE) {
+                    const LongType tileLen = std::min(J_TILE, stop - j0);
+                    std::fill_n(accTile, tileLen, static_cast<AccT>(0));
                     for (LongType k = 0; k < hiddenDim; ++k) {
-                        sum += attnOut[k] * static_cast<AccT>(oW[k * hiddenDim + j]);
+                        const AccT ak = attnOutBuf[k];
+                        const T* wRow = oW + k * hiddenDim + j0;
+                        PRAGMA_OMP_SIMD
+                        for (LongType t = 0; t < tileLen; ++t) {
+                            accTile[t] += ak * static_cast<AccT>(wRow[t]);
+                        }
                     }
-                    outRow[j] = static_cast<T>(sum);
+                    PRAGMA_OMP_SIMD
+                    for (LongType t = 0; t < tileLen; ++t) {
+                        outRow[j0 + t] = static_cast<T>(accTile[t]);
+                    }
                 }
             };
             if (allowInnerParallel) {

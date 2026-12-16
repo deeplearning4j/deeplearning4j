@@ -22,6 +22,7 @@
 //
 
 #include <execution/Threads.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/sampling_penalties.h>
 #include <ops/declarable/helpers/speculative_decoding.h>
@@ -198,23 +199,53 @@ static void treeSpeculativeSamplingCpu_(NDArray* targetProbs, NDArray* draftProb
             // target row is then the distribution to draw from.
             const AccT u = uniformAt(maxSpecLen);
             const LongType emitRow = numAcc;
+            const T* targetEmitRow = batchTarget + emitRow * tStrides[1];
+            const T* draftEmitRow = batchDraft != nullptr ? (batchDraft + emitRow * dStrides[1]) : nullptr;
+            const bool unitTarget = (tStrides[2] == 1);
+            const bool unitDraft = (draftEmitRow == nullptr || dStrides[2] == 1);
             LongType token = -1;
             if (rejected) {
                 const LongType rejectedToken = draftIdAt(numAcc);
-                token = indexOrderDrawCpu<AccT>(
-                    [&](LongType v) {
-                        const AccT p = targetAt(emitRow, v);
-                        const AccT q = batchDraft != nullptr
-                                           ? draftAt(emitRow, v)
-                                           : (v == rejectedToken ? static_cast<AccT>(1) : static_cast<AccT>(0));
-                        const AccT residual = p - q;
-                        return residual > static_cast<AccT>(0) ? residual : static_cast<AccT>(0);
-                    },
-                    vocabSize, u);
+                if (unitTarget && unitDraft) {
+                    if (draftEmitRow != nullptr) {
+                        token = indexOrderDrawCpu<AccT>(
+                            [targetEmitRow, draftEmitRow](LongType v) {
+                                const AccT residual =
+                                    static_cast<AccT>(targetEmitRow[v]) - static_cast<AccT>(draftEmitRow[v]);
+                                return residual > static_cast<AccT>(0) ? residual : static_cast<AccT>(0);
+                            },
+                            vocabSize, u);
+                    } else {
+                        token = indexOrderDrawCpu<AccT>(
+                            [targetEmitRow, rejectedToken](LongType v) {
+                                const AccT p = static_cast<AccT>(targetEmitRow[v]);
+                                const AccT q = (v == rejectedToken ? static_cast<AccT>(1) : static_cast<AccT>(0));
+                                const AccT residual = p - q;
+                                return residual > static_cast<AccT>(0) ? residual : static_cast<AccT>(0);
+                            },
+                            vocabSize, u);
+                    }
+                } else {
+                    token = indexOrderDrawCpu<AccT>(
+                        [&](LongType v) {
+                            const AccT p = targetAt(emitRow, v);
+                            const AccT q = batchDraft != nullptr
+                                               ? draftAt(emitRow, v)
+                                               : (v == rejectedToken ? static_cast<AccT>(1) : static_cast<AccT>(0));
+                            const AccT residual = p - q;
+                            return residual > static_cast<AccT>(0) ? residual : static_cast<AccT>(0);
+                        },
+                        vocabSize, u);
+                }
             }
             if (token < 0) {
-                token = indexOrderDrawCpu<AccT>(
-                    [&](LongType v) { return targetAt(emitRow, v); }, vocabSize, u);
+                if (unitTarget) {
+                    token = indexOrderDrawCpu<AccT>(
+                        [targetEmitRow](LongType v) { return static_cast<AccT>(targetEmitRow[v]); }, vocabSize, u);
+                } else {
+                    token = indexOrderDrawCpu<AccT>(
+                        [&](LongType v) { return targetAt(emitRow, v); }, vocabSize, u);
+                }
             }
             storeToken(numAcc, token < 0 ? 0 : token);
             accepted[speculativeElementOffset(acceptedInfo, b)] = numAcc;
@@ -236,17 +267,27 @@ static void probabilityRowSampleCpu_(NDArray* probabilities, NDArray* uniforms, 
     const LongType* drawsInfo = uniforms != nullptr ? uniforms->shapeInfo() : nullptr;
     LongType* out = tokens->bufferAsT<LongType>();
     const LongType* outInfo = tokens->shapeInfo();
+    const bool probsDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(probsInfo).isDenseC();
+    const bool drawsDenseC = draws != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(drawsInfo).isDenseC();
+    const bool outDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(outInfo).isDenseC();
     specRunSpinOrParallel_(rows, rows * vocabSize, [&](LongType start, LongType stop) {
         for (LongType r = start; r < stop; ++r) {
-            const LongType token = indexOrderDrawCpu<AccT>(
-                [&](LongType v) {
-                    return static_cast<AccT>(probs[speculativeElementOffset(probsInfo, r * vocabSize + v)]);
-                },
-                vocabSize,
-                draws != nullptr
-                    ? static_cast<AccT>(draws[speculativeElementOffset(drawsInfo, r)])
-                    : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget)));
-            out[speculativeElementOffset(outInfo, r)] = token < 0 ? 0 : token;
+            const AccT u = draws != nullptr
+                               ? static_cast<AccT>(draws[drawsDenseC ? r : speculativeElementOffset(drawsInfo, r)])
+                               : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget));
+            LongType token;
+            if (probsDenseC) {
+                const T* rowPtr = probs + r * vocabSize;
+                token = indexOrderDrawCpu<AccT>(
+                    [rowPtr](LongType v) { return static_cast<AccT>(rowPtr[v]); }, vocabSize, u);
+            } else {
+                token = indexOrderDrawCpu<AccT>(
+                    [&](LongType v) {
+                        return static_cast<AccT>(probs[speculativeElementOffset(probsInfo, r * vocabSize + v)]);
+                    },
+                    vocabSize, u);
+            }
+            out[outDenseC ? r : speculativeElementOffset(outInfo, r)] = token < 0 ? 0 : token;
         }
     });
 }
@@ -280,6 +321,7 @@ static void treeVerifyGreedyCpu_(NDArray* targetLogits, NDArray* draftTokenIds,
             }
 
             int numAcc = 0;
+            int32_t lastBestToken = 0;
 
             for (LongType pos = 0; pos < maxSpecLen; ++pos) {
                 int32_t draftToken = batchDraft[pos];
@@ -298,6 +340,7 @@ static void treeVerifyGreedyCpu_(NDArray* targetLogits, NDArray* draftTokenIds,
                     }
                 }
 
+                lastBestToken = bestToken;
                 if (bestToken == draftToken) {
                     batchOut[numAcc] = draftToken;
                     numAcc++;
@@ -308,19 +351,9 @@ static void treeVerifyGreedyCpu_(NDArray* targetLogits, NDArray* draftTokenIds,
                 }
             }
 
-            // If all accepted, add one more from last position
-            if (numAcc == maxSpecLen) {
-                const T* lastLogits = batchLogits + (maxSpecLen - 1) * vocabSize;
-                float bestVal = -std::numeric_limits<float>::max();
-                int32_t bestToken = 0;
-                for (LongType v = 0; v < vocabSize; ++v) {
-                    float val = static_cast<float>(lastLogits[v]);
-                    if (val > bestVal) {
-                        bestVal = val;
-                        bestToken = static_cast<int32_t>(v);
-                    }
-                }
-                batchOut[numAcc] = bestToken;
+            // If all accepted, add one more from last position (already computed at pos == maxSpecLen - 1)
+            if (numAcc == maxSpecLen && maxSpecLen > 0) {
+                batchOut[numAcc] = lastBestToken;
             }
 
             accepted[b] = numAcc;

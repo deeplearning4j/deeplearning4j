@@ -224,10 +224,19 @@ static void moeSharedExperts_(sd::LaunchContext* context,
 
     moeSharedRunSpinOrParallel_(totalTokens, totalTokens * hiddenDim * numRoutedExperts,
                                 [&](sd::LongType start, sd::LongType stop) {
-        std::vector<AccT> routing(numRoutedExperts);
-        std::vector<char> taken(numRoutedExperts);
-        std::vector<int> selectedExperts(topK);
-        std::vector<AccT> expertScores(topK);
+        static thread_local std::vector<AccT> tlRouting;
+        static thread_local std::vector<char> tlTaken;
+        static thread_local std::vector<int> tlSelectedExperts;
+        static thread_local std::vector<AccT> tlExpertScores;
+        if (static_cast<int>(tlRouting.size()) < numRoutedExperts) {
+            tlRouting.resize(static_cast<size_t>(numRoutedExperts));
+            tlTaken.resize(static_cast<size_t>(numRoutedExperts));
+        }
+        if (static_cast<int>(tlSelectedExperts.size()) < topK) {
+            tlSelectedExperts.resize(static_cast<size_t>(topK));
+            tlExpertScores.resize(static_cast<size_t>(topK));
+        }
+        AccT* routingPtr = tlRouting.data();
 
         for (sd::LongType idx = start; idx < stop; idx++) {
             const sd::LongType b = idx / seqLen;
@@ -235,36 +244,48 @@ static void moeSharedExperts_(sd::LaunchContext* context,
 
             const T* tokenIn = inputBuf + b * inBatchStride + s * inSeqStride;
 
-            // Router logits: input @ routerWeights
-            for (int e = 0; e < numRoutedExperts; e++) {
-                AccT logit = static_cast<AccT>(0);
+            // Router logits: input @ routerWeights (d-outer, e-inner SIMD for unit-stride weights, 0-ULP identical)
+            if (rtrExpStride == 1) {
+                std::fill_n(routingPtr, numRoutedExperts, static_cast<AccT>(0));
                 for (sd::LongType d = 0; d < hiddenDim; d++) {
-                    logit += static_cast<AccT>(tokenIn[d * inDimStride]) *
-                             static_cast<AccT>(routerBuf[d * rtrDimStride + e * rtrExpStride]);
+                    const AccT xVal = static_cast<AccT>(tokenIn[d * inDimStride]);
+                    const T* rRow = routerBuf + d * rtrDimStride;
+                    PRAGMA_OMP_SIMD
+                    for (int e = 0; e < numRoutedExperts; e++) {
+                        routingPtr[e] += xVal * static_cast<AccT>(rRow[e]);
+                    }
                 }
-                routing[e] = logit;
+            } else {
+                for (int e = 0; e < numRoutedExperts; e++) {
+                    AccT logit = static_cast<AccT>(0);
+                    for (sd::LongType d = 0; d < hiddenDim; d++) {
+                        logit += static_cast<AccT>(tokenIn[d * inDimStride]) *
+                                 static_cast<AccT>(routerBuf[d * rtrDimStride + e * rtrExpStride]);
+                    }
+                    routingPtr[e] = logit;
+                }
             }
 
             // Softmax over every routed expert
-            moeSharedSoftmax(routing.data(), numRoutedExperts);
+            moeSharedSoftmax(routingPtr, numRoutedExperts);
 
             // Store router probs: the router's own distribution, before the selection, the renormalization and any
             // capacity drop
             if (routerProbsBuf != nullptr) {
                 T* rpToken = routerProbsBuf + b * rpBatchStride + s * rpSeqStride;
                 for (int e = 0; e < numRoutedExperts; e++) {
-                    rpToken[e * rpExpStride] = static_cast<T>(routing[e]);
+                    rpToken[e * rpExpStride] = static_cast<T>(routingPtr[e]);
                 }
             }
 
             // Top-K selection
-            moeSharedSelectTopK(routing.data(), numRoutedExperts, topK, selectedExperts, expertScores, taken);
+            moeSharedSelectTopK(routingPtr, numRoutedExperts, topK, tlSelectedExperts, tlExpertScores, tlTaken);
 
             // Store expert indices: the router's selection, also for an assignment the capacity drops below
             if (expertIndicesBuf != nullptr) {
                 sd::LongType* eiToken = expertIndicesBuf + b * eiBatchStride + s * eiSeqStride;
                 for (int k = 0; k < topK; k++) {
-                    eiToken[k * eiKStride] = static_cast<sd::LongType>(selectedExperts[k]);
+                    eiToken[k * eiKStride] = static_cast<sd::LongType>(tlSelectedExperts[k]);
                 }
             }
 
@@ -272,18 +293,18 @@ static void moeSharedExperts_(sd::LaunchContext* context,
             if (normalizeProbs) {
                 AccT scoreSum = static_cast<AccT>(0);
                 for (int k = 0; k < topK; k++) {
-                    scoreSum += expertScores[k];
+                    scoreSum += tlExpertScores[k];
                 }
                 if (scoreSum > static_cast<AccT>(0)) {
                     for (int k = 0; k < topK; k++) {
-                        expertScores[k] /= scoreSum;
+                        tlExpertScores[k] /= scoreSum;
                     }
                 }
             }
 
             for (int k = 0; k < topK; k++) {
-                routedExpert[idx * topK + k] = selectedExperts[k];
-                routedScore[idx * topK + k] = expertScores[k];
+                routedExpert[idx * topK + k] = tlSelectedExperts[k];
+                routedScore[idx * topK + k] = tlExpertScores[k];
             }
         }
     });
@@ -295,11 +316,28 @@ static void moeSharedExperts_(sd::LaunchContext* context,
     std::vector<char> kept;
     if (limited) moeAdmitAssignments(routedExpert.data(), totalTokens * topK, capacity, numRoutedExperts, kept);
 
+    const bool gateUpUnitOut = (gateOutStride == 1 && upOutStride == 1);
+    const bool downUnitOut = (downOutStride == 1);
+    const bool expUnitOut = (expOutStride == 1);
+    const bool outUnitDim = (outDimStride == 1);
+
     moeSharedRunSpinOrParallel_(totalTokens, totalTokens * (sharedIntermediate + topK * expertHidden) * hiddenDim,
                                 [&](sd::LongType start, sd::LongType stop) {
-        std::vector<AccT> gateVals(sharedIntermediate);
-        std::vector<AccT> upVals(sharedIntermediate);
-        std::vector<AccT> accumulator(hiddenDim);
+        static thread_local std::vector<AccT> tlGateVals;
+        static thread_local std::vector<AccT> tlUpVals;
+        static thread_local std::vector<AccT> tlAccumulator;
+        if (static_cast<sd::LongType>(tlGateVals.size()) < sharedIntermediate) {
+            tlGateVals.resize(static_cast<size_t>(sharedIntermediate));
+        }
+        if (!gateUpUnitOut && static_cast<sd::LongType>(tlUpVals.size()) < sharedIntermediate) {
+            tlUpVals.resize(static_cast<size_t>(sharedIntermediate));
+        }
+        if (static_cast<sd::LongType>(tlAccumulator.size()) < hiddenDim) {
+            tlAccumulator.resize(static_cast<size_t>(hiddenDim));
+        }
+        AccT* gatePtr = tlGateVals.data();
+        AccT* accPtr = tlAccumulator.data();
+        constexpr sd::LongType J_TILE = 256;
 
         for (sd::LongType idx = start; idx < stop; idx++) {
             const sd::LongType b = idx / seqLen;
@@ -309,38 +347,74 @@ static void moeSharedExperts_(sd::LaunchContext* context,
             T* tokenOut = outputBuf + b * outBatchStride + s * outSeqStride;
 
             // === Shared expert: SwiGLU, applied to every token and never capacity-limited ===
-            // gate_proj: [hidden_size, shared_intermediate] -> gateVals
-            for (sd::LongType j = 0; j < sharedIntermediate; j++) {
-                AccT val = static_cast<AccT>(0);
-                for (sd::LongType d = 0; d < hiddenDim; d++) {
-                    val += static_cast<AccT>(tokenIn[d * inDimStride]) *
-                           static_cast<AccT>(gateProjBuf[d * gateInStride + j * gateOutStride]);
+            // L1-tiled d-outer, j-inner fused gate_proj + up_proj + SiLU*up (unit-stride SIMD, exact d-order = 0-ULP).
+            if (gateUpUnitOut) {
+                AccT upTile[J_TILE];
+                for (sd::LongType j0 = 0; j0 < sharedIntermediate; j0 += J_TILE) {
+                    const sd::LongType tileLen = std::min(J_TILE, sharedIntermediate - j0);
+                    AccT* gTile = gatePtr + j0;
+                    std::fill_n(gTile, tileLen, static_cast<AccT>(0));
+                    std::fill_n(upTile, tileLen, static_cast<AccT>(0));
+                    for (sd::LongType d = 0; d < hiddenDim; d++) {
+                        const AccT xVal = static_cast<AccT>(tokenIn[d * inDimStride]);
+                        const T* gRow = gateProjBuf + d * gateInStride + j0;
+                        const T* uRow = upProjBuf + d * upInStride + j0;
+                        PRAGMA_OMP_SIMD
+                        for (sd::LongType t = 0; t < tileLen; t++) {
+                            gTile[t] += xVal * static_cast<AccT>(gRow[t]);
+                            upTile[t] += xVal * static_cast<AccT>(uRow[t]);
+                        }
+                    }
+                    for (sd::LongType t = 0; t < tileLen; t++) {
+                        gTile[t] = moeSharedSilu(gTile[t]) * upTile[t];
+                    }
                 }
-                gateVals[j] = moeSharedSilu(val);
-            }
-
-            // up_proj: [hidden_size, shared_intermediate] -> upVals
-            for (sd::LongType j = 0; j < sharedIntermediate; j++) {
-                AccT val = static_cast<AccT>(0);
-                for (sd::LongType d = 0; d < hiddenDim; d++) {
-                    val += static_cast<AccT>(tokenIn[d * inDimStride]) *
-                           static_cast<AccT>(upProjBuf[d * upInStride + j * upOutStride]);
+            } else {
+                AccT* upPtr = tlUpVals.data();
+                for (sd::LongType j = 0; j < sharedIntermediate; j++) {
+                    AccT val = static_cast<AccT>(0);
+                    for (sd::LongType d = 0; d < hiddenDim; d++) {
+                        val += static_cast<AccT>(tokenIn[d * inDimStride]) *
+                               static_cast<AccT>(gateProjBuf[d * gateInStride + j * gateOutStride]);
+                    }
+                    gatePtr[j] = moeSharedSilu(val);
                 }
-                upVals[j] = val;
-            }
-
-            // Element-wise multiply: gateVals * upVals
-            for (sd::LongType j = 0; j < sharedIntermediate; j++) {
-                gateVals[j] *= upVals[j];
+                for (sd::LongType j = 0; j < sharedIntermediate; j++) {
+                    AccT val = static_cast<AccT>(0);
+                    for (sd::LongType d = 0; d < hiddenDim; d++) {
+                        val += static_cast<AccT>(tokenIn[d * inDimStride]) *
+                               static_cast<AccT>(upProjBuf[d * upInStride + j * upOutStride]);
+                    }
+                    upPtr[j] = val;
+                }
+                for (sd::LongType j = 0; j < sharedIntermediate; j++) {
+                    gatePtr[j] *= upPtr[j];
+                }
             }
 
             // down_proj: [shared_intermediate, hidden_size] -> the shared expert's output, held in the accumulator
-            for (sd::LongType d = 0; d < hiddenDim; d++) {
-                AccT val = static_cast<AccT>(0);
-                for (sd::LongType j = 0; j < sharedIntermediate; j++) {
-                    val += gateVals[j] * static_cast<AccT>(downProjBuf[j * downInStride + d * downOutStride]);
+            if (downUnitOut) {
+                for (sd::LongType d0 = 0; d0 < hiddenDim; d0 += J_TILE) {
+                    const sd::LongType tileLen = std::min(J_TILE, hiddenDim - d0);
+                    AccT* aTile = accPtr + d0;
+                    std::fill_n(aTile, tileLen, static_cast<AccT>(0));
+                    for (sd::LongType j = 0; j < sharedIntermediate; j++) {
+                        const AccT gVal = gatePtr[j];
+                        const T* dRow = downProjBuf + j * downInStride + d0;
+                        PRAGMA_OMP_SIMD
+                        for (sd::LongType t = 0; t < tileLen; t++) {
+                            aTile[t] += gVal * static_cast<AccT>(dRow[t]);
+                        }
+                    }
                 }
-                accumulator[d] = val;
+            } else {
+                for (sd::LongType d = 0; d < hiddenDim; d++) {
+                    AccT val = static_cast<AccT>(0);
+                    for (sd::LongType j = 0; j < sharedIntermediate; j++) {
+                        val += gatePtr[j] * static_cast<AccT>(downProjBuf[j * downInStride + d * downOutStride]);
+                    }
+                    accPtr[d] = val;
+                }
             }
 
             // === Routed experts: each kept assignment adds its weighted result onto the shared output ===
@@ -354,22 +428,57 @@ static void moeSharedExperts_(sd::LaunchContext* context,
 
                 // expertHidden == hiddenDim (checked at the entry point), so the whole routed result lands on the shared
                 // output row element for element, never truncated.
-                for (sd::LongType od = 0; od < expertHidden; od++) {
-                    AccT sum = static_cast<AccT>(0);
-                    for (sd::LongType id = 0; id < hiddenDim; id++) {
-                        sum += static_cast<AccT>(tokenIn[id * inDimStride]) *
-                               static_cast<AccT>(expertW[id * expInStride + od * expOutStride]);
+                if (expUnitOut) {
+                    AccT routedTile[J_TILE];
+                    const T* expBias = biasBuf != nullptr ? (biasBuf + expertIdx * expertHidden) : nullptr;
+                    for (sd::LongType od0 = 0; od0 < expertHidden; od0 += J_TILE) {
+                        const sd::LongType tileLen = std::min(J_TILE, expertHidden - od0);
+                        std::fill_n(routedTile, tileLen, static_cast<AccT>(0));
+                        for (sd::LongType id = 0; id < hiddenDim; id++) {
+                            const AccT xVal = static_cast<AccT>(tokenIn[id * inDimStride]);
+                            const T* wRow = expertW + id * expInStride + od0;
+                            PRAGMA_OMP_SIMD
+                            for (sd::LongType t = 0; t < tileLen; t++) {
+                                routedTile[t] += xVal * static_cast<AccT>(wRow[t]);
+                            }
+                        }
+                        if (expBias != nullptr) {
+                            PRAGMA_OMP_SIMD
+                            for (sd::LongType t = 0; t < tileLen; t++) {
+                                accPtr[od0 + t] += score * (routedTile[t] + static_cast<AccT>(expBias[od0 + t]));
+                            }
+                        } else {
+                            PRAGMA_OMP_SIMD
+                            for (sd::LongType t = 0; t < tileLen; t++) {
+                                accPtr[od0 + t] += score * routedTile[t];
+                            }
+                        }
                     }
-                    if (biasBuf != nullptr) {
-                        sum += static_cast<AccT>(biasBuf[expertIdx * expertHidden + od]);
+                } else {
+                    for (sd::LongType od = 0; od < expertHidden; od++) {
+                        AccT sum = static_cast<AccT>(0);
+                        for (sd::LongType id = 0; id < hiddenDim; id++) {
+                            sum += static_cast<AccT>(tokenIn[id * inDimStride]) *
+                                   static_cast<AccT>(expertW[id * expInStride + od * expOutStride]);
+                        }
+                        if (biasBuf != nullptr) {
+                            sum += static_cast<AccT>(biasBuf[expertIdx * expertHidden + od]);
+                        }
+                        accPtr[od] += score * sum;
                     }
-                    accumulator[od] += score * sum;
                 }
             }
 
             // One rounding to T per output element, after the shared and the routed results are summed
-            for (sd::LongType d = 0; d < hiddenDim; d++) {
-                tokenOut[d * outDimStride] = static_cast<T>(accumulator[d]);
+            if (outUnitDim) {
+                PRAGMA_OMP_SIMD
+                for (sd::LongType d = 0; d < hiddenDim; d++) {
+                    tokenOut[d] = static_cast<T>(accPtr[d]);
+                }
+            } else {
+                for (sd::LongType d = 0; d < hiddenDim; d++) {
+                    tokenOut[d * outDimStride] = static_cast<T>(accPtr[d]);
+                }
             }
         }
     });
