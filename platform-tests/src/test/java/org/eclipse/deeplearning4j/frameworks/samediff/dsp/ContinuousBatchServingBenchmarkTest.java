@@ -29,6 +29,7 @@ import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.DisaggregatedPrefillDecodeRouter;
 import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
 import org.eclipse.deeplearning4j.llm.generation.batch.TensorParallelBatchCoordinator;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonSchemaConstraint;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
@@ -806,6 +807,11 @@ public class ContinuousBatchServingBenchmarkTest {
             assertTrue(decodeHooked.hasVariable("lora_k_b.0"));
             assertTrue(decodeHooked.hasVariable("lora_v_a.0"));
             assertTrue(decodeHooked.hasVariable("lora_v_b.0"));
+            assertTrue(decodeHooked.hasVariable("lora_o_a.0"));
+            assertTrue(decodeHooked.hasVariable("lora_o_b.0"));
+            assertTrue(decodeHooked.hasVariable("lora_gate_a.0"));
+            assertTrue(decodeHooked.hasVariable("lora_up_a.0"));
+            assertTrue(decodeHooked.hasVariable("lora_down_a.0"));
 
             int kvDim = NUM_KV_HEADS * HEAD_DIM;
             int qDim = NUM_HEADS * HEAD_DIM;
@@ -859,6 +865,161 @@ public class ContinuousBatchServingBenchmarkTest {
         } finally {
             closeWeights(baseWeights);
         }
+    }
+
+    @Test
+    @DisplayName("FFN/O-proj runtime LoRA hooks (LLaMA + Gemma 4) and incremental JsonSchemaConstraint enforcement")
+    void ffnAndOProjRuntimeLoraHooksAndJsonSchemaConstraint() throws Exception {
+        // 1. Verify FFN down + O-proj LoRA steering on LLaMA without any Q/K/V or lm_head adapters
+        ArchitectureConfig archCfg = llamaConfig();
+        LLaMAArchitecture llama = new LLaMAArchitecture();
+        ConversionOptions baseConvOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(false)
+                .build();
+        ConversionOptions loraConvOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(true)
+                .build();
+        Map<String, INDArray> baseWeights = llamaWeights();
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(32)
+                .blockSize(BLOCK_SIZE)
+                .prefillChunkSize(8)
+                .enablePrefixSharing(false)
+                .ropeFreqBase(archCfg.getRopeFreqBase())
+                .ropeFreqScale(1.0)
+                .ropeRotaryDims(HEAD_DIM)
+                .build();
+        int[] prompt = new int[]{2, 3, 4, 5};
+        int maxNew = 4;
+
+        try (SameDiff prefill = llama.buildGraph(archCfg, cloneWeights(baseWeights), baseConvOpts);
+             SameDiff decodeHooked = llama.buildPagedDecodeGraph(archCfg, cloneWeights(baseWeights), loraConvOpts);
+             ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                     cfg,
+                     new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                             prefill, decodeHooked, NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                             archCfg.getRopeFreqBase(), 1.0, HEAD_DIM),
+                     null, GenerationPipeline.ModelMetadata.empty(),
+                     NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+
+            INDArray ffnDownB = Nd4j.zeros(DataType.FLOAT, 1, HIDDEN);
+            for (int i = 0; i < HIDDEN; i++) {
+                ffnDownB.putScalar(new int[]{0, i}, (i % 2 == 0) ? 10.0f : -10.0f);
+            }
+            engine.getAdapterRegistry().register(
+                    MultiLoraAdapterRegistry.LoraAdapter.builder("tenant-ffn-o", 1, 4.0f)
+                            .projection("blk.0.attn_output",
+                                    Nd4j.ones(DataType.FLOAT, NUM_HEADS * HEAD_DIM, 1),
+                                    Nd4j.ones(DataType.FLOAT, 1, HIDDEN).muli(5.0f))
+                            .projection("blk.0.ffn_down",
+                                    Nd4j.ones(DataType.FLOAT, FF_DIM, 1),
+                                    ffnDownB)
+                            .build());
+
+            CompletableFuture<GenerationResult> fBase = engine.submitTokenIds(
+                    prompt, maxNew, SamplingConfig.greedy(), null, BatchRequestOptions.DEFAULT);
+            CompletableFuture<GenerationResult> fFfn = engine.submitTokenIds(
+                    prompt, maxNew, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("tenant-ffn-o").build());
+            engine.drainAll();
+
+            assertFalse(Arrays.equals(fBase.join().getTokenIds(), fFfn.join().getTokenIds()),
+                    "In-graph O-proj + FFN-down LoRA hooks must steer decode output away from base");
+            assertEquals(0.0, engine.getKvPoolUtilization(), 1e-6);
+        } finally {
+            closeWeights(baseWeights);
+        }
+
+        // 2. Verify Gemma 4 shared-KV paged decode graph emits LoRA hooks for donor and shared layers
+        GGMLMetadata g4Meta = GGMLMetadata.builder()
+                .architecture("gemma4").numLayers(2).hiddenSize(HIDDEN)
+                .numAttentionHeads(NUM_HEADS).numKVHeads(NUM_KV_HEADS)
+                .attentionKeyLength(HEAD_DIM).intermediateSize(FF_DIM)
+                .contextLength(32).vocabSize(VOCAB).build();
+        Map<String, Object> raw = g4Meta.getRawMetadata();
+        raw.put("gemma4.attention.key_length_swa", HEAD_DIM);
+        raw.put("gemma4.attention.key_length", HEAD_DIM);
+        raw.put("gemma4.attention.value_length_swa", HEAD_DIM);
+        raw.put("gemma4.attention.value_length", HEAD_DIM);
+        raw.put("gemma4.rope.dimension_count_swa", HEAD_DIM);
+        raw.put("gemma4.rope.dimension_count", HEAD_DIM);
+        raw.put("gemma4.attention.sliding_window", 16);
+        raw.put("gemma4.embedding_length_per_layer_input", 0);
+        raw.put("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        raw.put("gemma4.rope.freq_base_swa", 10000.0f);
+        raw.put("gemma4.rope.freq_base", 1000000.0f);
+        raw.put("gemma4.attention.shared_kv_layers", 1);
+        raw.put("gemma4.attention.sliding_window_pattern", List.of(Boolean.FALSE, Boolean.FALSE));
+        raw.put("gemma4.attention.head_count", NUM_HEADS);
+        raw.put("gemma4.attention.head_count_kv", NUM_KV_HEADS);
+        raw.put("gemma4.feed_forward_length", FF_DIM);
+        Map<String, INDArray> g4Weights = new HashMap<>();
+        g4Weights.put("token_embd.weight", detWeight(1, VOCAB, HIDDEN));
+        g4Weights.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN));
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l;
+            g4Weights.put(p + ".attn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN));
+            g4Weights.put(p + ".attn_q.weight", detWeight(20 + l, NUM_HEADS * HEAD_DIM, HIDDEN));
+            if (l == 0) {
+                g4Weights.put(p + ".attn_k.weight", detWeight(30 + l, NUM_KV_HEADS * HEAD_DIM, HIDDEN));
+                g4Weights.put(p + ".attn_v.weight", detWeight(40 + l, NUM_KV_HEADS * HEAD_DIM, HIDDEN));
+            }
+            g4Weights.put(p + ".attn_output.weight", detWeight(50 + l, HIDDEN, NUM_HEADS * HEAD_DIM));
+            g4Weights.put(p + ".ffn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN));
+            g4Weights.put(p + ".ffn_gate.weight", detWeight(60 + l, FF_DIM, HIDDEN));
+            g4Weights.put(p + ".ffn_up.weight", detWeight(70 + l, FF_DIM, HIDDEN));
+            g4Weights.put(p + ".ffn_down.weight", detWeight(80 + l, HIDDEN, FF_DIM));
+        }
+        try (SameDiff g4Hooked = new GemmaArchitecture().buildPagedDecodeGraph(g4Meta, g4Weights, loraConvOpts)) {
+            assertTrue(g4Hooked.hasVariable("lora_q_a.0"));
+            assertTrue(g4Hooked.hasVariable("lora_k_a.0"));
+            assertTrue(g4Hooked.hasVariable("lora_v_a.0"));
+            assertTrue(g4Hooked.hasVariable("lora_o_a.0"));
+            assertTrue(g4Hooked.hasVariable("lora_gate_a.0"));
+            assertTrue(g4Hooked.hasVariable("lora_down_a.0"));
+            assertTrue(g4Hooked.hasVariable("lora_q_a.1"));
+            assertFalse(g4Hooked.hasVariable("lora_k_a.1"), "Shared-KV layer 1 has no own K projection");
+            assertTrue(g4Hooked.hasVariable("lora_o_a.1"));
+            assertTrue(g4Hooked.hasVariable("lora_down_a.1"));
+        } finally {
+            closeWeights(g4Weights);
+        }
+
+        // 3. Verify incremental JsonSchemaConstraint (OpenAI envelope, additionalProperties:false, required, enum, integer)
+        String schemaJson = "{"
+                + "\"name\":\"trade_action\","
+                + "\"strict\":true,"
+                + "\"schema\":{"
+                + "  \"type\":\"object\","
+                + "  \"additionalProperties\":false,"
+                + "  \"required\":[\"action\",\"qty\"],"
+                + "  \"properties\":{"
+                + "    \"action\":{\"type\":\"string\",\"enum\":[\"buy\",\"sell\",\"hold\"]},"
+                + "    \"qty\":{\"type\":\"integer\"},"
+                + "    \"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+                + "  }"
+                + "}}";
+        JsonSchemaConstraint schema = JsonSchemaConstraint.fromJson(schemaJson);
+        assertEquals("json_schema", schema.type());
+        assertTrue(schema.canExtend("", "{"));
+        assertFalse(schema.canExtend("", "["), "Root object schema must reject array start");
+        assertTrue(schema.canExtend("{\"ac", "tion\":"));
+        assertFalse(schema.canExtend("{\"un", "known\":"), "additionalProperties:false must reject unknown key prefix");
+        assertTrue(schema.canExtend("{\"action\":\"b", "uy\""));
+        assertFalse(schema.canExtend("{\"action\":\"m", "aybe\""), "enum must reject non-matching string prefix");
+        assertFalse(schema.canExtend("{\"action\":\"buy\"", "}"), "required:[qty] must prevent closing object early");
+        assertFalse(schema.canExtend("{\"action\":\"buy\",\"qty\":12", ".5"), "integer type must reject float decimal");
+        assertFalse(schema.canExtend("{\"action\":\"buy\",\"qty\":", "\"ten\""), "integer type must reject string");
+        assertTrue(schema.canExtend("{\"action\":\"buy\",\"qty\":10,\"tags\":[\"fast\"", "]}"));
+        assertTrue(schema.isAccepting("{\"action\":\"buy\",\"qty\":10,\"tags\":[\"fast\"]}"));
+        assertFalse(schema.isAccepting("{\"action\":\"buy\",\"qty\":10} extra"), "Trailing tokens after root must be rejected");
     }
 
     private static void writeMinimalSafeTensors(Path outPath, int hidden, int vocab, int rank) throws Exception {

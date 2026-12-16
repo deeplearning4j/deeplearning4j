@@ -429,7 +429,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
                     "model.layers." + layer + ".post_attention_layernorm",
                     postAttnNormKey, weights, config, dtype);
-            SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layer, config, weights, dtype);
+            SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layer, config, weights, dtype,
+                    options.isEnableRuntimeLoraHooks());
             hidden = postAttn.add("layer_out_" + layer, ffnOut);
 
             outputNames.add("k_rope_" + layer);
@@ -576,17 +577,22 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 batchDim, seqDim,
                 sd.constant(Nd4j.scalar((long) attnOutDim)));
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
-        return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
+        SDVariable attnProj = QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
+        if (enableRuntimeLoraHooks) {
+            int oOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_output.weight", oWeight);
+            attnProj = applyInGraphRuntimeLora(sd, attnFlat, attnProj, "lora_o", layerIdx, attnOutDim, oOutDim, dtype);
+        }
+        return attnProj;
     }
 
     /**
      * Batched in-graph per-lane LoRA injection: {@code baseOut + ((input @ loraA) @ loraB)} where
-     * {@code loraA} has shape {@code [batch, hiddenSize, rank]} and {@code loraB} has shape
+     * {@code loraA} has shape {@code [batch, inDim, rank]} and {@code loraB} has shape
      * {@code [batch, rank, outDim]} (pre-scaled by {@code alpha / rank}, zeros for base lanes).
      */
-    private static SDVariable applyInGraphRuntimeLora(SameDiff sd, SDVariable input, SDVariable baseOut,
-            String tag, int layerIdx, int hiddenSize, int outDim, DataType dtype) {
-        SDVariable loraA = sd.placeHolder(tag + "_a." + layerIdx, dtype, -1, hiddenSize, -1);
+    static SDVariable applyInGraphRuntimeLora(SameDiff sd, SDVariable input, SDVariable baseOut,
+            String tag, int layerIdx, int inDim, int outDim, DataType dtype) {
+        SDVariable loraA = sd.placeHolder(tag + "_a." + layerIdx, dtype, -1, inDim, -1);
         SDVariable loraB = sd.placeHolder(tag + "_b." + layerIdx, dtype, -1, -1, outDim);
         SDVariable lowRank = sd.mmul(tag + "_low_" + layerIdx, input, loraA);
         SDVariable delta = sd.mmul(tag + "_delta_" + layerIdx, lowRank, loraB);
@@ -718,13 +724,19 @@ public class LLaMAArchitecture implements ModelArchitecture {
      */
     protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
+        return buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype, false);
+    }
+
+    protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
+            boolean enableRuntimeLoraHooks) {
         String prefix = "blk." + layerIdx;
         SDVariable ffnOut;
         if (weights.containsKey(prefix + ".ffn_gate_inp.weight")) {
             INDArray routerGate = weights.get(prefix + ".ffn_gate_inp.weight");
             ffnOut = buildMoEFFN(sd, ffnNormed, layerIdx, config, weights, dtype, routerGate);
         } else if (weights.containsKey(prefix + ".ffn_gate.weight")) {
-            ffnOut = buildSwiGLUFFN(sd, ffnNormed, layerIdx, config, weights, dtype);
+            ffnOut = buildSwiGLUFFN(sd, ffnNormed, layerIdx, config, weights, dtype, enableRuntimeLoraHooks);
         } else if (weights.containsKey(prefix + ".ffn_up.weight")) {
             ffnOut = buildGELUFFN(sd, ffnNormed, layerIdx, config, weights, dtype);
         } else {
@@ -1671,6 +1683,12 @@ public class LLaMAArchitecture implements ModelArchitecture {
 
     protected SDVariable buildSwiGLUFFN(SameDiff sd, SDVariable input, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
+        return buildSwiGLUFFN(sd, input, layerIdx, config, weights, dtype, false);
+    }
+
+    protected SDVariable buildSwiGLUFFN(SameDiff sd, SDVariable input, int layerIdx,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
+            boolean enableRuntimeLoraHooks) {
 
         String prefix = "blk." + layerIdx;
 
@@ -1691,11 +1709,23 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // Upcast to FP32 to prevent FP16 overflow in large intermediate projections.
         SDVariable gate = QuantizedLinear.matMul(sd, "gate_" + layerIdx, input, wGate, weights, prefix + ".ffn_gate.weight", dtype);
         SDVariable up = QuantizedLinear.matMul(sd, "up_" + layerIdx, input, wUp, weights, prefix + ".ffn_up.weight", dtype);
+        if (enableRuntimeLoraHooks) {
+            int gateOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_gate.weight", gateWeight);
+            int upOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_up.weight", upWeight);
+            gate = applyInGraphRuntimeLora(sd, input, gate, "lora_gate", layerIdx, config.getHiddenSize(), gateOutDim, dtype);
+            up = applyInGraphRuntimeLora(sd, input, up, "lora_up", layerIdx, config.getHiddenSize(), upOutDim, dtype);
+        }
 
         SDVariable silu = sd.nn.swish(gate);
         SDVariable hidden = silu.mul("swiglu_" + layerIdx, up);
 
-        return QuantizedLinear.matMul(sd, "down_" + layerIdx, hidden, wDown, weights, prefix + ".ffn_down.weight", dtype);
+        SDVariable down = QuantizedLinear.matMul(sd, "down_" + layerIdx, hidden, wDown, weights, prefix + ".ffn_down.weight", dtype);
+        if (enableRuntimeLoraHooks) {
+            int gateOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_gate.weight", gateWeight);
+            int downOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_down.weight", downWeight);
+            down = applyInGraphRuntimeLora(sd, hidden, down, "lora_down", layerIdx, gateOutDim, downOutDim, dtype);
+        }
+        return down;
     }
 
     private SDVariable buildGELUFFN(SameDiff sd, SDVariable input, int layerIdx,

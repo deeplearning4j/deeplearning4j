@@ -405,6 +405,9 @@ public class GemmaArchitecture implements ModelArchitecture {
             SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
             SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
             SDVariable q = QuantizedLinear.matMul(sd, "q_" + layer, normed, wq, weights, prefix + ".attn_q.weight", dtype);
+            if (options.isEnableRuntimeLoraHooks()) {
+                q = LLaMAArchitecture.applyInGraphRuntimeLora(sd, normed, q, "lora_q", layer, hiddenSize, qOutDim, dtype);
+            }
 
             SDVariable batchDim = sd.sizeAt(normed, 0);
             SDVariable seqDim = sd.sizeAt(normed, 1);
@@ -439,6 +442,11 @@ public class GemmaArchitecture implements ModelArchitecture {
                 SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
                 SDVariable k = QuantizedLinear.matMul(sd, "k_" + layer, normed, wk, weights, prefix + ".attn_k.weight", dtype);
                 SDVariable v = QuantizedLinear.matMul(sd, "v_" + layer, normed, wv, weights, prefix + ".attn_v.weight", dtype);
+                if (options.isEnableRuntimeLoraHooks()) {
+                    int kvDim = layerKvHeads * headDim;
+                    k = LLaMAArchitecture.applyInGraphRuntimeLora(sd, normed, k, "lora_k", layer, hiddenSize, kvDim, dtype);
+                    v = LLaMAArchitecture.applyInGraphRuntimeLora(sd, normed, v, "lora_v", layer, hiddenSize, kvDim, dtype);
+                }
 
                 SDVariable kvShape = sd.stack("kv_shape_" + layer, 0, batchDim, seqDim,
                         sd.constant(Nd4j.scalar((long) layerKvHeads)), sd.constant(Nd4j.scalar((long) headDim)));
@@ -473,6 +481,11 @@ public class GemmaArchitecture implements ModelArchitecture {
                     sd.constant(Nd4j.scalar((long) (layerHeads * headDim))));
             SDVariable attnFlat = sd.reshape("attn_flat_" + layer, attnOut, outShape);
             attnOut = QuantizedLinear.matMul(sd, "attn_proj_" + layer, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
+            if (options.isEnableRuntimeLoraHooks()) {
+                int oOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_output.weight", oWeight);
+                attnOut = LLaMAArchitecture.applyInGraphRuntimeLora(
+                        sd, attnFlat, attnOut, "lora_o", layer, layerHeads * headDim, oOutDim, dtype);
+            }
 
             if (weights.containsKey(prefix + ".post_attention_norm.weight")) {
                 attnOut = buildRMSNorm(sd, attnOut,
@@ -484,7 +497,8 @@ public class GemmaArchitecture implements ModelArchitecture {
             SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
                     "model.layers." + layer + ".post_attention_layernorm",
                     prefix + ".ffn_norm", weights, config, dtype);
-            SDVariable ffnOut = buildSwiGLUFFN(sd, ffnNormed, layer, weights, dtype);
+            SDVariable ffnOut = buildSwiGLUFFN(sd, ffnNormed, layer, weights, dtype,
+                    options.isEnableRuntimeLoraHooks(), hiddenSize);
             if (weights.containsKey(prefix + ".post_ffw_norm.weight")) {
                 ffnOut = buildRMSNorm(sd, ffnOut,
                         "model.layers." + layer + ".post_feedforward_layernorm",
@@ -791,6 +805,12 @@ public class GemmaArchitecture implements ModelArchitecture {
 
     private SDVariable buildSwiGLUFFN(SameDiff sd, SDVariable input, int layerIdx,
                                       Map<String, INDArray> weights, DataType dtype) {
+        return buildSwiGLUFFN(sd, input, layerIdx, weights, dtype, false, 0);
+    }
+
+    private SDVariable buildSwiGLUFFN(SameDiff sd, SDVariable input, int layerIdx,
+                                      Map<String, INDArray> weights, DataType dtype,
+                                      boolean enableRuntimeLoraHooks, int hiddenSize) {
         String prefix = "blk." + layerIdx;
 
         INDArray gateWeight = weights.get(prefix + ".ffn_gate.weight");
@@ -809,6 +829,12 @@ public class GemmaArchitecture implements ModelArchitecture {
 
         SDVariable gate = QuantizedLinear.matMul(sd, "gate_" + layerIdx, input, wGate, weights, prefix + ".ffn_gate.weight", dtype);
         SDVariable up = QuantizedLinear.matMul(sd, "up_" + layerIdx, input, wUp, weights, prefix + ".ffn_up.weight", dtype);
+        if (enableRuntimeLoraHooks && hiddenSize > 0) {
+            int gateOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_gate.weight", gateWeight);
+            int upOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_up.weight", upWeight);
+            gate = LLaMAArchitecture.applyInGraphRuntimeLora(sd, input, gate, "lora_gate", layerIdx, hiddenSize, gateOutDim, dtype);
+            up = LLaMAArchitecture.applyInGraphRuntimeLora(sd, input, up, "lora_up", layerIdx, hiddenSize, upOutDim, dtype);
+        }
 
         // Gemma 1-3 use GeGLU (tanh-approximate GELU = preciseGelu in libnd4j) accumulated in FP32
         SDVariable gateAccum = GGMLDTypePolicy.castForAccumulation(gate, "gate_gelu_accum_" + layerIdx);
@@ -816,7 +842,13 @@ public class GemmaArchitecture implements ModelArchitecture {
         SDVariable activated = sd.nn().preciseGelu(gateAccum);
         SDVariable gelu = GGMLDTypePolicy.castTo(activated.mul(upAccum), "swiglu_" + layerIdx, dtype);
 
-        return QuantizedLinear.matMul(sd, "down_" + layerIdx, gelu, wDown, weights, prefix + ".ffn_down.weight", dtype);
+        SDVariable down = QuantizedLinear.matMul(sd, "down_" + layerIdx, gelu, wDown, weights, prefix + ".ffn_down.weight", dtype);
+        if (enableRuntimeLoraHooks && hiddenSize > 0) {
+            int gateOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_gate.weight", gateWeight);
+            int downOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".ffn_down.weight", downWeight);
+            down = LLaMAArchitecture.applyInGraphRuntimeLora(sd, gelu, down, "lora_down", layerIdx, gateOutDim, downOutDim, dtype);
+        }
+        return down;
     }
 
     // ========================================================================

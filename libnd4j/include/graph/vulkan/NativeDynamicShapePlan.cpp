@@ -1997,7 +1997,7 @@ void NativeDynamicShapePlan::prepareBatchedGemmDevice(void* /*stream*/) {}
 // found, which already proved their inputs are available and their
 // signatures match -- no further validation is needed here.
 Status NativeDynamicShapePlan::executeBatchedGemmGroup(
-    int groupIdx, NDArray** /*externalArrays*/, int /*numExt*/,
+    int groupIdx, NDArray** externalArrays, int numExt,
     void* /*stream*/) {
   if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size())) {
     return vulkanPlanFailure(
@@ -2018,8 +2018,22 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
           "executeBatchedGemmGroup: member slot " +
           std::to_string(memberSlot) + " has no bound op");
     }
+    // Rebind every input from current externalArrays / outputSlots_ so members
+    // reading dynamic placeholder inputs (e.g. per-layer runtime LoRA tensors)
+    // never dereference stale or freed NDArrays cached from warmup.
+    Context* memberCtx = contextPool_[memberSlot];
+    for (int i = 0; i < memberSlotRef.wiring.numInputs; i++) {
+      int srcIdx = memberSlotRef.wiring.inputSourceIndices[i];
+      NDArray* freshIn = planSourceArray(srcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (freshIn == nullptr) {
+        return vulkanPlanFailure(
+            "executeBatchedGemmGroup: null input " + std::to_string(i) +
+            " for member slot " + std::to_string(memberSlot));
+      }
+      memberCtx->setInputArray(i, freshIn);
+    }
     Status memberStatus =
-        platformExecuteSlot(memberSlotRef, *contextPool_[memberSlot]);
+        platformExecuteSlot(memberSlotRef, *memberCtx);
     if (memberStatus != Status::OK) {
       return memberStatus;
     }

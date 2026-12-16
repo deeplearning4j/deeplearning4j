@@ -878,7 +878,7 @@ void NativeDynamicShapePlan::prepareBatchedGemmDevice(void* /*stream*/) {}
 // contiguous row-major 2D/3D-with-batch-1 layout, so no further validation is
 // needed here -- only resolution of each member's own pre-bound Context.
 Status NativeDynamicShapePlan::executeBatchedGemmGroup(
-    int groupIdx, NDArray** /*externalArrays*/, int /*numExt*/, void* /*stream*/) {
+    int groupIdx, NDArray** externalArrays, int numExt, void* /*stream*/) {
   if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size())) {
     return Status::KERNEL_FAILURE;
   }
@@ -892,11 +892,23 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
     if (memberSlotRef.ident.op == nullptr) {
       return Status::KERNEL_FAILURE;
     }
+    // Rebind every input from current externalArrays / outputSlots_ so members
+    // reading dynamic placeholder inputs (e.g. per-layer runtime LoRA tensors)
+    // never dereference stale or freed NDArrays cached from warmup.
+    Context* memberCtx = contextPool_[memberSlot];
+    for (int i = 0; i < memberSlotRef.wiring.numInputs; i++) {
+      int srcIdx = memberSlotRef.wiring.inputSourceIndices[i];
+      NDArray* freshIn = planSourceArray(srcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (freshIn == nullptr) {
+        return Status::KERNEL_FAILURE;
+      }
+      memberCtx->setInputArray(i, freshIn);
+    }
     // Matches platformExecuteSlot's contract: a random slot needs the
     // generator armed before execution. matmul never is one, but keeping this
     // call keeps the per-member dispatch identical to the ordinary per-slot path.
     requireBoundRandomGeneratorForSlot(memberSlotRef);
-    Status memberStatus = memberSlotRef.ident.op->execute(contextPool_[memberSlot]);
+    Status memberStatus = memberSlotRef.ident.op->execute(memberCtx);
     if (memberStatus != Status::OK) {
       return memberStatus;
     }

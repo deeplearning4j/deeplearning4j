@@ -536,6 +536,18 @@ public class ContinuousBatchEngine implements AutoCloseable {
                         feedInGraphPerLayerLoraIfPresent(
                                 pagedDecodeGraph, feeds, toClose, "lora_v", "blk." + layer + ".attn_v",
                                 layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_o", "blk." + layer + ".attn_output",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_gate", "blk." + layer + ".ffn_gate",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_up", "blk." + layer + ".ffn_up",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_down", "blk." + layer + ".ffn_down",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
                     }
 
                     Map<String, INDArray> results = pagedDecodeGraph.output(feeds, outs.toArray(new String[0]));
