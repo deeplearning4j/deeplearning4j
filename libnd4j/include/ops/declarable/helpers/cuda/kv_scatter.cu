@@ -37,11 +37,30 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+template <typename T>
+SD_DEVICE SD_INLINE void kvCopySlice(const T* __restrict__ src, T* __restrict__ dst, const LongType dim) {
+    const size_t totalBytes = static_cast<size_t>(dim) * sizeof(T);
+    if ((totalBytes & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(src) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const LongType vecCount = static_cast<LongType>(totalBytes >> 4);
+        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src);
+        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst);
+        for (LongType d = threadIdx.x; d < vecCount; d += blockDim.x) {
+            dst4[d] = src4[d];
+        }
+        return;
+    }
+    for (LongType d = threadIdx.x; d < dim; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
 /**
  * CUDA kernel: copies present[b, h, lastPos, :] -> output[b, h, cachePos, :]
  *
  * Grid: one block per (batch, head) slice
- * Block: 256 threads, grid-stride over dim
+ * Block: 256 threads, vectorized 16-byte uint4 copy when aligned (headDim=64/128/256)
  */
 template <typename T>
 SD_KERNEL void kvScatterKernel(const T* __restrict__ present,
@@ -61,10 +80,7 @@ SD_KERNEL void kvScatterKernel(const T* __restrict__ present,
     auto srcOffset = b * heads * srcSeqLen * dim + h * srcSeqLen * dim + lastPos * dim;
     auto dstOffset = b * heads * dstSeqLen * dim + h * dstSeqLen * dim + cachePos * dim;
 
-    // Grid-stride loop over dim
-    for (LongType d = threadIdx.x; d < dim; d += blockDim.x) {
-        output[dstOffset + d] = present[srcOffset + d];
-    }
+    kvCopySlice<T>(present + srcOffset, output + dstOffset, dim);
 }
 
 template <typename T>
@@ -154,9 +170,7 @@ SD_KERNEL void kvScatterBatchedKernel(const KvScatterEntry* __restrict__ entries
     auto* src = reinterpret_cast<const T*>(e.srcPtr);
     auto* dst = reinterpret_cast<T*>(e.dstPtr);
 
-    for (LongType d = threadIdx.x; d < e.dim; d += blockDim.x) {
-        dst[dstOffset + d] = src[srcOffset + d];
-    }
+    kvCopySlice<T>(src + srcOffset, dst + dstOffset, e.dim);
 }
 
 // Device copies of a batched-scatter call's entry table and slice offsets.

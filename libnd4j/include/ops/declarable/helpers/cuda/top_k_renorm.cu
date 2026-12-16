@@ -84,10 +84,54 @@ SD_DEVICE SD_INLINE AccT renormWeight(AccT val, AccT rowMax) {
     return sd::math::sd_exp<AccT, AccT>(val - rowMax);
 }
 
+// Warp-level sum and NaN-propagating max helpers (active mask 0xffffffffu; caller ensures blockDim.x >= 32).
+template <typename AccT>
+SD_DEVICE SD_INLINE AccT warpSumAcc(AccT value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+template <typename AccT>
+SD_DEVICE SD_INLINE AccT warpMaxAcc(AccT value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value = sd::math::sd_max<AccT>(value, __shfl_down_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+SD_DEVICE SD_INLINE int warpSumInt(int value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
 // Block-wide reductions of one value per thread, delivered to every thread. `scratch` holds blockDim.x values and
-// blockDim.x is a power of two.
+// blockDim.x is a power of two <= 256. Uses warp shuffles (2 barriers instead of 10) whenever blockDim.x >= 32.
 template <typename AccT>
 SD_DEVICE static AccT blockMaxAcc(AccT* scratch, AccT value) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        value = warpMaxAcc<AccT>(value);
+        if (lane == 0) scratch[warpId] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            AccT best = scratch[0];
+            for (int w = 1; w < numWarps; ++w) {
+                best = sd::math::sd_max<AccT>(best, scratch[w]);
+            }
+            scratch[0] = best;
+        }
+        __syncthreads();
+        return scratch[0];
+    }
     scratch[threadIdx.x] = value;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -102,6 +146,23 @@ SD_DEVICE static AccT blockMaxAcc(AccT* scratch, AccT value) {
 
 template <typename AccT>
 SD_DEVICE static AccT blockSumAcc(AccT* scratch, AccT value) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        value = warpSumAcc<AccT>(value);
+        if (lane == 0) scratch[warpId] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            AccT total = scratch[0];
+            for (int w = 1; w < numWarps; ++w) {
+                total += scratch[w];
+            }
+            scratch[0] = total;
+        }
+        __syncthreads();
+        return scratch[0];
+    }
     scratch[threadIdx.x] = value;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -114,6 +175,23 @@ SD_DEVICE static AccT blockSumAcc(AccT* scratch, AccT value) {
 }
 
 SD_DEVICE static int blockSumInt(int* scratch, int value) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        value = warpSumInt(value);
+        if (lane == 0) scratch[warpId] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int total = scratch[0];
+            for (int w = 1; w < numWarps; ++w) {
+                total += scratch[w];
+            }
+            scratch[0] = total;
+        }
+        __syncthreads();
+        return scratch[0];
+    }
     scratch[threadIdx.x] = value;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -161,18 +239,38 @@ SD_DEVICE static bool rowProbabilities(const T* logits, AccT* probs, const LongT
     const AccT rowMax = blockMaxAcc<AccT>(sdata, localMax);
     if (!(blockSumAcc<AccT>(sdata, localCandidates) > static_cast<AccT>(0))) return false;
 
-    // Pass 1b: compute sum of exp (parallel reduction)
+    // Pass 1b: compute exp(val - rowMax) once and cache unnormalized weights directly in probs
+    // whenever logits and probs either do not alias or share identical element indexing.
+    const bool canCacheWeights =
+        (reinterpret_cast<const void*>(logits) != reinterpret_cast<const void*>(probs)) ||
+        (inBase == probBase && inElemStride == probElemStride);
     AccT localSum = static_cast<AccT>(0);
-    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT val = static_cast<AccT>(logits[inBase + v * inElemStride]);
-        localSum += renormWeight<T, AccT>(val, rowMax);
+    if (canCacheWeights) {
+        for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+            const AccT val = static_cast<AccT>(logits[inBase + v * inElemStride]);
+            const AccT w = renormWeight<T, AccT>(val, rowMax);
+            probs[probBase + v * probElemStride] = w;
+            localSum += w;
+        }
+    } else {
+        for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+            const AccT val = static_cast<AccT>(logits[inBase + v * inElemStride]);
+            localSum += renormWeight<T, AccT>(val, rowMax);
+        }
     }
     const AccT sumExp = blockSumAcc<AccT>(sdata, localSum);
 
-    // Pass 1c: write probabilities
-    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT val = static_cast<AccT>(logits[inBase + v * inElemStride]);
-        probs[probBase + v * probElemStride] = renormWeight<T, AccT>(val, rowMax) / sumExp;
+    // Pass 1c: normalize probabilities (reuses cached exp weights without recomputing exp)
+    if (canCacheWeights) {
+        for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+            const LongType pIdx = probBase + v * probElemStride;
+            probs[pIdx] = probs[pIdx] / sumExp;
+        }
+    } else {
+        for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+            const AccT val = static_cast<AccT>(logits[inBase + v * inElemStride]);
+            probs[probBase + v * probElemStride] = renormWeight<T, AccT>(val, rowMax) / sumExp;
+        }
     }
     __syncthreads();
     return true;
@@ -271,16 +369,101 @@ static SD_KERNEL __launch_bounds__(256, 2) void topKRenormKernel(const void* vLo
         return;
     }
 
-    // The K-th largest probability, exactly: the largest key such that at least k probabilities have a key >= it
-    // (a count that only falls as the key rises), built from the top bit down. The sign bit is always clear.
+    // The K-th largest probability, exactly: the largest key (with sign bit 0) such that at least k probabilities
+    // have a key >= it. When blockDim.x >= 32 (up to 8 warps), 4-bit (16-bin) radix selection resolves 4 bits per
+    // pass without atomics (8 passes for float32 vs 31, 16 for float64 vs 63) for identical bit-exact results.
     KeyT key = 0;
-    for (int bit = static_cast<int>(sizeof(KeyT) * 8) - 2; bit >= 0; bit--) {
-        const KeyT candidate = key | (static_cast<KeyT>(1) << bit);
-        int localCount = 0;
-        for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-            if (probabilityKey(probs[probBase + v * probElemStride]) >= candidate) localCount++;
+    if (blockDim.x >= 32) {
+        constexpr int kKeyBits = static_cast<int>(sizeof(KeyT) * 8);
+        constexpr int kTopShift = kKeyBits - 4;
+        constexpr KeyT kSignBit = static_cast<KeyT>(1) << (kKeyBits - 1);
+        constexpr KeyT kMaxPositiveKey = kSignBit - static_cast<KeyT>(1);
+
+        __shared__ int warpHist[8][16];
+        __shared__ int radixHist[16];
+        __shared__ KeyT sKey;
+        __shared__ int sRemaining;
+
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+
+        KeyT prefixMask = 0;
+        int remaining = k;
+        for (int shift = kTopShift; shift >= 0; shift -= 4) {
+            const int maxBin = (shift == kTopShift) ? 7 : 15;
+            int lHist[16];
+#pragma unroll
+            for (int bIdx = 0; bIdx < 16; ++bIdx) lHist[bIdx] = 0;
+            int lAbove = 0;
+
+            if (shift == kTopShift) {
+                for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                    const KeyT pk = probabilityKey(probs[probBase + v * probElemStride]);
+                    if ((pk & kSignBit) != 0) {
+                        lAbove++;
+                    } else {
+                        lHist[static_cast<int>((pk >> kTopShift) & 7)]++;
+                    }
+                }
+            } else {
+                for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                    const KeyT pk = probabilityKey(probs[probBase + v * probElemStride]);
+                    if ((pk & prefixMask) == key) {
+                        lHist[static_cast<int>((pk >> shift) & 15)]++;
+                    }
+                }
+            }
+
+            for (int bIdx = 0; bIdx <= maxBin; ++bIdx) {
+                const int wCount = warpSumInt(lHist[bIdx]);
+                if (lane == 0) warpHist[warpId][bIdx] = wCount;
+            }
+            const int aboveCount = (shift == kTopShift) ? blockSumInt(idata, lAbove) : 0;
+            if (shift != kTopShift) __syncthreads();
+
+            if (threadIdx.x <= static_cast<unsigned int>(maxBin)) {
+                int sum = 0;
+                for (int w = 0; w < numWarps; ++w) sum += warpHist[w][threadIdx.x];
+                radixHist[threadIdx.x] = sum;
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                if (shift == kTopShift) {
+                    remaining -= aboveCount;
+                }
+                if (remaining <= 0) {
+                    sKey = kMaxPositiveKey;
+                    sRemaining = 0;
+                } else {
+                    int chosen = 0;
+                    for (int bIdx = maxBin; bIdx >= 0; --bIdx) {
+                        if (radixHist[bIdx] >= remaining) {
+                            chosen = bIdx;
+                            break;
+                        }
+                        remaining -= radixHist[bIdx];
+                    }
+                    sKey = key | (static_cast<KeyT>(chosen) << shift);
+                    sRemaining = remaining;
+                }
+            }
+            __syncthreads();
+            key = sKey;
+            remaining = sRemaining;
+            if (remaining <= 0) break;
+            prefixMask |= (static_cast<KeyT>(0xF) << shift);
         }
-        if (blockSumInt(idata, localCount) >= k) key = candidate;
+    } else {
+        for (int bit = static_cast<int>(sizeof(KeyT) * 8) - 2; bit >= 0; bit--) {
+            const KeyT candidate = key | (static_cast<KeyT>(1) << bit);
+            int localCount = 0;
+            for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                if (probabilityKey(probs[probBase + v * probElemStride]) >= candidate) localCount++;
+            }
+            if (blockSumInt(idata, localCount) >= k) key = candidate;
+        }
     }
     const AccT threshold = keyProbability(key, static_cast<AccT>(0));
 
@@ -386,20 +569,132 @@ static SD_KERNEL __launch_bounds__(256, 2) void topPRenormKernel(const void* vLo
     if (!(pAcc > static_cast<AccT>(0))) pAcc = sd::DataTypeUtils::min<AccT>();
 
     KeyT key = 0;
-    for (int bit = static_cast<int>(sizeof(KeyT) * 8) - 2; bit >= 0; bit--) {
-        const KeyT candidate = key | (static_cast<KeyT>(1) << bit);
-        AccT localMass = static_cast<AccT>(0);
-        int localCount = 0;
-        for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-            const AccT prob = probs[probBase + v * probElemStride];
-            if (probabilityKey(prob) >= candidate) {
-                localMass += prob;
-                localCount++;
+    if (blockDim.x >= 32) {
+        constexpr int kKeyBits = static_cast<int>(sizeof(KeyT) * 8);
+        constexpr int kTopShift = kKeyBits - 4;
+        constexpr KeyT kSignBit = static_cast<KeyT>(1) << (kKeyBits - 1);
+        constexpr KeyT kMaxPositiveKey = kSignBit - static_cast<KeyT>(1);
+
+        __shared__ int warpCount[8][16];
+        __shared__ AccT warpMass[8][16];
+        __shared__ int radixCount[16];
+        __shared__ AccT radixMass[16];
+        __shared__ KeyT sKey;
+        __shared__ int sDone;
+
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+
+        KeyT prefixMask = 0;
+        int aboveCount = 0;
+        AccT aboveMass = static_cast<AccT>(0);
+        for (int shift = kTopShift; shift >= 0; shift -= 4) {
+            const int maxBin = (shift == kTopShift) ? 7 : 15;
+            int lCount[16];
+            AccT lMass[16];
+#pragma unroll
+            for (int bIdx = 0; bIdx < 16; ++bIdx) {
+                lCount[bIdx] = 0;
+                lMass[bIdx] = static_cast<AccT>(0);
             }
+            int lAboveCount = 0;
+            AccT lAboveMass = static_cast<AccT>(0);
+
+            if (shift == kTopShift) {
+                for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                    const AccT prob = probs[probBase + v * probElemStride];
+                    const KeyT pk = probabilityKey(prob);
+                    if ((pk & kSignBit) != 0) {
+                        lAboveCount++;
+                        lAboveMass += prob;
+                    } else {
+                        const int bin = static_cast<int>((pk >> kTopShift) & 7);
+                        lCount[bin]++;
+                        lMass[bin] += prob;
+                    }
+                }
+            } else {
+                for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                    const AccT prob = probs[probBase + v * probElemStride];
+                    const KeyT pk = probabilityKey(prob);
+                    if ((pk & prefixMask) == key) {
+                        const int bin = static_cast<int>((pk >> shift) & 15);
+                        lCount[bin]++;
+                        lMass[bin] += prob;
+                    }
+                }
+            }
+
+            for (int bIdx = 0; bIdx <= maxBin; ++bIdx) {
+                const int wc = warpSumInt(lCount[bIdx]);
+                const AccT wm = warpSumAcc<AccT>(lMass[bIdx]);
+                if (lane == 0) {
+                    warpCount[warpId][bIdx] = wc;
+                    warpMass[warpId][bIdx] = wm;
+                }
+            }
+            const int signCount = (shift == kTopShift) ? blockSumInt(idata, lAboveCount) : 0;
+            const AccT signMass = (shift == kTopShift) ? blockSumAcc<AccT>(sdata, lAboveMass) : static_cast<AccT>(0);
+            if (shift != kTopShift) __syncthreads();
+
+            if (threadIdx.x <= static_cast<unsigned int>(maxBin)) {
+                int cSum = 0;
+                AccT mSum = static_cast<AccT>(0);
+                for (int w = 0; w < numWarps; ++w) {
+                    cSum += warpCount[w][threadIdx.x];
+                    mSum += warpMass[w][threadIdx.x];
+                }
+                radixCount[threadIdx.x] = cSum;
+                radixMass[threadIdx.x] = mSum;
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                if (shift == kTopShift) {
+                    aboveCount += signCount;
+                    aboveMass += signMass;
+                }
+                if (aboveCount >= 1 && aboveMass >= pAcc) {
+                    sKey = kMaxPositiveKey;
+                    sDone = 1;
+                } else {
+                    int chosen = 0;
+                    for (int bIdx = maxBin; bIdx >= 0; --bIdx) {
+                        const int candCount = aboveCount + radixCount[bIdx];
+                        const AccT candMass = aboveMass + radixMass[bIdx];
+                        if (candCount >= 1 && candMass >= pAcc) {
+                            chosen = bIdx;
+                            break;
+                        }
+                        aboveCount = candCount;
+                        aboveMass = candMass;
+                    }
+                    sKey = key | (static_cast<KeyT>(chosen) << shift);
+                    sDone = 0;
+                }
+            }
+            __syncthreads();
+            key = sKey;
+            if (sDone != 0) break;
+            prefixMask |= (static_cast<KeyT>(0xF) << shift);
         }
-        const AccT totalMass = blockSumAcc<AccT>(sdata, localMass);
-        const int totalCount = blockSumInt(idata, localCount);
-        if (totalCount >= 1 && totalMass >= pAcc) key = candidate;
+    } else {
+        for (int bit = static_cast<int>(sizeof(KeyT) * 8) - 2; bit >= 0; bit--) {
+            const KeyT candidate = key | (static_cast<KeyT>(1) << bit);
+            AccT localMass = static_cast<AccT>(0);
+            int localCount = 0;
+            for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                const AccT prob = probs[probBase + v * probElemStride];
+                if (probabilityKey(prob) >= candidate) {
+                    localMass += prob;
+                    localCount++;
+                }
+            }
+            const AccT totalMass = blockSumAcc<AccT>(sdata, localMass);
+            const int totalCount = blockSumInt(idata, localCount);
+            if (totalCount >= 1 && totalMass >= pAcc) key = candidate;
+        }
     }
     const AccT threshold = keyProbability(key, static_cast<AccT>(0));
 
