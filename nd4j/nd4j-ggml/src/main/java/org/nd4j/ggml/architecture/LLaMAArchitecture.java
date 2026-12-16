@@ -349,6 +349,29 @@ public class LLaMAArchitecture implements ModelArchitecture {
      *   <li>{@code kv_pool_key.L}, {@code kv_pool_value.L}: {@code [numBlocks, blockSize, kvHeads, headDim]}</li>
      * </ul>
      */
+    @Override
+    public boolean supportsPagedDecodeGraph(GGMLMetadata metadata) {
+        if (metadata == null) {
+            return false;
+        }
+        ArchitectureConfig config = getConfig(metadata);
+        if (config.getNumLayers() <= 0 || config.getNumKVHeads() <= 0) {
+            return false;
+        }
+        for (int layer = 0; layer < config.getNumLayers(); layer++) {
+            if ("linear_attention".equals(getLayerType(config, layer))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public SameDiff buildPagedDecodeGraph(GGMLMetadata metadata, Map<String, INDArray> weights,
+                                          ConversionOptions options) {
+        return buildPagedDecodeGraph(getConfig(metadata), weights, options);
+    }
+
     public SameDiff buildPagedDecodeGraph(ArchitectureConfig config, Map<String, INDArray> weights,
             ConversionOptions options) {
         return buildPagedDecodeGraph(SameDiff.create(), config, weights, options);

@@ -65,6 +65,23 @@ public interface ModelArchitecture {
     SameDiff buildGraph(GGMLMetadata metadata, Map<String, INDArray> weights, ConversionOptions options);
 
     /**
+     * Whether this architecture can build a batched paged-KV decode graph compatible with
+     * {@code ContinuousBatchEngine.PagedSameDiffStepBackend}.
+     */
+    default boolean supportsPagedDecodeGraph(GGMLMetadata metadata) {
+        return false;
+    }
+
+    /**
+     * Build a batched paged-KV decode graph sharing {@code weights} for continuous batching.
+     */
+    default SameDiff buildPagedDecodeGraph(GGMLMetadata metadata, Map<String, INDArray> weights,
+                                           ConversionOptions options) {
+        throw new UnsupportedOperationException(
+                "Architecture " + getName() + " does not implement buildPagedDecodeGraph");
+    }
+
+    /**
      * Get the expected tensor name patterns for this architecture.
      * Used for mapping GGML tensor names to SameDiff variable names.
      *

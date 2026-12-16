@@ -25,12 +25,17 @@ import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
+import org.eclipse.deeplearning4j.llm.generation.constraint.ConstraintMasker;
+import org.eclipse.deeplearning4j.llm.generation.constraint.ConstraintPieceTable;
+import org.eclipse.deeplearning4j.llm.generation.constraint.ConstraintVocabCache;
 import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
+import org.eclipse.deeplearning4j.llm.generation.constraint.TokenMask;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KVCacheHostOffloader;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.generation.sampling.StopTokenSuppression;
 import org.eclipse.deeplearning4j.llm.generation.speculative.NgramSpeculator;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -54,6 +59,8 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /**
@@ -99,11 +106,32 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
         /**
          * Optional co-batched ragged prefill+decode hook (Sarathi / vLLM V1 style) so prefill
-         * chunks and decode steps can share one forward pass when supported by the backend.
+         * tokens and decode steps share ONE forward pass when supported by the backend.
          * Returning {@code false} falls back to interleaved chunked prefill + batched decode.
          */
         default boolean supportsMixedPrefillDecode() {
             return false;
+        }
+
+        /**
+         * Execute a unified co-batched step mixing active decode lanes and single-token prefill
+         * lanes in ONE forward pass. Defaults to {@link #decodeBatchWithAdapters}.
+         */
+        default INDArray mixedStep(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                   int bucketBatchSize, String[] adapterIds,
+                                   PagedKVCache[] layerCaches) {
+            return decodeBatchWithAdapters(activeSlots, inputTokenIds, positions, bucketBatchSize, adapterIds, layerCaches);
+        }
+
+        /**
+         * Prefill a chunk of pre-computed multimodal (VLM) embeddings {@code [1, chunkLen, hiddenSize]}
+         * for {@code slotIdx} starting at {@code startPosition}, appending K/V into {@code layerCaches}
+         * and returning last-position logits {@code [vocabSize]}.
+         */
+        default INDArray prefillEmbeddingsChunk(int slotIdx, INDArray chunkEmbeds, int startPosition,
+                                                PagedKVCache[] layerCaches) {
+            throw new UnsupportedOperationException(
+                    "Backend " + getClass().getSimpleName() + " does not support multimodal inputs_embeds prefill");
         }
 
         /**
@@ -158,6 +186,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private final double ropeFreqScale;
         private final int rotaryDims;
         private final String logitsOutputName;
+        private volatile MultiLoraAdapterRegistry adapterRegistry;
 
         public PagedSameDiffStepBackend(SameDiff prefillGraph,
                                         SameDiff pagedDecodeGraph,
@@ -178,6 +207,33 @@ public class ContinuousBatchEngine implements AutoCloseable {
             this.ropeFreqScale = ropeFreqScale > 0.0 ? ropeFreqScale : 1.0;
             this.rotaryDims = rotaryDims;
             this.logitsOutputName = prefillGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
+        }
+
+        public void setAdapterRegistry(MultiLoraAdapterRegistry adapterRegistry) {
+            this.adapterRegistry = adapterRegistry;
+        }
+
+        public MultiLoraAdapterRegistry getAdapterRegistry() {
+            return adapterRegistry;
+        }
+
+        @Override
+        public boolean supportsMixedPrefillDecode() {
+            return true;
+        }
+
+        @Override
+        public INDArray prefillEmbeddingsChunk(int slotIdx, INDArray chunkEmbeds, int startPosition,
+                                               PagedKVCache[] layerCaches) {
+            if (!prefillGraph.hasVariable("inputs_embeds")) {
+                throw new UnsupportedOperationException(
+                        "Prefill graph does not declare an 'inputs_embeds' placeholder for VLM prefill");
+            }
+            int chunkLen = (int) (chunkEmbeds.rank() == 3 ? chunkEmbeds.size(1) : chunkEmbeds.size(0));
+            INDArray embeds3d = chunkEmbeds.rank() == 3
+                    ? chunkEmbeds
+                    : chunkEmbeds.reshape(1, chunkLen, chunkEmbeds.size(chunkEmbeds.rank() - 1));
+            return prefillChunkWithPrimaryInput(slotIdx, "inputs_embeds", embeds3d, false, chunkLen, startPosition, layerCaches, false);
         }
 
         @Override
@@ -203,18 +259,25 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private INDArray prefillChunkInternal(int slotIdx, int[] chunkTokenIds, int startPosition,
                                               PagedKVCache[] layerCaches, boolean returnAllPositions) {
             int chunkLen = chunkTokenIds.length;
-            int totalKvLen = startPosition + chunkLen;
             long[] tokenLongs = new long[chunkLen];
             for (int i = 0; i < chunkLen; i++) {
                 tokenLongs[i] = chunkTokenIds[i];
             }
+            INDArray inputIds = Nd4j.createFromArray(tokenLongs).reshape(1, chunkLen);
+            return prefillChunkWithPrimaryInput(slotIdx, "input_ids", inputIds, true, chunkLen, startPosition, layerCaches, returnAllPositions);
+        }
 
+        private INDArray prefillChunkWithPrimaryInput(int slotIdx, String primaryInputName, INDArray primaryInput,
+                                                      boolean ownsPrimaryInput, int chunkLen, int startPosition,
+                                                      PagedKVCache[] layerCaches, boolean returnAllPositions) {
+            int totalKvLen = startPosition + chunkLen;
             Map<String, INDArray> feeds = new HashMap<>();
             List<INDArray> toClose = new ArrayList<>();
             try {
-                INDArray inputIds = Nd4j.createFromArray(tokenLongs).reshape(1, chunkLen);
-                feeds.put("input_ids", inputIds);
-                toClose.add(inputIds);
+                feeds.put(primaryInputName, primaryInput);
+                if (ownsPrimaryInput) {
+                    toClose.add(primaryInput);
+                }
 
                 if (prefillGraph.hasVariable("position_offset")) {
                     INDArray posOff = Nd4j.scalar(DataType.INT64, (long) startPosition);
@@ -305,6 +368,19 @@ public class ContinuousBatchEngine implements AutoCloseable {
         @Override
         public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
                                     int bucketBatchSize, PagedKVCache[] layerCaches) {
+            return decodeBatchInternal(activeSlots, inputTokenIds, positions, bucketBatchSize, null, layerCaches);
+        }
+
+        @Override
+        public INDArray decodeBatchWithAdapters(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                                int bucketBatchSize, String[] adapterIds,
+                                                PagedKVCache[] layerCaches) {
+            return decodeBatchInternal(activeSlots, inputTokenIds, positions, bucketBatchSize, adapterIds, layerCaches);
+        }
+
+        private INDArray decodeBatchInternal(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                             int bucketBatchSize, String[] adapterIds,
+                                             PagedKVCache[] layerCaches) {
             int activeCount = activeSlots.length;
             int bucketB = Math.max(activeCount, bucketBatchSize);
             int maxBlocks = layerCaches[0].getMaxBlocksPerSeq();
@@ -372,6 +448,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 List<String> outs = new ArrayList<>();
                 String decodeLogitsName = pagedDecodeGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
                 outs.add(decodeLogitsName);
+                boolean needsFinalHidden = hasActiveLmHeadAdapter(adapterIds) && pagedDecodeGraph.hasVariable("model.norm");
+                if (needsFinalHidden) {
+                    outs.add("model.norm");
+                }
                 for (int layer = 0; layer < numLayers; layer++) {
                     feeds.put("kv_pool_key." + layer, layerCaches[layer].getKeyBlockPool());
                     feeds.put("kv_pool_value." + layer, layerCaches[layer].getValueBlockPool());
@@ -410,8 +490,17 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     }
 
                     INDArray logits = results.get(decodeLogitsName);
-                    return logits.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.point(0), NDArrayIndex.all())
+                    INDArray activeLogits = logits.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.point(0), NDArrayIndex.all())
                             .dup('c');
+                    if (activeLogits.rank() == 1) {
+                        INDArray reshaped = activeLogits.reshape(1, activeLogits.length());
+                        activeLogits = reshaped;
+                    }
+                    if (adapterRegistry != null && adapterIds != null) {
+                        INDArray finalHidden = needsFinalHidden ? results.get("model.norm") : null;
+                        applyGroupedLoraDeltas(activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
+                    }
+                    return activeLogits;
                 } finally {
                     for (INDArray arr : results.values()) {
                         if (arr != null && !arr.wasClosed()) {
@@ -423,6 +512,82 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 for (INDArray arr : toClose) {
                     if (arr != null && !arr.wasClosed()) {
                         arr.close();
+                    }
+                }
+            }
+        }
+
+        private boolean hasActiveLmHeadAdapter(String[] adapterIds) {
+            if (adapterRegistry == null || adapterIds == null) {
+                return false;
+            }
+            for (String id : adapterIds) {
+                MultiLoraAdapterRegistry.LoraAdapter adapter = adapterRegistry.get(id);
+                if (adapter != null && adapter.getLmHeadAdapter() != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void applyGroupedLoraDeltas(INDArray activeLogits,
+                                                   INDArray finalHidden,
+                                                   int activeCount,
+                                                   String[] adapterIds,
+                                                   MultiLoraAdapterRegistry registry) {
+            Map<String, List<Integer>> lanesByAdapter = new LinkedHashMap<>();
+            for (int i = 0; i < Math.min(activeCount, adapterIds.length); i++) {
+                String id = adapterIds[i];
+                if (id != null && !id.isBlank() && registry.contains(id)) {
+                    lanesByAdapter.computeIfAbsent(id.trim(), k -> new ArrayList<>()).add(i);
+                }
+            }
+            for (Map.Entry<String, List<Integer>> entry : lanesByAdapter.entrySet()) {
+                MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(entry.getKey());
+                if (adapter == null) {
+                    continue;
+                }
+                List<Integer> lanes = entry.getValue();
+                if (adapter.getLmHeadAdapter() != null && finalHidden != null) {
+                    INDArray[] hiddenRows = new INDArray[lanes.size()];
+                    try {
+                        for (int g = 0; g < lanes.size(); g++) {
+                            int laneIdx = lanes.get(g);
+                            INDArray rowView = finalHidden.rank() == 3
+                                    ? finalHidden.get(NDArrayIndex.point(laneIdx), NDArrayIndex.point(0), NDArrayIndex.all())
+                                    : finalHidden.getRow(laneIdx);
+                            INDArray rowCopy = rowView.dup('c');
+                            hiddenRows[g] = rowCopy.reshape(1, rowCopy.length());
+                        }
+                        try (INDArray groupedX = hiddenRows.length == 1 ? hiddenRows[0].dup('c') : Nd4j.concat(0, hiddenRows);
+                             INDArray groupedDelta = adapter.getLmHeadAdapter().computeDelta(groupedX)) {
+                            for (int g = 0; g < lanes.size(); g++) {
+                                activeLogits.getRow(lanes.get(g)).addi(groupedDelta.getRow(g));
+                            }
+                        }
+                    } finally {
+                        for (INDArray r : hiddenRows) {
+                            if (r != null && !r.wasClosed()) r.close();
+                        }
+                    }
+                }
+                if (adapter.getLogitAdapter() != null) {
+                    INDArray[] logitRows = new INDArray[lanes.size()];
+                    try {
+                        for (int g = 0; g < lanes.size(); g++) {
+                            INDArray rowCopy = activeLogits.getRow(lanes.get(g)).dup('c');
+                            logitRows[g] = rowCopy.reshape(1, rowCopy.length());
+                        }
+                        try (INDArray groupedX = logitRows.length == 1 ? logitRows[0].dup('c') : Nd4j.concat(0, logitRows);
+                             INDArray groupedDelta = adapter.getLogitAdapter().computeDelta(groupedX)) {
+                            for (int g = 0; g < lanes.size(); g++) {
+                                activeLogits.getRow(lanes.get(g)).addi(groupedDelta.getRow(g));
+                            }
+                        }
+                    } finally {
+                        for (INDArray r : logitRows) {
+                            if (r != null && !r.wasClosed()) r.close();
+                        }
                     }
                 }
             }
@@ -677,6 +842,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private long kvSwapIns;
         private long kvBlocksSwappedOut;
         private long kvBlocksSwappedIn;
+        private long coBatchedSteps;
+        private long coBatchedPrefillTokens;
+        private long adapterRoutedTokens;
+        private long multimodalRequestsSubmitted;
         private long speculativeTokensProposed;
         private long speculativeTokensAccepted;
         private final LatencyRing ttftMs = new LatencyRing();
@@ -734,6 +903,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
         List<Integer> preemptedRecomputeTokens;
         final List<GenerationResult.TokenLogprob> tokenLogprobs = new ArrayList<>();
         final List<Double> logProbs = new ArrayList<>();
+        ConstraintMasker constraintMasker;
+        INDArray multimodalEmbeddings;
+        int multimodalSeqLen;
 
         RequestMeta(int requestId,
                     int[] promptTokenIds,
@@ -774,6 +946,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
     private final Set<Integer> defaultStopTokenIds;
     @Getter private final AutoFitAdmissionPlanner.AdmissionReceipt admissionReceipt;
     @Getter private final EngineStats stats = new EngineStats();
+    @Getter private final MultiLoraAdapterRegistry adapterRegistry = new MultiLoraAdapterRegistry();
+    private final ConstraintVocabCache constraintVocabCache = new ConstraintVocabCache();
+    private volatile ConstraintPieceTable constraintPieceTable;
+    private final ExecutorService asyncCallbackExecutor;
 
     private final Map<Integer, RequestMeta> requestMetas = new ConcurrentHashMap<>();
     private final Map<Integer, RequestMeta> slotMetas = new HashMap<>();
@@ -836,7 +1012,20 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     resolvedKvDtype,
                     config.getPoolHeadroomFactor());
             this.layerCaches[layer].setPersistentPrefixCacheEnabled(config.isEnablePersistentPrefixCache());
+            if (config.getKvCacheQuantFormat() != null) {
+                this.layerCaches[layer].setColdBlockQuantFormat(config.getKvCacheQuantFormat());
+            }
         }
+        if (this.backend instanceof PagedSameDiffStepBackend) {
+            ((PagedSameDiffStepBackend) this.backend).setAdapterRegistry(this.adapterRegistry);
+        }
+        this.asyncCallbackExecutor = config.isEnableAsyncDetokenization()
+                ? Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "continuous-batch-detok");
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
         this.scheduler = new ContinuousBatchScheduler(config.getMaxStreams(), config.getMaxQueueDepth());
         // Layer 0 cache is attached to scheduler for reference; finishAndCleanup frees all layers cleanly.
         this.scheduler.setKvCache(this.layerCaches[0]);
@@ -902,6 +1091,61 @@ public class ContinuousBatchEngine implements AutoCloseable {
         requestMetas.put(requestId, meta);
         stats.requestsSubmitted++;
         return meta.future;
+    }
+
+    /**
+     * Submit a multimodal (VLM) request whose vision+text embeddings {@code [1, seqLen, hiddenSize]}
+     * have already been computed by a vision encoder + projector. Embeddings are chunk-prefilled into
+     * the shared {@link PagedKVCache} and then co-batched in {@code DECODE} alongside text streams.
+     */
+    public CompletableFuture<GenerationResult> submitMultimodalEmbeddings(INDArray inputsEmbeds,
+                                                                          int maxNewTokens,
+                                                                          SamplingConfig sampling,
+                                                                          Consumer<Integer> tokenCallback,
+                                                                          BatchRequestOptions options) {
+        Objects.requireNonNull(inputsEmbeds, "inputsEmbeds");
+        int seqLen = (int) (inputsEmbeds.rank() == 3 ? inputsEmbeds.size(1) : inputsEmbeds.size(0));
+        if (seqLen <= 0) {
+            throw new IllegalArgumentException("inputsEmbeds sequence length must be positive");
+        }
+        if (maxNewTokens <= 0) {
+            throw new IllegalArgumentException("maxNewTokens must be positive");
+        }
+        if (seqLen + maxNewTokens > config.getMaxContextLength()) {
+            throw new IllegalArgumentException("Multimodal sequence length + maxNewTokens ("
+                    + (seqLen + maxNewTokens) + ") exceeds maxContextLength (" + config.getMaxContextLength() + ")");
+        }
+        BatchRequestOptions resolvedOpts = options != null ? options : BatchRequestOptions.DEFAULT;
+        int[] placeholderIds = new int[seqLen];
+        int requestId = scheduler.submit(placeholderIds, maxNewTokens,
+                resolvedOpts.getPriority(), resolvedOpts.getDeadlineEpochMs(), resolvedOpts.getAdapterId());
+        Set<Integer> stops = new HashSet<>(defaultStopTokenIds);
+        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
+            stops.add(tokenizer.getEosTokenId());
+        }
+        RequestMeta meta = new RequestMeta(
+                requestId, placeholderIds, maxNewTokens, sampling, stops, tokenCallback, resolvedOpts);
+        meta.multimodalEmbeddings = inputsEmbeds.dup('c');
+        meta.multimodalSeqLen = seqLen;
+        requestMetas.put(requestId, meta);
+        stats.requestsSubmitted++;
+        stats.multimodalRequestsSubmitted++;
+        return meta.future;
+    }
+
+    /** Number of prefix blocks retained in the quantized cold tier (INT8/FP8/INT4, layer 0). */
+    public int getQuantizedPrefixBlockCount() {
+        return layerCaches.length > 0 ? layerCaches[0].getNumQuantizedColdPrefixBlocks() : 0;
+    }
+
+    /** Total quantized prefix block compressions across layer 0. */
+    public long getQuantizedBlockCompressions() {
+        return layerCaches.length > 0 ? layerCaches[0].getQuantizedBlockCompressions() : 0L;
+    }
+
+    /** Total quantized prefix block decompressions across layer 0. */
+    public long getQuantizedBlockDecompressions() {
+        return layerCaches.length > 0 ? layerCaches[0].getQuantizedBlockDecompressions() : 0L;
     }
 
     /** Live active KV block pool utilization in {@code [0.0, 1.0]}. */
@@ -1014,13 +1258,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
         int tokensProduced = 0;
 
         // 3. Interleaved chunked prefill (bounded chunks per tick so active decoders never stall).
+        // When co-batched prefill+decode is enabled and active decoders exist, leave the final prompt
+        // token for co-batching into ONE unified mixedStep forward pass with the decode lanes!
+        boolean canCoBatch = config.isEnableCoBatchedPrefillDecode() && backend.supportsMixedPrefillDecode();
+        boolean hasExistingDecoders = !scheduler.getDecodeSlots().isEmpty();
         List<ContinuousBatchScheduler.SlotAssignment> prefillSlots = scheduler.getPrefillSlots();
+        List<ContinuousBatchScheduler.SlotAssignment> coBatchedPrefillSlots = new ArrayList<>();
         int prefillBudget = Math.max(1, config.getMaxPrefillChunksPerTick());
         int prefillRan = 0;
         for (ContinuousBatchScheduler.SlotAssignment assignment : prefillSlots) {
-            if (prefillRan >= prefillBudget) {
-                break;
-            }
             int slotIdx = assignment.getSlotIndex();
             RequestMeta meta = slotMetas.get(slotIdx);
             if (meta == null || meta.cancelled || isExpired(meta, nowEpochMs)) {
@@ -1028,13 +1274,44 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 continue;
             }
             int remainingPrompt = meta.promptTokenIds.length - meta.prefillCursor;
-            int take = Math.min(config.getPrefillChunkSize(), remainingPrompt);
+            boolean isMultimodal = meta.multimodalEmbeddings != null;
+            if (!isMultimodal && canCoBatch && hasExistingDecoders && remainingPrompt == 1) {
+                coBatchedPrefillSlots.add(assignment);
+                continue;
+            }
+            if (prefillRan >= prefillBudget) {
+                continue;
+            }
+            int take;
+            if (!isMultimodal && canCoBatch && hasExistingDecoders && remainingPrompt > 1) {
+                take = Math.min(config.getPrefillChunkSize(), remainingPrompt - 1);
+            } else {
+                take = Math.min(config.getPrefillChunkSize(), remainingPrompt);
+            }
             int neededBlocks = Math.max(1, (take + config.getBlockSize() - 1) / config.getBlockSize());
             if (!ensureKvHeadroomOrPreempt(slotIdx, neededBlocks)) {
                 continue;
             }
-            int[] chunk = Arrays.copyOfRange(meta.promptTokenIds, meta.prefillCursor, meta.prefillCursor + take);
-            INDArray logits = backend.prefillChunk(slotIdx, chunk, meta.prefillCursor, layerCaches);
+            INDArray logits;
+            if (isMultimodal) {
+                INDArray chunkEmbeds = meta.multimodalEmbeddings.rank() == 3
+                        ? meta.multimodalEmbeddings.get(NDArrayIndex.point(0),
+                                NDArrayIndex.interval(meta.prefillCursor, meta.prefillCursor + take),
+                                NDArrayIndex.all()).dup('c').reshape(1, take, meta.multimodalEmbeddings.size(2))
+                        : meta.multimodalEmbeddings.get(
+                                NDArrayIndex.interval(meta.prefillCursor, meta.prefillCursor + take),
+                                NDArrayIndex.all()).dup('c').reshape(1, take, meta.multimodalEmbeddings.size(1));
+                try {
+                    logits = backend.prefillEmbeddingsChunk(slotIdx, chunkEmbeds, meta.prefillCursor, layerCaches);
+                } finally {
+                    if (!chunkEmbeds.wasClosed()) {
+                        chunkEmbeds.close();
+                    }
+                }
+            } else {
+                int[] chunk = Arrays.copyOfRange(meta.promptTokenIds, meta.prefillCursor, meta.prefillCursor + take);
+                logits = backend.prefillChunk(slotIdx, chunk, meta.prefillCursor, layerCaches);
+            }
             stats.prefillChunksExecuted++;
             prefillRan++;
             meta.prefillCursor += take;
@@ -1042,10 +1319,14 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
             try {
                 if (meta.prefillCursor >= meta.promptTokenIds.length) {
-                    if (config.isEnablePrefixSharing() && config.isEnablePersistentPrefixCache()) {
+                    if (!isMultimodal && config.isEnablePrefixSharing() && config.isEnablePersistentPrefixCache()) {
                         for (PagedKVCache cache : layerCaches) {
                             cache.registerPrefixBlocks(slotIdx, meta.promptTokenIds);
                         }
+                    }
+                    if (isMultimodal && meta.multimodalEmbeddings != null && !meta.multimodalEmbeddings.wasClosed()) {
+                        meta.multimodalEmbeddings.close();
+                        meta.multimodalEmbeddings = null;
                     }
                     int firstTok = sampleTokenForStream(logits, meta);
                     recordEmittedToken(slotIdx, assignment, meta, firstTok);
@@ -1054,6 +1335,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
                         continue;
                     }
                     scheduler.transitionToDecode(slotIdx);
+                } else if (!isMultimodal && canCoBatch && hasExistingDecoders
+                        && (meta.promptTokenIds.length - meta.prefillCursor) == 1) {
+                    coBatchedPrefillSlots.add(assignment);
                 }
             } finally {
                 if (logits != null && !logits.wasClosed()) {
@@ -1069,7 +1353,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
             tokensProduced += speculativelyAdvancedSlots.size();
         }
 
-        // 5. Batched multi-stream decode step across ALL remaining active DECODE slots in ONE forward pass.
+        // 5. Batched multi-stream decode (+ optional co-batched single-token prefill lanes) in ONE forward pass.
         List<ContinuousBatchScheduler.SlotAssignment> allDecodeSlots = scheduler.getDecodeSlots();
         List<ContinuousBatchScheduler.SlotAssignment> decodeSlots = new ArrayList<>(allDecodeSlots.size());
         for (ContinuousBatchScheduler.SlotAssignment a : allDecodeSlots) {
@@ -1077,22 +1361,27 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 decodeSlots.add(a);
             }
         }
-        if (!decodeSlots.isEmpty()) {
-            // Ensure KV headroom for this decode step, preempting lowest-priority slot if needed.
-            if (config.isEnableKvPreemption() && layerCaches[0].getNumFreeBlocks() < decodeSlots.size()) {
-                preemptForKvHeadroom(decodeSlots.size(), -1);
+        int totalStepLanes = decodeSlots.size() + coBatchedPrefillSlots.size();
+        if (totalStepLanes > 0) {
+            // Ensure KV headroom for this batched step, preempting lowest-priority slot if needed.
+            if (config.isEnableKvPreemption() && layerCaches[0].getNumFreeBlocks() < totalStepLanes) {
+                preemptForKvHeadroom(totalStepLanes, -1);
                 decodeSlots.removeIf(a -> scheduler.getSlotState(a.getSlotIndex())
                         != ContinuousBatchScheduler.SlotState.DECODE);
+                coBatchedPrefillSlots.removeIf(a -> scheduler.getSlotState(a.getSlotIndex())
+                        != ContinuousBatchScheduler.SlotState.PREFILL);
             }
         }
-        if (!decodeSlots.isEmpty()) {
-            int n = decodeSlots.size();
+        int decodeCount = decodeSlots.size();
+        int coPrefillCount = coBatchedPrefillSlots.size();
+        int n = decodeCount + coPrefillCount;
+        if (n > 0) {
             int[] activeSlots = new int[n];
             int[] inputTokenIds = new int[n];
             int[] positions = new int[n];
             String[] adapterIds = new String[n];
             boolean anyAdapter = false;
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < decodeCount; i++) {
                 ContinuousBatchScheduler.SlotAssignment a = decodeSlots.get(i);
                 int slotIdx = a.getSlotIndex();
                 RequestMeta meta = slotMetas.get(slotIdx);
@@ -1102,18 +1391,44 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 adapterIds[i] = meta.options.getAdapterId();
                 if (adapterIds[i] != null && !adapterIds[i].isBlank()) {
                     anyAdapter = true;
+                    stats.adapterRoutedTokens++;
+                }
+            }
+            for (int j = 0; j < coPrefillCount; j++) {
+                int idx = decodeCount + j;
+                ContinuousBatchScheduler.SlotAssignment a = coBatchedPrefillSlots.get(j);
+                int slotIdx = a.getSlotIndex();
+                RequestMeta meta = slotMetas.get(slotIdx);
+                activeSlots[idx] = slotIdx;
+                inputTokenIds[idx] = meta.promptTokenIds[meta.prefillCursor];
+                positions[idx] = meta.kvPosition;
+                adapterIds[idx] = meta.options.getAdapterId();
+                if (adapterIds[idx] != null && !adapterIds[idx].isBlank()) {
+                    anyAdapter = true;
+                    stats.adapterRoutedTokens++;
                 }
             }
 
             int bucketB = config.selectBucket(n);
-            INDArray batchLogits = anyAdapter
-                    ? backend.decodeBatchWithAdapters(activeSlots, inputTokenIds, positions, bucketB, adapterIds, layerCaches)
-                    : backend.decodeBatch(activeSlots, inputTokenIds, positions, bucketB, layerCaches);
+            INDArray batchLogits;
+            if (coPrefillCount > 0) {
+                batchLogits = backend.mixedStep(activeSlots, inputTokenIds, positions, bucketB, adapterIds, layerCaches);
+                stats.coBatchedSteps++;
+                stats.coBatchedPrefillTokens += coPrefillCount;
+            } else if (anyAdapter) {
+                batchLogits = backend.decodeBatchWithAdapters(activeSlots, inputTokenIds, positions, bucketB, adapterIds, layerCaches);
+            } else {
+                batchLogits = backend.decodeBatch(activeSlots, inputTokenIds, positions, bucketB, layerCaches);
+            }
+            // Also apply logit-space adapters for non-PagedSameDiffStepBackend custom backends.
+            if (anyAdapter && !(backend instanceof PagedSameDiffStepBackend) && adapterRegistry.size() > 0) {
+                PagedSameDiffStepBackend.applyGroupedLoraDeltas(batchLogits, null, n, adapterIds, adapterRegistry);
+            }
             stats.batchedDecodeSteps++;
             stats.totalDecodeTokens += n;
 
             try {
-                for (int i = 0; i < n; i++) {
+                for (int i = 0; i < decodeCount; i++) {
                     ContinuousBatchScheduler.SlotAssignment a = decodeSlots.get(i);
                     int slotIdx = activeSlots[i];
                     RequestMeta meta = slotMetas.get(slotIdx);
@@ -1123,6 +1438,26 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     recordEmittedToken(slotIdx, a, meta, nextTok);
                     tokensProduced++;
                     checkAndFinishIfTerminal(slotIdx, a, meta, nextTok);
+                }
+                for (int j = 0; j < coPrefillCount; j++) {
+                    int idx = decodeCount + j;
+                    ContinuousBatchScheduler.SlotAssignment a = coBatchedPrefillSlots.get(j);
+                    int slotIdx = activeSlots[idx];
+                    RequestMeta meta = slotMetas.get(slotIdx);
+                    meta.prefillCursor++;
+                    meta.kvPosition++;
+                    if (config.isEnablePrefixSharing() && config.isEnablePersistentPrefixCache()) {
+                        for (PagedKVCache cache : layerCaches) {
+                            cache.registerPrefixBlocks(slotIdx, meta.promptTokenIds);
+                        }
+                    }
+                    INDArray rowLogits = batchLogits.rank() == 2 ? batchLogits.getRow(idx) : batchLogits;
+                    int firstTok = sampleTokenForStream(rowLogits, meta);
+                    recordEmittedToken(slotIdx, a, meta, firstTok);
+                    tokensProduced++;
+                    if (!checkAndFinishIfTerminal(slotIdx, a, meta, firstTok)) {
+                        scheduler.transitionToDecode(slotIdx);
+                    }
                 }
             } finally {
                 if (batchLogits != null && !batchLogits.wasClosed()) {
@@ -1442,7 +1777,12 @@ public class ContinuousBatchEngine implements AutoCloseable {
             }
         }
         if (meta.tokenCallback != null && !meta.stopFilter.isStopped()) {
-            meta.tokenCallback.accept(tokenId);
+            if (asyncCallbackExecutor != null) {
+                Consumer<Integer> cb = meta.tokenCallback;
+                asyncCallbackExecutor.execute(() -> cb.accept(tokenId));
+            } else {
+                meta.tokenCallback.accept(tokenId);
+            }
         }
     }
 
@@ -1491,24 +1831,64 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 effectiveRow = biased;
                 ownsEffectiveRow = true;
             }
-            if (meta.options.getTextConstraint() != null && tokenizer != null) {
-                INDArray constrained = applyTextConstraintMask(effectiveRow, meta);
-                if (constrained != effectiveRow) {
-                    if (ownsEffectiveRow && !effectiveRow.wasClosed()) {
-                        effectiveRow.close();
+            INDArray deviceTokenMask = null;
+            ConstraintPieceTable pieceTable = null;
+            int vocabSize = (int) effectiveRow.length();
+            try {
+                if (meta.options.getTextConstraint() != null && tokenizer != null && vocabSize > 0) {
+                    pieceTable = getOrBuildPieceTable(vocabSize);
+                    if (meta.constraintMasker == null) {
+                        meta.constraintMasker = new ConstraintMasker(
+                                meta.options.getTextConstraint(),
+                                Math.max(1, config.getConstraintEvalTopK()),
+                                constraintVocabCache);
                     }
-                    effectiveRow = constrained;
-                    ownsEffectiveRow = true;
+                    int k = meta.constraintMasker.candidateLimit(vocabSize);
+                    INDArray flat = effectiveRow.rank() == 1 ? effectiveRow : effectiveRow.reshape(vocabSize);
+                    int[] rankedIds = new int[k];
+                    INDArray[] topK = Nd4j.exec(new TopK(flat, k, true));
+                    try {
+                        INDArray indices = topK[1];
+                        for (int i = 0; i < k; i++) {
+                            rankedIds[i] = indices.getInt(i);
+                        }
+                    } finally {
+                        for (INDArray arr : topK) {
+                            if (arr != null && !arr.wasClosed()) {
+                                arr.close();
+                            }
+                        }
+                    }
+                    TokenMask tokenMask = meta.constraintMasker.allowedTokens(
+                            vocabSize, rankedIds, meta.stopTokenIds, Collections.emptySet(), pieceTable);
+                    if (tokenMask.allowedCount() > 0) {
+                        deviceTokenMask = Nd4j.createFromArray(tokenMask.words());
+                    }
+                }
+                int[] history = meta.sampling.hasTokenPenalties()
+                        ? meta.fullTokenHistory.stream().mapToInt(Integer::intValue).toArray()
+                        : null;
+                int sampled = sampleToken(effectiveRow, meta.sampling, history, meta.rng, deviceTokenMask);
+                if (meta.constraintMasker != null && pieceTable != null) {
+                    meta.constraintMasker.tokenEmitted(sampled, pieceTable);
+                    // Overlap next grammar-state bitmask computation on background daemon thread.
+                    if (!meta.stopTokenIds.contains(sampled)) {
+                        constraintVocabCache.prefetch(
+                                meta.options.getTextConstraint(),
+                                meta.constraintMasker.getEmittedText(),
+                                vocabSize,
+                                pieceTable);
+                    }
+                }
+                if (meta.options.isIncludeLogprobs()) {
+                    recordTokenLogprob(effectiveRow, sampled, meta);
+                }
+                return sampled;
+            } finally {
+                if (deviceTokenMask != null && !deviceTokenMask.wasClosed()) {
+                    deviceTokenMask.close();
                 }
             }
-            int[] history = meta.sampling.hasTokenPenalties()
-                    ? meta.fullTokenHistory.stream().mapToInt(Integer::intValue).toArray()
-                    : null;
-            int sampled = sampleToken(effectiveRow, meta.sampling, history, meta.rng);
-            if (meta.options.isIncludeLogprobs()) {
-                recordTokenLogprob(effectiveRow, sampled, meta);
-            }
-            return sampled;
         } finally {
             if (ownsEffectiveRow && effectiveRow != null && !effectiveRow.wasClosed()) {
                 effectiveRow.close();
@@ -1585,55 +1965,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
         return masked;
     }
 
-    private INDArray applyTextConstraintMask(INDArray row, RequestMeta meta) {
-        TextConstraint constraint = meta.options.getTextConstraint();
-        String prefix = meta.decodedPrefixSoFar;
-        // Fast device top-k candidate check (avoids full vocab scan): inspect top 64 candidates first.
-        long vocabSize = row.length();
-        int k = (int) Math.min(vocabSize, 64L);
-        INDArray flat = row.rank() == 1 ? row : row.reshape(vocabSize);
-        INDArray[] topK = Nd4j.exec(new TopK(flat, k, true));
-        try {
-            INDArray indices = topK[1];
-            int bestAllowed = -1;
-            for (int i = 0; i < k; i++) {
-                int candId = indices.getInt(i);
-                if (meta.stopTokenIds.contains(candId) && constraint.isAccepting(prefix)) {
-                    bestAllowed = candId;
-                    break;
-                }
-                String piece = tokenizer.decode(new int[]{candId}, false);
-                if (piece == null) {
-                    continue;
-                }
-                if (constraint.canExtend(prefix, piece)) {
-                    bestAllowed = candId;
-                    break;
-                }
-            }
-            if (bestAllowed >= 0) {
-                INDArray masked = Nd4j.valueArrayOf(new long[]{vocabSize}, -1e9f, DataType.FLOAT);
-                for (int i = 0; i < k; i++) {
-                    int candId = indices.getInt(i);
-                    boolean allowed = meta.stopTokenIds.contains(candId) && constraint.isAccepting(prefix);
-                    if (!allowed) {
-                        String piece = tokenizer.decode(new int[]{candId}, false);
-                        allowed = piece != null && constraint.canExtend(prefix, piece);
-                    }
-                    if (allowed) {
-                        masked.putScalar(candId, flat.getFloat(candId));
-                    }
-                }
-                return masked;
-            }
-            return row;
-        } finally {
-            for (INDArray arr : topK) {
-                if (arr != null && !arr.wasClosed()) {
-                    arr.close();
-                }
-            }
+    private ConstraintPieceTable getOrBuildPieceTable(int vocabSize) {
+        ConstraintPieceTable existing = this.constraintPieceTable;
+        if (existing != null && existing.isFor(tokenizer, vocabSize)) {
+            return existing;
         }
+        ConstraintPieceTable built = ConstraintPieceTable.build(
+                tokenizer, vocabSize, id -> tokenizer.decode(new int[]{id}, false));
+        this.constraintPieceTable = built;
+        return built;
     }
 
     /** Run scheduler ticks until all queued and active streams complete. */
@@ -1712,6 +2052,18 @@ public class ContinuousBatchEngine implements AutoCloseable {
         slotMetas.remove(slotIdx);
 
         if (meta != null) {
+            if (meta.multimodalEmbeddings != null && !meta.multimodalEmbeddings.wasClosed()) {
+                meta.multimodalEmbeddings.close();
+                meta.multimodalEmbeddings = null;
+            }
+            if (asyncCallbackExecutor != null && meta.tokenCallback != null) {
+                // Drain any pending async callbacks for this stream before completing its future.
+                try {
+                    asyncCallbackExecutor.submit(() -> {}).get();
+                } catch (Exception ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             String text = tokenizer != null ? tokenizer.decode(tokenIds, true) : "";
             if (reason == GenerationResult.FinishReason.STOP_SEQUENCE
                     && meta.stopFilter.getMatchedStopSequence() != null && text != null) {
@@ -1754,11 +2106,27 @@ public class ContinuousBatchEngine implements AutoCloseable {
      * {@code [vocabSize]} floats back to the host on every decode step and honors full
      * {@link SamplingConfig} penalties, top-k, top-p, min-p, typical-p, and XTC filters.
      */
-    private static int sampleToken(INDArray logitsRow, SamplingConfig sampling, int[] history, Random rng) {
+    private static int sampleToken(INDArray logitsRow, SamplingConfig sampling, int[] history, Random rng,
+                                   INDArray tokenMask) {
         SamplingConfig effective = sampling != null ? sampling : SamplingConfig.greedy();
         long seed = rng != null ? rng.nextLong() : 42L;
         INDArray row1d = logitsRow.rank() == 1 ? logitsRow : logitsRow.reshape(logitsRow.length());
-        long sampled = SamplerUtils.sampleToken(row1d, effective, history, seed);
+        long sampled;
+        if (tokenMask != null) {
+            INDArray filtered = SamplerUtils.applyPreSampleFiltersForPick(
+                    row1d, effective, history, seed, StopTokenSuppression.none(), tokenMask);
+            try {
+                sampled = SamplerUtils.sampleFilteredToken(
+                        filtered, effective, seed, StopTokenSuppression.none(),
+                        SamplerUtils.pickTokenMask(effective, history, tokenMask));
+            } finally {
+                if (filtered != row1d && !filtered.wasClosed()) {
+                    filtered.close();
+                }
+            }
+        } else {
+            sampled = SamplerUtils.sampleToken(row1d, effective, history, seed);
+        }
         int vocab = (int) row1d.length();
         if (sampled >= 0L && sampled < vocab) {
             return (int) sampled;
@@ -1776,6 +2144,16 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
     @Override
     public void close() {
+        if (asyncCallbackExecutor != null) {
+            asyncCallbackExecutor.shutdownNow();
+        }
+        adapterRegistry.close();
+        for (RequestMeta meta : requestMetas.values()) {
+            if (meta != null && meta.multimodalEmbeddings != null && !meta.multimodalEmbeddings.wasClosed()) {
+                meta.multimodalEmbeddings.close();
+                meta.multimodalEmbeddings = null;
+            }
+        }
         for (int layer = 0; layer < layerCaches.length; layer++) {
             if (layerCaches[layer] != null) {
                 layerCaches[layer].close();

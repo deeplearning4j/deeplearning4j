@@ -25,6 +25,8 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedKvAppend;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
@@ -146,6 +148,46 @@ public class PagedKVCache implements AutoCloseable {
     // Sequences currently swapped out to host RAM (seqIdx -> saved state, and swapKey -> saved state)
     private final Map<Integer, SwappedSequenceState> swappedSequences = new HashMap<>();
     private final Map<String, SwappedSequenceState> swappedSequencesByKey = new HashMap<>();
+
+    // Optional quantized cold prefix block tier (INT8 / FP8_E4M3 / FP8_E5M2 / INT4 via native KVCacheQuantize)
+    @Getter
+    @Setter
+    private QuantizedPagedKVCache.QuantFormat coldBlockQuantFormat;
+    @Getter
+    @Setter
+    private int maxQuantizedColdBlocks = 256;
+    private final LinkedHashMap<Long, QuantizedPrefixBlock> quantizedPrefixBlocks =
+            new LinkedHashMap<>(16, 0.75f, true);
+    @Getter
+    private long quantizedBlockCompressions;
+    @Getter
+    private long quantizedBlockDecompressions;
+
+    private static final class QuantizedPrefixBlock implements AutoCloseable {
+        final INDArray keyCodes;
+        final INDArray keyScales;
+        final INDArray valCodes;
+        final INDArray valScales;
+        final QuantizedPagedKVCache.QuantFormat format;
+
+        QuantizedPrefixBlock(INDArray keyCodes, INDArray keyScales,
+                             INDArray valCodes, INDArray valScales,
+                             QuantizedPagedKVCache.QuantFormat format) {
+            this.keyCodes = keyCodes;
+            this.keyScales = keyScales;
+            this.valCodes = valCodes;
+            this.valScales = valScales;
+            this.format = format;
+        }
+
+        @Override
+        public void close() {
+            if (keyCodes != null && !keyCodes.wasClosed()) keyCodes.close();
+            if (keyScales != null && !keyScales.wasClosed()) keyScales.close();
+            if (valCodes != null && !valCodes.wasClosed()) valCodes.close();
+            if (valScales != null && !valScales.wasClosed()) valScales.close();
+        }
+    }
 
     private static final class SwappedSequenceState {
         final int originalSeqLength;
@@ -1136,6 +1178,27 @@ public class PagedKVCache implements AutoCloseable {
             long blockHash = chainBlockHash(parentHash, promptTokenIds, b * blockSize, blockSize);
             parentHash = blockHash;
             Integer phys = prefixHashToBlock.get(blockHash);
+            if (phys == null && coldBlockQuantFormat != null) {
+                QuantizedPrefixBlock qBlock = quantizedPrefixBlocks.remove(blockHash);
+                if (qBlock != null) {
+                    if (getNumFreeBlocks() < 1) {
+                        quantizedPrefixBlocks.put(blockHash, qBlock);
+                        break;
+                    }
+                    int restoredPhys = allocateBlock();
+                    try {
+                        decompressQuantizedPrefixBlock(qBlock, restoredPhys);
+                        prefixHashToBlock.put(blockHash, restoredPhys);
+                        blockPrefixHashes[restoredPhys] = blockHash;
+                        quantizedBlockDecompressions++;
+                        dst[b] = restoredPhys;
+                        matched++;
+                    } finally {
+                        qBlock.close();
+                    }
+                    continue;
+                }
+            }
             if (phys == null) {
                 break;
             }
@@ -1210,6 +1273,9 @@ public class PagedKVCache implements AutoCloseable {
             it.remove();
             blockId = eldest.getKey();
             long oldHash = eldest.getValue();
+            if (coldBlockQuantFormat != null && oldHash != 0L && maxQuantizedColdBlocks > 0) {
+                compressBlockToQuantizedColdTier(blockId, oldHash, coldBlockQuantFormat);
+            }
             prefixHashToBlock.remove(oldHash, blockId);
             blockPrefixHashes[blockId] = 0L;
         }
@@ -1270,8 +1336,71 @@ public class PagedKVCache implements AutoCloseable {
         dstVal.assign(srcVal);
     }
 
+    /** Number of prefix blocks currently retained in the quantized cold tier (INT8/FP8/INT4). */
+    public int getNumQuantizedColdPrefixBlocks() {
+        return quantizedPrefixBlocks.size();
+    }
+
+    private void compressBlockToQuantizedColdTier(
+            int physBlockId, long blockHash, QuantizedPagedKVCache.QuantFormat format) {
+        INDArray keyView = keyBlockPool.get(NDArrayIndex.point(physBlockId),
+                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+        INDArray valView = valueBlockPool.get(NDArrayIndex.point(physBlockId),
+                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+        INDArray[] kq = Nd4j.exec(new KVCacheQuantize(keyView, format.getNativeCode()));
+        INDArray[] vq = Nd4j.exec(new KVCacheQuantize(valView, format.getNativeCode()));
+        QuantizedPrefixBlock qBlock = new QuantizedPrefixBlock(kq[0], kq[1], vq[0], vq[1], format);
+        QuantizedPrefixBlock prev = quantizedPrefixBlocks.put(blockHash, qBlock);
+        if (prev != null) {
+            prev.close();
+        }
+        while (quantizedPrefixBlocks.size() > maxQuantizedColdBlocks) {
+            Iterator<Map.Entry<Long, QuantizedPrefixBlock>> oldest = quantizedPrefixBlocks.entrySet().iterator();
+            if (!oldest.hasNext()) {
+                break;
+            }
+            QuantizedPrefixBlock victim = oldest.next().getValue();
+            oldest.remove();
+            if (victim != null) {
+                victim.close();
+            }
+        }
+        quantizedBlockCompressions++;
+    }
+
+    private void decompressQuantizedPrefixBlock(QuantizedPrefixBlock qBlock, int targetPhysBlockId) {
+        INDArray[] kd = Nd4j.exec(new KVCacheDequantize(
+                qBlock.keyCodes, qBlock.keyScales, qBlock.format.getNativeCode(), headDim));
+        INDArray[] vd = Nd4j.exec(new KVCacheDequantize(
+                qBlock.valCodes, qBlock.valScales, qBlock.format.getNativeCode(), headDim));
+        try {
+            INDArray dstK = keyBlockPool.get(NDArrayIndex.point(targetPhysBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray dstV = valueBlockPool.get(NDArrayIndex.point(targetPhysBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray kCast = kd[0].dataType() == dataType ? kd[0] : kd[0].castTo(dataType);
+            INDArray vCast = vd[0].dataType() == dataType ? vd[0] : vd[0].castTo(dataType);
+            try {
+                dstK.assign(kCast);
+                dstV.assign(vCast);
+            } finally {
+                if (kCast != kd[0] && !kCast.wasClosed()) kCast.close();
+                if (vCast != vd[0] && !vCast.wasClosed()) vCast.close();
+            }
+        } finally {
+            for (INDArray a : kd) if (a != null && !a.wasClosed()) a.close();
+            for (INDArray a : vd) if (a != null && !a.wasClosed()) a.close();
+        }
+    }
+
     @Override
     public void close() {
+        for (QuantizedPrefixBlock qBlock : quantizedPrefixBlocks.values()) {
+            if (qBlock != null) {
+                qBlock.close();
+            }
+        }
+        quantizedPrefixBlocks.clear();
         keyBlockPool.close();
         valueBlockPool.close();
     }

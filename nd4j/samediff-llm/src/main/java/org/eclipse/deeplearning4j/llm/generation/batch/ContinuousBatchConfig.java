@@ -22,6 +22,7 @@ package org.eclipse.deeplearning4j.llm.generation.batch;
 
 import lombok.Builder;
 import lombok.Getter;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.autodiff.samediff.execution.PipelinedDecodeFeedbackController;
 
@@ -126,6 +127,25 @@ public class ContinuousBatchConfig {
      */
     @Builder.Default
     private final boolean enableCoBatchedPrefillDecode = true;
+
+    /**
+     * Optional quantized KV cache format (INT8, FP8_E4M3, FP8_E5M2, or INT4) for compressing
+     * evicted persistent prefix blocks (2x-4x VRAM reduction) via native KVCacheQuantize/Dequantize.
+     * {@code null} disables quantized cold prefix storage.
+     */
+    @Builder.Default
+    private final QuantizedPagedKVCache.QuantFormat kvCacheQuantFormat = null;
+
+    /**
+     * Offload per-token streaming callback dispatch onto a dedicated FIFO daemon thread so step N+1
+     * GPU decode launches without blocking on host detokenization/SSE callbacks.
+     */
+    @Builder.Default
+    private final boolean enableAsyncDetokenization = false;
+
+    /** Top-K candidate count evaluated by {@code ConstraintMasker} before full-vocab widening. */
+    @Builder.Default
+    private final int constraintEvalTopK = 64;
 
     /**
      * Enforce fail-closed pre-allocation memory admission via {@link AutoFitAdmissionPlanner}

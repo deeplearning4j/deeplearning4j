@@ -27,6 +27,9 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedAttentionForward;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedKvAppend;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.HashMap;
@@ -311,6 +314,163 @@ public class GemmaArchitecture implements ModelArchitecture {
         SDVariable lmHead = sd.var("lm_head.weight", outputWeight);
 
         // Logits: [batch, seq_len, vocab_size] kept in FLOAT to avoid HALF saturation
+        double finalSoftcap = getFinalLogitSoftcap(metadata);
+        if (finalSoftcap > 0.0) {
+            SDVariable rawLogits = QuantizedLinear.matMulFloatOutput(
+                    sd, "logits_uncapped", hidden, lmHead, weights, outputWeightKey, dtype);
+            sd.math.tanh(rawLogits.div(finalSoftcap)).mul("logits", finalSoftcap);
+        } else {
+            QuantizedLinear.matMulFloatOutput(sd, "logits", hidden, lmHead, weights, outputWeightKey, dtype);
+        }
+        outputNames.add("logits");
+
+        sd.setOutputs(outputNames);
+        return sd;
+    }
+
+    @Override
+    public boolean supportsPagedDecodeGraph(GGMLMetadata metadata) {
+        if (metadata == null || "gemma4".equalsIgnoreCase(metadata.getArchitecture())) {
+            return false;
+        }
+        ArchitectureConfig config = getConfig(metadata);
+        // Gemma 1/2/3 full-attention models without Gemma 4 shared-KV layers support native paged decode.
+        return config.getNumLayers() > 0 && config.getNumKVHeads() > 0
+                && getSharedKvStartLayer(metadata, config.getNumLayers()) >= config.getNumLayers();
+    }
+
+    @Override
+    public SameDiff buildPagedDecodeGraph(GGMLMetadata metadata, Map<String, INDArray> weights,
+                                          ConversionOptions options) {
+        ArchitectureConfig config = getConfig(metadata);
+        SameDiff sd = SameDiff.create();
+        DataType dtype = options.getTargetDataType();
+        int blockSize = Math.max(1, options.getPagedKvBlockSize());
+        int numLayers = config.getNumLayers();
+        int hiddenSize = config.getHiddenSize();
+        int numHeads = config.getNumAttentionHeads();
+        int numKvHeads = config.getNumKVHeads();
+        int headDim = config.getHeadDimension();
+
+        SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, -1, 1);
+        SDVariable ropeCos = sd.placeHolder("rope_cos", DataType.FLOAT, -1, 1, -1);
+        SDVariable ropeSin = sd.placeHolder("rope_sin", DataType.FLOAT, -1, 1, -1);
+        SDVariable pageTables = sd.placeHolder("page_tables", DataType.INT32, -1, -1);
+        SDVariable preContextLens = sd.placeHolder("pre_context_lens", DataType.INT32, -1);
+        SDVariable contextLens = sd.placeHolder("context_lens", DataType.INT32, -1);
+
+        INDArray tokenEmbedWeight = weights.get("token_embd.weight");
+        if (tokenEmbedWeight == null) {
+            throw new IllegalStateException("Missing token embedding weights");
+        }
+        SDVariable tokenEmbed = sd.var("model.embed_tokens.weight", tokenEmbedWeight);
+        boolean compactEmbedding = tokenEmbed.dataType() != dtype;
+        SDVariable hidden = sd.gather(
+                compactEmbedding ? "embedded_storage" : "embedded", tokenEmbed, inputIds, 0);
+        hidden = GGMLDTypePolicy.castTo(hidden, "embedded", dtype);
+
+        double embeddingScale = Math.sqrt(hiddenSize);
+        SDVariable embedAccum = GGMLDTypePolicy.castForAccumulation(hidden, "embed_scale_accum");
+        hidden = GGMLDTypePolicy.castTo(
+                embedAccum.mul("embed_scaled_accum", embeddingScale), "embed_scaled", dtype);
+
+        List<String> outputNames = new ArrayList<>();
+        for (int layer = 0; layer < numLayers; layer++) {
+            String prefix = "blk." + layer;
+            SDVariable keyPool = sd.placeHolder("kv_pool_key." + layer, dtype, -1, blockSize, numKvHeads, headDim);
+            SDVariable valPool = sd.placeHolder("kv_pool_value." + layer, dtype, -1, blockSize, numKvHeads, headDim);
+
+            if (weights.containsKey(prefix + ".ple.weight")) {
+                hidden = applyPerLayerEmbedding(sd, hidden, inputIds, layer, weights);
+            }
+
+            SDVariable normed = buildRMSNorm(sd, hidden,
+                    "model.layers." + layer + ".input_layernorm",
+                    prefix + ".attn_norm", weights, config, dtype);
+
+            INDArray qWeight = weights.get(prefix + ".attn_q.weight");
+            INDArray kWeight = weights.get(prefix + ".attn_k.weight");
+            INDArray vWeight = weights.get(prefix + ".attn_v.weight");
+            INDArray oWeight = weights.get(prefix + ".attn_output.weight");
+            if (qWeight == null || kWeight == null || vWeight == null || oWeight == null) {
+                throw new IllegalStateException("Layer " + layer + " Gemma paged attention is missing Q/K/V/O weights");
+            }
+            int qOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
+            int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
+            int layerHeads = headDim > 0 && qOutDim % headDim == 0 ? qOutDim / headDim : numHeads;
+            int layerKvHeads = headDim > 0 && kOutDim % headDim == 0 ? kOutDim / headDim : numKvHeads;
+
+            String attnPrefix = "model.layers." + layer + ".self_attn.";
+            SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
+            SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
+            SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
+            SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
+
+            SDVariable q = QuantizedLinear.matMul(sd, "q_" + layer, normed, wq, weights, prefix + ".attn_q.weight", dtype);
+            SDVariable k = QuantizedLinear.matMul(sd, "k_" + layer, normed, wk, weights, prefix + ".attn_k.weight", dtype);
+            SDVariable v = QuantizedLinear.matMul(sd, "v_" + layer, normed, wv, weights, prefix + ".attn_v.weight", dtype);
+
+            SDVariable batchDim = sd.sizeAt(normed, 0);
+            SDVariable seqDim = sd.sizeAt(normed, 1);
+            SDVariable qShape = sd.stack("q_shape_" + layer, 0, batchDim, seqDim,
+                    sd.constant(Nd4j.scalar((long) layerHeads)), sd.constant(Nd4j.scalar((long) headDim)));
+            SDVariable kvShape = sd.stack("kv_shape_" + layer, 0, batchDim, seqDim,
+                    sd.constant(Nd4j.scalar((long) layerKvHeads)), sd.constant(Nd4j.scalar((long) headDim)));
+            q = sd.reshape("q_heads_" + layer, q, qShape);
+            k = sd.reshape("k_heads_" + layer, k, kvShape);
+            v = sd.reshape("v_heads_" + layer, v, kvShape);
+
+            INDArray qNormW = weights.get(prefix + ".attn_q_norm.weight");
+            INDArray kNormW = weights.get(prefix + ".attn_k_norm.weight");
+            if (qNormW != null) {
+                q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layer, qNormW, config.getLayerNormEpsilon());
+            }
+            if (kNormW != null) {
+                k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layer, kNormW, config.getLayerNormEpsilon());
+            }
+
+            q = sd.identity("q_rope_" + layer, new FusedRoPE(sd, q, ropeCos, ropeSin, config.getRopeType()).outputVariable());
+            k = sd.identity("k_rope_" + layer, new FusedRoPE(sd, k, ropeCos, ropeSin, config.getRopeType()).outputVariable());
+
+            SDVariable kForPool = GGMLDTypePolicy.castTo(k, "k_pool_cast_" + layer, keyPool.dataType());
+            SDVariable vForPool = GGMLDTypePolicy.castTo(v, "v_pool_cast_" + layer, valPool.dataType());
+            SDVariable qForAttn = GGMLDTypePolicy.castTo(q, "q_attn_cast_" + layer, keyPool.dataType());
+
+            SDVariable updatedKeyPool = new PagedKvAppend(
+                    sd, keyPool, valPool, kForPool, vForPool, pageTables, preContextLens, blockSize).outputVariable();
+            SDVariable attnOut = new PagedAttentionForward(
+                    sd, qForAttn, updatedKeyPool, valPool, pageTables, contextLens,
+                    blockSize, layerHeads, layerKvHeads, headDim, 0.0).outputVariable();
+            SDVariable outShape = sd.stack("attn_out_shape_" + layer, 0, batchDim, seqDim,
+                    sd.constant(Nd4j.scalar((long) (layerHeads * headDim))));
+            SDVariable attnFlat = sd.reshape("attn_flat_" + layer, attnOut, outShape);
+            attnOut = QuantizedLinear.matMul(sd, "attn_proj_" + layer, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
+
+            if (weights.containsKey(prefix + ".post_attention_norm.weight")) {
+                attnOut = buildRMSNorm(sd, attnOut,
+                        "model.layers." + layer + ".post_attention_norm",
+                        prefix + ".post_attention_norm", weights, config, dtype);
+            }
+            outputNames.add("k_rope_" + layer);
+            outputNames.add("v_heads_" + layer);
+
+            SDVariable postAttn = hidden.add("post_attn_" + layer, attnOut);
+            SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
+                    "model.layers." + layer + ".post_attention_layernorm",
+                    prefix + ".ffn_norm", weights, config, dtype);
+            SDVariable ffnOut = buildSwiGLUFFN(sd, ffnNormed, layer, weights, dtype);
+            if (weights.containsKey(prefix + ".post_ffw_norm.weight")) {
+                ffnOut = buildRMSNorm(sd, ffnOut,
+                        "model.layers." + layer + ".post_feedforward_layernorm",
+                        prefix + ".post_ffw_norm", weights, config, dtype);
+            }
+            hidden = postAttn.add("layer_out_" + layer, ffnOut);
+        }
+
+        hidden = buildRMSNorm(sd, hidden, "model.norm", "output_norm", weights, config, dtype);
+        String outputWeightKey = weights.containsKey("output.weight") ? "output.weight" : "token_embd.weight";
+        INDArray outputWeight = weights.get(outputWeightKey);
+        SDVariable lmHead = sd.var("lm_head.weight", outputWeight);
         double finalSoftcap = getFinalLogitSoftcap(metadata);
         if (finalSoftcap > 0.0) {
             SDVariable rawLogits = QuantizedLinear.matMulFloatOutput(

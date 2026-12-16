@@ -26,15 +26,22 @@ import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
 import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
+import org.nd4j.ggml.architecture.GemmaArchitecture;
 import org.nd4j.ggml.architecture.LLaMAArchitecture;
 import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
@@ -45,7 +52,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -666,6 +675,296 @@ class ContinuousBatchMultiStreamTest {
                 if (w != null && !w.wasClosed()) {
                     w.close();
                 }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Tier 2: co-batched prefill+decode, multi-LoRA SGMV, INT8 quantized cold prefix, compiled TokenMask, async detok, VLM embeds, and Gemma paged decode")
+    void tier2CoBatchedMixedStepMultiLoraQuantizedPrefixMaskerAsyncAndVlm() {
+        // 1. Co-batched ragged prefill+decode (mixedStep) + runtime multi-LoRA SGMV on real 2-layer LLaMA graph
+        ArchitectureConfig archCfg = llamaConfig();
+        Map<String, INDArray> baseWeights = llamaWeights();
+        LLaMAArchitecture llama = new LLaMAArchitecture();
+        ConversionOptions convOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .build();
+
+        ContinuousBatchConfig coBatchCfg = ContinuousBatchConfig.builder()
+                .maxStreams(5)
+                .maxContextLength(32)
+                .blockSize(BLOCK_SIZE)
+                .prefillChunkSize(8)
+                .enableCoBatchedPrefillDecode(true)
+                .enableAsyncDetokenization(true)
+                .ropeFreqBase(archCfg.getRopeFreqBase())
+                .ropeFreqScale(1.0)
+                .ropeRotaryDims(HEAD_DIM)
+                .build();
+
+        try (SameDiff prefillGraph = llama.buildGraph(archCfg, cloneWeights(baseWeights), convOpts);
+             SameDiff pagedDecodeGraph = llama.buildPagedDecodeGraph(archCfg, cloneWeights(baseWeights), convOpts);
+             ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                     coBatchCfg,
+                     new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                             prefillGraph, pagedDecodeGraph,
+                             NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                             archCfg.getRopeFreqBase(), 1.0, HEAD_DIM),
+                     null,
+                     GenerationPipeline.ModelMetadata.empty(),
+                     NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                     Collections.emptySet())) {
+            // Register two distinct runtime LoRA adapters on the shared base model (zero weight duplication)
+            INDArray loraA1 = Nd4j.ones(DataType.FLOAT, HIDDEN, 2);
+            INDArray loraB1 = Nd4j.zeros(DataType.FLOAT, 2, VOCAB);
+            loraB1.putScalar(new int[]{0, 11}, 50.0f);
+            loraB1.putScalar(new int[]{1, 11}, 50.0f);
+            loraB1.putScalar(new int[]{0, 14}, -50.0f);
+            loraB1.putScalar(new int[]{1, 14}, -50.0f);
+            engine.getAdapterRegistry().register(
+                    MultiLoraAdapterRegistry.LoraAdapter.forLmHead("adapter-a", loraA1, loraB1, 2.0f));
+
+            INDArray loraA2 = Nd4j.ones(DataType.FLOAT, HIDDEN, 2);
+            INDArray loraB2 = Nd4j.zeros(DataType.FLOAT, 2, VOCAB);
+            loraB2.putScalar(new int[]{0, 14}, 50.0f);
+            loraB2.putScalar(new int[]{1, 14}, 50.0f);
+            loraB2.putScalar(new int[]{0, 11}, -50.0f);
+            loraB2.putScalar(new int[]{1, 11}, -50.0f);
+            engine.getAdapterRegistry().register(
+                    MultiLoraAdapterRegistry.LoraAdapter.forLmHead("adapter-b", loraA2, loraB2, 2.0f));
+
+            // Stream 0 enters DECODE after tick 1
+            List<Integer> asyncTokens = new CopyOnWriteArrayList<>();
+            CompletableFuture<GenerationResult> s0 = engine.submitTokenIds(
+                    new int[]{1, 2, 3}, 4, SamplingConfig.greedy(), asyncTokens::add);
+            engine.step();
+
+            // Streams 1a, 1b (sharing adapter-a -> multi-lane grouped SGMV matmul), 2 (adapter-b on the
+            // exact same prompt so model.norm is identical and opposite-sign LoRA MUST flip the argmax),
+            // and 3 (single-token prompt co-batched directly into mixedStep) arrive while s0 is decoding!
+            CompletableFuture<GenerationResult> s1a = engine.submitTokenIds(
+                    new int[]{4, 5}, 3, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("adapter-a").build());
+            CompletableFuture<GenerationResult> s1b = engine.submitTokenIds(
+                    new int[]{4, 5}, 3, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("adapter-a").build());
+            CompletableFuture<GenerationResult> s2 = engine.submitTokenIds(
+                    new int[]{4, 5}, 3, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("adapter-b").build());
+            CompletableFuture<GenerationResult> s3 = engine.submitTokenIds(
+                    new int[]{6}, 2, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().adapterId("adapter-b").build());
+
+            engine.drainAll();
+            GenerationResult r0 = s0.join();
+            GenerationResult r1a = s1a.join();
+            GenerationResult r1b = s1b.join();
+            GenerationResult r2 = s2.join();
+            GenerationResult r3 = s3.join();
+
+            assertEquals(4, r0.getTokenIds().length);
+            assertEquals(4, asyncTokens.size(), "Async detok/callback FIFO must drain all tokens before future completes");
+            assertEquals(3, r1a.getTokenIds().length);
+            assertArrayEquals(r1a.getTokenIds(), r1b.getTokenIds(),
+                    "Two lanes sharing adapter-a via grouped SGMV matmul must produce identical tokens");
+            assertEquals(3, r2.getTokenIds().length);
+            assertEquals(2, r3.getTokenIds().length);
+            assertTrue(engine.getStats().getCoBatchedSteps() >= 1L,
+                    "Arriving prefill streams must co-batch into mixedStep with active decoders");
+            assertTrue(engine.getStats().getCoBatchedPrefillTokens() >= 1L);
+            assertTrue(engine.getStats().getAdapterRoutedTokens() >= 8L);
+            // Same prompt {4, 5} => identical model.norm on token 0 => opposite-sign adapters MUST flip argmax in {11, 14}
+            int firstA = r1a.getTokenIds()[0];
+            int firstB = r2.getTokenIds()[0];
+            assertTrue(firstA == 11 || firstA == 14, "adapter-a must steer token 0 to 11 or 14, got " + firstA);
+            assertTrue(firstB == 11 || firstB == 14, "adapter-b must steer token 0 to 11 or 14, got " + firstB);
+            assertTrue(firstA != firstB,
+                    "Opposite-sign adapter-a and adapter-b on identical prompt must steer to distinct tokens, both got " + firstA);
+        } finally {
+            for (INDArray w : baseWeights.values()) {
+                if (w != null && !w.wasClosed()) w.close();
+            }
+        }
+
+        // 2. INT8 quantized cold prefix tier (native KVCacheQuantize/Dequantize) + compiled TokenMask + VLM multimodal embeds
+        String[] tinyVocab = new String[]{"{", "\"a\"", ":", "1", "}", "BAD", "X", "Y"};
+        Map<String, Integer> tinyVocabMap = new HashMap<>();
+        for (int i = 0; i < tinyVocab.length; i++) {
+            tinyVocabMap.put(tinyVocab[i], i);
+        }
+        Tokenizer tinyTok = new Tokenizer() {
+            @Override public Encoding encode(String text, boolean addSpecialTokens) { throw new UnsupportedOperationException(); }
+            @Override public List<Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) { throw new UnsupportedOperationException(); }
+            @Override public String decode(int[] ids, boolean skipSpecialTokens) {
+                StringBuilder sb = new StringBuilder();
+                for (int id : ids) {
+                    if (id >= 0 && id < tinyVocab.length) sb.append(tinyVocab[id]);
+                }
+                return sb.toString();
+            }
+            @Override public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                List<String> out = new ArrayList<>(idsBatch.size());
+                for (int[] ids : idsBatch) out.add(decode(ids, skipSpecialTokens));
+                return out;
+            }
+            @Override public int getVocabSize() { return tinyVocab.length; }
+            @Override public Integer getTokenId(String token) { return tinyVocabMap.get(token); }
+            @Override public String getToken(int id) { return id >= 0 && id < tinyVocab.length ? tinyVocab[id] : null; }
+            @Override public Map<String, Integer> getVocab() { return Collections.unmodifiableMap(tinyVocabMap); }
+            @Override public int getEosTokenId() { return 7; }
+            @Override public int getBosTokenId() { return 6; }
+            @Override public int getPadTokenId() { return 6; }
+            @Override public int getUnkTokenId() { return 6; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() { }
+        };
+
+        ContinuousBatchEngine.BatchStepBackend tier2Backend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.ones(DataType.FLOAT, chunkTokenIds.length, 2, 4).mul(0.5f);
+                INDArray v = Nd4j.ones(DataType.FLOAT, chunkTokenIds.length, 2, 4).mul(0.25f);
+                try {
+                    layerCaches[0].append(slotIdx, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                // Strongly prefer illegal token 5 ("BAD") so ConstraintMasker + device TokenMask MUST mask it out!
+                INDArray logits = Nd4j.create(new float[]{2.0f, 1.5f, 1.0f, 0.5f, 0.4f, 100.0f, -10.0f, -10.0f});
+                return logits;
+            }
+
+            @Override
+            public INDArray prefillEmbeddingsChunk(int slotIdx, INDArray chunkEmbeds, int startPosition, PagedKVCache[] layerCaches) {
+                int len = (int) chunkEmbeds.size(1);
+                INDArray k = Nd4j.ones(DataType.FLOAT, len, 2, 4).mul(0.75f);
+                INDArray v = Nd4j.ones(DataType.FLOAT, len, 2, 4).mul(0.75f);
+                try {
+                    layerCaches[0].append(slotIdx, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, tinyVocab.length);
+                logits.putScalar(3, 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.ones(DataType.FLOAT, activeSlots.length, 1, 2, 4).mul(0.5f);
+                INDArray v = Nd4j.ones(DataType.FLOAT, activeSlots.length, 1, 2, 4).mul(0.25f);
+                try {
+                    layerCaches[0].appendBatch(activeSlots, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, tinyVocab.length);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    logits.putRow(i, Nd4j.create(new float[]{1.0f, 3.0f, 2.5f, 2.0f, 1.5f, 100.0f, -10.0f, 0.1f}));
+                }
+                return logits;
+            }
+        };
+
+        // 2 physical blocks total (maxStreams=1, maxContextLength=8, blockSize=4, headroom=1.0)
+        // Turn 1 registers 1 prefix block -> Turn 2 needs 2 fresh blocks, evicting Turn 1's block into INT8 cold tier ->
+        // Turn 3 reuses Turn 1's prefix by decompressing from INT8 cold tier!
+        ContinuousBatchConfig quantCfg = ContinuousBatchConfig.builder()
+                .maxStreams(1)
+                .maxContextLength(8)
+                .blockSize(4)
+                .prefillChunkSize(8)
+                .poolHeadroomFactor(1.0)
+                .enablePrefixSharing(true)
+                .enablePersistentPrefixCache(true)
+                .kvCacheQuantFormat(QuantizedPagedKVCache.QuantFormat.INT8)
+                .build();
+
+        try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                quantCfg, tier2Backend, tinyTok, GenerationPipeline.ModelMetadata.empty(),
+                1, 2, 4, DataType.FLOAT, Set.of(7))) {
+            // Turn 1: registers prefix block [0, 1, 2, 3]
+            CompletableFuture<GenerationResult> t1 = engine.submitTokenIds(
+                    new int[]{0, 1, 2, 3, 4}, 1, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, t1.join().getFinishReason());
+
+            // Turn 2: different prompt of length 5 needs 2 blocks -> evicts Turn 1's block into INT8 quantized cold tier!
+            CompletableFuture<GenerationResult> t2 = engine.submitTokenIds(
+                    new int[]{4, 3, 2, 1, 0}, 1, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, t2.join().getFinishReason());
+            assertTrue(engine.getQuantizedBlockCompressions() >= 1L,
+                    "Evicted prefix block must be compressed into INT8 cold tier via native KVCacheQuantize");
+
+            // Turn 3: repeats Turn 1's prefix [0, 1, 2, 3] -> must decompress from INT8 cold tier!
+            CompletableFuture<GenerationResult> t3 = engine.submitTokenIds(
+                    new int[]{0, 1, 2, 3, 2}, 1, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, t3.join().getFinishReason());
+            assertTrue(engine.getQuantizedBlockDecompressions() >= 1L,
+                    "Cache hit on quantized cold prefix block must decompress via native KVCacheDequantize");
+
+            // 3. Compiled ConstraintMasker + device TokenMask forces legal JSON despite logit=100 on "BAD"
+            CompletableFuture<GenerationResult> jsonFut = engine.submitTokenIds(
+                    new int[]{0, 1}, 5, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().textConstraint(new JsonObjectConstraint()).build());
+            engine.drainAll();
+            GenerationResult jsonRes = jsonFut.join();
+            assertTrue(jsonRes.getText().startsWith("{"), "Compiled TokenMask must enforce JSON start '{', got: " + jsonRes.getText());
+            assertTrue(!jsonRes.getText().contains("BAD"), "Disallowed token 'BAD' must be masked on device");
+
+            // 4. VLM multimodal embedding prefill -> transitions seamlessly into DECODE
+            try (INDArray visionEmbeds = Nd4j.ones(DataType.FLOAT, 1, 3, 8)) {
+                CompletableFuture<GenerationResult> vlmFut = engine.submitMultimodalEmbeddings(
+                        visionEmbeds, 2, SamplingConfig.greedy(), null, BatchRequestOptions.DEFAULT);
+                engine.drainAll();
+                GenerationResult vlmRes = vlmFut.join();
+                assertEquals(2, vlmRes.getTokenIds().length);
+                assertEquals(1L, engine.getStats().getMultimodalRequestsSubmitted());
+            }
+        }
+
+        // 5. GemmaArchitecture native paged decode graph support
+        GGMLMetadata gemmaMeta = GGMLMetadata.builder()
+                .architecture("gemma2")
+                .numLayers(1)
+                .hiddenSize(HIDDEN)
+                .numAttentionHeads(NUM_HEADS)
+                .numKVHeads(NUM_KV_HEADS)
+                .attentionKeyLength(HEAD_DIM)
+                .intermediateSize(FF_DIM)
+                .contextLength(32)
+                .vocabSize(VOCAB)
+                .build();
+        GemmaArchitecture gemma = new GemmaArchitecture();
+        assertTrue(gemma.supportsPagedDecodeGraph(gemmaMeta),
+                "Gemma2 full-attention metadata must advertise native paged decode graph support");
+        Map<String, INDArray> gemmaWeights = new HashMap<>();
+        gemmaWeights.put("token_embd.weight", detWeight(1, VOCAB, HIDDEN));
+        gemmaWeights.put("output_norm.weight", onesWeight(HIDDEN));
+        gemmaWeights.put("blk.0.attn_norm.weight", onesWeight(HIDDEN));
+        gemmaWeights.put("blk.0.attn_q.weight", detWeight(11, NUM_HEADS * HEAD_DIM, HIDDEN));
+        gemmaWeights.put("blk.0.attn_k.weight", detWeight(12, NUM_KV_HEADS * HEAD_DIM, HIDDEN));
+        gemmaWeights.put("blk.0.attn_v.weight", detWeight(13, NUM_KV_HEADS * HEAD_DIM, HIDDEN));
+        gemmaWeights.put("blk.0.attn_output.weight", detWeight(14, HIDDEN, NUM_HEADS * HEAD_DIM));
+        gemmaWeights.put("blk.0.ffn_norm.weight", onesWeight(HIDDEN));
+        gemmaWeights.put("blk.0.ffn_gate.weight", detWeight(15, FF_DIM, HIDDEN));
+        gemmaWeights.put("blk.0.ffn_up.weight", detWeight(16, FF_DIM, HIDDEN));
+        gemmaWeights.put("blk.0.ffn_down.weight", detWeight(17, HIDDEN, FF_DIM));
+        try (SameDiff gemmaPaged = gemma.buildPagedDecodeGraph(gemmaMeta, gemmaWeights, convOpts)) {
+            assertTrue(gemmaPaged.hasVariable("logits"));
+            assertTrue(gemmaPaged.hasVariable("kv_pool_key.0"));
+            assertTrue(gemmaPaged.hasVariable("k_rope_0"));
+        } finally {
+            for (INDArray w : gemmaWeights.values()) {
+                if (w != null && !w.wasClosed()) w.close();
             }
         }
     }
