@@ -22,8 +22,11 @@ package org.eclipse.deeplearning4j.frameworks.samediff.dsp;
 
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.junit.jupiter.api.DisplayName;
@@ -388,6 +391,133 @@ class ContinuousBatchMultiStreamTest {
             assertEquals(GenerationResult.FinishReason.CANCELLED, f0.join().getFinishReason());
             assertEquals(1L, engine.getStats().getRequestsCancelled());
             assertEquals(engine.getLayerKvCache(0).getNumBlocks(), engine.getLayerKvCache(0).getNumFreeBlocks());
+        }
+    }
+
+    @Test
+    @DisplayName("Persistent LRU prefix cache, priority + backpressure + deadlines, N-gram speculation, and streaming stop holdback")
+    void realtimeServingControlsPersistentPrefixPriorityBackpressureSpeculationAndStopHoldback() {
+        // 1. StreamingStopFilter never leaks partial stop tokens spanning multiple chunks
+        StreamingStopFilter filter = new StreamingStopFilter(List.of("</tool>", "STOP"));
+        StringBuilder emitted = new StringBuilder();
+        emitted.append(filter.push("Hello "));
+        emitted.append(filter.push("<"));
+        emitted.append(filter.push("/to"));
+        assertEquals("Hello ", emitted.toString(), "partial stop prefix must be held back");
+        emitted.append(filter.push("ol>ignored tail"));
+        assertTrue(filter.isStopped());
+        assertEquals("</tool>", filter.getMatchedStopSequence());
+        assertEquals("Hello ", emitted.toString(), "stop sequence and tail must never leak");
+
+        // 2. Persistent LRU prefix cache survives idle gap after first request finishes + LRU evicts under pressure
+        ContinuousBatchEngine.BatchStepBackend deterministicBackend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.ones(DataType.FLOAT, chunkTokenIds.length, 2, 4);
+                INDArray v = Nd4j.ones(DataType.FLOAT, chunkTokenIds.length, 2, 4);
+                try {
+                    layerCaches[0].append(slotIdx, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, 16);
+                // Emit token 2 (which matches repeating 2,3,4 pattern for N-gram speculation test)
+                logits.putScalar(2, 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.ones(DataType.FLOAT, activeSlots.length, 1, 2, 4);
+                INDArray v = Nd4j.ones(DataType.FLOAT, activeSlots.length, 1, 2, 4);
+                try {
+                    layerCaches[0].appendBatch(activeSlots, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, 16);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    int next = (inputTokenIds[i] == 2) ? 3 : ((inputTokenIds[i] == 3) ? 4 : 2);
+                    logits.putScalar(new int[]{i, next}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(1)
+                .maxContextLength(32)
+                .blockSize(4)
+                .prefillChunkSize(8)
+                .maxQueueDepth(2)
+                .enablePrefixSharing(true)
+                .enablePersistentPrefixCache(true)
+                .enableNgramSpeculation(true)
+                .speculativeNgramSize(2)
+                .speculativeDraftTokens(3)
+                .build();
+
+        try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, deterministicBackend, null, GenerationPipeline.ModelMetadata.empty(),
+                1, 2, 4, DataType.FLOAT, Collections.emptySet())) {
+            // Turn 1: fills & registers persistent prefix block [1, 2, 3, 4], then finishes (idle gap!)
+            int[] prompt1 = new int[]{1, 2, 3, 4, 2, 3};
+            CompletableFuture<GenerationResult> turn1 = engine.submitTokenIds(
+                    prompt1, 6, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, turn1.join().getFinishReason());
+            assertTrue(engine.getResidentPrefixBlockCount() >= 1,
+                    "Completed turn must retain full prefix blocks in persistent LRU pool");
+            assertTrue(engine.getEvictablePrefixBlockCount() >= 1,
+                    "Idle prefix blocks must sit in evictable LRU queue");
+
+            // Turn 2 (after idle gap): must hit persistent prefix cache with zero-copy reuse!
+            int[] prompt2 = new int[]{1, 2, 3, 4, 5, 6};
+            CompletableFuture<GenerationResult> turn2 = engine.submitTokenIds(
+                    prompt2, 4, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, turn2.join().getFinishReason());
+            assertTrue(engine.getStats().getPersistentPrefixHits() >= 1L,
+                    "Sequential turn after idle gap must hit persistent LRU prefix cache");
+            assertTrue(engine.getStats().getSpeculativeTokensProposed() >= 1L
+                            && engine.getStats().getSpeculativeTokensAccepted() >= 1L,
+                    "Repeating prompt pattern must trigger and accept N-gram speculative drafts");
+
+            // 3. Priority ordering + maxQueueDepth=2 backpressure (QueueFullException) + deadline expiration
+            List<Integer> completionOrder = new ArrayList<>();
+            CompletableFuture<GenerationResult> lowPri = engine.submitTokenIds(
+                    new int[]{7, 8}, 2, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().priority(1).build());
+            lowPri.thenRun(() -> completionOrder.add(1));
+
+            CompletableFuture<GenerationResult> highPri = engine.submitTokenIds(
+                    new int[]{9, 10}, 2, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().priority(10).build());
+            highPri.thenRun(() -> completionOrder.add(10));
+
+            // 3rd waiting item exceeds maxQueueDepth=2 -> must throw QueueFullException (HTTP 429)
+            assertThrows(ContinuousBatchScheduler.QueueFullException.class, () ->
+                    engine.submitTokenIds(new int[]{11, 12}, 2, SamplingConfig.greedy(), null));
+
+            engine.drainAll();
+            assertEquals(List.of(10, 1), completionOrder,
+                    "Higher priority request must be scheduled ahead of lower priority request");
+
+            // Already-expired deadline must be evicted cleanly without running prefill
+            CompletableFuture<GenerationResult> expired = engine.submitTokenIds(
+                    new int[]{13, 14}, 2, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().deadlineEpochMs(System.currentTimeMillis() - 1000L).build());
+            engine.drainAll();
+            assertEquals(GenerationResult.FinishReason.CANCELLED, expired.join().getFinishReason());
+            assertTrue(engine.getStats().getRequestsExpired() >= 1L);
+
+            // Rolling SLO latency stats must be populated
+            assertTrue(engine.getStats().getTtftP50Ms() >= 0.0);
+            assertTrue(engine.getStats().getItlP50Ms() >= 0.0);
+            assertTrue(engine.getKvPoolUtilization() >= 0.0 && engine.getKvPoolUtilization() <= 1.0);
         }
     }
 }

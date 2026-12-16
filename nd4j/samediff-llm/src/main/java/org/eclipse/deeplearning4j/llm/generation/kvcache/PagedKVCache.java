@@ -34,6 +34,8 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
@@ -120,9 +122,16 @@ public class PagedKVCache implements AutoCloseable {
     @Getter @Setter
     private int reservedBlockLimit = DEFAULT_RESERVED_BLOCK_LIMIT;
 
-    // Reference counts per physical block. 0 = free, >= 1 = owned by one or more
-    // sequences (multi-owner only through sharePrefixBlocks).
+    // Reference counts per physical block. 0 = free (or resident evictable prefix), >= 1 = owned by one or more
+    // sequences (multi-owner only through sharePrefixBlocks or attachCachedPrefix).
     private final int[] refCounts;
+
+    // Persistent cross-request Radix/APC prefix block cache (survives idle gaps until LRU eviction).
+    private final Map<Long, Integer> prefixHashToBlock = new HashMap<>();
+    private final long[] blockPrefixHashes;
+    private final LinkedHashMap<Integer, Long> evictablePrefixBlocks = new LinkedHashMap<>(16, 0.75f, true);
+    @Getter @Setter
+    private boolean persistentPrefixCacheEnabled = true;
 
     // Per-sequence page tables: pageTable[seqIdx] = int[] of physical block IDs
     // -1 means no block allocated for that logical position
@@ -189,6 +198,7 @@ public class PagedKVCache implements AutoCloseable {
 
         this.reservedBlocks = new ArrayDeque<>();
         this.refCounts = new int[numBlocks];
+        this.blockPrefixHashes = new long[numBlocks];
 
         // Initialize page tables
         this.pageTables = new int[maxBatchSize][];
@@ -899,11 +909,122 @@ public class PagedKVCache implements AutoCloseable {
     }
 
     /**
-     * Number of free blocks remaining in the pool. Includes blocks in the slack band —
-     * they are free capacity, just kept hot for reuse.
+     * Compute a deterministic non-zero 64-bit chained hash for one full prefix block of tokens
+     * ({@code tokens[offset .. offset + length)}) given the parent block's hash.
+     */
+    public static long chainBlockHash(long parentHash, int[] tokens, int offset, int length) {
+        long h = parentHash ^ 0xcbf29ce484222325L;
+        for (int i = 0; i < length; i++) {
+            h ^= (tokens[offset + i] & 0xffffffffL);
+            h *= 0x100000001b3L;
+            h ^= (h >>> 33);
+        }
+        return h == 0L ? 1L : h;
+    }
+
+    /**
+     * Register all complete {@code blockSize}-token blocks of {@code seqIdx} in the persistent
+     * content-addressed prefix cache so future requests (even after {@code seqIdx} finishes)
+     * can reuse them zero-copy via {@link #attachCachedPrefix(int, int[])}.
+     *
+     * @return number of newly registered prefix blocks
+     */
+    public int registerPrefixBlocks(int seqIdx, int[] promptTokenIds) {
+        if (!persistentPrefixCacheEnabled || promptTokenIds == null || promptTokenIds.length < blockSize) {
+            return 0;
+        }
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        int fullBlocks = Math.min(promptTokenIds.length, seqLengths[seqIdx]) / blockSize;
+        long parentHash = 0L;
+        int registered = 0;
+        for (int b = 0; b < fullBlocks; b++) {
+            int phys = pageTables[seqIdx][b];
+            if (phys < 0) {
+                break;
+            }
+            long blockHash = chainBlockHash(parentHash, promptTokenIds, b * blockSize, blockSize);
+            parentHash = blockHash;
+            if (!prefixHashToBlock.containsKey(blockHash) && blockPrefixHashes[phys] == 0L) {
+                prefixHashToBlock.put(blockHash, phys);
+                blockPrefixHashes[phys] = blockHash;
+                registered++;
+            }
+        }
+        return registered;
+    }
+
+    /**
+     * Attach cached prefix blocks matching the longest contiguous prefix of {@code promptTokenIds}
+     * to an empty destination slot {@code toSeqIdx} with zero KV copying. Works for both active
+     * blocks ({@code refCount >= 1}) and resident idle blocks sitting in the LRU eviction queue
+     * ({@code refCount == 0}).
+     *
+     * @return number of prefix blocks attached ({@code matchedBlocks * blockSize} tokens skipped)
+     */
+    public int attachCachedPrefix(int toSeqIdx, int[] promptTokenIds) {
+        if (!persistentPrefixCacheEnabled || promptTokenIds == null || promptTokenIds.length < blockSize) {
+            return 0;
+        }
+        if (toSeqIdx < 0 || toSeqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + toSeqIdx);
+        }
+        int[] dst = pageTables[toSeqIdx];
+        for (int b = 0; b < maxBlocksPerSeq; b++) {
+            if (dst[b] >= 0) {
+                throw new IllegalStateException(
+                        "Destination sequence " + toSeqIdx + " must be empty to attach cached prefix");
+            }
+        }
+        int candidateBlocks = Math.min(promptTokenIds.length / blockSize, maxBlocksPerSeq);
+        // Never consume the entire prompt so at least 1 token remains for prefill logits.
+        if (candidateBlocks * blockSize >= promptTokenIds.length && candidateBlocks > 0) {
+            candidateBlocks--;
+        }
+        long parentHash = 0L;
+        int matched = 0;
+        for (int b = 0; b < candidateBlocks; b++) {
+            long blockHash = chainBlockHash(parentHash, promptTokenIds, b * blockSize, blockSize);
+            parentHash = blockHash;
+            Integer phys = prefixHashToBlock.get(blockHash);
+            if (phys == null) {
+                break;
+            }
+            if (refCounts[phys] == 0) {
+                evictablePrefixBlocks.remove(phys);
+            }
+            refCounts[phys]++;
+            dst[b] = phys;
+            matched++;
+        }
+        if (matched > 0) {
+            seqLengths[toSeqIdx] = matched * blockSize;
+        }
+        return matched;
+    }
+
+    /** Number of prefix blocks currently indexed in the persistent LRU prefix cache. */
+    public int getNumResidentPrefixBlocks() {
+        return prefixHashToBlock.size();
+    }
+
+    /** Number of idle (refCount == 0) cached prefix blocks available for zero-copy reuse or LRU eviction. */
+    public int getNumEvictablePrefixBlocks() {
+        return evictablePrefixBlocks.size();
+    }
+
+    /** Active (non-reclaimable) KV block pool utilization in {@code [0.0, 1.0]}. */
+    public double getUtilization() {
+        return numBlocks > 0 ? (double) (numBlocks - getNumFreeBlocks()) / (double) numBlocks : 0.0;
+    }
+
+    /**
+     * Number of free blocks remaining in the pool. Includes blocks in the slack band and
+     * evictable refCount-0 prefix cache blocks — all are reclaimable free capacity.
      */
     public int getNumFreeBlocks() {
-        return freeBlocks.size() + reservedBlocks.size();
+        return freeBlocks.size() + reservedBlocks.size() + evictablePrefixBlocks.size();
     }
 
     /**
@@ -935,6 +1056,15 @@ public class PagedKVCache implements AutoCloseable {
      */
     protected int allocateBlock() {
         Integer blockId = reservedBlocks.isEmpty() ? freeBlocks.poll() : reservedBlocks.poll();
+        if (blockId == null && !evictablePrefixBlocks.isEmpty()) {
+            Iterator<Map.Entry<Integer, Long>> it = evictablePrefixBlocks.entrySet().iterator();
+            Map.Entry<Integer, Long> eldest = it.next();
+            it.remove();
+            blockId = eldest.getKey();
+            long oldHash = eldest.getValue();
+            prefixHashToBlock.remove(oldHash, blockId);
+            blockPrefixHashes[blockId] = 0L;
+        }
         if (blockId == null) {
             throw new IllegalStateException("PagedKVCache: no free blocks (pool exhausted). "
                     + "Consider increasing maxSeqLen or poolSizeFactor.");
@@ -944,8 +1074,9 @@ public class PagedKVCache implements AutoCloseable {
     }
 
     /**
-     * Decrement a block's reference count; return it to the pool (slack band first)
-     * when the count reaches zero.
+     * Decrement a block's reference count; retain registered prefix blocks in the LRU eviction
+     * queue when refCount hits zero so future requests can reuse them zero-copy, or return
+     * non-prefix blocks to the pool (slack band first).
      */
     protected void freeBlock(int blockId) {
         if (blockId < 0 || blockId >= numBlocks) {
@@ -953,7 +1084,13 @@ public class PagedKVCache implements AutoCloseable {
         }
         if (--refCounts[blockId] <= 0) {
             refCounts[blockId] = 0;
-            releaseBlock(blockId);
+            long hash = blockPrefixHashes[blockId];
+            if (persistentPrefixCacheEnabled && hash != 0L && Integer.valueOf(blockId).equals(prefixHashToBlock.get(hash))) {
+                evictablePrefixBlocks.put(blockId, hash);
+            } else {
+                blockPrefixHashes[blockId] = 0L;
+                releaseBlock(blockId);
+            }
         }
     }
 

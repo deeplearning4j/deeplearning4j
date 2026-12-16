@@ -27,10 +27,14 @@ import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Continuous batch scheduler for slot-based sequence management.
@@ -86,24 +90,57 @@ public class ContinuousBatchScheduler {
         DONE        // Finished, awaiting result collection
     }
 
+    /** Thrown when {@code maxQueueDepth > 0} and the scheduler waiting queue is full (HTTP 429). */
+    public static class QueueFullException extends IllegalStateException {
+        @Getter private final int queueDepth;
+        @Getter private final int maxQueueDepth;
+        @Getter private final int retryAfterSeconds;
+
+        public QueueFullException(int queueDepth, int maxQueueDepth, int retryAfterSeconds) {
+            super("ContinuousBatchScheduler queue full (" + queueDepth + "/" + maxQueueDepth + ")");
+            this.queueDepth = queueDepth;
+            this.maxQueueDepth = maxQueueDepth;
+            this.retryAfterSeconds = Math.max(1, retryAfterSeconds);
+        }
+    }
+
     /**
      * A generation request waiting to be scheduled.
      */
     public static class Request {
+        private static final AtomicLong SEQ_GEN = new AtomicLong(0L);
+
         @Getter private final int[] promptTokenIds;
         @Getter private final int maxNewTokens;
         @Getter private final int requestId;
+        @Getter private final int priority;
+        @Getter private final long deadlineEpochMs;
+        @Getter private final String adapterId;
         private final long submitTimeNanos;
+        private final long submissionSeq;
 
         public Request(int[] promptTokenIds, int maxNewTokens, int requestId) {
+            this(promptTokenIds, maxNewTokens, requestId, 0, 0L, null);
+        }
+
+        public Request(int[] promptTokenIds, int maxNewTokens, int requestId,
+                       int priority, long deadlineEpochMs, String adapterId) {
             this.promptTokenIds = promptTokenIds;
             this.maxNewTokens = maxNewTokens;
             this.requestId = requestId;
+            this.priority = priority;
+            this.deadlineEpochMs = deadlineEpochMs;
+            this.adapterId = adapterId;
             this.submitTimeNanos = System.nanoTime();
+            this.submissionSeq = SEQ_GEN.getAndIncrement();
         }
 
         public long getWaitTimeMs() {
             return (System.nanoTime() - submitTimeNanos) / 1_000_000;
+        }
+
+        public boolean isExpired(long nowEpochMs) {
+            return deadlineEpochMs > 0L && nowEpochMs >= deadlineEpochMs;
         }
     }
 
@@ -137,26 +174,42 @@ public class ContinuousBatchScheduler {
         }
     }
 
+    private static final Comparator<Request> PRIORITY_FIFO_ORDER = (a, b) -> {
+        int cmp = Integer.compare(b.priority, a.priority);
+        return cmp != 0 ? cmp : Long.compare(a.submissionSeq, b.submissionSeq);
+    };
+
     @Getter private final int maxBatchSize;
+    @Getter private final int maxQueueDepth;
     private final SlotAssignment[] slots;
     private final SlotState[] slotStates;
     private final Deque<Integer> freeSlots;
-    private final Queue<Request> waitingQueue;
+    private final PriorityBlockingQueue<Request> waitingQueue;
     private PagedKVCache kvCache;
-    private int nextRequestId;
+    private final AtomicInteger nextRequestId = new AtomicInteger(0);
 
     /**
-     * Create a continuous batch scheduler.
+     * Create a continuous batch scheduler with unbounded queue depth.
      *
      * @param maxBatchSize maximum number of concurrent sequences
      */
     public ContinuousBatchScheduler(int maxBatchSize) {
+        this(maxBatchSize, 0);
+    }
+
+    /**
+     * Create a continuous batch scheduler with optional admission queue depth cap.
+     *
+     * @param maxBatchSize  maximum number of concurrent sequences
+     * @param maxQueueDepth maximum waiting queue depth ({@code <= 0} = unbounded)
+     */
+    public ContinuousBatchScheduler(int maxBatchSize, int maxQueueDepth) {
         this.maxBatchSize = maxBatchSize;
+        this.maxQueueDepth = Math.max(0, maxQueueDepth);
         this.slots = new SlotAssignment[maxBatchSize];
         this.slotStates = new SlotState[maxBatchSize];
         this.freeSlots = new ArrayDeque<>(maxBatchSize);
-        this.waitingQueue = new ConcurrentLinkedQueue<>();
-        this.nextRequestId = 0;
+        this.waitingQueue = new PriorityBlockingQueue<>(Math.max(16, maxBatchSize * 2), PRIORITY_FIFO_ORDER);
 
         for (int i = 0; i < maxBatchSize; i++) {
             slotStates[i] = SlotState.FREE;
@@ -180,16 +233,100 @@ public class ContinuousBatchScheduler {
      * @return request ID for tracking
      */
     public int submit(int[] promptTokenIds, int maxNewTokens) {
-        int id = nextRequestId++;
-        waitingQueue.add(new Request(promptTokenIds, maxNewTokens, id));
+        return submit(promptTokenIds, maxNewTokens, 0, 0L, null);
+    }
+
+    /**
+     * Submit a prioritized generation request with optional deadline and LoRA adapter ID.
+     *
+     * @throws QueueFullException when {@code maxQueueDepth > 0} and the waiting queue is full
+     */
+    public int submit(int[] promptTokenIds, int maxNewTokens, int priority,
+                      long deadlineEpochMs, String adapterId) {
+        if (maxQueueDepth > 0 && waitingQueue.size() >= maxQueueDepth) {
+            throw new QueueFullException(waitingQueue.size(), maxQueueDepth, 1);
+        }
+        int id = nextRequestId.getAndIncrement();
+        waitingQueue.add(new Request(promptTokenIds, maxNewTokens, id, priority, deadlineEpochMs, adapterId));
         return id;
     }
 
     /**
      * Submit a pre-built request.
+     *
+     * @throws QueueFullException when {@code maxQueueDepth > 0} and the waiting queue is full
      */
     public void submit(Request request) {
+        if (maxQueueDepth > 0 && waitingQueue.size() >= maxQueueDepth) {
+            throw new QueueFullException(waitingQueue.size(), maxQueueDepth, 1);
+        }
         waitingQueue.add(request);
+    }
+
+    /**
+     * Remove and return any waiting requests whose {@code deadlineEpochMs} has passed.
+     */
+    public List<Request> evictExpiredWaitingRequests(long nowEpochMs) {
+        List<Request> expired = new ArrayList<>();
+        Iterator<Request> it = waitingQueue.iterator();
+        while (it.hasNext()) {
+            Request req = it.next();
+            if (req.isExpired(nowEpochMs)) {
+                if (waitingQueue.remove(req)) {
+                    expired.add(req);
+                }
+            }
+        }
+        return expired;
+    }
+
+    /**
+     * Select the best active slot to preempt under KV pool pressure: lowest priority first,
+     * breaking ties by most recently submitted (newest) request so long-running work finishes.
+     *
+     * @return slot index, or {@code -1} if fewer than 2 slots are active
+     */
+    public int selectPreemptionVictim() {
+        int activeCount = getActiveCount();
+        if (activeCount <= 1) {
+            return -1;
+        }
+        int victim = -1;
+        Request victimReq = null;
+        for (int i = 0; i < maxBatchSize; i++) {
+            if (slotStates[i] != SlotState.PREFILL && slotStates[i] != SlotState.DECODE) {
+                continue;
+            }
+            Request req = slots[i].getRequest();
+            if (victim == -1
+                    || req.priority < victimReq.priority
+                    || (req.priority == victimReq.priority && req.submissionSeq > victimReq.submissionSeq)) {
+                victim = i;
+                victimReq = req;
+            }
+        }
+        return victim;
+    }
+
+    /**
+     * Preempt an active slot under KV memory pressure: detaches the slot, returns it to
+     * {@code freeSlots}, and optionally re-enqueues its request into {@code waitingQueue}
+     * (bypassing {@code maxQueueDepth} so preempted work is never dropped).
+     *
+     * @return the preempted {@link SlotAssignment}, or {@code null} if the slot was already free
+     */
+    public SlotAssignment preemptSlot(int slotIdx, boolean requeue) {
+        if (slotIdx < 0 || slotIdx >= maxBatchSize || slotStates[slotIdx] == SlotState.FREE) {
+            return null;
+        }
+        SlotAssignment assignment = slots[slotIdx];
+        slots[slotIdx] = null;
+        slotStates[slotIdx] = SlotState.FREE;
+        freeSlots.push(slotIdx);
+        if (requeue && assignment != null) {
+            waitingQueue.add(assignment.getRequest());
+        }
+        return assignment;
     }
 
     /**

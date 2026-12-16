@@ -437,35 +437,60 @@ public class LLaMAArchitecture implements ModelArchitecture {
         INDArray qWeight = weights.get(prefix + ".attn_q.weight");
         INDArray kWeight = weights.get(prefix + ".attn_k.weight");
         INDArray vWeight = weights.get(prefix + ".attn_v.weight");
+        INDArray qkvWeight = weights.get(prefix + ".attn_qkv.weight");
         INDArray oWeight = weights.get(prefix + ".attn_output.weight");
-        if (qWeight == null || kWeight == null || vWeight == null || oWeight == null) {
+        boolean fusedQkv = (qWeight == null || kWeight == null || vWeight == null) && qkvWeight != null;
+        if ((!fusedQkv && (qWeight == null || kWeight == null || vWeight == null)) || oWeight == null) {
             throw new IllegalStateException("Layer " + layerIdx + " paged attention is missing Q/K/V/O weights");
         }
 
-        int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
-        int qOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
         int headDim = config.getHeadDimension();
-        if (headDim <= 0) {
-            headDim = kOutDim / numKVHeads;
-        }
-        int actualNumHeads = qOutDim / headDim;
-
+        int actualNumHeads;
         String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
-        SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
-        SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
-        SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
         SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
+        SDVariable q;
+        SDVariable k;
+        SDVariable v;
+        if (fusedQkv) {
+            int qkvOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_qkv.weight", qkvWeight);
+            actualNumHeads = config.getNumAttentionHeads();
+            if (headDim <= 0) {
+                headDim = qkvOutDim / (actualNumHeads + 2 * numKVHeads);
+            }
+            int qDim = actualNumHeads * headDim;
+            int kvDim = numKVHeads * headDim;
+            SDVariable wqkv = sd.var(attnPrefix + "qkv_proj.weight", qkvWeight);
+            SDVariable qkv = QuantizedLinear.matMul(sd, "qkv_" + layerIdx, input, wqkv, weights, prefix + ".attn_qkv.weight", dtype);
+            INDArray qkvBias = weights.get(prefix + ".attn_qkv.bias");
+            if (qkvBias != null) {
+                qkv = qkv.add(sd.var(attnPrefix + "qkv_proj.bias", qkvBias));
+            }
+            q = sd.slice("q_" + layerIdx, qkv, new int[]{0, 0, 0}, new int[]{-1, -1, qDim});
+            k = sd.slice("k_" + layerIdx, qkv, new int[]{0, 0, qDim}, new int[]{-1, -1, kvDim});
+            v = sd.slice("v_" + layerIdx, qkv, new int[]{0, 0, qDim + kvDim}, new int[]{-1, -1, kvDim});
+        } else {
+            int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
+            int qOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
+            if (headDim <= 0) {
+                headDim = kOutDim / numKVHeads;
+            }
+            actualNumHeads = qOutDim / headDim;
 
-        SDVariable q = QuantizedLinear.matMul(sd, "q_" + layerIdx, input, wq, weights, prefix + ".attn_q.weight", dtype);
-        SDVariable k = QuantizedLinear.matMul(sd, "k_" + layerIdx, input, wk, weights, prefix + ".attn_k.weight", dtype);
-        SDVariable v = QuantizedLinear.matMul(sd, "v_" + layerIdx, input, wv, weights, prefix + ".attn_v.weight", dtype);
+            SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
+            SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
+            SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
 
-        INDArray qBias = weights.get(prefix + ".attn_q.bias");
-        INDArray kBias = weights.get(prefix + ".attn_k.bias");
-        INDArray vBias = weights.get(prefix + ".attn_v.bias");
-        if (qBias != null) q = q.add(sd.var(attnPrefix + "q_proj.bias", qBias));
-        if (kBias != null) k = k.add(sd.var(attnPrefix + "k_proj.bias", kBias));
-        if (vBias != null) v = v.add(sd.var(attnPrefix + "v_proj.bias", vBias));
+            q = QuantizedLinear.matMul(sd, "q_" + layerIdx, input, wq, weights, prefix + ".attn_q.weight", dtype);
+            k = QuantizedLinear.matMul(sd, "k_" + layerIdx, input, wk, weights, prefix + ".attn_k.weight", dtype);
+            v = QuantizedLinear.matMul(sd, "v_" + layerIdx, input, wv, weights, prefix + ".attn_v.weight", dtype);
+
+            INDArray qBias = weights.get(prefix + ".attn_q.bias");
+            INDArray kBias = weights.get(prefix + ".attn_k.bias");
+            INDArray vBias = weights.get(prefix + ".attn_v.bias");
+            if (qBias != null) q = q.add(sd.var(attnPrefix + "q_proj.bias", qBias));
+            if (kBias != null) k = k.add(sd.var(attnPrefix + "k_proj.bias", kBias));
+            if (vBias != null) v = v.add(sd.var(attnPrefix + "v_proj.bias", vBias));
+        }
 
         SDVariable batchDim = sd.sizeAt(input, 0);
         SDVariable seqDim = sd.sizeAt(input, 1);

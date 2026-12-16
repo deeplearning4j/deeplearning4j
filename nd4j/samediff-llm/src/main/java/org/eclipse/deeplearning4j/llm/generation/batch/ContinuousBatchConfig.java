@@ -71,6 +71,49 @@ public class ContinuousBatchConfig {
     private final boolean enablePrefixSharing = true;
 
     /**
+     * Retain refCount-0 prefix blocks in an LRU eviction pool inside {@link PagedKVCache}
+     * so sequential turns separated by idle gaps still get zero-copy TTFT cache hits.
+     */
+    @Builder.Default
+    private final boolean enablePersistentPrefixCache = true;
+
+    /**
+     * Maximum waiting queue depth before rejecting new submissions with
+     * {@link ContinuousBatchScheduler.QueueFullException} (HTTP 429). {@code 0} = unbounded.
+     */
+    @Builder.Default
+    private final int maxQueueDepth = 0;
+
+    /**
+     * Enable KV-pressure preemption: when physical blocks run low, pause the lowest-priority
+     * active stream, free/swap its blocks, and requeue it cleanly instead of failing with OOM.
+     */
+    @Builder.Default
+    private final boolean enableKvPreemption = true;
+
+    /**
+     * Enable zero-VRAM prompt/history N-gram speculative drafting per active decode stream
+     * (verified against the target model and rolled back cleanly on mismatch).
+     */
+    @Builder.Default
+    private final boolean enableNgramSpeculation = false;
+
+    /** N-gram window length used when {@link #enableNgramSpeculation} is enabled. */
+    @Builder.Default
+    private final int speculativeNgramSize = 3;
+
+    /** Maximum speculative draft tokens proposed per decode step when speculation is enabled. */
+    @Builder.Default
+    private final int speculativeDraftTokens = 4;
+
+    /**
+     * Prefer co-batched prefill+decode steps via {@link ContinuousBatchEngine.BatchStepBackend#mixedStep}
+     * when the active backend supports unified ragged prefill/decode execution.
+     */
+    @Builder.Default
+    private final boolean enableCoBatchedPrefillDecode = true;
+
+    /**
      * Enforce fail-closed pre-allocation memory admission via {@link AutoFitAdmissionPlanner}
      * before allocating the shared paged KV block pools.
      */

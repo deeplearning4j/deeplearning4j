@@ -346,6 +346,29 @@ public class GenerationPipeline implements AutoCloseable {
         return createContinuousBatchEngine(batchConfig, stepBackend, numLayers, numKvHeads, headDim, kvDtype);
     }
 
+    /**
+     * Create a universal {@link ContinuousBatchEngine} backed by this pipeline's standard
+     * {@code decoder} graph (works for HuggingFace {@code AutoModel}, {@code .sdz}, and any
+     * architecture without a dedicated paged decode graph, enabling priority scheduling,
+     * backpressure, deadlines, cancellation, streaming stop holdback, speculation, and SLOs).
+     */
+    public ContinuousBatchEngine createUniversalContinuousBatchEngine(ContinuousBatchConfig batchConfig) {
+        Objects.requireNonNull(batchConfig, "batchConfig");
+        int numLayers = Math.max(1, modelMetadata != null && modelMetadata.getNumLayers() > 0
+                ? modelMetadata.getNumLayers() : 1);
+        int numKvHeads = Math.max(1, modelMetadata != null && modelMetadata.getNumKvHeads() > 0
+                ? modelMetadata.getNumKvHeads() : 1);
+        int headDim = Math.max(1, modelMetadata != null && modelMetadata.getHeadDim() > 0
+                ? modelMetadata.getHeadDim() : 64);
+        ContinuousBatchEngine.BatchStepBackend stepBackend =
+                new ContinuousBatchEngine.StandardDecoderStepBackend(
+                        decoder,
+                        ioConfig != null ? ioConfig.getInputIdsName() : "input_ids",
+                        ioConfig != null ? ioConfig.getLogitsOutputName() : "lm_logits");
+        return createContinuousBatchEngine(
+                batchConfig, stepBackend, numLayers, numKvHeads, headDim, DataType.FLOAT);
+    }
+
     /** Declared model context window length in tokens (0 if unknown). */
     public int getDeclaredContextLength() {
         return runtimeEnvelope != null ? runtimeEnvelope.getDeclaredContextLength() : modelMetadata.getContextLength();
