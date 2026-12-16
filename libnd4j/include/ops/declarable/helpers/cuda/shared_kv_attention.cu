@@ -94,7 +94,8 @@ SD_KERNEL __launch_bounds__(256, 2) void sharedKvAttentionKernel(
     const sd::LongType oBatchStride,
     const sd::LongType oHeadStride,
     const sd::LongType oSeqStride,
-    const sd::LongType oDimStride) {
+    const sd::LongType oDimStride,
+    const bool useQCache) {
     using AccT = typename AccType<T>::type;
 
     // Grid-stride: each block handles one (batch, head, queryPos) triple
@@ -121,29 +122,40 @@ SD_KERNEL __launch_bounds__(256, 2) void sharedKvAttentionKernel(
     const T* valBase  = value  + b * vBatchStride + kvHead * vHeadStride;
     T* outputVec      = output + b * oBatchStride + h * oHeadStride + q * oSeqStride;
 
-    // Shared memory layout: warpBuf for reductions
+    // Shared memory layout: warpBuf[numWarps] | scores[kvSeqLen] [| qCache[headDim]]
     extern __shared__ char sharedMem[];
     AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
 
     const int numWarps = (blockDim.x + SKV_WARP_SIZE - 1) / SKV_WARP_SIZE;
+
+    AccT* scores = warpBuf + numWarps;
+    AccT* qCache = useQCache ? (scores + kvSeqLen) : nullptr;
+    if (useQCache) {
+        for (sd::LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
+            qCache[d] = static_cast<AccT>(queryVec[d * qDimStride]);
+        }
+        __syncthreads();
+    }
 
     // ===== Pass 1: compute scores and find max =====
     // Each thread handles a subset of kv positions.
     // We do an online max across the thread's positions.
     AccT threadMax = maskedScore;
 
-    // We need to store scores somewhere. Use a second region of shared memory
-    // after warpBuf (numWarps AccT).  We also need kvSeqLen AccT for scores.
-    AccT* scores = warpBuf + numWarps;
-
     for (sd::LongType k = threadIdx.x; k < kvSeqLen; k += blockDim.x) {
         const T* keyVec = keyBase + k * kSeqStride;
 
         // Dot product Q . K
         AccT dot = static_cast<AccT>(0);
-        for (sd::LongType d = 0; d < headDim; d++) {
-            dot += static_cast<AccT>(queryVec[d * qDimStride]) *
-                   static_cast<AccT>(keyVec[d * kDimStride]);
+        if (useQCache) {
+            for (sd::LongType d = 0; d < headDim; d++) {
+                dot += qCache[d] * static_cast<AccT>(keyVec[d * kDimStride]);
+            }
+        } else {
+            for (sd::LongType d = 0; d < headDim; d++) {
+                dot += static_cast<AccT>(queryVec[d * qDimStride]) *
+                       static_cast<AccT>(keyVec[d * kDimStride]);
+            }
         }
         dot *= static_cast<AccT>(scale);
 
@@ -233,10 +245,14 @@ static void sharedKvAttentionCuda_(LaunchContext* context,
     dim3 defaultDims = getLaunchDims("shared_kv_attention");
     int blockSize = defaultDims.y;  // block size from the map
 
-    // Shared memory: numWarps AccT (warpBuf) + kvSeqLen AccT (scores)
+    // Shared memory: numWarps AccT (warpBuf) + kvSeqLen AccT (scores) [+ headDim AccT (qCache) if within 48 KiB]
     using AccT = typename AccType<T>::type;
     const int numWarps = (blockSize + SKV_WARP_SIZE - 1) / SKV_WARP_SIZE;
-    const size_t sharedMemSize = (numWarps + kvSeqLen) * sizeof(AccT);
+    const size_t baseBytes = (static_cast<size_t>(numWarps) + static_cast<size_t>(kvSeqLen)) * sizeof(AccT);
+    const size_t withQBytes =
+        (static_cast<size_t>(numWarps) + static_cast<size_t>(kvSeqLen) + static_cast<size_t>(headDim)) * sizeof(AccT);
+    const bool useQCache = (withQBytes <= 48u * 1024u);
+    const size_t sharedMemSize = useQCache ? withQBytes : baseBytes;
 
     // Strides
     const auto qBatchStride = query->strideAt(0);
@@ -281,7 +297,8 @@ static void sharedKvAttentionCuda_(LaunchContext* context,
         kBatchStride, kHeadStride, kSeqStride, kDimStride,
         vBatchStride, vHeadStride, vSeqStride, vDimStride,
         mBatchStride, mSeqStride, mKvStride,
-        oBatchStride, oHeadStride, oSeqStride, oDimStride);
+        oBatchStride, oHeadStride, oSeqStride, oDimStride,
+        useQCache);
 
     DebugHelper::checkErrorCode(context->getCudaStream(), "sharedKvAttentionKernel failed");
 }

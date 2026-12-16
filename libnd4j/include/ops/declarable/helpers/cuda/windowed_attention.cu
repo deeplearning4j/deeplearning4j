@@ -115,7 +115,8 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
     const sd::LongType outBatchStride,
     const sd::LongType outSeqStride,
     const sd::LongType outHeadStride,
-    const sd::LongType outDimStride) {
+    const sd::LongType outDimStride,
+    const bool useQCache) {
     using AccT = typename AccType<T>::type;
 
     // Each block handles one (batch, head, query_position)
@@ -148,15 +149,20 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
     const T* batchValue = value + b * vBatchStride + h * vHeadStride;
     T* outputVec = output + b * outBatchStride + h * outHeadStride + q * outSeqStride;
 
-    // Shared memory layout: warpBuf (numWarps AccT, for the block-wide reductions below) +
-    // scores (2*halfWindow+1 AccT -- the true worst-case window span, not windowSize, which
-    // overruns shared memory by one AccT whenever windowSize is even) + softmaxScores (same
-    // span). Sized by the host launcher below.
+    // Shared memory layout: warpBuf[numWarps] | scores[2*halfWindow+1] (overwritten in-place with
+    // softmax weights) [| qCache[headDim]] when headDim fits within 48 KiB.
     extern __shared__ char sharedMem[];
     AccT* warpBuf = reinterpret_cast<AccT*>(sharedMem);
     const int numWarps = (blockDim.x + sd::device::WARP_SIZE - 1) / sd::device::WARP_SIZE;
+    const int maxWindowSpan = 2 * halfWindow + 1;
     AccT* scores = warpBuf + numWarps;
-    AccT* softmaxScores = scores + (2 * halfWindow + 1);
+    AccT* qCache = useQCache ? (scores + maxWindowSpan) : nullptr;
+    if (useQCache) {
+        for (sd::LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
+            qCache[d] = static_cast<AccT>(queryVec[d * qDimStride]);
+        }
+        __syncthreads();
+    }
 
     // Compute attention scores - each thread handles part of the window, tracking its own
     // partial max so the block-wide max below is a real reduction rather than a thread-0-only
@@ -169,8 +175,14 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
 
         // Dot product, accumulated in AccT.
         AccT score = static_cast<AccT>(0);
-        for (sd::LongType d = 0; d < headDim; d++) {
-            score += static_cast<AccT>(queryVec[d * qDimStride]) * static_cast<AccT>(keyVec[d * kDimStride]);
+        if (useQCache) {
+            for (sd::LongType d = 0; d < headDim; d++) {
+                score += qCache[d] * static_cast<AccT>(keyVec[d * kDimStride]);
+            }
+        } else {
+            for (sd::LongType d = 0; d < headDim; d++) {
+                score += static_cast<AccT>(queryVec[d * qDimStride]) * static_cast<AccT>(keyVec[d * kDimStride]);
+            }
         }
         score *= static_cast<AccT>(scaleFactor);
 
@@ -199,11 +211,11 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
     // Block-wide max, broadcast to every thread (device_primitives.cuh).
     AccT rowMax = sd::device::blockAllReduceMax<AccT>(threadMax, warpBuf);
 
-    // Compute softmax (AccT throughout).
+    // Compute softmax in place in scores[] (AccT throughout).
     AccT threadSum = static_cast<AccT>(0);
     for (int w = threadIdx.x; w < actualWindowSize; w += blockDim.x) {
         AccT val = sd::math::sd_exp<AccT, AccT>(scores[w] - rowMax);
-        softmaxScores[w] = val;
+        scores[w] = val;
         threadSum += val;
     }
     __syncthreads();
@@ -212,21 +224,17 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
     AccT blockSum = sd::device::blockAllReduceSum<AccT>(threadSum, warpBuf);
     AccT invSum = static_cast<AccT>(1) / blockSum;
 
-    // Normalize
+    // Normalize in place and store attention weights in parallel if requested.
     for (int w = threadIdx.x; w < actualWindowSize; w += blockDim.x) {
-        softmaxScores[w] *= invSum;
-    }
-    __syncthreads();
-
-    // Store attention weights if requested. Out-of-window entries are left at the
-    // pre-zeroed value established by the host-side nullify() before this kernel launches.
-    if (returnWeights && attentionWeights != nullptr && threadIdx.x == 0) {
-        for (int w = 0; w < actualWindowSize; w++) {
+        AccT normW = scores[w] * invSum;
+        scores[w] = normW;
+        if (returnWeights && attentionWeights != nullptr) {
             sd::LongType k = windowStart + w;
             attentionWeights[b * weightsBatchStride + h * weightsHeadStride +
-                              q * weightsQStride + k * weightsKStride] = static_cast<T>(softmaxScores[w]);
+                              q * weightsQStride + k * weightsKStride] = static_cast<T>(normW);
         }
     }
+    __syncthreads();
 
     // Weighted sum of values - each thread handles part of head_dim, accumulated in AccT.
     for (sd::LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
@@ -234,7 +242,7 @@ SD_KERNEL __launch_bounds__(64, 8) static void windowedAttentionKernel(
         for (int w = 0; w < actualWindowSize; w++) {
             sd::LongType v = windowStart + w;
             const T* valueVec = batchValue + v * vSeqStride;
-            sum += softmaxScores[w] * static_cast<AccT>(valueVec[d * vDimStride]);
+            sum += scores[w] * static_cast<AccT>(valueVec[d * vDimStride]);
         }
         outputVec[d * outDimStride] = static_cast<T>(sum);
     }
@@ -318,9 +326,14 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
     const int halfWindow = windowSize / 2;
     const int maxWindowSpan = 2 * halfWindow + 1;
     const int numWarps = (blockSize + sd::device::WARP_SIZE - 1) / sd::device::WARP_SIZE;
-    // warpBuf (numWarps) + scores (maxWindowSpan) + softmaxScores (maxWindowSpan), all AccT; the named z is a floor.
-    const size_t sharedMemSize = std::max<size_t>(
-        (static_cast<size_t>(numWarps) + 2 * static_cast<size_t>(maxWindowSpan)) * sizeof(AccT), dims.z);
+    // warpBuf (numWarps) + scores (maxWindowSpan, overwritten in-place by softmax) [+ qCache (headDim) if <= 48 KiB];
+    // the named z is a floor.
+    const size_t baseBytes = (static_cast<size_t>(numWarps) + static_cast<size_t>(maxWindowSpan)) * sizeof(AccT);
+    const size_t withQBytes =
+        (static_cast<size_t>(numWarps) + static_cast<size_t>(maxWindowSpan) + static_cast<size_t>(headDim)) *
+        sizeof(AccT);
+    const bool useQCache = (withQBytes <= 48u * 1024u);
+    const size_t sharedMemSize = std::max<size_t>(useQCache ? withQBytes : baseBytes, dims.z);
 
     // Stream-ordered device-use registration (replaces the former trailing stream sync): inputs
     // are made device-current before the launch, and the written outputs are marked device-newer
@@ -349,7 +362,8 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
         biasHeadStride, biasQStride, biasKStride,
         maskBatchStride, maskQStride, maskKStride,
         weightsBatchStride, weightsHeadStride, weightsQStride, weightsKStride,
-        outBatchStride, outSeqStride, outHeadStride, outDimStride);
+        outBatchStride, outSeqStride, outHeadStride, outDimStride,
+        useQCache);
     sd::DebugHelper::checkErrorCode(context->getCudaStream(), "windowedAttentionKernel failed");
 
     NDArray::registerSpecialUse({output, writtenWeights},

@@ -81,6 +81,65 @@ SD_DEVICE SD_INLINE float turboQuantSoftmaxExp<float>(float x) { return __expf(x
 template <>
 SD_DEVICE SD_INLINE double turboQuantSoftmaxExp<double>(double x) { return sd::math::sd_exp<double, double>(x); }
 
+// Block-wide max/sum reductions valid for any blockDim.x in [1, 1024] (including non-warp-multiples).
+template <typename AccT>
+SD_DEVICE SD_INLINE AccT turboBlockAllReduceMax(AccT val, AccT* sWarp) {
+  const unsigned mask = __activemask();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int numWarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+  const int warpEnd =
+      ((warp + 1) << 5) < static_cast<int>(blockDim.x) ? 32 : (static_cast<int>(blockDim.x) - (warp << 5));
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const AccT other = __shfl_down_sync(mask, val, offset);
+    if (lane + offset < warpEnd && other > val) val = other;
+  }
+  if (lane == 0) sWarp[warp] = val;
+  __syncthreads();
+  if (warp == 0) {
+    val = (lane < numWarps) ? sWarp[lane] : static_cast<AccT>(-1e30);
+    const unsigned mask0 = __activemask();
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const AccT other = __shfl_down_sync(mask0, val, offset);
+      if (lane + offset < numWarps && other > val) val = other;
+    }
+    if (lane == 0) sWarp[0] = val;
+  }
+  __syncthreads();
+  return sWarp[0];
+}
+
+template <typename AccT>
+SD_DEVICE SD_INLINE AccT turboBlockAllReduceSum(AccT val, AccT* sWarp) {
+  const unsigned mask = __activemask();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int numWarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+  const int warpEnd =
+      ((warp + 1) << 5) < static_cast<int>(blockDim.x) ? 32 : (static_cast<int>(blockDim.x) - (warp << 5));
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const AccT other = __shfl_down_sync(mask, val, offset);
+    if (lane + offset < warpEnd) val += other;
+  }
+  if (lane == 0) sWarp[warp] = val;
+  __syncthreads();
+  if (warp == 0) {
+    val = (lane < numWarps) ? sWarp[lane] : static_cast<AccT>(0);
+    const unsigned mask0 = __activemask();
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const AccT other = __shfl_down_sync(mask0, val, offset);
+      if (lane + offset < numWarps) val += other;
+    }
+    if (lane == 0) sWarp[0] = val;
+  }
+  __syncthreads();
+  return sWarp[0];
+}
+
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 2) void turboQuantAttentionKernel(
     const T* __restrict__ query,         // [B, H, Sq, D]
@@ -101,7 +160,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void turboQuantAttentionKernel(
     int maskRank,
     int maskDim1,
     int maskDim2,
-    int maskDim3) {
+    int maskDim3,
+    bool useQProjCache) {
 
   // Map grid position to (b, h, sq)
   int bhIdx = blockIdx.x;
@@ -125,37 +185,59 @@ static SD_KERNEL __launch_bounds__(256, 2) void turboQuantAttentionKernel(
   // Query base pointer for this (b, h, sq)
   int qOffset = b * strideB + h * strideH + sq * headDim;
 
-  // ---- Phase 1: Compute attention scores ----
-
+  // ---- Shared memory layout ----
+  //   warpBuf[numWarps] | sharedScores[seqK] [| qCache[headDim] | qProj[headDim]]
   extern __shared__ char smem[];
-  AccT* sharedScores = reinterpret_cast<AccT*>(smem);
-  AccT* sharedMax = sharedScores + seqK;  // single element for max
+  const int numWarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+  AccT* warpBuf = reinterpret_cast<AccT*>(smem);
+  AccT* sharedScores = warpBuf + numWarps;
+  AccT* qCache = useQProjCache ? (sharedScores + seqK) : nullptr;
+  AccT* qProj = useQProjCache ? (qCache + headDim) : nullptr;
 
-  // Each thread handles a subset of key positions
+  // Precompute qCache[d] and qProj[d] = sum_j q[j] * qjlMatrix[d, j] ONCE per query
+  // instead of recomputing an O(headDim^2) matvec for every key position sk.
+  if (useQProjCache) {
+    for (int d = tid; d < headDim; d += blockDim.x) {
+      qCache[d] = static_cast<AccT>(query[qOffset + d]);
+    }
+    __syncthreads();
+    for (int d = tid; d < headDim; d += blockDim.x) {
+      AccT proj = static_cast<AccT>(0);
+      const T* sRow = qjlMatrix + d * headDim;
+      for (int j = 0; j < headDim; j++) {
+        proj += qCache[j] * static_cast<AccT>(sRow[j]);
+      }
+      qProj[d] = proj;
+    }
+    __syncthreads();
+  }
+
+  // ---- Phase 1: Compute attention scores ----
   AccT localMax = static_cast<AccT>(-1e30);
 
   for (int sk = tid; sk < seqK; sk += blockDim.x) {
     int kOffset = b * strideBk + h * strideHk + sk * headDim;
 
-    // Term 1: dot(q, k_mse)
     AccT term1 = static_cast<AccT>(0);
-    for (int d = 0; d < headDim; d++) {
-      term1 += static_cast<AccT>(query[qOffset + d]) *
-               static_cast<AccT>(kMse[kOffset + d]);
-    }
-
-    // Term 2: QJL correction
-    // For efficiency, compute q_proj on the fly and dot with signs
     AccT qjlIp = static_cast<AccT>(0);
-    for (int d = 0; d < headDim; d++) {
-      // q_proj[d] = sum_j q[j] * S[d][j]
-      AccT qProjD = static_cast<AccT>(0);
-      for (int j = 0; j < headDim; j++) {
-        qProjD += static_cast<AccT>(query[qOffset + j]) *
-                  static_cast<AccT>(qjlMatrix[d * headDim + j]);
+    if (useQProjCache) {
+      for (int d = 0; d < headDim; d++) {
+        term1 += qCache[d] * static_cast<AccT>(kMse[kOffset + d]);
+        qjlIp += qProj[d] * static_cast<AccT>(qjlSigns[kOffset + d]);
       }
-      AccT signVal = static_cast<AccT>(qjlSigns[kOffset + d]);
-      qjlIp += qProjD * signVal;
+    } else {
+      for (int d = 0; d < headDim; d++) {
+        term1 += static_cast<AccT>(query[qOffset + d]) *
+                 static_cast<AccT>(kMse[kOffset + d]);
+      }
+      for (int d = 0; d < headDim; d++) {
+        AccT qProjD = static_cast<AccT>(0);
+        for (int j = 0; j < headDim; j++) {
+          qProjD += static_cast<AccT>(query[qOffset + j]) *
+                    static_cast<AccT>(qjlMatrix[d * headDim + j]);
+        }
+        qjlIp += qProjD * static_cast<AccT>(qjlSigns[kOffset + d]);
+      }
     }
 
     int normOffset = b * strideNB + h * strideNH + sk;
@@ -176,40 +258,23 @@ static SD_KERNEL __launch_bounds__(256, 2) void turboQuantAttentionKernel(
     sharedScores[sk] = score;
     if (score > localMax) localMax = score;
   }
-  __syncthreads();
 
-  // Reduce to find global max across threads
-  // Use simple sequential reduction in shared memory
-  if (tid == 0) {
-    AccT globalMax = static_cast<AccT>(-1e30);
-    for (int sk = 0; sk < seqK; sk++) {
-      if (sharedScores[sk] > globalMax) globalMax = sharedScores[sk];
-    }
-    sharedMax[0] = globalMax;
-  }
-  __syncthreads();
+  // Parallel block-wide max reduction
+  AccT maxVal = turboBlockAllReduceMax<AccT>(localMax, warpBuf);
 
-  AccT maxVal = sharedMax[0];
-
-  // ---- Phase 2: Softmax (exp and sum) ----
+  // ---- Phase 2: Softmax (exp, parallel sum, parallel normalize) ----
   AccT localSum = static_cast<AccT>(0);
   for (int sk = tid; sk < seqK; sk += blockDim.x) {
     AccT w = turboQuantSoftmaxExp<AccT>(sharedScores[sk] - maxVal);
     sharedScores[sk] = w;
     localSum += w;
   }
-  __syncthreads();
 
-  // Reduce sum
-  if (tid == 0) {
-    AccT totalSum = static_cast<AccT>(0);
-    for (int sk = 0; sk < seqK; sk++) {
-      totalSum += sharedScores[sk];
-    }
-    if (totalSum > static_cast<AccT>(0)) {
-      for (int sk = 0; sk < seqK; sk++) {
-        sharedScores[sk] /= totalSum;
-      }
+  AccT totalSum = turboBlockAllReduceSum<AccT>(localSum, warpBuf);
+  if (totalSum > static_cast<AccT>(0)) {
+    AccT invSum = static_cast<AccT>(1) / totalSum;
+    for (int sk = tid; sk < seqK; sk += blockDim.x) {
+      sharedScores[sk] *= invSum;
     }
   }
   __syncthreads();
@@ -229,8 +294,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void turboQuantAttentionKernel(
 
 // Type-erased launcher: one instantiation per rendered floating type (BUILD_SINGLE_TEMPLATE below), selected by
 // BUILD_SINGLE_SELECTOR in the public entry. The accumulator-typed scalars and the shared-memory size follow AccType<T>.
-// The named y is the block cap (the kernel strides over blockDim.x and reduces serially in thread 0); the grid is
-// structural, its x validated against the named cap by the public entry; the named z is a shared-memory floor.
+// The named y is the block cap (the kernel strides over blockDim.x); the grid is structural, its x validated against
+// the named cap by the public entry; the named z is a shared-memory floor.
 template <typename T>
 static void turboQuantAttentionLauncher(cudaStream_t stream,
                                         const void* vQuery, const void* vKMse, const void* vQjlSigns,
@@ -242,12 +307,16 @@ static void turboQuantAttentionLauncher(cudaStream_t stream,
   using AccT = typename AccType<T>::type;
 
   dim3 grid(batch * numHeads, seqQ, 1);
-  int blockSize = std::min(static_cast<int>(dims.y), seqK);
+  int targetThreads = std::max(seqK, headDim);
+  int blockSize = std::min(static_cast<int>(dims.y), targetThreads);
   if (blockSize < 32) blockSize = 32;
   dim3 block(blockSize, 1, 1);
 
-  // Shared memory: scores array + 1 AccT slot for max.
-  int smemSize = std::max<int>((seqK + 1) * static_cast<int>(sizeof(AccT)), static_cast<int>(dims.z));
+  const int numWarps = (blockSize + 31) >> 5;
+  const size_t baseBytes = static_cast<size_t>(numWarps + seqK) * sizeof(AccT);
+  const size_t withQProjBytes = static_cast<size_t>(numWarps + seqK + 2 * headDim) * sizeof(AccT);
+  const bool useQProjCache = (withQProjBytes <= 48u * 1024u);
+  const int smemSize = static_cast<int>(std::max<size_t>(useQProjCache ? withQProjBytes : baseBytes, dims.z));
 
   turboQuantAttentionKernel<T><<<grid, block, smemSize, stream>>>(
       reinterpret_cast<const T*>(vQuery),
@@ -260,7 +329,7 @@ static void turboQuantAttentionLauncher(cudaStream_t stream,
       reinterpret_cast<T*>(vOutput),
       batch, numHeads, seqQ, seqK, headDim,
       static_cast<AccT>(scale), static_cast<AccT>(qjlCorrectionScale),
-      maskRank, maskDim1, maskDim2, maskDim3);
+      maskRank, maskDim1, maskDim2, maskDim3, useQProjCache);
 }
 
 BUILD_SINGLE_TEMPLATE(void turboQuantAttentionLauncher,

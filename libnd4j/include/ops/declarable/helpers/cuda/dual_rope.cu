@@ -46,9 +46,10 @@ namespace helpers {
 // into T once, at the store.
 
 ///////////////////////////////////////////////////////////////////////////////
-// CUDA kernel: each thread handles one (batch, seq, head, dim_pair). The base
-// position is read on the device in its own storage P (capture-safe, no host
-// sync) and converted once into the 64-bit position.
+// CUDA kernel: each thread handles one (batch, seq, dim_pair) across all heads,
+// computing ropeSelectedFrequency/sd_cos/sd_sin ONCE per (b, s, pair) instead of
+// numHeads times (0-ULP bit-identical). Base position comes from positionPtr
+// (capture-safe device scalar) or directly from positionOffset when null.
 ///////////////////////////////////////////////////////////////////////////////
 template <typename T, typename P>
 SD_KERNEL void dualRoPEKernel(
@@ -59,6 +60,7 @@ SD_KERNEL void dualRoPEKernel(
     const LongType numHeads,
     const LongType headDim,
     const P* __restrict__ positionPtr,
+    const LongType positionOffset,
     const double freqBase,
     const double freqScale,
     const LongType xStride0, const LongType xStride1,
@@ -68,38 +70,40 @@ SD_KERNEL void dualRoPEKernel(
   using AccT = kernelspec::ExactDoubleOrFloat32AccT<T, P>;
 
   const LongType halfDim = headDim / 2;
-  const LongType totalPairs = batch * seqLen * numHeads * halfDim;
+  const LongType totalWork = batch * seqLen * halfDim;
+  const LongType basePosition = positionPtr != nullptr ? static_cast<LongType>(positionPtr[0]) : positionOffset;
 
-  // Grid-stride loop
+  // Grid-stride loop over (b, s, i)
   for (LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-       tid < totalPairs;
+       tid < totalWork;
        tid += static_cast<LongType>(gridDim.x) * blockDim.x) {
 
-    // Decompose linear index -> (b, s, h, i)
-    const LongType i   = tid % halfDim;
+    const LongType i    = tid % halfDim;
     const LongType tmp1 = tid / halfDim;
-    const LongType h   = tmp1 % numHeads;
-    const LongType tmp2 = tmp1 / numHeads;
-    const LongType s   = tmp2 % seqLen;
-    const LongType b   = tmp2 / seqLen;
+    const LongType s    = tmp1 % seqLen;
+    const LongType b    = tmp1 / seqLen;
 
-    const LongType position = static_cast<LongType>(positionPtr[0]) + s;
+    const LongType position = basePosition + s;
 
     // theta_i = freq_base ^ (-2i / head_dim) * freq_scale
     const AccT angle = static_cast<AccT>(position) *
                        ropeSelectedFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
                                                    static_cast<AccT>(i), static_cast<AccT>(headDim));
+    const AccT cosVal = sd::math::sd_cos<AccT, AccT>(angle);
+    const AccT sinVal = sd::math::sd_sin<AccT, AccT>(angle);
 
-    // The input and output pairs through their strides; each product rounds before the sum (ropeRotatePair), as
-    // in the CPU helper.
-    const LongType xOffset = b * xStride0 + s * xStride1 + h * xStride2;
-    AccT first, second;
-    ropeRotatePair<AccT>(static_cast<AccT>(input[xOffset + 2 * i * xStride3]),
-                         static_cast<AccT>(input[xOffset + (2 * i + 1) * xStride3]),
-                         sd::math::sd_cos<AccT, AccT>(angle), sd::math::sd_sin<AccT, AccT>(angle), first, second);
-    const LongType zOffset = b * zStride0 + s * zStride1 + h * zStride2;
-    output[zOffset + 2 * i * zStride3]       = static_cast<T>(first);
-    output[zOffset + (2 * i + 1) * zStride3] = static_cast<T>(second);
+    const LongType xBaseBS = b * xStride0 + s * xStride1 + 2 * i * xStride3;
+    const LongType zBaseBS = b * zStride0 + s * zStride1 + 2 * i * zStride3;
+    for (LongType h = 0; h < numHeads; ++h) {
+      const LongType xOff = xBaseBS + h * xStride2;
+      const LongType zOff = zBaseBS + h * zStride2;
+      AccT first, second;
+      ropeRotatePair<AccT>(static_cast<AccT>(input[xOff]),
+                           static_cast<AccT>(input[xOff + xStride3]),
+                           cosVal, sinVal, first, second);
+      output[zOff]            = static_cast<T>(first);
+      output[zOff + zStride3] = static_cast<T>(second);
+    }
   }
 }
 
@@ -109,15 +113,16 @@ SD_KERNEL void dualRoPEKernel(
 ///////////////////////////////////////////////////////////////////////////////
 template <typename T, typename P>
 static void launchDualRoPEKernel(
-    NDArray* input, NDArray* output, NDArray* positionArr,
+    NDArray* input, NDArray* output, NDArray* positionArr, LongType positionOffset,
     LongType batch, LongType seqLen, LongType numHeads, LongType headDim,
     double freqBase, double freqScale, cudaStream_t stream) {
 
-  const LongType totalPairs = batch * seqLen * numHeads * (headDim / 2);
+  const LongType totalWork = batch * seqLen * (headDim / 2);
+  if (totalWork <= 0 || numHeads <= 0) return;
 
   dim3 launchDims = getLaunchDims("dual_rope");
   int threadsPerBlock = launchDims.y;
-  int blocksPerGrid = static_cast<int>((totalPairs + threadsPerBlock - 1) / threadsPerBlock);
+  int blocksPerGrid = static_cast<int>((totalWork + threadsPerBlock - 1) / threadsPerBlock);
   // Cap to the configured grid size
   if (blocksPerGrid > static_cast<int>(launchDims.x)) {
     blocksPerGrid = static_cast<int>(launchDims.x);
@@ -127,7 +132,8 @@ static void launchDualRoPEKernel(
       reinterpret_cast<const T*>(input->specialBuffer()),
       reinterpret_cast<T*>(output->specialBuffer()),
       batch, seqLen, numHeads, headDim,
-      reinterpret_cast<const P*>(positionArr->specialBuffer()),
+      positionArr != nullptr ? reinterpret_cast<const P*>(positionArr->specialBuffer()) : nullptr,
+      positionOffset,
       freqBase, freqScale,
       input->strideAt(0), input->strideAt(1), input->strideAt(2), input->strideAt(3),
       output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3));
@@ -140,8 +146,8 @@ static void launchDualRoPEKernel(
 ///////////////////////////////////////////////////////////////////////////////
 
 // Legacy host-offset entry point (position supplied as a static int argument).
-// Kept for backward compatibility with existing graphs; new code should use the
-// dynamic-position overload below.
+// Passes positionOffset directly to the kernel with P = LongType (preserving
+// ExactDoubleOrFloat32AccT<T, LongType> = double without allocating a device scalar).
 void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
               int attentionType, LongType positionOffset,
               double localFreqBase, double globalFreqBase,
@@ -162,16 +168,10 @@ void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
 
   auto stream = context->getCudaStream();
 
-  // Stage the static offset into a device scalar so the kernel keeps one
-  // position-pointer contract (fused_rope does the same for its iArg fallback).
-  // The offset is the op's 64-bit iArg, so it stages in its own INT64 storage.
-  auto posArr = NDArrayFactory::create_<LongType>(positionOffset, context);
-
-  BUILD_DOUBLE_SELECTOR(input->dataType(), posArr->dataType(), launchDualRoPEKernel,
-      (input, staged, posArr, batch, seqLen, numHeads, headDim,
+  BUILD_DOUBLE_SELECTOR(input->dataType(), DataType::INT64, launchDualRoPEKernel,
+      (input, staged, nullptr, positionOffset, batch, seqLen, numHeads, headDim,
        freqBase, freqScale, *stream), SD_FLOAT_TYPES, SD_NUMERIC_TYPES);
 
-  MmulHelper::deleteTemporary(posArr);
   NDArray::registerSpecialUse({staged}, {input});
   finishStagedOutput(staged, output);
 }
@@ -202,7 +202,7 @@ void dualRoPE(LaunchContext* context, NDArray* input, NDArray* output,
   auto stream = context->getCudaStream();
 
   BUILD_DOUBLE_SELECTOR(input->dataType(), positionArr->dataType(), launchDualRoPEKernel,
-      (input, staged, positionArr, batch, seqLen, numHeads, headDim,
+      (input, staged, positionArr, 0, batch, seqLen, numHeads, headDim,
        freqBase, freqScale, *stream), SD_FLOAT_TYPES, SD_NUMERIC_TYPES);
 
   NDArray::registerSpecialUse({staged}, {input, positionArr});
