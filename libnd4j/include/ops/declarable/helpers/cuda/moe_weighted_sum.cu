@@ -110,6 +110,33 @@ static void moeWeightedSumDenseKernel(
     }
     __syncthreads();
 
+    // Vectorized 128-bit float4 fast path for contiguous float32 rows (D multiple of 4, 16-byte aligned).
+    if constexpr (std::is_same<T, float>::value) {
+        const T* eoToken = expertOutputs + t * eoStrideT;
+        T* outToken = output + t * outStrideT;
+        if (eoStrideD == 1 && outStrideD == 1 && (D & 3) == 0 && (eoStrideK & 3) == 0 &&
+            ((reinterpret_cast<uintptr_t>(eoToken) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(outToken) & 15u) == 0u)) {
+            const sd::LongType vecD = D >> 2;
+            const sd::LongType eoVecStrideK = eoStrideK >> 2;
+            const float4* eoVec = reinterpret_cast<const float4*>(eoToken);
+            float4* outVec = reinterpret_cast<float4*>(outToken);
+            for (sd::LongType v = threadIdx.x; v < vecD; v += blockDim.x) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (sd::LongType k = 0; k < topK; k++) {
+                    const float wk = sWeights[k];
+                    const float4 e = eoVec[k * eoVecStrideK + v];
+                    acc.x += wk * e.x;
+                    acc.y += wk * e.y;
+                    acc.z += wk * e.z;
+                    acc.w += wk * e.w;
+                }
+                outVec[v] = acc;
+            }
+            return;
+        }
+    }
+
     // Each thread handles a contiguous tile of D elements
     for (sd::LongType d = threadIdx.x; d < D; d += blockDim.x) {
         AccT acc = static_cast<AccT>(0);
@@ -248,6 +275,11 @@ static void moeWeightedSumFlatCastKernel(
     const sd::LongType total = T_tokens * D;
     if (tid >= total) return;
 
+    if (outStrideD == 1 && outStrideT == D) {
+        output[tid] = static_cast<T>(accumOut[tid]);
+        return;
+    }
+
     const sd::LongType t = tid / D;
     const sd::LongType d = tid % D;
     output[t * outStrideT + d * outStrideD] = static_cast<T>(accumOut[tid]);
@@ -280,11 +312,18 @@ static void moeWeightedSumFlatCuda_(sd::LaunchContext* context,
     const int  blockSize = static_cast<int>(dims.y);
 
     cudaStream_t stream = *context->getCudaStream();
-    PointersManager pm(context, "moeWeightedSumFlat");
-
-    // Temporary AccT accumulator [T_tokens * D] on the launch stream, released when pm leaves scope.
     const sd::LongType accumElems = T_tokens * D;
-    AccT* d_accum = reinterpret_cast<AccT*>(pm.allocateDevMem(accumElems * sizeof(AccT)));
+
+    // When output is already contiguous AccT (FLOAT32/DOUBLE dense C-order), accumulate directly into output,
+    // eliminating the temporary device allocation, cudaFree, and full-tensor cast pass.
+    const bool directIntoOutput = std::is_same<T, AccT>::value && outStrideD == 1 && outStrideT == D;
+    PointersManager pm(context, "moeWeightedSumFlat");
+    AccT* d_accum = nullptr;
+    if (directIntoOutput) {
+        d_accum = reinterpret_cast<AccT*>(output->specialBuffer());
+    } else {
+        d_accum = reinterpret_cast<AccT*>(pm.allocateDevMem(accumElems * sizeof(AccT)));
+    }
     auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(d_accum, 0, accumElems * sizeof(AccT), stream);
     if (zeroStatus != cudaSuccess) {
         std::string msg = std::string("moe_weighted_sum (flat, CUDA): zeroing the accumulator failed: ") +
@@ -311,13 +350,15 @@ static void moeWeightedSumFlatCuda_(sd::LaunchContext* context,
         sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatAccumKernel failed");
     }
 
-    // Cast the accumulator to the output type
-    const sd::LongType castTotal = T_tokens * D;
-    const int castBlocks = static_cast<int>((castTotal + blockSize - 1) / blockSize);
-    moeWeightedSumFlatCastKernel<T><<<castBlocks, blockSize, 0, stream>>>(
-        d_accum, output->specialBufferasT<T>(),
-        T_tokens, D, outStrideT, outStrideD);
-    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatCastKernel failed");
+    // Cast the accumulator to the output type (skipped when we accumulated directly into output)
+    if (!directIntoOutput) {
+        const sd::LongType castTotal = T_tokens * D;
+        const int castBlocks = static_cast<int>((castTotal + blockSize - 1) / blockSize);
+        moeWeightedSumFlatCastKernel<T><<<castBlocks, blockSize, 0, stream>>>(
+            d_accum, output->specialBufferasT<T>(),
+            T_tokens, D, outStrideT, outStrideD);
+        sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatCastKernel failed");
+    }
 
     if (weightsOwned != nullptr) {
         NDArray::registerSpecialUse({}, {weightsOwned});

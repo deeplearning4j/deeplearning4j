@@ -36,6 +36,7 @@
 #include <types/float16.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
+#include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
 namespace sd {
 namespace ops {
@@ -187,40 +188,44 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
 
     const T* tokenLogits = gatingLogits + token * numExperts;
 
-    // Step 1: Load logits with optional softcap
+    // Step 1: Load logits with optional softcap and find block-wide max in parallel
     const AccT softcap = static_cast<AccT>(softcapScale);
+    AccT localMax = std::is_same<AccT, double>::value ? static_cast<AccT>(-1e308) : static_cast<AccT>(-3.402823466e+38f);
     for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
         AccT logit = static_cast<AccT>(tokenLogits[e]);
         if (softcapScale > 0.0f) {
             logit = sd::math::sd_tanh<AccT, AccT>(logit / softcap) * softcap;
         }
         scores[e] = logit;
+        if (logit > localMax) localMax = logit;
+    }
+
+    __shared__ AccT sReduce[32];
+    __shared__ AccT sScalar;
+    const AccT blockMax = sd::device::blockReduceMax(localMax, sReduce);
+    if (threadIdx.x == 0) sScalar = blockMax;
+    __syncthreads();
+    const AccT maxVal = sScalar;
+
+    // Step 2: Parallel exp and sum across all threads in the block
+    AccT localSum = static_cast<AccT>(0);
+    for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
+        const AccT ex = moeSoftmaxExp(scores[e] - maxVal);
+        scores[e] = ex;
+        localSum += ex;
+    }
+    const AccT blockSum = sd::device::blockReduceSum(localSum, sReduce);
+    if (threadIdx.x == 0) sScalar = blockSum;
+    __syncthreads();
+    const AccT sumExp = sScalar;
+
+    for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
+        scores[e] /= sumExp;
     }
     __syncthreads();
 
-    // Step 2: Thread 0 performs softmax + top-K
+    // Step 3: Thread 0 performs exact top-K selection and optional renormalization
     if (threadIdx.x == 0) {
-        // Softmax: find max
-        AccT maxVal = scores[0];
-        for (int e = 1; e < numExperts; e++) {
-            if (scores[e] > maxVal) maxVal = scores[e];
-        }
-
-        // Softmax: exp and sum. The argument is scores[e] - maxVal <= 0 (maxVal
-        // is the row max computed just above), so every term is in (0, 1] and
-        // the max term is exactly 1. __expf's (2 + 1.16|x|) ulp error scales
-        // with exp(x), so the absolute error of a normalized probability stays
-        // within a few ulp of 1.0; sd_exp's upper clamp cannot bind.
-        AccT sumExp = static_cast<AccT>(0);
-        for (int e = 0; e < numExperts; e++) {
-            scores[e] = moeSoftmaxExp(scores[e] - maxVal);
-            sumExp += scores[e];
-        }
-        for (int e = 0; e < numExperts; e++) {
-            scores[e] /= sumExp;
-        }
-
-        // Top-K selection
         for (int k = 0; k < topK; k++) {
             topKVal[k] = static_cast<AccT>(-1e30);
             topKIdx[k] = -1;
@@ -327,11 +332,44 @@ SD_KERNEL __launch_bounds__(256, 2) void moeSumReduceKernel(
     const T* tokenWeights = routingWeights + token * topK;
     T* tokenOut = output + token * hiddenDim;
 
+    // Cache topK weights in shared memory when topK <= 64 (avoids repeated global loads across hiddenDim).
+    __shared__ AccT sWeights[64];
+    const bool cachedWeights = (topK <= 64);
+    if (cachedWeights) {
+        for (int k = threadIdx.x; k < topK; k += blockDim.x) {
+            sWeights[k] = static_cast<AccT>(tokenWeights[k]);
+        }
+        __syncthreads();
+    }
+
+    if constexpr (std::is_same<T, float>::value) {
+        if ((hiddenDim & 3) == 0 &&
+            ((reinterpret_cast<uintptr_t>(tokenExperts) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(tokenOut) & 15u) == 0u)) {
+            const LongType vecD = hiddenDim >> 2;
+            const float4* expVec = reinterpret_cast<const float4*>(tokenExperts);
+            float4* outVec = reinterpret_cast<float4*>(tokenOut);
+            for (LongType v = threadIdx.x; v < vecD; v += blockDim.x) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int k = 0; k < topK; k++) {
+                    const float wk = cachedWeights ? sWeights[k] : static_cast<float>(tokenWeights[k]);
+                    const float4 e = expVec[static_cast<LongType>(k) * vecD + v];
+                    acc.x += wk * e.x;
+                    acc.y += wk * e.y;
+                    acc.z += wk * e.z;
+                    acc.w += wk * e.w;
+                }
+                outVec[v] = acc;
+            }
+            return;
+        }
+    }
+
     for (LongType d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
         AccT acc = static_cast<AccT>(0);
         for (int k = 0; k < topK; k++) {
-            AccT weight = static_cast<AccT>(tokenWeights[k]);
-            AccT val = static_cast<AccT>(tokenExperts[k * hiddenDim + d]);
+            const AccT weight = cachedWeights ? sWeights[k] : static_cast<AccT>(tokenWeights[k]);
+            const AccT val = static_cast<AccT>(tokenExperts[k * hiddenDim + d]);
             acc += weight * val;
         }
         tokenOut[d] = static_cast<T>(acc);
