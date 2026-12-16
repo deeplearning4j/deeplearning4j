@@ -65,6 +65,18 @@ public class ConversionOptions {
     private boolean lastPositionLogitsOnly = false;
 
     /**
+     * When {@code true}, architectures supporting paged KV pools (such as {@code LLaMAArchitecture})
+     * can construct a batched multi-stream decode graph using {@code PagedKvAppend} and
+     * {@code PagedAttentionForward} over shared block pools.
+     */
+    @Builder.Default
+    private boolean pagedKvAttention = false;
+
+    /** Block size (tokens per physical block) used when {@link #pagedKvAttention} is enabled. */
+    @Builder.Default
+    private int pagedKvBlockSize = 64;
+
+    /**
      * Whether to preserve tokenizer information in metadata
      */
     @Builder.Default

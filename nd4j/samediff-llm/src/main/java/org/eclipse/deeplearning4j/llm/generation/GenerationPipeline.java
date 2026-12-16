@@ -53,6 +53,8 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.indexing.conditions.Conditions;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
@@ -281,6 +283,67 @@ public class GenerationPipeline implements AutoCloseable {
                 controller.runToCompletion(backend);
         lastPipelinedDecodeStats = controller.getStats();
         return committed;
+    }
+
+    /**
+     * Create a multi-stream {@link ContinuousBatchEngine} backed by this pipeline's
+     * {@link Tokenizer}, {@link ModelMetadata}, and stop-token configuration with a custom
+     * {@link ContinuousBatchEngine.BatchStepBackend}.
+     */
+    public ContinuousBatchEngine createContinuousBatchEngine(
+            ContinuousBatchConfig batchConfig,
+            ContinuousBatchEngine.BatchStepBackend stepBackend,
+            int numLayers,
+            int numKvHeads,
+            int headDim,
+            DataType kvDtype) {
+        Objects.requireNonNull(batchConfig, "batchConfig");
+        Objects.requireNonNull(stepBackend, "stepBackend");
+        Set<Integer> stops = new LinkedHashSet<>();
+        if (config != null && config.getAdditionalStopTokenIds() != null) {
+            stops.addAll(config.getAdditionalStopTokenIds());
+        }
+        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
+            stops.add(tokenizer.getEosTokenId());
+        }
+        return new ContinuousBatchEngine(
+                batchConfig,
+                stepBackend,
+                tokenizer,
+                modelMetadata,
+                numLayers,
+                numKvHeads,
+                headDim,
+                kvDtype,
+                stops);
+    }
+
+    /**
+     * Create a multi-stream {@link ContinuousBatchEngine} using this pipeline's {@code decoder}
+     * graph for chunked prefill and {@code pagedDecodeGraph} (built via
+     * {@code LLaMAArchitecture.buildPagedDecodeGraph}) for batched multi-stream paged decode.
+     */
+    public ContinuousBatchEngine createPagedContinuousBatchEngine(
+            ContinuousBatchConfig batchConfig,
+            SameDiff pagedDecodeGraph,
+            int numLayers,
+            int numKvHeads,
+            int headDim,
+            DataType kvDtype) {
+        Objects.requireNonNull(batchConfig, "batchConfig");
+        Objects.requireNonNull(pagedDecodeGraph, "pagedDecodeGraph");
+        ContinuousBatchEngine.PagedSameDiffStepBackend stepBackend =
+                new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                        decoder,
+                        pagedDecodeGraph,
+                        numLayers,
+                        numKvHeads,
+                        headDim,
+                        kvDtype,
+                        batchConfig.getRopeFreqBase(),
+                        batchConfig.getRopeFreqScale(),
+                        batchConfig.getRopeRotaryDims());
+        return createContinuousBatchEngine(batchConfig, stepBackend, numLayers, numKvHeads, headDim, kvDtype);
     }
 
     /** Declared model context window length in tokens (0 if unknown). */

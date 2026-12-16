@@ -1,0 +1,112 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.llm.generation.batch;
+
+import lombok.Builder;
+import lombok.Getter;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
+import org.nd4j.autodiff.samediff.execution.PipelinedDecodeFeedbackController;
+
+/**
+ * Configuration for {@link ContinuousBatchEngine} multi-stream serving.
+ */
+@Getter
+@Builder(toBuilder = true)
+public class ContinuousBatchConfig {
+
+    /** Maximum number of concurrent generation streams (request slots). */
+    @Builder.Default
+    private final int maxStreams = 8;
+
+    /** Maximum sequence length (prompt + generated tokens) per stream. */
+    @Builder.Default
+    private final int maxContextLength = 4096;
+
+    /** Tokens per physical KV block in the shared paged pool. */
+    @Builder.Default
+    private final int blockSize = 64;
+
+    /** Maximum prompt tokens prefilled per chunk before yielding to active decoders. */
+    @Builder.Default
+    private final int prefillChunkSize = 512;
+
+    /** Maximum number of prefill chunks executed per scheduler tick. */
+    @Builder.Default
+    private final int maxPrefillChunksPerTick = 1;
+
+    /**
+     * Ascending batch-size buckets used to pad active decode streams into fixed shapes
+     * so DSP plans and CUDA graphs remain captured across dynamic stream join/leave churn.
+     */
+    @Builder.Default
+    private final int[] bucketBatchSizes = new int[]{1, 2, 4, 8, 16, 32};
+
+    /**
+     * Pipeline depth for {@link PipelinedDecodeFeedbackController} when driving multi-lane
+     * decode steps ({@code 1} = synchronous; {@code > 1} = pipelined with KV rollback on overrun).
+     */
+    @Builder.Default
+    private final int decodePipelineDepth = 1;
+
+    /** Enable O(1) ref-counted zero-copy prefix block sharing across concurrent streams. */
+    @Builder.Default
+    private final boolean enablePrefixSharing = true;
+
+    /**
+     * Enforce fail-closed pre-allocation memory admission via {@link AutoFitAdmissionPlanner}
+     * before allocating the shared paged KV block pools.
+     */
+    @Builder.Default
+    private final boolean failClosedMemoryAdmission = false;
+
+    /** Optional override for available device memory bytes (0 = auto-detect). */
+    @Builder.Default
+    private final long availableMemoryBytesOverride = 0L;
+
+    /** Headroom multiplier for paged KV block pool sizing. */
+    @Builder.Default
+    private final double poolHeadroomFactor = 1.25;
+
+    /** RoPE frequency base for per-stream cos/sin computation. */
+    @Builder.Default
+    private final double ropeFreqBase = 10000.0;
+
+    /** RoPE frequency scale for per-stream cos/sin computation. */
+    @Builder.Default
+    private final double ropeFreqScale = 1.0;
+
+    /** Partial rotary dimensions (0 = full headDim). */
+    @Builder.Default
+    private final int ropeRotaryDims = 0;
+
+    /** Select the smallest configured batch bucket {@code >= activeCount}, capped at {@code maxStreams}. */
+    public int selectBucket(int activeCount) {
+        int clamped = Math.max(1, Math.min(activeCount, maxStreams));
+        if (bucketBatchSizes != null) {
+            for (int b : bucketBatchSizes) {
+                if (b >= clamped && b <= maxStreams) {
+                    return b;
+                }
+            }
+        }
+        return maxStreams;
+    }
+}

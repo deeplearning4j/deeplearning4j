@@ -26,8 +26,11 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedAttentionForward;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedKvAppend;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -329,6 +332,194 @@ public class LLaMAArchitecture implements ModelArchitecture {
         sd.setOutputs(outputNames);
 
         return sd;
+    }
+
+    /**
+     * Build a batched multi-stream paged decode graph for continuous batching.
+     *
+     * <p>Unlike {@link #buildGraph} (which uses a single scalar {@code position_offset} and
+     * dense {@code [1, maxKvLen, kvHeads, headDim]} cache), this graph executes {@code B}
+     * concurrent decode sequences at independent per-stream positions in a single forward pass:</p>
+     * <ul>
+     *   <li>{@code input_ids}: {@code [B, 1]} INT64</li>
+     *   <li>{@code rope_cos}, {@code rope_sin}: {@code [B, 1, headDim/2]} FLOAT (per-stream RoPE)</li>
+     *   <li>{@code page_tables}: {@code [B, maxBlocksPerSeq]} INT32</li>
+     *   <li>{@code pre_context_lens}: {@code [B]} INT32 (lengths before this decode token; negative or -1 page-table skips padding lanes)</li>
+     *   <li>{@code context_lens}: {@code [B]} INT32 (lengths including this decode token; 0 zeros padding lanes)</li>
+     *   <li>{@code kv_pool_key.L}, {@code kv_pool_value.L}: {@code [numBlocks, blockSize, kvHeads, headDim]}</li>
+     * </ul>
+     */
+    public SameDiff buildPagedDecodeGraph(ArchitectureConfig config, Map<String, INDArray> weights,
+            ConversionOptions options) {
+        return buildPagedDecodeGraph(SameDiff.create(), config, weights, options);
+    }
+
+    /** Caller-owned graph overload for {@link #buildPagedDecodeGraph(ArchitectureConfig, Map, ConversionOptions)}. */
+    public SameDiff buildPagedDecodeGraph(SameDiff sd, ArchitectureConfig config,
+            Map<String, INDArray> weights, ConversionOptions options) {
+        DataType dtype = options.getTargetDataType();
+        int blockSize = Math.max(1, options.getPagedKvBlockSize());
+
+        SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, -1, 1);
+        SDVariable ropeCos = sd.placeHolder("rope_cos", DataType.FLOAT, -1, 1, -1);
+        SDVariable ropeSin = sd.placeHolder("rope_sin", DataType.FLOAT, -1, 1, -1);
+        SDVariable pageTables = sd.placeHolder("page_tables", DataType.INT32, -1, -1);
+        SDVariable preContextLens = sd.placeHolder("pre_context_lens", DataType.INT32, -1);
+        SDVariable contextLens = sd.placeHolder("context_lens", DataType.INT32, -1);
+
+        int cacheHeads = kvCacheHeads(config);
+        int cacheKeyDim = kvCacheKeyDim(config);
+        int cacheValueDim = kvCacheValueDim(config);
+
+        INDArray tokenEmbedWeight = weights.get("token_embd.weight");
+        if (tokenEmbedWeight == null) {
+            throw new IllegalStateException("Missing token embedding weights");
+        }
+        SDVariable tokenEmbed = sd.var("model.embed_tokens.weight", tokenEmbedWeight);
+        boolean compactEmbedding = tokenEmbed.dataType() != dtype;
+        SDVariable hidden = sd.gather(
+                compactEmbedding ? "embedded_storage" : "embedded", tokenEmbed, inputIds, 0);
+        hidden = GGMLDTypePolicy.castTo(hidden, "embedded", dtype);
+
+        List<String> outputNames = new ArrayList<>();
+        for (int layer = 0; layer < config.getNumLayers(); layer++) {
+            String layerType = getLayerType(config, layer);
+            if ("linear_attention".equals(layerType)) {
+                throw new UnsupportedOperationException(
+                        "buildPagedDecodeGraph does not yet support hybrid linear_attention layers (layer " + layer + ")");
+            }
+            SDVariable keyPool = sd.placeHolder("kv_pool_key." + layer, dtype, -1, blockSize, cacheHeads, cacheKeyDim);
+            SDVariable valPool = sd.placeHolder("kv_pool_value." + layer, dtype, -1, blockSize, cacheHeads, cacheValueDim);
+
+            String prefix = "blk." + layer;
+            SDVariable normed = buildRMSNorm(sd, hidden,
+                    "model.layers." + layer + ".input_layernorm",
+                    prefix + ".attn_norm", weights, config, dtype);
+            SDVariable attnOut = buildPagedSeparateQKVAttention(sd, normed, layer, config, weights, dtype,
+                    ropeCos, ropeSin, pageTables, preContextLens, contextLens, keyPool, valPool, blockSize);
+            SDVariable postAttn = hidden.add("post_attn_" + layer, attnOut);
+
+            String postAttnNormKey = weights.containsKey(prefix + ".post_attention_norm.weight")
+                    ? prefix + ".post_attention_norm"
+                    : prefix + ".ffn_norm";
+            SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
+                    "model.layers." + layer + ".post_attention_layernorm",
+                    postAttnNormKey, weights, config, dtype);
+            SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layer, config, weights, dtype);
+            hidden = postAttn.add("layer_out_" + layer, ffnOut);
+
+            outputNames.add("k_rope_" + layer);
+            outputNames.add("v_heads_" + layer);
+        }
+
+        hidden = buildRMSNorm(sd, hidden, "model.norm", weights, config, dtype);
+        INDArray outputWeight = weights.get("output.weight");
+        SDVariable lmHead = outputWeight == null
+                ? tokenEmbed
+                : sd.var("lm_head.weight", outputWeight);
+        QuantizedLinear.matMulFloatOutput(
+                sd, "lm_logits", hidden, lmHead, weights, "output.weight", dtype);
+        outputNames.add("lm_logits");
+
+        sd.setOutputs(outputNames);
+        return sd;
+    }
+
+    private SDVariable buildPagedSeparateQKVAttention(SameDiff sd, SDVariable input, int layerIdx,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
+            SDVariable ropeCos, SDVariable ropeSin,
+            SDVariable pageTables, SDVariable preContextLens, SDVariable contextLens,
+            SDVariable keyPool, SDVariable valPool, int blockSize) {
+
+        String prefix = "blk." + layerIdx;
+        int numKVHeads = config.getNumKVHeads();
+
+        INDArray qWeight = weights.get(prefix + ".attn_q.weight");
+        INDArray kWeight = weights.get(prefix + ".attn_k.weight");
+        INDArray vWeight = weights.get(prefix + ".attn_v.weight");
+        INDArray oWeight = weights.get(prefix + ".attn_output.weight");
+        if (qWeight == null || kWeight == null || vWeight == null || oWeight == null) {
+            throw new IllegalStateException("Layer " + layerIdx + " paged attention is missing Q/K/V/O weights");
+        }
+
+        int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
+        int qOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
+        int headDim = config.getHeadDimension();
+        if (headDim <= 0) {
+            headDim = kOutDim / numKVHeads;
+        }
+        int actualNumHeads = qOutDim / headDim;
+
+        String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
+        SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
+        SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
+        SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
+        SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
+
+        SDVariable q = QuantizedLinear.matMul(sd, "q_" + layerIdx, input, wq, weights, prefix + ".attn_q.weight", dtype);
+        SDVariable k = QuantizedLinear.matMul(sd, "k_" + layerIdx, input, wk, weights, prefix + ".attn_k.weight", dtype);
+        SDVariable v = QuantizedLinear.matMul(sd, "v_" + layerIdx, input, wv, weights, prefix + ".attn_v.weight", dtype);
+
+        INDArray qBias = weights.get(prefix + ".attn_q.bias");
+        INDArray kBias = weights.get(prefix + ".attn_k.bias");
+        INDArray vBias = weights.get(prefix + ".attn_v.bias");
+        if (qBias != null) q = q.add(sd.var(attnPrefix + "q_proj.bias", qBias));
+        if (kBias != null) k = k.add(sd.var(attnPrefix + "k_proj.bias", kBias));
+        if (vBias != null) v = v.add(sd.var(attnPrefix + "v_proj.bias", vBias));
+
+        SDVariable batchDim = sd.sizeAt(input, 0);
+        SDVariable seqDim = sd.sizeAt(input, 1);
+
+        SDVariable qShapeVar = sd.stack("q_shape_" + layerIdx, 0,
+                batchDim, seqDim,
+                sd.constant(Nd4j.scalar((long) actualNumHeads)),
+                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable kvShapeVar = sd.stack("kv_shape_" + layerIdx, 0,
+                batchDim, seqDim,
+                sd.constant(Nd4j.scalar((long) numKVHeads)),
+                sd.constant(Nd4j.scalar((long) headDim)));
+
+        q = sd.reshape("q_heads_" + layerIdx, q, qShapeVar);
+        k = sd.reshape("k_heads_" + layerIdx, k, kvShapeVar);
+        v = sd.reshape("v_heads_" + layerIdx, v, kvShapeVar);
+
+        INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
+        INDArray kNormWeight = weights.get(prefix + ".attn_k_norm.weight");
+        if (qNormWeight != null) {
+            q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm", qNormWeight,
+                    config.getLayerNormEpsilon());
+        }
+        if (kNormWeight != null) {
+            k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm", kNormWeight,
+                    config.getLayerNormEpsilon());
+        }
+
+        if (config.isUseRotaryEmbeddings()) {
+            q = new FusedRoPE(sd, q, ropeCos, ropeSin, config.getRopeType()).outputVariable();
+            q = sd.identity("q_rope_" + layerIdx, q);
+            k = new FusedRoPE(sd, k, ropeCos, ropeSin, config.getRopeType()).outputVariable();
+            k = sd.identity("k_rope_" + layerIdx, k);
+        } else {
+            k = sd.identity("k_rope_" + layerIdx, k);
+        }
+
+        SDVariable kForPool = GGMLDTypePolicy.castTo(k, "k_pool_cast_" + layerIdx, keyPool.dataType());
+        SDVariable vForPool = GGMLDTypePolicy.castTo(v, "v_pool_cast_" + layerIdx, valPool.dataType());
+        SDVariable qForAttn = GGMLDTypePolicy.castTo(q, "q_attn_cast_" + layerIdx, keyPool.dataType());
+
+        SDVariable updatedKeyPool = new PagedKvAppend(
+                sd, keyPool, valPool, kForPool, vForPool, pageTables, preContextLens, blockSize).outputVariable();
+        SDVariable attnOut = new PagedAttentionForward(
+                sd, qForAttn, updatedKeyPool, valPool, pageTables, contextLens,
+                blockSize, actualNumHeads, numKVHeads, headDim, 0.0).outputVariable();
+        attnOut = sd.identity("attn_out_" + layerIdx, attnOut);
+
+        int attnOutDim = actualNumHeads * headDim;
+        SDVariable outShapeVar = sd.stack("attn_out_shape_" + layerIdx, 0,
+                batchDim, seqDim,
+                sd.constant(Nd4j.scalar((long) attnOutDim)));
+        SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
+        return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
     }
 
     /**

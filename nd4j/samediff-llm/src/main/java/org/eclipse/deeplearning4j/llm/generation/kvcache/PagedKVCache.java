@@ -275,6 +275,177 @@ public class PagedKVCache implements AutoCloseable {
     }
 
     /**
+     * Ensure physical blocks are allocated for {@code seqIdx} up to {@code totalTokensNeeded} tokens.
+     * Safe for pre-allocating blocks before an in-graph {@link PagedKvAppend}.
+     */
+    public void ensureBlocksAllocated(int seqIdx, int totalTokensNeeded) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        if (totalTokensNeeded <= 0) {
+            return;
+        }
+        int endLogicalBlock = (totalTokensNeeded - 1) / blockSize;
+        if (endLogicalBlock >= maxBlocksPerSeq) {
+            throw new IllegalStateException("Sequence " + seqIdx + " exceeded max blocks (" + maxBlocksPerSeq + ")");
+        }
+        for (int logicalBlock = 0; logicalBlock <= endLogicalBlock; logicalBlock++) {
+            if (pageTables[seqIdx][logicalBlock] < 0) {
+                pageTables[seqIdx][logicalBlock] = allocateBlock();
+            }
+        }
+    }
+
+    /**
+     * Advance a sequence's logical token length after an in-graph {@link PagedKvAppend}
+     * wrote {@code delta} tokens into pre-allocated physical blocks.
+     */
+    public void advanceSequenceLength(int seqIdx, int delta) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        if (delta < 0) {
+            throw new IllegalArgumentException("delta must be non-negative: " + delta);
+        }
+        seqLengths[seqIdx] += delta;
+    }
+
+    /**
+     * Batched multi-stream KV append: scatters {@code [B, newLen, numKvHeads, headDim]} for all
+     * {@code slotIndices} into the shared block pools in a single native {@link PagedKvAppend} launch.
+     */
+    public void appendBatch(int[] slotIndices, INDArray newKeys, INDArray newValues) {
+        if (slotIndices == null || slotIndices.length == 0) {
+            return;
+        }
+        if (newKeys.rank() != 4 || newValues.rank() != 4) {
+            throw new IllegalArgumentException("appendBatch inputs must be rank 4 [B, newLen, numKvHeads, headDim]");
+        }
+        int batch = slotIndices.length;
+        if (newKeys.size(0) != batch || newValues.size(0) != batch) {
+            throw new IllegalArgumentException("Batch dim mismatch: slotIndices=" + batch
+                    + ", keys=" + newKeys.size(0) + ", values=" + newValues.size(0));
+        }
+        long newLen = newKeys.size(1);
+        if (newLen == 0) {
+            return;
+        }
+        if (newValues.size(1) != newLen
+                || newKeys.size(2) != numKvHeads || newKeys.size(3) != headDim
+                || newValues.size(2) != numKvHeads || newValues.size(3) != headDim) {
+            throw new IllegalArgumentException("appendBatch shape mismatch with cache [" + numKvHeads + ", " + headDim + "]");
+        }
+
+        int[][] tables = new int[batch][];
+        int[] startLens = new int[batch];
+        for (int i = 0; i < batch; i++) {
+            int seqIdx = slotIndices[i];
+            if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+                throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+            }
+            int startPos = seqLengths[seqIdx];
+            ensureBlocksAllocated(seqIdx, startPos + (int) newLen);
+            tables[i] = pageTables[seqIdx].clone();
+            startLens[i] = startPos;
+        }
+
+        boolean keysCopied = false;
+        boolean valuesCopied = false;
+        INDArray keys = newKeys;
+        INDArray values = newValues;
+        if (!(keys.ordering() == 'c' && Shape.strideDescendingCAscendingF(keys))) {
+            keys = keys.dup('c');
+            keysCopied = true;
+        }
+        if (!(values.ordering() == 'c' && Shape.strideDescendingCAscendingF(values))) {
+            values = values.dup('c');
+            valuesCopied = true;
+        }
+        if (keys.dataType() != dataType) {
+            INDArray cast = keys.castTo(dataType);
+            if (keysCopied) keys.close();
+            keys = cast;
+            keysCopied = true;
+        }
+        if (values.dataType() != dataType) {
+            INDArray cast = values.castTo(dataType);
+            if (valuesCopied) values.close();
+            values = cast;
+            valuesCopied = true;
+        }
+
+        try (INDArray tablesArg = Nd4j.createFromArray(tables);
+             INDArray lensArg = Nd4j.createFromArray(startLens)) {
+            Nd4j.exec(new PagedKvAppend(keyBlockPool, valueBlockPool, keys, values,
+                    tablesArg, lensArg, blockSize));
+        } finally {
+            if (keysCopied) keys.close();
+            if (valuesCopied) values.close();
+        }
+
+        for (int seqIdx : slotIndices) {
+            seqLengths[seqIdx] += (int) newLen;
+        }
+    }
+
+    /**
+     * Deterministically roll back {@code seqIdx} to {@code targetSeqLen} (for pipelined decode
+     * overrun rollback or speculative rejection), freeing any trailing physical blocks beyond
+     * {@code ceil(targetSeqLen / blockSize)}.
+     *
+     * @return number of trailing physical blocks freed
+     */
+    public int rollbackSequence(int seqIdx, int targetSeqLen) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        if (targetSeqLen < 0 || targetSeqLen > seqLengths[seqIdx]) {
+            throw new IllegalArgumentException("Invalid rollback targetSeqLen=" + targetSeqLen
+                    + " for current seqLength=" + seqLengths[seqIdx]);
+        }
+        int keepBlocks = targetSeqLen == 0 ? 0 : ((targetSeqLen - 1) / blockSize) + 1;
+        int freed = 0;
+        for (int b = keepBlocks; b < maxBlocksPerSeq; b++) {
+            int phys = pageTables[seqIdx][b];
+            if (phys >= 0) {
+                freeBlock(phys);
+                pageTables[seqIdx][b] = -1;
+                freed++;
+            }
+        }
+        seqLengths[seqIdx] = targetSeqLen;
+        return freed;
+    }
+
+    /**
+     * Build a padded 2D page-table tensor {@code [slotIndices.length, maxBlocksPerSeq]} for an
+     * arbitrary active subset of slots (supports non-contiguous continuous-batching slots).
+     */
+    public INDArray getPageTablesForSlots(int[] slotIndices) {
+        int[][] tables = new int[slotIndices.length][];
+        for (int i = 0; i < slotIndices.length; i++) {
+            tables[i] = pageTables[slotIndices[i]].clone();
+        }
+        return Nd4j.createFromArray(tables);
+    }
+
+    /**
+     * Build a 1D context-length tensor {@code [slotIndices.length]} for an arbitrary active subset of slots.
+     */
+    public INDArray getContextLengthsForSlots(int[] slotIndices) {
+        int[] lens = new int[slotIndices.length];
+        for (int i = 0; i < slotIndices.length; i++) {
+            lens[i] = seqLengths[slotIndices[i]];
+        }
+        return Nd4j.createFromArray(lens);
+    }
+
+    /** Maximum number of logical blocks per sequence supported by this cache. */
+    public int getMaxBlocksPerSeq() {
+        return maxBlocksPerSeq;
+    }
+
+    /**
      * Normalize an input tensor to a C-contiguous [1, newLen, numKvHeads, headDim] view
      * suitable for the native append kernel. Sets {@code copiedOut[0]} to true only when
      * a NEW buffer was materialized (dup) and is safe to close after the op runs.
