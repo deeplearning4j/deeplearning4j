@@ -143,8 +143,9 @@ public class PagedKVCache implements AutoCloseable {
     // Maximum logical blocks per sequence
     private final int maxBlocksPerSeq;
 
-    // Sequences currently swapped out to host RAM (seqIdx -> saved state)
+    // Sequences currently swapped out to host RAM (seqIdx -> saved state, and swapKey -> saved state)
     private final Map<Integer, SwappedSequenceState> swappedSequences = new HashMap<>();
+    private final Map<String, SwappedSequenceState> swappedSequencesByKey = new HashMap<>();
 
     private static final class SwappedSequenceState {
         final int originalSeqLength;
@@ -662,6 +663,153 @@ public class PagedKVCache implements AutoCloseable {
     public int getSwappedSequenceLength(int seqIdx) {
         SwappedSequenceState state = swappedSequences.get(seqIdx);
         return state != null ? state.originalSeqLength : 0;
+    }
+
+    /**
+     * Swap out {@code seqIdx}'s physical GPU blocks into host RAM keyed by an arbitrary request
+     * identifier {@code swapKey}, allowing the sequence to resume later into ANY free slot index.
+     */
+    public int swapOutSequence(int seqIdx, String swapKey, KVCacheHostOffloader offloader) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        if (swapKey == null || swapKey.isBlank()) {
+            throw new IllegalArgumentException("swapKey must not be blank");
+        }
+        if (offloader == null) {
+            throw new IllegalArgumentException("offloader must not be null");
+        }
+        if (swappedSequencesByKey.containsKey(swapKey)) {
+            throw new IllegalStateException("Swap key already exists: " + swapKey);
+        }
+        int numAllocated = getNumAllocatedBlocks(seqIdx);
+        int seqLen = seqLengths[seqIdx];
+        if (numAllocated == 0) {
+            return 0;
+        }
+        int[] hostKeys = new int[numAllocated];
+        int copied = 0;
+        try {
+            for (int b = 0; b < numAllocated; b++) {
+                int physBlockId = pageTables[seqIdx][b];
+                int hostKey = offloader.allocateHostKey();
+                INDArray gpuKey = keyBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                INDArray gpuVal = valueBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                offloader.evictBlock(hostKey, gpuKey, gpuVal);
+                hostKeys[b] = hostKey;
+                copied++;
+            }
+        } catch (RuntimeException | Error ex) {
+            for (int i = 0; i < copied; i++) {
+                offloader.releaseBlock(hostKeys[i]);
+            }
+            throw ex;
+        }
+        for (int b = 0; b < numAllocated; b++) {
+            int physBlockId = pageTables[seqIdx][b];
+            freeBlock(physBlockId);
+            pageTables[seqIdx][b] = -1;
+        }
+        seqLengths[seqIdx] = 0;
+        swappedSequencesByKey.put(swapKey, new SwappedSequenceState(seqLen, hostKeys));
+        return numAllocated;
+    }
+
+    /** Asynchronously prefetch host blocks stored under {@code swapKey}. */
+    public CompletableFuture<Integer> prefetchSwappedSequenceAsync(String swapKey, KVCacheHostOffloader offloader) {
+        SwappedSequenceState state = swappedSequencesByKey.get(swapKey);
+        if (state == null || offloader == null) {
+            return CompletableFuture.completedFuture(0);
+        }
+        CompletableFuture<?>[] futures = new CompletableFuture<?>[state.hostBlockKeys.length];
+        for (int i = 0; i < state.hostBlockKeys.length; i++) {
+            futures[i] = offloader.prefetchBlockAsync(state.hostBlockKeys[i]);
+        }
+        return CompletableFuture.allOf(futures).thenApply(v -> state.hostBlockKeys.length);
+    }
+
+    /**
+     * Restore host-swapped blocks keyed by {@code swapKey} into {@code targetSeqIdx}'s freshly
+     * allocated physical GPU blocks, releasing the host buffers on success.
+     */
+    public int swapInSequence(String swapKey, int targetSeqIdx, KVCacheHostOffloader offloader) {
+        if (targetSeqIdx < 0 || targetSeqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("targetSeqIdx out of range: " + targetSeqIdx);
+        }
+        if (offloader == null) {
+            throw new IllegalArgumentException("offloader must not be null");
+        }
+        SwappedSequenceState state = swappedSequencesByKey.get(swapKey);
+        if (state == null) {
+            throw new IllegalStateException("Swap key not found: " + swapKey);
+        }
+        if (getNumAllocatedBlocks(targetSeqIdx) > 0) {
+            throw new IllegalStateException("Target sequence " + targetSeqIdx + " already has active GPU blocks");
+        }
+        int needed = state.hostBlockKeys.length;
+        if (getNumFreeBlocks() < needed) {
+            throw new IllegalStateException("PagedKVCache: insufficient free GPU blocks to swap in "
+                    + swapKey + " (need " + needed + ", free " + getNumFreeBlocks() + ")");
+        }
+        int[] newPhysicalIds = new int[needed];
+        int allocated = 0;
+        try {
+            for (int b = 0; b < needed; b++) {
+                newPhysicalIds[b] = allocateBlock();
+                allocated++;
+            }
+            for (int b = 0; b < needed; b++) {
+                int physBlockId = newPhysicalIds[b];
+                INDArray dstKey = keyBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                INDArray dstVal = valueBlockPool.get(
+                        NDArrayIndex.point(physBlockId), NDArrayIndex.all(),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                boolean copied = offloader.copyBlockToGpu(state.hostBlockKeys[b], dstKey, dstVal);
+                if (!copied) {
+                    throw new IllegalStateException("Host block " + state.hostBlockKeys[b]
+                            + " for swapped key " + swapKey + " was evicted from host pool");
+                }
+            }
+        } catch (RuntimeException | Error ex) {
+            for (int b = 0; b < allocated; b++) {
+                freeBlock(newPhysicalIds[b]);
+            }
+            throw ex;
+        }
+        for (int b = 0; b < needed; b++) {
+            pageTables[targetSeqIdx][b] = newPhysicalIds[b];
+            offloader.releaseBlock(state.hostBlockKeys[b]);
+        }
+        seqLengths[targetSeqIdx] = state.originalSeqLength;
+        swappedSequencesByKey.remove(swapKey);
+        return needed;
+    }
+
+    /** Release host blocks for a swapped-out request that was cancelled or expired before resuming. */
+    public void discardSwappedSequence(String swapKey, KVCacheHostOffloader offloader) {
+        SwappedSequenceState state = swappedSequencesByKey.remove(swapKey);
+        if (state != null && offloader != null) {
+            for (int hostKey : state.hostBlockKeys) {
+                offloader.releaseBlock(hostKey);
+            }
+        }
+    }
+
+    /** Returns true if {@code swapKey} currently has KV blocks swapped out to host RAM. */
+    public boolean isSwappedOut(String swapKey) {
+        return swappedSequencesByKey.containsKey(swapKey);
+    }
+
+    /** Returns the number of physical blocks required to swap {@code swapKey} back in (0 if absent). */
+    public int getSwappedBlockCount(String swapKey) {
+        SwappedSequenceState state = swappedSequencesByKey.get(swapKey);
+        return state != null ? state.hostBlockKeys.length : 0;
     }
 
     /**

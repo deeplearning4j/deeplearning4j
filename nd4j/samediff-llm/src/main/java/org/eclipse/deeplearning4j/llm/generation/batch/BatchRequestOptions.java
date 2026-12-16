@@ -26,6 +26,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 /**
@@ -62,4 +63,18 @@ public final class BatchRequestOptions {
      * returning a device-resident mask tensor (0 = mask out / 1 = allow, or null for unconstrained).
      */
     private final Function<int[], INDArray> logitMaskSupplier;
+
+    /**
+     * Optional additive per-token logit bias (OpenAI {@code logit_bias}, typically clamped to [-100, 100]).
+     */
+    @Builder.Default
+    private final Map<Integer, Float> logitBias = Collections.emptyMap();
+
+    /** Whether to compute and return per-token logprobs in {@code GenerationResult}. */
+    @Builder.Default
+    private final boolean includeLogprobs = false;
+
+    /** Number of top alternative token logprobs to record per generated token (0..20). */
+    @Builder.Default
+    private final int topLogprobs = 0;
 }

@@ -26,6 +26,7 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
 import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KVCacheHostOffloader;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
@@ -181,6 +182,26 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
         @Override
         public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+            return prefillChunkInternal(slotIdx, chunkTokenIds, startPosition, layerCaches, false);
+        }
+
+        /**
+         * Single-pass parallel speculative verification: evaluates {@code [anchorToken, draftTokens...]}
+         * in ONE forward pass of {@code prefillGraph}, appends all {@code 1 + K} K/V positions, and
+         * returns {@code [1 + K, vocabSize]} logits so rejected trailing positions can be rolled back
+         * without paying {@code 1 + K} sequential weight reads.
+         */
+        @Override
+        public INDArray verifyDraftTokens(int slotIdx, int anchorToken, int[] draftTokens,
+                                          int startPosition, PagedKVCache[] layerCaches) {
+            int[] verifySeq = new int[1 + draftTokens.length];
+            verifySeq[0] = anchorToken;
+            System.arraycopy(draftTokens, 0, verifySeq, 1, draftTokens.length);
+            return prefillChunkInternal(slotIdx, verifySeq, startPosition, layerCaches, true);
+        }
+
+        private INDArray prefillChunkInternal(int slotIdx, int[] chunkTokenIds, int startPosition,
+                                              PagedKVCache[] layerCaches, boolean returnAllPositions) {
             int chunkLen = chunkTokenIds.length;
             int totalKvLen = startPosition + chunkLen;
             long[] tokenLongs = new long[chunkLen];
@@ -257,6 +278,13 @@ public class ContinuousBatchEngine implements AutoCloseable {
                         }
                     }
                     INDArray logits = results.get(logitsOutputName);
+                    if (returnAllPositions) {
+                        INDArray allPos = logits.rank() == 3
+                                ? logits.get(NDArrayIndex.point(0), NDArrayIndex.all(), NDArrayIndex.all())
+                                : logits;
+                        long vocab = allPos.size(allPos.rank() - 1);
+                        return allPos.dup('c').reshape(chunkLen, vocab);
+                    }
                     return logits.get(NDArrayIndex.point(0), NDArrayIndex.point(chunkLen - 1), NDArrayIndex.all()).dup('c');
                 } finally {
                     for (INDArray arr : results.values()) {
@@ -520,6 +548,51 @@ public class ContinuousBatchEngine implements AutoCloseable {
             }
         }
 
+        @Override
+        public INDArray verifyDraftTokens(int slotIdx, int anchorToken, int[] draftTokens,
+                                          int startPosition, PagedKVCache[] layerCaches) {
+            List<Integer> hist = slotHistories.computeIfAbsent(slotIdx, k -> new ArrayList<>());
+            if (hist.size() > startPosition) {
+                hist.subList(startPosition, hist.size()).clear();
+            }
+            hist.add(anchorToken);
+            for (int d : draftTokens) {
+                hist.add(d);
+            }
+            long[] full = new long[hist.size()];
+            for (int i = 0; i < full.length; i++) {
+                full[i] = hist.get(i);
+            }
+            int steps = 1 + draftTokens.length;
+            INDArray ids = Nd4j.createFromArray(full).reshape(1, full.length);
+            try {
+                Map<String, INDArray> ph = new HashMap<>();
+                ph.put(inputIdsName, ids);
+                Map<String, INDArray> out = decoder.output(ph, logitsName);
+                INDArray logits = out.get(logitsName);
+                if (logits == null && !out.isEmpty()) {
+                    logits = out.values().iterator().next();
+                }
+                try {
+                    long totalPos = logits.rank() == 3 ? logits.size(1) : logits.size(0);
+                    long startRow = Math.max(0L, totalPos - steps);
+                    long vocab = logits.size(logits.rank() - 1);
+                    INDArray slice = logits.rank() == 3
+                            ? logits.get(NDArrayIndex.point(0), NDArrayIndex.interval(startRow, totalPos), NDArrayIndex.all())
+                            : logits.get(NDArrayIndex.interval(startRow, totalPos), NDArrayIndex.all());
+                    return slice.dup('c').reshape(steps, vocab);
+                } finally {
+                    for (INDArray arr : out.values()) {
+                        if (arr != null && !arr.wasClosed()) {
+                            arr.close();
+                        }
+                    }
+                }
+            } finally {
+                ids.close();
+            }
+        }
+
         private INDArray evalLastPositionLogits(long[] tokenIds) {
             INDArray ids = Nd4j.createFromArray(tokenIds).reshape(1, tokenIds.length);
             try {
@@ -600,6 +673,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private long prefixTokensSkipped;
         private long persistentPrefixHits;
         private long preemptionsExecuted;
+        private long kvSwapOuts;
+        private long kvSwapIns;
+        private long kvBlocksSwappedOut;
+        private long kvBlocksSwappedIn;
         private long speculativeTokensProposed;
         private long speculativeTokensAccepted;
         private final LatencyRing ttftMs = new LatencyRing();
@@ -651,6 +728,12 @@ public class ContinuousBatchEngine implements AutoCloseable {
         long lastTokenTimeNanos;
         String decodedPrefixSoFar = "";
         int preemptionCount;
+        boolean swappedToHost;
+        int swappedKvPosition;
+        List<Integer> swappedGeneratedTokens;
+        List<Integer> preemptedRecomputeTokens;
+        final List<GenerationResult.TokenLogprob> tokenLogprobs = new ArrayList<>();
+        final List<Double> logProbs = new ArrayList<>();
 
         RequestMeta(int requestId,
                     int[] promptTokenIds,
@@ -682,6 +765,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
     @Getter private final ContinuousBatchConfig config;
     @Getter private final ContinuousBatchScheduler scheduler;
     private final PagedKVCache[] layerCaches;
+    private final KVCacheHostOffloader[] hostOffloaders;
+    private final int numKvHeads;
+    private final int headDim;
+    private final DataType kvDtype;
     private final BatchStepBackend backend;
     private final Tokenizer tokenizer;
     private final Set<Integer> defaultStopTokenIds;
@@ -734,7 +821,11 @@ public class ContinuousBatchEngine implements AutoCloseable {
         }
 
         DataType resolvedKvDtype = kvDtype == null ? DataType.FLOAT : kvDtype;
+        this.numKvHeads = numKvHeads;
+        this.headDim = headDim;
+        this.kvDtype = resolvedKvDtype;
         this.layerCaches = new PagedKVCache[numLayers];
+        this.hostOffloaders = new KVCacheHostOffloader[numLayers];
         for (int layer = 0; layer < numLayers; layer++) {
             this.layerCaches[layer] = new PagedKVCache(
                     config.getMaxStreams(),
@@ -855,6 +946,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
         // 0. Evict any waiting requests whose wall-clock deadline has expired.
         for (ContinuousBatchScheduler.Request expired : scheduler.evictExpiredWaitingRequests(nowEpochMs)) {
             RequestMeta meta = requestMetas.remove(expired.getRequestId());
+            if (meta != null) {
+                discardHostSwappedBlocks(meta);
+            }
             if (meta != null && !meta.future.isDone()) {
                 stats.requestsExpired++;
                 GenerationResult result = GenerationResult.builder()
@@ -871,12 +965,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
             }
         }
 
-        // 1. Admit newly scheduled requests into free slots + try persistent & active zero-copy prefix sharing.
+        // 1. Admit newly scheduled requests into free slots + restore host-swapped KV or share prefix blocks.
         List<ContinuousBatchScheduler.SlotAssignment> newlyAssigned = scheduler.scheduleNewRequests();
         for (ContinuousBatchScheduler.SlotAssignment assignment : newlyAssigned) {
             int slotIdx = assignment.getSlotIndex();
             RequestMeta meta = requestMetas.get(assignment.getRequest().getRequestId());
             if (meta == null || meta.cancelled || assignment.getRequest().isExpired(nowEpochMs)) {
+                if (meta != null) {
+                    discardHostSwappedBlocks(meta);
+                }
                 if (meta != null && assignment.getRequest().isExpired(nowEpochMs)) {
                     stats.requestsExpired++;
                 }
@@ -885,6 +982,16 @@ public class ContinuousBatchEngine implements AutoCloseable {
             }
             stats.queueWaitMs.record(assignment.getRequest().getWaitTimeMs());
             slotMetas.put(slotIdx, meta);
+            if (meta.swappedToHost) {
+                if (trySwapInPreemptedSlot(slotIdx, assignment, meta)) {
+                    continue;
+                }
+            } else if (meta.preemptedRecomputeTokens != null) {
+                for (int tok : meta.preemptedRecomputeTokens) {
+                    assignment.addToken(tok);
+                }
+                meta.preemptedRecomputeTokens = null;
+            }
             if (config.isEnablePrefixSharing()) {
                 boolean persistentHit = tryAttachPersistentPrefix(slotIdx, meta);
                 if (!persistentHit) {
@@ -1069,6 +1176,100 @@ public class ContinuousBatchEngine implements AutoCloseable {
         return layerCaches[0].getNumFreeBlocks() >= neededBlocks;
     }
 
+    private static String swapKeyFor(int requestId) {
+        return "req-" + requestId;
+    }
+
+    private KVCacheHostOffloader getOrCreateOffloader(int layer) {
+        if (hostOffloaders[layer] == null) {
+            int cap = config.getMaxHostSwapBlocksPerLayer() > 0
+                    ? config.getMaxHostSwapBlocksPerLayer()
+                    : KVCacheHostOffloader.DEFAULT_MAX_HOST_BLOCKS;
+            hostOffloaders[layer] = new KVCacheHostOffloader(
+                    config.getBlockSize(), numKvHeads, headDim, kvDtype, cap, 0);
+        }
+        return hostOffloaders[layer];
+    }
+
+    private void discardHostSwappedBlocks(RequestMeta meta) {
+        if (meta == null || !meta.swappedToHost) {
+            return;
+        }
+        String key = swapKeyFor(meta.requestId);
+        for (int layer = 0; layer < layerCaches.length; layer++) {
+            if (layerCaches[layer].isSwappedOut(key)) {
+                layerCaches[layer].discardSwappedSequence(key, hostOffloaders[layer]);
+            }
+        }
+        meta.swappedToHost = false;
+        meta.swappedKvPosition = 0;
+        meta.swappedGeneratedTokens = null;
+    }
+
+    private boolean trySwapInPreemptedSlot(int slotIdx,
+                                           ContinuousBatchScheduler.SlotAssignment assignment,
+                                           RequestMeta meta) {
+        String key = swapKeyFor(meta.requestId);
+        int neededBlocks = layerCaches[0].getSwappedBlockCount(key);
+        if (neededBlocks <= 0 || layerCaches[0].getNumFreeBlocks() < neededBlocks) {
+            fallbackFromHostSwapToRecompute(assignment, meta);
+            return false;
+        }
+        int restoredPerLayer = 0;
+        try {
+            for (int layer = 0; layer < layerCaches.length; layer++) {
+                KVCacheHostOffloader offloader = hostOffloaders[layer];
+                if (offloader == null || !layerCaches[layer].isSwappedOut(key)) {
+                    throw new IllegalStateException("Missing host-swapped blocks on layer " + layer);
+                }
+                restoredPerLayer = layerCaches[layer].swapInSequence(key, slotIdx, offloader);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("KV host swap-in failed for request {} ({}); falling back to recompute",
+                    meta.requestId, ex.getMessage());
+            for (PagedKVCache cache : layerCaches) {
+                cache.freeSequence(slotIdx);
+            }
+            fallbackFromHostSwapToRecompute(assignment, meta);
+            return false;
+        }
+        // Restore generated tokens and resume directly in DECODE with zero prefill recompute.
+        if (meta.swappedGeneratedTokens != null) {
+            for (int tok : meta.swappedGeneratedTokens) {
+                assignment.addToken(tok);
+            }
+        }
+        meta.kvPosition = meta.swappedKvPosition;
+        meta.prefillCursor = meta.promptTokenIds.length;
+        meta.swappedToHost = false;
+        meta.swappedKvPosition = 0;
+        meta.swappedGeneratedTokens = null;
+        scheduler.transitionToDecode(slotIdx);
+        stats.kvSwapIns++;
+        stats.kvBlocksSwappedIn += (long) restoredPerLayer * layerCaches.length;
+        log.info("Swapped in request {} into slot {} ({} blocks/layer, kvPos={}) with zero recompute",
+                meta.requestId, slotIdx, restoredPerLayer, meta.kvPosition);
+        return true;
+    }
+
+    private void fallbackFromHostSwapToRecompute(ContinuousBatchScheduler.SlotAssignment assignment,
+                                                 RequestMeta meta) {
+        List<Integer> gen = meta.swappedGeneratedTokens != null
+                ? meta.swappedGeneratedTokens : Collections.emptyList();
+        discardHostSwappedBlocks(meta);
+        if (!gen.isEmpty()) {
+            int[] resumedPrompt = new int[meta.promptTokenIds.length + gen.size()];
+            System.arraycopy(meta.promptTokenIds, 0, resumedPrompt, 0, meta.promptTokenIds.length);
+            for (int i = 0; i < gen.size(); i++) {
+                resumedPrompt[meta.promptTokenIds.length + i] = gen.get(i);
+                assignment.addToken(gen.get(i));
+            }
+            meta.promptTokenIds = resumedPrompt;
+        }
+        meta.prefillCursor = 0;
+        meta.kvPosition = 0;
+    }
+
     private void preemptForKvHeadroom(int neededBlocks, int protectedSlot) {
         while (layerCaches[0].getNumFreeBlocks() < neededBlocks) {
             int victim = scheduler.selectPreemptionVictim();
@@ -1077,30 +1278,61 @@ public class ContinuousBatchEngine implements AutoCloseable {
             }
             RequestMeta victimMeta = slotMetas.remove(victim);
             ContinuousBatchScheduler.SlotAssignment assignment = scheduler.preemptSlot(victim, false);
-            for (PagedKVCache cache : layerCaches) {
-                cache.freeSequence(victim);
+            boolean swapped = false;
+            if (config.isEnableKvHostSwap()
+                    && victimMeta != null
+                    && assignment != null
+                    && victimMeta.kvPosition > 0
+                    && !assignment.getGeneratedTokens().isEmpty()
+                    && layerCaches[0].getNumAllocatedBlocks(victim) > 0) {
+                String key = swapKeyFor(victimMeta.requestId);
+                int swappedPerLayer = 0;
+                try {
+                    for (int layer = 0; layer < layerCaches.length; layer++) {
+                        swappedPerLayer = layerCaches[layer].swapOutSequence(victim, key, getOrCreateOffloader(layer));
+                    }
+                    victimMeta.swappedToHost = true;
+                    victimMeta.swappedKvPosition = victimMeta.kvPosition;
+                    victimMeta.swappedGeneratedTokens = new ArrayList<>(assignment.getGeneratedTokens());
+                    stats.kvSwapOuts++;
+                    stats.kvBlocksSwappedOut += (long) swappedPerLayer * layerCaches.length;
+                    swapped = true;
+                } catch (RuntimeException ex) {
+                    log.warn("KV host swap-out failed for slot {} ({}); falling back to drop+recompute",
+                            victim, ex.getMessage());
+                    discardHostSwappedBlocks(victimMeta);
+                }
+            }
+            if (!swapped) {
+                for (PagedKVCache cache : layerCaches) {
+                    cache.freeSequence(victim);
+                }
             }
             if (victimMeta != null && assignment != null) {
-                // Re-enqueue with prompt + already-generated tokens so resume recomputes seamlessly.
                 List<Integer> gen = assignment.getGeneratedTokens();
-                int[] resumedPrompt = new int[victimMeta.promptTokenIds.length + gen.size()];
-                System.arraycopy(victimMeta.promptTokenIds, 0, resumedPrompt, 0, victimMeta.promptTokenIds.length);
-                for (int i = 0; i < gen.size(); i++) {
-                    resumedPrompt[victimMeta.promptTokenIds.length + i] = gen.get(i);
-                }
-                victimMeta.promptTokenIds = resumedPrompt;
-                victimMeta.prefillCursor = 0;
-                victimMeta.kvPosition = 0;
                 victimMeta.preemptionCount++;
-                int remainingBudget = Math.max(1, victimMeta.maxNewTokens - gen.size());
+                int[] requeuePrompt;
+                if (swapped) {
+                    requeuePrompt = victimMeta.promptTokenIds;
+                } else {
+                    requeuePrompt = new int[victimMeta.promptTokenIds.length + gen.size()];
+                    System.arraycopy(victimMeta.promptTokenIds, 0, requeuePrompt, 0, victimMeta.promptTokenIds.length);
+                    for (int i = 0; i < gen.size(); i++) {
+                        requeuePrompt[victimMeta.promptTokenIds.length + i] = gen.get(i);
+                    }
+                    victimMeta.promptTokenIds = requeuePrompt;
+                    victimMeta.prefillCursor = 0;
+                    victimMeta.kvPosition = 0;
+                    victimMeta.preemptedRecomputeTokens = new ArrayList<>(gen);
+                }
                 ContinuousBatchScheduler.Request requeued = new ContinuousBatchScheduler.Request(
-                        resumedPrompt, remainingBudget, victimMeta.requestId,
+                        requeuePrompt, victimMeta.maxNewTokens, victimMeta.requestId,
                         victimMeta.options.getPriority(), victimMeta.options.getDeadlineEpochMs(),
                         victimMeta.options.getAdapterId());
                 scheduler.submit(requeued);
                 stats.preemptionsExecuted++;
-                log.info("Preempted slot {} (request {}, priority={}, generated={}) under KV pressure; requeued",
-                        victim, victimMeta.requestId, victimMeta.options.getPriority(), gen.size());
+                log.info("Preempted slot {} (request {}, priority={}, generated={}, hostSwapped={}) under KV pressure; requeued",
+                        victim, victimMeta.requestId, victimMeta.options.getPriority(), gen.size(), swapped);
             }
         }
     }
@@ -1251,6 +1483,14 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     }
                 }
             }
+            if (meta.options.getLogitBias() != null && !meta.options.getLogitBias().isEmpty()) {
+                INDArray biased = applyLogitBias(effectiveRow, meta.options.getLogitBias());
+                if (ownsEffectiveRow && !effectiveRow.wasClosed()) {
+                    effectiveRow.close();
+                }
+                effectiveRow = biased;
+                ownsEffectiveRow = true;
+            }
             if (meta.options.getTextConstraint() != null && tokenizer != null) {
                 INDArray constrained = applyTextConstraintMask(effectiveRow, meta);
                 if (constrained != effectiveRow) {
@@ -1264,11 +1504,73 @@ public class ContinuousBatchEngine implements AutoCloseable {
             int[] history = meta.sampling.hasTokenPenalties()
                     ? meta.fullTokenHistory.stream().mapToInt(Integer::intValue).toArray()
                     : null;
-            return sampleToken(effectiveRow, meta.sampling, history, meta.rng);
+            int sampled = sampleToken(effectiveRow, meta.sampling, history, meta.rng);
+            if (meta.options.isIncludeLogprobs()) {
+                recordTokenLogprob(effectiveRow, sampled, meta);
+            }
+            return sampled;
         } finally {
             if (ownsEffectiveRow && effectiveRow != null && !effectiveRow.wasClosed()) {
                 effectiveRow.close();
             }
+        }
+    }
+
+    private static INDArray applyLogitBias(INDArray row, Map<Integer, Float> logitBias) {
+        INDArray biased = row.dup();
+        long vocab = biased.length();
+        for (Map.Entry<Integer, Float> entry : logitBias.entrySet()) {
+            Integer tokId = entry.getKey();
+            Float delta = entry.getValue();
+            if (tokId != null && delta != null && tokId >= 0 && tokId < vocab && Float.isFinite(delta)) {
+                float clamped = Math.max(-100.0f, Math.min(100.0f, delta));
+                biased.putScalar(tokId, biased.getFloat(tokId) + clamped);
+            }
+        }
+        return biased;
+    }
+
+    private void recordTokenLogprob(INDArray logitsRow, int chosenTokenId, RequestMeta meta) {
+        INDArray row1d = logitsRow.rank() == 1 ? logitsRow : logitsRow.reshape(logitsRow.length());
+        INDArray row2d = row1d.reshape(1, row1d.length());
+        try (INDArray rowFloat = row2d.castTo(DataType.FLOAT);
+             INDArray logSm = Nd4j.nn().logSoftmax(rowFloat, -1)) {
+            INDArray flat = logSm.reshape(row1d.length());
+            double chosenLp = flat.getDouble(chosenTokenId);
+            meta.logProbs.add(chosenLp);
+            int topK = Math.max(0, Math.min(20, meta.options.getTopLogprobs()));
+            List<GenerationResult.TopLogprob> topList = Collections.emptyList();
+            if (topK > 0) {
+                int k = (int) Math.min(flat.length(), (long) topK);
+                INDArray[] tk = Nd4j.exec(new TopK(flat, k, true));
+                try {
+                    INDArray vals = tk[0];
+                    INDArray idxs = tk[1];
+                    topList = new ArrayList<>(k);
+                    for (int i = 0; i < k; i++) {
+                        int tid = idxs.getInt(i);
+                        String tokText = tokenizer != null ? tokenizer.decode(new int[]{tid}, false) : "";
+                        topList.add(GenerationResult.TopLogprob.builder()
+                                .token(tokText != null ? tokText : "")
+                                .tokenId(tid)
+                                .logprob(vals.getDouble(i))
+                                .build());
+                    }
+                } finally {
+                    for (INDArray arr : tk) {
+                        if (arr != null && !arr.wasClosed()) {
+                            arr.close();
+                        }
+                    }
+                }
+            }
+            String chosenText = tokenizer != null ? tokenizer.decode(new int[]{chosenTokenId}, false) : "";
+            meta.tokenLogprobs.add(GenerationResult.TokenLogprob.builder()
+                    .token(chosenText != null ? chosenText : "")
+                    .tokenId(chosenTokenId)
+                    .logprob(chosenLp)
+                    .topLogprobs(topList)
+                    .build());
         }
     }
 
@@ -1432,6 +1734,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     .generationTimeMs(elapsedMs)
                     .firstTokenLatencyMs(ttftMs)
                     .tokensPerSecond((tokenIds.length * 1000.0) / elapsedMs)
+                    .logProbs(meta.logProbs.isEmpty() ? null : new ArrayList<>(meta.logProbs))
+                    .tokenLogprobs(meta.tokenLogprobs.isEmpty()
+                            ? Collections.emptyList()
+                            : new ArrayList<>(meta.tokenLogprobs))
                     .build();
             completedResults.put(meta.requestId, result);
             if (reason == GenerationResult.FinishReason.CANCELLED) {
@@ -1470,9 +1776,13 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
     @Override
     public void close() {
-        for (PagedKVCache cache : layerCaches) {
-            if (cache != null) {
-                cache.close();
+        for (int layer = 0; layer < layerCaches.length; layer++) {
+            if (layerCaches[layer] != null) {
+                layerCaches[layer].close();
+            }
+            if (hostOffloaders[layer] != null) {
+                hostOffloaders[layer].close();
+                hostOffloaders[layer] = null;
             }
         }
     }

@@ -24,6 +24,7 @@ import lombok.Builder;
 import lombok.Data;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline.GenerationSession;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -144,6 +145,30 @@ public class GenerationResult {
      * Log probabilities for each generated token (if requested).
      */
     private final List<Double> logProbs;
+
+    /**
+     * Detailed per-token log probabilities and optional top-K alternatives (OpenAI {@code logprobs} / {@code top_logprobs}).
+     */
+    @Builder.Default
+    private final List<TokenLogprob> tokenLogprobs = Collections.emptyList();
+
+    @Data
+    @Builder
+    public static class TopLogprob {
+        private final String token;
+        private final int tokenId;
+        private final double logprob;
+    }
+
+    @Data
+    @Builder
+    public static class TokenLogprob {
+        private final String token;
+        private final int tokenId;
+        private final double logprob;
+        @Builder.Default
+        private final List<TopLogprob> topLogprobs = Collections.emptyList();
+    }
 
     // ==================== Speculative Decoding Statistics ====================
 

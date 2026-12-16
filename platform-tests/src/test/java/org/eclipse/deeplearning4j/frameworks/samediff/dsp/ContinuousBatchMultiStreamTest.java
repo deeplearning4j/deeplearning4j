@@ -520,4 +520,153 @@ class ContinuousBatchMultiStreamTest {
             assertTrue(engine.getKvPoolUtilization() >= 0.0 && engine.getKvPoolUtilization() <= 1.0);
         }
     }
+
+    @Test
+    @DisplayName("Host-RAM KV swap preemption (zero recompute), single-pass speculative verify, logit_bias, and logprobs")
+    void hostSwapPreemptionSinglePassSpeculationAndLogprobsWorkEndToEnd() {
+        // 1. Host-RAM KV swap-out / swap-in preemption under tight block budget (3 total blocks for 2 streams)
+        ContinuousBatchEngine.BatchStepBackend swapBackend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.ones(DataType.FLOAT, chunkTokenIds.length, 2, 4).mul(slotIdx + 1);
+                INDArray v = Nd4j.ones(DataType.FLOAT, chunkTokenIds.length, 2, 4).mul(slotIdx + 1);
+                try {
+                    layerCaches[0].append(slotIdx, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, 16);
+                logits.putScalar(3, 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.ones(DataType.FLOAT, activeSlots.length, 1, 2, 4);
+                INDArray v = Nd4j.ones(DataType.FLOAT, activeSlots.length, 1, 2, 4);
+                try {
+                    layerCaches[0].appendBatch(activeSlots, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, 16);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    logits.putScalar(new int[]{i, (inputTokenIds[i] + 1) % 12}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        // maxStreams=2, maxContextLength=8, blockSize=4, headroom=0.75 => 3 physical blocks total
+        ContinuousBatchConfig swapCfg = ContinuousBatchConfig.builder()
+                .maxStreams(2)
+                .maxContextLength(8)
+                .blockSize(4)
+                .prefillChunkSize(8)
+                .poolHeadroomFactor(0.75)
+                .enablePrefixSharing(false)
+                .enableKvPreemption(true)
+                .enableKvHostSwap(true)
+                .build();
+
+        try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                swapCfg, swapBackend, null, GenerationPipeline.ModelMetadata.empty(),
+                1, 2, 4, DataType.FLOAT, Collections.emptySet())) {
+            assertEquals(3, engine.getLayerKvCache(0).getNumBlocks());
+
+            // Low-priority request consumes 2 of 3 blocks and enters DECODE after tick 1
+            CompletableFuture<GenerationResult> lowPri = engine.submitTokenIds(
+                    new int[]{1, 2, 3, 4, 5}, 3, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().priority(1).build());
+            engine.step();
+            assertEquals(1, engine.getLayerKvCache(0).getNumFreeBlocks(),
+                    "Low-priority stream must hold 2 blocks, leaving 1 free");
+
+            // High-priority request needs 2 blocks -> must swap out lowPri to host RAM and run immediately
+            CompletableFuture<GenerationResult> highPri = engine.submitTokenIds(
+                    new int[]{6, 7, 8, 9, 10}, 2, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder().priority(10).build());
+            engine.drainAll();
+
+            GenerationResult lowRes = lowPri.join();
+            GenerationResult highRes = highPri.join();
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, highRes.getFinishReason());
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, lowRes.getFinishReason());
+            assertEquals(3, lowRes.getTokenIds().length,
+                    "Host-swapped stream must retain pre-preemption tokens and complete its full budget");
+            assertTrue(engine.getStats().getKvSwapOuts() >= 1L, "Expected at least 1 KV host swap-out");
+            assertTrue(engine.getStats().getKvSwapIns() >= 1L, "Expected at least 1 KV host swap-in");
+            assertEquals(2L, engine.getStats().getPrefillChunksExecuted(),
+                    "Host swap-in must resume directly in DECODE with ZERO recompute prefill chunks");
+
+            // 2. logit_bias + includeLogprobs / topLogprobs
+            CompletableFuture<GenerationResult> biased = engine.submitTokenIds(
+                    new int[]{1, 2}, 3, SamplingConfig.greedy(), null,
+                    BatchRequestOptions.builder()
+                            .logitBias(Map.of(9, 50.0f))
+                            .includeLogprobs(true)
+                            .topLogprobs(3)
+                            .build());
+            engine.drainAll();
+            GenerationResult biasRes = biased.join();
+            assertEquals(3, biasRes.getTokenIds().length);
+            for (int tok : biasRes.getTokenIds()) {
+                assertEquals(9, tok, "logitBias=+50 on token 9 must force token 9 at every step");
+            }
+            assertEquals(3, biasRes.getTokenLogprobs().size());
+            for (GenerationResult.TokenLogprob tlp : biasRes.getTokenLogprobs()) {
+                assertEquals(9, tlp.getTokenId());
+                assertTrue(tlp.getLogprob() <= 0.0 && Double.isFinite(tlp.getLogprob()));
+                assertEquals(3, tlp.getTopLogprobs().size());
+                assertEquals(9, tlp.getTopLogprobs().get(0).getTokenId());
+            }
+        }
+
+        // 3. Single-pass PagedSameDiffStepBackend.verifyDraftTokens returns [1 + K, vocabSize] in one pass
+        ArchitectureConfig archCfg = llamaConfig();
+        Map<String, INDArray> weights = llamaWeights();
+        LLaMAArchitecture llama = new LLaMAArchitecture();
+        ConversionOptions convOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .build();
+        try (SameDiff prefillGraph = llama.buildGraph(archCfg, cloneWeights(weights), convOpts);
+             SameDiff pagedDecodeGraph = llama.buildPagedDecodeGraph(archCfg, cloneWeights(weights), convOpts)) {
+            ContinuousBatchEngine.PagedSameDiffStepBackend pagedBackend =
+                    new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                            prefillGraph, pagedDecodeGraph,
+                            NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                            archCfg.getRopeFreqBase(), 1.0, HEAD_DIM);
+            PagedKVCache[] caches = new PagedKVCache[NUM_LAYERS];
+            for (int l = 0; l < NUM_LAYERS; l++) {
+                caches[l] = new PagedKVCache(1, 32, NUM_KV_HEADS, HEAD_DIM, BLOCK_SIZE, DataType.FLOAT, 1.0);
+            }
+            try {
+                try (INDArray pLogits = pagedBackend.prefillChunk(0, new int[]{1, 2, 3}, 0, caches)) {
+                    assertTrue(pLogits != null && pLogits.length() == VOCAB);
+                }
+                int[] drafts = new int[]{5, 6};
+                try (INDArray verifyLogits = pagedBackend.verifyDraftTokens(0, 4, drafts, 3, caches)) {
+                    assertArrayEquals(new long[]{3, VOCAB}, verifyLogits.shape(),
+                            "Single-pass verifyDraftTokens must return [1 + K, vocabSize]");
+                    assertEquals(6, caches[0].getSequenceLength(0),
+                            "Single-pass verifyDraftTokens must append anchor + all draft K/V positions");
+                }
+            } finally {
+                for (PagedKVCache c : caches) {
+                    c.close();
+                }
+            }
+        } finally {
+            for (INDArray w : weights.values()) {
+                if (w != null && !w.wasClosed()) {
+                    w.close();
+                }
+            }
+        }
+    }
 }

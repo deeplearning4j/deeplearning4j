@@ -92,6 +92,20 @@ public class ContinuousBatchConfig {
     private final boolean enableKvPreemption = true;
 
     /**
+     * Offload preempted streams' KV blocks to pinned host RAM via {@code KVCacheHostOffloader}
+     * and swap them back in on resume instead of dropping and recomputing from token 0.
+     */
+    @Builder.Default
+    private final boolean enableKvHostSwap = true;
+
+    /**
+     * Maximum host-swapped KV blocks retained per layer when {@link #enableKvHostSwap} is enabled
+     * (0 = default {@code KVCacheHostOffloader.DEFAULT_MAX_HOST_BLOCKS}).
+     */
+    @Builder.Default
+    private final int maxHostSwapBlocksPerLayer = 0;
+
+    /**
      * Enable zero-VRAM prompt/history N-gram speculative drafting per active decode stream
      * (verified against the target model and rolled back cleanly on mismatch).
      */
