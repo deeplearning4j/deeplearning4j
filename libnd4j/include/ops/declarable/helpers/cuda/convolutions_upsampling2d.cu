@@ -39,45 +39,58 @@ SD_KERNEL static void upsampling2dCuda(const void* vx, const LongType* xShapeInf
   const T* x = reinterpret_cast<const T*>(vx);
   T* z = reinterpret_cast<T*>(vz);
 
-  __shared__ LongType rank, dimIH;
-  __shared__ LongType zLen, *sharedMem;
-  __shared__ LongType* xShape;
-  __shared__ LongType* zShape;
-  __shared__ LongType* xStride;
-  __shared__ LongType* zStride;
+  __shared__ LongType z1, z2, z3, zLen;
+  __shared__ LongType xs0, xs1, xs2, xs3;
+  __shared__ LongType zs0, zs1, zs2, zs3;
+  __shared__ bool zDenseC;
 
   if (threadIdx.x == 0) {
-    extern __shared__ unsigned char shmem[];
-    sharedMem = reinterpret_cast<LongType*>(shmem);
-
-    dimIH = isNCHW ? 2 : 1;
     zLen = shape::length(zShapeInfo);
-    rank = 4;
+    const LongType* zShape = shape::shapeOf(zShapeInfo);
+    const LongType* xStride = shape::stride(xShapeInfo);
+    const LongType* zStride = shape::stride(zShapeInfo);
 
-    // Cache shape information
-    xShape = shape::shapeOf(xShapeInfo);
-    zShape = shape::shapeOf(zShapeInfo);
-    xStride = shape::stride(xShapeInfo);
-    zStride = shape::stride(zShapeInfo);
+    z1 = zShape[1];
+    z2 = zShape[2];
+    z3 = zShape[3];
+
+    xs0 = xStride[0]; xs1 = xStride[1]; xs2 = xStride[2]; xs3 = xStride[3];
+    zs0 = zStride[0]; zs1 = zStride[1]; zs2 = zStride[2]; zs3 = zStride[3];
+    zDenseC = (zs3 == 1 && zs2 == z3 && zs1 == z2 * z3 && zs0 == z1 * z2 * z3);
   }
   __syncthreads();
 
   const LongType zInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-
   if (zInd >= zLen) return;
 
-  auto coords = sharedMem + threadIdx.x * rank;
+  LongType c0, c1, c2, c3;
+  if (zLen <= 0xFFFFFFFFLL) {
+    uint32_t q = static_cast<uint32_t>(zInd);
+    const uint32_t uz3 = static_cast<uint32_t>(z3);
+    const uint32_t uz2 = static_cast<uint32_t>(z2);
+    const uint32_t uz1 = static_cast<uint32_t>(z1);
+    uint32_t next = q / uz3; c3 = q - next * uz3; q = next;
+    next = q / uz2; c2 = q - next * uz2; q = next;
+    next = q / uz1; c1 = q - next * uz1; c0 = next;
+  } else {
+    LongType q = zInd;
+    LongType next = q / z3; c3 = q - next * z3; q = next;
+    next = q / z2; c2 = q - next * z2; q = next;
+    next = q / z1; c1 = q - next * z1; c0 = next;
+  }
 
-  INDEX2COORDS(zInd, rank, zShape, coords);
-
-  LongType zOffset;
-  COORDS2INDEX(rank, zStride, coords, zOffset);
-
-  coords[dimIH] /= factorH;
-  coords[dimIH + 1] /= factorW;
+  const LongType zOffset = zDenseC ? zInd : (c0 * zs0 + c1 * zs1 + c2 * zs2 + c3 * zs3);
 
   LongType xOffset;
-  COORDS2INDEX(rank, xStride, coords, xOffset);
+  if (isNCHW) {
+    const LongType ih = (factorH == 2) ? (c2 >> 1) : (c2 / factorH);
+    const LongType iw = (factorW == 2) ? (c3 >> 1) : (c3 / factorW);
+    xOffset = c0 * xs0 + c1 * xs1 + ih * xs2 + iw * xs3;
+  } else {
+    const LongType ih = (factorH == 2) ? (c1 >> 1) : (c1 / factorH);
+    const LongType iw = (factorW == 2) ? (c2 >> 1) : (c2 / factorW);
+    xOffset = c0 * xs0 + ih * xs1 + iw * xs2 + c3 * xs3;
+  }
 
   z[zOffset] = x[xOffset];
 }

@@ -58,80 +58,95 @@ SD_KERNEL static void pooling2dBPScanCuda(const void* vx, const LongType* xShape
  const T* x = reinterpret_cast<const T*>(vx);
  const T* y = reinterpret_cast<const T*>(vy);
 
- __shared__ LongType rank, kHeff, kWeff, iH, iW, kProd;
- __shared__ LongType yLen, *sharedMem;
- __shared__ LongType* yShape;
- __shared__ LongType* xStride;
- __shared__ LongType* yStride;
+ __shared__ LongType kHeff, kWeff, iH, iW, yC, yH, yW, yLen;
+ __shared__ LongType xs0, xs1, xs2, xs3;
+ __shared__ LongType ys0, ys1, ys2, ys3;
+ __shared__ bool yDenseC;
 
  if (threadIdx.x == 0) {
-   extern __shared__ unsigned char shmem[];
-   sharedMem = reinterpret_cast<LongType*>(shmem);
-
    yLen = shape::length(yShapeInfo);
-   rank = 4;
 
    kHeff = kH + (kH - 1) * (dH - 1);
    kWeff = kW + (kW - 1) * (dW - 1);
 
-   iH = xShapeInfo[3];
-   iW = xShapeInfo[4];
+   const LongType* xShape = shape::shapeOf(xShapeInfo);
+   const LongType* yShape = shape::shapeOf(yShapeInfo);
+   const LongType* xStride = shape::stride(xShapeInfo);
+   const LongType* yStride = shape::stride(yShapeInfo);
 
-   kProd = kH * kW;
+   iH = xShape[2];
+   iW = xShape[3];
+   yC = yShape[1];
+   yH = yShape[2];
+   yW = yShape[3];
 
-   yShape = shape::shapeOf(yShapeInfo);
-   xStride = shape::stride(xShapeInfo);
-   yStride = shape::stride(yShapeInfo);
+   xs0 = xStride[0]; xs1 = xStride[1]; xs2 = xStride[2]; xs3 = xStride[3];
+   ys0 = yStride[0]; ys1 = yStride[1]; ys2 = yStride[2]; ys3 = yStride[3];
+
+   yDenseC = (ys3 == 1 && ys2 == yW && ys1 == yH * yW && ys0 == yC * yH * yW);
  }
  __syncthreads();
 
  const LongType yInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-
  if (yInd >= yLen) return;
 
- auto coords = sharedMem + threadIdx.x * rank;
+ LongType b, c, oh, ow;
+ if (yLen <= 0xFFFFFFFFLL) {
+   uint32_t q = static_cast<uint32_t>(yInd);
+   const uint32_t uyW = static_cast<uint32_t>(yW);
+   const uint32_t uyH = static_cast<uint32_t>(yH);
+   const uint32_t uyC = static_cast<uint32_t>(yC);
+   uint32_t next = q / uyW; ow = q - next * uyW; q = next;
+   next = q / uyH; oh = q - next * uyH; q = next;
+   next = q / uyC; c  = q - next * uyC; b = next;
+ } else {
+   LongType q = yInd;
+   LongType next = q / yW; ow = q - next * yW; q = next;
+   next = q / yH; oh = q - next * yH; q = next;
+   next = q / yC; c  = q - next * yC; b = next;
+ }
 
- INDEX2COORDS(yInd, rank, yShape, coords);
+ const LongType yOffset = yDenseC ? yInd : (b * ys0 + c * ys1 + oh * ys2 + ow * ys3);
 
- LongType yOffset;
- COORDS2INDEX(rank, yStride, coords, yOffset);
-
- LongType hstart = coords[2] * sH - pH;
- LongType wstart = coords[3] * sW - pW;
+ LongType hstart = oh * sH - pH;
+ LongType wstart = ow * sW - pW;
  LongType hend = hstart + kHeff;
  LongType wend = wstart + kWeff;
- if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
- if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
- if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
- if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
+ if (hstart < 0) hstart = (dH == 1) ? 0 : hstart + dH * ((-hstart + dH - 1) / dH);
+ if (wstart < 0) wstart = (dW == 1) ? 0 : wstart + dW * ((-wstart + dW - 1) / dW);
+ if (hend > iH)  hend   = (dH == 1) ? iH : hend - dH * ((hend - iH + dH - 1) / dH);
+ if (wend > iW)  wend   = (dW == 1) ? iW : wend - dW * ((wend - iW + dW - 1) / dW);
+
+ const T* xSlice = x + (b * xs0 + c * xs1);
+ const bool unitXS3 = (xs3 == 1);
 
  if (poolingMode == 0) {
-   /*** max: ADR 0181 rule 5 / ADR 0182 (the same WindowMaxFold as the CPU kernels): ascending taps, the first
-        in-range tap seeds the fold, the first NaN wins, a tie keeps the first tap. The winner is recorded as its
-        input position; a window with no in-range tap records -1, which no element matches, so it routes no gradient. ***/
    helpers::WindowMaxFold<T> fold;
-   for (coords[2] = hstart; coords[2] < hend; coords[2] += dH) {
-     for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
-       LongType offset;
-       COORDS2INDEX(rank, xStride, coords, offset);
-       fold.offer(x[offset], coords[2] * iW + coords[3]);
+   for (LongType h = hstart; h < hend; h += dH) {
+     const T* xRow = xSlice + h * xs2;
+     const LongType hBase = h * iW;
+     if (unitXS3) {
+       for (LongType w = wstart; w < wend; w += dW) fold.offer(xRow[w], hBase + w);
+     } else {
+       for (LongType w = wstart; w < wend; w += dW) fold.offer(xRow[w * xs3], hBase + w);
      }
    }
    LongType* scratchArgmax = reinterpret_cast<LongType*>(vscratch);
    scratchArgmax[yInd] = fold.index;
  } else {
-   /*** pnorm: the one per-window scale CPU computes before its scatter loop.
-        The power-sum accumulates in AccT (AggregateType<T>) so the per-tap
-        pow() terms cannot wrap the storage width before the single final
-        cast back to T when the scale is written to the scratch buffer. ***/
    using AccT = typename simdOps::AggregateType<T>::type;
+   const AccT pExp = static_cast<AccT>(extraParam0);
    AccT sum = static_cast<AccT>(0.);
-   for (coords[2] = hstart; coords[2] < hend; coords[2] += dH)
-     for (coords[3] = wstart; coords[3] < wend; coords[3] += dW) {
-       LongType offset;
-       COORDS2INDEX(rank, xStride, coords, offset);
-       sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<T, T>(x[offset])), static_cast<AccT>(extraParam0));
+   for (LongType h = hstart; h < hend; h += dH) {
+     const T* xRow = xSlice + h * xs2;
+     if (unitXS3) {
+       for (LongType w = wstart; w < wend; w += dW)
+         sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<T, T>(xRow[w])), pExp);
+     } else {
+       for (LongType w = wstart; w < wend; w += dW)
+         sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<T, T>(xRow[w * xs3])), pExp);
      }
+   }
 
    const AccT scale = static_cast<AccT>(y[yOffset]) *
                       ConvolutionUtils::pnormPoolScale<AccT>(sum, extraParam0, epsilon);
@@ -176,142 +191,131 @@ SD_KERNEL static void pooling2dBPGatherCuda(const void* vx, const LongType* xSha
  const T* y = reinterpret_cast<const T*>(vy);
  T* z = reinterpret_cast<T*>(vz);
 
- __shared__ LongType rank, kHeff, kWeff, iH, iW, oH, oW, kProd;
- __shared__ LongType zLen, *sharedMem;
- __shared__ LongType* xStride;
- __shared__ LongType* yShape;
- __shared__ LongType* yStride;
- __shared__ LongType* zShape;
- __shared__ LongType* zStride;
- __shared__ LongType yDenseStride[4];
+ __shared__ LongType kHeff, kWeff, zC, iH, iW, oH, oW, kProd, zLen;
+ __shared__ LongType xs0, xs1, xs2, xs3;
+ __shared__ LongType ys0, ys1, ys2, ys3;
+ __shared__ LongType zs0, zs1, zs2, zs3;
+ __shared__ LongType yd0, yd1;
+ __shared__ bool zDenseC;
 
  if (threadIdx.x == 0) {
-   extern __shared__ unsigned char shmem[];
-   sharedMem = reinterpret_cast<LongType*>(shmem);
-
    zLen = shape::length(zShapeInfo);
-   rank = 4;
 
    kHeff = kH + (kH - 1) * (dH - 1);
    kWeff = kW + (kW - 1) * (dW - 1);
 
-   iH = zShapeInfo[3];
-   iW = zShapeInfo[4];
-   oH = yShapeInfo[3];
-   oW = yShapeInfo[4];
+   const LongType* xStride = shape::stride(xShapeInfo);
+   const LongType* yShape = shape::shapeOf(yShapeInfo);
+   const LongType* yStride = shape::stride(yShapeInfo);
+   const LongType* zShape = shape::shapeOf(zShapeInfo);
+   const LongType* zStride = shape::stride(zShapeInfo);
+
+   zC = zShape[1];
+   iH = zShape[2];
+   iW = zShape[3];
+   oH = yShape[2];
+   oW = yShape[3];
 
    kProd = kH * kW;
 
-   xStride = shape::stride(xShapeInfo);
-   yShape = shape::shapeOf(yShapeInfo);
-   yStride = shape::stride(yShapeInfo);
-   zShape = shape::shapeOf(zShapeInfo);
-   zStride = shape::stride(zShapeInfo);
+   xs0 = xStride[0]; xs1 = xStride[1]; xs2 = xStride[2]; xs3 = xStride[3];
+   ys0 = yStride[0]; ys1 = yStride[1]; ys2 = yStride[2]; ys3 = yStride[3];
+   zs0 = zStride[0]; zs1 = zStride[1]; zs2 = zStride[2]; zs3 = zStride[3];
 
-   // Dense (C-contiguous) strides implied by yShape's own dimension sizes --
-   // used only to address the pass-1 scratch buffer with the same canonical
-   // row-major numbering INDEX2COORDS/COORDS2INDEX already impose on the
-   // scan kernel's own yInd loop variable, independent of gradO's actual
-   // (possibly non-contiguous) memory strides.
-   yDenseStride[3] = 1;
-   yDenseStride[2] = yShape[3];
-   yDenseStride[1] = yDenseStride[2] * yShape[2];
-   yDenseStride[0] = yDenseStride[1] * yShape[1];
+   yd1 = oH * oW;
+   yd0 = yShape[1] * yd1;
+   zDenseC = (zs3 == 1 && zs2 == iW && zs1 == iH * iW && zs0 == zC * iH * iW);
  }
  __syncthreads();
 
  const LongType zInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-
  if (zInd >= zLen) return;
 
- auto coords = sharedMem + threadIdx.x * rank;
-
- INDEX2COORDS(zInd, rank, zShape, coords);
-
- LongType zOffset;
- COORDS2INDEX(rank, zStride, coords, zOffset);
-
- const LongType ih = coords[2];
- const LongType iw = coords[3];
-
- T xVal = static_cast<T>(0.);
- if (poolingMode == 2) {
-   LongType xOffset;
-   COORDS2INDEX(rank, xStride, coords, xOffset);
-   xVal = x[xOffset];
+ LongType b, c, ih, iw;
+ if (zLen <= 0xFFFFFFFFLL) {
+   uint32_t q = static_cast<uint32_t>(zInd);
+   const uint32_t uiW = static_cast<uint32_t>(iW);
+   const uint32_t uiH = static_cast<uint32_t>(iH);
+   const uint32_t uzC = static_cast<uint32_t>(zC);
+   uint32_t next = q / uiW; iw = q - next * uiW; q = next;
+   next = q / uiH; ih = q - next * uiH; q = next;
+   next = q / uzC; c  = q - next * uzC; b = next;
+ } else {
+   LongType q = zInd;
+   LongType next = q / iW; iw = q - next * iW; q = next;
+   next = q / iH; ih = q - next * iH; q = next;
+   next = q / zC; c  = q - next * zC; b = next;
  }
 
- // Every covering window's contribution is summed in AccT = AggregateType<T> (float for HALF/BFLOAT16, a 32-bit integer for
- // the 8/16-bit integer types, T itself for FLOAT/DOUBLE/INT32/INT64/UINT32/UINT64) and cast to T once, at the store below.
- // The max and p-norm addends are still computed in T and widened exactly; the avg addend is formed in AccT below.
+ const LongType zOffset = zDenseC ? zInd : (b * zs0 + c * zs1 + ih * zs2 + iw * zs3);
+
  using AccT = typename simdOps::AggregateType<T>::type;
+ AccT pnormFactor = static_cast<AccT>(0.);
+ if (poolingMode == 2) {
+   const T xVal = x[b * xs0 + c * xs1 + ih * xs2 + iw * xs3];
+   if (xVal == static_cast<T>(0)) {
+     z[zOffset] = static_cast<T>(0.);
+     return;
+   }
+   const AccT absX = static_cast<AccT>(math::sd_abs<T, T>(xVal));
+   pnormFactor = math::sd_pow<AccT, AccT, AccT>(absX, static_cast<AccT>(extraParam0 - 1)) *
+                 static_cast<AccT>(math::sd_sgn<T, T>(xVal));
+ }
+
  AccT acc = static_cast<AccT>(0.);
+ const LongType bcYOff = b * ys0 + c * ys1;
+ const LongType bcDenseOff = b * yd0 + c * yd1;
+ const LongType tapPos = ih * iW + iw;
 
  for (LongType khFull = kH - 1; khFull >= 0; --khFull) {
    const LongType hNumerator = ih + pH - khFull * dH;
-   if (hNumerator % sH != 0) continue;
-   const LongType oh = hNumerator / sH;
+   LongType oh;
+   if (sH == 1) {
+     oh = hNumerator;
+   } else {
+     if (hNumerator % sH != 0) continue;
+     oh = hNumerator / sH;
+   }
    if (oh < 0 || oh >= oH) continue;
+
+   const LongType hYOff = bcYOff + oh * ys2;
+   const LongType hDenseOff = bcDenseOff + oh * oW;
 
    for (LongType kwFull = kW - 1; kwFull >= 0; --kwFull) {
      const LongType wNumerator = iw + pW - kwFull * dW;
-     if (wNumerator % sW != 0) continue;
-     const LongType ow = wNumerator / sW;
+     LongType ow;
+     if (sW == 1) {
+       ow = wNumerator;
+     } else {
+       if (wNumerator % sW != 0) continue;
+       ow = wNumerator / sW;
+     }
      if (ow < 0 || ow >= oW) continue;
 
-     // coords[0]/coords[1] (b, c) were set by INDEX2COORDS above and are
-     // never touched again; only the spatial slots move to this candidate
-     // window.
-     coords[2] = oh;
-     coords[3] = ow;
-     LongType yOffset;
-     COORDS2INDEX(rank, yStride, coords, yOffset);
-
      if (poolingMode == 0) {
-       /*** max: this window's gradient routes here iff this tap was its
-            recorded winner ***/
-       LongType densePos;
-       COORDS2INDEX(rank, yDenseStride, coords, densePos);
        const LongType* scratchArgmax = reinterpret_cast<const LongType*>(vscratch);
-       if (scratchArgmax[densePos] != ih * iW + iw) continue;
-       acc += static_cast<AccT>(y[yOffset]);
+       if (scratchArgmax[hDenseOff + ow] != tapPos) continue;
+       acc += static_cast<AccT>(y[hYOff + ow * ys3]);
      } else if (poolingMode == 1) {
-       /*** avg: pure function of gradO + window geometry, no scratch needed.
-            Divisor uses dH/dW directly rather than CPU's stride-scaled
-            (hend-hstart)/gIStep2 -- since both are the same ratio with a
-            common stride factor that cancels exactly in double arithmetic,
-            this is bit-identical to CPU's result while avoiding any
-            dependency on gradI's own strides inside this kernel. ***/
        LongType hstart = oh * sH - pH;
        LongType wstart = ow * sW - pW;
        LongType hend = hstart + kHeff;
        LongType wend = wstart + kWeff;
-       if (hstart < 0) hstart += dH * ((-hstart + dH - 1) / dH);
-       if (wstart < 0) wstart += dW * ((-wstart + dW - 1) / dW);
-       if (hend > iH) hend -= dH * ((hend - iH + dH - 1) / dH);
-       if (wend > iW) wend -= dW * ((wend - iW + dW - 1) / dW);
+       if (hstart < 0) hstart = (dH == 1) ? 0 : hstart + dH * ((-hstart + dH - 1) / dH);
+       if (wstart < 0) wstart = (dW == 1) ? 0 : wstart + dW * ((-wstart + dW - 1) / dW);
+       if (hend > iH)  hend   = (dH == 1) ? iH : hend - dH * ((hend - iH + dH - 1) / dH);
+       if (wend > iW)  wend   = (dW == 1) ? iW : wend - dW * ((wend - iW + dW - 1) / dW);
 
-       // Addend in AccT: AccT(gradO) / AccT(divisor), the divisor exact in AccT; same value as the CPU path
-       // (convolutions_pooling2dBP.cpp) and the reference gather (PoolingTemplates.h).
-       AccT val = static_cast<AccT>(y[yOffset]);
+       AccT val = static_cast<AccT>(y[hYOff + ow * ys3]);
        if (extraParam0 == 0)  // Exclude padding
-         val /= static_cast<AccT>(math::sd_ceil<double, AccT>(static_cast<double>(hend - hstart) / static_cast<double>(dH))) *
-                static_cast<AccT>(math::sd_ceil<double, AccT>(static_cast<double>(wend - wstart) / static_cast<double>(dW)));
+         val /= static_cast<AccT>(helpers::poolWindowTaps(hstart, hend, dH)) *
+                static_cast<AccT>(helpers::poolWindowTaps(wstart, wend, dW));
        else if (extraParam0 == 1)  // Include padding
          val /= static_cast<AccT>(kProd);
-       // extraParam0 not in {0,1}: no division, same as CPU native.
        acc += val;
      } else {
-       /*** pnorm: scale was computed once per window by the scan pass; this
-            element's own x value is the same for every covering window. ***/
-       LongType densePos;
-       COORDS2INDEX(rank, yDenseStride, coords, densePos);
-       if (xVal == static_cast<T>(0)) continue;
        const AccT* scratchScale = reinterpret_cast<const AccT*>(vscratch);
-       const AccT scale = scratchScale[densePos];
-       const AccT absX = static_cast<AccT>(math::sd_abs<T, T>(xVal));
-       acc += scale * math::sd_pow<AccT, AccT, AccT>(absX, static_cast<AccT>(extraParam0 - 1)) *
-              static_cast<AccT>(math::sd_sgn<T, T>(xVal));
+       acc += scratchScale[hDenseOff + ow] * pnormFactor;
      }
    }
  }
