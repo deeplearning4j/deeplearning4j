@@ -4114,13 +4114,18 @@ else
             print_colored "green" "Patched Ninja build files: removed $MATCH_COUNT MSVC PDB flag occurrences ($REMAINING remaining)"
             # Keep heavy_compile strictly for CUDA (.cu) edges; let C/C++ (.cpp) edges run in
             # light_compile (full NPROC) so 879 host C++ files and sccache hits are not serialized.
-            if grep -q '^pool light_compile$' build.ninja 2>/dev/null && grep -q '^  pool = heavy_compile$' build.ninja 2>/dev/null; then
-                awk '
+            # Match CRLF-safely because CMake's Ninja generator writes \r\n on Windows.
+            if grep -Eq '^pool light_compile[[:space:]]*$' build.ninja CMakeFiles/rules.ninja rules.ninja 2>/dev/null \
+                && grep -Eq '^  pool = heavy_compile[[:space:]]*$' build.ninja 2>/dev/null; then
+                MOVED_CXX=$(awk '
+                    { cr = (/\r$/ ? "\r" : ""); sub(/\r$/, "") }
                     /^build / { in_cxx = ($0 ~ /: (C|CXX)_COMPILER__/) }
                     in_cxx && /^  pool = heavy_compile$/ { sub(/heavy_compile/, "light_compile"); moved++ }
-                    { print }
-                    END { if (moved > 0) printf("Moved %d C/C++ compile edges from heavy_compile to light_compile\n", moved) > "/dev/stderr" }
-                ' build.ninja > build.ninja.pooltmp && mv build.ninja.pooltmp build.ninja
+                    { printf "%s%s\n", $0, cr }
+                    END { print (moved + 0) > "/dev/stderr" }
+                ' build.ninja 2>&1 > build.ninja.pooltmp)
+                mv build.ninja.pooltmp build.ninja
+                print_colored "green" "Moved $MOVED_CXX C/C++ compile edges from heavy_compile to light_compile"
             fi
         fi
     fi
