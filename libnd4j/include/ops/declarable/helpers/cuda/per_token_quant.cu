@@ -90,31 +90,46 @@ SD_KERNEL void perTokenQuantFp8Kernel(
     if (token >= numTokens) return;
 
     __shared__ ::functions::indexreduce::IndexValue<float> foldScratch[POSITIONAL_REDUCE_MAX_WARPS];
+    constexpr int kPtqRegCap = 16;
+    const bool useRegCache = hiddenDim <= static_cast<LongType>(blockDim.x) * kPtqRegCap;
+    float regVal[kPtqRegCap];
 
     const T* tokenInput = input + token * inStrides.row;
     int8_t* tokenOut = quantized + token * quantStrides.row;
 
     // Pass 1: the per-token absolute maximum, NaN-first (abs_max_fold.h), on every thread
     AbsMaxFold<float> threadFold;
-    for (LongType i = threadIdx.x; i < hiddenDim; i += blockDim.x) {
-        threadFold.offer(static_cast<float>(tokenInput[i * inStrides.column]), i);
+    if (useRegCache) {
+        int k = 0;
+        for (LongType i = threadIdx.x; i < hiddenDim; i += blockDim.x, ++k) {
+            const float v = static_cast<float>(tokenInput[i * inStrides.column]);
+            regVal[k] = v;
+            threadFold.offer(v, i);
+        }
+    } else {
+        for (LongType i = threadIdx.x; i < hiddenDim; i += blockDim.x) {
+            threadFold.offer(static_cast<float>(tokenInput[i * inStrides.column]), i);
+        }
     }
 
+    // blockAllMergeAbsMaxFold delivers tokenMax to every thread; compute tokenScale uniformly without an extra barrier.
     const float tokenMax = blockAllMergeAbsMaxFold<float>(threadFold, foldScratch);
-
-    __shared__ float tokenScale;
-
+    const float tokenScale = fp8ScaleFromAbsMax(tokenMax, fp8Format);
     if (threadIdx.x == 0) {
-        // scale = absmax / FP8_MAX (1 for an all-zero row)
-        tokenScale = fp8ScaleFromAbsMax(tokenMax, fp8Format);
         scales[token * scaleStride] = tokenScale;
     }
-    __syncthreads();
 
     // Pass 2: the FP8 code of every element / scale (round to nearest even, saturating), stored as its raw byte
-    for (LongType i = threadIdx.x; i < hiddenDim; i += blockDim.x) {
-        tokenOut[i * quantStrides.column] =
-            quantizeFp8(static_cast<float>(tokenInput[i * inStrides.column]), tokenScale, fp8Format);
+    if (useRegCache) {
+        int k = 0;
+        for (LongType i = threadIdx.x; i < hiddenDim; i += blockDim.x, ++k) {
+            tokenOut[i * quantStrides.column] = quantizeFp8(regVal[k], tokenScale, fp8Format);
+        }
+    } else {
+        for (LongType i = threadIdx.x; i < hiddenDim; i += blockDim.x) {
+            tokenOut[i * quantStrides.column] =
+                quantizeFp8(static_cast<float>(tokenInput[i * inStrides.column]), tokenScale, fp8Format);
+        }
     }
 }
 
@@ -145,10 +160,23 @@ SD_KERNEL void perTokenQuantFp8WarpLocalKernel(
     const T* tokenInput = input + token * inStrides.row;
     int8_t* tokenOut = quantized + token * quantStrides.row;
 
+    constexpr int kPtqWarpRegCap = 8;
+    const bool useRegCache = hiddenDim <= static_cast<LongType>(PTQ_WARP_SIZE) * kPtqWarpRegCap;
+    float regVal[kPtqWarpRegCap];
+
     // Pass 1: the absolute maximum, NaN-first (abs_max_fold.h); the warp merge leaves it on every lane
     AbsMaxFold<float> laneFold;
-    for (LongType i = lane; i < hiddenDim; i += PTQ_WARP_SIZE) {
-        laneFold.offer(static_cast<float>(tokenInput[i * inStrides.column]), i);
+    if (useRegCache) {
+        int k = 0;
+        for (LongType i = lane; i < hiddenDim; i += PTQ_WARP_SIZE, ++k) {
+            const float v = static_cast<float>(tokenInput[i * inStrides.column]);
+            regVal[k] = v;
+            laneFold.offer(v, i);
+        }
+    } else {
+        for (LongType i = lane; i < hiddenDim; i += PTQ_WARP_SIZE) {
+            laneFold.offer(static_cast<float>(tokenInput[i * inStrides.column]), i);
+        }
     }
     warpAllMergeAbsMaxFold<float>(laneFold);
 
@@ -160,9 +188,16 @@ SD_KERNEL void perTokenQuantFp8WarpLocalKernel(
     }
 
     // Pass 2: the FP8 code of every element / scale (round to nearest even, saturating), stored as its raw byte
-    for (LongType i = lane; i < hiddenDim; i += PTQ_WARP_SIZE) {
-        tokenOut[i * quantStrides.column] =
-            quantizeFp8(static_cast<float>(tokenInput[i * inStrides.column]), tokenScale, fp8Format);
+    if (useRegCache) {
+        int k = 0;
+        for (LongType i = lane; i < hiddenDim; i += PTQ_WARP_SIZE, ++k) {
+            tokenOut[i * quantStrides.column] = quantizeFp8(regVal[k], tokenScale, fp8Format);
+        }
+    } else {
+        for (LongType i = lane; i < hiddenDim; i += PTQ_WARP_SIZE) {
+            tokenOut[i * quantStrides.column] =
+                quantizeFp8(static_cast<float>(tokenInput[i * inStrides.column]), tokenScale, fp8Format);
+        }
     }
 }
 

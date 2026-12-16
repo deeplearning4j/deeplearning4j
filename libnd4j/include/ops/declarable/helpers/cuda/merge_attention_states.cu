@@ -96,14 +96,6 @@ SD_KERNEL __launch_bounds__(128, 4) void mergeAttentionStatesKernel(
     const LongType posIdx = blockIdx.x;
     if (posIdx >= totalPositions) return;
 
-    // Decode position into (batch, head, seq) indices
-    // Layout: [B, H, S, D]
-    const LongType HS = numHeads * seqLen;
-    const LongType batchIdx = posIdx / HS;
-    const LongType remainder = posIdx % HS;
-    const LongType headIdx = remainder / seqLen;
-    const LongType seqIdx = remainder % seqLen;
-
     // LSE layout: [B, H, S]
     const LongType lseOffset = posIdx;
     const AccT lA = static_cast<AccT>(lseA[lseOffset]);

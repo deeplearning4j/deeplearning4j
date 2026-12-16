@@ -125,6 +125,7 @@ SD_KERNEL void applyTokenBitmaskFloat4Kernel(
     const uint32_t* batchMask = bitmask + maskRow * bitmaskWordsPerRow;
 
     const float negInf = -1e30f;
+    const float4 negInf4 = make_float4(negInf, negInf, negInf, negInf);
 
     for (LongType wordIdx = threadIdx.x; wordIdx < bitmaskWordsPerRow; wordIdx += blockDim.x) {
         uint32_t maskWord = batchMask[wordIdx];
@@ -132,6 +133,30 @@ SD_KERNEL void applyTokenBitmaskFloat4Kernel(
         if (maskWord == 0xFFFFFFFF) continue;
 
         LongType tokenBase = wordIdx * 32;
+
+        // Write-only fast path when all 32 tokens in this word are disallowed (common in grammar/JSON decoding).
+        if (maskWord == 0) {
+            if (tokenBase + 31 < vocabSize) {
+                float4* ptr = reinterpret_cast<float4*>(batchLogits + tokenBase);
+#pragma unroll
+                for (int group = 0; group < 8; group++) {
+                    ptr[group] = negInf4;
+                }
+            } else {
+                for (int group = 0; group < 8; group++) {
+                    LongType groupBase = tokenBase + group * 4;
+                    if (groupBase + 3 < vocabSize) {
+                        *reinterpret_cast<float4*>(batchLogits + groupBase) = negInf4;
+                    } else {
+                        for (int bit = group * 4; bit < 32 && (tokenBase + bit) < vocabSize; bit++) {
+                            batchLogits[tokenBase + bit] = negInf;
+                        }
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
 
         // Process 4 floats at a time (128 bits = float4)
         for (int group = 0; group < 8; group++) {
@@ -150,8 +175,14 @@ SD_KERNEL void applyTokenBitmaskFloat4Kernel(
             uint32_t groupBits = (maskWord >> (group * 4)) & 0xF;
             if (groupBits == 0xF) continue;  // All 4 allowed
 
-            // Load, mask, store
             float4* ptr = reinterpret_cast<float4*>(batchLogits + groupBase);
+            if (groupBits == 0) {
+                // All 4 disallowed: write-only store avoids unnecessary DRAM read.
+                *ptr = negInf4;
+                continue;
+            }
+
+            // Load, mask, store
             float4 vals = *ptr;
 
             if ((groupBits & 1) == 0) vals.x = negInf;
@@ -171,7 +202,7 @@ static void launchApplyTokenBitmask_(dim3 dims, int threads, cudaStream_t stream
                                      LongType batchSize, LongType vocabSize,
                                      LongType bitmaskWordsPerRow) {
     if constexpr (std::is_same<T, float>::value) {
-        if (vocabSize % 4 == 0) {
+        if ((vocabSize & 3) == 0 && (reinterpret_cast<uintptr_t>(logitsBuf) & 15u) == 0) {
             applyTokenBitmaskFloat4Kernel<<<dims.x, threads, dims.z, stream>>>(
                 reinterpret_cast<float*>(logitsBuf),
                 bitmaskBuf, indicesPtr, batchSize, vocabSize, bitmaskWordsPerRow);
