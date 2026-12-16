@@ -44,14 +44,10 @@ static SD_KERNEL void col2imCuda(const void* columns, const LongType* colShapeIn
   const T* col = reinterpret_cast<const T*>(columns);
   T* im = reinterpret_cast<T*>(image);
 
-  __shared__ LongType kH, kW, oH, oW;
-  __shared__ LongType imLen;
-  __shared__ LongType imRank;
-  __shared__ LongType colRank;
-  __shared__ LongType* imShape;
-  __shared__ LongType* colShape;
-  __shared__ LongType* imStride;
-  __shared__ LongType* colStride;
+  __shared__ LongType kH, kW, oH, oW, iC, iH, iW, imLen;
+  __shared__ LongType is0, is1, is2, is3;
+  __shared__ LongType cs0, cs1, cs2, cs3, cs4, cs5;
+  __shared__ bool imDenseC;
 
   if (threadIdx.x == 0) {
     kH = dH * (colShapeInfo[3] - 1) + 1;
@@ -60,29 +56,55 @@ static SD_KERNEL void col2imCuda(const void* columns, const LongType* colShapeIn
     oW = colShapeInfo[6];
     imLen = shape::length(imShapeInfo);
 
-    // Cache shape information
-    imRank = shape::rank(imShapeInfo);
-    colRank = shape::rank(colShapeInfo);
-    imShape = shape::shapeOf(imShapeInfo);
-    colShape = shape::shapeOf(colShapeInfo);
-    imStride = shape::stride(imShapeInfo);
-    colStride = shape::stride(colShapeInfo);
+    const LongType* imShape = shape::shapeOf(imShapeInfo);
+    const LongType* imStride = shape::stride(imShapeInfo);
+    const LongType* colStride = shape::stride(colShapeInfo);
+
+    iC = imShape[1];
+    iH = imShape[2];
+    iW = imShape[3];
+
+    is0 = imStride[0];
+    is1 = imStride[1];
+    is2 = imStride[2];
+    is3 = imStride[3];
+
+    cs0 = colStride[0];
+    cs1 = colStride[1];
+    cs2 = colStride[2];
+    cs3 = colStride[3];
+    cs4 = colStride[4];
+    cs5 = colStride[5];
+
+    imDenseC = (is3 == 1 && is2 == iW && is1 == iH * iW && is0 == iC * iH * iW);
   }
   __syncthreads();
 
-  LongType coords[SD_MAX_RANK];
-
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const bool useU32 = (imLen <= 0xFFFFFFFFLL);
+  const bool unitDilation = (dH == 1 && dW == 1);
 
   for (LongType i = tid; i < imLen; i += step) {
-    INDEX2COORDS(i, imRank, imShape, coords);
+    LongType b, c, ih, iw;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      const uint32_t uiW = static_cast<uint32_t>(iW);
+      const uint32_t uiH = static_cast<uint32_t>(iH);
+      const uint32_t uiC = static_cast<uint32_t>(iC);
+      uint32_t next = q / uiW; iw = q - next * uiW; q = next;
+      next = q / uiH; ih = q - next * uiH; q = next;
+      next = q / uiC; c  = q - next * uiC; b = next;
+    } else {
+      LongType q = i;
+      LongType next = q / iW; iw = q - next * iW; q = next;
+      next = q / iH; ih = q - next * iH; q = next;
+      next = q / iC; c  = q - next * iC; b = next;
+    }
 
-    LongType imOffset;
-    COORDS2INDEX(imRank, imStride, coords, imOffset);
-
-    const LongType imH = coords[2] + pH;
-    const LongType imW = coords[3] + pW;
+    const LongType imOffset = imDenseC ? i : (b * is0 + c * is1 + ih * is2 + iw * is3);
+    const LongType imH = ih + pH;
+    const LongType imW = iw + pW;
 
     const LongType colHstart = (imH < kH) ? 0 : (imH - kH) / sH + 1;
     const LongType colWstart = (imW < kW) ? 0 : (imW - kW) / sW + 1;
@@ -90,32 +112,31 @@ static SD_KERNEL void col2imCuda(const void* columns, const LongType* colShapeIn
     const LongType colHend = sd::math::sd_min<LongType>(imH / sH + 1, oH);
     const LongType colWend = sd::math::sd_min<LongType>(imW / sW + 1, oW);
 
-    // Save batch and channel coords (not modified by inner loop)
-    const LongType bCoord = coords[0];
-    const LongType cCoord = coords[1];
-
+    const LongType bcColOff = b * cs0 + c * cs1;
     AccT val = static_cast<AccT>(0);
 
-    for (coords[4] = colHstart; coords[4] < colHend; ++coords[4]) {
-      coords[2] = imH - coords[4] * sH;
-      if (coords[2] % dH != 0) continue;
-      coords[2] /= dH;  // Convert dilated offset to non-dilated kernel index
-
-      for (coords[5] = colWstart; coords[5] < colWend; ++coords[5]) {
-        coords[3] = imW - coords[5] * sW;
-        if (coords[3] % dW != 0) continue;
-        coords[3] /= dW;  // Convert dilated offset to non-dilated kernel index
-
-        LongType colOffset;
-        COORDS2INDEX(colRank, colStride, coords, colOffset);
-
-        val += static_cast<AccT>(col[colOffset]);
+    if (unitDilation) {
+      for (LongType oh = colHstart; oh < colHend; ++oh) {
+        const LongType kh = imH - oh * sH;
+        const LongType hColOff = bcColOff + kh * cs2 + oh * cs4;
+        for (LongType ow = colWstart; ow < colWend; ++ow) {
+          const LongType kw = imW - ow * sW;
+          val += static_cast<AccT>(col[hColOff + kw * cs3 + ow * cs5]);
+        }
+      }
+    } else {
+      for (LongType oh = colHstart; oh < colHend; ++oh) {
+        const LongType khRem = imH - oh * sH;
+        if (khRem % dH != 0) continue;
+        const LongType hColOff = bcColOff + (khRem / dH) * cs2 + oh * cs4;
+        for (LongType ow = colWstart; ow < colWend; ++ow) {
+          const LongType kwRem = imW - ow * sW;
+          if (kwRem % dW != 0) continue;
+          val += static_cast<AccT>(col[hColOff + (kwRem / dW) * cs3 + ow * cs5]);
+        }
       }
     }
 
-    // Restore coords for next iteration's INDEX2COORDS
-    coords[0] = bCoord;
-    coords[1] = cCoord;
     im[imOffset] = static_cast<T>(val);
   }
 }

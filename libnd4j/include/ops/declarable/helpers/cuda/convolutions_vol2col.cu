@@ -40,55 +40,91 @@ static SD_KERNEL void vol2colCuda(const void* volume, const LongType* volShapeIn
   const T* vol = reinterpret_cast<const T*>(volume);
   T* col = reinterpret_cast<T*>(columns);
 
-  __shared__ LongType colRank, volRank, colLen;
-  __shared__ LongType iD, iH, iW;
-  __shared__ const LongType *volShape, *volStride, *colShape, *colStride;
+  __shared__ LongType iC, kD, kH, kW, oD, oH, oW, iD, iH, iW, colLen;
+  __shared__ LongType cs0, cs1, cs2, cs3, cs4, cs5, cs6, cs7;
+  __shared__ LongType vs0, vs1, vs2, vs3, vs4;
+  __shared__ bool colDenseC;
 
   if (threadIdx.x == 0) {
-    volRank = 5;
-    colRank = 8;
-
-    volShape = shape::shapeOf(volShapeInfo);
-    volStride = shape::stride(volShapeInfo);
-
-    colShape = shape::shapeOf(colShapeInfo);
-    colStride = shape::stride(colShapeInfo);
+    const LongType* volShape = shape::shapeOf(volShapeInfo);
+    const LongType* volStride = shape::stride(volShapeInfo);
+    const LongType* colShape = shape::shapeOf(colShapeInfo);
+    const LongType* colStride = shape::stride(colShapeInfo);
 
     colLen = shape::length(colShapeInfo);
+    iC = colShape[1];
+    kD = colShape[2];
+    kH = colShape[3];
+    kW = colShape[4];
+    oD = colShape[5];
+    oH = colShape[6];
+    oW = colShape[7];
 
     iD = volShape[2];
     iH = volShape[3];
     iW = volShape[4];
+
+    cs0 = colStride[0]; cs1 = colStride[1]; cs2 = colStride[2]; cs3 = colStride[3];
+    cs4 = colStride[4]; cs5 = colStride[5]; cs6 = colStride[6]; cs7 = colStride[7];
+
+    vs0 = volStride[0]; vs1 = volStride[1]; vs2 = volStride[2]; vs3 = volStride[3]; vs4 = volStride[4];
+
+    const LongType s6 = oW;
+    const LongType s5 = oH * s6;
+    const LongType s4 = oD * s5;
+    const LongType s3 = kW * s4;
+    const LongType s2 = kH * s3;
+    const LongType s1 = kD * s2;
+    const LongType s0 = iC * s1;
+    colDenseC = (cs7 == 1 && cs6 == s6 && cs5 == s5 && cs4 == s4 &&
+                 cs3 == s3 && cs2 == s2 && cs1 == s1 && cs0 == s0);
   }
   __syncthreads();
 
   const LongType colInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-
   if (colInd >= colLen) return;
 
-  extern __shared__ LongType sharedMem[];
-  auto coords = sharedMem + threadIdx.x * colRank;
+  LongType b, c, kd, kh, kw, od, oh, ow;
+  if (colLen <= 0xFFFFFFFFLL) {
+    uint32_t q = static_cast<uint32_t>(colInd);
+    const uint32_t uoW = static_cast<uint32_t>(oW);
+    const uint32_t uoH = static_cast<uint32_t>(oH);
+    const uint32_t uoD = static_cast<uint32_t>(oD);
+    const uint32_t ukW = static_cast<uint32_t>(kW);
+    const uint32_t ukH = static_cast<uint32_t>(kH);
+    const uint32_t ukD = static_cast<uint32_t>(kD);
+    const uint32_t uiC = static_cast<uint32_t>(iC);
+    uint32_t next = q / uoW; ow = q - next * uoW; q = next;
+    next = q / uoH; oh = q - next * uoH; q = next;
+    next = q / uoD; od = q - next * uoD; q = next;
+    next = q / ukW; kw = q - next * ukW; q = next;
+    next = q / ukH; kh = q - next * ukH; q = next;
+    next = q / ukD; kd = q - next * ukD; q = next;
+    next = q / uiC; c  = q - next * uiC; b = next;
+  } else {
+    LongType q = colInd;
+    LongType next = q / oW; ow = q - next * oW; q = next;
+    next = q / oH; oh = q - next * oH; q = next;
+    next = q / oD; od = q - next * oD; q = next;
+    next = q / kW; kw = q - next * kW; q = next;
+    next = q / kH; kh = q - next * kH; q = next;
+    next = q / kD; kd = q - next * kD; q = next;
+    next = q / iC; c  = q - next * iC; b = next;
+  }
 
-  INDEX2COORDS(colInd, colRank, colShape, coords);
+  const LongType colOffset =
+      colDenseC ? colInd : (b * cs0 + c * cs1 + kd * cs2 + kh * cs3 + kw * cs4 + od * cs5 + oh * cs6 + ow * cs7);
 
-  LongType colOffset;
-  COORDS2INDEX(colRank, colStride, coords, colOffset);
+  const LongType volDep = -pD + kd * dD + od * sD;
+  const LongType volRow = -pH + kh * dH + oh * sH;
+  const LongType volCol = -pW + kw * dW + ow * sW;
 
-  // Compute volumetric indices
-  const auto volDep = -pD + coords[2] * dD + coords[5] * sD;
-  const auto volRow = -pH + coords[3] * dH + coords[6] * sH;
-  const auto volCol = -pW + coords[4] * dW + coords[7] * sW;
-
-  if (volDep < 0 || volDep >= iD || volRow < 0 || volRow >= iH || volCol < 0 || volCol >= iW) {
+  if (static_cast<uint64_t>(volDep) >= static_cast<uint64_t>(iD) ||
+      static_cast<uint64_t>(volRow) >= static_cast<uint64_t>(iH) ||
+      static_cast<uint64_t>(volCol) >= static_cast<uint64_t>(iW)) {
     col[colOffset] = static_cast<T>(0.);
   } else {
-    coords[2] = volDep;
-    coords[3] = volRow;
-    coords[4] = volCol;
-
-    LongType volOffset;
-    COORDS2INDEX(volRank, volStride, coords, volOffset);
-    col[colOffset] = vol[volOffset];
+    col[colOffset] = vol[b * vs0 + c * vs1 + volDep * vs2 + volRow * vs3 + volCol * vs4];
   }
 }
 

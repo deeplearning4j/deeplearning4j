@@ -76,34 +76,36 @@ static SD_KERNEL void avgPooling2dCuda(const void *vx, const LongType *xShapeInf
  __syncthreads();
 
  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+ const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+ const bool useU32 = (length <= 0xFFFFFFFFLL);
+ const bool unitDX = (strideX == 1);
 
- for (LongType index = tid; index < length; index += static_cast<LongType>(gridDim.x) * blockDim.x) {
-   const LongType pw = index % oW;
-   const LongType ph = (index / oW) % oH;
-   const LongType c = (index / oW / oH) % iC;
-   const LongType n = index / oW / oH / iC;
+ for (LongType index = tid; index < length; index += step) {
+   LongType n, c, ph, pw;
+   if (useU32) {
+     uint32_t q = static_cast<uint32_t>(index);
+     const uint32_t uoW = static_cast<uint32_t>(oW);
+     const uint32_t uoH = static_cast<uint32_t>(oH);
+     const uint32_t uiC = static_cast<uint32_t>(iC);
+     uint32_t next = q / uoW; pw = q - next * uoW; q = next;
+     next = q / uoH; ph = q - next * uoH; q = next;
+     next = q / uiC; c  = q - next * uiC; n = next;
+   } else {
+     LongType q = index;
+     LongType next = q / oW; pw = q - next * oW; q = next;
+     next = q / oH; ph = q - next * oH; q = next;
+     next = q / iC; c  = q - next * iC; n = next;
+   }
 
    LongType hstart = sH * ph - pH;
    LongType wstart = sW * pw - pW;
    LongType hend = hstart + kHEff;
    LongType wend = wstart + kWEff;
 
-   if (hstart < 0) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(-hstart) / static_cast<double>(dH));
-     hstart += f * dH;
-   }
-   if (wstart < 0) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(-wstart) / static_cast<double>(dW));
-     wstart += f * dW;
-   }
-   if (hend > iH) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(hend - iH) / static_cast<double>(dH));
-     hend -= f * dH;
-   }
-   if (wend > iW) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(wend - iW) / static_cast<double>(dW));
-     wend -= f * dW;
-   }
+   if (hstart < 0) hstart = (dH == 1) ? 0 : hstart + dH * ((-hstart + dH - 1) / dH);
+   if (wstart < 0) wstart = (dW == 1) ? 0 : wstart + dW * ((-wstart + dW - 1) / dW);
+   if (hend > iH)  hend   = (dH == 1) ? iH : hend - dH * ((hend - iH + dH - 1) / dH);
+   if (wend > iW)  wend   = (dW == 1) ? iW : wend - dW * ((wend - iW + dW - 1) / dW);
 
    // In-range taps (ADR 0181 rule 1: the one shared count, 0 when the window lies in the padding).
    // Accounts for dilation.
@@ -117,8 +119,17 @@ static SD_KERNEL void avgPooling2dCuda(const void *vx, const LongType *xShapeInf
 
    const X *inSlice = x + (n * strideB + c * strideC);
 
-   for (LongType h = hstart; h < hend; h += dH)
-     for (LongType w = wstart; w < wend; w += dW) sum += static_cast<AccT>(inSlice[h * strideY + w * strideX]);
+   if (unitDX) {
+     for (LongType h = hstart; h < hend; h += dH) {
+       const X *inRow = inSlice + h * strideY;
+       for (LongType w = wstart; w < wend; w += dW) sum += static_cast<AccT>(inRow[w]);
+     }
+   } else {
+     for (LongType h = hstart; h < hend; h += dH) {
+       const X *inRow = inSlice + h * strideY;
+       for (LongType w = wstart; w < wend; w += dW) sum += static_cast<AccT>(inRow[w * strideX]);
+     }
+   }
 
    LongType divide_factor = pool_size;  // Case 0: exclude padding
    if (extraParam0 == 1)                // Case 1: include padding
@@ -186,47 +197,61 @@ static SD_KERNEL void pnormPooling2dCuda(const void *vx, const LongType *xShapeI
  __syncthreads();
 
  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+ const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+ const bool useU32 = (length <= 0xFFFFFFFFLL);
+ const bool unitDX = (strideX == 1);
+ using AccT = typename simdOps::AggregateType<Z>::type;
+ const AccT pExp = static_cast<AccT>(extraParam0);
+ const AccT invPExp = static_cast<AccT>(1.0f) / pExp;
 
- for (LongType index = tid; index < length; index += static_cast<LongType>(gridDim.x) * blockDim.x) {
-   const LongType pw = index % oW;
-   const LongType ph = (index / oW) % oH;
-   const LongType c = (index / oW / oH) % iC;
-   const LongType n = index / oW / oH / iC;
+ for (LongType index = tid; index < length; index += step) {
+   LongType n, c, ph, pw;
+   if (useU32) {
+     uint32_t q = static_cast<uint32_t>(index);
+     const uint32_t uoW = static_cast<uint32_t>(oW);
+     const uint32_t uoH = static_cast<uint32_t>(oH);
+     const uint32_t uiC = static_cast<uint32_t>(iC);
+     uint32_t next = q / uoW; pw = q - next * uoW; q = next;
+     next = q / uoH; ph = q - next * uoH; q = next;
+     next = q / uiC; c  = q - next * uiC; n = next;
+   } else {
+     LongType q = index;
+     LongType next = q / oW; pw = q - next * oW; q = next;
+     next = q / oH; ph = q - next * oH; q = next;
+     next = q / iC; c  = q - next * iC; n = next;
+   }
 
    LongType hstart = sH * ph - pH;
    LongType wstart = sW * pw - pW;
    LongType hend = hstart + kHEff;
    LongType wend = wstart + kWEff;
 
-   if (hstart < 0) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(-hstart) / static_cast<double>(dH));
-     hstart += f * dH;
-   }
-   if (wstart < 0) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(-wstart) / static_cast<double>(dW));
-     wstart += f * dW;
-   }
-   if (hend > iH) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(hend - iH) / static_cast<double>(dH));
-     hend -= f * dH;
-   }
-   if (wend > iW) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(wend - iW) / static_cast<double>(dW));
-     wend -= f * dW;
-   }
+   if (hstart < 0) hstart = (dH == 1) ? 0 : hstart + dH * ((-hstart + dH - 1) / dH);
+   if (wstart < 0) wstart = (dW == 1) ? 0 : wstart + dW * ((-wstart + dW - 1) / dW);
+   if (hend > iH)  hend   = (dH == 1) ? iH : hend - dH * ((hend - iH + dH - 1) / dH);
+   if (wend > iW)  wend   = (dW == 1) ? iW : wend - dW * ((wend - iW + dW - 1) / dW);
 
    // Accumulate the power-sum in AccT so the per-tap pow() terms cannot wrap
    // the storage width before the single final cast back to Z.
-   using AccT = typename simdOps::AggregateType<Z>::type;
    AccT sum = static_cast<AccT>(0.0f);
 
    const X *inSlice = x + (n * strideB + c * strideC);
 
-   for (LongType h = hstart; h < hend; h += dH)
-     for (LongType w = wstart; w < wend; w += dW)
-       sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<X,X>(inSlice[h * strideY + w * strideX])), static_cast<AccT>(extraParam0));
+   if (unitDX) {
+     for (LongType h = hstart; h < hend; h += dH) {
+       const X *inRow = inSlice + h * strideY;
+       for (LongType w = wstart; w < wend; w += dW)
+         sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<X,X>(inRow[w])), pExp);
+     }
+   } else {
+     for (LongType h = hstart; h < hend; h += dH) {
+       const X *inRow = inSlice + h * strideY;
+       for (LongType w = wstart; w < wend; w += dW)
+         sum += math::sd_pow<AccT, AccT, AccT>(static_cast<AccT>(math::sd_abs<X,X>(inRow[w * strideX])), pExp);
+     }
+   }
 
-   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = static_cast<Z>(math::sd_pow<AccT, AccT, AccT>(sum, static_cast<AccT>(1.0f) / static_cast<AccT>(extraParam0)));
+   z[n * strideOB + c * strideOC + pw * strideOX + ph * strideOY] = static_cast<Z>(math::sd_pow<AccT, AccT, AccT>(sum, invPExp));
  }
 }
 
@@ -286,34 +311,36 @@ static SD_KERNEL void maxPooling2dCuda(const void *vx, const LongType *xShapeInf
  __syncthreads();
 
  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+ const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+ const bool useU32 = (length <= 0xFFFFFFFFLL);
+ const bool unitDX = (strideX == 1);
 
- for (LongType index = tid; index < length; index += static_cast<LongType>(gridDim.x) * blockDim.x) {
-   const LongType pw = index % oW;
-   const LongType ph = (index / oW) % oH;
-   const LongType c = (index / oW / oH) % iC;
-   const LongType n = index / oW / oH / iC;
+ for (LongType index = tid; index < length; index += step) {
+   LongType n, c, ph, pw;
+   if (useU32) {
+     uint32_t q = static_cast<uint32_t>(index);
+     const uint32_t uoW = static_cast<uint32_t>(oW);
+     const uint32_t uoH = static_cast<uint32_t>(oH);
+     const uint32_t uiC = static_cast<uint32_t>(iC);
+     uint32_t next = q / uoW; pw = q - next * uoW; q = next;
+     next = q / uoH; ph = q - next * uoH; q = next;
+     next = q / uiC; c  = q - next * uiC; n = next;
+   } else {
+     LongType q = index;
+     LongType next = q / oW; pw = q - next * oW; q = next;
+     next = q / oH; ph = q - next * oH; q = next;
+     next = q / iC; c  = q - next * iC; n = next;
+   }
 
    LongType hstart = sH * ph - pH;
    LongType wstart = sW * pw - pW;
    LongType hend = hstart + kHEff;
    LongType wend = wstart + kWEff;
 
-   if (hstart < 0) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(-hstart) / static_cast<double>(dH));
-     hstart += f * dH;
-   }
-   if (wstart < 0) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(-wstart) / static_cast<double>(dW));
-     wstart += f * dW;
-   }
-   if (hend > iH) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(hend - iH) / static_cast<double>(dH));
-     hend -= f * dH;
-   }
-   if (wend > iW) {
-     int f = math::sd_ceil<double, int>(static_cast<double>(wend - iW) / static_cast<double>(dW));
-     wend -= f * dW;
-   }
+   if (hstart < 0) hstart = (dH == 1) ? 0 : hstart + dH * ((-hstart + dH - 1) / dH);
+   if (wstart < 0) wstart = (dW == 1) ? 0 : wstart + dW * ((-wstart + dW - 1) / dW);
+   if (hend > iH)  hend   = (dH == 1) ? iH : hend - dH * ((hend - iH + dH - 1) / dH);
+   if (wend > iW)  wend   = (dW == 1) ? iW : wend - dW * ((wend - iW + dW - 1) / dW);
    // ADR 0181 rule 5 (the same WindowMaxFold as the CPU kernels): the first in-range tap seeds the fold, the first
    // NaN wins with its own bits, a tie keeps the first tap. A window with no in-range tap pools to +0 (rule 1).
    helpers::WindowMaxFold<Z> fold;
@@ -321,9 +348,19 @@ static SD_KERNEL void maxPooling2dCuda(const void *vx, const LongType *xShapeInf
 
    const X *inSlice = x + (n * strideB + c * strideC);
 
-   for (LongType h = hstart; h < hend; h += dH) {
-     for (LongType w = wstart; w < wend; w += dW) {
-       fold.offer(static_cast<Z>(inSlice[h * strideY + w * strideX]), tap++);
+   if (unitDX) {
+     for (LongType h = hstart; h < hend; h += dH) {
+       const X *inRow = inSlice + h * strideY;
+       for (LongType w = wstart; w < wend; w += dW) {
+         fold.offer(static_cast<Z>(inRow[w]), tap++);
+       }
+     }
+   } else {
+     for (LongType h = hstart; h < hend; h += dH) {
+       const X *inRow = inSlice + h * strideY;
+       for (LongType w = wstart; w < wend; w += dW) {
+         fold.offer(static_cast<Z>(inRow[w * strideX]), tap++);
+       }
      }
    }
 

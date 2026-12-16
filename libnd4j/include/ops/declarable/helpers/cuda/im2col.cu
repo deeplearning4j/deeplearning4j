@@ -40,34 +40,85 @@ SD_KERNEL static void im2colCuda(const void *image, void *columns, const LongTyp
   const auto im = reinterpret_cast<const T *>(image);
   auto col = reinterpret_cast<T *>(columns);
 
-  constexpr int colRank = 6;
-  constexpr int imRank = 4;
-  const LongType colLen = shape::length(colShapeInfo);
-  const LongType iH = shape::shapeOf(imShapeInfo)[2];
-  const LongType iW = shape::shapeOf(imShapeInfo)[3];
-  const LongType *colShape = shape::shapeOf(colShapeInfo);
-  const LongType *colStride = shape::stride(colShapeInfo);
-  const LongType *imStride = shape::stride(imShapeInfo);
+  __shared__ LongType iC, kH, kW, oH, oW, iH, iW, colLen;
+  __shared__ LongType cs0, cs1, cs2, cs3, cs4, cs5;
+  __shared__ LongType is0, is1, is2, is3;
+  __shared__ bool colDenseC;
 
-  LongType coords[colRank];
+  if (threadIdx.x == 0) {
+    const LongType *colShape = shape::shapeOf(colShapeInfo);
+    const LongType *colStride = shape::stride(colShapeInfo);
+    const LongType *imShape = shape::shapeOf(imShapeInfo);
+    const LongType *imStride = shape::stride(imShapeInfo);
+
+    colLen = shape::length(colShapeInfo);
+    iC = colShape[1];
+    kH = colShape[2];
+    kW = colShape[3];
+    oH = colShape[4];
+    oW = colShape[5];
+    iH = imShape[2];
+    iW = imShape[3];
+
+    cs0 = colStride[0];
+    cs1 = colStride[1];
+    cs2 = colStride[2];
+    cs3 = colStride[3];
+    cs4 = colStride[4];
+    cs5 = colStride[5];
+
+    is0 = imStride[0];
+    is1 = imStride[1];
+    is2 = imStride[2];
+    is3 = imStride[3];
+
+    const LongType s4 = oW;
+    const LongType s3 = oH * s4;
+    const LongType s2 = kW * s3;
+    const LongType s1 = kH * s2;
+    const LongType s0 = iC * s1;
+    colDenseC = (cs5 == 1 && cs4 == s4 && cs3 == s3 && cs2 == s2 && cs1 == s1 && cs0 == s0);
+  }
+  __syncthreads();
+
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const bool useU32 = (colLen <= 0xFFFFFFFFLL);
+
   for (LongType colInd = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; colInd < colLen;
-       colInd += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    INDEX2COORDS(colInd, colRank, colShape, coords);
+       colInd += step) {
+    LongType b, c, kh, kw, oh, ow;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(colInd);
+      const uint32_t uoW = static_cast<uint32_t>(oW);
+      const uint32_t uoH = static_cast<uint32_t>(oH);
+      const uint32_t ukW = static_cast<uint32_t>(kW);
+      const uint32_t ukH = static_cast<uint32_t>(kH);
+      const uint32_t uiC = static_cast<uint32_t>(iC);
+      uint32_t next = q / uoW; ow = q - next * uoW; q = next;
+      next = q / uoH; oh = q - next * uoH; q = next;
+      next = q / ukW; kw = q - next * ukW; q = next;
+      next = q / ukH; kh = q - next * ukH; q = next;
+      next = q / uiC; c  = q - next * uiC; b = next;
+    } else {
+      LongType q = colInd;
+      LongType next = q / oW; ow = q - next * oW; q = next;
+      next = q / oH; oh = q - next * oH; q = next;
+      next = q / kW; kw = q - next * kW; q = next;
+      next = q / kH; kh = q - next * kH; q = next;
+      next = q / iC; c  = q - next * iC; b = next;
+    }
 
-    // Offsets come from in-range coordinates and each array's own strides, so they address the
-    // array's elements whatever its layout: a view's offsets may exceed its length.
-    LongType colOffset;
-    COORDS2INDEX(colRank, colStride, coords, colOffset);
+    const LongType colOffset =
+        colDenseC ? colInd : (b * cs0 + c * cs1 + kh * cs2 + kw * cs3 + oh * cs4 + ow * cs5);
 
-    coords[2] = (-pH + coords[2] * dH) + coords[4] * sH;  // imH
-    coords[3] = (-pW + coords[3] * dW) + coords[5] * sW;  // imW
+    const LongType imH = (-pH + kh * dH) + oh * sH;
+    const LongType imW = (-pW + kw * dW) + ow * sW;
 
-    if (coords[2] >= iH || coords[3] >= iW || coords[2] < 0 || coords[3] < 0) {
+    if (static_cast<uint64_t>(imH) >= static_cast<uint64_t>(iH) ||
+        static_cast<uint64_t>(imW) >= static_cast<uint64_t>(iW)) {
       col[colOffset] = zeroPadVal;
     } else {
-      LongType imOffset;
-      COORDS2INDEX(imRank, imStride, coords, imOffset);
-      col[colOffset] = im[imOffset];
+      col[colOffset] = im[b * is0 + c * is1 + imH * is2 + imW * is3];
     }
   }
 }
