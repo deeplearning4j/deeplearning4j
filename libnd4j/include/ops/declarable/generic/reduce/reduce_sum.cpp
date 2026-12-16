@@ -23,10 +23,28 @@
 
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/axis.h>
+#include <ops/op_types.h>
 
 #if NOT_EXCLUDED(OP_reduce_sum)
 namespace sd {
 namespace ops {
+
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace {
+template <typename T>
+void reduceSumLastDimPackedC_(NDArray* input, NDArray* output, sd::LongType numRows, sd::LongType rowLen) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  const T* xPtr = input->bufferAsT<T>();
+  T* zPtr = output->bufferAsT<T>();
+  for (sd::LongType r = 0; r < numRows; ++r) {
+    const T* row = xPtr + r * rowLen;
+    AccT s = static_cast<AccT>(0);
+    for (sd::LongType i = 0; i < rowLen; ++i) s += static_cast<AccT>(row[i]);
+    zPtr[r] = static_cast<T>(s);
+  }
+}
+}  // namespace
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(reduce_sum, -1, 1, false, 0, 0) {
@@ -61,7 +79,7 @@ CUSTOM_OP_IMPL(reduce_sum, -1, 1, false, 0, 0) {
   // IEEE-754 summation order bit-for-bit without TadPack lookup or ThreadPool wake overhead.
   if (dimensions.size() == 1 && !input->isEmpty() && !output->isEmpty() &&
       input->dataType() == output->dataType() &&
-      (input->dataType() == DataType::FLOAT32 || input->dataType() == DataType::DOUBLE) &&
+      DataTypeUtils::isR(input->dataType()) &&
       input->ordering() == 'c' && output->ordering() == 'c' &&
       !input->isView() && !output->isView() &&
       input->buffer() != output->buffer() &&
@@ -87,25 +105,8 @@ CUSTOM_OP_IMPL(reduce_sum, -1, 1, false, 0, 0) {
         }
         if (xPackedC && zPackedC) {
           NDArray::preparePrimaryUse({output}, {input});
-          if (input->dataType() == DataType::FLOAT32) {
-            const float* xPtr = input->bufferAsT<float>();
-            float* zPtr = output->bufferAsT<float>();
-            for (sd::LongType r = 0; r < numRows; ++r) {
-              const float* row = xPtr + r * rowLen;
-              float s = 0.0f;
-              for (sd::LongType i = 0; i < rowLen; ++i) s += row[i];
-              zPtr[r] = s;
-            }
-          } else {
-            const double* xPtr = input->bufferAsT<double>();
-            double* zPtr = output->bufferAsT<double>();
-            for (sd::LongType r = 0; r < numRows; ++r) {
-              const double* row = xPtr + r * rowLen;
-              double s = 0.0;
-              for (sd::LongType i = 0; i < rowLen; ++i) s += row[i];
-              zPtr[r] = s;
-            }
-          }
+          BUILD_SINGLE_SELECTOR(input->dataType(), reduceSumLastDimPackedC_,
+                                (input, output, numRows, rowLen), SD_FLOAT_TYPES);
           NDArray::registerPrimaryUse({output}, {input});
           return sd::Status::OK;
         }

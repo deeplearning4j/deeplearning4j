@@ -34,7 +34,9 @@
 #include <ops/declarable/helpers/widened_gradient_operands.h>
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
 #include <execution/Threads.h>
+#include <ops/op_types.h>
 #include <system/env_functions.h>
+#include <system/openmp_pragmas.h>
 #if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 #include <dnnl.hpp>
 #include <graph/kernelspec/OneDnnNumerics.h>
@@ -88,33 +90,24 @@ static __attribute__((target("avx2"))) void xwPlusBAddRowBiasAvx2F32_(
 }
 #endif
 
-static bool xwPlusBCpuFastRowBiasF32_(NDArray* z2d, NDArray* bArr) {
-  if (z2d->dataType() != DataType::FLOAT32 || bArr->dataType() != DataType::FLOAT32) return false;
-  if (!z2d->isMatrix() || z2d->ordering() != 'c') return false;
-  const sd::LongType rows = z2d->sizeAt(0);
-  const sd::LongType cols = z2d->sizeAt(1);
-  if (rows <= 0 || cols <= 0 || bArr->lengthOf() != cols) return false;
-  if ((cols > 1 && z2d->strideAt(1) != 1) || (rows > 1 && z2d->strideAt(0) != cols)) return false;
-  if (bArr->rankOf() == 1 && cols > 1 && bArr->strideAt(0) != 1) return false;
-  if (bArr->rankOf() == 2 && (bArr->sizeAt(0) != 1 || bArr->sizeAt(1) != cols || (cols > 1 && bArr->strideAt(1) != 1))) {
-    return false;
-  }
-  if (bArr->rankOf() > 2) return false;
-
-  NDArray::preparePrimaryUse({z2d}, {z2d, bArr});
-  float* zPtr = z2d->bufferAsT<float>();
-  const float* bPtr = bArr->bufferAsT<float>();
+template <typename T>
+static void xwPlusBAddRowBiasTyped_(NDArray* z2d, NDArray* bArr, sd::LongType rows, sd::LongType cols) {
+  T* zPtr = z2d->bufferAsT<T>();
+  const T* bPtr = bArr->bufferAsT<T>();
   auto addRange = [&](sd::LongType rStart, sd::LongType rStop) {
     const sd::LongType count = rStop - rStart;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-    if (xwPlusBCpuHasAvx2_()) {
-      xwPlusBAddRowBiasAvx2F32_(zPtr + rStart * cols, bPtr, count, cols);
-      return;
+    if constexpr (std::is_same<T, float>::value) {
+      if (xwPlusBCpuHasAvx2_()) {
+        xwPlusBAddRowBiasAvx2F32_(zPtr + rStart * cols, bPtr, count, cols);
+        return;
+      }
     }
 #endif
     for (sd::LongType r = rStart; r < rStop; ++r) {
-      float* zr = zPtr + r * cols;
-      for (sd::LongType c = 0; c < cols; ++c) zr[c] += bPtr[c];
+      T* zr = zPtr + r * cols;
+      PRAGMA_OMP_SIMD
+      for (sd::LongType c = 0; c < cols; ++c) zr[c] = static_cast<T>(static_cast<typename simdOps::AggregateType<T>::type>(zr[c]) + static_cast<typename simdOps::AggregateType<T>::type>(bPtr[c]));
     }
   };
   if (rows <= 1 || rows * cols <= 32768) {
@@ -156,6 +149,23 @@ static bool xwPlusBCpuFastRowBiasF32_(NDArray* z2d, NDArray* bArr) {
       samediff::Threads::parallel_tad(func, 0, rows, 1, std::min<sd::LongType>(rows, physMax));
     }
   }
+}
+
+static bool xwPlusBCpuFastRowBiasF32_(NDArray* z2d, NDArray* bArr) {
+  if (z2d->dataType() != bArr->dataType() || !DataTypeUtils::isR(z2d->dataType())) return false;
+  if (!z2d->isMatrix() || z2d->ordering() != 'c') return false;
+  const sd::LongType rows = z2d->sizeAt(0);
+  const sd::LongType cols = z2d->sizeAt(1);
+  if (rows <= 0 || cols <= 0 || bArr->lengthOf() != cols) return false;
+  if ((cols > 1 && z2d->strideAt(1) != 1) || (rows > 1 && z2d->strideAt(0) != cols)) return false;
+  if (bArr->rankOf() == 1 && cols > 1 && bArr->strideAt(0) != 1) return false;
+  if (bArr->rankOf() == 2 && (bArr->sizeAt(0) != 1 || bArr->sizeAt(1) != cols || (cols > 1 && bArr->strideAt(1) != 1))) {
+    return false;
+  }
+  if (bArr->rankOf() > 2) return false;
+
+  NDArray::preparePrimaryUse({z2d}, {z2d, bArr});
+  BUILD_SINGLE_SELECTOR(z2d->dataType(), xwPlusBAddRowBiasTyped_, (z2d, bArr, rows, cols), SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({z2d}, {z2d, bArr});
   return true;
 }

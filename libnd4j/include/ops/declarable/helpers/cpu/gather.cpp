@@ -342,6 +342,21 @@ namespace helpers {
 // accumulate into) any contribution whose forward index was out of range. Every output element is
 // still written -- the op is a total function, just with a defined-zero branch for bad indices.
 ////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void gather1DFlatTyped_(const void* inRaw, void* outRaw, const sd::LongType* indicesPtr,
+                               sd::LongType numIndices, sd::LongType limit,
+                               sd::LongType inStride, sd::LongType outStride) {
+  const auto* inBuff = reinterpret_cast<const T*>(inRaw);
+  auto* outBuff = reinterpret_cast<T*>(outRaw);
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; i++) {
+      const auto idx = indicesPtr[i];
+      outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : static_cast<T>(0);
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, numIndices);
+}
+
 // checkIndices arms the device record (gather.h). CPU indices are always host-actual, so the generic gather op's
 // host check is the whole CPU check and there is nothing to arm here.
 void gather(sd::LaunchContext* context, NDArray* input, NDArray* indices, NDArray* output,
@@ -422,37 +437,12 @@ void gather(sd::LaunchContext* context, NDArray* input, NDArray* indices, NDArra
       const sd::LongType inStride = input->strideAt(0);
       const sd::LongType outStride = output->rankOf() == 1 ? output->strideAt(0) : 1;
 
-      // Fast path for common type combinations
-      if (inputType == outputType && inputType == sd::DataType::FLOAT32) {
-        const auto* inBuff = reinterpret_cast<const float*>(input->bufferWithOffset(0));
-        auto* outBuff = reinterpret_cast<float*>(output->bufferWithOffset(0));
-        auto func = PRAGMA_THREADS_FOR {
-          for (auto i = start; i < stop; i++) {
-            const auto idx = indicesPtr[i];
-            outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : 0.0f;
-          }
-        };
-        samediff::Threads::parallel_for(func, 0, numIndices);
-      } else if (inputType == outputType && inputType == sd::DataType::DOUBLE) {
-        const auto* inBuff = reinterpret_cast<const double*>(input->bufferWithOffset(0));
-        auto* outBuff = reinterpret_cast<double*>(output->bufferWithOffset(0));
-        auto func = PRAGMA_THREADS_FOR {
-          for (auto i = start; i < stop; i++) {
-            const auto idx = indicesPtr[i];
-            outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : 0.0;
-          }
-        };
-        samediff::Threads::parallel_for(func, 0, numIndices);
-      } else if (inputType == outputType && inputType == sd::DataType::INT64) {
-        const auto* inBuff = reinterpret_cast<const sd::LongType*>(input->bufferWithOffset(0));
-        auto* outBuff = reinterpret_cast<sd::LongType*>(output->bufferWithOffset(0));
-        auto func = PRAGMA_THREADS_FOR {
-          for (auto i = start; i < stop; i++) {
-            const auto idx = indicesPtr[i];
-            outBuff[i * outStride] = idx >= 0 && idx < limit ? inBuff[idx * inStride] : 0;
-          }
-        };
-        samediff::Threads::parallel_for(func, 0, numIndices);
+      // Fast path for matching common dtypes via framework selector
+      if (inputType == outputType && (DataTypeUtils::isR(inputType) || DataTypeUtils::isZ(inputType) || inputType == sd::DataType::BOOL)) {
+        BUILD_SINGLE_SELECTOR(inputType, gather1DFlatTyped_,
+                              (input->bufferWithOffset(0), output->bufferWithOffset(0),
+                               indicesPtr, numIndices, limit, inStride, outStride),
+                              SD_COMMON_TYPES);
       } else {
         // Fallback for other types
         auto func = PRAGMA_THREADS_FOR {

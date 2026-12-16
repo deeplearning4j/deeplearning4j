@@ -59,6 +59,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -1604,7 +1605,7 @@ static void dequantBlock(const uint8_t* block, float* dst, int format) {
     dst[e] = static_cast<float>(kernelspec::ggml::decode(access, format, e));
 }
 
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && defined(SD_GGML_QMATMUL_X86_AVX2)
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 class QMatmulSingleThreadDnnlPool final : public dnnl::threadpool_interop::threadpool_iface {
  public:
@@ -1616,11 +1617,13 @@ class QMatmulSingleThreadDnnlPool final : public dnnl::threadpool_interop::threa
   }
 };
 #endif
+#endif
 
 static inline bool qmatmulSgemm1T_(sd::LongType M, sd::LongType N, sd::LongType K,
                                    const float* A, sd::LongType lda,
                                    const float* B, sd::LongType ldb,
                                    float* C, sd::LongType ldc) {
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
   static QMatmulSingleThreadDnnlPool s_singlePool;
   return dnnl::threadpool_interop::sgemm(
@@ -1633,8 +1636,27 @@ static inline bool qmatmulSgemm1T_(sd::LongType M, sd::LongType N, sd::LongType 
              1.0f, A, static_cast<dnnl_dim_t>(lda), B, static_cast<dnnl_dim_t>(ldb),
              0.0f, C, static_cast<dnnl_dim_t>(ldc)) == dnnl_success;
 #endif
+#else
+  if (M > std::numeric_limits<int>::max() || N > std::numeric_limits<int>::max() ||
+      K > std::numeric_limits<int>::max() || lda > std::numeric_limits<int>::max() ||
+      ldb > std::numeric_limits<int>::max() || ldc > std::numeric_limits<int>::max()) {
+    return false;
+  }
+  auto& bh = sd::BlasHelper::getInstance();
+  if (!bh.hasGEMM(sd::DataType::FLOAT32) || bh.sgemm() == nullptr) {
+    return false;
+  }
+  auto blasLock = bh.lockBlas();
+  bh.sgemm()(CblasRowMajor, CblasNoTrans, CblasTrans,
+             static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+             1.0f, const_cast<float*>(A), static_cast<int>(lda),
+             const_cast<float*>(B), static_cast<int>(ldb),
+             0.0f, C, static_cast<int>(ldc));
+  return true;
+#endif
 }
 
+#if defined(SD_GGML_QMATMUL_X86_AVX2)
 static __attribute__((target("avx2,f16c"))) void storeF32ToF16RowAvx2_(const float* src, uint16_t* dst, sd::LongType n) {
   const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
   sd::LongType i = 0;
@@ -1651,9 +1673,10 @@ static __attribute__((target("avx2,f16c"))) void storeF32ToF16RowAvx2_(const flo
   }
   for (; i < n; ++i) dst[i] = static_cast<float16>(src[i]).data.x;
 }
+#endif
 
-template <typename Z>
-static bool qmatmulTiledSgemmRange_(const float* act,
+template <typename X, typename Z>
+static bool qmatmulTiledSgemmRange_(const X* act,
                                     const uint8_t* wBytes,
                                     Z* out,
                                     int quantType,
@@ -1671,10 +1694,15 @@ static bool qmatmulTiledSgemmRange_(const float* act,
   const sd::LongType kMaxMTile = (M <= 128) ? M : 128;
   thread_local std::vector<float> tlWTile;
   thread_local std::vector<float> tlCTile;
+  thread_local std::vector<float> tlATile;
   const size_t needW = static_cast<size_t>(kMaxNTile) * static_cast<size_t>(K);
   const size_t needC = static_cast<size_t>(kMaxMTile) * static_cast<size_t>(kMaxNTile);
   if (tlWTile.size() < needW) tlWTile.resize(needW);
   if (tlCTile.size() < needC) tlCTile.resize(needC);
+  if constexpr (!std::is_same<X, float>::value) {
+    const size_t needA = static_cast<size_t>(kMaxMTile) * static_cast<size_t>(K);
+    if (tlATile.size() < needA) tlATile.resize(needA);
+  }
   float* wTile = tlWTile.data();
   float* cTile = tlCTile.data();
 
@@ -1690,7 +1718,18 @@ static bool qmatmulTiledSgemmRange_(const float* act,
     }
     for (sd::LongType m0 = 0; m0 < M; m0 += kMaxMTile) {
       const sd::LongType mTile = std::min<sd::LongType>(kMaxMTile, M - m0);
-      if (!qmatmulSgemm1T_(mTile, nTile, K, act + m0 * K, K, wTile, K, cTile, nTile)) {
+      const float* aTilePtr = nullptr;
+      if constexpr (std::is_same<X, float>::value) {
+        aTilePtr = act + m0 * K;
+      } else {
+        float* aDst = tlATile.data();
+        const X* aSrc = act + m0 * K;
+        const sd::LongType aElems = mTile * K;
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < aElems; ++i) aDst[i] = static_cast<float>(aSrc[i]);
+        aTilePtr = aDst;
+      }
+      if (!qmatmulSgemm1T_(mTile, nTile, K, aTilePtr, K, wTile, K, cTile, nTile)) {
         return false;
       }
       for (sd::LongType mi = 0; mi < mTile; ++mi) {
@@ -1698,7 +1737,7 @@ static bool qmatmulTiledSgemmRange_(const float* act,
         Z* outRow = out + (m0 + mi) * N + n0;
         if constexpr (std::is_same<Z, float>::value) {
           std::memcpy(outRow, cRow, static_cast<size_t>(nTile) * sizeof(float));
-#if defined(HAS_FLOAT16)
+#if defined(HAS_FLOAT16) && defined(SD_GGML_QMATMUL_X86_AVX2)
         } else if constexpr (std::is_same<Z, float16>::value) {
           if (ggmlHasAvx2F16c_()) {
             storeF32ToF16RowAvx2_(cRow, reinterpret_cast<uint16_t*>(outRow), nTile);
@@ -1714,7 +1753,6 @@ static bool qmatmulTiledSgemmRange_(const float* act,
   }
   return true;
 }
-#endif
 
 template <typename X, typename Z>
 static void qmatmulRowRange_(const X* act,
@@ -1733,17 +1771,15 @@ static void qmatmulRowRange_(const X* act,
   constexpr sd::LongType kMBlock = 16;
   const sd::LongType rowBytes = numBlocks * bpb;
   const bool blasAllowed = sd::Environment::getInstance().isEnableBlas();
-#if defined(SD_GGML_QMATMUL_X86_AVX2)
-  const bool useAvx2Dot = blasAllowed && std::is_same<AccT, float>::value && (epb % 32 == 0) && ggmlHasAvx2Fma_();
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
-  if constexpr (std::is_same<X, float>::value && std::is_same<AccT, float>::value) {
-    if (M >= 4 && useAvx2Dot && sd::env_helpersAllowed() && !sd::BlasHelper::getInstance().delegationOff()) {
-      if (qmatmulTiledSgemmRange_<Z>(act, wBytes, out, quantType, bpb, epb, M, N, K, numBlocks, nStart, nStop)) {
+  if constexpr (std::is_same<AccT, float>::value) {
+    if (M >= 4 && blasAllowed && sd::env_helpersAllowed() && !sd::BlasHelper::getInstance().delegationOff()) {
+      if (qmatmulTiledSgemmRange_<X, Z>(act, wBytes, out, quantType, bpb, epb, M, N, K, numBlocks, nStart, nStop)) {
         return;
       }
     }
   }
-#endif
+#if defined(SD_GGML_QMATMUL_X86_AVX2)
+  const bool useAvx2Dot = blasAllowed && std::is_same<AccT, float>::value && (epb % 32 == 0) && ggmlHasAvx2Fma_();
   if constexpr (std::is_same<X, float>::value && std::is_same<AccT, float>::value) {
     if (M == 1 && useAvx2Dot && hasFusedDotAvx2Fma_(quantType)) {
       sd::LongType n = nStart;

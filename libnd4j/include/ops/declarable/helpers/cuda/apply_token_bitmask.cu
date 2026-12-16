@@ -164,6 +164,25 @@ SD_KERNEL void applyTokenBitmaskFloat4Kernel(
     }
 }
 
+template <typename T>
+static void launchApplyTokenBitmask_(dim3 dims, int threads, cudaStream_t stream,
+                                     void* logitsBuf, const uint32_t* bitmaskBuf,
+                                     const int32_t* indicesPtr,
+                                     LongType batchSize, LongType vocabSize,
+                                     LongType bitmaskWordsPerRow) {
+    if constexpr (std::is_same<T, float>::value) {
+        if (vocabSize % 4 == 0) {
+            applyTokenBitmaskFloat4Kernel<<<dims.x, threads, dims.z, stream>>>(
+                reinterpret_cast<float*>(logitsBuf),
+                bitmaskBuf, indicesPtr, batchSize, vocabSize, bitmaskWordsPerRow);
+            return;
+        }
+    }
+    applyTokenBitmaskKernel<T><<<dims.x, threads, dims.z, stream>>>(
+        reinterpret_cast<T*>(logitsBuf),
+        bitmaskBuf, indicesPtr, batchSize, vocabSize, bitmaskWordsPerRow);
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Public interface
 //////////////////////////////////////////////////////////////////////////////
@@ -179,8 +198,8 @@ void applyTokenBitmaskInplace(LaunchContext* context,
     auto dtype = logits->dataType();
 
     // Every THROW happens before the bracket opens: nothing is prepared, so nothing is left unregistered.
-    if (dtype != DataType::FLOAT32 && dtype != DataType::HALF) {
-        THROW_EXCEPTION("applyTokenBitmaskInplace: unsupported data type (need FLOAT32 or HALF)");
+    if (!DataTypeUtils::isR(dtype)) {
+        THROW_EXCEPTION("applyTokenBitmaskInplace: unsupported data type (need floating-point type)");
     }
 
     const dim3 dims = namedBlockDims("apply_token_bitmask", batchSize, 32, 1024, 32);
@@ -199,26 +218,11 @@ void applyTokenBitmaskInplace(LaunchContext* context,
     const int32_t* indicesPtr = (indices != nullptr) ?
         reinterpret_cast<const int32_t*>(indices->specialBuffer()) : nullptr;
 
-    if (dtype == DataType::FLOAT32 && (vocabSize % 4 == 0)) {
-        // Use vectorized float4 kernel for aligned float32
-        applyTokenBitmaskFloat4Kernel<<<dims.x, threads, dims.z, *stream>>>(
-            reinterpret_cast<float*>(logits->specialBuffer()),
-            reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
-            indicesPtr,
-            batchSize, vocabSize, bitmaskWordsPerRow);
-    } else if (dtype == DataType::FLOAT32) {
-        applyTokenBitmaskKernel<float><<<dims.x, threads, dims.z, *stream>>>(
-            reinterpret_cast<float*>(logits->specialBuffer()),
-            reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
-            indicesPtr,
-            batchSize, vocabSize, bitmaskWordsPerRow);
-    } else {
-        applyTokenBitmaskKernel<float16><<<dims.x, threads, dims.z, *stream>>>(
-            reinterpret_cast<float16*>(logits->specialBuffer()),
-            reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
-            indicesPtr,
-            batchSize, vocabSize, bitmaskWordsPerRow);
-    }
+    BUILD_SINGLE_SELECTOR(dtype, launchApplyTokenBitmask_,
+                          (dims, threads, *stream, logits->specialBuffer(),
+                           reinterpret_cast<const uint32_t*>(bitmask->specialBuffer()),
+                           indicesPtr, batchSize, vocabSize, bitmaskWordsPerRow),
+                          SD_FLOAT_TYPES);
 
     DebugHelper::checkGlobalErrorCode("applyTokenBitmaskInplace failed");
     NDArray::registerSpecialUse({logits}, {logits, bitmask, indices});

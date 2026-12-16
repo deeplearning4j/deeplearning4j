@@ -1624,6 +1624,207 @@ static inline void axpyRow(AccT* acc, AccT weight, const T* v, LongType vStride,
   }
 }
 
+// Unified GQA-grouped single-pass KV streaming helpers parameterized by AccT (HostAttentionAcc<T>::type):
+// Dispatch to AVX2/F16C kernels on x86_64 when AccT == float and supported, and run portable
+// PRAGMA_OMP_SIMD single-pass K/V row streaming for all SD_FLOAT_TYPES (including DOUBLE/AccT=double)
+// and on ARM64 / non-AVX2 CPUs.
+template <typename AccT, typename T>
+static inline void flashGqaConvertQ_(AccT* dst, const T* src, LongType n) {
+  if constexpr (std::is_same<T, AccT>::value) {
+    std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(AccT));
+  } else {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    if constexpr (std::is_same<AccT, float>::value) {
+      if (flashCpuHasAvx2F16c_()) {
+#if defined(HAS_FLOAT16)
+        if constexpr (std::is_same<T, float16>::value) {
+          cvtF16ToF32Avx2_(dst, reinterpret_cast<const uint16_t*>(src), n);
+          return;
+        }
+#endif
+#if defined(HAS_BFLOAT16)
+        if constexpr (std::is_same<T, bfloat16>::value) {
+          cvtBF16ToF32Avx2_(dst, reinterpret_cast<const uint16_t*>(src), n);
+          return;
+        }
+#endif
+      }
+    }
+#endif
+    PRAGMA_OMP_SIMD
+    for (LongType d = 0; d < n; ++d) dst[d] = static_cast<AccT>(src[d]);
+  }
+}
+
+template <typename T, typename AccT>
+static inline void flashGqaConvertOut_(T* dst, const AccT* src, LongType n) {
+  if constexpr (std::is_same<T, AccT>::value) {
+    std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(T));
+  } else {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && defined(HAS_FLOAT16)
+    if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float16>::value) {
+      if (flashCpuHasAvx2F16c_()) {
+        cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(dst), src, n);
+        return;
+      }
+    }
+#endif
+    PRAGMA_OMP_SIMD
+    for (LongType d = 0; d < n; ++d) dst[d] = static_cast<T>(src[d]);
+  }
+}
+
+template <typename AccT>
+static inline AccT flashGqaSoftmaxWeights_(AccT* w, LongType minKV, LongType maxKV, AccT maxLogit) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  if constexpr (std::is_same<AccT, float>::value) {
+    if (flashCpuHasAvx2F16c_()) {
+      return flashAttnSoftmaxWeightsAvx2DispatchF32_(w, minKV, maxKV, maxLogit);
+    }
+  }
+#endif
+  const HostSoftmaxLane<AccT> softmax{};
+  AccT sumExp = static_cast<AccT>(0);
+  for (LongType t = minKV; t < maxKV; ++t) {
+    const AccT wt = kernelspec::softmaxWeight(softmax, w[t], maxLogit);
+    w[t] = wt;
+    sumExp += wt;
+  }
+  return sumExp;
+}
+
+template <int G, typename AccT, typename T, typename B, bool HasBias>
+static inline void flashGqaScoreRange_(const AccT* const qa[G], const T* kBase, LongType kStride,
+                                       LongType headDim, LongType tBegin, LongType tEnd,
+                                       AccT scaleAcc, const B* const biasRows[G], LongType biasS3,
+                                       AccT* const wOut[G], AccT maxLogit[G]) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  if constexpr (std::is_same<AccT, float>::value) {
+    if (flashCpuHasAvx2F16c_()) {
+      if constexpr (std::is_same<T, float>::value) {
+        flashAttnGqaScoreRangeAvx2F32_<G, B, HasBias>(qa, kBase, kStride, headDim, tBegin, tEnd,
+                                                     scaleAcc, biasRows, HasBias ? biasS3 : 0, wOut, maxLogit);
+        return;
+      }
+#if defined(HAS_FLOAT16)
+      if constexpr (std::is_same<T, float16>::value) {
+        flashAttnGqaScoreRangeAvx2Lowp_<G, false, B, HasBias>(
+            qa, reinterpret_cast<const uint16_t*>(kBase), kStride, headDim, tBegin, tEnd,
+            scaleAcc, biasRows, HasBias ? biasS3 : 0, wOut, maxLogit);
+        return;
+      }
+#endif
+#if defined(HAS_BFLOAT16)
+      if constexpr (std::is_same<T, bfloat16>::value) {
+        flashAttnGqaScoreRangeAvx2Lowp_<G, true, B, HasBias>(
+            qa, reinterpret_cast<const uint16_t*>(kBase), kStride, headDim, tBegin, tEnd,
+            scaleAcc, biasRows, HasBias ? biasS3 : 0, wOut, maxLogit);
+        return;
+      }
+#endif
+    }
+  }
+#endif
+  const HostSoftmaxLane<AccT> softmax{};
+  AccT kTmpStack[256];
+  std::vector<AccT> kTmpHeap;
+  AccT* kTmp = kTmpStack;
+  if constexpr (!std::is_same<T, AccT>::value) {
+    if (headDim > 256) {
+      kTmpHeap.resize(static_cast<size_t>(headDim));
+      kTmp = kTmpHeap.data();
+    }
+  }
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    const T* kRow = kBase + t * kStride;
+    const AccT* kAcc = nullptr;
+    if constexpr (std::is_same<T, AccT>::value) {
+      kAcc = kRow;
+    } else {
+      PRAGMA_OMP_SIMD
+      for (LongType d = 0; d < headDim; ++d) kTmp[d] = static_cast<AccT>(kRow[d]);
+      kAcc = kTmp;
+    }
+    for (int g = 0; g < G; ++g) {
+      const AccT* qg = qa[g];
+      AccT dot = static_cast<AccT>(0);
+      PRAGMA_OMP_SIMD
+      for (LongType d = 0; d < headDim; ++d) dot += qg[d] * kAcc[d];
+      AccT logit = dot * scaleAcc;
+      if constexpr (HasBias) {
+        if (biasRows[g] != nullptr) logit += static_cast<AccT>(biasRows[g][t * biasS3]);
+      }
+      wOut[g][t] = logit;
+      maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
+    }
+  }
+}
+
+template <int G, typename AccT, typename T>
+static inline void flashGqaPvRange_(AccT* const aPtrs[G], const AccT* const wIn[G],
+                                    const T* vBase, LongType vStride, LongType valueDim,
+                                    LongType tBegin, LongType tEnd) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  if constexpr (std::is_same<AccT, float>::value) {
+    if (flashCpuHasAvx2F16c_()) {
+      if constexpr (std::is_same<T, float>::value) {
+        flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wIn, vBase, vStride, valueDim, tBegin, tEnd);
+        return;
+      }
+#if defined(HAS_FLOAT16)
+      if constexpr (std::is_same<T, float16>::value) {
+        flashAttnGqaPvRangeAvx2Lowp_<G, false>(
+            aPtrs, wIn, reinterpret_cast<const uint16_t*>(vBase), vStride, valueDim, tBegin, tEnd);
+        return;
+      }
+#endif
+#if defined(HAS_BFLOAT16)
+      if constexpr (std::is_same<T, bfloat16>::value) {
+        flashAttnGqaPvRangeAvx2Lowp_<G, true>(
+            aPtrs, wIn, reinterpret_cast<const uint16_t*>(vBase), vStride, valueDim, tBegin, tEnd);
+        return;
+      }
+#endif
+    }
+  }
+#endif
+  AccT vTmpStack[256];
+  std::vector<AccT> vTmpHeap;
+  AccT* vTmp = vTmpStack;
+  if constexpr (!std::is_same<T, AccT>::value) {
+    if (valueDim > 256) {
+      vTmpHeap.resize(static_cast<size_t>(valueDim));
+      vTmp = vTmpHeap.data();
+    }
+  }
+  for (LongType t = tBegin; t < tEnd; ++t) {
+    bool anyNonZero = false;
+    for (int g = 0; g < G; ++g) {
+      if (wIn[g][t] != static_cast<AccT>(0)) {
+        anyNonZero = true;
+        break;
+      }
+    }
+    if (!anyNonZero) continue;
+    const T* vRow = vBase + t * vStride;
+    const AccT* vAcc = nullptr;
+    if constexpr (std::is_same<T, AccT>::value) {
+      vAcc = vRow;
+    } else {
+      PRAGMA_OMP_SIMD
+      for (LongType d = 0; d < valueDim; ++d) vTmp[d] = static_cast<AccT>(vRow[d]);
+      vAcc = vTmp;
+    }
+    for (int g = 0; g < G; ++g) {
+      const AccT wt = wIn[g][t];
+      if (wt == static_cast<AccT>(0)) continue;
+      AccT* ag = aPtrs[g];
+      PRAGMA_OMP_SIMD
+      for (LongType d = 0; d < valueDim; ++d) ag[d] += wt * vAcc[d];
+    }
+  }
+}
+
 // Per-row BSHD attention on the host: one (batch, query row, head) per work item. Mirrors the
 // CUDA fusedGQADecodeKernel / fusedGQAAttentionWithScores4DKernel contract row for row, so a
 // multi-row target window and the chained single-token decode share one reduction path (window
@@ -1770,18 +1971,13 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   std::frexp(static_cast<AccT>(seqLenKV), &numeratorExponent);
   const AccT numeratorScale = std::ldexp(static_cast<AccT>(1), -numeratorExponent);
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
   // GQA-grouped single-pass KV cache streaming for seqQ == 1 decode:
-  // Parallelizes over (batch, kvHead) so each K/V cache row is streamed ONCE for all
-  // headsPerKvHead in {2, 3, 4} query heads instead of G times independently, and keeps
-  // SmolDocling (3 KV heads) and Qwen3.5 (2 KV heads) strictly on CCD-0 (zero cross-CCD wake).
-  if constexpr (std::is_same<AccT, float>::value &&
-                (std::is_same<T, float>::value || std::is_same<T, float16>::value ||
-                 std::is_same<T, bfloat16>::value)) {
-    if (seqQ == 1 && headsPerKvHead >= 2 && headsPerKvHead <= 4 &&
-        kS3 == 1 && vS3 == 1 && flashCpuHasAvx2F16c_() &&
-        (biasBuf == nullptr || std::is_same<B, float>::value || std::is_same<B, float16>::value ||
-         std::is_same<B, bfloat16>::value)) {
+  // Parallelizes over (batch, kvHead) across all SD_FLOAT_TYPES using AccT (HostAttentionAcc<T>::type)
+  // so each K/V cache row is streamed ONCE for all headsPerKvHead in {2, 3, 4, 8} query heads.
+  {
+    const bool supportedGqaGroup =
+        headsPerKvHead == 2 || headsPerKvHead == 3 || headsPerKvHead == 4 || headsPerKvHead == 8;
+    if (seqQ == 1 && supportedGqaGroup && kS3 == 1 && vS3 == 1) {
       const LongType queryPosition = cacheWindow.queryPosition(0);
       const LongType boundKV = isCausal
           ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV)
@@ -1803,23 +1999,23 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
         const LongType totalGroups = batch * numKvHeads;
         auto gqaFunc = PRAGMA_THREADS_FOR {
           constexpr LongType kStackWeights = 4096;
-          float weightsStack[G * kStackWeights];
-          float accStack[G * 256];
-          float qRowStack[G * 256];
-          std::vector<float> weightsHeap;
-          std::vector<float> accHeap;
-          std::vector<float> qRowHeap;
-          float* wBase = weightsStack;
+          AccT weightsStack[G * kStackWeights];
+          AccT accStack[G * 256];
+          AccT qRowStack[G * 256];
+          std::vector<AccT> weightsHeap;
+          std::vector<AccT> accHeap;
+          std::vector<AccT> qRowHeap;
+          AccT* wBase = weightsStack;
           if (maxKV > kStackWeights) {
             weightsHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(maxKV));
             wBase = weightsHeap.data();
           }
-          float* aBase = accStack;
+          AccT* aBase = accStack;
           if (valueDim > 256) {
             accHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(valueDim));
             aBase = accHeap.data();
           }
-          float* qBase = qRowStack;
+          AccT* qBase = qRowStack;
           if (headDim > 256) {
             qRowHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(headDim));
             qBase = qRowHeap.data();
@@ -1827,9 +2023,9 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
           const LongType wStride = maxKV > kStackWeights ? maxKV : kStackWeights;
           const LongType aStride = valueDim > 256 ? valueDim : 256;
           const LongType qStride = headDim > 256 ? headDim : 256;
-          float* wPtrs[G];
-          float* aPtrs[G];
-          float* qaPtrs[G];
+          AccT* wPtrs[G];
+          AccT* aPtrs[G];
+          AccT* qaPtrs[G];
           for (int g = 0; g < G; ++g) {
             wPtrs[g] = wBase + static_cast<LongType>(g) * wStride;
             aPtrs[g] = aBase + static_cast<LongType>(g) * aStride;
@@ -1841,49 +2037,31 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
             const LongType kvHead = grp % numKvHeads;
             const LongType h0 = kvHead * G;
             const B* biasRows[G];
-            float maxLogit[G];
+            AccT maxLogit[G];
             for (int g = 0; g < G; ++g) {
               const LongType h = h0 + g;
               const T* q = qBuf + b * qS0 + h * qS2;
               if (qS3 == 1) {
-                if constexpr (std::is_same<T, float>::value) {
-                  std::memcpy(qaPtrs[g], q, static_cast<size_t>(headDim) * sizeof(float));
-                } else if constexpr (std::is_same<T, float16>::value) {
-                  cvtF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
-                } else {
-                  cvtBF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
-                }
+                flashGqaConvertQ_<AccT, T>(qaPtrs[g], q, headDim);
               } else {
-                for (LongType d = 0; d < headDim; ++d) qaPtrs[g][d] = static_cast<float>(q[d * qS3]);
+                for (LongType d = 0; d < headDim; ++d) qaPtrs[g][d] = static_cast<AccT>(q[d * qS3]);
               }
               biasRows[g] = biasBuf != nullptr ? (biasBuf + b * biasS0 + h * biasS1) : nullptr;
               maxLogit[g] = masked;
             }
-            const float* qaConst[G];
+            const AccT* qaConst[G];
             for (int g = 0; g < G; ++g) qaConst[g] = qaPtrs[g];
             const T* kHeadBase = kBuf + b * kS0 + kvHead * kS2;
             const T* curKHeadBase = validCurrentWindow ? (curKBuf + b * cK0 + kvHead * cK2) : nullptr;
 
             auto runScore = [&](const T* base, LongType stride, LongType tBegin, LongType tEnd,
-                                const B* const bRows[G], float* const wOut[G]) {
+                                const B* const bRows[G], AccT* const wOut[G]) {
               if (biasBuf != nullptr) {
-                if constexpr (std::is_same<T, float>::value) {
-                  flashAttnGqaScoreRangeAvx2F32_<G, B, true>(qaConst, base, stride, headDim, tBegin, tEnd,
-                                                             scaleAcc, bRows, biasS3, wOut, maxLogit);
-                } else {
-                  flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, true>(
-                      qaConst, reinterpret_cast<const uint16_t*>(base), stride, headDim, tBegin, tEnd,
-                      scaleAcc, bRows, biasS3, wOut, maxLogit);
-                }
+                flashGqaScoreRange_<G, AccT, T, B, true>(qaConst, base, stride, headDim, tBegin, tEnd,
+                                                         scaleAcc, bRows, biasS3, wOut, maxLogit);
               } else {
-                if constexpr (std::is_same<T, float>::value) {
-                  flashAttnGqaScoreRangeAvx2F32_<G, B, false>(qaConst, base, stride, headDim, tBegin, tEnd,
-                                                              scaleAcc, bRows, 0, wOut, maxLogit);
-                } else {
-                  flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, false>(
-                      qaConst, reinterpret_cast<const uint16_t*>(base), stride, headDim, tBegin, tEnd,
-                      scaleAcc, bRows, 0, wOut, maxLogit);
-                }
+                flashGqaScoreRange_<G, AccT, T, B, false>(qaConst, base, stride, headDim, tBegin, tEnd,
+                                                          scaleAcc, bRows, 0, wOut, maxLogit);
               }
             };
 
@@ -1893,7 +2071,7 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
             if (winBegin < winEnd) {
               if (cK3 == 1) {
                 const B* winBiasRows[G];
-                float* wWin[G];
+                AccT* wWin[G];
                 for (int g = 0; g < G; ++g) {
                   winBiasRows[g] = biasRows[g] != nullptr ? (biasRows[g] + winBegin * biasS3) : nullptr;
                   wWin[g] = wPtrs[g] + winBegin;
@@ -1904,8 +2082,8 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
                 for (LongType t = winBegin; t < winEnd; ++t) {
                   const T* k = curKHeadBase + (t - currentStart) * cK1;
                   for (int g = 0; g < G; ++g) {
-                    float logit = laneDot<float, T>(qaPtrs[g], k, cK3, headDim) * scaleAcc;
-                    if (biasRows[g] != nullptr) logit += static_cast<float>(biasRows[g][t * biasS3]);
+                    AccT logit = laneDot<AccT, T>(qaPtrs[g], k, cK3, headDim) * scaleAcc;
+                    if (biasRows[g] != nullptr) logit += static_cast<AccT>(biasRows[g][t * biasS3]);
                     wPtrs[g][t] = logit;
                     maxLogit[g] = kernelspec::softmaxRowMax(softmax, maxLogit[g], logit);
                   }
@@ -1925,33 +2103,28 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
               }
             }
 
-            float invSum[G];
+            AccT invSum[G];
             for (int g = 0; g < G; ++g) {
-              const float sumExp = flashAttnSoftmaxWeightsAvx2DispatchF32_(wPtrs[g], minKV, maxKV, maxLogit[g]);
+              const AccT sumExp = flashGqaSoftmaxWeights_<AccT>(wPtrs[g], minKV, maxKV, maxLogit[g]);
               invSum[g] = kernelspec::softmaxInverseMass(softmax, sumExp);
               if (scoresBuf != nullptr) {
                 T* scoresRow = scoresBuf + b * scoreS0 + (h0 + g) * scoreS1;
-                const float invS = invSum[g];
+                const AccT invS = invSum[g];
                 for (LongType t = 0; t < minKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(0);
                 for (LongType t = minKV; t < maxKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(wPtrs[g][t] * invS);
                 for (LongType t = maxKV; t < seqLenKV; ++t) scoresRow[t * scoreS3] = static_cast<T>(0);
               }
-              std::memset(aPtrs[g], 0, static_cast<size_t>(valueDim) * sizeof(float));
+              std::memset(aPtrs[g], 0, static_cast<size_t>(valueDim) * sizeof(AccT));
             }
 
-            const float* wConst[G];
+            const AccT* wConst[G];
             for (int g = 0; g < G; ++g) wConst[g] = wPtrs[g];
             const T* vHeadBase = vBuf + b * vS0 + kvHead * vS2;
             const T* curVHeadBase = validCurrentWindow ? (curVBuf + b * cV0 + kvHead * cV2) : nullptr;
 
-            auto runPv = [&](const float* const wIn[G], const T* base, LongType stride,
+            auto runPv = [&](const AccT* const wIn[G], const T* base, LongType stride,
                              LongType tBegin, LongType tEnd) {
-              if constexpr (std::is_same<T, float>::value) {
-                flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wIn, base, stride, valueDim, tBegin, tEnd);
-              } else {
-                flashAttnGqaPvRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value>(
-                    aPtrs, wIn, reinterpret_cast<const uint16_t*>(base), stride, valueDim, tBegin, tEnd);
-              }
+              flashGqaPvRange_<G, AccT, T>(aPtrs, wIn, base, stride, valueDim, tBegin, tEnd);
             };
 
             if (minKV < winBegin) {
@@ -1959,14 +2132,14 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
             }
             if (winBegin < winEnd) {
               if (cV3 == 1) {
-                const float* wWin[G];
+                const AccT* wWin[G];
                 for (int g = 0; g < G; ++g) wWin[g] = wPtrs[g] + winBegin;
                 runPv(wWin, curVHeadBase + (winBegin - currentStart) * cV1, cV1, 0, winEnd - winBegin);
               } else {
                 for (LongType t = winBegin; t < winEnd; ++t) {
                   const T* vp = curVHeadBase + (t - currentStart) * cV1;
                   for (int g = 0; g < G; ++g) {
-                    axpyRow<float, T>(aPtrs[g], wPtrs[g][t], vp, cV3, valueDim);
+                    axpyRow<AccT, T>(aPtrs[g], wPtrs[g][t], vp, cV3, valueDim);
                   }
                 }
               }
@@ -1976,34 +2149,27 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
             }
 
             for (int g = 0; g < G; ++g) {
-              float* ag = aPtrs[g];
-              const float invS = invSum[g];
+              AccT* ag = aPtrs[g];
+              const AccT invS = invSum[g];
               for (LongType d = 0; d < valueDim; ++d) {
                 if (std::isfinite(ag[d])) {
                   ag[d] *= invS;
                   continue;
                 }
-                float scaled = 0.0f;
+                AccT scaled = static_cast<AccT>(0);
                 for (LongType t = minKV; t < maxKV; ++t) {
                   const LongType currentIndex = t - currentStart;
                   const bool useCurrent =
                       validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
                   const T* v = useCurrent ? curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2
                                           : vBuf + b * vS0 + t * vS1 + kvHead * vS2;
-                  scaled += (wPtrs[g][t] * numeratorScale) * static_cast<float>(v[d * (useCurrent ? cV3 : vS3)]);
+                  scaled += (wPtrs[g][t] * numeratorScale) * static_cast<AccT>(v[d * (useCurrent ? cV3 : vS3)]);
                 }
                 ag[d] = scaled * std::ldexp(invS, numeratorExponent);
               }
               T* out = outBuf + b * oS0 + (h0 + g) * oS2;
               if (oS3 == 1) {
-                if constexpr (std::is_same<T, float>::value) {
-                  std::memcpy(out, ag, static_cast<size_t>(valueDim) * sizeof(float));
-                } else if constexpr (std::is_same<T, float16>::value) {
-                  cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), ag, valueDim);
-                } else {
-                  PRAGMA_OMP_SIMD
-                  for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(ag[d]);
-                }
+                flashGqaConvertOut_<T, AccT>(out, ag, valueDim);
               } else {
                 for (LongType d = 0; d < valueDim; ++d) out[d * oS3] = static_cast<T>(ag[d]);
               }
@@ -2039,8 +2205,10 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
         dispatchGqa(std::integral_constant<int, 2>{});
       } else if (headsPerKvHead == 3) {
         dispatchGqa(std::integral_constant<int, 3>{});
-      } else {
+      } else if (headsPerKvHead == 4) {
         dispatchGqa(std::integral_constant<int, 4>{});
+      } else {
+        dispatchGqa(std::integral_constant<int, 8>{});
       }
       output->tickWriteHost();
       if (attentionScores != nullptr && !attentionScores->isEmpty()) attentionScores->tickWriteHost();
@@ -2048,7 +2216,6 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
       return;
     }
   }
-#endif
 
   // One (batch, query row, head) per iteration; every row writes disjoint output/score/logit rows.
   auto func = PRAGMA_THREADS_FOR {
@@ -6182,8 +6349,7 @@ void FlashAttentionHelper::forwardBatched(NDArray* query, NDArray* key, NDArray*
   forward(query, key, value, output, config, softmaxLse, nullptr, nullptr, context);
 }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && \
-    !defined(SD_CUDA) && !defined(SD_VULKAN)
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
 namespace {
 
 template <typename T, typename B, int G>
@@ -6236,33 +6402,34 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
   const LongType biasS1 = (biasBuf != nullptr && attnBias->sizeAt(1) > 1) ? attnBias->strideAt(1) : 0;
   const LongType biasS3 = (biasBuf != nullptr && attnBias->sizeAt(3) > 1) ? attnBias->strideAt(3) : 0;
 
-  const HostSoftmaxLane<float> softmax{};
-  const float masked = kernelspec::softmaxMaskedScore(softmax);
-  const float scaleAcc = static_cast<float>(scale);
+  using AccT = typename HostAttentionAcc<T>::type;
+  const HostSoftmaxLane<AccT> softmax{};
+  const AccT masked = kernelspec::softmaxMaskedScore(softmax);
+  const AccT scaleAcc = static_cast<AccT>(scale);
   int numeratorExponent = 0;
-  std::frexp(static_cast<float>(seqLenKV), &numeratorExponent);
-  const float numeratorScale = std::ldexp(1.0f, -numeratorExponent);
+  std::frexp(static_cast<AccT>(seqLenKV), &numeratorExponent);
+  const AccT numeratorScale = std::ldexp(static_cast<AccT>(1), -numeratorExponent);
 
   const LongType totalGroups = batch * numKvHeads;
   auto gqaFunc = PRAGMA_THREADS_FOR {
     constexpr LongType kStackWeights = 4096;
-    float weightsStack[G * kStackWeights];
-    float accStack[G * 256];
-    float qRowStack[G * 256];
-    std::vector<float> weightsHeap;
-    std::vector<float> accHeap;
-    std::vector<float> qRowHeap;
-    float* wBase = weightsStack;
+    AccT weightsStack[G * kStackWeights];
+    AccT accStack[G * 256];
+    AccT qRowStack[G * 256];
+    std::vector<AccT> weightsHeap;
+    std::vector<AccT> accHeap;
+    std::vector<AccT> qRowHeap;
+    AccT* wBase = weightsStack;
     if (maxKV > kStackWeights) {
       weightsHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(maxKV));
       wBase = weightsHeap.data();
     }
-    float* aBase = accStack;
+    AccT* aBase = accStack;
     if (valueDim > 256) {
       accHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(valueDim));
       aBase = accHeap.data();
     }
-    float* qBase = qRowStack;
+    AccT* qBase = qRowStack;
     if (headDim > 256) {
       qRowHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(headDim));
       qBase = qRowHeap.data();
@@ -6270,11 +6437,11 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
     const LongType wStride = maxKV > kStackWeights ? maxKV : kStackWeights;
     const LongType aStride = valueDim > 256 ? valueDim : 256;
     const LongType qStride = headDim > 256 ? headDim : 256;
-    float* wPtrs[G];
-    float* aPtrs[G];
-    float* qaPtrs[G];
-    const float* qaConst[G];
-    const float* wConst[G];
+    AccT* wPtrs[G];
+    AccT* aPtrs[G];
+    AccT* qaPtrs[G];
+    const AccT* qaConst[G];
+    const AccT* wConst[G];
     for (int g = 0; g < G; ++g) {
       wPtrs[g] = wBase + static_cast<LongType>(g) * wStride;
       wConst[g] = wPtrs[g];
@@ -6288,81 +6455,51 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
       const LongType kvHead = grp % numKvHeads;
       const LongType h0 = kvHead * G;
       const B* biasRows[G];
-      float maxLogit[G];
+      AccT maxLogit[G];
       for (int g = 0; g < G; ++g) {
         const LongType h = h0 + g;
         const T* q = qBuf + b * qS0 + h * headDim;
-        if constexpr (std::is_same<T, float>::value) {
-          std::memcpy(qaPtrs[g], q, static_cast<size_t>(headDim) * sizeof(float));
-        } else if constexpr (std::is_same<T, float16>::value) {
-          cvtF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
-        } else {
-          cvtBF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), headDim);
-        }
+        flashGqaConvertQ_<AccT, T>(qaPtrs[g], q, headDim);
         biasRows[g] = biasBuf != nullptr ? (biasBuf + b * biasS0 + h * biasS1) : nullptr;
         maxLogit[g] = masked;
       }
 
       const T* kHeadBase = kPastBuf + b * kP0 + kvHead * kP1;
       if (biasBuf != nullptr) {
-        if constexpr (std::is_same<T, float>::value) {
-          flashAttnGqaScoreRangeAvx2F32_<G, B, true>(qaConst, kHeadBase, kP2, headDim, 0, maxKV,
-                                                     scaleAcc, biasRows, biasS3, wPtrs, maxLogit);
-        } else {
-          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, true>(
-              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), kP2, headDim, 0, maxKV,
-              scaleAcc, biasRows, biasS3, wPtrs, maxLogit);
-        }
+        flashGqaScoreRange_<G, AccT, T, B, true>(qaConst, kHeadBase, kP2, headDim, 0, maxKV,
+                                                 scaleAcc, biasRows, biasS3, wPtrs, maxLogit);
       } else {
-        if constexpr (std::is_same<T, float>::value) {
-          flashAttnGqaScoreRangeAvx2F32_<G, B, false>(qaConst, kHeadBase, kP2, headDim, 0, maxKV,
-                                                      scaleAcc, biasRows, 0, wPtrs, maxLogit);
-        } else {
-          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, false>(
-              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), kP2, headDim, 0, maxKV,
-              scaleAcc, biasRows, 0, wPtrs, maxLogit);
-        }
+        flashGqaScoreRange_<G, AccT, T, B, false>(qaConst, kHeadBase, kP2, headDim, 0, maxKV,
+                                                  scaleAcc, biasRows, 0, wPtrs, maxLogit);
       }
 
-      float invSum[G];
+      AccT invSum[G];
       for (int g = 0; g < G; ++g) {
-        const float sumExp = flashAttnSoftmaxWeightsAvx2DispatchF32_(wPtrs[g], 0, maxKV, maxLogit[g]);
+        const AccT sumExp = flashGqaSoftmaxWeights_<AccT>(wPtrs[g], 0, maxKV, maxLogit[g]);
         invSum[g] = kernelspec::softmaxInverseMass(softmax, sumExp);
-        std::memset(aPtrs[g], 0, static_cast<size_t>(valueDim) * sizeof(float));
+        std::memset(aPtrs[g], 0, static_cast<size_t>(valueDim) * sizeof(AccT));
       }
 
       const T* vHeadBase = vPastBuf + b * vP0 + kvHead * vP1;
-      if constexpr (std::is_same<T, float>::value) {
-        flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wConst, vHeadBase, vP2, valueDim, 0, maxKV);
-      } else {
-        flashAttnGqaPvRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value>(
-            aPtrs, wConst, reinterpret_cast<const uint16_t*>(vHeadBase), vP2, valueDim, 0, maxKV);
-      }
+      flashGqaPvRange_<G, AccT, T>(aPtrs, wConst, vHeadBase, vP2, valueDim, 0, maxKV);
 
       for (int g = 0; g < G; ++g) {
-        float* ag = aPtrs[g];
-        const float invS = invSum[g];
+        AccT* ag = aPtrs[g];
+        const AccT invS = invSum[g];
         for (LongType d = 0; d < valueDim; ++d) {
           if (std::isfinite(ag[d])) {
             ag[d] *= invS;
             continue;
           }
-          float scaled = 0.0f;
+          AccT scaled = static_cast<AccT>(0);
           for (LongType t = 0; t < maxKV; ++t) {
             const T* v = vHeadBase + t * vP2;
-            scaled += (wPtrs[g][t] * numeratorScale) * static_cast<float>(v[d]);
+            scaled += (wPtrs[g][t] * numeratorScale) * static_cast<AccT>(v[d]);
           }
           ag[d] = scaled * std::ldexp(invS, numeratorExponent);
         }
         T* out = outBuf + b * oS0 + (h0 + g) * valueDim;
-        if constexpr (std::is_same<T, float>::value) {
-          std::memcpy(out, ag, static_cast<size_t>(valueDim) * sizeof(float));
-        } else if constexpr (std::is_same<T, float16>::value) {
-          cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), ag, valueDim);
-        } else {
-          PRAGMA_OMP_SIMD
-          for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(ag[d]);
-        }
+        flashGqaConvertOut_<T, AccT>(out, ag, valueDim);
       }
     }
   };
@@ -6375,13 +6512,14 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
   const LongType numSplits = (totalGroups >= 1 && totalGroups <= 8 && maxKV >= 256)
       ? std::min<LongType>(5, std::min<LongType>(maxPoolTasks / totalGroups, maxKV / 128))
       : 1;
+  if constexpr (G <= 4) {
   if (sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff() &&
       numSplits >= 2 && totalGroups * numSplits <= 16 &&
       maxKV <= 8192 && headDim <= 256 && valueDim <= 256) {
     struct alignas(64) SplitOut {
-      float maxLogit[G];
-      float sumExp[G];
-      float acc[G][256];
+      AccT maxLogit[G];
+      AccT sumExp[G];
+      AccT acc[G][256];
     };
     SplitOut splitOut[16];
     const LongType chunkLen = ((maxKV + numSplits - 1) / numSplits + 7) & ~static_cast<LongType>(7);
@@ -6392,7 +6530,7 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
       const B* biasBuf;
       LongType numKvHeads, headDim, valueDim, maxKV, numSplits, chunkLen;
       LongType qS0, kP0, kP1, kP2, vP0, vP1, vP2, biasS0, biasS1, biasS3;
-      float scaleAcc, masked;
+      AccT scaleAcc, masked;
       SplitOut* splitOut;
     };
     SplitCtx sctx{qBuf, kPastBuf, vPastBuf, biasBuf,
@@ -6413,8 +6551,8 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
       if (len <= 0) {
         for (int g = 0; g < G; ++g) {
           so.maxLogit[g] = c->masked;
-          so.sumExp[g] = 0.0f;
-          std::memset(so.acc[g], 0, static_cast<size_t>(c->valueDim) * sizeof(float));
+          so.sumExp[g] = static_cast<AccT>(0);
+          std::memset(so.acc[g], 0, static_cast<size_t>(c->valueDim) * sizeof(AccT));
         }
         return;
       }
@@ -6424,21 +6562,21 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
       // stack frame instead of probing 49.5 KB of stack per worker task.
       const LongType wStride = ((len + 15) & ~static_cast<LongType>(15)) + 16;
       constexpr LongType kSplitStackCap = 1056;
-      float wStack[G * kSplitStackCap];
-      std::vector<float> wHeap;
-      float* wBase = wStack;
+      AccT wStack[G * kSplitStackCap];
+      std::vector<AccT> wHeap;
+      AccT* wBase = wStack;
       if (wStride > kSplitStackCap) {
         wHeap.resize(static_cast<size_t>(G) * static_cast<size_t>(wStride));
         wBase = wHeap.data();
       }
-      float qStack[G * 256];
-      float* wPtrs[G];
-      const float* wConst[G];
-      float* qaPtrs[G];
-      const float* qaConst[G];
+      AccT qStack[G * 256];
+      AccT* wPtrs[G];
+      const AccT* wConst[G];
+      AccT* qaPtrs[G];
+      const AccT* qaConst[G];
       const B* biasRows[G];
-      float maxLogit[G];
-      float* aPtrs[G];
+      AccT maxLogit[G];
+      AccT* aPtrs[G];
       for (int g = 0; g < G; ++g) {
         wPtrs[g] = wBase + static_cast<LongType>(g) * wStride;
         wConst[g] = wPtrs[g];
@@ -6447,72 +6585,64 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
         aPtrs[g] = so.acc[g];
         const LongType h = h0 + g;
         const T* q = c->qBuf + b * c->qS0 + h * c->headDim;
-        if constexpr (std::is_same<T, float>::value) {
-          std::memcpy(qaPtrs[g], q, static_cast<size_t>(c->headDim) * sizeof(float));
-        } else if constexpr (std::is_same<T, float16>::value) {
-          cvtF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), c->headDim);
-        } else {
-          cvtBF16ToF32Avx2_(qaPtrs[g], reinterpret_cast<const uint16_t*>(q), c->headDim);
-        }
+        flashGqaConvertQ_<AccT, T>(qaPtrs[g], q, c->headDim);
         biasRows[g] = (c->biasBuf != nullptr)
                           ? (c->biasBuf + b * c->biasS0 + h * c->biasS1 + t0 * c->biasS3)
                           : nullptr;
         maxLogit[g] = c->masked;
       }
 
-      static const bool hasFma = __builtin_cpu_supports("fma");
       const T* kHeadBase = c->kPastBuf + b * c->kP0 + kvHead * c->kP1 + t0 * c->kP2;
-      if (c->biasBuf != nullptr) {
-        if constexpr (std::is_same<T, float>::value) {
-          if (hasFma && c->headDim == 64) {
+      bool scoredFma64 = false;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+        static const bool hasFma = __builtin_cpu_supports("fma");
+        if (hasFma && flashCpuHasAvx2F16c_() && c->headDim == 64) {
+          if (c->biasBuf != nullptr) {
             flashAttnGqaScore64FmaF32_<G, B, true>(qaConst, kHeadBase, c->kP2, 0, len,
                                                    c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
           } else {
-            flashAttnGqaScoreRangeAvx2F32_<G, B, true>(qaConst, kHeadBase, c->kP2, c->headDim, 0, len,
-                                                       c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
-          }
-        } else {
-          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, true>(
-              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), c->kP2, c->headDim, 0, len,
-              c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
-        }
-      } else {
-        if constexpr (std::is_same<T, float>::value) {
-          if (hasFma && c->headDim == 64) {
             flashAttnGqaScore64FmaF32_<G, B, false>(qaConst, kHeadBase, c->kP2, 0, len,
                                                     c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
-          } else {
-            flashAttnGqaScoreRangeAvx2F32_<G, B, false>(qaConst, kHeadBase, c->kP2, c->headDim, 0, len,
-                                                        c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
           }
+          scoredFma64 = true;
+        }
+      }
+#endif
+      if (!scoredFma64) {
+        if (c->biasBuf != nullptr) {
+          flashGqaScoreRange_<G, AccT, T, B, true>(qaConst, kHeadBase, c->kP2, c->headDim, 0, len,
+                                                   c->scaleAcc, biasRows, c->biasS3, wPtrs, maxLogit);
         } else {
-          flashAttnGqaScoreRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value, B, false>(
-              qaConst, reinterpret_cast<const uint16_t*>(kHeadBase), c->kP2, c->headDim, 0, len,
-              c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
+          flashGqaScoreRange_<G, AccT, T, B, false>(qaConst, kHeadBase, c->kP2, c->headDim, 0, len,
+                                                    c->scaleAcc, biasRows, 0, wPtrs, maxLogit);
         }
       }
 
       for (int g = 0; g < G; ++g) {
         so.maxLogit[g] = maxLogit[g];
-        so.sumExp[g] = flashAttnSoftmaxWeightsAvx2DispatchF32_(wPtrs[g], 0, len, maxLogit[g]);
-        std::memset(aPtrs[g], 0, static_cast<size_t>(c->valueDim) * sizeof(float));
+        so.sumExp[g] = flashGqaSoftmaxWeights_<AccT>(wPtrs[g], 0, len, maxLogit[g]);
+        std::memset(aPtrs[g], 0, static_cast<size_t>(c->valueDim) * sizeof(AccT));
       }
 
       const T* vHeadBase = c->vPastBuf + b * c->vP0 + kvHead * c->vP1 + t0 * c->vP2;
-      if constexpr (std::is_same<T, float>::value) {
-        if (hasFma) {
+      bool pvFma = false;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+      if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+        static const bool hasFma = __builtin_cpu_supports("fma");
+        if (hasFma && flashCpuHasAvx2F16c_()) {
           flashAttnGqaPvFmaF32_<G>(aPtrs, wConst, vHeadBase, c->vP2, c->valueDim, 0, len);
-        } else {
-          flashAttnGqaPvRangeAvx2F32_<G>(aPtrs, wConst, vHeadBase, c->vP2, c->valueDim, 0, len);
+          pvFma = true;
         }
-      } else {
-        flashAttnGqaPvRangeAvx2Lowp_<G, std::is_same<T, bfloat16>::value>(
-            aPtrs, wConst, reinterpret_cast<const uint16_t*>(vHeadBase), c->vP2, c->valueDim, 0, len);
+      }
+#endif
+      if (!pvFma) {
+        flashGqaPvRange_<G, AccT, T>(aPtrs, wConst, vHeadBase, c->vP2, c->valueDim, 0, len);
       }
     };
     if (detail::tryRunCpuDecodeSpinTasks(static_cast<int>(totalGroups * numSplits), runSplitTask, &sctx)) {
-      float merged[256];
-      float weights[5];
+      AccT merged[256];
+      AccT weights[5];
       for (LongType grp = 0; grp < totalGroups; ++grp) {
         const SplitOut* gSplits = splitOut + grp * numSplits;
         bool groupFinite = true;
@@ -6532,17 +6662,19 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
         const LongType kvHead = grp % numKvHeads;
         const LongType h0 = kvHead * G;
         for (int g = 0; g < G; ++g) {
-          float m = gSplits[0].maxLogit[g];
+          AccT m = gSplits[0].maxLogit[g];
           for (LongType sp = 1; sp < numSplits; ++sp) {
             if (gSplits[sp].maxLogit[g] > m) m = gSplits[sp].maxLogit[g];
           }
-          float totalSum = 0.0f;
+          AccT totalSum = static_cast<AccT>(0);
           for (LongType sp = 0; sp < numSplits; ++sp) {
-            const float a = (gSplits[sp].sumExp[g] > 0.0f) ? std::exp(gSplits[sp].maxLogit[g] - m) : 0.0f;
+            const AccT a = (gSplits[sp].sumExp[g] > static_cast<AccT>(0))
+                ? kernelspec::softmaxWeight(softmax, gSplits[sp].maxLogit[g], m)
+                : static_cast<AccT>(0);
             weights[sp] = a;
             totalSum += gSplits[sp].sumExp[g] * a;
           }
-          const float invS = kernelspec::softmaxInverseMass(softmax, totalSum);
+          const AccT invS = kernelspec::softmaxInverseMass(softmax, totalSum);
           bool headFinite = std::isfinite(invS);
           for (LongType sp = 0; sp < numSplits && headFinite; ++sp) {
             weights[sp] *= invS;
@@ -6550,7 +6682,7 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
           }
           if (headFinite) {
             for (LongType d = 0; d < valueDim; ++d) {
-              float v = gSplits[0].acc[g][d] * weights[0];
+              AccT v = gSplits[0].acc[g][d] * weights[0];
               for (LongType sp = 1; sp < numSplits; ++sp) {
                 v += gSplits[sp].acc[g][d] * weights[sp];
               }
@@ -6566,19 +6698,13 @@ static void cpuOnnxMhaInPlaceGqaImpl_(NDArray* query, NDArray* key, NDArray* val
             break;
           }
           T* out = outBuf + b * oS0 + (h0 + g) * valueDim;
-          if constexpr (std::is_same<T, float>::value) {
-            std::memcpy(out, merged, static_cast<size_t>(valueDim) * sizeof(float));
-          } else if constexpr (std::is_same<T, float16>::value) {
-            cvtF32ToF16Avx2_(reinterpret_cast<uint16_t*>(out), merged, valueDim);
-          } else {
-            PRAGMA_OMP_SIMD
-            for (LongType d = 0; d < valueDim; ++d) out[d] = static_cast<T>(merged[d]);
-          }
+          flashGqaConvertOut_<T, AccT>(out, merged, valueDim);
         }
       }
       output->tickWriteHost();
       return;
     }
+  }
   }
 
   if (totalGroups <= 1) {
@@ -6620,29 +6746,12 @@ static void cpuOnnxMhaInPlaceGqaDispatchG_(NDArray* query, NDArray* key, NDArray
   } else if (headsPerKvHead == 3) {
     cpuOnnxMhaInPlaceGqaImpl_<T, B, 3>(query, key, value, pastKey, pastValue, output, attnBias,
                                        pos, numKvHeads, headDim, valueDim, scale);
-  } else {
+  } else if (headsPerKvHead == 4) {
     cpuOnnxMhaInPlaceGqaImpl_<T, B, 4>(query, key, value, pastKey, pastValue, output, attnBias,
                                        pos, numKvHeads, headDim, valueDim, scale);
-  }
-}
-
-template <typename T>
-static void cpuOnnxMhaInPlaceGqaDispatchB_(NDArray* query, NDArray* key, NDArray* value,
-                                           NDArray* pastKey, NDArray* pastValue,
-                                           NDArray* output, NDArray* attnBias,
-                                           LongType pos, LongType numKvHeads,
-                                           LongType headsPerKvHead, LongType headDim,
-                                           LongType valueDim, double scale) {
-  const DataType bType = (attnBias != nullptr && !attnBias->isEmpty()) ? attnBias->dataType() : DataType::FLOAT32;
-  if (bType == DataType::FLOAT32) {
-    cpuOnnxMhaInPlaceGqaDispatchG_<T, float>(query, key, value, pastKey, pastValue, output, attnBias,
-                                             pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
-  } else if (bType == DataType::HALF) {
-    cpuOnnxMhaInPlaceGqaDispatchG_<T, float16>(query, key, value, pastKey, pastValue, output, attnBias,
-                                               pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
   } else {
-    cpuOnnxMhaInPlaceGqaDispatchG_<T, bfloat16>(query, key, value, pastKey, pastValue, output, attnBias,
-                                                pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
+    cpuOnnxMhaInPlaceGqaImpl_<T, B, 8>(query, key, value, pastKey, pastValue, output, attnBias,
+                                       pos, numKvHeads, headDim, valueDim, scale);
   }
 }
 
@@ -6656,13 +6765,12 @@ bool tryCpuOnnxMhaInPlaceDecode(NDArray* query, NDArray* key, NDArray* value,
                                 LongType numHeads, LongType numKvHeads,
                                 LongType headDim, LongType valueDim,
                                 double scale) {
-  if (!flashCpuHasAvx2F16c_()) return false;
   if (query == nullptr || key == nullptr || value == nullptr ||
       pastKey == nullptr || pastValue == nullptr || output == nullptr || cachePosPtr == nullptr) {
     return false;
   }
   const DataType qType = query->dataType();
-  if (qType != DataType::FLOAT32 && qType != DataType::HALF && qType != DataType::BFLOAT16) return false;
+  if (!DataTypeUtils::isR(qType)) return false;
   if (key->dataType() != qType || value->dataType() != qType ||
       pastKey->dataType() != qType || pastValue->dataType() != qType || output->dataType() != qType) {
     return false;
@@ -6690,7 +6798,7 @@ bool tryCpuOnnxMhaInPlaceDecode(NDArray* query, NDArray* key, NDArray* value,
   }
   if (numKvHeads <= 0 || numHeads <= 0 || (numHeads % numKvHeads) != 0) return false;
   const LongType headsPerKvHead = numHeads / numKvHeads;
-  if (headsPerKvHead < 2 || headsPerKvHead > 4) return false;
+  if (headsPerKvHead != 2 && headsPerKvHead != 3 && headsPerKvHead != 4 && headsPerKvHead != 8) return false;
   if ((query->sizeAt(2) > 1 && query->strideAt(2) != 1) ||
       (key->sizeAt(2) > 1 && key->strideAt(2) != 1) ||
       (value->sizeAt(2) > 1 && value->strideAt(2) != 1) ||
@@ -6711,9 +6819,10 @@ bool tryCpuOnnxMhaInPlaceDecode(NDArray* query, NDArray* key, NDArray* value,
   const LongType pos = *reinterpret_cast<const LongType*>(cachePosPtr);
   if (pos < 0 || pos >= seqLenKV) return false;
   const LongType maxKV = pos + 1;
+  DataType bType = qType;
   if (attnBias != nullptr && !attnBias->isEmpty()) {
-    const DataType bType = attnBias->dataType();
-    if (bType != DataType::FLOAT32 && bType != DataType::HALF && bType != DataType::BFLOAT16) return false;
+    bType = attnBias->dataType();
+    if (!DataTypeUtils::isR(bType)) return false;
     if (attnBias->rankOf() != 4) return false;
     if ((attnBias->sizeAt(0) != 1 && attnBias->sizeAt(0) != batch) ||
         (attnBias->sizeAt(1) != 1 && attnBias->sizeAt(1) != numHeads) ||
@@ -6724,16 +6833,10 @@ bool tryCpuOnnxMhaInPlaceDecode(NDArray* query, NDArray* key, NDArray* value,
     if (attnBias->buffer() == nullptr) return false;
   }
 
-  if (qType == DataType::FLOAT32) {
-    cpuOnnxMhaInPlaceGqaDispatchB_<float>(query, key, value, pastKey, pastValue, output, attnBias,
-                                          pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
-  } else if (qType == DataType::HALF) {
-    cpuOnnxMhaInPlaceGqaDispatchB_<float16>(query, key, value, pastKey, pastValue, output, attnBias,
-                                            pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
-  } else {
-    cpuOnnxMhaInPlaceGqaDispatchB_<bfloat16>(query, key, value, pastKey, pastValue, output, attnBias,
-                                             pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale);
-  }
+  BUILD_DOUBLE_SELECTOR(qType, bType, cpuOnnxMhaInPlaceGqaDispatchG_,
+                        (query, key, value, pastKey, pastValue, output, attnBias,
+                         pos, numKvHeads, headsPerKvHead, headDim, valueDim, scale),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   return true;
 }
 }  // namespace detail

@@ -456,14 +456,117 @@ SD_KERNEL static void ggmlQMatMulDequantDenseKernel(
     }
 }
 
+// Warp-cooperative Q4_K dense dequantization: 1 warp (32 lanes) per 256-element (144-byte) block.
+// Lanes 0..7 decode the 8 sub-block (d*scale, dmin*min) pairs once per block and shuffle-broadcast
+// to all 32 lanes; each lane then reads 4 coalesced qs bytes and writes 8 coalesced output elements.
+// Uses kernelspec::ggml::Float rounding boundaries, matching GgmlBlockDecodeTemplates.h bit-for-bit.
+template <typename W>
+SD_KERNEL static void ggmlQ4KDequantDenseBlockKernel(
+    const uint8_t* __restrict__ wBytes,
+    W* __restrict__ out,
+    LongType numBlocks) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+
+    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+        const uint8_t* blk = wBytes + b * 144;
+        float myDScale = 0.0f;
+        float myDMin = 0.0f;
+        if (lane < 8) {
+            kernelspec::ggml::ScalarAccess access{blk};
+            const int s = lane;
+            const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
+            const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
+            const int packed   = static_cast<int>(blk[12 + (s & 3)]);
+            const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
+            const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
+            const auto dScale = access.half(0) * access.real(scale);
+            const auto dMin   = access.half(2) * access.real(minV);
+            myDScale = static_cast<float>(dScale);
+            myDMin   = static_cast<float>(dMin);
+        }
+
+        W* dstBlk = out + (b << 8);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const kernelspec::ggml::Float ds0(__shfl_sync(0xffffffffu, myDScale, 2 * p));
+            const kernelspec::ggml::Float dm0(__shfl_sync(0xffffffffu, myDMin,   2 * p));
+            const kernelspec::ggml::Float ds1(__shfl_sync(0xffffffffu, myDScale, 2 * p + 1));
+            const kernelspec::ggml::Float dm1(__shfl_sync(0xffffffffu, myDMin,   2 * p + 1));
+            const uint8_t qs = blk[16 + p * 32 + lane];
+            const kernelspec::ggml::Float q0(static_cast<float>(qs & 15));
+            const kernelspec::ggml::Float q1(static_cast<float>(qs >> 4));
+            dstBlk[(2 * p) * 32 + lane]     = static_cast<W>(static_cast<float>(ds0 * q0 - dm0));
+            dstBlk[(2 * p + 1) * 32 + lane] = static_cast<W>(static_cast<float>(ds1 * q1 - dm1));
+        }
+    }
+}
+
+template <typename SrcT, typename DstT>
+SD_KERNEL static void ggmlCastDenseKernel(const SrcT* __restrict__ src,
+                                          DstT* __restrict__ dst,
+                                          LongType n) {
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+#if defined(HAS_FLOAT16)
+    if constexpr (std::is_same<SrcT, float>::value && std::is_same<DstT, float16>::value) {
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+        if (aligned4) {
+            const LongType vecN = n >> 2;
+            const float4* src4 = reinterpret_cast<const float4*>(src);
+            uint64_t* dst4 = reinterpret_cast<uint64_t*>(dst);
+            for (LongType i = tid; i < vecN; i += step) {
+                const float4 f = src4[i];
+                const __half2 h01 = __floats2half2_rn(f.x, f.y);
+                const __half2 h23 = __floats2half2_rn(f.z, f.w);
+                union { __half2 pair[2]; uint64_t bits; } pack;
+                pack.pair[0] = h01;
+                pack.pair[1] = h23;
+                dst4[i] = pack.bits;
+            }
+            const LongType tailStart = vecN << 2;
+            for (LongType i = tailStart + tid; i < n; i += step) {
+                dst[i] = static_cast<DstT>(src[i]);
+            }
+            return;
+        }
+    }
+#endif
+    for (LongType i = tid; i < n; i += step) {
+        dst[i] = static_cast<DstT>(src[i]);
+    }
+}
+
+template <typename SrcT, typename DstT>
+static void launchCastDense(const void* srcBuf, void* dstBuf, LongType n,
+                            const dim3& dims, cudaStream_t stream) {
+    ggmlCastDenseKernel<SrcT, DstT><<<dims.x, dims.y, 0, stream>>>(
+        reinterpret_cast<const SrcT*>(srcBuf),
+        reinterpret_cast<DstT*>(dstBuf),
+        n);
+}
+
 template <typename W>
 static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long long totalElems,
                                int quantType, int elemsPerBlock, int bytesPerBlock,
                                const dim3& dims, cudaStream_t stream) {
     W* dst = reinterpret_cast<W*>(scratchBuf);
     if (quantType == GGML_QUANT_Q4_K) {
-        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q4_K, 256, 144><<<dims.x, dims.y, dims.z, stream>>>(
-            wBytes, dst, totalElems, quantType, 256, 144);
+        if ((totalElems & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
+            const long long numBlocks = totalElems >> 8;
+            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
+            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
+            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+                ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+                : dims.x;
+            ggmlQ4KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
+                wBytes, dst, numBlocks);
+        } else {
+            ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q4_K, 256, 144><<<dims.x, dims.y, dims.z, stream>>>(
+                wBytes, dst, totalElems, quantType, 256, 144);
+        }
     } else if (quantType == GGML_QUANT_Q8_0) {
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q8_0, 32, 34><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 32, 34);
@@ -482,7 +585,9 @@ struct QMatMulDequantScratchSlot {
 };
 
 static constexpr long long kQMatMulCublasMinM = 16;
+static constexpr long long kQMatMulFp16TensorCoreMinM = 64;
 static constexpr size_t kQMatMulMaxScratchBytes = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t kQMatMulActHalfMinAllocBytes = 16ULL * 1024ULL * 1024ULL;
 
 static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t desiredBytes,
                                          cudaStream_t* stream, bool capturing, size_t* availBytes) {
@@ -513,6 +618,33 @@ static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t 
     tl_scratch[device].ptr = p;
     tl_scratch[device].bytes = desiredBytes;
     *availBytes = desiredBytes;
+    return p;
+}
+
+static void* ensureQMatMulActHalfScratch(int device, size_t neededBytes,
+                                         cudaStream_t* stream, bool capturing) {
+    static thread_local QMatMulDequantScratchSlot tl_actScratch[16] = {};
+    if (device < 0 || device >= 16 || neededBytes == 0 || neededBytes > kQMatMulMaxScratchBytes) return nullptr;
+    if (tl_actScratch[device].ptr != nullptr && tl_actScratch[device].bytes >= neededBytes) {
+        return tl_actScratch[device].ptr;
+    }
+    if (capturing) return nullptr;
+    if (tl_actScratch[device].ptr != nullptr) {
+        cudaStreamSynchronize(*stream);
+        cudaFree(tl_actScratch[device].ptr);
+        tl_actScratch[device].ptr = nullptr;
+        tl_actScratch[device].bytes = 0;
+    }
+    const size_t allocBytes = neededBytes > kQMatMulActHalfMinAllocBytes
+        ? neededBytes
+        : kQMatMulActHalfMinAllocBytes;
+    void* p = nullptr;
+    if (cudaMalloc(&p, allocBytes) != cudaSuccess || p == nullptr) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureQMatMulActHalfScratch");
+        return nullptr;
+    }
+    tl_actScratch[device].ptr = p;
+    tl_actScratch[device].bytes = allocBytes;
     return p;
 }
 
@@ -588,7 +720,35 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
     const int bytesPerBlock = ggmlQMatMulBytesPerBlock(quantType);
     const int elemsPerBlock = ggmlQMatMulElemsPerBlock(quantType);
     const long long numBlocks = K / elemsPerBlock;
-    const size_t wElemBytes = DataTypeUtils::sizeOf(actType);
+
+    // For large-M FLOAT32 prefill when the caller explicitly opted into reduced-mantissa
+    // Tensor Core math (computeType == CUBLAS_COMPUTE_32F_FAST_TF32, sm_80+, non-deterministic,
+    // non-ZLUDA), dequantize weights directly to FP16 and cast activations once to FP16 so
+    // cublasGemmEx executes FP16xFP16->FP32 Tensor Cores (2x peak TFLOPS vs TF32 and 2x less
+    // weight-scratch bandwidth, with FP32 accumulation and FP32 output).
+    DataType dequantType = actType;
+    const void* actGemmPtr = act->specialBuffer();
+#if defined(HAS_FLOAT16)
+    if (actType == DataType::FLOAT32 && outType == DataType::FLOAT32 &&
+        computeType == CUBLAS_COMPUTE_32F_FAST_TF32 && M >= kQMatMulFp16TensorCoreMinM) {
+        const size_t actHalfBytes = static_cast<size_t>(M) * static_cast<size_t>(K) * DataTypeUtils::sizeOf(DataType::HALF);
+        void* actHalfBuf = ensureQMatMulActHalfScratch(context->getDeviceID(), actHalfBytes, stream, capturing);
+        if (actHalfBuf != nullptr) {
+            const LongType actElems = static_cast<LongType>(M) * static_cast<LongType>(K);
+            const LongType castThreads = (actElems + 3) / 4;
+            const dim3 castDims = getGridStrideLaunchDims("ggml_dequantize", castThreads);
+            dequantType = DataType::HALF;
+            BUILD_DOUBLE_SELECTOR(actType, dequantType, launchCastDense,
+                                  (act->specialBuffer(), actHalfBuf, actElems, castDims, *stream),
+                                  SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+            wAndACudaType = CUDA_R_16F;
+            computeType = CUBLAS_COMPUTE_32F;
+            actGemmPtr = actHalfBuf;
+        }
+    }
+#endif
+
+    const size_t wElemBytes = DataTypeUtils::sizeOf(dequantType);
     const size_t outElemBytes = DataTypeUtils::sizeOf(outType);
     const size_t rowBytesOut = static_cast<size_t>(K) * wElemBytes;
     if (rowBytesOut == 0 || rowBytesOut > kQMatMulMaxScratchBytes) return false;
@@ -638,7 +798,7 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
         const dim3 dequantDims = getGridStrideLaunchDims("ggml_dequantize", tileElems);
         const uint8_t* wTileBytes = wDev + n0 * packedRowBytes;
 
-        BUILD_SINGLE_SELECTOR(actType, launchDequantDense,
+        BUILD_SINGLE_SELECTOR(dequantType, launchDequantDense,
                               (wTileBytes, scratchBuf, tileElems, quantType, elemsPerBlock, bytesPerBlock,
                                dequantDims, *stream),
                               SD_FLOAT_TYPES);
@@ -652,7 +812,7 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
             static_cast<int>(nTile), static_cast<int>(M), static_cast<int>(K),
             alphaPtr,
             scratchBuf, wAndACudaType, static_cast<int>(K),
-            act->specialBuffer(), wAndACudaType, static_cast<int>(K),
+            actGemmPtr, wAndACudaType, static_cast<int>(K),
             betaPtr,
             outBase + static_cast<size_t>(n0) * outElemBytes, outCudaType, static_cast<int>(N),
             computeType,

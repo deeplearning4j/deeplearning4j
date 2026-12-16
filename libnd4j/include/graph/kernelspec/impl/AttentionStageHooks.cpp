@@ -766,7 +766,8 @@ int attentionSplitKCount(const RowDispatch& d, const LaneTableTraits& traits) {
       (d.slot.inputs[0].type == DataType::FLOAT32 || d.slot.inputs[0].type == DataType::HALF);
   if (c.valueDim <= 0 || (c.valueDim > 64 && !largeF16OrF32Head)) return 1;
   const LongType rows = static_cast<LongType>(c.batch) * c.seqQ * c.qHeads;
-  if (rows <= 0 || rows > 32 || c.seqK < 512) return 1;
+  const LongType maxSplitKRows = (c.seqQ == 1) ? 128 : 32;
+  if (rows <= 0 || rows > maxSplitKRows || c.seqK < 512) return 1;
   if (d.slot.device.subgroupSize < AttentionDeviceFold::kWarpWidth) return 1;
   const int base = static_cast<int>(nextPowerOfTwo(d.slot.device.subgroupSize));
   if (d.slot.device.maxWorkgroupSize > 0 && base > d.slot.device.maxWorkgroupSize) return 1;

@@ -260,6 +260,98 @@ class GgmlOutputDtypeParityTest {
         }
     }
 
+    @Test
+    void q4kLargeMPrefillMatchesReference() {
+        // Exercises warp-cooperative Q4_K dense dequantization + FP16 Tensor Core prefill GEMM
+        // (M >= 64 with cublasTf32Enabled=true) on CUDA, exact FP32 cuBLAS (cublasTf32Enabled=false),
+        // and L2-tiled SGEMM prefill on CPU (x86_64 and ARM64).
+        final int m = 256;
+        final int n = 512;
+        final int k = 1024;
+        Random rng = new Random(0x4B256L);
+        byte[] packed = randomBlocks(Q4_K, n * k / elements(Q4_K), rng);
+        float[] actArr = new float[m * k];
+        for (int i = 0; i < actArr.length; i++) {
+            actArr[i] = (float) (rng.nextGaussian() * 0.25);
+        }
+
+        var env = Nd4j.getEnvironment();
+        boolean isCuda = Nd4j.backends().isCudaAvailable();
+        boolean prevTf32 = isCuda && env.cublasTf32Enabled();
+        try (INDArray packedArr = Nd4j.createFromArray(packed);
+             INDArray act = Nd4j.create(actArr, new long[]{m, k}, DataType.FLOAT);
+             INDArray weights = Nd4j.exec(new GGMLDequantize(packedArr, Q4_K, DataType.FLOAT, new long[]{n, k}))[0];
+             INDArray ref = act.mmul(weights.transpose())) {
+            float[] expected = ref.data().asFloat();
+
+            // Exact FP32 path (cublasTf32Enabled=false)
+            if (isCuda) {
+                env.setCublasTf32Enabled(false);
+            }
+            try (INDArray actualExact = GgmlQMatMul.exec(act, packedArr, Q4_K, n, k, GgmlQMatMul.OUTPUT_FLOAT32)) {
+                assertArrayEquals(new long[]{m, n}, actualExact.shape(), "q4k large-M exact shape");
+                float[] got = actualExact.data().asFloat();
+                double maxDiff = 0.0;
+                for (int i = 0; i < expected.length; i++) {
+                    double d = Math.abs(expected[i] - got[i]);
+                    if (d > maxDiff) maxDiff = d;
+                }
+                assertTrue(maxDiff <= 1e-3, "q4k large-M exact FP32 maxDiff=" + maxDiff);
+            }
+
+            // FP16 Tensor Core prefill path (cublasTf32Enabled=true on CUDA sm_80+)
+            if (isCuda) {
+                // Compute both the exact FP16-rounded-input / FP32-accumulated reference and
+                // the L1 condition-number bound under exact FP32 (without mutating act/weights:
+                // Nd4j.math().abs(x) executes in-place on its input).
+                float[] expectedFp16;
+                float[] l1Norm;
+                try (INDArray actHalf = act.castTo(DataType.HALF);
+                     INDArray actHalfF32 = actHalf.castTo(DataType.FLOAT);
+                     INDArray wHalf = weights.castTo(DataType.HALF);
+                     INDArray wHalfF32 = wHalf.castTo(DataType.FLOAT);
+                     INDArray refFp16 = actHalfF32.mmul(wHalfF32.transpose());
+                     INDArray actDup = act.dup();
+                     INDArray wDup = weights.dup();
+                     INDArray absRef = Nd4j.math().abs(actDup).mmul(Nd4j.math().abs(wDup).transpose())) {
+                    expectedFp16 = refFp16.data().asFloat();
+                    l1Norm = absRef.data().asFloat();
+                }
+
+                env.setCublasTf32Enabled(true);
+                try (INDArray actualTc = GgmlQMatMul.exec(act, packedArr, Q4_K, n, k, GgmlQMatMul.OUTPUT_FLOAT32)) {
+                    assertArrayEquals(new long[]{m, n}, actualTc.shape(), "q4k large-M TC shape");
+                    float[] got = actualTc.data().asFloat();
+                    double maxRatio = 0.0;
+                    double maxAbsExact = 0.0;
+                    double maxAbsFp16 = 0.0;
+                    for (int i = 0; i < expected.length; i++) {
+                        assertTrue(Float.isFinite(got[i]), "non-finite TC output at " + i);
+                        double diffExact = Math.abs(expected[i] - got[i]);
+                        double diffFp16 = Math.abs(expectedFp16[i] - got[i]);
+                        if (diffExact > maxAbsExact) maxAbsExact = diffExact;
+                        if (diffFp16 > maxAbsFp16) maxAbsFp16 = diffFp16;
+                        double bound = 2.0 * epsilon(DataType.HALF) * l1Norm[i] + 1e-3;
+                        double ratio = diffExact / bound;
+                        if (ratio > maxRatio) maxRatio = ratio;
+                    }
+                    assertTrue(maxRatio <= 1.0,
+                            "q4k large-M FP16 Tensor Core maxRatio=" + maxRatio
+                                    + " maxAbsExact=" + maxAbsExact + " maxAbsFp16=" + maxAbsFp16);
+                    // Whole matrix must match either the FP16-input/FP32-accum reference (sm_80+ TC path)
+                    // or exact FP32 (pre-sm_80 / ZLUDA fallback) to FP32 accumulation precision.
+                    assertTrue(maxAbsFp16 <= 1e-3 || maxAbsExact <= 1e-3,
+                            "q4k large-M FP16 Tensor Core drifted from both FP16-input/FP32-accum and FP32 references: "
+                                    + "maxAbsFp16=" + maxAbsFp16 + " maxAbsExact=" + maxAbsExact);
+                }
+            }
+        } finally {
+            if (isCuda) {
+                env.setCublasTf32Enabled(prevTf32);
+            }
+        }
+    }
+
     // ─── ggml_qmatmul_lora ───────────────────────────────────────────────────
 
     @ParameterizedTest

@@ -102,6 +102,122 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("GQA-grouped Split-KV decode parity (LFM2.5 G=4 D=64, Qwen3 G=8 D=128, multi-batch)")
+    public void gqaGroupedSplitDecodeLfm25AndQwen3Shapes(Nd4jBackend backend) {
+        // LFM2.5 shape: 32 Q heads, 8 KV heads (G=4), headDim=64, seqKV=2048
+        runDirectMixedKv(DataType.FLOAT, 1, 1, 2048, 32, 8, 64, true, 1e-4, 4510L, "f32_gqa4_d64_2048");
+        runDirectMixedKv(DataType.HALF, 1, 1, 2048, 32, 8, 64, true, 5e-3, 4511L, "half_gqa4_d64_2048");
+        // Qwen3 / Llama-3 8:1 GQA shape: 32 Q heads, 4 KV heads (G=8), headDim=128, seqKV=2048
+        runDirectMixedKv(DataType.FLOAT, 1, 1, 2048, 32, 4, 128, true, 1e-4, 4512L, "f32_gqa8_d128_2048");
+        runDirectMixedKv(DataType.HALF, 1, 1, 2048, 32, 4, 128, true, 5e-3, 4513L, "half_gqa8_d128_2048");
+        // Multi-batch GQA Split-KV decode
+        runDirectMixedKv(DataType.FLOAT, 2, 1, 1024, 16, 4, 64, true, 1e-4, 4514L, "f32_b2_gqa4_d64_1024");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("GQA-grouped Split-KV decode with sparse cachePos (empty splits) and attention bias")
+    public void gqaGroupedSplitDecodeSparseCacheAndBias(Nd4jBackend backend) {
+        // Large KV capacity (2048 -> triggers Split-KV with up to 24-32 splits) but only cachePos=7
+        // written so most splits have splitStart >= splitEnd and must emit empty partials cleanly.
+        runInPlaceWindowedDecode(DataType.HALF, 1, 2048, 7, 32, 8, 64, false, 5e-3, 4520L, "sparse_cache_pos7_half");
+        runInPlaceWindowedDecode(DataType.FLOAT, 1, 2048, 7, 32, 4, 128, false, 1e-4, 4521L, "sparse_cache_pos7_gqa8_f32");
+        // Populated long cache with per-head attention bias across all G=4 heads
+        runInPlaceWindowedDecode(DataType.FLOAT, 1, 2048, 1500, 32, 8, 64, true, 1e-4, 4522L, "long_cache_pos1500_bias_f32");
+    }
+
+    private void runInPlaceWindowedDecode(DataType kvType, int batch, int maxKv, int cachePos,
+                                          int numQHeads, int numKvHeads, int headDim,
+                                          boolean withBias, double tol, long seed, String label) {
+        final int seqQ = 1;
+        final double scale = 1.0 / Math.sqrt(headDim);
+        Random rng = new Random(seed);
+        float[] qArr = randomFloats(rng, batch * seqQ * numQHeads * headDim, 0.35f);
+        float[] curKArr = randomFloats(rng, batch * seqQ * numKvHeads * headDim, 0.35f);
+        float[] curVArr = randomFloats(rng, batch * seqQ * numKvHeads * headDim, 0.35f);
+        float[] pastKArr = randomFloats(rng, batch * numKvHeads * maxKv * headDim, 0.35f);
+        float[] pastVArr = randomFloats(rng, batch * numKvHeads * maxKv * headDim, 0.35f);
+        float[] biasArr = withBias ? randomFloats(rng, batch * numQHeads * seqQ * maxKv, 0.25f) : null;
+
+        INDArray q = Nd4j.create(qArr, new long[]{batch, seqQ, numQHeads * headDim}, DataType.FLOAT);
+        INDArray curK = Nd4j.create(curKArr, new long[]{batch, seqQ, numKvHeads * headDim}, DataType.FLOAT);
+        INDArray curV = Nd4j.create(curVArr, new long[]{batch, seqQ, numKvHeads * headDim}, DataType.FLOAT);
+        INDArray pastK = Nd4j.create(pastKArr, new long[]{batch, numKvHeads, maxKv, headDim}, DataType.FLOAT).castTo(kvType);
+        INDArray pastV = Nd4j.create(pastVArr, new long[]{batch, numKvHeads, maxKv, headDim}, DataType.FLOAT).castTo(kvType);
+        INDArray pos = Nd4j.createFromArray(new long[]{cachePos});
+        INDArray bias = withBias
+                ? Nd4j.create(biasArr, new long[]{batch, numQHeads, seqQ, maxKv}, DataType.FLOAT)
+                : null;
+
+        float[] pastKQuant = pastK.castTo(DataType.FLOAT).data().asFloat();
+        float[] pastVQuant = pastV.castTo(DataType.FLOAT).data().asFloat();
+        int writtenKv = cachePos + seqQ;
+        double[] refK = new double[batch * writtenKv * numKvHeads * headDim];
+        double[] refV = new double[batch * writtenKv * numKvHeads * headDim];
+        for (int b = 0; b < batch; b++) {
+            for (int t = 0; t < cachePos; t++) {
+                for (int h = 0; h < numKvHeads; h++) {
+                    for (int d = 0; d < headDim; d++) {
+                        int srcIdx = ((b * numKvHeads + h) * maxKv + t) * headDim + d;
+                        int dstIdx = ((b * writtenKv + t) * numKvHeads + h) * headDim + d;
+                        refK[dstIdx] = pastKQuant[srcIdx];
+                        refV[dstIdx] = pastVQuant[srcIdx];
+                    }
+                }
+            }
+            for (int h = 0; h < numKvHeads; h++) {
+                for (int d = 0; d < headDim; d++) {
+                    int srcIdx = (b * numKvHeads + h) * headDim + d;
+                    int dstIdx = ((b * writtenKv + cachePos) * numKvHeads + h) * headDim + d;
+                    refK[dstIdx] = curKArr[srcIdx];
+                    refV[dstIdx] = curVArr[srcIdx];
+                }
+            }
+        }
+
+        double[] expected = new double[batch * numQHeads * headDim];
+        int hpk = numQHeads / numKvHeads;
+        double[] scores = new double[writtenKv];
+        for (int b = 0; b < batch; b++) {
+            for (int qh = 0; qh < numQHeads; qh++) {
+                int kvh = qh / hpk;
+                int qBase = (b * numQHeads + qh) * headDim;
+                double maxScore = Double.NEGATIVE_INFINITY;
+                for (int kv = 0; kv < writtenKv; kv++) {
+                    int kBase = ((b * writtenKv + kv) * numKvHeads + kvh) * headDim;
+                    double dot = 0.0;
+                    for (int d = 0; d < headDim; d++) dot += qArr[qBase + d] * refK[kBase + d];
+                    double sc = dot * scale;
+                    if (withBias) {
+                        sc += biasArr[((b * numQHeads + qh) * maxKv) + kv];
+                    }
+                    scores[kv] = sc;
+                    if (sc > maxScore) maxScore = sc;
+                }
+                double sum = 0.0;
+                for (int kv = 0; kv < writtenKv; kv++) {
+                    double w = Math.exp(scores[kv] - maxScore);
+                    scores[kv] = w;
+                    sum += w;
+                }
+                for (int d = 0; d < headDim; d++) {
+                    double acc = 0.0;
+                    for (int kv = 0; kv < writtenKv; kv++) {
+                        int vBase = ((b * writtenKv + kv) * numKvHeads + kvh) * headDim;
+                        acc += scores[kv] * refV[vBase + d];
+                    }
+                    expected[qBase + d] = sum > 0.0 ? acc / sum : 0.0;
+                }
+            }
+        }
+
+        INDArray[] outs = Nd4j.exec(new OnnxMultiHeadAttention(
+                q, curK, curV, bias, pastK, pastV, pos, numQHeads, scale, true));
+        assertClose(expected, outs[0].data().asFloat(), tol, label);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @DisplayName("In-place windowed OnnxMultiHeadAttention chunked prefill with HALF KV cache (LFM2.5 shape)")
     public void inPlaceHalfKvChunkedPrefill(Nd4jBackend backend) {
         final int batch = 1;

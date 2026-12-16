@@ -387,6 +387,11 @@ void fusedGELUBackward(NDArray* originalInput, NDArray* originalGradOut, NDArray
 // Fused RoPE
 //////////////////////////////////////////////////////////////////////////////
 
+template <typename T, typename Fn>
+static void dispatchRopeTypedBuffers_(NDArray* in, NDArray* out, Fn& fn) {
+  fn(in->bufferAsT<T>(), out->bufferAsT<T>());
+}
+
 void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
                double freqBase, double freqScale, int ropeType, LaunchContext* context,
                int rotaryDims) {
@@ -627,7 +632,9 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
                 }
                 handledAvx2 = true;
               }
-            } else if constexpr (std::is_same_v<T, float16>) {
+            }
+#if defined(HAS_FLOAT16)
+            else if constexpr (std::is_same_v<T, float16>) {
               if (ropeHasAvx2F16c_()) {
                 const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
                 auto* zU = reinterpret_cast<uint16_t*>(zPtr);
@@ -638,7 +645,10 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
                 }
                 handledAvx2 = true;
               }
-            } else if constexpr (std::is_same_v<T, bfloat16>) {
+            }
+#endif
+#if defined(HAS_BFLOAT16)
+            else if constexpr (std::is_same_v<T, bfloat16>) {
               if (ropeHasAvx2_()) {
                 const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
                 auto* zU = reinterpret_cast<uint16_t*>(zPtr);
@@ -650,6 +660,7 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
                 handledAvx2 = true;
               }
             }
+#endif
           }
 #endif
           if (!handledAvx2) {
@@ -732,14 +743,8 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
     }
   };
 
-  if (dtype == DataType::FLOAT32) {
-    applyRoPE(input->bufferAsT<float>(), output->bufferAsT<float>());
-  } else if (dtype == DataType::HALF) {
-    applyRoPE(input->bufferAsT<float16>(), output->bufferAsT<float16>());
-  } else if (dtype == DataType::BFLOAT16) {
-    applyRoPE(input->bufferAsT<bfloat16>(), output->bufferAsT<bfloat16>());
-  } else if (dtype == DataType::DOUBLE) {
-    applyRoPE(input->bufferAsT<double>(), output->bufferAsT<double>());
+  if (DataTypeUtils::isR(dtype)) {
+    BUILD_SINGLE_SELECTOR(dtype, dispatchRopeTypedBuffers_, (input, output, applyRoPE), SD_FLOAT_TYPES);
   } else {
     // Fallback for other types via virtual dispatch (rare)
     output->assign(input);
@@ -891,14 +896,8 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* originalGradIn, int positionOf
     samediff::Threads::parallel_tad(func, 0, outerSize);
   };
 
-  if (dtype == DataType::FLOAT32) {
-    applyBwd(gradOut->bufferAsT<float>(), gradIn->bufferAsT<float>());
-  } else if (dtype == DataType::HALF) {
-    applyBwd(gradOut->bufferAsT<float16>(), gradIn->bufferAsT<float16>());
-  } else if (dtype == DataType::BFLOAT16) {
-    applyBwd(gradOut->bufferAsT<bfloat16>(), gradIn->bufferAsT<bfloat16>());
-  } else if (dtype == DataType::DOUBLE) {
-    applyBwd(gradOut->bufferAsT<double>(), gradIn->bufferAsT<double>());
+  if (DataTypeUtils::isR(dtype)) {
+    BUILD_SINGLE_SELECTOR(dtype, dispatchRopeTypedBuffers_, (gradOut, gradIn, applyBwd), SD_FLOAT_TYPES);
   } else {
     gradIn->assign(gradOut);
     auto func = PRAGMA_THREADS_FOR {
@@ -1107,14 +1106,19 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
                 ropeRotateStandardAvx2F32_(xPtr, xPtr + halfDim, cPtr, sPtr, zPtr, zPtr + halfDim, halfDim);
                 handledAvx2 = true;
               }
-            } else if constexpr (std::is_same_v<T, float16>) {
+            }
+#if defined(HAS_FLOAT16)
+            else if constexpr (std::is_same_v<T, float16>) {
               if (ropeHasAvx2F16c_()) {
                 const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
                 auto* zU = reinterpret_cast<uint16_t*>(zPtr);
                 ropeRotateStandardAvx2F16_(xU, xU + halfDim, cPtr, sPtr, zU, zU + halfDim, halfDim);
                 handledAvx2 = true;
               }
-            } else if constexpr (std::is_same_v<T, bfloat16>) {
+            }
+#endif
+#if defined(HAS_BFLOAT16)
+            else if constexpr (std::is_same_v<T, bfloat16>) {
               if (ropeHasAvx2_()) {
                 const auto* xU = reinterpret_cast<const uint16_t*>(xPtr);
                 auto* zU = reinterpret_cast<uint16_t*>(zPtr);
@@ -1122,6 +1126,7 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
                 handledAvx2 = true;
               }
             }
+#endif
           }
 #endif
           if (!handledAvx2) {
@@ -1196,14 +1201,8 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
     }
   };
 
-  if (dtype == DataType::FLOAT32) {
-    applyCached(input->bufferAsT<float>(), output->bufferAsT<float>());
-  } else if (dtype == DataType::HALF) {
-    applyCached(input->bufferAsT<float16>(), output->bufferAsT<float16>());
-  } else if (dtype == DataType::BFLOAT16) {
-    applyCached(input->bufferAsT<bfloat16>(), output->bufferAsT<bfloat16>());
-  } else if (dtype == DataType::DOUBLE) {
-    applyCached(input->bufferAsT<double>(), output->bufferAsT<double>());
+  if (DataTypeUtils::isR(dtype)) {
+    BUILD_SINGLE_SELECTOR(dtype, dispatchRopeTypedBuffers_, (input, output, applyCached), SD_FLOAT_TYPES);
   } else {
     // Fallback
     output->assign(input);

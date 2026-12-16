@@ -29,6 +29,16 @@
 namespace sd {
 namespace ops {
 
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace {
+template <typename T>
+void stackScalarsFast_(NDArray* output, NDArray* const* fastIn, int numInputs) {
+  auto* dst = output->bufferAsT<T>();
+  for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<T>()[0];
+}
+}  // namespace
+#endif
+
 CUSTOM_OP_IMPL(stack, -1, 1, false, 0, 0) {
   auto output = OUTPUT_VARIABLE(0);
 
@@ -53,8 +63,7 @@ CUSTOM_OP_IMPL(stack, -1, 1, false, 0, 0) {
   if (numInputs <= 8 && !output->isS() && output->rankOf() == 1 && output->sizeAt(0) == numInputs &&
       output->stridesOf()[0] == 1 && !input->isEmpty() && input->rankOf() <= 1 && input->lengthOf() == 1) {
     const DataType outType = output->dataType();
-    if (outType == DataType::INT64 || outType == DataType::INT32 || outType == DataType::FLOAT32 ||
-        outType == DataType::DOUBLE) {
+    if (DataTypeUtils::isR(outType) || DataTypeUtils::isZ(outType) || outType == DataType::BOOL) {
       NDArray* fastIn[8];
       bool fastOk = true;
       for (int i = 0; i < numInputs; ++i) {
@@ -66,19 +75,7 @@ CUSTOM_OP_IMPL(stack, -1, 1, false, 0, 0) {
         fastIn[i] = arr;
       }
       if (fastOk) {
-        if (outType == DataType::INT64) {
-          auto* dst = output->bufferAsT<sd::LongType>();
-          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<sd::LongType>()[0];
-        } else if (outType == DataType::INT32) {
-          auto* dst = output->bufferAsT<int32_t>();
-          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<int32_t>()[0];
-        } else if (outType == DataType::FLOAT32) {
-          auto* dst = output->bufferAsT<float>();
-          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<float>()[0];
-        } else {
-          auto* dst = output->bufferAsT<double>();
-          for (int i = 0; i < numInputs; ++i) dst[i] = fastIn[i]->bufferAsT<double>()[0];
-        }
+        BUILD_SINGLE_SELECTOR(outType, stackScalarsFast_, (output, fastIn, numInputs), SD_COMMON_TYPES);
         return Status::OK;
       }
     }

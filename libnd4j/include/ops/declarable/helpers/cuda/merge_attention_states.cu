@@ -219,6 +219,7 @@ static void mergeAttentionStatesLaunch_(cudaStream_t* stream, NDArray* attnPrefi
     L* lseOutPtr = (lseOutput != nullptr) ? reinterpret_cast<L*>(lseOutput->specialBuffer()) : nullptr;
 
     // HALF states with FLOAT32 LSE and an even head dimension merge through the half2 vector loads.
+#if defined(HAS_FLOAT16)
     if constexpr (std::is_same<T, float16>::value && std::is_same<L, float>::value) {
         if (headDim % 2 == 0) {
             mergeAttentionStatesHalf2Kernel<<<dims.x, threads, dims.z, *stream>>>(
@@ -232,6 +233,7 @@ static void mergeAttentionStatesLaunch_(cudaStream_t* stream, NDArray* attnPrefi
             return;
         }
     }
+#endif
 
     mergeAttentionStatesKernel<T, L><<<dims.x, threads, dims.z, *stream>>>(
         reinterpret_cast<const T*>(attnPrefix->specialBuffer()),

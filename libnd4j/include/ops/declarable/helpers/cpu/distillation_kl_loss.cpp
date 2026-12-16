@@ -70,48 +70,41 @@ inline T distKlReadLogit_(const T* buf, const sd::LongType* info, sd::LongType l
   return buf[distKlLogicalOffset_(info, linearIndex)];
 }
 
+template <typename T, typename AccT>
+inline void distKlWriteElemTyped_(void* buf, sd::LongType phys, AccT val) {
+  static_cast<T*>(buf)[phys] = static_cast<T>(val);
+}
+
 template <typename AccT>
 inline void distKlWriteElem_(NDArray* arr, bool denseC, DataType dt, void* buf, sd::LongType idx, AccT val) {
   const sd::LongType phys = denseC ? idx : distKlLogicalOffset_(arr->shapeInfo(), idx);
-  if (dt == DataType::FLOAT32) {
-    static_cast<float*>(buf)[phys] = static_cast<float>(val);
-    return;
-  }
-  if (dt == DataType::DOUBLE) {
-    static_cast<double*>(buf)[phys] = static_cast<double>(val);
-    return;
-  }
-  if (dt == DataType::HALF) {
-    static_cast<float16*>(buf)[phys] = static_cast<float16>(val);
-    return;
-  }
-  if (dt == DataType::BFLOAT16) {
-    static_cast<bfloat16*>(buf)[phys] = static_cast<bfloat16>(val);
+  if (DataTypeUtils::isR(dt)) {
+    BUILD_SINGLE_SELECTOR(dt, distKlWriteElemTyped_, (buf, phys, val), SD_FLOAT_TYPES);
     return;
   }
   arr->p(idx, val);
 }
 
+template <typename T>
+inline void distKlReadLabelTyped_(const void* buf, sd::LongType phys, sd::LongType classes, sd::LongType& out) {
+  const T raw = static_cast<const T*>(buf)[phys];
+  if constexpr (std::is_integral<T>::value) {
+    out = static_cast<sd::LongType>(raw);
+  } else {
+    const double v = static_cast<double>(raw);
+    out = (v > -1.0 && v < static_cast<double>(classes)) ? static_cast<sd::LongType>(v) : -1;
+  }
+}
+
 inline sd::LongType distKlReadLabel_(NDArray* labels, bool denseC, DataType dt, const void* buf, sd::LongType b,
                                      sd::LongType classes) {
   const sd::LongType phys = denseC ? b : distKlLogicalOffset_(labels->shapeInfo(), b);
-  double v = -1.0;
-  switch (dt) {
-    case DataType::INT64: return static_cast<const sd::LongType*>(buf)[phys];
-    case DataType::INT32: return static_cast<sd::LongType>(static_cast<const int32_t*>(buf)[phys]);
-    case DataType::INT16: return static_cast<sd::LongType>(static_cast<const int16_t*>(buf)[phys]);
-    case DataType::INT8: return static_cast<sd::LongType>(static_cast<const int8_t*>(buf)[phys]);
-    case DataType::UINT64: return static_cast<sd::LongType>(static_cast<const uint64_t*>(buf)[phys]);
-    case DataType::UINT32: return static_cast<sd::LongType>(static_cast<const uint32_t*>(buf)[phys]);
-    case DataType::UINT16: return static_cast<sd::LongType>(static_cast<const uint16_t*>(buf)[phys]);
-    case DataType::UINT8: return static_cast<sd::LongType>(static_cast<const uint8_t*>(buf)[phys]);
-    case DataType::FLOAT32: v = static_cast<double>(static_cast<const float*>(buf)[phys]); break;
-    case DataType::DOUBLE: v = static_cast<const double*>(buf)[phys]; break;
-    case DataType::HALF: v = static_cast<double>(static_cast<const float16*>(buf)[phys]); break;
-    case DataType::BFLOAT16: v = static_cast<double>(static_cast<const bfloat16*>(buf)[phys]); break;
-    default: return labels->e<sd::LongType>(b);
+  if (DataTypeUtils::isR(dt) || DataTypeUtils::isZ(dt)) {
+    sd::LongType out = -1;
+    BUILD_SINGLE_SELECTOR(dt, distKlReadLabelTyped_, (buf, phys, classes, out), SD_NUMERIC_TYPES);
+    return out;
   }
-  return (v > -1.0 && v < static_cast<double>(classes)) ? static_cast<sd::LongType>(v) : -1;
+  return labels->e<sd::LongType>(b);
 }
 
 template <typename Fn>
