@@ -15,6 +15,115 @@ as_root() {
   fi
 }
 
+APT_CACHE_BUCKET="dl4j-cache"
+APT_CACHE_ENDPOINT="https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com"
+APT_CACHE_PREFIX="deeplearning4j/releases/toolchain-cache/v1"
+APT_CACHE_HIT=0
+APT_CACHE_DIRTY=0
+APT_CACHE_IDENTITY=""
+
+apt_cache_ready() {
+  [ -n "${R2_ACCESS_KEY_ID:-}" ] &&
+    [ -n "${R2_SECRET_ACCESS_KEY:-}" ] &&
+    [ -n "${SETUP_PYTHON:-}" ] && [ -x "${SETUP_PYTHON}" ] &&
+    [ -n "${DL4J_DEPENDENCY_CACHE_HELPER:-}" ] && [ -r "${DL4J_DEPENDENCY_CACHE_HELPER}" ] &&
+    [ -n "${DL4J_CLOUD_IO:-}" ] && [ -r "${DL4J_CLOUD_IO}" ]
+}
+
+apt_cache_ensure_boto3() {
+  "${SETUP_PYTHON}" -c 'import boto3' >/dev/null 2>&1 && return 0
+  "${SETUP_PYTHON}" -m pip install --disable-pip-version-check --quiet 'boto3==1.40.76'
+}
+
+apt_cache_compute_identity() {
+  local os_id="" os_ver="" apt_variant="base"
+  if [ -r /etc/os-release ]; then
+    os_id=$(. /etc/os-release && printf '%s' "${ID:-}")
+    os_ver=$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")
+  fi
+  [ "${variant}" = cudnn ] && apt_variant="cudnn"
+  {
+    printf 'v1\n%s\n%s\n%s\n%s\n%s\n' \
+      "${os_id}" "${os_ver}" "$(uname -m)" "${shard}" "${apt_variant}"
+    sha256sum \
+      "${script_dir}/ubuntu-apt-snapshot.sh" \
+      "${script_dir}/linux-compiler-pins.sh" \
+      "${script_dir}/bootstrap-worker.sh"
+  } | sha256sum | awk '{print $1}'
+}
+
+apt_cache_restore() {
+  apt_cache_ready || return 0
+  apt_cache_ensure_boto3 || {
+    printf '[dl4j-apt-cache] WARN: boto3 unavailable; skipping R2 apt-archives restore\n' >&2
+    return 0
+  }
+  APT_CACHE_IDENTITY=$(apt_cache_compute_identity)
+  local stage="${RUNNER_TEMP:-/tmp}/dl4j-apt-cache-${APT_CACHE_IDENTITY}"
+  local rc=0
+  env \
+    PYTHON="${SETUP_PYTHON}" \
+    DL4J_CACHE_BACKEND=r2 \
+    DL4J_S3_ENDPOINT="${APT_CACHE_ENDPOINT}" \
+    DL4J_S3_REGION=auto \
+    "${SETUP_PYTHON}" "${DL4J_DEPENDENCY_CACHE_HELPER}" restore \
+      --cloud-io "${DL4J_CLOUD_IO}" \
+      --bucket "${APT_CACHE_BUCKET}" \
+      --prefix "${APT_CACHE_PREFIX}" \
+      --name apt-archives \
+      --identity "${APT_CACHE_IDENTITY}" \
+      --destination "${stage}" || rc=$?
+  if [ "${rc}" -eq 0 ] && [ -d "${stage}/archives" ] && [ -d "${stage}/lists" ]; then
+    as_root mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial
+    as_root cp -a "${stage}/archives/." /var/cache/apt/archives/
+    as_root cp -a "${stage}/lists/." /var/lib/apt/lists/
+    APT_CACHE_HIT=1
+    printf '[dl4j-apt-cache] restored identity=%s (skipping snapshot.ubuntu.com download)\n' "${APT_CACHE_IDENTITY}"
+  elif [ "${rc}" -eq 3 ]; then
+    printf '[dl4j-apt-cache] miss identity=%s (will populate R2 after apt-get install)\n' "${APT_CACHE_IDENTITY}"
+  else
+    printf '[dl4j-apt-cache] WARN: restore exited %d for identity=%s; continuing with live snapshot\n' "${rc}" "${APT_CACHE_IDENTITY}" >&2
+  fi
+  rm -rf "${stage}"
+}
+
+apt_cache_publish() {
+  command -v apt-get >/dev/null 2>&1 || return 0
+  apt_cache_ready || return 0
+  [ "${APT_CACHE_HIT}" = "1" ] && [ "${APT_CACHE_DIRTY}" != "1" ] && return 0
+  [ -n "${APT_CACHE_IDENTITY}" ] || APT_CACHE_IDENTITY=$(apt_cache_compute_identity)
+  apt_cache_ensure_boto3 || return 0
+  local stage
+  stage=$(mktemp -d "${RUNNER_TEMP:-/tmp}/dl4j-apt-publish-XXXXXX")
+  mkdir -p "${stage}/archives" "${stage}/lists"
+  find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' -exec cp -a {} "${stage}/archives/" \;
+  find /var/lib/apt/lists -maxdepth 1 -type f ! -name 'lock' -exec cp -a {} "${stage}/lists/" \;
+  local deb_count
+  deb_count=$(find "${stage}/archives" -maxdepth 1 -type f -name '*.deb' | wc -l | tr -d ' ')
+  if [ "${deb_count}" -eq 0 ]; then
+    printf '[dl4j-apt-cache] WARN: no .deb files in /var/cache/apt/archives; skipping publish\n' >&2
+    rm -rf "${stage}"
+    return 0
+  fi
+  if env \
+    PYTHON="${SETUP_PYTHON}" \
+    DL4J_CACHE_BACKEND=r2 \
+    DL4J_S3_ENDPOINT="${APT_CACHE_ENDPOINT}" \
+    DL4J_S3_REGION=auto \
+    "${SETUP_PYTHON}" "${DL4J_DEPENDENCY_CACHE_HELPER}" publish \
+      --cloud-io "${DL4J_CLOUD_IO}" \
+      --bucket "${APT_CACHE_BUCKET}" \
+      --prefix "${APT_CACHE_PREFIX}" \
+      --name apt-archives \
+      --identity "${APT_CACHE_IDENTITY}" \
+      --source "${stage}"; then
+    printf '[dl4j-apt-cache] published identity=%s debs=%s\n' "${APT_CACHE_IDENTITY}" "${deb_count}"
+  else
+    printf '[dl4j-apt-cache] WARN: publish failed for identity=%s (continuing)\n' "${APT_CACHE_IDENTITY}" >&2
+  fi
+  rm -rf "${stage}"
+}
+
 apt_get_retry() {
   local attempt=1 max_attempts=5 delay=10
   while true; do
@@ -33,6 +142,18 @@ apt_get_retry() {
   done
 }
 
+apt_install_cached() {
+  if [ "${APT_CACHE_HIT}" = "1" ]; then
+    if as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-download "$@"; then
+      return 0
+    fi
+    printf '[dl4j-apt-cache] WARN: --no-download install incomplete; refreshing from snapshot\n' >&2
+    APT_CACHE_DIRTY=1
+    apt_get_retry apt-get update
+  fi
+  apt_get_retry apt-get install -y --no-install-recommends "$@"
+}
+
 install_linux_packages() {
   # The exact compiler build (a gcc update changes every compiler-cache key).
   local compiler_specs compiler_pins
@@ -42,8 +163,11 @@ install_linux_packages() {
     # Install the toolchain from a fixed archive state, not whatever Ubuntu published
     # today.
     as_root bash "${script_dir}/ubuntu-apt-snapshot.sh"
-    apt_get_retry apt-get update
-    apt_get_retry apt-get install -y --no-install-recommends \
+    apt_cache_restore
+    if [ "${APT_CACHE_HIT}" != "1" ]; then
+      apt_get_retry apt-get update
+    fi
+    apt_install_cached \
       "${compiler_pins[@]}" \
       autoconf automake build-essential ca-certificates ccache cmake curl gfortran git \
       gnupg jq libdwarf-dev libdw-dev libelf-dev libgomp1 libomp-dev libopenblas-dev \
@@ -242,7 +366,7 @@ ensure_cuda_sbsa_cross() {
     *) return 0 ;;
   esac
 
-  apt_get_retry apt-get install -y --no-install-recommends \
+  apt_install_cached \
     gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
   work=$(mktemp -d)
@@ -252,7 +376,9 @@ ensure_cuda_sbsa_cross() {
     https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/cross-linux-sbsa/cuda-keyring_1.1-1_all.deb \
     -o "${work}/cuda-keyring.deb"
   as_root dpkg -i "${work}/cuda-keyring.deb"
-  apt_get_retry apt-get update
+  if [ "${APT_CACHE_HIT}" != "1" ]; then
+    apt_get_retry apt-get update
+  fi
   # Triton/LLVM objects reference zlib symbols; the amd64-only zlib1g-dev
   # installed for the host toolchain does not satisfy the aarch64 cross
   # linker, which needs an arm64 libz in /usr/lib/aarch64-linux-gnu. A dpkg
@@ -283,7 +409,7 @@ ensure_cuda_sbsa_cross() {
   # a later CUDA 13.1 update move them. Every component is named at the build that
   # matches the container's CUDA 13.1.2 (nvcc 13.1.115); NVIDIA's repository keeps
   # superseded builds.
-  apt_get_retry apt-get install -y --no-install-recommends \
+  apt_install_cached \
     cuda-cross-sbsa-13-1=13.1.2-1 \
     cuda-cccl-cross-sbsa-13-1=13.1.115-1 cuda-crt-cross-sbsa-13-1=13.1.115-1 \
     cuda-culibos-cross-sbsa-13-1=13.1.115-1 cuda-cupti-cross-sbsa-13-1=13.1.115-1 \
@@ -298,7 +424,7 @@ ensure_cuda_sbsa_cross() {
     libnvjpeg-cross-sbsa-13-1=13.0.3.75-1 libnvptxcompiler-cross-sbsa-13-1=13.1.115-1 \
     libnvvm-cross-sbsa-13-1=13.1.115-1
   if [ "${variant}" = cudnn ]; then
-    apt_get_retry apt-get install -y --no-install-recommends \
+    apt_install_cached \
       cudnn9-cross-sbsa=9.19.1-1 libcudnn9-cross-sbsa-cuda-13=9.19.1.2-1
   fi
   trap - RETURN
@@ -340,6 +466,7 @@ case "$(uname -s)" in
     ensure_protoc_21
     ensure_android_ndk
     ensure_cuda_sbsa_cross
+    apt_cache_publish
     # No later install may have moved the compiler off its pinned build.
     bash "${script_dir}/linux-compiler-pins.sh" verify
     printf '%s\n' "${toolchain_root}/protobuf/bin" "${toolchain_root}/protoc-21.7/bin" >>"${GITHUB_PATH}"

@@ -112,10 +112,15 @@ if [ "${pinned}" -eq 0 ] && [ "${#live_ports[@]}" -eq 0 ]; then
   fail "no archive.ubuntu.com, security.ubuntu.com or ports.ubuntu.com source found under ${APT_DIR}"
 fi
 mkdir -p "${APT_DIR}/apt.conf.d"
+# Ubuntu/NVIDIA base containers ship docker-clean, which deletes downloaded .deb
+# archives after every apt-get install and would empty the R2 apt-archives cache.
+rm -f "${APT_DIR}/apt.conf.d/docker-clean"
 cat >"${APT_DIR}/apt.conf.d/99dl4j-snapshot-retries" <<'EOF'
 Acquire::Retries "8";
 Acquire::http::Timeout "60";
 Acquire::https::Timeout "60";
+APT::Keep-Downloaded-Packages "true";
+Binary::apt::APT::Keep-Downloaded-Packages "true";
 EOF
 log "snapshot=${UBUNTU_APT_SNAPSHOT} pinned_sources=${pinned}"
 for file in "${live_ports[@]}"; do

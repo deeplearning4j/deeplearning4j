@@ -78,6 +78,12 @@ runs:
     - name: Bootstrap Unix worker
       if: runner.os != 'Windows'
       shell: bash
+      env:
+        SETUP_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
+        DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/github/dependency-cache.py
+        DL4J_CLOUD_IO: ${{ github.workspace }}/release/aws/cloud-io.py
       run: |
         ndk=""
         case "${{ inputs.shard }}" in
