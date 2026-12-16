@@ -1774,12 +1774,28 @@ public class ContinuousBatchEngine implements AutoCloseable {
             stats.totalDecodeTokens += n;
 
             try {
+                // Fast batched GPU argMax when every stream in the co-batched step uses plain
+                // greedy sampling (1 GPU reduction + 1 tiny D2H transfer of N ints instead of N launches).
+                int[] batchedGreedyTokens = null;
+                if (n > 1 && batchLogits.rank() == 2 && canUseBatchedGreedySampling(activeSlots, n)) {
+                    try (INDArray argMax = Nd4j.argMax(batchLogits, 1)) {
+                        batchedGreedyTokens = new int[n];
+                        for (int i = 0; i < n; i++) {
+                            batchedGreedyTokens[i] = argMax.getInt(i);
+                        }
+                    }
+                }
                 for (int i = 0; i < decodeCount; i++) {
                     ContinuousBatchScheduler.SlotAssignment a = decodeSlots.get(i);
                     int slotIdx = activeSlots[i];
                     RequestMeta meta = slotMetas.get(slotIdx);
-                    INDArray rowLogits = batchLogits.rank() == 2 ? batchLogits.getRow(i) : batchLogits;
-                    int nextTok = sampleTokenForStream(rowLogits, meta);
+                    int nextTok;
+                    if (batchedGreedyTokens != null) {
+                        nextTok = batchedGreedyTokens[i];
+                    } else {
+                        INDArray rowLogits = batchLogits.rank() == 2 ? batchLogits.getRow(i) : batchLogits;
+                        nextTok = sampleTokenForStream(rowLogits, meta);
+                    }
                     meta.kvPosition++;
                     recordEmittedToken(slotIdx, a, meta, nextTok);
                     tokensProduced++;
@@ -1797,8 +1813,13 @@ public class ContinuousBatchEngine implements AutoCloseable {
                             cache.registerPrefixBlocks(slotIdx, meta.promptTokenIds);
                         }
                     }
-                    INDArray rowLogits = batchLogits.rank() == 2 ? batchLogits.getRow(idx) : batchLogits;
-                    int firstTok = sampleTokenForStream(rowLogits, meta);
+                    int firstTok;
+                    if (batchedGreedyTokens != null) {
+                        firstTok = batchedGreedyTokens[idx];
+                    } else {
+                        INDArray rowLogits = batchLogits.rank() == 2 ? batchLogits.getRow(idx) : batchLogits;
+                        firstTok = sampleTokenForStream(rowLogits, meta);
+                    }
                     recordEmittedToken(slotIdx, a, meta, firstTok);
                     tokensProduced++;
                     if (!checkAndFinishIfTerminal(slotIdx, a, meta, firstTok)) {
@@ -2484,6 +2505,24 @@ public class ContinuousBatchEngine implements AutoCloseable {
             return true;
         }
         return false;
+    }
+
+    private boolean canUseBatchedGreedySampling(int[] activeSlots, int count) {
+        for (int i = 0; i < count; i++) {
+            RequestMeta meta = slotMetas.get(activeSlots[i]);
+            if (meta == null || meta.sampling == null) {
+                return false;
+            }
+            if (meta.sampling.getTemperature() > 0.0f
+                    || meta.sampling.hasTokenPenalties()
+                    || meta.options.getLogitMaskSupplier() != null
+                    || (meta.options.getLogitBias() != null && !meta.options.getLogitBias().isEmpty())
+                    || meta.options.getTextConstraint() != null
+                    || meta.options.isIncludeLogprobs()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private int sampleTokenForStream(INDArray logitsRow, RequestMeta meta) {

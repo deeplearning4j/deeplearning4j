@@ -1709,35 +1709,111 @@ public class PagedKVCache implements AutoCloseable {
                 remapped[i][b] = workingIdx;
             }
         }
-        int uniqueBlocks = Math.max(1, physToWorking.size());
-        INDArray workK = Nd4j.zeros(dataType, uniqueBlocks, blockSize, numKvHeads, headDim);
-        INDArray workV = Nd4j.zeros(dataType, uniqueBlocks, blockSize, numKvHeads, headDim);
-        int formatCode = activeQuantFormat.getNativeCode();
-        for (Map.Entry<Integer, Integer> entry : physToWorking.entrySet()) {
-            int phys = entry.getKey();
-            int workIdx = entry.getValue();
-            INDArray qK = quantizedKeyPool.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-            INDArray sK = quantizedKeyScales.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all());
-            INDArray qV = quantizedValuePool.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-            INDArray sV = quantizedValueScales.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all());
-            INDArray[] dK = Nd4j.exec(new KVCacheDequantize(qK, sK, formatCode, headDim));
-            INDArray[] dV = Nd4j.exec(new KVCacheDequantize(qV, sV, formatCode, headDim));
-            try {
-                INDArray kCast = dK[0].dataType() == dataType ? dK[0] : dK[0].castTo(dataType);
-                INDArray vCast = dV[0].dataType() == dataType ? dV[0] : dV[0].castTo(dataType);
+        int uniqueBlocks = physToWorking.size();
+        if (uniqueBlocks == 0) {
+            INDArray emptyK = Nd4j.zeros(dataType, 1, blockSize, numKvHeads, headDim);
+            INDArray emptyV = Nd4j.zeros(dataType, 1, blockSize, numKvHeads, headDim);
+            return new WorkingPoolView(emptyK, emptyV, remapped, 0);
+        }
+
+        int[] uniquePhys = new int[uniqueBlocks];
+        int idx = 0;
+        boolean contiguous = true;
+        int firstPhys = -1;
+        for (Integer phys : physToWorking.keySet()) {
+            int p = phys;
+            uniquePhys[idx] = p;
+            if (idx == 0) {
+                firstPhys = p;
+            } else if (p != firstPhys + idx) {
+                contiguous = false;
+            }
+            idx++;
+        }
+
+        // Batched single-call native KVCacheDequantize over all unique active physical blocks:
+        // replaces O(uniqueBlocks) per-block kernel launches & assigns with 1 K + 1 V launch.
+        INDArray gatheredQK = null;
+        INDArray gatheredSK = null;
+        INDArray gatheredQV = null;
+        INDArray gatheredSV = null;
+        boolean closeGathered = false;
+        try {
+            if (contiguous) {
+                gatheredQK = quantizedKeyPool.get(
+                        NDArrayIndex.interval(firstPhys, firstPhys + uniqueBlocks),
+                        NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                gatheredSK = quantizedKeyScales.get(
+                        NDArrayIndex.interval(firstPhys, firstPhys + uniqueBlocks),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+                gatheredQV = quantizedValuePool.get(
+                        NDArrayIndex.interval(firstPhys, firstPhys + uniqueBlocks),
+                        NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                gatheredSV = quantizedValueScales.get(
+                        NDArrayIndex.interval(firstPhys, firstPhys + uniqueBlocks),
+                        NDArrayIndex.all(), NDArrayIndex.all());
+            } else {
+                closeGathered = true;
+                INDArray[] qkRows = new INDArray[uniqueBlocks];
+                INDArray[] skRows = new INDArray[uniqueBlocks];
+                INDArray[] qvRows = new INDArray[uniqueBlocks];
+                INDArray[] svRows = new INDArray[uniqueBlocks];
                 try {
-                    workK.get(NDArrayIndex.point(workIdx), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all()).assign(kCast);
-                    workV.get(NDArrayIndex.point(workIdx), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all()).assign(vCast);
-                } finally {
-                    if (kCast != dK[0] && !kCast.wasClosed()) kCast.close();
-                    if (vCast != dV[0] && !vCast.wasClosed()) vCast.close();
+                    for (int u = 0; u < uniqueBlocks; u++) {
+                        int phys = uniquePhys[u];
+                        qkRows[u] = quantizedKeyPool.get(NDArrayIndex.interval(phys, phys + 1),
+                                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                        skRows[u] = quantizedKeyScales.get(NDArrayIndex.interval(phys, phys + 1),
+                                NDArrayIndex.all(), NDArrayIndex.all());
+                        qvRows[u] = quantizedValuePool.get(NDArrayIndex.interval(phys, phys + 1),
+                                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                        svRows[u] = quantizedValueScales.get(NDArrayIndex.interval(phys, phys + 1),
+                                NDArrayIndex.all(), NDArrayIndex.all());
+                    }
+                    gatheredQK = uniqueBlocks == 1 ? qkRows[0].dup('c') : Nd4j.concat(0, qkRows);
+                    gatheredSK = uniqueBlocks == 1 ? skRows[0].dup('c') : Nd4j.concat(0, skRows);
+                    gatheredQV = uniqueBlocks == 1 ? qvRows[0].dup('c') : Nd4j.concat(0, qvRows);
+                    gatheredSV = uniqueBlocks == 1 ? svRows[0].dup('c') : Nd4j.concat(0, svRows);
+                } catch (RuntimeException e) {
+                    if (gatheredQK != null && !gatheredQK.wasClosed()) gatheredQK.close();
+                    if (gatheredSK != null && !gatheredSK.wasClosed()) gatheredSK.close();
+                    if (gatheredQV != null && !gatheredQV.wasClosed()) gatheredQV.close();
+                    if (gatheredSV != null && !gatheredSV.wasClosed()) gatheredSV.close();
+                    throw e;
+                }
+            }
+
+            int formatCode = activeQuantFormat.getNativeCode();
+            INDArray[] dK = Nd4j.exec(new KVCacheDequantize(gatheredQK, gatheredSK, formatCode, headDim));
+            INDArray[] dV = Nd4j.exec(new KVCacheDequantize(gatheredQV, gatheredSV, formatCode, headDim));
+            INDArray workK;
+            INDArray workV;
+            try {
+                if (dK[0].dataType() == dataType) {
+                    workK = dK[0];
+                    dK[0] = null;
+                } else {
+                    workK = dK[0].castTo(dataType);
+                }
+                if (dV[0].dataType() == dataType) {
+                    workV = dV[0];
+                    dV[0] = null;
+                } else {
+                    workV = dV[0].castTo(dataType);
                 }
             } finally {
                 for (INDArray a : dK) if (a != null && !a.wasClosed()) a.close();
                 for (INDArray a : dV) if (a != null && !a.wasClosed()) a.close();
             }
+            return new WorkingPoolView(workK, workV, remapped, uniqueBlocks);
+        } finally {
+            if (closeGathered) {
+                if (gatheredQK != null && !gatheredQK.wasClosed()) gatheredQK.close();
+                if (gatheredSK != null && !gatheredSK.wasClosed()) gatheredSK.close();
+                if (gatheredQV != null && !gatheredQV.wasClosed()) gatheredQV.close();
+                if (gatheredSV != null && !gatheredSV.wasClosed()) gatheredSV.close();
+            }
         }
-        return new WorkingPoolView(workK, workV, remapped, physToWorking.size());
     }
 
     /**

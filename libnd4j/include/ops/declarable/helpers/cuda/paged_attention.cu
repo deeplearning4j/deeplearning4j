@@ -293,6 +293,258 @@ static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedAtten
     }
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// Split-KV FlashDecoding Paged Attention (2-stage: saturates all SMs on long
+// contexts with small batch sizes, e.g. B=1, numHeads=32 on 128-SM GPUs)
+// ──────────────────────────────────────────────────────────────────────────────
+template <typename T>
+static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedAttentionDecodeSplitKernel(
+    const T* __restrict__ query,
+    const T* __restrict__ keyPool,
+    const T* __restrict__ valuePool,
+    const int* __restrict__ pageTables,
+    const int* __restrict__ contextLens,
+    typename AccType<T>::type* __restrict__ partialOut,   // [batch, numHeads, numSplits, headDim]
+    typename AccType<T>::type* __restrict__ partialMax,   // [batch, numHeads, numSplits]
+    typename AccType<T>::type* __restrict__ partialSum,   // [batch, numHeads, numSplits]
+    int numHeads,
+    int numKvHeads,
+    int headDim,
+    int blockSize,
+    int maxBlocksPerSeq,
+    int numBlocks,
+    int numSplits,
+    typename AccType<T>::type scale) {
+
+    using AccT = typename AccType<T>::type;
+
+    const int batchIdx = blockIdx.x;
+    const int headIdx = blockIdx.y;
+    const int splitIdx = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const int numWarps = blockDim.x >> 5;
+
+    const LongType splitSlot = (static_cast<LongType>(batchIdx) * numHeads + headIdx) * numSplits + splitIdx;
+    const LongType partialOutOffset = splitSlot * headDim;
+
+    const int maxCtxLen = maxBlocksPerSeq * blockSize;
+    int ctxLen = contextLens[batchIdx];
+    if (ctxLen > maxCtxLen) ctxLen = maxCtxLen;
+
+    const int splitSize = ctxLen > 0 ? ((ctxLen + numSplits - 1) / numSplits) : 0;
+    const int splitStart = splitIdx * splitSize;
+    const int splitEnd = (splitStart + splitSize < ctxLen) ? (splitStart + splitSize) : ctxLen;
+
+    if (ctxLen <= 0 || splitStart >= splitEnd) {
+        if (tid == 0) {
+            partialMax[splitSlot] = static_cast<AccT>(-FLT_MAX);
+            partialSum[splitSlot] = static_cast<AccT>(0);
+        }
+        return;
+    }
+
+    const int kvHeadIdx = (numKvHeads > 0 && numKvHeads < numHeads)
+        ? (headIdx * numKvHeads / numHeads)
+        : headIdx;
+    const LongType qOffset = (static_cast<LongType>(batchIdx) * numHeads + headIdx) * headDim;
+
+    extern __shared__ char smem[];
+    AccT* qAcc = reinterpret_cast<AccT*>(smem);
+    AccT* warpOut = qAcc + headDim;
+    AccT* warpMaxArr = warpOut + static_cast<LongType>(numWarps) * headDim;
+    AccT* warpSumArr = warpMaxArr + numWarps;
+
+    for (int d = tid; d < headDim; d += blockDim.x) {
+        qAcc[d] = static_cast<AccT>(query[qOffset + d]);
+    }
+    __syncthreads();
+
+    AccT m = static_cast<AccT>(-FLT_MAX);
+    AccT l = static_cast<AccT>(0);
+    AccT acc[kPagedOnlineMaxDPerLane];
+#pragma unroll
+    for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+        acc[k] = static_cast<AccT>(0);
+    }
+
+    const int* bPageTable = pageTables + static_cast<LongType>(batchIdx) * maxBlocksPerSeq;
+    const LongType kvHeadStride = static_cast<LongType>(headDim);
+    const LongType slotStride = static_cast<LongType>(numKvHeads) * kvHeadStride;
+    const LongType blockStride = static_cast<LongType>(blockSize) * slotStride;
+    const LongType kvHeadOffset = static_cast<LongType>(kvHeadIdx) * kvHeadStride;
+
+    for (int pos = splitStart + warpId; pos < splitEnd; pos += numWarps) {
+        const int logicalBlock = pos / blockSize;
+        const int offsetInBlock = pos - logicalBlock * blockSize;
+        const int physicalBlock = bPageTable[logicalBlock];
+        if (physicalBlock < 0 || physicalBlock >= numBlocks) {
+            continue;
+        }
+
+        const LongType kvOffset =
+            static_cast<LongType>(physicalBlock) * blockStride +
+            static_cast<LongType>(offsetInBlock) * slotStride +
+            kvHeadOffset;
+        const T* kPtr = keyPool + kvOffset;
+        AccT dot = static_cast<AccT>(0);
+#pragma unroll
+        for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+            const int d = lane + (k << 5);
+            if (d < headDim) {
+                dot += qAcc[d] * static_cast<AccT>(kPtr[d]);
+            }
+        }
+        dot = pagedWarpAllReduceSum<AccT>(dot);
+        const AccT score = dot * scale;
+
+        const bool first = (l == static_cast<AccT>(0));
+        const AccT newMax = first ? score : pagedMax<AccT>(m, score);
+        const AccT rescale = first
+            ? static_cast<AccT>(0)
+            : (m == newMax ? static_cast<AccT>(1) : pagedSoftmaxExp<AccT>(m - newMax));
+        const AccT weight = (score == newMax && score == score)
+            ? static_cast<AccT>(1)
+            : pagedSoftmaxExp<AccT>(score - newMax);
+        l = l * rescale + weight;
+        m = newMax;
+
+        const T* vPtr = valuePool + kvOffset;
+#pragma unroll
+        for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+            const int d = lane + (k << 5);
+            if (d < headDim) {
+                acc[k] = acc[k] * rescale + weight * static_cast<AccT>(vPtr[d]);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        warpMaxArr[warpId] = m;
+        warpSumArr[warpId] = l;
+    }
+    AccT* myOut = warpOut + static_cast<LongType>(warpId) * headDim;
+#pragma unroll
+    for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+        const int d = lane + (k << 5);
+        if (d < headDim) {
+            myOut[d] = acc[k];
+        }
+    }
+    __syncthreads();
+
+    AccT splitMax = static_cast<AccT>(-FLT_MAX);
+    bool anyValid = false;
+    for (int w = 0; w < numWarps; ++w) {
+        const AccT lw = warpSumArr[w];
+        if (lw > static_cast<AccT>(0) || lw != lw) {
+            splitMax = anyValid ? pagedMax<AccT>(splitMax, warpMaxArr[w]) : warpMaxArr[w];
+            anyValid = true;
+        }
+    }
+    if (!anyValid) {
+        if (tid == 0) {
+            partialMax[splitSlot] = static_cast<AccT>(-FLT_MAX);
+            partialSum[splitSlot] = static_cast<AccT>(0);
+        }
+        return;
+    }
+
+    AccT splitSum = static_cast<AccT>(0);
+    for (int w = 0; w < numWarps; ++w) {
+        const AccT lw = warpSumArr[w];
+        if (lw > static_cast<AccT>(0) || lw != lw) {
+            const AccT mw = warpMaxArr[w];
+            const AccT scaleW = (mw == splitMax && mw == mw)
+                ? static_cast<AccT>(1)
+                : pagedSoftmaxExp<AccT>(mw - splitMax);
+            splitSum += lw * scaleW;
+        }
+    }
+    if (tid == 0) {
+        partialMax[splitSlot] = splitMax;
+        partialSum[splitSlot] = splitSum;
+    }
+    for (int d = tid; d < headDim; d += blockDim.x) {
+        AccT merged = static_cast<AccT>(0);
+        for (int w = 0; w < numWarps; ++w) {
+            const AccT lw = warpSumArr[w];
+            if (lw > static_cast<AccT>(0) || lw != lw) {
+                const AccT mw = warpMaxArr[w];
+                const AccT scaleW = (mw == splitMax && mw == mw)
+                    ? static_cast<AccT>(1)
+                    : pagedSoftmaxExp<AccT>(mw - splitMax);
+                merged += warpOut[static_cast<LongType>(w) * headDim + d] * scaleW;
+            }
+        }
+        partialOut[partialOutOffset + d] = merged;
+    }
+}
+
+template <typename T>
+static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedAttentionSplitCombineKernel(
+    const typename AccType<T>::type* __restrict__ partialOut,
+    const typename AccType<T>::type* __restrict__ partialMax,
+    const typename AccType<T>::type* __restrict__ partialSum,
+    T* __restrict__ output,
+    int numHeads,
+    int headDim,
+    int numSplits) {
+
+    using AccT = typename AccType<T>::type;
+
+    const int batchIdx = blockIdx.x;
+    const int headIdx = blockIdx.y;
+    const int tid = threadIdx.x;
+    const LongType bh = static_cast<LongType>(batchIdx) * numHeads + headIdx;
+    const LongType baseSplit = bh * numSplits;
+    const LongType outOffset = bh * headDim;
+
+    AccT globalMax = static_cast<AccT>(-FLT_MAX);
+    bool anyValid = false;
+    for (int s = 0; s < numSplits; ++s) {
+        const AccT ls = partialSum[baseSplit + s];
+        if (ls > static_cast<AccT>(0) || ls != ls) {
+            globalMax = anyValid ? pagedMax<AccT>(globalMax, partialMax[baseSplit + s]) : partialMax[baseSplit + s];
+            anyValid = true;
+        }
+    }
+    if (!anyValid) {
+        for (int d = tid; d < headDim; d += blockDim.x) {
+            output[outOffset + d] = static_cast<T>(0.0f);
+        }
+        return;
+    }
+
+    AccT totalSum = static_cast<AccT>(0);
+    for (int s = 0; s < numSplits; ++s) {
+        const AccT ls = partialSum[baseSplit + s];
+        if (ls > static_cast<AccT>(0) || ls != ls) {
+            const AccT ms = partialMax[baseSplit + s];
+            const AccT scaleS = (ms == globalMax && ms == ms)
+                ? static_cast<AccT>(1)
+                : pagedSoftmaxExp<AccT>(ms - globalMax);
+            totalSum += ls * scaleS;
+        }
+    }
+    const AccT invTotal = static_cast<AccT>(1) / (totalSum + static_cast<AccT>(1e-8));
+    for (int d = tid; d < headDim; d += blockDim.x) {
+        AccT merged = static_cast<AccT>(0);
+        for (int s = 0; s < numSplits; ++s) {
+            const AccT ls = partialSum[baseSplit + s];
+            if (ls > static_cast<AccT>(0) || ls != ls) {
+                const AccT ms = partialMax[baseSplit + s];
+                const AccT scaleS = (ms == globalMax && ms == ms)
+                    ? static_cast<AccT>(1)
+                    : pagedSoftmaxExp<AccT>(ms - globalMax);
+                merged += partialOut[(baseSplit + s) * headDim + d] * scaleS;
+            }
+        }
+        output[outOffset + d] = static_cast<T>(merged * invTotal);
+    }
+}
+
 template <typename T>
 static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedAttentionDecodeKernel(
     const T* __restrict__ query,          // [batch, 1, numHeads, headDim]
@@ -587,6 +839,7 @@ static dim3 pagedNamedDims(const char* key) {
 struct PagedDeviceLimits {
     int maxGridX = 0;
     int optInShared = 0;
+    int smCount = 0;
     bool initialized = false;
 };
 
@@ -600,6 +853,8 @@ static const PagedDeviceLimits& pagedGetDeviceLimits(int device) {
                    "pagedAttention: grid limit query failed");
     pagedCheckCuda(cudaDeviceGetAttribute(&tmp.optInShared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
                    "pagedAttention: shared memory limit query failed");
+    pagedCheckCuda(cudaDeviceGetAttribute(&tmp.smCount, cudaDevAttrMultiProcessorCount, device),
+                   "pagedAttention: smCount query failed");
     tmp.initialized = true;
     if (device >= 0 && device < 16) {
         cache[device] = tmp;
@@ -608,6 +863,41 @@ static const PagedDeviceLimits& pagedGetDeviceLimits(int device) {
     static thread_local PagedDeviceLimits overflow;
     overflow = tmp;
     return overflow;
+}
+
+static constexpr size_t kPagedSplitMaxScratchBytes = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t kPagedSplitMinAllocBytes = 1024ULL * 1024ULL;
+
+static void* ensurePagedSplitScratch(int device, size_t neededBytes, cudaStream_t* stream, bool capturing) {
+    struct SplitScratchSlot {
+        void* ptr = nullptr;
+        size_t bytes = 0;
+    };
+    static thread_local SplitScratchSlot tl_splitScratch[16] = {};
+    if (device < 0 || device >= 16 || neededBytes == 0 || neededBytes > kPagedSplitMaxScratchBytes) {
+        return nullptr;
+    }
+    if (tl_splitScratch[device].ptr != nullptr && tl_splitScratch[device].bytes >= neededBytes) {
+        return tl_splitScratch[device].ptr;
+    }
+    if (capturing) {
+        return nullptr;
+    }
+    if (tl_splitScratch[device].ptr != nullptr) {
+        cudaStreamSynchronize(*stream);
+        cudaFree(tl_splitScratch[device].ptr);
+        tl_splitScratch[device].ptr = nullptr;
+        tl_splitScratch[device].bytes = 0;
+    }
+    const size_t allocBytes = neededBytes > kPagedSplitMinAllocBytes ? neededBytes : kPagedSplitMinAllocBytes;
+    void* p = nullptr;
+    if (cudaMalloc(&p, allocBytes) != cudaSuccess || p == nullptr) {
+        DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensurePagedSplitScratch");
+        return nullptr;
+    }
+    tl_splitScratch[device].ptr = p;
+    tl_splitScratch[device].bytes = allocBytes;
+    return p;
 }
 
 // Grid-stride launch for the append kernel: block size from the occupancy API (cached per device
@@ -730,6 +1020,86 @@ static void launchPagedAttentionDecode(NDArray* query, NDArray* keyBlockPool, ND
             }
         }
         if (staticShared + onlineSmem <= static_cast<size_t>(devLimits.optInShared)) {
+            const size_t maxCtxLen = static_cast<size_t>(maxBlocksPerSeq) * static_cast<size_t>(blockSize);
+            const int totalHeads = batch * numHeads;
+            if (maxCtxLen >= 512 && totalHeads > 0 && devLimits.smCount > 0 && totalHeads < devLimits.smCount) {
+                const int smSplits = std::min(16, std::max(1, devLimits.smCount / totalHeads));
+                const int ctxSplits = static_cast<int>(maxCtxLen / 256u);
+                const int numSplits = std::min(smSplits, ctxSplits);
+                if (numSplits >= 2) {
+                    const size_t totalSplits = static_cast<size_t>(totalHeads) * static_cast<size_t>(numSplits);
+                    const size_t partialOutElems = totalSplits * static_cast<size_t>(headDim);
+                    const size_t totalAccElems = partialOutElems + totalSplits * 2u;
+                    const size_t neededBytes = totalAccElems * sizeof(AccT);
+                    cudaStream_t* stream = context->getCudaStream();
+                    cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
+                    const bool capturing = (cudaStreamIsCapturing(*stream, &capStatus) == cudaSuccess) &&
+                                           (capStatus != cudaStreamCaptureStatusNone);
+                    void* splitBuf = ensurePagedSplitScratch(device, neededBytes, stream, capturing);
+                    if (splitBuf != nullptr) {
+                        const auto splitKernel = pagedAttentionDecodeSplitKernel<T>;
+                        struct CachedSplitAttrs {
+                            size_t staticShared = 0;
+                            size_t maxDynShared = 0;
+                            bool valid = false;
+                        };
+                        static CachedSplitAttrs splitAttrs[16];
+                        size_t sStatic = 0;
+                        size_t sMaxDyn = 0;
+                        if (device >= 0 && device < 16 && splitAttrs[device].valid) {
+                            sStatic = splitAttrs[device].staticShared;
+                            sMaxDyn = splitAttrs[device].maxDynShared;
+                        } else {
+                            cudaFuncAttributes attrs;
+                            pagedCheckCuda(cudaFuncGetAttributes(&attrs, splitKernel),
+                                           "pagedAttentionForward: split kernel attribute query failed");
+                            sStatic = attrs.sharedSizeBytes;
+                            sMaxDyn = attrs.maxDynamicSharedSizeBytes;
+                            if (device >= 0 && device < 16) {
+                                splitAttrs[device] = CachedSplitAttrs{sStatic, sMaxDyn, true};
+                            }
+                        }
+                        if (sStatic + onlineSmem <= static_cast<size_t>(devLimits.optInShared)) {
+                            if (onlineSmem > sMaxDyn) {
+                                pagedCheckCuda(cudaFuncSetAttribute(splitKernel,
+                                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                                    static_cast<int>(onlineSmem)),
+                                               "pagedAttentionForward: split dynamic shared memory opt-in failed");
+                                if (device >= 0 && device < 16) {
+                                    splitAttrs[device].maxDynShared = onlineSmem;
+                                }
+                            }
+                            AccT* partialOut = reinterpret_cast<AccT*>(splitBuf);
+                            AccT* partialMax = partialOut + partialOutElems;
+                            AccT* partialSum = partialMax + totalSplits;
+
+                            const dim3 splitGrid(static_cast<unsigned int>(batch),
+                                                 static_cast<unsigned int>(numHeads),
+                                                 static_cast<unsigned int>(numSplits));
+                            splitKernel<<<splitGrid, maxWarpThreads, onlineSmem, *stream>>>(
+                                reinterpret_cast<const T*>(query->specialBuffer()),
+                                reinterpret_cast<const T*>(keyBlockPool->specialBuffer()),
+                                reinterpret_cast<const T*>(valueBlockPool->specialBuffer()),
+                                reinterpret_cast<const int*>(pageTables->specialBuffer()),
+                                reinterpret_cast<const int*>(contextLens->specialBuffer()),
+                                partialOut, partialMax, partialSum,
+                                numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq,
+                                static_cast<int>(keyBlockPool->sizeAt(0)), numSplits, scale);
+
+                            const int combineThreads = std::min(maxWarpThreads,
+                                                                std::max(32, ((headDim + 31) / 32) * 32));
+                            const dim3 combineGrid(static_cast<unsigned int>(batch),
+                                                   static_cast<unsigned int>(numHeads));
+                            pagedAttentionSplitCombineKernel<T><<<combineGrid, combineThreads, 0, *stream>>>(
+                                partialOut, partialMax, partialSum,
+                                reinterpret_cast<T*>(output->specialBuffer()),
+                                numHeads, headDim, numSplits);
+                            return;
+                        }
+                    }
+                }
+            }
+
             if (onlineSmem > maxDynShared) {
                 pagedCheckCuda(cudaFuncSetAttribute(onlineKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     static_cast<int>(onlineSmem)),
