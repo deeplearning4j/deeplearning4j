@@ -198,6 +198,37 @@ static void launchSerialGemm(dim3 dims, cudaStream_t* stream, NDArray* x, NDArra
       static_cast<Z*>(z->specialBuffer()), xs, ys, zs, z->lengthOf(), tx, ty, alpha, beta);
 }
 
+struct SerialMmulDeviceLimits {
+  int maxGridX = 0;
+  int maxThreadsPerBlock = 0;
+  int maxThreadsDimX = 0;
+  int sharedMemPerBlock = 0;
+  int warpSize = 0;
+};
+
+static SerialMmulDeviceLimits serialMmulDeviceLimits(int deviceId) {
+  static constexpr int kMaxCachedDevices = 64;
+  static std::atomic<bool> cachedReady[kMaxCachedDevices]{};
+  static SerialMmulDeviceLimits cachedLimits[kMaxCachedDevices]{};
+  if (deviceId >= 0 && deviceId < kMaxCachedDevices &&
+      cachedReady[deviceId].load(std::memory_order_acquire)) {
+    return cachedLimits[deviceId];
+  }
+  SerialMmulDeviceLimits limits{};
+  if (cudaDeviceGetAttribute(&limits.maxGridX, cudaDevAttrMaxGridDimX, deviceId) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limits.maxThreadsPerBlock, cudaDevAttrMaxThreadsPerBlock, deviceId) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limits.maxThreadsDimX, cudaDevAttrMaxBlockDimX, deviceId) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limits.sharedMemPerBlock, cudaDevAttrMaxSharedMemoryPerBlock, deviceId) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limits.warpSize, cudaDevAttrWarpSize, deviceId) != cudaSuccess) {
+    THROW_EXCEPTION("MATMUL SERIAL_FMA: unable to query launch limits");
+  }
+  if (deviceId >= 0 && deviceId < kMaxCachedDevices) {
+    cachedLimits[deviceId] = limits;
+    cachedReady[deviceId].store(true, std::memory_order_release);
+  }
+  return limits;
+}
+
 void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, NDArray* z,
                             bool tx, bool ty, double alpha, double beta) {
   if (!ops::helpers::matmulSerialStorageSupported(x->dataType(), y->dataType(), z->dataType()))
@@ -209,16 +240,14 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
   const bool tiled = serialTileLayout(x, y, z, tx, ty, layout);
   const auto dims = getLaunchDims(tiled ? "matmul_serial_fma_tiled" : "matmul_serial_fma");
   // Both paths use only existing device buffers and the supplied stream.
-  cudaDeviceProp properties;
-  if (cudaGetDeviceProperties(&properties, context->getDeviceID()) != cudaSuccess)
-    THROW_EXCEPTION("MATMUL SERIAL_FMA: unable to query launch limits");
-  if (dims.x == 0 || dims.x > static_cast<unsigned int>(properties.maxGridSize[0]) ||
-      dims.y == 0 || dims.y > static_cast<unsigned int>(properties.maxThreadsPerBlock) ||
-      dims.y > static_cast<unsigned int>(properties.maxThreadsDim[0]))
+  const SerialMmulDeviceLimits limits = serialMmulDeviceLimits(context->getDeviceID());
+  if (dims.x == 0 || dims.x > static_cast<unsigned int>(limits.maxGridX) ||
+      dims.y == 0 || dims.y > static_cast<unsigned int>(limits.maxThreadsPerBlock) ||
+      dims.y > static_cast<unsigned int>(limits.maxThreadsDimX))
     THROW_EXCEPTION("MATMUL SERIAL_FMA: invalid named launch dimensions");
   if (tiled) {
     if (dims.y != serialTileN || dims.z != serialTileSharedElements * z->sizeOfT() ||
-        dims.z > properties.sharedMemPerBlock || properties.warpSize != serialTileK)
+        dims.z > static_cast<unsigned int>(limits.sharedMemPerBlock) || limits.warpSize != serialTileK)
       THROW_EXCEPTION("MATMUL SERIAL_FMA: tiled launch requires 128 threads, 17408 shared bytes and 32-lane warps");
   } else if (dims.z != 0) {
     THROW_EXCEPTION("MATMUL SERIAL_FMA: general launch requires zero shared bytes");

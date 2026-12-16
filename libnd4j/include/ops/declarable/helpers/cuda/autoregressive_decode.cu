@@ -5018,38 +5018,49 @@ void autoregressiveDecode(
                     const LongType selectedRow = static_cast<LongType>(consumedCount) - 1;
                     const auto tSelectValidated = std::chrono::high_resolution_clock::now();
                     std::uint64_t copiedBytes = 0;
-                    for (size_t li = 0; li < selectStateDst.size(); li++) {
-                        NDArray* src = selectPrefixSrc[li];
-                        NDArray* dst = selectStateDst[li];
-                        // Per-layer slot size: GDN and conv states differ, so the row
-                        // stride is this layer's own element count (validated above:
-                        // the checkpoint's trailing dims equal the state shape exactly,
-                        // and both are dense C-order, so row stride == state length).
-                        const size_t slotElems = static_cast<size_t>(dst->lengthOf());
-                        const size_t rowBytes = slotElems * static_cast<size_t>(dst->sizeOfT());
-                        // BOTH sides participate in access bookkeeping: the checkpoint
-                        // read and the state write are ordered on the same stream.
-                        NDArray::prepareSpecialUse({dst}, {src});
-                        // The copy addresses are acquired AFTER preparation: the
-                        // pre-computed source base is not assumed to remain valid.
-                        const void* srcBase = static_cast<const char*>(src->specialBuffer())
-                            + static_cast<size_t>(selectedRow) * slotElems * src->sizeOfT();
-                        void* dstAddr = dst->specialBuffer();
-                        auto selErr = sd::memory::CudaMemoryPool::memcpyAsync(dstAddr, srcBase, rowBytes,
-                            cudaMemcpyDeviceToDevice, *stream);
-                        // Counted only for successfully submitted copies.
+                    // Batched device-to-device copy (same vectorized stateCommitCopyKernel
+                    // used by launchStateCommitCopies): replaces 36+ individual
+                    // prepareSpecialUse/cudaMemcpyAsync/registerSpecialUse calls whose host
+                    // issue latency left the GPU idle after acceptance sync.
+                    NDArray::prepareSpecialUse(selectStateDst, selectPrefixSrc);
+                    const dim3 selectCopyDims = getLaunchDims("state_commit_copy");
+                    for (size_t begin = 0; begin < selectStateDst.size(); begin += kStateCommitCopyMax) {
+                        StateCommitCopyBatch batch{};
+                        batch.count = static_cast<int>(
+                            std::min<size_t>(kStateCommitCopyMax, selectStateDst.size() - begin));
+                        for (int i = 0; i < batch.count; i++) {
+                            const size_t li = begin + static_cast<size_t>(i);
+                            NDArray* src = selectPrefixSrc[li];
+                            NDArray* dst = selectStateDst[li];
+                            // Per-layer slot size: GDN and conv states differ, so the row
+                            // stride is this layer's own element count (validated above:
+                            // the checkpoint's trailing dims equal the state shape exactly,
+                            // and both are dense C-order, so row stride == state length).
+                            const size_t slotElems = static_cast<size_t>(dst->lengthOf());
+                            const size_t rowBytes = slotElems * static_cast<size_t>(dst->sizeOfT());
+                            // The copy addresses are acquired AFTER preparation: the
+                            // pre-computed source base is not assumed to remain valid.
+                            const void* srcBase = static_cast<const char*>(src->specialBuffer())
+                                + static_cast<size_t>(selectedRow) * rowBytes;
+                            void* dstAddr = dst->specialBuffer();
+                            batch.src[i] = srcBase;
+                            batch.dst[i] = dstAddr;
+                            batch.bytes[i] = static_cast<unsigned long long>(rowBytes);
+                            copiedBytes += static_cast<std::uint64_t>(rowBytes);
+                            DSP_DIAG(KV_CACHE,
+                                     "SELECT_COPY layer=%zu src=%p dst=%p rowBytes=%zu row=%lld",
+                                     li, const_cast<void*>(srcBase), dstAddr, rowBytes,
+                                     static_cast<long long>(selectedRow));
+                        }
+                        stateCommitCopyKernel<<<dim3(selectCopyDims.x, batch.count), selectCopyDims.y, 0, *stream>>>(batch);
+                        const cudaError_t selErr = cudaGetLastError();
                         REQUIRE_TRUE(selErr == cudaSuccess, 0,
-                            "autoregressive_decode: prefix checkpoint select copy failed "
-                            "(layer %zu of %zu, %zu bytes already submitted): %s",
-                            li, selectStateDst.size(), copiedBytes,
+                            "autoregressive_decode: prefix checkpoint select batch copy failed "
+                            "(batch begin=%zu of %zu, %llu bytes): %s",
+                            begin, selectStateDst.size(), static_cast<unsigned long long>(copiedBytes),
                             cudaGetErrorString(selErr));
-                        copiedBytes += static_cast<std::uint64_t>(rowBytes);
-                        DSP_DIAG(KV_CACHE,
-                                 "SELECT_COPY layer=%zu src=%p dst=%p rowBytes=%zu row=%lld",
-                                 li, const_cast<void*>(srcBase), dstAddr, rowBytes,
-                                 static_cast<long long>(selectedRow));
-                        NDArray::registerSpecialUse({dst}, {src});
                     }
+                    NDArray::registerSpecialUse(selectStateDst, selectPrefixSrc);
                     // The transaction is selected only after EVERY admitted layer's
                     // copy has been submitted.
                     REQUIRE_TRUE(copiedBytes == expectedSelectBytes, 0,
