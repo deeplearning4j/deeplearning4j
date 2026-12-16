@@ -79,6 +79,33 @@ static SD_KERNEL void csrRowSoftmaxKernel(
 
   using A = typename simdOps::AggregateType<X>::type;
   const kernelspec::ScalarRowSoftmaxLane<A> lane{};
+  const LongType deg = eEnd - eStart;
+
+  // Register-cached fast path for typical graph degrees: single global load and single exp() per edge (0-ULP).
+  constexpr int kSmallRow = std::is_same<A, double>::value ? 16 : 32;
+  if (deg <= kSmallRow) {
+    A buf[kSmallRow];
+    A folded = lane.negativeInfinity();
+    for (int k = 0; k < static_cast<int>(deg); ++k) {
+      const A v = static_cast<A>(values[eStart + k]);
+      buf[k] = v;
+      folded = kernelspec::rowSoftmaxMaxCombine(lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, v));
+    }
+    const A m = kernelspec::rowSoftmaxMax(lane, folded);
+
+    A s = static_cast<A>(0);
+    for (int k = 0; k < static_cast<int>(deg); ++k) {
+      const A ev = kernelspec::rowSoftmaxExponential(lane, buf[k], m);
+      buf[k] = ev;
+      s += ev;
+    }
+    s = kernelspec::rowSoftmaxSumFloor(lane, s);
+
+    for (int k = 0; k < static_cast<int>(deg); ++k) {
+      alpha[eStart + k] = static_cast<X>(kernelspec::rowSoftmaxProbability(lane, buf[k], s));
+    }
+    return;
+  }
 
   A folded = lane.negativeInfinity();
   for (LongType e = eStart; e < eEnd; ++e)
@@ -144,13 +171,32 @@ static SD_KERNEL void csrRowSoftmaxBpKernel(
   if (eStart == eEnd) return;  // empty row
 
   using A = typename simdOps::AggregateType<X>::type;
+  const kernelspec::ScalarSoftmaxLane<A> lane{};
+  const LongType deg = eEnd - eStart;
+
+  constexpr int kSmallRowBp = std::is_same<A, double>::value ? 8 : 16;
+  if (deg <= kSmallRowBp) {
+    A aVals[kSmallRowBp];
+    A gVals[kSmallRowBp];
+    A dot = static_cast<A>(0);
+    for (int k = 0; k < static_cast<int>(deg); ++k) {
+      const A a = static_cast<A>(alpha[eStart + k]);
+      const A g = static_cast<A>(gradOut[eStart + k]);
+      aVals[k] = a;
+      gVals[k] = g;
+      dot += a * g;
+    }
+    for (int k = 0; k < static_cast<int>(deg); ++k) {
+      dValues[eStart + k] = static_cast<X>(kernelspec::softmaxGradient(lane, aVals[k], gVals[k], dot));
+    }
+    return;
+  }
 
   // dot_i = sum_k alpha[k] * gradOut[k]
   A dot = static_cast<A>(0);
   for (LongType e = eStart; e < eEnd; ++e) dot += static_cast<A>(alpha[e]) * static_cast<A>(gradOut[e]);
 
   // dValues[k] = softmaxGradient(alpha[k], gradOut[k], dot_i)
-  const kernelspec::ScalarSoftmaxLane<A> lane{};
   for (LongType e = eStart; e < eEnd; ++e)
     dValues[e] = static_cast<X>(
         kernelspec::softmaxGradient(lane, static_cast<A>(alpha[e]), static_cast<A>(gradOut[e]), dot));

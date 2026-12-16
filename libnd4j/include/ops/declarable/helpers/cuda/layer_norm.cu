@@ -31,7 +31,9 @@
 #include <execution/cuda/LaunchDims.h>
 #include <graph/kernelspec/LayerNormTemplates.h>
 #include <graph/kernelspec/ReduceBlock.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <system/common.h>
 #include <types/bfloat16.h>
 #include <types/float16.h>
@@ -106,15 +108,16 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
                                       const LongType* xInfo, const LongType* zInfo,
                                       LongType gs, LongType bs, int gainDtype, int biasDtype,
                                       LongType numRows, LongType rowLen,
-                                      typename LayerNormAcc<T>::type epsilon) {
+                                      typename LayerNormAcc<T>::type epsilon,
+                                      bool xDenseC, bool zDenseC) {
   using AccT = typename LayerNormAcc<T>::type;
   extern __shared__ double layerNormShared[];
   AccT* sdata = reinterpret_cast<AccT*>(layerNormShared);
   __shared__ AccT mean;
   // FUSED: invStd. STORED: stdev.
   __shared__ AccT scale;
-  const LongType xs = layerNormLastStride(xInfo);
-  const LongType zs = layerNormLastStride(zInfo);
+  const LongType xs = xDenseC ? 1 : layerNormLastStride(xInfo);
+  const LongType zs = zDenseC ? 1 : layerNormLastStride(zInfo);
   const LayerNormLane<AccT> lane{};
   // STORED rounds each step to Z. When Z is AccT its store is no rounding, so
   // roundedMultiplyAdd feeds the unrounded product to the bias add as one fma.
@@ -124,8 +127,8 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
   const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
-    const T* inputRow = input + layerNormRowOffset(row, xInfo);
-    Z* outputRow = output + layerNormRowOffset(row, zInfo);
+    const T* inputRow = input + (xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo));
+    Z* outputRow = output + (zDenseC ? row * rowLen : layerNormRowOffset(row, zInfo));
 
     if (useRegCache) {
       AccT vals[kRegCache];
@@ -246,19 +249,19 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
 template <typename T>
 static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormStatsKernel(const T* input, const LongType* xInfo, LongType numRows,
                                            LongType rowLen, typename LayerNormAcc<T>::type epsilon,
-                                           typename LayerNormAcc<T>::type* stats) {
+                                           typename LayerNormAcc<T>::type* stats, bool xDenseC) {
   using AccT = typename LayerNormAcc<T>::type;
   extern __shared__ double layerNormShared[];
   AccT* sdata = reinterpret_cast<AccT*>(layerNormShared);
   __shared__ AccT mean;
-  const LongType xs = layerNormLastStride(xInfo);
+  const LongType xs = xDenseC ? 1 : layerNormLastStride(xInfo);
   const LayerNormLane<AccT> lane{};
 
   constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
   const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
-    const T* inputRow = input + layerNormRowOffset(row, xInfo);
+    const T* inputRow = input + (xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo));
     if (useRegCache) {
       AccT vals[kRegCache];
       int nVals = 0;
@@ -323,27 +326,41 @@ static SD_KERNEL void layerNormParamPartialKernel(const T* input, const T* gradO
                                                   const typename LayerNormAcc<T>::type* stats,
                                                   LongType numRows, LongType rowLen, LongType numChunks,
                                                   typename LayerNormAcc<T>::type* gainPartial,
-                                                  typename LayerNormAcc<T>::type* biasPartial) {
+                                                  typename LayerNormAcc<T>::type* biasPartial,
+                                                  bool xDenseC, bool dyDenseC) {
   using AccT = typename LayerNormAcc<T>::type;
-  const LongType xs = layerNormLastStride(xInfo);
-  const LongType dys = layerNormLastStride(dyInfo);
+  const LongType xs = xDenseC ? 1 : layerNormLastStride(xInfo);
+  const LongType dys = dyDenseC ? 1 : layerNormLastStride(dyInfo);
   const LongType total = numChunks * rowLen;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
   const LongType perChunk = numRows / numChunks;
   const LayerNormLane<AccT> lane{};
   for (LongType work = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; work < total; work += step) {
     const LongType chunk = work / rowLen;
-    const LongType col = work % rowLen;
+    const LongType col = work - chunk * rowLen;
     const LongType rowStart = chunk * perChunk;
     const LongType rowEnd = (chunk + 1 == numChunks) ? numRows : rowStart + perChunk;
     AccT gainSum = static_cast<AccT>(0);
     AccT biasSum = static_cast<AccT>(0);
-    for (LongType row = rowStart; row < rowEnd; ++row) {
-      const AccT dy = static_cast<AccT>(gradOut[layerNormRowOffset(row, dyInfo) + col * dys]);
-      const AccT x = static_cast<AccT>(input[layerNormRowOffset(row, xInfo) + col * xs]);
-      const AccT xhat = kernelspec::layerNormNormalized(lane, x, stats[2 * row], stats[2 * row + 1]);
-      gainSum += kernelspec::layerNormGainGradientTerm(lane, dy, xhat);
-      biasSum += dy;
+    if (xDenseC && dyDenseC) {
+      for (LongType row = rowStart; row < rowEnd; ++row) {
+        const LongType off = row * rowLen + col;
+        const AccT dy = static_cast<AccT>(gradOut[off]);
+        const AccT x = static_cast<AccT>(input[off]);
+        const AccT xhat = kernelspec::layerNormNormalized(lane, x, stats[2 * row], stats[2 * row + 1]);
+        gainSum += kernelspec::layerNormGainGradientTerm(lane, dy, xhat);
+        biasSum += dy;
+      }
+    } else {
+      for (LongType row = rowStart; row < rowEnd; ++row) {
+        const LongType dyo = dyDenseC ? row * rowLen : layerNormRowOffset(row, dyInfo);
+        const LongType xo = xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo);
+        const AccT dy = static_cast<AccT>(gradOut[dyo + col * dys]);
+        const AccT x = static_cast<AccT>(input[xo + col * xs]);
+        const AccT xhat = kernelspec::layerNormNormalized(lane, x, stats[2 * row], stats[2 * row + 1]);
+        gainSum += kernelspec::layerNormGainGradientTerm(lane, dy, xhat);
+        biasSum += dy;
+      }
     }
     gainPartial[work] = gainSum;
     if (biasPartial != nullptr) biasPartial[work] = biasSum;
@@ -376,22 +393,23 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormInp
                                                const LongType* xInfo, const LongType* dyInfo,
                                                const LongType* dxInfo, LongType gs, int gainDtype,
                                                const typename LayerNormAcc<T>::type* stats,
-                                               LongType numRows, LongType rowLen) {
+                                               LongType numRows, LongType rowLen,
+                                               bool xDenseC, bool dyDenseC, bool dxDenseC) {
   using AccT = typename LayerNormAcc<T>::type;
   extern __shared__ double layerNormShared[];
   AccT* scratch = reinterpret_cast<AccT*>(layerNormShared);
-  const LongType xs = layerNormLastStride(xInfo);
-  const LongType dys = layerNormLastStride(dyInfo);
-  const LongType dxs = layerNormLastStride(dxInfo);
+  const LongType xs = xDenseC ? 1 : layerNormLastStride(xInfo);
+  const LongType dys = dyDenseC ? 1 : layerNormLastStride(dyInfo);
+  const LongType dxs = dxDenseC ? 1 : layerNormLastStride(dxInfo);
   const LayerNormLane<AccT> lane{};
 
   constexpr int kGradRegCache = std::is_same<AccT, double>::value ? 4 : 8;
   const bool useRegCache = (rowLen <= static_cast<LongType>(kGradRegCache) * static_cast<LongType>(blockDim.x));
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
-    const T* inputRow = input + layerNormRowOffset(row, xInfo);
-    const T* gradOutRow = gradOut + layerNormRowOffset(row, dyInfo);
-    T* gradInputRow = gradInput + layerNormRowOffset(row, dxInfo);
+    const T* inputRow = input + (xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo));
+    const T* gradOutRow = gradOut + (dyDenseC ? row * rowLen : layerNormRowOffset(row, dyInfo));
+    T* gradInputRow = gradInput + (dxDenseC ? row * rowLen : layerNormRowOffset(row, dxInfo));
     const AccT mean = stats[2 * row];
     const AccT invStd = stats[2 * row + 1];
 
@@ -525,6 +543,8 @@ static void launchLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArra
   const int threads = layerNormRowThreads(rowLen, limits);
   const size_t shared = static_cast<size_t>(threads / sd::device::WARP_SIZE) * sizeof(AccT);
   auto* stream = context->getCudaStream();
+  const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
   auto kernel = value == LayerNormValue::STORED ? layerNormKernel<T, Z, true> : layerNormKernel<T, Z, false>;
   kernel<<<layerNormRowBlocks(numRows, limits), threads, shared, *stream>>>(
       static_cast<const T*>(input->specialBuffer()), gain->specialBuffer(),
@@ -532,7 +552,7 @@ static void launchLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArra
       input->specialShapeInfo(), output->specialShapeInfo(), gain->strideAt(0),
       bias != nullptr ? bias->strideAt(0) : 1, static_cast<int>(gain->dataType()),
       bias != nullptr ? static_cast<int>(bias->dataType()) : static_cast<int>(gain->dataType()),
-      numRows, rowLen, static_cast<AccT>(epsilon));
+      numRows, rowLen, static_cast<AccT>(epsilon), xDenseC, zDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormKernel failed");
 }
 
@@ -571,50 +591,85 @@ static void launchLayerNormBackward(NDArray* input, NDArray* gain, NDArray* grad
   const dim3 columnDims = layerNormColumnDims(limits);
   const bool withBias = gradBias != nullptr;
 
+  const bool directGain =
+      gradGain->dataType() == calcType && gradGain->strideAt(0) == 1 &&
+      gradGain->dataBuffer() != input->dataBuffer() && gradGain->dataBuffer() != gain->dataBuffer() &&
+      gradGain->dataBuffer() != gradOut->dataBuffer() && gradGain->dataBuffer() != gradInput->dataBuffer();
+  const bool directBias =
+      withBias && gradBias->dataType() == calcType && gradBias->strideAt(0) == 1 &&
+      gradBias->dataBuffer() != input->dataBuffer() && gradBias->dataBuffer() != gain->dataBuffer() &&
+      gradBias->dataBuffer() != gradOut->dataBuffer() && gradBias->dataBuffer() != gradInput->dataBuffer() &&
+      gradBias->dataBuffer() != gradGain->dataBuffer();
+
   std::vector<LongType> statsShape = {numRows, 2};
   std::vector<LongType> partialShape = {numChunks, rowLen};
   std::vector<LongType> sumShape = {rowLen};
-  NDArray stats('c', statsShape, calcType, context);
-  NDArray gainPartial('c', partialShape, calcType, context);
-  NDArray biasPartial('c', partialShape, calcType, context);
-  NDArray gainSum('c', sumShape, calcType, context);
-  NDArray biasSum('c', sumShape, calcType, context);
+  NDArray* statsOwned = new NDArray('c', statsShape, calcType, context);
+  NDArray* gainSumOwned = directGain ? nullptr : new NDArray('c', sumShape, calcType, context);
+  NDArray* biasSumOwned = (withBias && !directBias) ? new NDArray('c', sumShape, calcType, context) : nullptr;
+  NDArray* gainPartialOwned = (numChunks > 1) ? new NDArray('c', partialShape, calcType, context) : nullptr;
+  NDArray* biasPartialOwned = (withBias && numChunks > 1) ? new NDArray('c', partialShape, calcType, context) : nullptr;
 
-  NDArray::prepareSpecialUse({gradInput, &stats, &gainPartial, &biasPartial, &gainSum, &biasSum},
-                             {input, gain, gradOut});
+  NDArray* gainSumTarget = directGain ? gradGain : gainSumOwned;
+  NDArray* biasSumTarget = withBias ? (directBias ? gradBias : biasSumOwned) : nullptr;
+  NDArray* gainPartialTarget = (numChunks > 1) ? gainPartialOwned : gainSumTarget;
+  NDArray* biasPartialTarget = withBias ? ((numChunks > 1) ? biasPartialOwned : biasSumTarget) : nullptr;
+
+  std::vector<NDArray*> writes = {gradInput, statsOwned, gainSumTarget};
+  if (biasSumTarget != nullptr) writes.push_back(biasSumTarget);
+  if (gainPartialOwned != nullptr) writes.push_back(gainPartialOwned);
+  if (biasPartialOwned != nullptr) writes.push_back(biasPartialOwned);
+
+  NDArray::prepareSpecialUse(writes, {input, gain, gradOut});
   auto* stream = context->getCudaStream();
-  auto* statsBuffer = static_cast<AccT*>(stats.specialBuffer());
+  auto* statsBuffer = static_cast<AccT*>(statsOwned->specialBuffer());
   const auto* xInfo = input->specialShapeInfo();
   const auto* dyInfo = gradOut->specialShapeInfo();
   const auto* x = static_cast<const T*>(input->specialBuffer());
   const auto* dy = static_cast<const T*>(gradOut->specialBuffer());
+  const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool dyDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradOut->shapeInfo()).isDenseC();
+  const bool dxDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradInput->shapeInfo()).isDenseC();
 
   layerNormStatsKernel<T><<<rowBlocks, threads, shared, *stream>>>(x, xInfo, numRows, rowLen,
-                                                                   static_cast<AccT>(epsilon), statsBuffer);
+                                                                   static_cast<AccT>(epsilon), statsBuffer, xDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormStatsKernel failed");
 
   layerNormParamPartialKernel<T><<<layerNormColumnBlocks(numChunks * rowLen, columnDims), columnDims.y, 0, *stream>>>(
-      x, dy, xInfo, dyInfo, statsBuffer, numRows, rowLen, numChunks, static_cast<AccT*>(gainPartial.specialBuffer()),
-      withBias ? static_cast<AccT*>(biasPartial.specialBuffer()) : nullptr);
+      x, dy, xInfo, dyInfo, statsBuffer, numRows, rowLen, numChunks,
+      static_cast<AccT*>(gainPartialTarget->specialBuffer()),
+      biasPartialTarget != nullptr ? static_cast<AccT*>(biasPartialTarget->specialBuffer()) : nullptr,
+      xDenseC, dyDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormParamPartialKernel failed");
 
-  layerNormParamFinalKernel<AccT><<<layerNormColumnBlocks(rowLen, columnDims), columnDims.y, 0, *stream>>>(
-      static_cast<const AccT*>(gainPartial.specialBuffer()),
-      withBias ? static_cast<const AccT*>(biasPartial.specialBuffer()) : nullptr, numChunks, rowLen,
-      static_cast<AccT*>(gainSum.specialBuffer()), withBias ? static_cast<AccT*>(biasSum.specialBuffer()) : nullptr);
-  if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormParamFinalKernel failed");
+  if (numChunks > 1) {
+    layerNormParamFinalKernel<AccT><<<layerNormColumnBlocks(rowLen, columnDims), columnDims.y, 0, *stream>>>(
+        static_cast<const AccT*>(gainPartialTarget->specialBuffer()),
+        biasPartialTarget != nullptr ? static_cast<const AccT*>(biasPartialTarget->specialBuffer()) : nullptr,
+        numChunks, rowLen, static_cast<AccT*>(gainSumTarget->specialBuffer()),
+        biasSumTarget != nullptr ? static_cast<AccT*>(biasSumTarget->specialBuffer()) : nullptr);
+    if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormParamFinalKernel failed");
+  }
 
   layerNormInputGradKernel<T><<<rowBlocks, threads, shared, *stream>>>(
       x, dy, gain->specialBuffer(), static_cast<T*>(gradInput->specialBuffer()), xInfo, dyInfo,
       gradInput->specialShapeInfo(), gain->strideAt(0), static_cast<int>(gain->dataType()), statsBuffer, numRows,
-      rowLen);
+      rowLen, xDenseC, dyDenseC, dxDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormInputGradKernel failed");
-  NDArray::registerSpecialUse({gradInput, &stats, &gainPartial, &biasPartial, &gainSum, &biasSum},
-                              {input, gain, gradOut});
+  NDArray::registerSpecialUse(writes, {input, gain, gradOut});
 
-  // Typed stores into the caller's gradient dtypes and views.
-  gradGain->assign(&gainSum);
-  if (withBias) gradBias->assign(&biasSum);
+  // Typed stores into the caller's gradient dtypes and views when direct write was not possible.
+  if (gainSumOwned != nullptr) {
+    gradGain->assign(gainSumOwned);
+    MmulHelper::deleteTemporary(gainSumOwned);
+  }
+  if (biasSumOwned != nullptr) {
+    gradBias->assign(biasSumOwned);
+    MmulHelper::deleteTemporary(biasSumOwned);
+  }
+  if (gainPartialOwned != nullptr) MmulHelper::deleteTemporary(gainPartialOwned);
+  if (biasPartialOwned != nullptr) MmulHelper::deleteTemporary(biasPartialOwned);
+  MmulHelper::deleteTemporary(statsOwned);
 }
 
 void layerNormBackward(NDArray* input, NDArray* gain, NDArray* gradOut, NDArray* gradInput, NDArray* gradGain,

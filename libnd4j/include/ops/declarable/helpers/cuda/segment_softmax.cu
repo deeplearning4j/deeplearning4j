@@ -50,6 +50,7 @@ static SD_KERNEL void segSoftmaxKernel(const X* logits, segment_sem::SegMat lm, 
                                        const LongType* begin, const LongType* end, LongType K, LongType inner) {
   using A = typename segment_sem::AccFloat<X, X>::type;
   __shared__ A scratch[32];  // one slot per warp of a block of at most 1024 threads
+  constexpr int kRegCache = std::is_same<A, double>::value ? 4 : 8;
   const LongType pairs = K * inner;
   for (LongType p = blockIdx.x; p < pairs; p += gridDim.x) {
     const LongType s = p / inner;
@@ -59,8 +60,36 @@ static SD_KERNEL void segSoftmaxKernel(const X* logits, segment_sem::SegMat lm, 
     if (last <= first) continue;  // the same for every thread of the block
     const LongType lc = lm.colOffset(f);
     const LongType oc = om.colOffset(f);
+    const LongType segLen = last - first;
 
     const kernelspec::ScalarRowSoftmaxLane<A> lane{};
+
+    // Register-cached fast path: single global read of logits and single exp() evaluation per element (0-ULP identical).
+    if (segLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x)) {
+      A vals[kRegCache];
+      int nVals = 0;
+      A localMax = lane.negativeInfinity();
+      for (LongType q = first + threadIdx.x; q < last; q += blockDim.x) {
+        const A v = static_cast<A>(logits[q * lm.rowStride + lc]);
+        vals[nVals++] = v;
+        localMax = kernelspec::rowSoftmaxMaxCombine(lane, localMax, kernelspec::rowSoftmaxMaxCandidate(lane, v));
+      }
+      const A maxVal = kernelspec::rowSoftmaxMax(lane, sd::device::blockAllReduceMax<A>(localMax, scratch));
+
+      A localSum = static_cast<A>(0);
+      for (int c = 0; c < nVals; ++c) {
+        const A e = kernelspec::rowSoftmaxExponential(lane, vals[c], maxVal);
+        vals[c] = e;
+        localSum += e;
+      }
+      const A expSum = kernelspec::rowSoftmaxSumFloor(lane, sd::device::blockAllReduceSum<A>(localSum, scratch));
+
+      int c = 0;
+      for (LongType q = first + threadIdx.x; q < last; q += blockDim.x, ++c) {
+        out[q * om.rowStride + oc] = static_cast<X>(kernelspec::rowSoftmaxProbability(lane, vals[c], expSum));
+      }
+      continue;
+    }
 
     // pass 1: the finite max
     A localMax = lane.negativeInfinity();
@@ -92,6 +121,7 @@ static SD_KERNEL void segSoftmaxBpKernel(const X* fwd, segment_sem::SegMat fm, c
                                          const LongType* begin, const LongType* end, LongType K, LongType inner) {
   using A = typename segment_sem::AccFloat<X, X>::type;
   __shared__ A scratch[32];
+  constexpr int kRegCache = std::is_same<A, double>::value ? 4 : 8;
   const LongType pairs = K * inner;
   for (LongType p = blockIdx.x; p < pairs; p += gridDim.x) {
     const LongType s = p / inner;
@@ -102,13 +132,36 @@ static SD_KERNEL void segSoftmaxBpKernel(const X* fwd, segment_sem::SegMat fm, c
     const LongType fc = fm.colOffset(f);
     const LongType gc = gm.colOffset(f);
     const LongType dc = dm.colOffset(f);
+    const LongType segLen = last - first;
+
+    const kernelspec::ScalarSoftmaxLane<A> lane{};
+    if (segLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x)) {
+      A oVals[kRegCache];
+      A gVals[kRegCache];
+      int nVals = 0;
+      A localDot = static_cast<A>(0);
+      for (LongType q = first + threadIdx.x; q < last; q += blockDim.x) {
+        const A o = static_cast<A>(fwd[q * fm.rowStride + fc]);
+        const A g = static_cast<A>(gradOut[q * gm.rowStride + gc]);
+        oVals[nVals] = o;
+        gVals[nVals] = g;
+        ++nVals;
+        localDot += g * o;
+      }
+      const A dot = sd::device::blockAllReduceSum<A>(localDot, scratch);
+
+      int c = 0;
+      for (LongType q = first + threadIdx.x; q < last; q += blockDim.x, ++c) {
+        dLogits[q * dm.rowStride + dc] = static_cast<X>(kernelspec::softmaxGradient(lane, oVals[c], gVals[c], dot));
+      }
+      continue;
+    }
 
     A localDot = static_cast<A>(0);
     for (LongType q = first + threadIdx.x; q < last; q += blockDim.x)
       localDot += static_cast<A>(gradOut[q * gm.rowStride + gc]) * static_cast<A>(fwd[q * fm.rowStride + fc]);
     const A dot = sd::device::blockAllReduceSum<A>(localDot, scratch);
 
-    const kernelspec::ScalarSoftmaxLane<A> lane{};
     for (LongType q = first + threadIdx.x; q < last; q += blockDim.x) {
       const A o = static_cast<A>(fwd[q * fm.rowStride + fc]);
       const A g = static_cast<A>(gradOut[q * gm.rowStride + gc]);
