@@ -24,6 +24,7 @@
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
 #include <graph/kernelspec/ReduceBlock.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/DebugHelper.h>
 #include <math/MaterializedArithmetic.h>
 #include <math/templatemath.h>
@@ -130,10 +131,45 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
   const LongType dys = shape::stride(dyInfo)[shape::rank(dyInfo) - 1];
   const LongType dxs = shape::stride(dxInfo)[shape::rank(dxInfo) - 1];
 
+  constexpr int kRegCache = std::is_same<AccT, double>::value ? 4 : 8;
+  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
+
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const LongType xo = rmsBackwardRowOffset(row, xInfo);
     const LongType dyo = rmsBackwardRowOffset(row, dyInfo);
     const LongType dxo = rmsBackwardRowOffset(row, dxInfo);
+
+    if (useRegCache) {
+      AccT xVals[kRegCache];
+      AccT aVals[kRegCache];
+      int nVals = 0;
+      AccT threadSumSq = static_cast<AccT>(0);
+      AccT threadDot = static_cast<AccT>(0);
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT xi = static_cast<AccT>(x[xo + i * xs]);
+        const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                                     : static_cast<AccT>(dy[dyo + i * dys]);
+        xVals[nVals] = xi;
+        aVals[nVals] = ai;
+        ++nVals;
+        threadSumSq += xi * xi;
+        threadDot += ai * xi;
+      }
+      const AccT sumSq = sd::device::blockAllReduceSum<AccT>(threadSumSq, scratch);
+      const AccT dot = sd::device::blockAllReduceSum<AccT>(threadDot, scratch);
+
+      const AccT r = AccT(1) / math::sd_sqrt<AccT, AccT>(sumSq / AccT(rowLen) + AccT(epsilon));
+      if (threadIdx.x == 0 && rOut != nullptr) rOut[row] = r;
+      const AccT r3 = r * r * r;
+      const AccT coefficient = (dot * r3) / AccT(rowLen);
+
+      int c = 0;
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+        dx[dxo + i * dxs] = sd::math::sd_add_materialized(aVals[c] * r, -(xVals[c] * coefficient));
+      }
+      __syncthreads();
+      continue;
+    }
 
     AccT threadSumSq = static_cast<AccT>(0);
     AccT threadDot = static_cast<AccT>(0);
@@ -172,15 +208,23 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
 template <typename Tx, typename Tdy, typename AccT>
 SD_KERNEL void rmsNormBackwardGammaKernel(const Tdy* dy, const Tx* x, const AccT* rPerRow, const LongType* dyInfo,
                                           const LongType* xInfo, LongType dys, LongType xs, LongType ggs,
-                                          LongType numRows, LongType rowLen, AccT* gg) {
+                                          LongType numRows, LongType rowLen, AccT* gg, bool dyDenseC, bool xDenseC) {
   for (LongType col = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; col < rowLen;
        col += static_cast<LongType>(gridDim.x) * blockDim.x) {
     AccT sum = AccT(0);
-    for (LongType row = 0; row < numRows; ++row) {
-      const LongType dyo = rmsBackwardRowOffset(row, dyInfo);
-      const LongType xo = rmsBackwardRowOffset(row, xInfo);
-      const AccT product = static_cast<AccT>(dy[dyo + col * dys]) * static_cast<AccT>(x[xo + col * xs]) * rPerRow[row];
-      sum += product;
+    if (dyDenseC && xDenseC) {
+      for (LongType row = 0; row < numRows; ++row) {
+        const LongType off = row * rowLen + col;
+        const AccT product = static_cast<AccT>(dy[off]) * static_cast<AccT>(x[off]) * rPerRow[row];
+        sum += product;
+      }
+    } else {
+      for (LongType row = 0; row < numRows; ++row) {
+        const LongType dyo = dyDenseC ? (row * rowLen) : rmsBackwardRowOffset(row, dyInfo);
+        const LongType xo = xDenseC ? (row * rowLen) : rmsBackwardRowOffset(row, xInfo);
+        const AccT product = static_cast<AccT>(dy[dyo + col * dys]) * static_cast<AccT>(x[xo + col * xs]) * rPerRow[row];
+        sum += product;
+      }
     }
     gg[col * ggs] = sum;
   }
@@ -194,13 +238,22 @@ struct RmsBackwardLaunchLimits {
 };
 
 static RmsBackwardLaunchLimits rmsBackwardLaunchLimits(LaunchContext* context) {
-  RmsBackwardLaunchLimits limits;
+  static RmsBackwardLaunchLimits cached[16];
+  static bool cachedValid[16] = {};
   const int device = context->getDeviceID();
+  if (device >= 0 && device < 16 && cachedValid[device]) {
+    return cached[device];
+  }
+  RmsBackwardLaunchLimits limits;
   if (cudaDeviceGetAttribute(&limits.maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&limits.maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&limits.maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&limits.maxShared, cudaDevAttrMaxSharedMemoryPerBlock, device) != cudaSuccess) {
     THROW_EXCEPTION("rmsNormBackward (CUDA): cannot query device launch limits");
+  }
+  if (device >= 0 && device < 16) {
+    cached[device] = limits;
+    cachedValid[device] = true;
   }
   return limits;
 }
@@ -263,10 +316,12 @@ static void launchRmsNormBackwardRow(LaunchContext* context, NDArray* input, NDA
     const LongType ggs = gammaGradAcc->strideAt(0);
     const unsigned int columnBlocks =
         static_cast<unsigned int>(std::min<LongType>(columnDims.x, (rowLen + columnDims.y - 1) / columnDims.y));
+    const bool dyDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(gradOut->shapeInfo()).isDenseC();
+    const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
     rmsNormBackwardGammaKernel<Tx, Tdy, AccT><<<columnBlocks, columnDims.y, 0, *stream>>>(
         static_cast<const Tdy*>(gradOut->specialBuffer()), static_cast<const Tx*>(input->specialBuffer()),
         static_cast<const AccT*>(rPerRow->specialBuffer()), dyInfo, xInfo, gradOut->strideAt(-1), input->strideAt(-1),
-        ggs, numRows, rowLen, static_cast<AccT*>(gammaGradAcc->specialBuffer()));
+        ggs, numRows, rowLen, static_cast<AccT*>(gammaGradAcc->specialBuffer()), dyDenseC, xDenseC);
     if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormBackwardGammaKernel failed");
   }
 }
