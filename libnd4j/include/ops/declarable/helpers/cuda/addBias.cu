@@ -48,33 +48,43 @@ SD_KERNEL static void addBiasCuda(const void* vx, const LongType* xShapeInfo, co
   const X* y = reinterpret_cast<const X*>(vy);
   X* z = reinterpret_cast<X*>(vz);
 
-  __shared__ LongType rank, channelPosition, posOfNonUnityDim, yStrideC;
-  __shared__ LongType len, *sharedMem;
-  __shared__ bool xzSameOffsets, xzAreSame;
-  __shared__ const LongType *xShape;
-  __shared__ const LongType *xStride;
-  __shared__ const LongType *zStride;
-  __shared__ const LongType *yStride;
+  __shared__ int rank, channelPosition;
+  __shared__ LongType yStrideC, len, cDim, cInner;
+  __shared__ LongType shXShape[SD_MAX_RANK], shXStride[SD_MAX_RANK], shZStride[SD_MAX_RANK];
+  __shared__ bool xDenseC, zDenseC;
 
   if (threadIdx.x == 0) {
-    extern __shared__ unsigned char shmem[];
-    sharedMem = reinterpret_cast<LongType*>(shmem);
-
     rank = shape::rank(xShapeInfo);  // xRank == zRank
-    xzSameOffsets = shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo);
     len = shape::length(xShapeInfo);
     channelPosition = isNCHW ? 1 : rank - 1;  // second or last
-    xzAreSame = x == z;
 
-    // Cache shapes and strides
-    xShape = shape::shapeOf(xShapeInfo);
-    xStride = shape::stride(xShapeInfo);
-    zStride = shape::stride(zShapeInfo);
-    yStride = shape::stride(yShapeInfo);
+    const LongType* xShape = shape::shapeOf(xShapeInfo);
+    const LongType* xStride = shape::stride(xShapeInfo);
+    const LongType* zStride = shape::stride(zShapeInfo);
+    const LongType* yStride = shape::stride(yShapeInfo);
 
-    // A one-element bias (rank 0, or every extent 1) is one channel's bias, read at offset 0: isCommonVector leaves
-    // posOfNonUnityDim unset for rank 0 and -1 otherwise, and a rank-0 shape info has no stride to read.
-    posOfNonUnityDim = 0;
+    LongType expected = 1;
+    bool xd = true, zd = true;
+    for (int d = rank - 1; d >= 0; --d) {
+      shXShape[d] = xShape[d];
+      shXStride[d] = xStride[d];
+      shZStride[d] = zStride[d];
+      if (xShape[d] > 1) {
+        if (xStride[d] != expected) xd = false;
+        if (zStride[d] != expected) zd = false;
+      }
+      expected *= xShape[d];
+    }
+    xDenseC = xd;
+    zDenseC = zd;
+
+    cDim = (channelPosition >= 0 && channelPosition < rank) ? shXShape[channelPosition] : 1;
+    LongType inner = 1;
+    for (int d = channelPosition + 1; d < rank; ++d) inner *= shXShape[d];
+    cInner = inner;
+
+    // A one-element bias (rank 0, or every extent 1) is one channel's bias, read at offset 0.
+    LongType posOfNonUnityDim = 0;
     yStrideC = 0;
     if (shape::length(yShapeInfo) > 1) {
       shape::isCommonVector(yShapeInfo, posOfNonUnityDim);
@@ -83,23 +93,57 @@ SD_KERNEL static void addBiasCuda(const void* vx, const LongType* xShapeInfo, co
   }
   __syncthreads();
 
-  auto coords = sharedMem + threadIdx.x * rank;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  const bool useU32 = (len <= 0xFFFFFFFFLL);
 
-  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < len;
-       i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-    INDEX2COORDS(i, rank, xShape, coords);
+  if (xDenseC && zDenseC) {
+    const bool unitInner = (cInner == 1);
+    const uint32_t uDim = static_cast<uint32_t>(cDim);
+    const uint32_t uInner = static_cast<uint32_t>(cInner);
 
-    LongType xOffsets;
-    COORDS2INDEX(rank, xStride, coords, xOffsets);
-    LongType zOffsets;
-    COORDS2INDEX(rank, zStride, coords, zOffsets);
-    LongType yOffsets = coords[channelPosition] * yStrideC;
+    for (LongType i = tid; i < len; i += step) {
+      LongType ch;
+      if (useU32) {
+        const uint32_t ui = static_cast<uint32_t>(i);
+        ch = static_cast<LongType>(unitInner ? (ui % uDim) : ((ui / uInner) % uDim));
+      } else {
+        ch = unitInner ? (i % cDim) : ((i / cInner) % cDim);
+      }
+      z[i] = static_cast<X>(sd::math::sd_wrapping_add(x[i], y[ch * yStrideC]));
+    }
+    return;
+  }
 
-    // sd_wrapping_add, as the CPU helper: an integer X wraps modulo 2^bits, a float X is the plain sum.
-    if (xzAreSame && xzSameOffsets)
-      z[zOffsets] = static_cast<X>(sd::math::sd_wrapping_add(z[zOffsets], static_cast<X>(y[yOffsets])));
-    else
-      z[zOffsets] = static_cast<X>(sd::math::sd_wrapping_add(static_cast<X>(x[xOffsets]), static_cast<X>(y[yOffsets])));
+  for (LongType i = tid; i < len; i += step) {
+    LongType xOffset = xDenseC ? i : 0;
+    LongType zOffset = zDenseC ? i : 0;
+    LongType ch = 0;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = rank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shXShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!xDenseC) xOffset += c * shXStride[d];
+        if (!zDenseC) zOffset += c * shZStride[d];
+        if (d == channelPosition) ch = c;
+      }
+    } else {
+      LongType q = i;
+      for (int d = rank - 1; d >= 0; --d) {
+        const LongType dim = shXShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!xDenseC) xOffset += c * shXStride[d];
+        if (!zDenseC) zOffset += c * shZStride[d];
+        if (d == channelPosition) ch = c;
+      }
+    }
+
+    z[zOffset] = static_cast<X>(sd::math::sd_wrapping_add(x[xOffset], y[ch * yStrideC]));
   }
 }
 

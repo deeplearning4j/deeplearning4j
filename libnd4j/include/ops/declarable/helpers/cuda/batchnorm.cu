@@ -51,8 +51,13 @@ SD_KERNEL static void batchnormCuda2(const void* vx, const LongType* xShapeInfo,
   const auto gamma = reinterpret_cast<const T*>(vGamma);
   const auto beta = reinterpret_cast<const T*>(vBeta);
 
-  __shared__ int xRank, minRank;  // xRank == zRank, minRank = meanRank = varianceRank = gammaRank = betaRank
-  __shared__ LongType xLen, totalThreads;  // xLen = zLen
+  __shared__ int xRank, minRank, singleAxis;
+  __shared__ LongType xLen, totalThreads, singleAxisDim, singleAxisInner;
+  __shared__ LongType shXShape[SD_MAX_RANK], shXStride[SD_MAX_RANK], shZStride[SD_MAX_RANK];
+  __shared__ LongType shMeanStride[SD_MAX_RANK], shVarStride[SD_MAX_RANK];
+  __shared__ LongType shGammaStride[SD_MAX_RANK], shBetaStride[SD_MAX_RANK];
+  __shared__ bool shKeepAxis[SD_MAX_RANK];
+  __shared__ bool xDenseC, zDenseC, fastSingleAxis;
 
   if (threadIdx.x == 0) {
     totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
@@ -60,49 +65,145 @@ SD_KERNEL static void batchnormCuda2(const void* vx, const LongType* xShapeInfo,
     xLen = shape::length(xShapeInfo);
     xRank = shape::rank(xShapeInfo);
     minRank = shape::rank(meanShapeInfo);
+
+    const LongType* xShape = shape::shapeOf(xShapeInfo);
+    const LongType* xStride = shape::stride(xShapeInfo);
+    const LongType* zStride = shape::stride(zShapeInfo);
+    const LongType* mStride = shape::stride(meanShapeInfo);
+    const LongType* vStride = shape::stride(varianceShapeInfo);
+    const LongType* gStride = gamma ? shape::stride(gammaShapeInfo) : nullptr;
+    const LongType* bStride = beta ? shape::stride(betaShapeInfo) : nullptr;
+
+    LongType expected = 1;
+    bool xd = true, zd = true;
+    for (int d = xRank - 1; d >= 0; --d) {
+      shXShape[d] = xShape[d];
+      shXStride[d] = xStride[d];
+      shZStride[d] = zStride[d];
+      if (xShape[d] > 1) {
+        if (xStride[d] != expected) xd = false;
+        if (zStride[d] != expected) zd = false;
+      }
+      expected *= xShape[d];
+    }
+    xDenseC = xd;
+    zDenseC = zd;
+
+    for (int d = 0; d < minRank; ++d) {
+      shMeanStride[d] = mStride[d];
+      shVarStride[d] = vStride[d];
+      shGammaStride[d] = gStride ? gStride[d] : 0;
+      shBetaStride[d] = bStride ? bStride[d] : 0;
+    }
+
+    if (minRank == xRank) {
+      for (int d = 0, j = 0; d < xRank; ++d) {
+        if (j < numDims && d != dims[j]) {
+          shKeepAxis[d] = false;
+        } else {
+          shKeepAxis[d] = true;
+          ++j;
+        }
+      }
+    }
+
+    fastSingleAxis = (xDenseC && zDenseC && minRank == 1 && numDims == 1);
+    singleAxis = (numDims >= 1) ? static_cast<int>(dims[0]) : 0;
+    singleAxisDim = (singleAxis >= 0 && singleAxis < xRank) ? shXShape[singleAxis] : 1;
+    LongType inner = 1;
+    for (int d = singleAxis + 1; d < xRank; ++d) inner *= shXShape[d];
+    singleAxisInner = inner;
   }
   __syncthreads();
 
-  LongType coords[SD_MAX_RANK];
-
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool useU32 = (xLen <= 0xFFFFFFFFLL);
+
+  if (fastSingleAxis) {
+    const LongType mS0 = shMeanStride[0];
+    const LongType vS0 = shVarStride[0];
+    const LongType gS0 = shGammaStride[0];
+    const LongType bS0 = shBetaStride[0];
+    const bool unitInner = (singleAxisInner == 1);
+    const uint32_t uDim = static_cast<uint32_t>(singleAxisDim);
+    const uint32_t uInner = static_cast<uint32_t>(singleAxisInner);
+
+    for (LongType i = tid; i < xLen; i += totalThreads) {
+      LongType c;
+      if (useU32) {
+        const uint32_t ui = static_cast<uint32_t>(i);
+        c = static_cast<LongType>(unitInner ? (ui % uDim) : ((ui / uInner) % uDim));
+      } else {
+        c = unitInner ? (i % singleAxisDim) : ((i / singleAxisInner) % singleAxisDim);
+      }
+
+      T sigmaInvGam = 1. / math::sd_sqrt<T, T>(variance[c * vS0] + epsilon);
+      if (gamma != nullptr) sigmaInvGam *= gamma[c * gS0];
+      T res = (x[i] - mean[c * mS0]) * sigmaInvGam;
+      if (beta != nullptr) res += beta[c * bS0];
+      z[i] = res;
+    }
+    return;
+  }
 
   for (LongType i = tid; i < xLen; i += totalThreads) {
-    INDEX2COORDS(i, xRank, shape::shapeOf(xShapeInfo), coords);
+    LongType xOffset = xDenseC ? i : 0;
+    LongType zOffset = zDenseC ? i : 0;
+    LongType meanOffset = 0, varianceOffset = 0, gammaOffset = 0, betaOffset = 0;
 
-    LongType xOffset, zOffset;
-    COORDS2INDEX(xRank, shape::stride(xShapeInfo), coords, xOffset);
-    COORDS2INDEX(xRank, shape::stride(zShapeInfo), coords, zOffset);
-
-    if (minRank == xRank) {
-      for (LongType i = 0, j = 0; i < xRank; ++i) {
-        if (j < numDims && i != dims[j])
-          coords[i] = 0;
-        else
-          ++j;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = xRank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shXShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!xDenseC) xOffset += c * shXStride[d];
+        if (!zDenseC) zOffset += c * shZStride[d];
+        if (minRank == xRank) {
+          if (shKeepAxis[d]) {
+            meanOffset += c * shMeanStride[d];
+            varianceOffset += c * shVarStride[d];
+            if (gamma != nullptr) gammaOffset += c * shGammaStride[d];
+            if (beta != nullptr) betaOffset += c * shBetaStride[d];
+          }
+        } else if (d == singleAxis) {
+          meanOffset = c * shMeanStride[0];
+          varianceOffset = c * shVarStride[0];
+          if (gamma != nullptr) gammaOffset = c * shGammaStride[0];
+          if (beta != nullptr) betaOffset = c * shBetaStride[0];
+        }
       }
-    } else  // minRank = numDims = 1 in this case
-      coords[0] = coords[dims[0]];
-
-    LongType meanOffset, varianceOffset;
-    COORDS2INDEX(minRank, shape::stride(meanShapeInfo), coords, meanOffset);
-    COORDS2INDEX(minRank, shape::stride(varianceShapeInfo), coords, varianceOffset);
+    } else {
+      LongType q = i;
+      for (int d = xRank - 1; d >= 0; --d) {
+        const LongType dim = shXShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!xDenseC) xOffset += c * shXStride[d];
+        if (!zDenseC) zOffset += c * shZStride[d];
+        if (minRank == xRank) {
+          if (shKeepAxis[d]) {
+            meanOffset += c * shMeanStride[d];
+            varianceOffset += c * shVarStride[d];
+            if (gamma != nullptr) gammaOffset += c * shGammaStride[d];
+            if (beta != nullptr) betaOffset += c * shBetaStride[d];
+          }
+        } else if (d == singleAxis) {
+          meanOffset = c * shMeanStride[0];
+          varianceOffset = c * shVarStride[0];
+          if (gamma != nullptr) gammaOffset = c * shGammaStride[0];
+          if (beta != nullptr) betaOffset = c * shBetaStride[0];
+        }
+      }
+    }
 
     T sigmaInvGam = 1. / math::sd_sqrt<T, T>(variance[varianceOffset] + epsilon);
-
-    if (gamma != nullptr) {
-      LongType gammaOffset;
-      COORDS2INDEX(minRank, shape::stride(gammaShapeInfo), coords, gammaOffset);
-      sigmaInvGam *= gamma[gammaOffset];
-    }
-
-    z[zOffset] = (x[xOffset] - mean[meanOffset]) * sigmaInvGam;
-
-    if (beta != nullptr) {
-      LongType betaOffset;
-      COORDS2INDEX(minRank, shape::stride(betaShapeInfo), coords, betaOffset);
-      z[zOffset] += beta[betaOffset];
-    }
+    if (gamma != nullptr) sigmaInvGam *= gamma[gammaOffset];
+    T res = (x[xOffset] - mean[meanOffset]) * sigmaInvGam;
+    if (beta != nullptr) res += beta[betaOffset];
+    z[zOffset] = res;
   }
 }
 ///////////////////////////////////////////////////////////////////

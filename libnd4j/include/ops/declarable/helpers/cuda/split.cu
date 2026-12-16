@@ -40,6 +40,86 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+static bool splitIsDenseCHost(NDArray* arr) {
+  const LongType* si = arr->shapeInfo();
+  const int r = shape::rank(si);
+  if (r == 0) return true;
+  const LongType* shp = shape::shapeOf(si);
+  const LongType* str = shape::stride(si);
+  LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
+
+template <typename T>
+SD_KERNEL static void splitDenseCCuda(const void* vx, void* const* outBuffers, const int numSplits,
+                                      const LongType xLen, const LongType totalAxis,
+                                      const LongType zDim, const LongType innerSize) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  constexpr int kMaxSharedSplits = 128;
+  __shared__ void* shOut[kMaxSharedSplits];
+  const bool useShared = (numSplits <= kMaxSharedSplits);
+  if (useShared) {
+    for (int s = threadIdx.x; s < numSplits; s += blockDim.x) shOut[s] = outBuffers[s];
+    __syncthreads();
+  }
+  void* const* outs = useShared ? shOut : outBuffers;
+
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const bool useU32 = (xLen <= 0xFFFFFFFFLL);
+  const bool unitInner = (innerSize == 1);
+
+  for (LongType i = tid; i < xLen; i += step) {
+    LongType outer, ax, inner;
+    if (useU32) {
+      const uint32_t ui = static_cast<uint32_t>(i);
+      const uint32_t uTotalAx = static_cast<uint32_t>(totalAxis);
+      if (unitInner) {
+        const uint32_t o = ui / uTotalAx;
+        outer = static_cast<LongType>(o);
+        ax = static_cast<LongType>(ui - o * uTotalAx);
+        inner = 0;
+      } else {
+        const uint32_t uInner = static_cast<uint32_t>(innerSize);
+        const uint32_t q = ui / uInner;
+        inner = static_cast<LongType>(ui - q * uInner);
+        const uint32_t o = q / uTotalAx;
+        outer = static_cast<LongType>(o);
+        ax = static_cast<LongType>(q - o * uTotalAx);
+      }
+    } else {
+      if (unitInner) {
+        outer = i / totalAxis;
+        ax = i - outer * totalAxis;
+        inner = 0;
+      } else {
+        const LongType q = i / innerSize;
+        inner = i - q * innerSize;
+        outer = q / totalAxis;
+        ax = q - outer * totalAxis;
+      }
+    }
+
+    const LongType split = ax / zDim;
+    const LongType localAx = ax - split * zDim;
+    reinterpret_cast<T*>(outs[split])[(outer * zDim + localAx) * innerSize + inner] = x[i];
+  }
+}
+
+template <typename T>
+SD_HOST static void splitDenseCCudaLauncher(const dim3& launchDims, const cudaStream_t* stream,
+                                            const void* vx, void* const* outBuffers, const int numSplits,
+                                            const LongType xLen, const LongType totalAxis,
+                                            const LongType zDim, const LongType innerSize) {
+  splitDenseCCuda<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      vx, outBuffers, numSplits, xLen, totalAxis, zDim, innerSize);
+  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream), "splitDenseCCuda failed");
+}
+
 ///////////////////////////////////////////////////////////////////
 // Every thread grid-strides over the input's logical C-order elements. Output
 // s receives the elements whose split-axis coordinate lies in
@@ -139,9 +219,36 @@ void split(LaunchContext* context, NDArray& input, std::vector<NDArray*>& outArr
 
   // device tables of every output's buffer and shape info
   std::vector<void*> hOutBuffers(numOfSubArrs);
-  std::vector<const LongType*> hOutShapeInfos(numOfSubArrs);
+  bool allDenseC = (xRank > 0 && axis >= 0 && axis < xRank && numOfSubArrs > 0 &&
+                    outArrs[0]->sizeAt(axis) > 0 && splitIsDenseCHost(&input));
   for (int i = 0; i < numOfSubArrs; ++i) {
     hOutBuffers[i] = outArrs[i]->specialBuffer();
+    if (allDenseC && (!splitIsDenseCHost(outArrs[i]) || outArrs[i]->rankOf() != xRank ||
+                      outArrs[i]->sizeAt(axis) != outArrs[0]->sizeAt(axis))) {
+      allDenseC = false;
+    }
+  }
+
+  if (allDenseC) {
+    LongType innerSize = 1;
+    for (int d = static_cast<int>(axis) + 1; d < xRank; ++d) innerSize *= input.sizeAt(d);
+    const LongType totalAxis = input.sizeAt(axis);
+    const LongType zDim = outArrs[0]->sizeAt(axis);
+    const LongType xLen = input.lengthOf();
+
+    PointersManager manager(context, "helpers::split_dense_c");
+    auto dOutBuffers =
+        static_cast<void* const*>(manager.replicatePointer(hOutBuffers.data(), hOutBuffers.size() * sizeof(void*)));
+    BUILD_SINGLE_SELECTOR(input.dataType(), splitDenseCCudaLauncher,
+                          (launchDims, context->getCudaStream(), input.specialBuffer(), dOutBuffers, numOfSubArrs,
+                           xLen, totalAxis, zDim, innerSize),
+                          SD_COMMON_TYPES);
+    NDArray::registerSpecialUse(outArrs, {&input});
+    return;
+  }
+
+  std::vector<const LongType*> hOutShapeInfos(numOfSubArrs);
+  for (int i = 0; i < numOfSubArrs; ++i) {
     hOutShapeInfos[i] = outArrs[i]->specialShapeInfo();
   }
 
