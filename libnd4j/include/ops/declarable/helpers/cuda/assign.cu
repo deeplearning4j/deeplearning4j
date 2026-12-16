@@ -18,6 +18,7 @@
 
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/PointersManager.h>
+#include <legacy/NativeOpExecutioner.h>
 #include <ops/declarable/helpers/assign.h>
 #include <types/saturating_cast.h>
 
@@ -88,17 +89,26 @@ void assign(sd::LaunchContext* context, sd::NDArray* target, sd::NDArray* source
     THROW_EXCEPTION(errorMsg.c_str());
   }
 
-  // Same-dtype copies run zero-copy via assignKernel<Z, Z>; mixed-dtype pre-casts
-  // source once via NDArray::cast (simdOps::Assign -> sd_cast<X, Z>, ADR-0154 compliant).
-  // Cuts 225 -> 15 CUDA kernel instantiations (fixes MSVC C1060 on 16 GiB CI runners).
-  const auto zType = target->dataType();
-  std::unique_ptr<NDArray> casted;
-  NDArray* src = source;
-  if (source->dataType() != zType) {
-    casted.reset(source->cast(zType));
-    src = casted.get();
+  if (target->lengthOf() == 0) {
+    return;
   }
 
+  // Mixed-dtype casts execute directly on the caller's stream via TransformAny<X, Z>
+  // (simdOps::Assign -> sd_cast<X, Z>, ADR-0154 compliant, supporting SD_COMMON_TYPES plus
+  // FLOAT8/FLOAT8_E5M2). Eliminates temporary NDArray GPU allocation, second copy kernel,
+  // and temporary teardown on every cast op.
+  const auto zType = target->dataType();
+  if (source->dataType() != zType) {
+    NDArray::prepareSpecialUse({target}, {source});
+    NativeOpExecutioner::execTransformAny(context, transform::Assign,
+                                          LegacyTensorArg::fromArray(source),
+                                          LegacyTensorArg::fromArray(target),
+                                          nullptr, true);
+    NDArray::registerSpecialUse({target}, {source});
+    return;
+  }
+
+  NDArray* src = source;
   NDArray::prepareSpecialUse({target}, {src});
 
   dim3 launchDims = traceDims(target->lengthOf());

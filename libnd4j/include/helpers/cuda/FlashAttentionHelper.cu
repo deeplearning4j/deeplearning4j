@@ -1189,16 +1189,50 @@ static SD_DEVICE SD_INLINE void stageGqaDecodeRows(
     const T* windowBase, const LongType windowRowStride, const LongType windowDimStride,
     const bool validWindow, const LongType windowStart, const LongType windowSeq) {
   const int width = static_cast<int>(headDim);
+  if (width == static_cast<int>(blockDim.x)) {
+    const LongType d = static_cast<LongType>(threadIdx.x);
+    const LongType cacheColOff = d * cacheDimStride;
+    const LongType winColOff = d * windowDimStride;
+    for (int rBase = 0; rBase < rows; rBase += GQA_DECODE_STAGE_LOADS) {
+      AccT loaded[GQA_DECODE_STAGE_LOADS];
+      const int chunk = (rows - rBase < GQA_DECODE_STAGE_LOADS) ? (rows - rBase) : GQA_DECODE_STAGE_LOADS;
+#pragma unroll
+      for (int j = 0; j < GQA_DECODE_STAGE_LOADS; j++) {
+        if (j < chunk) {
+          const LongType kvIdx = firstKv + rBase + j;
+          const LongType windowIndex = kvIdx - windowStart;
+          const bool fromWindow = validWindow && windowIndex >= 0 && windowIndex < windowSeq;
+          loaded[j] = fromWindow
+              ? static_cast<AccT>(windowBase[windowIndex * windowRowStride + winColOff])
+              : static_cast<AccT>(cacheBase[kvIdx * cacheRowStride + cacheColOff]);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < GQA_DECODE_STAGE_LOADS; j++) {
+        if (j < chunk) {
+          staged[static_cast<LongType>(rBase + j) * pitch + d] = loaded[j];
+        }
+      }
+    }
+    return;
+  }
   const int total = rows * width;
   const int passElements = static_cast<int>(blockDim.x) * GQA_DECODE_STAGE_LOADS;
   for (int passStart = 0; passStart < total; passStart += passElements) {
     AccT loaded[GQA_DECODE_STAGE_LOADS];
+    int rowArr[GQA_DECODE_STAGE_LOADS];
+    int colArr[GQA_DECODE_STAGE_LOADS];
 #pragma unroll
     for (int j = 0; j < GQA_DECODE_STAGE_LOADS; j++) {
       const int element = passStart + static_cast<int>(threadIdx.x) + j * static_cast<int>(blockDim.x);
       if (element < total) {
-        const int row = element / width;
-        const LongType d = element - row * width;
+        const unsigned int uElem = static_cast<unsigned int>(element);
+        const unsigned int uWidth = static_cast<unsigned int>(width);
+        const int row = static_cast<int>(uElem / uWidth);
+        const int col = static_cast<int>(uElem - static_cast<unsigned int>(row) * uWidth);
+        rowArr[j] = row;
+        colArr[j] = col;
+        const LongType d = static_cast<LongType>(col);
         const LongType kvIdx = firstKv + row;
         const LongType windowIndex = kvIdx - windowStart;
         const bool fromWindow = validWindow && windowIndex >= 0 && windowIndex < windowSeq;
@@ -1211,8 +1245,7 @@ static SD_DEVICE SD_INLINE void stageGqaDecodeRows(
     for (int j = 0; j < GQA_DECODE_STAGE_LOADS; j++) {
       const int element = passStart + static_cast<int>(threadIdx.x) + j * static_cast<int>(blockDim.x);
       if (element < total) {
-        const int row = element / width;
-        staged[row * pitch + (element - row * width)] = loaded[j];
+        staged[static_cast<LongType>(rowArr[j]) * pitch + static_cast<LongType>(colArr[j])] = loaded[j];
       }
     }
   }
@@ -1406,6 +1439,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
        if (kvIdx < maxKV && !flashWindowKeyExcluded(queryPosition, kvIdx, isCausal, windowSize)) {
          const AccT* Krow = stagedRows + r * stagePitch;
          score = static_cast<AccT>(0);
+#pragma unroll 4
          for (LongType d = 0; d < headDim; d++) {
            score += queryRow[d] * Krow[d];
          }
@@ -1537,6 +1571,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
 
      for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
        AccT acc = tileOutput[d];
+#pragma unroll 4
        for (int r = 0; r < rows; r++) {
          acc += sharedScores[stageStart + r] * stagedRows[r * stagePitch + d];
        }
@@ -1640,7 +1675,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
   const LongType writtenKV = cacheWindow.writtenKV;
   const LongType rawMaxKV = isCausal ? (queryPosition + 1 < writtenKV ? queryPosition + 1 : writtenKV) : writtenKV;
   const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
-  const LongType perSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  constexpr LongType kMinRowsPerSplit = 16;
+  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
   const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
   const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
 
@@ -2020,7 +2057,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKerne
   const LongType writtenKV = cacheWindow.writtenKV;
   const LongType rawMaxKV = isCausal ? (queryPosition + 1 < writtenKV ? queryPosition + 1 : writtenKV) : writtenKV;
   const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
-  const LongType perSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  constexpr LongType kMinRowsPerSplit = 16;
+  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
   const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
   const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
   const LongType outIdx = (batchIdx * numQHeads + qHead) * static_cast<LongType>(numSplits) + static_cast<LongType>(splitIdx);
@@ -3792,7 +3831,9 @@ static void fusedGQADecodeImplLauncher(
                  currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                  biasStride0, biasStride1, biasStride3, status);
            };
-           if (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) {
+           if (headsPerKvHead == 3 && headDim == 64 && valueDim == 64) {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 3, 2>);
+           } else if (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) {
              launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 2>);
            } else if (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) {
              launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 4>);
@@ -3800,6 +3841,8 @@ static void fusedGQADecodeImplLauncher(
              launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 4>);
            } else if (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) {
              launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 8, 4>);
+           } else if (headsPerKvHead == 4 && headDim == 256 && valueDim == 256) {
+             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 8>);
            } else {
              launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 0, 0>);
            }
@@ -3850,10 +3893,7 @@ static void fusedGQADecodeImplLauncher(
    return (GQA_DECODE_TILE_SIZE_KV + headDim + 2 * valueDim +
            rows * (sd::math::sd_max<LongType>(headDim, valueDim) + 1)) * static_cast<LongType>(sizeof(AccT));
  };
- LongType stageRows = sd::math::sd_max<LongType>(
-     1, sd::math::sd_min<LongType>(GQA_DECODE_TILE_SIZE_KV,
-                                   static_cast<LongType>(threadsPerBlock) * GQA_DECODE_STAGE_LOADS /
-                                       sd::math::sd_max<LongType>(1, sd::math::sd_max<LongType>(headDim, valueDim))));
+ LongType stageRows = GQA_DECODE_TILE_SIZE_KV;
  while (stageRows > 1 && layoutBytes(stageRows) > static_cast<LongType>(GQA_DECODE_SHARED_LIMIT)) stageRows /= 2;
  const size_t smem = static_cast<size_t>(
      sd::math::sd_max<LongType>(layoutBytes(stageRows), static_cast<LongType>(sharedMem)));

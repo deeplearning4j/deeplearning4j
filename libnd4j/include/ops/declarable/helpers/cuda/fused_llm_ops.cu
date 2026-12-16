@@ -281,15 +281,45 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
   const LongType basePos = static_cast<LongType>(positionPtr[0]);
 
+  const bool useU32 = (totalWork <= 0x7fffffffLL);
+  const uint32_t uWorkPerGroup = static_cast<uint32_t>(workPerHeadGroup);
+  const uint32_t uNumHeadGroups = static_cast<uint32_t>(numHeadGroups);
+  const uint32_t uSeqLen = static_cast<uint32_t>(seqLen);
+
   for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < totalWork;
        idx += step) {
-    const LongType col = idx % workPerHeadGroup;
-    LongType rem = idx / workPerHeadGroup;
-    const LongType hg = rem % numHeadGroups;
-    rem /= numHeadGroups;
-    const LongType s = rem % seqLen;
-    const LongType b = rem / seqLen;
+    LongType col, hg, s, b;
+    if (useU32) {
+      const uint32_t uIdx = static_cast<uint32_t>(idx);
+      uint32_t uRem = uIdx / uWorkPerGroup;
+      col = static_cast<LongType>(uIdx - uRem * uWorkPerGroup);
+      if (uNumHeadGroups == 1u) {
+        hg = 0;
+      } else {
+        const uint32_t q = uRem / uNumHeadGroups;
+        hg = static_cast<LongType>(uRem - q * uNumHeadGroups);
+        uRem = q;
+      }
+      if (batch == 1) {
+        s = static_cast<LongType>(uRem);
+        b = 0;
+      } else if (uSeqLen == 1u) {
+        s = 0;
+        b = static_cast<LongType>(uRem);
+      } else {
+        const uint32_t q = uRem / uSeqLen;
+        s = static_cast<LongType>(uRem - q * uSeqLen);
+        b = static_cast<LongType>(q);
+      }
+    } else {
+      col = idx % workPerHeadGroup;
+      LongType rem = idx / workPerHeadGroup;
+      hg = rem % numHeadGroups;
+      rem /= numHeadGroups;
+      s = rem % seqLen;
+      b = rem / seqLen;
+    }
 
     const LongType hStart = hg * headChunk;
     const LongType hEnd = (hStart + headChunk < numHeads) ? (hStart + headChunk) : numHeads;
@@ -306,8 +336,8 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
       const LongType off1 = (ropeType == 1) ? (col * 2) : col;
       const LongType off2 = (ropeType == 1) ? (col * 2 + 1) : (col + halfRotate);
 
-      for (LongType h = hStart; h < hEnd; ++h) {
-        const LongType base = (bsBase + h) * headDim;
+      LongType base = (bsBase + hStart) * headDim;
+      for (LongType h = hStart; h < hEnd; ++h, base += headDim) {
         const LongType idx1 = base + off1;
         const LongType idx2 = base + off2;
         AccT first, second;
@@ -318,8 +348,8 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
       }
     } else {
       const LongType tailD = rotateDims + (col - halfRotate);
-      for (LongType h = hStart; h < hEnd; ++h) {
-        const LongType tailIdx = (bsBase + h) * headDim + tailD;
+      LongType tailIdx = (bsBase + hStart) * headDim + tailD;
+      for (LongType h = hStart; h < hEnd; ++h, tailIdx += headDim) {
         output[tailIdx] = input[tailIdx];
       }
     }
