@@ -42,78 +42,154 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+namespace {
+
+constexpr int kMergeShmemPtrs = 64;
+
+inline bool mergeAllSameDense(const LongType* refShapeInfo, const std::vector<NDArray*>& arrs, int count) {
+  if (shape::isDenseRowMajor(refShapeInfo)) {
+    bool allC = true;
+    for (int i = 0; i < count; ++i) {
+      if (!shape::equalsSoft(refShapeInfo, arrs[i]->shapeInfo()) || !shape::isDenseRowMajor(arrs[i]->shapeInfo())) {
+        allC = false;
+        break;
+      }
+    }
+    if (allC) return true;
+  }
+  if (shape::strideDescendingCAscendingF(const_cast<LongType*>(refShapeInfo))) {
+    for (int i = 0; i < count; ++i) {
+      if (!shape::haveSameShapeAndStrides(refShapeInfo, arrs[i]->shapeInfo())) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+inline bool mergeAllSameShape(const LongType* refShapeInfo, const std::vector<NDArray*>& arrs, int count) {
+  for (int i = 0; i < count; ++i) {
+    if (!shape::equalsSoft(refShapeInfo, arrs[i]->shapeInfo())) return false;
+  }
+  return true;
+}
+
+SD_DEVICE SD_INLINE LongType mergeComputeOffset(LongType e, const LongType* shapeInfo) {
+  const int r = static_cast<int>(shape::rank(shapeInfo));
+  const LongType* sh = shape::shapeOf(shapeInfo);
+  const LongType* st = shape::stride(shapeInfo);
+  LongType off = 0;
+  if (e <= 0xFFFFFFFFLL) {
+    uint32_t rem = static_cast<uint32_t>(e);
+    for (int d = r - 1; d >= 0; --d) {
+      const uint32_t dim = static_cast<uint32_t>(sh[d]);
+      const uint32_t c = rem % dim;
+      rem /= dim;
+      off += static_cast<LongType>(c) * st[d];
+    }
+  } else {
+    LongType rem = e;
+    for (int d = r - 1; d >= 0; --d) {
+      const LongType dim = sh[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      off += c * st[d];
+    }
+  }
+  return off;
+}
+
+SD_DEVICE SD_INLINE LongType mergeOffsetFromCoords(const LongType* coords, const LongType* shapeInfo) {
+  const int r = static_cast<int>(shape::rank(shapeInfo));
+  const LongType* st = shape::stride(shapeInfo);
+  LongType off = 0;
+  for (int d = 0; d < r; ++d) {
+    off += coords[d] * st[d];
+  }
+  return off;
+}
+
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
 template <typename T, typename Z>
 static SD_KERNEL void mergeMaxIndexCudaLauncher(void** inArrs, void** inShapes, const int numArrays, void* voutput,
-                                                const LongType* outputShape, LongType length) {
+                                                const LongType* outputShape, LongType length, bool allDense,
+                                                bool sameShape) {
   auto output = reinterpret_cast<Z*>(voutput);
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
-  __shared__ const LongType *shapeOutput, *strideOutput;
+  __shared__ LongType shOutShape[SD_MAX_RANK];
+  __shared__ LongType shOutStride[SD_MAX_RANK];
+  __shared__ void* shInArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    rankOutput = shape::rank(outputShape);
-    shapeOutput = shape::shapeOf(outputShape);
-    strideOutput = shape::stride(outputShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shInArrs[i] = inArrs[i];
+    }
+  }
+  if (!allDense && threadIdx.x == 0) {
+    rankOutput = static_cast<int>(shape::rank(outputShape));
+    const LongType* sOut = shape::shapeOf(outputShape);
+    const LongType* stOut = shape::stride(outputShape);
+    for (int d = 0; d < rankOutput; ++d) {
+      shOutShape[d] = sOut[d];
+      shOutStride[d] = stOut[d];
+    }
   }
   __syncthreads();
 
-  LongType outputCoords[SD_MAX_RANK];
+  void* const* arrPtrs = useShPtrs ? shInArrs : inArrs;
 
+  if (allDense) {
+    for (LongType e = tid; e < length; e += step) {
+      T mVal = reinterpret_cast<const T*>(arrPtrs[0])[e];
+      Z mIdx(0);
+      for (int i = 1; i < numArrays; ++i) {
+        const T val = reinterpret_cast<const T*>(arrPtrs[i])[e];
+        if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
+          mIdx = static_cast<Z>(i);
+          mVal = val;
+        }
+      }
+      output[e] = mIdx;
+    }
+    return;
+  }
+
+  LongType coords[SD_MAX_RANK];
   for (LongType e = tid; e < length; e += step) {
-    // Fold from input 0: no sentinel seed, so there is no unsigned wraparound
-    // and no finite "fake max" standing in for an all-NaN winner.
-    auto x0 = reinterpret_cast<const T*>(inArrs[0]);
+    LongType outputOffset = 0;
+    LongType rem = e;
+    for (int d = rankOutput - 1; d >= 0; --d) {
+      const LongType dim = shOutShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      outputOffset += c * shOutStride[d];
+    }
+
+    auto x0 = reinterpret_cast<const T*>(arrPtrs[0]);
     auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
-    LongType xCoords0[SD_MAX_RANK];
-    LongType xOffset0;
-    INDEX2COORDS(e, shape::rank(xShape0), shape::shapeOf(xShape0), xCoords0);
-    COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), xCoords0, xOffset0);
+    const LongType xOffset0 = sameShape ? mergeOffsetFromCoords(coords, xShape0) : mergeComputeOffset(e, xShape0);
 
     T mVal = x0[xOffset0];
     Z mIdx(0);
 
-    // Iterate through the remaining input arrays to find the winner and its index.
-    // NaN-first (ADR-0182, sd_mergeMaxWins): a NaN winner is never displaced, a
-    // NaN candidate displaces a non-NaN winner, otherwise a candidate must be
-    // strictly greater, so ties keep the earlier index.
-    // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
-    // Different threads may be at different positions in the outer 'e' loop,
-    // causing race conditions if shared memory is used here.
     for (int i = 1; i < numArrays; ++i) {
-      auto x = reinterpret_cast<const T*>(inArrs[i]);
+      auto x = reinterpret_cast<const T*>(arrPtrs[i]);
       auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
-
-      // Read shape info directly per-thread (no shared memory)
-      int rankInput = shape::rank(xShape);
-      const LongType* shapeInput = shape::shapeOf(xShape);
-      const LongType* strideInput = shape::stride(xShape);
-
-      LongType xCoords[SD_MAX_RANK];
-      LongType xOffset;
-
-      // Compute input coordinates and offset
-      INDEX2COORDS(e, rankInput, shapeInput, xCoords);
-      COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
-
-      // Update the winner and its index
-      const auto val = x[xOffset];
+      const LongType xOffset = sameShape ? mergeOffsetFromCoords(coords, xShape) : mergeComputeOffset(e, xShape);
+      const T val = x[xOffset];
       if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
         mIdx = static_cast<Z>(i);
         mVal = val;
       }
     }
 
-    // Compute output coordinates and offset
-    LongType outputOffset;
-    INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
-    COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
-
-    // Store the index of the winner in the output
     output[outputOffset] = mIdx;
   }
 }
@@ -122,23 +198,29 @@ static SD_KERNEL void mergeMaxIndexCudaLauncher(void** inArrs, void** inShapes, 
 template <typename T, typename Z>
 static void mergeMaxIndex_(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
   int nArrSize = static_cast<int>(inArrs.size());
-  std::vector<const void*> inBuffers(nArrSize), inShapes(nArrSize);
+  const bool allDense = mergeAllSameDense(output.shapeInfo(), inArrs, nArrSize);
+  const bool sameShape = allDense || mergeAllSameShape(output.shapeInfo(), inArrs, nArrSize);
+  std::vector<const void*> inBuffers(nArrSize);
+  std::vector<const void*> inShapes;
+  if (!allDense) inShapes.resize(nArrSize);
 
   for (int e = 0; e < nArrSize; e++) {
     inBuffers[e] = inArrs[e]->specialBuffer();
-    inShapes[e] = inArrs[e]->specialShapeInfo();
+    if (!allDense) inShapes[e] = inArrs[e]->specialShapeInfo();
   }
 
   PointersManager manager(context, "mergeMaxIndex");
 
   auto pInBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
-  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  void** pInShapes =
+      allDense ? nullptr
+               : reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
   auto length = output.lengthOf();
 
   dim3 mergeLaunchDims = mergeDims(length);
   mergeMaxIndexCudaLauncher<T, Z><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
-      pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length);
+      pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length, allDense, sameShape);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxIndexCudaLauncher failed");
 }
 
@@ -150,54 +232,83 @@ static void mergeMaxIndex_(LaunchContext* context, const std::vector<NDArray*>& 
 template <typename Z>
 static SD_KERNEL void mergeMaxIndexExactCudaLauncher(void** inArrs, void** inShapes, const DataType* inTypes,
                                                      const int numArrays, void* voutput, const LongType* outputShape,
-                                                     LongType length) {
+                                                     LongType length, bool allDense, bool sameShape) {
   auto output = reinterpret_cast<Z*>(voutput);
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int rankOutput;
-  __shared__ const LongType *shapeOutput, *strideOutput;
+  __shared__ LongType shOutShape[SD_MAX_RANK];
+  __shared__ LongType shOutStride[SD_MAX_RANK];
+  __shared__ void* shInArrs[kMergeShmemPtrs];
+  __shared__ DataType shInTypes[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    rankOutput = shape::rank(outputShape);
-    shapeOutput = shape::shapeOf(outputShape);
-    strideOutput = shape::stride(outputShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shInArrs[i] = inArrs[i];
+      shInTypes[i] = inTypes[i];
+    }
+  }
+  if (!allDense && threadIdx.x == 0) {
+    rankOutput = static_cast<int>(shape::rank(outputShape));
+    const LongType* sOut = shape::shapeOf(outputShape);
+    const LongType* stOut = shape::stride(outputShape);
+    for (int d = 0; d < rankOutput; ++d) {
+      shOutShape[d] = sOut[d];
+      shOutStride[d] = stOut[d];
+    }
   }
   __syncthreads();
 
-  LongType outputCoords[SD_MAX_RANK];
+  void* const* arrPtrs = useShPtrs ? shInArrs : inArrs;
+  const DataType* typePtrs = useShPtrs ? shInTypes : inTypes;
 
+  if (allDense) {
+    for (LongType e = tid; e < length; e += step) {
+      MergeExactKey mVal = mergeExactKeyAt(arrPtrs[0], e, typePtrs[0]);
+      Z mIdx(0);
+      for (int i = 1; i < numArrays; ++i) {
+        const MergeExactKey val = mergeExactKeyAt(arrPtrs[i], e, typePtrs[i]);
+        if (mergeExactWins(val, mVal)) {
+          mIdx = static_cast<Z>(i);
+          mVal = val;
+        }
+      }
+      output[e] = mIdx;
+    }
+    return;
+  }
+
+  LongType coords[SD_MAX_RANK];
   for (LongType e = tid; e < length; e += step) {
-    // Fold from input 0 under the same NaN-first winner rule as mergeMaxIndexCudaLauncher (mergeExactWins).
-    auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
-    LongType xCoords0[SD_MAX_RANK];
-    LongType xOffset0;
-    INDEX2COORDS(e, shape::rank(xShape0), shape::shapeOf(xShape0), xCoords0);
-    COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), xCoords0, xOffset0);
+    LongType outputOffset = 0;
+    LongType rem = e;
+    for (int d = rankOutput - 1; d >= 0; --d) {
+      const LongType dim = shOutShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      outputOffset += c * shOutStride[d];
+    }
 
-    MergeExactKey mVal = mergeExactKeyAt(inArrs[0], xOffset0, inTypes[0]);
+    auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
+    const LongType xOffset0 = sameShape ? mergeOffsetFromCoords(coords, xShape0) : mergeComputeOffset(e, xShape0);
+
+    MergeExactKey mVal = mergeExactKeyAt(arrPtrs[0], xOffset0, typePtrs[0]);
     Z mIdx(0);
 
-    // Per-thread shape reads, as mergeMaxIndexCudaLauncher: no shared memory inside the element loop.
     for (int i = 1; i < numArrays; ++i) {
       auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
-      const int rankInput = shape::rank(xShape);
-      LongType xCoords[SD_MAX_RANK];
-      LongType xOffset;
-      INDEX2COORDS(e, rankInput, shape::shapeOf(xShape), xCoords);
-      COORDS2INDEX(rankInput, shape::stride(xShape), xCoords, xOffset);
-
-      const MergeExactKey val = mergeExactKeyAt(inArrs[i], xOffset, inTypes[i]);
+      const LongType xOffset = sameShape ? mergeOffsetFromCoords(coords, xShape) : mergeComputeOffset(e, xShape);
+      const MergeExactKey val = mergeExactKeyAt(arrPtrs[i], xOffset, typePtrs[i]);
       if (mergeExactWins(val, mVal)) {
         mIdx = static_cast<Z>(i);
         mVal = val;
       }
     }
 
-    LongType outputOffset;
-    INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
-    COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
     output[outputOffset] = mIdx;
   }
 }
@@ -205,12 +316,16 @@ static SD_KERNEL void mergeMaxIndexExactCudaLauncher(void** inArrs, void** inSha
 template <typename Z>
 static void mergeMaxIndexExact_(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
   int nArrSize = static_cast<int>(inArrs.size());
-  std::vector<const void*> inBuffers(nArrSize), inShapes(nArrSize);
+  const bool allDense = mergeAllSameDense(output.shapeInfo(), inArrs, nArrSize);
+  const bool sameShape = allDense || mergeAllSameShape(output.shapeInfo(), inArrs, nArrSize);
+  std::vector<const void*> inBuffers(nArrSize);
+  std::vector<const void*> inShapes;
+  if (!allDense) inShapes.resize(nArrSize);
   std::vector<DataType> inTypes(nArrSize);
 
   for (int e = 0; e < nArrSize; e++) {
     inBuffers[e] = inArrs[e]->specialBuffer();
-    inShapes[e] = inArrs[e]->specialShapeInfo();
+    if (!allDense) inShapes[e] = inArrs[e]->specialShapeInfo();
     inTypes[e] = inArrs[e]->dataType();
   }
 
@@ -218,7 +333,9 @@ static void mergeMaxIndexExact_(LaunchContext* context, const std::vector<NDArra
 
   auto pInBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
-  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  void** pInShapes =
+      allDense ? nullptr
+               : reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
   auto pInTypes =
       reinterpret_cast<const DataType*>(manager.replicatePointer(inTypes.data(), inTypes.size() * sizeof(DataType)));
   auto length = output.lengthOf();
@@ -227,7 +344,7 @@ static void mergeMaxIndexExact_(LaunchContext* context, const std::vector<NDArra
   mergeMaxIndexExactCudaLauncher<Z><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z,
                                       *context->getCudaStream()>>>(pInBuffers, pInShapes, pInTypes, nArrSize,
                                                                    output.specialBuffer(), output.specialShapeInfo(),
-                                                                   length);
+                                                                   length, allDense, sameShape);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxIndexExactCudaLauncher failed");
 }
 
@@ -271,73 +388,79 @@ void mergeMaxIndex(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static SD_KERNEL void mergeMaxCudaLauncher(void** inArrs, void** inShapes, const int numArrays, void* voutput,
-                                           const LongType* outputShape, LongType length) {
+                                           const LongType* outputShape, LongType length, bool allDense,
+                                           bool sameShape) {
   auto output = reinterpret_cast<T*>(voutput);
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
-  __shared__ const LongType *shapeOutput, *strideOutput;
+  __shared__ LongType shOutShape[SD_MAX_RANK];
+  __shared__ LongType shOutStride[SD_MAX_RANK];
+  __shared__ void* shInArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    rankOutput = shape::rank(outputShape);
-    shapeOutput = shape::shapeOf(outputShape);
-    strideOutput = shape::stride(outputShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shInArrs[i] = inArrs[i];
+    }
+  }
+  if (!allDense && threadIdx.x == 0) {
+    rankOutput = static_cast<int>(shape::rank(outputShape));
+    const LongType* sOut = shape::shapeOf(outputShape);
+    const LongType* stOut = shape::stride(outputShape);
+    for (int d = 0; d < rankOutput; ++d) {
+      shOutShape[d] = sOut[d];
+      shOutStride[d] = stOut[d];
+    }
   }
   __syncthreads();
 
-  LongType outputCoords[SD_MAX_RANK];
+  void* const* arrPtrs = useShPtrs ? shInArrs : inArrs;
 
+  if (allDense) {
+    for (LongType e = tid; e < length; e += step) {
+      T mVal = reinterpret_cast<const T*>(arrPtrs[0])[e];
+      for (int i = 1; i < numArrays; ++i) {
+        const T val = reinterpret_cast<const T*>(arrPtrs[i])[e];
+        if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
+          mVal = val;
+        }
+      }
+      output[e] = mVal;
+    }
+    return;
+  }
+
+  LongType coords[SD_MAX_RANK];
   for (LongType e = tid; e < length; e += step) {
-    // Fold from input 0 (NaN-first, ADR-0182). See mergeMaxIndexCudaLauncher
-    // for the rationale: a sentinel seed is not an identity for unsigned/NaN inputs.
-    auto x0 = reinterpret_cast<const T*>(inArrs[0]);
+    LongType outputOffset = 0;
+    LongType rem = e;
+    for (int d = rankOutput - 1; d >= 0; --d) {
+      const LongType dim = shOutShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      outputOffset += c * shOutStride[d];
+    }
+
+    auto x0 = reinterpret_cast<const T*>(arrPtrs[0]);
     auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
-    LongType xCoords0[SD_MAX_RANK];
-    LongType xOffset0;
-    INDEX2COORDS(e, shape::rank(xShape0), shape::shapeOf(xShape0), xCoords0);
-    COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), xCoords0, xOffset0);
+    const LongType xOffset0 = sameShape ? mergeOffsetFromCoords(coords, xShape0) : mergeComputeOffset(e, xShape0);
 
     T mVal = x0[xOffset0];
 
-    // Iterate through the remaining input arrays to find the winner.
-    // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
-    // Different threads may be at different positions in the outer 'e' loop,
-    // causing race conditions if shared memory is used here.
     for (int i = 1; i < numArrays; ++i) {
-      auto x = reinterpret_cast<const T*>(inArrs[i]);
+      auto x = reinterpret_cast<const T*>(arrPtrs[i]);
       auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
-
-      // Read shape info directly per-thread (no shared memory)
-      int rankInput = shape::rank(xShape);
-      const LongType* shapeInput = shape::shapeOf(xShape);
-      const LongType* strideInput = shape::stride(xShape);
-
-      LongType xCoords[SD_MAX_RANK];
-      LongType xOffset;
-
-      // Compute input coordinates and offset
-      INDEX2COORDS(e, rankInput, shapeInput, xCoords);
-      COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
-
-      // Update the winner: sd_mergeMaxWins (math/templatemath.h) is the one
-      // shared scalar oracle both backends and the ExprGraph fold mirror --
-      // NaN-first (ADR-0182): a NaN accumulator is never displaced, a NaN
-      // candidate displaces a non-NaN one, otherwise it must be strictly greater.
-      const auto val = x[xOffset];
+      const LongType xOffset = sameShape ? mergeOffsetFromCoords(coords, xShape) : mergeComputeOffset(e, xShape);
+      const T val = x[xOffset];
       if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
         mVal = val;
       }
     }
 
-    // Compute output coordinates and offset
-    LongType outputOffset;
-    INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
-    COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
-
-    // Store the winner in the output
     output[outputOffset] = mVal;
   }
 }
@@ -345,24 +468,30 @@ static SD_KERNEL void mergeMaxCudaLauncher(void** inArrs, void** inShapes, const
 template <typename T>
 static void mergeMax_(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
   int nArrsSize = static_cast<int>(inArrs.size());
+  const bool allDense = mergeAllSameDense(output.shapeInfo(), inArrs, nArrsSize);
+  const bool sameShape = allDense || mergeAllSameShape(output.shapeInfo(), inArrs, nArrsSize);
 
-  std::vector<const void*> inBuffers(nArrsSize), inShapes(nArrsSize);
+  std::vector<const void*> inBuffers(nArrsSize);
+  std::vector<const void*> inShapes;
+  if (!allDense) inShapes.resize(nArrsSize);
 
   for (int e = 0; e < nArrsSize; e++) {
     inBuffers[e] = inArrs[e]->specialBuffer();
-    inShapes[e] = inArrs[e]->specialShapeInfo();
+    if (!allDense) inShapes[e] = inArrs[e]->specialShapeInfo();
   }
 
   PointersManager manager(context, "mergeMax");
 
   auto pInBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
-  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  void** pInShapes =
+      allDense ? nullptr
+               : reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
   auto length = output.lengthOf();
 
   dim3 mergeLaunchDims = mergeDims(length);
   mergeMaxCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
-      pInBuffers, pInShapes, nArrsSize, output.specialBuffer(), output.specialShapeInfo(), length);
+      pInBuffers, pInShapes, nArrsSize, output.specialBuffer(), output.specialShapeInfo(), length, allDense, sameShape);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxCudaLauncher failed");
 }
 
@@ -385,64 +514,77 @@ static SD_KERNEL void mergeMaxBpCudaLauncher(void** inArrs, void** inShapes, con
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int gradRank;
-  __shared__ const LongType *gradShape, *gradStride;
+  __shared__ LongType shGradShape[SD_MAX_RANK];
+  __shared__ LongType shGradStride[SD_MAX_RANK];
+  __shared__ void* shInArrs[kMergeShmemPtrs];
+  __shared__ void* shOutArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    gradRank = shape::rank(gradientShape);
-    gradShape = shape::shapeOf(gradientShape);
-    gradStride = shape::stride(gradientShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shInArrs[i] = inArrs[i];
+      shOutArrs[i] = outArrs[i];
+    }
+  }
+  if (!bSameOrderAndEws1 && threadIdx.x == 0) {
+    gradRank = static_cast<int>(shape::rank(gradientShape));
+    const LongType* gShape = shape::shapeOf(gradientShape);
+    const LongType* gStride = shape::stride(gradientShape);
+    for (int d = 0; d < gradRank; ++d) {
+      shGradShape[d] = gShape[d];
+      shGradStride[d] = gStride[d];
+    }
   }
   __syncthreads();
 
+  void* const* inPtrs = useShPtrs ? shInArrs : inArrs;
+  void* const* outPtrs = useShPtrs ? shOutArrs : outArrs;
+
+  if (bSameOrderAndEws1) {
+    for (LongType e = tid; e < length; e += step) {
+      T mVal = reinterpret_cast<const T*>(inPtrs[0])[e];
+      int nMaxIndex = 0;
+      for (int i = 1; i < numArrays; ++i) {
+        const T val = reinterpret_cast<const T*>(inPtrs[i])[e];
+        if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
+          mVal = val;
+          nMaxIndex = i;
+        }
+      }
+      reinterpret_cast<T*>(outPtrs[nMaxIndex])[e] = grad[e];
+    }
+    return;
+  }
+
   LongType coords[SD_MAX_RANK];
-
   for (LongType e = tid; e < length; e += step) {
-    LongType gradOffset = bSameOrderAndEws1 ? e : 0;
-
-    // Compute gradient offset if not same order and EWS=1
-    if (!bSameOrderAndEws1) {
-      INDEX2COORDS(e, gradRank, gradShape, coords);
-      COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
+    LongType gradOffset = 0;
+    LongType rem = e;
+    for (int d = gradRank - 1; d >= 0; --d) {
+      const LongType dim = shGradShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      gradOffset += c * shGradStride[d];
     }
 
-    // Fold from input 0 (NaN-first, ADR-0182), the same winner rule the
-    // forward mergeMax/mergeMaxIndex kernels use, so the gradient is routed to
-    // exactly the element the forward pass picked.
-    auto x0 = reinterpret_cast<T*>(inArrs[0]);
-    LongType xOffset0 = bSameOrderAndEws1 ? e : 0;
-    if (!bSameOrderAndEws1) {
-      auto xShape0 = reinterpret_cast<const LongType*>(inShapes[0]);
-      COORDS2INDEX(shape::rank(xShape0), shape::stride(xShape0), coords, xOffset0);
-    }
+    auto x0 = reinterpret_cast<const T*>(inPtrs[0]);
+    const LongType xOffset0 = mergeOffsetFromCoords(coords, reinterpret_cast<const LongType*>(inShapes[0]));
     T mVal = x0[xOffset0];
     int nMaxIndex = 0;
 
-    // Find the winner and its index across the remaining input arrays
     for (int i = 1; i < numArrays; ++i) {
-      auto x = reinterpret_cast<T*>(inArrs[i]);
-      LongType xOffset = bSameOrderAndEws1 ? e : 0;
-
-      if (!bSameOrderAndEws1) {
-        auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
-        COORDS2INDEX(shape::rank(xShape), shape::stride(xShape), coords, xOffset);
-      }
-
-      const auto val = x[xOffset];
+      auto x = reinterpret_cast<const T*>(inPtrs[i]);
+      const LongType xOffset = mergeOffsetFromCoords(coords, reinterpret_cast<const LongType*>(inShapes[i]));
+      const T val = x[xOffset];
       if (sd::math::sd_mergeMaxWins<T>(val, mVal)) {
         mVal = val;
         nMaxIndex = i;
       }
     }
 
-    // Assign gradient to the corresponding output array at the max index
-    auto output = reinterpret_cast<T*>(outArrs[nMaxIndex]);
-    LongType zOffset = bSameOrderAndEws1 ? e : 0;
-
-    if (!bSameOrderAndEws1) {
-      auto outShape = reinterpret_cast<const LongType*>(outShapes[nMaxIndex]);
-      COORDS2INDEX(shape::rank(outShape), shape::stride(outShape), coords, zOffset);
-    }
-
+    auto output = reinterpret_cast<T*>(outPtrs[nMaxIndex]);
+    const LongType zOffset = mergeOffsetFromCoords(coords, reinterpret_cast<const LongType*>(outShapes[nMaxIndex]));
     output[zOffset] = grad[gradOffset];
   }
 }
@@ -451,25 +593,37 @@ static SD_KERNEL void mergeMaxBpCudaLauncher(void** inArrs, void** inShapes, con
 template <typename T>
 static void mergeMaxBp_(LaunchContext* context, const std::vector<NDArray*>& inArrs,
                         std::vector<NDArray*>& outArrs, int nArrSize, bool bSameOrderAndEws1) {
-  std::vector<const void*> inBuffers(nArrSize), inShapes(nArrSize), outBuffers(nArrSize), outShapes(nArrSize);
+  std::vector<const void*> inBuffers(nArrSize), outBuffers(nArrSize);
+  std::vector<const void*> inShapes, outShapes;
+  if (!bSameOrderAndEws1) {
+    inShapes.resize(nArrSize);
+    outShapes.resize(nArrSize);
+  }
 
   for (int e = 0; e < nArrSize; e++) {
     inBuffers[e] = inArrs[e]->specialBuffer();
-    inShapes[e] = inArrs[e]->specialShapeInfo();
     outBuffers[e] = outArrs[e]->specialBuffer();
-    outShapes[e] = outArrs[e]->specialShapeInfo();
+    if (!bSameOrderAndEws1) {
+      inShapes[e] = inArrs[e]->specialShapeInfo();
+      outShapes[e] = outArrs[e]->specialShapeInfo();
+    }
   }
 
   PointersManager manager(context, "mergeMaxBp");
 
   auto pInBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
-  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  void** pInShapes =
+      bSameOrderAndEws1
+          ? nullptr
+          : reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
 
   auto pOutBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(outBuffers.data(), outBuffers.size() * sizeof(void*)));
-  auto pOutShapes =
-      reinterpret_cast<void**>(manager.replicatePointer(outShapes.data(), outShapes.size() * sizeof(void*)));
+  void** pOutShapes =
+      bSameOrderAndEws1
+          ? nullptr
+          : reinterpret_cast<void**>(manager.replicatePointer(outShapes.data(), outShapes.size() * sizeof(void*)));
 
   auto length = inArrs[nArrSize]->lengthOf();
 
@@ -489,9 +643,9 @@ void mergeMaxBp(LaunchContext* context, const std::vector<NDArray*>& inArrs, std
 
   NDArray::prepareSpecialUse(out, inArrs);
 
-  bool bSameOrderAndEws1 = false;
-  auto ordering = inArrs[nArrSize]->ordering();
-
+  const LongType* gradShapeInfo = inArrs[nArrSize]->shapeInfo();
+  const bool bSameOrderAndEws1 =
+      mergeAllSameDense(gradShapeInfo, inArrs, nArrSize) && mergeAllSameDense(gradShapeInfo, outArrs, nArrSize);
 
   BUILD_SINGLE_SELECTOR(inArrs[nArrSize]->dataType(), mergeMaxBp_,
                         (context, inArrs, outArrs, nArrSize, bSameOrderAndEws1), SD_COMMON_TYPES);
@@ -502,84 +656,103 @@ void mergeMaxBp(LaunchContext* context, const std::vector<NDArray*>& inArrs, std
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static SD_KERNEL void mergeAvgCudaLauncher(void** inArrs, void** inShapes, const int numArrays, void* voutput,
-                                           const LongType* outputShape, LongType length) {
+                                           const LongType* outputShape, LongType length, bool allDense,
+                                           bool sameShape) {
   auto output = reinterpret_cast<T*>(voutput);
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
-  __shared__ const LongType *shapeOutput, *strideOutput;
+  __shared__ LongType shOutShape[SD_MAX_RANK];
+  __shared__ LongType shOutStride[SD_MAX_RANK];
+  __shared__ void* shInArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    rankOutput = shape::rank(outputShape);
-    shapeOutput = shape::shapeOf(outputShape);
-    strideOutput = shape::stride(outputShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shInArrs[i] = inArrs[i];
+    }
+  }
+  if (!allDense && threadIdx.x == 0) {
+    rankOutput = static_cast<int>(shape::rank(outputShape));
+    const LongType* sOut = shape::shapeOf(outputShape);
+    const LongType* stOut = shape::stride(outputShape);
+    for (int d = 0; d < rankOutput; ++d) {
+      shOutShape[d] = sOut[d];
+      shOutStride[d] = stOut[d];
+    }
   }
   __syncthreads();
 
-  LongType outputCoords[SD_MAX_RANK];
-
+  void* const* arrPtrs = useShPtrs ? shInArrs : inArrs;
   // the sum and its division by the number of arrays are in the aggregation type
   using AccT = typename simdOps::AggregateType<T>::type;
+  const AccT denom = static_cast<AccT>(numArrays);
 
+  if (allDense) {
+    for (LongType e = tid; e < length; e += step) {
+      AccT sum = static_cast<AccT>(0);
+      for (int i = 0; i < numArrays; ++i) {
+        sum += static_cast<AccT>(reinterpret_cast<const T*>(arrPtrs[i])[e]);
+      }
+      output[e] = static_cast<T>(sum / denom);
+    }
+    return;
+  }
+
+  LongType coords[SD_MAX_RANK];
   for (LongType e = tid; e < length; e += step) {
+    LongType outputOffset = 0;
+    LongType rem = e;
+    for (int d = rankOutput - 1; d >= 0; --d) {
+      const LongType dim = shOutShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      outputOffset += c * shOutStride[d];
+    }
+
     AccT sum = static_cast<AccT>(0);
-
-    // Sum values from all input arrays
-    // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
-    // Different threads may be at different positions in the outer 'e' loop,
-    // causing race conditions if shared memory is used here.
     for (int i = 0; i < numArrays; ++i) {
-      auto x = reinterpret_cast<const T*>(inArrs[i]);
+      auto x = reinterpret_cast<const T*>(arrPtrs[i]);
       auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
-
-      // Read shape info directly per-thread (no shared memory)
-      int rankInput = shape::rank(xShape);
-      const LongType* shapeInput = shape::shapeOf(xShape);
-      const LongType* strideInput = shape::stride(xShape);
-
-      LongType xCoords[SD_MAX_RANK];
-      LongType xOffset;
-
-      // Compute input coordinates and offset
-      INDEX2COORDS(e, rankInput, shapeInput, xCoords);
-      COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
-
+      const LongType xOffset = sameShape ? mergeOffsetFromCoords(coords, xShape) : mergeComputeOffset(e, xShape);
       sum += static_cast<AccT>(x[xOffset]);
     }
 
-    // Compute output coordinates and offset
-    LongType outputOffset;
-    INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
-    COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
-
-    // Store the averaged value in the output
-    output[outputOffset] = static_cast<T>(sum / static_cast<AccT>(numArrays));
+    output[outputOffset] = static_cast<T>(sum / denom);
   }
 }
 
 template <typename T>
 static void mergeAvg_(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
-  std::vector<const void*> inBuffers(inArrs.size()), inShapes(inArrs.size());
+  const int nArrSize = static_cast<int>(inArrs.size());
+  const bool allDense = mergeAllSameDense(output.shapeInfo(), inArrs, nArrSize);
+  const bool sameShape = allDense || mergeAllSameShape(output.shapeInfo(), inArrs, nArrSize);
 
-  for (int e = 0; e < inArrs.size(); e++) {
+  std::vector<const void*> inBuffers(nArrSize);
+  std::vector<const void*> inShapes;
+  if (!allDense) inShapes.resize(nArrSize);
+
+  for (int e = 0; e < nArrSize; e++) {
     inBuffers[e] = inArrs[e]->specialBuffer();
-    inShapes[e] = inArrs[e]->specialShapeInfo();
+    if (!allDense) inShapes[e] = inArrs[e]->specialShapeInfo();
   }
 
   PointersManager manager(context, "mergeAvg");
 
   auto pInBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
-  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  void** pInShapes =
+      allDense ? nullptr
+               : reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
   auto length = output.lengthOf();
 
   dim3 mergeLaunchDims = mergeDims(length);
 
   mergeAvgCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
-      pInBuffers, pInShapes, (int)inArrs.size(), output.specialBuffer(), output.specialShapeInfo(), length);
+      pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length, allDense, sameShape);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAvgCudaLauncher failed");
 }
 
@@ -601,38 +774,57 @@ static SD_KERNEL void mergeAvgBpCudaLauncher(const void* vgradient, const LongTy
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int gradRank;
-  __shared__ const LongType *gradShape, *gradStride;
+  __shared__ LongType shGradShape[SD_MAX_RANK];
+  __shared__ LongType shGradStride[SD_MAX_RANK];
+  __shared__ void* shOutArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    gradRank = shape::rank(gradientShape);
-    gradShape = shape::shapeOf(gradientShape);
-    gradStride = shape::stride(gradientShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shOutArrs[i] = outArrs[i];
+    }
+  }
+  if (!bSameOrderAndEws1 && threadIdx.x == 0) {
+    gradRank = static_cast<int>(shape::rank(gradientShape));
+    const LongType* gShape = shape::shapeOf(gradientShape);
+    const LongType* gStride = shape::stride(gradientShape);
+    for (int d = 0; d < gradRank; ++d) {
+      shGradShape[d] = gShape[d];
+      shGradStride[d] = gStride[d];
+    }
   }
   __syncthreads();
 
+  void* const* outPtrs = useShPtrs ? shOutArrs : outArrs;
+  const T denom = static_cast<T>(numArrays);
+
+  if (bSameOrderAndEws1) {
+    for (LongType e = tid; e < length; e += step) {
+      const T avgGrad = grad[e] / denom;
+      for (int i = 0; i < numArrays; ++i) {
+        reinterpret_cast<T*>(outPtrs[i])[e] = avgGrad;
+      }
+    }
+    return;
+  }
+
   LongType coords[SD_MAX_RANK];
-
   for (LongType e = tid; e < length; e += step) {
-    LongType gradOffset = bSameOrderAndEws1 ? e : 0;
-
-    // Compute gradient offset if not using the same order and EWS=1
-    if (!bSameOrderAndEws1) {
-      INDEX2COORDS(e, gradRank, gradShape, coords);
-      COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
+    LongType gradOffset = 0;
+    LongType rem = e;
+    for (int d = gradRank - 1; d >= 0; --d) {
+      const LongType dim = shGradShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      gradOffset += c * shGradStride[d];
     }
 
-    // Iterate through each output array and compute the average gradient
+    const T avgGrad = grad[gradOffset] / denom;
     for (int i = 0; i < numArrays; ++i) {
-      auto output = reinterpret_cast<T*>(outArrs[i]);
-      LongType zOffset = bSameOrderAndEws1 ? e : 0;
-
-      if (!bSameOrderAndEws1) {
-        auto outShape = reinterpret_cast<const LongType*>(outShapes[i]);
-        COORDS2INDEX(shape::rank(outShape), shape::stride(outShape), coords, zOffset);
-      }
-
-      // Assign averaged gradient value to output
-      output[zOffset] = grad[gradOffset] / static_cast<T>(numArrays);
+      auto output = reinterpret_cast<T*>(outPtrs[i]);
+      const LongType zOffset = mergeOffsetFromCoords(coords, reinterpret_cast<const LongType*>(outShapes[i]));
+      output[zOffset] = avgGrad;
     }
   }
 }
@@ -643,25 +835,29 @@ static void mergeAvgBp_(LaunchContext* context, NDArray& gradient, std::vector<N
                         bool bSameOrderAndEws1) {
   int nArrSize = static_cast<int>(outArrs.size());
 
-  std::vector<const void*> outBuffers(nArrSize), outShapes(nArrSize);
+  std::vector<const void*> outBuffers(nArrSize);
+  std::vector<const void*> outShapes;
+  if (!bSameOrderAndEws1) outShapes.resize(nArrSize);
 
   for (int e = 0; e < nArrSize; e++) {
     outBuffers[e] = outArrs[e]->specialBuffer();
-    outShapes[e] = outArrs[e]->specialShapeInfo();
+    if (!bSameOrderAndEws1) outShapes[e] = outArrs[e]->specialShapeInfo();
   }
 
   PointersManager manager(context, "mergeAvgBp");
 
   auto pOutBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(outBuffers.data(), outBuffers.size() * sizeof(void*)));
-  auto pOutShapes =
-      reinterpret_cast<void**>(manager.replicatePointer(outShapes.data(), outShapes.size() * sizeof(void*)));
+  void** pOutShapes =
+      bSameOrderAndEws1
+          ? nullptr
+          : reinterpret_cast<void**>(manager.replicatePointer(outShapes.data(), outShapes.size() * sizeof(void*)));
 
   auto length = gradient.lengthOf();
 
   dim3 mergeLaunchDims = mergeDims(length);
 
-  mergeAvgBpCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x,mergeLaunchDims.z, *context->getCudaStream()>>>(
+  mergeAvgBpCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
       gradient.specialBuffer(), gradient.specialShapeInfo(), pOutBuffers, pOutShapes, nArrSize, length,
       bSameOrderAndEws1);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAvgBpCudaLauncher failed");
@@ -672,12 +868,7 @@ void mergeAvgBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
 
   NDArray::prepareSpecialUse(out, {&gradient});
 
-  bool bSameOrderAndEws1 = false;
-  auto ordering = gradient.ordering();
-
-  for (const auto& v : outArrs) {
-    bSameOrderAndEws1 &= (ordering == v->ordering());
-  }
+  const bool bSameOrderAndEws1 = mergeAllSameDense(gradient.shapeInfo(), outArrs, static_cast<int>(outArrs.size()));
 
   // mergeavg_bp's gradient can only be as wide as mergeavg's own domain
   // (ALL_FLOATS, merge_avg.cpp's DECLARE_TYPES(mergeavg)): a mean's gradient
@@ -692,62 +883,73 @@ void mergeAvgBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 static SD_KERNEL void mergeAddCudaLauncher(void** inArrs, void** inShapes, const int numArrays, void* voutput,
-                                           const LongType* outputShape, LongType length) {
+                                           const LongType* outputShape, LongType length, bool allDense,
+                                           bool sameShape) {
   auto output = reinterpret_cast<T*>(voutput);
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  // Output shape info - safe to use shared memory since it's constant across all elements
   __shared__ int rankOutput;
-  __shared__ const LongType *shapeOutput, *strideOutput;
+  __shared__ LongType shOutShape[SD_MAX_RANK];
+  __shared__ LongType shOutStride[SD_MAX_RANK];
+  __shared__ void* shInArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    rankOutput = shape::rank(outputShape);
-    shapeOutput = shape::shapeOf(outputShape);
-    strideOutput = shape::stride(outputShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shInArrs[i] = inArrs[i];
+    }
+  }
+  if (!allDense && threadIdx.x == 0) {
+    rankOutput = static_cast<int>(shape::rank(outputShape));
+    const LongType* sOut = shape::shapeOf(outputShape);
+    const LongType* stOut = shape::stride(outputShape);
+    for (int d = 0; d < rankOutput; ++d) {
+      shOutShape[d] = sOut[d];
+      shOutStride[d] = stOut[d];
+    }
   }
   __syncthreads();
 
-  LongType outputCoords[SD_MAX_RANK];
+  void* const* arrPtrs = useShPtrs ? shInArrs : inArrs;
 
   // An integer sum runs in AggregateType<T>'s wrapping arithmetic (a signed sum may overflow) and narrows once; float
   // types keep their T-typed steps (widening would round once instead of per step) and bool keeps its logical-OR +=.
   using Acc = std::conditional_t<std::is_integral<T>::value && !std::is_same<T, bool>::value,
                                  sd::WrappingArithmeticOf<typename simdOps::AggregateType<T>::type>, T>;
+
+  if (allDense) {
+    for (LongType e = tid; e < length; e += step) {
+      Acc sum = static_cast<Acc>(0);
+      for (int i = 0; i < numArrays; ++i) {
+        sum += static_cast<Acc>(reinterpret_cast<const T*>(arrPtrs[i])[e]);
+      }
+      output[e] = static_cast<T>(sum);
+    }
+    return;
+  }
+
+  LongType coords[SD_MAX_RANK];
   for (LongType e = tid; e < length; e += step) {
-    Acc sum = static_cast<Acc>(0);
-
-    // Compute the sum across all input arrays
-    // NOTE: Do NOT use __shared__ memory for input shapes inside this loop!
-    // Different threads may be at different positions in the outer 'e' loop,
-    // causing race conditions if shared memory is used here.
-    for (int i = 0; i < numArrays; ++i) {
-      auto x = reinterpret_cast<const T*>(inArrs[i]);
-      auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
-
-      // Read shape info directly per-thread (no shared memory)
-      int rankInput = shape::rank(xShape);
-      const LongType* shapeInput = shape::shapeOf(xShape);
-      const LongType* strideInput = shape::stride(xShape);
-
-      LongType xCoords[SD_MAX_RANK];
-      LongType xOffset;
-
-      // Compute input coordinates and offset
-      INDEX2COORDS(e, rankInput, shapeInput, xCoords);
-      COORDS2INDEX(rankInput, strideInput, xCoords, xOffset);
-
-      const auto val = x[xOffset];
-      sum += static_cast<Acc>(val);
+    LongType outputOffset = 0;
+    LongType rem = e;
+    for (int d = rankOutput - 1; d >= 0; --d) {
+      const LongType dim = shOutShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      outputOffset += c * shOutStride[d];
     }
 
-    // Compute output coordinates and offset
-    LongType outputOffset;
-    INDEX2COORDS(e, rankOutput, shapeOutput, outputCoords);
-    COORDS2INDEX(rankOutput, strideOutput, outputCoords, outputOffset);
+    Acc sum = static_cast<Acc>(0);
+    for (int i = 0; i < numArrays; ++i) {
+      auto x = reinterpret_cast<const T*>(arrPtrs[i]);
+      auto xShape = reinterpret_cast<const LongType*>(inShapes[i]);
+      const LongType xOffset = sameShape ? mergeOffsetFromCoords(coords, xShape) : mergeComputeOffset(e, xShape);
+      sum += static_cast<Acc>(x[xOffset]);
+    }
 
-    // Store the computed sum in the output
     output[outputOffset] = static_cast<T>(sum);
   }
 }
@@ -755,24 +957,31 @@ static SD_KERNEL void mergeAddCudaLauncher(void** inArrs, void** inShapes, const
 template <typename T>
 static void mergeAdd_(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
   int nArrSize = static_cast<int>(inArrs.size());
-  std::vector<const void*> inBuffers(nArrSize), inShapes(nArrSize);
+  const bool allDense = mergeAllSameDense(output.shapeInfo(), inArrs, nArrSize);
+  const bool sameShape = allDense || mergeAllSameShape(output.shapeInfo(), inArrs, nArrSize);
+
+  std::vector<const void*> inBuffers(nArrSize);
+  std::vector<const void*> inShapes;
+  if (!allDense) inShapes.resize(nArrSize);
 
   for (int e = 0; e < nArrSize; e++) {
     inBuffers[e] = inArrs[e]->specialBuffer();
-    inShapes[e] = inArrs[e]->specialShapeInfo();
+    if (!allDense) inShapes[e] = inArrs[e]->specialShapeInfo();
   }
 
   PointersManager manager(context, "mergeAdd");
 
   auto pInBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(inBuffers.data(), inBuffers.size() * sizeof(void*)));
-  auto pInShapes = reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
+  void** pInShapes =
+      allDense ? nullptr
+               : reinterpret_cast<void**>(manager.replicatePointer(inShapes.data(), inShapes.size() * sizeof(void*)));
   auto length = output.lengthOf();
 
   dim3 mergeLaunchDims = mergeDims(length);
 
   mergeAddCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
-      pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length);
+      pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length, allDense, sameShape);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAddCudaLauncher failed");
 }
 BUILD_SINGLE_TEMPLATE( void mergeAdd_,
@@ -798,38 +1007,56 @@ static SD_KERNEL void mergeAddBpCudaLauncher(const void* vgradient, const LongTy
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
   __shared__ int gradRank;
-  __shared__ const LongType *gradShape, *gradStride;
+  __shared__ LongType shGradShape[SD_MAX_RANK];
+  __shared__ LongType shGradStride[SD_MAX_RANK];
+  __shared__ void* shOutArrs[kMergeShmemPtrs];
 
-  if (threadIdx.x == 0) {
-    gradRank = shape::rank(gradientShape);
-    gradShape = shape::shapeOf(gradientShape);
-    gradStride = shape::stride(gradientShape);
+  const bool useShPtrs = (numArrays <= kMergeShmemPtrs);
+  if (useShPtrs) {
+    for (int i = threadIdx.x; i < numArrays; i += blockDim.x) {
+      shOutArrs[i] = outArrs[i];
+    }
+  }
+  if (!bSameOrderAndEws1 && threadIdx.x == 0) {
+    gradRank = static_cast<int>(shape::rank(gradientShape));
+    const LongType* gShape = shape::shapeOf(gradientShape);
+    const LongType* gStride = shape::stride(gradientShape);
+    for (int d = 0; d < gradRank; ++d) {
+      shGradShape[d] = gShape[d];
+      shGradStride[d] = gStride[d];
+    }
   }
   __syncthreads();
 
+  void* const* outPtrs = useShPtrs ? shOutArrs : outArrs;
+
+  if (bSameOrderAndEws1) {
+    for (LongType e = tid; e < length; e += step) {
+      const T gradVal = grad[e];
+      for (int i = 0; i < numArrays; ++i) {
+        reinterpret_cast<T*>(outPtrs[i])[e] = gradVal;
+      }
+    }
+    return;
+  }
+
   LongType coords[SD_MAX_RANK];
-
   for (LongType e = tid; e < length; e += step) {
-    LongType gradOffset = bSameOrderAndEws1 ? e : 0;
-
-    // Compute gradient offset if not using same order and EWS=1
-    if (!bSameOrderAndEws1) {
-      INDEX2COORDS(e, gradRank, gradShape, coords);
-      COORDS2INDEX(gradRank, gradStride, coords, gradOffset);
+    LongType gradOffset = 0;
+    LongType rem = e;
+    for (int d = gradRank - 1; d >= 0; --d) {
+      const LongType dim = shGradShape[d];
+      const LongType c = rem % dim;
+      rem /= dim;
+      coords[d] = c;
+      gradOffset += c * shGradStride[d];
     }
 
+    const T gradVal = grad[gradOffset];
     for (int i = 0; i < numArrays; ++i) {
-      auto output = reinterpret_cast<T*>(outArrs[i]);
-      LongType zOffset = bSameOrderAndEws1 ? e : 0;
-
-      // Compute output offset if not using same order and EWS=1
-      if (!bSameOrderAndEws1) {
-        auto outShape = reinterpret_cast<const LongType*>(outShapes[i]);
-        COORDS2INDEX(shape::rank(outShape), shape::stride(outShape), coords, zOffset);
-      }
-
-      // Assign gradient value to output
-      output[zOffset] = grad[gradOffset];
+      auto output = reinterpret_cast<T*>(outPtrs[i]);
+      const LongType zOffset = mergeOffsetFromCoords(coords, reinterpret_cast<const LongType*>(outShapes[i]));
+      output[zOffset] = gradVal;
     }
   }
 }
@@ -840,19 +1067,23 @@ static void mergeAddBp_(LaunchContext* context, NDArray& gradient, std::vector<N
                         bool bSameOrderAndEws1, const dim3& dims) {
   int nArrSize = static_cast<int>(outArrs.size());
 
-  std::vector<const void*> outBuffers(nArrSize), outShapes(nArrSize);
+  std::vector<const void*> outBuffers(nArrSize);
+  std::vector<const void*> outShapes;
+  if (!bSameOrderAndEws1) outShapes.resize(nArrSize);
 
   for (int e = 0; e < nArrSize; e++) {
     outBuffers[e] = outArrs[e]->specialBuffer();
-    outShapes[e] = outArrs[e]->specialShapeInfo();
+    if (!bSameOrderAndEws1) outShapes[e] = outArrs[e]->specialShapeInfo();
   }
 
   PointersManager manager(context, "mergeAddBp");
 
   auto pOutBuffers =
       reinterpret_cast<void**>(manager.replicatePointer(outBuffers.data(), outBuffers.size() * sizeof(void*)));
-  auto pOutShapes =
-      reinterpret_cast<void**>(manager.replicatePointer(outShapes.data(), outShapes.size() * sizeof(void*)));
+  void** pOutShapes =
+      bSameOrderAndEws1
+          ? nullptr
+          : reinterpret_cast<void**>(manager.replicatePointer(outShapes.data(), outShapes.size() * sizeof(void*)));
 
   auto length = gradient.lengthOf();
 
@@ -870,12 +1101,7 @@ void mergeAddBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
   const std::vector<NDArray*>& out = reinterpret_cast<const std::vector<NDArray*>&>(outArrs);
   NDArray::prepareSpecialUse(out, {&gradient});
 
-  bool bSameOrderAndEws1 = false;
-  auto ordering = gradient.ordering();
-
-  for (const auto& v : outArrs) {
-    bSameOrderAndEws1 &= (ordering == v->ordering());
-  }
+  const bool bSameOrderAndEws1 = mergeAllSameDense(gradient.shapeInfo(), outArrs, static_cast<int>(outArrs.size()));
 
   // mergeadd's own domain, SD_COMMON_TYPES (mergeAdd_ above, and helpers/cpu/merge.cpp's mergeAdd_/mergeAddBp_).
   BUILD_SINGLE_SELECTOR(gradient.dataType(), mergeAddBp_, (context, gradient, outArrs, bSameOrderAndEws1, dims),

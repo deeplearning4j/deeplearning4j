@@ -47,46 +47,93 @@ SD_KERNEL static void countTrueElementsKernel(const void* vx, const LongType* xS
     const auto x = reinterpret_cast<const T*>(vx);
 
     __shared__ LongType xLen;
-    __shared__ LongType xRank;
-    __shared__ const LongType* xShape;
-    __shared__ const LongType* xStride;
-    __shared__ LongType localCount;
+    __shared__ int xRank;
+    __shared__ bool xDenseC;
+    __shared__ LongType shXShape[SD_MAX_RANK];
+    __shared__ LongType shXStride[SD_MAX_RANK];
+    __shared__ LongType warpSums[32];
 
     if (threadIdx.x == 0) {
         xLen = shape::length(xShapeInfo);
-        xRank = shape::rank(xShapeInfo);
-        xShape = shape::shapeOf(xShapeInfo);
-        xStride = shape::stride(xShapeInfo);
-        localCount = 0;
+        xRank = static_cast<int>(shape::rank(xShapeInfo));
+        xDenseC = shape::isDenseRowMajor(xShapeInfo);
+        const LongType* xShape = shape::shapeOf(xShapeInfo);
+        const LongType* xStride = shape::stride(xShapeInfo);
+        for (int d = 0; d < xRank; ++d) {
+            shXShape[d] = xShape[d];
+            shXStride[d] = xStride[d];
+        }
     }
     __syncthreads();
 
-    // Each thread counts its portion
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+    const T zero = static_cast<T>(0);
     LongType threadCount = 0;
 
-    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
-         i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        LongType coords[SD_MAX_RANK];
-        LongType xOffset;
-
-        INDEX2COORDS(i, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStride, coords, xOffset);
-
-        // Check if value is non-zero (true)
-        if (x[xOffset] != static_cast<T>(0)) {
-            threadCount++;
+    if (xDenseC) {
+        for (LongType i = tid; i < xLen; i += step) {
+            if (x[i] != zero) {
+                ++threadCount;
+            }
+        }
+    } else if (xLen <= 0xFFFFFFFFLL) {
+        for (LongType i = tid; i < xLen; i += step) {
+            uint32_t rem = static_cast<uint32_t>(i);
+            LongType xOffset = 0;
+            for (int d = xRank - 1; d >= 0; --d) {
+                const uint32_t dim = static_cast<uint32_t>(shXShape[d]);
+                const uint32_t c = rem % dim;
+                rem /= dim;
+                xOffset += static_cast<LongType>(c) * shXStride[d];
+            }
+            if (x[xOffset] != zero) {
+                ++threadCount;
+            }
+        }
+    } else {
+        for (LongType i = tid; i < xLen; i += step) {
+            LongType rem = i;
+            LongType xOffset = 0;
+            for (int d = xRank - 1; d >= 0; --d) {
+                const LongType dim = shXShape[d];
+                const LongType c = rem % dim;
+                rem /= dim;
+                xOffset += c * shXStride[d];
+            }
+            if (x[xOffset] != zero) {
+                ++threadCount;
+            }
         }
     }
 
-    // Reduce within block using atomics
-    if (threadCount > 0) {
-        sd::math::atomics::sd_atomicAdd(&localCount, threadCount);
+    // Warp shuffle + single-warp block reduction (zero shared atomics, 1 global atomic per block).
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int warpId = static_cast<int>(threadIdx.x >> 5);
+    const int warpActive = ((static_cast<int>(blockDim.x) - (warpId << 5)) < 32)
+                               ? (static_cast<int>(blockDim.x) - (warpId << 5))
+                               : 32;
+    const unsigned mask = __activemask();
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const LongType other = __shfl_down_sync(mask, threadCount, offset);
+        if (lane + offset < warpActive) {
+            threadCount += other;
+        }
+    }
+    if (lane == 0) {
+        warpSums[warpId] = threadCount;
     }
     __syncthreads();
 
-    // First thread adds block count to global count
-    if (threadIdx.x == 0 && localCount > 0) {
-        sd::math::atomics::sd_atomicAdd(count, localCount);
+    if (threadIdx.x == 0) {
+        const int numWarps = static_cast<int>((blockDim.x + 31) >> 5);
+        LongType blockSum = 0;
+        for (int w = 0; w < numWarps; ++w) {
+            blockSum += warpSums[w];
+        }
+        if (blockSum > 0) {
+            sd::math::atomics::sd_atomicAdd(count, blockSum);
+        }
     }
 }
 
@@ -98,27 +145,56 @@ SD_KERNEL static void computeFlagsKernel(const void* vx, const LongType* xShapeI
     const auto x = reinterpret_cast<const T*>(vx);
 
     __shared__ LongType xLen;
-    __shared__ LongType xRank;
-    __shared__ const LongType* xShape;
-    __shared__ const LongType* xStride;
+    __shared__ int xRank;
+    __shared__ bool xDenseC;
+    __shared__ LongType shXShape[SD_MAX_RANK];
+    __shared__ LongType shXStride[SD_MAX_RANK];
 
     if (threadIdx.x == 0) {
         xLen = shape::length(xShapeInfo);
-        xRank = shape::rank(xShapeInfo);
-        xShape = shape::shapeOf(xShapeInfo);
-        xStride = shape::stride(xShapeInfo);
+        xRank = static_cast<int>(shape::rank(xShapeInfo));
+        xDenseC = shape::isDenseRowMajor(xShapeInfo);
+        const LongType* xShape = shape::shapeOf(xShapeInfo);
+        const LongType* xStride = shape::stride(xShapeInfo);
+        for (int d = 0; d < xRank; ++d) {
+            shXShape[d] = xShape[d];
+            shXStride[d] = xStride[d];
+        }
     }
     __syncthreads();
 
-    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
-         i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        LongType coords[SD_MAX_RANK];
-        LongType xOffset;
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+    const T zero = static_cast<T>(0);
 
-        INDEX2COORDS(i, xRank, xShape, coords);
-        COORDS2INDEX(xRank, xStride, coords, xOffset);
-
-        flags[i] = (x[xOffset] != static_cast<T>(0)) ? 1 : 0;
+    if (xDenseC) {
+        for (LongType i = tid; i < xLen; i += step) {
+            flags[i] = (x[i] != zero) ? 1 : 0;
+        }
+    } else if (xLen <= 0xFFFFFFFFLL) {
+        for (LongType i = tid; i < xLen; i += step) {
+            uint32_t rem = static_cast<uint32_t>(i);
+            LongType xOffset = 0;
+            for (int d = xRank - 1; d >= 0; --d) {
+                const uint32_t dim = static_cast<uint32_t>(shXShape[d]);
+                const uint32_t c = rem % dim;
+                rem /= dim;
+                xOffset += static_cast<LongType>(c) * shXStride[d];
+            }
+            flags[i] = (x[xOffset] != zero) ? 1 : 0;
+        }
+    } else {
+        for (LongType i = tid; i < xLen; i += step) {
+            LongType rem = i;
+            LongType xOffset = 0;
+            for (int d = xRank - 1; d >= 0; --d) {
+                const LongType dim = shXShape[d];
+                const LongType c = rem % dim;
+                rem /= dim;
+                xOffset += c * shXStride[d];
+            }
+            flags[i] = (x[xOffset] != zero) ? 1 : 0;
+        }
     }
 }
 
@@ -133,47 +209,75 @@ SD_KERNEL static void writeOrderedCoordinatesKernel(const LongType* xShapeInfo,
     auto z = reinterpret_cast<Z*>(vz);
 
     __shared__ LongType xLen;
-    __shared__ LongType xRank;
-    __shared__ LongType zRank;
+    __shared__ int xRank;
     __shared__ LongType zNumRows;
-    __shared__ const LongType* xShape;
-    __shared__ const LongType* xStride;
-    __shared__ const LongType* zShape;
-    __shared__ const LongType* zStride;
+    __shared__ LongType shZStride0;
+    __shared__ LongType shZStride1;
+    __shared__ LongType shAxisDiv;
+    __shared__ LongType shAxisSize;
+    __shared__ LongType shXShape[SD_MAX_RANK];
 
     if (threadIdx.x == 0) {
         xLen = shape::length(xShapeInfo);
-        xRank = shape::rank(xShapeInfo);
-        zRank = shape::rank(zShapeInfo);
-        xShape = shape::shapeOf(xShapeInfo);
-        xStride = shape::stride(xShapeInfo);
-        zShape = shape::shapeOf(zShapeInfo);
-        zStride = shape::stride(zShapeInfo);
-        zNumRows = shape::length(zShapeInfo) / (axis < 0 ? xRank : 1);
+        xRank = static_cast<int>(shape::rank(xShapeInfo));
+        const int zRank = static_cast<int>(shape::rank(zShapeInfo));
+        const LongType* xShape = shape::shapeOf(xShapeInfo);
+        const LongType* zStride = shape::stride(zShapeInfo);
+        for (int d = 0; d < xRank; ++d) {
+            shXShape[d] = xShape[d];
+        }
+        shZStride0 = (zRank > 0) ? zStride[0] : 0;
+        shZStride1 = (zRank > 1) ? zStride[1] : 0;
+        zNumRows = shape::length(zShapeInfo) / (axis < 0 ? static_cast<LongType>(xRank) : 1);
+        shAxisDiv = 1;
+        shAxisSize = 1;
+        if (axis >= 0 && axis < xRank) {
+            shAxisSize = xShape[axis];
+            for (int d = axis + 1; d < xRank; ++d) {
+                shAxisDiv *= xShape[d];
+            }
+        }
     }
     __syncthreads();
 
-    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen;
-         i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        // Only process true elements
-        if (flags[i] == 0) continue;
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
 
-        LongType rowIdx = positions[i];
-        if (rowIdx >= zNumRows) continue;
-
-        LongType coords[SD_MAX_RANK];
-        INDEX2COORDS(i, xRank, xShape, coords);
-
-        if (axis >= 0) {
-            z[rowIdx * zStride[0]] = static_cast<Z>(coords[axis]);
-            continue;
+    if (axis >= 0) {
+        for (LongType i = tid; i < xLen; i += step) {
+            if (flags[i] == 0) continue;
+            const LongType rowIdx = positions[i];
+            if (rowIdx >= zNumRows) continue;
+            const LongType coord = (i / shAxisDiv) % shAxisSize;
+            z[rowIdx * shZStride0] = static_cast<Z>(coord);
         }
-        // Write coordinates to output row
-        for (LongType d = 0; d < xRank; d++) {
-            LongType zCoords[2] = {rowIdx, d};
-            LongType zOffset;
-            COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-            z[zOffset] = static_cast<Z>(coords[d]);
+    } else if (xLen <= 0xFFFFFFFFLL) {
+        for (LongType i = tid; i < xLen; i += step) {
+            if (flags[i] == 0) continue;
+            const LongType rowIdx = positions[i];
+            if (rowIdx >= zNumRows) continue;
+            const LongType rowBase = rowIdx * shZStride0;
+            uint32_t rem = static_cast<uint32_t>(i);
+            for (int d = xRank - 1; d >= 0; --d) {
+                const uint32_t dim = static_cast<uint32_t>(shXShape[d]);
+                const uint32_t c = rem % dim;
+                rem /= dim;
+                z[rowBase + static_cast<LongType>(d) * shZStride1] = static_cast<Z>(c);
+            }
+        }
+    } else {
+        for (LongType i = tid; i < xLen; i += step) {
+            if (flags[i] == 0) continue;
+            const LongType rowIdx = positions[i];
+            if (rowIdx >= zNumRows) continue;
+            const LongType rowBase = rowIdx * shZStride0;
+            LongType rem = i;
+            for (int d = xRank - 1; d >= 0; --d) {
+                const LongType dim = shXShape[d];
+                const LongType c = rem % dim;
+                rem /= dim;
+                z[rowBase + static_cast<LongType>(d) * shZStride1] = static_cast<Z>(c);
+            }
         }
     }
 }
@@ -192,91 +296,204 @@ SD_KERNEL static void whereElementWiseKernel(const void* vcond, const LongType* 
     auto z = reinterpret_cast<X*>(vz);
 
     __shared__ LongType zLen;
-    __shared__ LongType condRank, xRank, yRank, zRank;
-    __shared__ const LongType* condShape;
-    __shared__ const LongType* condStride;
-    __shared__ const LongType* xShape;
-    __shared__ const LongType* xStride;
-    __shared__ const LongType* yShape;
-    __shared__ const LongType* yStride;
-    __shared__ const LongType* zShape;
-    __shared__ const LongType* zStride;
-    __shared__ bool sameShapes;
+    __shared__ LongType sliceSize;
+    __shared__ int zRank, condRank;
+    __shared__ bool allFastDenseC;
+    __shared__ bool selectSlicesFastDenseC;
+    __shared__ bool condIsScalar, xIsScalar, yIsScalar;
+    __shared__ bool condDenseC;
+    __shared__ LongType shZShape[SD_MAX_RANK];
+    __shared__ LongType shZStride[SD_MAX_RANK];
+    __shared__ LongType shCondShape[SD_MAX_RANK];
+    __shared__ LongType shCondStride[SD_MAX_RANK];
+    __shared__ LongType shCondStrideAligned[SD_MAX_RANK];
+    __shared__ LongType shXStrideAligned[SD_MAX_RANK];
+    __shared__ LongType shYStrideAligned[SD_MAX_RANK];
 
     if (threadIdx.x == 0) {
         zLen = shape::length(zShapeInfo);
-        condRank = shape::rank(condShapeInfo);
-        xRank = shape::rank(xShapeInfo);
-        yRank = shape::rank(yShapeInfo);
-        zRank = shape::rank(zShapeInfo);
+        zRank = static_cast<int>(shape::rank(zShapeInfo));
+        condRank = static_cast<int>(shape::rank(condShapeInfo));
+        const int xRank = static_cast<int>(shape::rank(xShapeInfo));
+        const int yRank = static_cast<int>(shape::rank(yShapeInfo));
 
-        condShape = shape::shapeOf(condShapeInfo);
-        condStride = shape::stride(condShapeInfo);
-        xShape = shape::shapeOf(xShapeInfo);
-        xStride = shape::stride(xShapeInfo);
-        yShape = shape::shapeOf(yShapeInfo);
-        yStride = shape::stride(yShapeInfo);
-        zShape = shape::shapeOf(zShapeInfo);
-        zStride = shape::stride(zShapeInfo);
+        const LongType* condShape = shape::shapeOf(condShapeInfo);
+        const LongType* condStride = shape::stride(condShapeInfo);
+        const LongType* xShape = shape::shapeOf(xShapeInfo);
+        const LongType* xStride = shape::stride(xShapeInfo);
+        const LongType* yShape = shape::shapeOf(yShapeInfo);
+        const LongType* yStride = shape::stride(yShapeInfo);
+        const LongType* zShape = shape::shapeOf(zShapeInfo);
+        const LongType* zStride = shape::stride(zShapeInfo);
 
-        // Check if all shapes are the same for fast path
-        sameShapes = shape::equalsSoft(condShapeInfo, xShapeInfo) &&
-                     shape::equalsSoft(xShapeInfo, yShapeInfo) &&
-                     shape::equalsSoft(xShapeInfo, zShapeInfo);
+        for (int d = 0; d < zRank; ++d) {
+            shZShape[d] = zShape[d];
+            shZStride[d] = zStride[d];
+            const int cDim = d - (zRank - condRank);
+            const int xDim = d - (zRank - xRank);
+            const int yDim = d - (zRank - yRank);
+            shCondStrideAligned[d] =
+                (cDim >= 0 && cDim < condRank && condShape[cDim] != 1) ? condStride[cDim] : 0;
+            shXStrideAligned[d] =
+                (xDim >= 0 && xDim < xRank && xShape[xDim] != 1) ? xStride[xDim] : 0;
+            shYStrideAligned[d] =
+                (yDim >= 0 && yDim < yRank && yShape[yDim] != 1) ? yStride[yDim] : 0;
+        }
+        for (int d = 0; d < condRank; ++d) {
+            shCondShape[d] = condShape[d];
+            shCondStride[d] = condStride[d];
+        }
+
+        const bool zDense = shape::isDenseRowMajor(zShapeInfo);
+        const bool xDense = shape::isDenseRowMajor(xShapeInfo);
+        const bool yDense = shape::isDenseRowMajor(yShapeInfo);
+        condDenseC = shape::isDenseRowMajor(condShapeInfo);
+
+        condIsScalar = (shape::length(condShapeInfo) == 1);
+        xIsScalar = (shape::length(xShapeInfo) == 1);
+        yIsScalar = (shape::length(yShapeInfo) == 1);
+
+        const bool condSameDense = condDenseC && shape::equalsSoft(condShapeInfo, zShapeInfo);
+        const bool xSameDense = xDense && shape::equalsSoft(xShapeInfo, zShapeInfo);
+        const bool ySameDense = yDense && shape::equalsSoft(yShapeInfo, zShapeInfo);
+
+        allFastDenseC = !selectSlices && zDense &&
+                        (condSameDense || condIsScalar) &&
+                        (xSameDense || xIsScalar) &&
+                        (ySameDense || yIsScalar);
+        selectSlicesFastDenseC = selectSlices && zDense && xDense && yDense && condDenseC;
+        sliceSize = (zRank > 0 && zShape[0] > 0) ? (zLen / zShape[0]) : 1;
     }
     __syncthreads();
 
-    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < zLen; i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-        LongType zCoords[SD_MAX_RANK];
-        LongType zOffset, condOffset, xOffset, yOffset;
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+    const T zero = static_cast<T>(0);
 
-        INDEX2COORDS(i, zRank, zShape, zCoords);
-        COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-
-        if (selectSlices) {
-            // select permits any condition shape holding one flag per dim-0
-            // slice. Decode its logical C index through its own strides.
-            LongType condCoords[SD_MAX_RANK];
-            const LongType slice = zRank == 0 ? 0 : zCoords[0];
-            INDEX2COORDS(slice, condRank, condShape, condCoords);
-            COORDS2INDEX(condRank, condStride, condCoords, condOffset);
-            COORDS2INDEX(xRank, xStride, zCoords, xOffset);
-            COORDS2INDEX(yRank, yStride, zCoords, yOffset);
-        } else if (sameShapes) {
-            // Fast path: all arrays have same shape
-            COORDS2INDEX(condRank, condStride, zCoords, condOffset);
-            COORDS2INDEX(xRank, xStride, zCoords, xOffset);
-            COORDS2INDEX(yRank, yStride, zCoords, yOffset);
-        } else {
-            // Slow path: handle broadcasting
-            LongType condCoords[SD_MAX_RANK];
-            LongType xCoords[SD_MAX_RANK];
-            LongType yCoords[SD_MAX_RANK];
-
-            // Map z coordinates to each input with broadcasting
-            for (LongType d = 0; d < zRank; d++) {
-                LongType condDim = d - (zRank - condRank);
-                LongType xDim = d - (zRank - xRank);
-                LongType yDim = d - (zRank - yRank);
-
-                if (condDim >= 0 && condDim < condRank) {
-                    condCoords[condDim] = (condShape[condDim] == 1) ? 0 : zCoords[d];
-                }
-                if (xDim >= 0 && xDim < xRank) {
-                    xCoords[xDim] = (xShape[xDim] == 1) ? 0 : zCoords[d];
-                }
-                if (yDim >= 0 && yDim < yRank) {
-                    yCoords[yDim] = (yShape[yDim] == 1) ? 0 : zCoords[d];
-                }
+    if (allFastDenseC) {
+        if (!condIsScalar && !xIsScalar && !yIsScalar) {
+            for (LongType i = tid; i < zLen; i += step) {
+                z[i] = (cond[i] != zero) ? x[i] : y[i];
             }
-
-            COORDS2INDEX(condRank, condStride, condCoords, condOffset);
-            COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-            COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+        } else {
+            const bool cScalarVal = condIsScalar ? (cond[0] != zero) : false;
+            const X xScalarVal = xIsScalar ? x[0] : static_cast<X>(0);
+            const X yScalarVal = yIsScalar ? y[0] : static_cast<X>(0);
+            for (LongType i = tid; i < zLen; i += step) {
+                const bool takeX = condIsScalar ? cScalarVal : (cond[i] != zero);
+                z[i] = takeX ? (xIsScalar ? xScalarVal : x[i]) : (yIsScalar ? yScalarVal : y[i]);
+            }
         }
+        return;
+    }
 
-        // Select x or y based on condition
-        z[zOffset] = (cond[condOffset] != static_cast<T>(0)) ? x[xOffset] : y[yOffset];
+    if (selectSlicesFastDenseC) {
+        if (zRank == 0) {
+            if (tid == 0 && zLen > 0) {
+                z[0] = (cond[0] != zero) ? x[0] : y[0];
+            }
+        } else {
+            for (LongType i = tid; i < zLen; i += step) {
+                const LongType slice = i / sliceSize;
+                z[i] = (cond[slice] != zero) ? x[i] : y[i];
+            }
+        }
+        return;
+    }
+
+    if (selectSlices) {
+        if (zLen <= 0xFFFFFFFFLL) {
+            for (LongType i = tid; i < zLen; i += step) {
+                uint32_t rem = static_cast<uint32_t>(i);
+                LongType zOffset = 0, xOffset = 0, yOffset = 0;
+                LongType slice = 0;
+                for (int d = zRank - 1; d >= 0; --d) {
+                    const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+                    const uint32_t c = rem % dim;
+                    rem /= dim;
+                    const LongType cl = static_cast<LongType>(c);
+                    zOffset += cl * shZStride[d];
+                    xOffset += cl * shXStrideAligned[d];
+                    yOffset += cl * shYStrideAligned[d];
+                    if (d == 0) slice = cl;
+                }
+                LongType condOffset = 0;
+                if (condDenseC) {
+                    condOffset = slice;
+                } else {
+                    uint32_t crem = static_cast<uint32_t>(slice);
+                    for (int d = condRank - 1; d >= 0; --d) {
+                        const uint32_t dim = static_cast<uint32_t>(shCondShape[d]);
+                        const uint32_t c = crem % dim;
+                        crem /= dim;
+                        condOffset += static_cast<LongType>(c) * shCondStride[d];
+                    }
+                }
+                z[zOffset] = (cond[condOffset] != zero) ? x[xOffset] : y[yOffset];
+            }
+        } else {
+            for (LongType i = tid; i < zLen; i += step) {
+                LongType rem = i;
+                LongType zOffset = 0, xOffset = 0, yOffset = 0;
+                LongType slice = 0;
+                for (int d = zRank - 1; d >= 0; --d) {
+                    const LongType dim = shZShape[d];
+                    const LongType c = rem % dim;
+                    rem /= dim;
+                    zOffset += c * shZStride[d];
+                    xOffset += c * shXStrideAligned[d];
+                    yOffset += c * shYStrideAligned[d];
+                    if (d == 0) slice = c;
+                }
+                LongType condOffset = 0;
+                if (condDenseC) {
+                    condOffset = slice;
+                } else {
+                    LongType crem = slice;
+                    for (int d = condRank - 1; d >= 0; --d) {
+                        const LongType dim = shCondShape[d];
+                        const LongType c = crem % dim;
+                        crem /= dim;
+                        condOffset += c * shCondStride[d];
+                    }
+                }
+                z[zOffset] = (cond[condOffset] != zero) ? x[xOffset] : y[yOffset];
+            }
+        }
+        return;
+    }
+
+    if (zLen <= 0xFFFFFFFFLL) {
+        for (LongType i = tid; i < zLen; i += step) {
+            uint32_t rem = static_cast<uint32_t>(i);
+            LongType zOffset = 0, condOffset = 0, xOffset = 0, yOffset = 0;
+            for (int d = zRank - 1; d >= 0; --d) {
+                const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+                const uint32_t c = rem % dim;
+                rem /= dim;
+                const LongType cl = static_cast<LongType>(c);
+                zOffset += cl * shZStride[d];
+                condOffset += cl * shCondStrideAligned[d];
+                xOffset += cl * shXStrideAligned[d];
+                yOffset += cl * shYStrideAligned[d];
+            }
+            z[zOffset] = (cond[condOffset] != zero) ? x[xOffset] : y[yOffset];
+        }
+    } else {
+        for (LongType i = tid; i < zLen; i += step) {
+            LongType rem = i;
+            LongType zOffset = 0, condOffset = 0, xOffset = 0, yOffset = 0;
+            for (int d = zRank - 1; d >= 0; --d) {
+                const LongType dim = shZShape[d];
+                const LongType c = rem % dim;
+                rem /= dim;
+                zOffset += c * shZStride[d];
+                condOffset += c * shCondStrideAligned[d];
+                xOffset += c * shXStrideAligned[d];
+                yOffset += c * shYStrideAligned[d];
+            }
+            z[zOffset] = (cond[condOffset] != zero) ? x[xOffset] : y[yOffset];
+        }
     }
 }
 
@@ -293,45 +510,86 @@ SD_KERNEL static void whereTadKernel(const void* vcond, const LongType* condShap
     const auto y = reinterpret_cast<const X*>(vy);
     auto z = reinterpret_cast<X*>(vz);
 
-    __shared__ LongType condRank;
-    __shared__ const LongType* condStride;
-    __shared__ LongType xTadRank, zTadRank;
-    __shared__ const LongType* xTadShape;
-    __shared__ const LongType* xTadStride;
-    __shared__ const LongType* zTadShape;
-    __shared__ const LongType* zTadStride;
+    __shared__ LongType shCondStride0;
+    __shared__ int xTadRank;
+    __shared__ bool allTadsDenseC;
+    __shared__ LongType shXTadShape[SD_MAX_RANK];
+    __shared__ LongType shXTadStride[SD_MAX_RANK];
+    __shared__ LongType shYTadStride[SD_MAX_RANK];
+    __shared__ LongType shZTadStride[SD_MAX_RANK];
+    __shared__ const X* shSrcTad;
+    __shared__ X* shDstTad;
+    __shared__ bool shUseTadX;
 
     if (threadIdx.x == 0) {
-        condRank = shape::rank(condShapeInfo);
-        condStride = shape::stride(condShapeInfo);
-        xTadRank = shape::rank(xTadShapeInfo);
-        xTadShape = shape::shapeOf(xTadShapeInfo);
-        xTadStride = shape::stride(xTadShapeInfo);
-        zTadRank = shape::rank(zTadShapeInfo);
-        zTadShape = shape::shapeOf(zTadShapeInfo);
-        zTadStride = shape::stride(zTadShapeInfo);
+        shCondStride0 = (shape::rank(condShapeInfo) > 0) ? shape::stride(condShapeInfo)[0] : 0;
+        xTadRank = static_cast<int>(shape::rank(xTadShapeInfo));
+        const LongType* xTadShape = shape::shapeOf(xTadShapeInfo);
+        const LongType* xTadStride = shape::stride(xTadShapeInfo);
+        const LongType* yTadStride = shape::stride(yTadShapeInfo);
+        const LongType* zTadStride = shape::stride(zTadShapeInfo);
+        for (int d = 0; d < xTadRank; ++d) {
+            shXTadShape[d] = xTadShape[d];
+            shXTadStride[d] = xTadStride[d];
+            shYTadStride[d] = yTadStride[d];
+            shZTadStride[d] = zTadStride[d];
+        }
+        allTadsDenseC = shape::isDenseRowMajor(xTadShapeInfo) &&
+                        shape::isDenseRowMajor(yTadShapeInfo) &&
+                        shape::isDenseRowMajor(zTadShapeInfo);
     }
     __syncthreads();
 
+    const T zero = static_cast<T>(0);
+
     for (LongType tadIdx = blockIdx.x; tadIdx < numTads; tadIdx += gridDim.x) {
-        // Get condition value for this TAD
-        LongType condOffset = tadIdx * condStride[0];
-        bool useTadX = (cond[condOffset] != static_cast<T>(0));
-
-        const X* srcTad = useTadX ? (x + xTadOffsets[tadIdx]) : (y + yTadOffsets[tadIdx]);
-        X* dstTad = z + zTadOffsets[tadIdx];
-
-        // Copy TAD elements
-        for (LongType e = threadIdx.x; e < tadLen; e += blockDim.x) {
-            LongType coords[SD_MAX_RANK];
-            LongType srcOffset, dstOffset;
-
-            INDEX2COORDS(e, xTadRank, xTadShape, coords);
-            COORDS2INDEX(xTadRank, xTadStride, coords, srcOffset);
-            COORDS2INDEX(zTadRank, zTadStride, coords, dstOffset);
-
-            dstTad[dstOffset] = srcTad[srcOffset];
+        if (threadIdx.x == 0) {
+            const bool useTadX = (cond[tadIdx * shCondStride0] != zero);
+            shUseTadX = useTadX;
+            shSrcTad = useTadX ? (x + xTadOffsets[tadIdx]) : (y + yTadOffsets[tadIdx]);
+            shDstTad = z + zTadOffsets[tadIdx];
         }
+        __syncthreads();
+
+        const X* srcTad = shSrcTad;
+        X* dstTad = shDstTad;
+
+        if (allTadsDenseC) {
+            for (LongType e = threadIdx.x; e < tadLen; e += blockDim.x) {
+                dstTad[e] = srcTad[e];
+            }
+        } else {
+            const LongType* srcStride = shUseTadX ? shXTadStride : shYTadStride;
+            if (tadLen <= 0xFFFFFFFFLL) {
+                for (LongType e = threadIdx.x; e < tadLen; e += blockDim.x) {
+                    uint32_t rem = static_cast<uint32_t>(e);
+                    LongType srcOffset = 0, dstOffset = 0;
+                    for (int d = xTadRank - 1; d >= 0; --d) {
+                        const uint32_t dim = static_cast<uint32_t>(shXTadShape[d]);
+                        const uint32_t c = rem % dim;
+                        rem /= dim;
+                        const LongType cl = static_cast<LongType>(c);
+                        srcOffset += cl * srcStride[d];
+                        dstOffset += cl * shZTadStride[d];
+                    }
+                    dstTad[dstOffset] = srcTad[srcOffset];
+                }
+            } else {
+                for (LongType e = threadIdx.x; e < tadLen; e += blockDim.x) {
+                    LongType rem = e;
+                    LongType srcOffset = 0, dstOffset = 0;
+                    for (int d = xTadRank - 1; d >= 0; --d) {
+                        const LongType dim = shXTadShape[d];
+                        const LongType c = rem % dim;
+                        rem /= dim;
+                        srcOffset += c * srcStride[d];
+                        dstOffset += c * shZTadStride[d];
+                    }
+                    dstTad[dstOffset] = srcTad[srcOffset];
+                }
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -590,41 +848,121 @@ SD_KERNEL static void whereNpSelectKernel(const bool* condition, const LongType*
                                           const Y* y, const LongType* yShape,
                                           X* z, const LongType* zShape,
                                           const LongType* positions, bool rowMask, bool scalarY) {
-    const auto rank = shape::rank(xShape);
-    const auto dims = shape::shapeOf(xShape);
-    const auto cs = shape::stride(cShape);
-    const auto xs = shape::stride(xShape);
-    const auto ys = shape::stride(yShape);
-    const auto zs = shape::stride(zShape);
-    const auto cr = shape::rank(cShape);
-    const auto cd = shape::shapeOf(cShape);
-    const auto yr = shape::rank(yShape);
-    const auto yd = shape::shapeOf(yShape);
-    const LongType length = shape::length(xShape);
-    for (LongType e = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; e < length;
-         e += static_cast<LongType>(gridDim.x) * blockDim.x) {
-        LongType coords[SD_MAX_RANK], co, xo, zo;
-        INDEX2COORDS(e, rank, dims, coords);
-        COORDS2INDEX(rank, xs, coords, xo);
-        COORDS2INDEX(rank, zs, coords, zo);
-        if (rowMask) {
-            LongType cc[SD_MAX_RANK];
-            const LongType row = coords[0];
-            INDEX2COORDS(row, cr, cd, cc);
-            COORDS2INDEX(cr, cs, cc, co);
+    __shared__ int rank, cr, yr;
+    __shared__ LongType length, rowSize;
+    __shared__ bool allDenseC, cDenseC, yDenseC;
+    __shared__ LongType shDims[SD_MAX_RANK];
+    __shared__ LongType shXs[SD_MAX_RANK];
+    __shared__ LongType shZs[SD_MAX_RANK];
+    __shared__ LongType shCs[SD_MAX_RANK];
+    __shared__ LongType shCd[SD_MAX_RANK];
+    __shared__ LongType shYs[SD_MAX_RANK];
+    __shared__ LongType shYd[SD_MAX_RANK];
+
+    if (threadIdx.x == 0) {
+        rank = static_cast<int>(shape::rank(xShape));
+        cr = static_cast<int>(shape::rank(cShape));
+        yr = static_cast<int>(shape::rank(yShape));
+        length = shape::length(xShape);
+
+        const LongType* dims = shape::shapeOf(xShape);
+        const LongType* xs = shape::stride(xShape);
+        const LongType* zs = shape::stride(zShape);
+        const LongType* cs = shape::stride(cShape);
+        const LongType* cd = shape::shapeOf(cShape);
+        const LongType* ys = shape::stride(yShape);
+        const LongType* yd = shape::shapeOf(yShape);
+
+        for (int d = 0; d < rank; ++d) {
+            shDims[d] = dims[d];
+            shXs[d] = xs[d];
+            shZs[d] = zs[d];
+        }
+        for (int d = 0; d < cr; ++d) {
+            shCd[d] = cd[d];
+            shCs[d] = cs[d];
+        }
+        for (int d = 0; d < yr; ++d) {
+            shYd[d] = yd[d];
+            shYs[d] = ys[d];
+        }
+
+        cDenseC = shape::isDenseRowMajor(cShape);
+        yDenseC = (y == nullptr) || scalarY || shape::isDenseRowMajor(yShape);
+        allDenseC = shape::isDenseRowMajor(xShape) && shape::isDenseRowMajor(zShape) && cDenseC && yDenseC;
+        rowSize = (rank > 0 && dims[0] > 0) ? (length / dims[0]) : 1;
+    }
+    __syncthreads();
+
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+
+    if (allDenseC) {
+        if (!rowMask) {
+            if (scalarY && y != nullptr) {
+                const X yVal = static_cast<X>(y[0]);
+                for (LongType e = tid; e < length; e += step) {
+                    z[e] = condition[e] ? yVal : x[e];
+                }
+            } else {
+                for (LongType e = tid; e < length; e += step) {
+                    z[e] = condition[e] ? static_cast<X>(y[positions[e]]) : x[e];
+                }
+            }
         } else {
-            COORDS2INDEX(rank, cs, coords, co);
+            for (LongType e = tid; e < length; e += step) {
+                const LongType row = (rank > 0) ? (e / rowSize) : 0;
+                z[e] = (!condition[row]) ? static_cast<X>(y[e]) : x[e];
+            }
+        }
+        return;
+    }
+
+    for (LongType e = tid; e < length; e += step) {
+        LongType rem = e;
+        LongType xo = 0, zo = 0, co = 0, yo = 0;
+        LongType row = 0;
+        for (int d = rank - 1; d >= 0; --d) {
+            const LongType dim = shDims[d];
+            const LongType c = rem % dim;
+            rem /= dim;
+            xo += c * shXs[d];
+            zo += c * shZs[d];
+            if (!rowMask) {
+                co += c * shCs[d];
+            } else {
+                yo += c * shYs[d];
+                if (d == 0) row = c;
+            }
+        }
+        if (rowMask) {
+            if (cDenseC) {
+                co = row;
+            } else {
+                LongType crem = row;
+                for (int d = cr - 1; d >= 0; --d) {
+                    const LongType dim = shCd[d];
+                    const LongType c = crem % dim;
+                    crem /= dim;
+                    co += c * shCs[d];
+                }
+            }
         }
         const bool useY = rowMask ? !condition[co] : condition[co];
         if (useY) {
-            LongType yo = 0;
-            if (rowMask) {
-                COORDS2INDEX(rank, ys, coords, yo);
-            } else if (!scalarY) {
-                LongType yc[SD_MAX_RANK];
+            if (!rowMask && !scalarY) {
                 const LongType replacement = positions[e];
-                INDEX2COORDS(replacement, yr, yd, yc);
-                COORDS2INDEX(yr, ys, yc, yo);
+                if (yDenseC) {
+                    yo = replacement;
+                } else {
+                    LongType yrem = replacement;
+                    for (int d = yr - 1; d >= 0; --d) {
+                        const LongType dim = shYd[d];
+                        const LongType c = yrem % dim;
+                        yrem /= dim;
+                        yo += c * shYs[d];
+                    }
+                }
             }
             z[zo] = static_cast<X>(y[yo]);
         } else {

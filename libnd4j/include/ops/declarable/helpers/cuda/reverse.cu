@@ -64,79 +64,162 @@ static SD_KERNEL void reverseTadKernel(const void* vinput, const LongType* input
   const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const uint64_t step = static_cast<uint64_t>(gridDim.x) * blockDim.x;
 
-  __shared__ LongType tadRankInput, tadRankOutput;
-  __shared__ const LongType *tadShapeInput, *strideInput, *tadShapeOutput, *strideOutput;
+  __shared__ int tadRankInput, tadRankOutput;
+  __shared__ bool inDenseC, outDenseC, sameShape, rank1Both;
+  __shared__ LongType shInShape[SD_MAX_RANK], shInStride[SD_MAX_RANK];
+  __shared__ LongType shOutShape[SD_MAX_RANK], shOutStride[SD_MAX_RANK];
 
   if (threadIdx.x == 0) {
-    tadRankInput = shape::rank(inputTadShape);
-    tadShapeInput = shape::shapeOf(inputTadShape);
-    strideInput = shape::stride(inputTadShape);
-
-    tadRankOutput = shape::rank(outputTadShape);
-    tadShapeOutput = shape::shapeOf(outputTadShape);
-    strideOutput = shape::stride(outputTadShape);
+    tadRankInput = static_cast<int>(shape::rank(inputTadShape));
+    tadRankOutput = static_cast<int>(shape::rank(outputTadShape));
+    const LongType* tadShapeInput = shape::shapeOf(inputTadShape);
+    const LongType* strideInput = shape::stride(inputTadShape);
+    const LongType* tadShapeOutput = shape::shapeOf(outputTadShape);
+    const LongType* strideOutput = shape::stride(outputTadShape);
+    for (int d = 0; d < tadRankInput; ++d) {
+      shInShape[d] = tadShapeInput[d];
+      shInStride[d] = strideInput[d];
+    }
+    for (int d = 0; d < tadRankOutput; ++d) {
+      shOutShape[d] = tadShapeOutput[d];
+      shOutStride[d] = strideOutput[d];
+    }
+    inDenseC = shape::isDenseRowMajor(inputTadShape);
+    outDenseC = shape::isDenseRowMajor(outputTadShape);
+    sameShape = (tadRankInput == tadRankOutput);
+    if (sameShape) {
+      for (int d = 0; d < tadRankInput; ++d) {
+        if (shInShape[d] != shOutShape[d]) {
+          sameShape = false;
+          break;
+        }
+      }
+    }
+    rank1Both = (tadRankInput == 1 && tadRankOutput == 1);
   }
   __syncthreads();
 
-  const auto div = numOfElemsToReverse / 2;
-  const auto odd = numOfElemsToReverse % 2 != 0;
-  const auto rlimit = odd ? limit / 2 + 1 : limit / 2;
+  const uint64_t div = numOfElemsToReverse / 2;
+  const bool odd = (numOfElemsToReverse & 1ULL) != 0;
+  const uint64_t rlimit = numTads * div;
 
-  // Main loop for element swaps
-  for (uint64_t e = tid; e < rlimit; e += step) {
-    const auto tadId = e / div;
-    if (tadId >= numTads) continue;
+  if (inDenseC && outDenseC) {
+    if (div > 0) {
+      for (uint64_t e = tid; e < rlimit; e += step) {
+        const uint64_t tadId = e / div;
+        const uint64_t elemIdx = e % div;
+        const uint64_t revIdx = numOfElemsToReverse - elemIdx - 1;
 
-    const auto elemIdx = e % div;
+        const T* tadInput = input + inputTadOffsets[tadId];
+        T* tadOutput = output + outputTadOffsets[tadId];
 
-    const auto tadInput = input + inputTadOffsets[tadId];
-    const auto tadOutput = output + outputTadOffsets[tadId];
-
-    LongType fCoords[SD_MAX_RANK], lCoords[SD_MAX_RANK];
-    LongType fOffset, lOffset;
-
-    // Input coordinates and offsets
-    INDEX2COORDS(elemIdx, tadRankInput, tadShapeInput, fCoords);
-    COORDS2INDEX(tadRankInput, strideInput, fCoords, fOffset);
-
-    INDEX2COORDS(numOfElemsToReverse - elemIdx - 1, tadRankInput, tadShapeInput, lCoords);
-    COORDS2INDEX(tadRankInput, strideInput, lCoords, lOffset);
-
-    auto v1 = tadInput[fOffset];
-    auto v2 = tadInput[lOffset];
-
-    LongType zfCoords[SD_MAX_RANK], zlCoords[SD_MAX_RANK];
-    LongType zfOffset, zlOffset;
-
-    // Output coordinates and offsets
-    INDEX2COORDS(elemIdx, tadRankOutput, tadShapeOutput, zfCoords);
-    COORDS2INDEX(tadRankOutput, strideOutput, zfCoords, zfOffset);
-
-    INDEX2COORDS(numOfElemsToReverse - elemIdx - 1, tadRankOutput, tadShapeOutput, zlCoords);
-    COORDS2INDEX(tadRankOutput, strideOutput, zlCoords, zlOffset);
-
-    // Store swapped values
-    tadOutput[zfOffset] = v2;
-    tadOutput[zlOffset] = v1;
+        const T v1 = tadInput[elemIdx];
+        const T v2 = tadInput[revIdx];
+        tadOutput[elemIdx] = v2;
+        tadOutput[revIdx] = v1;
+      }
+    }
+    if (odd) {
+      for (uint64_t t = tid; t < numTads; t += step) {
+        output[outputTadOffsets[t] + div] = input[inputTadOffsets[t] + div];
+      }
+    }
+    return;
   }
 
-  // Handle odd middle element
-  if (odd && threadIdx.x == 0) {
-    for (uint64_t e = blockIdx.x; e < numTads; e += gridDim.x) {
-      const auto tadInput = input + inputTadOffsets[e];
-      const auto tadOutput = output + outputTadOffsets[e];
+  if (rank1Both) {
+    const LongType inSt = shInStride[0];
+    const LongType outSt = shOutStride[0];
+    if (div > 0) {
+      for (uint64_t e = tid; e < rlimit; e += step) {
+        const uint64_t tadId = e / div;
+        const LongType elemIdx = static_cast<LongType>(e % div);
+        const LongType revIdx = static_cast<LongType>(numOfElemsToReverse - 1) - elemIdx;
 
-      LongType xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
-      LongType xOffset, zOffset;
+        const T* tadInput = input + inputTadOffsets[tadId];
+        T* tadOutput = output + outputTadOffsets[tadId];
 
-      // Coordinates and offsets for the middle element
-      INDEX2COORDS(numOfElemsToReverse / 2, tadRankInput, tadShapeInput, xCoords);
-      COORDS2INDEX(tadRankInput, strideInput, xCoords, xOffset);
+        const T v1 = tadInput[elemIdx * inSt];
+        const T v2 = tadInput[revIdx * inSt];
+        tadOutput[elemIdx * outSt] = v2;
+        tadOutput[revIdx * outSt] = v1;
+      }
+    }
+    if (odd) {
+      const LongType midIn = static_cast<LongType>(div) * inSt;
+      const LongType midOut = static_cast<LongType>(div) * outSt;
+      for (uint64_t t = tid; t < numTads; t += step) {
+        output[outputTadOffsets[t] + midOut] = input[inputTadOffsets[t] + midIn];
+      }
+    }
+    return;
+  }
 
-      INDEX2COORDS(numOfElemsToReverse / 2, tadRankOutput, tadShapeOutput, zCoords);
-      COORDS2INDEX(tadRankOutput, strideOutput, zCoords, zOffset);
+  auto computeOffset = [](uint64_t idx, int rank, const LongType* sh, const LongType* st) -> LongType {
+    LongType off = 0;
+    if (idx <= 0xFFFFFFFFULL) {
+      uint32_t rem = static_cast<uint32_t>(idx);
+      for (int d = rank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(sh[d]);
+        const uint32_t c = rem % dim;
+        rem /= dim;
+        off += static_cast<LongType>(c) * st[d];
+      }
+    } else {
+      uint64_t rem = idx;
+      for (int d = rank - 1; d >= 0; --d) {
+        const uint64_t dim = static_cast<uint64_t>(sh[d]);
+        const uint64_t c = rem % dim;
+        rem /= dim;
+        off += static_cast<LongType>(c) * st[d];
+      }
+    }
+    return off;
+  };
 
-      tadOutput[zOffset] = tadInput[xOffset];
+  if (div > 0) {
+    for (uint64_t e = tid; e < rlimit; e += step) {
+      const uint64_t tadId = e / div;
+      const uint64_t elemIdx = e % div;
+      const uint64_t revIdx = numOfElemsToReverse - elemIdx - 1;
+
+      const T* tadInput = input + inputTadOffsets[tadId];
+      T* tadOutput = output + outputTadOffsets[tadId];
+
+      LongType fOffset = 0, lOffset = 0, zfOffset = 0, zlOffset = 0;
+      if (sameShape) {
+        uint64_t rf = elemIdx;
+        uint64_t rl = revIdx;
+        for (int d = tadRankInput - 1; d >= 0; --d) {
+          const uint64_t dim = static_cast<uint64_t>(shInShape[d]);
+          const LongType cf = static_cast<LongType>(rf % dim);
+          rf /= dim;
+          const LongType cl = static_cast<LongType>(rl % dim);
+          rl /= dim;
+          fOffset += cf * shInStride[d];
+          lOffset += cl * shInStride[d];
+          zfOffset += cf * shOutStride[d];
+          zlOffset += cl * shOutStride[d];
+        }
+      } else {
+        fOffset = computeOffset(elemIdx, tadRankInput, shInShape, shInStride);
+        lOffset = computeOffset(revIdx, tadRankInput, shInShape, shInStride);
+        zfOffset = computeOffset(elemIdx, tadRankOutput, shOutShape, shOutStride);
+        zlOffset = computeOffset(revIdx, tadRankOutput, shOutShape, shOutStride);
+      }
+
+      const T v1 = tadInput[fOffset];
+      const T v2 = tadInput[lOffset];
+      tadOutput[zfOffset] = v2;
+      tadOutput[zlOffset] = v1;
+    }
+  }
+
+  if (odd) {
+    const LongType midIn = computeOffset(div, tadRankInput, shInShape, shInStride);
+    const LongType midOut = computeOffset(div, tadRankOutput, shOutShape, shOutStride);
+    for (uint64_t t = tid; t < numTads; t += step) {
+      output[outputTadOffsets[t] + midOut] = input[inputTadOffsets[t] + midIn];
     }
   }
 }
@@ -147,68 +230,162 @@ static SD_KERNEL void reverseArrayKernel(const void* input, const LongType* inpu
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  __shared__ const T* inputArr;
-  __shared__ T* outputArr;
-  __shared__ LongType rankInput, rankOutput;
-  __shared__ const LongType *inputShapeArr, *inputStride, *outputShapeArr, *outputStride;
+  const T* inputArr = reinterpret_cast<const T*>(input);
+  T* outputArr = reinterpret_cast<T*>(output);
+
+  __shared__ int rankInput, rankOutput;
+  __shared__ bool inDenseC, outDenseC, sameShape, rank1Both;
+  __shared__ LongType shInShape[SD_MAX_RANK], shInStride[SD_MAX_RANK];
+  __shared__ LongType shOutShape[SD_MAX_RANK], shOutStride[SD_MAX_RANK];
 
   if (threadIdx.x == 0) {
-    inputArr = reinterpret_cast<const T*>(input);
-    outputArr = reinterpret_cast<T*>(output);
+    rankInput = static_cast<int>(shape::rank(inputShape));
+    rankOutput = static_cast<int>(shape::rank(outputShape));
 
-    rankInput = shape::rank(inputShape);
-    rankOutput = shape::rank(outputShape);
+    const LongType* inputShapeArr = shape::shapeOf(inputShape);
+    const LongType* inputStride = shape::stride(inputShape);
+    const LongType* outputShapeArr = shape::shapeOf(outputShape);
+    const LongType* outputStride = shape::stride(outputShape);
 
-    inputShapeArr = shape::shapeOf(inputShape);
-    inputStride = shape::stride(inputShape);
-
-    outputShapeArr = shape::shapeOf(outputShape);
-    outputStride = shape::stride(outputShape);
+    for (int d = 0; d < rankInput; ++d) {
+      shInShape[d] = inputShapeArr[d];
+      shInStride[d] = inputStride[d];
+    }
+    for (int d = 0; d < rankOutput; ++d) {
+      shOutShape[d] = outputShapeArr[d];
+      shOutStride[d] = outputStride[d];
+    }
+    inDenseC = shape::isDenseRowMajor(inputShape);
+    outDenseC = shape::isDenseRowMajor(outputShape);
+    sameShape = (rankInput == rankOutput);
+    if (sameShape) {
+      for (int d = 0; d < rankInput; ++d) {
+        if (shInShape[d] != shOutShape[d]) {
+          sameShape = false;
+          break;
+        }
+      }
+    }
+    rank1Both = (rankInput == 1 && rankOutput == 1);
   }
   __syncthreads();
 
-  const auto odd = numOfElemsToReverse % 2 != 0;
-  const auto limit = numOfElemsToReverse / 2;
+  const bool odd = (numOfElemsToReverse & 1LL) != 0;
+  const LongType limit = numOfElemsToReverse / 2;
 
-  for (LongType e = tid; e < limit; e += step) {
-    LongType fCoords[SD_MAX_RANK], lCoords[SD_MAX_RANK];
-    LongType fOffset, lOffset;
-
-    // Input indices
-    INDEX2COORDS(e, rankInput, inputShapeArr, fCoords);
-    COORDS2INDEX(rankInput, inputStride, fCoords, fOffset);
-
-    INDEX2COORDS(numOfElemsToReverse - e - 1, rankInput, inputShapeArr, lCoords);
-    COORDS2INDEX(rankInput, inputStride, lCoords, lOffset);
-
-    auto v1 = inputArr[fOffset];
-    auto v2 = inputArr[lOffset];
-
-    LongType zfCoords[SD_MAX_RANK], zlCoords[SD_MAX_RANK];
-    LongType zfOffset, zlOffset;
-
-    // Output indices
-    INDEX2COORDS(e, rankOutput, outputShapeArr, zfCoords);
-    COORDS2INDEX(rankOutput, outputStride, zfCoords, zfOffset);
-
-    INDEX2COORDS(numOfElemsToReverse - e - 1, rankOutput, outputShapeArr, zlCoords);
-    COORDS2INDEX(rankOutput, outputStride, zlCoords, zlOffset);
-
-    outputArr[zfOffset] = v2;
-    outputArr[zlOffset] = v1;
+  if (inDenseC && outDenseC) {
+    for (LongType e = tid; e < limit; e += step) {
+      const LongType rev = numOfElemsToReverse - e - 1;
+      const T v1 = inputArr[e];
+      const T v2 = inputArr[rev];
+      outputArr[e] = v2;
+      outputArr[rev] = v1;
+    }
+    if (odd && tid == 0) {
+      outputArr[limit] = inputArr[limit];
+    }
+    return;
   }
 
-  // Handle the odd middle element if applicable
+  if (rank1Both) {
+    const LongType inSt = shInStride[0];
+    const LongType outSt = shOutStride[0];
+    for (LongType e = tid; e < limit; e += step) {
+      const LongType rev = numOfElemsToReverse - e - 1;
+      const T v1 = inputArr[e * inSt];
+      const T v2 = inputArr[rev * inSt];
+      outputArr[e * outSt] = v2;
+      outputArr[rev * outSt] = v1;
+    }
+    if (odd && tid == 0) {
+      outputArr[limit * outSt] = inputArr[limit * inSt];
+    }
+    return;
+  }
+
+  auto computeOffset = [](LongType idx, int rank, const LongType* sh, const LongType* st) -> LongType {
+    LongType off = 0;
+    if (idx <= 0xFFFFFFFFLL) {
+      uint32_t rem = static_cast<uint32_t>(idx);
+      for (int d = rank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(sh[d]);
+        const uint32_t c = rem % dim;
+        rem /= dim;
+        off += static_cast<LongType>(c) * st[d];
+      }
+    } else {
+      LongType rem = idx;
+      for (int d = rank - 1; d >= 0; --d) {
+        const LongType dim = sh[d];
+        const LongType c = rem % dim;
+        rem /= dim;
+        off += c * st[d];
+      }
+    }
+    return off;
+  };
+
+  if (sameShape) {
+    if (numOfElemsToReverse <= 0xFFFFFFFFLL) {
+      for (LongType e = tid; e < limit; e += step) {
+        uint32_t rf = static_cast<uint32_t>(e);
+        uint32_t rl = static_cast<uint32_t>(numOfElemsToReverse - e - 1);
+        LongType fOffset = 0, lOffset = 0, zfOffset = 0, zlOffset = 0;
+        for (int d = rankInput - 1; d >= 0; --d) {
+          const uint32_t dim = static_cast<uint32_t>(shInShape[d]);
+          const LongType cf = static_cast<LongType>(rf % dim);
+          rf /= dim;
+          const LongType cl = static_cast<LongType>(rl % dim);
+          rl /= dim;
+          fOffset += cf * shInStride[d];
+          lOffset += cl * shInStride[d];
+          zfOffset += cf * shOutStride[d];
+          zlOffset += cl * shOutStride[d];
+        }
+        const T v1 = inputArr[fOffset];
+        const T v2 = inputArr[lOffset];
+        outputArr[zfOffset] = v2;
+        outputArr[zlOffset] = v1;
+      }
+    } else {
+      for (LongType e = tid; e < limit; e += step) {
+        LongType rf = e;
+        LongType rl = numOfElemsToReverse - e - 1;
+        LongType fOffset = 0, lOffset = 0, zfOffset = 0, zlOffset = 0;
+        for (int d = rankInput - 1; d >= 0; --d) {
+          const LongType dim = shInShape[d];
+          const LongType cf = rf % dim;
+          rf /= dim;
+          const LongType cl = rl % dim;
+          rl /= dim;
+          fOffset += cf * shInStride[d];
+          lOffset += cl * shInStride[d];
+          zfOffset += cf * shOutStride[d];
+          zlOffset += cl * shOutStride[d];
+        }
+        const T v1 = inputArr[fOffset];
+        const T v2 = inputArr[lOffset];
+        outputArr[zfOffset] = v2;
+        outputArr[zlOffset] = v1;
+      }
+    }
+  } else {
+    for (LongType e = tid; e < limit; e += step) {
+      const LongType rev = numOfElemsToReverse - e - 1;
+      const LongType fOffset = computeOffset(e, rankInput, shInShape, shInStride);
+      const LongType lOffset = computeOffset(rev, rankInput, shInShape, shInStride);
+      const T v1 = inputArr[fOffset];
+      const T v2 = inputArr[lOffset];
+      const LongType zfOffset = computeOffset(e, rankOutput, shOutShape, shOutStride);
+      const LongType zlOffset = computeOffset(rev, rankOutput, shOutShape, shOutStride);
+      outputArr[zfOffset] = v2;
+      outputArr[zlOffset] = v1;
+    }
+  }
+
   if (odd && tid == 0) {
-    LongType xCoords[SD_MAX_RANK], zCoords[SD_MAX_RANK];
-    LongType xOffset, zOffset;
-
-    INDEX2COORDS(limit, rankInput, inputShapeArr, xCoords);
-    COORDS2INDEX(rankInput, inputStride, xCoords, xOffset);
-
-    INDEX2COORDS(limit, rankOutput, outputShapeArr, zCoords);
-    COORDS2INDEX(rankOutput, outputStride, zCoords, zOffset);
-
+    const LongType xOffset = computeOffset(limit, rankInput, shInShape, shInStride);
+    const LongType zOffset = computeOffset(limit, rankOutput, shOutShape, shOutStride);
     outputArr[zOffset] = inputArr[xOffset];
   }
 }
@@ -216,16 +393,16 @@ static SD_KERNEL void reverseArrayKernel(const void* input, const LongType* inpu
 template <typename T>
 static void reverseTad(LaunchContext* context, NDArray* input, NDArray* output,
                        const LongType* inputTadShape, const LongType* inputTadOffsets,
-                       const LongType* outputTadShape, const LongType* outputTadOffsets, uint64_t tadLength) {
+                       const LongType* outputTadShape, const LongType* outputTadOffsets,
+                       uint64_t numOfElemsToReverse, uint64_t numTads) {
   auto stream = context->getCudaStream();
   dim3 launchDims = getLaunchDims("reverse");
 
-  reverseTadKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(input->specialBuffer(), input->specialShapeInfo(),
-                                                   output->specialBuffer(), output->specialShapeInfo(), inputTadShape,
-                                                   inputTadOffsets, outputTadShape, outputTadOffsets, input->lengthOf(),
-                                                   tadLength, input->lengthOf() / tadLength);
+  reverseTadKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      input->specialBuffer(), input->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(),
+      inputTadShape, inputTadOffsets, outputTadShape, outputTadOffsets,
+      static_cast<uint64_t>(input->lengthOf()), numOfElemsToReverse, numTads);
   sd::DebugHelper::checkErrorCode(stream, "reverseTadKernel failed");
-
 }
 
 template <typename T>
@@ -286,18 +463,17 @@ static void reverseSequence_(LaunchContext* context, NDArray* input, NDArray* se
               inSub->specialBuffer(), inSub->specialShapeInfo(),
               outSub->specialBuffer(), outSub->specialShapeInfo(), numOfReverse);
         } else {
-          auto inInnerSet = inSub->allTensorsAlongDimension({seqDim});
-          auto outInnerSet = outSub->allTensorsAlongDimension({seqDim});
-          for (int j = 0; j < inInnerSet.size(); ++j) {
-            auto inArr = inInnerSet.at(j);
-            auto outArr = outInnerSet.at(j);
-            LongType numOfReverse = numOfElemsToReverse;
-            if (numOfReverse == 0) numOfReverse = inArr->lengthOf();
-
-            reverseArrayKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-                inArr->specialBuffer(), inArr->specialShapeInfo(),
-                outArr->specialBuffer(), outArr->specialShapeInfo(), numOfReverse);
-          }
+          auto packIn = ConstantTadHelper::getInstance().tadForDimensions(inSub->shapeInfo(), seqDim);
+          auto packOut = ConstantTadHelper::getInstance().tadForDimensions(outSub->shapeInfo(), seqDim);
+          const uint64_t numTads = static_cast<uint64_t>(packIn->numberOfTads());
+          const uint64_t tadLen = static_cast<uint64_t>(shape::length(packIn->primaryShapeInfo()));
+          const uint64_t numOfReverse =
+              (numOfElemsToReverse == 0) ? tadLen : static_cast<uint64_t>(numOfElemsToReverse);
+          reverseTadKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+              inSub->specialBuffer(), inSub->specialShapeInfo(), outSub->specialBuffer(), outSub->specialShapeInfo(),
+              packIn->specialShapeInfo(), packIn->specialOffsets(), packOut->specialShapeInfo(),
+              packOut->specialOffsets(), static_cast<uint64_t>(inSub->lengthOf()), numOfReverse, numTads);
+          sd::DebugHelper::checkErrorCode(stream, "reverseTadKernel failed");
         }
       }
     }
@@ -333,22 +509,32 @@ void reverseSequence(LaunchContext* context, NDArray* input, NDArray* seqLengths
 
 //////////////////////////////////////////////////////////////////////////
 void reverse(LaunchContext* context, NDArray* input, NDArray* output, const std::vector<LongType>* intArgs) {
+  if (input->isEmpty() || input->lengthOf() == 0) return;
+
+  if (intArgs == nullptr || intArgs->empty()) {
+    if (output->specialBuffer() != input->specialBuffer()) {
+      output->assign(input);
+    }
+    return;
+  }
+
   NDArray::prepareSpecialUse({output}, {input});
 
-  auto listIn = input->allTensorsAlongDimension(*intArgs);
-  auto listOut = output->allTensorsAlongDimension(*intArgs);
-
-  auto stream = context->getCudaStream();
-  dim3 launchDims = getLaunchDims("reverse");
-
-  if (listIn.size() == 1) {
+  if (input->rankOf() == 0) {
     BUILD_SINGLE_SELECTOR(input->dataType(), reverseArray, (context, input, output, 0), SD_COMMON_TYPES);
   } else {
-    for (int i = 0; i < listIn.size(); ++i) {
-      auto inArr = listIn.at(i);
-      auto outArr = listOut.at(i);
-      BUILD_SINGLE_SELECTOR(input->dataType(), reverseArray,
-          (context, inArr, outArr, 0), SD_COMMON_TYPES);
+    std::vector<LongType> dims(*intArgs);
+    auto packIn = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), &dims);
+    auto packOut = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &dims);
+    if (packIn->numberOfTads() <= 1) {
+      BUILD_SINGLE_SELECTOR(input->dataType(), reverseArray, (context, input, output, 0), SD_COMMON_TYPES);
+    } else {
+      const uint64_t tadLen = static_cast<uint64_t>(shape::length(packIn->primaryShapeInfo()));
+      const uint64_t numTads = static_cast<uint64_t>(packIn->numberOfTads());
+      BUILD_SINGLE_SELECTOR(input->dataType(), reverseTad,
+                            (context, input, output, packIn->specialShapeInfo(), packIn->specialOffsets(),
+                             packOut->specialShapeInfo(), packOut->specialOffsets(), tadLen, numTads),
+                            SD_COMMON_TYPES);
     }
   }
 
