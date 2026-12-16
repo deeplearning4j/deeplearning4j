@@ -62,6 +62,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -191,6 +192,32 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private volatile MultiLoraAdapterRegistry adapterRegistry;
         private volatile boolean captureSlotHiddenStates;
         private final Map<Integer, INDArray> latestSlotHiddenStates = new ConcurrentHashMap<>();
+        private static final int MAX_LORA_PACK_CACHE_ENTRIES = 128;
+        private final Map<String, CachedLoraBatchPair> loraPackCache = new LinkedHashMap<>();
+        private long loraPackCacheRegistryVersion = -1L;
+        private final AtomicLong loraPackCacheHits = new AtomicLong(0L);
+        private final AtomicLong sgmvSegmentsExecuted = new AtomicLong(0L);
+        private final AtomicLong sgmvZeroPadWorkSaved = new AtomicLong(0L);
+
+        private static final class CachedLoraBatchPair implements AutoCloseable {
+            final INDArray batchA;
+            final INDArray batchB;
+
+            CachedLoraBatchPair(INDArray batchA, INDArray batchB) {
+                this.batchA = batchA;
+                this.batchB = batchB;
+            }
+
+            @Override
+            public void close() {
+                if (batchA != null && !batchA.wasClosed()) {
+                    batchA.close();
+                }
+                if (batchB != null && !batchB.wasClosed()) {
+                    batchB.close();
+                }
+            }
+        }
 
         public PagedSameDiffStepBackend(SameDiff prefillGraph,
                                         SameDiff pagedDecodeGraph,
@@ -215,10 +242,33 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
         public void setAdapterRegistry(MultiLoraAdapterRegistry adapterRegistry) {
             this.adapterRegistry = adapterRegistry;
+            clearLoraPackCache();
         }
 
         public MultiLoraAdapterRegistry getAdapterRegistry() {
             return adapterRegistry;
+        }
+
+        public long getLoraPackCacheHits() {
+            return loraPackCacheHits.get();
+        }
+
+        public long getSgmvSegmentsExecuted() {
+            return sgmvSegmentsExecuted.get();
+        }
+
+        public long getSgmvZeroPadWorkSaved() {
+            return sgmvZeroPadWorkSaved.get();
+        }
+
+        public synchronized void clearLoraPackCache() {
+            for (CachedLoraBatchPair pair : loraPackCache.values()) {
+                if (pair != null) {
+                    pair.close();
+                }
+            }
+            loraPackCache.clear();
+            loraPackCacheRegistryVersion = -1L;
         }
 
         public void setCaptureSlotHiddenStates(boolean capture) {
@@ -531,6 +581,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
                                 pagedDecodeGraph, feeds, toClose, "lora_q", "blk." + layer + ".attn_q",
                                 layer, bucketB, activeCount, adapterIds, adapterRegistry);
                         feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_q_a", "blk." + layer + ".attn_q_a",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_q_b", "blk." + layer + ".attn_q_b",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
+                                pagedDecodeGraph, feeds, toClose, "lora_kv_a", "blk." + layer + ".attn_kv_a_mqa",
+                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
+                        feedInGraphPerLayerLoraIfPresent(
                                 pagedDecodeGraph, feeds, toClose, "lora_k", "blk." + layer + ".attn_k",
                                 layer, bucketB, activeCount, adapterIds, adapterRegistry);
                         feedInGraphPerLayerLoraIfPresent(
@@ -596,7 +655,12 @@ public class ContinuousBatchEngine implements AutoCloseable {
                             }
                         }
                         if (adapterRegistry != null && adapterIds != null) {
-                            applyGroupedLoraDeltas(activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
+                            MultiLoraSgmv.SgmvStepStats sgmvStats = applyGroupedLoraDeltas(
+                                    activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
+                            if (sgmvStats.getSegmentsExecuted() > 0) {
+                                sgmvSegmentsExecuted.addAndGet(sgmvStats.getSegmentsExecuted());
+                                sgmvZeroPadWorkSaved.addAndGet(sgmvStats.getZeroPadWorkSaved());
+                            }
                         }
                         return activeLogits;
                     } finally {
@@ -637,7 +701,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
             return false;
         }
 
-        private static void feedInGraphPerLayerLoraIfPresent(
+        private synchronized void feedInGraphPerLayerLoraIfPresent(
                 SameDiff graph, Map<String, INDArray> feeds, List<INDArray> toClose,
                 String tag, String targetKey, int layerIdx, int bucketB, int activeCount,
                 String[] adapterIds, MultiLoraAdapterRegistry registry) {
@@ -654,112 +718,81 @@ public class ContinuousBatchEngine implements AutoCloseable {
             long outDim = bShape != null && bShape.length >= 3 && bShape[2] > 0 ? bShape[2] : 0L;
             DataType factorDtype = aVar.dataType() != null ? aVar.dataType() : DataType.FLOAT;
 
+            long regVersion = registry == null ? 0L : registry.getVersion();
+            if (loraPackCacheRegistryVersion != regVersion) {
+                clearLoraPackCache();
+                loraPackCacheRegistryVersion = regVersion;
+            }
+
+            StringBuilder sig = new StringBuilder(aName.length() + 32);
+            sig.append(aName).append('|').append(bucketB).append('|').append(factorDtype.name()).append('|');
+            int effectiveActive = adapterIds == null ? 0 : Math.min(activeCount, adapterIds.length);
             int maxRank = 1;
-            if (registry != null && adapterIds != null) {
-                for (int i = 0; i < Math.min(activeCount, adapterIds.length); i++) {
-                    MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(adapterIds[i]);
-                    MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
-                    if (pair != null) {
-                        maxRank = Math.max(maxRank, (int) pair.getRank());
-                        if (inDim <= 0L) inDim = pair.getInputDim();
-                        if (outDim <= 0L) outDim = pair.getOutputDim();
-                    }
+            for (int i = 0; i < effectiveActive; i++) {
+                String rawId = adapterIds[i];
+                String id = (rawId == null || rawId.isBlank()) ? "" : rawId.trim();
+                MultiLoraAdapterRegistry.LoraAdapter adapter = (registry == null || id.isEmpty()) ? null : registry.get(id);
+                MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
+                if (pair != null) {
+                    sig.append(i).append('=').append(id).append(';');
+                    maxRank = Math.max(maxRank, (int) pair.getRank());
+                    if (inDim <= 0L) inDim = pair.getInputDim();
+                    if (outDim <= 0L) outDim = pair.getOutputDim();
                 }
             }
             if (inDim <= 0L || outDim <= 0L) {
                 return;
             }
+            String cacheKey = sig.toString();
+            CachedLoraBatchPair cached = loraPackCache.get(cacheKey);
+            if (cached != null && !cached.batchA.wasClosed() && !cached.batchB.wasClosed()) {
+                loraPackCacheHits.incrementAndGet();
+                feeds.put(aName, cached.batchA);
+                feeds.put(bName, cached.batchB);
+                return;
+            }
+
             INDArray batchA = Nd4j.zeros(factorDtype, bucketB, inDim, maxRank);
             INDArray batchB = Nd4j.zeros(factorDtype, bucketB, maxRank, outDim);
             if (registry != null && adapterIds != null) {
-                for (int i = 0; i < Math.min(activeCount, adapterIds.length); i++) {
+                for (int i = 0; i < effectiveActive; i++) {
                     MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(adapterIds[i]);
                     MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
                     if (pair == null || pair.getInputDim() != inDim || pair.getOutputDim() != outDim) {
                         continue;
                     }
                     long r = pair.getRank();
-                    INDArray aSrc = pair.getLoraA().dataType() == factorDtype
-                            ? pair.getLoraA() : pair.getLoraA().castTo(factorDtype);
-                    INDArray bScaled = pair.getLoraB().mul(pair.getScale());
-                    INDArray bSrc = bScaled.dataType() == factorDtype ? bScaled : bScaled.castTo(factorDtype);
-                    try {
-                        batchA.get(NDArrayIndex.point(i), NDArrayIndex.all(), NDArrayIndex.interval(0, r)).assign(aSrc);
-                        batchB.get(NDArrayIndex.point(i), NDArrayIndex.interval(0, r), NDArrayIndex.all()).assign(bSrc);
-                    } finally {
-                        if (aSrc != pair.getLoraA() && !aSrc.wasClosed()) aSrc.close();
-                        if (bSrc != bScaled && !bSrc.wasClosed()) bSrc.close();
-                        if (!bScaled.wasClosed()) bScaled.close();
-                    }
+                    INDArray aSrc = pair.getLoraA(factorDtype);
+                    INDArray bSrc = pair.getScaledLoraB(factorDtype);
+                    batchA.get(NDArrayIndex.point(i), NDArrayIndex.all(), NDArrayIndex.interval(0, r)).assign(aSrc);
+                    batchB.get(NDArrayIndex.point(i), NDArrayIndex.interval(0, r), NDArrayIndex.all()).assign(bSrc);
                 }
             }
+            if (loraPackCache.size() >= MAX_LORA_PACK_CACHE_ENTRIES) {
+                String oldestKey = loraPackCache.keySet().iterator().next();
+                CachedLoraBatchPair evicted = loraPackCache.remove(oldestKey);
+                if (evicted != null) {
+                    evicted.close();
+                }
+            }
+            loraPackCache.put(cacheKey, new CachedLoraBatchPair(batchA, batchB));
             feeds.put(aName, batchA);
             feeds.put(bName, batchB);
-            toClose.add(batchA);
-            toClose.add(batchB);
         }
 
-        private static void applyGroupedLoraDeltas(INDArray activeLogits,
-                                                   INDArray finalHidden,
-                                                   int activeCount,
-                                                   String[] adapterIds,
-                                                   MultiLoraAdapterRegistry registry) {
-            Map<String, List<Integer>> lanesByAdapter = new LinkedHashMap<>();
-            for (int i = 0; i < Math.min(activeCount, adapterIds.length); i++) {
-                String id = adapterIds[i];
-                if (id != null && !id.isBlank() && registry.contains(id)) {
-                    lanesByAdapter.computeIfAbsent(id.trim(), k -> new ArrayList<>()).add(i);
-                }
+        private static MultiLoraSgmv.SgmvStepStats applyGroupedLoraDeltas(INDArray activeLogits,
+                                                                          INDArray finalHidden,
+                                                                          int activeCount,
+                                                                          String[] adapterIds,
+                                                                          MultiLoraAdapterRegistry registry) {
+            MultiLoraSgmv.SgmvStepStats total = MultiLoraSgmv.SgmvStepStats.EMPTY;
+            if (finalHidden != null) {
+                total = total.plus(MultiLoraSgmv.applyLmHeadInPlace(
+                        finalHidden, activeLogits, activeCount, adapterIds, registry));
             }
-            for (Map.Entry<String, List<Integer>> entry : lanesByAdapter.entrySet()) {
-                MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(entry.getKey());
-                if (adapter == null) {
-                    continue;
-                }
-                List<Integer> lanes = entry.getValue();
-                if (adapter.getLmHeadAdapter() != null && finalHidden != null) {
-                    INDArray[] hiddenRows = new INDArray[lanes.size()];
-                    try {
-                        for (int g = 0; g < lanes.size(); g++) {
-                            int laneIdx = lanes.get(g);
-                            INDArray rowView = finalHidden.rank() == 3
-                                    ? finalHidden.get(NDArrayIndex.point(laneIdx), NDArrayIndex.point(0), NDArrayIndex.all())
-                                    : finalHidden.getRow(laneIdx);
-                            INDArray rowCopy = rowView.dup('c');
-                            hiddenRows[g] = rowCopy.reshape(1, rowCopy.length());
-                        }
-                        try (INDArray groupedX = hiddenRows.length == 1 ? hiddenRows[0].dup('c') : Nd4j.concat(0, hiddenRows);
-                             INDArray groupedDelta = adapter.getLmHeadAdapter().computeDelta(groupedX)) {
-                            for (int g = 0; g < lanes.size(); g++) {
-                                activeLogits.getRow(lanes.get(g)).addi(groupedDelta.getRow(g));
-                            }
-                        }
-                    } finally {
-                        for (INDArray r : hiddenRows) {
-                            if (r != null && !r.wasClosed()) r.close();
-                        }
-                    }
-                }
-                if (adapter.getLogitAdapter() != null) {
-                    INDArray[] logitRows = new INDArray[lanes.size()];
-                    try {
-                        for (int g = 0; g < lanes.size(); g++) {
-                            INDArray rowCopy = activeLogits.getRow(lanes.get(g)).dup('c');
-                            logitRows[g] = rowCopy.reshape(1, rowCopy.length());
-                        }
-                        try (INDArray groupedX = logitRows.length == 1 ? logitRows[0].dup('c') : Nd4j.concat(0, logitRows);
-                             INDArray groupedDelta = adapter.getLogitAdapter().computeDelta(groupedX)) {
-                            for (int g = 0; g < lanes.size(); g++) {
-                                activeLogits.getRow(lanes.get(g)).addi(groupedDelta.getRow(g));
-                            }
-                        }
-                    } finally {
-                        for (INDArray r : logitRows) {
-                            if (r != null && !r.wasClosed()) r.close();
-                        }
-                    }
-                }
-            }
+            total = total.plus(MultiLoraSgmv.applyLogitsInPlace(
+                    activeLogits, activeCount, adapterIds, registry));
+            return total;
         }
 
         private static INDArray buildChunkCausalMask(int startPosition, int chunkLen) {
@@ -2668,7 +2701,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
             speculativeProposer = null;
         }
         if (backend instanceof PagedSameDiffStepBackend) {
-            ((PagedSameDiffStepBackend) backend).clearSlotHiddenStates();
+            PagedSameDiffStepBackend pagedBackend = (PagedSameDiffStepBackend) backend;
+            pagedBackend.clearSlotHiddenStates();
+            pagedBackend.clearLoraPackCache();
         }
         adapterRegistry.close();
         for (RequestMeta meta : requestMetas.values()) {

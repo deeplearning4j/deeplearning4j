@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Thread-safe runtime registry for multi-LoRA adapters served concurrently over a single shared
@@ -60,6 +61,8 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
         private final INDArray loraA;
         private final INDArray loraB;
         private final float scale;
+        private final Map<DataType, INDArray> cachedAByDtype = new ConcurrentHashMap<>();
+        private final Map<DataType, INDArray> cachedScaledBByDtype = new ConcurrentHashMap<>();
 
         public LoraMatrixPair(INDArray loraA, INDArray loraB, float scale) {
             this.loraA = Objects.requireNonNull(loraA, "loraA");
@@ -87,17 +90,49 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
         }
 
         /**
+         * Return {@code loraA} cast to {@code dtype} (cached for the lifetime of this pair).
+         * Caller MUST NOT close the returned {@link INDArray}.
+         */
+        public INDArray getLoraA(DataType dtype) {
+            DataType target = dtype == null ? loraA.dataType() : dtype;
+            if (loraA.dataType() == target) {
+                return loraA;
+            }
+            return cachedAByDtype.computeIfAbsent(target, t -> loraA.castTo(t));
+        }
+
+        /**
+         * Return pre-scaled {@code loraB * scale} in {@code dtype} (cached for the lifetime of
+         * this pair). Caller MUST NOT close the returned {@link INDArray}.
+         */
+        public INDArray getScaledLoraB(DataType dtype) {
+            DataType target = dtype == null ? loraB.dataType() : dtype;
+            if (scale == 1.0f && loraB.dataType() == target) {
+                return loraB;
+            }
+            return cachedScaledBByDtype.computeIfAbsent(target, t -> {
+                INDArray bCast = loraB.dataType() == t ? loraB : loraB.castTo(t);
+                if (scale == 1.0f) {
+                    return bCast;
+                }
+                INDArray scaled = bCast.mul(scale);
+                if (bCast != loraB && !bCast.wasClosed()) {
+                    bCast.close();
+                }
+                return scaled;
+            });
+        }
+
+        /**
          * Compute {@code ((x @ loraA) @ loraB) * scale} for a grouped batch {@code x} of shape
          * {@code [groupBatch, inputDim]}. Caller owns and must close the returned {@link INDArray}.
          */
         public INDArray computeDelta(INDArray x) {
-            INDArray xCast = x.dataType() == loraA.dataType() ? x : x.castTo(loraA.dataType());
+            DataType computeDtype = loraA.dataType();
+            INDArray xCast = x.dataType() == computeDtype ? x : x.castTo(computeDtype);
             boolean closeXCast = xCast != x;
-            try (INDArray lowRank = xCast.mmul(loraA)) {
-                INDArray delta = lowRank.mmul(loraB);
-                if (scale != 1.0f) {
-                    delta.muli(scale);
-                }
+            try (INDArray lowRank = xCast.mmul(getLoraA(computeDtype))) {
+                INDArray delta = lowRank.mmul(getScaledLoraB(computeDtype));
                 if (delta.dataType() != x.dataType()) {
                     INDArray cast = delta.castTo(x.dataType());
                     delta.close();
@@ -113,6 +148,18 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
 
         @Override
         public void close() {
+            for (INDArray cached : cachedAByDtype.values()) {
+                if (cached != null && cached != loraA && !cached.wasClosed()) {
+                    cached.close();
+                }
+            }
+            cachedAByDtype.clear();
+            for (INDArray cached : cachedScaledBByDtype.values()) {
+                if (cached != null && cached != loraB && !cached.wasClosed()) {
+                    cached.close();
+                }
+            }
+            cachedScaledBByDtype.clear();
             if (!loraA.wasClosed()) {
                 loraA.close();
             }
@@ -235,11 +282,18 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final Map<String, LoraAdapter> adapters = new ConcurrentHashMap<>();
+    private final AtomicLong version = new AtomicLong(0L);
+
+    /** Monotonic mutation version incremented on every register/unregister/close. */
+    public long getVersion() {
+        return version.get();
+    }
 
     /** Register (or atomically replace) a LoRA adapter by ID. */
     public void register(LoraAdapter adapter) {
         Objects.requireNonNull(adapter, "adapter");
         LoraAdapter prev = adapters.put(adapter.getAdapterId(), adapter);
+        version.incrementAndGet();
         if (prev != null && prev != adapter) {
             prev.close();
         }
@@ -404,6 +458,9 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
             if (dot > 0) {
                 String layer = rest.substring(0, dot);
                 String mod = rest.substring(dot + 1);
+                if (mod.endsWith("q_a_proj")) return "blk." + layer + ".attn_q_a";
+                if (mod.endsWith("q_b_proj")) return "blk." + layer + ".attn_q_b";
+                if (mod.endsWith("kv_a_proj_with_mqa")) return "blk." + layer + ".attn_kv_a_mqa";
                 if (mod.endsWith("q_proj")) return "blk." + layer + ".attn_q";
                 if (mod.endsWith("k_proj")) return "blk." + layer + ".attn_k";
                 if (mod.endsWith("v_proj")) return "blk." + layer + ".attn_v";
@@ -511,6 +568,7 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
         }
         LoraAdapter removed = adapters.remove(adapterId.trim());
         if (removed != null) {
+            version.incrementAndGet();
             removed.close();
             return true;
         }

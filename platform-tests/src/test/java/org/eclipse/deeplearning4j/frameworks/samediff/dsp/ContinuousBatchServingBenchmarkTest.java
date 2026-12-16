@@ -28,6 +28,7 @@ import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.DisaggregatedPrefillDecodeRouter;
 import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
+import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraSgmv;
 import org.eclipse.deeplearning4j.llm.generation.batch.TensorParallelBatchCoordinator;
 import org.eclipse.deeplearning4j.llm.generation.constraint.JsonSchemaConstraint;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
@@ -42,12 +43,17 @@ import org.nd4j.ggml.architecture.DeepSeek2Architecture;
 import org.nd4j.ggml.architecture.GemmaArchitecture;
 import org.nd4j.ggml.architecture.LLaMAArchitecture;
 import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.convert.GGMLToSameDiffConverter;
+import org.nd4j.ggml.format.GGMLDataType;
 import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.format.GGUFReader;
+import org.nd4j.ggml.format.GGUFWriter;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -330,10 +336,18 @@ public class ContinuousBatchServingBenchmarkTest {
 
         try (TensorParallelBatchCoordinator tp = new TensorParallelBatchCoordinator(2)) {
             // Verify column-parallel lm_head sharding + AllGather == full matmul
+            // Replicate x across ranks so multi-GPU backends (e.g. Vulkan device 0 + device 1)
+            // never race migrating a single shared DataBuffer across two devices concurrently.
             INDArray refOut = x.mmul(fullLmHead.transpose());
-            List<INDArray> colPartials = tp.executeOnAllRanks(List.of(
-                    () -> x.mmul(colShards[0].transpose()),
-                    () -> x.mmul(colShards[1].transpose())));
+            INDArray[] xRep = TensorParallelBatchCoordinator.replicate(x, 2);
+            List<INDArray> colPartials;
+            try {
+                colPartials = tp.executeOnAllRanks(List.of(
+                        () -> xRep[0].mmul(colShards[0].transpose()),
+                        () -> xRep[1].mmul(colShards[1].transpose())));
+            } finally {
+                for (INDArray copy : xRep) copy.close();
+            }
             INDArray gathered = tp.allGatherLastDim(colPartials.toArray(new INDArray[0]), true);
             assertEquals(0.0, Transforms.abs(refOut.sub(gathered)).maxNumber().doubleValue(), 1e-4,
                     "Column-parallel AllGather must match unsharded matmul");
@@ -1022,6 +1036,332 @@ public class ContinuousBatchServingBenchmarkTest {
         assertFalse(schema.isAccepting("{\"action\":\"buy\",\"qty\":10} extra"), "Trailing tokens after root must be rejected");
     }
 
+    @Test
+    @DisplayName("DeepSeek2 MLA runtime LoRA hooks and Punica mixed-rank zero-padding SGMV")
+    void deepSeek2PagedDecodeRuntimeLoraHooksAndMixedRankSgmv() {
+        int kvLoraRank = 8;
+        int qLoraRank = 8;
+        int ropeDims = 4;
+        int nopeDims = 4;
+        int valueDims = 4;
+        int keyLenMla = nopeDims + ropeDims;
+
+        GGMLMetadata dsMeta = GGMLMetadata.builder()
+                .architecture("deepseek2")
+                .numLayers(1)
+                .hiddenSize(HIDDEN)
+                .numAttentionHeads(NUM_HEADS)
+                .numKVHeads(NUM_HEADS)
+                .intermediateSize(FF_DIM)
+                .contextLength(32)
+                .vocabSize(VOCAB)
+                .ropeDimensionCount(ropeDims)
+                .expertCount(4)
+                .expertUsedCount(2)
+                .build();
+        dsMeta.getRawMetadata().put("deepseek2.attention.kv_lora_rank", kvLoraRank);
+        dsMeta.getRawMetadata().put("deepseek2.attention.q_lora_rank", qLoraRank);
+        dsMeta.getRawMetadata().put("deepseek2.attention.key_length_mla", keyLenMla);
+        dsMeta.getRawMetadata().put("deepseek2.attention.value_length_mla", valueDims);
+        dsMeta.getRawMetadata().put("deepseek2.leading_dense_block_count", 1);
+
+        Map<String, INDArray> dsWeights = new HashMap<>();
+        dsWeights.put("token_embd.weight", detWeight(201, VOCAB, HIDDEN));
+        dsWeights.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN));
+        dsWeights.put("output.weight", detWeight(202, VOCAB, HIDDEN));
+        dsWeights.put("blk.0.attn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN));
+        dsWeights.put("blk.0.attn_q_a.weight", detWeight(203, qLoraRank, HIDDEN));
+        dsWeights.put("blk.0.attn_q_a_norm.weight", Nd4j.ones(DataType.FLOAT, qLoraRank));
+        dsWeights.put("blk.0.attn_q_b.weight", detWeight(204, NUM_HEADS * keyLenMla, qLoraRank));
+        dsWeights.put("blk.0.attn_kv_a_mqa.weight", detWeight(205, kvLoraRank + ropeDims, HIDDEN));
+        dsWeights.put("blk.0.attn_kv_a_norm.weight", Nd4j.ones(DataType.FLOAT, kvLoraRank));
+        dsWeights.put("blk.0.attn_k_b.weight", detWeight(206, NUM_HEADS, kvLoraRank, nopeDims));
+        dsWeights.put("blk.0.attn_v_b.weight", detWeight(207, NUM_HEADS, valueDims, kvLoraRank));
+        dsWeights.put("blk.0.attn_output.weight", detWeight(208, HIDDEN, NUM_HEADS * valueDims));
+        dsWeights.put("blk.0.ffn_norm.weight", Nd4j.ones(DataType.FLOAT, HIDDEN));
+        dsWeights.put("blk.0.ffn_gate.weight", detWeight(209, FF_DIM, HIDDEN));
+        dsWeights.put("blk.0.ffn_up.weight", detWeight(210, FF_DIM, HIDDEN));
+        dsWeights.put("blk.0.ffn_down.weight", detWeight(211, HIDDEN, FF_DIM));
+
+        DeepSeek2Architecture ds2 = new DeepSeek2Architecture();
+        ConversionOptions baseOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(false)
+                .build();
+        ConversionOptions loraOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(true)
+                .build();
+
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(32)
+                .blockSize(BLOCK_SIZE)
+                .prefillChunkSize(8)
+                .enablePrefixSharing(false)
+                .ropeFreqBase(10000.0)
+                .ropeFreqScale(1.0)
+                .ropeRotaryDims(ropeDims)
+                .build();
+
+        try (SameDiff prefill = ds2.buildGraph(dsMeta, cloneWeights(dsWeights), baseOpts);
+             SameDiff pagedHooked = ds2.buildPagedDecodeGraph(dsMeta, cloneWeights(dsWeights), loraOpts)) {
+            assertTrue(pagedHooked.hasVariable("lora_q_a_a.0"));
+            assertTrue(pagedHooked.hasVariable("lora_q_b_a.0"));
+            assertTrue(pagedHooked.hasVariable("lora_kv_a_a.0"));
+            assertTrue(pagedHooked.hasVariable("lora_o_a.0"));
+            assertTrue(pagedHooked.hasVariable("lora_gate_a.0"));
+            assertTrue(pagedHooked.hasVariable("lora_up_a.0"));
+            assertTrue(pagedHooked.hasVariable("lora_down_a.0"));
+
+            ContinuousBatchEngine.PagedSameDiffStepBackend pagedBackend =
+                    new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                            prefill, pagedHooked, 1, ds2.pagedKvHeads(dsMeta), ds2.pagedKvHeadDim(dsMeta),
+                            DataType.FLOAT, 10000.0, 1.0, ropeDims);
+            try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                    cfg, pagedBackend, null, GenerationPipeline.ModelMetadata.empty(),
+                    1, ds2.pagedKvHeads(dsMeta), ds2.pagedKvHeadDim(dsMeta),
+                    DataType.FLOAT, Collections.emptySet())) {
+
+                INDArray kvAB = Nd4j.zeros(DataType.FLOAT, 2, kvLoraRank + ropeDims);
+                for (int i = 0; i < kvLoraRank + ropeDims; i++) {
+                    kvAB.putScalar(new int[]{0, i}, (i % 2 == 0) ? 5.0f : -5.0f);
+                    kvAB.putScalar(new int[]{1, i}, (i % 3 == 0) ? 4.0f : -3.0f);
+                }
+                INDArray downB = Nd4j.zeros(DataType.FLOAT, 2, HIDDEN);
+                for (int i = 0; i < HIDDEN; i++) {
+                    downB.putScalar(new int[]{0, i}, (i % 2 == 0) ? 6.0f : -6.0f);
+                    downB.putScalar(new int[]{1, i}, 2.0f);
+                }
+                engine.getAdapterRegistry().register(
+                        MultiLoraAdapterRegistry.LoraAdapter.builder("ds2-mla-tenant", 2, 4.0f)
+                                .projection("blk.0.attn_kv_a_mqa",
+                                        Nd4j.ones(DataType.FLOAT, HIDDEN, 2), kvAB)
+                                .projection("blk.0.ffn_down",
+                                        Nd4j.ones(DataType.FLOAT, FF_DIM, 2), downB)
+                                .build());
+
+                int[] prompt = new int[]{1, 2, 3, 4};
+                CompletableFuture<GenerationResult> fBase = engine.submitTokenIds(
+                        prompt, 4, SamplingConfig.greedy(), null, BatchRequestOptions.DEFAULT);
+                CompletableFuture<GenerationResult> fSteer = engine.submitTokenIds(
+                        prompt, 4, SamplingConfig.greedy(), null,
+                        BatchRequestOptions.builder().adapterId("ds2-mla-tenant").build());
+                engine.drainAll();
+
+                int[] baseToks = fBase.join().getTokenIds();
+                int[] steerToks = fSteer.join().getTokenIds();
+                assertEquals(4, baseToks.length);
+                assertEquals(4, steerToks.length);
+                assertFalse(Arrays.equals(baseToks, steerToks),
+                        "DeepSeek2 MLA kv_a + ffn_down runtime LoRA hooks must steer tenant tokens");
+                assertTrue(pagedBackend.getLoraPackCacheHits() > 0L,
+                        "Repeated decode steps with stable adapters must hit the versioned LoRA batch-pack cache");
+            }
+        } finally {
+            closeWeights(dsWeights);
+        }
+
+        // 2. Direct Punica-style MultiLoraSgmv mixed-rank zero-padding verification:
+        // Batch of 5 rows: [base, r=2, r=8, r=2, base] (scattered rows + mixed ranks 0, 2, 8)
+        try (MultiLoraAdapterRegistry sgmvReg = new MultiLoraAdapterRegistry();
+             INDArray x = detWeight(301, 5, HIDDEN);
+             INDArray baseOut = detWeight(302, 5, VOCAB);
+             INDArray actualOut = baseOut.dup('c');
+             INDArray expectedOut = baseOut.dup('c')) {
+
+            INDArray a2 = detWeight(303, HIDDEN, 2);
+            INDArray b2 = detWeight(304, 2, VOCAB);
+            INDArray a8 = detWeight(305, HIDDEN, 8);
+            INDArray b8 = detWeight(306, 8, VOCAB);
+
+            sgmvReg.register(MultiLoraAdapterRegistry.LoraAdapter.builder("r2", 2, 4.0f)
+                    .projection("blk.0.attn_q", a2.dup('c'), b2.dup('c'))
+                    .build());
+            sgmvReg.register(MultiLoraAdapterRegistry.LoraAdapter.builder("r8", 8, 8.0f)
+                    .projection("blk.0.attn_q", a8.dup('c'), b8.dup('c'))
+                    .build());
+
+            String[] ids = new String[]{null, "r2", "r8", "r2", ""};
+            MultiLoraSgmv.SgmvStepStats stats = MultiLoraSgmv.applyProjectionInPlace(
+                    x, actualOut, 5, ids, sgmvReg, "blk.0.attn_q");
+
+            // Reference per-row computation
+            try (INDArray row1 = x.getRow(1).reshape(1, HIDDEN).mmul(a2).mmul(b2).muli(2.0f);
+                 INDArray row2 = x.getRow(2).reshape(1, HIDDEN).mmul(a8).mmul(b8).muli(1.0f);
+                 INDArray row3 = x.getRow(3).reshape(1, HIDDEN).mmul(a2).mmul(b2).muli(2.0f)) {
+                expectedOut.getRow(1).addi(row1.reshape(VOCAB));
+                expectedOut.getRow(2).addi(row2.reshape(VOCAB));
+                expectedOut.getRow(3).addi(row3.reshape(VOCAB));
+            } finally {
+                a2.close();
+                b2.close();
+                a8.close();
+                b8.close();
+            }
+
+            float maxDiff = Transforms.abs(actualOut.sub(expectedOut)).maxNumber().floatValue();
+            assertTrue(maxDiff < 1e-4f, "MultiLoraSgmv mixed-rank output must match exact reference, maxDiff=" + maxDiff);
+            assertEquals(0.0f, Transforms.abs(actualOut.getRow(0).sub(baseOut.getRow(0))).maxNumber().floatValue(),
+                    "Base lane 0 must be bit-for-bit untouched by SGMV");
+            assertEquals(0.0f, Transforms.abs(actualOut.getRow(4).sub(baseOut.getRow(4))).maxNumber().floatValue(),
+                    "Base lane 4 must be bit-for-bit untouched by SGMV");
+            assertEquals(2, stats.getSegmentsExecuted());
+            assertEquals(3, stats.getActiveAdapterRows());
+            assertEquals(2, stats.getSkippedBaseRows());
+            assertTrue(stats.getZeroPadWorkSaved() > 0L, "Mixed-rank SGMV must eliminate zero-padding work");
+            assertTrue(stats.getPaddingSavingsRatio() > 0.65,
+                    "Expected >= 65% padding savings for [0,2,8,2,0], got " + stats.getPaddingSavingsRatio());
+        }
+    }
+
+    @Test
+    @DisplayName("Real binary GGUF v3 + PEFT SafeTensors end-to-end serving smoke (import -> paged LoRA -> hot unload)")
+    void realBinaryGgufAndPeftSafeTensorsEndToEndSmoke(@TempDir Path tempDir) throws Exception {
+        // 1. Write a genuine binary GGUF v3 file with real LLaMA metadata & F32 weights
+        Map<String, INDArray> authoredWeights = llamaWeights();
+        File ggufFile = tempDir.resolve("smoke-llama.gguf").toFile();
+        try {
+            try (GGUFWriter writer = new GGUFWriter(ggufFile, 3)) {
+                writer.setAlignment(32);
+                writer.addMetadataString("general.architecture", "llama");
+                writer.addMetadataString("general.name", "smoke-llama-v3");
+                writer.addMetadataInt("llama.block_count", NUM_LAYERS);
+                writer.addMetadataInt("llama.embedding_length", HIDDEN);
+                writer.addMetadataInt("llama.attention.head_count", NUM_HEADS);
+                writer.addMetadataInt("llama.attention.head_count_kv", NUM_KV_HEADS);
+                writer.addMetadataInt("llama.feed_forward_length", FF_DIM);
+                writer.addMetadataInt("llama.context_length", 32);
+                writer.addMetadataInt("llama.vocab_size", VOCAB);
+                writer.addMetadataFloat("llama.rope.freq_base", 10000.0f);
+                writer.addMetadataFloat("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+                for (Map.Entry<String, INDArray> e : authoredWeights.entrySet()) {
+                    long[] ndShape = e.getValue().shape();
+                    long[] ggmlShape = ndShape.length == 2
+                            ? new long[]{ndShape[1], ndShape[0]}
+                            : ndShape.clone();
+                    writer.registerTensor(e.getKey(), ggmlShape, GGMLDataType.GGML_TYPE_F32);
+                }
+                writer.writeHeader();
+                for (Map.Entry<String, INDArray> e : authoredWeights.entrySet()) {
+                    float[] flat = e.getValue().dup('c').data().asFloat();
+                    ByteBuffer bb = ByteBuffer.allocate(flat.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+                    for (float v : flat) {
+                        bb.putFloat(v);
+                    }
+                    writer.writeTensorData(e.getKey(), bb.array());
+                }
+                writer.finalizeFile();
+            }
+        } finally {
+            closeWeights(authoredWeights);
+        }
+        assertTrue(ggufFile.isFile() && ggufFile.length() > 1024L, "Real binary GGUF v3 file must be written");
+
+        // 2. Write a genuine binary PEFT SafeTensors adapter directory on disk (q_proj BF16 + lm_head F32)
+        Path adapterDir = tempDir.resolve("peft-live-adapter");
+        Files.createDirectories(adapterDir);
+        Files.writeString(adapterDir.resolve("adapter_config.json"),
+                "{\"r\": 2, \"lora_alpha\": 16.0, \"target_modules\": [\"q_proj\", \"lm_head\"]}",
+                StandardCharsets.UTF_8);
+        writeMinimalSafeTensors(adapterDir.resolve("adapter_model.safetensors"), HIDDEN, VOCAB, 2);
+
+        // 3. Load GGUF via the real GGUFReader + GGMLToSameDiffConverter binary loader
+        ConversionOptions baseConvOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(false)
+                .build();
+        ConversionOptions loraConvOpts = ConversionOptions.builder()
+                .targetDataType(DataType.FLOAT)
+                .pagedKvAttention(true)
+                .pagedKvBlockSize(BLOCK_SIZE)
+                .enableRuntimeLoraHooks(true)
+                .build();
+
+        GGMLMetadata loadedMeta;
+        Map<String, INDArray> loadedWeights;
+        try (GGUFReader reader = new GGUFReader(ggufFile)) {
+            loadedMeta = reader.getMetadata();
+            GGMLToSameDiffConverter converter = new GGMLToSameDiffConverter(baseConvOpts);
+            loadedWeights = converter.loadWeightsFromGGUF(reader, loadedMeta.getTensors(), null);
+        }
+        assertEquals("llama", loadedMeta.getArchitecture());
+        assertEquals(NUM_LAYERS, loadedMeta.getNumLayers());
+        assertEquals(HIDDEN, loadedMeta.getHiddenSize());
+
+        LLaMAArchitecture llama = new LLaMAArchitecture();
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(32)
+                .blockSize(BLOCK_SIZE)
+                .prefillChunkSize(8)
+                .enablePrefixSharing(true)
+                .ropeFreqBase(10000.0)
+                .ropeFreqScale(1.0)
+                .ropeRotaryDims(HEAD_DIM)
+                .build();
+
+        try (SameDiff prefill = llama.buildGraph(loadedMeta, cloneWeights(loadedWeights), baseConvOpts);
+             SameDiff pagedDecode = llama.buildPagedDecodeGraph(loadedMeta, cloneWeights(loadedWeights), loraConvOpts)) {
+            ContinuousBatchEngine.PagedSameDiffStepBackend pagedBackend =
+                    new ContinuousBatchEngine.PagedSameDiffStepBackend(
+                            prefill, pagedDecode, NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT,
+                            10000.0, 1.0, HEAD_DIM);
+            try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                    cfg, pagedBackend, null, GenerationPipeline.ModelMetadata.empty(),
+                    NUM_LAYERS, NUM_KV_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+
+                // Hot-load real PEFT SafeTensors adapter from disk
+                MultiLoraAdapterRegistry.LoraAdapter loaded =
+                        engine.getAdapterRegistry().loadFromDirectory("peft-live", adapterDir);
+                assertEquals(2, loaded.getRank());
+                assertNotNull(loaded.getProjection("blk.0.attn_q"));
+                assertNotNull(loaded.getLmHeadAdapter());
+
+                int[] prompt = new int[]{1, 2, 3, 4};
+                CompletableFuture<GenerationResult> fBase = engine.submitTokenIds(
+                        prompt, 5, SamplingConfig.greedy(), null, BatchRequestOptions.DEFAULT);
+                CompletableFuture<GenerationResult> fPeft = engine.submitTokenIds(
+                        prompt, 5, SamplingConfig.greedy(), null,
+                        BatchRequestOptions.builder().adapterId("peft-live").build());
+                engine.drainAll();
+
+                int[] baseToks = fBase.join().getTokenIds();
+                int[] peftToks = fPeft.join().getTokenIds();
+                assertEquals(5, baseToks.length);
+                assertEquals(5, peftToks.length);
+                assertFalse(Arrays.equals(baseToks, peftToks),
+                        "Hot-loaded PEFT SafeTensors adapter must steer real GGUF-imported paged decode output");
+                assertTrue(pagedBackend.getSgmvSegmentsExecuted() > 0L,
+                        "PEFT lm_head adapter must execute via Punica MultiLoraSgmv");
+                assertTrue(pagedBackend.getLoraPackCacheHits() > 0L,
+                        "Multi-step decode must hit the versioned LoRA batch-pack cache");
+
+                // Hot-unload adapter and verify exact base parity is restored (pack cache invalidated)
+                long versionBefore = engine.getAdapterRegistry().getVersion();
+                assertTrue(engine.getAdapterRegistry().unregister("peft-live"));
+                assertTrue(engine.getAdapterRegistry().getVersion() > versionBefore);
+
+                CompletableFuture<GenerationResult> fAfterUnload = engine.submitTokenIds(
+                        prompt, 5, SamplingConfig.greedy(), null,
+                        BatchRequestOptions.builder().adapterId("peft-live").build());
+                engine.drainAll();
+                assertArrayEquals(baseToks, fAfterUnload.join().getTokenIds(),
+                        "Unloading PEFT adapter must invalidate pack cache and restore exact base parity");
+                assertEquals(0.0, engine.getKvPoolUtilization(), 1e-6, "All KV blocks must be reclaimed");
+            }
+        } finally {
+            closeWeights(loadedWeights);
+        }
+    }
+
     private static void writeMinimalSafeTensors(Path outPath, int hidden, int vocab, int rank) throws Exception {
         // Two PEFT pairs: lm_head (F32) and blk.0 q_proj (BF16) in PyTorch [rank, in] / [out, rank] shapes.
         int lmABytes = rank * hidden * 4;
@@ -1045,7 +1385,7 @@ public class ContinuousBatchServingBenchmarkTest {
         buf.putLong(headerBytes.length);
         buf.put(headerBytes);
         for (int i = 0; i < rank * hidden; i++) buf.putFloat(0.25f);
-        for (int i = 0; i < vocab * rank; i++) buf.putFloat(0.5f);
+        for (int i = 0; i < vocab * rank; i++) buf.putFloat((i % 2 == 0) ? 1.5f : -1.5f);
         short bfOne = (short) (Float.floatToRawIntBits(1.0f) >>> 16);
         for (int i = 0; i < rank * hidden; i++) buf.putShort(bfOne);
         for (int i = 0; i < hidden * rank; i++) buf.putShort(bfOne);

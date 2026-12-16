@@ -244,6 +244,8 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
         }
         DataType dtype = options.getTargetDataType();
         int blockSize = Math.max(1, options.getPagedKvBlockSize());
+        boolean enableRuntimeLoraHooks = options.isEnableRuntimeLoraHooks();
+        int hiddenSize = config.getHiddenSize();
         int numLayers = config.getNumLayers();
         int heads = config.getNumAttentionHeads();
         int latent = config.getKvLoraRank();
@@ -294,13 +296,31 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
             if (config.getQueryLoraRank() > 0) {
                 SDVariable queryLatent = linear(sd, "q_a_" + layerIdx, normed, attnPrefix + "q_a_proj.weight",
                         prefix + ".attn_q_a.weight", weights, dtype);
+                if (enableRuntimeLoraHooks) {
+                    int qAOut = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q_a.weight",
+                            weights.get(prefix + ".attn_q_a.weight"));
+                    queryLatent = applyInGraphRuntimeLora(sd, normed, queryLatent, "lora_q_a", layerIdx,
+                            hiddenSize, qAOut, dtype);
+                }
                 queryLatent = buildRMSNorm(sd, queryLatent, attnPrefix + "q_a_layernorm",
                         prefix + ".attn_q_a_norm", weights, config, dtype);
                 query = linear(sd, "q_b_" + layerIdx, queryLatent, attnPrefix + "q_b_proj.weight",
                         prefix + ".attn_q_b.weight", weights, dtype);
+                if (enableRuntimeLoraHooks) {
+                    int qBOut = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q_b.weight",
+                            weights.get(prefix + ".attn_q_b.weight"));
+                    query = applyInGraphRuntimeLora(sd, queryLatent, query, "lora_q_b", layerIdx,
+                            config.getQueryLoraRank(), qBOut, dtype);
+                }
             } else {
                 query = linear(sd, "q_" + layerIdx, normed, attnPrefix + "q_proj.weight",
                         prefix + ".attn_q.weight", weights, dtype);
+                if (enableRuntimeLoraHooks) {
+                    int qOut = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight",
+                            weights.get(prefix + ".attn_q.weight"));
+                    query = applyInGraphRuntimeLora(sd, normed, query, "lora_q", layerIdx,
+                            hiddenSize, qOut, dtype);
+                }
             }
             SDVariable queryHeads = sd.reshape("q_heads_" + layerIdx, query,
                     RoutedMoeFfn.shape(sd, normed, heads, queryWidth));
@@ -312,6 +332,12 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
             // --- shared latent key/value ---
             SDVariable latentAndRope = linear(sd, "kv_a_" + layerIdx, normed, attnPrefix + "kv_a_proj_with_mqa.weight",
                     prefix + ".attn_kv_a_mqa.weight", weights, dtype);
+            if (enableRuntimeLoraHooks) {
+                int kvAOut = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_kv_a_mqa.weight",
+                        weights.get(prefix + ".attn_kv_a_mqa.weight"));
+                latentAndRope = applyInGraphRuntimeLora(sd, normed, latentAndRope, "lora_kv_a", layerIdx,
+                        hiddenSize, kvAOut, dtype);
+            }
             SDVariable kvLatent = latentAndRope.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, latent));
             SDVariable keyRope = latentAndRope.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(latent, cacheWidth));
             kvLatent = buildRMSNorm(sd, kvLatent, attnPrefix + "kv_a_layernorm",
@@ -356,6 +382,12 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
                     RoutedMoeFfn.shape(sd, normed, heads * valueDims));
             SDVariable attnOut = linear(sd, "attn_proj_" + layerIdx, flat, attnPrefix + "o_proj.weight",
                     prefix + ".attn_output.weight", weights, dtype);
+            if (enableRuntimeLoraHooks) {
+                int oOut = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_output.weight",
+                        weights.get(prefix + ".attn_output.weight"));
+                attnOut = applyInGraphRuntimeLora(sd, flat, attnOut, "lora_o", layerIdx,
+                        heads * valueDims, oOut, dtype);
+            }
 
             outputNames.add("k_rope_" + layerIdx);
             outputNames.add("v_heads_" + layerIdx);
@@ -364,7 +396,7 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
             SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
                     "model.layers." + layerIdx + ".post_attention_layernorm",
                     prefix + ".ffn_norm", weights, config, dtype);
-            SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype);
+            SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype, enableRuntimeLoraHooks);
             hidden = postAttn.add("layer_out_" + layerIdx, ffnOut);
         }
 
@@ -436,6 +468,12 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
     @Override
     protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
+        return buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype, false);
+    }
+
+    protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
+            boolean enableRuntimeLoraHooks) {
         if (layerIdx < config.getLeadingDenseBlockCount()) {
             String prefix = "blk." + layerIdx;
             for (String tensor : new String[] {
@@ -445,7 +483,7 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
                             + " is missing required tensor: " + tensor);
                 }
             }
-            return buildSwiGLUFFN(sd, ffnNormed, layerIdx, config, weights, dtype);
+            return buildSwiGLUFFN(sd, ffnNormed, layerIdx, config, weights, dtype, enableRuntimeLoraHooks);
         }
         return RoutedMoeFfn.build(sd, ffnNormed, layerIdx, config, weights, dtype);
     }
