@@ -1625,6 +1625,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     const DataBuffer* cachedDb = nullptr;
     const LongType* cachedShape = nullptr;
     LongType cachedOffset = 0;
+    const LongType* cachedOutShape = nullptr;
     bool valid = false;
   };
   struct CachedViewSlotsEntry {
@@ -1634,6 +1635,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     int startSlot = 0;
     int endSlot = 0;
     std::vector<int> viewSlots;
+    std::vector<uint8_t> hasViewOffsetFn;
     std::vector<VerifiedViewIdentity> verified;
   };
   static thread_local std::vector<CachedViewSlotsEntry> tl_viewSlotsCache;
@@ -1656,6 +1658,9 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
          stepIdx <= seg.def.endSlot && stepIdx < numSlots_; stepIdx++) {
       if (slots_[stepIdx].isViewCapableOp() && slots_[stepIdx].wiring.numOutputs > 0) {
         entry.viewSlots.push_back(stepIdx);
+        auto* opDesc = slots_[stepIdx].ident.op != nullptr ? slots_[stepIdx].ident.op->getOpDescriptor() : nullptr;
+        entry.hasViewOffsetFn.push_back(
+            (opDesc != nullptr && opDesc->getViewOffsetFn() != nullptr) ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0));
       }
     }
     entry.verified.resize(entry.viewSlots.size());
@@ -1668,18 +1673,24 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
   for (size_t viIdx = 0; viIdx < viewEntry->viewSlots.size(); ++viIdx) {
     const int stepIdx = viewEntry->viewSlots[viIdx];
     NativeSlot& slot = slots_[stepIdx];
+    const bool slotHasViewOffsetFn = viewEntry->hasViewOffsetFn[viIdx] != 0;
     VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
 
-    // Fast path for stable single-output non-value-dependent view slots when
-    // no migration buffers exist and pointers are stable: confirm exact identity
-    // of (input0, input0->dataBuffer, input0->shapeInfo, input0->offset, cached,
-    // cached->dataBuffer, cached->shapeInfo, cached->offset) without re-running
-    // try/catch safeHasValidShapeInfo or isExactExistingViewForSlot.
-    if (!hasMigrationBuffers && vIdent.valid && !slot.hasValueDependentShape() &&
+    // Fast path for stable single-output view slots when no migration buffers exist:
+    // if the op has no ViewOffsetFn (e.g. reshape, permute, transpose), its existing
+    // view validity depends ONLY on (input0, cached, cachedOutShape) — never on runtime
+    // shape-tensor values in input[1+] — so even value-dependent-shape views like
+    // reshape(x, stack(...)) can confirm exact identity in O(1) pointer checks.
+    const bool allowFastViewIdentity = !slot.hasValueDependentShape() || !slotHasViewOffsetFn;
+    if (!hasMigrationBuffers && vIdent.valid && allowFastViewIdentity &&
         slot.slotPhase.isViewProducer && slot.wiring.numOutputs == 1 &&
         slot.wiring.numInputs >= 1) {
       const int outSi0 = slot.wiring.outputSlotIndices[0];
-      if (outSi0 >= 0 && outSi0 < totalOutputSlots_) {
+      const LongType* curCachedOutShape =
+          (slot.shapeCacheValid() && !slot.shapeCache.cachedOutputShapes.empty())
+              ? slot.shapeCache.cachedOutputShapes[0] : nullptr;
+      if (outSi0 >= 0 && outSi0 < totalOutputSlots_ &&
+          curCachedOutShape != nullptr && curCachedOutShape == vIdent.cachedOutShape) {
         NDArray* fastIn0 = resolveViewInput(slot.wiring.inputSourceIndices[0], externalArrays, numExt);
         NDArray* fastCached = outputSlots_[outSi0];
         if (fastIn0 == vIdent.input0 && fastCached == vIdent.cached &&
@@ -1820,9 +1831,9 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       if (cachedValid && isExactExistingViewForSlot(
               slot, input0, cachedOutShape, viewInputs.data(),
               slot.wiring.numInputs, cached, &viewOffset)) {
-        if (!hasMigrationBuffers && !slot.hasValueDependentShape() &&
+        if (!hasMigrationBuffers && allowFastViewIdentity &&
             slot.wiring.numOutputs == 1 && outIdx == 0 &&
-            input0 != nullptr && cached != nullptr &&
+            input0 != nullptr && cached != nullptr && cachedOutShape != nullptr &&
             input0->dataBuffer() != nullptr && cached->dataBuffer() != nullptr) {
           vIdent.input0 = input0;
           vIdent.input0Db = input0->dataBuffer();
@@ -1832,6 +1843,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
           vIdent.cachedDb = cached->dataBuffer();
           vIdent.cachedShape = cached->shapeInfo();
           vIdent.cachedOffset = cached->offset();
+          vIdent.cachedOutShape = cachedOutShape;
           vIdent.valid = true;
         }
         continue;

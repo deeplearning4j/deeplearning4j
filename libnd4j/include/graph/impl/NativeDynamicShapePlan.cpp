@@ -9424,8 +9424,97 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
   };
   Status status = checkSlots(seg.def.externalInputIndexGuardSlots, "checkIndices");
   if (status != Status::OK) return status;
-  status = checkSlots(seg.def.cachePositionGuardSlots, "cache-position");
-  if (status != Status::OK) return status;
+  // Many transformer layers share the exact same cache_position tensor and identical
+  // K/V/cache shape descriptors. Deduplicate identical (op, position, kvQuantFormat,
+  // queryRank, key/value/cache shapeInfos) within a single replay check so 30 identical
+  // layers evaluate checkCachePositionOnHost once instead of 30 times.
+  if (seg.def.cachePositionGuardSlots.size() > 1) {
+    struct VerifiedCachePosSig {
+      LongType opHash = 0;
+      const NDArray* position = nullptr;
+      LongType kvQuantFormat = 0;
+      int queryRank = -1;
+      const LongType* keyShape = nullptr;
+      const LongType* valShape = nullptr;
+      const LongType* kCacheShape = nullptr;
+      const LongType* vCacheShape = nullptr;
+      bool operator==(const VerifiedCachePosSig& o) const {
+        return opHash == o.opHash && position == o.position && kvQuantFormat == o.kvQuantFormat &&
+               queryRank == o.queryRank && keyShape == o.keyShape && valShape == o.valShape &&
+               kCacheShape == o.kCacheShape && vCacheShape == o.vCacheShape;
+      }
+    };
+    VerifiedCachePosSig verifiedSigs[8];
+    int numVerifiedSigs = 0;
+    auto resolveInput = [&](const NativeSlot& s, int operand) -> NDArray* {
+      if (operand >= s.wiring.numInputs || s.wiring.inputSourceIndices == nullptr) return nullptr;
+      const int src = s.wiring.inputSourceIndices[operand];
+      if (src < 0) {
+        const int extIdx = -(src + 1);
+        return (externalArrays != nullptr && extIdx < numExt) ? externalArrays[extIdx] : nullptr;
+      }
+      return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
+    };
+    for (int slotIdx : seg.def.cachePositionGuardSlots) {
+      bool canDedup = false;
+      VerifiedCachePosSig sig;
+      if (slotIdx >= 0 && slotIdx < numSlots_) {
+        const NativeSlot& s = slots_[slotIdx];
+        const std::string* opName = s.ident.op != nullptr ? s.ident.op->getOpName() : &s.ident.opName;
+        if (opName != nullptr && *opName == "dot_product_attention_v2" && s.wiring.numInputs >= 8) {
+          NDArray* q = resolveInput(s, 0);
+          NDArray* k = resolveInput(s, 1);
+          NDArray* v = resolveInput(s, 2);
+          NDArray* kc = resolveInput(s, 5);
+          NDArray* vc = resolveInput(s, 6);
+          NDArray* pos = resolveInput(s, 7);
+          if (q != nullptr && k != nullptr && v != nullptr && kc != nullptr && vc != nullptr && pos != nullptr) {
+            sig.opHash = s.ident.opHash;
+            sig.position = pos;
+            sig.kvQuantFormat = (s.args.iArgs != nullptr && s.args.numIArgs > 1) ? s.args.iArgs[1] : 0;
+            sig.queryRank = q->rankOf();
+            sig.keyShape = k->shapeInfo();
+            sig.valShape = v->shapeInfo();
+            sig.kCacheShape = kc->shapeInfo();
+            sig.vCacheShape = vc->shapeInfo();
+            canDedup = true;
+          }
+        }
+      }
+      if (canDedup) {
+        bool alreadyVerified = false;
+        for (int vi = 0; vi < numVerifiedSigs; ++vi) {
+          if (verifiedSigs[vi] == sig) {
+            alreadyVerified = true;
+            break;
+          }
+        }
+        if (alreadyVerified) continue;
+      }
+      const kernelspec::HostGuardVerdict verdict = kernelspec::checkSlotRuntimeGuardsOnHost(
+          slots_, slotIdx, numSlots_, outputSlots_, totalOutputSlots_, externalArrays, numExt);
+      if (verdict.deviceResident()) {
+        DSP_DIAG(EXECUTE,
+                 "REPLAY_GUARD: seg[%d-%d] slot %d cache-position guard left to the device record: %s",
+                 seg.def.startSlot, seg.def.endSlot, slotIdx, verdict.message.c_str());
+        if (canDedup && numVerifiedSigs < 8) verifiedSigs[numVerifiedSigs++] = sig;
+        continue;
+      }
+      if (verdict.violated()) {
+        DSP_DIAG(EXECUTE,
+                 "REPLAY_GUARD: seg[%d-%d] slot %d cache-position violation: %s",
+                 seg.def.startSlot, seg.def.endSlot, slotIdx, verdict.message.c_str());
+        auto* errorRef = LaunchContext::defaultContext()->errorReference();
+        errorRef->setErrorCode(static_cast<int>(Status::BAD_PARAMS));
+        errorRef->setErrorMessage(verdict.message);
+        return Status::BAD_PARAMS;
+      }
+      if (canDedup && numVerifiedSigs < 8) verifiedSigs[numVerifiedSigs++] = sig;
+    }
+  } else {
+    status = checkSlots(seg.def.cachePositionGuardSlots, "cache-position");
+    if (status != Status::OK) return status;
+  }
   return checkSlots(seg.def.bandBoundGuardCandidateSlots, "band-bound");
 }
 

@@ -87,7 +87,7 @@ HostGuardVerdict checkCachePositionOnHost(const graph::NativeSlot& slot, const C
     }
     return (outputSlots != nullptr && src < totalOutputSlots) ? outputSlots[src] : nullptr;
   };
-  const std::string op = opNameOf(guard.op);
+  const char* opName = opNameOf(guard.op);
   const int positionOperand = positionOperandOf(guard.op);
   NDArray* position = input(positionOperand);
 
@@ -117,7 +117,7 @@ HostGuardVerdict checkCachePositionOnHost(const graph::NativeSlot& slot, const C
       return HostGuardVerdict::holds();
     }
     if (!kv::dpaV2KvQuantFormatKnown(guard.kvQuantFormat)) {
-      return HostGuardVerdict::violation(op + ": unsupported KV quantization format " +
+      return HostGuardVerdict::violation(std::string(opName) + ": unsupported KV quantization format " +
                                          std::to_string(guard.kvQuantFormat) +
                                          " (I_ARG(1)); the quantised KV path decodes INT8 (0), FP8_E4M3 (1), "
                                          "FP8_E5M2 (2) or INT4 (3)");
@@ -129,12 +129,13 @@ HostGuardVerdict checkCachePositionOnHost(const graph::NativeSlot& slot, const C
   // no coherence call. A device-resident position is never read here: the
   // writers' kernels validate it and record the refusal.
   if (!position->isActualOnHostSide()) {
-    return HostGuardVerdict::onDevice(op + ": the cache position (input " + std::to_string(positionOperand) +
-                                      ") is device-resident");
+    return HostGuardVerdict::onDevice(std::string(opName) + ": the cache position (input " +
+                                      std::to_string(positionOperand) + ") is device-resident");
   }
   LongType positionValue = 0;
   if (!readHostActualScalarAsLong(position, &positionValue)) {
-    return HostGuardVerdict::violation(op + ": the cache position (input " + std::to_string(positionOperand) +
+    return HostGuardVerdict::violation(std::string(opName) + ": the cache position (input " +
+                                       std::to_string(positionOperand) +
                                        ") is not a numeric scalar with a host buffer");
   }
   if (!windows.key.admits(positionValue))

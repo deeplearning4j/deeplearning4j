@@ -4078,6 +4078,17 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
   // Cache the static per-(plan, audit, range) fixup plan so steady-state replay
   // avoids three O(|audit|) scans and 1500+ OpDescriptor lookups every step.
   struct CachedPostReplayFixupPlan {
+    struct VerifiedZeroNodeEntry {
+      size_t auditIdx = 0;
+      int slotIndex = -1;
+      int outSlot0 = -1;
+      int inSrc0 = 0;
+      const NDArray* verifiedOutArr = nullptr;
+      const DataBuffer* verifiedOutDb = nullptr;
+      const NDArray* verifiedIn0Arr = nullptr;
+      const DataBuffer* verifiedIn0Db = nullptr;
+      bool verifiedStable = false;
+    };
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
     int numSlots = 0;
@@ -4092,6 +4103,7 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
     std::vector<int> outputSlotsToTick;
     std::vector<int> writtenInputSlots;
     std::vector<size_t> step2AuditIndices;
+    std::vector<VerifiedZeroNodeEntry> step2ZeroNodeCache;
   };
   extern uint64_t dspGetPlacementEpoch();
   static thread_local std::vector<CachedPostReplayFixupPlan> tl_fixupPlanCache;
@@ -4166,6 +4178,19 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
             continue;
           }
           planEntry.step2AuditIndices.push_back(idx);
+          CachedPostReplayFixupPlan::VerifiedZeroNodeEntry zne;
+          zne.auditIdx = idx;
+          zne.slotIndex = entry.slotIndex;
+          if (entry.nodesContributed == 0 && entry.outputCoverage.empty() &&
+              entry.slotIndex >= 0 && entry.slotIndex < numSlots_) {
+            const NativeSlot& zSlot = slots_[entry.slotIndex];
+            if (zSlot.wiring.numOutputs == 1 && zSlot.wiring.outputSlotIndices != nullptr &&
+                zSlot.wiring.numInputs >= 1 && zSlot.wiring.inputSourceIndices != nullptr) {
+              zne.outSlot0 = zSlot.wiring.outputSlotIndices[0];
+              zne.inSrc0 = zSlot.wiring.inputSourceIndices[0];
+            }
+          }
+          planEntry.step2ZeroNodeCache.push_back(zne);
         }
       }
       if (tl_fixupPlanCache.size() >= 64) tl_fixupPlanCache.clear();
@@ -4253,19 +4278,41 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
   if (cachedPlan != nullptr && !cachedPlan->step2AuditIndices.empty()) {
     ScopedDspGapStream gapStreamFixupGuard(
         stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr);
-    for (size_t idx : cachedPlan->step2AuditIndices) {
+    for (size_t s2Pos = 0; s2Pos < cachedPlan->step2AuditIndices.size(); ++s2Pos) {
+      const size_t idx = cachedPlan->step2AuditIndices[s2Pos];
       const auto& entry = (*audit)[idx];
       if (entry.slotIndex >= 0 && entry.slotIndex < numSlots_) {
         if (entry.nodesContributed == 0) {
           bool stableOutputs = entry.hasReplayStableOutputs();
           if (entry.outputCoverage.empty()) {
-            const auto coverage = classifyZeroNodeOutputs(
-                slots_[entry.slotIndex], outputSlots_, totalOutputSlots_,
-                [&](int source) { return resolveViewInput(source, externalArrays, numExt); },
-                slots_, numSlots_, *audit, requestedOutputSlotIndices_, numRequestedOutputs_);
-            stableOutputs = !coverage.empty();
-            for (auto output : coverage) {
-              if (output == ::sd::cuda::CaptureOutputCoverage::UNVERIFIED) stableOutputs = false;
+            auto& zne = cachedPlan->step2ZeroNodeCache[s2Pos];
+            NDArray* curOut0 = (zne.outSlot0 >= 0 && zne.outSlot0 < totalOutputSlots_)
+                                   ? outputSlots_[zne.outSlot0] : nullptr;
+            const DataBuffer* curOutDb0 = curOut0 != nullptr ? curOut0->dataBuffer() : nullptr;
+            NDArray* curIn0 = zne.outSlot0 >= 0 ? resolveViewInput(zne.inSrc0, externalArrays, numExt) : nullptr;
+            const DataBuffer* curInDb0 = curIn0 != nullptr ? curIn0->dataBuffer() : nullptr;
+            if (zne.verifiedStable && zne.outSlot0 >= 0 &&
+                curOut0 != nullptr && curOut0 == zne.verifiedOutArr && curOutDb0 == zne.verifiedOutDb &&
+                curIn0 == zne.verifiedIn0Arr && curInDb0 == zne.verifiedIn0Db) {
+              stableOutputs = true;
+            } else {
+              const auto coverage = classifyZeroNodeOutputs(
+                  slots_[entry.slotIndex], outputSlots_, totalOutputSlots_,
+                  [&](int source) { return resolveViewInput(source, externalArrays, numExt); },
+                  slots_, numSlots_, *audit, requestedOutputSlotIndices_, numRequestedOutputs_);
+              stableOutputs = !coverage.empty();
+              for (auto output : coverage) {
+                if (output == ::sd::cuda::CaptureOutputCoverage::UNVERIFIED) stableOutputs = false;
+              }
+              if (stableOutputs && zne.outSlot0 >= 0 && curOut0 != nullptr) {
+                zne.verifiedOutArr = curOut0;
+                zne.verifiedOutDb = curOutDb0;
+                zne.verifiedIn0Arr = curIn0;
+                zne.verifiedIn0Db = curInDb0;
+                zne.verifiedStable = true;
+              } else {
+                zne.verifiedStable = false;
+              }
             }
           }
           if (stableOutputs) {
@@ -5644,6 +5691,102 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 
     int copiedCount = 0, skippedNull = 0, skippedEmpty = 0, skippedNullBuf = 0, skippedJniWrite = 0, skippedManaged = 0, reboundCount = 0;
     int skippedOtherDevice = 0;
+    // Hoist per-device map lookups and cache verified single-writer in-place-write
+    // contracts across steady-state steps so 60+ static KV caches avoid repeating
+    // outer hash lookups and OpDescriptor::getInputWriteGroups() walks every token.
+    const auto deviceBakedIt = managedExtBakedAddrs_.find(currentDevice);
+    const auto* deviceBakedMap = (deviceBakedIt != managedExtBakedAddrs_.end()) ? &deviceBakedIt->second : nullptr;
+    auto deviceLiveIt = managedExtLastLiveAddrs_.find(currentDevice);
+    auto* deviceLiveMap = (deviceLiveIt != managedExtLastLiveAddrs_.end()) ? &deviceLiveIt->second : nullptr;
+    extern uint64_t dspGetPlacementEpoch();
+    const uint64_t stagingPlacementEpoch = dspGetPlacementEpoch();
+    struct CachedExtWriteContract {
+      const NativeDynamicShapePlan* plan = nullptr;
+      const NativeSlot* slotsPtr = nullptr;
+      int device = -1;
+      uint64_t placementEpoch = 0;
+      int writerSlot = -1;
+      int numInputs = 0;
+      int launchedDevice = -2;
+      const NDArray* extArr = nullptr;
+      const DataBuffer* extDb = nullptr;
+      const NDArray* inArrs[10] = {};
+      const LongType* inShapes[10] = {};
+      bool writes = false;
+    };
+    static thread_local std::unordered_map<int, CachedExtWriteContract> tl_extWriteContractCache;
+    static thread_local const NativeDynamicShapePlan* tl_extWriteContractPlan = nullptr;
+    static thread_local uint64_t tl_extWriteContractEpoch = 0;
+    static thread_local int tl_extWriteContractDevice = -1;
+    if (tl_extWriteContractPlan != this || tl_extWriteContractEpoch != stagingPlacementEpoch ||
+        tl_extWriteContractDevice != currentDevice) {
+      tl_extWriteContractCache.clear();
+      tl_extWriteContractPlan = this;
+      tl_extWriteContractEpoch = stagingPlacementEpoch;
+      tl_extWriteContractDevice = currentDevice;
+    }
+    auto fastPublishesInPlaceWrites = [&](int extIdx, NDArray* ext) -> bool {
+      if (!isExternalInputWrittenInPlace(extIdx) || ext->dataBuffer() == nullptr ||
+          ext->dataBuffer()->isClosed() || servedByStateReplica(extIdx, ext)) {
+        return false;
+      }
+      if (extIdx >= 0 && extIdx < static_cast<int>(externalInPlaceWriterSlots_.size()) &&
+          externalInPlaceWriterSlots_[extIdx].size() == 1) {
+        const int writer = externalInPlaceWriterSlots_[extIdx][0];
+        if (writer >= 0 && writer < numSlots_) {
+          const NativeSlot& wSlot = slots_[writer];
+          const int nIn = wSlot.wiring.numInputs;
+          if (nIn > 0 && nIn <= 10 && wSlot.wiring.inputSourceIndices != nullptr) {
+            const int launchedDev = slotLaunchDevice(writer);
+            auto resolveIn = [&](int k) -> NDArray* {
+              const int src = wSlot.wiring.inputSourceIndices[k];
+              if (src >= 0) return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
+              const int eIdx = -(src + 1);
+              return (externalArrays != nullptr && eIdx < numExt) ? externalArrays[eIdx] : nullptr;
+            };
+            auto it = tl_extWriteContractCache.find(extIdx);
+            if (it != tl_extWriteContractCache.end()) {
+              const auto& c = it->second;
+              if (c.slotsPtr == slots_ && c.writerSlot == writer && c.numInputs == nIn &&
+                  c.launchedDevice == launchedDev && c.extArr == ext && c.extDb == ext->dataBuffer()) {
+                bool inputsMatch = true;
+                for (int k = 0; k < nIn; ++k) {
+                  NDArray* a = resolveIn(k);
+                  if (a != c.inArrs[k] || (a != nullptr && a->shapeInfo() != c.inShapes[k])) {
+                    inputsMatch = false;
+                    break;
+                  }
+                }
+                if (inputsMatch) {
+                  return c.writes;
+                }
+              }
+            }
+            const bool result = writtenInPlaceOnThisDevice(extIdx, ext);
+            CachedExtWriteContract c;
+            c.plan = this;
+            c.slotsPtr = slots_;
+            c.device = currentDevice;
+            c.placementEpoch = stagingPlacementEpoch;
+            c.writerSlot = writer;
+            c.numInputs = nIn;
+            c.launchedDevice = launchedDev;
+            c.extArr = ext;
+            c.extDb = ext->dataBuffer();
+            for (int k = 0; k < nIn; ++k) {
+              NDArray* a = resolveIn(k);
+              c.inArrs[k] = a;
+              c.inShapes[k] = a != nullptr ? a->shapeInfo() : nullptr;
+            }
+            c.writes = result;
+            tl_extWriteContractCache[extIdx] = c;
+            return result;
+          }
+        }
+      }
+      return writtenInPlaceOnThisDevice(extIdx, ext);
+    };
+
     for (int i : cachedVariableExtIndices_) {
       NDArray* ext = externalArrays[i];
       effectiveExternals_[i] = externalArrays[i];  // default passthrough
@@ -5656,6 +5799,33 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       if (ext == nullptr || ext->isEmpty()) {
         skippedEmpty++;
         continue;
+      }
+
+      // Fast exact identity check for steady-state device-managed externals (e.g.
+      // 60 static KV caches) already matching their baked capture address on this device.
+      if (deviceBakedMap != nullptr && deviceLiveMap != nullptr &&
+          ext->dataBuffer() != nullptr &&
+          !(isExternalInputVariable(i) && !isExternalInputPlaceholder(i) &&
+            ext->dataBuffer()->deviceId() != currentDevice)) {
+        void* liveAddr = residentDeviceAddress(ext);
+        if (liveAddr != nullptr) {
+          auto bakedIt = deviceBakedMap->find(i);
+          if (bakedIt != deviceBakedMap->end() && bakedIt->second == liveAddr) {
+            auto prevIt = deviceLiveMap->find(i);
+            if (prevIt != deviceLiveMap->end() && prevIt->second == liveAddr) {
+              skippedManaged++;
+              effectiveExternals_[i] = externalArrays[i];
+              if (fastPublishesInPlaceWrites(i, ext)) {
+                ext->tickWriteDevice();
+              }
+              DSP_DIAG(MEMORY,
+                       "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
+                       "(devAddr=%p), passing through directly",
+                       i, liveAddr);
+              continue;
+            }
+          }
+        }
       }
 
       // ── Device-managed passthrough, gated on ADDRESS IDENTITY ─────────────
@@ -5685,7 +5855,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           // inPlaceWrittenInputMask -> writtenBySegment. Only for externals some
           // slot's op declares as written in place (OpDescriptor metadata):
           // read-only managed inputs keep their host copy authoritative.
-          if (publishesInPlaceWrites(i, ext)) {
+          if (fastPublishesInPlaceWrites(i, ext)) {
             ext->tickWriteDevice();
           }
           DSP_DIAG(MEMORY,

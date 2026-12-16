@@ -1023,6 +1023,19 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     int gruLengthsOperand = -1;
     bool gruLengthsBackprop = false;
     bool isReverseSequence = false;
+    // Cached verified verdict for immutable/content-versioned index guards
+    // (e.g. 122x gather(shape_of(...), const_idx) in transformer decode graphs).
+    bool verifiedIndexHolds = false;
+    const NDArray* verifiedShapeRef = nullptr;
+    const LongType* verifiedRefShape = nullptr;
+    const NDArray* verifiedIndices = nullptr;
+    const DataBuffer* verifiedIndicesDb = nullptr;
+    uint64_t verifiedIndicesGen = 0;
+    LongType verifiedIndicesTick = 0;
+    const NDArray* verifiedAxis = nullptr;
+    const DataBuffer* verifiedAxisDb = nullptr;
+    uint64_t verifiedAxisGen = 0;
+    LongType verifiedAxisTick = 0;
   };
   static thread_local std::unordered_map<const graph::NativeSlot*, CachedSlotGuardMeta> tl_guardMetaCache;
   if (tl_guardMetaCache.size() > 4096) tl_guardMetaCache.clear();
@@ -1078,7 +1091,7 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     meta.isReverseSequence = (row != nullptr && row->name == "reverse_sequence" && slot.wiring.numInputs >= 2);
     it = tl_guardMetaCache.insert_or_assign(&slot, std::move(meta)).first;
   }
-  const CachedSlotGuardMeta& meta = it->second;
+  CachedSlotGuardMeta& meta = it->second;
 
   // A host-actual violation returns at once; otherwise a device-resident value
   // of any guard makes the slot's verdict DEVICE_RESIDENT.
@@ -1105,13 +1118,86 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
 
   if (meta.indexGuard.guardCase != IndexCheckGuardCase::NONE &&
       meta.indexGuard.guardCase != IndexCheckGuardCase::DEVICE_PRODUCED) {
-    foldVerdict(verdict,
-                meta.extentDefinedByIds
-                    ? checkHostShapedSortedSegmentOnHost(slot, meta.indexGuard, outputSlots, totalOutputSlots,
-                                                         externalInputs, numExternalInputs)
-                    : checkIndexMovementOnHost(meta.indexGuard, outputSlots, totalOutputSlots, externalInputs,
-                                               numExternalInputs));
-    if (verdict.violated()) return verdict;
+    bool indexFastVerified = false;
+    const bool canCacheIndexGuard =
+        !meta.extentDefinedByIds &&
+        meta.indexGuard.segment == SegmentReduction::NONE &&
+        !meta.indexGuard.rowShapedSegments;
+    NDArray* shapeRefArr = nullptr;
+    NDArray* indicesArr = nullptr;
+    NDArray* axisArr = nullptr;
+    const DataBuffer* idxDb = nullptr;
+    const DataBuffer* axisDb = nullptr;
+    if (canCacheIndexGuard) {
+      auto resolveSrc = [&](int srcIdx) -> NDArray* {
+        if (srcIdx < 0) {
+          const int extIdx = -(srcIdx + 1);
+          return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+        }
+        return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+      };
+      shapeRefArr = resolveSrc(meta.indexGuard.shapeRefSrc);
+      indicesArr = meta.indexGuard.literalIndicesPresent ? nullptr : resolveSrc(meta.indexGuard.indexSrc);
+      axisArr = meta.indexGuard.axisOperand >= 0 ? resolveSrc(meta.indexGuard.axisSrc) : nullptr;
+      idxDb = indicesArr != nullptr ? indicesArr->dataBuffer() : nullptr;
+      axisDb = axisArr != nullptr ? axisArr->dataBuffer() : nullptr;
+      const bool idxTrackable =
+          meta.indexGuard.literalIndicesPresent ||
+          (indicesArr != nullptr && indicesArr->isEmpty()) ||
+          (idxDb != nullptr && idxDb->tracksContentWrites() && indicesArr->isActualOnHostSide());
+      const bool axisTrackable =
+          axisArr == nullptr ||
+          (axisDb != nullptr && axisDb->tracksContentWrites() && axisArr->isActualOnHostSide());
+      if (meta.verifiedIndexHolds && idxTrackable && axisTrackable &&
+          shapeRefArr != nullptr && shapeRefArr == meta.verifiedShapeRef &&
+          shapeRefArr->shapeInfo() == meta.verifiedRefShape &&
+          indicesArr == meta.verifiedIndices && idxDb == meta.verifiedIndicesDb &&
+          (idxDb == nullptr ||
+           (idxDb->contentGeneration() == meta.verifiedIndicesGen &&
+            idxDb->lastWriteTick() == meta.verifiedIndicesTick)) &&
+          axisArr == meta.verifiedAxis && axisDb == meta.verifiedAxisDb &&
+          (axisDb == nullptr ||
+           (axisDb->contentGeneration() == meta.verifiedAxisGen &&
+            axisDb->lastWriteTick() == meta.verifiedAxisTick))) {
+        indexFastVerified = true;
+      }
+    }
+    if (!indexFastVerified) {
+      const HostGuardVerdict idxVerdict =
+          meta.extentDefinedByIds
+              ? checkHostShapedSortedSegmentOnHost(slot, meta.indexGuard, outputSlots, totalOutputSlots,
+                                                   externalInputs, numExternalInputs)
+              : checkIndexMovementOnHost(meta.indexGuard, outputSlots, totalOutputSlots, externalInputs,
+                                         numExternalInputs);
+      foldVerdict(verdict, idxVerdict);
+      if (verdict.violated()) return verdict;
+      if (canCacheIndexGuard && !idxVerdict.deviceResident() && shapeRefArr != nullptr) {
+        const bool idxTrackable =
+            meta.indexGuard.literalIndicesPresent ||
+            (indicesArr != nullptr && indicesArr->isEmpty()) ||
+            (idxDb != nullptr && idxDb->tracksContentWrites() && indicesArr->isActualOnHostSide());
+        const bool axisTrackable =
+            axisArr == nullptr ||
+            (axisDb != nullptr && axisDb->tracksContentWrites() && axisArr->isActualOnHostSide());
+        if (idxTrackable && axisTrackable) {
+          meta.verifiedShapeRef = shapeRefArr;
+          meta.verifiedRefShape = shapeRefArr->shapeInfo();
+          meta.verifiedIndices = indicesArr;
+          meta.verifiedIndicesDb = idxDb;
+          meta.verifiedIndicesGen = idxDb != nullptr ? idxDb->contentGeneration() : 0;
+          meta.verifiedIndicesTick = idxDb != nullptr ? idxDb->lastWriteTick() : 0;
+          meta.verifiedAxis = axisArr;
+          meta.verifiedAxisDb = axisDb;
+          meta.verifiedAxisGen = axisDb != nullptr ? axisDb->contentGeneration() : 0;
+          meta.verifiedAxisTick = axisDb != nullptr ? axisDb->lastWriteTick() : 0;
+          meta.verifiedIndexHolds = true;
+        } else {
+          meta.verifiedIndexHolds = false;
+        }
+      } else {
+        meta.verifiedIndexHolds = false;
+      }
+    }
   }
 
   if (meta.positionGuard.guardCase == IndexCheckGuardCase::FROZEN_CONSTANT ||
