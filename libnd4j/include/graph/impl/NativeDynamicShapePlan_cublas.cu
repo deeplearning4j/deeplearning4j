@@ -149,8 +149,12 @@ void NativeDynamicShapePlan::setCublasWorkspaceForCapture(void* stream) {
   // CUDA graph capture bakes cuBLAS GEMM algorithm choices into the graph.
   // Honor the execution-mode determinism contract during both warmup and capture
   // so captured and live paths cannot diverge numerically. Applied before the
-  // stream is set below because it can throw.
-  const bool deterministic = ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas;
+  // stream is set below because it can throw. When cublasTf32Enabled() is
+  // explicitly opted in (applyOptimalLLMConfig / BenchmarkConfig.optimal), leave
+  // the handle in DEFAULT math so TF32/FP16 Tensor Core GEMMs stay enabled in
+  // the captured graph while keeping tl_cublasLtDisabled=true for capture safety.
+  const bool deterministic = ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas &&
+                             !sd::Environment::getInstance().cublasTf32Enabled();
   configurePlanCublasNumerics(*handlePtr, deterministic);
 
   cudaStream_t resolvedStream = stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr;
@@ -198,7 +202,8 @@ void NativeDynamicShapePlan::setCublasWorkspaceForWarmup() {
     ensureCublasWorkspace(sd::Environment::getInstance().dspCublasWorkspaceMb() * 1024ULL * 1024ULL);
   }
 
-  const bool deterministic = ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas;
+  const bool deterministic = ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas &&
+                             !sd::Environment::getInstance().cublasTf32Enabled();
   configurePlanCublasNumerics(*handlePtr, deterministic);
   tl_cublasLtDisabled = true;
 

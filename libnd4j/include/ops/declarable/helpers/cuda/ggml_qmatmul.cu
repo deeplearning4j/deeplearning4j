@@ -775,8 +775,10 @@ static bool qmatmulSupportsCublasTypes(DataType actType, DataType outType, int d
         // CUBLAS_TF32_TENSOR_OP_MATH and forces SIMT SGEMM. Use FAST_TF32 when
         // the caller opted into cublasTf32Enabled() (e.g. applyOptimalLLMConfig),
         // we are outside a deterministic window, and the GPU has sm_80+ Tensor Cores.
-        const bool allowTf32 = !tl_cublasLtDisabled &&
-                               !CublasHelper::inDeterministicWindow() &&
+        // Note: ggml_qmatmul uses cublasGemmEx (with the pre-bound workspace), never
+        // cublasLt, so tl_cublasLtDisabled (capture safety for MmulHelper's cublasLt)
+        // must not disable Tensor Cores here when cublasTf32Enabled() is opted in.
+        const bool allowTf32 = !CublasHelper::inDeterministicWindow() &&
                                sd::Environment::getInstance().cublasTf32Enabled() &&
                                !zluda::isZludaRuntimeAvailable() &&
                                qmatmulDeviceSmMajor(device) >= 8;
@@ -889,8 +891,10 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
         ? static_cast<const void*>(&alphaD) : static_cast<const void*>(&alphaF);
     const void* betaPtr = (computeType == CUBLAS_COMPUTE_64F)
         ? static_cast<const void*>(&betaD) : static_cast<const void*>(&betaF);
-    const cublasGemmAlgo_t gemmAlgo = tl_cublasLtDisabled
-        ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    const cublasGemmAlgo_t gemmAlgo =
+        (CublasHelper::inDeterministicWindow() ||
+         (!sd::Environment::getInstance().cublasTf32Enabled() && tl_cublasLtDisabled))
+            ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 
     const long long packedRowBytes = numBlocks * bytesPerBlock;
     auto* outBase = reinterpret_cast<uint8_t*>(result->specialBuffer());
