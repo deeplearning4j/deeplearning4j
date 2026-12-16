@@ -50,13 +50,23 @@ static void applyTokenBitmaskWordRange_(T* batchLogits, const uint32_t* batchMas
         const LongType vBase = w * 32;
         const LongType vEnd = std::min<LongType>(vocabSize, vBase + 32);
         if (word == 0u) {
-            for (LongType v = vBase; v < vEnd; ++v) batchLogits[v] = negInf;
+            std::fill(batchLogits + vBase, batchLogits + vEnd, negInf);
         } else {
             uint32_t disallowed = ~word;
+#if defined(__GNUC__) || defined(__clang__)
+            const LongType limit = vEnd - vBase;
+            while (disallowed != 0u) {
+                const int bit = __builtin_ctz(disallowed);
+                if (bit >= limit) break;
+                batchLogits[vBase + bit] = negInf;
+                disallowed &= disallowed - 1u;
+            }
+#else
             for (LongType v = vBase; v < vEnd; ++v) {
                 if (disallowed & 1u) batchLogits[v] = negInf;
                 disallowed >>= 1;
             }
+#endif
         }
     }
 }
@@ -102,12 +112,17 @@ static void applyTokenBitmaskCpu_(NDArray* logits, NDArray* bitmask, NDArray* in
                                             0, activeWords, vocabSize, negInf);
             }
         } else {
-            for (LongType item = s0; item < s1; ++item) {
+            // Contiguous word-range dispatch per batch row eliminates per-word div/mod overhead.
+            LongType item = s0;
+            while (item < s1) {
                 const LongType b = item / activeWords;
-                const LongType w = item % activeWords;
+                const LongType w0 = item - b * activeWords;
+                const LongType rowRem = activeWords - w0;
+                const LongType chunk = std::min<LongType>(s1 - item, rowRem);
                 const LongType maskRow = (idxPtr != nullptr) ? static_cast<LongType>(idxPtr[b]) : b;
                 applyTokenBitmaskWordRange_(logitsPtr + b * vocabSize, maskPtr + maskRow * bitmaskWords,
-                                            w, w + 1, vocabSize, negInf);
+                                            w0, w0 + chunk, vocabSize, negInf);
+                item += chunk;
             }
         }
     };

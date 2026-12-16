@@ -26,6 +26,7 @@
 #include <system/Environment.h>
 #include <system/op_boilerplate.h>
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <type_traits>
@@ -127,6 +128,7 @@ static void topKRenorm_(LaunchContext* context, NDArray* logits, NDArray* output
 
     if (k <= 0 || k >= vocabSize) {
         tkrRunSpinOrParallel_(batch, vocabSize, [&](LongType start, LongType stop) {
+            std::vector<AccT> weights(static_cast<size_t>(vocabSize));
             for (LongType b = start; b < stop; b++) {
                 const T* inRow = logitsBuf + b * inRowStride;
                 Z* outRow = outputBuf + b * outRowStride;
@@ -138,11 +140,12 @@ static void topKRenorm_(LaunchContext* context, NDArray* logits, NDArray* output
                 AccT sumExp = static_cast<AccT>(0);
                 for (LongType v = 0; v < vocabSize; v++) {
                     const AccT val = static_cast<AccT>(inRow[v * inElemStride]);
-                    sumExp += renormWeight<T, AccT>(val, maxLogit);
+                    const AccT w = renormWeight<T, AccT>(val, maxLogit);
+                    weights[v] = w;
+                    sumExp += w;
                 }
                 for (LongType v = 0; v < vocabSize; v++) {
-                    const AccT val = static_cast<AccT>(inRow[v * inElemStride]);
-                    outRow[v * outElemStride] = static_cast<Z>(renormWeight<T, AccT>(val, maxLogit) / sumExp);
+                    outRow[v * outElemStride] = static_cast<Z>(weights[v] / sumExp);
                 }
             }
         });
@@ -151,7 +154,7 @@ static void topKRenorm_(LaunchContext* context, NDArray* logits, NDArray* output
 
     tkrRunSpinOrParallel_(batch, vocabSize, [&](LongType start, LongType stop) {
         std::vector<AccT> probs(static_cast<size_t>(vocabSize));
-        std::vector<int> indices(static_cast<size_t>(vocabSize));
+        std::vector<AccT> nthScratch;
         for (LongType b = start; b < stop; b++) {
             const T* inRow = logitsBuf + b * inRowStride;
             Z* outRow = outputBuf + b * outRowStride;
@@ -171,10 +174,39 @@ static void topKRenorm_(LaunchContext* context, NDArray* logits, NDArray* output
                 probs[v] /= sumExp;
             }
 
-            std::iota(indices.begin(), indices.end(), 0);
-            std::partial_sort(indices.begin(), indices.begin() + k, indices.end(),
-                             [&](int a, int b2) { return probs[a] > probs[b2]; });
-            const AccT threshold = probs[indices[k - 1]];
+            AccT threshold;
+            if (!(sumExp == sumExp)) {
+                // NaN propagated into sumExp -> every entry in probs is NaN.
+                threshold = sumExp;
+            } else if (k <= 256) {
+                // O(V) single-pass stack min-heap (zero allocation, zero indirect index lookups).
+                AccT heap[256];
+                for (int i = 0; i < k; ++i) heap[i] = probs[i];
+                std::make_heap(heap, heap + k, std::greater<AccT>());
+                for (LongType v = k; v < vocabSize; ++v) {
+                    const AccT pv = probs[v];
+                    if (pv > heap[0]) {
+                        int pos = 0;
+                        while (true) {
+                            int left = (pos << 1) + 1;
+                            if (left >= k) break;
+                            int right = left + 1;
+                            int smallest = (right < k && heap[right] < heap[left]) ? right : left;
+                            if (!(heap[smallest] < pv)) break;
+                            heap[pos] = heap[smallest];
+                            pos = smallest;
+                        }
+                        heap[pos] = pv;
+                    }
+                }
+                threshold = heap[0];
+            } else {
+                // O(V) average linear selection on contiguous values (no index indirection).
+                nthScratch.assign(probs.begin(), probs.end());
+                std::nth_element(nthScratch.begin(), nthScratch.begin() + (k - 1), nthScratch.end(),
+                                 std::greater<AccT>());
+                threshold = nthScratch[k - 1];
+            }
 
             AccT renormSum = static_cast<AccT>(0);
             for (LongType v = 0; v < vocabSize; v++) {
@@ -229,7 +261,10 @@ static void topPRenorm_(LaunchContext* context, NDArray* logits, NDArray* output
 
     tkrRunSpinOrParallel_(batch, vocabSize, [&](LongType start, LongType stop) {
         std::vector<AccT> probs(static_cast<size_t>(vocabSize));
-        std::vector<int> indices(static_cast<size_t>(vocabSize));
+        std::vector<AccT> hiVals;
+        std::vector<AccT> sortedVals;
+        const AccT pAcc = static_cast<AccT>(p);
+        const AccT hiCutoff = static_cast<AccT>(1e-4);
         for (LongType b = start; b < stop; b++) {
             const T* inRow = logitsBuf + b * inRowStride;
             Z* outRow = outputBuf + b * outRowStride;
@@ -249,31 +284,63 @@ static void topPRenorm_(LaunchContext* context, NDArray* logits, NDArray* output
                 probs[v] /= sumExp;
             }
 
-            std::iota(indices.begin(), indices.end(), 0);
-            std::sort(indices.begin(), indices.end(),
-                     [&](int a, int b2) { return probs[a] > probs[b2]; });
-
-            AccT cumProb = static_cast<AccT>(0);
-            int cutoff = static_cast<int>(vocabSize);
-            for (int k = 0; k < vocabSize; k++) {
-                cumProb += probs[indices[k]];
-                if (cumProb >= static_cast<AccT>(p)) {
-                    cutoff = k + 1;
-                    break;
+            AccT boundary = static_cast<AccT>(0);
+            bool hasBoundary = false;
+            if (sumExp == sumExp) {
+                // Fast nucleus filter: on peaked LLM distributions, tokens >= 1e-4 carry >p mass.
+                // Because every excluded token is strictly < 1e-4, sorting only this small subset
+                // yields the exact same descending prefix and boundary as sorting all vocabSize tokens.
+                hiVals.clear();
+                AccT hiMass = static_cast<AccT>(0);
+                for (LongType v = 0; v < vocabSize; ++v) {
+                    const AccT pv = probs[v];
+                    if (pv >= hiCutoff) {
+                        hiVals.push_back(pv);
+                        hiMass += pv;
+                    }
                 }
-            }
-
-            if (cutoff >= 1) {
-                const AccT boundary = probs[indices[cutoff - 1]];
-                PRAGMA_OMP_SIMD
-                for (LongType v = 0; v < vocabSize; v++) {
-                    if (probs[v] < boundary) probs[v] = static_cast<AccT>(0);
+                if (!hiVals.empty() && hiMass >= pAcc) {
+                    std::sort(hiVals.begin(), hiVals.end(), std::greater<AccT>());
+                    AccT cumProb = static_cast<AccT>(0);
+                    boundary = hiVals.back();
+                    for (size_t k = 0; k < hiVals.size(); ++k) {
+                        cumProb += hiVals[k];
+                        if (cumProb >= pAcc) {
+                            boundary = hiVals[k];
+                            break;
+                        }
+                    }
+                    hasBoundary = true;
+                } else {
+                    // Fallback: sort contiguous probability copy (no index-array indirection).
+                    sortedVals.assign(probs.begin(), probs.end());
+                    std::sort(sortedVals.begin(), sortedVals.end(), std::greater<AccT>());
+                    AccT cumProb = static_cast<AccT>(0);
+                    boundary = sortedVals.back();
+                    for (LongType k = 0; k < vocabSize; ++k) {
+                        cumProb += sortedVals[k];
+                        if (cumProb >= pAcc) {
+                            boundary = sortedVals[k];
+                            break;
+                        }
+                    }
+                    hasBoundary = true;
                 }
             }
 
             AccT renormSum = static_cast<AccT>(0);
-            for (LongType v = 0; v < vocabSize; v++) {
-                renormSum += probs[v];
+            if (hasBoundary) {
+                for (LongType v = 0; v < vocabSize; v++) {
+                    if (probs[v] < boundary) {
+                        probs[v] = static_cast<AccT>(0);
+                    } else {
+                        renormSum += probs[v];
+                    }
+                }
+            } else {
+                for (LongType v = 0; v < vocabSize; v++) {
+                    renormSum += probs[v];
+                }
             }
             if (renormSum > static_cast<AccT>(0)) {
                 PRAGMA_OMP_SIMD
