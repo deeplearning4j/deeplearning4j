@@ -53,41 +53,117 @@ SD_KERNEL static void clipByNormCuda(const void* vClipNorm, const void* vNorm, c
   T* z = reinterpret_cast<T*>(vz);
 
   __shared__ LongType zLen, tadLen, totalThreads;
-  __shared__ int zRank, normRank;
-  __shared__ const LongType *zShape;
-  __shared__ const LongType *zStride;
-  __shared__ const LongType *normStride;
+  __shared__ int zRank;
+  __shared__ LongType shZShape[SD_MAX_RANK], shZStride[SD_MAX_RANK], shDimToNormStride[SD_MAX_RANK];
+  __shared__ bool zDenseC, scalarNorm, scalarSkip;
+  __shared__ AccT scalarScale;
 
   if (threadIdx.x == 0) {
     zLen = shape::length(zShapeInfo);
-    tadLen = zLen / shape::length(normShapeInfo);
+    const LongType normLen = shape::length(normShapeInfo);
+    tadLen = zLen / normLen;
     totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-    // Cache ranks
     zRank = shape::rank(zShapeInfo);
-    normRank = shape::rank(normShapeInfo);
+    const int normRank = shape::rank(normShapeInfo);
+    const LongType* zShape = shape::shapeOf(zShapeInfo);
+    const LongType* zStride = shape::stride(zShapeInfo);
+    const LongType* normStride = shape::stride(normShapeInfo);
 
-    // Cache shapes and strides
-    zShape = shape::shapeOf(zShapeInfo);
-    zStride = shape::stride(zShapeInfo);
-    normStride = shape::stride(normShapeInfo);
+    LongType expected = 1;
+    bool zd = true;
+    for (int d = zRank - 1; d >= 0; --d) {
+      shZShape[d] = zShape[d];
+      shZStride[d] = zStride[d];
+      shDimToNormStride[d] = 0;
+      if (zShape[d] > 1 && zStride[d] != expected) zd = false;
+      expected *= zShape[d];
+    }
+    zDenseC = zd;
+
+    scalarNorm = (normRank == 0 || dimsLen == 0 || normLen == 1);
+    scalarSkip = false;
+    scalarScale = static_cast<AccT>(1);
+    if (scalarNorm) {
+      const AccT plainNorm = static_cast<AccT>(norm[0]);
+      const AccT actualNorm = useAverage ? plainNorm / static_cast<AccT>(tadLen) : plainNorm;
+      if (actualNorm > clipNorm) {
+        scalarScale = clipNorm / actualNorm;
+      } else {
+        scalarSkip = true;
+      }
+    } else {
+      for (int j = 0; j < static_cast<int>(dimsLen); ++j) {
+        const int dimIdx = static_cast<int>(dimensions[j]);
+        if (dimIdx >= 0 && dimIdx < zRank && j < normRank) {
+          shDimToNormStride[dimIdx] += normStride[j];
+        }
+      }
+    }
   }
-
   __syncthreads();
 
-  LongType zCoords[SD_MAX_RANK], normCoords[SD_MAX_RANK];
+  if (scalarNorm && scalarSkip) return;
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool useU32 = (zLen <= 0xFFFFFFFFLL);
+
+  if (scalarNorm) {
+    const AccT scale = scalarScale;
+    if (zDenseC) {
+      for (LongType i = tid; i < zLen; i += totalThreads) {
+        z[i] = static_cast<T>(static_cast<AccT>(z[i]) * scale);
+      }
+      return;
+    }
+    for (LongType i = tid; i < zLen; i += totalThreads) {
+      LongType zOffset = 0;
+      if (useU32) {
+        uint32_t q = static_cast<uint32_t>(i);
+        for (int d = zRank - 1; d >= 0; --d) {
+          const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+          const uint32_t next = q / dim;
+          zOffset += static_cast<LongType>(q - next * dim) * shZStride[d];
+          q = next;
+        }
+      } else {
+        LongType q = i;
+        for (int d = zRank - 1; d >= 0; --d) {
+          const LongType dim = shZShape[d];
+          const LongType next = q / dim;
+          zOffset += (q - next * dim) * shZStride[d];
+          q = next;
+        }
+      }
+      z[zOffset] = static_cast<T>(static_cast<AccT>(z[zOffset]) * scale);
+    }
+    return;
+  }
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
-    INDEX2COORDS(i, zRank, zShape, zCoords);
-
-    // deduce norm coords
-    for (int j = 0; j < dimsLen; ++j) normCoords[j] = zCoords[dimensions[j]];
-
-    LongType normOffset, zOffset;
-    COORDS2INDEX(normRank, normStride, normCoords, normOffset);
-    COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+    LongType zOffset = zDenseC ? i : 0;
+    LongType normOffset = 0;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = zRank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        normOffset += c * shDimToNormStride[d];
+      }
+    } else {
+      LongType q = i;
+      for (int d = zRank - 1; d >= 0; --d) {
+        const LongType dim = shZShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        normOffset += c * shDimToNormStride[d];
+      }
+    }
 
     const AccT plainNorm = static_cast<AccT>(norm[normOffset]);
     const AccT actualNorm = useAverage ? plainNorm / static_cast<AccT>(tadLen) : plainNorm;

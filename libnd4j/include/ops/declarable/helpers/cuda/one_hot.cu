@@ -49,8 +49,10 @@ SD_KERNEL static void onehotCuda(const void *vx, const LongType *xShapeInfo, voi
   auto z = reinterpret_cast<Z *>(vz);
 
   __shared__ int xRank, zRank;
-  __shared__ LongType zLen, totalThreads;
-  __shared__ const LongType *xShape, *xStride, *zShape, *zStride;
+  __shared__ LongType zLen, totalThreads, innerSize;
+  __shared__ LongType shXStride[SD_MAX_RANK];
+  __shared__ LongType shZShape[SD_MAX_RANK], shZStride[SD_MAX_RANK];
+  __shared__ bool xDenseC, zDenseC;
 
   if (threadIdx.x == 0) {
     xRank = shape::rank(xShapeInfo);
@@ -58,35 +60,112 @@ SD_KERNEL static void onehotCuda(const void *vx, const LongType *xShapeInfo, voi
     zLen = shape::length(zShapeInfo);
     totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-    xShape = shape::shapeOf(xShapeInfo);
-    xStride = shape::stride(xShapeInfo);
-    zShape = shape::shapeOf(zShapeInfo);
-    zStride = shape::stride(zShapeInfo);
+    const LongType *xShape = shape::shapeOf(xShapeInfo);
+    const LongType *xStride = shape::stride(xShapeInfo);
+    const LongType *zShape = shape::shapeOf(zShapeInfo);
+    const LongType *zStride = shape::stride(zShapeInfo);
+
+    LongType expected = 1;
+    bool xd = true;
+    for (int d = xRank - 1; d >= 0; --d) {
+      shXStride[d] = xStride[d];
+      if (xShape[d] > 1 && xStride[d] != expected) xd = false;
+      expected *= xShape[d];
+    }
+    xDenseC = xd;
+
+    expected = 1;
+    bool zd = true;
+    for (int d = zRank - 1; d >= 0; --d) {
+      shZShape[d] = zShape[d];
+      shZStride[d] = zStride[d];
+      if (zShape[d] > 1 && zStride[d] != expected) zd = false;
+      expected *= zShape[d];
+    }
+    zDenseC = zd;
+
+    LongType inner = 1;
+    for (int d = static_cast<int>(axis) + 1; d < zRank; ++d) inner *= shZShape[d];
+    innerSize = inner;
   }
   __syncthreads();
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  LongType coord[SD_MAX_RANK];
+  const bool useU32 = (zLen <= 0xFFFFFFFFLL);
+
+  if (xDenseC && zDenseC) {
+    const bool unitInner = (innerSize == 1);
+    const uint32_t uDepth = static_cast<uint32_t>(depth);
+    const uint32_t uInner = static_cast<uint32_t>(innerSize);
+    for (LongType i = tid; i < zLen; i += totalThreads) {
+      LongType xIdx, depthCoord;
+      if (useU32) {
+        const uint32_t ui = static_cast<uint32_t>(i);
+        if (unitInner) {
+          const uint32_t q = ui / uDepth;
+          xIdx = static_cast<LongType>(q);
+          depthCoord = static_cast<LongType>(ui - q * uDepth);
+        } else {
+          const uint32_t q = ui / uInner;
+          const uint32_t inner = ui - q * uInner;
+          const uint32_t outer = q / uDepth;
+          depthCoord = static_cast<LongType>(q - outer * uDepth);
+          xIdx = static_cast<LongType>(outer) * innerSize + static_cast<LongType>(inner);
+        }
+      } else {
+        if (unitInner) {
+          xIdx = i / depth;
+          depthCoord = i - xIdx * depth;
+        } else {
+          const LongType q = i / innerSize;
+          const LongType inner = i - q * innerSize;
+          const LongType outer = q / depth;
+          depthCoord = q - outer * depth;
+          xIdx = outer * innerSize + inner;
+        }
+      }
+      const LongType idx = sd::sd_cast<X, LongType>(x[xIdx]);
+      z[i] = (depthCoord == idx) ? on : off;
+    }
+    return;
+  }
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
-    // Compute output coordinate and offset
-    INDEX2COORDS(i, zRank, zShape, coord);
-    LongType zOffset;
-    COORDS2INDEX(zRank, zStride, coord, zOffset);
-
-    // Extract depth coordinate and shift axis
-    const auto depthCoord = coord[axis];
-    for (LongType j = axis; j < zRank - 1; ++j) {
-      coord[j] = coord[j + 1];
+    LongType zOffset = zDenseC ? i : 0;
+    LongType xOffset = 0;
+    LongType depthCoord = 0;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = zRank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        if (d == axis) {
+          depthCoord = c;
+        } else {
+          const int xd = (d > axis) ? (d - 1) : d;
+          xOffset += c * shXStride[xd];
+        }
+      }
+    } else {
+      LongType q = i;
+      for (int d = zRank - 1; d >= 0; --d) {
+        const LongType dim = shZShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        if (d == axis) {
+          depthCoord = c;
+        } else {
+          const int xd = (d > axis) ? (d - 1) : d;
+          xOffset += c * shXStride[xd];
+        }
+      }
     }
 
-    // Compute input offset
-    LongType xOffset;
-    COORDS2INDEX(xRank, xStride, coord, xOffset);
-
-    // Check if the depth matches the index. A floating index converts through the
-    // saturating rule every lane shares (NaN -> 0, truncate toward zero, +-inf
-    // saturate); a raw static_cast of NaN or an out-of-range value is undefined.
     const LongType idx = sd::sd_cast<X, LongType>(x[xOffset]);
     z[zOffset] = (depthCoord == idx) ? on : off;
   }

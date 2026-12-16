@@ -39,24 +39,75 @@ static SD_KERNEL void rollLinearKernel(const void* inputBuffer, const LongType* 
                                        const LongType* outputShapeInfo, LongType length, LongType shift) {
   const auto input = reinterpret_cast<const T*>(inputBuffer);
   auto output = reinterpret_cast<T*>(outputBuffer);
-  const auto inputRank = shape::rank(inputShapeInfo);
-  const auto outputRank = shape::rank(outputShapeInfo);
-  const auto inputShape = shape::shapeOf(inputShapeInfo);
-  const auto outputShape = shape::shapeOf(outputShapeInfo);
-  const auto inputStrides = shape::stride(inputShapeInfo);
-  const auto outputStrides = shape::stride(outputShapeInfo);
 
-  for (LongType outputIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; outputIndex < length;
-       outputIndex += static_cast<LongType>(blockDim.x) * gridDim.x) {
-    const auto inputIndex = (outputIndex + length - shift) % length;
-    LongType inputCoords[SD_MAX_RANK];
-    LongType outputCoords[SD_MAX_RANK];
-    LongType inputOffset;
-    LongType outputOffset;
-    INDEX2COORDS(inputIndex, inputRank, inputShape, inputCoords);
-    INDEX2COORDS(outputIndex, outputRank, outputShape, outputCoords);
-    COORDS2INDEX(inputRank, inputStrides, inputCoords, inputOffset);
-    COORDS2INDEX(outputRank, outputStrides, outputCoords, outputOffset);
+  __shared__ int inputRank, outputRank;
+  __shared__ LongType shInShape[SD_MAX_RANK], shInStride[SD_MAX_RANK];
+  __shared__ LongType shOutShape[SD_MAX_RANK], shOutStride[SD_MAX_RANK];
+  __shared__ bool inDenseC, outDenseC;
+
+  if (threadIdx.x == 0) {
+    inputRank = shape::rank(inputShapeInfo);
+    outputRank = shape::rank(outputShapeInfo);
+    const LongType* inShape = shape::shapeOf(inputShapeInfo);
+    const LongType* inStride = shape::stride(inputShapeInfo);
+    const LongType* outShape = shape::shapeOf(outputShapeInfo);
+    const LongType* outStride = shape::stride(outputShapeInfo);
+
+    LongType expected = 1;
+    bool id = true;
+    for (int d = inputRank - 1; d >= 0; --d) {
+      shInShape[d] = inShape[d];
+      shInStride[d] = inStride[d];
+      if (inShape[d] > 1 && inStride[d] != expected) id = false;
+      expected *= inShape[d];
+    }
+    inDenseC = id;
+
+    expected = 1;
+    bool od = true;
+    for (int d = outputRank - 1; d >= 0; --d) {
+      shOutShape[d] = outShape[d];
+      shOutStride[d] = outStride[d];
+      if (outShape[d] > 1 && outStride[d] != expected) od = false;
+      expected *= outShape[d];
+    }
+    outDenseC = od;
+  }
+  __syncthreads();
+
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+
+  if (inDenseC && outDenseC) {
+    for (LongType outputIndex = tid; outputIndex < length; outputIndex += step) {
+      const LongType inputIndex = (outputIndex >= shift) ? (outputIndex - shift) : (outputIndex + length - shift);
+      output[outputIndex] = input[inputIndex];
+    }
+    return;
+  }
+
+  for (LongType outputIndex = tid; outputIndex < length; outputIndex += step) {
+    const LongType inputIndex = (outputIndex >= shift) ? (outputIndex - shift) : (outputIndex + length - shift);
+    LongType inputOffset = inDenseC ? inputIndex : 0;
+    if (!inDenseC) {
+      LongType q = inputIndex;
+      for (int d = inputRank - 1; d >= 0; --d) {
+        const LongType dim = shInShape[d];
+        const LongType next = q / dim;
+        inputOffset += (q - next * dim) * shInStride[d];
+        q = next;
+      }
+    }
+    LongType outputOffset = outDenseC ? outputIndex : 0;
+    if (!outDenseC) {
+      LongType q = outputIndex;
+      for (int d = outputRank - 1; d >= 0; --d) {
+        const LongType dim = shOutShape[d];
+        const LongType next = q / dim;
+        outputOffset += (q - next * dim) * shOutStride[d];
+        q = next;
+      }
+    }
     output[outputOffset] = input[inputOffset];
   }
 }
@@ -67,30 +118,76 @@ static SD_KERNEL void rollAxesKernel(const void* inputBuffer, const LongType* in
                                      const LongType* axes, LongType numAxes) {
   const auto input = reinterpret_cast<const T*>(inputBuffer);
   auto output = reinterpret_cast<T*>(outputBuffer);
-  const auto rank = shape::rank(outputShapeInfo);
-  const auto inputStrides = shape::stride(inputShapeInfo);
-  const auto outputShape = shape::shapeOf(outputShapeInfo);
-  const auto outputStrides = shape::stride(outputShapeInfo);
 
-  for (LongType outputIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; outputIndex < length;
-       outputIndex += static_cast<LongType>(blockDim.x) * gridDim.x) {
-    LongType sourceCoords[SD_MAX_RANK];
-    LongType outputCoords[SD_MAX_RANK];
-    INDEX2COORDS(outputIndex, rank, outputShape, outputCoords);
-    for (LongType dimension = 0; dimension < rank; ++dimension) sourceCoords[dimension] = outputCoords[dimension];
+  __shared__ int rank;
+  __shared__ LongType shShape[SD_MAX_RANK], shInStride[SD_MAX_RANK], shOutStride[SD_MAX_RANK];
+  __shared__ LongType shNormShift[SD_MAX_RANK];
+  __shared__ bool outDenseC;
 
-    for (LongType i = 0; i < numAxes; ++i) {
-      const auto axis = axes[i];
-      const auto dimension = outputShape[axis];
-      auto shift = shifts[i] % dimension;
-      if (shift < 0) shift += dimension;
-      sourceCoords[axis] = (sourceCoords[axis] + dimension - shift) % dimension;
+  if (threadIdx.x == 0) {
+    rank = shape::rank(outputShapeInfo);
+    const LongType* outShape = shape::shapeOf(outputShapeInfo);
+    const LongType* inStride = shape::stride(inputShapeInfo);
+    const LongType* outStride = shape::stride(outputShapeInfo);
+
+    LongType expected = 1;
+    bool od = true;
+    for (int d = rank - 1; d >= 0; --d) {
+      shShape[d] = outShape[d];
+      shInStride[d] = inStride[d];
+      shOutStride[d] = outStride[d];
+      shNormShift[d] = 0;
+      if (outShape[d] > 1 && outStride[d] != expected) od = false;
+      expected *= outShape[d];
+    }
+    outDenseC = od;
+
+    for (LongType a = 0; a < numAxes; ++a) {
+      const LongType ax = axes[a];
+      const LongType dim = shShape[ax];
+      if (dim > 1) {
+        LongType s = shifts[a] % dim;
+        if (s < 0) s += dim;
+        shNormShift[ax] = (shNormShift[ax] + s) % dim;
+      }
+    }
+  }
+  __syncthreads();
+
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  const bool useU32 = (length <= 0xFFFFFFFFLL);
+
+  for (LongType outputIndex = tid; outputIndex < length; outputIndex += step) {
+    LongType inputOffset = 0;
+    LongType outputOffset = outDenseC ? outputIndex : 0;
+
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(outputIndex);
+      for (int d = rank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!outDenseC) outputOffset += c * shOutStride[d];
+        const LongType s = shNormShift[d];
+        const LongType sc = (s == 0) ? c : ((c >= s) ? (c - s) : (c + shShape[d] - s));
+        inputOffset += sc * shInStride[d];
+      }
+    } else {
+      LongType q = outputIndex;
+      for (int d = rank - 1; d >= 0; --d) {
+        const LongType dim = shShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!outDenseC) outputOffset += c * shOutStride[d];
+        const LongType s = shNormShift[d];
+        const LongType sc = (s == 0) ? c : ((c >= s) ? (c - s) : (c + dim - s));
+        inputOffset += sc * shInStride[d];
+      }
     }
 
-    LongType inputOffset;
-    LongType outputOffset;
-    COORDS2INDEX(rank, inputStrides, sourceCoords, inputOffset);
-    COORDS2INDEX(rank, outputStrides, outputCoords, outputOffset);
     output[outputOffset] = input[inputOffset];
   }
 }

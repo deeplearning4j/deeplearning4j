@@ -43,16 +43,6 @@ namespace ops {
 namespace helpers {
 
 ///////////////////////////////////////////////////////////////////
-// The offset of the alpha element an input coordinate reads: alpha is right-aligned against the input and repeats
-// along its unit dimensions. Same mapping as the CPU helper.
-SD_DEVICE SD_INLINE static LongType preluAlphaOffset(const LongType *coords, int rank, const LongType *alphaShape,
-                                                     const LongType *alphaStrides, int alphaRank) {
-  LongType offset = 0;
-  for (int d = 0; d < alphaRank; ++d)
-    if (alphaShape[d] != 1) offset += coords[d + rank - alphaRank] * alphaStrides[d];
-  return offset;
-}
-
 // prelu's product runs in AggregateType of the promoted (input, alpha) type and rounds once to X, as on the CPU.
 // The output may alias the input: each element is read and written by one thread, so nothing is __restrict__.
 template <typename X, typename Y>
@@ -63,26 +53,128 @@ void SD_KERNEL __launch_bounds__(256, 2) preluCuda(const void *vx, const LongTyp
   const auto y = reinterpret_cast<const Y *>(vy);
   auto z = reinterpret_cast<X *>(vz);
 
-  const LongType len = shape::length(xShapeInfo);
-  const int rank = shape::rank(xShapeInfo);
-  const int yRank = shape::rank(yShapeInfo);
-  const LongType *xShape = shape::shapeOf(xShapeInfo);
-  const LongType *xStride = shape::stride(xShapeInfo);
-  const LongType *zStride = shape::stride(zShapeInfo);
-  const LongType *yShape = shape::shapeOf(yShapeInfo);
-  const LongType *yStride = shape::stride(yShapeInfo);
+  __shared__ LongType len, singleAlphaDim, singleAlphaInner, singleAlphaStride;
+  __shared__ int rank;
+  __shared__ LongType shXShape[SD_MAX_RANK], shXStride[SD_MAX_RANK], shZStride[SD_MAX_RANK];
+  __shared__ LongType shYStrideAligned[SD_MAX_RANK];
+  __shared__ bool xDenseC, zDenseC, scalarAlpha, singleAxisAlpha;
 
-  LongType coords[SD_MAX_RANK];
-  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < len;
-       i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-    INDEX2COORDS(i, rank, xShape, coords);
-    LongType xOffset, zOffset;
-    COORDS2INDEX(rank, xStride, coords, xOffset);
-    COORDS2INDEX(rank, zStride, coords, zOffset);
+  if (threadIdx.x == 0) {
+    len = shape::length(xShapeInfo);
+    rank = shape::rank(xShapeInfo);
+    const int yRank = shape::rank(yShapeInfo);
+    const LongType *xShape = shape::shapeOf(xShapeInfo);
+    const LongType *xStride = shape::stride(xShapeInfo);
+    const LongType *zStride = shape::stride(zShapeInfo);
+    const LongType *yShape = shape::shapeOf(yShapeInfo);
+    const LongType *yStride = shape::stride(yShapeInfo);
+
+    LongType expected = 1;
+    bool xd = true, zd = true;
+    int activeAlphaAxes = 0;
+    int activeAxis = 0;
+    const int yOffsetRank = rank - yRank;
+    for (int d = rank - 1; d >= 0; --d) {
+      shXShape[d] = xShape[d];
+      shXStride[d] = xStride[d];
+      shZStride[d] = zStride[d];
+      if (xShape[d] > 1) {
+        if (xStride[d] != expected) xd = false;
+        if (zStride[d] != expected) zd = false;
+      }
+      expected *= xShape[d];
+
+      const int yd = d - yOffsetRank;
+      if (yd >= 0 && yd < yRank && yShape[yd] != 1) {
+        shYStrideAligned[d] = yStride[yd];
+        ++activeAlphaAxes;
+        activeAxis = d;
+      } else {
+        shYStrideAligned[d] = 0;
+      }
+    }
+    xDenseC = xd;
+    zDenseC = zd;
+    scalarAlpha = (activeAlphaAxes == 0);
+    singleAxisAlpha = (activeAlphaAxes == 1);
+    singleAlphaDim = singleAxisAlpha ? shXShape[activeAxis] : 1;
+    singleAlphaStride = singleAxisAlpha ? shYStrideAligned[activeAxis] : 0;
+    LongType inner = 1;
+    if (singleAxisAlpha) {
+      for (int d = activeAxis + 1; d < rank; ++d) inner *= shXShape[d];
+    }
+    singleAlphaInner = inner;
+  }
+  __syncthreads();
+
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  const bool useU32 = (len <= 0xFFFFFFFFLL);
+
+  if (xDenseC && zDenseC && scalarAlpha) {
+    const AccT slope = static_cast<AccT>(y[0]);
+    for (LongType i = tid; i < len; i += step) {
+      const X value = x[i];
+      z[i] = (static_cast<AccT>(value) < static_cast<AccT>(0))
+                 ? static_cast<X>(static_cast<AccT>(value) * slope)
+                 : value;
+    }
+    return;
+  }
+
+  if (xDenseC && zDenseC && singleAxisAlpha) {
+    const bool unitInner = (singleAlphaInner == 1);
+    const uint32_t uDim = static_cast<uint32_t>(singleAlphaDim);
+    const uint32_t uInner = static_cast<uint32_t>(singleAlphaInner);
+    const LongType aStride = singleAlphaStride;
+    for (LongType i = tid; i < len; i += step) {
+      const X value = x[i];
+      if (static_cast<AccT>(value) < static_cast<AccT>(0)) {
+        LongType c;
+        if (useU32) {
+          const uint32_t ui = static_cast<uint32_t>(i);
+          c = static_cast<LongType>(unitInner ? (ui % uDim) : ((ui / uInner) % uDim));
+        } else {
+          c = unitInner ? (i % singleAlphaDim) : ((i / singleAlphaInner) % singleAlphaDim);
+        }
+        z[i] = static_cast<X>(static_cast<AccT>(value) * static_cast<AccT>(y[c * aStride]));
+      } else {
+        z[i] = value;
+      }
+    }
+    return;
+  }
+
+  for (LongType i = tid; i < len; i += step) {
+    LongType xOffset = xDenseC ? i : 0;
+    LongType zOffset = zDenseC ? i : 0;
+    LongType yOffset = 0;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = rank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shXShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!xDenseC) xOffset += c * shXStride[d];
+        if (!zDenseC) zOffset += c * shZStride[d];
+        yOffset += c * shYStrideAligned[d];
+      }
+    } else {
+      LongType q = i;
+      for (int d = rank - 1; d >= 0; --d) {
+        const LongType dim = shXShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!xDenseC) xOffset += c * shXStride[d];
+        if (!zDenseC) zOffset += c * shZStride[d];
+        yOffset += c * shYStrideAligned[d];
+      }
+    }
     const X value = x[xOffset];
     if (static_cast<AccT>(value) < static_cast<AccT>(0)) {
-      const Y slope = y[preluAlphaOffset(coords, rank, yShape, yStride, yRank)];
-      z[zOffset] = static_cast<X>(static_cast<AccT>(value) * static_cast<AccT>(slope));
+      z[zOffset] = static_cast<X>(static_cast<AccT>(value) * static_cast<AccT>(y[yOffset]));
     } else {
       z[zOffset] = value;
     }
@@ -134,36 +226,155 @@ void SD_KERNEL __launch_bounds__(256, 2) preluBPCuda(const void *vIn, const Long
   auto dLdI = reinterpret_cast<X *>(vdLdI);
   auto dLdA = reinterpret_cast<AccT *>(vdLdA);
 
-  const LongType inLen = shape::length(inShapeInfo);
-  const int inRank = shape::rank(inShapeInfo);
-  const int alphaRank = shape::rank(alphaShapeInfo);
-  const LongType *inShape = shape::shapeOf(inShapeInfo);
-  const LongType *inStride = shape::stride(inShapeInfo);
-  const LongType *dLdOStride = shape::stride(dLdOShapeInfo);
-  const LongType *dLdIStride = shape::stride(dLdIShapeInfo);
-  const LongType *alphaShape = shape::shapeOf(alphaShapeInfo);
-  const LongType *alphaStride = shape::stride(alphaShapeInfo);
-  const LongType *dLdAStride = shape::stride(dLdAShapeInfo);
+  __shared__ LongType inLen, singleAlphaDim, singleAlphaInner, singleAlphaStride, singleDLdAStride;
+  __shared__ int inRank;
+  __shared__ LongType shInShape[SD_MAX_RANK], shInStride[SD_MAX_RANK], shDLdOStride[SD_MAX_RANK], shDLdIStride[SD_MAX_RANK];
+  __shared__ LongType shAlphaStrideAligned[SD_MAX_RANK], shDLdAStrideAligned[SD_MAX_RANK];
+  __shared__ bool inDenseC, goDenseC, giDenseC, scalarAlpha, singleAxisAlpha;
 
-  LongType coords[SD_MAX_RANK];
-  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < inLen;
-       i += static_cast<LongType>(blockDim.x) * gridDim.x) {
-    INDEX2COORDS(i, inRank, inShape, coords);
+  if (threadIdx.x == 0) {
+    inLen = shape::length(inShapeInfo);
+    inRank = shape::rank(inShapeInfo);
+    const int alphaRank = shape::rank(alphaShapeInfo);
+    const LongType *inShape = shape::shapeOf(inShapeInfo);
+    const LongType *inStride = shape::stride(inShapeInfo);
+    const LongType *dLdOStride = shape::stride(dLdOShapeInfo);
+    const LongType *dLdIStride = shape::stride(dLdIShapeInfo);
+    const LongType *alphaShape = shape::shapeOf(alphaShapeInfo);
+    const LongType *alphaStride = shape::stride(alphaShapeInfo);
+    const LongType *dLdAStride = shape::stride(dLdAShapeInfo);
 
-    LongType inOffset, dLdOOffset, dLdIOffset;
-    COORDS2INDEX(inRank, inStride, coords, inOffset);
-    COORDS2INDEX(inRank, dLdOStride, coords, dLdOOffset);
-    COORDS2INDEX(inRank, dLdIStride, coords, dLdIOffset);
+    LongType expected = 1;
+    bool id = true, god = true, gid = true;
+    int activeAlphaAxes = 0;
+    int activeAxis = 0;
+    const int aOffsetRank = inRank - alphaRank;
+    for (int d = inRank - 1; d >= 0; --d) {
+      shInShape[d] = inShape[d];
+      shInStride[d] = inStride[d];
+      shDLdOStride[d] = dLdOStride[d];
+      shDLdIStride[d] = dLdIStride[d];
+      if (inShape[d] > 1) {
+        if (inStride[d] != expected) id = false;
+        if (dLdOStride[d] != expected) god = false;
+        if (dLdIStride[d] != expected) gid = false;
+      }
+      expected *= inShape[d];
+
+      const int ad = d - aOffsetRank;
+      if (ad >= 0 && ad < alphaRank && alphaShape[ad] != 1) {
+        shAlphaStrideAligned[d] = alphaStride[ad];
+        shDLdAStrideAligned[d] = dLdAStride[ad];
+        ++activeAlphaAxes;
+        activeAxis = d;
+      } else {
+        shAlphaStrideAligned[d] = 0;
+        shDLdAStrideAligned[d] = 0;
+      }
+    }
+    inDenseC = id;
+    goDenseC = god;
+    giDenseC = gid;
+    scalarAlpha = (activeAlphaAxes == 0);
+    singleAxisAlpha = (activeAlphaAxes == 1);
+    singleAlphaDim = singleAxisAlpha ? shInShape[activeAxis] : 1;
+    singleAlphaStride = singleAxisAlpha ? shAlphaStrideAligned[activeAxis] : 0;
+    singleDLdAStride = singleAxisAlpha ? shDLdAStrideAligned[activeAxis] : 0;
+    LongType inner = 1;
+    if (singleAxisAlpha) {
+      for (int d = activeAxis + 1; d < inRank; ++d) inner *= shInShape[d];
+    }
+    singleAlphaInner = inner;
+  }
+  __syncthreads();
+
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  const bool useU32 = (inLen <= 0xFFFFFFFFLL);
+
+  if (inDenseC && goDenseC && giDenseC && scalarAlpha) {
+    const AccT slope = static_cast<AccT>(alpha[0]);
+    for (LongType i = tid; i < inLen; i += step) {
+      const AccT value = static_cast<AccT>(in[i]);
+      const AccT grad = static_cast<AccT>(dLdO[i]);
+      if (value < static_cast<AccT>(0)) {
+        dLdI[i] = static_cast<X>(grad * slope);
+        math::atomics::sd_atomicAdd<AccT>(&dLdA[0], grad * value);
+      } else {
+        dLdI[i] = static_cast<X>(grad);
+      }
+    }
+    return;
+  }
+
+  if (inDenseC && goDenseC && giDenseC && singleAxisAlpha) {
+    const bool unitInner = (singleAlphaInner == 1);
+    const uint32_t uDim = static_cast<uint32_t>(singleAlphaDim);
+    const uint32_t uInner = static_cast<uint32_t>(singleAlphaInner);
+    const LongType aStride = singleAlphaStride;
+    const LongType daStride = singleDLdAStride;
+    for (LongType i = tid; i < inLen; i += step) {
+      const AccT value = static_cast<AccT>(in[i]);
+      const AccT grad = static_cast<AccT>(dLdO[i]);
+      if (value < static_cast<AccT>(0)) {
+        LongType c;
+        if (useU32) {
+          const uint32_t ui = static_cast<uint32_t>(i);
+          c = static_cast<LongType>(unitInner ? (ui % uDim) : ((ui / uInner) % uDim));
+        } else {
+          c = unitInner ? (i % singleAlphaDim) : ((i / singleAlphaInner) % singleAlphaDim);
+        }
+        dLdI[i] = static_cast<X>(grad * static_cast<AccT>(alpha[c * aStride]));
+        math::atomics::sd_atomicAdd<AccT>(&dLdA[c * daStride], grad * value);
+      } else {
+        dLdI[i] = static_cast<X>(grad);
+      }
+    }
+    return;
+  }
+
+  for (LongType i = tid; i < inLen; i += step) {
+    LongType inOffset = inDenseC ? i : 0;
+    LongType dLdOOffset = goDenseC ? i : 0;
+    LongType dLdIOffset = giDenseC ? i : 0;
+    LongType aOffset = 0;
+    LongType daOffset = 0;
+
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = inRank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shInShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!inDenseC) inOffset += c * shInStride[d];
+        if (!goDenseC) dLdOOffset += c * shDLdOStride[d];
+        if (!giDenseC) dLdIOffset += c * shDLdIStride[d];
+        aOffset += c * shAlphaStrideAligned[d];
+        daOffset += c * shDLdAStrideAligned[d];
+      }
+    } else {
+      LongType q = i;
+      for (int d = inRank - 1; d >= 0; --d) {
+        const LongType dim = shInShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!inDenseC) inOffset += c * shInStride[d];
+        if (!goDenseC) dLdOOffset += c * shDLdOStride[d];
+        if (!giDenseC) dLdIOffset += c * shDLdIStride[d];
+        aOffset += c * shAlphaStrideAligned[d];
+        daOffset += c * shDLdAStrideAligned[d];
+      }
+    }
 
     // Read before the store: dLdI may alias the input or dLdO.
     const AccT value = static_cast<AccT>(in[inOffset]);
     const AccT grad = static_cast<AccT>(dLdO[dLdOOffset]);
 
     if (value < static_cast<AccT>(0)) {
-      const Y slope = alpha[preluAlphaOffset(coords, inRank, alphaShape, alphaStride, alphaRank)];
-      dLdI[dLdIOffset] = static_cast<X>(grad * static_cast<AccT>(slope));
-      math::atomics::sd_atomicAdd<AccT>(&dLdA[preluAlphaOffset(coords, inRank, alphaShape, dLdAStride, alphaRank)],
-                                        grad * value);
+      dLdI[dLdIOffset] = static_cast<X>(grad * static_cast<AccT>(alpha[aOffset]));
+      math::atomics::sd_atomicAdd<AccT>(&dLdA[daOffset], grad * value);
     } else {
       dLdI[dLdIOffset] = static_cast<X>(grad);
     }
