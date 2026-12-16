@@ -1995,9 +1995,10 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
               : maxKV;
 
       auto dispatchGqa = [&](auto gTag) {
-        constexpr int G = decltype(gTag)::value;
+        using GTag = decltype(gTag);
         const LongType totalGroups = batch * numKvHeads;
         auto gqaFunc = PRAGMA_THREADS_FOR {
+          constexpr int G = GTag::value;
           constexpr LongType kStackWeights = 4096;
           AccT weightsStack[G * kStackWeights];
           AccT accStack[G * 256];
@@ -2055,13 +2056,13 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
             const T* curKHeadBase = validCurrentWindow ? (curKBuf + b * cK0 + kvHead * cK2) : nullptr;
 
             auto runScore = [&](const T* base, LongType stride, LongType tBegin, LongType tEnd,
-                                const B* const bRows[G], AccT* const wOut[G]) {
+                                const B* const* bRows, AccT* const* wOut) {
               if (biasBuf != nullptr) {
-                flashGqaScoreRange_<G, AccT, T, B, true>(qaConst, base, stride, headDim, tBegin, tEnd,
-                                                         scaleAcc, bRows, biasS3, wOut, maxLogit);
+                flashGqaScoreRange_<GTag::value, AccT, T, B, true>(qaConst, base, stride, headDim, tBegin, tEnd,
+                                                                   scaleAcc, bRows, biasS3, wOut, maxLogit);
               } else {
-                flashGqaScoreRange_<G, AccT, T, B, false>(qaConst, base, stride, headDim, tBegin, tEnd,
-                                                          scaleAcc, bRows, 0, wOut, maxLogit);
+                flashGqaScoreRange_<GTag::value, AccT, T, B, false>(qaConst, base, stride, headDim, tBegin, tEnd,
+                                                                    scaleAcc, bRows, 0, wOut, maxLogit);
               }
             };
 
@@ -2122,9 +2123,9 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
             const T* vHeadBase = vBuf + b * vS0 + kvHead * vS2;
             const T* curVHeadBase = validCurrentWindow ? (curVBuf + b * cV0 + kvHead * cV2) : nullptr;
 
-            auto runPv = [&](const AccT* const wIn[G], const T* base, LongType stride,
+            auto runPv = [&](const AccT* const* wIn, const T* base, LongType stride,
                              LongType tBegin, LongType tEnd) {
-              flashGqaPvRange_<G, AccT, T>(aPtrs, wIn, base, stride, valueDim, tBegin, tEnd);
+              flashGqaPvRange_<GTag::value, AccT, T>(aPtrs, wIn, base, stride, valueDim, tBegin, tEnd);
             };
 
             if (minKV < winBegin) {
