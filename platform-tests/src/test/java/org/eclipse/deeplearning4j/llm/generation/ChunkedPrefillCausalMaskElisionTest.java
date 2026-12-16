@@ -21,6 +21,9 @@
 package org.eclipse.deeplearning4j.llm.generation;
 
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -44,11 +47,16 @@ import org.nd4j.linalg.factory.Nd4jBackend;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -133,6 +141,149 @@ public class ChunkedPrefillCausalMaskElisionTest extends BaseNd4jTestWithBackend
             assertFalse(GenerationPipeline.canElideMaterializedCausalMask(
                     sdExtra, "_causal_mask", standard, false, false, 1));
         }
+
+        try (INDArray emptyMask = Nd4j.empty(DataType.FLOAT);
+             INDArray realMask = Nd4j.zeros(DataType.FLOAT, 1, 1, 1, 64)) {
+            assertNull(GenerationPipeline.nativeDecodeAttentionMask(null));
+            assertNull(GenerationPipeline.nativeDecodeAttentionMask(emptyMask));
+            assertSame(realMask, GenerationPipeline.nativeDecodeAttentionMask(realMask));
+        }
+    }
+
+    private static SameDiff buildMiniDecoderGraph(
+            int vocabSize, int numQHeads, int numKvHeads, int headDim, boolean extraMaskConsumer) {
+        int hidden = numQHeads * headDim;
+        int kvHidden = numKvHeads * headDim;
+        Nd4j.getRandom().setSeed(20261216L);
+        INDArray embW = Nd4j.rand(DataType.FLOAT, vocabSize, hidden).subi(0.5f).muli(0.2f);
+        INDArray qW = Nd4j.rand(DataType.FLOAT, hidden, hidden).subi(0.5f).muli(0.15f);
+        INDArray kW = Nd4j.rand(DataType.FLOAT, hidden, kvHidden).subi(0.5f).muli(0.15f);
+        INDArray vW = Nd4j.rand(DataType.FLOAT, hidden, kvHidden).subi(0.5f).muli(0.15f);
+        INDArray lmW = Nd4j.rand(DataType.FLOAT, hidden, vocabSize).subi(0.5f).muli(0.2f);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, 1, -1);
+        SDVariable kCache = sd.placeHolder("past_key_values.0.key", DataType.HALF, 1, -1, numKvHeads, headDim);
+        SDVariable vCache = sd.placeHolder("past_key_values.0.value", DataType.HALF, 1, -1, numKvHeads, headDim);
+        SDVariable cachePos = sd.placeHolder("cache_position", DataType.INT64);
+        SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, 1, 1, -1, -1);
+
+        SDVariable embTable = sd.constant("embed_tokens.weight", embW);
+        SDVariable x = sd.gather("embed", embTable, inputIds, 0); // [1, S, hidden]
+        SDVariable qFlat = sd.linalg().mmul("q_proj", x, sd.constant("q_w", qW));
+        SDVariable kFlat = sd.linalg().mmul("k_proj", x, sd.constant("k_w", kW));
+        SDVariable vFlat = sd.linalg().mmul("v_proj", x, sd.constant("v_w", vW));
+
+        SDVariable q = sd.reshape("q_4d", qFlat, 1, -1, numQHeads, headDim);
+        SDVariable k = sd.reshape("k_rope_0", kFlat, 1, -1, numKvHeads, headDim);
+        SDVariable v = sd.reshape("v_heads_0", vFlat, 1, -1, numKvHeads, headDim);
+
+        SDVariable attnOut = sd.nn().dotProductAttentionV2(
+                "attn_out_0", q, v, k, null, null,
+                kCache, vCache, cachePos, causalMask,
+                0.0, 0.0, false, false);
+        SDVariable flatOut = sd.reshape("attn_flat", attnOut, 1, -1, hidden);
+        SDVariable logits = sd.linalg().mmul("lm_logits", flatOut, sd.constant("lm_w", lmW));
+        if (extraMaskConsumer) {
+            // Forces materialized _causal_mask path without altering logits (zero weight on mask sum)
+            SDVariable zeroTouch = sd.math().mul("mask_zero", causalMask, 0.0f);
+            SDVariable scalarZero = sd.math().sum("mask_zero_sum", zeroTouch);
+            logits = logits.add("lm_logits_ref", scalarZero);
+        }
+        sd.setOutputs(logits.name());
+        return sd;
+    }
+
+    private static Tokenizer decodingStubTokenizer(int[] promptIds) {
+        return new Tokenizer() {
+            @Override public Set<Integer> getSpecialTokenIds() { return Collections.emptySet(); }
+            @Override public Map<String, Integer> getAddedTokens() { return Collections.emptyMap(); }
+            @Override public Encoding encode(String text, boolean addSpecialTokens) {
+                return Encoding.builder().ids(promptIds).build();
+            }
+            @Override public Encoding encodePrompt(String prompt) {
+                return Encoding.builder().ids(promptIds).build();
+            }
+            @Override public Encoding encodePrompt(String prompt, String chatTemplateOverride) {
+                return Encoding.builder().ids(promptIds).build();
+            }
+            @Override public List<Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+                return Collections.singletonList(encode(texts.get(0), addSpecialTokens));
+            }
+            @Override public String decode(int[] ids, boolean skipSpecialTokens) {
+                return java.util.Arrays.toString(ids);
+            }
+            @Override public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                return Collections.singletonList(decode(idsBatch.get(0), skipSpecialTokens));
+            }
+            @Override public int getVocabSize() { return 32; }
+            @Override public Integer getTokenId(String token) { return null; }
+            @Override public String getToken(int id) { return "t" + id; }
+            @Override public String getChatTemplate() { return null; }
+            @Override public String getBosToken() { return ""; }
+            @Override public String getEosToken() { return ""; }
+            @Override public Map<String, Integer> getVocab() { return Collections.emptyMap(); }
+            @Override public int getPadTokenId() { return -1; }
+            @Override public int getBosTokenId() { return -1; }
+            @Override public int getEosTokenId() { return 0; }
+            @Override public int getUnkTokenId() { return -1; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() {}
+        };
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("End-to-end GenerationPipeline chunked prefill + native AutoregressiveDecode succeeds with elided _causal_mask and matches materialized reference")
+    public void nativeAutoregressiveDecodeWithElidedCausalMaskMatchesMaterialized(Nd4jBackend backend) {
+        Assumptions.assumeTrue(Nd4j.getBackend().getClass().getSimpleName().contains("JCublas"),
+                "CUDA native AutoregressiveDecode parity test");
+
+        int vocabSize = 32;
+        int numQHeads = 4;
+        int numKvHeads = 2;
+        int headDim = 16;
+        int[] promptIds = new int[]{3, 7, 11, 2, 19, 5, 13, 29, 4, 8, 15, 21, 6, 10, 17, 25, 9, 14, 22, 30};
+        int maxNewTokens = 6;
+
+        GenerationPipelineConfig.GenerationPipelineConfigBuilder cfgBuilder = GenerationPipelineConfig.builder()
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .maxKvCacheLength(64)
+                .prefillChunkSize(8)
+                .dspEnabled(true)
+                .samplingConfig(SamplingConfig.greedy().toBuilder()
+                        .eosTokenId(0)
+                        .maxNewTokens(maxNewTokens)
+                        .build());
+
+        int[] elidedTokens;
+        int[] materializedTokens;
+
+        try (SameDiff sdElided = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdElided);
+            GenerationPipelineConfig cfg = cfgBuilder.build();
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(
+                    sdElided, decodingStubTokenizer(promptIds), io, cfg)) {
+                GenerationResult res = pipeline.generate("test", maxNewTokens, cfg.getSamplingConfig());
+                elidedTokens = res.getTokenIds();
+            }
+        }
+
+        try (SameDiff sdMat = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, true)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdMat);
+            GenerationPipelineConfig cfg = cfgBuilder.build();
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(
+                    sdMat, decodingStubTokenizer(promptIds), io, cfg)) {
+                GenerationResult res = pipeline.generate("test", maxNewTokens, cfg.getSamplingConfig());
+                materializedTokens = res.getTokenIds();
+            }
+        }
+
+        assertNotNull(elidedTokens);
+        assertEquals(maxNewTokens, elidedTokens.length,
+                "Expected full native decode generation without KV capacity=0 rejection");
+        assertArrayEquals(materializedTokens, elidedTokens,
+                "Elided _causal_mask native AutoregressiveDecode tokens must match materialized reference");
     }
 
     @ParameterizedTest

@@ -5693,7 +5693,7 @@ public class GenerationPipeline implements AutoCloseable {
 
                     AutoregressiveDecode op = new AutoregressiveDecode(
                             dummyEmbeddings, dummyEmbTable, state.decodeInputIds,
-                            state.decodeCausalMask, null, staticKvArray,
+                            nativeDecodeAttentionMask(state.decodeCausalMask), null, staticKvArray,
                             state.planHandle, state.contextHandle,
                             state.numPlanExternalInputs, state.numPlanOutputs,
                             state.embeddingsExtIdx, state.maskExtIdx, state.causalMaskExtIdx,
@@ -5781,7 +5781,9 @@ public class GenerationPipeline implements AutoCloseable {
                     }
                     Nd4j.getExecutioner().commit();
                     state.decodeInputIds.syncToDevice();
-                    if (state.decodeCausalMask != null) state.decodeCausalMask.syncToDevice();
+                    if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
+                        state.decodeCausalMask.syncToDevice();
+                    }
                     if (state.decodePositionOffset != null) state.decodePositionOffset.syncToDevice();
                     if (state.decodeCachePosition != null) state.decodeCachePosition.syncToDevice();
                 }
@@ -5827,7 +5829,7 @@ public class GenerationPipeline implements AutoCloseable {
 
                 AutoregressiveDecode op = new AutoregressiveDecode(
                         dummyEmbeddings, dummyEmbTable, state.decodeInputIds,
-                        state.decodeCausalMask, null, staticKvArray,
+                        nativeDecodeAttentionMask(state.decodeCausalMask), null, staticKvArray,
                         state.planHandle, state.contextHandle,
                         state.numPlanExternalInputs, state.numPlanOutputs,
                         state.embeddingsExtIdx, state.maskExtIdx, state.causalMaskExtIdx,
@@ -6607,7 +6609,9 @@ public class GenerationPipeline implements AutoCloseable {
                 if (state.decodeActualSequenceLength != null) state.decodeActualSequenceLength.putScalar(new long[]{}, 1L);
                 Nd4j.getExecutioner().commit();
                 state.decodeInputIds.syncToDevice();
-                if (state.decodeCausalMask != null) state.decodeCausalMask.syncToDevice();
+                if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
+                    state.decodeCausalMask.syncToDevice();
+                }
                 if (state.decodePositionOffset != null) state.decodePositionOffset.syncToDevice();
                 if (state.decodeCachePosition != null) state.decodeCachePosition.syncToDevice();
                 if (state.decodeActualSequenceLength != null) state.decodeActualSequenceLength.syncToDevice();
@@ -7299,6 +7303,17 @@ public class GenerationPipeline implements AutoCloseable {
      * ({@code actualChunkLen <= q < chunkSize}) attend only to key {@code 0} so FP16 softmax
      * remains numerically finite without influencing any real query row.</p>
      */
+    /**
+     * Returns the attention mask argument for {@link AutoregressiveDecode}. When {@code _causal_mask}
+     * is elided to a 0-byte empty placeholder (because {@link DotProductAttentionV2} applies native
+     * causal bounds), passing that empty array would make native {@code requireDecodeKvCapacity} read
+     * {@code attentionMask->sizeAt(-1) == 0} and reject decode with "KV capacity is 0 rows". Returning
+     * {@code null} leaves optional-input bit 0 unset so native decode uses the KV capacity directly.
+     */
+    static INDArray nativeDecodeAttentionMask(INDArray decodeCausalMask) {
+        return (decodeCausalMask != null && !decodeCausalMask.isEmpty()) ? decodeCausalMask : null;
+    }
+
     static INDArray buildChunkedPrefillCausalMask(
             int chunkOffset, int actualChunkLen, int chunkSize, long maxKvLen, DataType dtype) {
         int Q = chunkSize;
