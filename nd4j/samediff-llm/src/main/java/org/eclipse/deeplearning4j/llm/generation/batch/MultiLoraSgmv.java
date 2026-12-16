@@ -220,7 +220,7 @@ public final class MultiLoraSgmv {
             boolean contiguous = isContiguousRange(lanes);
             DataType computeDtype = pair.getLoraA().dataType();
             INDArray segX = gatherSegmentRows(input, lanes, contiguous, inDim);
-            boolean closeSegX = !contiguous || input.rank() == 3;
+            boolean closeSegX = !contiguous || (input.rank() == 3 && input.size(1) != 1);
             try {
                 INDArray segXCast = segX.dataType() == computeDtype ? segX : segX.castTo(computeDtype);
                 boolean closeSegXCast = segXCast != segX;
@@ -270,11 +270,20 @@ public final class MultiLoraSgmv {
             int start = lanes.get(0);
             int end = start + lanes.size();
             if (input.rank() == 3) {
-                return input.get(NDArrayIndex.interval(start, end), NDArrayIndex.point(0), NDArrayIndex.all())
-                        .dup('c')
-                        .reshape(lanes.size(), inDim);
+                INDArray slice = input.get(NDArrayIndex.interval(start, end), NDArrayIndex.point(0), NDArrayIndex.all());
+                if (input.size(1) == 1 && slice.rank() == 2) {
+                    return slice;
+                }
+                return slice.dup('c').reshape(lanes.size(), inDim);
             }
             return input.get(NDArrayIndex.interval(start, end), NDArrayIndex.all());
+        }
+        if (lanes.size() == 1) {
+            int laneIdx = lanes.get(0);
+            INDArray view = input.rank() == 3
+                    ? input.get(NDArrayIndex.point(laneIdx), NDArrayIndex.point(0), NDArrayIndex.all())
+                    : input.getRow(laneIdx);
+            return view.dup('c').reshape(1, inDim);
         }
         INDArray[] rows = new INDArray[lanes.size()];
         try {
@@ -285,7 +294,7 @@ public final class MultiLoraSgmv {
                         : input.getRow(laneIdx);
                 rows[i] = view.dup('c').reshape(1, inDim);
             }
-            return rows.length == 1 ? rows[0].dup('c') : Nd4j.concat(0, rows);
+            return Nd4j.concat(0, rows);
         } finally {
             for (INDArray row : rows) {
                 if (row != null && !row.wasClosed()) {
@@ -301,6 +310,15 @@ public final class MultiLoraSgmv {
             int end = start + lanes.size();
             output.get(NDArrayIndex.interval(start, end), NDArrayIndex.all()).addi(delta);
             return;
+        }
+        if (contiguous && output.rank() == 3 && output.size(1) == 1) {
+            int start = lanes.get(0);
+            int end = start + lanes.size();
+            INDArray target = output.get(NDArrayIndex.interval(start, end), NDArrayIndex.point(0), NDArrayIndex.all());
+            if (target.rank() == 2) {
+                target.addi(delta);
+                return;
+            }
         }
         for (int g = 0; g < lanes.size(); g++) {
             int laneIdx = lanes.get(g);

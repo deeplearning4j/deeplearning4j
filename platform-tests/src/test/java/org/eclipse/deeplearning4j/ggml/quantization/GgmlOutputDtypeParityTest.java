@@ -63,8 +63,10 @@ class GgmlOutputDtypeParityTest {
 
     private static final DataType[] FLOATS = {DataType.FLOAT, DataType.HALF, DataType.BFLOAT16, DataType.DOUBLE};
 
+    private static final int Q4_0 = 0;
     private static final int Q8_0 = 4;
     private static final int Q4_K = 8;
+    private static final int Q5_K = 9;
     private static final int Q6_K = 10;
 
     /** Packed bytes per block, indexed by GGML quant type. */
@@ -257,6 +259,48 @@ class GgmlOutputDtypeParityTest {
             }
             assertClose(reference[0], got, toReference, label + " vs the double-precision reference");
             assertClose(f32Cast, got, toFloat32Path, label + " vs the FLOAT32 path");
+        }
+    }
+
+    @Test
+    void multiRowWarpDecodeAndQ5kQ40Parity() {
+        // Exercises multi-row BM-tiled warp decode (BM=1, BM=2, BM=4 exact and tail rows)
+        // plus M=16 prefill dequantization across Q4_0, Q8_0, Q4_K, Q5_K, and Q6_K with
+        // non-multiple-of-4 N=19 to cover partial warp blocks as well.
+        final int[] formats = {Q4_0, Q8_0, Q4_K, Q5_K, Q6_K};
+        final int[] mValues = {1, 2, 3, 5, 7, 16};
+        final int n = 19;
+        final int k = 512;
+        Random rng = new Random(0x5B4056L);
+        for (int format : formats) {
+            byte[] packed = randomBlocks(format, n * k / elements(format), rng);
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray weights = Nd4j.exec(new GGMLDequantize(packedArr, format, DataType.FLOAT, new long[]{n, k}))[0];
+                 INDArray weightsT = weights.transpose().dup('c')) {
+                for (int m : mValues) {
+                    float[] actData = new float[m * k];
+                    for (int i = 0; i < actData.length; i++) {
+                        actData[i] = (float) (rng.nextGaussian() * 0.25);
+                    }
+                    try (INDArray act = Nd4j.create(actData, new long[]{m, k}, DataType.FLOAT);
+                         INDArray ref = act.mmul(weightsT);
+                         INDArray actual = GgmlQMatMul.exec(act, packedArr, format, n, k, GgmlQMatMul.OUTPUT_FLOAT32)) {
+                        assertArrayEquals(new long[]{m, n}, actual.shape(),
+                                "format=" + format + " M=" + m + " shape mismatch");
+                        float[] expected = ref.data().asFloat();
+                        float[] got = actual.data().asFloat();
+                        double maxDiff = 0.0;
+                        for (int i = 0; i < expected.length; i++) {
+                            assertTrue(Float.isFinite(got[i]),
+                                    "non-finite output for format=" + format + " M=" + m + " at " + i);
+                            double diff = Math.abs(expected[i] - got[i]);
+                            if (diff > maxDiff) maxDiff = diff;
+                        }
+                        assertTrue(maxDiff <= 1e-3,
+                                "format=" + format + " M=" + m + " maxDiff=" + maxDiff);
+                    }
+                }
+            }
         }
     }
 

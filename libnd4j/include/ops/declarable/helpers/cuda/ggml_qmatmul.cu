@@ -131,6 +131,137 @@ SD_KERNEL static void ggmlQMatMulQ8_0Kernel(
     }
 }
 
+// Fast multi-row warp-per-row Q8_0 decode kernel (!ExactSerialOrder):
+// Streams packed weights ONCE per BM activation rows (2x-4x VRAM bandwidth reduction for
+// continuous batching M=2..15) while keeping BM=1 single-register-optimal for M=1 decode.
+template <typename ActT, typename OutT, int BM>
+SD_KERNEL static void ggmlQMatMulQ8_0WarpKernel(
+    const ActT*    __restrict__ act,        // [M, K]
+    const uint8_t* __restrict__ wBytes,     // [N * numBlocks * 34]
+    OutT*          __restrict__ out,        // [M, N]
+    long long M,
+    long long N,
+    long long K,
+    long long numBlocks)                    // K / 32
+{
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
+
+    const int warpId = static_cast<int>(threadIdx.x) >> 5;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
+    const long long n = static_cast<long long>(blockIdx.x) * WARPS_PER_BLOCK_QMM + warpId;
+    if (n >= N) return;
+
+    const uint8_t* wRow = wBytes + n * numBlocks * 34;
+
+    for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
+         mBase < M;
+         mBase += static_cast<long long>(gridDim.y) * BM) {
+        const ActT* aRows[BM];
+        bool validRow[BM];
+        AccT acc[BM];
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            const long long m = mBase + mi;
+            validRow[mi] = (m < M);
+            aRows[mi] = validRow[mi] ? (act + m * K) : act;
+            acc[mi] = static_cast<AccT>(0);
+        }
+
+        for (long long b = 0; b < numBlocks; ++b) {
+            const uint8_t* block = wRow + b * 34;
+            kernelspec::ggml::ScalarAccess access{block};
+            const AccT d = static_cast<AccT>(static_cast<float>(access.half(0)));
+            const AccT w = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(block[2 + laneId])));
+            const long long kIdx = b * 32 + laneId;
+            if (kIdx < K) {
+#pragma unroll
+                for (int mi = 0; mi < BM; ++mi) {
+                    if (validRow[mi]) {
+                        acc[mi] += static_cast<AccT>(aRows[mi][kIdx]) * w;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            if (validRow[mi]) {
+                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                if (laneId == 0) {
+                    out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                }
+            }
+        }
+    }
+}
+
+// Fast multi-row warp-per-row Q4_0 decode kernel (!ExactSerialOrder):
+// Matches GgmlBlockDecodeTemplates.h format 0 bit-for-bit:
+//   32 elements / 18-byte block: d (fp16 at 0..1), qs[16] (nibbles at 2..17).
+template <typename ActT, typename OutT, int BM>
+SD_KERNEL static void ggmlQMatMulQ4_0WarpKernel(
+    const ActT*    __restrict__ act,        // [M, K]
+    const uint8_t* __restrict__ wBytes,     // [N * numBlocks * 18]
+    OutT*          __restrict__ out,        // [M, N]
+    long long M,
+    long long N,
+    long long K,
+    long long numBlocks)                    // K / 32
+{
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
+
+    const int warpId = static_cast<int>(threadIdx.x) >> 5;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
+    const long long n = static_cast<long long>(blockIdx.x) * WARPS_PER_BLOCK_QMM + warpId;
+    if (n >= N) return;
+
+    const int qByteOff = 2 + (laneId & 15);
+    const int qShift = (laneId >> 4) << 2;
+    const uint8_t* wRow = wBytes + n * numBlocks * 18;
+
+    for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
+         mBase < M;
+         mBase += static_cast<long long>(gridDim.y) * BM) {
+        const ActT* aRows[BM];
+        bool validRow[BM];
+        AccT acc[BM];
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            const long long m = mBase + mi;
+            validRow[mi] = (m < M);
+            aRows[mi] = validRow[mi] ? (act + m * K) : act;
+            acc[mi] = static_cast<AccT>(0);
+        }
+
+        for (long long b = 0; b < numBlocks; ++b) {
+            const uint8_t* block = wRow + b * 18;
+            kernelspec::ggml::ScalarAccess access{block};
+            const AccT d = static_cast<AccT>(static_cast<float>(access.half(0)));
+            const int q = (static_cast<int>(block[qByteOff] >> qShift) & 15) - 8;
+            const AccT w = d * static_cast<AccT>(q);
+            const long long kIdx = b * 32 + laneId;
+            if (kIdx < K) {
+#pragma unroll
+                for (int mi = 0; mi < BM; ++mi) {
+                    if (validRow[mi]) {
+                        acc[mi] += static_cast<AccT>(aRows[mi][kIdx]) * w;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            if (validRow[mi]) {
+                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                if (laneId == 0) {
+                    out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                }
+            }
+        }
+    }
+}
+
 // ─── Q4_K fused dequant+dot kernel ───────────────────────────────────────────
 // numBlocks = K / 256.  Each block has 256 elements packed in 144 bytes.
 // One block per (m,n) output element; BLOCK_SIZE_GGML_QMATMUL threads process the 256 elements per Q4_K block.
@@ -210,12 +341,12 @@ SD_KERNEL static void ggmlQMatMulQ4KKernel(
     }
 }
 
-// Fast warp-per-row Q4_K decode kernel (!ExactSerialOrder):
+// Fast multi-row warp-per-row Q4_K decode kernel (!ExactSerialOrder):
 // WARPS_PER_BLOCK_QMM rows per block, 32 lanes per row, zero shared memory and zero __syncthreads().
-// Each lane processes 8 elements per 256-element Q4_K super-block (4 low nibbles in sub-block 2*pairIdx
-// and 4 high nibbles in sub-block 2*pairIdx+1), decoding d/dmin and both 6-bit (scale, min) pairs once
-// per super-block and loading 4 packed qs bytes in a single 32-bit word.
-template <typename ActT, typename OutT>
+// Streams packed weights ONCE per BM activation rows (2x-4x VRAM bandwidth reduction for
+// continuous batching M=2..15). Each lane processes 8 elements per 256-element Q4_K super-block
+// (4 low nibbles in sub-block 2*pairIdx and 4 high nibbles in sub-block 2*pairIdx+1).
+template <typename ActT, typename OutT, int BM>
 SD_KERNEL static void ggmlQMatMulQ4KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
@@ -242,9 +373,19 @@ SD_KERNEL static void ggmlQMatMulQ4KWarpKernel(
 
     const uint8_t* wRow = wBytes + n * numBlocks * 144;
 
-    for (long long m = static_cast<long long>(blockIdx.y); m < M; m += gridDim.y) {
-        const ActT* aRow = act + m * K;
-        AccT acc = static_cast<AccT>(0);
+    for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
+         mBase < M;
+         mBase += static_cast<long long>(gridDim.y) * BM) {
+        const ActT* aRows[BM];
+        bool validRow[BM];
+        AccT acc[BM];
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            const long long m = mBase + mi;
+            validRow[mi] = (m < M);
+            aRows[mi] = validRow[mi] ? (act + m * K) : act;
+            acc[mi] = static_cast<AccT>(0);
+        }
 
         for (long long b = 0; b < numBlocks; ++b) {
             const uint8_t* block = wRow + b * 144;
@@ -282,33 +423,134 @@ SD_KERNEL static void ggmlQMatMulQ4KWarpKernel(
             const long long k0 = kBase + elem0;
             const long long k1 = kBase + elem1;
 
-            AccT sumQ0 = static_cast<AccT>(0);
-            AccT sumA0 = static_cast<AccT>(0);
-            AccT sumQ1 = static_cast<AccT>(0);
-            AccT sumA1 = static_cast<AccT>(0);
-
+            AccT wLo[4];
+            AccT wHi[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t byteVal = (q4 >> (i * 8)) & 0xFFu;
-                const AccT qLo = static_cast<AccT>(byteVal & 0x0Fu);
-                const AccT qHi = static_cast<AccT>(byteVal >> 4);
-                if (k0 + i < K) {
-                    const AccT a0 = static_cast<AccT>(aRow[k0 + i]);
-                    sumQ0 += a0 * qLo;
-                    sumA0 += a0;
-                }
-                if (k1 + i < K) {
-                    const AccT a1 = static_cast<AccT>(aRow[k1 + i]);
-                    sumQ1 += a1 * qHi;
-                    sumA1 += a1;
+                wLo[i] = dSc0 * static_cast<AccT>(byteVal & 0x0Fu) - dMin0;
+                wHi[i] = dSc1 * static_cast<AccT>(byteVal >> 4)    - dMin1;
+            }
+
+#pragma unroll
+            for (int mi = 0; mi < BM; ++mi) {
+                if (validRow[mi]) {
+                    const ActT* aRow = aRows[mi];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (k0 + i < K) acc[mi] += static_cast<AccT>(aRow[k0 + i]) * wLo[i];
+                        if (k1 + i < K) acc[mi] += static_cast<AccT>(aRow[k1 + i]) * wHi[i];
+                    }
                 }
             }
-            acc += (dSc0 * sumQ0 - dMin0 * sumA0) + (dSc1 * sumQ1 - dMin1 * sumA1);
         }
 
-        acc = sd::device::warpReduceSum<AccT>(acc);
-        if (laneId == 0) {
-            out[m * N + n] = static_cast<OutT>(acc);
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            if (validRow[mi]) {
+                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                if (laneId == 0) {
+                    out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                }
+            }
+        }
+    }
+}
+
+// Fast multi-row warp-per-row Q5_K decode kernel (!ExactSerialOrder):
+// Matches GgmlBlockDecodeTemplates.h format 9 bit-for-bit:
+//   256 elements / 176-byte super-block: d (fp16 at 0..1), dmin (fp16 at 2..3),
+//   scales[12] (at 4..15), qh[32] (at 16..47), qs[128] (at 48..175).
+// Each lane j (0..31) reads qh[j] once and 4 coalesced qs bytes across the 4 sub-block pairs.
+template <typename ActT, typename OutT, int BM>
+SD_KERNEL static void ggmlQMatMulQ5KWarpKernel(
+    const ActT*    __restrict__ act,
+    const uint8_t* __restrict__ wBytes,
+    OutT*          __restrict__ out,
+    long long M,
+    long long N,
+    long long K,
+    long long numBlocks)   // K / 256
+{
+    using AccT = kernelspec::DoubleOrFloat32AccT<ActT, OutT>;
+
+    const int warpId = static_cast<int>(threadIdx.x) >> 5;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
+    const long long n = static_cast<long long>(blockIdx.x) * WARPS_PER_BLOCK_QMM + warpId;
+    if (n >= N) return;
+
+    const uint8_t* wRow = wBytes + n * numBlocks * 176;
+
+    for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
+         mBase < M;
+         mBase += static_cast<long long>(gridDim.y) * BM) {
+        const ActT* aRows[BM];
+        bool validRow[BM];
+        AccT acc[BM];
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            const long long m = mBase + mi;
+            validRow[mi] = (m < M);
+            aRows[mi] = validRow[mi] ? (act + m * K) : act;
+            acc[mi] = static_cast<AccT>(0);
+        }
+
+        for (long long b = 0; b < numBlocks; ++b) {
+            const uint8_t* block = wRow + b * 176;
+            kernelspec::ggml::ScalarAccess access{block};
+            const AccT d    = static_cast<AccT>(static_cast<float>(access.half(0)));
+            const AccT dmin = static_cast<AccT>(static_cast<float>(access.half(2)));
+            const uint8_t qhByte = block[16 + laneId];
+            const long long kBase = b * 256;
+
+#pragma unroll
+            for (int pairIdx = 0; pairIdx < 4; ++pairIdx) {
+                const int s0 = pairIdx * 2;
+                const int s1 = s0 + 1;
+                int sc0, m0, sc1, m1;
+                if (pairIdx < 2) {
+                    sc0 = static_cast<int>(block[4 + s0] & 63);
+                    m0  = static_cast<int>(block[8 + s0] & 63);
+                    sc1 = static_cast<int>(block[4 + s1] & 63);
+                    m1  = static_cast<int>(block[8 + s1] & 63);
+                } else {
+                    const int r0 = s0 & 3;
+                    const int r1 = s1 & 3;
+                    const uint8_t p0 = block[12 + r0];
+                    const uint8_t p1 = block[12 + r1];
+                    sc0 = static_cast<int>((p0 & 15) | ((block[4 + r0] >> 6) << 4));
+                    m0  = static_cast<int>((p0 >> 4) | ((block[8 + r0] >> 6) << 4));
+                    sc1 = static_cast<int>((p1 & 15) | ((block[4 + r1] >> 6) << 4));
+                    m1  = static_cast<int>((p1 >> 4) | ((block[8 + r1] >> 6) << 4));
+                }
+
+                const uint8_t qsByte = block[48 + pairIdx * 32 + laneId];
+                const int q0 = static_cast<int>(qsByte & 0x0Fu) | ((static_cast<int>(qhByte >> s0) & 1) << 4);
+                const int q1 = static_cast<int>(qsByte >> 4)    | ((static_cast<int>(qhByte >> s1) & 1) << 4);
+                const AccT w0 = (d * static_cast<AccT>(sc0)) * static_cast<AccT>(q0) - dmin * static_cast<AccT>(m0);
+                const AccT w1 = (d * static_cast<AccT>(sc1)) * static_cast<AccT>(q1) - dmin * static_cast<AccT>(m1);
+
+                const long long k0 = kBase + s0 * 32 + laneId;
+                const long long k1 = kBase + s1 * 32 + laneId;
+#pragma unroll
+                for (int mi = 0; mi < BM; ++mi) {
+                    if (validRow[mi]) {
+                        const ActT* aRow = aRows[mi];
+                        if (k0 < K) acc[mi] += static_cast<AccT>(aRow[k0]) * w0;
+                        if (k1 < K) acc[mi] += static_cast<AccT>(aRow[k1]) * w1;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            if (validRow[mi]) {
+                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                if (laneId == 0) {
+                    out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                }
+            }
         }
     }
 }
@@ -391,12 +633,13 @@ SD_KERNEL static void ggmlQMatMulQ6KKernel(
     }
 }
 
-// Fast warp-per-row Q6_K decode kernel (!ExactSerialOrder):
+// Fast multi-row warp-per-row Q6_K decode kernel (!ExactSerialOrder):
 // WARPS_PER_BLOCK_QMM rows per block, 32 lanes per row, zero shared memory and zero __syncthreads().
 // Matches GgmlBlockDecodeTemplates.h format 10 bit-for-bit:
 //   256 elements / 210-byte super-block: ql[128], qh[64], scales[16] (int8), d (fp16 at 208).
-// Each lane j (0..31) handles 8 coalesced elements (2 halves x 4 quarters), factoring d once per block.
-template <typename ActT, typename OutT>
+// Streams packed weights ONCE per BM activation rows (2x-4x VRAM bandwidth reduction for
+// continuous batching M=2..15).
+template <typename ActT, typename OutT, int BM>
 SD_KERNEL static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
@@ -416,9 +659,19 @@ SD_KERNEL static void ggmlQMatMulQ6KWarpKernel(
     const int is = laneId >> 4;  // 0 for lanes 0..15, 1 for lanes 16..31
     const uint8_t* wRow = wBytes + n * numBlocks * 210;
 
-    for (long long m = static_cast<long long>(blockIdx.y); m < M; m += gridDim.y) {
-        const ActT* aRow = act + m * K;
-        AccT acc = static_cast<AccT>(0);
+    for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
+         mBase < M;
+         mBase += static_cast<long long>(gridDim.y) * BM) {
+        const ActT* aRows[BM];
+        bool validRow[BM];
+        AccT acc[BM];
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            const long long m = mBase + mi;
+            validRow[mi] = (m < M);
+            aRows[mi] = validRow[mi] ? (act + m * K) : act;
+            acc[mi] = static_cast<AccT>(0);
+        }
 
         for (long long b = 0; b < numBlocks; ++b) {
             const uint8_t* block = wRow + b * 210;
@@ -426,7 +679,12 @@ SD_KERNEL static void ggmlQMatMulQ6KWarpKernel(
             const AccT d = static_cast<AccT>(static_cast<float>(access.half(208)));
             const long long kBase = b * 256;
 
-            AccT blockSum = static_cast<AccT>(0);
+            AccT blockSum[BM];
+#pragma unroll
+            for (int mi = 0; mi < BM; ++mi) {
+                blockSum[mi] = static_cast<AccT>(0);
+            }
+
 #pragma unroll
             for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
                 const uint8_t ql0 = block[halfIdx * 64 + laneId];
@@ -438,30 +696,46 @@ SD_KERNEL static void ggmlQMatMulQ6KWarpKernel(
                 const int sc2 = static_cast<int>(static_cast<int8_t>(block[scBase + 4]));
                 const int sc3 = static_cast<int>(static_cast<int8_t>(block[scBase + 6]));
 
-                const int q0 = (static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32;
-                const int q1 = (static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32;
-                const int q2 = (static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32;
-                const int q3 = (static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32;
+                const AccT w0 = static_cast<AccT>(sc0 * ((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32));
+                const AccT w1 = static_cast<AccT>(sc1 * ((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32));
+                const AccT w2 = static_cast<AccT>(sc2 * ((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32));
+                const AccT w3 = static_cast<AccT>(sc3 * ((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32));
 
                 const long long hBase = kBase + halfIdx * 128 + laneId;
-                if (hBase + 96 < K) {
-                    blockSum += static_cast<AccT>(sc0 * q0) * static_cast<AccT>(aRow[hBase]) +
-                                static_cast<AccT>(sc1 * q1) * static_cast<AccT>(aRow[hBase + 32]) +
-                                static_cast<AccT>(sc2 * q2) * static_cast<AccT>(aRow[hBase + 64]) +
-                                static_cast<AccT>(sc3 * q3) * static_cast<AccT>(aRow[hBase + 96]);
-                } else {
-                    if (hBase < K)      blockSum += static_cast<AccT>(sc0 * q0) * static_cast<AccT>(aRow[hBase]);
-                    if (hBase + 32 < K) blockSum += static_cast<AccT>(sc1 * q1) * static_cast<AccT>(aRow[hBase + 32]);
-                    if (hBase + 64 < K) blockSum += static_cast<AccT>(sc2 * q2) * static_cast<AccT>(aRow[hBase + 64]);
-                    if (hBase + 96 < K) blockSum += static_cast<AccT>(sc3 * q3) * static_cast<AccT>(aRow[hBase + 96]);
+#pragma unroll
+                for (int mi = 0; mi < BM; ++mi) {
+                    if (validRow[mi]) {
+                        const ActT* aRow = aRows[mi];
+                        if (hBase + 96 < K) {
+                            blockSum[mi] += w0 * static_cast<AccT>(aRow[hBase]) +
+                                            w1 * static_cast<AccT>(aRow[hBase + 32]) +
+                                            w2 * static_cast<AccT>(aRow[hBase + 64]) +
+                                            w3 * static_cast<AccT>(aRow[hBase + 96]);
+                        } else {
+                            if (hBase < K)      blockSum[mi] += w0 * static_cast<AccT>(aRow[hBase]);
+                            if (hBase + 32 < K) blockSum[mi] += w1 * static_cast<AccT>(aRow[hBase + 32]);
+                            if (hBase + 64 < K) blockSum[mi] += w2 * static_cast<AccT>(aRow[hBase + 64]);
+                            if (hBase + 96 < K) blockSum[mi] += w3 * static_cast<AccT>(aRow[hBase + 96]);
+                        }
+                    }
                 }
             }
-            acc += d * blockSum;
+#pragma unroll
+            for (int mi = 0; mi < BM; ++mi) {
+                if (validRow[mi]) {
+                    acc[mi] += d * blockSum[mi];
+                }
+            }
         }
 
-        acc = sd::device::warpReduceSum<AccT>(acc);
-        if (laneId == 0) {
-            out[m * N + n] = static_cast<OutT>(acc);
+#pragma unroll
+        for (int mi = 0; mi < BM; ++mi) {
+            if (validRow[mi]) {
+                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                if (laneId == 0) {
+                    out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                }
+            }
         }
     }
 }
@@ -748,6 +1022,12 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
     } else if (quantType == GGML_QUANT_Q8_0) {
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q8_0, 32, 34><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 32, 34);
+    } else if (quantType == GGML_QUANT_Q4_0) {
+        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q4_0, 32, 18><<<dims.x, dims.y, dims.z, stream>>>(
+            wBytes, dst, totalElems, quantType, 32, 18);
+    } else if (quantType == GGML_QUANT_Q5_K) {
+        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q5_K, 256, 176><<<dims.x, dims.y, dims.z, stream>>>(
+            wBytes, dst, totalElems, quantType, 256, 176);
     } else if (quantType == GGML_QUANT_Q6_K) {
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q6_K, 256, 210><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 256, 210);
@@ -1022,40 +1302,110 @@ static void launchQMatMulOrder(NDArray* activations, const uint8_t* wBytes, NDAr
         static_cast<unsigned int>(M < static_cast<long long>(dims.x) ? M : static_cast<long long>(dims.x));
     const ActT* act = reinterpret_cast<const ActT*>(activations->specialBuffer());
     OutT* out = reinterpret_cast<OutT*>(output->specialBuffer());
-    if (quantType == 4) {  // Q8_0
-        long long numBlocks = K / 32;
-        // Grid: (ceil(N/WARPS_PER_BLOCK), rowBlocks)   Block: (32 * WARPS_PER_BLOCK); the kernel strides over m.
-        dim3 grid((int)((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM), rowBlocks);
-        dim3 block(32 * WARPS_PER_BLOCK_QMM);
-        ggmlQMatMulQ8_0Kernel<ActT, OutT, ExactSerialOrder><<<grid, block, 0, stream>>>(
-            act, wBytes, out, M, N, K, numBlocks);
-    } else if (quantType == 8) {  // Q4_K
-        long long numBlocks = K / 256;
+    const auto tiledRowBlocks = [&](int bm) -> unsigned int {
+        const long long tiles = (M + bm - 1) / bm;
+        const long long clamped = tiles < static_cast<long long>(dims.x) ? tiles : static_cast<long long>(dims.x);
+        return static_cast<unsigned int>(clamped > 0 ? clamped : 1);
+    };
+    const int warpGridX = static_cast<int>((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM);
+    const dim3 warpBlock(32 * WARPS_PER_BLOCK_QMM);
+
+    if (quantType == GGML_QUANT_Q4_0) {  // Q4_0
+        const long long numBlocks = K / 32;
         if constexpr (ExactSerialOrder) {
-            // One block per (n, row stride), dims.y threads (a whole number of warps, <= 1024: the block reduction's
-            // contract); the kernel strides over m.
+            dim3 grid(warpGridX, rowBlocks);
+            ggmlQMatMulWarpKernel<ActT, OutT, true><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks, quantType, 18);
+        } else if (M == 1) {
+            dim3 grid(warpGridX, tiledRowBlocks(1));
+            ggmlQMatMulQ4_0WarpKernel<ActT, OutT, 1><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 2) {
+            dim3 grid(warpGridX, tiledRowBlocks(2));
+            ggmlQMatMulQ4_0WarpKernel<ActT, OutT, 2><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else {
+            dim3 grid(warpGridX, tiledRowBlocks(4));
+            ggmlQMatMulQ4_0WarpKernel<ActT, OutT, 4><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        }
+    } else if (quantType == GGML_QUANT_Q8_0) {  // Q8_0
+        const long long numBlocks = K / 32;
+        if constexpr (ExactSerialOrder) {
+            dim3 grid(warpGridX, rowBlocks);
+            ggmlQMatMulQ8_0Kernel<ActT, OutT, true><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 1) {
+            dim3 grid(warpGridX, tiledRowBlocks(1));
+            ggmlQMatMulQ8_0WarpKernel<ActT, OutT, 1><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 2) {
+            dim3 grid(warpGridX, tiledRowBlocks(2));
+            ggmlQMatMulQ8_0WarpKernel<ActT, OutT, 2><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else {
+            dim3 grid(warpGridX, tiledRowBlocks(4));
+            ggmlQMatMulQ8_0WarpKernel<ActT, OutT, 4><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        }
+    } else if (quantType == GGML_QUANT_Q4_K) {  // Q4_K
+        const long long numBlocks = K / 256;
+        if constexpr (ExactSerialOrder) {
             dim3 grid((int)N, rowBlocks);
             dim3 block(dims.y);
             ggmlQMatMulQ4KKernel<ActT, OutT, true><<<grid, block, dims.z, stream>>>(
                 act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 1) {
+            dim3 grid(warpGridX, tiledRowBlocks(1));
+            ggmlQMatMulQ4KWarpKernel<ActT, OutT, 1><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 2) {
+            dim3 grid(warpGridX, tiledRowBlocks(2));
+            ggmlQMatMulQ4KWarpKernel<ActT, OutT, 2><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
         } else {
-            // Fast warp-per-row path: WARPS_PER_BLOCK_QMM rows per block, 32 lanes per row, zero shared memory.
-            dim3 grid((int)((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM), rowBlocks);
-            dim3 block(32 * WARPS_PER_BLOCK_QMM);
-            ggmlQMatMulQ4KWarpKernel<ActT, OutT><<<grid, block, 0, stream>>>(
+            dim3 grid(warpGridX, tiledRowBlocks(4));
+            ggmlQMatMulQ4KWarpKernel<ActT, OutT, 4><<<grid, warpBlock, 0, stream>>>(
                 act, wBytes, out, M, N, K, numBlocks);
         }
-    } else if (quantType == 10) {  // Q6_K
-        long long numBlocks = K / 256;
+    } else if (quantType == GGML_QUANT_Q5_K) {  // Q5_K
+        const long long numBlocks = K / 256;
+        if constexpr (ExactSerialOrder) {
+            dim3 grid((int)N, rowBlocks);
+            dim3 block(dims.y);
+            ggmlQMatMulBlockKernel<ActT, OutT, true><<<grid, block, dims.z, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks, quantType, 176, 256);
+        } else if (M == 1) {
+            dim3 grid(warpGridX, tiledRowBlocks(1));
+            ggmlQMatMulQ5KWarpKernel<ActT, OutT, 1><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 2) {
+            dim3 grid(warpGridX, tiledRowBlocks(2));
+            ggmlQMatMulQ5KWarpKernel<ActT, OutT, 2><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else {
+            dim3 grid(warpGridX, tiledRowBlocks(4));
+            ggmlQMatMulQ5KWarpKernel<ActT, OutT, 4><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        }
+    } else if (quantType == GGML_QUANT_Q6_K) {  // Q6_K
+        const long long numBlocks = K / 256;
         if constexpr (ExactSerialOrder) {
             dim3 grid((int)N, rowBlocks);
             dim3 block(dims.y);
             ggmlQMatMulQ6KKernel<ActT, OutT, true><<<grid, block, dims.z, stream>>>(
                 act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 1) {
+            dim3 grid(warpGridX, tiledRowBlocks(1));
+            ggmlQMatMulQ6KWarpKernel<ActT, OutT, 1><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
+        } else if (M == 2) {
+            dim3 grid(warpGridX, tiledRowBlocks(2));
+            ggmlQMatMulQ6KWarpKernel<ActT, OutT, 2><<<grid, warpBlock, 0, stream>>>(
+                act, wBytes, out, M, N, K, numBlocks);
         } else {
-            dim3 grid((int)((N + WARPS_PER_BLOCK_QMM - 1) / WARPS_PER_BLOCK_QMM), rowBlocks);
-            dim3 block(32 * WARPS_PER_BLOCK_QMM);
-            ggmlQMatMulQ6KWarpKernel<ActT, OutT><<<grid, block, 0, stream>>>(
+            dim3 grid(warpGridX, tiledRowBlocks(4));
+            ggmlQMatMulQ6KWarpKernel<ActT, OutT, 4><<<grid, warpBlock, 0, stream>>>(
                 act, wBytes, out, M, N, K, numBlocks);
         }
     } else {
