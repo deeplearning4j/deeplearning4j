@@ -50,71 +50,122 @@ SD_KERNEL static void padCuda(const int mode, const void* vx, const LongType* xS
 
   __shared__ int rank, rankMinusOne;
   __shared__ LongType zLen, totalThreads;
-  __shared__ const LongType *xShape, *zShape, *xStride, *zStride;
-  __shared__ LongType yStride0, shift1, shift2;
+  __shared__ LongType shift1, shift2;
+  __shared__ LongType shXShape[SD_MAX_RANK], shZShape[SD_MAX_RANK];
+  __shared__ LongType shXStride[SD_MAX_RANK], shZStride[SD_MAX_RANK];
+  __shared__ LongType shLeftPad[SD_MAX_RANK];
+  __shared__ bool shSameDim[SD_MAX_RANK];
+  __shared__ bool zDenseC;
 
   if (threadIdx.x == 0) {
     rank = shape::rank(xShapeInfo);
     rankMinusOne = rank - 1;
-    xShape = shape::shapeOf(xShapeInfo);
-    zShape = shape::shapeOf(zShapeInfo);
-    xStride = shape::stride(xShapeInfo);
-    zStride = shape::stride(zShapeInfo);
-    yStride0 = shape::stride(yShapeInfo)[0];
+    const LongType* xShape = shape::shapeOf(xShapeInfo);
+    const LongType* zShape = shape::shapeOf(zShapeInfo);
+    const LongType* xStride = shape::stride(xShapeInfo);
+    const LongType* zStride = shape::stride(zShapeInfo);
+    const LongType yStride0 = shape::stride(yShapeInfo)[0];
     zLen = shape::length(zShapeInfo);
     totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
     shift1 = (mode == 1) ? 0 : 1;  // REFLECT : SYMMETRIC
     shift2 = (mode == 1) ? 2 : 1;  // REFLECT : SYMMETRIC
+
+    LongType expected = 1;
+    bool dense = true;
+    for (int d = rankMinusOne; d >= 0; --d) {
+      shXShape[d] = xShape[d];
+      shZShape[d] = zShape[d];
+      shXStride[d] = xStride[d];
+      shZStride[d] = zStride[d];
+      shSameDim[d] = (xShape[d] == zShape[d]);
+      shLeftPad[d] = shSameDim[d] ? 0 : static_cast<LongType>(y[d * yStride0]);
+      if (zShape[d] > 1 && zStride[d] != expected) dense = false;
+      expected *= zShape[d];
+    }
+    zDenseC = dense;
   }
   __syncthreads();
 
   const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = totalThreads;
-
-  LongType xzCoord[SD_MAX_RANK];
+  const bool useU32 = (zLen <= 0xFFFFFFFFLL);
 
   for (LongType i = start; i < zLen; i += step) {
-    // Compute output coordinate and offset
-    INDEX2COORDS(i, rank, zShape, xzCoord);
-    LongType zOffset;
-    COORDS2INDEX(rank, zStride, xzCoord, zOffset);
-
+    LongType zOffset = zDenseC ? i : 0;
+    LongType xOffset = 0;
     bool within = true;
 
-    for (int j = rankMinusOne; j >= 0; --j) {
-      if (xShape[j] == zShape[j]) continue;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int j = rankMinusOne; j >= 0; --j) {
+        const uint32_t dim = static_cast<uint32_t>(shZShape[j]);
+        const uint32_t next = q / dim;
+        LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
 
-      // Access paddings[j, 0] (left/begin padding for dimension j)
-      const auto left = y[j * yStride0];
+        if (!zDenseC) zOffset += c * shZStride[j];
 
-      if (xzCoord[j] < left || xzCoord[j] >= left + xShape[j]) {
-        within = false;
+        if (!within && mode == 0) continue;
 
-        if (mode != 0) {  // REFLECT or SYMMETRIC: remap this dimension and continue
-          xzCoord[j] = xzCoord[j] - left;
-
-          if (xzCoord[j] < 0) {  // Left boundary
-            xzCoord[j] = -xzCoord[j] - shift1;
-          } else if (xzCoord[j] >= xShape[j]) {  // Right boundary
-            xzCoord[j] = 2 * xShape[j] - xzCoord[j] - shift2;
+        if (!shSameDim[j]) {
+          const LongType left = shLeftPad[j];
+          const LongType xDim = shXShape[j];
+          if (c < left || c >= left + xDim) {
+            within = false;
+            if (mode != 0) {
+              c = c - left;
+              if (c < 0) {
+                c = -c - shift1;
+              } else if (c >= xDim) {
+                c = 2 * xDim - c - shift2;
+              }
+            } else {
+              if (zDenseC) break;
+              continue;
+            }
+          } else {
+            c -= left;
           }
-          // Do NOT break: all remaining dimensions must also be remapped
-        } else {
-          // CONSTANT mode: no need to compute input coordinates, exit early
-          break;
         }
-      } else {
-        xzCoord[j] -= left;
+        xOffset += c * shXStride[j];
+      }
+    } else {
+      LongType q = i;
+      for (int j = rankMinusOne; j >= 0; --j) {
+        const LongType dim = shZShape[j];
+        const LongType next = q / dim;
+        LongType c = q - next * dim;
+        q = next;
+
+        if (!zDenseC) zOffset += c * shZStride[j];
+
+        if (!within && mode == 0) continue;
+
+        if (!shSameDim[j]) {
+          const LongType left = shLeftPad[j];
+          const LongType xDim = shXShape[j];
+          if (c < left || c >= left + xDim) {
+            within = false;
+            if (mode != 0) {
+              c = c - left;
+              if (c < 0) {
+                c = -c - shift1;
+              } else if (c >= xDim) {
+                c = 2 * xDim - c - shift2;
+              }
+            } else {
+              if (zDenseC) break;
+              continue;
+            }
+          } else {
+            c -= left;
+          }
+        }
+        xOffset += c * shXStride[j];
       }
     }
 
-    if (within || mode != 0) {
-      LongType xOffset;
-      COORDS2INDEX(rank, xStride, xzCoord, xOffset);
-      z[zOffset] = x[xOffset];
-    } else {
-      z[zOffset] = padVal;  // CONSTANT padding
-    }
+    z[zOffset] = (within || mode != 0) ? x[xOffset] : padVal;
   }
 }
 

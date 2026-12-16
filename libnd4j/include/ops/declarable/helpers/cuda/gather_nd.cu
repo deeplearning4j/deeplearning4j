@@ -49,93 +49,111 @@ SD_KERNEL static void gatherNDCuda(const void *vx, const LongType *xShapeInfo, c
   const auto y = reinterpret_cast<const Y *>(vy);
   auto z = reinterpret_cast<X *>(vz);
 
-  __shared__ int xRank, yRank, zRank, maxRank, yLastDim;
-  __shared__ LongType zLen, totalThreads;
-  __shared__ const LongType *xShapePtr, *xStridePtr;
-  __shared__ const LongType *yShapePtr, *yStridePtr;
-  __shared__ const LongType *zShapePtr, *zStridePtr;
+  __shared__ int xRank, yRank, zRank, yPrefixRank, yLastDim;
+  __shared__ LongType zLen, totalThreads, yLastStride;
+  __shared__ LongType shXShape[SD_MAX_RANK], shXStride[SD_MAX_RANK];
+  __shared__ LongType shYStride[SD_MAX_RANK];
+  __shared__ LongType shZShape[SD_MAX_RANK], shZStride[SD_MAX_RANK];
+  __shared__ bool zDenseC;
 
   if (threadIdx.x == 0) {
     xRank = shape::rank(xShapeInfo);
     yRank = shape::rank(yShapeInfo);
     zRank = shape::rank(zShapeInfo);
-    maxRank = sd::math::sd_max<int>(yRank, sd::math::sd_max<int>(xRank, zRank));
+    yPrefixRank = yRank - 1;
 
     zLen = shape::length(zShapeInfo);
-    yLastDim = shape::shapeOf(yShapeInfo)[yRank - 1];
-
     totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-    xShapePtr = shape::shapeOf(xShapeInfo);
-    xStridePtr = shape::stride(xShapeInfo);
-    yShapePtr = shape::shapeOf(yShapeInfo);
-    yStridePtr = shape::stride(yShapeInfo);
-    zShapePtr = shape::shapeOf(zShapeInfo);
-    zStridePtr = shape::stride(zShapeInfo);
+    const LongType *xShapePtr = shape::shapeOf(xShapeInfo);
+    const LongType *xStridePtr = shape::stride(xShapeInfo);
+    const LongType *yShapePtr = shape::shapeOf(yShapeInfo);
+    const LongType *yStridePtr = shape::stride(yShapeInfo);
+    const LongType *zShapePtr = shape::shapeOf(zShapeInfo);
+    const LongType *zStridePtr = shape::stride(zShapeInfo);
+
+    yLastDim = static_cast<int>(yShapePtr[yRank - 1]);
+    yLastStride = yStridePtr[yRank - 1];
+
+    for (int d = 0; d < xRank; ++d) {
+      shXShape[d] = xShapePtr[d];
+      shXStride[d] = xStridePtr[d];
+    }
+    for (int d = 0; d < yPrefixRank; ++d) {
+      shYStride[d] = yStridePtr[d];
+    }
+    LongType expected = 1;
+    bool dense = true;
+    for (int d = zRank - 1; d >= 0; --d) {
+      shZShape[d] = zShapePtr[d];
+      shZStride[d] = zStridePtr[d];
+      if (shZShape[d] > 1 && shZStride[d] != expected) dense = false;
+      expected *= shZShape[d];
+    }
+    zDenseC = dense;
   }
   __syncthreads();
 
-  extern __shared__ unsigned char shmem[];
-  auto coord = reinterpret_cast<LongType *>(shmem) + threadIdx.x * maxRank;
-
-  LongType *zCoordStart, *xCoordStart;
-
-  if (yLastDim == xRank) {
-    zCoordStart = coord;
-    xCoordStart = coord;
-  } else if (zRank >= xRank) {
-    zCoordStart = coord;
-    xCoordStart = coord + zRank - xRank;
-  } else {
-    zCoordStart = coord + xRank - zRank;
-    xCoordStart = coord;
-  }
-
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool useU32 = (zLen <= 0xFFFFFFFFLL);
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
-    // Compute z coordinates and offset
-    INDEX2COORDS(i, zRank, zShapePtr, zCoordStart);
-    LongType zOffset;
-    COORDS2INDEX(zRank, zStridePtr, zCoordStart, zOffset);
+    LongType zOffset = zDenseC ? i : 0;
+    LongType yOffset = 0;
+    LongType xTailOffset = 0;
 
-    // Save and modify last y coordinate
-    int coordToRestore = (yLastDim != xRank) ? static_cast<int>(zCoordStart[yRank - 1]) : 0;
-    zCoordStart[yRank - 1] = 0;
+    if (useU32) {
+      uint32_t q = static_cast<uint32_t>(i);
+      for (int d = zRank - 1; d >= yPrefixRank; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        xTailOffset += c * shXStride[d - yPrefixRank + yLastDim];
+      }
+      for (int d = yPrefixRank - 1; d >= 0; --d) {
+        const uint32_t dim = static_cast<uint32_t>(shZShape[d]);
+        const uint32_t next = q / dim;
+        const LongType c = static_cast<LongType>(q - next * dim);
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        yOffset += c * shYStride[d];
+      }
+    } else {
+      LongType q = i;
+      for (int d = zRank - 1; d >= yPrefixRank; --d) {
+        const LongType dim = shZShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        xTailOffset += c * shXStride[d - yPrefixRank + yLastDim];
+      }
+      for (int d = yPrefixRank - 1; d >= 0; --d) {
+        const LongType dim = shZShape[d];
+        const LongType next = q / dim;
+        const LongType c = q - next * dim;
+        q = next;
+        if (!zDenseC) zOffset += c * shZStride[d];
+        yOffset += c * shYStride[d];
+      }
+    }
 
-    // Compute y offset
-    LongType yOffset;
-    COORDS2INDEX(yRank, yStridePtr, zCoordStart, yOffset);
-
-    // Restore z coordinate
-    if (yLastDim != xRank) zCoordStart[yRank - 1] = coordToRestore;
-
-    // ADR 0128: an out-of-range coordinate (negative, or >= the size of the dimension it indexes)
-    // zero-fills the WHOLE gathered slice for this output element -- never clamped to the nearest
-    // valid element, and no input read happens once any coordinate of the tuple is out of range.
-    // With a status record the first out-of-range coordinate is also recorded (the first claim wins).
+    // ADR 0128: an out-of-range coordinate zero-fills the whole gathered slice; never clamps.
+    LongType xOffset = xTailOffset;
     bool outOfRange = false;
-    for (LongType j = 0; j < yLastDim; ++j) {
-      const LongType idx = y[yOffset + j * yStridePtr[yRank - 1]];
-      if (idx < 0 || idx >= xShapePtr[j]) {
-        if (status != nullptr) recordKernelStatus(status, KERNEL_STATUS_GATHER_ND_INDEX, idx, xShapePtr[j]);
+    for (int j = 0; j < yLastDim; ++j) {
+      const LongType idx = static_cast<LongType>(y[yOffset + j * yLastStride]);
+      if (idx < 0 || idx >= shXShape[j]) {
+        if (status != nullptr) recordKernelStatus(status, KERNEL_STATUS_GATHER_ND_INDEX, idx, shXShape[j]);
         outOfRange = true;
         break;
       }
-      xCoordStart[j] = idx;
+      xOffset += idx * shXStride[j];
     }
 
-    if (outOfRange) {
-      z[zOffset] = static_cast<X>(0);
-      continue;
-    }
-
-    // Compute x offset
-    LongType xOffset;
-    COORDS2INDEX(xRank, xStridePtr, xCoordStart, xOffset);
-
-    // Assign value to z
-    z[zOffset] = x[xOffset];
+    z[zOffset] = outOfRange ? static_cast<X>(0) : x[xOffset];
   }
 }
 

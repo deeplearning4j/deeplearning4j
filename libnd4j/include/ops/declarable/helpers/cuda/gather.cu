@@ -28,6 +28,7 @@
 #include <ops/declarable/helpers/cuda/gather_index_cast.cuh>
 #include <execution/KernelStatusRecord.h>
 
+#include <cstdint>
 #include <string>
 
 #include "execution/cuda/LaunchDims.h"
@@ -37,6 +38,19 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+static SD_DEVICE SD_INLINE bool isDenseCShapeDevice(const LongType* shapeInfo) {
+  const int r = shape::rank(shapeInfo);
+  if (r == 0) return true;
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] > 1 && str[d] != expected) return false;
+    expected *= shp[d];
+  }
+  return true;
+}
 
 ////////////////////////////////////////////////////////////////////////
 // Cross-backend gather index contract (ADR 0128; identical to helpers/cpu/gather.cpp and to
@@ -69,6 +83,7 @@ SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xSh
   __shared__ LongType zLen, yRank, zRank, xDim, xStride;
   __shared__ const LongType *yShapePtr, *yStridePtr;
   __shared__ const LongType *zShapePtr, *zStridePtr;
+  __shared__ bool yDenseC, zDenseC;
 
   if (threadIdx.x == 0) {
     zLen = shape::length(zShapeInfo);
@@ -84,21 +99,43 @@ SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xSh
 
     zShapePtr = shape::shapeOf(zShapeInfo);
     zStridePtr = shape::stride(zShapeInfo);
+
+    yDenseC = isDenseCShapeDevice(yShapeInfo);
+    zDenseC = isDenseCShapeDevice(zShapeInfo);
   }
   __syncthreads();
 
   const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
 
+  if (yDenseC && zDenseC) {
+    const bool unitX = (xStride == 1);
+    for (LongType linearIndex = start; linearIndex < zLen; linearIndex += step) {
+      LongType gatherIndex;
+      const bool inRange = gatherIndexInRangeDevice<Y>(y[linearIndex], xDim, gatherIndex);
+      if (!inRange && status != nullptr) recordKernelStatus(status, KERNEL_STATUS_GATHER_INDEX, gatherIndex, xDim);
+      z[linearIndex] = inRange ? x[unitX ? gatherIndex : gatherIndex * xStride] : static_cast<X>(0);
+    }
+    return;
+  }
+
   for (LongType linearIndex = start; linearIndex < zLen; linearIndex += step) {
     LongType zOffset, yOffset;
-    LongType zCoords[SD_MAX_RANK], yCoords[SD_MAX_RANK];
+    if (zDenseC) {
+      zOffset = linearIndex;
+    } else {
+      LongType zCoords[SD_MAX_RANK];
+      INDEX2COORDS(linearIndex, zRank, zShapePtr, zCoords);
+      COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
+    }
 
-    INDEX2COORDS(linearIndex, zRank, zShapePtr, zCoords);
-    COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
-
-    INDEX2COORDS(linearIndex, yRank, yShapePtr, yCoords);
-    COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
+    if (yDenseC) {
+      yOffset = linearIndex;
+    } else {
+      LongType yCoords[SD_MAX_RANK];
+      INDEX2COORDS(linearIndex, yRank, yShapePtr, yCoords);
+      COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
+    }
 
     // An out-of-range index gathers zero (ADR 0128), never clamped to the nearest element; with a
     // status record it is also recorded (the first claim wins).
@@ -129,6 +166,7 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
   __shared__ bool inRange;
   __shared__ LongType tadLen, yRank, xRank, zRank;
   __shared__ const LongType *xShapePtr, *xStridePtr, *yShapePtr, *yStridePtr, *zShapePtr, *zStridePtr;
+  __shared__ bool yDenseC, xDenseC, zDenseC;
 
   if (threadIdx.x == 0) {
     tadLen = shape::length(xShapeInfo);
@@ -142,6 +180,10 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
     yStridePtr = shape::stride(yShapeInfo);
     zShapePtr = shape::shapeOf(zShapeInfo);
     zStridePtr = shape::stride(zShapeInfo);
+
+    yDenseC = isDenseCShapeDevice(yShapeInfo);
+    xDenseC = isDenseCShapeDevice(xShapeInfo);
+    zDenseC = isDenseCShapeDevice(zShapeInfo);
   }
   __syncthreads();
 
@@ -149,10 +191,13 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
   for (LongType subArrIndex = blockIdx.x; subArrIndex < numOfSubArrs; subArrIndex += gridDim.x) {
     if (threadIdx.x == 0) {
       LongType yOffset;
-      LongType yCoords[SD_MAX_RANK];
-
-      INDEX2COORDS(subArrIndex, yRank, yShapePtr, yCoords);
-      COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
+      if (yDenseC) {
+        yOffset = subArrIndex;
+      } else {
+        LongType yCoords[SD_MAX_RANK];
+        INDEX2COORDS(subArrIndex, yRank, yShapePtr, yCoords);
+        COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
+      }
 
       // An index outside the input's TADs gathers zeros (ADR 0128): it is never clamped to the
       // nearest TAD, which would copy another slice's data. With a status record it is also
@@ -168,17 +213,61 @@ SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType num
     }
     __syncthreads();
 
-    for (LongType elementIndex = threadIdx.x; elementIndex < tadLen; elementIndex += blockDim.x) {
-      LongType zOffset, xOffset;
-      LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
+    if (xDenseC && zDenseC) {
+      if (inRange) {
+        if constexpr (sizeof(X) <= 16 && (16 % sizeof(X) == 0)) {
+          constexpr LongType elemsPerVec = static_cast<LongType>(16 / sizeof(X));
+          if (tadLen >= elemsPerVec &&
+              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+              ((reinterpret_cast<uintptr_t>(z) & 15u) == 0u)) {
+            const LongType vecCount = tadLen / elemsPerVec;
+            const uint4* x4 = reinterpret_cast<const uint4*>(x);
+            uint4* z4 = reinterpret_cast<uint4*>(z);
+            for (LongType vi = threadIdx.x; vi < vecCount; vi += blockDim.x) {
+              z4[vi] = x4[vi];
+            }
+            for (LongType ei = vecCount * elemsPerVec + threadIdx.x; ei < tadLen; ei += blockDim.x) {
+              z[ei] = x[ei];
+            }
+          } else {
+            for (LongType ei = threadIdx.x; ei < tadLen; ei += blockDim.x) {
+              z[ei] = x[ei];
+            }
+          }
+        } else {
+          for (LongType ei = threadIdx.x; ei < tadLen; ei += blockDim.x) {
+            z[ei] = x[ei];
+          }
+        }
+      } else {
+        for (LongType ei = threadIdx.x; ei < tadLen; ei += blockDim.x) {
+          z[ei] = static_cast<X>(0);
+        }
+      }
+    } else {
+      for (LongType elementIndex = threadIdx.x; elementIndex < tadLen; elementIndex += blockDim.x) {
+        LongType zOffset, xOffset;
+        if (zDenseC) {
+          zOffset = elementIndex;
+        } else {
+          LongType zCoords[SD_MAX_RANK];
+          INDEX2COORDS(elementIndex, zRank, zShapePtr, zCoords);
+          COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
+        }
 
-      INDEX2COORDS(elementIndex, zRank, zShapePtr, zCoords);
-      COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
-
-      INDEX2COORDS(elementIndex, xRank, xShapePtr, xCoords);
-      COORDS2INDEX(xRank, xStridePtr, xCoords, xOffset);
-
-      z[zOffset] = inRange ? x[xOffset] : static_cast<X>(0);
+        if (inRange) {
+          if (xDenseC) {
+            xOffset = elementIndex;
+          } else {
+            LongType xCoords[SD_MAX_RANK];
+            INDEX2COORDS(elementIndex, xRank, xShapePtr, xCoords);
+            COORDS2INDEX(xRank, xStridePtr, xCoords, xOffset);
+          }
+          z[zOffset] = x[xOffset];
+        } else {
+          z[zOffset] = static_cast<X>(0);
+        }
+      }
     }
     // protect the shared x/z sub-array pointers before thread 0 rewrites them
     __syncthreads();
