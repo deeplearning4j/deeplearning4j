@@ -106,9 +106,92 @@ public class PagedKVCache implements AutoCloseable {
     @Getter private final DataType dataType;
 
     // Block pool: pre-allocated GPU tensors holding all blocks
-    // Shape: [numBlocks, blockSize, numKvHeads, headDim]
+    // Shape: [numBlocks, blockSize, numKvHeads, headDim] (null when activeQuantFormat != null)
     @Getter private final INDArray keyBlockPool;
     @Getter private final INDArray valueBlockPool;
+
+    // Active quantized KV pools (non-null when activeQuantFormat != null; 2x-4x smaller VRAM):
+    // quantizedKeyPool/quantizedValuePool: [numBlocks, blockSize, numKvHeads, rowCodeBytes] INT8
+    // quantizedKeyScales/quantizedValueScales: [numBlocks, blockSize, numKvHeads] FLOAT32
+    @Getter private final QuantizedPagedKVCache.QuantFormat activeQuantFormat;
+    @Getter private final int activeRowCodeBytes;
+    @Getter private final INDArray quantizedKeyPool;
+    @Getter private final INDArray quantizedValuePool;
+    @Getter private final INDArray quantizedKeyScales;
+    @Getter private final INDArray quantizedValueScales;
+
+    /** Transient FP working pools + remapped page table for active quantized paged attention. */
+    @Getter
+    public static final class WorkingPoolView implements AutoCloseable {
+        private final INDArray keyPool;
+        private final INDArray valuePool;
+        private final int[][] remappedPageTables;
+        private final int uniqueBlockCount;
+
+        WorkingPoolView(INDArray keyPool, INDArray valuePool, int[][] remappedPageTables, int uniqueBlockCount) {
+            this.keyPool = keyPool;
+            this.valuePool = valuePool;
+            this.remappedPageTables = remappedPageTables;
+            this.uniqueBlockCount = uniqueBlockCount;
+        }
+
+        @Override
+        public void close() {
+            if (keyPool != null && !keyPool.wasClosed()) keyPool.close();
+            if (valuePool != null && !valuePool.wasClosed()) valuePool.close();
+        }
+    }
+
+    /** Owned snapshot of one sequence's KV blocks for PD-disaggregated cross-engine transfer. */
+    @Getter
+    public static final class SlotKvSnapshot implements AutoCloseable {
+        private final int seqLength;
+        private final int blockSize;
+        private final int numKvHeads;
+        private final int headDim;
+        private final DataType dataType;
+        private final QuantizedPagedKVCache.QuantFormat quantFormat;
+        private final INDArray keyBlocks;      // [numAllocatedBlocks, blockSize, numKvHeads, headDim or rowCodeBytes]
+        private final INDArray valueBlocks;
+        private final INDArray keyScales;      // null when unquantized; [numAllocatedBlocks, blockSize, numKvHeads]
+        private final INDArray valueScales;
+
+        SlotKvSnapshot(int seqLength, int blockSize, int numKvHeads, int headDim, DataType dataType,
+                       QuantizedPagedKVCache.QuantFormat quantFormat,
+                       INDArray keyBlocks, INDArray valueBlocks, INDArray keyScales, INDArray valueScales) {
+            this.seqLength = seqLength;
+            this.blockSize = blockSize;
+            this.numKvHeads = numKvHeads;
+            this.headDim = headDim;
+            this.dataType = dataType;
+            this.quantFormat = quantFormat;
+            this.keyBlocks = keyBlocks;
+            this.valueBlocks = valueBlocks;
+            this.keyScales = keyScales;
+            this.valueScales = valueScales;
+        }
+
+        public int getNumBlocks() {
+            return keyBlocks == null ? 0 : (int) keyBlocks.size(0);
+        }
+
+        public long getPayloadBytes() {
+            long bytes = 0L;
+            if (keyBlocks != null) bytes += keyBlocks.length() * keyBlocks.dataType().width();
+            if (valueBlocks != null) bytes += valueBlocks.length() * valueBlocks.dataType().width();
+            if (keyScales != null) bytes += keyScales.length() * keyScales.dataType().width();
+            if (valueScales != null) bytes += valueScales.length() * valueScales.dataType().width();
+            return bytes;
+        }
+
+        @Override
+        public void close() {
+            if (keyBlocks != null && !keyBlocks.wasClosed()) keyBlocks.close();
+            if (valueBlocks != null && !valueBlocks.wasClosed()) valueBlocks.close();
+            if (keyScales != null && !keyScales.wasClosed()) keyScales.close();
+            if (valueScales != null && !valueScales.wasClosed()) valueScales.close();
+        }
+    }
 
     // Free block IDs (LIFO for cache locality)
     protected final Deque<Integer> freeBlocks;
@@ -212,11 +295,23 @@ public class PagedKVCache implements AutoCloseable {
      */
     public PagedKVCache(int maxBatchSize, int maxSeqLen, int numKvHeads, int headDim,
                         int blockSize, DataType dataType, double poolSizeFactor) {
+        this(maxBatchSize, maxSeqLen, numKvHeads, headDim, blockSize, dataType, poolSizeFactor, null);
+    }
+
+    /**
+     * Create a paged KV cache with optional active-tier KV quantization ({@code INT8}, {@code FP8_E4M3},
+     * {@code FP8_E5M2}, {@code INT4}) storing all active blocks in compact 8-bit/4-bit pools (2x-4x
+     * smaller VRAM) with per-row FP32 scales.
+     */
+    public PagedKVCache(int maxBatchSize, int maxSeqLen, int numKvHeads, int headDim,
+                        int blockSize, DataType dataType, double poolSizeFactor,
+                        QuantizedPagedKVCache.QuantFormat activeQuantFormat) {
         this.blockSize = blockSize;
         this.numKvHeads = numKvHeads;
         this.headDim = headDim;
         this.maxBatchSize = maxBatchSize;
         this.dataType = dataType;
+        this.activeQuantFormat = activeQuantFormat;
 
         this.maxBlocksPerSeq = (maxSeqLen + blockSize - 1) / blockSize;
 
@@ -224,14 +319,33 @@ public class PagedKVCache implements AutoCloseable {
         int minBlocks = maxBatchSize * maxBlocksPerSeq;
         this.numBlocks = (int) Math.ceil(minBlocks * poolSizeFactor);
 
-        log.info("PagedKVCache: {} blocks of {}×{}×{} ({} per block), pool total {} MB",
-                numBlocks, blockSize, numKvHeads, headDim,
-                blockSize * numKvHeads * headDim,
-                2L * numBlocks * blockSize * numKvHeads * headDim * dataType.width() / (1024 * 1024));
-
-        // Allocate block pools
-        this.keyBlockPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
-        this.valueBlockPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
+        if (activeQuantFormat != null) {
+            this.activeRowCodeBytes = Math.toIntExact(
+                    KVCacheQuantize.rowCodeBytes(activeQuantFormat.getNativeCode(), headDim));
+            this.keyBlockPool = null;
+            this.valueBlockPool = null;
+            this.quantizedKeyPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, activeRowCodeBytes);
+            this.quantizedValuePool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, activeRowCodeBytes);
+            this.quantizedKeyScales = Nd4j.zeros(DataType.FLOAT, numBlocks, blockSize, numKvHeads);
+            this.quantizedValueScales = Nd4j.zeros(DataType.FLOAT, numBlocks, blockSize, numKvHeads);
+            log.info("PagedKVCache[ACTIVE-QUANT={}]: {} blocks of {}×{}×{} (codeBytes={}), active={} KB vs unquantized={} KB ({}x compression)",
+                    activeQuantFormat, numBlocks, blockSize, numKvHeads, headDim, activeRowCodeBytes,
+                    getActiveKvMemoryBytes() / 1024L, getUnquantizedKvMemoryBytes() / 1024L,
+                    String.format("%.2f", getKvMemoryCompressionRatio()));
+        } else {
+            this.activeRowCodeBytes = 0;
+            this.quantizedKeyPool = null;
+            this.quantizedValuePool = null;
+            this.quantizedKeyScales = null;
+            this.quantizedValueScales = null;
+            log.info("PagedKVCache: {} blocks of {}×{}×{} ({} per block), pool total {} MB",
+                    numBlocks, blockSize, numKvHeads, headDim,
+                    blockSize * numKvHeads * headDim,
+                    2L * numBlocks * blockSize * numKvHeads * headDim * dataType.width() / (1024 * 1024));
+            // Allocate block pools
+            this.keyBlockPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
+            this.valueBlockPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
+        }
 
         // Initialize free list (all blocks free)
         this.freeBlocks = new ArrayDeque<>(numBlocks);
@@ -250,6 +364,32 @@ public class PagedKVCache implements AutoCloseable {
             pageTables[i] = new int[maxBlocksPerSeq];
             Arrays.fill(pageTables[i], -1);
         }
+    }
+
+    /** True when the active KV block pool itself is stored quantized (INT8/FP8/INT4). */
+    public boolean isActiveQuantized() {
+        return activeQuantFormat != null;
+    }
+
+    /** Bytes occupied by this layer's active KV pool (quantized codes + scales when active-quantized). */
+    public long getActiveKvMemoryBytes() {
+        if (activeQuantFormat != null) {
+            long codeBytes = 2L * numBlocks * blockSize * numKvHeads * activeRowCodeBytes;
+            long scaleBytes = 2L * numBlocks * blockSize * numKvHeads * 4L;
+            return codeBytes + scaleBytes;
+        }
+        return getUnquantizedKvMemoryBytes();
+    }
+
+    /** Equivalent unquantized FP byte footprint for this layer's KV pool. */
+    public long getUnquantizedKvMemoryBytes() {
+        return 2L * numBlocks * blockSize * numKvHeads * headDim * dataType.width();
+    }
+
+    /** Effective active KV memory compression ratio (>1.0 when active-quantized). */
+    public double getKvMemoryCompressionRatio() {
+        long active = getActiveKvMemoryBytes();
+        return active > 0L ? (double) getUnquantizedKvMemoryBytes() / (double) active : 1.0;
     }
 
     /**
@@ -301,17 +441,21 @@ public class PagedKVCache implements AutoCloseable {
         INDArray values = normalizeForNativeAppend(newValues, newLen, valuesCopied);
 
         try {
-            // Single native kernel scatter into both block pools via the page table.
-            // The op's output is a view of keyBlockPool (ARRAY_COPY_OFFSET_INPUT_0) —
-            // the pools are written in place, no new KV storage is allocated.
-            INDArray tablesArg = Nd4j.createFromArray(new int[][]{pageTables[seqIdx]});
-            INDArray lensArg = Nd4j.createFromArray(new int[]{startPos});
-            try {
-                Nd4j.exec(new PagedKvAppend(keyBlockPool, valueBlockPool, keys, values,
-                        tablesArg, lensArg, blockSize));
-            } finally {
-                tablesArg.close();
-                lensArg.close();
+            if (activeQuantFormat != null) {
+                appendQuantizedRange(seqIdx, startPos, keys.get(NDArrayIndex.point(0)), values.get(NDArrayIndex.point(0)));
+            } else {
+                // Single native kernel scatter into both block pools via the page table.
+                // The op's output is a view of keyBlockPool (ARRAY_COPY_OFFSET_INPUT_0) —
+                // the pools are written in place, no new KV storage is allocated.
+                INDArray tablesArg = Nd4j.createFromArray(new int[][]{pageTables[seqIdx]});
+                INDArray lensArg = Nd4j.createFromArray(new int[]{startPos});
+                try {
+                    Nd4j.exec(new PagedKvAppend(keyBlockPool, valueBlockPool, keys, values,
+                            tablesArg, lensArg, blockSize));
+                } finally {
+                    tablesArg.close();
+                    lensArg.close();
+                }
             }
         } finally {
             // Close only arrays WE created (dup). Reshape views share the caller's
@@ -427,10 +571,19 @@ public class PagedKVCache implements AutoCloseable {
             valuesCopied = true;
         }
 
-        try (INDArray tablesArg = Nd4j.createFromArray(tables);
-             INDArray lensArg = Nd4j.createFromArray(startLens)) {
-            Nd4j.exec(new PagedKvAppend(keyBlockPool, valueBlockPool, keys, values,
-                    tablesArg, lensArg, blockSize));
+        try {
+            if (activeQuantFormat != null) {
+                for (int i = 0; i < batch; i++) {
+                    appendQuantizedRange(slotIndices[i], startLens[i],
+                            keys.get(NDArrayIndex.point(i)), values.get(NDArrayIndex.point(i)));
+                }
+            } else {
+                try (INDArray tablesArg = Nd4j.createFromArray(tables);
+                     INDArray lensArg = Nd4j.createFromArray(startLens)) {
+                    Nd4j.exec(new PagedKvAppend(keyBlockPool, valueBlockPool, keys, values,
+                            tablesArg, lensArg, blockSize));
+                }
+            }
         } finally {
             if (keysCopied) keys.close();
             if (valuesCopied) values.close();
@@ -859,7 +1012,9 @@ public class PagedKVCache implements AutoCloseable {
      * by reading its physical blocks according to its page table.
      */
     public INDArray gatherKeys(int seqIdx) {
-        return gatherFromPool(seqIdx, keyBlockPool);
+        return activeQuantFormat != null
+                ? gatherQuantizedFromPool(seqIdx, quantizedKeyPool, quantizedKeyScales)
+                : gatherFromPool(seqIdx, keyBlockPool);
     }
 
     /**
@@ -867,7 +1022,50 @@ public class PagedKVCache implements AutoCloseable {
      * by reading its physical blocks according to its page table.
      */
     public INDArray gatherValues(int seqIdx) {
-        return gatherFromPool(seqIdx, valueBlockPool);
+        return activeQuantFormat != null
+                ? gatherQuantizedFromPool(seqIdx, quantizedValuePool, quantizedValueScales)
+                : gatherFromPool(seqIdx, valueBlockPool);
+    }
+
+    private INDArray gatherQuantizedFromPool(int seqIdx, INDArray qPool, INDArray scalePool) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        int len = seqLengths[seqIdx];
+        INDArray out = Nd4j.createUninitialized(dataType, len, numKvHeads, headDim);
+        if (len == 0) {
+            return out;
+        }
+        int pos = 0;
+        int logicalBlock = 0;
+        while (pos < len) {
+            int physBlock = pageTables[seqIdx][logicalBlock];
+            if (physBlock < 0) {
+                out.close();
+                throw new IllegalStateException("Missing physical block for seq " + seqIdx
+                        + " logical block " + logicalBlock);
+            }
+            int take = Math.min(blockSize, len - pos);
+            INDArray qSlice = qPool.get(NDArrayIndex.point(physBlock), NDArrayIndex.interval(0, take),
+                    NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray sSlice = scalePool.get(NDArrayIndex.point(physBlock), NDArrayIndex.interval(0, take),
+                    NDArrayIndex.all());
+            INDArray[] deq = Nd4j.exec(new KVCacheDequantize(
+                    qSlice, sSlice, activeQuantFormat.getNativeCode(), headDim));
+            try {
+                INDArray src = deq[0].dataType() == dataType ? deq[0] : deq[0].castTo(dataType);
+                try {
+                    out.get(NDArrayIndex.interval(pos, pos + take), NDArrayIndex.all(), NDArrayIndex.all()).assign(src);
+                } finally {
+                    if (src != deq[0] && !src.wasClosed()) src.close();
+                }
+            } finally {
+                for (INDArray a : deq) if (a != null && !a.wasClosed()) a.close();
+            }
+            pos += take;
+            logicalBlock++;
+        }
+        return out;
     }
 
     private INDArray gatherFromPool(int seqIdx, INDArray pool) {
@@ -1328,12 +1526,267 @@ public class PagedKVCache implements AutoCloseable {
     }
 
     public void copyBlock(int srcBlockId, int dstBlockId) {
+        if (activeQuantFormat != null) {
+            quantizedKeyPool.get(NDArrayIndex.point(dstBlockId)).assign(quantizedKeyPool.get(NDArrayIndex.point(srcBlockId)));
+            quantizedValuePool.get(NDArrayIndex.point(dstBlockId)).assign(quantizedValuePool.get(NDArrayIndex.point(srcBlockId)));
+            quantizedKeyScales.get(NDArrayIndex.point(dstBlockId)).assign(quantizedKeyScales.get(NDArrayIndex.point(srcBlockId)));
+            quantizedValueScales.get(NDArrayIndex.point(dstBlockId)).assign(quantizedValueScales.get(NDArrayIndex.point(srcBlockId)));
+            return;
+        }
         INDArray srcKey = keyBlockPool.get(NDArrayIndex.point(srcBlockId));
         INDArray dstKey = keyBlockPool.get(NDArrayIndex.point(dstBlockId));
         dstKey.assign(srcKey);
         INDArray srcVal = valueBlockPool.get(NDArrayIndex.point(srcBlockId));
         INDArray dstVal = valueBlockPool.get(NDArrayIndex.point(dstBlockId));
         dstVal.assign(srcVal);
+    }
+
+    /**
+     * Quantize a contiguous token slice {@code [newLen, numKvHeads, headDim]} via native
+     * {@link KVCacheQuantize} and scatter codes + FP32 scales into the active quantized pools.
+     */
+    private void appendQuantizedRange(int seqIdx, int startPos, INDArray seqKeys, INDArray seqVals) {
+        int newLen = (int) seqKeys.size(0);
+        int formatCode = activeQuantFormat.getNativeCode();
+        INDArray[] kq = Nd4j.exec(new KVCacheQuantize(seqKeys, formatCode));
+        INDArray[] vq = Nd4j.exec(new KVCacheQuantize(seqVals, formatCode));
+        try {
+            int written = 0;
+            while (written < newLen) {
+                int absPos = startPos + written;
+                int logicalBlock = absPos / blockSize;
+                int offsetInBlock = absPos % blockSize;
+                int physBlock = pageTables[seqIdx][logicalBlock];
+                int take = Math.min(blockSize - offsetInBlock, newLen - written);
+
+                quantizedKeyPool.get(NDArrayIndex.point(physBlock),
+                                NDArrayIndex.interval(offsetInBlock, offsetInBlock + take),
+                                NDArrayIndex.all(), NDArrayIndex.all())
+                        .assign(kq[0].get(NDArrayIndex.interval(written, written + take),
+                                NDArrayIndex.all(), NDArrayIndex.all()));
+                quantizedKeyScales.get(NDArrayIndex.point(physBlock),
+                                NDArrayIndex.interval(offsetInBlock, offsetInBlock + take),
+                                NDArrayIndex.all())
+                        .assign(kq[1].get(NDArrayIndex.interval(written, written + take),
+                                NDArrayIndex.all()));
+
+                quantizedValuePool.get(NDArrayIndex.point(physBlock),
+                                NDArrayIndex.interval(offsetInBlock, offsetInBlock + take),
+                                NDArrayIndex.all(), NDArrayIndex.all())
+                        .assign(vq[0].get(NDArrayIndex.interval(written, written + take),
+                                NDArrayIndex.all(), NDArrayIndex.all()));
+                quantizedValueScales.get(NDArrayIndex.point(physBlock),
+                                NDArrayIndex.interval(offsetInBlock, offsetInBlock + take),
+                                NDArrayIndex.all())
+                        .assign(vq[1].get(NDArrayIndex.interval(written, written + take),
+                                NDArrayIndex.all()));
+
+                written += take;
+            }
+        } finally {
+            for (INDArray a : kq) if (a != null && !a.wasClosed()) a.close();
+            for (INDArray a : vq) if (a != null && !a.wasClosed()) a.close();
+        }
+    }
+
+    /**
+     * Materialize a compact transient FP working pool containing ONLY the unique physical blocks
+     * referenced by {@code activeSlots}, dequantized via native {@link KVCacheDequantize}, along
+     * with remapped page tables for {@code PagedAttentionForward}. Caller owns and must close the
+     * returned {@link WorkingPoolView}.
+     */
+    public WorkingPoolView materializeActiveWorkingPools(int[] activeSlots) {
+        if (activeQuantFormat == null) {
+            throw new IllegalStateException("materializeActiveWorkingPools requires an active-quantized PagedKVCache");
+        }
+        Map<Integer, Integer> physToWorking = new LinkedHashMap<>();
+        int[][] remapped = new int[activeSlots.length][maxBlocksPerSeq];
+        for (int i = 0; i < activeSlots.length; i++) {
+            Arrays.fill(remapped[i], -1);
+            int slot = activeSlots[i];
+            int[] table = pageTables[slot];
+            for (int b = 0; b < maxBlocksPerSeq; b++) {
+                int phys = table[b];
+                if (phys < 0) {
+                    break;
+                }
+                int workingIdx = physToWorking.computeIfAbsent(phys, k -> physToWorking.size());
+                remapped[i][b] = workingIdx;
+            }
+        }
+        int uniqueBlocks = Math.max(1, physToWorking.size());
+        INDArray workK = Nd4j.zeros(dataType, uniqueBlocks, blockSize, numKvHeads, headDim);
+        INDArray workV = Nd4j.zeros(dataType, uniqueBlocks, blockSize, numKvHeads, headDim);
+        int formatCode = activeQuantFormat.getNativeCode();
+        for (Map.Entry<Integer, Integer> entry : physToWorking.entrySet()) {
+            int phys = entry.getKey();
+            int workIdx = entry.getValue();
+            INDArray qK = quantizedKeyPool.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray sK = quantizedKeyScales.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray qV = quantizedValuePool.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray sV = quantizedValueScales.get(NDArrayIndex.point(phys), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray[] dK = Nd4j.exec(new KVCacheDequantize(qK, sK, formatCode, headDim));
+            INDArray[] dV = Nd4j.exec(new KVCacheDequantize(qV, sV, formatCode, headDim));
+            try {
+                INDArray kCast = dK[0].dataType() == dataType ? dK[0] : dK[0].castTo(dataType);
+                INDArray vCast = dV[0].dataType() == dataType ? dV[0] : dV[0].castTo(dataType);
+                try {
+                    workK.get(NDArrayIndex.point(workIdx), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all()).assign(kCast);
+                    workV.get(NDArrayIndex.point(workIdx), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all()).assign(vCast);
+                } finally {
+                    if (kCast != dK[0] && !kCast.wasClosed()) kCast.close();
+                    if (vCast != dV[0] && !vCast.wasClosed()) vCast.close();
+                }
+            } finally {
+                for (INDArray a : dK) if (a != null && !a.wasClosed()) a.close();
+                for (INDArray a : dV) if (a != null && !a.wasClosed()) a.close();
+            }
+        }
+        return new WorkingPoolView(workK, workV, remapped, physToWorking.size());
+    }
+
+    /**
+     * Export all allocated KV blocks of {@code seqIdx} as a standalone {@link SlotKvSnapshot}
+     * for PD-disaggregated prefill->decode handoff without recomputation.
+     */
+    public SlotKvSnapshot exportSlotKvBlocks(int seqIdx) {
+        if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+        }
+        int seqLen = seqLengths[seqIdx];
+        int nBlocks = getNumAllocatedBlocks(seqIdx);
+        if (nBlocks == 0) {
+            return new SlotKvSnapshot(seqLen, blockSize, numKvHeads, headDim, dataType, activeQuantFormat,
+                    null, null, null, null);
+        }
+        if (activeQuantFormat != null) {
+            INDArray kBlocks = Nd4j.createUninitialized(DataType.INT8, nBlocks, blockSize, numKvHeads, activeRowCodeBytes);
+            INDArray vBlocks = Nd4j.createUninitialized(DataType.INT8, nBlocks, blockSize, numKvHeads, activeRowCodeBytes);
+            INDArray kScales = Nd4j.createUninitialized(DataType.FLOAT, nBlocks, blockSize, numKvHeads);
+            INDArray vScales = Nd4j.createUninitialized(DataType.FLOAT, nBlocks, blockSize, numKvHeads);
+            for (int b = 0; b < nBlocks; b++) {
+                int phys = pageTables[seqIdx][b];
+                kBlocks.get(NDArrayIndex.point(b)).assign(quantizedKeyPool.get(NDArrayIndex.point(phys)));
+                vBlocks.get(NDArrayIndex.point(b)).assign(quantizedValuePool.get(NDArrayIndex.point(phys)));
+                kScales.get(NDArrayIndex.point(b)).assign(quantizedKeyScales.get(NDArrayIndex.point(phys)));
+                vScales.get(NDArrayIndex.point(b)).assign(quantizedValueScales.get(NDArrayIndex.point(phys)));
+            }
+            return new SlotKvSnapshot(seqLen, blockSize, numKvHeads, headDim, dataType, activeQuantFormat,
+                    kBlocks, vBlocks, kScales, vScales);
+        }
+        INDArray kBlocks = Nd4j.createUninitialized(dataType, nBlocks, blockSize, numKvHeads, headDim);
+        INDArray vBlocks = Nd4j.createUninitialized(dataType, nBlocks, blockSize, numKvHeads, headDim);
+        for (int b = 0; b < nBlocks; b++) {
+            int phys = pageTables[seqIdx][b];
+            kBlocks.get(NDArrayIndex.point(b)).assign(keyBlockPool.get(NDArrayIndex.point(phys)));
+            vBlocks.get(NDArrayIndex.point(b)).assign(valueBlockPool.get(NDArrayIndex.point(phys)));
+        }
+        return new SlotKvSnapshot(seqLen, blockSize, numKvHeads, headDim, dataType, null,
+                kBlocks, vBlocks, null, null);
+    }
+
+    /**
+     * Import a {@link SlotKvSnapshot} produced by a prefill worker directly into {@code targetSeqIdx}'s
+     * freshly allocated physical blocks on this decode worker (zero prefill recomputation).
+     *
+     * @return number of physical blocks imported
+     */
+    public int importSlotKvBlocks(int targetSeqIdx, SlotKvSnapshot snapshot) {
+        if (targetSeqIdx < 0 || targetSeqIdx >= maxBatchSize) {
+            throw new IllegalArgumentException("targetSeqIdx out of range: " + targetSeqIdx);
+        }
+        if (snapshot == null) {
+            throw new IllegalArgumentException("snapshot must not be null");
+        }
+        if (snapshot.getBlockSize() != blockSize || snapshot.getNumKvHeads() != numKvHeads || snapshot.getHeadDim() != headDim) {
+            throw new IllegalArgumentException("Snapshot geometry mismatch with target PagedKVCache");
+        }
+        if (getNumAllocatedBlocks(targetSeqIdx) > 0) {
+            throw new IllegalStateException("Target sequence " + targetSeqIdx + " already has allocated blocks");
+        }
+        int nBlocks = snapshot.getNumBlocks();
+        if (nBlocks == 0) {
+            seqLengths[targetSeqIdx] = snapshot.getSeqLength();
+            return 0;
+        }
+        if (nBlocks > maxBlocksPerSeq || getNumFreeBlocks() < nBlocks) {
+            throw new IllegalStateException("Insufficient capacity to import " + nBlocks
+                    + " KV blocks (free=" + getNumFreeBlocks() + ", maxPerSeq=" + maxBlocksPerSeq + ")");
+        }
+        int[] physIds = new int[nBlocks];
+        int allocated = 0;
+        try {
+            for (int b = 0; b < nBlocks; b++) {
+                physIds[b] = allocateBlock();
+                allocated++;
+            }
+            for (int b = 0; b < nBlocks; b++) {
+                int phys = physIds[b];
+                if (activeQuantFormat != null && snapshot.getQuantFormat() == activeQuantFormat) {
+                    quantizedKeyPool.get(NDArrayIndex.point(phys)).assign(snapshot.getKeyBlocks().get(NDArrayIndex.point(b)));
+                    quantizedValuePool.get(NDArrayIndex.point(phys)).assign(snapshot.getValueBlocks().get(NDArrayIndex.point(b)));
+                    quantizedKeyScales.get(NDArrayIndex.point(phys)).assign(snapshot.getKeyScales().get(NDArrayIndex.point(b)));
+                    quantizedValueScales.get(NDArrayIndex.point(phys)).assign(snapshot.getValueScales().get(NDArrayIndex.point(b)));
+                } else if (activeQuantFormat != null && snapshot.getQuantFormat() == null) {
+                    int formatCode = activeQuantFormat.getNativeCode();
+                    INDArray[] kq = Nd4j.exec(new KVCacheQuantize(snapshot.getKeyBlocks().get(NDArrayIndex.point(b)), formatCode));
+                    INDArray[] vq = Nd4j.exec(new KVCacheQuantize(snapshot.getValueBlocks().get(NDArrayIndex.point(b)), formatCode));
+                    try {
+                        quantizedKeyPool.get(NDArrayIndex.point(phys)).assign(kq[0]);
+                        quantizedKeyScales.get(NDArrayIndex.point(phys)).assign(kq[1]);
+                        quantizedValuePool.get(NDArrayIndex.point(phys)).assign(vq[0]);
+                        quantizedValueScales.get(NDArrayIndex.point(phys)).assign(vq[1]);
+                    } finally {
+                        for (INDArray a : kq) if (a != null && !a.wasClosed()) a.close();
+                        for (INDArray a : vq) if (a != null && !a.wasClosed()) a.close();
+                    }
+                } else if (activeQuantFormat == null && snapshot.getQuantFormat() != null) {
+                    int formatCode = snapshot.getQuantFormat().getNativeCode();
+                    INDArray[] kd = Nd4j.exec(new KVCacheDequantize(
+                            snapshot.getKeyBlocks().get(NDArrayIndex.point(b)),
+                            snapshot.getKeyScales().get(NDArrayIndex.point(b)), formatCode, headDim));
+                    INDArray[] vd = Nd4j.exec(new KVCacheDequantize(
+                            snapshot.getValueBlocks().get(NDArrayIndex.point(b)),
+                            snapshot.getValueScales().get(NDArrayIndex.point(b)), formatCode, headDim));
+                    try {
+                        INDArray kc = kd[0].dataType() == dataType ? kd[0] : kd[0].castTo(dataType);
+                        INDArray vc = vd[0].dataType() == dataType ? vd[0] : vd[0].castTo(dataType);
+                        try {
+                            keyBlockPool.get(NDArrayIndex.point(phys)).assign(kc);
+                            valueBlockPool.get(NDArrayIndex.point(phys)).assign(vc);
+                        } finally {
+                            if (kc != kd[0] && !kc.wasClosed()) kc.close();
+                            if (vc != vd[0] && !vc.wasClosed()) vc.close();
+                        }
+                    } finally {
+                        for (INDArray a : kd) if (a != null && !a.wasClosed()) a.close();
+                        for (INDArray a : vd) if (a != null && !a.wasClosed()) a.close();
+                    }
+                } else {
+                    INDArray srcK = snapshot.getKeyBlocks().get(NDArrayIndex.point(b));
+                    INDArray srcV = snapshot.getValueBlocks().get(NDArrayIndex.point(b));
+                    INDArray kc = srcK.dataType() == dataType ? srcK : srcK.castTo(dataType);
+                    INDArray vc = srcV.dataType() == dataType ? srcV : srcV.castTo(dataType);
+                    try {
+                        keyBlockPool.get(NDArrayIndex.point(phys)).assign(kc);
+                        valueBlockPool.get(NDArrayIndex.point(phys)).assign(vc);
+                    } finally {
+                        if (kc != srcK && !kc.wasClosed()) kc.close();
+                        if (vc != srcV && !vc.wasClosed()) vc.close();
+                    }
+                }
+            }
+        } catch (RuntimeException | Error ex) {
+            for (int b = 0; b < allocated; b++) {
+                freeBlock(physIds[b]);
+            }
+            throw ex;
+        }
+        for (int b = 0; b < nBlocks; b++) {
+            pageTables[targetSeqIdx][b] = physIds[b];
+        }
+        seqLengths[targetSeqIdx] = snapshot.getSeqLength();
+        return nBlocks;
     }
 
     /** Number of prefix blocks currently retained in the quantized cold tier (INT8/FP8/INT4). */
@@ -1343,13 +1796,26 @@ public class PagedKVCache implements AutoCloseable {
 
     private void compressBlockToQuantizedColdTier(
             int physBlockId, long blockHash, QuantizedPagedKVCache.QuantFormat format) {
-        INDArray keyView = keyBlockPool.get(NDArrayIndex.point(physBlockId),
-                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-        INDArray valView = valueBlockPool.get(NDArrayIndex.point(physBlockId),
-                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-        INDArray[] kq = Nd4j.exec(new KVCacheQuantize(keyView, format.getNativeCode()));
-        INDArray[] vq = Nd4j.exec(new KVCacheQuantize(valView, format.getNativeCode()));
-        QuantizedPrefixBlock qBlock = new QuantizedPrefixBlock(kq[0], kq[1], vq[0], vq[1], format);
+        QuantizedPrefixBlock qBlock;
+        if (activeQuantFormat != null) {
+            INDArray kc = quantizedKeyPool.get(NDArrayIndex.point(physBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+            INDArray ks = quantizedKeyScales.get(NDArrayIndex.point(physBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+            INDArray vc = quantizedValuePool.get(NDArrayIndex.point(physBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+            INDArray vs = quantizedValueScales.get(NDArrayIndex.point(physBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+            qBlock = new QuantizedPrefixBlock(kc, ks, vc, vs, activeQuantFormat);
+        } else {
+            INDArray keyView = keyBlockPool.get(NDArrayIndex.point(physBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray valView = valueBlockPool.get(NDArrayIndex.point(physBlockId),
+                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+            INDArray[] kq = Nd4j.exec(new KVCacheQuantize(keyView, format.getNativeCode()));
+            INDArray[] vq = Nd4j.exec(new KVCacheQuantize(valView, format.getNativeCode()));
+            qBlock = new QuantizedPrefixBlock(kq[0], kq[1], vq[0], vq[1], format);
+        }
         QuantizedPrefixBlock prev = quantizedPrefixBlocks.put(blockHash, qBlock);
         if (prev != null) {
             prev.close();
@@ -1369,23 +1835,45 @@ public class PagedKVCache implements AutoCloseable {
     }
 
     private void decompressQuantizedPrefixBlock(QuantizedPrefixBlock qBlock, int targetPhysBlockId) {
+        if (activeQuantFormat != null && qBlock.format == activeQuantFormat) {
+            quantizedKeyPool.get(NDArrayIndex.point(targetPhysBlockId)).assign(qBlock.keyCodes);
+            quantizedKeyScales.get(NDArrayIndex.point(targetPhysBlockId)).assign(qBlock.keyScales);
+            quantizedValuePool.get(NDArrayIndex.point(targetPhysBlockId)).assign(qBlock.valCodes);
+            quantizedValueScales.get(NDArrayIndex.point(targetPhysBlockId)).assign(qBlock.valScales);
+            return;
+        }
         INDArray[] kd = Nd4j.exec(new KVCacheDequantize(
                 qBlock.keyCodes, qBlock.keyScales, qBlock.format.getNativeCode(), headDim));
         INDArray[] vd = Nd4j.exec(new KVCacheDequantize(
                 qBlock.valCodes, qBlock.valScales, qBlock.format.getNativeCode(), headDim));
         try {
-            INDArray dstK = keyBlockPool.get(NDArrayIndex.point(targetPhysBlockId),
-                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-            INDArray dstV = valueBlockPool.get(NDArrayIndex.point(targetPhysBlockId),
-                    NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-            INDArray kCast = kd[0].dataType() == dataType ? kd[0] : kd[0].castTo(dataType);
-            INDArray vCast = vd[0].dataType() == dataType ? vd[0] : vd[0].castTo(dataType);
-            try {
-                dstK.assign(kCast);
-                dstV.assign(vCast);
-            } finally {
-                if (kCast != kd[0] && !kCast.wasClosed()) kCast.close();
-                if (vCast != vd[0] && !vCast.wasClosed()) vCast.close();
+            if (activeQuantFormat != null) {
+                int fmt = activeQuantFormat.getNativeCode();
+                INDArray[] kq = Nd4j.exec(new KVCacheQuantize(kd[0], fmt));
+                INDArray[] vq = Nd4j.exec(new KVCacheQuantize(vd[0], fmt));
+                try {
+                    quantizedKeyPool.get(NDArrayIndex.point(targetPhysBlockId)).assign(kq[0]);
+                    quantizedKeyScales.get(NDArrayIndex.point(targetPhysBlockId)).assign(kq[1]);
+                    quantizedValuePool.get(NDArrayIndex.point(targetPhysBlockId)).assign(vq[0]);
+                    quantizedValueScales.get(NDArrayIndex.point(targetPhysBlockId)).assign(vq[1]);
+                } finally {
+                    for (INDArray a : kq) if (a != null && !a.wasClosed()) a.close();
+                    for (INDArray a : vq) if (a != null && !a.wasClosed()) a.close();
+                }
+            } else {
+                INDArray dstK = keyBlockPool.get(NDArrayIndex.point(targetPhysBlockId),
+                        NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                INDArray dstV = valueBlockPool.get(NDArrayIndex.point(targetPhysBlockId),
+                        NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                INDArray kCast = kd[0].dataType() == dataType ? kd[0] : kd[0].castTo(dataType);
+                INDArray vCast = vd[0].dataType() == dataType ? vd[0] : vd[0].castTo(dataType);
+                try {
+                    dstK.assign(kCast);
+                    dstV.assign(vCast);
+                } finally {
+                    if (kCast != kd[0] && !kCast.wasClosed()) kCast.close();
+                    if (vCast != vd[0] && !vCast.wasClosed()) vCast.close();
+                }
             }
         } finally {
             for (INDArray a : kd) if (a != null && !a.wasClosed()) a.close();
@@ -1401,8 +1889,12 @@ public class PagedKVCache implements AutoCloseable {
             }
         }
         quantizedPrefixBlocks.clear();
-        keyBlockPool.close();
-        valueBlockPool.close();
+        if (keyBlockPool != null && !keyBlockPool.wasClosed()) keyBlockPool.close();
+        if (valueBlockPool != null && !valueBlockPool.wasClosed()) valueBlockPool.close();
+        if (quantizedKeyPool != null && !quantizedKeyPool.wasClosed()) quantizedKeyPool.close();
+        if (quantizedValuePool != null && !quantizedValuePool.wasClosed()) quantizedValuePool.close();
+        if (quantizedKeyScales != null && !quantizedKeyScales.wasClosed()) quantizedKeyScales.close();
+        if (quantizedValueScales != null && !quantizedValueScales.wasClosed()) quantizedValueScales.close();
     }
 
     @Override

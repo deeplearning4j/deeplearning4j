@@ -137,6 +137,15 @@ public class ContinuousBatchConfig {
     private final QuantizedPagedKVCache.QuantFormat kvCacheQuantFormat = null;
 
     /**
+     * Optional active-tier quantized KV cache format (INT8, FP8_E4M3, FP8_E5M2, or INT4).
+     * When set, ALL active KV block pools reside in compact quantized storage (2x-4x lower active
+     * KV VRAM) and only the active batch's referenced blocks are transiently materialized for
+     * {@code PagedAttentionForward}. {@code null} keeps unquantized FP active KV pools.
+     */
+    @Builder.Default
+    private final QuantizedPagedKVCache.QuantFormat activeKvQuantFormat = null;
+
+    /**
      * Offload per-token streaming callback dispatch onto a dedicated FIFO daemon thread so step N+1
      * GPU decode launches without blocking on host detokenization/SSE callbacks.
      */

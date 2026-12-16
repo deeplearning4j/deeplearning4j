@@ -330,13 +330,12 @@ public class GemmaArchitecture implements ModelArchitecture {
 
     @Override
     public boolean supportsPagedDecodeGraph(GGMLMetadata metadata) {
-        if (metadata == null || "gemma4".equalsIgnoreCase(metadata.getArchitecture())) {
+        if (metadata == null) {
             return false;
         }
         ArchitectureConfig config = getConfig(metadata);
-        // Gemma 1/2/3 full-attention models without Gemma 4 shared-KV layers support native paged decode.
-        return config.getNumLayers() > 0 && config.getNumKVHeads() > 0
-                && getSharedKvStartLayer(metadata, config.getNumLayers()) >= config.getNumLayers();
+        // Gemma 1/2/3 full-attention AND Gemma 4 shared-KV layers support native paged decode.
+        return config.getNumLayers() > 0 && config.getNumKVHeads() > 0;
     }
 
     @Override
@@ -351,6 +350,10 @@ public class GemmaArchitecture implements ModelArchitecture {
         int numHeads = config.getNumAttentionHeads();
         int numKvHeads = config.getNumKVHeads();
         int headDim = config.getHeadDimension();
+        int sharedKvStartLayer = getSharedKvStartLayer(metadata, numLayers);
+        int sharedKvSourceLayer = sharedKvStartLayer > 0 && sharedKvStartLayer < numLayers
+                ? sharedKvStartLayer - 1
+                : -1;
 
         SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, -1, 1);
         SDVariable ropeCos = sd.placeHolder("rope_cos", DataType.FLOAT, -1, 1, -1);
@@ -374,11 +377,13 @@ public class GemmaArchitecture implements ModelArchitecture {
         hidden = GGMLDTypePolicy.castTo(
                 embedAccum.mul("embed_scaled_accum", embeddingScale), "embed_scaled", dtype);
 
+        SDVariable donorKeyPool = null;
+        SDVariable donorValPool = null;
+        int donorKvHeads = numKvHeads;
         List<String> outputNames = new ArrayList<>();
         for (int layer = 0; layer < numLayers; layer++) {
             String prefix = "blk." + layer;
-            SDVariable keyPool = sd.placeHolder("kv_pool_key." + layer, dtype, -1, blockSize, numKvHeads, headDim);
-            SDVariable valPool = sd.placeHolder("kv_pool_value." + layer, dtype, -1, blockSize, numKvHeads, headDim);
+            boolean isSharedKvLayer = layer >= sharedKvStartLayer && donorKeyPool != null && donorValPool != null;
 
             if (weights.containsKey(prefix + ".ple.weight")) {
                 hidden = applyPerLayerEmbedding(sd, hidden, inputIds, layer, weights);
@@ -389,58 +394,81 @@ public class GemmaArchitecture implements ModelArchitecture {
                     prefix + ".attn_norm", weights, config, dtype);
 
             INDArray qWeight = weights.get(prefix + ".attn_q.weight");
-            INDArray kWeight = weights.get(prefix + ".attn_k.weight");
-            INDArray vWeight = weights.get(prefix + ".attn_v.weight");
             INDArray oWeight = weights.get(prefix + ".attn_output.weight");
-            if (qWeight == null || kWeight == null || vWeight == null || oWeight == null) {
-                throw new IllegalStateException("Layer " + layer + " Gemma paged attention is missing Q/K/V/O weights");
+            if (qWeight == null || oWeight == null) {
+                throw new IllegalStateException("Layer " + layer + " Gemma paged attention is missing Q/O weights");
             }
             int qOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_q.weight", qWeight);
-            int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
             int layerHeads = headDim > 0 && qOutDim % headDim == 0 ? qOutDim / headDim : numHeads;
-            int layerKvHeads = headDim > 0 && kOutDim % headDim == 0 ? kOutDim / headDim : numKvHeads;
 
             String attnPrefix = "model.layers." + layer + ".self_attn.";
             SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
-            SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
-            SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
             SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
-
             SDVariable q = QuantizedLinear.matMul(sd, "q_" + layer, normed, wq, weights, prefix + ".attn_q.weight", dtype);
-            SDVariable k = QuantizedLinear.matMul(sd, "k_" + layer, normed, wk, weights, prefix + ".attn_k.weight", dtype);
-            SDVariable v = QuantizedLinear.matMul(sd, "v_" + layer, normed, wv, weights, prefix + ".attn_v.weight", dtype);
 
             SDVariable batchDim = sd.sizeAt(normed, 0);
             SDVariable seqDim = sd.sizeAt(normed, 1);
             SDVariable qShape = sd.stack("q_shape_" + layer, 0, batchDim, seqDim,
                     sd.constant(Nd4j.scalar((long) layerHeads)), sd.constant(Nd4j.scalar((long) headDim)));
-            SDVariable kvShape = sd.stack("kv_shape_" + layer, 0, batchDim, seqDim,
-                    sd.constant(Nd4j.scalar((long) layerKvHeads)), sd.constant(Nd4j.scalar((long) headDim)));
             q = sd.reshape("q_heads_" + layer, q, qShape);
-            k = sd.reshape("k_heads_" + layer, k, kvShape);
-            v = sd.reshape("v_heads_" + layer, v, kvShape);
 
             INDArray qNormW = weights.get(prefix + ".attn_q_norm.weight");
-            INDArray kNormW = weights.get(prefix + ".attn_k_norm.weight");
             if (qNormW != null) {
                 q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layer, qNormW, config.getLayerNormEpsilon());
             }
-            if (kNormW != null) {
-                k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layer, kNormW, config.getLayerNormEpsilon());
+            q = sd.identity("q_rope_" + layer, new FusedRoPE(sd, q, ropeCos, ropeSin, config.getRopeType()).outputVariable());
+
+            SDVariable attnOut;
+            if (isSharedKvLayer) {
+                // Gemma 4 shared-KV layer: attend directly over the donor layer's updated paged KV pools.
+                SDVariable qForAttn = GGMLDTypePolicy.castTo(q, "q_attn_cast_" + layer, donorKeyPool.dataType());
+                attnOut = new PagedAttentionForward(
+                        sd, qForAttn, donorKeyPool, donorValPool, pageTables, contextLens,
+                        blockSize, layerHeads, donorKvHeads, headDim, 0.0).outputVariable();
+            } else {
+                SDVariable keyPool = sd.placeHolder("kv_pool_key." + layer, dtype, -1, blockSize, numKvHeads, headDim);
+                SDVariable valPool = sd.placeHolder("kv_pool_value." + layer, dtype, -1, blockSize, numKvHeads, headDim);
+                INDArray kWeight = weights.get(prefix + ".attn_k.weight");
+                INDArray vWeight = weights.get(prefix + ".attn_v.weight");
+                if (kWeight == null || vWeight == null) {
+                    throw new IllegalStateException("Layer " + layer + " Gemma paged attention is missing K/V weights");
+                }
+                int kOutDim = QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_k.weight", kWeight);
+                int layerKvHeads = headDim > 0 && kOutDim % headDim == 0 ? kOutDim / headDim : numKvHeads;
+                SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
+                SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
+                SDVariable k = QuantizedLinear.matMul(sd, "k_" + layer, normed, wk, weights, prefix + ".attn_k.weight", dtype);
+                SDVariable v = QuantizedLinear.matMul(sd, "v_" + layer, normed, wv, weights, prefix + ".attn_v.weight", dtype);
+
+                SDVariable kvShape = sd.stack("kv_shape_" + layer, 0, batchDim, seqDim,
+                        sd.constant(Nd4j.scalar((long) layerKvHeads)), sd.constant(Nd4j.scalar((long) headDim)));
+                k = sd.reshape("k_heads_" + layer, k, kvShape);
+                v = sd.reshape("v_heads_" + layer, v, kvShape);
+
+                INDArray kNormW = weights.get(prefix + ".attn_k_norm.weight");
+                if (kNormW != null) {
+                    k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layer, kNormW, config.getLayerNormEpsilon());
+                }
+                k = sd.identity("k_rope_" + layer, new FusedRoPE(sd, k, ropeCos, ropeSin, config.getRopeType()).outputVariable());
+
+                SDVariable kForPool = GGMLDTypePolicy.castTo(k, "k_pool_cast_" + layer, keyPool.dataType());
+                SDVariable vForPool = GGMLDTypePolicy.castTo(v, "v_pool_cast_" + layer, valPool.dataType());
+                SDVariable qForAttn = GGMLDTypePolicy.castTo(q, "q_attn_cast_" + layer, keyPool.dataType());
+
+                SDVariable updatedKeyPool = new PagedKvAppend(
+                        sd, keyPool, valPool, kForPool, vForPool, pageTables, preContextLens, blockSize).outputVariable();
+                if (layer == sharedKvSourceLayer) {
+                    donorKeyPool = updatedKeyPool;
+                    donorValPool = valPool;
+                    donorKvHeads = layerKvHeads;
+                }
+                attnOut = new PagedAttentionForward(
+                        sd, qForAttn, updatedKeyPool, valPool, pageTables, contextLens,
+                        blockSize, layerHeads, layerKvHeads, headDim, 0.0).outputVariable();
+                outputNames.add("k_rope_" + layer);
+                outputNames.add("v_heads_" + layer);
             }
 
-            q = sd.identity("q_rope_" + layer, new FusedRoPE(sd, q, ropeCos, ropeSin, config.getRopeType()).outputVariable());
-            k = sd.identity("k_rope_" + layer, new FusedRoPE(sd, k, ropeCos, ropeSin, config.getRopeType()).outputVariable());
-
-            SDVariable kForPool = GGMLDTypePolicy.castTo(k, "k_pool_cast_" + layer, keyPool.dataType());
-            SDVariable vForPool = GGMLDTypePolicy.castTo(v, "v_pool_cast_" + layer, valPool.dataType());
-            SDVariable qForAttn = GGMLDTypePolicy.castTo(q, "q_attn_cast_" + layer, keyPool.dataType());
-
-            SDVariable updatedKeyPool = new PagedKvAppend(
-                    sd, keyPool, valPool, kForPool, vForPool, pageTables, preContextLens, blockSize).outputVariable();
-            SDVariable attnOut = new PagedAttentionForward(
-                    sd, qForAttn, updatedKeyPool, valPool, pageTables, contextLens,
-                    blockSize, layerHeads, layerKvHeads, headDim, 0.0).outputVariable();
             SDVariable outShape = sd.stack("attn_out_shape_" + layer, 0, batchDim, seqDim,
                     sd.constant(Nd4j.scalar((long) (layerHeads * headDim))));
             SDVariable attnFlat = sd.reshape("attn_flat_" + layer, attnOut, outShape);
@@ -451,8 +479,6 @@ public class GemmaArchitecture implements ModelArchitecture {
                         "model.layers." + layer + ".post_attention_norm",
                         prefix + ".post_attention_norm", weights, config, dtype);
             }
-            outputNames.add("k_rope_" + layer);
-            outputNames.add("v_heads_" + layer);
 
             SDVariable postAttn = hidden.add("post_attn_" + layer, attnOut);
             SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
@@ -858,6 +884,23 @@ public class GemmaArchitecture implements ModelArchitecture {
      * Default: no shared KV (returns numLayers, meaning no layer qualifies).
      */
     private int getSharedKvStartLayer(GGMLMetadata metadata, int numLayers) {
+        String arch = metadata.getArchitecture();
+        if (arch != null) {
+            Object sharedCount = metadata.getRawMetadata().get(arch + ".attention.shared_kv_layers");
+            if (sharedCount instanceof Number) {
+                int count = ((Number) sharedCount).intValue();
+                if (count > 0 && count < numLayers) {
+                    return numLayers - count;
+                }
+            }
+        }
+        Object sharedCount = metadata.getRawMetadata().get("gemma4.attention.shared_kv_layers");
+        if (sharedCount instanceof Number) {
+            int count = ((Number) sharedCount).intValue();
+            if (count > 0 && count < numLayers) {
+                return numLayers - count;
+            }
+        }
         Object val = metadata.getRawMetadata().get("gemma.shared_kv.start_layer");
         if (val instanceof Number) return ((Number) val).intValue();
         val = metadata.getRawMetadata().get("shared_kv.start_layer");

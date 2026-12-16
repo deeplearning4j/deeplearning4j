@@ -62,6 +62,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * End-to-end multi-stream continuous-batching serving engine.
@@ -187,6 +188,8 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private final int rotaryDims;
         private final String logitsOutputName;
         private volatile MultiLoraAdapterRegistry adapterRegistry;
+        private volatile boolean captureSlotHiddenStates;
+        private final Map<Integer, INDArray> latestSlotHiddenStates = new ConcurrentHashMap<>();
 
         public PagedSameDiffStepBackend(SameDiff prefillGraph,
                                         SameDiff pagedDecodeGraph,
@@ -215,6 +218,33 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
         public MultiLoraAdapterRegistry getAdapterRegistry() {
             return adapterRegistry;
+        }
+
+        public void setCaptureSlotHiddenStates(boolean capture) {
+            this.captureSlotHiddenStates = capture;
+            if (!capture) {
+                clearSlotHiddenStates();
+            }
+        }
+
+        public INDArray getLatestSlotHiddenState(int slotIdx) {
+            return latestSlotHiddenStates.get(slotIdx);
+        }
+
+        public void clearSlotHiddenState(int slotIdx) {
+            INDArray prev = latestSlotHiddenStates.remove(slotIdx);
+            if (prev != null && !prev.wasClosed()) {
+                prev.close();
+            }
+        }
+
+        public void clearSlotHiddenStates() {
+            for (INDArray arr : latestSlotHiddenStates.values()) {
+                if (arr != null && !arr.wasClosed()) {
+                    arr.close();
+                }
+            }
+            latestSlotHiddenStates.clear();
         }
 
         @Override
@@ -398,120 +428,175 @@ public class ContinuousBatchEngine implements AutoCloseable {
             int[] postLensArr = new int[bucketB];
             int[] ropePositions = new int[bucketB];
 
-            try (INDArray activeTables = layerCaches[0].getPageTablesForSlots(activeSlots)) {
-                for (int i = 0; i < bucketB; i++) {
-                    if (i < activeCount) {
-                        tokensArr[i][0] = inputTokenIds[i];
-                        preLensArr[i] = positions[i];
-                        postLensArr[i] = positions[i] + 1;
-                        ropePositions[i] = positions[i];
-                        for (int b = 0; b < maxBlocks; b++) {
-                            pageTablesArr[i][b] = activeTables.getInt(i, b);
-                        }
-                    } else {
-                        // Padding lane: pre_context_lens=-1 and page_tables=-1 make PagedKvAppend a no-op;
-                        // context_lens=0 makes PagedAttentionForward zero the lane without reading pools.
-                        tokensArr[i][0] = 0L;
-                        preLensArr[i] = -1;
-                        postLensArr[i] = 0;
-                        ropePositions[i] = 0;
-                        Arrays.fill(pageTablesArr[i], -1);
-                    }
-                }
-            }
-
-            INDArray[] cosSin = computeBatchedRopeCosSin(ropePositions, headDim, rotaryDims, ropeFreqBase, ropeFreqScale);
-            INDArray ropeCos = cosSin[0];
-            INDArray ropeSin = cosSin[1];
-            List<INDArray> toClose = new ArrayList<>();
-            toClose.add(ropeCos);
-            toClose.add(ropeSin);
-
+            boolean activeQuantized = layerCaches[0].isActiveQuantized();
+            PagedKVCache.WorkingPoolView[] workingViews = activeQuantized
+                    ? new PagedKVCache.WorkingPoolView[numLayers] : null;
             try {
-                Map<String, INDArray> feeds = new HashMap<>();
-                INDArray inputIds = Nd4j.createFromArray(tokensArr);
-                INDArray pageTables = Nd4j.createFromArray(pageTablesArr);
-                INDArray preLens = Nd4j.createFromArray(preLensArr);
-                INDArray postLens = Nd4j.createFromArray(postLensArr);
-                toClose.add(inputIds);
-                toClose.add(pageTables);
-                toClose.add(preLens);
-                toClose.add(postLens);
-
-                feeds.put("input_ids", inputIds);
-                feeds.put("rope_cos", ropeCos);
-                feeds.put("rope_sin", ropeSin);
-                feeds.put("page_tables", pageTables);
-                feeds.put("pre_context_lens", preLens);
-                feeds.put("context_lens", postLens);
-
-                List<String> outs = new ArrayList<>();
-                String decodeLogitsName = pagedDecodeGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
-                outs.add(decodeLogitsName);
-                boolean needsFinalHidden = hasActiveLmHeadAdapter(adapterIds) && pagedDecodeGraph.hasVariable("model.norm");
-                if (needsFinalHidden) {
-                    outs.add("model.norm");
-                }
-                for (int layer = 0; layer < numLayers; layer++) {
-                    feeds.put("kv_pool_key." + layer, layerCaches[layer].getKeyBlockPool());
-                    feeds.put("kv_pool_value." + layer, layerCaches[layer].getValueBlockPool());
-                    if (pagedDecodeGraph.hasVariable("k_rope_" + layer)
-                            && pagedDecodeGraph.hasVariable("v_heads_" + layer)) {
-                        outs.add("k_rope_" + layer);
-                        outs.add("v_heads_" + layer);
-                    }
-                }
-
-                Map<String, INDArray> results = pagedDecodeGraph.output(feeds, outs.toArray(new String[0]));
-                try {
-                    // Commit active slices into each layer's PagedKVCache via batched native PagedKvAppend
-                    // so keyBlockPool + seqLengths stay authoritative regardless of DSP copy semantics.
+                if (activeQuantized) {
                     for (int layer = 0; layer < numLayers; layer++) {
-                        INDArray kOut = results.get("k_rope_" + layer);
-                        INDArray vOut = results.get("v_heads_" + layer);
-                        if (kOut != null && vOut != null) {
-                            INDArray kActive = activeCount == bucketB ? kOut
-                                    : kOut.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
-                                            NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
-                            INDArray vActive = activeCount == bucketB ? vOut
-                                    : vOut.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
-                                            NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
-                            try {
-                                layerCaches[layer].appendBatch(activeSlots, kActive, vActive);
-                            } finally {
-                                if (kActive != kOut) kActive.close();
-                                if (vActive != vOut) vActive.close();
-                            }
+                        if (pagedDecodeGraph.hasVariable("kv_pool_key." + layer)) {
+                            workingViews[layer] = layerCaches[layer].materializeActiveWorkingPools(activeSlots);
+                        }
+                    }
+                    int[][] remapped = workingViews[0].getRemappedPageTables();
+                    for (int i = 0; i < bucketB; i++) {
+                        if (i < activeCount) {
+                            tokensArr[i][0] = inputTokenIds[i];
+                            preLensArr[i] = positions[i];
+                            postLensArr[i] = positions[i] + 1;
+                            ropePositions[i] = positions[i];
+                            System.arraycopy(remapped[i], 0, pageTablesArr[i], 0, maxBlocks);
                         } else {
-                            for (int slot : activeSlots) {
-                                layerCaches[layer].advanceSequenceLength(slot, 1);
+                            tokensArr[i][0] = 0L;
+                            preLensArr[i] = -1;
+                            postLensArr[i] = 0;
+                            ropePositions[i] = 0;
+                            Arrays.fill(pageTablesArr[i], -1);
+                        }
+                    }
+                } else {
+                    try (INDArray activeTables = layerCaches[0].getPageTablesForSlots(activeSlots)) {
+                        for (int i = 0; i < bucketB; i++) {
+                            if (i < activeCount) {
+                                tokensArr[i][0] = inputTokenIds[i];
+                                preLensArr[i] = positions[i];
+                                postLensArr[i] = positions[i] + 1;
+                                ropePositions[i] = positions[i];
+                                for (int b = 0; b < maxBlocks; b++) {
+                                    pageTablesArr[i][b] = activeTables.getInt(i, b);
+                                }
+                            } else {
+                                // Padding lane: pre_context_lens=-1 and page_tables=-1 make PagedKvAppend a no-op;
+                                // context_lens=0 makes PagedAttentionForward zero the lane without reading pools.
+                                tokensArr[i][0] = 0L;
+                                preLensArr[i] = -1;
+                                postLensArr[i] = 0;
+                                ropePositions[i] = 0;
+                                Arrays.fill(pageTablesArr[i], -1);
                             }
                         }
                     }
+                }
 
-                    INDArray logits = results.get(decodeLogitsName);
-                    INDArray activeLogits = logits.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.point(0), NDArrayIndex.all())
-                            .dup('c');
-                    if (activeLogits.rank() == 1) {
-                        INDArray reshaped = activeLogits.reshape(1, activeLogits.length());
-                        activeLogits = reshaped;
+                INDArray[] cosSin = computeBatchedRopeCosSin(ropePositions, headDim, rotaryDims, ropeFreqBase, ropeFreqScale);
+                INDArray ropeCos = cosSin[0];
+                INDArray ropeSin = cosSin[1];
+                List<INDArray> toClose = new ArrayList<>();
+                toClose.add(ropeCos);
+                toClose.add(ropeSin);
+
+                try {
+                    Map<String, INDArray> feeds = new HashMap<>();
+                    INDArray inputIds = Nd4j.createFromArray(tokensArr);
+                    INDArray pageTables = Nd4j.createFromArray(pageTablesArr);
+                    INDArray preLens = Nd4j.createFromArray(preLensArr);
+                    INDArray postLens = Nd4j.createFromArray(postLensArr);
+                    toClose.add(inputIds);
+                    toClose.add(pageTables);
+                    toClose.add(preLens);
+                    toClose.add(postLens);
+
+                    feeds.put("input_ids", inputIds);
+                    feeds.put("rope_cos", ropeCos);
+                    feeds.put("rope_sin", ropeSin);
+                    feeds.put("page_tables", pageTables);
+                    feeds.put("pre_context_lens", preLens);
+                    feeds.put("context_lens", postLens);
+
+                    List<String> outs = new ArrayList<>();
+                    String decodeLogitsName = pagedDecodeGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
+                    outs.add(decodeLogitsName);
+                    boolean needsFinalHidden = (hasActiveLmHeadAdapter(adapterIds) || captureSlotHiddenStates)
+                            && pagedDecodeGraph.hasVariable("model.norm");
+                    if (needsFinalHidden) {
+                        outs.add("model.norm");
                     }
-                    if (adapterRegistry != null && adapterIds != null) {
+                    for (int layer = 0; layer < numLayers; layer++) {
+                        if (pagedDecodeGraph.hasVariable("kv_pool_key." + layer)) {
+                            if (activeQuantized) {
+                                feeds.put("kv_pool_key." + layer, workingViews[layer].getKeyPool());
+                                feeds.put("kv_pool_value." + layer, workingViews[layer].getValuePool());
+                            } else {
+                                feeds.put("kv_pool_key." + layer, layerCaches[layer].getKeyBlockPool());
+                                feeds.put("kv_pool_value." + layer, layerCaches[layer].getValueBlockPool());
+                            }
+                        }
+                        if (pagedDecodeGraph.hasVariable("k_rope_" + layer)
+                                && pagedDecodeGraph.hasVariable("v_heads_" + layer)) {
+                            outs.add("k_rope_" + layer);
+                            outs.add("v_heads_" + layer);
+                        }
+                    }
+
+                    Map<String, INDArray> results = pagedDecodeGraph.output(feeds, outs.toArray(new String[0]));
+                    try {
+                        // Commit active slices into each layer's PagedKVCache via batched native PagedKvAppend
+                        // (or native KVCacheQuantize when active-quantized) so pools + seqLengths stay authoritative.
+                        for (int layer = 0; layer < numLayers; layer++) {
+                            INDArray kOut = results.get("k_rope_" + layer);
+                            INDArray vOut = results.get("v_heads_" + layer);
+                            if (kOut != null && vOut != null) {
+                                INDArray kActive = activeCount == bucketB ? kOut
+                                        : kOut.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
+                                                NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+                                INDArray vActive = activeCount == bucketB ? vOut
+                                        : vOut.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
+                                                NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+                                try {
+                                    layerCaches[layer].appendBatch(activeSlots, kActive, vActive);
+                                } finally {
+                                    if (kActive != kOut) kActive.close();
+                                    if (vActive != vOut) vActive.close();
+                                }
+                            } else {
+                                for (int slot : activeSlots) {
+                                    layerCaches[layer].advanceSequenceLength(slot, 1);
+                                }
+                            }
+                        }
+
+                        INDArray logits = results.get(decodeLogitsName);
+                        INDArray activeLogits = logits.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.point(0), NDArrayIndex.all())
+                                .dup('c');
+                        if (activeLogits.rank() == 1) {
+                            activeLogits = activeLogits.reshape(1, activeLogits.length());
+                        }
                         INDArray finalHidden = needsFinalHidden ? results.get("model.norm") : null;
-                        applyGroupedLoraDeltas(activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
+                        if (captureSlotHiddenStates && finalHidden != null) {
+                            for (int i = 0; i < activeCount; i++) {
+                                INDArray row = finalHidden.rank() == 3
+                                        ? finalHidden.get(NDArrayIndex.point(i), NDArrayIndex.point(0), NDArrayIndex.all()).dup('c')
+                                        : finalHidden.getRow(i).dup('c');
+                                INDArray prev = latestSlotHiddenStates.put(activeSlots[i], row);
+                                if (prev != null && !prev.wasClosed()) {
+                                    prev.close();
+                                }
+                            }
+                        }
+                        if (adapterRegistry != null && adapterIds != null) {
+                            applyGroupedLoraDeltas(activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
+                        }
+                        return activeLogits;
+                    } finally {
+                        for (INDArray arr : results.values()) {
+                            if (arr != null && !arr.wasClosed()) {
+                                arr.close();
+                            }
+                        }
                     }
-                    return activeLogits;
                 } finally {
-                    for (INDArray arr : results.values()) {
+                    for (INDArray arr : toClose) {
                         if (arr != null && !arr.wasClosed()) {
                             arr.close();
                         }
                     }
                 }
             } finally {
-                for (INDArray arr : toClose) {
-                    if (arr != null && !arr.wasClosed()) {
-                        arr.close();
+                if (workingViews != null) {
+                    for (PagedKVCache.WorkingPoolView view : workingViews) {
+                        if (view != null) {
+                            view.close();
+                        }
                     }
                 }
             }
@@ -947,6 +1032,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
     @Getter private final AutoFitAdmissionPlanner.AdmissionReceipt admissionReceipt;
     @Getter private final EngineStats stats = new EngineStats();
     @Getter private final MultiLoraAdapterRegistry adapterRegistry = new MultiLoraAdapterRegistry();
+    private volatile BatchSpeculativeProposer speculativeProposer;
     private final ConstraintVocabCache constraintVocabCache = new ConstraintVocabCache();
     private volatile ConstraintPieceTable constraintPieceTable;
     private final ExecutorService asyncCallbackExecutor;
@@ -1010,11 +1096,16 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     headDim,
                     config.getBlockSize(),
                     resolvedKvDtype,
-                    config.getPoolHeadroomFactor());
+                    config.getPoolHeadroomFactor(),
+                    config.getActiveKvQuantFormat());
             this.layerCaches[layer].setPersistentPrefixCacheEnabled(config.isEnablePersistentPrefixCache());
             if (config.getKvCacheQuantFormat() != null) {
                 this.layerCaches[layer].setColdBlockQuantFormat(config.getKvCacheQuantFormat());
             }
+        }
+        if (config.isEnableNgramSpeculation()) {
+            this.speculativeProposer = new NgramBatchProposer(
+                    Math.max(1, config.getSpeculativeNgramSize()));
         }
         if (this.backend instanceof PagedSameDiffStepBackend) {
             ((PagedSameDiffStepBackend) this.backend).setAdapterRegistry(this.adapterRegistry);
@@ -1346,10 +1437,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
             }
         }
 
-        // 4. Optional zero-VRAM N-gram speculative drafting for eligible active decode slots.
+        // 4. Optional speculative drafting (N-gram, Draft Model, or NextN/MTP head) verified in ONE target pass.
         Set<Integer> speculativelyAdvancedSlots = Collections.emptySet();
-        if (config.isEnableNgramSpeculation()) {
-            speculativelyAdvancedSlots = runNgramSpeculationPass();
+        if (speculativeProposer != null) {
+            speculativelyAdvancedSlots = runSpeculationPass(speculativeProposer);
             tokensProduced += speculativelyAdvancedSlots.size();
         }
 
@@ -1672,14 +1763,348 @@ public class ContinuousBatchEngine implements AutoCloseable {
         }
     }
 
-    private Set<Integer> runNgramSpeculationPass() {
+    /**
+     * Pluggable speculative token proposer for {@link ContinuousBatchEngine}. All proposers
+     * (N-gram, Draft Model, or NextN/MTP head) feed into the same lossless single-pass
+     * {@link BatchStepBackend#verifyDraftTokens} verifier.
+     */
+    public interface BatchSpeculativeProposer extends AutoCloseable {
+        String getName();
+
+        /** Whether this proposer consumes the last transformer hidden state ({@code model.norm}). */
+        default boolean requiresHiddenState() {
+            return false;
+        }
+
+        /** Propose up to {@code maxDraftTokens} draft token IDs for {@code slotIdx} (or empty array to skip). */
+        int[] propose(int slotIdx, List<Integer> fullTokenHistory, int lastToken,
+                      INDArray lastHiddenState, int maxDraftTokens);
+
+        @Override
+        default void close() {
+        }
+    }
+
+    /** Zero-VRAM N-gram suffix speculative proposer. */
+    public static final class NgramBatchProposer implements BatchSpeculativeProposer {
+        private final int ngramSize;
+
+        public NgramBatchProposer(int ngramSize) {
+            this.ngramSize = Math.max(1, ngramSize);
+        }
+
+        @Override
+        public String getName() {
+            return "NGRAM";
+        }
+
+        @Override
+        public int[] propose(int slotIdx, List<Integer> fullTokenHistory, int lastToken,
+                             INDArray lastHiddenState, int maxDraftTokens) {
+            NgramSpeculator speculator = new NgramSpeculator(ngramSize, Math.max(1, maxDraftTokens));
+            return speculator.speculate(fullTokenHistory);
+        }
+    }
+
+    /**
+     * Draft-model speculative proposer: runs a smaller {@link BatchStepBackend} draft model
+     * autoregressively for {@code K} cheap steps and feeds the proposed tokens into the target
+     * engine's single-pass batch verifier.
+     */
+    public static final class DraftModelBatchProposer implements BatchSpeculativeProposer {
+        private final BatchStepBackend draftBackend;
+        private final PagedKVCache[] draftCaches;
+
+        public DraftModelBatchProposer(BatchStepBackend draftBackend,
+                                       int draftLayers, int draftKvHeads, int draftHeadDim,
+                                       int maxContextLength, int blockSize, DataType kvDtype) {
+            this.draftBackend = Objects.requireNonNull(draftBackend, "draftBackend");
+            this.draftCaches = new PagedKVCache[Math.max(1, draftLayers)];
+            for (int l = 0; l < this.draftCaches.length; l++) {
+                this.draftCaches[l] = new PagedKVCache(1, maxContextLength, draftKvHeads, draftHeadDim,
+                        blockSize, kvDtype == null ? DataType.FLOAT : kvDtype, 1.2);
+            }
+        }
+
+        @Override
+        public String getName() {
+            return "DRAFT";
+        }
+
+        @Override
+        public int[] propose(int slotIdx, List<Integer> fullTokenHistory, int lastToken,
+                             INDArray lastHiddenState, int maxDraftTokens) {
+            if (fullTokenHistory == null || fullTokenHistory.isEmpty() || maxDraftTokens <= 0) {
+                return new int[0];
+            }
+            for (PagedKVCache cache : draftCaches) {
+                cache.freeSequence(0);
+            }
+            int[] historyArr = fullTokenHistory.stream().mapToInt(Integer::intValue).toArray();
+            int[] draft = new int[maxDraftTokens];
+            try {
+                INDArray prefillLogits = draftBackend.prefillChunk(0, historyArr, 0, draftCaches);
+                int curTok;
+                try {
+                    curTok = sampleToken(prefillLogits, SamplingConfig.greedy(), historyArr, null, null);
+                } finally {
+                    if (prefillLogits != null && !prefillLogits.wasClosed()) prefillLogits.close();
+                }
+                draft[0] = curTok;
+                int pos = historyArr.length;
+                for (int k = 1; k < maxDraftTokens; k++) {
+                    INDArray stepLogits = draftBackend.decodeBatch(
+                            new int[]{0}, new int[]{curTok}, new int[]{pos}, 1, draftCaches);
+                    try {
+                        INDArray row = stepLogits.rank() == 2 ? stepLogits.getRow(0) : stepLogits;
+                        curTok = sampleToken(row, SamplingConfig.greedy(), historyArr, null, null);
+                    } finally {
+                        if (stepLogits != null && !stepLogits.wasClosed()) stepLogits.close();
+                    }
+                    draft[k] = curTok;
+                    pos++;
+                }
+                return draft;
+            } finally {
+                for (PagedKVCache cache : draftCaches) {
+                    cache.freeSequence(0);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            for (PagedKVCache cache : draftCaches) {
+                if (cache != null) cache.close();
+            }
+        }
+    }
+
+    /**
+     * Multi-Token Prediction (MTP / NextN / EAGLE) speculative proposer operating directly on the
+     * target model's last transformer hidden state ({@code model.norm}) with zero extra full-model
+     * layers.
+     */
+    public static final class MtpBatchProposer implements BatchSpeculativeProposer {
+        private final Function<INDArray, int[]> mtpHead;
+
+        public MtpBatchProposer(Function<INDArray, int[]> mtpHead) {
+            this.mtpHead = Objects.requireNonNull(mtpHead, "mtpHead");
+        }
+
+        @Override
+        public String getName() {
+            return "MTP";
+        }
+
+        @Override
+        public boolean requiresHiddenState() {
+            return true;
+        }
+
+        @Override
+        public int[] propose(int slotIdx, List<Integer> fullTokenHistory, int lastToken,
+                             INDArray lastHiddenState, int maxDraftTokens) {
+            if (lastHiddenState == null || lastHiddenState.wasClosed() || maxDraftTokens <= 0) {
+                return new int[0];
+            }
+            int[] raw = mtpHead.apply(lastHiddenState);
+            if (raw == null || raw.length == 0) {
+                return new int[0];
+            }
+            return raw.length <= maxDraftTokens ? raw : Arrays.copyOf(raw, maxDraftTokens);
+        }
+    }
+
+    /** Attach or replace the speculative proposer (N-gram, Draft Model, or MTP/NextN head). */
+    public void setSpeculativeProposer(BatchSpeculativeProposer proposer) {
+        BatchSpeculativeProposer prev = this.speculativeProposer;
+        this.speculativeProposer = proposer;
+        if (this.backend instanceof PagedSameDiffStepBackend) {
+            ((PagedSameDiffStepBackend) this.backend).setCaptureSlotHiddenStates(
+                    proposer != null && proposer.requiresHiddenState());
+        }
+        if (prev != null && prev != proposer) {
+            try {
+                prev.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Active speculative drafter name ("NONE", "NGRAM", "DRAFT", or "MTP"). */
+    public String getSpeculativeDrafterName() {
+        BatchSpeculativeProposer p = this.speculativeProposer;
+        return p == null ? "NONE" : p.getName();
+    }
+
+    /** Total active KV pool bytes across all layers (quantized footprint when active-quantized). */
+    public long getActiveKvMemoryBytes() {
+        long total = 0L;
+        for (PagedKVCache cache : layerCaches) {
+            total += cache.getActiveKvMemoryBytes();
+        }
+        return total;
+    }
+
+    /** Equivalent unquantized FP KV pool bytes across all layers. */
+    public long getUnquantizedKvMemoryBytes() {
+        long total = 0L;
+        for (PagedKVCache cache : layerCaches) {
+            total += cache.getUnquantizedKvMemoryBytes();
+        }
+        return total;
+    }
+
+    /** Active KV memory compression ratio across all layers (>1.0 when activeKvQuantFormat is set). */
+    public double getKvMemoryCompressionRatio() {
+        long active = getActiveKvMemoryBytes();
+        return active > 0L ? (double) getUnquantizedKvMemoryBytes() / (double) active : 1.0;
+    }
+
+    PagedKVCache[] getLayerCachesInternal() {
+        return layerCaches;
+    }
+
+    /**
+     * Execute prefill-only for {@code promptTokenIds} on this engine, export the populated per-layer
+     * KV snapshots + first sampled token for PD-disaggregated handoff to a decode engine, and
+     * immediately free the prefill slot.
+     */
+    public DisaggregatedPrefillDecodeRouter.KvTransferEnvelope prefillAndExportForDecode(
+            int[] promptTokenIds, SamplingConfig sampling, BatchRequestOptions options) {
+        Objects.requireNonNull(promptTokenIds, "promptTokenIds");
+        if (promptTokenIds.length == 0) {
+            throw new IllegalArgumentException("promptTokenIds must be non-empty");
+        }
+        BatchRequestOptions resolvedOpts = options != null ? options : BatchRequestOptions.DEFAULT;
+        int requestId = scheduler.submit(
+                promptTokenIds, 1,
+                resolvedOpts.getPriority(), resolvedOpts.getDeadlineEpochMs(), resolvedOpts.getAdapterId());
+        List<ContinuousBatchScheduler.SlotAssignment> admitted = scheduler.scheduleNewRequests();
+        int slotIdx = -1;
+        for (ContinuousBatchScheduler.SlotAssignment a : admitted) {
+            if (a.getRequest().getRequestId() == requestId) {
+                slotIdx = a.getSlotIndex();
+                break;
+            }
+        }
+        if (slotIdx < 0) {
+            throw new IllegalStateException("Prefill engine has no free slot for disaggregated prefill");
+        }
+        long startNs = System.nanoTime();
+        try {
+            int cursor = 0;
+            INDArray lastLogits = null;
+            while (cursor < promptTokenIds.length) {
+                int take = Math.min(config.getPrefillChunkSize(), promptTokenIds.length - cursor);
+                int[] chunk = Arrays.copyOfRange(promptTokenIds, cursor, cursor + take);
+                if (lastLogits != null && !lastLogits.wasClosed()) {
+                    lastLogits.close();
+                }
+                lastLogits = backend.prefillChunk(slotIdx, chunk, cursor, layerCaches);
+                stats.prefillChunksExecuted++;
+                cursor += take;
+            }
+            int firstToken;
+            try {
+                long seed = (sampling != null && sampling.getSeed() != null) ? sampling.getSeed() : 42L;
+                firstToken = sampleToken(lastLogits, sampling, promptTokenIds, new Random(seed), null);
+            } finally {
+                if (lastLogits != null && !lastLogits.wasClosed()) {
+                    lastLogits.close();
+                }
+            }
+            PagedKVCache.SlotKvSnapshot[] snapshots = new PagedKVCache.SlotKvSnapshot[layerCaches.length];
+            long payloadBytes = 0L;
+            int blocksPerLayer = 0;
+            for (int l = 0; l < layerCaches.length; l++) {
+                snapshots[l] = layerCaches[l].exportSlotKvBlocks(slotIdx);
+                payloadBytes += snapshots[l].getPayloadBytes();
+                if (l == 0) {
+                    blocksPerLayer = snapshots[l].getNumBlocks();
+                }
+            }
+            long prefillNs = System.nanoTime() - startNs;
+            return new DisaggregatedPrefillDecodeRouter.KvTransferEnvelope(
+                    promptTokenIds.clone(), firstToken, promptTokenIds.length,
+                    snapshots, blocksPerLayer, payloadBytes, prefillNs);
+        } finally {
+            for (int l = 1; l < layerCaches.length; l++) {
+                layerCaches[l].freeSequence(slotIdx);
+            }
+            scheduler.finishSlot(slotIdx, GenerationResult.FinishReason.MAX_TOKENS);
+        }
+    }
+
+    /**
+     * Admit a request directly into DECODE state on this engine by importing a
+     * {@link DisaggregatedPrefillDecodeRouter.KvTransferEnvelope} produced by a separate prefill
+     * worker (zero prefill recomputation on the decode worker).
+     */
+    public CompletableFuture<GenerationResult> submitImportedDecodeSlot(
+            DisaggregatedPrefillDecodeRouter.KvTransferEnvelope envelope,
+            int maxNewTokens,
+            SamplingConfig sampling,
+            Consumer<Integer> tokenCallback,
+            BatchRequestOptions options) {
+        Objects.requireNonNull(envelope, "envelope");
+        if (maxNewTokens <= 0) {
+            throw new IllegalArgumentException("maxNewTokens must be positive");
+        }
+        if (envelope.getLayerSnapshots().length != layerCaches.length) {
+            throw new IllegalArgumentException("Layer count mismatch between prefill snapshot ("
+                    + envelope.getLayerSnapshots().length + ") and decode engine (" + layerCaches.length + ")");
+        }
+        BatchRequestOptions resolvedOpts = options != null ? options : BatchRequestOptions.DEFAULT;
+        int requestId = scheduler.submit(
+                envelope.getPromptTokenIds(), maxNewTokens,
+                resolvedOpts.getPriority(), resolvedOpts.getDeadlineEpochMs(), resolvedOpts.getAdapterId());
+        Set<Integer> stops = new HashSet<>(defaultStopTokenIds);
+        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
+            stops.add(tokenizer.getEosTokenId());
+        }
+        RequestMeta meta = new RequestMeta(
+                requestId, envelope.getPromptTokenIds(), maxNewTokens,
+                sampling != null ? sampling : SamplingConfig.greedy(),
+                stops, tokenCallback, resolvedOpts);
+        requestMetas.put(requestId, meta);
+        stats.requestsSubmitted++;
+
+        List<ContinuousBatchScheduler.SlotAssignment> admitted = scheduler.scheduleNewRequests();
+        ContinuousBatchScheduler.SlotAssignment target = null;
+        for (ContinuousBatchScheduler.SlotAssignment a : admitted) {
+            if (a.getRequest().getRequestId() == requestId) {
+                target = a;
+                break;
+            }
+        }
+        if (target == null) {
+            requestMetas.remove(requestId);
+            throw new IllegalStateException("Decode engine has no free slot for imported KV envelope");
+        }
+        int slotIdx = target.getSlotIndex();
+        slotMetas.put(slotIdx, meta);
+        for (int l = 0; l < layerCaches.length; l++) {
+            layerCaches[l].importSlotKvBlocks(slotIdx, envelope.getLayerSnapshots()[l]);
+        }
+        meta.prefillCursor = envelope.getPromptLength();
+        meta.kvPosition = envelope.getPromptLength();
+        recordEmittedToken(slotIdx, target, meta, envelope.getFirstToken());
+        if (!checkAndFinishIfTerminal(slotIdx, target, meta, envelope.getFirstToken())) {
+            scheduler.transitionToDecode(slotIdx);
+        }
+        return meta.future;
+    }
+
+    private Set<Integer> runSpeculationPass(BatchSpeculativeProposer proposer) {
         List<ContinuousBatchScheduler.SlotAssignment> decodeSlots = scheduler.getDecodeSlots();
         if (decodeSlots.isEmpty()) {
             return Collections.emptySet();
         }
-        NgramSpeculator speculator = new NgramSpeculator(
-                Math.max(1, config.getSpeculativeNgramSize()),
-                Math.max(1, config.getSpeculativeDraftTokens()));
+        int maxDraft = Math.max(1, config.getSpeculativeDraftTokens());
+        PagedSameDiffStepBackend pagedBackend = (backend instanceof PagedSameDiffStepBackend)
+                ? (PagedSameDiffStepBackend) backend : null;
         Set<Integer> advanced = new HashSet<>();
         for (ContinuousBatchScheduler.SlotAssignment a : decodeSlots) {
             int slotIdx = a.getSlotIndex();
@@ -1691,8 +2116,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
             if (remainingBudget <= 1) {
                 continue;
             }
-            int[] draft = speculator.speculate(meta.fullTokenHistory);
-            if (draft.length == 0) {
+            INDArray lastHidden = pagedBackend != null ? pagedBackend.getLatestSlotHiddenState(slotIdx) : null;
+            int[] draft = proposer.propose(slotIdx, meta.fullTokenHistory, meta.lastToken, lastHidden, maxDraft);
+            if (draft == null || draft.length == 0) {
                 continue;
             }
             int cappedDraftLen = Math.min(draft.length, remainingBudget - 1);
@@ -2050,6 +2476,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
         }
         scheduler.finishSlot(slotIdx, reason);
         slotMetas.remove(slotIdx);
+        if (backend instanceof PagedSameDiffStepBackend) {
+            ((PagedSameDiffStepBackend) backend).clearSlotHiddenState(slotIdx);
+        }
 
         if (meta != null) {
             if (meta.multimodalEmbeddings != null && !meta.multimodalEmbeddings.wasClosed()) {
@@ -2146,6 +2575,16 @@ public class ContinuousBatchEngine implements AutoCloseable {
     public void close() {
         if (asyncCallbackExecutor != null) {
             asyncCallbackExecutor.shutdownNow();
+        }
+        if (speculativeProposer != null) {
+            try {
+                speculativeProposer.close();
+            } catch (Exception ignored) {
+            }
+            speculativeProposer = null;
+        }
+        if (backend instanceof PagedSameDiffStepBackend) {
+            ((PagedSameDiffStepBackend) backend).clearSlotHiddenStates();
         }
         adapterRegistry.close();
         for (RequestMeta meta : requestMetas.values()) {

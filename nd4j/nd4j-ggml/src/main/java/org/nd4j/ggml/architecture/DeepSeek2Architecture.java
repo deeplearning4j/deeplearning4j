@@ -28,6 +28,8 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedAttentionForward;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedKvAppend;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -214,6 +216,189 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
             throw new IllegalStateException("DeepSeek-V3 graph is missing required tensor: output_norm.weight");
         }
         return super.buildGraph(sd, config, weights, options);
+    }
+
+    @Override
+    public boolean supportsPagedDecodeGraph(GGMLMetadata metadata) {
+        if (metadata == null) {
+            return false;
+        }
+        ArchitectureConfig config = getConfig(metadata);
+        return config.getNumLayers() > 0
+                && config.getKvLoraRank() > 0
+                && config.getRopeDimensionCount() > 0
+                && config.getKeyLengthMla() > config.getRopeDimensionCount();
+    }
+
+    @Override
+    public SameDiff buildPagedDecodeGraph(GGMLMetadata metadata, Map<String, INDArray> weights,
+            ConversionOptions options) {
+        return buildPagedDecodeGraph(getConfig(metadata), weights, options);
+    }
+
+    @Override
+    public SameDiff buildPagedDecodeGraph(SameDiff sd, ArchitectureConfig config,
+            Map<String, INDArray> weights, ConversionOptions options) {
+        if (!weights.containsKey("output_norm.weight")) {
+            throw new IllegalStateException("DeepSeek-V3 paged decode graph is missing required tensor: output_norm.weight");
+        }
+        DataType dtype = options.getTargetDataType();
+        int blockSize = Math.max(1, options.getPagedKvBlockSize());
+        int numLayers = config.getNumLayers();
+        int heads = config.getNumAttentionHeads();
+        int latent = config.getKvLoraRank();
+        int ropeDims = config.getRopeDimensionCount();
+        int queryWidth = config.getKeyLengthMla();
+        int nopeDims = queryWidth - ropeDims;
+        int valueDims = config.getValueLengthMla();
+        int cacheWidth = latent + ropeDims;
+
+        SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, -1, 1);
+        // Retained in signature for ContinuousBatchEngine.PagedSameDiffStepBackend uniformity;
+        // DeepSeek MLA computes per-slot YaRN adjacent-pair trig tables from pre_context_lens.
+        sd.placeHolder("rope_cos", DataType.FLOAT, -1, 1, -1);
+        sd.placeHolder("rope_sin", DataType.FLOAT, -1, 1, -1);
+        SDVariable pageTables = sd.placeHolder("page_tables", DataType.INT32, -1, -1);
+        SDVariable preContextLens = sd.placeHolder("pre_context_lens", DataType.INT32, -1);
+        SDVariable contextLens = sd.placeHolder("context_lens", DataType.INT32, -1);
+
+        INDArray tokenEmbedWeight = weights.get("token_embd.weight");
+        if (tokenEmbedWeight == null) {
+            throw new IllegalStateException("Missing token embedding weights");
+        }
+        SDVariable tokenEmbed = sd.var("model.embed_tokens.weight", tokenEmbedWeight);
+        boolean compactEmbedding = tokenEmbed.dataType() != dtype;
+        SDVariable hidden = sd.gather(
+                compactEmbedding ? "embedded_storage" : "embedded", tokenEmbed, inputIds, 0);
+        hidden = GGMLDTypePolicy.castTo(hidden, "embedded", dtype);
+
+        // Per-slot YaRN trig tables from pre_context_lens [batch] (clamping padding lanes -1 -> 0).
+        SDVariable[] batchTrig = ropeTablesForBatchPositions(sd, preContextLens, config);
+
+        List<String> outputNames = new ArrayList<>();
+        for (int layerIdx = 0; layerIdx < numLayers; layerIdx++) {
+            String label = "DeepSeek-V3 paged decoder block " + layerIdx;
+            requireAttentionTensors(config, weights, layerIdx, label);
+            String prefix = "blk." + layerIdx;
+            String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
+
+            SDVariable keyPool = sd.placeHolder("kv_pool_key." + layerIdx, dtype, -1, blockSize, 1, cacheWidth);
+            SDVariable valPool = sd.placeHolder("kv_pool_value." + layerIdx, dtype, -1, blockSize, 1, cacheWidth);
+
+            SDVariable normed = buildRMSNorm(sd, hidden,
+                    "model.layers." + layerIdx + ".input_layernorm",
+                    prefix + ".attn_norm", weights, config, dtype);
+
+            // --- absorbed MLA query ---
+            SDVariable query;
+            if (config.getQueryLoraRank() > 0) {
+                SDVariable queryLatent = linear(sd, "q_a_" + layerIdx, normed, attnPrefix + "q_a_proj.weight",
+                        prefix + ".attn_q_a.weight", weights, dtype);
+                queryLatent = buildRMSNorm(sd, queryLatent, attnPrefix + "q_a_layernorm",
+                        prefix + ".attn_q_a_norm", weights, config, dtype);
+                query = linear(sd, "q_b_" + layerIdx, queryLatent, attnPrefix + "q_b_proj.weight",
+                        prefix + ".attn_q_b.weight", weights, dtype);
+            } else {
+                query = linear(sd, "q_" + layerIdx, normed, attnPrefix + "q_proj.weight",
+                        prefix + ".attn_q.weight", weights, dtype);
+            }
+            SDVariable queryHeads = sd.reshape("q_heads_" + layerIdx, query,
+                    RoutedMoeFfn.shape(sd, normed, heads, queryWidth));
+            SDVariable queryNope = queryHeads.get(SDIndex.all(), SDIndex.all(), SDIndex.all(),
+                    SDIndex.interval(0, nopeDims));
+            SDVariable queryRope = queryHeads.get(SDIndex.all(), SDIndex.all(), SDIndex.all(),
+                    SDIndex.interval(nopeDims, queryWidth));
+
+            // --- shared latent key/value ---
+            SDVariable latentAndRope = linear(sd, "kv_a_" + layerIdx, normed, attnPrefix + "kv_a_proj_with_mqa.weight",
+                    prefix + ".attn_kv_a_mqa.weight", weights, dtype);
+            SDVariable kvLatent = latentAndRope.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, latent));
+            SDVariable keyRope = latentAndRope.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(latent, cacheWidth));
+            kvLatent = buildRMSNorm(sd, kvLatent, attnPrefix + "kv_a_layernorm",
+                    prefix + ".attn_kv_a_norm", weights, config, dtype);
+
+            queryRope = rotateAdjacentPairs(sd, "q_pe_rope_" + layerIdx, queryRope, normed, heads, ropeDims, batchTrig, dtype);
+            keyRope = sd.reshape(keyRope, RoutedMoeFfn.shape(sd, normed, 1, ropeDims));
+            keyRope = rotateAdjacentPairs(sd, "k_pe_rope_" + layerIdx, keyRope, normed, 1, ropeDims, batchTrig, dtype);
+
+            INDArray[] upProjections = latentUpProjections(config, weights, layerIdx);
+            SDVariable keyUp = sd.var(attnPrefix + "k_up_proj.weight", upProjections[0]);
+            SDVariable valueUp = sd.var(attnPrefix + "v_up_proj.weight", upProjections[1]);
+            SDVariable queryNopeFlat = sd.reshape(queryNope.permute(2, 0, 1, 3), heads, -1, nopeDims);
+            SDVariable absorbedFlat = headBatchedMatmul(sd, "q_absorbed_flat_" + layerIdx, queryNopeFlat, keyUp, dtype);
+            SDVariable absorbed = sd.reshape(absorbedFlat,
+                    sd.stack(0, sd.constant((long) heads), sd.sizeAt(normed, 0), sd.sizeAt(normed, 1),
+                            sd.constant((long) latent))).permute(1, 2, 0, 3);
+            SDVariable absorbedQuery = sd.concat("q_latent_" + layerIdx, 3, absorbed, queryRope);
+
+            SDVariable latentHeads = sd.reshape(kvLatent, RoutedMoeFfn.shape(sd, normed, 1, latent));
+            SDVariable key = sd.concat("k_rope_" + layerIdx, 3, latentHeads, keyRope);
+            SDVariable value = sd.concat("v_heads_" + layerIdx, 3, latentHeads, sd.zerosLike(keyRope));
+
+            SDVariable kForPool = GGMLDTypePolicy.castTo(key, "k_pool_cast_" + layerIdx, keyPool.dataType());
+            SDVariable vForPool = GGMLDTypePolicy.castTo(value, "v_pool_cast_" + layerIdx, valPool.dataType());
+            SDVariable qForAttn = GGMLDTypePolicy.castTo(absorbedQuery, "q_attn_cast_" + layerIdx, keyPool.dataType());
+
+            SDVariable updatedKeyPool = new PagedKvAppend(
+                    sd, keyPool, valPool, kForPool, vForPool, pageTables, preContextLens, blockSize).outputVariable();
+            SDVariable attended = new PagedAttentionForward(
+                    sd, qForAttn, updatedKeyPool, valPool, pageTables, contextLens,
+                    blockSize, heads, 1, cacheWidth, attentionScale(config)).outputVariable();
+            SDVariable attendedLatent = attended.get(SDIndex.all(), SDIndex.all(), SDIndex.all(),
+                    SDIndex.interval(0, latent));
+
+            SDVariable latentFlat = sd.reshape(attendedLatent.permute(2, 0, 1, 3), heads, -1, latent);
+            SDVariable valuesFlat = headBatchedMatmul(sd, "attn_values_flat_" + layerIdx, latentFlat, valueUp, dtype);
+            SDVariable values = sd.reshape(valuesFlat,
+                    sd.stack(0, sd.constant((long) heads), sd.sizeAt(normed, 0), sd.sizeAt(normed, 1),
+                            sd.constant((long) valueDims))).permute(1, 2, 0, 3);
+            SDVariable flat = sd.reshape("attn_flat_" + layerIdx, values,
+                    RoutedMoeFfn.shape(sd, normed, heads * valueDims));
+            SDVariable attnOut = linear(sd, "attn_proj_" + layerIdx, flat, attnPrefix + "o_proj.weight",
+                    prefix + ".attn_output.weight", weights, dtype);
+
+            outputNames.add("k_rope_" + layerIdx);
+            outputNames.add("v_heads_" + layerIdx);
+
+            SDVariable postAttn = hidden.add("post_attn_" + layerIdx, attnOut);
+            SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
+                    "model.layers." + layerIdx + ".post_attention_layernorm",
+                    prefix + ".ffn_norm", weights, config, dtype);
+            SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype);
+            hidden = postAttn.add("layer_out_" + layerIdx, ffnOut);
+        }
+
+        hidden = buildRMSNorm(sd, hidden, "model.norm", weights, config, dtype);
+        String outputWeightKey = weights.containsKey("output.weight") ? "output.weight" : "token_embd.weight";
+        INDArray outputWeight = weights.get(outputWeightKey);
+        if (outputWeight == null) {
+            throw new IllegalStateException("DeepSeek-V3 paged decode graph is missing output.weight / token_embd.weight");
+        }
+        SDVariable lmHead = sd.var("lm_head.weight", outputWeight);
+        QuantizedLinear.matMulFloatOutput(sd, "logits", hidden, lmHead, weights, outputWeightKey, dtype);
+        outputNames.add("logits");
+        sd.setOutputs(outputNames);
+        return sd;
+    }
+
+    private static SDVariable[] ropeTablesForBatchPositions(SameDiff sd, SDVariable preContextLens,
+            ArchitectureConfig config) {
+        float[] inverse = yarnInverseFrequencies(config);
+        SDVariable clampedPos = sd.nn().relu(preContextLens.castTo(DataType.FLOAT), 0.0)
+                .reshape(-1, 1, 1, 1);
+        SDVariable frequencies = sd.constant(Nd4j.createFromArray(inverse)).reshape(1, 1, 1, inverse.length);
+        SDVariable angle = clampedPos.mul(frequencies);
+        return new SDVariable[] {sd.math().cos(angle), sd.math().sin(angle)};
+    }
+
+    @Override
+    public int pagedKvHeads(GGMLMetadata metadata) {
+        return latentCacheHeads();
+    }
+
+    @Override
+    public int pagedKvHeadDim(GGMLMetadata metadata) {
+        return latentCacheWidth(getConfig(metadata));
     }
 
     @Override

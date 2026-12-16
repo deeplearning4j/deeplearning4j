@@ -81,6 +81,23 @@ public interface ModelArchitecture {
                 "Architecture " + getName() + " does not implement buildPagedDecodeGraph");
     }
 
+    /** Number of KV heads per layer stored in paged KV block pools (differs from GQA head count for MLA). */
+    default int pagedKvHeads(GGMLMetadata metadata) {
+        ArchitectureConfig cfg = getConfig(metadata);
+        return cfg != null ? cfg.getNumKVHeads() : 0;
+    }
+
+    /** Per-head width stored in paged KV block pools (latent + rope width for MLA). */
+    default int pagedKvHeadDim(GGMLMetadata metadata) {
+        ArchitectureConfig cfg = getConfig(metadata);
+        if (cfg == null) {
+            return 0;
+        }
+        return cfg.getHeadDim() > 0
+                ? cfg.getHeadDim()
+                : (cfg.getNumAttentionHeads() > 0 ? cfg.getHiddenSize() / cfg.getNumAttentionHeads() : 0);
+    }
+
     /**
      * Get the expected tensor name patterns for this architecture.
      * Used for mapping GGML tensor names to SameDiff variable names.
