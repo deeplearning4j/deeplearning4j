@@ -71,11 +71,16 @@ uint64_t segmentEmissionIdentity(graph::NativeSlot* slots, int startSlot, int en
       mix(static_cast<uint64_t>(compilationIArgs.size()));
       for (const LongType value : compilationIArgs) mix(static_cast<uint64_t>(value));
     }
-    // ADR-0194 BOUND_WORDS: the tArgs through the same held rule (slotCompilationTArgs). A bound the module reads
-    // as a runtime word enters as its ordinal; every other tArg, which the module bakes, as its value.
+    // ADR-0194 BOUND_WORDS & TOKEN_PARAMS: the tArgs through the same held rule (slotCompilationTArgs).
+    // A bound or runtime token-sampler parameter the module reads as a runtime word enters as its class
+    // (boundTArgs > 0 or tokenTArgClass != 0); every other tArg, which the module bakes, enters verbatim.
+    // Checking boundTArgs == 0 alone skipped tokenTArgClass projection once compilationIArgRuleValid was true,
+    // making segmentEmissionIdentity non-idempotent across slotPhase.reset() and fragmenting Triton cache keys.
     if (args.numTArgs == 0) {
       mix(uint64_t{0});
-    } else if (slot.slotPhase.compilationIArgRuleValid && slot.slotPhase.compilationIArgRule.boundTArgs == 0) {
+    } else if (slot.slotPhase.compilationIArgRuleValid &&
+               slot.slotPhase.compilationIArgRule.boundTArgs == 0 &&
+               slot.slotPhase.compilationIArgRule.tokenTArgClass == 0) {
       if (args.numTArgs < 0 || args.tArgs == nullptr)
         THROW_EXCEPTION("current native slot has invalid runtime tArgs");
       mix(static_cast<uint64_t>(args.numTArgs));

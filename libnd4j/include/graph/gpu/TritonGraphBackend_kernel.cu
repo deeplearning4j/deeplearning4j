@@ -1767,6 +1767,22 @@ Status TritonGraphBackend::refreshArgTablesForReplay(
                instanceMatches, (const void*)&seg,
                (long long)seg.def.shapeKeyState.compiledShapeKey,
                seg.def.startSlot, seg.def.endSlot);
+      {
+        std::lock_guard<std::mutex> lock(cacheMtx_);
+        size_t idx = 0;
+        for (const auto& entry : cache_) {
+          if (entry.first.segmentInstance == &seg &&
+              entry.first.shapeKey == seg.def.shapeKeyState.compiledShapeKey) {
+            DSP_DIAG(EXECUTE,
+                     "  SINGLE_RESOLUTION_ENTRY[%zu]: slots=[%d-%d] device=%d graphCapture=%d "
+                     "segInternalDtypeHash=0x%llx dispatchFingerprint=0x%llx",
+                     idx++, entry.first.startSlot, entry.first.endSlot, entry.first.deviceId,
+                     entry.first.graphCapture ? 1 : 0,
+                     (unsigned long long)entry.first.segInternalDtypeHash,
+                     (unsigned long long)entry.first.dispatchFingerprint);
+          }
+        }
+      }
       auto* errorRef = LaunchContext::defaultContext()->errorReference();
       errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
       errorRef->setErrorMessage(

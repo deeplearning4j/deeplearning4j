@@ -1429,8 +1429,11 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
   }
 
   seg.def.shapeKeyState.markCompiled(shapeKey);
-  DSP_DIAG(COMPILE, "TritonGraphBackend: compiled segment [%d-%d] (%d sub-kernels, shape key %lld, deviceId=%d)",
-           seg.def.startSlot, seg.def.endSlot, compiledKernelCount, shapeKey, compileDevice);
+  DSP_DIAG(COMPILE, "TritonGraphBackend: compiled segment [%d-%d] (%d sub-kernels, shape key %lld, deviceId=%d, "
+           "dtypeHash=0x%llx, dispatchFp=0x%llx, graphCapture=%d)",
+           seg.def.startSlot, seg.def.endSlot, compiledKernelCount, shapeKey, compileDevice,
+           (unsigned long long)cacheDtypeHash, (unsigned long long)key.dispatchFingerprint,
+           cacheGraphCapture ? 1 : 0);
   return true;
 }
 

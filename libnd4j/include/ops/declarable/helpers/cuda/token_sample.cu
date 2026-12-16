@@ -71,14 +71,157 @@ static SD_DEVICE inline uint64_t orderedKeyOf(double f) {
     return (u & 0x8000000000000000ULL) ? ~u : (u | 0x8000000000000000ULL);
 }
 
-// Greedy block reduction: every thread stores its (value, index) candidate, the
+// Warp-level reduction helpers (active mask 0xffffffffu; caller ensures blockDim.x >= 32).
+template <typename AccT>
+static SD_DEVICE SD_INLINE AccT tsWarpSumAcc(AccT value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+template <typename AccT>
+static SD_DEVICE SD_INLINE AccT tsWarpMaxAcc(AccT value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value = sd::math::sd_max<AccT>(value, __shfl_down_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+static SD_DEVICE SD_INLINE int tsWarpSumInt(int value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+template <typename AccT>
+static SD_DEVICE AccT tsBlockMaxAcc(AccT* sdata, AccT value) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        value = tsWarpMaxAcc<AccT>(value);
+        if (lane == 0) sdata[warpId] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            AccT best = sdata[0];
+            for (int w = 1; w < numWarps; ++w) best = sd::math::sd_max<AccT>(best, sdata[w]);
+            sdata[0] = best;
+        }
+        __syncthreads();
+        return sdata[0];
+    }
+    sdata[threadIdx.x] = value;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            sdata[threadIdx.x] = sd::math::sd_max<AccT>(sdata[threadIdx.x], sdata[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    const AccT res = sdata[0];
+    __syncthreads();
+    return res;
+}
+
+template <typename AccT>
+static SD_DEVICE AccT tsBlockSumAcc(AccT* sdata, AccT value) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        value = tsWarpSumAcc<AccT>(value);
+        if (lane == 0) sdata[warpId] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            AccT total = sdata[0];
+            for (int w = 1; w < numWarps; ++w) total += sdata[w];
+            sdata[0] = total;
+        }
+        __syncthreads();
+        return sdata[0];
+    }
+    sdata[threadIdx.x] = value;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) sdata[threadIdx.x] += sdata[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const AccT res = sdata[0];
+    __syncthreads();
+    return res;
+}
+
+static SD_DEVICE int tsBlockSumInt(int* sidata, int value) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        value = tsWarpSumInt(value);
+        if (lane == 0) sidata[warpId] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int total = sidata[0];
+            for (int w = 1; w < numWarps; ++w) total += sidata[w];
+            sidata[0] = total;
+        }
+        __syncthreads();
+        return sidata[0];
+    }
+    sidata[threadIdx.x] = value;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) sidata[threadIdx.x] += sidata[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const int res = sidata[0];
+    __syncthreads();
+    return res;
+}
+
+// Greedy block reduction: every thread offers its (value, index) candidate, the
 // block folds them under greedyTakeOther (larger value, then LOWER index; an
 // absent candidate - index >= vocabSize - never wins), and slot 0 holds the
-// block winner. greedyTakeOther is order-independent, so any partition of a row
-// (threads, split blocks, merge) yields the serial-scan result.
+// block winner. Uses warp shuffles (1 barrier instead of 9) whenever blockDim.x >= 32.
 template <typename AccT>
 static SD_DEVICE void greedyBlockReduce(AccT* sMaxVal, LongType* sMaxIdx, AccT localMax, LongType localIdx,
                                         const LongType vocabSize) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const AccT otherVal = __shfl_down_sync(0xffffffffu, localMax, offset);
+            const LongType otherIdx = __shfl_down_sync(0xffffffffu, localIdx, offset);
+            if (greedyTakeOther(localMax, localIdx, otherVal, otherIdx, vocabSize)) {
+                localMax = otherVal;
+                localIdx = otherIdx;
+            }
+        }
+        if (lane == 0) {
+            sMaxVal[warpId] = localMax;
+            sMaxIdx[warpId] = localIdx;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            AccT bestVal = sMaxVal[0];
+            LongType bestIdx = sMaxIdx[0];
+            for (int w = 1; w < numWarps; ++w) {
+                if (greedyTakeOther(bestVal, bestIdx, sMaxVal[w], sMaxIdx[w], vocabSize)) {
+                    bestVal = sMaxVal[w];
+                    bestIdx = sMaxIdx[w];
+                }
+            }
+            sMaxVal[0] = bestVal;
+            sMaxIdx[0] = bestIdx;
+        }
+        return;
+    }
+
     sMaxVal[threadIdx.x] = localMax;
     sMaxIdx[threadIdx.x] = localIdx;
     __syncthreads();
@@ -315,44 +458,88 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
         AccT tv = tvAt(v);
         if (tv > localMax) localMax = tv;
     }
-    sdata[threadIdx.x] = localMax;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            sdata[threadIdx.x] = sd::math::sd_max<AccT>(sdata[threadIdx.x], sdata[threadIdx.x + stride]);
-        __syncthreads();
-    }
-    AccT rowMax = sdata[0];
-    __syncthreads();
+    const AccT rowMax = tsBlockMaxAcc<AccT>(sdata, localMax);
 
-    // Phase 2: EXACT top-k key threshold. Build, bit by bit (MSB first), the
-    // largest key K such that count(elements whose key(tv) >= K) >= topK —
-    // a block-cooperative radix select over the order-preserving bit pattern
-    // of tv. Unlike a float-value bisection (which only converges
-    // approximately after a fixed round count), this is exact: it locks onto
-    // the real k-th-largest tv's key, and every tv tied with it shares that
-    // key, so ties are kept by construction.
+    // Phase 2: EXACT top-k key threshold. When blockDim.x >= 32 (up to 8 warps),
+    // 4-bit (16-bin) zero-atomic radix select resolves 4 bits per pass over the
+    // order-preserving IEEE-754 key (8 passes for float32 vs 32, 16 for float64 vs 64),
+    // yielding the bit-exact same k-th largest key.
     const bool topKActive = (topK > 0 && topK < vocabSize);
     KeyT kThrKey = static_cast<KeyT>(0);
     if (topKActive) {
         constexpr int kKeyBits = static_cast<int>(sizeof(KeyT) * 8);
-        for (int bit = kKeyBits - 1; bit >= 0; bit--) {
-            KeyT candidate = kThrKey | (static_cast<KeyT>(1) << bit);
-            int localCount = 0;
-            for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-                AccT tv = tvAt(v);
-                if (orderedKeyOf(tv) >= candidate) localCount++;
-            }
-            sidata[threadIdx.x] = localCount;
-            __syncthreads();
-            for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-                if (threadIdx.x < stride)
-                    sidata[threadIdx.x] += sidata[threadIdx.x + stride];
+        if (blockDim.x >= 32) {
+            constexpr int kTopShift = kKeyBits - 4;
+            __shared__ int warpHist[8][16];
+            __shared__ int radixHist[16];
+            __shared__ KeyT sKey;
+            __shared__ int sRemaining;
+
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            const int warpId = static_cast<int>(threadIdx.x) >> 5;
+            const int numWarps = static_cast<int>(blockDim.x) >> 5;
+
+            KeyT prefixMask = 0;
+            int remaining = topK;
+            for (int shift = kTopShift; shift >= 0; shift -= 4) {
+                int lHist[16];
+#pragma unroll
+                for (int bIdx = 0; bIdx < 16; ++bIdx) lHist[bIdx] = 0;
+
+                if (shift == kTopShift) {
+                    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                        const KeyT pk = orderedKeyOf(tvAt(v));
+                        lHist[static_cast<int>((pk >> kTopShift) & 15)]++;
+                    }
+                } else {
+                    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                        const KeyT pk = orderedKeyOf(tvAt(v));
+                        if ((pk & prefixMask) == kThrKey) {
+                            lHist[static_cast<int>((pk >> shift) & 15)]++;
+                        }
+                    }
+                }
+
+                for (int bIdx = 0; bIdx < 16; ++bIdx) {
+                    const int wc = tsWarpSumInt(lHist[bIdx]);
+                    if (lane == 0) warpHist[warpId][bIdx] = wc;
+                }
                 __syncthreads();
+
+                if (threadIdx.x < 16) {
+                    int sum = 0;
+                    for (int w = 0; w < numWarps; ++w) sum += warpHist[w][threadIdx.x];
+                    radixHist[threadIdx.x] = sum;
+                }
+                __syncthreads();
+
+                if (threadIdx.x == 0) {
+                    int chosen = 0;
+                    for (int bIdx = 15; bIdx >= 0; --bIdx) {
+                        if (radixHist[bIdx] >= remaining) {
+                            chosen = bIdx;
+                            break;
+                        }
+                        remaining -= radixHist[bIdx];
+                    }
+                    sKey = kThrKey | (static_cast<KeyT>(chosen) << shift);
+                    sRemaining = remaining;
+                }
+                __syncthreads();
+                kThrKey = sKey;
+                remaining = sRemaining;
+                prefixMask |= (static_cast<KeyT>(0xF) << shift);
             }
-            int total = sidata[0];
-            __syncthreads();
-            if (total >= topK) kThrKey = candidate;
+        } else {
+            for (int bit = kKeyBits - 1; bit >= 0; bit--) {
+                KeyT candidate = kThrKey | (static_cast<KeyT>(1) << bit);
+                int localCount = 0;
+                for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+                    AccT tv = tvAt(v);
+                    if (orderedKeyOf(tv) >= candidate) localCount++;
+                }
+                if (tsBlockSumInt(sidata, localCount) >= topK) kThrKey = candidate;
+            }
         }
     }
 
@@ -367,6 +554,132 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
         return masked ? static_cast<AccT>(0.0) : sd::math::sd_exp<AccT, AccT>(tv - rowMax);
     };
 
+    constexpr int kSmemSurvCap = 256;
+    __shared__ LongType survIdx[kSmemSurvCap];
+    __shared__ AccT survW[kSmemSurvCap];
+    __shared__ int survOff[256];
+
+    // Fast shared-memory survivor path when topK <= 256: compact all unmasked top-k
+    // survivors into shared memory in strictly ascending vocab index order (zero atomics),
+    // then run Phase 3 (top-p) and Phase 4 (sumFinal + CDF draw) purely inside shared memory
+    // with zero further global VRAM reads or exp() evaluations.
+    const LongType chunk = (vocabSize + static_cast<LongType>(blockDim.x) - 1) / static_cast<LongType>(blockDim.x);
+    const LongType origin = static_cast<LongType>(threadIdx.x) * chunk;
+    const LongType chunkStart = origin < vocabSize ? origin : vocabSize;
+    const LongType chunkEnd = (chunkStart + chunk < vocabSize) ? (chunkStart + chunk) : vocabSize;
+
+    if (topKActive && topK <= kSmemSurvCap) {
+        constexpr int kLocalCacheCap = 8;
+        LongType lIdx[kLocalCacheCap];
+        AccT lW[kLocalCacheCap];
+        int localSurv = 0;
+        for (LongType v = chunkStart; v < chunkEnd; ++v) {
+            const AccT tv = tvAt(v);
+            if (orderedKeyOf(tv) >= kThrKey) {
+                const bool masked = maskedAt(v);
+                if (!masked) {
+                    const AccT w = weightOf(false, tv);
+                    if (localSurv < kLocalCacheCap) {
+                        lIdx[localSurv] = v;
+                        lW[localSurv] = w;
+                    }
+                    localSurv++;
+                }
+            }
+        }
+        survOff[threadIdx.x] = localSurv;
+        __syncthreads();
+
+        __shared__ int sTotalSurv;
+        if (threadIdx.x == 0) {
+            int running = 0;
+            for (unsigned int t = 0; t < blockDim.x; ++t) {
+                const int cnt = survOff[t];
+                survOff[t] = running;
+                running += cnt;
+            }
+            sTotalSurv = running;
+        }
+        __syncthreads();
+
+        const int totalSurv = sTotalSurv;
+        if (totalSurv <= kSmemSurvCap) {
+            if (localSurv > 0) {
+                int dst = survOff[threadIdx.x];
+                if (localSurv <= kLocalCacheCap) {
+                    for (int i = 0; i < localSurv; ++i) {
+                        survIdx[dst + i] = lIdx[i];
+                        survW[dst + i] = lW[i];
+                    }
+                } else {
+                    for (LongType v = chunkStart; v < chunkEnd; ++v) {
+                        const AccT tv = tvAt(v);
+                        if (orderedKeyOf(tv) >= kThrKey) {
+                            const bool masked = maskedAt(v);
+                            if (!masked) {
+                                survIdx[dst] = v;
+                                survW[dst] = weightOf(false, tv);
+                                dst++;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                AccT sumK = static_cast<AccT>(0.0);
+                for (int i = 0; i < totalSurv; ++i) sumK += survW[i];
+
+                AccT pThr = static_cast<AccT>(0.0);
+                if (topPAcc > static_cast<AccT>(0.0) && topPAcc < static_cast<AccT>(1.0) && sumK > static_cast<AccT>(0.0)) {
+                    AccT lo = static_cast<AccT>(0.0), hi = static_cast<AccT>(1.0);
+                    for (int iter = 0; iter < 32; ++iter) {
+                        const AccT mid = (lo + hi) * static_cast<AccT>(0.5);
+                        AccT kept = static_cast<AccT>(0.0);
+                        for (int i = 0; i < totalSurv; ++i) {
+                            if (survW[i] >= mid) kept += survW[i];
+                        }
+                        if (kept >= topPAcc * sumK) { pThr = mid; lo = mid; } else { hi = mid; }
+                    }
+                }
+
+                AccT sumFinal = static_cast<AccT>(0.0);
+                for (int i = 0; i < totalSurv; ++i) {
+                    if (survW[i] >= pThr) sumFinal += survW[i];
+                }
+
+                const LongType root = contextRng != nullptr ? tokenSampleContextRoot(*contextRng) : rootSeed;
+                const AccT target = static_cast<AccT>(tokenSampleUniform(root, b, kTokenSampleDrawTarget)) * sumFinal;
+
+                AccT cumSum = static_cast<AccT>(0.0);
+                LongType sampled = vocabSize;
+                for (int i = 0; i < totalSurv; ++i) {
+                    const AccT w = survW[i];
+                    if (w >= pThr) {
+                        cumSum += w;
+                        if (cumSum >= target) { sampled = survIdx[i]; break; }
+                    }
+                }
+                if (sampled >= vocabSize) {
+                    AccT bestW = -sd::DataTypeUtils::maskSentinelOrMax<AccT>();
+                    LongType bestIdx = vocabSize;
+                    for (int i = 0; i < totalSurv; ++i) {
+                        const AccT w = survW[i];
+                        if (w >= pThr && greedyTakeOther<AccT>(bestW, bestIdx, w, survIdx[i], vocabSize)) {
+                            bestW = w;
+                            bestIdx = survIdx[i];
+                        }
+                    }
+                    sampled = bestIdx;
+                }
+                output[b] = sampled;
+            }
+            return;
+        }
+    }
+
+    // General path (!topKActive, topK > 256, or > 256 ties at kThrKey):
     // sumK = total weight kept by top-k (renormalization base for top-p)
     AccT localSumK = static_cast<AccT>(0.0);
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
@@ -375,15 +688,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
             localSumK += weightOf(maskedAt(v), tv);
         }
     }
-    sdata[threadIdx.x] = localSumK;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
-        __syncthreads();
-    }
-    AccT sumK = sdata[0];
-    __syncthreads();
+    const AccT sumK = tsBlockSumAcc<AccT>(sdata, localSumK);
 
     // Phase 3: top-p (nucleus) weight threshold over the top-k survivors —
     // smallest descending-mass prefix reaching topP*sumK; boundary weight is
@@ -401,15 +706,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
                     if (w >= mid) localKept += w;
                 }
             }
-            sdata[threadIdx.x] = localKept;
-            __syncthreads();
-            for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-                if (threadIdx.x < stride)
-                    sdata[threadIdx.x] += sdata[threadIdx.x + stride];
-                __syncthreads();
-            }
-            AccT kept = sdata[0];
-            __syncthreads();
+            const AccT kept = tsBlockSumAcc<AccT>(sdata, localKept);
             if (kept >= topPAcc * sumK) { pThr = mid; lo = mid; } else { hi = mid; }
         }
     }
@@ -422,59 +719,72 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
         return !masked && (!topKActive || orderedKeyOf(tv) >= kThrKey) && w >= pThr;
     };
 
-    // sumFinal = renormalization mass over the kept (top-k ∩ top-p) set
-    AccT localFinal = static_cast<AccT>(0.0);
-    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT tv = tvAt(v);
+    // Phase 4 (fused sumFinal + block-parallel contiguous chunk CDF scan + argmax fallback):
+    // Every thread scans its contiguous vocab slice [chunkStart, chunkEnd) in parallel; thread 0
+    // sums the <=256 chunk masses and re-scans only the single winning 1/blockDim.x chunk.
+    AccT chunkMass = static_cast<AccT>(0.0);
+    int chunkHasKept = 0;
+    AccT chunkBestW = -sd::DataTypeUtils::maskSentinelOrMax<AccT>();
+    LongType chunkBestIdx = vocabSize;
+    for (LongType v = chunkStart; v < chunkEnd; ++v) {
+        const AccT tv = tvAt(v);
         const bool masked = maskedAt(v);
-        AccT w = weightOf(masked, tv);
-        if (isKept(masked, tv, w)) localFinal += w;
+        const AccT w = weightOf(masked, tv);
+        if (isKept(masked, tv, w)) {
+            chunkMass += w;
+            chunkHasKept = 1;
+            if (greedyTakeOther<AccT>(chunkBestW, chunkBestIdx, w, v, vocabSize)) {
+                chunkBestW = w;
+                chunkBestIdx = v;
+            }
+        }
     }
-    sdata[threadIdx.x] = localFinal;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
-        __syncthreads();
-    }
-    AccT sumFinal = sdata[0];
+    sdata[threadIdx.x] = chunkMass;
+    survOff[threadIdx.x] = chunkHasKept;
+    survW[threadIdx.x] = chunkBestW;
+    survIdx[threadIdx.x] = chunkBestIdx;
     __syncthreads();
 
-    // Phase 4: thread 0 samples from the kept, renormalized distribution via
-    // the shared uniform draw and an index-order CDF scan (bit-identical to
-    // CPU/Vulkan for the same rootSeed/row): target = u*keptMass; take the
-    // first kept token whose running mass reaches target; fallback is the
-    // kept argmax under greedyTakeOther. With the context's generator
-    // (contextRng, its device-resident state) the root is read here, in stream
-    // order, so a replayed launch reads the state its predecessor advanced.
     if (threadIdx.x == 0) {
+        AccT sumFinal = static_cast<AccT>(0.0);
+        for (unsigned int c = 0; c < blockDim.x; ++c) {
+            if (survOff[c] != 0) sumFinal += sdata[c];
+        }
+
         const LongType root = contextRng != nullptr ? tokenSampleContextRoot(*contextRng) : rootSeed;
-        AccT target = static_cast<AccT>(tokenSampleUniform(root, b, kTokenSampleDrawTarget)) * sumFinal;
+        const AccT target = static_cast<AccT>(tokenSampleUniform(root, b, kTokenSampleDrawTarget)) * sumFinal;
 
         AccT cumSum = static_cast<AccT>(0.0);
         LongType sampled = vocabSize;
-        for (LongType v = 0; v < vocabSize; v++) {
-            AccT tv = tvAt(v);
-            const bool masked = maskedAt(v);
-            AccT w = weightOf(masked, tv);
-            if (isKept(masked, tv, w)) {
-                cumSum += w;
-                if (cumSum >= target) { sampled = v; break; }
+        for (unsigned int c = 0; c < blockDim.x; ++c) {
+            if (survOff[c] == 0) continue;
+            const AccT nextCum = cumSum + sdata[c];
+            if (nextCum >= target) {
+                const LongType cStart = static_cast<LongType>(c) * chunk;
+                const LongType cEnd = (cStart + chunk < vocabSize) ? (cStart + chunk) : vocabSize;
+                for (LongType v = cStart; v < cEnd; ++v) {
+                    const AccT tv = tvAt(v);
+                    const bool masked = maskedAt(v);
+                    const AccT w = weightOf(masked, tv);
+                    if (isKept(masked, tv, w)) {
+                        cumSum += w;
+                        if (cumSum >= target) { sampled = v; break; }
+                    }
+                }
+                if (sampled < vocabSize) break;
+            } else {
+                cumSum = nextCum;
             }
         }
         if (sampled >= vocabSize) {
-            // Numerical guard: fall back to the kept argmax under the shared
-            // greedy tie/absent-candidate rule. Nothing kept (an all-masked
-            // row) leaves vocabSize.
+            // Numerical guard: fold the <=256 per-chunk kept argmax winners under greedyTakeOther.
             AccT bestW = -sd::DataTypeUtils::maskSentinelOrMax<AccT>();
             LongType bestIdx = vocabSize;
-            for (LongType v = 0; v < vocabSize; v++) {
-                AccT tv = tvAt(v);
-                const bool masked = maskedAt(v);
-                AccT w = weightOf(masked, tv);
-                if (isKept(masked, tv, w) && greedyTakeOther<AccT>(bestW, bestIdx, w, v, vocabSize)) {
-                    bestW = w;
-                    bestIdx = v;
+            for (unsigned int c = 0; c < blockDim.x; ++c) {
+                if (survOff[c] != 0 &&
+                    greedyTakeOther<AccT>(bestW, bestIdx, survW[c], survIdx[c], vocabSize)) {
+                    bestW = survW[c];
+                    bestIdx = survIdx[c];
                 }
             }
             sampled = bestIdx;
