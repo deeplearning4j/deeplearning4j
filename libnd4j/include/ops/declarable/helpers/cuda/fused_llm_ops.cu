@@ -134,16 +134,38 @@ static SD_KERNEL void fusedUnaryKernel(
     const LongType* xStrides,
     const LongType zRank,
     const LongType* zShape,
-    const LongType* zStrides) {
+    const LongType* zStrides,
+    const bool contiguous) {
 
-  // AccT: the framework's aggregate type (simdOps::AggregateType, ops/op_types.h); the kernel keeps its own
-  // strided, grid-stride addressing (declared above: every operand through its own shape/strides) because the
-  // real launcher below passes raw NDArray shape/stride pointers with no external dense-copy staging.
   using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < totalElements;
-       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+  if (contiguous) {
+    if constexpr (std::is_same<T, float>::value) {
+      if (((reinterpret_cast<uintptr_t>(input) & 15u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(output) & 15u) == 0u)) {
+        const LongType vecN = totalElements >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(input);
+        float4* out4 = reinterpret_cast<float4*>(output);
+        for (LongType v = tid; v < vecN; v += step) {
+          const float4 x = in4[v];
+          out4[v] = make_float4(Element::of(x.x), Element::of(x.y), Element::of(x.z), Element::of(x.w));
+        }
+        const LongType tail = vecN << 2;
+        for (LongType i = tail + tid; i < totalElements; i += step) {
+          output[i] = Element::of(input[i]);
+        }
+        return;
+      }
+    }
+    for (LongType i = tid; i < totalElements; i += step) {
+      output[i] = static_cast<T>(Element::of(static_cast<AccT>(input[i])));
+    }
+    return;
+  }
+
+  for (LongType i = tid; i < totalElements; i += step) {
     LongType coords[SD_MAX_RANK];
     LongType xOffset = 0;
     LongType zOffset = 0;
@@ -170,15 +192,45 @@ static SD_KERNEL void fusedGELUBackwardKernel(
     const LongType* doStrides,
     const LongType diRank,
     const LongType* diShape,
-    const LongType* diStrides) {
+    const LongType* diStrides,
+    const bool contiguous) {
 
-  // AccT: the framework's aggregate type (simdOps::AggregateType, ops/op_types.h); strided addressing kept for
-  // the same reason as fusedUnaryKernel above.
   using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < totalElements;
-       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+  if (contiguous) {
+    if constexpr (std::is_same<T, float>::value) {
+      if (((reinterpret_cast<uintptr_t>(input) & 15u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(gradOut) & 15u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(gradIn) & 15u) == 0u)) {
+        const LongType vecN = totalElements >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(input);
+        const float4* go4 = reinterpret_cast<const float4*>(gradOut);
+        float4* gi4 = reinterpret_cast<float4*>(gradIn);
+        for (LongType v = tid; v < vecN; v += step) {
+          const float4 x = in4[v];
+          const float4 g = go4[v];
+          gi4[v] = make_float4(activation_gradient::fastGelu<float>(x.x, g.x),
+                               activation_gradient::fastGelu<float>(x.y, g.y),
+                               activation_gradient::fastGelu<float>(x.z, g.z),
+                               activation_gradient::fastGelu<float>(x.w, g.w));
+        }
+        const LongType tail = vecN << 2;
+        for (LongType i = tail + tid; i < totalElements; i += step) {
+          gradIn[i] = activation_gradient::fastGelu<float>(input[i], gradOut[i]);
+        }
+        return;
+      }
+    }
+    for (LongType i = tid; i < totalElements; i += step) {
+      gradIn[i] = static_cast<T>(activation_gradient::fastGelu<AccT>(static_cast<AccT>(input[i]),
+                                                                     static_cast<AccT>(gradOut[i])));
+    }
+    return;
+  }
+
+  for (LongType i = tid; i < totalElements; i += step) {
     LongType coords[SD_MAX_RANK];
     LongType xOffset = 0;
     LongType doOffset = 0;
@@ -218,55 +270,60 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
     const double freqBase,
     const double freqScale,
     const int ropeType,
-    const LongType rotateDims) {
-
-  // Each thread handles one element pair for rotation
-  const LongType halfRotate = rotateDims / 2;
-  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const LongType totalPairs = batch * seqLen * numHeads * halfRotate;
-  if (idx >= totalPairs) return;
-
-  // Decode index
-  const LongType pairIdx = idx % halfRotate;
-  LongType rem = idx / halfRotate;
-  const LongType h = rem % numHeads;
-  rem /= numHeads;
-  const LongType s = rem % seqLen;
-  const LongType b = rem / seqLen;
+    const LongType rotateDims,
+    const LongType headChunk,
+    const LongType numHeadGroups,
+    const LongType workPerHeadGroup) {
 
   using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType halfRotate = rotateDims / 2;
+  const LongType totalWork = batch * seqLen * numHeadGroups * workPerHeadGroup;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType basePos = static_cast<LongType>(positionPtr[0]);
 
-  // Read position from device pointer — capture-safe (no host sync).
-  const LongType pos = static_cast<LongType>(positionPtr[0]) + s;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < totalWork;
+       idx += step) {
+    const LongType col = idx % workPerHeadGroup;
+    LongType rem = idx / workPerHeadGroup;
+    const LongType hg = rem % numHeadGroups;
+    rem /= numHeadGroups;
+    const LongType s = rem % seqLen;
+    const LongType b = rem / seqLen;
 
-  // theta = pos * (scale / base^(2 * pair / rotateDims)): the inverse frequency is rounded first, then the
-  // product -- RotationContract.h's angle program and the CPU helper's invFreq table, in the same order.
-  const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
-                                                          static_cast<AccT>(pairIdx), static_cast<AccT>(rotateDims));
-  AccT theta = static_cast<AccT>(pos) * inverseFrequency;
-  AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
-  AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+    const LongType hStart = hg * headChunk;
+    const LongType hEnd = (hStart + headChunk < numHeads) ? (hStart + headChunk) : numHeads;
+    const LongType bsBase = (b * seqLen + s) * numHeads;
 
-  // Calculate indices based on RoPE type
-  LongType base = ((b * seqLen + s) * numHeads + h) * headDim;
-  LongType idx1, idx2;
-  if (ropeType == 0) {  // Standard (LLaMA)
-    idx1 = base + pairIdx;
-    idx2 = base + pairIdx + halfRotate;
-  } else if (ropeType == 1) {  // NeoX
-    idx1 = base + pairIdx * 2;
-    idx2 = base + pairIdx * 2 + 1;
-  } else {  // GPT-J
-    idx1 = base + pairIdx;
-    idx2 = base + pairIdx + halfRotate;
+    if (col < halfRotate) {
+      const LongType pos = basePos + s;
+      // Compute inverseFrequency + cos/sin ONCE and share across all heads in [hStart, hEnd).
+      const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
+                                                               static_cast<AccT>(col), static_cast<AccT>(rotateDims));
+      const AccT theta = static_cast<AccT>(pos) * inverseFrequency;
+      const AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
+      const AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+      const LongType off1 = (ropeType == 1) ? (col * 2) : col;
+      const LongType off2 = (ropeType == 1) ? (col * 2 + 1) : (col + halfRotate);
+
+      for (LongType h = hStart; h < hEnd; ++h) {
+        const LongType base = (bsBase + h) * headDim;
+        const LongType idx1 = base + off1;
+        const LongType idx2 = base + off2;
+        AccT first, second;
+        ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]), cosTheta, sinTheta,
+                             first, second);
+        output[idx1] = static_cast<T>(first);
+        output[idx2] = static_cast<T>(second);
+      }
+    } else {
+      const LongType tailD = rotateDims + (col - halfRotate);
+      for (LongType h = hStart; h < hEnd; ++h) {
+        const LongType tailIdx = (bsBase + h) * headDim + tailD;
+        output[tailIdx] = input[tailIdx];
+      }
+    }
   }
-
-  // Each product rounds before the sum (RotationContract.h's element program is noContraction): ropeRotatePair.
-  AccT first, second;
-  ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]), cosTheta, sinTheta, first,
-                       second);
-  output[idx1] = static_cast<T>(first);
-  output[idx2] = static_cast<T>(second);
 }
 
 template <typename T>
@@ -281,50 +338,58 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEBackwardKernel(
     const double freqBase,
     const double freqScale,
     const int ropeType,
-    const LongType rotateDims) {
-
-  const LongType halfRotate = rotateDims / 2;
-  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const LongType totalPairs = batch * seqLen * numHeads * halfRotate;
-  if (idx >= totalPairs) return;
-
-  const LongType pairIdx = idx % halfRotate;
-  LongType rem = idx / halfRotate;
-  const LongType h = rem % numHeads;
-  rem /= numHeads;
-  const LongType s = rem % seqLen;
-  const LongType b = rem / seqLen;
+    const LongType rotateDims,
+    const LongType headChunk,
+    const LongType numHeadGroups,
+    const LongType workPerHeadGroup) {
 
   using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType halfRotate = rotateDims / 2;
+  const LongType totalWork = batch * seqLen * numHeadGroups * workPerHeadGroup;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
 
-  const LongType pos = positionOffset + s;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < totalWork;
+       idx += step) {
+    const LongType col = idx % workPerHeadGroup;
+    LongType rem = idx / workPerHeadGroup;
+    const LongType hg = rem % numHeadGroups;
+    rem /= numHeadGroups;
+    const LongType s = rem % seqLen;
+    const LongType b = rem / seqLen;
 
-  // Same angle order as fusedRoPEKernel: pos * (scale / base^(2 * pair / rotateDims)).
-  const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
-                                                          static_cast<AccT>(pairIdx), static_cast<AccT>(rotateDims));
-  AccT theta = static_cast<AccT>(pos) * inverseFrequency;
-  AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
-  AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+    const LongType hStart = hg * headChunk;
+    const LongType hEnd = (hStart + headChunk < numHeads) ? (hStart + headChunk) : numHeads;
+    const LongType bsBase = (b * seqLen + s) * numHeads;
 
-  LongType base = ((b * seqLen + s) * numHeads + h) * headDim;
-  LongType idx1, idx2;
-  if (ropeType == 0) {
-    idx1 = base + pairIdx;
-    idx2 = base + pairIdx + halfRotate;
-  } else if (ropeType == 1) {
-    idx1 = base + pairIdx * 2;
-    idx2 = base + pairIdx * 2 + 1;
-  } else {
-    idx1 = base + pairIdx;
-    idx2 = base + pairIdx + halfRotate;
+    if (col < halfRotate) {
+      const LongType pos = static_cast<LongType>(positionOffset) + s;
+      const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
+                                                               static_cast<AccT>(col), static_cast<AccT>(rotateDims));
+      const AccT theta = static_cast<AccT>(pos) * inverseFrequency;
+      const AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
+      const AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+      const LongType off1 = (ropeType == 1) ? (col * 2) : col;
+      const LongType off2 = (ropeType == 1) ? (col * 2 + 1) : (col + halfRotate);
+
+      for (LongType h = hStart; h < hEnd; ++h) {
+        const LongType base = (bsBase + h) * headDim;
+        const LongType idx1 = base + off1;
+        const LongType idx2 = base + off2;
+        AccT first, second;
+        ropeRotatePairBackward<AccT>(static_cast<AccT>(gradOut[idx1]), static_cast<AccT>(gradOut[idx2]), cosTheta,
+                                     sinTheta, first, second);
+        gradIn[idx1] = static_cast<T>(first);
+        gradIn[idx2] = static_cast<T>(second);
+      }
+    } else {
+      const LongType tailD = rotateDims + (col - halfRotate);
+      for (LongType h = hStart; h < hEnd; ++h) {
+        const LongType tailIdx = (bsBase + h) * headDim + tailD;
+        gradIn[tailIdx] = gradOut[tailIdx];
+      }
+    }
   }
-
-  // Inverse rotation, each product rounded before the sum (see fusedRoPEKernel)
-  AccT first, second;
-  ropeRotatePairBackward<AccT>(static_cast<AccT>(gradOut[idx1]), static_cast<AccT>(gradOut[idx2]), cosTheta, sinTheta,
-                               first, second);
-  gradIn[idx1] = static_cast<T>(first);
-  gradIn[idx2] = static_cast<T>(second);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -457,6 +522,8 @@ static dim3 fusedGeluGrid(LongType totalElements) {
   return launchDims;
 }
 
+static bool cLinearLayout(NDArray* array);
+
 template <typename T, typename Element>
 static void fusedUnary_(NDArray* input, NDArray* output, LaunchContext* context, const char* failure) {
   const LongType totalElements = input->lengthOf();
@@ -468,6 +535,7 @@ static void fusedUnary_(NDArray* input, NDArray* output, LaunchContext* context,
   const LongType zRank = output->rankOf();
   const LongType* xShapeInfo = input->specialShapeInfo();
   const LongType* zShapeInfo = output->specialShapeInfo();
+  const bool contiguous = cLinearLayout(input) && cLinearLayout(output);
 
   // The kernel reads and writes the device buffers: the input's host-side writes reach the device first, and the
   // output's device write is recorded so a host read syncs it back.
@@ -475,7 +543,7 @@ static void fusedUnary_(NDArray* input, NDArray* output, LaunchContext* context,
   fusedUnaryKernel<T, Element><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
       reinterpret_cast<const T*>(input->specialBuffer()), reinterpret_cast<T*>(output->specialBuffer()),
       totalElements, xRank, xShapeInfo + 1, xShapeInfo + 1 + xRank, zRank, zShapeInfo + 1,
-      zShapeInfo + 1 + zRank);
+      zShapeInfo + 1 + zRank, contiguous);
   NDArray::registerSpecialUse({output}, {input});
   DebugHelper::checkGlobalErrorCode(failure);
 }
@@ -502,6 +570,7 @@ static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn
   const LongType* xShapeInfo = input->specialShapeInfo();
   const LongType* doShapeInfo = gradOut->specialShapeInfo();
   const LongType* diShapeInfo = gradIn->specialShapeInfo();
+  const bool contiguous = cLinearLayout(input) && cLinearLayout(gradOut) && cLinearLayout(gradIn);
 
   // fusedUnary_'s device-buffer contract: both inputs current on the device, gradIn's device write recorded.
   NDArray::prepareSpecialUse({gradIn}, {input, gradOut});
@@ -509,7 +578,7 @@ static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn
       reinterpret_cast<const T*>(input->specialBuffer()), reinterpret_cast<const T*>(gradOut->specialBuffer()),
       reinterpret_cast<T*>(gradIn->specialBuffer()), totalElements, xRank, xShapeInfo + 1,
       xShapeInfo + 1 + xRank, doRank, doShapeInfo + 1, doShapeInfo + 1 + doRank, diRank, diShapeInfo + 1,
-      diShapeInfo + 1 + diRank);
+      diShapeInfo + 1 + diRank, contiguous);
   NDArray::registerSpecialUse({gradIn}, {input, gradOut});
   DebugHelper::checkGlobalErrorCode("fusedGELUBackwardKernel failed");
 }
@@ -548,29 +617,35 @@ void launchFusedRoPE(
     int rotaryDims = 0) {
 
   LongType rotateDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
-  LongType totalPairs = batch * seqLen * numHeads * (rotateDims / 2);
+  LongType halfRotate = rotateDims / 2;
+  LongType totalPairs = batch * seqLen * numHeads * halfRotate;
   LongType totalElements = batch * seqLen * numHeads * headDim;
 
-  // No pairs to rotate — just copy
+  // No pairs to rotate — just copy (if not in-place)
   if (totalPairs == 0 || rotateDims < 2) {
-    LongType totalBytes = totalElements * sizeof(T);
-    ropeCopyD2D(output, input, totalBytes, stream, "fusedRoPE");
+    if (output != input && totalElements > 0) {
+      ropeCopyD2D(output, input, totalElements * sizeof(T), stream, "fusedRoPE");
+    }
     return;
   }
 
-  // When partial rotation, copy input to output first to preserve unrotated dims
-  if (rotateDims < headDim) {
-    LongType totalBytes = totalElements * sizeof(T);
-    ropeCopyD2D(output, input, totalBytes, stream, "fusedRoPE");
-  }
+  // Share cos/sin across heads (all heads in prefill, 4-head groups in decode to keep SMs busy)
+  // and fuse unrotated-tail copy for partial RoPE (eliminating full-tensor ropeCopyD2D).
+  const LongType effectiveTail = (output != input && rotateDims < headDim) ? (headDim - rotateDims) : 0;
+  const LongType workPerHeadGroup = halfRotate + effectiveTail;
+  const LongType headChunk = (batch * seqLen >= 8) ? numHeads : ((numHeads >= 4) ? 4 : numHeads);
+  const LongType numHeadGroups = (numHeads + headChunk - 1) / headChunk;
+  const LongType totalWork = batch * seqLen * numHeadGroups * workPerHeadGroup;
 
-  const dim3 ropeDims = fusedMapDims("fused_rope", totalPairs);
+  const dim3 ropeDims = fusedMapDims("fused_rope", totalWork);
   const int threadsPerBlock = static_cast<int>(ropeDims.y);
-  const int numBlocks = static_cast<int>((totalPairs + threadsPerBlock - 1) / threadsPerBlock);
+  const int numBlocks = static_cast<int>(
+      std::min<LongType>(static_cast<LongType>(ropeDims.x), (totalWork + threadsPerBlock - 1) / threadsPerBlock));
 
   fusedRoPEKernel<T, P><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       input, output, batch, seqLen, numHeads, headDim,
-      positionPtr, freqBase, freqScale, ropeType, rotateDims);
+      positionPtr, freqBase, freqScale, ropeType, rotateDims,
+      headChunk, numHeadGroups, workPerHeadGroup);
   DebugHelper::checkGlobalErrorCode("fusedRoPEKernel failed");
 }
 
@@ -590,28 +665,32 @@ void launchFusedRoPEBackward(
     int rotaryDims = 0) {
 
   LongType rotateDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
-  LongType totalPairs = batch * seqLen * numHeads * (rotateDims / 2);
+  LongType halfRotate = rotateDims / 2;
+  LongType totalPairs = batch * seqLen * numHeads * halfRotate;
   LongType totalElements = batch * seqLen * numHeads * headDim;
 
   if (totalPairs == 0 || rotateDims < 2) {
-    LongType totalBytes = totalElements * sizeof(T);
-    ropeCopyD2D(gradIn, gradOut, totalBytes, stream, "fusedRoPEBackward");
+    if (gradIn != gradOut && totalElements > 0) {
+      ropeCopyD2D(gradIn, gradOut, totalElements * sizeof(T), stream, "fusedRoPEBackward");
+    }
     return;
   }
 
-  // When partial rotation, copy gradOut to gradIn first to preserve unrotated dims
-  if (rotateDims < headDim) {
-    LongType totalBytes = totalElements * sizeof(T);
-    ropeCopyD2D(gradIn, gradOut, totalBytes, stream, "fusedRoPEBackward");
-  }
+  const LongType effectiveTail = (gradIn != gradOut && rotateDims < headDim) ? (headDim - rotateDims) : 0;
+  const LongType workPerHeadGroup = halfRotate + effectiveTail;
+  const LongType headChunk = (batch * seqLen >= 8) ? numHeads : ((numHeads >= 4) ? 4 : numHeads);
+  const LongType numHeadGroups = (numHeads + headChunk - 1) / headChunk;
+  const LongType totalWork = batch * seqLen * numHeadGroups * workPerHeadGroup;
 
-  const dim3 ropeDims = fusedMapDims("fused_rope", totalPairs);
+  const dim3 ropeDims = fusedMapDims("fused_rope", totalWork);
   const int threadsPerBlock = static_cast<int>(ropeDims.y);
-  const int numBlocks = static_cast<int>((totalPairs + threadsPerBlock - 1) / threadsPerBlock);
+  const int numBlocks = static_cast<int>(
+      std::min<LongType>(static_cast<LongType>(ropeDims.x), (totalWork + threadsPerBlock - 1) / threadsPerBlock));
 
   fusedRoPEBackwardKernel<T><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       gradOut, gradIn, batch, seqLen, numHeads, headDim,
-      positionOffset, freqBase, freqScale, ropeType, rotateDims);
+      positionOffset, freqBase, freqScale, ropeType, rotateDims,
+      headChunk, numHeadGroups, workPerHeadGroup);
   DebugHelper::checkGlobalErrorCode("fusedRoPEBackwardKernel failed");
 }
 

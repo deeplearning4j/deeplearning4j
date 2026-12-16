@@ -120,9 +120,71 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
   // roundedMultiplyAdd feeds the unrounded product to the bias add as one fma.
   const LayerNormLane<AccT, Z> storedLane{};
 
+  constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
+  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
+
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* inputRow = input + layerNormRowOffset(row, xInfo);
     Z* outputRow = output + layerNormRowOffset(row, zInfo);
+
+    if (useRegCache) {
+      AccT vals[kRegCache];
+      int nVals = 0;
+      AccT threadSum = static_cast<AccT>(0);
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT v = static_cast<AccT>(inputRow[i * xs]);
+        vals[nVals++] = v;
+        threadSum += v;
+      }
+      const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
+      if (threadIdx.x == 0) mean = kernelspec::layerNormMean(lane, totalSum, static_cast<AccT>(rowLen));
+      __syncthreads();
+
+      AccT threadVar = static_cast<AccT>(0);
+      for (int c = 0; c < nVals; ++c) {
+        threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, vals[c], mean);
+      }
+      const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
+      if (threadIdx.x == 0) {
+        if constexpr (STORED) {
+          scale = kernelspec::layerNormStoredStdev(storedLane, totalVar, static_cast<AccT>(rowLen), epsilon);
+        } else {
+          scale = kernelspec::layerNormInvStd(lane, totalVar, static_cast<AccT>(rowLen), epsilon);
+        }
+      }
+      __syncthreads();
+
+      if constexpr (STORED) {
+        int c = 0;
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+          const AccT quotient = kernelspec::layerNormStoredQuotient(storedLane, vals[c], mean, scale);
+          const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+          const AccT value =
+              bias != nullptr
+                  ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, g,
+                                                          layerNormParam<AccT>(bias, biasDtype, i * bs))
+                  : kernelspec::layerNormStoredScale(storedLane, quotient, g);
+          outputRow[i * zs] = static_cast<Z>(value);
+        }
+      } else if (bias != nullptr) {
+        int c = 0;
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+          const AccT normalized = kernelspec::layerNormNormalized(lane, vals[c], mean, scale);
+          const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+          const AccT b = layerNormParam<AccT>(bias, biasDtype, i * bs);
+          outputRow[i * zs] = static_cast<Z>(kernelspec::layerNormScaleShift(lane, normalized, g, b));
+        }
+      } else {
+        int c = 0;
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+          const AccT normalized = kernelspec::layerNormNormalized(lane, vals[c], mean, scale);
+          const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+          outputRow[i * zs] = static_cast<Z>(kernelspec::layerNormScale(lane, normalized, g));
+        }
+      }
+      __syncthreads();
+      continue;
+    }
 
     AccT threadSum = static_cast<AccT>(0);
     for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
@@ -192,8 +254,37 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormSta
   const LongType xs = layerNormLastStride(xInfo);
   const LayerNormLane<AccT> lane{};
 
+  constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
+  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
+
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* inputRow = input + layerNormRowOffset(row, xInfo);
+    if (useRegCache) {
+      AccT vals[kRegCache];
+      int nVals = 0;
+      AccT threadSum = static_cast<AccT>(0);
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT v = static_cast<AccT>(inputRow[i * xs]);
+        vals[nVals++] = v;
+        threadSum += v;
+      }
+      const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
+      if (threadIdx.x == 0) mean = kernelspec::layerNormMean(lane, totalSum, static_cast<AccT>(rowLen));
+      __syncthreads();
+
+      AccT threadVar = static_cast<AccT>(0);
+      for (int c = 0; c < nVals; ++c) {
+        threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, vals[c], mean);
+      }
+      const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
+      if (threadIdx.x == 0) {
+        stats[2 * row] = mean;
+        stats[2 * row + 1] = kernelspec::layerNormInvStd(lane, totalVar, static_cast<AccT>(rowLen), epsilon);
+      }
+      __syncthreads();
+      continue;
+    }
+
     AccT threadSum = static_cast<AccT>(0);
     for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
       threadSum += static_cast<AccT>(inputRow[i * xs]);
@@ -294,12 +385,44 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormInp
   const LongType dxs = layerNormLastStride(dxInfo);
   const LayerNormLane<AccT> lane{};
 
+  constexpr int kGradRegCache = std::is_same<AccT, double>::value ? 4 : 8;
+  const bool useRegCache = (rowLen <= static_cast<LongType>(kGradRegCache) * static_cast<LongType>(blockDim.x));
+
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* inputRow = input + layerNormRowOffset(row, xInfo);
     const T* gradOutRow = gradOut + layerNormRowOffset(row, dyInfo);
     T* gradInputRow = gradInput + layerNormRowOffset(row, dxInfo);
     const AccT mean = stats[2 * row];
     const AccT invStd = stats[2 * row + 1];
+
+    if (useRegCache) {
+      AccT aVals[kGradRegCache];
+      AccT xhatVals[kGradRegCache];
+      int nVals = 0;
+      AccT sumA = static_cast<AccT>(0);
+      AccT sumAX = static_cast<AccT>(0);
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT a = kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(gradOutRow[i * dys]),
+                                                               layerNormParam<AccT>(gain, gainDtype, i * gs));
+        const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(inputRow[i * xs]), mean, invStd);
+        aVals[nVals] = a;
+        xhatVals[nVals] = xhat;
+        ++nVals;
+        sumA += a;
+        sumAX += kernelspec::layerNormNormalizedGradientMoment(lane, a, xhat);
+      }
+      const AccT meanA =
+          kernelspec::layerNormMean(lane, sd::device::blockAllReduceSum(sumA, scratch), static_cast<AccT>(rowLen));
+      const AccT meanAX =
+          kernelspec::layerNormMean(lane, sd::device::blockAllReduceSum(sumAX, scratch), static_cast<AccT>(rowLen));
+
+      int c = 0;
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+        gradInputRow[i * dxs] =
+            static_cast<T>(kernelspec::layerNormInputGradient(lane, aVals[c], xhatVals[c], meanA, meanAX, invStd));
+      }
+      continue;
+    }
 
     AccT sumA = static_cast<AccT>(0);
     AccT sumAX = static_cast<AccT>(0);
@@ -336,13 +459,21 @@ struct LayerNormLaunchLimits {
 };
 
 static LayerNormLaunchLimits layerNormLaunchLimits(LaunchContext* context) {
-  // Per-attribute queries: cudaGetDeviceProperties fills the whole struct and is far slower.
-  LayerNormLaunchLimits limits;
+  static LayerNormLaunchLimits cached[16];
+  static bool cachedValid[16] = {};
   const int device = context->getDeviceID();
+  if (device >= 0 && device < 16 && cachedValid[device]) {
+    return cached[device];
+  }
+  LayerNormLaunchLimits limits;
   if (cudaDeviceGetAttribute(&limits.maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&limits.maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&limits.maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess) {
     THROW_EXCEPTION("layerNorm (CUDA): cannot query device launch limits");
+  }
+  if (device >= 0 && device < 16) {
+    cached[device] = limits;
+    cachedValid[device] = true;
   }
   return limits;
 }
