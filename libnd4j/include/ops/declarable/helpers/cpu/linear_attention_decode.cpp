@@ -96,34 +96,69 @@ static void linearAttentionDecodeCpuImpl_(NDArray* query,
 
     // Parallelize over batch * numHeads — each (b,h) pair is independent
     auto runRange = [&](LongType start, LongType stop) {
-        std::vector<AccT> kLocal(headDimK);
-        std::vector<AccT> qLocal(headDimK);
-        std::vector<AccT> vLocal(headDimV);
+        thread_local std::vector<AccT> tlK;
+        thread_local std::vector<AccT> tlQ;
+        thread_local std::vector<AccT> tlV;
+        if (tlK.size() < static_cast<size_t>(headDimK)) tlK.resize(static_cast<size_t>(headDimK));
+        if (tlQ.size() < static_cast<size_t>(headDimK)) tlQ.resize(static_cast<size_t>(headDimK));
+        if (tlV.size() < static_cast<size_t>(headDimV)) tlV.resize(static_cast<size_t>(headDimV));
+        AccT* kPtr = tlK.data();
+        AccT* qPtr = tlQ.data();
+        AccT* vPtr = tlV.data();
 
         for (LongType idx = start; idx < stop; idx++) {
             const auto b = idx / numHeads;
             const auto h = idx % numHeads;
             const AccT decayScale = sd::math::sd_exp<AccT, AccT>(-static_cast<AccT>(dBuf[h * dS0]));
 
-            for (LongType dk = 0; dk < headDimK; dk++) {
-                kLocal[dk] = static_cast<AccT>(kBuf[b * kS0 + h * kS2 + dk * kS3]);
-                qLocal[dk] = static_cast<AccT>(qBuf[b * qS0 + h * qS2 + dk * qS3]);
+            const T* kHead = kBuf + b * kS0 + h * kS2;
+            const T* qHead = qBuf + b * qS0 + h * qS2;
+            const T* vHead = vBuf + b * vS0 + h * vS2;
+            if (kS3 == 1 && qS3 == 1) {
+                for (LongType dk = 0; dk < headDimK; dk++) {
+                    kPtr[dk] = static_cast<AccT>(kHead[dk]);
+                    qPtr[dk] = static_cast<AccT>(qHead[dk]);
+                }
+            } else {
+                for (LongType dk = 0; dk < headDimK; dk++) {
+                    kPtr[dk] = static_cast<AccT>(kHead[dk * kS3]);
+                    qPtr[dk] = static_cast<AccT>(qHead[dk * qS3]);
+                }
             }
-            for (LongType dv = 0; dv < headDimV; dv++) {
-                vLocal[dv] = static_cast<AccT>(vBuf[b * vS0 + h * vS2 + dv * vS3]);
+            if (vS3 == 1) {
+                for (LongType dv = 0; dv < headDimV; dv++) vPtr[dv] = static_cast<AccT>(vHead[dv]);
+            } else {
+                for (LongType dv = 0; dv < headDimV; dv++) vPtr[dv] = static_cast<AccT>(vHead[dv * vS3]);
             }
 
-            for (LongType dv = 0; dv < headDimV; dv++) {
-                const AccT vVal = vLocal[dv];
-                S* sRow = sBuf + b * sS0 + h * sS1 + dv * sS2;
-                AccT sum = static_cast<AccT>(0);
-                PRAGMA_OMP_SIMD_ARGS(reduction(+ : sum))
-                for (LongType dk = 0; dk < headDimK; dk++) {
-                    const AccT sNew = decayScale * static_cast<AccT>(sRow[dk * sS3]) + vVal * kLocal[dk];
-                    sRow[dk * sS3] = static_cast<S>(sNew);
-                    sum += qLocal[dk] * sNew;
+            S* sHead = sBuf + b * sS0 + h * sS1;
+            T* oHead = oBuf + b * oS0 + h * oS2;
+            if (sS3 == 1) {
+                for (LongType dv = 0; dv < headDimV; dv++) {
+                    const AccT vVal = vPtr[dv];
+                    S* sRow = sHead + dv * sS2;
+                    AccT sum = static_cast<AccT>(0);
+                    PRAGMA_OMP_SIMD_ARGS(reduction(+ : sum))
+                    for (LongType dk = 0; dk < headDimK; dk++) {
+                        const AccT sNew = decayScale * static_cast<AccT>(sRow[dk]) + vVal * kPtr[dk];
+                        sRow[dk] = static_cast<S>(sNew);
+                        sum += qPtr[dk] * sNew;
+                    }
+                    oHead[dv * oS3] = static_cast<T>(sum);
                 }
-                oBuf[b * oS0 + h * oS2 + dv * oS3] = static_cast<T>(sum);
+            } else {
+                for (LongType dv = 0; dv < headDimV; dv++) {
+                    const AccT vVal = vPtr[dv];
+                    S* sRow = sHead + dv * sS2;
+                    AccT sum = static_cast<AccT>(0);
+                    PRAGMA_OMP_SIMD_ARGS(reduction(+ : sum))
+                    for (LongType dk = 0; dk < headDimK; dk++) {
+                        const AccT sNew = decayScale * static_cast<AccT>(sRow[dk * sS3]) + vVal * kPtr[dk];
+                        sRow[dk * sS3] = static_cast<S>(sNew);
+                        sum += qPtr[dk] * sNew;
+                    }
+                    oHead[dv * oS3] = static_cast<T>(sum);
+                }
             }
         }
     };

@@ -103,33 +103,47 @@ static void rwkvWkv6_(NDArray* kA, NDArray* vA, NDArray* rA, NDArray* tfA, NDArr
 
     const LongType totalHeads = B * H;
     rwkvRunSpinOrParallel_(totalHeads, totalHeads * Tn * S * S, [&](LongType start, LongType stop) {
-        std::vector<AccT> ss(static_cast<size_t>(S * S));
-        std::vector<AccT> vv(static_cast<size_t>(S)), y(static_cast<size_t>(S));
+        thread_local std::vector<AccT> tlSs;
+        thread_local std::vector<AccT> tlVv;
+        thread_local std::vector<AccT> tlY;
+        const size_t ssLen = static_cast<size_t>(S * S);
+        if (tlSs.size() < ssLen) tlSs.resize(ssLen);
+        if (tlVv.size() < static_cast<size_t>(S)) tlVv.resize(static_cast<size_t>(S));
+        if (tlY.size() < static_cast<size_t>(S)) tlY.resize(static_cast<size_t>(S));
+        AccT* ssPtr = tlSs.data();
+        AccT* vvPtr = tlVv.data();
+        AccT* yPtr = tlY.data();
+
         for (LongType bh = start; bh < stop; bh++) {
             const LongType b = bh / H, h = bh % H;
-            for (LongType i = 0; i < S * S; i++) ss[i] = static_cast<AccT>(state0[(b * H + h) * S * S + i]);
+            const T* s0Head = state0 + (b * H + h) * S * S;
+            for (LongType i = 0; i < S * S; i++) ssPtr[i] = static_cast<AccT>(s0Head[i]);
 
+            const T* tfHead = tf + h * S;
             for (LongType t = 0; t < Tn; t++) {
                 const LongType base = ((b * Tn + t) * H + h) * S;
                 for (LongType j = 0; j < S; j++) {
-                    vv[j] = static_cast<AccT>(v[base + j]);
-                    y[j] = static_cast<AccT>(0);
+                    vvPtr[j] = static_cast<AccT>(v[base + j]);
+                    yPtr[j] = static_cast<AccT>(0);
                 }
                 for (LongType i = 0; i < S; i++) {
                     const AccT ki = static_cast<AccT>(k[base + i]), ri = static_cast<AccT>(r[base + i]);
-                    const AccT tfi = static_cast<AccT>(tf[h * S + i]), tdi = static_cast<AccT>(td[base + i]);
-                    AccT* ssRow = ss.data() + i * S;
+                    const AccT tfi = static_cast<AccT>(tfHead[i]), tdi = static_cast<AccT>(td[base + i]);
+                    AccT* ssRow = ssPtr + i * S;
+                    PRAGMA_OMP_SIMD
                     for (LongType j = 0; j < S; j++) {
-                        const AccT kv = ki * vv[j];
-                        y[j] += ri * (tfi * kv + ssRow[j]);
-                        ssRow[j] = tdi * ssRow[j] + kv;
+                        const AccT kv = ki * vvPtr[j];
+                        const AccT sPrev = ssRow[j];
+                        yPtr[j] += ri * (tfi * kv + sPrev);
+                        ssRow[j] = tdi * sPrev + kv;
                     }
                 }
-                for (LongType j = 0; j < S; j++) out[base + j] = static_cast<T>(y[j]);
+                for (LongType j = 0; j < S; j++) out[base + j] = static_cast<T>(yPtr[j]);
             }
 
             // Final state, after the whole sequence, into stateOut.
-            for (LongType i = 0; i < S * S; i++) stateOut[(b * H + h) * S * S + i] = static_cast<T>(ss[i]);
+            T* sOutHead = stateOut + (b * H + h) * S * S;
+            for (LongType i = 0; i < S * S; i++) sOutHead[i] = static_cast<T>(ssPtr[i]);
         }
     });
 }
@@ -151,38 +165,57 @@ static void rwkvWkv7_(NDArray* rA, NDArray* wA, NDArray* kA, NDArray* vA, NDArra
 
     const LongType totalHeads = B * H;
     rwkvRunSpinOrParallel_(totalHeads, totalHeads * Tn * S * S, [&](LongType start, LongType stop) {
-        std::vector<AccT> ss(static_cast<size_t>(S * S));
-        std::vector<AccT> vv(static_cast<size_t>(S)), sa(static_cast<size_t>(S)), y(static_cast<size_t>(S));
+        thread_local std::vector<AccT> tlSs;
+        thread_local std::vector<AccT> tlVv;
+        thread_local std::vector<AccT> tlSa;
+        thread_local std::vector<AccT> tlY;
+        const size_t ssLen = static_cast<size_t>(S * S);
+        if (tlSs.size() < ssLen) tlSs.resize(ssLen);
+        if (tlVv.size() < static_cast<size_t>(S)) tlVv.resize(static_cast<size_t>(S));
+        if (tlSa.size() < static_cast<size_t>(S)) tlSa.resize(static_cast<size_t>(S));
+        if (tlY.size() < static_cast<size_t>(S)) tlY.resize(static_cast<size_t>(S));
+        AccT* ssPtr = tlSs.data();
+        AccT* vvPtr = tlVv.data();
+        AccT* saPtr = tlSa.data();
+        AccT* yPtr = tlY.data();
+
         for (LongType bh = start; bh < stop; bh++) {
             const LongType b = bh / H, h = bh % H;
-            for (LongType i = 0; i < S * S; i++) ss[i] = static_cast<AccT>(state0[(b * H + h) * S * S + i]);
+            const T* s0Head = state0 + (b * H + h) * S * S;
+            for (LongType i = 0; i < S * S; i++) ssPtr[i] = static_cast<AccT>(s0Head[i]);
 
             for (LongType t = 0; t < Tn; t++) {
                 const LongType base = ((b * Tn + t) * H + h) * S;
-                for (LongType j = 0; j < S; j++) vv[j] = static_cast<AccT>(v[base + j]);
+                for (LongType j = 0; j < S; j++) {
+                    vvPtr[j] = static_cast<AccT>(v[base + j]);
+                    saPtr[j] = static_cast<AccT>(0);
+                    yPtr[j] = static_cast<AccT>(0);
+                }
                 // sa[j] = sum_i a[i]*state[i,j]
-                for (LongType j = 0; j < S; j++) sa[j] = static_cast<AccT>(0);
                 for (LongType i = 0; i < S; i++) {
                     const AccT ai = static_cast<AccT>(a[base + i]);
-                    const AccT* ssRow = ss.data() + i * S;
-                    for (LongType j = 0; j < S; j++) sa[j] += ai * ssRow[j];
+                    const AccT* ssRow = ssPtr + i * S;
+                    PRAGMA_OMP_SIMD
+                    for (LongType j = 0; j < S; j++) saPtr[j] += ai * ssRow[j];
                 }
                 // state update + output from the updated state
-                for (LongType j = 0; j < S; j++) y[j] = static_cast<AccT>(0);
                 for (LongType i = 0; i < S; i++) {
                     const AccT ki = static_cast<AccT>(k[base + i]), wi = static_cast<AccT>(w[base + i]);
                     const AccT bi = static_cast<AccT>(bb[base + i]), ri = static_cast<AccT>(r[base + i]);
-                    AccT* ssRow = ss.data() + i * S;
+                    AccT* ssRow = ssPtr + i * S;
+                    PRAGMA_OMP_SIMD
                     for (LongType j = 0; j < S; j++) {
-                        ssRow[j] = wi * ssRow[j] + ki * vv[j] + bi * sa[j];
-                        y[j] += ri * ssRow[j];
+                        const AccT sNext = wi * ssRow[j] + ki * vvPtr[j] + bi * saPtr[j];
+                        ssRow[j] = sNext;
+                        yPtr[j] += ri * sNext;
                     }
                 }
-                for (LongType j = 0; j < S; j++) out[base + j] = static_cast<T>(y[j]);
+                for (LongType j = 0; j < S; j++) out[base + j] = static_cast<T>(yPtr[j]);
             }
 
             // Final state, after the whole sequence, into stateOut.
-            for (LongType i = 0; i < S * S; i++) stateOut[(b * H + h) * S * S + i] = static_cast<T>(ss[i]);
+            T* sOutHead = stateOut + (b * H + h) * S * S;
+            for (LongType i = 0; i < S * S; i++) sOutHead[i] = static_cast<T>(ssPtr[i]);
         }
     });
 }

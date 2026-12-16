@@ -104,11 +104,21 @@ static void mamba2Ssm_(LaunchContext* context,
   if (totalHeads <= 0) return;
 
   // Each (b, h) head is completely independent across all timesteps t = 0..L-1.
-  // Parallelizing over (b, h) outside the timestep loop eliminates L thread barriers and
-  // keeps each head's [N, P] state L1/L2-resident with bit-identical arithmetic.
+  // Parallelizing over (b, h) outside the timestep loop eliminates L thread barriers,
+  // reuses thread-local scratch, and fuses state update + output accumulation in a
+  // single cache-friendly row-major (n-outer, p-inner) SIMD loop (0-ULP bit-identical).
   auto runRange = [&](LongType bh0, LongType bh1) {
-    std::vector<AccT> headState(static_cast<size_t>(N) * static_cast<size_t>(P));
-    AccT* sPtr = headState.data();
+    thread_local std::vector<AccT> tlHeadState;
+    thread_local std::vector<AccT> tlXLocal;
+    thread_local std::vector<AccT> tlYLocal;
+    const size_t stateSize = static_cast<size_t>(N) * static_cast<size_t>(P);
+    if (tlHeadState.size() < stateSize) tlHeadState.resize(stateSize);
+    if (tlXLocal.size() < static_cast<size_t>(P)) tlXLocal.resize(static_cast<size_t>(P));
+    if (tlYLocal.size() < static_cast<size_t>(P)) tlYLocal.resize(static_cast<size_t>(P));
+    AccT* sPtr = tlHeadState.data();
+    AccT* xLoc = tlXLocal.data();
+    AccT* yLoc = tlYLocal.data();
+
     for (LongType bh = bh0; bh < bh1; ++bh) {
       const LongType b = bh / H;
       const LongType h = bh % H;
@@ -118,48 +128,76 @@ static void mamba2Ssm_(LaunchContext* context,
       if (siBuf != nullptr) {
         const LongType siBase = b * siS0 + h * siS1;
         for (LongType n = 0; n < N; ++n) {
-          for (LongType p = 0; p < P; ++p) {
-            sPtr[n * P + p] = static_cast<AccT>(siBuf[siBase + n * siS2 + p * siS3]);
+          AccT* sRow = sPtr + n * P;
+          const T* siRow = siBuf + siBase + n * siS2;
+          if (siS3 == 1) {
+            for (LongType p = 0; p < P; ++p) sRow[p] = static_cast<AccT>(siRow[p]);
+          } else {
+            for (LongType p = 0; p < P; ++p) sRow[p] = static_cast<AccT>(siRow[p * siS3]);
           }
         }
       } else {
-        std::fill(headState.begin(), headState.end(), static_cast<AccT>(0));
+        std::fill_n(sPtr, stateSize, static_cast<AccT>(0));
       }
 
+      const LongType xBaseBH = b * xS0 + h * P * xS2;
+      const LongType yBaseBH = b * yS0 + h * P * yS2;
+      const LongType dtBaseBH = b * dtS0 + h * dtS2;
+      const LongType bBaseB = b * bS0;
+      const LongType cBaseB = b * cS0;
+
       for (LongType t = 0; t < L; ++t) {
-        const AccT dtVal = static_cast<AccT>(dtBuf[b * dtS0 + t * dtS1 + h * dtS2]);
+        const AccT dtVal = static_cast<AccT>(dtBuf[dtBaseBH + t * dtS1]);
         const AccT aBar = sd::math::sd_exp<AccT, AccT>(logA * dtVal);
 
-        // State update: for each (n, p)
-        //   state[n,p] = aBar * state[n,p] + B[b,t,n] * dt * x[b,t,h*P+p]
+        const T* xRow = xBuf + xBaseBH + t * xS1;
+        if (xS2 == 1) {
+          for (LongType p = 0; p < P; ++p) xLoc[p] = static_cast<AccT>(xRow[p]);
+        } else {
+          for (LongType p = 0; p < P; ++p) xLoc[p] = static_cast<AccT>(xRow[p * xS2]);
+        }
+        std::fill_n(yLoc, P, static_cast<AccT>(0));
+
+        const T* bRow = bBuf + bBaseB + t * bS1;
+        const T* cRow = cBuf + cBaseB + t * cS1;
+
+        // Fused row-major state update + output dot product along contiguous p.
         for (LongType n = 0; n < N; ++n) {
-          const AccT bVal = static_cast<AccT>(bBuf[b * bS0 + t * bS1 + n * bS2]);
-          const AccT bDt = bVal * dtVal;
+          const AccT bDt = static_cast<AccT>(bRow[n * bS2]) * dtVal;
+          const AccT cVal = static_cast<AccT>(cRow[n * cS2]);
+          AccT* sRow = sPtr + n * P;
+          PRAGMA_OMP_SIMD
           for (LongType p = 0; p < P; ++p) {
-            const AccT xVal = static_cast<AccT>(xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2]);
-            sPtr[n * P + p] = aBar * sPtr[n * P + p] + bDt * xVal;
+            const AccT sNew = aBar * sRow[p] + bDt * xLoc[p];
+            sRow[p] = sNew;
+            yLoc[p] += cVal * sNew;
           }
         }
 
-        // Output: y[b,t,h*P+p] = sum_n(C[b,t,n] * state[n,p])
-        for (LongType p = 0; p < P; ++p) {
-          AccT yVal = static_cast<AccT>(0);
-          for (LongType n = 0; n < N; ++n) {
-            const AccT cVal = static_cast<AccT>(cBuf[b * cS0 + t * cS1 + n * cS2]);
-            yVal += cVal * sPtr[n * P + p];
+        T* yRow = yBuf + yBaseBH + t * yS1;
+        if (dBuf != nullptr) {
+          if (yS2 == 1) {
+            for (LongType p = 0; p < P; ++p) yRow[p] = static_cast<T>(yLoc[p] + dVal * xLoc[p]);
+          } else {
+            for (LongType p = 0; p < P; ++p) yRow[p * yS2] = static_cast<T>(yLoc[p] + dVal * xLoc[p]);
           }
-          if (dBuf != nullptr) {
-            const AccT xVal = static_cast<AccT>(xBuf[b * xS0 + t * xS1 + (h * P + p) * xS2]);
-            yVal += dVal * xVal;
+        } else {
+          if (yS2 == 1) {
+            for (LongType p = 0; p < P; ++p) yRow[p] = static_cast<T>(yLoc[p]);
+          } else {
+            for (LongType p = 0; p < P; ++p) yRow[p * yS2] = static_cast<T>(yLoc[p]);
           }
-          yBuf[b * yS0 + t * yS1 + (h * P + p) * yS2] = static_cast<T>(yVal);
         }
       }
 
       const LongType soBase = b * soS0 + h * soS1;
       for (LongType n = 0; n < N; ++n) {
-        for (LongType p = 0; p < P; ++p) {
-          soBuf[soBase + n * soS2 + p * soS3] = static_cast<T>(sPtr[n * P + p]);
+        const AccT* sRow = sPtr + n * P;
+        T* soRow = soBuf + soBase + n * soS2;
+        if (soS3 == 1) {
+          for (LongType p = 0; p < P; ++p) soRow[p] = static_cast<T>(sRow[p]);
+        } else {
+          for (LongType p = 0; p < P; ++p) soRow[p * soS3] = static_cast<T>(sRow[p]);
         }
       }
     }

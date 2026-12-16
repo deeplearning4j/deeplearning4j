@@ -23,6 +23,8 @@
 #include <helpers/shape.h>
 #include <ops/op_types.h>
 #include <system/Environment.h>
+#include <types/bfloat16.h>
+#include <types/float16.h>
 
 #include <algorithm>
 #include <string>
@@ -91,12 +93,129 @@ static void sqRunSpinOrParallel_(LongType workItems, LongType totalElems, Fn&& f
 }
 }  // namespace
 
-// Quantized values land in an AccT staging array, which the central
-// NDArray::assign converts once into the quantized data type: the grid bound
-// keeps every staged value inside the target's range.
+// Direct-write CPU quantization into target storage type Z (eliminates AccT staging allocation
+// and NDArray::assign second pass for standard signed-integer and floating target dtypes).
+template <typename X, typename S, typename Z, typename Grid, typename AccT>
+static void symmetricQuantizeDirectCpu_(NDArray* input, NDArray* scale, NDArray* quantized, AccT bound) {
+  NDArray::preparePrimaryUse({quantized}, {input, scale});
+  const X* x = input->bufferAsT<X>();
+  const S* s = scale->bufferAsT<S>();
+  Z* z = quantized->bufferAsT<Z>();
+  const LongType len = input->lengthOf();
+  const int rank = input->rankOf();
+  const int scaleRank = scale->rankOf();
+  const LongType* shapeOf = input->shapeOf();
+  const LongType* xStrides = input->stridesOf();
+  const LongType* zStrides = quantized->stridesOf();
+  const LongType* sShape = scale->shapeOf();
+  const LongType* sStrides = scale->stridesOf();
+
+  const bool denseX = sqIsDenseC_(input);
+  const bool denseZ = sqIsDenseC_(quantized);
+  const bool denseS = sqIsDenseC_(scale);
+  if (denseX && denseZ && scale->lengthOf() == 1) {
+    const AccT s0 = static_cast<AccT>(s[0]);
+    sqRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; ++i) {
+        z[i] = static_cast<Z>(symmetricQuantizeValue<Grid, AccT>(static_cast<AccT>(x[i]), s0, bound));
+      }
+    });
+  } else if (denseX && denseZ && denseS && rank >= 1 && scaleRank == 1 && sShape[0] == shapeOf[rank - 1]) {
+    const LongType cols = shapeOf[rank - 1];
+    const LongType rows = len / cols;
+    sqRunSpinOrParallel_(rows, len, [=](LongType start, LongType stop) {
+      for (LongType r = start; r < stop; ++r) {
+        const X* xRow = x + r * cols;
+        Z* zRow = z + r * cols;
+        for (LongType c = 0; c < cols; ++c) {
+          zRow[c] =
+              static_cast<Z>(symmetricQuantizeValue<Grid, AccT>(static_cast<AccT>(xRow[c]), static_cast<AccT>(s[c]), bound));
+        }
+      }
+    });
+  } else if (denseX && denseZ && denseS && rank >= 1 && scaleRank == rank && sShape[rank - 1] == 1) {
+    bool perRowMatch = true;
+    for (int d = 0; d < rank - 1; ++d) {
+      if (sShape[d] != shapeOf[d]) {
+        perRowMatch = false;
+        break;
+      }
+    }
+    if (perRowMatch && shapeOf[rank - 1] > 0) {
+      const LongType cols = shapeOf[rank - 1];
+      const LongType rows = len / cols;
+      sqRunSpinOrParallel_(rows, len, [=](LongType start, LongType stop) {
+        for (LongType r = start; r < stop; ++r) {
+          const AccT sr = static_cast<AccT>(s[r]);
+          const X* xRow = x + r * cols;
+          Z* zRow = z + r * cols;
+          for (LongType c = 0; c < cols; ++c) {
+            zRow[c] = static_cast<Z>(symmetricQuantizeValue<Grid, AccT>(static_cast<AccT>(xRow[c]), sr, bound));
+          }
+        }
+      });
+    } else {
+      sqRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
+        LongType coords[SD_MAX_RANK];
+        for (LongType linear = start; linear < stop; ++linear) {
+          INDEX2COORDS(linear, rank, shapeOf, coords);
+          const LongType sOffset = symmetricScaleOffset(coords, rank, sShape, sStrides, scaleRank);
+          z[linear] = static_cast<Z>(
+              symmetricQuantizeValue<Grid, AccT>(static_cast<AccT>(x[linear]), static_cast<AccT>(s[sOffset]), bound));
+        }
+      });
+    }
+  } else {
+    sqRunSpinOrParallel_(len, len, [=](LongType start, LongType stop) {
+      LongType coords[SD_MAX_RANK];
+      for (LongType linear = start; linear < stop; ++linear) {
+        INDEX2COORDS(linear, rank, shapeOf, coords);
+        LongType xOffset = 0, zOffset = 0;
+        COORDS2INDEX(rank, xStrides, coords, xOffset);
+        COORDS2INDEX(rank, zStrides, coords, zOffset);
+        const LongType sOffset = symmetricScaleOffset(coords, rank, sShape, sStrides, scaleRank);
+        z[zOffset] = static_cast<Z>(
+            symmetricQuantizeValue<Grid, AccT>(static_cast<AccT>(x[xOffset]), static_cast<AccT>(s[sOffset]), bound));
+      }
+    });
+  }
+  NDArray::registerPrimaryUse({quantized}, {input, scale});
+}
+
+// Quantized values write directly into quantized for standard signed-integer and floating target
+// types (eliminating AccT staging allocation and assign); exotic targets fall back to staging.
 template <typename X, typename S, typename Grid, typename AccT>
 static void symmetricQuantizeIn_(Grid, LaunchContext* context, NDArray* input, NDArray* scale, NDArray* quantized,
                                  AccT bound) {
+  switch (quantized->dataType()) {
+    case DataType::INT8:
+      symmetricQuantizeDirectCpu_<X, S, int8_t, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::INT16:
+      symmetricQuantizeDirectCpu_<X, S, int16_t, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::INT32:
+      symmetricQuantizeDirectCpu_<X, S, int32_t, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::INT64:
+      symmetricQuantizeDirectCpu_<X, S, LongType, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::FLOAT32:
+      symmetricQuantizeDirectCpu_<X, S, float, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::DOUBLE:
+      symmetricQuantizeDirectCpu_<X, S, double, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::HALF:
+      symmetricQuantizeDirectCpu_<X, S, float16, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    case DataType::BFLOAT16:
+      symmetricQuantizeDirectCpu_<X, S, bfloat16, Grid, AccT>(input, scale, quantized, bound);
+      return;
+    default:
+      break;
+  }
+
   std::vector<LongType> shape(input->shapeOf(), input->shapeOf() + input->rankOf());
   NDArray staging('c', shape, DataTypeUtils::fromT<AccT>(), context);
   NDArray::preparePrimaryUse({&staging}, {input, scale});
