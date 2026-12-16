@@ -234,7 +234,7 @@
      }
  
      fn generate_compile_commands<T>(
-@@ -451,6 +526,12 @@ pub fn generate_compile_commands(
+@@ -451,6 +526,14 @@ pub fn generate_compile_commands(
          .into(),
      );
  
@@ -244,10 +244,18 @@
 +        Cacheable::No
 +    };
 +
++    let depfile_fallback = nvcc_depfile_fallback_command(parsed_args, cwd);
++
      let command = NvccCompileCommand {
          temp_dir,
          keep_dir,
-@@ -468,19 +549,219 @@ pub fn generate_compile_commands(
+@@ -463,24 +546,267 @@ pub fn generate_compile_commands(
+         host_compiler: host_compiler.clone(),
+         // Only here so we can include it in logs
+         output_file_name: output.file_name().unwrap().to_owned(),
++        depfile_fallback,
+     };
+ 
      Ok((
          command,
          None,
@@ -474,10 +482,99 @@
 +    })
 +}
 +
++fn nvcc_depfile_fallback_command(
++    parsed_args: &ParsedArguments,
++    cwd: &Path,
++) -> Option<(PathBuf, Vec<OsString>)> {
++    if parsed_args.dependency_args.is_empty() {
++        return None;
++    }
++    let depfile_out = parsed_args.outputs.get("d")?;
++    let depfile_path = if depfile_out.path.is_absolute() {
++        depfile_out.path.clone()
++    } else {
++        cwd.join(&depfile_out.path)
++    };
++    let language = match parsed_args.language {
++        Language::C => "c",
++        Language::Cxx => "c++",
++        Language::ObjectiveC => "objective-c",
++        Language::ObjectiveCxx => "objective-c++",
++        Language::Cuda => "cu",
++        _ => return None,
++    };
++    let mut dep_args = Vec::new();
++    dep_args.extend_from_slice(&parsed_args.preprocessor_args);
++    dep_args.extend_from_slice(&parsed_args.common_args);
++    dep_args.push("-x".into());
++    dep_args.push(language.into());
++    dep_args.push(parsed_args.input.clone().into());
++    for arg in parsed_args
++        .dependency_args
++        .iter()
++        .map(|arg| match arg.to_str().unwrap_or_default() {
++            "-MD" | "--generate-dependencies-with-compile" => OsStr::new("-M"),
++            "-MMD" | "--generate-nonsystem-dependencies-with-compile" => OsStr::new("-MM"),
++            _ => arg.as_os_str(),
++        })
++        .unique()
++    {
++        dep_args.push(arg.to_owned());
++    }
++    Some((depfile_path, dep_args))
++}
++
  #[derive(Clone, Debug)]
  pub struct NvccCompileCommand {
      pub temp_dir: PathBuf,
-@@ -2071,4 +2352,161 @@ mod test {
+@@ -493,6 +819,7 @@ pub struct NvccCompileCommand {
+     pub cwd: PathBuf,
+     pub host_compiler: NvccHostCompiler,
+     pub output_file_name: OsString,
++    pub depfile_fallback: Option<(PathBuf, Vec<OsString>)>,
+ }
+ 
+ #[async_trait]
+@@ -529,6 +856,7 @@ impl CompileCommandImpl for NvccCompileCommand {
+             cwd,
+             host_compiler,
+             output_file_name,
++            depfile_fallback,
+         } = self;
+ 
+         let nvcc_subcommand_groups = group_nvcc_subcommands_by_compilation_stage(
+@@ -614,6 +942,30 @@ impl CompileCommandImpl for NvccCompileCommand {
+         output.stdout.shrink_to_fit();
+         output.stderr.shrink_to_fit();
+         maybe_keep_temps_then_clean();
++
++        // When direct/preprocessor-cache mode hits the preprocessor cache but misses the object
++        // cache, `Nvcc::preprocess` was skipped and its dependency-generation step never ran.
++        // Generate the missing depfile before returning so `CacheWrite::from_objects` (and the
++        // caller's build system) sees the expected `.d` file alongside the compiled object.
++        if let Some((depfile_path, dep_args)) = depfile_fallback {
++            if !depfile_path.exists() {
++                let filtered_env = env_vars
++                    .iter()
++                    .filter(|(k, _)| k != "NVCC_PREPEND_FLAGS" && k != "NVCC_APPEND_FLAGS")
++                    .cloned()
++                    .collect::<Vec<_>>();
++                let resolved_executable =
++                    resolve_compiler_avoiding_wrapper(executable, &filtered_env);
++                let mut dep_cmd = creator.clone().new_command_sync(&resolved_executable);
++                dep_cmd
++                    .current_dir(cwd)
++                    .env_clear()
++                    .envs(filtered_env)
++                    .args(dep_args);
++                run_input_output(dep_cmd, None).await?;
++            }
++        }
++
+         Ok(output)
+     }
+ }
+@@ -2071,4 +2423,200 @@ mod test {
              );
          }
      }
@@ -637,6 +734,45 @@
 +        )
 +        .unwrap();
 +        assert_eq!(Cacheable::Yes, enabled_cacheable);
++    }
++
++    #[test]
++    fn test_generate_compile_commands_populates_depfile_fallback() {
++        let tempdir = tempfile::tempdir().unwrap();
++        let input = tempdir.path().join("foo.cu");
++        std::fs::write(&input, "__global__ void k() {}\n").unwrap();
++        let parsed = match parse_arguments_gcc(stringvec![
++            "-gencode=arch=compute_80,code=sm_80",
++            "-MD",
++            "-MT",
++            "foo.cu.o",
++            "-MF",
++            "foo.cu.o.d",
++            "-c",
++            input.to_str().unwrap(),
++            "-o",
++            "foo.cu.o"
++        ]) {
++            CompilerArguments::Ok(p) => p,
++            other => panic!("unexpected parse result: {other:?}"),
++        };
++
++        let (cmd, _, _) = generate_compile_commands(
++            &parsed,
++            Path::new("/usr/local/cuda/bin/nvcc"),
++            tempdir.path(),
++            &[("SCCACHE_NVCC_CACHE_OUTER".into(), "1".into())],
++            &NvccHostCompiler::Gcc,
++        )
++        .unwrap();
++
++        let (dep_path, dep_args) = cmd
++            .depfile_fallback
++            .expect("expected depfile_fallback when -MD/-MF are present");
++        assert_eq!(tempdir.path().join("foo.cu.o.d"), dep_path);
++        assert!(dep_args.contains(&OsString::from("-M")));
++        assert!(dep_args.contains(&OsString::from("-MF")));
++        assert!(dep_args.contains(&OsString::from("foo.cu.o.d")));
 +    }
  }
 
