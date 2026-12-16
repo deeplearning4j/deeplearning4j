@@ -136,7 +136,9 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
 
     extern __shared__ char sharedMem[];
     AccT* qVec = reinterpret_cast<AccT*>(sharedMem);
-    AccT* reductionBuf = qVec + headDim;
+    const int tileBufCap = (headDim > static_cast<int>(blockDim.x)) ? headDim : static_cast<int>(blockDim.x);
+    AccT* tileBuf = qVec + headDim;
+    AccT* reductionBuf = tileBuf + tileBufCap;
 
     const int seqLen = cachePosition + 1;
     const LongType totalQkvDim = 3 * hiddenDim;
@@ -155,71 +157,59 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
     }
     __syncthreads();
 
-    // Step 2: Compute K and V for this KV head (only one thread block per KV head group needs to do this)
-    // We do this for the first query head in the GQA group
+    // Step 2: Compute K and V for this KV head (only one thread block per KV head group needs to do this).
+    // Project K once into tileBuf[0..headDim-1], then apply RoPE in-place so each K channel is projected
+    // once instead of twice.
     if (headIdx % (numHeads / numKvHeads) == 0) {
+        const LongType cacheOffset =
+            ((static_cast<LongType>(batchIdx) * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + cachePosition) * headDim;
         for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-            // K
             AccT kSum = static_cast<AccT>(0);
             LongType kColIdx = qSize + kvHeadIdx * headDim + d;
             for (int k = 0; k < hiddenDim; ++k) {
                 kSum += static_cast<AccT>(hRow[k]) * static_cast<AccT>(qkvWeight[k * totalQkvDim + kColIdx]);
             }
+            tileBuf[d] = kSum;
 
-            // V
             AccT vSum = static_cast<AccT>(0);
             LongType vColIdx = qSize + numKvHeads * headDim + kvHeadIdx * headDim + d;
             for (int k = 0; k < hiddenDim; ++k) {
                 vSum += static_cast<AccT>(hRow[k]) * static_cast<AccT>(qkvWeight[k * totalQkvDim + vColIdx]);
             }
+            updatedVBuf[cacheOffset + d] = static_cast<T>(vSum);
+        }
+        __syncthreads();
 
-            // Apply RoPE to K if enabled
-            if (ropeType > 0 && cosBuf != nullptr && sinBuf != nullptr) {
-                int halfDim = headDim / 2;
-                if (ropeType == 1 && d < halfDim) {
-                    // Standard RoPE: pair (d, d + halfDim)
-                    AccT kPartner = static_cast<AccT>(0);
-                    LongType kPartnerCol = qSize + kvHeadIdx * headDim + d + halfDim;
-                    for (int k2 = 0; k2 < hiddenDim; ++k2) {
-                        kPartner += static_cast<AccT>(hRow[k2]) * static_cast<AccT>(qkvWeight[k2 * totalQkvDim + kPartnerCol]);
-                    }
-                    AccT c = static_cast<AccT>(cosBuf[cachePosition * halfDim + d]);
-                    AccT s = static_cast<AccT>(sinBuf[cachePosition * halfDim + d]);
-                    AccT kRotated = kSum * c - kPartner * s;
-                    AccT kPartnerRotated = kSum * s + kPartner * c;
-
-                    // Write to cache
-                    LongType cacheOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + cachePosition) * headDim;
-                    updatedKBuf[cacheOffset + d] = static_cast<T>(kRotated);
-                    updatedKBuf[cacheOffset + d + halfDim] = static_cast<T>(kPartnerRotated);
-                } else if (ropeType == 1 && d >= halfDim) {
-                    // Already handled by the d < halfDim case
-                } else if (ropeType == 2) {
-                    // NeoX RoPE: pair (2i, 2i+1) - handle even indices only
-                    if (d % 2 == 0 && d / 2 < headDim / 2) {
-                        AccT kPartner = static_cast<AccT>(0);
-                        LongType kPartnerCol = qSize + kvHeadIdx * headDim + d + 1;
-                        for (int k2 = 0; k2 < hiddenDim; ++k2) {
-                            kPartner += static_cast<AccT>(hRow[k2]) * static_cast<AccT>(qkvWeight[k2 * totalQkvDim + kPartnerCol]);
-                        }
-                        int ri = d / 2;
-                        AccT c = static_cast<AccT>(cosBuf[cachePosition * (headDim / 2) + ri]);
-                        AccT s = static_cast<AccT>(sinBuf[cachePosition * (headDim / 2) + ri]);
-
-                        LongType cacheOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + cachePosition) * headDim;
-                        updatedKBuf[cacheOffset + d] = static_cast<T>(kSum * c - kPartner * s);
-                        updatedKBuf[cacheOffset + d + 1] = static_cast<T>(kSum * s + kPartner * c);
-                    }
-                }
-            } else {
-                // No RoPE: write K directly to cache
-                LongType cacheOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + cachePosition) * headDim;
-                updatedKBuf[cacheOffset + d] = static_cast<T>(kSum);
+        if (ropeType == 1 && cosBuf != nullptr && sinBuf != nullptr) {
+            const int halfDim = headDim / 2;
+            for (int i = threadIdx.x; i < halfDim; i += blockDim.x) {
+                const AccT c = static_cast<AccT>(cosBuf[cachePosition * halfDim + i]);
+                const AccT s = static_cast<AccT>(sinBuf[cachePosition * halfDim + i]);
+                const AccT x0 = tileBuf[i];
+                const AccT x1 = tileBuf[i + halfDim];
+                updatedKBuf[cacheOffset + i] = static_cast<T>(x0 * c - x1 * s);
+                updatedKBuf[cacheOffset + i + halfDim] = static_cast<T>(x0 * s + x1 * c);
             }
-
-            // Write V to cache (no RoPE on V)
-            LongType vCacheOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + cachePosition) * headDim;
-            updatedVBuf[vCacheOffset + d] = static_cast<T>(vSum);
+            if ((headDim & 1) && threadIdx.x == 0) {
+                updatedKBuf[cacheOffset + headDim - 1] = static_cast<T>(tileBuf[headDim - 1]);
+            }
+        } else if (ropeType == 2 && cosBuf != nullptr && sinBuf != nullptr) {
+            const int halfDim = headDim / 2;
+            for (int i = threadIdx.x; i < halfDim; i += blockDim.x) {
+                const AccT c = static_cast<AccT>(cosBuf[cachePosition * halfDim + i]);
+                const AccT s = static_cast<AccT>(sinBuf[cachePosition * halfDim + i]);
+                const AccT x0 = tileBuf[2 * i];
+                const AccT x1 = tileBuf[2 * i + 1];
+                updatedKBuf[cacheOffset + 2 * i] = static_cast<T>(x0 * c - x1 * s);
+                updatedKBuf[cacheOffset + 2 * i + 1] = static_cast<T>(x0 * s + x1 * c);
+            }
+            if ((headDim & 1) && threadIdx.x == 0) {
+                updatedKBuf[cacheOffset + headDim - 1] = static_cast<T>(tileBuf[headDim - 1]);
+            }
+        } else {
+            for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
+                updatedKBuf[cacheOffset + d] = static_cast<T>(tileBuf[d]);
+            }
         }
     }
     __syncthreads();
@@ -249,78 +239,134 @@ SD_KERNEL __launch_bounds__(256, 2) void decoderMaskedMhaKernel(
         __syncthreads();
     }
 
-    // Step 4: Compute attention scores Q @ K^T for all positions
-    // First pass: find max score
-    AccT localMax = static_cast<AccT>(-1e30);
-    for (int pos = threadIdx.x; pos < seqLen; pos += blockDim.x) {
-        LongType kOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + pos) * headDim;
-        AccT dot = static_cast<AccT>(0);
-        for (int d = 0; d < headDim; ++d) {
-            dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
+    // Steps 4 & 5: Single-pass tiled online softmax + V accumulation.
+    // Computes each Q @ K[pos] dot product and exp() ONCE per position (cached in tileBuf[0..tileLen-1])
+    // instead of recomputing Q @ K across all headDim output threads (eliminates ~headDim x redundant K reads).
+    const LongType kvHeadBase = (static_cast<LongType>(batchIdx) * numKvHeads + kvHeadIdx) * kvCacheMaxSeq;
+    __shared__ AccT sTileMax;
+    __shared__ AccT sTileSum;
+
+    if (headDim <= 4 * static_cast<int>(blockDim.x)) {
+        AccT oAcc[4] = {static_cast<AccT>(0), static_cast<AccT>(0), static_cast<AccT>(0), static_cast<AccT>(0)};
+        AccT runningMax = static_cast<AccT>(0);
+        AccT runningSum = static_cast<AccT>(0);
+
+        for (int t0 = 0; t0 < seqLen; t0 += static_cast<int>(blockDim.x)) {
+            const int tileLen = (t0 + static_cast<int>(blockDim.x) <= seqLen)
+                                    ? static_cast<int>(blockDim.x)
+                                    : (seqLen - t0);
+            AccT score = -sd::DataTypeUtils::max<AccT>();
+            if (static_cast<int>(threadIdx.x) < tileLen) {
+                const int pos = t0 + static_cast<int>(threadIdx.x);
+                const LongType kOffset = (kvHeadBase + pos) * headDim;
+                AccT dot = static_cast<AccT>(0);
+                for (int d = 0; d < headDim; ++d) {
+                    dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
+                }
+                dot *= attScale;
+                if (maskBuf != nullptr) {
+                    dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
+                }
+                score = dot;
+            }
+
+            const AccT reducedMax = sd::device::blockReduceMax(score, reductionBuf);
+            if (threadIdx.x == 0) sTileMax = reducedMax;
+            __syncthreads();
+
+            const AccT tileMax = sTileMax;
+            const AccT newMax = (t0 == 0) ? tileMax : (runningMax > tileMax ? runningMax : tileMax);
+            const AccT w = (static_cast<int>(threadIdx.x) < tileLen)
+                               ? sd::math::sd_exp<AccT, AccT>(score - newMax)
+                               : static_cast<AccT>(0);
+            tileBuf[threadIdx.x] = w;
+
+            const AccT reducedSum = sd::device::blockReduceSum(w, reductionBuf);
+            if (threadIdx.x == 0) sTileSum = reducedSum;
+            __syncthreads();
+
+            const AccT rescale =
+                (t0 == 0) ? static_cast<AccT>(0) : sd::math::sd_exp<AccT, AccT>(runningMax - newMax);
+            runningSum = runningSum * rescale + sTileSum;
+            runningMax = newMax;
+
+            int rIdx = 0;
+            for (int d = static_cast<int>(threadIdx.x); d < headDim; d += static_cast<int>(blockDim.x), ++rIdx) {
+                AccT acc = oAcc[rIdx] * rescale;
+                for (int p = 0; p < tileLen; ++p) {
+                    const LongType vOffset = (kvHeadBase + (t0 + p)) * headDim;
+                    acc += tileBuf[p] * static_cast<AccT>(updatedVBuf[vOffset + d]);
+                }
+                oAcc[rIdx] = acc;
+            }
+            __syncthreads();
         }
-        dot *= attScale;
 
-        if (maskBuf != nullptr) {
-            dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
+        const AccT invSum = static_cast<AccT>(1) / runningSum;
+        int rIdx = 0;
+        for (int d = static_cast<int>(threadIdx.x); d < headDim; d += static_cast<int>(blockDim.x), ++rIdx) {
+            qVec[d] = oAcc[rIdx] * invSum;
         }
-
-        if (dot > localMax) localMax = dot;
-    }
-
-    __shared__ AccT globalMax;
-    AccT reducedMax = sd::device::blockReduceMax(localMax, reductionBuf);
-    if (threadIdx.x == 0) globalMax = reducedMax;
-    __syncthreads();
-
-    // Second pass: compute exp(score - max) and sum
-    AccT localSum = static_cast<AccT>(0);
-    for (int pos = threadIdx.x; pos < seqLen; pos += blockDim.x) {
-        LongType kOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + pos) * headDim;
-        AccT dot = static_cast<AccT>(0);
-        for (int d = 0; d < headDim; ++d) {
-            dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
-        }
-        dot *= attScale;
-
-        if (maskBuf != nullptr) {
-            dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
-        }
-
-        AccT expVal = sd::math::sd_exp<AccT, AccT>(dot - globalMax);
-        localSum += expVal;
-    }
-
-    __shared__ AccT globalSum;
-    AccT reducedSum = sd::device::blockReduceSum(localSum, reductionBuf);
-    if (threadIdx.x == 0) globalSum = reducedSum;
-    __syncthreads();
-
-    AccT invSum = static_cast<AccT>(1) / globalSum;
-
-    // Step 5: Compute weighted sum of values
-    for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-        AccT acc = static_cast<AccT>(0);
-        for (int pos = 0; pos < seqLen; ++pos) {
-            LongType kOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + pos) * headDim;
-
-            // Recompute attention weight for this position
+        __syncthreads();
+    } else {
+        // Fallback for very wide headDim > 4 * blockDim.x: two-pass with tiled weights in tileBuf.
+        AccT localMax = -sd::DataTypeUtils::max<AccT>();
+        for (int pos = threadIdx.x; pos < seqLen; pos += blockDim.x) {
+            const LongType kOffset = (kvHeadBase + pos) * headDim;
             AccT dot = static_cast<AccT>(0);
-            for (int dd = 0; dd < headDim; ++dd) {
-                dot += qVec[dd] * static_cast<AccT>(updatedKBuf[kOffset + dd]);
+            for (int d = 0; d < headDim; ++d) {
+                dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
             }
             dot *= attScale;
             if (maskBuf != nullptr) {
                 dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
             }
-            AccT weight = sd::math::sd_exp<AccT, AccT>(dot - globalMax) * invSum;
-
-            LongType vOffset = ((batchIdx * numKvHeads + kvHeadIdx) * kvCacheMaxSeq + pos) * headDim;
-            acc += weight * static_cast<AccT>(updatedVBuf[vOffset + d]);
+            if (dot > localMax) localMax = dot;
         }
-        // Store in Q shared memory (reuse since Q is no longer needed)
-        qVec[d] = acc;
+
+        const AccT reducedMax = sd::device::blockReduceMax(localMax, reductionBuf);
+        if (threadIdx.x == 0) sTileMax = reducedMax;
+        __syncthreads();
+        const AccT globalMax = sTileMax;
+
+        AccT localSum = static_cast<AccT>(0);
+        for (int pos = threadIdx.x; pos < seqLen; pos += blockDim.x) {
+            const LongType kOffset = (kvHeadBase + pos) * headDim;
+            AccT dot = static_cast<AccT>(0);
+            for (int d = 0; d < headDim; ++d) {
+                dot += qVec[d] * static_cast<AccT>(updatedKBuf[kOffset + d]);
+            }
+            dot *= attScale;
+            if (maskBuf != nullptr) {
+                dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
+            }
+            localSum += sd::math::sd_exp<AccT, AccT>(dot - globalMax);
+        }
+
+        const AccT reducedSum = sd::device::blockReduceSum(localSum, reductionBuf);
+        if (threadIdx.x == 0) sTileSum = reducedSum;
+        __syncthreads();
+        const AccT invSum = static_cast<AccT>(1) / sTileSum;
+
+        for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
+            AccT acc = static_cast<AccT>(0);
+            for (int pos = 0; pos < seqLen; ++pos) {
+                const LongType kOffset = (kvHeadBase + pos) * headDim;
+                AccT dot = static_cast<AccT>(0);
+                for (int dd = 0; dd < headDim; ++dd) {
+                    dot += qVec[dd] * static_cast<AccT>(updatedKBuf[kOffset + dd]);
+                }
+                dot *= attScale;
+                if (maskBuf != nullptr) {
+                    dot += static_cast<AccT>(maskBuf[batchIdx * seqLen + pos]);
+                }
+                const AccT weight = sd::math::sd_exp<AccT, AccT>(dot - globalMax) * invSum;
+                acc += weight * static_cast<AccT>(updatedVBuf[kOffset + d]);
+            }
+            qVec[d] = acc;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     // Step 6: Output projection
     for (int j = threadIdx.x; j < hiddenDim; j += blockDim.x) {
@@ -440,9 +486,11 @@ static void launchDecoderMaskedMhaKernel(
     int numBlocks = static_cast<int>(mainDims.x);
     int threadsPerBlock = static_cast<int>(mainDims.y);
 
-    // Shared memory: qVec[headDim] + reductionBuf[numWarps], both accumulator-typed; the named z is a floor.
+    // Shared memory: qVec[headDim] + tileBuf[max(headDim, threadsPerBlock)] + reductionBuf[numWarps],
+    // all accumulator-typed; the named z is a floor.
     int numWarps = (threadsPerBlock + MHA_WARP_SIZE - 1) / MHA_WARP_SIZE;
-    size_t sharedMemSize = std::max<size_t>((config.headDim + numWarps) * sizeof(AccT), mainDims.z);
+    int tileBufCap = std::max(config.headDim, threadsPerBlock);
+    size_t sharedMemSize = std::max<size_t>((config.headDim + tileBufCap + numWarps) * sizeof(AccT), mainDims.z);
 
     decoderMaskedMhaKernel<T><<<numBlocks, threadsPerBlock, sharedMemSize, stream>>>(
         reinterpret_cast<const T*>(hiddenStates->specialBuffer()),

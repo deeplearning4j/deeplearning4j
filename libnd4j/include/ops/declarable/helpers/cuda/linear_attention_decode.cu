@@ -184,12 +184,47 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
     T*       oBase = output + b * oS0 + 0 * oS1 + h * oS2;  // + dv * oS3
 
     // -----------------------------------------------------------------
-    // Main loop over the V-dimension (one row of the state matrix per iter).
-    // Each iteration:
-    //   a) Update the state row:  state[dv, :] = decay * state[dv, :] + v_val * k[:]
-    //      in AccT, rounded to the state storage S once on the store.
-    //   b) Accumulate the output: out[dv] = q[:] · state[dv, :]
-    //      in AccT using warp/block reduction.
+    // Fast path for headDimK <= 256: each warp caches q[:] and k[:] once
+    // in registers (eliminating headDimV redundant global reads of Q/K)
+    // and warps process independent dv rows in parallel using pure
+    // register warpReduceSum (eliminating 2*headDimV block barriers).
+    // -----------------------------------------------------------------
+    if (headDimK <= 256) {
+        const int lane = static_cast<int>(threadIdx.x & (LA_WARP_SIZE - 1));
+        const int warpId = static_cast<int>(threadIdx.x >> 5);
+        const int numWarps = static_cast<int>(blockDim.x >> 5);
+
+        AccT qReg[8];
+        AccT kReg[8];
+        int regCount = 0;
+        for (LongType dk = lane; dk < headDimK; dk += LA_WARP_SIZE) {
+            qReg[regCount] = static_cast<AccT>(qBase[dk * qS3]);
+            kReg[regCount] = static_cast<AccT>(kBase[dk * kS3]);
+            ++regCount;
+        }
+
+        for (LongType dv = warpId; dv < headDimV; dv += numWarps) {
+            const AccT v_val = static_cast<AccT>(vBase[dv * vS3]);
+            S* sRow = sBase + dv * sS2;
+            AccT dot = static_cast<AccT>(0);
+
+            int c = 0;
+            for (LongType dk = lane; dk < headDimK; dk += LA_WARP_SIZE, ++c) {
+                const AccT s_new = decay * static_cast<AccT>(sRow[dk * sS3]) + v_val * kReg[c];
+                sRow[dk * sS3] = static_cast<S>(s_new);
+                dot += qReg[c] * s_new;
+            }
+
+            dot = sd::device::warpReduceSum<AccT>(dot);
+            if (lane == 0) {
+                oBase[dv * oS3] = static_cast<T>(dot);
+            }
+        }
+        return;
+    }
+
+    // -----------------------------------------------------------------
+    // General path for headDimK > 256: block-wide reduction per v-row.
     // -----------------------------------------------------------------
     for (LongType dv = 0; dv < headDimV; ++dv) {
         const AccT v_val = static_cast<AccT>(vBase[dv * vS3]);

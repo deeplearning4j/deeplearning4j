@@ -126,18 +126,108 @@ SD_KERNEL void rwkvWkv7Kernel(const T* r, const T* w, const T* k, const T* v, co
     }
 }
 
+// Register-resident WKV-6 kernel for S <= 64: keeps column j of state[b, h, :, j] in registers
+// across all Tn timesteps, eliminating the B*H*S*S stateAcc device allocation and 2*Tn global
+// state matrix HBM passes while preserving exact row-i ascending accumulation order.
+template <typename T>
+SD_KERNEL void rwkvWkv6RegKernel(const T* __restrict__ k, const T* __restrict__ v, const T* __restrict__ r,
+                                 const T* __restrict__ tf, const T* __restrict__ td, const T* state,
+                                 T* __restrict__ out, T* stateOut, LongType B, LongType Tn, LongType H, LongType S) {
+    using AccT = RwkvAccT<T>;
+    const LongType items = B * H * S;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType item = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; item < items; item += step) {
+        const LongType j = item % S;
+        const LongType bh = item / S;
+        const LongType b = bh / H, h = bh % H;
+        const T* stateIn = state + bh * S * S;
+        T* stateFinal = stateOut + bh * S * S;
+
+        AccT sCol[64];
+        for (LongType i = 0; i < S; i++) sCol[i] = static_cast<AccT>(stateIn[i * S + j]);
+
+        const T* tfHead = tf + h * S;
+        for (LongType t = 0; t < Tn; t++) {
+            const LongType base = ((b * Tn + t) * H + h) * S;
+            const AccT vj = static_cast<AccT>(v[base + j]);
+            AccT yj = static_cast<AccT>(0);
+            for (LongType i = 0; i < S; i++) {
+                const AccT ki = static_cast<AccT>(k[base + i]), ri = static_cast<AccT>(r[base + i]);
+                const AccT tfi = static_cast<AccT>(tfHead[i]), tdi = static_cast<AccT>(td[base + i]);
+                const AccT kv = ki * vj;
+                const AccT sPrev = sCol[i];
+                yj += ri * (tfi * kv + sPrev);
+                sCol[i] = tdi * sPrev + kv;
+            }
+            out[base + j] = static_cast<T>(yj);
+        }
+
+        for (LongType i = 0; i < S; i++) stateFinal[i * S + j] = static_cast<T>(sCol[i]);
+    }
+}
+
+// Register-resident WKV-7 kernel for S <= 64: keeps column j of state[b, h, :, j] in registers
+// across all Tn timesteps, eliminating the B*H*S*S stateAcc device allocation and 3*Tn global
+// state matrix HBM passes while preserving exact row-i ascending accumulation order.
+template <typename T>
+SD_KERNEL void rwkvWkv7RegKernel(const T* __restrict__ r, const T* __restrict__ w, const T* __restrict__ k,
+                                 const T* __restrict__ v, const T* __restrict__ a, const T* __restrict__ bb,
+                                 const T* state, T* __restrict__ out, T* stateOut, LongType B, LongType Tn,
+                                 LongType H, LongType S) {
+    using AccT = RwkvAccT<T>;
+    const LongType items = B * H * S;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType item = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; item < items; item += step) {
+        const LongType j = item % S;
+        const LongType bh = item / S;
+        const LongType b = bh / H, h = bh % H;
+        const T* stateIn = state + bh * S * S;
+        T* stateFinal = stateOut + bh * S * S;
+
+        AccT sCol[64];
+        for (LongType i = 0; i < S; i++) sCol[i] = static_cast<AccT>(stateIn[i * S + j]);
+
+        for (LongType t = 0; t < Tn; t++) {
+            const LongType base = ((b * Tn + t) * H + h) * S;
+            const AccT vj = static_cast<AccT>(v[base + j]);
+            AccT sa = static_cast<AccT>(0);
+            for (LongType i = 0; i < S; i++) sa += static_cast<AccT>(a[base + i]) * sCol[i];
+            AccT yj = static_cast<AccT>(0);
+            for (LongType i = 0; i < S; i++) {
+                const AccT ki = static_cast<AccT>(k[base + i]), wi = static_cast<AccT>(w[base + i]);
+                const AccT bi = static_cast<AccT>(bb[base + i]), ri = static_cast<AccT>(r[base + i]);
+                const AccT sNext = wi * sCol[i] + ki * vj + bi * sa;
+                sCol[i] = sNext;
+                yj += ri * sNext;
+            }
+            out[base + j] = static_cast<T>(yj);
+        }
+
+        for (LongType i = 0; i < S; i++) stateFinal[i * S + j] = static_cast<T>(sCol[i]);
+    }
+}
+
 template <typename T>
 static void rwkvWkv6Launch(LaunchContext* context, NDArray* k, NDArray* v, NDArray* r, NDArray* tf, NDArray* td,
                            NDArray* state, void* stateAcc, NDArray* output, NDArray* stateOut) {
     const LongType B = k->sizeAt(0), Tn = k->sizeAt(1), H = k->sizeAt(2), S = k->sizeAt(3);
     auto* stream = context->getCudaStream();
     const dim3 dims = getRwkvWkvDims(B * H * S);
-    rwkvWkv6Kernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
-        reinterpret_cast<const T*>(k->specialBuffer()), reinterpret_cast<const T*>(v->specialBuffer()),
-        reinterpret_cast<const T*>(r->specialBuffer()), reinterpret_cast<const T*>(tf->specialBuffer()),
-        reinterpret_cast<const T*>(td->specialBuffer()), reinterpret_cast<const T*>(state->specialBuffer()),
-        reinterpret_cast<RwkvAccT<T>*>(stateAcc), reinterpret_cast<T*>(output->specialBuffer()),
-        reinterpret_cast<T*>(stateOut->specialBuffer()), B, Tn, H, S);
+    if (S <= 64 && stateAcc == nullptr) {
+        rwkvWkv6RegKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+            reinterpret_cast<const T*>(k->specialBuffer()), reinterpret_cast<const T*>(v->specialBuffer()),
+            reinterpret_cast<const T*>(r->specialBuffer()), reinterpret_cast<const T*>(tf->specialBuffer()),
+            reinterpret_cast<const T*>(td->specialBuffer()), reinterpret_cast<const T*>(state->specialBuffer()),
+            reinterpret_cast<T*>(output->specialBuffer()), reinterpret_cast<T*>(stateOut->specialBuffer()),
+            B, Tn, H, S);
+    } else {
+        rwkvWkv6Kernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+            reinterpret_cast<const T*>(k->specialBuffer()), reinterpret_cast<const T*>(v->specialBuffer()),
+            reinterpret_cast<const T*>(r->specialBuffer()), reinterpret_cast<const T*>(tf->specialBuffer()),
+            reinterpret_cast<const T*>(td->specialBuffer()), reinterpret_cast<const T*>(state->specialBuffer()),
+            reinterpret_cast<RwkvAccT<T>*>(stateAcc), reinterpret_cast<T*>(output->specialBuffer()),
+            reinterpret_cast<T*>(stateOut->specialBuffer()), B, Tn, H, S);
+    }
     if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rwkv_wkv6 kernel failed");
 }
 
@@ -147,12 +237,21 @@ static void rwkvWkv7Launch(LaunchContext* context, NDArray* r, NDArray* w, NDArr
     const LongType B = k->sizeAt(0), Tn = k->sizeAt(1), H = k->sizeAt(2), S = k->sizeAt(3);
     auto* stream = context->getCudaStream();
     const dim3 dims = getRwkvWkvDims(B * H * S);
-    rwkvWkv7Kernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
-        reinterpret_cast<const T*>(r->specialBuffer()), reinterpret_cast<const T*>(w->specialBuffer()),
-        reinterpret_cast<const T*>(k->specialBuffer()), reinterpret_cast<const T*>(v->specialBuffer()),
-        reinterpret_cast<const T*>(a->specialBuffer()), reinterpret_cast<const T*>(b->specialBuffer()),
-        reinterpret_cast<const T*>(state->specialBuffer()), reinterpret_cast<RwkvAccT<T>*>(stateAcc),
-        reinterpret_cast<T*>(output->specialBuffer()), reinterpret_cast<T*>(stateOut->specialBuffer()), B, Tn, H, S);
+    if (S <= 64 && stateAcc == nullptr) {
+        rwkvWkv7RegKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+            reinterpret_cast<const T*>(r->specialBuffer()), reinterpret_cast<const T*>(w->specialBuffer()),
+            reinterpret_cast<const T*>(k->specialBuffer()), reinterpret_cast<const T*>(v->specialBuffer()),
+            reinterpret_cast<const T*>(a->specialBuffer()), reinterpret_cast<const T*>(b->specialBuffer()),
+            reinterpret_cast<const T*>(state->specialBuffer()), reinterpret_cast<T*>(output->specialBuffer()),
+            reinterpret_cast<T*>(stateOut->specialBuffer()), B, Tn, H, S);
+    } else {
+        rwkvWkv7Kernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+            reinterpret_cast<const T*>(r->specialBuffer()), reinterpret_cast<const T*>(w->specialBuffer()),
+            reinterpret_cast<const T*>(k->specialBuffer()), reinterpret_cast<const T*>(v->specialBuffer()),
+            reinterpret_cast<const T*>(a->specialBuffer()), reinterpret_cast<const T*>(b->specialBuffer()),
+            reinterpret_cast<const T*>(state->specialBuffer()), reinterpret_cast<RwkvAccT<T>*>(stateAcc),
+            reinterpret_cast<T*>(output->specialBuffer()), reinterpret_cast<T*>(stateOut->specialBuffer()), B, Tn, H, S);
+    }
     if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rwkv_wkv7 kernel failed");
 }
 
@@ -160,14 +259,17 @@ void rwkvWkv6(LaunchContext* context, NDArray* k, NDArray* v, NDArray* r, NDArra
               NDArray* state, NDArray* output, NDArray* stateOut) {
     const LongType B = k->sizeAt(0), H = k->sizeAt(2), S = k->sizeAt(3);
     if (B * H * S == 0) return;
-    const size_t accSize = DataTypeUtils::sizeOfElement(kernelspec::doubleOrFloat32Accumulator(k->dataType()));
 
     NDArray::prepareSpecialUse({output, stateOut}, {k, v, r, tf, td, state});
-    {
+    if (S <= 64) {
+        BUILD_SINGLE_SELECTOR(k->dataType(), rwkvWkv6Launch,
+                              (context, k, v, r, tf, td, state, nullptr, output, stateOut), SD_FLOAT_TYPES);
+    } else {
+        const size_t accSize = DataTypeUtils::sizeOfElement(kernelspec::doubleOrFloat32Accumulator(k->dataType()));
         PointersManager manager(context, "rwkvWkv6");
         void* stateAcc = manager.allocateDevMem(static_cast<size_t>(B * H * S * S) * accSize);
-        BUILD_SINGLE_SELECTOR(k->dataType(), rwkvWkv6Launch, (context, k, v, r, tf, td, state, stateAcc, output, stateOut),
-                              SD_FLOAT_TYPES);
+        BUILD_SINGLE_SELECTOR(k->dataType(), rwkvWkv6Launch,
+                              (context, k, v, r, tf, td, state, stateAcc, output, stateOut), SD_FLOAT_TYPES);
     }
     NDArray::registerSpecialUse({output, stateOut}, {k, v, r, tf, td, state});
 }
@@ -176,14 +278,17 @@ void rwkvWkv7(LaunchContext* context, NDArray* r, NDArray* w, NDArray* k, NDArra
               NDArray* b, NDArray* state, NDArray* output, NDArray* stateOut) {
     const LongType B = k->sizeAt(0), H = k->sizeAt(2), S = k->sizeAt(3);
     if (B * H * S == 0) return;
-    const size_t accSize = DataTypeUtils::sizeOfElement(kernelspec::doubleOrFloat32Accumulator(k->dataType()));
 
     NDArray::prepareSpecialUse({output, stateOut}, {r, w, k, v, a, b, state});
-    {
+    if (S <= 64) {
+        BUILD_SINGLE_SELECTOR(k->dataType(), rwkvWkv7Launch,
+                              (context, r, w, k, v, a, b, state, nullptr, output, stateOut), SD_FLOAT_TYPES);
+    } else {
+        const size_t accSize = DataTypeUtils::sizeOfElement(kernelspec::doubleOrFloat32Accumulator(k->dataType()));
         PointersManager manager(context, "rwkvWkv7");
         void* stateAcc = manager.allocateDevMem(static_cast<size_t>(B * H * S * S) * accSize);
-        BUILD_SINGLE_SELECTOR(k->dataType(), rwkvWkv7Launch, (context, r, w, k, v, a, b, state, stateAcc, output, stateOut),
-                              SD_FLOAT_TYPES);
+        BUILD_SINGLE_SELECTOR(k->dataType(), rwkvWkv7Launch,
+                              (context, r, w, k, v, a, b, state, stateAcc, output, stateOut), SD_FLOAT_TYPES);
     }
     NDArray::registerSpecialUse({output, stateOut}, {r, w, k, v, a, b, state});
 }

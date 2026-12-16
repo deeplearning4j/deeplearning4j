@@ -195,6 +195,149 @@ static void mamba2SsmTyped(NDArray* x, NDArray* A, NDArray* B, NDArray* C, NDArr
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// Fused register-resident Mamba-2 SSD kernel for N <= 128 and P <= blockDim.x:
+// Runs all L timesteps in a single launch with each thread holding one column
+// sCol[0..N-1] of state[b, h, :, p] in registers and sharing B[b, t, :] and
+// C[b, t, :] via static shared memory. Eliminates L-1 kernel launches, the
+// temporary stateAcc allocation/nullify/assign round-trips, and 2*L global
+// HBM passes over the [B, H, N, P] state matrix while remaining 0-ULP identical.
+// stateIn and stateOut are not __restrict__ because in-place reuse is safe.
+///////////////////////////////////////////////////////////////////////////////
+template <typename T>
+SD_KERNEL void mamba2SsmFusedRegKernel(
+    const T* __restrict__ x,
+    const T* __restrict__ A,
+    const T* __restrict__ B,
+    const T* __restrict__ C,
+    const T* __restrict__ dt,
+    const T* __restrict__ D,
+    const T* stateIn,
+    T* stateOut,
+    T* __restrict__ y,
+    const LongType Batch, const LongType L, const LongType H, const LongType N, const LongType P,
+    const int hasD,
+    const LongType xS0, const LongType xS1, const LongType xS2,
+    const LongType aS0,
+    const LongType bS0, const LongType bS1, const LongType bS2,
+    const LongType cS0, const LongType cS1, const LongType cS2,
+    const LongType dtS0, const LongType dtS1, const LongType dtS2,
+    const LongType dS0,
+    const LongType yS0, const LongType yS1, const LongType yS2,
+    const LongType siS0, const LongType siS1, const LongType siS2, const LongType siS3,
+    const LongType soS0, const LongType soS1, const LongType soS2, const LongType soS3) {
+
+  using AccT = kernelspec::DoubleOrFloat32AccT<T>;
+
+  const LongType bh = static_cast<LongType>(blockIdx.x);
+  if (bh >= Batch * H) return;
+
+  const LongType b = bh / H;
+  const LongType h = bh % H;
+  const LongType p = static_cast<LongType>(threadIdx.x);
+  const bool active = (p < P);
+
+  __shared__ AccT sB[128];
+  __shared__ AccT sC[128];
+
+  const AccT logA = static_cast<AccT>(A[h * aS0]);
+  const AccT dVal = hasD ? static_cast<AccT>(D[h * dS0]) : static_cast<AccT>(0);
+
+  AccT sCol[128];
+  if (active) {
+    if (stateIn != nullptr) {
+      const LongType siBase = b * siS0 + h * siS1 + p * siS3;
+      for (LongType n = 0; n < N; ++n) {
+        sCol[n] = static_cast<AccT>(stateIn[siBase + n * siS2]);
+      }
+    } else {
+      for (LongType n = 0; n < N; ++n) {
+        sCol[n] = static_cast<AccT>(0);
+      }
+    }
+  }
+
+  const LongType hp = h * P + p;
+  const LongType xBaseBH = b * xS0 + hp * xS2;
+  const LongType yBaseBH = b * yS0 + hp * yS2;
+  const LongType dtBaseBH = b * dtS0 + h * dtS2;
+  const LongType bBaseB = b * bS0;
+  const LongType cBaseB = b * cS0;
+
+  for (LongType t = 0; t < L; ++t) {
+    for (LongType n = static_cast<LongType>(threadIdx.x); n < N; n += static_cast<LongType>(blockDim.x)) {
+      sB[n] = static_cast<AccT>(B[bBaseB + t * bS1 + n * bS2]);
+      sC[n] = static_cast<AccT>(C[cBaseB + t * cS1 + n * cS2]);
+    }
+    __syncthreads();
+
+    if (active) {
+      const AccT dtVal = static_cast<AccT>(dt[dtBaseBH + t * dtS1]);
+      const AccT aBar = sd::math::sd_exp<AccT, AccT>(logA * dtVal);
+      const AccT xVal = static_cast<AccT>(x[xBaseBH + t * xS1]);
+
+      AccT yVal = static_cast<AccT>(0);
+      for (LongType n = 0; n < N; ++n) {
+        const AccT sNew = aBar * sCol[n] + sB[n] * dtVal * xVal;
+        sCol[n] = sNew;
+        yVal += sC[n] * sNew;
+      }
+      if (hasD) {
+        yVal += dVal * xVal;
+      }
+      y[yBaseBH + t * yS1] = static_cast<T>(yVal);
+    }
+
+    if (t + 1 < L) __syncthreads();
+  }
+
+  if (active) {
+    const LongType soBase = b * soS0 + h * soS1 + p * soS3;
+    for (LongType n = 0; n < N; ++n) {
+      stateOut[soBase + n * soS2] = static_cast<T>(sCol[n]);
+    }
+  }
+}
+
+template <typename T>
+static void mamba2SsmFusedRegTyped(NDArray* x, NDArray* A, NDArray* B, NDArray* C, NDArray* dt, NDArray* D,
+                                   NDArray* stateIn, NDArray* stateOut, NDArray* y,
+                                   LongType Batch, LongType L, LongType H, LongType N, LongType P,
+                                   cudaStream_t stream, unsigned int maxBlockThreads, unsigned int sharedBytes) {
+  if (Batch * H == 0) return;
+  const int numBlocks = static_cast<int>(Batch * H);
+  int threadsPerBlock = static_cast<int>(((P + 31) / 32) * 32);
+  if (threadsPerBlock < 32) threadsPerBlock = 32;
+  if (threadsPerBlock > static_cast<int>(maxBlockThreads)) threadsPerBlock = static_cast<int>(maxBlockThreads);
+
+  const LongType siS0 = stateIn != nullptr ? stateIn->strideAt(0) : 0;
+  const LongType siS1 = stateIn != nullptr ? stateIn->strideAt(1) : 0;
+  const LongType siS2 = stateIn != nullptr ? stateIn->strideAt(2) : 0;
+  const LongType siS3 = stateIn != nullptr ? stateIn->strideAt(3) : 0;
+
+  mamba2SsmFusedRegKernel<T><<<numBlocks, threadsPerBlock, sharedBytes, stream>>>(
+      reinterpret_cast<const T*>(x->specialBuffer()),
+      reinterpret_cast<const T*>(A->specialBuffer()),
+      reinterpret_cast<const T*>(B->specialBuffer()),
+      reinterpret_cast<const T*>(C->specialBuffer()),
+      reinterpret_cast<const T*>(dt->specialBuffer()),
+      D != nullptr ? reinterpret_cast<const T*>(D->specialBuffer()) : nullptr,
+      stateIn != nullptr ? reinterpret_cast<const T*>(stateIn->specialBuffer()) : nullptr,
+      reinterpret_cast<T*>(stateOut->specialBuffer()),
+      reinterpret_cast<T*>(y->specialBuffer()),
+      Batch, L, H, N, P, D != nullptr ? 1 : 0,
+      x->strideAt(0), x->strideAt(1), x->strideAt(2),
+      A->strideAt(0),
+      B->strideAt(0), B->strideAt(1), B->strideAt(2),
+      C->strideAt(0), C->strideAt(1), C->strideAt(2),
+      dt->strideAt(0), dt->strideAt(1), dt->strideAt(2),
+      D != nullptr ? D->strideAt(0) : 0,
+      y->strideAt(0), y->strideAt(1), y->strideAt(2),
+      siS0, siS1, siS2, siS3,
+      stateOut->strideAt(0), stateOut->strideAt(1), stateOut->strideAt(2), stateOut->strideAt(3));
+  DebugHelper::checkGlobalErrorCode("mamba2SsmFusedRegKernel failed");
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // Public interface
 ///////////////////////////////////////////////////////////////////////////////
 void mamba2Ssm(LaunchContext* context,
@@ -222,21 +365,30 @@ void mamba2Ssm(LaunchContext* context,
 
   auto stream = context->getCudaStream();
 
-  // The working state, [B, H, N, P] in the accumulator: zero, then stateIn when provided. It is rounded into
-  // stateOut once, after the last timestep.
-  std::vector<LongType> stateShape = {Batch, H, N, P};
-  NDArray stateAcc('c', stateShape, kernelspec::doubleOrFloat32Accumulator(x->dataType()), context);
-  stateAcc.nullify();
-  if (stateIn != nullptr) stateAcc.assign(stateIn);
-  // stateAcc is read-modify-write (every timestep reads and rewrites the working state): in both lists.
-  NDArray::prepareSpecialUse({&stateAcc}, {&stateAcc});
+  // Fast path: register-resident fused recurrence for N <= 128 and P <= maxBlockThreads
+  // (requires matching storage dtype on stateIn/stateOut/x).
+  const bool typesMatch =
+      (stateOut->dataType() == x->dataType()) && (stateIn == nullptr || stateIn->dataType() == x->dataType());
+  if (typesMatch && N > 0 && N <= 128 && P > 0 && P <= static_cast<LongType>(ssmDims.y)) {
+    BUILD_SINGLE_SELECTOR(x->dataType(), mamba2SsmFusedRegTyped,
+                          (x, A, B, C, dt, D, stateIn, stateOut, y, Batch, L, H, N, P, *stream, ssmDims.y, ssmDims.z),
+                          SD_FLOAT_TYPES);
+  } else {
+    // General fallback: working state [B, H, N, P] in the accumulator.
+    std::vector<LongType> stateShape = {Batch, H, N, P};
+    NDArray stateAcc('c', stateShape, kernelspec::doubleOrFloat32Accumulator(x->dataType()), context);
+    stateAcc.nullify();
+    if (stateIn != nullptr) stateAcc.assign(stateIn);
+    // stateAcc is read-modify-write (every timestep reads and rewrites the working state): in both lists.
+    NDArray::prepareSpecialUse({&stateAcc}, {&stateAcc});
 
-  BUILD_SINGLE_SELECTOR(x->dataType(), mamba2SsmTyped,
-                        (x, A, B, C, dt, D, &stateAcc, y, Batch, L, H, N, P, *stream, ssmDims.y, ssmDims.z),
-                        SD_FLOAT_TYPES);
+    BUILD_SINGLE_SELECTOR(x->dataType(), mamba2SsmTyped,
+                          (x, A, B, C, dt, D, &stateAcc, y, Batch, L, H, N, P, *stream, ssmDims.y, ssmDims.z),
+                          SD_FLOAT_TYPES);
 
-  NDArray::registerSpecialUse({&stateAcc}, {&stateAcc});
-  stateOut->assign(&stateAcc);
+    NDArray::registerSpecialUse({&stateAcc}, {&stateAcc});
+    stateOut->assign(&stateAcc);
+  }
 
   NDArray::registerSpecialUse({y, stateOut}, {x, A, B, C, dt});
   if (D != nullptr) NDArray::registerSpecialUse({}, {D});

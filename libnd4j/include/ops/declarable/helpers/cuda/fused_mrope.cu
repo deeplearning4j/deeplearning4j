@@ -56,11 +56,9 @@ using MRopeAccT = kernelspec::ExactDoubleOrFloat32AccT<T, P>;
 // storage before the last of them.
 
 /**
- * M-RoPE kernel, HF transformers semantics (matches cpu/fused_mrope.cpp): one thread per (batch*seq, head, pair p).
- * Pair p rotates (p, p + headDim/2) by position * 1/freqBase^(2p/headDim), the position taken from the stream
- * mropeStreamOfPair assigns p in the contiguous or interleaved layout (sections count pairs, summing to headDim/2).
- * sd_pow/sd_cos/sd_sin, not the __powf/__sincosf intrinsics: the angle grows with the position and the intrinsics
- * lose accuracy as it does.
+ * M-RoPE kernel, HF transformers semantics (matches cpu/fused_mrope.cpp): one thread per (batch*seq, pair p),
+ * looping across all heads so ropeInverseFrequency/sd_cos/sd_sin are evaluated once per (token, pair) instead
+ * of heads times (32x fewer transcendental evaluations with 0-ULP bit-identical output).
  */
 template <typename T, typename P>
 SD_KERNEL static void fusedMRoPEKernel(
@@ -76,27 +74,29 @@ SD_KERNEL static void fusedMRoPEKernel(
 
   const LongType halfDim = headDim / 2;
   const LongType tid   = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= tokens * heads * halfDim) return;
+  if (tid >= tokens * halfDim) return;
 
-  // Decompose the linear index (pair fastest, then head, then flattened batch*seq).
-  LongType rem = tid;
-  const LongType p     = rem % halfDim;  rem /= halfDim;
-  const LongType h     = rem % heads;    rem /= heads;
-  const LongType token = rem;
+  const LongType token = tid / halfDim;
+  const LongType p     = tid - token * halfDim;
 
   const int stream = mropeStreamOfPair(p, sectionT, sectionH, sectionW, interleaved);
   const P* positions = stream == 0 ? posT : (stream == 1 ? posH : posW);
   const AccT angle = static_cast<AccT>(positions[token]) *
                      ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(1),
                                                 static_cast<AccT>(p), static_cast<AccT>(headDim));
+  const AccT cosVal = sd::math::sd_cos<AccT, AccT>(angle);
+  const AccT sinVal = sd::math::sd_sin<AccT, AccT>(angle);
 
-  const LongType idx1 = (token * heads + h) * headDim + p;
-  const LongType idx2 = idx1 + halfDim;
-  AccT first, second;
-  ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]),
-                       sd::math::sd_cos<AccT, AccT>(angle), sd::math::sd_sin<AccT, AccT>(angle), first, second);
-  output[idx1] = static_cast<T>(first);
-  output[idx2] = static_cast<T>(second);
+  const LongType tokenBase = token * heads * headDim + p;
+  for (LongType h = 0; h < heads; ++h) {
+    const LongType idx1 = tokenBase + h * headDim;
+    const LongType idx2 = idx1 + halfDim;
+    AccT first, second;
+    ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]),
+                         cosVal, sinVal, first, second);
+    output[idx1] = static_cast<T>(first);
+    output[idx2] = static_cast<T>(second);
+  }
 }
 
 template <typename T, typename P>
@@ -126,14 +126,14 @@ static void fusedMRoPE_(
   const P* posHBuffer = reinterpret_cast<const P*>(posH->specialBuffer());
   const P* posWBuffer = reinterpret_cast<const P*>(posW->specialBuffer());
 
-  const LongType totalElements = tokens * heads * halfDim;
-  if (totalElements <= 0) return;  // empty input: a zero-block launch is invalid
+  if (tokens * heads * halfDim <= 0) return;  // empty input: a zero-block launch is invalid
+  const LongType totalPairs = tokens * halfDim;
   const dim3 dims         = getLaunchDims("fused_mrope");
   const unsigned int blockSize = dims.y;
   if (blockSize == 0) {
     THROW_EXCEPTION("fusedMRoPE: launch dims for fused_mrope have a zero block size");
   }
-  const LongType blocks = (totalElements + blockSize - 1) / static_cast<LongType>(blockSize);
+  const LongType blocks = (totalPairs + blockSize - 1) / static_cast<LongType>(blockSize);
   if (blocks > 0x7FFFFFFFLL) {
     THROW_EXCEPTION("fusedMRoPE: element count exceeds the maximum CUDA grid size");
   }
