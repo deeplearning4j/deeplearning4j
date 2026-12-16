@@ -28,7 +28,9 @@ runs:
       run: |
         PATCH_FILE="${GITHUB_WORKSPACE}/.github/patches/sccache-retry.patch"
         if [ -f "$PATCH_FILE" ]; then
-          FULL_HASH=$(sha256sum "$PATCH_FILE" | cut -d' ' -f1)
+          # Read via stdin so MSYS2 sha256sum never prepends a leading `\`
+          # when GITHUB_WORKSPACE contains Windows backslashes.
+          FULL_HASH=$(sha256sum < "$PATCH_FILE" | cut -d' ' -f1)
           HASH=$(printf '%s' "$FULL_HASH" | cut -c1-16)
         else
           FULL_HASH="no-patch"

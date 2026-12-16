@@ -1372,6 +1372,12 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("SCCACHE_NVCC_CACHE_OUTER", retry_patch)
         self.assertIn("-U__CUDA_ARCH__", retry_patch)
         self.assertIn("nvcc_outer_cache_plan", retry_patch)
+        self.assertIn("--- a/src/cache/cache.rs", retry_patch)
+        self.assertIn('format!("preprocessor-cache/{}", normalize_key(key))', retry_patch)
+        self.assertIn("--- a/src/cache/s3.rs", retry_patch)
+        self.assertIn("--- a/src/compiler/c.rs", retry_patch)
+        self.assertIn('slice[1..].starts_with(b"line ")', retry_patch)
+        self.assertIn("--- a/src/compiler/preprocessor_cache.rs", retry_patch)
         for operating_system in ("linux", "windows", "macos"):
             action = (
                 ROOT / f".github/actions/setup-sccache-{operating_system}/action.yml"
@@ -1379,6 +1385,10 @@ class WorkflowMatrixTests(unittest.TestCase):
             self.assertIn("--features gha,azure,s3 --no-default-features", action)
             self.assertIn("gha-azure-s3", action)
             self.assertIn("sccache.patch-sha256", action)
+        windows_action = (
+            ROOT / ".github/actions/setup-sccache-windows/action.yml"
+        ).read_text()
+        self.assertIn('sha256sum < "$PATCH_FILE"', windows_action)
         linux_action = (
             ROOT / ".github/actions/setup-sccache-linux/action.yml"
         ).read_text()

@@ -639,3 +639,565 @@
 +        assert_eq!(Cacheable::Yes, enabled_cacheable);
 +    }
  }
+
+--- a/src/cache/cache.rs
++++ b/src/cache/cache.rs
+@@ -376,6 +376,39 @@ impl Storage for RemoteStorage {
+ 
+         Ok(start.elapsed())
+     }
++
++    async fn get_preprocessor_cache_entry(
++        &self,
++        key: &str,
++    ) -> Result<Option<Box<dyn crate::lru_disk_cache::ReadSeek>>> {
++        let path = format!("preprocessor-cache/{}", normalize_key(key));
++        match self.operator.read(&path).await {
++            Ok(res) => Ok(Some(Box::new(io::Cursor::new(res.to_bytes().to_vec())))),
++            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
++            Err(e) => {
++                warn!(
++                    "Got unexpected error reading preprocessor cache entry: {:?}",
++                    e
++                );
++                Ok(None)
++            }
++        }
++    }
++
++    async fn put_preprocessor_cache_entry(
++        &self,
++        key: &str,
++        preprocessor_cache_entry: PreprocessorCacheEntry,
++    ) -> Result<()> {
++        if self.rw_mode == CacheMode::ReadOnly {
++            return Err(anyhow!("Cannot write to a read-only cache"));
++        }
++        let mut buf = Vec::new();
++        preprocessor_cache_entry.serialize_to(&mut buf)?;
++        let path = format!("preprocessor-cache/{}", normalize_key(key));
++        self.operator.write(&path, buf).await?;
++        Ok(())
++    }
+ }
+ 
+ /// Build a single cache storage from CacheType
+@@ -781,4 +814,161 @@ mod test {
+             Err(err) => assert_eq!(err.to_string(), "storage is read-only"),
+         }
+     }
++
++    #[test]
++    #[cfg(feature = "s3")]
++    fn test_remote_storage_preprocessor_cache_entry_round_trip() {
++        use std::collections::HashMap;
++        use std::sync::{Arc, Mutex};
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        let runtime = tokio::runtime::Runtime::new().unwrap();
++        runtime.block_on(async move {
++            let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let addr = listener.local_addr().unwrap();
++            let server_store = Arc::clone(&store);
++            let server = tokio::spawn(async move {
++                while let Ok((mut sock, _)) = listener.accept().await {
++                    let store = Arc::clone(&server_store);
++                    tokio::spawn(async move {
++                        let mut buf = Vec::new();
++                        let mut tmp = [0u8; 4096];
++                        let header_end = loop {
++                            let n = sock.read(&mut tmp).await.unwrap_or(0);
++                            if n == 0 {
++                                return;
++                            }
++                            buf.extend_from_slice(&tmp[..n]);
++                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
++                                break pos + 4;
++                            }
++                        };
++                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
++                        let mut lines = header_str.lines();
++                        let req_line = lines.next().unwrap_or("");
++                        let mut parts = req_line.split_whitespace();
++                        let method = parts.next().unwrap_or("");
++                        let path = parts.next().unwrap_or("").to_string();
++                        let content_len: usize = lines
++                            .find_map(|l| {
++                                let (k, v) = l.split_once(':')?;
++                                k.eq_ignore_ascii_case("content-length")
++                                    .then(|| v.trim().parse().ok())
++                                    .flatten()
++                            })
++                            .unwrap_or(0);
++                        while buf.len() < header_end + content_len {
++                            let n = sock.read(&mut tmp).await.unwrap_or(0);
++                            if n == 0 {
++                                break;
++                            }
++                            buf.extend_from_slice(&tmp[..n]);
++                        }
++                        let body = buf[header_end..header_end + content_len].to_vec();
++                        match method {
++                            "PUT" => {
++                                store.lock().unwrap().insert(path, body);
++                                let _ = sock
++                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                                    .await;
++                            }
++                            "GET" => {
++                                let found = store.lock().unwrap().get(&path).cloned();
++                                if let Some(val) = found {
++                                    let resp = format!(
++                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                                        val.len()
++                                    );
++                                    let _ = sock.write_all(resp.as_bytes()).await;
++                                    let _ = sock.write_all(&val).await;
++                                } else {
++                                    let _ = sock
++                                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                                        .await;
++                                }
++                            }
++                            _ => {
++                                let _ = sock
++                                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                                    .await;
++                            }
++                        }
++                    });
++                }
++            });
++
++            let operator = crate::cache::s3::S3Cache::new(
++                "test-bucket".to_string(),
++                "compiler-cache/v1".to_string(),
++                true,
++            )
++            .with_region(Some("us-east-1".to_string()))
++            .with_endpoint(Some(format!("http://{}", addr)))
++            .with_use_ssl(Some(false))
++            .build()
++            .expect("Failed to create S3 cache operator");
++
++            let storage = RemoteStorage::new(operator.clone(), vec![], CacheMode::ReadWrite);
++            let ro_storage = RemoteStorage::new(operator, vec![], CacheMode::ReadOnly);
++
++            let key = "0123456789abcdef0123456789abcdef";
++            assert!(
++                storage
++                    .get_preprocessor_cache_entry(key)
++                    .await
++                    .unwrap()
++                    .is_none(),
++                "missing remote preprocessor cache entry must return Ok(None)"
++            );
++
++            let tempdir = tempfile::tempdir().unwrap();
++            let header = tempdir.path().join("hdr.h");
++            std::fs::write(&header, b"int x = 1;\n").unwrap();
++            let digest = crate::util::Digest::reader_sync(std::fs::File::open(&header).unwrap())
++                .unwrap();
++
++            let mut entry = PreprocessorCacheEntry::new();
++            entry.add_result(
++                std::time::SystemTime::now(),
++                "obj_digest_1",
++                vec![(digest, header.clone())],
++            );
++
++            assert_eq!(
++                ro_storage
++                    .put_preprocessor_cache_entry(key, entry.clone())
++                    .await
++                    .unwrap_err()
++                    .to_string(),
++                "Cannot write to a read-only cache"
++            );
++
++            storage
++                .put_preprocessor_cache_entry(key, entry)
++                .await
++                .unwrap();
++
++            // Must not collide with normal compiled-object cache keys.
++            assert!(matches!(storage.get(key).await.unwrap(), Cache::Miss));
++
++            // Round-trip read back from remote S3 storage (simulating a fresh ephemeral CI runner).
++            let mut seekable = storage
++                .get_preprocessor_cache_entry(key)
++                .await
++                .unwrap()
++                .expect("remote preprocessor cache entry must hit");
++            let mut raw = Vec::new();
++            seekable.read_to_end(&mut raw).unwrap();
++            let mut decoded = PreprocessorCacheEntry::read(&raw).unwrap();
++            let mut updated = false;
++            let hit = decoded.lookup_result_digest(
++                crate::config::PreprocessorCacheModeConfig::activated(),
++                &mut updated,
++            );
++            assert_eq!(hit.as_deref(), Some("obj_digest_1"));
++
++            server.abort();
++        });
++    }
+ }
+--- a/src/cache/s3.rs
++++ b/src/cache/s3.rs
+@@ -11,8 +11,9 @@
+ // limitations under the License.
+ 
+ use opendal::Operator;
+-use opendal::layers::{HttpClientLayer, LoggingLayer};
++use opendal::layers::{HttpClientLayer, LoggingLayer, RetryLayer, TimeoutLayer};
+ use opendal::services::S3;
++use std::time::Duration;
+ 
+ use crate::errors::*;
+ 
+@@ -123,6 +124,18 @@ impl S3Cache {
+         }
+ 
+         let op = Operator::new(builder)?
++            .layer(
++                TimeoutLayer::new()
++                    .with_timeout(Duration::from_secs(30))
++                    .with_io_timeout(Duration::from_secs(30)),
++            )
++            .layer(
++                RetryLayer::new()
++                    .with_max_times(3)
++                    .with_min_delay(Duration::from_millis(500))
++                    .with_max_delay(Duration::from_secs(5))
++                    .with_jitter(),
++            )
+             .layer(HttpClientLayer::new(set_user_agent()))
+             .layer(LoggingLayer::default())
+             .finish();
+--- a/src/compiler/c.rs
++++ b/src/compiler/c.rs
+@@ -459,6 +459,7 @@ where
+             None
+         };
+ 
++        let mut existing_preprocessor_cache_entry: Option<PreprocessorCacheEntry> = None;
+         let (preprocessor_output, include_files) = if needs_preprocessing {
+             if let Some(preprocessor_key) = &preprocessor_key {
+                 if cache_control == CacheControl::Default {
+@@ -468,61 +469,74 @@ where
+                     {
+                         let mut buf = vec![];
+                         seekable.read_to_end(&mut buf)?;
+-                        let mut preprocessor_cache_entry = PreprocessorCacheEntry::read(&buf)?;
+-                        let mut updated = false;
+-                        let hit = preprocessor_cache_entry
+-                            .lookup_result_digest(preprocessor_cache_mode_config, &mut updated);
+-
+-                        let mut update_failed = false;
+-                        if updated {
+-                            // Time macros have been found, we need to update
+-                            // the preprocessor cache entry. See [`PreprocessorCacheEntry::result_matches`].
+-                            debug!(
+-                                "Preprocessor cache updated because of time macros: {preprocessor_key}"
+-                            );
+-
+-                            if let Err(e) = storage
+-                                .put_preprocessor_cache_entry(
+-                                    preprocessor_key,
+-                                    preprocessor_cache_entry,
+-                                )
+-                                .await
+-                            {
+-                                debug!("Failed to update preprocessor cache: {}", e);
+-                                update_failed = true;
++                        let parsed_entry = match PreprocessorCacheEntry::read(&buf) {
++                            Ok(entry) => Some(entry),
++                            Err(e) => {
++                                warn!(
++                                    "Ignoring unreadable preprocessor cache entry {}: {}",
++                                    preprocessor_key, e
++                                );
++                                None
+                             }
+-                        }
+-
+-                        if !update_failed {
+-                            if let Some(key) = hit {
+-                                debug!("Preprocessor cache hit: {preprocessor_key}");
+-                                // A compiler binary may be a symlink to another and
+-                                // so has the same digest, but that means
+-                                // the toolchain will not contain the correct path
+-                                // to invoke the compiler! Add the compiler
+-                                // executable path to try and prevent this
+-                                let weak_toolchain_key = format!(
+-                                    "{}-{}",
+-                                    self.executable.to_string_lossy(),
+-                                    self.executable_digest
++                        };
++                        if let Some(mut preprocessor_cache_entry) = parsed_entry {
++                            let mut updated = false;
++                            let hit = preprocessor_cache_entry
++                                .lookup_result_digest(preprocessor_cache_mode_config, &mut updated);
++
++                            let mut update_failed = false;
++                            if updated {
++                                // Time macros have been found, we need to update
++                                // the preprocessor cache entry. See [`PreprocessorCacheEntry::result_matches`].
++                                debug!(
++                                    "Preprocessor cache updated because of time macros: {preprocessor_key}"
+                                 );
+-                                return Ok(HashResult {
+-                                    key,
+-                                    compilation: Box::new(CCompilation {
+-                                        parsed_args: self.parsed_args.clone(),
+-                                        is_locally_preprocessed: false,
+-                                        #[cfg(feature = "dist-client")]
+-                                        preprocessed_input: PREPROCESSING_SKIPPED_COMPILE_POISON
+-                                            .to_vec(),
+-                                        executable: self.executable.clone(),
+-                                        compiler: self.compiler.to_owned(),
+-                                        cwd: cwd.clone(),
+-                                        env_vars: env_vars.clone(),
+-                                    }),
+-                                    weak_toolchain_key,
+-                                });
+-                            } else {
+-                                debug!("Preprocessor cache miss: {preprocessor_key}");
++
++                                if let Err(e) = storage
++                                    .put_preprocessor_cache_entry(
++                                        preprocessor_key,
++                                        preprocessor_cache_entry.clone(),
++                                    )
++                                    .await
++                                {
++                                    debug!("Failed to update preprocessor cache: {}", e);
++                                    update_failed = true;
++                                }
++                            }
++
++                            if !update_failed {
++                                if let Some(key) = hit {
++                                    debug!("Preprocessor cache hit: {preprocessor_key}");
++                                    // A compiler binary may be a symlink to another and
++                                    // so has the same digest, but that means
++                                    // the toolchain will not contain the correct path
++                                    // to invoke the compiler! Add the compiler
++                                    // executable path to try and prevent this
++                                    let weak_toolchain_key = format!(
++                                        "{}-{}",
++                                        self.executable.to_string_lossy(),
++                                        self.executable_digest
++                                    );
++                                    return Ok(HashResult {
++                                        key,
++                                        compilation: Box::new(CCompilation {
++                                            parsed_args: self.parsed_args.clone(),
++                                            is_locally_preprocessed: false,
++                                            #[cfg(feature = "dist-client")]
++                                            preprocessed_input:
++                                                PREPROCESSING_SKIPPED_COMPILE_POISON.to_vec(),
++                                            executable: self.executable.clone(),
++                                            compiler: self.compiler.to_owned(),
++                                            cwd: cwd.clone(),
++                                            env_vars: env_vars.clone(),
++                                        }),
++                                        weak_toolchain_key,
++                                    });
++                                } else {
++                                    debug!("Preprocessor cache miss: {preprocessor_key}");
++                                    existing_preprocessor_cache_entry =
++                                        Some(preprocessor_cache_entry);
++                                }
+                             }
+                         }
+                     }
+@@ -640,7 +654,8 @@ where
+         // Cache the preprocessing step
+         if let Some(preprocessor_key) = preprocessor_key {
+             if !include_files.is_empty() {
+-                let mut preprocessor_cache_entry = PreprocessorCacheEntry::new();
++                let mut preprocessor_cache_entry = existing_preprocessor_cache_entry
++                    .unwrap_or_else(PreprocessorCacheEntry::new);
+                 let mut files: Vec<_> = include_files
+                     .into_iter()
+                     .map(|(path, digest)| (digest, path))
+@@ -748,8 +763,8 @@ fn process_preprocessed_file(
+         && ((slice[1] == b' ' && slice[2] >= b'0' && slice[2] <= b'9')
+             // GCC precompiled header:
+             || slice[1..].starts_with(PRAGMA_GCC_PCH_PREPROCESS)
+-            // HP/AIX:
+-            || (&slice[1..5] == b"line "))
++            // HP/AIX/MSVC/NVCC:
++            || slice[1..].starts_with(b"line "))
+         && (start == 0 || bytes[start - 1] == b'\n')
+         {
+             match process_preprocessor_line(
+@@ -913,14 +928,35 @@ fn process_preprocessor_line(
+             None => include_path,
+         }
+     } else {
+-        let path_buf = decode_path(include_path)?;
++        // C/C++ preprocessor `#` / `#line` filenames are C string literals where
++        // backslashes are escaped as `\\` (standard in MSVC `cl /E` and Windows `nvcc -E`).
++        let unescaped: Cow<'_, [u8]> = if include_path.windows(2).any(|w| w == b"\\\\") {
++            let mut out = Vec::with_capacity(include_path.len());
++            let mut i = 0;
++            while i < include_path.len() {
++                if i + 1 < include_path.len()
++                    && include_path[i] == b'\\'
++                    && include_path[i + 1] == b'\\'
++                {
++                    out.push(b'\\');
++                    i += 2;
++                } else {
++                    out.push(include_path[i]);
++                    i += 1;
++                }
++            }
++            Cow::Owned(out)
++        } else {
++            Cow::Borrowed(include_path)
++        };
++        let path_buf = decode_path(&unescaped)?;
+         let normalized = normalize_path(&path_buf);
+-        if normalized == path_buf {
++        if &*unescaped == include_path && normalized == path_buf {
+             // `None` is a marker that the normalization is the same
+             normalized_include_paths.insert(include_path.to_owned(), None);
+             include_path
+         } else {
+-            let mut encoded = Vec::with_capacity(include_path.len());
++            let mut encoded = Vec::with_capacity(unescaped.len());
+             encode_path(&mut encoded, &normalized)?;
+             normalized_include_paths.insert(include_path.to_owned(), Some(encoded));
+             // No entry API on hashmaps, so we need to query again
+@@ -2230,4 +2266,68 @@ mod test {
+             "a93900c371d997927c5bc568ea538bed59ae5c960021dcfe7b0b369da5267528",
+         );
+     }
++
++    #[test]
++    fn test_process_preprocessed_file_parses_hash_line_directives() {
++        let mut bytes =
++            b"#line 1 \"/inc/header_a.h\"\r\nint a;\r\n#line 42\r\n#line 7 \"/inc/sub\\\\header_b.h\"\r\n"
++                .to_vec();
++        let mut include_files = HashMap::new();
++        let expected_a = normalize_path(Path::new("/inc/header_a.h"));
++        let expected_b = normalize_path(Path::new(r"/inc/sub\header_b.h"));
++        let fs_impl = TestFs {
++            metadata_results: Mutex::new(
++                [
++                    (
++                        expected_a.clone(),
++                        PreprocessorFileMetadata {
++                            is_dir: false,
++                            is_file: true,
++                            modified: Some(Timestamp::new(1, 0)),
++                            ctime_or_creation: None,
++                        },
++                    ),
++                    (
++                        expected_b.clone(),
++                        PreprocessorFileMetadata {
++                            is_dir: false,
++                            is_file: true,
++                            modified: Some(Timestamp::new(1, 0)),
++                            ctime_or_creation: None,
++                        },
++                    ),
++                ]
++                .into_iter()
++                .collect(),
++            ),
++            open_results: Mutex::new(
++                [
++                    (
++                        expected_a.clone(),
++                        Box::new(&b"hdr_a"[..]) as Box<dyn std::io::Read>,
++                    ),
++                    (
++                        expected_b.clone(),
++                        Box::new(&b"hdr_b"[..]) as Box<dyn std::io::Read>,
++                    ),
++                ]
++                .into_iter()
++                .collect(),
++            ),
++        };
++        let ok = process_preprocessed_file(
++            Path::new("/src/main.cu"),
++            Path::new("/src"),
++            &mut bytes,
++            &mut include_files,
++            PreprocessorCacheModeConfig::activated(),
++            std::time::SystemTime::now(),
++            fs_impl,
++        )
++        .unwrap();
++        assert!(ok);
++        assert_eq!(include_files.len(), 2);
++        assert!(include_files.contains_key(&expected_a));
++        assert!(include_files.contains_key(&expected_b));
++    }
+ }
+--- a/src/compiler/preprocessor_cache.rs
++++ b/src/compiler/preprocessor_cache.rs
+@@ -254,7 +254,11 @@ impl PreprocessorCacheEntry {
+ 
+             if config.ignore_time_macros {
+                 match Digest::reader_sync(file) {
+-                    Ok(new_digest) => return include.digest == new_digest,
++                    Ok(new_digest) => {
++                        if include.digest != new_digest {
++                            return false;
++                        }
++                    }
+                     Err(e) => {
+                         debug!(
+                             "{} is in a preprocessor cache entry but can't be read ({})",
+@@ -772,4 +776,42 @@ mod test {
+             "Hashes should be different without basedirs for files in different directories"
+         );
+     }
++
++    #[test]
++    fn test_lookup_result_digest_ignore_time_macros_checks_all_includes() {
++        let tempdir = tempfile::tempdir().unwrap();
++        let hdr1 = tempdir.path().join("a.h");
++        let hdr2 = tempdir.path().join("b.h");
++        std::fs::write(&hdr1, b"int a = 1;\n").unwrap();
++        std::fs::write(&hdr2, b"int b = 2;\n").unwrap();
++        let d1 = Digest::reader_sync(std::fs::File::open(&hdr1).unwrap()).unwrap();
++        let d2 = Digest::reader_sync(std::fs::File::open(&hdr2).unwrap()).unwrap();
++
++        let mut entry = PreprocessorCacheEntry::new();
++        entry.add_result(
++            SystemTime::now(),
++            "obj_key",
++            vec![(d1, hdr1.clone()), (d2, hdr2.clone())],
++        );
++
++        let cfg = PreprocessorCacheModeConfig {
++            use_preprocessor_cache_mode: true,
++            file_stat_matches: false,
++            ignore_time_macros: true,
++            ..Default::default()
++        };
++        let mut updated = false;
++        assert_eq!(
++            entry.lookup_result_digest(cfg, &mut updated).as_deref(),
++            Some("obj_key")
++        );
++
++        // Mutate the second include with the SAME byte length so size check passes.
++        std::fs::write(&hdr2, b"int b = 9;\n").unwrap();
++        assert_eq!(
++            entry.lookup_result_digest(cfg, &mut updated),
++            None,
++            "mutated second include must invalidate lookup even when ignore_time_macros=true"
++        );
++    }
+ }
