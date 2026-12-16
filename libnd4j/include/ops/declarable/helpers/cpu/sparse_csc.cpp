@@ -16,14 +16,76 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <execution/Threads.h>
 #include <ops/declarable/helpers/sparse_csc.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+static void cscRunSpinOrParallelImpl_(LongType workItems, LongType totalOps,
+                                      void (*fn)(void*, LongType, LongType), void* ctx) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalOps <= 8192) {
+    fn(ctx, 0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  struct SpinCtx {
+    void (*fn)(void*, LongType, LongType);
+    void* ctx;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) c->fn(c->ctx, st, en);
+  };
+  if (totalOps <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+
+template <typename Fn>
+static inline void cscRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  cscRunSpinOrParallelImpl_(
+      workItems, totalOps,
+      +[](void* raw, LongType start, LongType stop) { (*static_cast<FnT*>(raw))(start, stop); }, &fn);
+}
 
 // ---------------------------------------------------------------------------
 // csr_to_csc — CPU
@@ -122,15 +184,21 @@ static void cscToDense_(NDArray& cscValues, NDArray& cscRowIdx, NDArray& cscColP
   auto*       oBuf   = output.bufferAsT<X>();
 
   const auto* oStride = output.stridesOf();  // honour arbitrary strides
+  const LongType os0  = oStride[0];
+  const LongType os1  = oStride[1];
+  const LongType nnz  = cscValues.lengthOf();
 
-  for (LongType j = 0; j < cols; ++j) {
-    const I start = cpBuf[j];
-    const I end   = cpBuf[j + 1];
-    for (I k = start; k < end; ++k) {
-      const LongType r = static_cast<LongType>(riBuf[k]);
-      oBuf[r * oStride[0] + j * oStride[1]] = vBuf[k];
+  cscRunSpinOrParallel_(cols, std::max<LongType>(cols, nnz * 2), [=](LongType jStart, LongType jStop) {
+    for (LongType j = jStart; j < jStop; ++j) {
+      const I start = cpBuf[j];
+      const I end   = cpBuf[j + 1];
+      const LongType colOff = j * os1;
+      for (I k = start; k < end; ++k) {
+        const LongType r = static_cast<LongType>(riBuf[k]);
+        oBuf[r * os0 + colOff] = vBuf[k];
+      }
     }
-  }
+  });
 }
 
 void csc_to_dense(NDArray& cscValues, NDArray& cscRowIdx, NDArray& cscColPtr,
@@ -162,17 +230,57 @@ static void denseToCsc_(NDArray& input, NDArray& cscValues, NDArray& cscRowIdx,
   const X        thr  = static_cast<X>(threshold);
 
   const auto* inStride = input.stridesOf();
+  const LongType s0    = inStride[0];
+  const LongType s1    = inStride[1];
   const auto* iBuf     = input.bufferAsT<X>();
   auto*       vBuf     = cscValues.bufferAsT<X>();
   auto*       riBuf    = cscRowIdx.bufferAsT<int32_t>();  // always INT32
   auto*       cpBuf    = cscColPtr.bufferAsT<int32_t>();  // always INT32
 
   cpBuf[0] = 0;
-  int32_t nnzCount = 0;
+  if (cols <= 0) return;
 
+  if (cols > 1 && rows * cols >= 16384) {
+    std::vector<int32_t> colCounts(static_cast<size_t>(cols), 0);
+    cscRunSpinOrParallel_(cols, rows * cols, [&](LongType cStart, LongType cStop) {
+      for (LongType c = cStart; c < cStop; ++c) {
+        const X* colBase = iBuf + c * s1;
+        int32_t cnt = 0;
+        for (LongType r = 0; r < rows; ++r) {
+          const X val    = colBase[r * s0];
+          const X absVal = val < static_cast<X>(0) ? -val : val;
+          if (absVal > thr) ++cnt;
+        }
+        colCounts[static_cast<size_t>(c)] = cnt;
+      }
+    });
+    for (LongType c = 0; c < cols; ++c) {
+      cpBuf[c + 1] = cpBuf[c] + colCounts[static_cast<size_t>(c)];
+    }
+    cscRunSpinOrParallel_(cols, rows * cols, [&](LongType cStart, LongType cStop) {
+      for (LongType c = cStart; c < cStop; ++c) {
+        int32_t outPos = cpBuf[c];
+        if (outPos == cpBuf[c + 1]) continue;
+        const X* colBase = iBuf + c * s1;
+        for (LongType r = 0; r < rows; ++r) {
+          const X val    = colBase[r * s0];
+          const X absVal = val < static_cast<X>(0) ? -val : val;
+          if (absVal > thr) {
+            vBuf[outPos]  = val;
+            riBuf[outPos] = static_cast<int32_t>(r);
+            ++outPos;
+          }
+        }
+      }
+    });
+    return;
+  }
+
+  int32_t nnzCount = 0;
   for (LongType c = 0; c < cols; ++c) {
+    const X* colBase = iBuf + c * s1;
     for (LongType r = 0; r < rows; ++r) {
-      const X val    = iBuf[r * inStride[0] + c * inStride[1]];
+      const X val    = colBase[r * s0];
       const X absVal = val < static_cast<X>(0) ? -val : val;
       if (absVal > thr) {
         vBuf [nnzCount] = val;

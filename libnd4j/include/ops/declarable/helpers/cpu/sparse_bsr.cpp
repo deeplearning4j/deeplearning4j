@@ -16,16 +16,77 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <ops/declarable/helpers/sparse_bsr.h>
+#include <system/Environment.h>
 #include <system/op_boilerplate.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace helpers {
+
+static void bsrRunSpinOrParallelImpl_(LongType workItems, LongType totalOps,
+                                      void (*fn)(void*, LongType, LongType), void* ctx) {
+  if (workItems <= 0) return;
+  if (workItems <= 1 || totalOps <= 8192) {
+    fn(ctx, 0, workItems);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int physMax = std::min(16, envMax);
+  struct SpinCtx {
+    void (*fn)(void*, LongType, LongType);
+    void* ctx;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) c->fn(c->ctx, st, en);
+  };
+  if (totalOps <= 131072) {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 8192)}));
+    if (workers > 1) {
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)) return;
+    }
+  } else {
+    const int cap = std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int workers = static_cast<int>(std::min<LongType>(
+        {workItems, static_cast<LongType>(cap), std::max<LongType>(2, totalOps / 32768)}));
+    if (workers > 1) {
+      SpinCtx sctx{fn, ctx, workItems, workers};
+      if (sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(ctx, start, stop); };
+  samediff::Threads::parallel_for(work, 0, workItems, 1, std::min<LongType>(workItems, physMax));
+}
+
+template <typename Fn>
+static inline void bsrRunSpinOrParallel_(LongType workItems, LongType totalOps, Fn&& fn) {
+  using FnT = typename std::remove_reference<Fn>::type;
+  bsrRunSpinOrParallelImpl_(
+      workItems, totalOps,
+      +[](void* raw, LongType start, LongType stop) { (*static_cast<FnT*>(raw))(start, stop); }, &fn);
+}
 
 // ── csr_to_bsr CPU ──────────────────────────────────────────────────────────
 // Algorithm:
@@ -53,7 +114,11 @@ static void csrToBsr_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRowPtr
 
   // Zero bsrValues (outputs may not be pre-zeroed for non-NULLIFIED outputs)
   const LongType totalVals = nnzb * bd * bd;
-  for (LongType i = 0; i < totalVals; ++i) bvBuf[i] = static_cast<X>(0);
+  if (totalVals > 0) {
+    bsrRunSpinOrParallel_(totalVals, totalVals, [=](LongType start, LongType stop) {
+      std::fill_n(bvBuf + start, static_cast<size_t>(stop - start), static_cast<X>(0));
+    });
+  }
 
   // ── Step 1: for each block-row, collect sorted list of non-empty block-cols ──
   // Visited sentinel: visited[bj] == bi means bj was already seen for block-row bi.
@@ -88,31 +153,32 @@ static void csrToBsr_(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRowPtr
     }
   }
 
-  // ── Step 3: scatter CSR entries into bsrValues ──
-  // For each CSR entry at (r, c): bi = r/bd, bj = c/bd
-  // block index within bsrColIdx = brpOut[bi] + position of bj in bjPerRow[bi]  (binary search)
-  for (LongType bi = 0; bi < mb; ++bi) {
-    const auto& bjList       = bjPerRow[static_cast<size_t>(bi)];
-    const int32_t blockBase  = brpOut[bi];
+  // ── Step 3: scatter CSR entries into bsrValues (disjoint block ranges per bi) ──
+  const LongType csrNnz = csrValues.lengthOf();
+  bsrRunSpinOrParallel_(mb, std::max<LongType>(mb, csrNnz * 4), [&](LongType biStart, LongType biStop) {
+    for (LongType bi = biStart; bi < biStop; ++bi) {
+      const auto& bjList      = bjPerRow[static_cast<size_t>(bi)];
+      const int32_t blockBase = brpOut[bi];
 
-    for (LongType r = bi * bd; r < (bi + 1) * bd; ++r) {
-      const I start = rpBuf[r];
-      const I end   = rpBuf[r + 1];
-      const LongType ri = r - bi * bd;  // row within block (0..bd-1)
+      for (LongType r = bi * bd; r < (bi + 1) * bd; ++r) {
+        const I start = rpBuf[r];
+        const I end   = rpBuf[r + 1];
+        const LongType ri = r - bi * bd;  // row within block (0..bd-1)
 
-      for (I k = start; k < end; ++k) {
-        const LongType c  = static_cast<LongType>(ciBuf[k]);
-        const LongType bj = c / bd;
-        const LongType ci = c % bd;  // col within block (0..bd-1)
+        for (I k = start; k < end; ++k) {
+          const LongType c  = static_cast<LongType>(ciBuf[k]);
+          const LongType bj = c / bd;
+          const LongType ci = c % bd;  // col within block (0..bd-1)
 
-        auto it = std::lower_bound(bjList.begin(), bjList.end(), static_cast<int32_t>(bj));
-        const LongType posInRow = it - bjList.begin();
-        const LongType blkIdx   = blockBase + posInRow;
+          auto it = std::lower_bound(bjList.begin(), bjList.end(), static_cast<int32_t>(bj));
+          const LongType posInRow = it - bjList.begin();
+          const LongType blkIdx   = blockBase + posInRow;
 
-        bvBuf[blkIdx * bd * bd + ri * bd + ci] = vBuf[k];
+          bvBuf[blkIdx * bd * bd + ri * bd + ci] = vBuf[k];
+        }
       }
     }
-  }
+  });
 }
 
 void csr_to_bsr(NDArray& csrValues, NDArray& csrColIdx, NDArray& csrRowPtr,
@@ -144,22 +210,36 @@ static void bsrToDense_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowP
 
   auto*       oBuf  = output.bufferAsT<X>();
   const auto* oStr  = output.stridesOf();
+  const LongType os0 = oStr[0];
+  const LongType os1 = oStr[1];
+  const LongType nnzb = bsrColIdx.lengthOf();
+  const bool unitCol = (os1 == 1);
 
-  for (LongType bi = 0; bi < mb; ++bi) {
-    const I blkStart = brpB[bi];
-    const I blkEnd   = brpB[bi + 1];
-    for (I blk = blkStart; blk < blkEnd; ++blk) {
-      const LongType bj      = static_cast<LongType>(bciB[blk]);
-      const LongType blkBase = static_cast<LongType>(blk) * bd * bd;
-      for (LongType r = 0; r < bd; ++r) {
-        for (LongType c = 0; c < bd; ++c) {
-          const LongType row = bi * bd + r;
-          const LongType col = bj * bd + c;
-          oBuf[row * oStr[0] + col * oStr[1]] = bvBuf[blkBase + r * bd + c];
+  bsrRunSpinOrParallel_(mb, std::max<LongType>(mb, nnzb * bd * bd), [=](LongType biStart, LongType biStop) {
+    for (LongType bi = biStart; bi < biStop; ++bi) {
+      const I blkStart = brpB[bi];
+      const I blkEnd   = brpB[bi + 1];
+      for (I blk = blkStart; blk < blkEnd; ++blk) {
+        const LongType bj      = static_cast<LongType>(bciB[blk]);
+        const LongType blkBase = static_cast<LongType>(blk) * bd * bd;
+        if (unitCol) {
+          for (LongType r = 0; r < bd; ++r) {
+            const LongType row = bi * bd + r;
+            std::copy_n(bvBuf + blkBase + r * bd, static_cast<size_t>(bd), oBuf + row * os0 + bj * bd);
+          }
+        } else {
+          for (LongType r = 0; r < bd; ++r) {
+            const LongType row = bi * bd + r;
+            X* dstRow = oBuf + row * os0;
+            const X* srcRow = bvBuf + blkBase + r * bd;
+            for (LongType c = 0; c < bd; ++c) {
+              dstRow[(bj * bd + c) * os1] = srcRow[c];
+            }
+          }
         }
       }
     }
-  }
+  });
 }
 
 void bsr_to_dense(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
@@ -198,41 +278,79 @@ static void bsrSpmm_(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
   const LongType bStride1 = B.stridesOf()[1];
   const LongType cStride0 = C.stridesOf()[0];
   const LongType cStride1 = C.stridesOf()[1];
+  const LongType nnzb     = bsrColIdx.lengthOf();
+  const bool bUnitCol     = (bStride1 == 1);
+  const bool cUnitCol     = (cStride1 == 1);
 
-  // Accumulate inner block products over c in AccT, then fold across ascending block indices
-  // and narrow once at the store so CPU native matches kBsrSpmmGraph bit-for-bit.
-  std::vector<AccT> cAcc(static_cast<size_t>(rows) * static_cast<size_t>(n), static_cast<AccT>(0));
+  // Parallel across block-rows bi (disjoint rows of C), L1-tiled along columns j (J_TILE=256)
+  // with c-outer j-inner SIMD. Accumulates each block's inner dot over c in blkDot[jj] then
+  // adds blkDot[jj] into cTile[jj] in ascending blk order (0-ULP identical to kBsrSpmmGraph)
+  // with zero full-matrix heap allocation.
+  const LongType totalOps = std::max<LongType>(rows * n, nnzb * bd * bd * n * 2);
+  bsrRunSpinOrParallel_(mb, totalOps, [=](LongType biStart, LongType biStop) {
+    constexpr LongType J_TILE = 256;
+    AccT cTile[J_TILE];
+    AccT blkDot[J_TILE];
 
-  for (LongType bi = 0; bi < mb; ++bi) {
-    const I blkStart = brpB[bi];
-    const I blkEnd   = brpB[bi + 1];
-    for (I blk = blkStart; blk < blkEnd; ++blk) {
-      const LongType bj      = static_cast<LongType>(bciB[blk]);
-      const LongType blkBase = static_cast<LongType>(blk) * bd * bd;
-      // block (bi, bj): bd x bd matrix at bvBuf[blkBase..]
-      // C[bi*bd+r, j] += sum_c bsrBlock[r,c] * B[bj*bd+c, j]
+    for (LongType bi = biStart; bi < biStop; ++bi) {
+      const I blkStart = brpB[bi];
+      const I blkEnd   = brpB[bi + 1];
+
       for (LongType r = 0; r < bd; ++r) {
         const LongType rowC = bi * bd + r;
-        AccT* cRow = cAcc.data() + static_cast<size_t>(rowC) * static_cast<size_t>(n);
-        for (LongType j = 0; j < n; ++j) {
-          AccT blockDot = static_cast<AccT>(0);
-          for (LongType c = 0; c < bd; ++c) {
-            const LongType rowB = bj * bd + c;
-            blockDot += static_cast<AccT>(bvBuf[blkBase + r * bd + c]) *
-                        static_cast<AccT>(bBuf[rowB * bStride0 + j * bStride1]);
+        X* cRow = cBuf + rowC * cStride0;
+
+        for (LongType j0 = 0; j0 < n; j0 += J_TILE) {
+          const LongType tLen = std::min<LongType>(J_TILE, n - j0);
+          for (LongType jj = 0; jj < tLen; ++jj) cTile[jj] = static_cast<AccT>(0);
+
+          for (I blk = blkStart; blk < blkEnd; ++blk) {
+            const LongType bj      = static_cast<LongType>(bciB[blk]);
+            const LongType blkBase = static_cast<LongType>(blk) * bd * bd + r * bd;
+
+            for (LongType jj = 0; jj < tLen; ++jj) blkDot[jj] = static_cast<AccT>(0);
+
+            if (bUnitCol) {
+              for (LongType c = 0; c < bd; ++c) {
+                const AccT aVal = static_cast<AccT>(bvBuf[blkBase + c]);
+                const X* bRow   = bBuf + (bj * bd + c) * bStride0 + j0;
+                PRAGMA_OMP_SIMD
+                for (LongType jj = 0; jj < tLen; ++jj) {
+                  blkDot[jj] += aVal * static_cast<AccT>(bRow[jj]);
+                }
+              }
+            } else {
+              for (LongType c = 0; c < bd; ++c) {
+                const AccT aVal = static_cast<AccT>(bvBuf[blkBase + c]);
+                const X* bRow   = bBuf + (bj * bd + c) * bStride0 + j0 * bStride1;
+                for (LongType jj = 0; jj < tLen; ++jj) {
+                  blkDot[jj] += aVal * static_cast<AccT>(bRow[jj * bStride1]);
+                }
+              }
+            }
+
+            PRAGMA_OMP_SIMD
+            for (LongType jj = 0; jj < tLen; ++jj) {
+              cTile[jj] += blkDot[jj];
+            }
           }
-          cRow[j] += blockDot;
+
+          if (cUnitCol) {
+            X* dst = cRow + j0;
+            PRAGMA_OMP_SIMD
+            for (LongType jj = 0; jj < tLen; ++jj) {
+              dst[jj] = static_cast<X>(cTile[jj]);
+            }
+          } else {
+            X* dst = cRow + j0 * cStride1;
+            for (LongType jj = 0; jj < tLen; ++jj) {
+              dst[jj * cStride1] = static_cast<X>(cTile[jj]);
+            }
+          }
         }
       }
     }
-  }
-
-  for (LongType rowC = 0; rowC < rows; ++rowC) {
-    const AccT* cRow = cAcc.data() + static_cast<size_t>(rowC) * static_cast<size_t>(n);
-    for (LongType j = 0; j < n; ++j) {
-      cBuf[rowC * cStride0 + j * cStride1] = static_cast<X>(cRow[j]);
-    }
-  }
+  });
 }
 
 void bsr_spmm(NDArray& bsrValues, NDArray& bsrColIdx, NDArray& bsrRowPtr,
