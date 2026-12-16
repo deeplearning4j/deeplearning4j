@@ -42,6 +42,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.factory.Nd4j;
@@ -189,6 +190,19 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private final double ropeFreqScale;
         private final int rotaryDims;
         private final String logitsOutputName;
+        private final String decodeLogitsName;
+        private final boolean decodeHasModelNorm;
+        private final boolean[] layerHasKvPool;
+        private final boolean[] layerHasKvOutputs;
+        private final List<LoraHookSpec> activeLoraHooks;
+        private final float[] ropeInvFreq;
+        private final int ropeHalfDim;
+        private final int ropeHalfRot;
+        private float[] cachedRopeCos = new float[0];
+        private float[] cachedRopeSin = new float[0];
+        private int cachedRopePositions = 0;
+        private final Map<Long, BucketFeedBuffers> bucketFeedCache = new HashMap<>();
+        private final AtomicLong reusableFeedBufferHits = new AtomicLong(0L);
         private volatile MultiLoraAdapterRegistry adapterRegistry;
         private volatile boolean captureSlotHiddenStates;
         private final Map<Integer, INDArray> latestSlotHiddenStates = new ConcurrentHashMap<>();
@@ -198,6 +212,102 @@ public class ContinuousBatchEngine implements AutoCloseable {
         private final AtomicLong loraPackCacheHits = new AtomicLong(0L);
         private final AtomicLong sgmvSegmentsExecuted = new AtomicLong(0L);
         private final AtomicLong sgmvZeroPadWorkSaved = new AtomicLong(0L);
+
+        private static final String[][] LORA_HOOK_TARGETS = new String[][]{
+                {"lora_q", "attn_q"},
+                {"lora_q_a", "attn_q_a"},
+                {"lora_q_b", "attn_q_b"},
+                {"lora_kv_a", "attn_kv_a_mqa"},
+                {"lora_k", "attn_k"},
+                {"lora_v", "attn_v"},
+                {"lora_o", "attn_output"},
+                {"lora_gate", "ffn_gate"},
+                {"lora_up", "ffn_up"},
+                {"lora_down", "ffn_down"}
+        };
+
+        private static final class LoraHookSpec {
+            final String targetKey;
+            final String aName;
+            final String bName;
+            final long inDim;
+            final long outDim;
+            final DataType factorDtype;
+
+            LoraHookSpec(String targetKey, String aName, String bName,
+                         long inDim, long outDim, DataType factorDtype) {
+                this.targetKey = targetKey;
+                this.aName = aName;
+                this.bName = bName;
+                this.inDim = inDim;
+                this.outDim = outDim;
+                this.factorDtype = factorDtype;
+            }
+        }
+
+        private static final class BucketFeedBuffers implements AutoCloseable {
+            final int bucketB;
+            final int maxBlocks;
+            final int halfDim;
+            final long[] tokensFlat;
+            final int[] pageTablesFlat;
+            final int[] preLensArr;
+            final int[] postLensArr;
+            final int[] ropePositions;
+            final float[] cosFlat;
+            final float[] sinFlat;
+            final INDArray inputIds;
+            final INDArray pageTables;
+            final INDArray preLens;
+            final INDArray postLens;
+            final INDArray ropeCos;
+            final INDArray ropeSin;
+
+            BucketFeedBuffers(int bucketB, int maxBlocks, int halfDim) {
+                this.bucketB = bucketB;
+                this.maxBlocks = maxBlocks;
+                this.halfDim = halfDim;
+                this.tokensFlat = new long[bucketB];
+                this.pageTablesFlat = new int[bucketB * maxBlocks];
+                this.preLensArr = new int[bucketB];
+                this.postLensArr = new int[bucketB];
+                this.ropePositions = new int[bucketB];
+                this.cosFlat = new float[bucketB * halfDim];
+                this.sinFlat = new float[bucketB * halfDim];
+                this.inputIds = Nd4j.create(DataType.INT64, bucketB, 1);
+                this.pageTables = Nd4j.create(DataType.INT32, bucketB, maxBlocks);
+                this.preLens = Nd4j.create(DataType.INT32, bucketB);
+                this.postLens = Nd4j.create(DataType.INT32, bucketB);
+                this.ropeCos = Nd4j.create(DataType.FLOAT, bucketB, 1, halfDim);
+                this.ropeSin = Nd4j.create(DataType.FLOAT, bucketB, 1, halfDim);
+            }
+
+            void syncHostToDevice() {
+                AffinityManager am = Nd4j.getAffinityManager();
+                inputIds.data().setData(tokensFlat);
+                am.tagLocation(inputIds, AffinityManager.Location.HOST);
+                pageTables.data().setData(pageTablesFlat);
+                am.tagLocation(pageTables, AffinityManager.Location.HOST);
+                preLens.data().setData(preLensArr);
+                am.tagLocation(preLens, AffinityManager.Location.HOST);
+                postLens.data().setData(postLensArr);
+                am.tagLocation(postLens, AffinityManager.Location.HOST);
+                ropeCos.data().setData(cosFlat);
+                am.tagLocation(ropeCos, AffinityManager.Location.HOST);
+                ropeSin.data().setData(sinFlat);
+                am.tagLocation(ropeSin, AffinityManager.Location.HOST);
+            }
+
+            @Override
+            public void close() {
+                if (!inputIds.wasClosed()) inputIds.close();
+                if (!pageTables.wasClosed()) pageTables.close();
+                if (!preLens.wasClosed()) preLens.close();
+                if (!postLens.wasClosed()) postLens.close();
+                if (!ropeCos.wasClosed()) ropeCos.close();
+                if (!ropeSin.wasClosed()) ropeSin.close();
+            }
+        }
 
         private static final class CachedLoraBatchPair implements AutoCloseable {
             final INDArray batchA;
@@ -238,6 +348,40 @@ public class ContinuousBatchEngine implements AutoCloseable {
             this.ropeFreqScale = ropeFreqScale > 0.0 ? ropeFreqScale : 1.0;
             this.rotaryDims = rotaryDims;
             this.logitsOutputName = prefillGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
+            this.decodeLogitsName = pagedDecodeGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
+            this.decodeHasModelNorm = pagedDecodeGraph.hasVariable("model.norm");
+            this.layerHasKvPool = new boolean[numLayers];
+            this.layerHasKvOutputs = new boolean[numLayers];
+            List<LoraHookSpec> hooks = new ArrayList<>();
+            for (int layer = 0; layer < numLayers; layer++) {
+                this.layerHasKvPool[layer] = pagedDecodeGraph.hasVariable("kv_pool_key." + layer);
+                this.layerHasKvOutputs[layer] = pagedDecodeGraph.hasVariable("k_rope_" + layer)
+                        && pagedDecodeGraph.hasVariable("v_heads_" + layer);
+                for (String[] spec : LORA_HOOK_TARGETS) {
+                    String aName = spec[0] + "_a." + layer;
+                    String bName = spec[0] + "_b." + layer;
+                    if (pagedDecodeGraph.hasVariable(aName) && pagedDecodeGraph.hasVariable(bName)) {
+                        SDVariable aVar = pagedDecodeGraph.getVariable(aName);
+                        SDVariable bVar = pagedDecodeGraph.getVariable(bName);
+                        long[] aShape = aVar.getShape();
+                        long[] bShape = bVar.getShape();
+                        long inDim = aShape != null && aShape.length >= 2 && aShape[1] > 0 ? aShape[1] : 0L;
+                        long outDim = bShape != null && bShape.length >= 3 && bShape[2] > 0 ? bShape[2] : 0L;
+                        DataType factorDtype = aVar.dataType() != null ? aVar.dataType() : DataType.FLOAT;
+                        hooks.add(new LoraHookSpec("blk." + layer + "." + spec[1], aName, bName,
+                                inDim, outDim, factorDtype));
+                    }
+                }
+            }
+            this.activeLoraHooks = Collections.unmodifiableList(hooks);
+            this.ropeHalfDim = headDim / 2;
+            int rotDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
+            this.ropeHalfRot = rotDims / 2;
+            this.ropeInvFreq = new float[this.ropeHalfDim];
+            for (int p = 0; p < this.ropeHalfRot; p++) {
+                double exp = (2.0 * p) / (double) rotDims;
+                this.ropeInvFreq[p] = (float) (this.ropeFreqScale / Math.pow(this.ropeFreqBase, exp));
+            }
         }
 
         public void setAdapterRegistry(MultiLoraAdapterRegistry adapterRegistry) {
@@ -259,6 +403,74 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
         public long getSgmvZeroPadWorkSaved() {
             return sgmvZeroPadWorkSaved.get();
+        }
+
+        public long getReusableFeedBufferHits() {
+            return reusableFeedBufferHits.get();
+        }
+
+        public synchronized void clearReusableFeedBuffers() {
+            for (BucketFeedBuffers buf : bucketFeedCache.values()) {
+                if (buf != null) {
+                    buf.close();
+                }
+            }
+            bucketFeedCache.clear();
+        }
+
+        private synchronized BucketFeedBuffers acquireBucketFeedBuffers(int bucketB, int maxBlocks) {
+            long key = (((long) bucketB) << 32) | (maxBlocks & 0xFFFFFFFFL);
+            BucketFeedBuffers existing = bucketFeedCache.get(key);
+            if (existing != null && !existing.inputIds.wasClosed()) {
+                reusableFeedBufferHits.incrementAndGet();
+                return existing;
+            }
+            BucketFeedBuffers created = new BucketFeedBuffers(bucketB, maxBlocks, ropeHalfDim);
+            bucketFeedCache.put(key, created);
+            return created;
+        }
+
+        private synchronized void fillBatchedRopeCosSin(int[] ropePositions, int count,
+                                                        float[] cosOut, float[] sinOut) {
+            if (ropeHalfDim <= 0) {
+                return;
+            }
+            int maxPos = 0;
+            for (int b = 0; b < count; b++) {
+                if (ropePositions[b] > maxPos) {
+                    maxPos = ropePositions[b];
+                }
+            }
+            if (maxPos >= cachedRopePositions) {
+                int newCap = Math.max(64, Math.max(maxPos + 1, cachedRopePositions * 2));
+                float[] nextCos = new float[newCap * ropeHalfDim];
+                float[] nextSin = new float[newCap * ropeHalfDim];
+                if (cachedRopePositions > 0) {
+                    System.arraycopy(cachedRopeCos, 0, nextCos, 0, cachedRopePositions * ropeHalfDim);
+                    System.arraycopy(cachedRopeSin, 0, nextSin, 0, cachedRopePositions * ropeHalfDim);
+                }
+                for (int pos = cachedRopePositions; pos < newCap; pos++) {
+                    int base = pos * ropeHalfDim;
+                    for (int p = 0; p < ropeHalfDim; p++) {
+                        if (p < ropeHalfRot) {
+                            double theta = (double) pos * (double) ropeInvFreq[p];
+                            nextCos[base + p] = (float) Math.cos(theta);
+                            nextSin[base + p] = (float) Math.sin(theta);
+                        } else {
+                            nextCos[base + p] = 1.0f;
+                            nextSin[base + p] = 0.0f;
+                        }
+                    }
+                }
+                cachedRopeCos = nextCos;
+                cachedRopeSin = nextSin;
+                cachedRopePositions = newCap;
+            }
+            for (int b = 0; b < count; b++) {
+                int pos = Math.max(0, ropePositions[b]);
+                System.arraycopy(cachedRopeCos, pos * ropeHalfDim, cosOut, b * ropeHalfDim, ropeHalfDim);
+                System.arraycopy(cachedRopeSin, pos * ropeHalfDim, sinOut, b * ropeHalfDim, ropeHalfDim);
+            }
         }
 
         public synchronized void clearLoraPackCache() {
@@ -473,205 +685,138 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 }
             }
 
-            long[][] tokensArr = new long[bucketB][1];
-            int[][] pageTablesArr = new int[bucketB][maxBlocks];
-            int[] preLensArr = new int[bucketB];
-            int[] postLensArr = new int[bucketB];
-            int[] ropePositions = new int[bucketB];
-
+            BucketFeedBuffers fb = acquireBucketFeedBuffers(bucketB, maxBlocks);
             boolean activeQuantized = layerCaches[0].isActiveQuantized();
             PagedKVCache.WorkingPoolView[] workingViews = activeQuantized
                     ? new PagedKVCache.WorkingPoolView[numLayers] : null;
             try {
                 if (activeQuantized) {
                     for (int layer = 0; layer < numLayers; layer++) {
-                        if (pagedDecodeGraph.hasVariable("kv_pool_key." + layer)) {
+                        if (layerHasKvPool[layer]) {
                             workingViews[layer] = layerCaches[layer].materializeActiveWorkingPools(activeSlots);
                         }
                     }
                     int[][] remapped = workingViews[0].getRemappedPageTables();
                     for (int i = 0; i < bucketB; i++) {
+                        int rowBase = i * maxBlocks;
                         if (i < activeCount) {
-                            tokensArr[i][0] = inputTokenIds[i];
-                            preLensArr[i] = positions[i];
-                            postLensArr[i] = positions[i] + 1;
-                            ropePositions[i] = positions[i];
-                            System.arraycopy(remapped[i], 0, pageTablesArr[i], 0, maxBlocks);
+                            fb.tokensFlat[i] = inputTokenIds[i];
+                            fb.preLensArr[i] = positions[i];
+                            fb.postLensArr[i] = positions[i] + 1;
+                            fb.ropePositions[i] = positions[i];
+                            System.arraycopy(remapped[i], 0, fb.pageTablesFlat, rowBase, maxBlocks);
                         } else {
-                            tokensArr[i][0] = 0L;
-                            preLensArr[i] = -1;
-                            postLensArr[i] = 0;
-                            ropePositions[i] = 0;
-                            Arrays.fill(pageTablesArr[i], -1);
+                            fb.tokensFlat[i] = 0L;
+                            fb.preLensArr[i] = -1;
+                            fb.postLensArr[i] = 0;
+                            fb.ropePositions[i] = 0;
+                            Arrays.fill(fb.pageTablesFlat, rowBase, rowBase + maxBlocks, -1);
                         }
                     }
                 } else {
-                    try (INDArray activeTables = layerCaches[0].getPageTablesForSlots(activeSlots)) {
-                        for (int i = 0; i < bucketB; i++) {
-                            if (i < activeCount) {
-                                tokensArr[i][0] = inputTokenIds[i];
-                                preLensArr[i] = positions[i];
-                                postLensArr[i] = positions[i] + 1;
-                                ropePositions[i] = positions[i];
-                                for (int b = 0; b < maxBlocks; b++) {
-                                    pageTablesArr[i][b] = activeTables.getInt(i, b);
-                                }
-                            } else {
-                                // Padding lane: pre_context_lens=-1 and page_tables=-1 make PagedKvAppend a no-op;
-                                // context_lens=0 makes PagedAttentionForward zero the lane without reading pools.
-                                tokensArr[i][0] = 0L;
-                                preLensArr[i] = -1;
-                                postLensArr[i] = 0;
-                                ropePositions[i] = 0;
-                                Arrays.fill(pageTablesArr[i], -1);
-                            }
+                    layerCaches[0].copyPageTablesInto(activeSlots, fb.pageTablesFlat, maxBlocks);
+                    for (int i = 0; i < bucketB; i++) {
+                        if (i < activeCount) {
+                            fb.tokensFlat[i] = inputTokenIds[i];
+                            fb.preLensArr[i] = positions[i];
+                            fb.postLensArr[i] = positions[i] + 1;
+                            fb.ropePositions[i] = positions[i];
+                        } else {
+                            // Padding lane: pre_context_lens=-1 and page_tables=-1 make PagedKvAppend a no-op;
+                            // context_lens=0 makes PagedAttentionForward zero the lane without reading pools.
+                            fb.tokensFlat[i] = 0L;
+                            fb.preLensArr[i] = -1;
+                            fb.postLensArr[i] = 0;
+                            fb.ropePositions[i] = 0;
+                            int rowBase = i * maxBlocks;
+                            Arrays.fill(fb.pageTablesFlat, rowBase, rowBase + maxBlocks, -1);
                         }
                     }
                 }
 
-                INDArray[] cosSin = computeBatchedRopeCosSin(ropePositions, headDim, rotaryDims, ropeFreqBase, ropeFreqScale);
-                INDArray ropeCos = cosSin[0];
-                INDArray ropeSin = cosSin[1];
-                List<INDArray> toClose = new ArrayList<>();
-                toClose.add(ropeCos);
-                toClose.add(ropeSin);
+                fillBatchedRopeCosSin(fb.ropePositions, bucketB, fb.cosFlat, fb.sinFlat);
+                fb.syncHostToDevice();
 
+                Map<String, INDArray> feeds = new HashMap<>(8 + numLayers * 2 + activeLoraHooks.size() * 2);
+                feeds.put("input_ids", fb.inputIds);
+                feeds.put("rope_cos", fb.ropeCos);
+                feeds.put("rope_sin", fb.ropeSin);
+                feeds.put("page_tables", fb.pageTables);
+                feeds.put("pre_context_lens", fb.preLens);
+                feeds.put("context_lens", fb.postLens);
+
+                List<String> outs = new ArrayList<>(2 + numLayers * 2);
+                outs.add(decodeLogitsName);
+                boolean needsFinalHidden = decodeHasModelNorm
+                        && (hasActiveLmHeadAdapter(adapterIds) || captureSlotHiddenStates);
+                if (needsFinalHidden) {
+                    outs.add("model.norm");
+                }
+                for (int layer = 0; layer < numLayers; layer++) {
+                    if (layerHasKvPool[layer]) {
+                        if (activeQuantized) {
+                            feeds.put("kv_pool_key." + layer, workingViews[layer].getKeyPool());
+                            feeds.put("kv_pool_value." + layer, workingViews[layer].getValuePool());
+                        } else {
+                            feeds.put("kv_pool_key." + layer, layerCaches[layer].getKeyBlockPool());
+                            feeds.put("kv_pool_value." + layer, layerCaches[layer].getValueBlockPool());
+                        }
+                    }
+                    if (layerHasKvOutputs[layer]) {
+                        outs.add("k_rope_" + layer);
+                        outs.add("v_heads_" + layer);
+                    }
+                }
+                if (!activeLoraHooks.isEmpty()) {
+                    feedAllInGraphPerLayerLoras(feeds, bucketB, activeCount, adapterIds, adapterRegistry);
+                }
+
+                Map<String, INDArray> results = pagedDecodeGraph.output(feeds, outs.toArray(new String[0]));
                 try {
-                    Map<String, INDArray> feeds = new HashMap<>();
-                    INDArray inputIds = Nd4j.createFromArray(tokensArr);
-                    INDArray pageTables = Nd4j.createFromArray(pageTablesArr);
-                    INDArray preLens = Nd4j.createFromArray(preLensArr);
-                    INDArray postLens = Nd4j.createFromArray(postLensArr);
-                    toClose.add(inputIds);
-                    toClose.add(pageTables);
-                    toClose.add(preLens);
-                    toClose.add(postLens);
-
-                    feeds.put("input_ids", inputIds);
-                    feeds.put("rope_cos", ropeCos);
-                    feeds.put("rope_sin", ropeSin);
-                    feeds.put("page_tables", pageTables);
-                    feeds.put("pre_context_lens", preLens);
-                    feeds.put("context_lens", postLens);
-
-                    List<String> outs = new ArrayList<>();
-                    String decodeLogitsName = pagedDecodeGraph.hasVariable("lm_logits") ? "lm_logits" : "logits";
-                    outs.add(decodeLogitsName);
-                    boolean needsFinalHidden = (hasActiveLmHeadAdapter(adapterIds) || captureSlotHiddenStates)
-                            && pagedDecodeGraph.hasVariable("model.norm");
-                    if (needsFinalHidden) {
-                        outs.add("model.norm");
-                    }
+                    // Commit new KV entries into each layer's PagedKVCache reusing already-resident
+                    // bucket pageTables & preLens (zero dup('c') slicing and zero metadata H2D copies).
                     for (int layer = 0; layer < numLayers; layer++) {
-                        if (pagedDecodeGraph.hasVariable("kv_pool_key." + layer)) {
-                            if (activeQuantized) {
-                                feeds.put("kv_pool_key." + layer, workingViews[layer].getKeyPool());
-                                feeds.put("kv_pool_value." + layer, workingViews[layer].getValuePool());
-                            } else {
-                                feeds.put("kv_pool_key." + layer, layerCaches[layer].getKeyBlockPool());
-                                feeds.put("kv_pool_value." + layer, layerCaches[layer].getValueBlockPool());
-                            }
-                        }
-                        if (pagedDecodeGraph.hasVariable("k_rope_" + layer)
-                                && pagedDecodeGraph.hasVariable("v_heads_" + layer)) {
-                            outs.add("k_rope_" + layer);
-                            outs.add("v_heads_" + layer);
-                        }
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_q", "blk." + layer + ".attn_q",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_q_a", "blk." + layer + ".attn_q_a",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_q_b", "blk." + layer + ".attn_q_b",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_kv_a", "blk." + layer + ".attn_kv_a_mqa",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_k", "blk." + layer + ".attn_k",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_v", "blk." + layer + ".attn_v",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_o", "blk." + layer + ".attn_output",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_gate", "blk." + layer + ".ffn_gate",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_up", "blk." + layer + ".ffn_up",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                        feedInGraphPerLayerLoraIfPresent(
-                                pagedDecodeGraph, feeds, toClose, "lora_down", "blk." + layer + ".ffn_down",
-                                layer, bucketB, activeCount, adapterIds, adapterRegistry);
-                    }
-
-                    Map<String, INDArray> results = pagedDecodeGraph.output(feeds, outs.toArray(new String[0]));
-                    try {
-                        // Commit active slices into each layer's PagedKVCache via batched native PagedKvAppend
-                        // (or native KVCacheQuantize when active-quantized) so pools + seqLengths stay authoritative.
-                        for (int layer = 0; layer < numLayers; layer++) {
-                            INDArray kOut = results.get("k_rope_" + layer);
-                            INDArray vOut = results.get("v_heads_" + layer);
-                            if (kOut != null && vOut != null) {
-                                INDArray kActive = activeCount == bucketB ? kOut
-                                        : kOut.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
-                                                NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
-                                INDArray vActive = activeCount == bucketB ? vOut
-                                        : vOut.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
-                                                NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
-                                try {
-                                    layerCaches[layer].appendBatch(activeSlots, kActive, vActive);
-                                } finally {
-                                    if (kActive != kOut) kActive.close();
-                                    if (vActive != vOut) vActive.close();
-                                }
-                            } else {
-                                for (int slot : activeSlots) {
-                                    layerCaches[layer].advanceSequenceLength(slot, 1);
-                                }
-                            }
-                        }
-
-                        INDArray logits = results.get(decodeLogitsName);
-                        INDArray activeLogits = logits.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.point(0), NDArrayIndex.all())
-                                .dup('c');
-                        if (activeLogits.rank() == 1) {
-                            activeLogits = activeLogits.reshape(1, activeLogits.length());
-                        }
-                        INDArray finalHidden = needsFinalHidden ? results.get("model.norm") : null;
-                        if (captureSlotHiddenStates && finalHidden != null) {
-                            for (int i = 0; i < activeCount; i++) {
-                                INDArray row = finalHidden.rank() == 3
-                                        ? finalHidden.get(NDArrayIndex.point(i), NDArrayIndex.point(0), NDArrayIndex.all()).dup('c')
-                                        : finalHidden.getRow(i).dup('c');
-                                INDArray prev = latestSlotHiddenStates.put(activeSlots[i], row);
-                                if (prev != null && !prev.wasClosed()) {
-                                    prev.close();
-                                }
-                            }
-                        }
-                        if (adapterRegistry != null && adapterIds != null) {
-                            MultiLoraSgmv.SgmvStepStats sgmvStats = applyGroupedLoraDeltas(
-                                    activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
-                            if (sgmvStats.getSegmentsExecuted() > 0) {
-                                sgmvSegmentsExecuted.addAndGet(sgmvStats.getSegmentsExecuted());
-                                sgmvZeroPadWorkSaved.addAndGet(sgmvStats.getZeroPadWorkSaved());
-                            }
-                        }
-                        return activeLogits;
-                    } finally {
-                        for (INDArray arr : results.values()) {
-                            if (arr != null && !arr.wasClosed()) {
-                                arr.close();
+                        INDArray kOut = layerHasKvOutputs[layer] ? results.get("k_rope_" + layer) : null;
+                        INDArray vOut = layerHasKvOutputs[layer] ? results.get("v_heads_" + layer) : null;
+                        if (kOut != null && vOut != null) {
+                            layerCaches[layer].appendBatchWithDeviceMetadata(
+                                    activeSlots, kOut, vOut, fb.pageTables, fb.preLens);
+                        } else {
+                            for (int slot : activeSlots) {
+                                layerCaches[layer].advanceSequenceLength(slot, 1);
                             }
                         }
                     }
+
+                    INDArray logits = results.get(decodeLogitsName);
+                    INDArray activeLogits = logits.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.point(0), NDArrayIndex.all())
+                            .dup('c');
+                    if (activeLogits.rank() == 1) {
+                        activeLogits = activeLogits.reshape(1, activeLogits.length());
+                    }
+                    INDArray finalHidden = needsFinalHidden ? results.get("model.norm") : null;
+                    if (captureSlotHiddenStates && finalHidden != null) {
+                        for (int i = 0; i < activeCount; i++) {
+                            INDArray row = finalHidden.rank() == 3
+                                    ? finalHidden.get(NDArrayIndex.point(i), NDArrayIndex.point(0), NDArrayIndex.all()).dup('c')
+                                    : finalHidden.getRow(i).dup('c');
+                            INDArray prev = latestSlotHiddenStates.put(activeSlots[i], row);
+                            if (prev != null && !prev.wasClosed()) {
+                                prev.close();
+                            }
+                        }
+                    }
+                    if (adapterRegistry != null && adapterIds != null) {
+                        MultiLoraSgmv.SgmvStepStats sgmvStats = applyGroupedLoraDeltas(
+                                activeLogits, finalHidden, activeCount, adapterIds, adapterRegistry);
+                        if (sgmvStats.getSegmentsExecuted() > 0) {
+                            sgmvSegmentsExecuted.addAndGet(sgmvStats.getSegmentsExecuted());
+                            sgmvZeroPadWorkSaved.addAndGet(sgmvStats.getZeroPadWorkSaved());
+                        }
+                    }
+                    return activeLogits;
                 } finally {
-                    for (INDArray arr : toClose) {
+                    for (INDArray arr : results.values()) {
                         if (arr != null && !arr.wasClosed()) {
                             arr.close();
                         }
@@ -701,83 +846,76 @@ public class ContinuousBatchEngine implements AutoCloseable {
             return false;
         }
 
-        private synchronized void feedInGraphPerLayerLoraIfPresent(
-                SameDiff graph, Map<String, INDArray> feeds, List<INDArray> toClose,
-                String tag, String targetKey, int layerIdx, int bucketB, int activeCount,
+        private synchronized void feedAllInGraphPerLayerLoras(
+                Map<String, INDArray> feeds, int bucketB, int activeCount,
                 String[] adapterIds, MultiLoraAdapterRegistry registry) {
-            String aName = tag + "_a." + layerIdx;
-            String bName = tag + "_b." + layerIdx;
-            if (!graph.hasVariable(aName) || !graph.hasVariable(bName)) {
-                return;
-            }
-            SDVariable aVar = graph.getVariable(aName);
-            SDVariable bVar = graph.getVariable(bName);
-            long[] aShape = aVar.getShape();
-            long[] bShape = bVar.getShape();
-            long inDim = aShape != null && aShape.length >= 2 && aShape[1] > 0 ? aShape[1] : 0L;
-            long outDim = bShape != null && bShape.length >= 3 && bShape[2] > 0 ? bShape[2] : 0L;
-            DataType factorDtype = aVar.dataType() != null ? aVar.dataType() : DataType.FLOAT;
-
             long regVersion = registry == null ? 0L : registry.getVersion();
             if (loraPackCacheRegistryVersion != regVersion) {
                 clearLoraPackCache();
                 loraPackCacheRegistryVersion = regVersion;
             }
-
-            StringBuilder sig = new StringBuilder(aName.length() + 32);
-            sig.append(aName).append('|').append(bucketB).append('|').append(factorDtype.name()).append('|');
             int effectiveActive = adapterIds == null ? 0 : Math.min(activeCount, adapterIds.length);
-            int maxRank = 1;
-            for (int i = 0; i < effectiveActive; i++) {
-                String rawId = adapterIds[i];
-                String id = (rawId == null || rawId.isBlank()) ? "" : rawId.trim();
-                MultiLoraAdapterRegistry.LoraAdapter adapter = (registry == null || id.isEmpty()) ? null : registry.get(id);
-                MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
-                if (pair != null) {
-                    sig.append(i).append('=').append(id).append(';');
-                    maxRank = Math.max(maxRank, (int) pair.getRank());
-                    if (inDim <= 0L) inDim = pair.getInputDim();
-                    if (outDim <= 0L) outDim = pair.getOutputDim();
-                }
-            }
-            if (inDim <= 0L || outDim <= 0L) {
-                return;
-            }
-            String cacheKey = sig.toString();
-            CachedLoraBatchPair cached = loraPackCache.get(cacheKey);
-            if (cached != null && !cached.batchA.wasClosed() && !cached.batchB.wasClosed()) {
-                loraPackCacheHits.incrementAndGet();
-                feeds.put(aName, cached.batchA);
-                feeds.put(bName, cached.batchB);
-                return;
-            }
-
-            INDArray batchA = Nd4j.zeros(factorDtype, bucketB, inDim, maxRank);
-            INDArray batchB = Nd4j.zeros(factorDtype, bucketB, maxRank, outDim);
-            if (registry != null && adapterIds != null) {
-                for (int i = 0; i < effectiveActive; i++) {
-                    MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(adapterIds[i]);
-                    MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter == null ? null : adapter.getProjection(targetKey);
-                    if (pair == null || pair.getInputDim() != inDim || pair.getOutputDim() != outDim) {
-                        continue;
+            for (LoraHookSpec hook : activeLoraHooks) {
+                long inDim = hook.inDim;
+                long outDim = hook.outDim;
+                DataType factorDtype = hook.factorDtype;
+                StringBuilder sig = new StringBuilder(hook.aName.length() + 32);
+                sig.append(hook.aName).append('|').append(bucketB).append('|').append(factorDtype.name()).append('|');
+                int maxRank = 1;
+                if (registry != null && effectiveActive > 0) {
+                    for (int i = 0; i < effectiveActive; i++) {
+                        String rawId = adapterIds[i];
+                        String id = (rawId == null || rawId.isBlank()) ? "" : rawId.trim();
+                        MultiLoraAdapterRegistry.LoraAdapter adapter = id.isEmpty() ? null : registry.get(id);
+                        MultiLoraAdapterRegistry.LoraMatrixPair pair =
+                                adapter == null ? null : adapter.getProjection(hook.targetKey);
+                        if (pair != null) {
+                            sig.append(i).append('=').append(id).append(';');
+                            maxRank = Math.max(maxRank, (int) pair.getRank());
+                            if (inDim <= 0L) inDim = pair.getInputDim();
+                            if (outDim <= 0L) outDim = pair.getOutputDim();
+                        }
                     }
-                    long r = pair.getRank();
-                    INDArray aSrc = pair.getLoraA(factorDtype);
-                    INDArray bSrc = pair.getScaledLoraB(factorDtype);
-                    batchA.get(NDArrayIndex.point(i), NDArrayIndex.all(), NDArrayIndex.interval(0, r)).assign(aSrc);
-                    batchB.get(NDArrayIndex.point(i), NDArrayIndex.interval(0, r), NDArrayIndex.all()).assign(bSrc);
                 }
-            }
-            if (loraPackCache.size() >= MAX_LORA_PACK_CACHE_ENTRIES) {
-                String oldestKey = loraPackCache.keySet().iterator().next();
-                CachedLoraBatchPair evicted = loraPackCache.remove(oldestKey);
-                if (evicted != null) {
-                    evicted.close();
+                if (inDim <= 0L || outDim <= 0L) {
+                    continue;
                 }
+                String cacheKey = sig.toString();
+                CachedLoraBatchPair cached = loraPackCache.get(cacheKey);
+                if (cached != null && !cached.batchA.wasClosed() && !cached.batchB.wasClosed()) {
+                    loraPackCacheHits.incrementAndGet();
+                    feeds.put(hook.aName, cached.batchA);
+                    feeds.put(hook.bName, cached.batchB);
+                    continue;
+                }
+                INDArray batchA = Nd4j.zeros(factorDtype, bucketB, inDim, maxRank);
+                INDArray batchB = Nd4j.zeros(factorDtype, bucketB, maxRank, outDim);
+                if (registry != null && effectiveActive > 0) {
+                    for (int i = 0; i < effectiveActive; i++) {
+                        MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(adapterIds[i]);
+                        MultiLoraAdapterRegistry.LoraMatrixPair pair =
+                                adapter == null ? null : adapter.getProjection(hook.targetKey);
+                        if (pair == null || pair.getInputDim() != inDim || pair.getOutputDim() != outDim) {
+                            continue;
+                        }
+                        long r = pair.getRank();
+                        INDArray aSrc = pair.getLoraA(factorDtype);
+                        INDArray bSrc = pair.getScaledLoraB(factorDtype);
+                        batchA.get(NDArrayIndex.point(i), NDArrayIndex.all(), NDArrayIndex.interval(0, r)).assign(aSrc);
+                        batchB.get(NDArrayIndex.point(i), NDArrayIndex.interval(0, r), NDArrayIndex.all()).assign(bSrc);
+                    }
+                }
+                if (loraPackCache.size() >= MAX_LORA_PACK_CACHE_ENTRIES) {
+                    String oldestKey = loraPackCache.keySet().iterator().next();
+                    CachedLoraBatchPair evicted = loraPackCache.remove(oldestKey);
+                    if (evicted != null) {
+                        evicted.close();
+                    }
+                }
+                loraPackCache.put(cacheKey, new CachedLoraBatchPair(batchA, batchB));
+                feeds.put(hook.aName, batchA);
+                feeds.put(hook.bName, batchB);
             }
-            loraPackCache.put(cacheKey, new CachedLoraBatchPair(batchA, batchB));
-            feeds.put(aName, batchA);
-            feeds.put(bName, batchB);
         }
 
         private static MultiLoraSgmv.SgmvStepStats applyGroupedLoraDeltas(INDArray activeLogits,
@@ -2704,6 +2842,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
             PagedSameDiffStepBackend pagedBackend = (PagedSameDiffStepBackend) backend;
             pagedBackend.clearSlotHiddenStates();
             pagedBackend.clearLoraPackCache();
+            pagedBackend.clearReusableFeedBuffers();
         }
         adapterRegistry.close();
         for (RequestMeta meta : requestMetas.values()) {

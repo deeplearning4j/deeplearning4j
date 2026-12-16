@@ -1034,6 +1034,26 @@ public class ContinuousBatchServingBenchmarkTest {
         assertTrue(schema.canExtend("{\"action\":\"buy\",\"qty\":10,\"tags\":[\"fast\"", "]}"));
         assertTrue(schema.isAccepting("{\"action\":\"buy\",\"qty\":10,\"tags\":[\"fast\"]}"));
         assertFalse(schema.isAccepting("{\"action\":\"buy\",\"qty\":10} extra"), "Trailing tokens after root must be rejected");
+        assertFalse(schema.canExtend("{\"action\":\"buy\",\"ac", "tion\":\"sell\"}"), "Duplicate key must be rejected");
+        assertTrue(schema.canExtend("{\"action\":\"buy\",\"qty\":10,\"tags\":[\"a\\\"", "]}"));
+        assertTrue(schema.getPrefixCacheHits() > 0L, "Incremental JsonSchemaConstraint must hit prefix state cache");
+
+        // Verify O(len(piece)) incremental prefix caching throughput over 2,000 candidates on a long prefix
+        StringBuilder longTags = new StringBuilder("{\"action\":\"buy\",\"qty\":10,\"tags\":[");
+        for (int i = 0; i < 200; i++) {
+            if (i > 0) longTags.append(',');
+            longTags.append("\"item_").append(i).append("\"");
+        }
+        String longPrefix = longTags.toString();
+        long t0 = System.nanoTime();
+        for (int i = 0; i < 2000; i++) {
+            assertTrue(schema.canExtend(longPrefix, ",\"ok\""));
+            assertFalse(schema.canExtend(longPrefix, ",123"));
+        }
+        double schemaMs = (System.nanoTime() - t0) / 1e6;
+        log.info("Incremental JsonSchemaConstraint: 4,000 candidates on {}-char prefix in {} ms (hits={})",
+                longPrefix.length(), String.format("%.2f", schemaMs), schema.getPrefixCacheHits());
+        assertTrue(schemaMs < 500.0, "Incremental JsonSchemaConstraint should evaluate 4,000 candidates well under 500ms, took " + schemaMs + "ms");
     }
 
     @Test
@@ -1343,6 +1363,8 @@ public class ContinuousBatchServingBenchmarkTest {
                         "PEFT lm_head adapter must execute via Punica MultiLoraSgmv");
                 assertTrue(pagedBackend.getLoraPackCacheHits() > 0L,
                         "Multi-step decode must hit the versioned LoRA batch-pack cache");
+                assertTrue(pagedBackend.getReusableFeedBufferHits() > 0L,
+                        "Multi-step decode must reuse pre-allocated BucketFeedBuffers");
 
                 // Hot-unload adapter and verify exact base parity is restored (pack cache invalidated)
                 long versionBefore = engine.getAdapterRegistry().getVersion();

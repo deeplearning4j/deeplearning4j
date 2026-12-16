@@ -20,30 +20,28 @@
 
 package org.eclipse.deeplearning4j.llm.generation.constraint;
 
-import org.nd4j.shade.jackson.core.JsonFactory;
-import org.nd4j.shade.jackson.core.JsonParser;
-import org.nd4j.shade.jackson.core.JsonToken;
-import org.nd4j.shade.jackson.core.async.ByteArrayFeeder;
 import org.nd4j.shade.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Incremental JSON Schema {@link TextConstraint} for OpenAI-compatible {@code response_format: json_schema}
  * structured decoding.
  *
- * <p>Validates both JSON syntax and schema structure prefix-by-prefix on every candidate token:
+ * <p>Uses a cloneable character-level RFC 8259 JSON + Schema state machine with prefix-snapshot
+ * caching so evaluating {@code K} candidate tokens against an emitted prefix of length {@code N}
+ * runs in {@code O(K * len(piece))} instead of {@code O(K * N)} (zero per-candidate byte copies or
+ * full-prefix re-parses):
  * <ul>
  *   <li>{@code type}: {@code object}, {@code array}, {@code string}, {@code integer}, {@code number},
  *       {@code boolean}, {@code null} (single string or union list)</li>
@@ -59,13 +57,21 @@ public class JsonSchemaConstraint implements TextConstraint {
 
     public static final String TYPE = "json_schema";
 
-    private static final JsonFactory JSON_FACTORY = new JsonFactory()
-            .disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES)
-            .disable(JsonFactory.Feature.INTERN_FIELD_NAMES);
-
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final SchemaNode rootSchema;
+    private volatile CachedPrefix lastPrefix;
+    private final AtomicLong prefixCacheHits = new AtomicLong(0L);
+
+    private static final class CachedPrefix {
+        final String text;
+        final IncrementalState state;
+
+        CachedPrefix(String text, IncrementalState state) {
+            this.text = text;
+            this.state = state;
+        }
+    }
 
     public JsonSchemaConstraint(Map<String, Object> rawSchema) {
         this.rootSchema = SchemaNode.parse(unwrapOpenAiSchema(rawSchema));
@@ -85,7 +91,6 @@ public class JsonSchemaConstraint implements TextConstraint {
         if (raw == null || raw.isEmpty()) {
             return Collections.emptyMap();
         }
-        // Unwrap OpenAI envelope: { "name": "...", "strict": true, "schema": { ... } }
         Object inner = raw.get("schema");
         if (inner instanceof Map && !raw.containsKey("properties") && !raw.containsKey("type")) {
             return (Map<String, Object>) inner;
@@ -93,14 +98,27 @@ public class JsonSchemaConstraint implements TextConstraint {
         return raw;
     }
 
+    public long getPrefixCacheHits() {
+        return prefixCacheHits.get();
+    }
+
     @Override
     public boolean canExtend(String currentText, String piece) {
-        String combined = (currentText == null ? "" : currentText) + (piece == null ? "" : piece);
-        if (combined.isEmpty()) {
+        String prefix = currentText == null ? "" : currentText;
+        String ext = piece == null ? "" : piece;
+        if (prefix.isEmpty() && ext.isEmpty()) {
             return true;
         }
-        EvalResult res = evaluate(combined);
-        return !res.invalid;
+        IncrementalState base = stateForPrefix(prefix);
+        if (base.invalid) {
+            return false;
+        }
+        if (ext.isEmpty()) {
+            return true;
+        }
+        IncrementalState next = base.copy();
+        next.advance(ext, 0, ext.length());
+        return !next.invalid;
     }
 
     @Override
@@ -108,8 +126,8 @@ public class JsonSchemaConstraint implements TextConstraint {
         if (text == null || text.isEmpty()) {
             return false;
         }
-        EvalResult res = evaluate(text);
-        return !res.invalid && res.complete;
+        IncrementalState state = stateForPrefix(text);
+        return state.isAccepting();
     }
 
     @Override
@@ -119,382 +137,703 @@ public class JsonSchemaConstraint implements TextConstraint {
 
     @Override
     public TextConstraint reset() {
+        lastPrefix = null;
         return this;
     }
 
-    private EvalResult evaluate(String text) {
-        EvalResult result = new EvalResult();
-        String trimmedLead = JsonObjectConstraint.stripLeadingJsonWhitespace(text);
-        if (trimmedLead.isEmpty()) {
-            return result;
+    private IncrementalState stateForPrefix(String prefix) {
+        if (prefix.isEmpty()) {
+            return new IncrementalState(rootSchema);
         }
-        // Quick first-character check against allowed root types
-        if (!isValidFirstChar(trimmedLead.charAt(0), rootSchema)) {
-            result.invalid = true;
-            return result;
-        }
-
-        // First validate basic JSON syntax via non-blocking parser
-        if (!hasValidLiteralPrefixes(text)) {
-            result.invalid = true;
-            return result;
-        }
-
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        Deque<ContainerFrame> stack = new ArrayDeque<>();
-        boolean rootSeen = false;
-        boolean rootDone = false;
-        int lastTokenEndOffset = 0;
-        String pendingFieldName = null;
-
-        try (JsonParser parser = JSON_FACTORY.createNonBlockingByteArrayParser()) {
-            ((ByteArrayFeeder) parser.getNonBlockingInputFeeder()).feedInput(bytes, 0, bytes.length);
-            JsonToken token;
-            while ((token = parser.nextToken()) != JsonToken.NOT_AVAILABLE && token != null) {
-                if (rootDone) {
-                    result.invalid = true;
-                    return result;
-                }
-                if (token == JsonToken.FIELD_NAME) {
-                    if (stack.isEmpty() || !stack.peek().isObject) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    ContainerFrame frame = stack.peek();
-                    String field = parser.getCurrentName();
-                    if (frame.seenKeys.contains(field)) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    if (!frame.schema.allowsProperty(field)) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    frame.seenKeys.add(field);
-                    pendingFieldName = field;
-                    lastTokenEndOffset = safeByteOffset(parser, bytes.length);
-                    continue;
-                }
-
-                if (token == JsonToken.END_OBJECT) {
-                    if (stack.isEmpty() || !stack.peek().isObject) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    ContainerFrame closed = stack.pop();
-                    if (!closed.seenKeys.containsAll(closed.schema.required)) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    pendingFieldName = null;
-                    lastTokenEndOffset = safeByteOffset(parser, bytes.length);
-                    if (stack.isEmpty()) {
-                        rootDone = true;
-                    }
-                    continue;
-                }
-
-                if (token == JsonToken.END_ARRAY) {
-                    if (stack.isEmpty() || stack.peek().isObject) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    stack.pop();
-                    pendingFieldName = null;
-                    lastTokenEndOffset = safeByteOffset(parser, bytes.length);
-                    if (stack.isEmpty()) {
-                        rootDone = true;
-                    }
-                    continue;
-                }
-
-                // Value token (root, object field value, or array element)
-                SchemaNode valueSchema = resolveExpectedValueSchema(stack, pendingFieldName, rootSeen);
-                rootSeen = true;
-                pendingFieldName = null;
-
-                if (!matchesTokenType(token, valueSchema)) {
-                    result.invalid = true;
-                    return result;
-                }
-
-                if (token == JsonToken.START_OBJECT) {
-                    stack.push(new ContainerFrame(true, valueSchema));
-                } else if (token == JsonToken.START_ARRAY) {
-                    stack.push(new ContainerFrame(false, valueSchema));
-                } else {
-                    // Scalar token completed: check enum / const constraints
-                    Object scalarVal = extractScalarValue(parser, token);
-                    if (!valueSchema.matchesScalarValue(scalarVal)) {
-                        result.invalid = true;
-                        return result;
-                    }
-                    if (stack.isEmpty()) {
-                        rootDone = true;
-                    }
-                }
-                lastTokenEndOffset = safeByteOffset(parser, bytes.length);
+        CachedPrefix cached = lastPrefix;
+        if (cached != null) {
+            if (cached.text.equals(prefix)) {
+                prefixCacheHits.incrementAndGet();
+                return cached.state;
             }
-        } catch (IOException e) {
-            result.invalid = true;
-            return result;
-        }
-
-        if (rootDone) {
-            for (int i = lastTokenEndOffset; i < bytes.length; i++) {
-                if (!JsonObjectConstraint.isJsonWhitespace((char) bytes[i])) {
-                    result.invalid = true;
-                    return result;
-                }
-            }
-            result.complete = true;
-            return result;
-        }
-
-        // Check partial trailing token (unterminated key or string/number/literal prefix)
-        if (!validateTrailingPartialToken(text, bytes, lastTokenEndOffset, stack, pendingFieldName, rootSeen)) {
-            result.invalid = true;
-            return result;
-        }
-
-        return result;
-    }
-
-    private SchemaNode resolveExpectedValueSchema(
-            Deque<ContainerFrame> stack, String pendingFieldName, boolean rootSeen) {
-        if (stack.isEmpty()) {
-            return rootSeen ? SchemaNode.ANY : rootSchema;
-        }
-        ContainerFrame parent = stack.peek();
-        if (parent.isObject) {
-            return parent.schema.propertySchema(pendingFieldName);
-        }
-        return parent.schema.items != null ? parent.schema.items : SchemaNode.ANY;
-    }
-
-    private boolean validateTrailingPartialToken(
-            String fullText,
-            byte[] bytes,
-            int offset,
-            Deque<ContainerFrame> stack,
-            String pendingFieldName,
-            boolean rootSeen) {
-        if (offset < 0 || offset >= bytes.length) {
-            return true;
-        }
-        String tail = new String(bytes, offset, bytes.length - offset, StandardCharsets.UTF_8);
-        String trimmed = stripLeadingSeparators(tail);
-        if (trimmed.isEmpty()) {
-            return true;
-        }
-
-        // Inside an object expecting a property key (not a value)
-        if (!stack.isEmpty() && stack.peek().isObject && pendingFieldName == null) {
-            ContainerFrame obj = stack.peek();
-            if (trimmed.charAt(0) == '"') {
-                // Partial or complete key before ':'
-                int closingQuote = findClosingQuote(trimmed, 1);
-                if (closingQuote < 0) {
-                    String partialKey = unescapePartial(trimmed.substring(1));
-                    return obj.schema.hasMatchingRemainingKeyPrefix(partialKey, obj.seenKeys);
-                } else {
-                    String completedKey = unescapePartial(trimmed.substring(1, closingQuote));
-                    if (obj.seenKeys.contains(completedKey) || !obj.schema.allowsProperty(completedKey)) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-
-        // Expecting a value (for root, pendingFieldName, or array item)
-        SchemaNode expected = resolveExpectedValueSchema(stack, pendingFieldName, rootSeen);
-        char first = trimmed.charAt(0);
-        if (!isValidFirstChar(first, expected)) {
-            return false;
-        }
-        if (first == '"' && expected.hasStringEnumOrConst()) {
-            int closing = findClosingQuote(trimmed, 1);
-            if (closing < 0) {
-                String partialVal = unescapePartial(trimmed.substring(1));
-                return expected.matchesStringEnumPrefix(partialVal);
-            } else {
-                String completedVal = unescapePartial(trimmed.substring(1, closing));
-                return expected.matchesScalarValue(completedVal);
+            if (!cached.state.invalid && prefix.startsWith(cached.text)) {
+                prefixCacheHits.incrementAndGet();
+                IncrementalState extended = cached.state.copy();
+                extended.advance(prefix, cached.text.length(), prefix.length());
+                lastPrefix = new CachedPrefix(prefix, extended);
+                return extended;
             }
         }
-        if ((first == '-' || (first >= '0' && first <= '9'))
-                && expected.isOnlyInteger()
-                && (trimmed.indexOf('.') >= 0 || trimmed.indexOf('e') >= 0 || trimmed.indexOf('E') >= 0)) {
-            return false;
-        }
-        return true;
+        IncrementalState fresh = new IncrementalState(rootSchema);
+        fresh.advance(prefix, 0, prefix.length());
+        lastPrefix = new CachedPrefix(prefix, fresh);
+        return fresh;
     }
 
-    private static String stripLeadingSeparators(String s) {
-        int i = 0;
-        while (i < s.length()) {
-            char c = s.charAt(i);
-            if (JsonObjectConstraint.isJsonWhitespace(c) || c == ',' || c == ':' || c == '{' || c == '[') {
-                i++;
-            } else {
-                break;
-            }
-        }
-        return s.substring(i);
+    // ------------------------------------------------------------------------
+    // Cloneable character-level incremental JSON + Schema state machine
+    // ------------------------------------------------------------------------
+
+    private enum Mode {
+        EXPECT_VALUE,
+        OBJ_EXPECT_KEY_OR_END,
+        OBJ_EXPECT_KEY,
+        OBJ_EXPECT_COLON,
+        OBJ_AFTER_VALUE,
+        ARR_EXPECT_VALUE_OR_END,
+        ARR_AFTER_VALUE,
+        IN_STRING,
+        IN_NUMBER,
+        IN_LITERAL,
+        DONE
     }
 
-    private static int findClosingQuote(String s, int fromIdx) {
-        boolean escaped = false;
-        for (int i = fromIdx; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private static String unescapePartial(String raw) {
-        if (raw.indexOf('\\') < 0) {
-            return raw;
-        }
-        StringBuilder sb = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if (c == '\\' && i + 1 < raw.length()) {
-                char next = raw.charAt(++i);
-                switch (next) {
-                    case '"': sb.append('"'); break;
-                    case '\\': sb.append('\\'); break;
-                    case '/': sb.append('/'); break;
-                    case 'n': sb.append('\n'); break;
-                    case 'r': sb.append('\r'); break;
-                    case 't': sb.append('\t'); break;
-                    default: sb.append(next); break;
-                }
-            } else if (c != '\\') {
-                sb.append(c);
-            }
-        }
-        return sb.toString();
-    }
-
-    private static boolean isValidFirstChar(char c, SchemaNode schema) {
-        if (schema == null || schema.types.isEmpty()) {
-            return true;
-        }
-        if (c == '{') return schema.types.contains("object");
-        if (c == '[') return schema.types.contains("array");
-        if (c == '"') return schema.types.contains("string");
-        if (c == 't' || c == 'f') return schema.types.contains("boolean");
-        if (c == 'n') return schema.types.contains("null");
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            return schema.types.contains("number") || schema.types.contains("integer");
-        }
-        return false;
-    }
-
-    private static boolean matchesTokenType(JsonToken token, SchemaNode schema) {
-        if (schema == null || schema.types.isEmpty()) {
-            return true;
-        }
-        switch (token) {
-            case START_OBJECT:
-                return schema.types.contains("object");
-            case START_ARRAY:
-                return schema.types.contains("array");
-            case VALUE_STRING:
-                return schema.types.contains("string");
-            case VALUE_NUMBER_INT:
-                return schema.types.contains("integer") || schema.types.contains("number");
-            case VALUE_NUMBER_FLOAT:
-                return schema.types.contains("number");
-            case VALUE_TRUE:
-            case VALUE_FALSE:
-                return schema.types.contains("boolean");
-            case VALUE_NULL:
-                return schema.types.contains("null");
-            default:
-                return true;
-        }
-    }
-
-    private static Object extractScalarValue(JsonParser parser, JsonToken token) throws IOException {
-        switch (token) {
-            case VALUE_STRING:
-                return parser.getText();
-            case VALUE_NUMBER_INT:
-                return parser.getLongValue();
-            case VALUE_NUMBER_FLOAT:
-                return parser.getDoubleValue();
-            case VALUE_TRUE:
-                return Boolean.TRUE;
-            case VALUE_FALSE:
-                return Boolean.FALSE;
-            case VALUE_NULL:
-            default:
-                return null;
-        }
-    }
-
-    private static int safeByteOffset(JsonParser parser, int max) {
-        long off = parser.getCurrentLocation().getByteOffset();
-        if (off < 0) return 0;
-        return (int) Math.min(off, max);
-    }
-
-    private static boolean hasValidLiteralPrefixes(String text) {
-        boolean inString = false;
-        boolean escaped = false;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (inString) {
-                if (escaped) escaped = false;
-                else if (c == '\\') escaped = true;
-                else if (c == '"') inString = false;
-                continue;
-            }
-            if (c == '"') {
-                inString = true;
-                continue;
-            }
-            String literal = c == 't' ? "true" : c == 'f' ? "false" : c == 'n' ? "null" : null;
-            if (literal == null) continue;
-            for (int j = 0; j < literal.length(); j++) {
-                if (i + j == text.length()) return true;
-                if (text.charAt(i + j) != literal.charAt(j)) return false;
-            }
-            i += literal.length() - 1;
-            if (i + 1 < text.length()) {
-                char next = text.charAt(i + 1);
-                if (!JsonObjectConstraint.isJsonWhitespace(next) && next != ',' && next != ']' && next != '}') {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private static final class EvalResult {
-        boolean invalid;
-        boolean complete;
+    private enum NumStage {
+        MINUS,
+        ZERO,
+        INT,
+        DOT,
+        FRAC,
+        EXP,
+        EXP_SIGN,
+        EXP_DIGITS
     }
 
     private static final class ContainerFrame {
         final boolean isObject;
         final SchemaNode schema;
-        final Set<String> seenKeys = new HashSet<>();
+        final Set<String> seenKeys;
 
         ContainerFrame(boolean isObject, SchemaNode schema) {
             this.isObject = isObject;
-            this.schema = schema != null ? schema : SchemaNode.ANY;
+            this.schema = schema;
+            this.seenKeys = isObject ? new HashSet<>() : Collections.emptySet();
+        }
+
+        private ContainerFrame(boolean isObject, SchemaNode schema, Set<String> seenKeys) {
+            this.isObject = isObject;
+            this.schema = schema;
+            this.seenKeys = isObject ? new HashSet<>(seenKeys) : Collections.emptySet();
+        }
+
+        ContainerFrame copy() {
+            return new ContainerFrame(isObject, schema, seenKeys);
         }
     }
+
+    private static final class IncrementalState {
+        final SchemaNode rootSchema;
+        final List<ContainerFrame> stack;
+        Mode mode;
+        boolean invalid;
+        String pendingFieldName;
+
+        // Active string state
+        boolean stringIsKey;
+        boolean stringEscape;
+        int unicodeRemaining;
+        int unicodeAccum;
+        SchemaNode activeScalarSchema;
+        final StringBuilder tokenBuf;
+
+        // Active number state
+        NumStage numStage;
+
+        // Active literal state ("true", "false", "null")
+        String targetLiteral;
+        Object targetLiteralValue;
+        int literalPos;
+
+        IncrementalState(SchemaNode rootSchema) {
+            this.rootSchema = rootSchema;
+            this.stack = new ArrayList<>(4);
+            this.mode = Mode.EXPECT_VALUE;
+            this.tokenBuf = new StringBuilder(16);
+        }
+
+        private IncrementalState(IncrementalState src) {
+            this.rootSchema = src.rootSchema;
+            this.stack = new ArrayList<>(src.stack.size() + 1);
+            for (int i = 0; i < src.stack.size(); i++) {
+                this.stack.add(src.stack.get(i).copy());
+            }
+            this.mode = src.mode;
+            this.invalid = src.invalid;
+            this.pendingFieldName = src.pendingFieldName;
+            this.stringIsKey = src.stringIsKey;
+            this.stringEscape = src.stringEscape;
+            this.unicodeRemaining = src.unicodeRemaining;
+            this.unicodeAccum = src.unicodeAccum;
+            this.activeScalarSchema = src.activeScalarSchema;
+            this.tokenBuf = new StringBuilder(src.tokenBuf);
+            this.numStage = src.numStage;
+            this.targetLiteral = src.targetLiteral;
+            this.targetLiteralValue = src.targetLiteralValue;
+            this.literalPos = src.literalPos;
+        }
+
+        IncrementalState copy() {
+            return new IncrementalState(this);
+        }
+
+        void advance(String s, int start, int end) {
+            for (int i = start; i < end && !invalid; i++) {
+                step(s.charAt(i));
+            }
+        }
+
+        boolean isAccepting() {
+            if (invalid) {
+                return false;
+            }
+            if (mode == Mode.DONE) {
+                return true;
+            }
+            if (mode == Mode.IN_NUMBER && stack.isEmpty()) {
+                return finishNumberValue();
+            }
+            return false;
+        }
+
+        private void step(char c) {
+            switch (mode) {
+                case DONE:
+                    if (!isWs(c)) {
+                        invalid = true;
+                    }
+                    return;
+
+                case EXPECT_VALUE:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    beginValue(c);
+                    return;
+
+                case OBJ_EXPECT_KEY_OR_END:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    if (c == '}') {
+                        closeObject();
+                        return;
+                    }
+                    if (c == '"') {
+                        beginKeyString();
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case OBJ_EXPECT_KEY:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    if (c == '"') {
+                        beginKeyString();
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case OBJ_EXPECT_COLON:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    if (c == ':') {
+                        mode = Mode.EXPECT_VALUE;
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case OBJ_AFTER_VALUE:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    if (c == ',') {
+                        mode = Mode.OBJ_EXPECT_KEY;
+                        return;
+                    }
+                    if (c == '}') {
+                        closeObject();
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case ARR_EXPECT_VALUE_OR_END:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    if (c == ']') {
+                        closeArray();
+                        return;
+                    }
+                    beginValue(c);
+                    return;
+
+                case ARR_AFTER_VALUE:
+                    if (isWs(c)) {
+                        return;
+                    }
+                    if (c == ',') {
+                        mode = Mode.EXPECT_VALUE;
+                        return;
+                    }
+                    if (c == ']') {
+                        closeArray();
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case IN_STRING:
+                    stepString(c);
+                    return;
+
+                case IN_NUMBER:
+                    stepNumber(c);
+                    return;
+
+                case IN_LITERAL:
+                    stepLiteral(c);
+                    return;
+
+                default:
+                    invalid = true;
+            }
+        }
+
+        private SchemaNode resolveExpectedValueSchema() {
+            if (stack.isEmpty()) {
+                return rootSchema;
+            }
+            ContainerFrame top = stack.get(stack.size() - 1);
+            if (top.isObject) {
+                return top.schema.propertySchema(pendingFieldName);
+            }
+            return top.schema.items != null ? top.schema.items : SchemaNode.ANY;
+        }
+
+        private void beginKeyString() {
+            ContainerFrame top = stack.get(stack.size() - 1);
+            if (!top.isObject) {
+                invalid = true;
+                return;
+            }
+            if (!top.schema.hasMatchingRemainingKeyPrefix("", top.seenKeys)) {
+                invalid = true;
+                return;
+            }
+            stringIsKey = true;
+            stringEscape = false;
+            unicodeRemaining = 0;
+            unicodeAccum = 0;
+            activeScalarSchema = top.schema;
+            tokenBuf.setLength(0);
+            mode = Mode.IN_STRING;
+        }
+
+        private void beginValue(char c) {
+            SchemaNode schema = resolveExpectedValueSchema();
+            pendingFieldName = null;
+            if (c == '{') {
+                if (!schema.allowsType("object")) {
+                    invalid = true;
+                    return;
+                }
+                stack.add(new ContainerFrame(true, schema));
+                mode = Mode.OBJ_EXPECT_KEY_OR_END;
+                return;
+            }
+            if (c == '[') {
+                if (!schema.allowsType("array")) {
+                    invalid = true;
+                    return;
+                }
+                stack.add(new ContainerFrame(false, schema));
+                mode = Mode.ARR_EXPECT_VALUE_OR_END;
+                return;
+            }
+            if (c == '"') {
+                if (!schema.allowsType("string")) {
+                    invalid = true;
+                    return;
+                }
+                stringIsKey = false;
+                stringEscape = false;
+                unicodeRemaining = 0;
+                unicodeAccum = 0;
+                activeScalarSchema = schema;
+                tokenBuf.setLength(0);
+                mode = Mode.IN_STRING;
+                return;
+            }
+            if (c == 't') {
+                if (!schema.allowsType("boolean")) {
+                    invalid = true;
+                    return;
+                }
+                activeScalarSchema = schema;
+                targetLiteral = "true";
+                targetLiteralValue = Boolean.TRUE;
+                literalPos = 1;
+                mode = Mode.IN_LITERAL;
+                return;
+            }
+            if (c == 'f') {
+                if (!schema.allowsType("boolean")) {
+                    invalid = true;
+                    return;
+                }
+                activeScalarSchema = schema;
+                targetLiteral = "false";
+                targetLiteralValue = Boolean.FALSE;
+                literalPos = 1;
+                mode = Mode.IN_LITERAL;
+                return;
+            }
+            if (c == 'n') {
+                if (!schema.allowsType("null")) {
+                    invalid = true;
+                    return;
+                }
+                activeScalarSchema = schema;
+                targetLiteral = "null";
+                targetLiteralValue = null;
+                literalPos = 1;
+                mode = Mode.IN_LITERAL;
+                return;
+            }
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                if (!schema.allowsType("number") && !schema.allowsType("integer")) {
+                    invalid = true;
+                    return;
+                }
+                activeScalarSchema = schema;
+                tokenBuf.setLength(0);
+                tokenBuf.append(c);
+                numStage = (c == '-') ? NumStage.MINUS : (c == '0' ? NumStage.ZERO : NumStage.INT);
+                mode = Mode.IN_NUMBER;
+                return;
+            }
+            invalid = true;
+        }
+
+        private void stepString(char c) {
+            if (unicodeRemaining > 0) {
+                int hex = Character.digit(c, 16);
+                if (hex < 0) {
+                    invalid = true;
+                    return;
+                }
+                unicodeAccum = (unicodeAccum << 4) | hex;
+                unicodeRemaining--;
+                if (unicodeRemaining == 0) {
+                    tokenBuf.append((char) unicodeAccum);
+                    checkPartialStringConstraint();
+                }
+                return;
+            }
+            if (stringEscape) {
+                stringEscape = false;
+                switch (c) {
+                    case '"': tokenBuf.append('"'); break;
+                    case '\\': tokenBuf.append('\\'); break;
+                    case '/': tokenBuf.append('/'); break;
+                    case 'b': tokenBuf.append('\b'); break;
+                    case 'f': tokenBuf.append('\f'); break;
+                    case 'n': tokenBuf.append('\n'); break;
+                    case 'r': tokenBuf.append('\r'); break;
+                    case 't': tokenBuf.append('\t'); break;
+                    case 'u':
+                        unicodeRemaining = 4;
+                        unicodeAccum = 0;
+                        return;
+                    default:
+                        invalid = true;
+                        return;
+                }
+                checkPartialStringConstraint();
+                return;
+            }
+            if (c == '\\') {
+                stringEscape = true;
+                return;
+            }
+            if (c == '"') {
+                String completed = tokenBuf.toString();
+                if (stringIsKey) {
+                    ContainerFrame top = stack.get(stack.size() - 1);
+                    if (top.seenKeys.contains(completed) || !top.schema.allowsProperty(completed)) {
+                        invalid = true;
+                        return;
+                    }
+                    top.seenKeys.add(completed);
+                    pendingFieldName = completed;
+                    mode = Mode.OBJ_EXPECT_COLON;
+                } else {
+                    if (!activeScalarSchema.matchesScalarValue(completed)) {
+                        invalid = true;
+                        return;
+                    }
+                    transitionAfterValue();
+                }
+                return;
+            }
+            if (c < 0x20) {
+                // RFC 8259 forbids unescaped control chars U+0000..U+001F inside strings.
+                invalid = true;
+                return;
+            }
+            tokenBuf.append(c);
+            checkPartialStringConstraint();
+        }
+
+        private void checkPartialStringConstraint() {
+            if (stringIsKey) {
+                ContainerFrame top = stack.get(stack.size() - 1);
+                if (!top.schema.additionalProperties
+                        && !top.schema.hasMatchingRemainingKeyPrefix(tokenBuf.toString(), top.seenKeys)) {
+                    invalid = true;
+                }
+            } else if (activeScalarSchema != null && activeScalarSchema.hasStringEnumOrConst()) {
+                if (!activeScalarSchema.matchesStringEnumPrefix(tokenBuf.toString())) {
+                    invalid = true;
+                }
+            }
+        }
+
+        private void stepNumber(char c) {
+            boolean onlyInt = activeScalarSchema != null && activeScalarSchema.isOnlyInteger();
+            switch (numStage) {
+                case MINUS:
+                    if (c == '0') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.ZERO;
+                    } else if (c >= '1' && c <= '9') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.INT;
+                    } else {
+                        invalid = true;
+                    }
+                    return;
+
+                case ZERO:
+                    if (c == '.') {
+                        if (onlyInt) {
+                            invalid = true;
+                            return;
+                        }
+                        tokenBuf.append(c);
+                        numStage = NumStage.DOT;
+                        return;
+                    }
+                    if (c == 'e' || c == 'E') {
+                        if (onlyInt) {
+                            invalid = true;
+                            return;
+                        }
+                        tokenBuf.append(c);
+                        numStage = NumStage.EXP;
+                        return;
+                    }
+                    if (isNumberTerminator(c)) {
+                        if (!finishNumberValue()) {
+                            invalid = true;
+                            return;
+                        }
+                        transitionAfterValue();
+                        step(c);
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case INT:
+                    if (c >= '0' && c <= '9') {
+                        tokenBuf.append(c);
+                        return;
+                    }
+                    if (c == '.') {
+                        if (onlyInt) {
+                            invalid = true;
+                            return;
+                        }
+                        tokenBuf.append(c);
+                        numStage = NumStage.DOT;
+                        return;
+                    }
+                    if (c == 'e' || c == 'E') {
+                        if (onlyInt) {
+                            invalid = true;
+                            return;
+                        }
+                        tokenBuf.append(c);
+                        numStage = NumStage.EXP;
+                        return;
+                    }
+                    if (isNumberTerminator(c)) {
+                        if (!finishNumberValue()) {
+                            invalid = true;
+                            return;
+                        }
+                        transitionAfterValue();
+                        step(c);
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case DOT:
+                    if (c >= '0' && c <= '9') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.FRAC;
+                    } else {
+                        invalid = true;
+                    }
+                    return;
+
+                case FRAC:
+                    if (c >= '0' && c <= '9') {
+                        tokenBuf.append(c);
+                        return;
+                    }
+                    if (c == 'e' || c == 'E') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.EXP;
+                        return;
+                    }
+                    if (isNumberTerminator(c)) {
+                        if (!finishNumberValue()) {
+                            invalid = true;
+                            return;
+                        }
+                        transitionAfterValue();
+                        step(c);
+                        return;
+                    }
+                    invalid = true;
+                    return;
+
+                case EXP:
+                    if (c == '+' || c == '-') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.EXP_SIGN;
+                    } else if (c >= '0' && c <= '9') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.EXP_DIGITS;
+                    } else {
+                        invalid = true;
+                    }
+                    return;
+
+                case EXP_SIGN:
+                    if (c >= '0' && c <= '9') {
+                        tokenBuf.append(c);
+                        numStage = NumStage.EXP_DIGITS;
+                    } else {
+                        invalid = true;
+                    }
+                    return;
+
+                case EXP_DIGITS:
+                    if (c >= '0' && c <= '9') {
+                        tokenBuf.append(c);
+                        return;
+                    }
+                    if (isNumberTerminator(c)) {
+                        if (!finishNumberValue()) {
+                            invalid = true;
+                            return;
+                        }
+                        transitionAfterValue();
+                        step(c);
+                        return;
+                    }
+                    invalid = true;
+                    return;
+            }
+        }
+
+        private boolean finishNumberValue() {
+            if (numStage != NumStage.ZERO && numStage != NumStage.INT
+                    && numStage != NumStage.FRAC && numStage != NumStage.EXP_DIGITS) {
+                return false;
+            }
+            if (activeScalarSchema == null || (!activeScalarSchema.hasConst && activeScalarSchema.enumValues == null)) {
+                return true;
+            }
+            try {
+                Number parsed = (numStage == NumStage.ZERO || numStage == NumStage.INT)
+                        ? Long.valueOf(tokenBuf.toString())
+                        : Double.valueOf(tokenBuf.toString());
+                return activeScalarSchema.matchesScalarValue(parsed);
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+
+        private void stepLiteral(char c) {
+            if (literalPos >= targetLiteral.length() || targetLiteral.charAt(literalPos) != c) {
+                invalid = true;
+                return;
+            }
+            literalPos++;
+            if (literalPos == targetLiteral.length()) {
+                if (activeScalarSchema != null && !activeScalarSchema.matchesScalarValue(targetLiteralValue)) {
+                    invalid = true;
+                    return;
+                }
+                transitionAfterValue();
+            }
+        }
+
+        private void closeObject() {
+            if (stack.isEmpty()) {
+                invalid = true;
+                return;
+            }
+            ContainerFrame top = stack.remove(stack.size() - 1);
+            if (!top.isObject || !top.seenKeys.containsAll(top.schema.required)) {
+                invalid = true;
+                return;
+            }
+            pendingFieldName = null;
+            transitionAfterValue();
+        }
+
+        private void closeArray() {
+            if (stack.isEmpty()) {
+                invalid = true;
+                return;
+            }
+            ContainerFrame top = stack.remove(stack.size() - 1);
+            if (top.isObject) {
+                invalid = true;
+                return;
+            }
+            pendingFieldName = null;
+            transitionAfterValue();
+        }
+
+        private void transitionAfterValue() {
+            if (stack.isEmpty()) {
+                mode = Mode.DONE;
+                return;
+            }
+            ContainerFrame parent = stack.get(stack.size() - 1);
+            mode = parent.isObject ? Mode.OBJ_AFTER_VALUE : Mode.ARR_AFTER_VALUE;
+        }
+
+        private static boolean isWs(char c) {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        }
+
+        private static boolean isNumberTerminator(char c) {
+            return isWs(c) || c == ',' || c == '}' || c == ']';
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Parsed JSON Schema tree
+    // ------------------------------------------------------------------------
 
     private static final class SchemaNode {
         static final SchemaNode ANY = new SchemaNode(
@@ -599,6 +938,10 @@ public class JsonSchemaConstraint implements TextConstraint {
                     enumVals,
                     hasConst,
                     constVal);
+        }
+
+        boolean allowsType(String jsonType) {
+            return types.isEmpty() || types.contains(jsonType);
         }
 
         boolean isOnlyInteger() {

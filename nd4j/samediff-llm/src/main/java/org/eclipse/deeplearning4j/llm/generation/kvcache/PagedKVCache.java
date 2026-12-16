@@ -595,6 +595,101 @@ public class PagedKVCache implements AutoCloseable {
     }
 
     /**
+     * Copy per-slot page-table rows directly into a flat row-major {@code int[]} buffer of stride
+     * {@code maxBlocksPerSeq} without allocating a temporary {@link INDArray}.
+     */
+    public void copyPageTablesInto(int[] slotIndices, int[] destFlat, int rowStride) {
+        if (slotIndices == null || slotIndices.length == 0) {
+            return;
+        }
+        for (int i = 0; i < slotIndices.length; i++) {
+            int seqIdx = slotIndices[i];
+            if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+                throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+            }
+            System.arraycopy(pageTables[seqIdx], 0, destFlat, i * rowStride, Math.min(maxBlocksPerSeq, rowStride));
+        }
+    }
+
+    /**
+     * Fast-path batched KV append reusing already-resident bucket-padded {@code pageTables} and
+     * {@code preContextLens} tensors (with {@code preContextLens[pad] == -1} for inactive padding
+     * lanes, which {@link PagedKvAppend} natively skips). Eliminates per-layer {@code dup('c')}
+     * slicing and per-layer {@code tablesArg}/{@code lensArg} allocations + H2D transfers.
+     */
+    public void appendBatchWithDeviceMetadata(int[] activeSlots,
+                                              INDArray bucketKeys,
+                                              INDArray bucketValues,
+                                              INDArray bucketPageTables,
+                                              INDArray bucketPreLens) {
+        if (activeSlots == null || activeSlots.length == 0) {
+            return;
+        }
+        int activeCount = activeSlots.length;
+        long newLen = bucketKeys.size(1);
+        if (newLen == 0) {
+            return;
+        }
+        if (activeQuantFormat != null) {
+            INDArray kActive = activeCount == bucketKeys.size(0) ? bucketKeys
+                    : bucketKeys.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
+                            NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+            INDArray vActive = activeCount == bucketValues.size(0) ? bucketValues
+                    : bucketValues.get(NDArrayIndex.interval(0, activeCount), NDArrayIndex.all(),
+                            NDArrayIndex.all(), NDArrayIndex.all()).dup('c');
+            try {
+                appendBatch(activeSlots, kActive, vActive);
+            } finally {
+                if (kActive != bucketKeys) kActive.close();
+                if (vActive != bucketValues) vActive.close();
+            }
+            return;
+        }
+        for (int i = 0; i < activeCount; i++) {
+            int seqIdx = activeSlots[i];
+            if (seqIdx < 0 || seqIdx >= maxBatchSize) {
+                throw new IllegalArgumentException("seqIdx out of range: " + seqIdx);
+            }
+            ensureBlocksAllocated(seqIdx, seqLengths[seqIdx] + (int) newLen);
+        }
+
+        boolean keysCopied = false;
+        boolean valuesCopied = false;
+        INDArray keys = bucketKeys;
+        INDArray values = bucketValues;
+        if (!(keys.ordering() == 'c' && Shape.strideDescendingCAscendingF(keys))) {
+            keys = keys.dup('c');
+            keysCopied = true;
+        }
+        if (!(values.ordering() == 'c' && Shape.strideDescendingCAscendingF(values))) {
+            values = values.dup('c');
+            valuesCopied = true;
+        }
+        if (keys.dataType() != dataType) {
+            INDArray cast = keys.castTo(dataType);
+            if (keysCopied) keys.close();
+            keys = cast;
+            keysCopied = true;
+        }
+        if (values.dataType() != dataType) {
+            INDArray cast = values.castTo(dataType);
+            if (valuesCopied) values.close();
+            values = cast;
+            valuesCopied = true;
+        }
+        try {
+            Nd4j.exec(new PagedKvAppend(keyBlockPool, valueBlockPool, keys, values,
+                    bucketPageTables, bucketPreLens, blockSize));
+        } finally {
+            if (keysCopied) keys.close();
+            if (valuesCopied) values.close();
+        }
+        for (int seqIdx : activeSlots) {
+            seqLengths[seqIdx] += (int) newLen;
+        }
+    }
+
+    /**
      * Deterministically roll back {@code seqIdx} to {@code targetSeqLen} (for pipelined decode
      * overrun rollback or speculative rejection), freeing any trailing physical blocks beyond
      * {@code ceil(targetSeqLen / blockSize)}.

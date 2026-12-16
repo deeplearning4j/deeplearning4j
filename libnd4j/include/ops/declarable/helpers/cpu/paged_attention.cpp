@@ -197,30 +197,37 @@ static void pagedAttentionForward_(
             AccT maxScore = maskedScore;
 
             const T* kHeadBase = kBuf + kvHead * kS2;
-            for (int pos = 0; pos < ctxLen; ++pos) {
-                const int logicalBlock = pos / blockSize;
-                const int offsetInBlock = pos % blockSize;
+            const int numLogicalBlocks = (ctxLen + blockSize - 1) / blockSize;
+            for (int logicalBlock = 0; logicalBlock < numLogicalBlocks; ++logicalBlock) {
+                const int blockStartPos = logicalBlock * blockSize;
+                const int tokensInBlock = std::min(blockSize, ctxLen - blockStartPos);
                 const int physicalBlock = bPageTab[logicalBlock];
 
                 if (physicalBlock < 0 || physicalBlock >= numBlocks) {
-                    scoresPtr[pos] = maskedScore;
+                    for (int off = 0; off < tokensInBlock; ++off) {
+                        scoresPtr[blockStartPos + off] = maskedScore;
+                    }
                     continue;
                 }
 
-                const T* kRow = kHeadBase + physicalBlock * kS0 + offsetInBlock * kS1;
-                AccT score = static_cast<AccT>(0);
-                if (kS3 == 1) {
-                    for (int d = 0; d < headDim; ++d) {
-                        score += qPtr[d] * static_cast<AccT>(kRow[d]);
+                const T* kBlockBase = kHeadBase + static_cast<LongType>(physicalBlock) * kS0;
+                for (int off = 0; off < tokensInBlock; ++off) {
+                    const T* kRow = kBlockBase + static_cast<LongType>(off) * kS1;
+                    AccT score = static_cast<AccT>(0);
+                    if (kS3 == 1) {
+                        PRAGMA_OMP_SIMD
+                        for (int d = 0; d < headDim; ++d) {
+                            score += qPtr[d] * static_cast<AccT>(kRow[d]);
+                        }
+                    } else {
+                        for (int d = 0; d < headDim; ++d) {
+                            score += qPtr[d] * static_cast<AccT>(kRow[d * kS3]);
+                        }
                     }
-                } else {
-                    for (int d = 0; d < headDim; ++d) {
-                        score += qPtr[d] * static_cast<AccT>(kRow[d * kS3]);
-                    }
+                    const AccT sVal = score * scale;
+                    scoresPtr[blockStartPos + off] = sVal;
+                    if (sVal > maxScore) maxScore = sVal;
                 }
-                const AccT sVal = score * scale;
-                scoresPtr[pos] = sVal;
-                if (sVal > maxScore) maxScore = sVal;
             }
 
             // Softmax, in AccT.
@@ -236,26 +243,28 @@ static void pagedAttentionForward_(
                 scoresPtr[pos] *= invSum;
             }
 
-            // Weighted sum of values: outer pos (exact ascending pos order per d), inner contiguous d.
+            // Weighted sum of values: outer logicalBlock/off (exact ascending pos order per d), inner contiguous d.
             std::fill_n(outAcc.data(), headDim, static_cast<AccT>(0));
             AccT* accPtr = outAcc.data();
             const T* vHeadBase = vBuf + kvHead * vS2;
-            for (int pos = 0; pos < ctxLen; ++pos) {
-                const int logicalBlock = pos / blockSize;
-                const int offsetInBlock = pos % blockSize;
+            for (int logicalBlock = 0; logicalBlock < numLogicalBlocks; ++logicalBlock) {
                 const int physicalBlock = bPageTab[logicalBlock];
                 if (physicalBlock < 0 || physicalBlock >= numBlocks) continue;
-
-                const AccT weight = scoresPtr[pos];
-                const T* vRow = vHeadBase + physicalBlock * vS0 + offsetInBlock * vS1;
-                if (vS3 == 1) {
-                    PRAGMA_OMP_SIMD
-                    for (int d = 0; d < headDim; ++d) {
-                        accPtr[d] += weight * static_cast<AccT>(vRow[d]);
-                    }
-                } else {
-                    for (int d = 0; d < headDim; ++d) {
-                        accPtr[d] += weight * static_cast<AccT>(vRow[d * vS3]);
+                const int blockStartPos = logicalBlock * blockSize;
+                const int tokensInBlock = std::min(blockSize, ctxLen - blockStartPos);
+                const T* vBlockBase = vHeadBase + static_cast<LongType>(physicalBlock) * vS0;
+                for (int off = 0; off < tokensInBlock; ++off) {
+                    const AccT weight = scoresPtr[blockStartPos + off];
+                    const T* vRow = vBlockBase + static_cast<LongType>(off) * vS1;
+                    if (vS3 == 1) {
+                        PRAGMA_OMP_SIMD
+                        for (int d = 0; d < headDim; ++d) {
+                            accPtr[d] += weight * static_cast<AccT>(vRow[d]);
+                        }
+                    } else {
+                        for (int d = 0; d < headDim; ++d) {
+                            accPtr[d] += weight * static_cast<AccT>(vRow[d * vS3]);
+                        }
                     }
                 }
             }

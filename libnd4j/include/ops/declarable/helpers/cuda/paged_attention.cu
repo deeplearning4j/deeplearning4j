@@ -33,6 +33,7 @@
 #include <cuda_fp16.h>
 #include <cfloat>
 #include <string>
+#include <type_traits>
 
 namespace sd {
 namespace ops {
@@ -99,6 +100,197 @@ static SD_DEVICE AccT pagedBlockReduce(AccT* reduction, AccT value) {
     const AccT result = reduction[0];
     __syncthreads();  // reduction[] is reused by the next call
     return result;
+}
+
+template <typename AccT>
+static SD_DEVICE SD_INLINE AccT pagedWarpAllReduceSum(AccT val) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Fast-path Kernel: Warp-coalesced Online-Softmax (FlashDecoding) Paged Decode
+//
+// Each warp processes one KV position at a time with 32-lane coalesced loads
+// across headDim, keeping running (max, sum, acc[]) in registers with ZERO
+// scores[maxCtxLen] materialization and ZERO global scratch allocation.
+// Supports any headDim <= 32 * MaxDPerLane (256) and any warp-multiple blockDim.x.
+// ──────────────────────────────────────────────────────────────────────────────
+static constexpr int kPagedOnlineMaxDPerLane = 8;  // up to headDim = 256
+static constexpr int kPagedOnlineMaxHeadDim = 32 * kPagedOnlineMaxDPerLane;
+
+template <typename T>
+static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedAttentionDecodeOnlineKernel(
+    const T* __restrict__ query,          // [batch, 1, numHeads, headDim]
+    const T* __restrict__ keyPool,        // [numBlocks, blockSize, numKvHeads, headDim]
+    const T* __restrict__ valuePool,      // [numBlocks, blockSize, numKvHeads, headDim]
+    const int* __restrict__ pageTables,   // [batch, maxBlocksPerSeq]
+    const int* __restrict__ contextLens,  // [batch]
+    T* __restrict__ output,               // [batch, 1, numHeads, headDim]
+    int numHeads,
+    int numKvHeads,
+    int headDim,
+    int blockSize,
+    int maxBlocksPerSeq,
+    int numBlocks,
+    typename AccType<T>::type scale) {
+
+    const int batchIdx = blockIdx.x;
+    const int headIdx = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const int numWarps = blockDim.x >> 5;
+
+    const int kvHeadIdx = (numKvHeads > 0 && numKvHeads < numHeads)
+        ? (headIdx * numKvHeads / numHeads)
+        : headIdx;
+
+    const LongType outOffset = (static_cast<LongType>(batchIdx) * numHeads + headIdx) * headDim;
+    const int maxCtxLen = maxBlocksPerSeq * blockSize;
+    int ctxLen = contextLens[batchIdx];
+    if (ctxLen > maxCtxLen) ctxLen = maxCtxLen;
+    if (ctxLen <= 0) {
+        for (int d = tid; d < headDim; d += blockDim.x) output[outOffset + d] = static_cast<T>(0.0f);
+        return;
+    }
+
+    using AccT = typename AccType<T>::type;
+
+    // Shared memory layout (size independent of ctxLen):
+    //   qAcc[headDim]
+    //   warpOut[numWarps * headDim]
+    //   warpMaxArr[numWarps]
+    //   warpSumArr[numWarps]
+    extern __shared__ char smem[];
+    AccT* qAcc = reinterpret_cast<AccT*>(smem);
+    AccT* warpOut = qAcc + headDim;
+    AccT* warpMaxArr = warpOut + static_cast<LongType>(numWarps) * headDim;
+    AccT* warpSumArr = warpMaxArr + numWarps;
+
+    for (int d = tid; d < headDim; d += blockDim.x) {
+        qAcc[d] = static_cast<AccT>(query[outOffset + d]);
+    }
+    __syncthreads();
+
+    AccT m = static_cast<AccT>(-FLT_MAX);
+    AccT l = static_cast<AccT>(0);
+    AccT acc[kPagedOnlineMaxDPerLane];
+#pragma unroll
+    for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+        acc[k] = static_cast<AccT>(0);
+    }
+
+    const int* bPageTable = pageTables + static_cast<LongType>(batchIdx) * maxBlocksPerSeq;
+    const LongType kvHeadStride = static_cast<LongType>(headDim);
+    const LongType slotStride = static_cast<LongType>(numKvHeads) * kvHeadStride;
+    const LongType blockStride = static_cast<LongType>(blockSize) * slotStride;
+    const LongType kvHeadOffset = static_cast<LongType>(kvHeadIdx) * kvHeadStride;
+
+    for (int pos = warpId; pos < ctxLen; pos += numWarps) {
+        const int logicalBlock = pos / blockSize;
+        const int offsetInBlock = pos - logicalBlock * blockSize;
+        const int physicalBlock = bPageTable[logicalBlock];
+        if (physicalBlock < 0 || physicalBlock >= numBlocks) {
+            continue;
+        }
+
+        const LongType kvOffset =
+            static_cast<LongType>(physicalBlock) * blockStride +
+            static_cast<LongType>(offsetInBlock) * slotStride +
+            kvHeadOffset;
+        const T* kPtr = keyPool + kvOffset;
+        AccT dot = static_cast<AccT>(0);
+#pragma unroll
+        for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+            const int d = lane + (k << 5);
+            if (d < headDim) {
+                dot += qAcc[d] * static_cast<AccT>(kPtr[d]);
+            }
+        }
+        dot = pagedWarpAllReduceSum<AccT>(dot);
+        const AccT score = dot * scale;
+
+        const bool first = (l == static_cast<AccT>(0));
+        const AccT newMax = first ? score : pagedMax<AccT>(m, score);
+        const AccT rescale = first
+            ? static_cast<AccT>(0)
+            : (m == newMax ? static_cast<AccT>(1) : pagedSoftmaxExp<AccT>(m - newMax));
+        const AccT weight = (score == newMax && score == score)
+            ? static_cast<AccT>(1)
+            : pagedSoftmaxExp<AccT>(score - newMax);
+        l = l * rescale + weight;
+        m = newMax;
+
+        const T* vPtr = valuePool + kvOffset;
+#pragma unroll
+        for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+            const int d = lane + (k << 5);
+            if (d < headDim) {
+                acc[k] = acc[k] * rescale + weight * static_cast<AccT>(vPtr[d]);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        warpMaxArr[warpId] = m;
+        warpSumArr[warpId] = l;
+    }
+    AccT* myOut = warpOut + static_cast<LongType>(warpId) * headDim;
+#pragma unroll
+    for (int k = 0; k < kPagedOnlineMaxDPerLane; ++k) {
+        const int d = lane + (k << 5);
+        if (d < headDim) {
+            myOut[d] = acc[k];
+        }
+    }
+    __syncthreads();
+
+    AccT globalMax = static_cast<AccT>(-FLT_MAX);
+    bool anyValid = false;
+    for (int w = 0; w < numWarps; ++w) {
+        const AccT lw = warpSumArr[w];
+        if (lw > static_cast<AccT>(0) || lw != lw) {
+            globalMax = anyValid ? pagedMax<AccT>(globalMax, warpMaxArr[w]) : warpMaxArr[w];
+            anyValid = true;
+        }
+    }
+    if (!anyValid) {
+        for (int d = tid; d < headDim; d += blockDim.x) {
+            output[outOffset + d] = static_cast<T>(0.0f);
+        }
+        return;
+    }
+
+    AccT totalSum = static_cast<AccT>(0);
+    for (int w = 0; w < numWarps; ++w) {
+        const AccT lw = warpSumArr[w];
+        if (lw > static_cast<AccT>(0) || lw != lw) {
+            const AccT mw = warpMaxArr[w];
+            const AccT scaleW = (mw == globalMax && mw == mw)
+                ? static_cast<AccT>(1)
+                : pagedSoftmaxExp<AccT>(mw - globalMax);
+            totalSum += lw * scaleW;
+        }
+    }
+    const AccT invTotal = static_cast<AccT>(1) / (totalSum + static_cast<AccT>(1e-8));
+    for (int d = tid; d < headDim; d += blockDim.x) {
+        AccT merged = static_cast<AccT>(0);
+        for (int w = 0; w < numWarps; ++w) {
+            const AccT lw = warpSumArr[w];
+            if (lw > static_cast<AccT>(0) || lw != lw) {
+                const AccT mw = warpMaxArr[w];
+                const AccT scaleW = (mw == globalMax && mw == mw)
+                    ? static_cast<AccT>(1)
+                    : pagedSoftmaxExp<AccT>(mw - globalMax);
+                merged += warpOut[static_cast<LongType>(w) * headDim + d] * scaleW;
+            }
+        }
+        output[outOffset + d] = static_cast<T>(merged * invTotal);
+    }
 }
 
 template <typename T>
@@ -296,6 +488,71 @@ static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedKvApp
     }
 }
 
+// Fused K+V append kernel: halves page-table/context-len reads and kernel launches when K and V
+// pools share the same dtype and K and V entries share the same dtype.
+template <typename PoolT, typename EntryT>
+static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedKvAppendFusedKernel(
+    PoolT* __restrict__ keyPool,
+    PoolT* __restrict__ valPool,
+    const EntryT* __restrict__ newKeys,
+    const EntryT* __restrict__ newVals,
+    const int* __restrict__ pageTables,
+    const int* __restrict__ contextLens,
+    int numKvHeads,
+    int headDim,
+    int blockSize,
+    int maxBlocksPerSeq,
+    int numBlocks,
+    int newLen,
+    int batch,
+    LongType kPoolOffset, LongType kPoolS0, LongType kPoolS1, LongType kPoolS2, LongType kPoolS3,
+    LongType vPoolOffset, LongType vPoolS0, LongType vPoolS1, LongType vPoolS2, LongType vPoolS3,
+    LongType kEntOffset,  LongType kEntS0,  LongType kEntS1,  LongType kEntS2,  LongType kEntS3,
+    LongType vEntOffset,  LongType vEntS0,  LongType vEntS1,  LongType vEntS2,  LongType vEntS3,
+    LongType pageTablesOffset, LongType pageTableStride0, LongType pageTableStride1,
+    LongType contextLensOffset, LongType contextLensStride0) {
+
+    const LongType totalElements = static_cast<LongType>(batch) * newLen * numKvHeads * headDim;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalElements;
+         idx += stride) {
+        const int dimIdx = static_cast<int>(idx % headDim);
+        LongType remainder = idx / headDim;
+        const int headIdx = static_cast<int>(remainder % numKvHeads);
+        remainder = remainder / numKvHeads;
+        const int tokenIdx = static_cast<int>(remainder % newLen);
+        const int batchIdx = static_cast<int>(remainder / newLen);
+
+        const LongType pos = static_cast<LongType>(contextLens[contextLensOffset + batchIdx * contextLensStride0]) + tokenIdx;
+        if (pos < 0) continue;
+        const LongType logicalBlock = pos / blockSize;
+        const LongType offsetInBlock = pos - logicalBlock * blockSize;
+        if (logicalBlock >= maxBlocksPerSeq) continue;
+
+        const int physicalBlock = pageTables[pageTablesOffset + batchIdx * pageTableStride0 + logicalBlock * pageTableStride1];
+        if (physicalBlock < 0 || physicalBlock >= numBlocks) continue;
+
+        const LongType kSrc = kEntOffset + static_cast<LongType>(batchIdx) * kEntS0 +
+                              static_cast<LongType>(tokenIdx) * kEntS1 +
+                              static_cast<LongType>(headIdx) * kEntS2 +
+                              static_cast<LongType>(dimIdx) * kEntS3;
+        const LongType vSrc = vEntOffset + static_cast<LongType>(batchIdx) * vEntS0 +
+                              static_cast<LongType>(tokenIdx) * vEntS1 +
+                              static_cast<LongType>(headIdx) * vEntS2 +
+                              static_cast<LongType>(dimIdx) * vEntS3;
+
+        const LongType kDst = kPoolOffset + static_cast<LongType>(physicalBlock) * kPoolS0 +
+                              offsetInBlock * kPoolS1 + static_cast<LongType>(headIdx) * kPoolS2 +
+                              static_cast<LongType>(dimIdx) * kPoolS3;
+        const LongType vDst = vPoolOffset + static_cast<LongType>(physicalBlock) * vPoolS0 +
+                              offsetInBlock * vPoolS1 + static_cast<LongType>(headIdx) * vPoolS2 +
+                              static_cast<LongType>(dimIdx) * vPoolS3;
+
+        keyPool[kDst] = static_cast<PoolT>(newKeys[kSrc]);
+        valPool[vDst] = static_cast<PoolT>(newVals[vSrc]);
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Host-side dispatch
 // ──────────────────────────────────────────────────────────────────────────────
@@ -327,20 +584,57 @@ static dim3 pagedNamedDims(const char* key) {
     return named;
 }
 
-// Grid-stride launch for the append kernel: block size from the occupancy API (bounded by
-// kPagedAttentionMaxThreads through __launch_bounds__), grid capped at the device's grid.x limit.
-template <typename Kernel>
-static dim3 pagedAppendLaunchDims(Kernel kernel, LongType totalElements, dim3 named) {
-    int minGridSize = 0;
-    int threads = 0;
-    pagedCheckCuda(cudaOccupancyMaxPotentialBlockSize(&minGridSize, &threads, kernel, named.z,
-                                                      static_cast<int>(named.y)),
-                   "pagedKvCacheAppend: occupancy query failed");
-    int device = 0;
-    pagedCheckCuda(cudaGetDevice(&device), "pagedKvCacheAppend: cudaGetDevice failed");
+struct PagedDeviceLimits {
     int maxGridX = 0;
-    pagedCheckCuda(cudaDeviceGetAttribute(&maxGridX, cudaDevAttrMaxGridDimX, device),
-                   "pagedKvCacheAppend: grid limit query failed");
+    int optInShared = 0;
+    bool initialized = false;
+};
+
+static const PagedDeviceLimits& pagedGetDeviceLimits(int device) {
+    static PagedDeviceLimits cache[16];
+    if (device >= 0 && device < 16 && cache[device].initialized) {
+        return cache[device];
+    }
+    PagedDeviceLimits tmp;
+    pagedCheckCuda(cudaDeviceGetAttribute(&tmp.maxGridX, cudaDevAttrMaxGridDimX, device),
+                   "pagedAttention: grid limit query failed");
+    pagedCheckCuda(cudaDeviceGetAttribute(&tmp.optInShared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
+                   "pagedAttention: shared memory limit query failed");
+    tmp.initialized = true;
+    if (device >= 0 && device < 16) {
+        cache[device] = tmp;
+        return cache[device];
+    }
+    static thread_local PagedDeviceLimits overflow;
+    overflow = tmp;
+    return overflow;
+}
+
+// Grid-stride launch for the append kernel: block size from the occupancy API (cached per device
+// and named config, eliminating repeated driver queries per layer), grid capped at grid.x limit.
+template <typename Kernel>
+static dim3 pagedAppendLaunchDims(Kernel kernel, LongType totalElements, dim3 named, int device) {
+    struct CachedOcc {
+        int threads = 0;
+        unsigned int limitY = 0;
+        unsigned int floorZ = 0;
+        bool valid = false;
+    };
+    static CachedOcc occCache[16];
+    int threads = 0;
+    if (device >= 0 && device < 16 && occCache[device].valid &&
+        occCache[device].limitY == named.y && occCache[device].floorZ == named.z) {
+        threads = occCache[device].threads;
+    } else {
+        int minGridSize = 0;
+        pagedCheckCuda(cudaOccupancyMaxPotentialBlockSize(&minGridSize, &threads, kernel, named.z,
+                                                          static_cast<int>(named.y)),
+                       "pagedKvCacheAppend: occupancy query failed");
+        if (device >= 0 && device < 16) {
+            occCache[device] = CachedOcc{threads, named.y, named.z, true};
+        }
+    }
+    const int maxGridX = pagedGetDeviceLimits(device).maxGridX;
     const LongType wanted = (totalElements + threads - 1) / threads;
     const LongType deviceCap = wanted < maxGridX ? wanted : static_cast<LongType>(maxGridX);
     const LongType blocks = deviceCap < static_cast<LongType>(named.x) ? deviceCap : static_cast<LongType>(named.x);
@@ -350,11 +644,11 @@ static dim3 pagedAppendLaunchDims(Kernel kernel, LongType totalElements, dim3 na
 template <typename PoolT, typename EntryT>
 static void launchPagedKvAppendPair(NDArray* pool, NDArray* entries, NDArray* pageTables, NDArray* contextLens,
                                     int numKvHeads, int headDim, int blockSize, int maxBlocksPerSeq,
-                                    int newLen, int batch, const cudaStream_t* stream, dim3 named) {
+                                    int newLen, int batch, const cudaStream_t* stream, dim3 named, int device) {
     const LongType totalElements = static_cast<LongType>(batch) * newLen * numKvHeads * headDim;
     if (totalElements <= 0) return;
     const auto kernel = pagedKvAppendKernel<PoolT, EntryT>;
-    const dim3 launch = pagedAppendLaunchDims(kernel, totalElements, named);
+    const dim3 launch = pagedAppendLaunchDims(kernel, totalElements, named, device);
     kernel<<<launch.x, launch.y, launch.z, *stream>>>(
         reinterpret_cast<PoolT*>(pool->specialBuffer()), reinterpret_cast<const EntryT*>(entries->specialBuffer()),
         reinterpret_cast<const int*>(pageTables->specialBuffer()),
@@ -365,10 +659,35 @@ static void launchPagedKvAppendPair(NDArray* pool, NDArray* entries, NDArray* pa
         pageTables->strideAt(1), contextLens->offset(), contextLens->strideAt(0));
 }
 
-// Decode launch sized from the device: the AccT scores (double when T=double, float
-// otherwise) for the whole addressable context (maxBlocksPerSeq * blockSize) go in shared
-// memory up to the device's opt-in per-block limit; beyond it they go in a stream-ordered
-// global scratch row per (batch, head). Never truncated.
+template <typename PoolT, typename EntryT>
+static void launchPagedKvAppendFused(NDArray* keyPool, NDArray* valPool, NDArray* newKeys, NDArray* newVals,
+                                     NDArray* pageTables, NDArray* contextLens,
+                                     int numKvHeads, int headDim, int blockSize, int maxBlocksPerSeq,
+                                     int newLen, int batch, const cudaStream_t* stream, dim3 named, int device) {
+    const LongType totalElements = static_cast<LongType>(batch) * newLen * numKvHeads * headDim;
+    if (totalElements <= 0) return;
+    const auto kernel = pagedKvAppendFusedKernel<PoolT, EntryT>;
+    const dim3 launch = pagedAppendLaunchDims(kernel, totalElements, named, device);
+    kernel<<<launch.x, launch.y, launch.z, *stream>>>(
+        reinterpret_cast<PoolT*>(keyPool->specialBuffer()),
+        reinterpret_cast<PoolT*>(valPool->specialBuffer()),
+        reinterpret_cast<const EntryT*>(newKeys->specialBuffer()),
+        reinterpret_cast<const EntryT*>(newVals->specialBuffer()),
+        reinterpret_cast<const int*>(pageTables->specialBuffer()),
+        reinterpret_cast<const int*>(contextLens->specialBuffer()),
+        numKvHeads, headDim, blockSize, maxBlocksPerSeq,
+        static_cast<int>(keyPool->sizeAt(0)), newLen, batch,
+        keyPool->offset(), keyPool->strideAt(0), keyPool->strideAt(1), keyPool->strideAt(2), keyPool->strideAt(3),
+        valPool->offset(), valPool->strideAt(0), valPool->strideAt(1), valPool->strideAt(2), valPool->strideAt(3),
+        newKeys->offset(), newKeys->strideAt(0), newKeys->strideAt(1), newKeys->strideAt(2), newKeys->strideAt(3),
+        newVals->offset(), newVals->strideAt(0), newVals->strideAt(1), newVals->strideAt(2), newVals->strideAt(3),
+        pageTables->offset(), pageTables->strideAt(0), pageTables->strideAt(1),
+        contextLens->offset(), contextLens->strideAt(0));
+}
+
+// Decode launch: prefers the warp-coalesced FlashDecoding online-softmax kernel for all
+// headDim <= kPagedOnlineMaxHeadDim (256), avoiding scores[maxCtxLen] materialization and global
+// scratch allocation at any context length. Falls back to the general kernel for larger headDim.
 template <typename T>
 static void launchPagedAttentionDecode(NDArray* query, NDArray* keyBlockPool, NDArray* valueBlockPool,
                                        NDArray* pageTables, NDArray* contextLens, NDArray* output,
@@ -377,6 +696,62 @@ static void launchPagedAttentionDecode(NDArray* query, NDArray* keyBlockPool, ND
                                        PointersManager& pm, dim3 named) {
     using AccT = typename AccType<T>::type;
     const AccT scale = static_cast<AccT>(scaleValue);
+    const int device = context->getDeviceID();
+    const PagedDeviceLimits& devLimits = pagedGetDeviceLimits(device);
+
+    if (headDim <= kPagedOnlineMaxHeadDim && static_cast<int>(named.y) >= 32) {
+        const auto onlineKernel = pagedAttentionDecodeOnlineKernel<T>;
+        const int maxWarpThreads = (static_cast<int>(named.y) / 32) * 32;
+        const int numWarps = maxWarpThreads >> 5;
+        const size_t onlineSmem = std::max<size_t>(
+            (static_cast<size_t>(headDim) + static_cast<size_t>(numWarps) * static_cast<size_t>(headDim) +
+             static_cast<size_t>(numWarps) * 2u) * sizeof(AccT),
+            static_cast<size_t>(named.z));
+
+        struct CachedOnlineAttrs {
+            size_t staticShared = 0;
+            size_t maxDynShared = 0;
+            bool valid = false;
+        };
+        static CachedOnlineAttrs onlineAttrs[16];
+        size_t staticShared = 0;
+        size_t maxDynShared = 0;
+        if (device >= 0 && device < 16 && onlineAttrs[device].valid) {
+            staticShared = onlineAttrs[device].staticShared;
+            maxDynShared = onlineAttrs[device].maxDynShared;
+        } else {
+            cudaFuncAttributes attrs;
+            pagedCheckCuda(cudaFuncGetAttributes(&attrs, onlineKernel),
+                           "pagedAttentionForward: online kernel attribute query failed");
+            staticShared = attrs.sharedSizeBytes;
+            maxDynShared = attrs.maxDynamicSharedSizeBytes;
+            if (device >= 0 && device < 16) {
+                onlineAttrs[device] = CachedOnlineAttrs{staticShared, maxDynShared, true};
+            }
+        }
+        if (staticShared + onlineSmem <= static_cast<size_t>(devLimits.optInShared)) {
+            if (onlineSmem > maxDynShared) {
+                pagedCheckCuda(cudaFuncSetAttribute(onlineKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    static_cast<int>(onlineSmem)),
+                               "pagedAttentionForward: online dynamic shared memory opt-in failed");
+                if (device >= 0 && device < 16) {
+                    onlineAttrs[device].maxDynShared = onlineSmem;
+                }
+            }
+            const dim3 grid(static_cast<unsigned int>(batch), static_cast<unsigned int>(numHeads));
+            onlineKernel<<<grid, maxWarpThreads, onlineSmem, *context->getCudaStream()>>>(
+                reinterpret_cast<const T*>(query->specialBuffer()),
+                reinterpret_cast<const T*>(keyBlockPool->specialBuffer()),
+                reinterpret_cast<const T*>(valueBlockPool->specialBuffer()),
+                reinterpret_cast<const int*>(pageTables->specialBuffer()),
+                reinterpret_cast<const int*>(contextLens->specialBuffer()),
+                reinterpret_cast<T*>(output->specialBuffer()),
+                numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq,
+                static_cast<int>(keyBlockPool->sizeAt(0)), scale);
+            return;
+        }
+    }
+
     auto kernel = pagedAttentionDecodeKernel<T>;
 
     // Shared layout (must match the kernel): qVec[headDim] of T padded to AccT's alignment, then scores.
@@ -384,19 +759,14 @@ static void launchPagedAttentionDecode(NDArray* query, NDArray* keyBlockPool, ND
     const size_t qVecPadded = (static_cast<size_t>(headDim) * sizeof(T) + sizeof(AccT) - 1) & ~(sizeof(AccT) - 1);
     const size_t scoresBytes = maxCtxLen * sizeof(AccT);
 
-    int device = 0;
-    pagedCheckCuda(cudaGetDevice(&device), "pagedAttentionForward: cudaGetDevice failed");
-    int optInSharedPerBlock = 0;
-    pagedCheckCuda(cudaDeviceGetAttribute(&optInSharedPerBlock, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
-                   "pagedAttentionForward: shared memory limit query failed");
     cudaFuncAttributes attributes;
     pagedCheckCuda(cudaFuncGetAttributes(&attributes, kernel), "pagedAttentionForward: kernel attribute query failed");
 
     // The named z is a floor on the dynamic shared bytes.
-    size_t dynamicShared = std::max<size_t>(qVecPadded + scoresBytes, named.z);
+    size_t dynamicShared = std::max<size_t>(qVecPadded + scoresBytes, static_cast<size_t>(named.z));
     AccT* scoresGlobal = nullptr;
-    if (attributes.sharedSizeBytes + dynamicShared > static_cast<size_t>(optInSharedPerBlock)) {
-        dynamicShared = std::max<size_t>(qVecPadded, named.z);
+    if (attributes.sharedSizeBytes + dynamicShared > static_cast<size_t>(devLimits.optInShared)) {
+        dynamicShared = std::max<size_t>(qVecPadded, static_cast<size_t>(named.z));
         scoresGlobal = reinterpret_cast<AccT*>(
             pm.allocateDevMem(static_cast<size_t>(batch) * static_cast<size_t>(numHeads) * scoresBytes));
     }
@@ -544,14 +914,23 @@ void pagedKvCacheAppend(
     NDArray::prepareSpecialUse({keyBlockPool, valueBlockPool},
                                {newKeys, newValues, pageTables, contextLens, keyBlockPool, valueBlockPool});
 
-    BUILD_DOUBLE_SELECTOR(keyBlockPool->dataType(), newKeys->dataType(), launchPagedKvAppendPair,
-                          (keyBlockPool, newKeys, pageTables, contextLens, numKvHeads, headDim, blockSize,
-                           maxBlocksPerSeq, newLen, batch, stream, appendNamed),
-                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
-    BUILD_DOUBLE_SELECTOR(valueBlockPool->dataType(), newValues->dataType(), launchPagedKvAppendPair,
-                          (valueBlockPool, newValues, pageTables, contextLens, numKvHeads, headDim, blockSize,
-                           maxBlocksPerSeq, newLen, batch, stream, appendNamed),
-                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    const int device = context->getDeviceID();
+    if (keyBlockPool->dataType() == valueBlockPool->dataType() &&
+        newKeys->dataType() == newValues->dataType()) {
+        BUILD_DOUBLE_SELECTOR(keyBlockPool->dataType(), newKeys->dataType(), launchPagedKvAppendFused,
+                              (keyBlockPool, valueBlockPool, newKeys, newValues, pageTables, contextLens,
+                               numKvHeads, headDim, blockSize, maxBlocksPerSeq, newLen, batch, stream, appendNamed, device),
+                              SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    } else {
+        BUILD_DOUBLE_SELECTOR(keyBlockPool->dataType(), newKeys->dataType(), launchPagedKvAppendPair,
+                              (keyBlockPool, newKeys, pageTables, contextLens, numKvHeads, headDim, blockSize,
+                               maxBlocksPerSeq, newLen, batch, stream, appendNamed, device),
+                              SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+        BUILD_DOUBLE_SELECTOR(valueBlockPool->dataType(), newValues->dataType(), launchPagedKvAppendPair,
+                              (valueBlockPool, newValues, pageTables, contextLens, numKvHeads, headDim, blockSize,
+                               maxBlocksPerSeq, newLen, batch, stream, appendNamed, device),
+                              SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    }
     // Launch-error check only: the pools are consumed in stream order, no host sync.
     DebugHelper::checkGlobalErrorCode("pagedKvCacheAppend: kernel launch failed");
     NDArray::registerSpecialUse({keyBlockPool, valueBlockPool},
