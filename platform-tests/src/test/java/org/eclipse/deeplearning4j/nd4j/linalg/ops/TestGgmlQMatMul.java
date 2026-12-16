@@ -809,6 +809,142 @@ public class TestGgmlQMatMul {
     }
 
     @Test
+    void testMultiRowDecodeM1M3M5M8AndSmallNParityAndThroughput() {
+        int[] batchSizes = {1, 3, 5, 8};
+        // 1. Q4_K [M, 4096] x [8192, 4096] (FLOAT + HALF activations)
+        {
+            int K = 4096, N = 8192;
+            int numBlocksPerRow = K / ELEMS_Q4_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q4_K];
+            int[] scalesRaw = {3, 2, 4, 1, 2, 3, 1, 2};
+            int[] nibbles = new int[256];
+            for (int i = 0; i < 256; i++) nibbles[i] = (i * 7 + 3) & 0x0F;
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    buildQ4_KBlock(packed, (n * numBlocksPerRow + b) * BLOCK_Q4_K,
+                            0.01f * (1 + (n & 3)), 0.005f, scalesRaw, nibbles);
+                }
+            }
+            double weightMB = packed.length / (1024.0 * 1024.0);
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray deqW = Nd4j.exec(new GGMLDequantize(packedArr, QUANT_Q4_K, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray deqWT = deqW.transpose().dup('c')) {
+                for (DataType actDt : new DataType[]{DataType.FLOAT, DataType.HALF}) {
+                    for (int M : batchSizes) {
+                        try (INDArray actF32 = Nd4j.rand(DataType.FLOAT, M, K).subi(0.5f);
+                             INDArray act = actDt == DataType.FLOAT ? actF32.dup('c') : actF32.castTo(actDt);
+                             INDArray out = Nd4j.create(actDt, M, N);
+                             INDArray ref = act.castTo(DataType.FLOAT).mmul(deqWT)) {
+                            GgmlQMatMul op = new GgmlQMatMul(act, packedArr, QUANT_Q4_K, N, K,
+                                    GGMLDequantize.outputCode(actDt));
+                            op.addOutputArgument(out);
+                            for (int w = 0; w < 3; w++) Nd4j.exec(op);
+                            Nd4j.getExecutioner().commit();
+                            int iters = 30;
+                            long t0 = System.nanoTime();
+                            for (int it = 0; it < iters; it++) Nd4j.exec(op);
+                            Nd4j.getExecutioner().commit();
+                            double ms = (System.nanoTime() - t0) / (iters * 1e6);
+                            double gbps = (weightMB / 1024.0) / (ms / 1000.0);
+                            log.info("Q4_K [{}x{}]x[{}x{}] {} avg={} ms ({} GB/s)",
+                                    M, K, N, K, actDt, String.format("%.3f", ms), String.format("%.1f", gbps));
+                            try (INDArray outF32 = out.castTo(DataType.FLOAT)) {
+                                float maxAbs = Transforms.abs(outF32.sub(ref)).maxNumber().floatValue();
+                                float maxRef = Transforms.abs(ref).maxNumber().floatValue();
+                                float tol = actDt == DataType.HALF ? 2e-2f : 1e-3f;
+                                Assertions.assertTrue(maxAbs <= tol * Math.max(1.0f, maxRef),
+                                        String.format("Q4_K M=%d %s mismatch: maxAbs=%.6f maxRef=%.6f",
+                                                M, actDt, maxAbs, maxRef));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Small-N Q4_K [1, 4096] x [1024, 4096] (K-split occupancy target)
+        {
+            int M = 1, K = 4096, N = 1024;
+            int numBlocksPerRow = K / ELEMS_Q4_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q4_K];
+            int[] scalesRaw = {3, 2, 4, 1, 2, 3, 1, 2};
+            int[] nibbles = new int[256];
+            for (int i = 0; i < 256; i++) nibbles[i] = (i * 5 + 1) & 0x0F;
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    buildQ4_KBlock(packed, (n * numBlocksPerRow + b) * BLOCK_Q4_K,
+                            0.01f * (1 + (n & 3)), 0.005f, scalesRaw, nibbles);
+                }
+            }
+            double weightMB = packed.length / (1024.0 * 1024.0);
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray deqW = Nd4j.exec(new GGMLDequantize(packedArr, QUANT_Q4_K, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray deqWT = deqW.transpose().dup('c');
+                 INDArray act = Nd4j.rand(DataType.FLOAT, M, K).subi(0.5f);
+                 INDArray out = Nd4j.create(DataType.FLOAT, M, N);
+                 INDArray ref = act.mmul(deqWT)) {
+                GgmlQMatMul op = new GgmlQMatMul(act, packedArr, QUANT_Q4_K, N, K, GgmlQMatMul.OUTPUT_FLOAT32);
+                op.addOutputArgument(out);
+                for (int w = 0; w < 5; w++) Nd4j.exec(op);
+                Nd4j.getExecutioner().commit();
+                int iters = 50;
+                long t0 = System.nanoTime();
+                for (int it = 0; it < iters; it++) Nd4j.exec(op);
+                Nd4j.getExecutioner().commit();
+                double ms = (System.nanoTime() - t0) / (iters * 1e6);
+                double gbps = (weightMB / 1024.0) / (ms / 1000.0);
+                log.info("Q4_K small-N [1x{}]x[{}x{}] FLOAT avg={} ms ({} GB/s)",
+                        K, N, K, String.format("%.3f", ms), String.format("%.1f", gbps));
+                float maxAbs = Transforms.abs(out.sub(ref)).maxNumber().floatValue();
+                float maxRef = Transforms.abs(ref).maxNumber().floatValue();
+                Assertions.assertTrue(maxAbs <= 1e-3f * Math.max(1.0f, maxRef),
+                        String.format("Q4_K small-N mismatch: maxAbs=%.6f maxRef=%.6f", maxAbs, maxRef));
+            }
+        }
+        // 3. Q6_K [M, 2048] x [8192, 2048] (M=1,5,8)
+        {
+            int K = 2048, N = 8192;
+            int numBlocksPerRow = K / ELEMS_Q6_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q6_K];
+            int[] scales = new int[16];
+            for (int i = 0; i < 16; i++) scales[i] = (i % 5) - 2;
+            int[] quants = new int[256];
+            for (int i = 0; i < 256; i++) quants[i] = (i % 63) - 31;
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    buildQ6_KBlock(packed, (n * numBlocksPerRow + b) * BLOCK_Q6_K, 0.01f, scales, quants);
+                }
+            }
+            double weightMB = packed.length / (1024.0 * 1024.0);
+            try (INDArray packedArr = Nd4j.createFromArray(packed);
+                 INDArray deqW = Nd4j.exec(new GGMLDequantize(packedArr, QUANT_Q6_K, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray deqWT = deqW.transpose().dup('c')) {
+                for (int M : new int[]{1, 5, 8}) {
+                    try (INDArray act = Nd4j.rand(DataType.FLOAT, M, K).subi(0.5f);
+                         INDArray out = Nd4j.create(DataType.FLOAT, M, N);
+                         INDArray ref = act.mmul(deqWT)) {
+                        GgmlQMatMul op = new GgmlQMatMul(act, packedArr, QUANT_Q6_K, N, K, GgmlQMatMul.OUTPUT_FLOAT32);
+                        op.addOutputArgument(out);
+                        for (int w = 0; w < 3; w++) Nd4j.exec(op);
+                        Nd4j.getExecutioner().commit();
+                        int iters = 30;
+                        long t0 = System.nanoTime();
+                        for (int it = 0; it < iters; it++) Nd4j.exec(op);
+                        Nd4j.getExecutioner().commit();
+                        double ms = (System.nanoTime() - t0) / (iters * 1e6);
+                        double gbps = (weightMB / 1024.0) / (ms / 1000.0);
+                        log.info("Q6_K [{}x{}]x[{}x{}] FLOAT avg={} ms ({} GB/s)",
+                                M, K, N, K, String.format("%.3f", ms), String.format("%.1f", gbps));
+                        float maxAbs = Transforms.abs(out.sub(ref)).maxNumber().floatValue();
+                        float maxRef = Transforms.abs(ref).maxNumber().floatValue();
+                        Assertions.assertTrue(maxAbs <= 1e-3f * Math.max(1.0f, maxRef),
+                                String.format("Q6_K M=%d mismatch: maxAbs=%.6f maxRef=%.6f", M, maxAbs, maxRef));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void testBlasDisabledExactSerialFallback() {
         boolean prevBlas = Nd4j.getEnvironment().isEnableBlas();
         Nd4j.getEnvironment().setEnableBlas(false);
