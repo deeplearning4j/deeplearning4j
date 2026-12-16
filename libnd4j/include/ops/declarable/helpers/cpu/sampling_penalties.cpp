@@ -429,20 +429,26 @@ static void applyTypicalPFilter_(NDArray* logits, double typicalPF) {
     const T sentinel = static_cast<T>(-sd::DataTypeUtils::maskSentinelOrMax<T>());
 
     samplingRunSpinOrParallel_(batch, batch * vocabSize * 16, [=](LongType start, LongType stop) {
+        struct DevProb {
+            AccT dev;
+            AccT prob;
+        };
         static thread_local std::vector<AccT> tlProbs;
         static thread_local std::vector<AccT> tlNegLogP;
         static thread_local std::vector<char> tlMasked;
         static thread_local std::vector<std::pair<AccT, LongType>> tlDevs;
+        static thread_local std::vector<DevProb> tlDevProbs;
         if (static_cast<LongType>(tlProbs.size()) < vocabSize) {
             tlProbs.resize(static_cast<size_t>(vocabSize));
             tlNegLogP.resize(static_cast<size_t>(vocabSize));
             tlMasked.resize(static_cast<size_t>(vocabSize));
-            tlDevs.resize(static_cast<size_t>(vocabSize));
+            if (vocabSize <= 512) {
+                tlDevs.resize(static_cast<size_t>(vocabSize));
+            }
         }
         AccT* probs = tlProbs.data();
         AccT* negLogPs = tlNegLogP.data();
         char* masked = tlMasked.data();
-        auto* devs = tlDevs.data();
 
         for (LongType b = start; b < stop; b++) {
             T* row = buf + b * batchStride + rowOffset;
@@ -498,46 +504,154 @@ static void applyTypicalPFilter_(NDArray* logits, double typicalPF) {
                 }
             }
 
-            // Pass 3: deviation = |(-log p_i) - H|; sort ascending by deviation
-            for (LongType v = 0; v < vocabSize; v++) {
-                devs[v] = {std::abs(negLogPs[v] - entropy), v};
-            }
-            std::sort(devs, devs + vocabSize,
-                      [](const std::pair<AccT, LongType>& a,
-                         const std::pair<AccT, LongType>& b) {
-                          return a.first < b.first;
-                      });
-
-            // Pass 4: accumulate probability along sorted order; find cutoff
-            AccT cumProb = zero;
-            LongType cutoff = vocabSize;
-            for (LongType k = 0; k < vocabSize; k++) {
-                cumProb += probs[devs[k].second];
-                if (cumProb >= typicalPAcc) {
-                    cutoff = k + 1;
-                    break;
+            if (vocabSize <= 512) {
+                if (static_cast<LongType>(tlDevs.size()) < vocabSize) {
+                    tlDevs.resize(static_cast<size_t>(vocabSize));
                 }
-            }
-
-            if (cutoff > 0 && cutoff < vocabSize) {
-                const AccT cutDev = devs[cutoff - 1].first;
-                while (cutoff < vocabSize && devs[cutoff].first <= cutDev + static_cast<AccT>(1e-6)) cutoff++;
-            }
-
-            // Pass 5: mask beyond cutoff and non-positive probabilities
-            if (elemStride == 1) {
-                for (LongType k = cutoff; k < vocabSize; k++) {
-                    row[devs[k].second] = sentinel;
-                }
+                auto* devs = tlDevs.data();
+                // Pass 3: deviation = |(-log p_i) - H|; sort ascending by deviation
                 for (LongType v = 0; v < vocabSize; v++) {
-                    if (!(probs[v] > zero)) row[v] = sentinel;
+                    devs[v] = {std::abs(negLogPs[v] - entropy), v};
+                }
+                std::sort(devs, devs + vocabSize,
+                          [](const std::pair<AccT, LongType>& a,
+                             const std::pair<AccT, LongType>& b) {
+                              return a.first < b.first;
+                          });
+
+                // Pass 4: accumulate probability along sorted order; find cutoff
+                AccT cumProb = zero;
+                LongType cutoff = vocabSize;
+                for (LongType k = 0; k < vocabSize; k++) {
+                    cumProb += probs[devs[k].second];
+                    if (cumProb >= typicalPAcc) {
+                        cutoff = k + 1;
+                        break;
+                    }
+                }
+
+                if (cutoff > 0 && cutoff < vocabSize) {
+                    const AccT cutDev = devs[cutoff - 1].first;
+                    while (cutoff < vocabSize && devs[cutoff].first <= cutDev + static_cast<AccT>(1e-6)) cutoff++;
+                }
+
+                // Pass 5: mask beyond cutoff and non-positive probabilities
+                if (elemStride == 1) {
+                    for (LongType k = cutoff; k < vocabSize; k++) {
+                        row[devs[k].second] = sentinel;
+                    }
+                    for (LongType v = 0; v < vocabSize; v++) {
+                        if (!(probs[v] > zero)) row[v] = sentinel;
+                    }
+                } else {
+                    for (LongType k = cutoff; k < vocabSize; k++) {
+                        row[devs[k].second * elemStride] = sentinel;
+                    }
+                    for (LongType v = 0; v < vocabSize; v++) {
+                        if (!(probs[v] > zero)) row[v * elemStride] = sentinel;
+                    }
                 }
             } else {
-                for (LongType k = cutoff; k < vocabSize; k++) {
-                    row[devs[k].second * elemStride] = sentinel;
-                }
+                // O(V) 3-way Dutch-flag weighted quickselect over positive-probability (dev, prob) pairs.
+                tlDevProbs.clear();
+                AccT totalPosProb = zero;
                 for (LongType v = 0; v < vocabSize; v++) {
-                    if (!(probs[v] > zero)) row[v * elemStride] = sentinel;
+                    const AccT p = probs[v];
+                    if (p > zero) {
+                        tlDevProbs.push_back({std::abs(negLogPs[v] - entropy), p});
+                        totalPosProb += p;
+                    }
+                }
+
+                const LongType nPos = static_cast<LongType>(tlDevProbs.size());
+                if (nPos == 0) {
+                    if (elemStride == 1) {
+                        for (LongType v = 0; v < vocabSize; v++) row[v] = sentinel;
+                    } else {
+                        for (LongType v = 0; v < vocabSize; v++) row[v * elemStride] = sentinel;
+                    }
+                    continue;
+                }
+
+                bool hasCutoff = false;
+                AccT cutDev = zero;
+                if (totalPosProb >= typicalPAcc) {
+                    DevProb* arr = tlDevProbs.data();
+                    LongType lo = 0;
+                    LongType hi = nPos;
+                    AccT prefixSum = zero;
+                    while (lo < hi) {
+                        const LongType mid = lo + ((hi - lo) >> 1);
+                        AccT a = arr[lo].dev;
+                        AccT bVal = arr[mid].dev;
+                        AccT c = arr[hi - 1].dev;
+                        // Median-of-3 pivot
+                        AccT pivot;
+                        if (a < bVal) {
+                            pivot = (bVal < c) ? bVal : ((a < c) ? c : a);
+                        } else {
+                            pivot = (a < c) ? a : ((bVal < c) ? c : bVal);
+                        }
+
+                        LongType lt = lo;
+                        LongType i = lo;
+                        LongType gt = hi;
+                        AccT ltSum = zero;
+                        AccT eqSum = zero;
+                        while (i < gt) {
+                            const AccT d = arr[i].dev;
+                            if (d < pivot) {
+                                ltSum += arr[i].prob;
+                                std::swap(arr[lt], arr[i]);
+                                lt++;
+                                i++;
+                            } else if (d > pivot) {
+                                gt--;
+                                std::swap(arr[i], arr[gt]);
+                            } else {
+                                eqSum += arr[i].prob;
+                                i++;
+                            }
+                        }
+
+                        if (prefixSum + ltSum >= typicalPAcc) {
+                            hi = lt;
+                        } else if (prefixSum + ltSum + eqSum >= typicalPAcc) {
+                            cutDev = pivot;
+                            hasCutoff = true;
+                            break;
+                        } else {
+                            prefixSum += ltSum + eqSum;
+                            lo = gt;
+                        }
+                    }
+                }
+
+                if (hasCutoff) {
+                    const AccT cutLimit = cutDev + static_cast<AccT>(1e-6);
+                    if (elemStride == 1) {
+                        for (LongType v = 0; v < vocabSize; v++) {
+                            if (!(probs[v] > zero) || std::abs(negLogPs[v] - entropy) > cutLimit) {
+                                row[v] = sentinel;
+                            }
+                        }
+                    } else {
+                        for (LongType v = 0; v < vocabSize; v++) {
+                            if (!(probs[v] > zero) || std::abs(negLogPs[v] - entropy) > cutLimit) {
+                                row[v * elemStride] = sentinel;
+                            }
+                        }
+                    }
+                } else {
+                    if (elemStride == 1) {
+                        for (LongType v = 0; v < vocabSize; v++) {
+                            if (!(probs[v] > zero)) row[v] = sentinel;
+                        }
+                    } else {
+                        for (LongType v = 0; v < vocabSize; v++) {
+                            if (!(probs[v] > zero)) row[v * elemStride] = sentinel;
+                        }
+                    }
                 }
             }
         }
@@ -612,6 +726,7 @@ static void applyXtcFilter_(NDArray* logits, double xtcProbF, double xtcThrF,
     samplingRunSpinOrParallel_(batch, batch * vocabSize * 12, [=](LongType start, LongType stop) {
         static thread_local std::vector<AccT> tlExp;
         static thread_local std::vector<char> tlMasked;
+        static thread_local std::vector<LongType> tlQualIdx;
         if (static_cast<LongType>(tlExp.size()) < vocabSize) {
             tlExp.resize(static_cast<size_t>(vocabSize));
             tlMasked.resize(static_cast<size_t>(vocabSize));
@@ -666,15 +781,15 @@ static void applyXtcFilter_(NDArray* logits, double xtcProbF, double xtcThrF,
                 }
             }
 
+            // Collect qualifying token indices (p >= xtcThr) in Pass 2 so Pass 3 touches ONLY qualifying tokens.
+            tlQualIdx.clear();
             AccT minP = std::numeric_limits<AccT>::max();
             LongType minIdx = vocabSize;
-            int countAbove = 0;
             for (LongType v = 0; v < vocabSize; v++) {
                 if (masked[v]) continue;
                 const AccT p = expVals[v] / sumExp;
-                expVals[v] = p;
                 if (p >= xtcThr) {
-                    countAbove++;
+                    tlQualIdx.push_back(v);
                     if (tokenSampleXtcTakeOther<AccT>(minP, minIdx, p, v, vocabSize)) {
                         minP = p;
                         minIdx = v;
@@ -682,17 +797,15 @@ static void applyXtcFilter_(NDArray* logits, double xtcProbF, double xtcThrF,
                 }
             }
 
-            if (countAbove < 2) continue;
+            if (tlQualIdx.size() < 2) continue;
 
             if (elemStride == 1) {
-                for (LongType v = 0; v < vocabSize; v++) {
-                    if (v == minIdx || masked[v]) continue;
-                    if (expVals[v] >= xtcThr) row[v] = sentinel;
+                for (LongType v : tlQualIdx) {
+                    if (v != minIdx) row[v] = sentinel;
                 }
             } else {
-                for (LongType v = 0; v < vocabSize; v++) {
-                    if (v == minIdx || masked[v]) continue;
-                    if (expVals[v] >= xtcThr) row[v * elemStride] = sentinel;
+                for (LongType v : tlQualIdx) {
+                    if (v != minIdx) row[v * elemStride] = sentinel;
                 }
             }
         }

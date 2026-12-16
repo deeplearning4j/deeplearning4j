@@ -229,6 +229,29 @@ static TokenSampleMaskLayout hostMaskLayout(NDArray* mask, LongType rows, LongTy
   return layout;
 }
 
+template <typename AccT>
+static inline bool tsHeapBetter(AccT a, AccT b) {
+  return (a > b) || (b != b && a == a);
+}
+
+template <typename AccT>
+static inline void tsMinHeapSiftDown(AccT* heap, int size, int idx) {
+  while (true) {
+    const int left = 2 * idx + 1;
+    if (left >= size) break;
+    int worst = left;
+    const int right = left + 1;
+    if (right < size && tsHeapBetter<AccT>(heap[worst], heap[right])) {
+      worst = right;
+    }
+    if (!tsHeapBetter<AccT>(heap[idx], heap[worst])) break;
+    const AccT tmp = heap[idx];
+    heap[idx] = heap[worst];
+    heap[worst] = tmp;
+    idx = worst;
+  }
+}
+
 template <typename T>
 static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
                              double temperature, int topK, double topP,
@@ -442,141 +465,312 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
   }
 
   tsRunSpinOrParallel_(batch, batch * vocabSize, [&](LongType start, LongType stop) {
-  for (LongType b = start; b < stop; b++) {
-    const LongType logitsBase = b * logitsBatchStride + logitsRowOffset;
+    static thread_local std::vector<AccT> tlLogits;
+    static thread_local std::vector<char> tlMasked;
+    static thread_local std::vector<AccT> tlScratch;
+    static thread_local std::vector<LongType> tlSurvIdx;
+    static thread_local std::vector<AccT> tlSurvProb;
+    if (static_cast<LongType>(tlLogits.size()) < vocabSize) {
+      tlLogits.resize(static_cast<size_t>(vocabSize));
+      tlMasked.resize(static_cast<size_t>(vocabSize));
+    }
+    AccT* logitsVec = tlLogits.data();
+    char* masked = tlMasked.data();
 
-    {
-      // Full sampling pipeline: temperature -> topK -> softmax -> topP -> sample
-      std::vector<AccT> logitsVec(vocabSize);
-      // Masked columns (tokenSampleIsMasked on the raw logit, before
-      // temperature) weigh EXACTLY 0 and are never kept or sampled -- the
-      // clamped sd_exp would give them exp(-88) and a u == 0 draw could pick one.
-      std::vector<char> masked(vocabSize);
-      for (LongType v = 0; v < vocabSize; v++) {
-        logitsVec[v] = tokenSampleMaskedRead<T, AccT>(
-            logitsBuf[logitsBase + v * logitsElemStride],
-            tokenSampleMaskAllows(maskWords, b * maskRowStride, maskWordStride, v));
-        masked[v] = tokenSampleIsMasked<T>(logitsVec[v]) ? 1 : 0;
-      }
+    const AccT invTemp = tokenSampleInverseTemperature<AccT>(temperature);
+    const bool topKActive = topK > 0 && topK < vocabSize;
+    const AccT topPAcc = static_cast<AccT>(topP);
+    const bool topPActive = topPAcc > zero && topPAcc < static_cast<AccT>(1.0);
+    const bool contiguousUnmasked = (maskWords == nullptr && logitsElemStride == 1);
 
-      // Temperature scaling: multiply by the inverse temperature (correctly
-      // rounded everywhere), never divide — see tokenSampleInverseTemperature.
-      // The factor is computed directly in AccT (double for double logits,
-      // float otherwise), matching CUDA's invTempAcc. The product saturates
-      // to the finite AccT range AFTER the mask decision above
-      // (tokenSampleTemperatureScale): an unmasked FLOAT -FLT_MAX at
-      // temperature < 1 stays -FLT_MAX, so an all -FLT_MAX row keeps a finite
-      // rowMax and samples a real column instead of NaN weights and V. With
-      // temperature <= 0 (top-k/top-p only) the factor is 1, so tv is the raw
-      // value saturated, exactly CUDA's tv with invTemp = 1.
-      {
-        const AccT invTemp = tokenSampleInverseTemperature<AccT>(temperature);
-        PRAGMA_OMP_SIMD
+    for (LongType b = start; b < stop; b++) {
+      const LongType logitsBase = b * logitsBatchStride + logitsRowOffset;
+      const LongType maskRowBase = b * maskRowStride;
+
+      // Pass 1 (fused): masked read + mask flag + temperature scale + rowMax
+      // (+ O(V) stack min-heap when topK <= 256). Preserves exact semantics:
+      // masked flag is decided on the raw logit before temperature scaling,
+      // and maxLogit matches *std::max_element(logitsVec, logitsVec + vocabSize).
+      AccT maxLogit = -std::numeric_limits<AccT>::infinity();
+      AccT topKThreshold = -std::numeric_limits<AccT>::infinity();
+      constexpr int kStackTopKLimit = 256;
+      AccT topKHeap[kStackTopKLimit];
+      const bool useStackTopK = topKActive && topK <= kStackTopKLimit;
+
+      if (contiguousUnmasked) {
+        const T* rowPtr = logitsBuf + logitsBase;
+        if (useStackTopK) {
+          for (LongType v = 0; v < vocabSize; v++) {
+            const AccT raw = tokenSampleMaskedRead<T, AccT>(rowPtr[v], true);
+            masked[v] = tokenSampleIsMasked<T>(raw) ? 1 : 0;
+            const AccT tv = tokenSampleTemperatureScale<AccT>(raw, invTemp);
+            logitsVec[v] = tv;
+            if (v == 0 || maxLogit < tv) maxLogit = tv;
+            if (v < topK) {
+              topKHeap[v] = tv;
+              if (v == topK - 1) {
+                for (int i = topK / 2 - 1; i >= 0; --i) tsMinHeapSiftDown<AccT>(topKHeap, topK, i);
+              }
+            } else if (tsHeapBetter<AccT>(tv, topKHeap[0])) {
+              topKHeap[0] = tv;
+              tsMinHeapSiftDown<AccT>(topKHeap, topK, 0);
+            }
+          }
+          topKThreshold = topKHeap[0];
+        } else {
+          for (LongType v = 0; v < vocabSize; v++) {
+            const AccT raw = tokenSampleMaskedRead<T, AccT>(rowPtr[v], true);
+            masked[v] = tokenSampleIsMasked<T>(raw) ? 1 : 0;
+            const AccT tv = tokenSampleTemperatureScale<AccT>(raw, invTemp);
+            logitsVec[v] = tv;
+            if (v == 0 || maxLogit < tv) maxLogit = tv;
+          }
+        }
+      } else if (useStackTopK) {
         for (LongType v = 0; v < vocabSize; v++) {
-          logitsVec[v] = tokenSampleTemperatureScale<AccT>(logitsVec[v], invTemp);
+          const AccT raw = tokenSampleMaskedRead<T, AccT>(
+              logitsBuf[logitsBase + v * logitsElemStride],
+              tokenSampleMaskAllows(maskWords, maskRowBase, maskWordStride, v));
+          masked[v] = tokenSampleIsMasked<T>(raw) ? 1 : 0;
+          const AccT tv = tokenSampleTemperatureScale<AccT>(raw, invTemp);
+          logitsVec[v] = tv;
+          if (v == 0 || maxLogit < tv) maxLogit = tv;
+          if (v < topK) {
+            topKHeap[v] = tv;
+            if (v == topK - 1) {
+              for (int i = topK / 2 - 1; i >= 0; --i) tsMinHeapSiftDown<AccT>(topKHeap, topK, i);
+            }
+          } else if (tsHeapBetter<AccT>(tv, topKHeap[0])) {
+            topKHeap[0] = tv;
+            tsMinHeapSiftDown<AccT>(topKHeap, topK, 0);
+          }
+        }
+        topKThreshold = topKHeap[0];
+      } else {
+        for (LongType v = 0; v < vocabSize; v++) {
+          const AccT raw = tokenSampleMaskedRead<T, AccT>(
+              logitsBuf[logitsBase + v * logitsElemStride],
+              tokenSampleMaskAllows(maskWords, maskRowBase, maskWordStride, v));
+          masked[v] = tokenSampleIsMasked<T>(raw) ? 1 : 0;
+          const AccT tv = tokenSampleTemperatureScale<AccT>(raw, invTemp);
+          logitsVec[v] = tv;
+          if (v == 0 || maxLogit < tv) maxLogit = tv;
         }
       }
 
-      // TopK filtering: exact k-th largest tv with ties kept. threshold is the
-      // k-th largest value after the partial sort below; every token whose tv
-      // equals the threshold survives even past position k. A masked tv is
-      // below every unmasked tv, so counting masked columns here cannot move
-      // the threshold of the unmasked survivors.
-      std::vector<int> indices(vocabSize);
-      std::iota(indices.begin(), indices.end(), 0);
+      if (topKActive && !useStackTopK) {
+        tlScratch.assign(logitsVec, logitsVec + vocabSize);
+        std::nth_element(tlScratch.begin(), tlScratch.begin() + (topK - 1), tlScratch.end(),
+                         std::greater<AccT>());
+        topKThreshold = tlScratch[topK - 1];
+      }
 
-      const bool topKActive = topK > 0 && topK < vocabSize;
-      AccT topKThreshold = -std::numeric_limits<AccT>::infinity();
+      const AccT u = static_cast<AccT>(tokenSampleUniform(rootSeed, b, kTokenSampleDrawTarget));
+
       if (topKActive) {
-        std::partial_sort(indices.begin(), indices.begin() + topK, indices.end(),
-                         [&](int a, int b2) { return logitsVec[a] > logitsVec[b2]; });
-        topKThreshold = logitsVec[indices[topK - 1]];
-      }
+        // Compact ONLY unmasked top-K survivors (preserving ascending v order and all ties).
+        // Softmax exp, normalize, topP, re-normalize, keptMass, and CDF scan all run on nSurv (~topK) elements.
+        tlSurvIdx.clear();
+        tlSurvProb.clear();
+        AccT sumExp = zero;
+        for (LongType v = 0; v < vocabSize; v++) {
+          if (masked[v] == 0 && logitsVec[v] >= topKThreshold) {
+            const AccT e = sd::math::sd_exp<AccT, AccT>(logitsVec[v] - maxLogit);
+            tlSurvIdx.push_back(v);
+            tlSurvProb.push_back(e);
+            sumExp += e;
+          }
+        }
 
-      // Softmax. A top-k-dropped or masked column gets weight exactly 0, as on
-      // CUDA and Vulkan (their isKept gate). Exponentiating instead would leave
-      // it sd_exp(-88) ~ 6e-39 > 0, i.e. still sampleable.
-      AccT maxLogit = *std::max_element(logitsVec.begin(), logitsVec.end());
-      AccT sumExp = zero;
-      for (LongType v = 0; v < vocabSize; v++) {
-        const bool dropped = masked[v] != 0 || (topKActive && logitsVec[v] < topKThreshold);
-        logitsVec[v] = dropped ? zero : sd::math::sd_exp<AccT, AccT>(logitsVec[v] - maxLogit);
-        sumExp += logitsVec[v];
-      }
-      // An all-masked row keeps no mass: nothing to normalize, nothing kept.
-      if (sumExp > zero) {
-        PRAGMA_OMP_SIMD
-        for (LongType v = 0; v < vocabSize; v++) logitsVec[v] /= sumExp;
-      }
+        const size_t nSurv = tlSurvIdx.size();
+        AccT* survProb = tlSurvProb.data();
+        const LongType* survIdx = tlSurvIdx.data();
 
-      // TopP (nucleus) filtering: smallest descending prefix whose mass
-      // reaches topP * keptMass; the boundary weight is the cutoff and ties
-      // at that weight are kept (not just the sorted-prefix positions). topP
-      // enters as CUDA's topPAcc = (AccT)topP.
-      const AccT topPAcc = static_cast<AccT>(topP);
-      if (topPAcc > zero && topPAcc < static_cast<AccT>(1.0) && sumExp > zero) {
-        std::sort(indices.begin(), indices.end(),
-                 [&](int a, int b2) { return logitsVec[a] > logitsVec[b2]; });
-        AccT cumProb = zero;
-        AccT cutoffWeight = static_cast<AccT>(-1.0);
-        for (int k = 0; k < vocabSize; k++) {
-          AccT w = logitsVec[indices[k]];
-          if (!(w > zero)) break;  // beyond the kept (nonzero) survivors
-          cumProb += w;
-          if (cumProb >= topPAcc) {
-            cutoffWeight = w;
+        if (sumExp > zero) {
+          PRAGMA_OMP_SIMD
+          for (size_t i = 0; i < nSurv; i++) survProb[i] /= sumExp;
+        }
+
+        if (topPActive && sumExp > zero) {
+          tlScratch.clear();
+          for (size_t i = 0; i < nSurv; i++) {
+            if (survProb[i] > zero) tlScratch.push_back(survProb[i]);
+          }
+          std::sort(tlScratch.begin(), tlScratch.end(), std::greater<AccT>());
+          AccT cumProb = zero;
+          AccT cutoffWeight = static_cast<AccT>(-1.0);
+          for (const AccT w : tlScratch) {
+            cumProb += w;
+            if (cumProb >= topPAcc) {
+              cutoffWeight = w;
+              break;
+            }
+          }
+          if (cutoffWeight >= zero) {
+            sumExp = zero;
+            for (size_t i = 0; i < nSurv; i++) {
+              if (survProb[i] < cutoffWeight) {
+                survProb[i] = zero;
+              } else {
+                sumExp += survProb[i];
+              }
+            }
+            PRAGMA_OMP_SIMD
+            for (size_t i = 0; i < nSurv; i++) survProb[i] /= sumExp;
+          }
+        }
+
+        AccT keptMass = zero;
+        for (size_t i = 0; i < nSurv; i++) keptMass += survProb[i];
+        const AccT target = u * keptMass;
+
+        AccT running = zero;
+        LongType sampled = vocabSize;
+        for (size_t i = 0; i < nSurv; i++) {
+          if (!(survProb[i] > zero)) continue;
+          running += survProb[i];
+          if (running >= target) {
+            sampled = survIdx[i];
             break;
           }
         }
-        if (cutoffWeight >= zero) {
-          PRAGMA_OMP_SIMD
-          for (LongType v = 0; v < vocabSize; v++) {
-            if (logitsVec[v] < cutoffWeight) logitsVec[v] = zero;
+        if (sampled >= vocabSize) {
+          AccT bestVal = -std::numeric_limits<AccT>::infinity();
+          LongType bestIdx = vocabSize;
+          for (size_t i = 0; i < nSurv; i++) {
+            if (!(survProb[i] > zero)) continue;
+            if (greedyTakeOther<AccT>(bestVal, bestIdx, survProb[i], survIdx[i], vocabSize)) {
+              bestVal = survProb[i];
+              bestIdx = survIdx[i];
+            }
           }
-          // Re-normalize
-          sumExp = zero;
-          for (LongType v = 0; v < vocabSize; v++) sumExp += logitsVec[v];
+          sampled = bestIdx;
+        }
+
+        outputBuf[b * outputElemStride] = sampled;
+      } else {
+        // No topK: softmax over all unmasked columns.
+        AccT sumExp = zero;
+        for (LongType v = 0; v < vocabSize; v++) {
+          logitsVec[v] = (masked[v] != 0) ? zero : sd::math::sd_exp<AccT, AccT>(logitsVec[v] - maxLogit);
+          sumExp += logitsVec[v];
+        }
+        if (sumExp > zero) {
           PRAGMA_OMP_SIMD
           for (LongType v = 0; v < vocabSize; v++) logitsVec[v] /= sumExp;
         }
-      }
 
-      // Sample: the shared multinomial draw and index-order CDF scan. target
-      // = u * keptMass; take the first kept token (positive probability, in
-      // index order) whose running mass reaches target; fallback is the kept
-      // argmax under greedyTakeOther. A masked column has probability 0, so
-      // even u == 0 (target 0) cannot select it; nothing kept leaves vocabSize.
-      const AccT u = static_cast<AccT>(tokenSampleUniform(rootSeed, b, kTokenSampleDrawTarget));
-      AccT keptMass = zero;
-      for (LongType v = 0; v < vocabSize; v++) keptMass += logitsVec[v];
-      const AccT target = u * keptMass;
+        bool compactedAfterTopP = false;
+        if (topPActive && sumExp > zero) {
+          // Exact high-probability pre-filter: if tokens with p >= 1e-4 already carry >= topPAcc mass,
+          // the descending cutoff lies strictly inside that tiny set (0-ULP identical to sorting all V).
+          const AccT hiThr = static_cast<AccT>(1e-4);
+          tlScratch.clear();
+          AccT hiSum = zero;
+          for (LongType v = 0; v < vocabSize; v++) {
+            const AccT p = logitsVec[v];
+            if (p >= hiThr) {
+              tlScratch.push_back(p);
+              hiSum += p;
+            }
+          }
+          if (!(hiSum >= topPAcc)) {
+            tlScratch.clear();
+            for (LongType v = 0; v < vocabSize; v++) {
+              const AccT p = logitsVec[v];
+              if (p > zero) tlScratch.push_back(p);
+            }
+          }
+          std::sort(tlScratch.begin(), tlScratch.end(), std::greater<AccT>());
+          AccT cumProb = zero;
+          AccT cutoffWeight = static_cast<AccT>(-1.0);
+          for (const AccT w : tlScratch) {
+            cumProb += w;
+            if (cumProb >= topPAcc) {
+              cutoffWeight = w;
+              break;
+            }
+          }
+          if (cutoffWeight >= zero) {
+            tlSurvIdx.clear();
+            tlSurvProb.clear();
+            AccT renormSum = zero;
+            for (LongType v = 0; v < vocabSize; v++) {
+              const AccT p = logitsVec[v];
+              if (p >= cutoffWeight) {
+                tlSurvIdx.push_back(v);
+                tlSurvProb.push_back(p);
+                renormSum += p;
+              }
+            }
+            const size_t nSurv = tlSurvIdx.size();
+            AccT* survProb = tlSurvProb.data();
+            const LongType* survIdx = tlSurvIdx.data();
+            PRAGMA_OMP_SIMD
+            for (size_t i = 0; i < nSurv; i++) survProb[i] /= renormSum;
 
-      AccT running = zero;
-      LongType sampled = vocabSize;
-      for (LongType v = 0; v < vocabSize; v++) {
-        if (!(logitsVec[v] > zero)) continue;
-        running += logitsVec[v];
-        if (running >= target) {
-          sampled = v;
-          break;
-        }
-      }
-      if (sampled >= vocabSize) {
-        AccT bestVal = -std::numeric_limits<AccT>::infinity();
-        LongType bestIdx = vocabSize;
-        for (LongType v = 0; v < vocabSize; v++) {
-          if (!(logitsVec[v] > zero)) continue;
-          if (greedyTakeOther<AccT>(bestVal, bestIdx, logitsVec[v], v, vocabSize)) {
-            bestVal = logitsVec[v];
-            bestIdx = v;
+            AccT keptMass = zero;
+            for (size_t i = 0; i < nSurv; i++) keptMass += survProb[i];
+            const AccT target = u * keptMass;
+
+            AccT running = zero;
+            LongType sampled = vocabSize;
+            for (size_t i = 0; i < nSurv; i++) {
+              if (!(survProb[i] > zero)) continue;
+              running += survProb[i];
+              if (running >= target) {
+                sampled = survIdx[i];
+                break;
+              }
+            }
+            if (sampled >= vocabSize) {
+              AccT bestVal = -std::numeric_limits<AccT>::infinity();
+              LongType bestIdx = vocabSize;
+              for (size_t i = 0; i < nSurv; i++) {
+                if (!(survProb[i] > zero)) continue;
+                if (greedyTakeOther<AccT>(bestVal, bestIdx, survProb[i], survIdx[i], vocabSize)) {
+                  bestVal = survProb[i];
+                  bestIdx = survIdx[i];
+                }
+              }
+              sampled = bestIdx;
+            }
+            outputBuf[b * outputElemStride] = sampled;
+            compactedAfterTopP = true;
           }
         }
-        sampled = bestIdx;
-      }
 
-      outputBuf[b * outputElemStride] = sampled;
+        if (!compactedAfterTopP) {
+          AccT keptMass = zero;
+          for (LongType v = 0; v < vocabSize; v++) keptMass += logitsVec[v];
+          const AccT target = u * keptMass;
+
+          AccT running = zero;
+          LongType sampled = vocabSize;
+          for (LongType v = 0; v < vocabSize; v++) {
+            if (!(logitsVec[v] > zero)) continue;
+            running += logitsVec[v];
+            if (running >= target) {
+              sampled = v;
+              break;
+            }
+          }
+          if (sampled >= vocabSize) {
+            AccT bestVal = -std::numeric_limits<AccT>::infinity();
+            LongType bestIdx = vocabSize;
+            for (LongType v = 0; v < vocabSize; v++) {
+              if (!(logitsVec[v] > zero)) continue;
+              if (greedyTakeOther<AccT>(bestVal, bestIdx, logitsVec[v], v, vocabSize)) {
+                bestVal = logitsVec[v];
+                bestIdx = v;
+              }
+            }
+            sampled = bestIdx;
+          }
+          outputBuf[b * outputElemStride] = sampled;
+        }
+      }
     }
-  }
   });
 
   output->tickWriteHost();
@@ -615,50 +809,127 @@ static void tokenSampleDrawRow(const T* row, LongType vocabSize, LongType elemSt
   // The maximum starts at the lowest finite value, so a row of -inf weighs 0 throughout. A logit at the mask sentinel of
   // the storage type T weighs exactly 0 too (decided on the raw logit: the finite half/bfloat16 sentinel is not -inf,
   // and its scaled value depends on the temperature), so a row of them has no positive weight either.
-  std::vector<AccT> weights(vocabSize);
-  AccT rowMax = -DataTypeUtils::max<AccT>();
-  for (LongType v = 0; v < vocabSize; v++) {
-    weights[v] = tokenSampleScaled<AccT>(static_cast<AccT>(row[v * elemStride]), invTemp);
-    if (weights[v] > rowMax) rowMax = weights[v];
+  static thread_local std::vector<AccT> tlWeights;
+  static thread_local std::vector<AccT> tlScratch;
+  static thread_local std::vector<LongType> tlSurvIdx;
+  static thread_local std::vector<AccT> tlSurvProb;
+  if (static_cast<LongType>(tlWeights.size()) < vocabSize) {
+    tlWeights.resize(static_cast<size_t>(vocabSize));
   }
-  for (LongType v = 0; v < vocabSize; v++) {
-    weights[v] = tokenSampleWeight<AccT>(weights[v], rowMax,
-                                         tokenSampleIsSentinel<T, AccT>(static_cast<AccT>(row[v * elemStride])));
+  AccT* weights = tlWeights.data();
+
+  AccT rowMax = -DataTypeUtils::max<AccT>();
+  if (elemStride == 1) {
+    for (LongType v = 0; v < vocabSize; v++) {
+      const AccT s = tokenSampleScaled<AccT>(static_cast<AccT>(row[v]), invTemp);
+      weights[v] = s;
+      if (s > rowMax) rowMax = s;
+    }
+  } else {
+    for (LongType v = 0; v < vocabSize; v++) {
+      const AccT s = tokenSampleScaled<AccT>(static_cast<AccT>(row[v * elemStride]), invTemp);
+      weights[v] = s;
+      if (s > rowMax) rowMax = s;
+    }
   }
 
   const AccT zero = static_cast<AccT>(0);
+  const bool topKActive = topK > 0 && topK < vocabSize;
+  const bool topPActive = topP > zero && topP < static_cast<AccT>(1);
   AccT threshold = zero;
-  if (topK > 0 && topK < vocabSize) {
-    std::vector<AccT> positive;
+
+  if (topKActive && topK <= 256) {
+    AccT heap[256];
+    int heapSize = 0;
     for (LongType v = 0; v < vocabSize; v++) {
-      if (weights[v] > zero) positive.push_back(weights[v]);
+      const AccT w = tokenSampleWeight<AccT>(
+          weights[v], rowMax, tokenSampleIsSentinel<T, AccT>(static_cast<AccT>(row[v * elemStride])));
+      weights[v] = w;
+      if (w > zero) {
+        if (heapSize < topK) {
+          heap[heapSize++] = w;
+          if (heapSize == topK) {
+            for (int i = topK / 2 - 1; i >= 0; --i) tsMinHeapSiftDown<AccT>(heap, topK, i);
+          }
+        } else if (tsHeapBetter<AccT>(w, heap[0])) {
+          heap[0] = w;
+          tsMinHeapSiftDown<AccT>(heap, topK, 0);
+        }
+      }
     }
-    if (static_cast<LongType>(positive.size()) >= topK) {
-      std::nth_element(positive.begin(), positive.begin() + (topK - 1), positive.end(), std::greater<AccT>());
-      threshold = positive[topK - 1];
+    if (heapSize == topK) {
+      threshold = heap[0];
+    }
+  } else {
+    for (LongType v = 0; v < vocabSize; v++) {
+      weights[v] = tokenSampleWeight<AccT>(weights[v], rowMax,
+                                           tokenSampleIsSentinel<T, AccT>(static_cast<AccT>(row[v * elemStride])));
+    }
+    if (topKActive) {
+      tlScratch.clear();
+      for (LongType v = 0; v < vocabSize; v++) {
+        if (weights[v] > zero) tlScratch.push_back(weights[v]);
+      }
+      if (static_cast<LongType>(tlScratch.size()) >= topK) {
+        std::nth_element(tlScratch.begin(), tlScratch.begin() + (topK - 1), tlScratch.end(), std::greater<AccT>());
+        threshold = tlScratch[topK - 1];
+      }
     }
   }
 
-  if (topP > zero && topP < static_cast<AccT>(1)) {
+  if (topPActive) {
     // Walking the kept weights from the largest, the first prefix reaching topP of the kept mass
     // ends at the largest threshold that still holds it: every larger threshold keeps a shorter
     // prefix. The mass sums in the walk's order, so the full prefix equals it.
-    std::vector<AccT> kept;
+    tlScratch.clear();
     for (LongType v = 0; v < vocabSize; v++) {
-      if (weights[v] > zero && weights[v] >= threshold) kept.push_back(weights[v]);
+      if (weights[v] > zero && weights[v] >= threshold) tlScratch.push_back(weights[v]);
     }
-    std::sort(kept.begin(), kept.end(), std::greater<AccT>());
+    std::sort(tlScratch.begin(), tlScratch.end(), std::greater<AccT>());
     AccT mass = zero;
-    for (const AccT weight : kept) mass = reproducible::add<AccT>(mass, weight);
+    for (const AccT weight : tlScratch) mass = reproducible::add<AccT>(mass, weight);
     const AccT need = reproducible::multiply<AccT>(topP, mass);
     AccT prefix = zero;
-    for (const AccT weight : kept) {
+    for (const AccT weight : tlScratch) {
       prefix = reproducible::add<AccT>(prefix, weight);
       if (prefix >= need) {
         threshold = weight;
         break;
       }
     }
+  }
+
+  if (topKActive || topPActive) {
+    tlSurvIdx.clear();
+    tlSurvProb.clear();
+    AccT total = zero;
+    for (LongType v = 0; v < vocabSize; v++) {
+      const AccT w = weights[v];
+      if (w > zero && w >= threshold) {
+        total = reproducible::add<AccT>(total, w);
+        tlSurvIdx.push_back(v);
+        tlSurvProb.push_back(w);
+      }
+    }
+    const size_t nSurv = tlSurvIdx.size();
+    if (nSurv == 0) {
+      token = 0;
+      probability = zero;
+      return;
+    }
+    const AccT target = reproducible::multiply<AccT>(u, total);
+    AccT cumulative = zero;
+    size_t picked = nSurv - 1;
+    for (size_t i = 0; i + 1 < nSurv; i++) {
+      cumulative = reproducible::add<AccT>(cumulative, tlSurvProb[i]);
+      if (cumulative > target) {
+        picked = i;
+        break;
+      }
+    }
+    token = tlSurvIdx[picked];
+    probability = reproducible::divide<AccT>(tlSurvProb[picked], total);
+    return;
   }
 
   AccT total = zero;
