@@ -100,24 +100,71 @@ SD_KERNEL void l2NormalizeKernel(T* __restrict__ k, const LongType totalVecs, co
         base[dk] = static_cast<T>(static_cast<AccT>(base[dk]) * invNorm);
 }
 
+// Warp-cooperative L2 normalization: 1 warp (32 lanes) per vector, 100% coalesced loads/writes
+// and register-cached single-load fast path for headDimK <= 256 (float) / 128 (double).
 template <typename T>
-SD_KERNEL void qkvSplitKernel(
+SD_KERNEL void l2NormalizeWarpKernel(T* __restrict__ k, const LongType totalVecs, const LongType headDimK) {
+    using AccT = typename AccType<T>::type;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    constexpr int kRegCache = std::is_same<AccT, double>::value ? 4 : 8;
+    const bool useRegCache = (headDimK <= static_cast<LongType>(kRegCache) * 32);
+
+    for (LongType vec = warpGlobal; vec < totalVecs; vec += totalWarps) {
+        T* base = k + vec * headDimK;
+        if (useRegCache) {
+            AccT vals[kRegCache];
+            int nVals = 0;
+            AccT normSq = static_cast<AccT>(0);
+            for (LongType dk = lane; dk < headDimK; dk += 32) {
+                const AccT val = static_cast<AccT>(base[dk]);
+                vals[nVals++] = val;
+                normSq += val * val;
+            }
+            normSq = sd::device::warpReduceSum(normSq);
+            normSq = __shfl_sync(0xffffffffu, normSq, 0);
+            const AccT invNorm = static_cast<AccT>(1) / sd::math::sd_sqrt<AccT, AccT>(normSq + static_cast<AccT>(1e-12));
+            int c = 0;
+            for (LongType dk = lane; dk < headDimK; dk += 32, ++c) {
+                base[dk] = static_cast<T>(vals[c] * invNorm);
+            }
+        } else {
+            AccT normSq = static_cast<AccT>(0);
+            for (LongType dk = lane; dk < headDimK; dk += 32) {
+                const AccT val = static_cast<AccT>(base[dk]);
+                normSq += val * val;
+            }
+            normSq = sd::device::warpReduceSum(normSq);
+            normSq = __shfl_sync(0xffffffffu, normSq, 0);
+            const AccT invNorm = static_cast<AccT>(1) / sd::math::sd_sqrt<AccT, AccT>(normSq + static_cast<AccT>(1e-12));
+            for (LongType dk = lane; dk < headDimK; dk += 32) {
+                base[dk] = static_cast<T>(static_cast<AccT>(base[dk]) * invNorm);
+            }
+        }
+    }
+}
+
+// Element-parallel coalesced QKV split: 1 thread per element across [BL * numHeads * (2*headDimK + headDimV)].
+template <typename T>
+SD_KERNEL void qkvSplitElemKernel(
     const T* __restrict__ qkv, T* __restrict__ q, T* __restrict__ k, T* __restrict__ v,
-    const LongType BL, const LongType numHeads, const LongType headDimK, const LongType headDimV,
-    const LongType qkvDim) {
+    const LongType totalElems, const LongType headDimK, const LongType headDimV, const LongType perHead) {
 
-    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= BL) return;
-
-    const T* src = qkv + idx * qkvDim;
-    LongType offset = 0;
-    for (LongType h = 0; h < numHeads; ++h) {
-        for (LongType dk = 0; dk < headDimK; ++dk)
-            q[(idx * numHeads + h) * headDimK + dk] = src[offset++];
-        for (LongType dk = 0; dk < headDimK; ++dk)
-            k[(idx * numHeads + h) * headDimK + dk] = src[offset++];
-        for (LongType dv = 0; dv < headDimV; ++dv)
-            v[(idx * numHeads + h) * headDimV + dv] = src[offset++];
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType flat = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         flat < totalElems;
+         flat += step) {
+        const LongType bh = flat / perHead;
+        const LongType inHead = flat - bh * perHead;
+        const T val = qkv[flat];
+        if (inHead < headDimK) {
+            q[bh * headDimK + inHead] = val;
+        } else if (inHead < 2 * headDimK) {
+            k[bh * headDimK + (inHead - headDimK)] = val;
+        } else {
+            v[bh * headDimV + (inHead - 2 * headDimK)] = val;
+        }
     }
 }
 
@@ -132,6 +179,26 @@ SD_KERNEL void gdnRmsNormKernel(T* __restrict__ data, const LongType numRows, co
     AccT* sdata = reinterpret_cast<AccT*>(sharedMem);
 
     T* rowPtr = data + row * rowLen;
+    constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
+
+    if (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x)) {
+        AccT vals[kRegCache];
+        int nVals = 0;
+        AccT threadSumSq = static_cast<AccT>(0);
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+            const AccT val = static_cast<AccT>(rowPtr[i]);
+            vals[nVals++] = val;
+            threadSumSq += val * val;
+        }
+        const AccT sumSq = sd::device::blockAllReduceSum(threadSumSq, sdata);
+        const AccT invRms = static_cast<AccT>(1) /
+                            sd::math::sd_sqrt<AccT, AccT>(sumSq / static_cast<AccT>(rowLen) + static_cast<AccT>(eps));
+        int c = 0;
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
+            rowPtr[i] = static_cast<T>(vals[c] * invRms);
+        }
+        return;
+    }
 
     AccT threadSumSq = static_cast<AccT>(0);
     for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
@@ -154,9 +221,12 @@ template <typename T>
 static void gdnQkvSplitLaunch(const cudaStream_t* stream, const void* qkv, void* q, void* k, void* v,
                               LongType BL, LongType numHeads, LongType headDimK, LongType headDimV, LongType qkvDim,
                               dim3 dims) {
-    qkvSplitKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+    const LongType totalElems = BL * qkvDim;
+    const LongType perHead = 2 * headDimK + headDimV;
+    if (totalElems <= 0 || perHead <= 0) return;
+    qkvSplitElemKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
         reinterpret_cast<const T*>(qkv), reinterpret_cast<T*>(q), reinterpret_cast<T*>(k), reinterpret_cast<T*>(v),
-        BL, numHeads, headDimK, headDimV, qkvDim);
+        totalElems, headDimK, headDimV, perHead);
 }
 
 BUILD_SINGLE_TEMPLATE(void gdnQkvSplitLaunch,
@@ -176,7 +246,17 @@ BUILD_SINGLE_TEMPLATE(void gdnSigmoidLaunch,
 
 template <typename T>
 static void gdnL2NormalizeLaunch(const cudaStream_t* stream, void* k, LongType totalVecs, LongType headDimK, dim3 dims) {
-    l2NormalizeKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(reinterpret_cast<T*>(k), totalVecs, headDimK);
+    if (totalVecs <= 0 || headDimK <= 0) return;
+    if (dims.y >= 32 && (dims.y & 31) == 0) {
+        const LongType warpsPerBlock = static_cast<LongType>(dims.y >> 5);
+        const LongType neededBlocks = (totalVecs + warpsPerBlock - 1) / warpsPerBlock;
+        const unsigned int warpGrid = neededBlocks < static_cast<LongType>(dims.x)
+            ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+            : dims.x;
+        l2NormalizeWarpKernel<T><<<warpGrid, dims.y, dims.z, *stream>>>(reinterpret_cast<T*>(k), totalVecs, headDimK);
+    } else {
+        l2NormalizeKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(reinterpret_cast<T*>(k), totalVecs, headDimK);
+    }
 }
 
 BUILD_SINGLE_TEMPLATE(void gdnL2NormalizeLaunch,
@@ -221,9 +301,10 @@ void gatedDeltaNetBlock(LaunchContext* context,
         THROW_EXCEPTION("gatedDeltaNetBlock: unsupported data type (need a floating-point type)");
     }
     const LongType hdv = static_cast<LongType>(numHeads) * headDimV;
-    const dim3 splitDims = gdnBlockItemDims("gated_delta_net_block_map", BL);
+    const LongType qkvDim = static_cast<LongType>(numHeads) * (2 * headDimK + headDimV);
+    const dim3 splitDims = getGridStrideLaunchDims("gated_delta_net_block_map", BL * qkvDim);
     const dim3 sigmoidDims = gdnBlockItemDims("gated_delta_net_block_map", BL * numHeads);
-    const dim3 l2Dims = gdnBlockItemDims("gated_delta_net_block_map", BL * numHeads);
+    const dim3 l2Dims = getGridStrideLaunchDims("gated_delta_net_block_map", BL * numHeads * 32);
     const dim3 rmsDims = namedBlockDims("gated_delta_net_block_rms_norm", BL, 32, 1024, 32);
 
     // Causal conv1d + SiLU on x before linear projections
@@ -232,20 +313,19 @@ void gatedDeltaNetBlock(LaunchContext* context,
     causalConv1d(context, x, convWeight, convBias, nullptr, nullptr,
                  xConv, convStateOut, /*activation=SiLU*/1, /*wFormat=*/0);
 
-    // Linear projections via cuBLAS
+    // Linear projections via cuBLAS (zero-copy views on freshly created dense C-order buffers)
     std::vector<LongType> xReshapeVec = {BL, D};
-    auto xReshaped = xConv->reshape('c', xReshapeVec);
+    auto xReshaped = xConv->reshape('c', xReshapeVec, false);
     auto qkvProjected = MmulHelper::mmul(xReshaped, Wqkv);
     auto betaProjected = MmulHelper::mmul(xReshaped, Wbeta);
     auto gateProjected = MmulHelper::mmul(xReshaped, Wgate);
 
     std::vector<LongType> bgShape = {B, L, static_cast<LongType>(numHeads)};
-    auto betaReshaped = betaProjected->reshape('c', bgShape);
-    auto gateReshaped = gateProjected->reshape('c', bgShape);
+    auto betaReshaped = betaProjected->reshape('c', bgShape, false);
+    auto gateReshaped = gateProjected->reshape('c', bgShape, false);
 
-    const LongType qkvDim = numHeads * (2 * headDimK + headDimV);
     std::vector<LongType> qkvReshapeVec = {B, L, qkvDim};
-    auto qkvReshaped = qkvProjected->reshape('c', qkvReshapeVec);
+    auto qkvReshaped = qkvProjected->reshape('c', qkvReshapeVec, false);
 
     std::vector<LongType> qkShape = {B, L, static_cast<LongType>(numHeads), static_cast<LongType>(headDimK)};
     std::vector<LongType> vShape = {B, L, static_cast<LongType>(numHeads), static_cast<LongType>(headDimV)};
@@ -303,7 +383,7 @@ void gatedDeltaNetBlock(LaunchContext* context,
 
     // RMSNorm on output
     std::vector<LongType> flatShape = {BL, hdv};
-    auto gdnFlat = gdnOutput->reshape('c', flatShape);
+    auto gdnFlat = gdnOutput->reshape('c', flatShape, false);
 
     NDArray::prepareSpecialUse({gdnFlat}, {gdnFlat});
     {
@@ -316,29 +396,28 @@ void gatedDeltaNetBlock(LaunchContext* context,
     // Output projection via cuBLAS
     auto finalOutput = MmulHelper::mmul(gdnFlat, Wout);
     std::vector<LongType> finalReshapeVec = {B, L, D};
-    auto finalReshaped = finalOutput->reshape('c', finalReshapeVec);
+    auto finalReshaped = finalOutput->reshape('c', finalReshapeVec, false);
     output->assign(finalReshaped);
 
-    // Every array here owns its storage (reshape copies by default), and the kernels, GEMMs and the assign enqueued
-    // above on the stream are still reading it when the function returns: MmulHelper::deleteTemporary retires it on
-    // that stream, where a plain delete would free the storage under them.
-    MmulHelper::deleteTemporary(xConv);
-    MmulHelper::deleteTemporary(xReshaped);
-    MmulHelper::deleteTemporary(qkvProjected);
-    MmulHelper::deleteTemporary(betaProjected);
-    MmulHelper::deleteTemporary(gateProjected);
-    MmulHelper::deleteTemporary(betaReshaped);
-    MmulHelper::deleteTemporary(gateReshaped);
-    MmulHelper::deleteTemporary(qkvReshaped);
-    MmulHelper::deleteTemporary(Q);
-    MmulHelper::deleteTemporary(Kmat);
-    MmulHelper::deleteTemporary(V);
-    MmulHelper::deleteTemporary(gdnOutput);
-    MmulHelper::deleteTemporary(stateInDense);
-    MmulHelper::deleteTemporary(stateOutDense);
-    MmulHelper::deleteTemporary(gdnFlat);
-    MmulHelper::deleteTemporary(finalOutput);
+    // Retire zero-copy views before their owning parents, and retire owning buffers on the stream via
+    // MmulHelper::deleteTemporary so storage is only freed after the enqueued kernels/GEMMs complete.
     MmulHelper::deleteTemporary(finalReshaped);
+    MmulHelper::deleteTemporary(finalOutput);
+    MmulHelper::deleteTemporary(gdnFlat);
+    MmulHelper::deleteTemporary(gdnOutput);
+    MmulHelper::deleteTemporary(stateOutDense);
+    MmulHelper::deleteTemporary(stateInDense);
+    MmulHelper::deleteTemporary(V);
+    MmulHelper::deleteTemporary(Kmat);
+    MmulHelper::deleteTemporary(Q);
+    MmulHelper::deleteTemporary(qkvReshaped);
+    MmulHelper::deleteTemporary(gateReshaped);
+    MmulHelper::deleteTemporary(betaReshaped);
+    MmulHelper::deleteTemporary(gateProjected);
+    MmulHelper::deleteTemporary(betaProjected);
+    MmulHelper::deleteTemporary(qkvProjected);
+    MmulHelper::deleteTemporary(xReshaped);
+    MmulHelper::deleteTemporary(xConv);
 }
 
 }  // namespace helpers

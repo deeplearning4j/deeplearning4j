@@ -110,11 +110,40 @@ SD_KERNEL __launch_bounds__(256, 2) void softmaxBpKernel(const T* dy, const Long
                                                           const LongType rowLen, const LongType numRows) {
   using AccT = typename simdOps::AggregateType<T>::type;
   __shared__ AccT warpPartials[32];
+  constexpr int kRegCache = std::is_same<AccT, double>::value ? 4 : 8;
+  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* dyRow = dy + dyOffsets[row];
     const T* sRow = s + sOffsets[row];
     T* dxRow = dx + dxOffsets[row];
+
+    if (useRegCache) {
+      AccT dyVals[kRegCache];
+      AccT sVals[kRegCache];
+      int nVals = 0;
+      AccT threadSum = static_cast<AccT>(0);
+      for (LongType j = threadIdx.x; j < rowLen; j += blockDim.x) {
+        const AccT dyj = static_cast<AccT>(dyRow[j * dyStride0]);
+        const AccT sj = static_cast<AccT>(sRow[j * sStride0]);
+        dyVals[nVals] = dyj;
+        sVals[nVals] = sj;
+        ++nVals;
+        const AccT product = dyj * sj;
+        const AccT rounded = static_cast<AccT>(static_cast<T>(product));
+        threadSum += rounded;
+      }
+      const AccT r0 = sd::device::blockAllReduceSum<AccT>(threadSum, warpPartials);
+      const AccT r0Acc = static_cast<AccT>(static_cast<T>(r0));
+
+      int c = 0;
+      for (LongType j = threadIdx.x; j < rowLen; j += blockDim.x, ++c) {
+        const T diffT = static_cast<T>(dyVals[c] - r0Acc);
+        dxRow[j * dxStride0] = static_cast<T>(sVals[c] * static_cast<AccT>(diffT));
+      }
+      __syncthreads();
+      continue;
+    }
 
     // temp_j = storageRound_T(dy_j * s_j), widened back to AccT for the SUM
     // fold -- matches softmaxBpProgram's prologue + SUM pass exactly.

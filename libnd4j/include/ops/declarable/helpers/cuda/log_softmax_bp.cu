@@ -105,10 +105,34 @@ SD_KERNEL __launch_bounds__(256, 2) void logSoftmaxBpKernel(const T* dy, const L
                                                              const LongType rowLen, const LongType numRows) {
   using AccT = typename simdOps::AggregateType<T>::type;
   __shared__ AccT warpPartials[32];
+  constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
+  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* dyRow = dy + dyOffsets[row];
     T* sRow = sAndOut + sOffsets[row];
+
+    if (useRegCache) {
+      AccT dyVals[kRegCache];
+      int nVals = 0;
+      AccT threadSum = static_cast<AccT>(0);
+      for (LongType j = threadIdx.x; j < rowLen; j += blockDim.x) {
+        const AccT dyj = static_cast<AccT>(dyRow[j * dyStride0]);
+        dyVals[nVals++] = dyj;
+        threadSum += dyj;
+      }
+      const AccT sumAcc = sd::device::blockAllReduceSum<AccT>(threadSum, warpPartials);
+      const AccT sumGradOjAcc = static_cast<AccT>(static_cast<T>(sumAcc));
+
+      int c = 0;
+      for (LongType j = threadIdx.x; j < rowLen; j += blockDim.x, ++c) {
+        const AccT sj = static_cast<AccT>(sRow[j * sStride0]);
+        const T productT = static_cast<T>(sj * sumGradOjAcc);
+        sRow[j * sStride0] = static_cast<T>(dyVals[c] - static_cast<AccT>(productT));
+      }
+      __syncthreads();
+      continue;
+    }
 
     AccT threadSum = static_cast<AccT>(0);
     for (LongType j = threadIdx.x; j < rowLen; j += blockDim.x) {
