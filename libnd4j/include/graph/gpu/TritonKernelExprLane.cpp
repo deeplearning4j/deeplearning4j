@@ -4604,8 +4604,33 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
     else if (a.n <= 2048) cols = 2;
     else if (a.n <= 8192) cols = 4;
     else cols = 16;
+  } else if (a.m >= 16) {
+    if (a.n > 8192) {
+      // Large-N prefill (e.g. LM head): 16 M-rows per block cuts HBM reads of B by 4x
+      // vs rowsM=4 (21.8 KB shared mem <= 32 KB) while keeping 100% active threads.
+      rowsM = 16;
+      warps = 2;
+      cols = 64;
+      tileK = both2B ? 128 : 64;
+      mParallel = false;
+    } else if (a.n >= 256) {
+      // Standard prefill / vision-encoder projections: 16x8 output tile across 4 warps
+      // (128/128 = 100% active threads, 4x fewer HBM reads of B, 8x fewer reads of A,
+      // 12.7 KB shared mem with full 128-bit v4.u32 loads at tileK=256/128).
+      rowsM = 16;
+      cols = 8;
+      warps = 4;
+      mParallel = true;
+    } else {
+      // Small-N prefill projections (e.g. N=16 alpha/beta): keep 32/32 threads active
+      // without under-subscribing SMs.
+      rowsM = 8;
+      warps = 1;
+      cols = std::max(1, std::min<int>(4, static_cast<int>(a.n)));
+      mParallel = true;
+    }
   } else {
-    rowsM = static_cast<int>(a.m <= 8 ? a.m : 4);
+    rowsM = static_cast<int>(a.m <= 8 ? a.m : 8);
     if (a.n > 8192) {
       // Large-N (e.g. LM head): 100% active threads across 2 warps, each thread
       // reuses loaded B weights across all rowsM rows in registers.
@@ -4613,6 +4638,11 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       cols = 64;
       tileK = both2B ? 128 : 64;
       mParallel = false;
+    } else if (a.m >= 8 && a.n >= 256) {
+      // Mid-batch (8 <= M < 16): 8x8 tile across 2 warps (64/64 = 100% active threads).
+      warps = 2;
+      cols = 8;
+      mParallel = true;
     } else if (a.n > 4096) {
       // Medium-large N (e.g. QKV 6144): split (col, row) across 2 warps (~94% active).
       warps = 2;
@@ -4623,14 +4653,14 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       warps = 1;
       cols = std::max(1, std::min<int>({4, 32 / rowsM, static_cast<int>(a.n)}));
       mParallel = true;
-    } else if (a.n > 1024) {
-      // N in (1024, 2048]: cap cols at 2 so g = 1024 = exact 8.0 warps/SM.
+    } else if (a.n > 512) {
+      // N in (512, 2048]: cols=2 doubles active threads & halves A-row loads vs cols=1
+      // while keeping >= 4.0 warps/SM on 128-SM GPUs (g=512 at N=1024, g=1024 at N=2048).
       warps = 1;
       cols = std::max(1, std::min<int>({2, 32 / rowsM, static_cast<int>(a.n)}));
       mParallel = true;
     } else {
-      // Small N (<= 1024, e.g. 1024 down/O_proj, 16 alpha/beta): cols=1 gives
-      // g=1024 (8.0 warps/SM, zero tail wave) and g=16 (5.3x more SMs on N=16).
+      // Small N (<= 512, e.g. 512 K/V, 16 alpha/beta): cols=1 maximizes SM count.
       warps = 1;
       cols = 1;
       mParallel = true;
@@ -4787,7 +4817,7 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
      << "  .reg .b32 %r_c, %r_colIdx, %r_rowIdx, %r_sA, %r_sB, %r_sRow, %r_s, %r_sBcol, %r_sAcur, %r_sBcur;\n"
      << "  .reg .b32 %v0, %v1, %v2, %v3, %vb0, %vb1, %vb2, %vb3;\n"
      << "  .reg .u64 %rd_tbl, %rd_A, %rd_B, %rd_C, %rd_aB, %rd_bB, %rd_cB, %rd_gRow, %rd_off, %rd_g, %rd_tmp;\n"
-     << "  .reg .f32 %fa, %fb, %fa<4>, %fb<4>, %acc<" << accRows << ">;\n\n"
+     << "  .reg .f32 %fa, %fb, %fa<4>, %fb<8>, %acc<" << accRows << ">;\n\n"
      << "  ld.param.u64 %rd_tbl, [param_argTable];\n"
      << "  ld.global.u64 %rd_A, [%rd_tbl + " << (spec.leftArgIdx * 8) << "];\n"
      << "  ld.global.u64 %rd_B, [%rd_tbl + " << (spec.rightArgIdx * 8) << "];\n"
@@ -4868,19 +4898,36 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
      << "  setp.ge.u32 %p_kLoop, %r_kBase, %r_K;\n"
      << "  @%p_kLoop bra K_DONE;\n";
 
-  if (spec.warps > 1) {
-    os << "  setp.ne.u32 %p_warp0, %r_warp, 0;\n"
-       << "  @%p_warp0 bra LOAD_B;\n";
-  }
-  for (int r = 0; r < spec.rowsM; ++r) {
-    os << "  add.u32 %r_rowIdx, %r_mBase, " << r << ";\n"
-       << "  setp.ge.u32 %p_inM, %r_rowIdx, " << spec.m << ";\n"
-       << "  @%p_inM bra LA_" << r << "_skip;\n"
+  if (spec.warps > 1 && spec.rowsM >= 2) {
+    os << "  mov.u32 %r_c, %r_warp;\n"
+       << "LA_LOOP:\n"
+       << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
+       << "  @%p_inM bra LOAD_B;\n"
+       << "  add.u32 %r_rowIdx, %r_mBase, %r_c;\n"
+       << "  setp.ge.u32 %p_oob, %r_rowIdx, " << spec.m << ";\n"
+       << "  @%p_oob bra LA_NEXT;\n"
        << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
        << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n"
-       << "  add.u32 %r_sRow, %r_sA, " << (r * spec.shStrideA * aB) << ";\n";
-    emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, "%rd_gRow", "%r_sRow", "%p_vecA", "LA_" + std::to_string(r));
-    os << "LA_" << r << "_skip:\n";
+       << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideA * aB) << ", %r_sA;\n";
+    emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, "%rd_gRow", "%r_sRow", "%p_vecA", "LA");
+    os << "LA_NEXT:\n"
+       << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+       << "  bra LA_LOOP;\n";
+  } else {
+    if (spec.warps > 1) {
+      os << "  setp.ne.u32 %p_warp0, %r_warp, 0;\n"
+         << "  @%p_warp0 bra LOAD_B;\n";
+    }
+    for (int r = 0; r < spec.rowsM; ++r) {
+      os << "  add.u32 %r_rowIdx, %r_mBase, " << r << ";\n"
+         << "  setp.ge.u32 %p_inM, %r_rowIdx, " << spec.m << ";\n"
+         << "  @%p_inM bra LA_" << r << "_skip;\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
+         << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n"
+         << "  add.u32 %r_sRow, %r_sA, " << (r * spec.shStrideA * aB) << ";\n";
+      emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, "%rd_gRow", "%r_sRow", "%p_vecA", "LA_" + std::to_string(r));
+      os << "LA_" << r << "_skip:\n";
+    }
   }
 
   os << "LOAD_B:\n"
@@ -4917,13 +4964,38 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
      << "ACC_UNROLL:\n";
   if (unroll8) {
     os << "  ld.shared.v4.u32 {%vb0, %vb1, %vb2, %vb3}, [%r_sBcur];\n";
-    for (int r = 0; r < accRows; ++r) {
-      os << "  ld.shared.v4.u32 {%v0, %v1, %v2, %v3}, [%r_sAcur + " << (r * spec.shStrideA * aB) << "];\n";
-      const std::string accReg = "%acc" + std::to_string(r);
-      emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v0", "%vb0", accReg);
-      emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v1", "%vb1", accReg);
-      emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v2", "%vb2", accReg);
-      emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v3", "%vb3", accReg);
+    if (accRows > 1) {
+      // Unpack the 8 right-operand values once across all M rows instead of
+      // re-converting them inside every accRows iteration.
+      emitPtxUnpack2ToF32(os, spec.rightType, "%vb0", "%fb0", "%fb1");
+      emitPtxUnpack2ToF32(os, spec.rightType, "%vb1", "%fb2", "%fb3");
+      emitPtxUnpack2ToF32(os, spec.rightType, "%vb2", "%fb4", "%fb5");
+      emitPtxUnpack2ToF32(os, spec.rightType, "%vb3", "%fb6", "%fb7");
+      for (int r = 0; r < accRows; ++r) {
+        os << "  ld.shared.v4.u32 {%v0, %v1, %v2, %v3}, [%r_sAcur + " << (r * spec.shStrideA * aB) << "];\n";
+        const std::string accReg = "%acc" + std::to_string(r);
+        emitPtxUnpack2ToF32(os, spec.leftType, "%v0", "%fa0", "%fa1");
+        os << "  fma.rn.f32 " << accReg << ", %fa0, %fb0, " << accReg << ";\n"
+           << "  fma.rn.f32 " << accReg << ", %fa1, %fb1, " << accReg << ";\n";
+        emitPtxUnpack2ToF32(os, spec.leftType, "%v1", "%fa0", "%fa1");
+        os << "  fma.rn.f32 " << accReg << ", %fa0, %fb2, " << accReg << ";\n"
+           << "  fma.rn.f32 " << accReg << ", %fa1, %fb3, " << accReg << ";\n";
+        emitPtxUnpack2ToF32(os, spec.leftType, "%v2", "%fa0", "%fa1");
+        os << "  fma.rn.f32 " << accReg << ", %fa0, %fb4, " << accReg << ";\n"
+           << "  fma.rn.f32 " << accReg << ", %fa1, %fb5, " << accReg << ";\n";
+        emitPtxUnpack2ToF32(os, spec.leftType, "%v3", "%fa0", "%fa1");
+        os << "  fma.rn.f32 " << accReg << ", %fa0, %fb6, " << accReg << ";\n"
+           << "  fma.rn.f32 " << accReg << ", %fa1, %fb7, " << accReg << ";\n";
+      }
+    } else {
+      for (int r = 0; r < accRows; ++r) {
+        os << "  ld.shared.v4.u32 {%v0, %v1, %v2, %v3}, [%r_sAcur + " << (r * spec.shStrideA * aB) << "];\n";
+        const std::string accReg = "%acc" + std::to_string(r);
+        emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v0", "%vb0", accReg);
+        emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v1", "%vb1", accReg);
+        emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v2", "%vb2", accReg);
+        emitPtxFmaPacked8Pair(os, spec.leftType, spec.rightType, "%v3", "%vb3", accReg);
+      }
     }
   } else {
     emitPtxLoadShared4ToF32(os, spec.rightType, "%fb", "%r_sBcur", 0);
