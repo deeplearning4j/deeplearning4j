@@ -50,13 +50,15 @@ template <typename T, typename G, typename P>
 SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* position, LongType positionOffset,
                                      const LongType* xInfo, const LongType* zInfo, LongType gs, LongType rows,
                                      LongType seqLen, LongType heads, LongType headDim, LongType rotaryDims,
-                                     int ropeType, double epsilon, double freqBase, double freqScale) {
+                                     int ropeType, double epsilon, double freqBase, double freqScale,
+                                     bool useSharedX) {
   // rms_norm's accumulator (rms_norm.cu rmsNormKernel with Z = T): FLOAT32 unless T or gamma is DOUBLE.
   using NormAccT = QkNormAccT<T, G>;
   // fused_rope's accumulator over its T input (fused_llm_ops.cu fusedRoPEKernel): FLOAT32 unless T is DOUBLE.
   using RopeAccT = typename simdOps::AggregateType<T>::type;
   extern __shared__ double qkNormRopeShared[];
   NormAccT* scratch = reinterpret_cast<NormAccT*>(qkNormRopeShared);
+  NormAccT* xSmem = scratch + (blockDim.x >> 5);
   __shared__ NormAccT inv;
   const LongType xs = shape::stride(xInfo)[3];
   const LongType zs = shape::stride(zInfo)[3];
@@ -70,6 +72,7 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
     NormAccT sumSq = 0;
     for (LongType i = threadIdx.x; i < headDim; i += blockDim.x) {
       const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
+      if (useSharedX) xSmem[i] = v;
       sumSq += v * v;
     }
     const NormAccT total = sd::device::blockReduceSum(sumSq, scratch);
@@ -83,10 +86,10 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
       const LongType first = ropeType == 1 ? 2 * p : p;
       const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
       // rms_norm's output elements x * inv * gamma, stored in T, are fused_rope's inputs.
-      const T a = static_cast<T>(static_cast<NormAccT>(x[xo + first * xs]) * inv *
-                                 static_cast<NormAccT>(g[first * gs]));
-      const T b = static_cast<T>(static_cast<NormAccT>(x[xo + second * xs]) * inv *
-                                 static_cast<NormAccT>(g[second * gs]));
+      const NormAccT xFirst = useSharedX ? xSmem[first] : static_cast<NormAccT>(x[xo + first * xs]);
+      const NormAccT xSecond = useSharedX ? xSmem[second] : static_cast<NormAccT>(x[xo + second * xs]);
+      const T a = static_cast<T>(xFirst * inv * static_cast<NormAccT>(g[first * gs]));
+      const T b = static_cast<T>(xSecond * inv * static_cast<NormAccT>(g[second * gs]));
       RopeAccT outFirst, outSecond;
       ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(b),
                                math::sd_cos<RopeAccT, RopeAccT>(theta), math::sd_sin<RopeAccT, RopeAccT>(theta),
@@ -95,10 +98,12 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
       z[zo + second * zs] = static_cast<T>(outSecond);
     }
     // fused_rope copies the unrotated tail of its input: rms_norm's stored values.
-    for (LongType i = rotaryDims + threadIdx.x; i < headDim; i += blockDim.x)
-      z[zo + i * zs] = static_cast<T>(static_cast<NormAccT>(x[xo + i * xs]) * inv * static_cast<NormAccT>(g[i * gs]));
-    // Shared inv/scratch must not be reused until every lane finishes.
-    __syncthreads();
+    for (LongType i = rotaryDims + threadIdx.x; i < headDim; i += blockDim.x) {
+      const NormAccT xTail = useSharedX ? xSmem[i] : static_cast<NormAccT>(x[xo + i * xs]);
+      z[zo + i * zs] = static_cast<T>(xTail * inv * static_cast<NormAccT>(g[i * gs]));
+    }
+    // Shared inv/scratch/xSmem must not be reused until every lane finishes.
+    if (row + gridDim.x < rows) __syncthreads();
   }
 }
 
@@ -110,7 +115,10 @@ static void launchFusedQkNormRope(LaunchContext* context, NDArray* input, NDArra
   const LongType seqLen = input->sizeAt(1), heads = input->sizeAt(2), headDim = input->sizeAt(3);
   const LongType rows = input->sizeAt(0) * seqLen * heads;
   const dim3 dims = rmsLaunchDims(context, headDim);
-  const size_t shared = (dims.y / RMS_WARP_SIZE) * sizeof(AccT);
+  const size_t reduceShared = (dims.y / RMS_WARP_SIZE) * sizeof(AccT);
+  const size_t sharedWithX = reduceShared + static_cast<size_t>(headDim) * sizeof(AccT);
+  const bool useSharedX = (headDim <= 256) && (sharedWithX <= rmsSharedMemoryPerBlock(context));
+  const size_t shared = useSharedX ? sharedWithX : reduceShared;
   const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
   auto* stream = context->getCudaStream();
   fusedQkNormRopeKernel<T, G, P><<<blocks, dims.y, shared, *stream>>>(
@@ -118,7 +126,7 @@ static void launchFusedQkNormRope(LaunchContext* context, NDArray* input, NDArra
       static_cast<T*>(output->specialBuffer()),
       position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
       input->specialShapeInfo(), output->specialShapeInfo(), gamma->strideAt(0), rows, seqLen, heads, headDim,
-      rotaryDims, ropeType, epsilon, freqBase, freqScale);
+      rotaryDims, ropeType, epsilon, freqBase, freqScale, useSharedX);
   DebugHelper::checkGlobalErrorCode("fusedQkNormRopeKernel failed");
 }
 

@@ -55,7 +55,10 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     const LongType zs = shape::stride(zInfo)[shape::rank(zInfo) - 1];
     const LongType ss = skip != nullptr ? shape::stride(sInfo)[shape::rank(sInfo) - 1] : 0;
     const LongType hs = hidden != nullptr ? shape::stride(hInfo)[shape::rank(hInfo) - 1] : 0;
-    constexpr int kRegCacheCap = 4;
+    // Cache x (+ skip + bias) in registers during the sum-of-squares pass so Pass 2 avoids
+    // a second global VRAM read. At rmsNormRowBlock()=256 threads, cap=16 covers all LLM hidden
+    // widths up to 4096 (1.7B/3B/7B/8B models) in a single VRAM read pass.
+    constexpr int kRegCacheCap = 16;
     const bool useRegCache = cols <= static_cast<LongType>(blockDim.x) * kRegCacheCap;
     AccT regV[kRegCacheCap];
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {

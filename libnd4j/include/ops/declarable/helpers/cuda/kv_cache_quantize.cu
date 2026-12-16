@@ -85,6 +85,9 @@ SD_KERNEL void kvCacheQuantizeInt8Kernel(
     using AccT = typename simdOps::AggregateType<T>::type;
 
     __shared__ ::functions::indexreduce::IndexValue<AccT> foldScratch[KVQ_MAX_WARPS];
+    constexpr int kKvRegCap = 4;
+    const bool useRegCache = rowLen <= static_cast<LongType>(blockDim.x) * kKvRegCap;
+    AccT regVal[kKvRegCap];
 
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const T* inputRow = input + inputOffsets[row];
@@ -92,8 +95,17 @@ SD_KERNEL void kvCacheQuantizeInt8Kernel(
 
         // Pass 1: absmax, NaN-first, on every thread (abs_max_fold.h, positional_reduce.cuh).
         AbsMaxFold<AccT> threadFold;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            threadFold.offer(static_cast<AccT>(inputRow[i * inputStride]), i);
+        if (useRegCache) {
+            int k = 0;
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++k) {
+                const AccT v = static_cast<AccT>(inputRow[i * inputStride]);
+                regVal[k] = v;
+                threadFold.offer(v, i);
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+                threadFold.offer(static_cast<AccT>(inputRow[i * inputStride]), i);
+            }
         }
         const AccT rowMax = blockAllMergeAbsMaxFold<AccT>(threadFold, foldScratch);
 
@@ -110,11 +122,20 @@ SD_KERNEL void kvCacheQuantizeInt8Kernel(
         }
         const AccT invScale = static_cast<AccT>(1) / static_cast<AccT>(rowScale);
 
-        // Pass 2: quantize
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            AccT val = static_cast<AccT>(inputRow[i * inputStride]) * invScale;
-            val = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), val));
-            quantRow[i * quantStride] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(val));
+        // Pass 2: quantize (reusing Pass 1 registers when rowLen <= blockDim.x * kKvRegCap)
+        if (useRegCache) {
+            int k = 0;
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++k) {
+                AccT val = regVal[k] * invScale;
+                val = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), val));
+                quantRow[i * quantStride] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(val));
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+                AccT val = static_cast<AccT>(inputRow[i * inputStride]) * invScale;
+                val = sd::math::sd_max<AccT>(static_cast<AccT>(-127), sd::math::sd_min<AccT>(static_cast<AccT>(127), val));
+                quantRow[i * quantStride] = sd::sd_cast<AccT, int8_t>(sd::math::sd_rint<AccT, AccT>(val));
+            }
         }
     }
 }
@@ -131,17 +152,21 @@ SD_KERNEL void kvCacheDequantizeInt8Kernel(
     T* output, const LongType* outputOffsets, const LongType outputStride,
     const LongType numRows, const LongType rowLen) {
     using AccT = typename simdOps::AggregateType<T>::type;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
 
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const int8_t* quantRow = quantized + quantOffsets[row];
         T* outputRow = output + outputOffsets[row];
-        float storedScale;
-        if (scales != nullptr) {
-            storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
-        } else {
-            // The inline slot starts rowLen bytes into the row, which is not float-aligned in general.
-            memcpy(&storedScale, quantRow + rowLen, sizeof(float));
+        float storedScale = 0.0f;
+        if (laneId == 0) {
+            if (scales != nullptr) {
+                storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
+            } else {
+                // The inline slot starts rowLen bytes into the row, which is not float-aligned in general.
+                memcpy(&storedScale, quantRow + rowLen, sizeof(float));
+            }
         }
+        storedScale = __shfl_sync(0xffffffffu, storedScale, 0);
         const AccT scale = static_cast<AccT>(storedScale);
 
         for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
@@ -165,6 +190,9 @@ SD_KERNEL void kvCacheQuantizeFp8Kernel(
     float* scales, const LongType* scalesShapeInfo,
     const LongType numRows, const LongType rowLen, const int fp8Format) {
     __shared__ ::functions::indexreduce::IndexValue<float> foldScratch[KVQ_MAX_WARPS];
+    constexpr int kKvRegCap = 4;
+    const bool useRegCache = rowLen <= static_cast<LongType>(blockDim.x) * kKvRegCap;
+    float regVal[kKvRegCap];
 
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const T* inputRow = input + inputOffsets[row];
@@ -172,8 +200,17 @@ SD_KERNEL void kvCacheQuantizeFp8Kernel(
 
         // Pass 1: absmax, NaN-first, on every thread (abs_max_fold.h, positional_reduce.cuh).
         AbsMaxFold<float> threadFold;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            threadFold.offer(static_cast<float>(inputRow[i * inputStride]), i);
+        if (useRegCache) {
+            int k = 0;
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++k) {
+                const float v = static_cast<float>(inputRow[i * inputStride]);
+                regVal[k] = v;
+                threadFold.offer(v, i);
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+                threadFold.offer(static_cast<float>(inputRow[i * inputStride]), i);
+            }
         }
         const float rowMax = blockAllMergeAbsMaxFold<float>(threadFold, foldScratch);
 
@@ -190,9 +227,16 @@ SD_KERNEL void kvCacheQuantizeFp8Kernel(
         }
 
         // Pass 2: the FP8 code of every element / scale (round to nearest even, saturating)
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            quantRow[i * quantStride] =
-                quantizeFp8(static_cast<float>(inputRow[i * inputStride]), rowScale, fp8Format);
+        if (useRegCache) {
+            int k = 0;
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++k) {
+                quantRow[i * quantStride] = quantizeFp8(regVal[k], rowScale, fp8Format);
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+                quantRow[i * quantStride] =
+                    quantizeFp8(static_cast<float>(inputRow[i * inputStride]), rowScale, fp8Format);
+            }
         }
     }
 }
@@ -207,17 +251,21 @@ SD_KERNEL void kvCacheDequantizeFp8Kernel(
     T* output, const LongType* outputOffsets, const LongType outputStride,
     const LongType numRows, const LongType rowLen, const int fp8Format) {
     using AccT = typename simdOps::AggregateType<T>::type;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
 
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const int8_t* quantRow = quantized + quantOffsets[row];
         T* outputRow = output + outputOffsets[row];
-        float storedScale;
-        if (scales != nullptr) {
-            storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
-        } else {
-            // The inline slot starts rowLen bytes into the row, which is not float-aligned in general.
-            memcpy(&storedScale, quantRow + rowLen, sizeof(float));
+        float storedScale = 0.0f;
+        if (laneId == 0) {
+            if (scales != nullptr) {
+                storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
+            } else {
+                // The inline slot starts rowLen bytes into the row, which is not float-aligned in general.
+                memcpy(&storedScale, quantRow + rowLen, sizeof(float));
+            }
         }
+        storedScale = __shfl_sync(0xffffffffu, storedScale, 0);
 
         for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
             outputRow[i * outputStride] =
@@ -245,6 +293,10 @@ SD_KERNEL void kvCacheQuantizeInt4Kernel(
 
     __shared__ ::functions::indexreduce::IndexValue<AccT> foldScratch[KVQ_MAX_WARPS];
     const LongType packedRowLen = kvRowCodeBytes(KV_RESOLVED_INT4, rowLen);
+    constexpr int kKvRegCap = 4;
+    const bool useRegCache = packedRowLen <= static_cast<LongType>(blockDim.x) * kKvRegCap;
+    AccT reg0[kKvRegCap];
+    AccT reg1[kKvRegCap];
 
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const T* inputRow = input + inputOffsets[row];
@@ -252,8 +304,25 @@ SD_KERNEL void kvCacheQuantizeInt4Kernel(
 
         // Pass 1: absmax, NaN-first, on every thread (abs_max_fold.h, positional_reduce.cuh).
         AbsMaxFold<AccT> threadFold;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            threadFold.offer(static_cast<AccT>(inputRow[i * inputStride]), i);
+        if (useRegCache) {
+            int k = 0;
+            for (LongType j = threadIdx.x; j < packedRowLen; j += blockDim.x, ++k) {
+                const LongType i = 2 * j;
+                const AccT v0 = static_cast<AccT>(inputRow[i * inputStride]);
+                reg0[k] = v0;
+                threadFold.offer(v0, i);
+                if (i + 1 < rowLen) {
+                    const AccT v1 = static_cast<AccT>(inputRow[(i + 1) * inputStride]);
+                    reg1[k] = v1;
+                    threadFold.offer(v1, i + 1);
+                } else {
+                    reg1[k] = static_cast<AccT>(0);
+                }
+            }
+        } else {
+            for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+                threadFold.offer(static_cast<AccT>(inputRow[i * inputStride]), i);
+            }
         }
         const AccT rowMax = blockAllMergeAbsMaxFold<AccT>(threadFold, foldScratch);
 
@@ -271,13 +340,23 @@ SD_KERNEL void kvCacheQuantizeInt4Kernel(
 
         // Pass 2: each thread packs whole bytes (low nibble = even element + 8, high = odd + 8); an odd rowLen packs
         // its last element with code 0.
-        for (LongType j = threadIdx.x; j < packedRowLen; j += blockDim.x) {
-            const LongType i = 2 * j;
-            const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(inputRow[i * inputStride]) * invScale);
-            const int q1 = i + 1 < rowLen
-                               ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(inputRow[(i + 1) * inputStride]) * invScale)
-                               : 0;
-            quantRow[j * quantStride] = kvPackInt4(q0, q1);
+        if (useRegCache) {
+            int k = 0;
+            for (LongType j = threadIdx.x; j < packedRowLen; j += blockDim.x, ++k) {
+                const LongType i = 2 * j;
+                const int q0 = kvQuantizeInt4Value<AccT>(reg0[k] * invScale);
+                const int q1 = i + 1 < rowLen ? kvQuantizeInt4Value<AccT>(reg1[k] * invScale) : 0;
+                quantRow[j * quantStride] = kvPackInt4(q0, q1);
+            }
+        } else {
+            for (LongType j = threadIdx.x; j < packedRowLen; j += blockDim.x) {
+                const LongType i = 2 * j;
+                const int q0 = kvQuantizeInt4Value<AccT>(static_cast<AccT>(inputRow[i * inputStride]) * invScale);
+                const int q1 = i + 1 < rowLen
+                                   ? kvQuantizeInt4Value<AccT>(static_cast<AccT>(inputRow[(i + 1) * inputStride]) * invScale)
+                                   : 0;
+                quantRow[j * quantStride] = kvPackInt4(q0, q1);
+            }
         }
     }
 }
@@ -295,18 +374,22 @@ SD_KERNEL void kvCacheDequantizeInt4Kernel(
     T* output, const LongType* outputOffsets, const LongType outputStride,
     const LongType numRows, const LongType rowLen) {
     using AccT = typename simdOps::AggregateType<T>::type;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
 
     const LongType packedRowLen = kvRowCodeBytes(KV_RESOLVED_INT4, rowLen);
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const uint8_t* quantRow = quantized + quantOffsets[row];
         T* outputRow = output + outputOffsets[row];
-        float storedScale;
-        if (scales != nullptr) {
-            storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
-        } else {
-            // The inline slot starts packedRowLen bytes into the row, which is not float-aligned in general.
-            memcpy(&storedScale, quantRow + packedRowLen, sizeof(float));
+        float storedScale = 0.0f;
+        if (laneId == 0) {
+            if (scales != nullptr) {
+                storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
+            } else {
+                // The inline slot starts packedRowLen bytes into the row, which is not float-aligned in general.
+                memcpy(&storedScale, quantRow + packedRowLen, sizeof(float));
+            }
         }
+        storedScale = __shfl_sync(0xffffffffu, storedScale, 0);
 
         for (LongType j = threadIdx.x; j < packedRowLen; j += blockDim.x) {
             const uint8_t packed = quantRow[j * quantStride];

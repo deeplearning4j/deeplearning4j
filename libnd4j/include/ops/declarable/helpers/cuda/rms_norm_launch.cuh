@@ -41,11 +41,38 @@ namespace helpers {
 
 constexpr int RMS_WARP_SIZE = 32;
 
-static SD_INLINE size_t rmsSharedMemoryPerBlock(LaunchContext* context) {
+struct RmsDeviceLimits {
+  int maxGridX = 0;
+  int maxThreads = 0;
+  int maxBlockX = 0;
   int maxShared = 0;
-  if (cudaDeviceGetAttribute(&maxShared, cudaDevAttrMaxSharedMemoryPerBlock, context->getDeviceID()) != cudaSuccess)
-    throw std::runtime_error("RMS normalization: cannot query shared memory limit");
-  return static_cast<size_t>(maxShared);
+  bool initialized = false;
+};
+
+static SD_INLINE const RmsDeviceLimits& rmsGetDeviceLimits(int device) {
+  static RmsDeviceLimits cache[16];
+  if (device >= 0 && device < 16 && cache[device].initialized) {
+    return cache[device];
+  }
+  RmsDeviceLimits tmp;
+  if (cudaDeviceGetAttribute(&tmp.maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&tmp.maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&tmp.maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&tmp.maxShared, cudaDevAttrMaxSharedMemoryPerBlock, device) != cudaSuccess) {
+    throw std::runtime_error("RMS normalization: cannot query device launch limits");
+  }
+  tmp.initialized = true;
+  if (device >= 0 && device < 16) {
+    cache[device] = tmp;
+    return cache[device];
+  }
+  static thread_local RmsDeviceLimits overflow;
+  overflow = tmp;
+  return overflow;
+}
+
+static SD_INLINE size_t rmsSharedMemoryPerBlock(LaunchContext* context) {
+  return static_cast<size_t>(rmsGetDeviceLimits(context->getDeviceID()).maxShared);
 }
 
 // All normalization kernels share the registered normalization/linear launch
@@ -56,21 +83,12 @@ static SD_INLINE size_t rmsSharedMemoryPerBlock(LaunchContext* context) {
 static SD_INLINE dim3 rmsLaunchDims(LaunchContext* context, LongType rowLength) {
   dim3 dims = getLaunchDims("rms_norm_linear");
   dims.y = static_cast<unsigned int>(kernelspec::resolveReduceBlock(kernelspec::rmsNormRowBlock(), rowLength).threads);
-  // Per-attribute queries: cudaGetDeviceProperties fills the whole struct and is far
-  // slower, and every normalization launch passes through here.
-  const int device = context->getDeviceID();
-  int maxGridX = 0;
-  int maxThreads = 0;
-  int maxBlockX = 0;
-  if (cudaDeviceGetAttribute(&maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess)
-    throw std::runtime_error("RMS normalization: cannot query device launch limits");
-  if (dims.x == 0 || dims.x > static_cast<unsigned int>(maxGridX) ||
-      dims.y == 0 || dims.y > static_cast<unsigned int>(maxThreads) ||
-      dims.y > static_cast<unsigned int>(maxBlockX) || dims.y % RMS_WARP_SIZE != 0)
+  const RmsDeviceLimits& limits = rmsGetDeviceLimits(context->getDeviceID());
+  if (dims.x == 0 || dims.x > static_cast<unsigned int>(limits.maxGridX) ||
+      dims.y == 0 || dims.y > static_cast<unsigned int>(limits.maxThreads) ||
+      dims.y > static_cast<unsigned int>(limits.maxBlockX) || dims.y % RMS_WARP_SIZE != 0)
     throw std::invalid_argument("RMS normalization: invalid launch dimensions (full warps required)");
-  const size_t sharedPerBlock = rmsSharedMemoryPerBlock(context);
+  const size_t sharedPerBlock = static_cast<size_t>(limits.maxShared);
   const size_t requiredShared = size_t(dims.y / RMS_WARP_SIZE) * sizeof(double);
   if (requiredShared > sharedPerBlock || dims.z > sharedPerBlock)
     throw std::invalid_argument("RMS normalization: insufficient shared memory");
