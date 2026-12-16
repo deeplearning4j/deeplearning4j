@@ -498,11 +498,13 @@ Carried<Lane> gatedWhen(const Emitter<Lane>& e, const TokenGate<V<Lane>>& gate, 
 }
 
 // `mask` under a gate that is not OFF: the mask itself when ON, gate && mask
-// under RUNTIME.
+// under RUNTIME. When OFF, feed a domain-typed numeric zero to tokenFalseGraph()
+// (`ne(x, x)`) rather than the boolean `mask` (which on PTX lives in an .f32
+// predicate register and violates setp.s64 operand typing under the INT64 index domain).
 template <typename Lane>
 V<Lane> gateMask(const Emitter<Lane>& e, const TokenGate<V<Lane>>& gate, const V<Lane>& mask,
                  const std::vector<LongType>& shape) {
-  if (gate.kind == TokenGate<V<Lane>>::Kind::OFF) return e.map(tokenFalseGraph(), {mask}, shape);
+  if (gate.kind == TokenGate<V<Lane>>::Kind::OFF) return e.map(tokenFalseGraph(), {e.fill(shape, 0.0)}, shape);
   if (gate.kind != TokenGate<V<Lane>>::Kind::RUNTIME) return mask;
   return both(e, e.broadcast(gate.value, shape), mask);
 }
@@ -512,9 +514,9 @@ template <typename Lane>
 V<Lane> suppressed(const TokenDomains<Lane>& d, const TokenStops<V<Lane>>& stops, const V<Lane>& col,
                    const std::vector<LongType>& shape) {
   const Emitter<Lane>& ix = d.index;
-  V<Lane> hit = stops.ids.empty() ? ix.map(tokenFalseGraph(), {col}, shape)
-                                  : ix.map(tokenStopSetGraph(stops.ids), {col}, shape);
-  hit = gateMask(ix, stops.idsGate, hit, shape);
+  V<Lane> hit = (stops.ids.empty() || stops.idsGate.off())
+                    ? ix.map(tokenFalseGraph(), {col}, shape)
+                    : gateMask(ix, stops.idsGate, ix.map(tokenStopSetGraph(stops.ids), {col}, shape), shape);
   if (stops.search.off()) return hit;
   LongType steps = 0;
   while ((LongType{1} << steps) < stops.capacity) ++steps;

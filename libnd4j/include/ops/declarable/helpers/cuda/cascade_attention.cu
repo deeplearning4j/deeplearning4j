@@ -84,6 +84,31 @@ SD_DEVICE SD_INLINE AccT cascadeSoftmaxExp(AccT x) {
     return sd::math::sd_exp<AccT, AccT>(x);
 }
 
+// Strict-greater warp/block max (matching original `if (score > chunkMax) chunkMax = score;`).
+template <typename AccT>
+SD_DEVICE SD_INLINE AccT cascadeBlockStrictMax(AccT val, AccT* sWarp) {
+    const int tid = threadIdx.x;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        AccT other = __shfl_down_sync(0xffffffffu, val, offset);
+        if (other > val) val = other;
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int numWarps = blockDim.x >> 5;
+    if (lane == 0) sWarp[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        AccT w = (lane < numWarps) ? sWarp[lane] : -DataTypeUtils::infOrMax<AccT>();
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            AccT other = __shfl_down_sync(0xffffffffu, w, offset);
+            if (other > w) w = other;
+        }
+        if (lane == 0) sWarp[0] = w;
+    }
+    __syncthreads();
+    return sWarp[0];
+}
+
 template <typename T>
 static SD_KERNEL __launch_bounds__(128, 4) void cascadeAttentionKernel(const void* vQuery,
                                               const void* vKey,
@@ -109,136 +134,219 @@ static SD_KERNEL __launch_bounds__(128, 4) void cascadeAttentionKernel(const voi
                                               const LongType oSeqStride,
                                               const LongType oDimStride,
                                               const int chunkSize,
-                                              const typename AccType<T>::type scale) {
+                                              const typename AccType<T>::type scale,
+                                              const bool useQCache,
+                                              const bool useChunkScoreCache) {
     using AccT = typename AccType<T>::type;
-
-    // Grid: (batch * heads, queryLen)
-    LongType bh = blockIdx.x;
-    LongType heads = gridDim.x / (oBatchStride > 0 ? 1 : 1);  // computed outside
-    LongType qPos = blockIdx.y;
 
     auto query = reinterpret_cast<const T*>(vQuery);
     auto key = reinterpret_cast<const T*>(vKey);
     auto value = reinterpret_cast<const T*>(vValue);
     auto output = reinterpret_cast<T*>(vOutput);
 
-    LongType b = blockIdx.x;
-    LongType h = blockIdx.y;
-    LongType q = blockIdx.z;
+    const LongType b = blockIdx.x;
+    const LongType h = blockIdx.y;
+    const LongType q = blockIdx.z;
+    const int tid = threadIdx.x;
 
     extern __shared__ char sharedMem[];
     AccT* sdata = reinterpret_cast<AccT*>(sharedMem);
 
-    LongType qBase = b * qBatchStride + h * qHeadStride + q * qSeqStride;
-    LongType oBase = b * oBatchStride + h * oHeadStride + q * oSeqStride;
+    const LongType qBase = b * qBatchStride + h * qHeadStride + q * qSeqStride;
+    const LongType oBase = b * oBatchStride + h * oHeadStride + q * oSeqStride;
+    const LongType khBase = b * kBatchStride + h * kHeadStride;
+    const LongType vhBase = b * vBatchStride + h * vHeadStride;
 
-    // Per-query accumulators
-    // outAccum[headDim] and globalMax, globalSumExp stored in registers/shared
-    // We use shared memory for the output accumulator
-    AccT* outAccum = sdata;  // [headDim]
-    AccT* tempBuf = sdata + headDim;  // [blockDim.x] for reductions
+    // Shared memory layout:
+    //   outAccum[headDim] | chunkOut[headDim] | tileBuf[blockDim.x]
+    //   [| qCache[headDim]] [| chunkScores[chunkSize]]
+    AccT* outAccum = sdata;
+    AccT* chunkOut = outAccum + headDim;
+    AccT* tileBuf = chunkOut + headDim;
+    AccT* qCache = useQCache ? (tileBuf + blockDim.x) : nullptr;
+    AccT* chunkScores = useChunkScoreCache ? (qCache + headDim) : nullptr;
 
-    // Initialize output accumulator
-    for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-        outAccum[d] = static_cast<AccT>(0);
+    // Register-resident accumulator fast path when headDim <= blockDim.x (covers <= 128).
+    const bool regAccumPath = (headDim <= static_cast<LongType>(blockDim.x));
+    AccT outReg = static_cast<AccT>(0);
+
+    if (!regAccumPath) {
+        for (int d = tid; d < headDim; d += blockDim.x) {
+            outAccum[d] = static_cast<AccT>(0);
+        }
+    }
+    if (useQCache && kvLen > 0) {
+        for (int d = tid; d < headDim; d += blockDim.x) {
+            qCache[d] = static_cast<AccT>(query[qBase + d * qDimStride]);
+        }
     }
     __syncthreads();
+
+    auto computeScore = [&](LongType kPos) -> AccT {
+        AccT dot = static_cast<AccT>(0);
+        const LongType kBase = khBase + kPos * kSeqStride;
+        if (useQCache) {
+            for (LongType d = 0; d < headDim; d++) {
+                const AccT prod = reproducible::multiply<AccT>(
+                    qCache[d], static_cast<AccT>(key[kBase + d * kDimStride]));
+                dot = reproducible::add<AccT>(dot, prod);
+            }
+        } else {
+            for (LongType d = 0; d < headDim; d++) {
+                const AccT prod = reproducible::multiply<AccT>(
+                    static_cast<AccT>(query[qBase + d * qDimStride]),
+                    static_cast<AccT>(key[kBase + d * kDimStride]));
+                dot = reproducible::add<AccT>(dot, prod);
+            }
+        }
+        return reproducible::multiply<AccT>(dot, scale);
+    };
 
     AccT globalMax = -DataTypeUtils::infOrMax<AccT>();
     AccT globalSumExp = static_cast<AccT>(0);
 
     // Process KV in chunks
     for (LongType chunkStart = 0; chunkStart < kvLen; chunkStart += chunkSize) {
-        LongType chunkEnd = min(chunkStart + (LongType)chunkSize, kvLen);
-        LongType chunkLen = chunkEnd - chunkStart;
+        const LongType chunkEnd = min(chunkStart + static_cast<LongType>(chunkSize), kvLen);
+        const LongType chunkLen = chunkEnd - chunkStart;
 
-        // Pass 1: find chunk max score using sequential reproducible dot product (matches CPU & RowGraph).
-        AccT chunkMax = -DataTypeUtils::infOrMax<AccT>();
-        for (LongType k2 = 0; k2 < chunkLen; k2++) {
-            if (threadIdx.x == 0) {
-                AccT dot = static_cast<AccT>(0);
-                LongType kBase = b * kBatchStride + h * kHeadStride + (chunkStart + k2) * kSeqStride;
-                for (LongType d = 0; d < headDim; d++) {
-                    const AccT prod = reproducible::multiply<AccT>(
-                        static_cast<AccT>(query[qBase + d * qDimStride]),
-                        static_cast<AccT>(key[kBase + d * kDimStride]));
-                    dot = reproducible::add<AccT>(dot, prod);
-                }
-                tempBuf[0] = reproducible::multiply<AccT>(dot, scale);
+        // Pass 1: all blockDim.x threads compute per-key sequential reproducible dot products
+        // in parallel across chunkLen (0-ULP bit-exact with serial dot), cache scores when
+        // chunkScores fits in shared memory, and warp-reduce chunkMax.
+        AccT localMax = -DataTypeUtils::infOrMax<AccT>();
+        for (LongType k2 = tid; k2 < chunkLen; k2 += blockDim.x) {
+            const AccT score = computeScore(chunkStart + k2);
+            if (useChunkScoreCache) chunkScores[k2] = score;
+            if (score > localMax) localMax = score;
+        }
+        const AccT chunkMax = cascadeBlockStrictMax<AccT>(localMax, tileBuf);
+
+        // Pass 2: compute chunk softmax weights and accumulate weighted values in exact
+        // sequential k2 = 0..chunkLen-1 order (0-ULP bit-exact with serial accumulation).
+        AccT chunkReg = static_cast<AccT>(0);
+        if (!regAccumPath) {
+            for (int d = tid; d < headDim; d += blockDim.x) {
+                chunkOut[d] = static_cast<AccT>(0);
             }
-            __syncthreads();
-            AccT score = tempBuf[0];
-            if (score > chunkMax) chunkMax = score;
-            __syncthreads();
         }
-
-        // Pass 2: compute chunk softmax weights and accumulate weighted values.
-        AccT* chunkOut = tempBuf + blockDim.x; // [headDim] after tempBuf
-        for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-            chunkOut[d] = static_cast<AccT>(0);
-        }
-        __syncthreads();
 
         AccT chunkSumExp2 = static_cast<AccT>(0);
-        for (LongType k2 = 0; k2 < chunkLen; k2++) {
-            if (threadIdx.x == 0) {
-                AccT dot = static_cast<AccT>(0);
-                LongType kBase = b * kBatchStride + h * kHeadStride + (chunkStart + k2) * kSeqStride;
-                for (LongType d = 0; d < headDim; d++) {
-                    const AccT prod = reproducible::multiply<AccT>(
-                        static_cast<AccT>(query[qBase + d * qDimStride]),
-                        static_cast<AccT>(key[kBase + d * kDimStride]));
-                    dot = reproducible::add<AccT>(dot, prod);
-                }
-                const AccT score = reproducible::multiply<AccT>(dot, scale);
-                tempBuf[0] = cascadeSoftmaxExp<AccT>(reproducible::subtract<AccT>(score, chunkMax));
+        if (useChunkScoreCache) {
+            for (LongType k2 = tid; k2 < chunkLen; k2 += blockDim.x) {
+                chunkScores[k2] = cascadeSoftmaxExp<AccT>(
+                    reproducible::subtract<AccT>(chunkScores[k2], chunkMax));
             }
             __syncthreads();
-            AccT w = tempBuf[0];
-            chunkSumExp2 = reproducible::add<AccT>(chunkSumExp2, w);
 
-            LongType vBase = b * vBatchStride + h * vHeadStride + (chunkStart + k2) * vSeqStride;
-            for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-                const AccT wv = reproducible::multiply<AccT>(w, static_cast<AccT>(value[vBase + d * vDimStride]));
-                chunkOut[d] = reproducible::add<AccT>(chunkOut[d], wv);
+            if (regAccumPath) {
+                const bool activeDim = (tid < headDim);
+                const LongType vDimOff = static_cast<LongType>(tid) * vDimStride;
+                for (LongType k2 = 0; k2 < chunkLen; k2++) {
+                    const AccT w = chunkScores[k2];
+                    chunkSumExp2 = reproducible::add<AccT>(chunkSumExp2, w);
+                    if (activeDim) {
+                        const LongType vIdx = vhBase + (chunkStart + k2) * vSeqStride + vDimOff;
+                        chunkReg = reproducible::add<AccT>(
+                            chunkReg, reproducible::multiply<AccT>(w, static_cast<AccT>(value[vIdx])));
+                    }
+                }
+            } else {
+                for (LongType k2 = 0; k2 < chunkLen; k2++) {
+                    const AccT w = chunkScores[k2];
+                    chunkSumExp2 = reproducible::add<AccT>(chunkSumExp2, w);
+                    const LongType vBase = vhBase + (chunkStart + k2) * vSeqStride;
+                    for (int d = tid; d < headDim; d += blockDim.x) {
+                        const AccT wv = reproducible::multiply<AccT>(w, static_cast<AccT>(value[vBase + d * vDimStride]));
+                        chunkOut[d] = reproducible::add<AccT>(chunkOut[d], wv);
+                    }
+                }
             }
             __syncthreads();
+        } else {
+            // Strip-mined fallback for very large chunkSize: still computes blockDim.x keys in parallel.
+            if (!regAccumPath) __syncthreads();
+            for (LongType tile = 0; tile < chunkLen; tile += blockDim.x) {
+                const LongType tileLen = min(static_cast<LongType>(blockDim.x), chunkLen - tile);
+                if (tid < tileLen) {
+                    const AccT score = computeScore(chunkStart + tile + tid);
+                    tileBuf[tid] = cascadeSoftmaxExp<AccT>(reproducible::subtract<AccT>(score, chunkMax));
+                }
+                __syncthreads();
+
+                if (regAccumPath) {
+                    const bool activeDim = (tid < headDim);
+                    const LongType vDimOff = static_cast<LongType>(tid) * vDimStride;
+                    for (LongType j = 0; j < tileLen; j++) {
+                        const AccT w = tileBuf[j];
+                        chunkSumExp2 = reproducible::add<AccT>(chunkSumExp2, w);
+                        if (activeDim) {
+                            const LongType vIdx = vhBase + (chunkStart + tile + j) * vSeqStride + vDimOff;
+                            chunkReg = reproducible::add<AccT>(
+                                chunkReg, reproducible::multiply<AccT>(w, static_cast<AccT>(value[vIdx])));
+                        }
+                    }
+                } else {
+                    for (LongType j = 0; j < tileLen; j++) {
+                        const AccT w = tileBuf[j];
+                        chunkSumExp2 = reproducible::add<AccT>(chunkSumExp2, w);
+                        const LongType vBase = vhBase + (chunkStart + tile + j) * vSeqStride;
+                        for (int d = tid; d < headDim; d += blockDim.x) {
+                            const AccT wv = reproducible::multiply<AccT>(w, static_cast<AccT>(value[vBase + d * vDimStride]));
+                            chunkOut[d] = reproducible::add<AccT>(chunkOut[d], wv);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         // Merge chunk result with global accumulator (log-sum-exp)
         if (chunkStart == 0) {
-            // First chunk
             globalMax = chunkMax;
             globalSumExp = chunkSumExp2;
-            for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-                outAccum[d] = chunkOut[d];
+            if (regAccumPath) {
+                outReg = chunkReg;
+            } else {
+                for (int d = tid; d < headDim; d += blockDim.x) {
+                    outAccum[d] = chunkOut[d];
+                }
             }
         } else {
-            AccT newMax = cascadeMax<AccT>(globalMax, chunkMax);
-            AccT globalRescale = cascadeSoftmaxExp<AccT>(reproducible::subtract<AccT>(globalMax, newMax));
-            AccT chunkRescale = cascadeSoftmaxExp<AccT>(reproducible::subtract<AccT>(chunkMax, newMax));
+            const AccT newMax = cascadeMax<AccT>(globalMax, chunkMax);
+            const AccT globalRescale = cascadeSoftmaxExp<AccT>(reproducible::subtract<AccT>(globalMax, newMax));
+            const AccT chunkRescale = cascadeSoftmaxExp<AccT>(reproducible::subtract<AccT>(chunkMax, newMax));
 
             globalSumExp = reproducible::add<AccT>(
                 reproducible::multiply<AccT>(globalSumExp, globalRescale),
                 reproducible::multiply<AccT>(chunkSumExp2, chunkRescale));
 
-            for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-                outAccum[d] = reproducible::add<AccT>(
-                    reproducible::multiply<AccT>(outAccum[d], globalRescale),
-                    reproducible::multiply<AccT>(chunkOut[d], chunkRescale));
+            if (regAccumPath) {
+                outReg = reproducible::add<AccT>(
+                    reproducible::multiply<AccT>(outReg, globalRescale),
+                    reproducible::multiply<AccT>(chunkReg, chunkRescale));
+            } else {
+                for (int d = tid; d < headDim; d += blockDim.x) {
+                    outAccum[d] = reproducible::add<AccT>(
+                        reproducible::multiply<AccT>(outAccum[d], globalRescale),
+                        reproducible::multiply<AccT>(chunkOut[d], chunkRescale));
+                }
             }
             globalMax = newMax;
         }
-        __syncthreads();
+        if (!regAccumPath) __syncthreads();
     }
 
-    // Write normalized output. The op declares FULLY_WRITING, so every row is written: an empty KV cache
-    // (kvLen == 0) attends to nothing and its output row is zero (the paged_attention convention) rather
-    // than whatever the allocator left in the buffer; a NaN score propagates as NaN through the division
-    // instead of skipping the write.
-    for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-        output[oBase + d * oDimStride] =
-            kvLen > 0 ? static_cast<T>(reproducible::divide<AccT>(outAccum[d], globalSumExp)) : static_cast<T>(0.0f);
+    // Write normalized output (FULLY_WRITING: kvLen == 0 writes zero rows).
+    if (regAccumPath) {
+        if (tid < headDim) {
+            output[oBase + static_cast<LongType>(tid) * oDimStride] =
+                kvLen > 0 ? static_cast<T>(reproducible::divide<AccT>(outReg, globalSumExp)) : static_cast<T>(0.0f);
+        }
+    } else {
+        for (int d = tid; d < headDim; d += blockDim.x) {
+            output[oBase + d * oDimStride] =
+                kvLen > 0 ? static_cast<T>(reproducible::divide<AccT>(outAccum[d], globalSumExp)) : static_cast<T>(0.0f);
+        }
     }
 }
 
@@ -263,9 +371,15 @@ static void cascadeAttentionLauncher(LaunchContext* context,
     // Grid: (batch, heads, queryLen) -- structural; the named x is a cap validated by the public entry.
     dim3 grid(batch, heads, queryLen);
     int blockSize = static_cast<int>(dims.y);
-    // Shared memory: outAccum[headDim] + tempBuf[blockSize] + chunkOut[headDim], all AccT
-    // (double when T=double, float otherwise — matches AccType<T> above). The named z is a floor.
-    size_t sharedSize = std::max<size_t>((headDim * 2 + blockSize) * sizeof(AccT), dims.z);
+    constexpr size_t kMaxStaticSmemBytes = 48u * 1024u;
+    const size_t minShared = static_cast<size_t>(headDim * 2 + blockSize) * sizeof(AccT);
+    const size_t withQCache = minShared + static_cast<size_t>(headDim) * sizeof(AccT);
+    const bool useQCache = (withQCache <= kMaxStaticSmemBytes);
+    const size_t withChunkScores =
+        useQCache && chunkSize > 0 ? (withQCache + static_cast<size_t>(chunkSize) * sizeof(AccT)) : (kMaxStaticSmemBytes + 1u);
+    const bool useChunkScoreCache = (withChunkScores <= kMaxStaticSmemBytes);
+    const size_t neededShared = useChunkScoreCache ? withChunkScores : (useQCache ? withQCache : minShared);
+    size_t sharedSize = std::max<size_t>(neededShared, dims.z);
 
     // An empty KV cache (kvLen == 0) owns no device buffer and the kernel never reads key/value then: it only
     // writes the zero rows the FULLY_WRITING contract promises. Pass null rather than ask an empty array for a buffer.
@@ -283,7 +397,9 @@ static void cascadeAttentionLauncher(LaunchContext* context,
         vStrides[0], vStrides[1], vStrides[2], vStrides[3],
         oStrides[0], oStrides[1], oStrides[2], oStrides[3],
         chunkSize,
-        static_cast<AccT>(scale));
+        static_cast<AccT>(scale),
+        useQCache,
+        useChunkScoreCache);
     DebugHelper::checkGlobalErrorCode("cascadeAttentionKernel failed");
 }
 
