@@ -23,6 +23,8 @@
 #include <helpers/DebugHelper.h>
 #include <execution/cuda/LaunchDims.h>
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <type_traits>
 
 #if NOT_EXCLUDED(OP_per_layer_embedding)
 
@@ -55,6 +57,7 @@ SD_KERNEL void perLayerEmbeddingKernel(const T* hidden,
                                         const T* __restrict__ pleWeight,
                                         const I* __restrict__ tokenIds,
                                         T* output,
+                                        const LongType batch,
                                         const LongType seqLen,
                                         const LongType hiddenDim,
                                         const LongType vocabSize,
@@ -69,10 +72,65 @@ SD_KERNEL void perLayerEmbeddingKernel(const T* hidden,
                                         const LongType outStride0,
                                         const LongType outStride1,
                                         const LongType outStride2,
-                                        const T scale) {
+                                        const T scale,
+                                        const bool denseC) {
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  if (denseC) {
+    if (batch == 1 && seqLen == 1) {
+      // Decode hot path: single token, zero integer divisions, optional float4 vectorization.
+      const LongType rawTokenId = static_cast<LongType>(tokenIds[0]);
+      const bool inRange = tokenRowInRange(rawTokenId, vocabSize);
+      const T* pleRow = inRange ? (pleWeight + rawTokenId * pleStride0) : nullptr;
+      if constexpr (std::is_same<T, float>::value) {
+        if ((hiddenDim & 3) == 0 && ((reinterpret_cast<uintptr_t>(hidden) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(output) & 15u) == 0u) &&
+            (!inRange || ((reinterpret_cast<uintptr_t>(pleRow) & 15u) == 0u))) {
+          const LongType vecElems = hiddenDim >> 2;
+          const float4* h4 = reinterpret_cast<const float4*>(hidden);
+          const float4* p4 = reinterpret_cast<const float4*>(pleRow);
+          float4* o4 = reinterpret_cast<float4*>(output);
+          for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vecElems; i += step) {
+            float4 hv = h4[i];
+            if (inRange) {
+              const float4 pv = p4[i];
+              hv.x = hv.x + pv.x * scale;
+              hv.y = hv.y + pv.y * scale;
+              hv.z = hv.z + pv.z * scale;
+              hv.w = hv.w + pv.w * scale;
+            }
+            o4[i] = hv;
+          }
+          return;
+        }
+      }
+      for (LongType d = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; d < hiddenDim; d += step) {
+        T value = hidden[d];
+        if (inRange) {
+          value = value + pleRow[d] * scale;
+        }
+        output[d] = value;
+      }
+      return;
+    }
+
+    // General dense-C path: 1 division instead of 3.
+    for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         linearIndex < totalElements; linearIndex += step) {
+      const LongType bs = linearIndex / hiddenDim;
+      const LongType d = linearIndex - bs * hiddenDim;
+      const LongType rawTokenId = static_cast<LongType>(tokenIds[bs]);
+      T value = hidden[linearIndex];
+      if (tokenRowInRange(rawTokenId, vocabSize)) {
+        value = value + pleWeight[rawTokenId * pleStride0 + d] * scale;
+      }
+      output[linearIndex] = value;
+    }
+    return;
+  }
+
   for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        linearIndex < totalElements;
-       linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
+       linearIndex += step) {
     const LongType d = linearIndex % hiddenDim;
     const LongType s = (linearIndex / hiddenDim) % seqLen;
     const LongType b = linearIndex / (hiddenDim * seqLen);
@@ -106,6 +164,14 @@ static void perLayerEmbeddingCudaLauncher(cudaStream_t* stream, NDArray* hiddenS
     THROW_EXCEPTION("per_layer_embedding: launch dims must have a positive grid cap (x) and block size (y)");
   }
 
+  const LongType hS0 = hiddenStates->strideAt(0), hS1 = hiddenStates->strideAt(1), hS2 = hiddenStates->strideAt(2);
+  const LongType pS0 = pleWeight->strideAt(0), pS1 = pleWeight->strideAt(1);
+  const LongType tS0 = tokenIds->strideAt(0), tS1 = tokenIds->strideAt(1);
+  const LongType oS0 = output->strideAt(0), oS1 = output->strideAt(1), oS2 = output->strideAt(2);
+  const bool denseC = (hS2 == 1 && pS1 == 1 && oS2 == 1) &&
+                      (seqLen <= 1 || (hS1 == hiddenDim && oS1 == hiddenDim && tS1 == 1)) &&
+                      (batch <= 1 || (hS0 == seqLen * hiddenDim && oS0 == seqLen * hiddenDim && tS0 == seqLen));
+
   // Grid-stride kernel: cap the block count at the named grid limit in LongType before narrowing.
   LongType blocks = (totalElements + static_cast<LongType>(launchDims.y) - 1) / static_cast<LongType>(launchDims.y);
   if (blocks > static_cast<LongType>(launchDims.x)) blocks = static_cast<LongType>(launchDims.x);
@@ -116,12 +182,9 @@ static void perLayerEmbeddingCudaLauncher(cudaStream_t* stream, NDArray* hiddenS
       reinterpret_cast<const T*>(pleWeight->specialBuffer()),
       reinterpret_cast<const I*>(tokenIds->specialBuffer()),
       reinterpret_cast<T*>(output->specialBuffer()),
-      seqLen, hiddenDim, vocabSize, totalElements,
-      hiddenStates->strideAt(0), hiddenStates->strideAt(1), hiddenStates->strideAt(2),
-      pleWeight->strideAt(0), pleWeight->strideAt(1),
-      tokenIds->strideAt(0), tokenIds->strideAt(1),
-      output->strideAt(0), output->strideAt(1), output->strideAt(2),
-      static_cast<T>(scaleDouble));
+      batch, seqLen, hiddenDim, vocabSize, totalElements,
+      hS0, hS1, hS2, pS0, pS1, tS0, tS1, oS0, oS1, oS2,
+      static_cast<T>(scaleDouble), denseC);
 
   if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("per_layer_embedding kernel failed");

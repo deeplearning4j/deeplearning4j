@@ -77,6 +77,35 @@ static SD_KERNEL void twoWayCrossAttentionSoftmaxKernel(AccT* __restrict__ logit
   AccT* row = logits + i * cols;
   const kernelspec::ScalarRowSoftmaxLane<AccT> lane{};
 
+  // Register-cache row values across the 3 softmax passes when cols <= 4 * blockDim.x,
+  // eliminating redundant global reads and computing rowSoftmaxExponential ONCE per element.
+  constexpr int kTwaRegCap = 4;
+  if (cols <= static_cast<LongType>(blockDim.x) * kTwaRegCap) {
+    AccT regVal[kTwaRegCap];
+    AccT folded = lane.negativeInfinity();
+    int k = 0;
+    for (LongType j = threadIdx.x; j < cols; j += blockDim.x, ++k) {
+      const AccT v = row[j];
+      regVal[k] = v;
+      folded = kernelspec::rowSoftmaxMaxCombine(lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, v));
+    }
+    const AccT rowMax = kernelspec::rowSoftmaxMax(lane, sd::device::blockAllReduceMax(folded, warpBuf));
+
+    AccT threadSum = static_cast<AccT>(0);
+    for (int idx = 0; idx < k; ++idx) {
+      const AccT e = kernelspec::rowSoftmaxExponential(lane, regVal[idx], rowMax);
+      regVal[idx] = e;
+      threadSum += e;
+    }
+    const AccT sum = kernelspec::rowSoftmaxSumFloor(lane, sd::device::blockAllReduceSum(threadSum, warpBuf));
+
+    int idx = 0;
+    for (LongType j = threadIdx.x; j < cols; j += blockDim.x, ++idx) {
+      row[j] = kernelspec::rowSoftmaxProbability(lane, regVal[idx], sum);
+    }
+    return;
+  }
+
   AccT folded = lane.negativeInfinity();
   for (LongType j = threadIdx.x; j < cols; j += blockDim.x)
     folded = kernelspec::rowSoftmaxMaxCombine(lane, folded, kernelspec::rowSoftmaxMaxCandidate(lane, row[j]));
@@ -85,13 +114,16 @@ static SD_KERNEL void twoWayCrossAttentionSoftmaxKernel(AccT* __restrict__ logit
   const AccT rowMax = kernelspec::rowSoftmaxMax(lane, sd::device::blockAllReduceMax(folded, warpBuf));
 
   AccT threadSum = static_cast<AccT>(0);
-  for (LongType j = threadIdx.x; j < cols; j += blockDim.x)
-    threadSum += kernelspec::rowSoftmaxExponential(lane, row[j], rowMax);
+  for (LongType j = threadIdx.x; j < cols; j += blockDim.x) {
+    const AccT e = kernelspec::rowSoftmaxExponential(lane, row[j], rowMax);
+    row[j] = e;
+    threadSum += e;
+  }
   const AccT sum = kernelspec::rowSoftmaxSumFloor(lane, sd::device::blockAllReduceSum(threadSum, warpBuf));
 
-  // Each thread rewrites only the logits it reads.
+  // Each thread rewrites only the logits it wrote above.
   for (LongType j = threadIdx.x; j < cols; j += blockDim.x)
-    row[j] = kernelspec::rowSoftmaxProbability(lane, kernelspec::rowSoftmaxExponential(lane, row[j], rowMax), sum);
+    row[j] = kernelspec::rowSoftmaxProbability(lane, row[j], sum);
 }
 
 }  // namespace helpers

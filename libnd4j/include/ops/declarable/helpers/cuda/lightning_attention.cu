@@ -176,6 +176,14 @@ void lightningAttentionPrefillKernel(
     float* statePtr = state + (b * H + h) * D * D;
     const int tid = threadIdx.x;
 
+    // Precompute distance decay table once per block (avoids O(C^2) and O(D^2 * C) exp2f calls).
+    __shared__ AccT sDistDecay[LA_CHUNK_SIZE];
+    __shared__ float sChunkDecay[LA_CHUNK_SIZE];
+    for (int dist = tid; dist < LA_CHUNK_SIZE; dist += LA_BLOCK_PREFILL) {
+        sDistDecay[dist] = static_cast<AccT>(la_decay_weight(decay_s, dist));
+    }
+    __syncthreads();
+
     // Iterate over chunks sequentially — maintains recurrent state ordering.
     for (LongType ci = 0; ci < numChunks; ++ci) {
         const LongType chunkStart = ci * LA_CHUNK_SIZE;
@@ -192,71 +200,66 @@ void lightningAttentionPrefillKernel(
                 smV[pos * D + d] = static_cast<AccT>(value[b * vS0 + s * vS1 + h * vS2 + d * vS3]);
             }
         }
-        // Zero the output accumulator for this chunk
-        for (int idx = tid; idx < C * static_cast<int>(D); idx += LA_BLOCK_PREFILL)
-            smO[idx] = static_cast<AccT>(0);
+        if (tid < C) {
+            sChunkDecay[tid] = la_decay_weight(decay_s, C - 1 - tid);
+        }
         __syncthreads();
 
         // --- Inter-chunk contribution: O_inter[pos, dv] = sum_dk Q[pos, dk] * S[dk, dv] ---
-        // Each thread handles a stripe of positions; the inner loops cover all D.
-        for (int pos = tid; pos < C; pos += LA_BLOCK_PREFILL) {
-            for (int dv = 0; dv < static_cast<int>(D); ++dv) {
-                AccT acc = static_cast<AccT>(0);
-                for (int dk = 0; dk < static_cast<int>(D); ++dk)
-                    acc += smQ[pos * D + dk] * static_cast<AccT>(statePtr[dk * D + dv]);
-                smO[pos * D + dv] += acc;
+        // Parallelized across all C * D elements with dv fastest so statePtr[dk * D + dv] reads
+        // are 100% coalesced across warps and all 256 threads stay active.
+        const int Dint = static_cast<int>(D);
+        const int CD = C * Dint;
+        for (int idx = tid; idx < CD; idx += LA_BLOCK_PREFILL) {
+            const int pos = idx / Dint;
+            const int dv = idx - pos * Dint;
+            const AccT* qRow = smQ + pos * Dint;
+            AccT acc = static_cast<AccT>(0);
+            for (int dk = 0; dk < Dint; ++dk)
+                acc += qRow[dk] * static_cast<AccT>(statePtr[dk * Dint + dv]);
+            smO[idx] = acc;
+        }
+
+        // --- Intra-chunk attention scores: A[i, j] for all C * C pairs in ONE parallel pass ---
+        const int CC = C * C;
+        for (int idx = tid; idx < CC; idx += LA_BLOCK_PREFILL) {
+            const int i = idx / C;
+            const int j = idx - i * C;
+            AccT score = static_cast<AccT>(0);
+            if (!isCausal || j <= i) {
+                const AccT* qRow = smQ + i * Dint;
+                const AccT* kRow = smK + j * Dint;
+                for (int d = 0; d < Dint; ++d)
+                    score += qRow[d] * kRow[d];
+                const int dist = (i >= j) ? (i - j) : (j - i);
+                score *= sDistDecay[dist];
             }
+            smScores[i * LA_CHUNK_SIZE + j] = score;
         }
         __syncthreads();
 
-        // --- Intra-chunk attention: A[i,j] * V -> O_intra ---
-        // decay_mask[i, j] = exp2f(-decay_s * (i - j) * RCP_LN2)  for j <= i
-        //                   0                                       for j > i  (causal)
-        // When !isCausal, all j are allowed but decay still applies to |i - j|.
-        for (int i = 0; i < C; ++i) {
-            // Compute score row A[i, *]
-            for (int j = tid; j < C; j += LA_BLOCK_PREFILL) {
-                AccT score = static_cast<AccT>(0);
-                if (!isCausal || j <= i) {
-                    for (int d = 0; d < static_cast<int>(D); ++d)
-                        score += smQ[i * D + d] * smK[j * D + d];
-                    const int dist = (i >= j) ? (i - j) : (j - i);
-                    score *= static_cast<AccT>(la_decay_weight(decay_s, dist));
-                }
-                smScores[i * LA_CHUNK_SIZE + j] = score;
-            }
-            __syncthreads();
-
-            // Accumulate O_intra[i, dv] += sum_j score[i,j] * V[j, dv]
-            for (int dv = tid; dv < static_cast<int>(D); dv += LA_BLOCK_PREFILL) {
-                AccT acc = static_cast<AccT>(0);
-                for (int j = 0; j < C; ++j)
-                    acc += smScores[i * LA_CHUNK_SIZE + j] * smV[j * D + dv];
-                smO[i * D + dv] += acc;
-            }
-            __syncthreads();
-        }
-
-        // --- Write combined output for this chunk ---
-        for (int pos = 0; pos < C; ++pos) {
-            const LongType s = chunkStart + pos;
-            for (int d = tid; d < static_cast<int>(D); d += LA_BLOCK_PREFILL)
-                output[b * oS0 + s * oS1 + h * oS2 + d * oS3] = static_cast<T>(smO[pos * D + d]);
+        // --- Intra-chunk output accumulation: O[i, dv] += sum_j A[i, j] * V[j, dv] in ONE pass ---
+        for (int idx = tid; idx < CD; idx += LA_BLOCK_PREFILL) {
+            const int i = idx / Dint;
+            const int dv = idx - i * Dint;
+            const AccT* scoreRow = smScores + i * LA_CHUNK_SIZE;
+            AccT acc = smO[idx];
+            for (int j = 0; j < C; ++j)
+                acc += scoreRow[j] * smV[j * Dint + dv];
+            const LongType s = chunkStart + i;
+            output[b * oS0 + s * oS1 + h * oS2 + dv * oS3] = static_cast<T>(acc);
         }
 
         // --- State update: S = decay^C * S + sum_{pos} decay^(C-1-pos) * K[pos]^T * V[pos] ---
-        // State is always float32 to prevent quantization drift.
-        // K and V tiles are AccT; cast back to float for the float32 state accumulation.
+        // State is always float32 to prevent quantization drift; uses precomputed sChunkDecay[pos].
         const float decayC = la_decay_chunk(decay_s, C);
-        for (int idx = tid; idx < static_cast<int>(D * D); idx += LA_BLOCK_PREFILL) {
-            const int dk = idx / static_cast<int>(D);
-            const int dv = idx % static_cast<int>(D);
+        for (int idx = tid; idx < Dint * Dint; idx += LA_BLOCK_PREFILL) {
+            const int dk = idx / Dint;
+            const int dv = idx - dk * Dint;
             float kv_acc = 0.0f;
             for (int pos = 0; pos < C; ++pos) {
-                // Token at position `pos` in chunk is `C - 1 - pos` steps before
-                // the end of the chunk, so its contribution is decayed accordingly.
-                float w = la_decay_weight(decay_s, C - 1 - pos);
-                kv_acc += w * static_cast<float>(smK[pos * D + dk]) * static_cast<float>(smV[pos * D + dv]);
+                kv_acc += sChunkDecay[pos] * static_cast<float>(smK[pos * Dint + dk]) *
+                          static_cast<float>(smV[pos * Dint + dv]);
             }
             statePtr[idx] = decayC * statePtr[idx] + kv_acc;
         }
@@ -271,14 +274,10 @@ void lightningAttentionPrefillKernel(
 // Grid:  (batch * numHeads, 1)
 // Block: LA_BLOCK_DECODE threads
 //
-//   output = Q @ S           — matrix-vector product (all float32)
-//   S      = decay * S + K ⊗ V  — rank-1 state update
-//
-// Shared memory:
-//   smQ [D]     AccT  — Q for this token
-//   smK [D]     AccT  — K for this token
-//   smV [D]     AccT  — V for this token
-//   smOut [D]   AccT  — output accumulator
+// Fused single coalesced pass along dv:
+//   output[dv] = sum_dk Q[dk] * S_old[dk, dv]
+//   S[dk, dv]  = decay * S_old[dk, dv] + K[dk] * V[dv]
+// Reads state once (2x fewer HBM reads) with 100% coalesced reads and writes.
 // ---------------------------------------------------------------------------
 template <typename T>
 SD_KERNEL __launch_bounds__(LA_BLOCK_DECODE, 4)
@@ -307,46 +306,36 @@ void lightningAttentionDecodeKernel(
     const LongType h = bh % H;
     const float decay_s = decayRates[h];
 
-    // Shared memory: 4 tiles of D AccT values (Q, K, V, Out).
+    // Shared memory: 3 tiles of D AccT values (Q, K, V).
     extern __shared__ char smDecodeBuf[];
     AccT* smQ   = reinterpret_cast<AccT*>(smDecodeBuf);
     AccT* smK   = smQ + D;
     AccT* smV   = smK + D;
-    AccT* smOut = smV + D;
 
     const int tid = threadIdx.x;
 
     // Load Q, K, V into shared memory as AccT
     for (int d = tid; d < static_cast<int>(D); d += LA_BLOCK_DECODE) {
-        smQ[d]   = static_cast<AccT>(query[b * qS0 + h * qS2 + d * qS3]);
-        smK[d]   = static_cast<AccT>(key  [b * kS0 + h * kS2 + d * kS3]);
-        smV[d]   = static_cast<AccT>(value[b * vS0 + h * vS2 + d * vS3]);
-        smOut[d] = static_cast<AccT>(0);
+        smQ[d] = static_cast<AccT>(query[b * qS0 + h * qS2 + d * qS3]);
+        smK[d] = static_cast<AccT>(key  [b * kS0 + h * kS2 + d * kS3]);
+        smV[d] = static_cast<AccT>(value[b * vS0 + h * vS2 + d * vS3]);
     }
     __syncthreads();
 
     float* statePtr = state + (b * H + h) * D * D;
 
-    // Step 1: output[dv] = sum_dk Q[dk] * S[dk, dv]   (result in AccT)
-    for (int dv = tid; dv < static_cast<int>(D); dv += LA_BLOCK_DECODE) {
+    // Fused Step 1 + Step 2: each thread owns column(s) dv so reads/writes of statePtr[dk * D + dv]
+    // are 100% coalesced across adjacent threads and state is read from HBM once instead of twice.
+    const int Dint = static_cast<int>(D);
+    for (int dv = tid; dv < Dint; dv += LA_BLOCK_DECODE) {
+        const float v_val = static_cast<float>(smV[dv]);
         AccT acc = static_cast<AccT>(0);
-        for (int dk = 0; dk < static_cast<int>(D); ++dk)
-            acc += smQ[dk] * static_cast<AccT>(statePtr[dk * D + dv]);
-        smOut[dv] = acc;
-    }
-    __syncthreads();
-
-    // Write output
-    for (int d = tid; d < static_cast<int>(D); d += LA_BLOCK_DECODE)
-        output[b * oS0 + h * oS2 + d * oS3] = static_cast<T>(smOut[d]);
-
-    // Step 2: S[dk, dv] = decay * S[dk, dv] + K[dk] * V[dv]
-    // State is always float32; cast AccT K/V back to float for state update.
-    // Each thread owns a horizontal strip (dk row) of the state matrix.
-    for (int dk = tid; dk < static_cast<int>(D); dk += LA_BLOCK_DECODE) {
-        const float k_val = static_cast<float>(smK[dk]);
-        for (int dv = 0; dv < static_cast<int>(D); ++dv)
-            statePtr[dk * D + dv] = decay_s * statePtr[dk * D + dv] + k_val * static_cast<float>(smV[dv]);
+        for (int dk = 0; dk < Dint; ++dk) {
+            const float s_old = statePtr[dk * Dint + dv];
+            acc += smQ[dk] * static_cast<AccT>(s_old);
+            statePtr[dk * Dint + dv] = decay_s * s_old + static_cast<float>(smK[dk]) * v_val;
+        }
+        output[b * oS0 + h * oS2 + dv * oS3] = static_cast<T>(acc);
     }
 }
 
