@@ -23,6 +23,8 @@
 //
 
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <utility>
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
@@ -114,7 +116,32 @@ SD_KERNEL __launch_bounds__(128, 4) void mergeAttentionStatesKernel(
     const T* bPtr = attnB + dataOffset;
     T* outPtr = output + dataOffset;
 
-    // Merge head dimensions in parallel
+    // Merge head dimensions in parallel (128-bit float4 fast path for aligned float32 rows).
+    if constexpr (std::is_same<T, float>::value && std::is_same<AccT, float>::value) {
+        if ((headDim & 3) == 0 && ((reinterpret_cast<uintptr_t>(aPtr) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(bPtr) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(outPtr) & 15u) == 0u)) {
+            const LongType vecD = headDim >> 2;
+            const float4* a4 = reinterpret_cast<const float4*>(aPtr);
+            const float4* b4 = reinterpret_cast<const float4*>(bPtr);
+            float4* o4 = reinterpret_cast<float4*>(outPtr);
+            for (LongType d = threadIdx.x; d < vecD; d += blockDim.x) {
+                const float4 va = a4[d];
+                const float4 vb = b4[d];
+                float4 vo;
+                vo.x = (wA * va.x + wB * vb.x) * invWSum;
+                vo.y = (wA * va.y + wB * vb.y) * invWSum;
+                vo.z = (wA * va.z + wB * vb.z) * invWSum;
+                vo.w = (wA * va.w + wB * vb.w) * invWSum;
+                o4[d] = vo;
+            }
+            if (lseOut != nullptr && threadIdx.x == 0) {
+                lseOut[lseOffset] = static_cast<L>(m + mergeLog(wSum));
+            }
+            return;
+        }
+    }
+
     for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
         AccT valA = static_cast<AccT>(aPtr[d]);
         AccT valB = static_cast<AccT>(bPtr[d]);
@@ -306,50 +333,44 @@ void mergeAttentionStatesMulti(LaunchContext* context,
     const auto shape4d = attnChunks[0]->shapeOf();
     const auto shape3d = lseChunks[0]->shapeOf();
 
-    // Temporary buffers for intermediate results
+    // Temporary ping-pong buffers (at most 2 pairs allocated once across all N chunks instead of
+    // allocating/freeing fresh GPU buffers on every intermediate chunk iteration).
     std::vector<sd::LongType> tempAttnShape = {shape4d[0], shape4d[1], shape4d[2], shape4d[3]};
     std::vector<sd::LongType> tempLseShape = {shape3d[0], shape3d[1], shape3d[2]};
     auto tempAttn = NDArrayFactory::create_(attnChunks[0]->ordering(), tempAttnShape,
                                             attnChunks[0]->dataType(), context);
     auto tempLse = NDArrayFactory::create_(lseChunks[0]->ordering(), tempLseShape,
                                            lseChunks[0]->dataType(), context);
+    NDArray* pingAttn = nullptr;
+    NDArray* pingLse = nullptr;
+    if (attnChunks.size() > 3) {
+        pingAttn = NDArrayFactory::create_(tempAttn->ordering(), tempAttnShape,
+                                           tempAttn->dataType(), context);
+        pingLse = NDArrayFactory::create_(tempLse->ordering(), tempLseShape,
+                                          tempLse->dataType(), context);
+    }
 
-    // First merge: chunks[0] + chunks[1] -> temp
+    // First merge: chunks[0] + chunks[1] -> tempAttn / tempLse
     mergeAttentionStates(context, attnChunks[0], lseChunks[0],
                          attnChunks[1], lseChunks[1], tempAttn, tempLse);
 
-    // Subsequent merges: temp + chunks[i] -> output/temp
+    // Subsequent merges: ping-pong between (tempAttn, tempLse) and (pingAttn, pingLse)
     for (size_t i = 2; i < attnChunks.size(); i++) {
         if (i == attnChunks.size() - 1) {
-            // Last merge goes to final output
             mergeAttentionStates(context, tempAttn, tempLse,
                                  attnChunks[i], lseChunks[i], output, lseOutput);
         } else {
-            // Intermediate merges: swap temp buffers
-            std::vector<sd::LongType> tempAttn2Shape = {shape4d[0], shape4d[1], shape4d[2], shape4d[3]};
-            std::vector<sd::LongType> tempLse2Shape = {shape3d[0], shape3d[1], shape3d[2]};
-            auto tempAttn2 = NDArrayFactory::create_(tempAttn->ordering(), tempAttn2Shape,
-                                                      tempAttn->dataType(), context);
-            auto tempLse2 = NDArrayFactory::create_(tempLse->ordering(), tempLse2Shape,
-                                                     tempLse->dataType(), context);
             mergeAttentionStates(context, tempAttn, tempLse,
-                                 attnChunks[i], lseChunks[i], tempAttn2, tempLse2);
-
-            // The merge just enqueued reads tempAttn and tempLse: retire them on the stream, where a plain delete
-            // would free their storage under it.
-            MmulHelper::deleteTemporary(tempAttn);
-            MmulHelper::deleteTemporary(tempLse);
-            tempAttn = tempAttn2;
-            tempLse = tempLse2;
+                                 attnChunks[i], lseChunks[i], pingAttn, pingLse);
+            std::swap(tempAttn, pingAttn);
+            std::swap(tempLse, pingLse);
         }
-    }
-
-    if (attnChunks.size() == 2) {
-        // Already handled above, but clean up anyway
     }
 
     MmulHelper::deleteTemporary(tempAttn);
     MmulHelper::deleteTemporary(tempLse);
+    if (pingAttn != nullptr) MmulHelper::deleteTemporary(pingAttn);
+    if (pingLse != nullptr) MmulHelper::deleteTemporary(pingLse);
 }
 
 }  // namespace helpers

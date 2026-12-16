@@ -32,6 +32,7 @@
 #include <helpers/MmulHelper.h>
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/rms_norm.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 #include <ops/declarable/helpers/cuda/rms_norm_launch.cuh>
 
@@ -40,21 +41,23 @@ namespace ops {
 namespace helpers {
 
 // Optional skip/bias/hidden operands fuse the residual addition without an
-// intermediate low-precision store. Each operand keeps its own view strides.
+// intermediate low-precision store. Each operand keeps its own view strides;
+// dense-C operands bypass per-row INDEX2COORDS/COORDS2INDEX completely.
 template <typename T, typename G, typename Z>
 SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
                             const T* skip, const T* bias, T* hidden,
                             const LongType* xInfo, const LongType* zInfo,
                             const LongType* sInfo, const LongType* hInfo,
-                            LongType gs, LongType bs, LongType rows, LongType cols, double epsilon) {
+                            LongType gs, LongType bs, LongType rows, LongType cols, double epsilon,
+                            bool xDenseC, bool zDenseC, bool sDenseC, bool hDenseC) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
     extern __shared__ double rmsShared[];
     AccT* scratch = reinterpret_cast<AccT*>(rmsShared);
     __shared__ AccT inv;
-    const LongType xs = shape::stride(xInfo)[shape::rank(xInfo) - 1];
-    const LongType zs = shape::stride(zInfo)[shape::rank(zInfo) - 1];
-    const LongType ss = skip != nullptr ? shape::stride(sInfo)[shape::rank(sInfo) - 1] : 0;
-    const LongType hs = hidden != nullptr ? shape::stride(hInfo)[shape::rank(hInfo) - 1] : 0;
+    const LongType xs = xDenseC ? 1 : shape::stride(xInfo)[shape::rank(xInfo) - 1];
+    const LongType zs = zDenseC ? 1 : shape::stride(zInfo)[shape::rank(zInfo) - 1];
+    const LongType ss = skip != nullptr ? (sDenseC ? 1 : shape::stride(sInfo)[shape::rank(sInfo) - 1]) : 0;
+    const LongType hs = hidden != nullptr ? (hDenseC ? 1 : shape::stride(hInfo)[shape::rank(hInfo) - 1]) : 0;
     // Cache x (+ skip + bias) in registers during the sum-of-squares pass so Pass 2 avoids
     // a second global VRAM read. At rmsNormRowBlock()=256 threads, cap=16 covers all LLM hidden
     // widths up to 4096 (1.7B/3B/7B/8B models) in a single VRAM read pass.
@@ -62,10 +65,12 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     const bool useRegCache = cols <= static_cast<LongType>(blockDim.x) * kRegCacheCap;
     AccT regV[kRegCacheCap];
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
-        const LongType xo = row == 0 ? 0 : rmsRowOffset(row, xInfo);
-        const LongType zo = row == 0 ? 0 : rmsRowOffset(row, zInfo);
-        const LongType so = (skip != nullptr && row != 0) ? rmsRowOffset(row, sInfo) : 0;
-        const LongType ho = (hidden != nullptr && row != 0) ? rmsRowOffset(row, hInfo) : 0;
+        const LongType xo = row == 0 ? 0 : (xDenseC ? row * cols : rmsRowOffset(row, xInfo));
+        const LongType zo = row == 0 ? 0 : (zDenseC ? row * cols : rmsRowOffset(row, zInfo));
+        const LongType so =
+            (skip != nullptr && row != 0) ? (sDenseC ? row * cols : rmsRowOffset(row, sInfo)) : 0;
+        const LongType ho =
+            (hidden != nullptr && row != 0) ? (hDenseC ? row * cols : rmsRowOffset(row, hInfo)) : 0;
         AccT sumSq = 0;
         if (useRegCache) {
             int k = 0;
@@ -122,6 +127,12 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     const auto* zInfo = output->specialShapeInfo();
     const auto* sInfo = skip != nullptr ? skip->specialShapeInfo() : nullptr;
     const auto* hInfo = hidden != nullptr ? hidden->specialShapeInfo() : nullptr;
+    const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+    const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
+    const bool sDenseC =
+        skip != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(skip->shapeInfo()).isDenseC();
+    const bool hDenseC =
+        hidden != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(hidden->shapeInfo()).isDenseC();
     auto* stream = context->getCudaStream();
     const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
     rmsNormKernel<T, G, Z><<<blocks, dims.y, shared, *stream>>>(
@@ -130,7 +141,8 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
         bias != nullptr ? static_cast<const T*>(bias->specialBuffer()) : nullptr,
         hidden != nullptr ? static_cast<T*>(hidden->specialBuffer()) : nullptr,
         xInfo, zInfo, sInfo, hInfo, gamma != nullptr ? gamma->strideAt(0) : 1,
-        bias != nullptr ? bias->strideAt(0) : 1, rows, cols, epsilon);
+        bias != nullptr ? bias->strideAt(0) : 1, rows, cols, epsilon,
+        xDenseC, zDenseC, sDenseC, hDenseC);
     if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormKernel failed");
 }
 

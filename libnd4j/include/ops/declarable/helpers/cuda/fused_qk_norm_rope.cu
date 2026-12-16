@@ -23,7 +23,9 @@
 #if NOT_EXCLUDED(OP_fused_qk_norm_rope)
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <array/NDArray.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/fused_qk_norm_rope.h>
@@ -51,7 +53,7 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
                                      const LongType* xInfo, const LongType* zInfo, LongType gs, LongType rows,
                                      LongType seqLen, LongType heads, LongType headDim, LongType rotaryDims,
                                      int ropeType, double epsilon, double freqBase, double freqScale,
-                                     bool useSharedX) {
+                                     bool useSharedX, bool xDenseC, bool zDenseC) {
   // rms_norm's accumulator (rms_norm.cu rmsNormKernel with Z = T): FLOAT32 unless T or gamma is DOUBLE.
   using NormAccT = QkNormAccT<T, G>;
   // fused_rope's accumulator over its T input (fused_llm_ops.cu fusedRoPEKernel): FLOAT32 unless T is DOUBLE.
@@ -60,15 +62,16 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
   NormAccT* scratch = reinterpret_cast<NormAccT*>(qkNormRopeShared);
   NormAccT* xSmem = scratch + (blockDim.x >> 5);
   __shared__ NormAccT inv;
-  const LongType xs = shape::stride(xInfo)[3];
-  const LongType zs = shape::stride(zInfo)[3];
+  const LongType xs = xDenseC ? 1 : shape::stride(xInfo)[3];
+  const LongType zs = zDenseC ? 1 : shape::stride(zInfo)[3];
   const LongType start = position != nullptr ? static_cast<LongType>(position[0]) : positionOffset;
   const LongType halfRotate = rotaryDims / 2;
   const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
 
   for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
-    const LongType xo = rmsRowOffset(row, xInfo), zo = rmsRowOffset(row, zInfo);
+    const LongType xo = row == 0 ? 0 : (xDenseC ? row * headDim : rmsRowOffset(row, xInfo));
+    const LongType zo = row == 0 ? 0 : (zDenseC ? row * headDim : rmsRowOffset(row, zInfo));
     NormAccT sumSq = 0;
     for (LongType i = threadIdx.x; i < headDim; i += blockDim.x) {
       const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
@@ -120,13 +123,15 @@ static void launchFusedQkNormRope(LaunchContext* context, NDArray* input, NDArra
   const bool useSharedX = (headDim <= 256) && (sharedWithX <= rmsSharedMemoryPerBlock(context));
   const size_t shared = useSharedX ? sharedWithX : reduceShared;
   const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
+  const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
   auto* stream = context->getCudaStream();
   fusedQkNormRopeKernel<T, G, P><<<blocks, dims.y, shared, *stream>>>(
       static_cast<const T*>(input->specialBuffer()), static_cast<const G*>(gamma->specialBuffer()),
       static_cast<T*>(output->specialBuffer()),
       position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
       input->specialShapeInfo(), output->specialShapeInfo(), gamma->strideAt(0), rows, seqLen, heads, headDim,
-      rotaryDims, ropeType, epsilon, freqBase, freqScale, useSharedX);
+      rotaryDims, ropeType, epsilon, freqBase, freqScale, useSharedX, xDenseC, zDenseC);
   DebugHelper::checkGlobalErrorCode("fusedQkNormRopeKernel failed");
 }
 
@@ -136,11 +141,11 @@ void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDA
   if (input->isEmpty()) return;
   // fusedQkNormRopeKernel reads position[0] as LongType; cast non-INT32/INT64 position
   // scalars once to INT64 (zero-copy on INT32/INT64) to cut 192 -> 32 instantiations.
-  std::unique_ptr<NDArray> castedPos;
+  NDArray* castedPos = nullptr;
   NDArray* posSrc = position;
   if (position != nullptr && position->dataType() != DataType::INT32 && position->dataType() != DataType::INT64) {
-    castedPos.reset(position->cast(DataType::INT64));
-    posSrc = castedPos.get();
+    castedPos = position->cast(DataType::INT64);
+    posSrc = castedPos;
   }
   NDArray::prepareSpecialUse({output}, {input, gamma, posSrc});
   const auto positionType = posSrc != nullptr ? posSrc->dataType() : DataType::INT64;
@@ -149,6 +154,7 @@ void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDA
                          freqBase, freqScale),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INDEXING_TYPES);
   NDArray::registerSpecialUse({output}, {input, gamma, posSrc});
+  if (castedPos != nullptr) MmulHelper::deleteTemporary(castedPos);
 }
 
 }  // namespace helpers

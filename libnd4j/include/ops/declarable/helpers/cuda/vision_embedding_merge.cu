@@ -30,7 +30,10 @@
 //
 
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <type_traits>
 #include <helpers/DebugHelper.h>
+#include <helpers/MmulHelper.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/PointersManager.h>
@@ -89,29 +92,78 @@ SD_KERNEL static void visionEmbeddingMergeKernel(
     sd::LongType textS0, sd::LongType textS1, sd::LongType textS2,
     sd::LongType visS0, sd::LongType visS1, sd::LongType visS2,
     sd::LongType tidS0, sd::LongType tidS1,
-    sd::LongType outS0, sd::LongType outS1, sd::LongType outS2) {
+    sd::LongType outS0, sd::LongType outS1, sd::LongType outS2,
+    bool denseC) {
 
-    sd::LongType idx = (sd::LongType)blockIdx.x * blockDim.x + threadIdx.x;
-    sd::LongType total = batch * seqLen * hiddenDim;
-    if (idx >= total) return;
+    const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+    if (denseC) {
+        if constexpr (std::is_same<T, float>::value && std::is_same<V, float>::value) {
+            if ((hiddenDim & 3) == 0 && ((reinterpret_cast<uintptr_t>(textData) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(visionData) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(outputData) & 15u) == 0u)) {
+                const sd::LongType vecH = hiddenDim >> 2;
+                const sd::LongType totalVec = batch * seqLen * vecH;
+                const float4* text4 = reinterpret_cast<const float4*>(textData);
+                const float4* vis4 = reinterpret_cast<const float4*>(visionData);
+                float4* out4 = reinterpret_cast<float4*>(outputData);
+                for (sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+                     idx < totalVec; idx += step) {
+                    const sd::LongType bs = idx / vecH;
+                    const sd::LongType vh = idx - bs * vecH;
+                    const sd::LongType tid = static_cast<sd::LongType>(tokenIds[bs]);
+                    if (tid == targetTokenId) {
+                        const int visionIdx = prefixSum[bs];
+                        if (visionIdx < visionTokens) {
+                            const sd::LongType b = (batch == 1) ? 0 : (bs / seqLen);
+                            out4[idx] = vis4[(b * visionTokens + visionIdx) * vecH + vh];
+                            continue;
+                        }
+                    }
+                    out4[idx] = text4[idx];
+                }
+                return;
+            }
+        }
+        const sd::LongType total = batch * seqLen * hiddenDim;
+        for (sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < total; idx += step) {
+            const sd::LongType bs = idx / hiddenDim;
+            const sd::LongType h = idx - bs * hiddenDim;
+            const sd::LongType tid = static_cast<sd::LongType>(tokenIds[bs]);
+            if (tid == targetTokenId) {
+                const int visionIdx = prefixSum[bs];
+                if (visionIdx < visionTokens) {
+                    const sd::LongType b = (batch == 1) ? 0 : (bs / seqLen);
+                    outputData[idx] = static_cast<T>(visionData[(b * visionTokens + visionIdx) * hiddenDim + h]);
+                    continue;
+                }
+            }
+            outputData[idx] = textData[idx];
+        }
+        return;
+    }
 
-    sd::LongType h = idx % hiddenDim;
-    sd::LongType bs = idx / hiddenDim;
-    sd::LongType s = bs % seqLen;
-    sd::LongType b = bs / seqLen;
+    const sd::LongType total = batch * seqLen * hiddenDim;
+    for (sd::LongType idx = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += step) {
+        const sd::LongType h = idx % hiddenDim;
+        const sd::LongType bs = idx / hiddenDim;
+        const sd::LongType s = bs % seqLen;
+        const sd::LongType b = bs / seqLen;
 
-    sd::LongType tid = static_cast<sd::LongType>(tokenIds[b * tidS0 + s * tidS1]);
-    sd::LongType outOffset = b * outS0 + s * outS1 + h * outS2;
+        const sd::LongType tid = static_cast<sd::LongType>(tokenIds[b * tidS0 + s * tidS1]);
+        const sd::LongType outOffset = b * outS0 + s * outS1 + h * outS2;
 
-    if (tid == targetTokenId) {
-        int visionIdx = prefixSum[b * seqLen + s];
-        if (visionIdx < visionTokens) {
-            outputData[outOffset] = static_cast<T>(visionData[b * visS0 + visionIdx * visS1 + h * visS2]);
+        if (tid == targetTokenId) {
+            int visionIdx = prefixSum[b * seqLen + s];
+            if (visionIdx < visionTokens) {
+                outputData[outOffset] = static_cast<T>(visionData[b * visS0 + visionIdx * visS1 + h * visS2]);
+            } else {
+                outputData[outOffset] = textData[b * textS0 + s * textS1 + h * textS2];
+            }
         } else {
             outputData[outOffset] = textData[b * textS0 + s * textS1 + h * textS2];
         }
-    } else {
-        outputData[outOffset] = textData[b * textS0 + s * textS1 + h * textS2];
     }
 }
 
@@ -141,7 +193,7 @@ static void visionEmbeddingMerge_(
     {
         const dim3 dims = getLaunchDims("vision_embedding_merge");
         int blockSize = static_cast<int>(dims.y);
-        int gridSize = ((int)batch + blockSize - 1) / blockSize;
+        int gridSize = static_cast<int>((batch + blockSize - 1) / blockSize);
         buildPrefixSumKernel<I><<<gridSize, blockSize, 0, *stream>>>(
             reinterpret_cast<const I*>(tokenIds->specialBuffer()),
             prefixSumDev,
@@ -150,19 +202,27 @@ static void visionEmbeddingMerge_(
             targetTokenId);
     }
 
-    // Pass 2: scatter (one thread per output element)
+    // Pass 2: scatter (grid-stride with dense-C and float4 fast paths)
     {
         const dim3 dims = getLaunchDims("vision_embedding_merge");
-        sd::LongType totalElements = batch * seqLen * hiddenDim;
-        int blockSize = static_cast<int>(dims.y);
-        int gridSize = ((int)totalElements + blockSize - 1) / blockSize;
-
         const auto textStrides = textEmbeddings->stridesOf();
         const auto visStrides = visionEmbeddings->stridesOf();
         const auto tidStrides = tokenIds->stridesOf();
         const auto outStrides = output->stridesOf();
 
-        visionEmbeddingMergeKernel<T, V, I><<<gridSize, blockSize, 0, *stream>>>(
+        const bool denseC =
+            (textStrides[2] == 1 && visStrides[2] == 1 && outStrides[2] == 1) &&
+            (seqLen <= 1 || (textStrides[1] == hiddenDim && outStrides[1] == hiddenDim && tidStrides[1] == 1)) &&
+            (visionTokens <= 1 || visStrides[1] == hiddenDim) &&
+            (batch <= 1 || (textStrides[0] == seqLen * hiddenDim && outStrides[0] == seqLen * hiddenDim &&
+                            visStrides[0] == visionTokens * hiddenDim && tidStrides[0] == seqLen));
+
+        const sd::LongType totalElements = batch * seqLen * hiddenDim;
+        const int blockSize = static_cast<int>(dims.y);
+        sd::LongType blocks = (totalElements + blockSize - 1) / blockSize;
+        if (blocks > static_cast<sd::LongType>(dims.x)) blocks = static_cast<sd::LongType>(dims.x);
+
+        visionEmbeddingMergeKernel<T, V, I><<<static_cast<unsigned int>(blocks), blockSize, 0, *stream>>>(
             reinterpret_cast<const T*>(textEmbeddings->specialBuffer()),
             reinterpret_cast<const V*>(visionEmbeddings->specialBuffer()),
             reinterpret_cast<const I*>(tokenIds->specialBuffer()),
@@ -172,7 +232,8 @@ static void visionEmbeddingMerge_(
             textStrides[0], textStrides[1], textStrides[2],
             visStrides[0], visStrides[1], visStrides[2],
             tidStrides[0], tidStrides[1],
-            outStrides[0], outStrides[1], outStrides[2]);
+            outStrides[0], outStrides[1], outStrides[2],
+            denseC);
     }
 
     DebugHelper::checkGlobalErrorCode("visionEmbeddingMergeKernel failed");
@@ -186,11 +247,11 @@ void visionEmbeddingMerge(
     sd::LongType targetTokenId,
     LaunchContext* context) {
 
-    std::unique_ptr<NDArray> castedIds;
+    NDArray* castedIds = nullptr;
     NDArray* idsSrc = tokenIds;
     if (tokenIds->dataType() != DataType::INT32 && tokenIds->dataType() != DataType::INT64) {
-        castedIds.reset(tokenIds->cast(DataType::INT64));
-        idsSrc = castedIds.get();
+        castedIds = tokenIds->cast(DataType::INT64);
+        idsSrc = castedIds;
     }
 
     NDArray::prepareSpecialUse({output}, {textEmbeddings, visionEmbeddings, idsSrc});
@@ -201,6 +262,7 @@ void visionEmbeddingMerge(
         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
     NDArray::registerSpecialUse({output}, {textEmbeddings, visionEmbeddings, idsSrc});
+    if (castedIds != nullptr) MmulHelper::deleteTemporary(castedIds);
 }
 
 }  // namespace helpers
