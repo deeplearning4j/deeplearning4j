@@ -198,6 +198,216 @@ SD_KERNEL void convPrefixHistoryKernel(
     prefixOut[mIdx * pS0 + b * pS1 + d * pS2 + kk * pS3] = val;
 }
 
+// Fused decode kernel for L == 1 (no prefix capture): computes the causal conv output AND updates
+// conv state in a single launch, reading x[b,0,d] and stateIn[b,d,0..K-2] once from global memory.
+// stateIn and stateOut may alias identically (ArrayByteOverlap::IN_PLACE), so neither is __restrict__.
+template <typename X, typename W, typename S>
+SD_KERNEL void causalConv1dDecodeFusedKernel(
+    const X* __restrict__ x,
+    const W* __restrict__ weight,
+    const X* __restrict__ bias,
+    const S* stateIn,
+    const LongType* __restrict__ actualLen,
+    X* __restrict__ out,
+    S* stateOut,
+    const LongType B, const LongType D, const LongType K,
+    const int activation,
+    const LongType xS0, const LongType xS2,
+    const LongType wChanStride, const LongType wDimStride,
+    const LongType biasStride,
+    const LongType oS0, const LongType oS2,
+    const LongType siS0, const LongType siS1, const LongType siS2,
+    const LongType soS0, const LongType soS1, const LongType soS2) {
+
+    using PromotedT = typename sd::math::promote_type3<X, W, S>::type;
+    using AccT = typename simdOps::AggregateType<PromotedT>::type;
+
+    const LongType row = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= B * D) return;
+
+    const LongType b = (B == 1) ? 0 : (row / D);
+    const LongType d = (B == 1) ? row : (row - b * D);
+
+    const X xRaw = x[b * xS0 + d * xS2];
+    const LongType wBase = d * wChanStride;
+    const LongType siBase = b * siS0 + d * siS1;
+    const LongType soBase = b * soS0 + d * soS1;
+
+    LongType effectiveLen = 1;
+    if (actualLen != nullptr) {
+        effectiveLen = actualLen[0];
+        if (effectiveLen < 0) effectiveLen = 0;
+        if (effectiveLen > 1) effectiveLen = 1;
+    }
+
+    AccT sum = static_cast<AccT>(0);
+    {
+        const AccT wCur = static_cast<AccT>(weight[wBase + (K - 1) * wDimStride]);
+        sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(wCur, static_cast<AccT>(xRaw)));
+    }
+
+    if (K <= 8) {
+        S sReg[7];
+        const LongType stateLen = K - 1;
+        if (stateIn != nullptr) {
+            for (LongType s = 0; s < stateLen; ++s) {
+                sReg[s] = stateIn[siBase + s * siS2];
+            }
+        } else {
+            for (LongType s = 0; s < stateLen; ++s) {
+                sReg[s] = static_cast<S>(0);
+            }
+        }
+        for (LongType kk = 1; kk < K; ++kk) {
+            const LongType sIdx = stateLen - kk;
+            const AccT wVal = static_cast<AccT>(weight[wBase + sIdx * wDimStride]);
+            sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(wVal, static_cast<AccT>(sReg[sIdx])));
+        }
+        if (bias != nullptr) {
+            sum = reproducible::add<AccT>(sum, static_cast<AccT>(bias[d * biasStride]));
+        }
+        if (activation == 1) {
+            const AccT one = static_cast<AccT>(1);
+            const AccT sigmoid = reproducible::divide<AccT>(
+                one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
+            sum = reproducible::multiply<AccT>(sum, sigmoid);
+        }
+        out[b * oS0 + d * oS2] = static_cast<X>(sum);
+
+        if (effectiveLen == 0) {
+            for (LongType s = 0; s < stateLen; ++s) {
+                stateOut[soBase + s * soS2] = sReg[s];
+            }
+        } else {
+            for (LongType s = 0; s < stateLen - 1; ++s) {
+                stateOut[soBase + s * soS2] = sReg[s + 1];
+            }
+            stateOut[soBase + (stateLen - 1) * soS2] = static_cast<S>(xRaw);
+        }
+    } else {
+        for (LongType kk = 1; kk < K; ++kk) {
+            const LongType sIdx = (K - 1) - kk;
+            const AccT xVal = (stateIn != nullptr) ? static_cast<AccT>(stateIn[siBase + sIdx * siS2]) : static_cast<AccT>(0);
+            const AccT wVal = static_cast<AccT>(weight[wBase + sIdx * wDimStride]);
+            sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(wVal, xVal));
+        }
+        if (bias != nullptr) {
+            sum = reproducible::add<AccT>(sum, static_cast<AccT>(bias[d * biasStride]));
+        }
+        if (activation == 1) {
+            const AccT one = static_cast<AccT>(1);
+            const AccT sigmoid = reproducible::divide<AccT>(
+                one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
+            sum = reproducible::multiply<AccT>(sum, sigmoid);
+        }
+        out[b * oS0 + d * oS2] = static_cast<X>(sum);
+
+        const LongType stateLen = K - 1;
+        if (effectiveLen == 0) {
+            for (LongType s = 0; s < stateLen; ++s) {
+                stateOut[soBase + s * soS2] = (stateIn != nullptr) ? stateIn[siBase + s * siS2] : static_cast<S>(0);
+            }
+        } else {
+            // Ascending order is safe even when stateIn == stateOut (in-place).
+            for (LongType s = 0; s < stateLen - 1; ++s) {
+                stateOut[soBase + s * soS2] = (stateIn != nullptr) ? stateIn[siBase + (s + 1) * siS2] : static_cast<S>(0);
+            }
+            stateOut[soBase + (stateLen - 1) * soS2] = static_cast<S>(xRaw);
+        }
+    }
+}
+
+// Time-tiled prefill kernel for L > 1 and K <= 8: each thread processes TILE_T consecutive timesteps
+// for one (b, d), caching weight[d, 0..K-1], bias[d], and a K-element sliding window of x in registers.
+// Consecutive threads walk consecutive d so every memory access is coalesced along the channel axis.
+template <typename X, typename W, typename S, int TILE_T = 8>
+SD_KERNEL void causalConv1dPrefillTiledKernel(
+    const X* __restrict__ x,
+    const W* __restrict__ weight,
+    const X* __restrict__ bias,
+    const S* __restrict__ stateIn,
+    X* __restrict__ out,
+    const LongType B, const LongType L, const LongType D, const LongType K,
+    const LongType numTimeTiles,
+    const int activation,
+    const LongType xS0, const LongType xS1, const LongType xS2,
+    const LongType wChanStride, const LongType wDimStride,
+    const LongType biasStride,
+    const LongType oS0, const LongType oS1, const LongType oS2,
+    const LongType siS0, const LongType siS1, const LongType siS2) {
+
+    using PromotedT = typename sd::math::promote_type3<X, W, S>::type;
+    using AccT = typename simdOps::AggregateType<PromotedT>::type;
+
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType total = B * numTimeTiles * D;
+    if (idx >= total) return;
+
+    LongType b = 0;
+    LongType tileIdx = 0;
+    LongType d = 0;
+    if (B == 1) {
+        tileIdx = idx / D;
+        d = idx - tileIdx * D;
+    } else {
+        const LongType td = idx / D;
+        d = idx - td * D;
+        b = td / numTimeTiles;
+        tileIdx = td - b * numTimeTiles;
+    }
+
+    const LongType tStart = tileIdx * TILE_T;
+    const LongType tEnd = (tStart + TILE_T < L) ? (tStart + TILE_T) : L;
+
+    const LongType wBase = d * wChanStride;
+    AccT wReg[8];
+    for (LongType kk = 0; kk < K; ++kk) {
+        wReg[kk] = static_cast<AccT>(weight[wBase + (K - 1 - kk) * wDimStride]);
+    }
+    const bool hasBias = (bias != nullptr);
+    const AccT biasVal = hasBias ? static_cast<AccT>(bias[d * biasStride]) : static_cast<AccT>(0);
+
+    const LongType xBD = b * xS0 + d * xS2;
+    const LongType oBD = b * oS0 + d * oS2;
+    const LongType siBD = b * siS0 + d * siS1;
+
+    // Preload history for t = tStart: hist[kk] holds x[tStart - kk] for kk = 1..K-1.
+    AccT hist[8];
+    for (LongType kk = 1; kk < K; ++kk) {
+        const LongType srcT = tStart - kk;
+        if (srcT >= 0) {
+            hist[kk] = static_cast<AccT>(x[xBD + srcT * xS1]);
+        } else if (stateIn != nullptr) {
+            const LongType stateIdx = (K - 1) + srcT;
+            hist[kk] = (stateIdx >= 0) ? static_cast<AccT>(stateIn[siBD + stateIdx * siS2]) : static_cast<AccT>(0);
+        } else {
+            hist[kk] = static_cast<AccT>(0);
+        }
+    }
+
+    for (LongType t = tStart; t < tEnd; ++t) {
+        hist[0] = static_cast<AccT>(x[xBD + t * xS1]);
+        AccT sum = static_cast<AccT>(0);
+        for (LongType kk = 0; kk < K; ++kk) {
+            sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(wReg[kk], hist[kk]));
+        }
+        if (hasBias) {
+            sum = reproducible::add<AccT>(sum, biasVal);
+        }
+        if (activation == 1) {
+            const AccT one = static_cast<AccT>(1);
+            const AccT sigmoid = reproducible::divide<AccT>(
+                one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
+            sum = reproducible::multiply<AccT>(sum, sigmoid);
+        }
+        out[oBD + t * oS1] = static_cast<X>(sum);
+
+        for (LongType kk = K - 1; kk > 0; --kk) {
+            hist[kk] = hist[kk - 1];
+        }
+    }
+}
+
 template <typename X, typename W, typename S>
 static void launchCausalConv1d(
     const X* x, const W* weight, const X* bias, const S* stateIn,
@@ -211,14 +421,37 @@ static void launchCausalConv1d(
     LongType siS0, LongType siS1, LongType siS2,
     LongType soS0, LongType soS1, LongType soS2,
     LongType pS0, LongType pS1, LongType pS2, LongType pS3,
+    bool xOutDisjoint, bool xStateOutDisjoint,
     cudaStream_t stream) {
 
-    // The named geometry was validated by the public entry before the bracket opened; the same helper call re-derives it.
-    const dim3 convDims = causalConvItemDims("causal_conv1d", B * L * D);
-    causalConv1dKernel<X, W, S><<<convDims.x, convDims.y, convDims.z, stream>>>(
-        x, weight, bias, stateIn, out, B, L, D, K, activation,
-        xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
-    DebugHelper::checkGlobalErrorCode("causalConv1dKernel failed");
+    // Fast path 1: single-step decode (L == 1, no prefix capture, K > 1) fuses conv + state shift into one launch.
+    if (L == 1 && prefixOut == nullptr && K > 1 && B * D > 0 && xOutDisjoint && xStateOutDisjoint) {
+        const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
+        causalConv1dDecodeFusedKernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
+            x, weight, bias, stateIn, actualLen, out, stateOut, B, D, K, activation,
+            xS0, xS2, wChanStride, wDimStride, biasStride, oS0, oS2,
+            siS0, siS1, siS2, soS0, soS1, soS2);
+        DebugHelper::checkGlobalErrorCode("causalConv1dDecodeFusedKernel failed");
+        return;
+    }
+
+    // Fast path 2: prefill / multi-step (L > 1, K <= 8) with register-cached weights & sliding input window.
+    if (L > 1 && K >= 1 && K <= 8 && B * D > 0 && xOutDisjoint) {
+        constexpr LongType kTileT = 8;
+        const LongType numTimeTiles = (L + kTileT - 1) / kTileT;
+        const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * D);
+        causalConv1dPrefillTiledKernel<X, W, S, static_cast<int>(kTileT)><<<convDims.x, convDims.y, convDims.z, stream>>>(
+            x, weight, bias, stateIn, out, B, L, D, K, numTimeTiles, activation,
+            xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
+        DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledKernel failed");
+    } else {
+        // The named geometry was validated by the public entry before the bracket opened; the same helper call re-derives it.
+        const dim3 convDims = causalConvItemDims("causal_conv1d", B * L * D);
+        causalConv1dKernel<X, W, S><<<convDims.x, convDims.y, convDims.z, stream>>>(
+            x, weight, bias, stateIn, out, B, L, D, K, activation,
+            xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
+        DebugHelper::checkGlobalErrorCode("causalConv1dKernel failed");
+    }
 
     // Every reader of stateIn runs before the state update writes stateOut, which may be stateIn itself
     // (ArrayByteOverlap::IN_PLACE): the convolution above, then the prefix history capture, then the update, in stream
@@ -272,6 +505,10 @@ static void launchCausalConv1dFromArrays(
         pS3 = prefixOut->strideAt(3);
     }
 
+    const bool xOutDisjoint = classifyArrayByteOverlap(x, output) == ArrayByteOverlap::DISJOINT;
+    const bool xStateOutDisjoint =
+        stateOut == nullptr || classifyArrayByteOverlap(x, stateOut) == ArrayByteOverlap::DISJOINT;
+
     launchCausalConv1d<X, W, S>(
         reinterpret_cast<const X*>(x->specialBuffer()),
         reinterpret_cast<const W*>(weight->specialBuffer()),
@@ -290,6 +527,7 @@ static void launchCausalConv1dFromArrays(
         siS0, siS1, siS2,
         stateOut->strideAt(0), stateOut->strideAt(1), stateOut->strideAt(2),
         pS0, pS1, pS2, pS3,
+        xOutDisjoint, xStateOutDisjoint,
         *context->getCudaStream());
 }
 

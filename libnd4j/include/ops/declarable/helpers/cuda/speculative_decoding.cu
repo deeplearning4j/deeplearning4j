@@ -25,6 +25,7 @@
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <execution/cuda/LaunchDims.h>
+#include <graph/kernelspec/VendorTensorLayout.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <types/float16.h>
@@ -226,19 +227,26 @@ static SD_KERNEL void probabilityRowSampleKernel(const T* __restrict__ probabili
                                                  const float* __restrict__ uniforms, const LongType* uniformsInfo,
                                                  LongType* __restrict__ tokens, const LongType* tokensInfo,
                                                  const LongType rootSeed, const LongType firstRow,
-                                                 const LongType vocabSize) {
+                                                 const LongType vocabSize, const bool probsDenseC) {
     using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
     extern __shared__ unsigned char specSharedRaw[];
     LongType* chunkLast = reinterpret_cast<LongType*>(specSharedRaw);
     AccT* chunkMass = reinterpret_cast<AccT*>(chunkLast + blockDim.x);
     __shared__ LongType drawn;
     const LongType r = blockIdx.x;
-    const LongType token = indexOrderDrawBlock<AccT>(
-        [&](LongType v) { return static_cast<AccT>(probabilities[speculativeElementOffset(probsInfo, r * vocabSize + v)]); },
-        vocabSize,
-        uniforms != nullptr ? static_cast<AccT>(uniforms[speculativeElementOffset(uniformsInfo, r)])
-                            : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget)),
-        chunkLast, chunkMass, &drawn);
+    const AccT u = uniforms != nullptr
+                       ? static_cast<AccT>(uniforms[speculativeElementOffset(uniformsInfo, r)])
+                       : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget));
+    LongType token;
+    if (probsDenseC) {
+        const T* rowPtr = probabilities + r * vocabSize;
+        token = indexOrderDrawBlock<AccT>(
+            [&](LongType v) { return static_cast<AccT>(rowPtr[v]); }, vocabSize, u, chunkLast, chunkMass, &drawn);
+    } else {
+        token = indexOrderDrawBlock<AccT>(
+            [&](LongType v) { return static_cast<AccT>(probabilities[speculativeElementOffset(probsInfo, r * vocabSize + v)]); },
+            vocabSize, u, chunkLast, chunkMass, &drawn);
+    }
     if (threadIdx.x == 0) tokens[speculativeElementOffset(tokensInfo, r)] = token < 0 ? 0 : token;
 }
 
@@ -252,19 +260,106 @@ static SD_KERNEL void tokenSampleUniformsKernel(float* uniforms, const LongType 
     }
 }
 
+// Warp-shuffle block argmax preserving exact strict `>` lowest-index tie-breaking for any blockDim.x <= 1024.
+template <typename AccT>
+SD_DEVICE static int32_t specBlockArgMax(AccT threadVal, int32_t threadIdx_, AccT* sWarpVals, int32_t* sWarpIdxs) {
+    const unsigned mask = __activemask();
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int numWarps = (static_cast<int>(blockDim.x) + 31) >> 5;
+    const int warpEnd =
+        ((warp + 1) << 5) < static_cast<int>(blockDim.x) ? 32 : (static_cast<int>(blockDim.x) - (warp << 5));
+
+    AccT bestVal = threadVal;
+    int32_t bestIdx = threadIdx_;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const AccT otherVal = __shfl_down_sync(mask, bestVal, offset);
+        const int32_t otherIdx = __shfl_down_sync(mask, bestIdx, offset);
+        if (lane + offset < warpEnd) {
+            if (otherVal > bestVal || (otherVal == bestVal && otherIdx < bestIdx)) {
+                bestVal = otherVal;
+                bestIdx = otherIdx;
+            }
+        }
+    }
+    if (lane == 0) {
+        sWarpVals[warp] = bestVal;
+        sWarpIdxs[warp] = bestIdx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        bestVal = (lane < numWarps) ? sWarpVals[lane] : -static_cast<AccT>(INFINITY);
+        bestIdx = (lane < numWarps) ? sWarpIdxs[lane] : INT32_MAX;
+        const unsigned mask0 = __activemask();
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const AccT otherVal = __shfl_down_sync(mask0, bestVal, offset);
+            const int32_t otherIdx = __shfl_down_sync(mask0, bestIdx, offset);
+            if (lane + offset < numWarps) {
+                if (otherVal > bestVal || (otherVal == bestVal && otherIdx < bestIdx)) {
+                    bestVal = otherVal;
+                    bestIdx = otherIdx;
+                }
+            }
+        }
+    }
+    return bestIdx;
+}
+
+template <typename T, typename AccT>
+SD_DEVICE static void specScanRowArgMax(const T* __restrict__ posLogits, LongType vocabSize,
+                                        AccT& threadMax, int32_t& threadBestIdx) {
+    threadMax = -static_cast<AccT>(INFINITY);
+    threadBestIdx = INT32_MAX;
+    if constexpr (std::is_same<T, float>::value && std::is_same<AccT, float>::value) {
+        if (((reinterpret_cast<uintptr_t>(posLogits) & 15u) == 0u) && vocabSize >= 4) {
+            const LongType vecV = vocabSize >> 2;
+            const float4* ptr4 = reinterpret_cast<const float4*>(posLogits);
+            for (LongType i = threadIdx.x; i < vecV; i += blockDim.x) {
+                const float4 v4 = ptr4[i];
+                const int32_t base = static_cast<int32_t>(i << 2);
+                if (v4.x > threadMax || (v4.x == threadMax && base < threadBestIdx)) { threadMax = v4.x; threadBestIdx = base; }
+                if (v4.y > threadMax || (v4.y == threadMax && (base + 1) < threadBestIdx)) { threadMax = v4.y; threadBestIdx = base + 1; }
+                if (v4.z > threadMax || (v4.z == threadMax && (base + 2) < threadBestIdx)) { threadMax = v4.z; threadBestIdx = base + 2; }
+                if (v4.w > threadMax || (v4.w == threadMax && (base + 3) < threadBestIdx)) { threadMax = v4.w; threadBestIdx = base + 3; }
+            }
+            const LongType tailStart = vecV << 2;
+            for (LongType v = tailStart + threadIdx.x; v < vocabSize; v += blockDim.x) {
+                const float val = posLogits[v];
+                const int32_t vi = static_cast<int32_t>(v);
+                if (val > threadMax || (val == threadMax && vi < threadBestIdx)) { threadMax = val; threadBestIdx = vi; }
+            }
+            return;
+        }
+    }
+    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
+        const AccT val = static_cast<AccT>(posLogits[v]);
+        const int32_t vi = static_cast<int32_t>(v);
+        if (val > threadMax || (val == threadMax && vi < threadBestIdx)) {
+            threadMax = val;
+            threadBestIdx = vi;
+        }
+    }
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Greedy tree verification kernel
-// One block per batch. Compares draft tokens against target argmax.
+// One block per batch. All threads in the block collaboratively compute argmax
+// per draft position via float4 + warp-shuffle reduction.
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL void treeVerifyGreedyKernel(
-    const T* __restrict__ targetLogits,    // [B, maxSpecLen, V]
+    const T* __restrict__ targetLogits,        // [B, maxSpecLen, V]
     const int32_t* __restrict__ draftTokenIds, // [B, maxSpecLen]
-    int32_t* __restrict__ outputTokenIds,  // [B, maxSpecLen+1]
-    int32_t* __restrict__ numAccepted,     // [B]
+    int32_t* __restrict__ outputTokenIds,      // [B, maxSpecLen+1]
+    int32_t* __restrict__ numAccepted,         // [B]
     const LongType batchSize,
     const LongType maxSpecLen,
     const LongType vocabSize) {
+
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
 
     const LongType b = blockIdx.x;
     if (b >= batchSize) return;
@@ -275,114 +370,131 @@ SD_KERNEL void treeVerifyGreedyKernel(
     }
     __syncthreads();
 
-    if (threadIdx.x != 0) return;
+    __shared__ AccT sWarpVals[32];
+    __shared__ int32_t sWarpIdxs[32];
+    __shared__ int32_t sStop;
 
     int32_t* batchOutput = outputTokenIds + b * (maxSpecLen + 1);
     const int32_t* batchDraft = draftTokenIds + b * maxSpecLen;
     const T* batchLogits = targetLogits + b * maxSpecLen * vocabSize;
 
     int accepted = 0;
+    int32_t lastBestToken = 0;
 
     for (LongType pos = 0; pos < maxSpecLen; pos++) {
-        int32_t draftToken = batchDraft[pos];
+        const int32_t draftToken = batchDraft[pos];
         if (draftToken < 0) break;
 
-        // Find argmax of target logits at this position
-        float bestVal = -1e30f;
-        int32_t bestToken = 0;
-        const T* posLogits = batchLogits + pos * vocabSize;
+        AccT threadMax;
+        int32_t threadBestIdx;
+        specScanRowArgMax<T, AccT>(batchLogits + pos * vocabSize, vocabSize, threadMax, threadBestIdx);
+        const int32_t bestToken = specBlockArgMax<AccT>(threadMax, threadBestIdx, sWarpVals, sWarpIdxs);
 
-        for (LongType v = 0; v < vocabSize; v++) {
-            float val = static_cast<float>(posLogits[v]);
-            if (val > bestVal) {
-                bestVal = val;
-                bestToken = static_cast<int32_t>(v);
+        if (threadIdx.x == 0) {
+            const int32_t resolved = (bestToken == INT32_MAX) ? 0 : bestToken;
+            lastBestToken = resolved;
+            if (resolved == draftToken) {
+                batchOutput[accepted] = draftToken;
+                accepted++;
+                sStop = 0;
+            } else {
+                batchOutput[accepted] = resolved;
+                accepted++;
+                sStop = 1;
             }
         }
+        __syncthreads();
+        if (sStop != 0) break;
+    }
 
+    if (threadIdx.x == 0) {
+        // If all draft tokens accepted, reuse the already-computed argmax for pos = maxSpecLen - 1.
+        if (accepted == maxSpecLen && maxSpecLen > 0) {
+            batchOutput[accepted] = lastBestToken;
+        }
+        numAccepted[b] = accepted;
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Parallel argmax helper for greedy verification (large vocab)
+// Uses float4 coalesced loads + warp-shuffle block reduction.
+//////////////////////////////////////////////////////////////////////////////
+template <typename T>
+SD_KERNEL void treeVerifyGreedyParallelKernel(
+    const T* __restrict__ targetLogits,        // [B, maxSpecLen, V]
+    const int32_t* __restrict__ draftTokenIds, // [B, maxSpecLen]
+    int32_t* __restrict__ argmaxTokens,        // [B, maxSpecLen] workspace
+    const LongType batchSize,
+    const LongType maxSpecLen,
+    const LongType vocabSize) {
+
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+
+    const LongType idx = blockIdx.x;
+    if (idx >= batchSize * maxSpecLen) return;
+
+    __shared__ AccT sWarpVals[32];
+    __shared__ int32_t sWarpIdxs[32];
+
+    AccT threadMax;
+    int32_t threadBestIdx;
+    specScanRowArgMax<T, AccT>(targetLogits + idx * vocabSize, vocabSize, threadMax, threadBestIdx);
+    const int32_t bestToken = specBlockArgMax<AccT>(threadMax, threadBestIdx, sWarpVals, sWarpIdxs);
+
+    if (threadIdx.x == 0) {
+        argmaxTokens[idx] = (bestToken == INT32_MAX) ? 0 : bestToken;
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Sequential greedy verification consuming precomputed argmaxTokens [B, maxSpecLen]
+// Eliminates redundant vocab scans when vocabSize > 32768.
+//////////////////////////////////////////////////////////////////////////////
+SD_KERNEL void treeVerifyGreedyFromArgmaxKernel(
+    const int32_t* __restrict__ argmaxTokens,  // [B, maxSpecLen]
+    const int32_t* __restrict__ draftTokenIds, // [B, maxSpecLen]
+    int32_t* __restrict__ outputTokenIds,      // [B, maxSpecLen + 1]
+    int32_t* __restrict__ numAccepted,         // [B]
+    const LongType batchSize,
+    const LongType maxSpecLen) {
+
+    const LongType b = blockIdx.x;
+    if (b >= batchSize) return;
+
+    for (LongType i = threadIdx.x; i <= maxSpecLen; i += blockDim.x) {
+        outputTokenIds[b * (maxSpecLen + 1) + i] = -1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x != 0) return;
+
+    int32_t* batchOutput = outputTokenIds + b * (maxSpecLen + 1);
+    const int32_t* batchDraft = draftTokenIds + b * maxSpecLen;
+    const int32_t* batchArgmax = argmaxTokens + b * maxSpecLen;
+
+    int accepted = 0;
+    int32_t lastBestToken = 0;
+    for (LongType pos = 0; pos < maxSpecLen; pos++) {
+        const int32_t draftToken = batchDraft[pos];
+        if (draftToken < 0) break;
+
+        const int32_t bestToken = batchArgmax[pos];
+        lastBestToken = bestToken;
         if (bestToken == draftToken) {
-            // Draft matches target argmax: accept
             batchOutput[accepted] = draftToken;
             accepted++;
         } else {
-            // Mismatch: output target's prediction and stop
             batchOutput[accepted] = bestToken;
             accepted++;
             break;
         }
     }
 
-    // If all draft tokens accepted, add one more from last target position
-    if (accepted == maxSpecLen) {
-        const T* lastLogits = batchLogits + (maxSpecLen - 1) * vocabSize;
-        float bestVal = -1e30f;
-        int32_t bestToken = 0;
-        for (LongType v = 0; v < vocabSize; v++) {
-            float val = static_cast<float>(lastLogits[v]);
-            if (val > bestVal) {
-                bestVal = val;
-                bestToken = static_cast<int32_t>(v);
-            }
-        }
-        batchOutput[accepted] = bestToken;
+    if (accepted == maxSpecLen && maxSpecLen > 0) {
+        batchOutput[accepted] = lastBestToken;
     }
-
     numAccepted[b] = accepted;
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Parallel argmax helper for greedy verification (large vocab)
-// Uses block-level reduction for efficient argmax across vocab
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_KERNEL void treeVerifyGreedyParallelKernel(
-    const T* __restrict__ targetLogits,    // [B, maxSpecLen, V]
-    const int32_t* __restrict__ draftTokenIds, // [B, maxSpecLen]
-    int32_t* __restrict__ argmaxTokens,    // [B, maxSpecLen] workspace
-    const LongType batchSize,
-    const LongType maxSpecLen,
-    const LongType vocabSize) {
-
-    // Grid: (B * maxSpecLen), each block finds argmax for one position
-    const LongType idx = blockIdx.x;
-    if (idx >= batchSize * maxSpecLen) return;
-
-    const T* posLogits = targetLogits + idx * vocabSize;
-
-    extern __shared__ char sharedMemRaw[];
-    float* sVals = reinterpret_cast<float*>(sharedMemRaw);
-    int32_t* sIdxs = reinterpret_cast<int32_t*>(sVals + blockDim.x);
-
-    // Thread-local max
-    float threadMax = -1e30f;
-    int32_t threadIdx_ = 0;
-
-    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        float val = static_cast<float>(posLogits[v]);
-        if (val > threadMax) {
-            threadMax = val;
-            threadIdx_ = static_cast<int32_t>(v);
-        }
-    }
-
-    sVals[threadIdx.x] = threadMax;
-    sIdxs[threadIdx.x] = threadIdx_;
-    __syncthreads();
-
-    // Block reduction
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            if (sVals[threadIdx.x + stride] > sVals[threadIdx.x]) {
-                sVals[threadIdx.x] = sVals[threadIdx.x + stride];
-                sIdxs[threadIdx.x] = sIdxs[threadIdx.x + stride];
-            }
-        }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
-        argmaxTokens[idx] = sIdxs[0];
-    }
 }
 
 // Type-erased launchers dispatched over the floating types with BUILD_SINGLE_SELECTOR.
@@ -413,10 +525,10 @@ template <typename T>
 static void probabilityRowSampleLauncher_(const void* probabilities, const LongType* probsInfo, const void* uniforms,
                                           const LongType* uniformsInfo, void* tokens, const LongType* tokensInfo,
                                           LongType rows, LongType rootSeed, LongType firstRow, LongType vocabSize,
-                                          int threads, size_t smemFloor, cudaStream_t stream) {
+                                          bool probsDenseC, int threads, size_t smemFloor, cudaStream_t stream) {
     probabilityRowSampleKernel<T><<<rows, threads, indexOrderDrawSharedBytes<T>(threads, smemFloor), stream>>>(
         static_cast<const T*>(probabilities), probsInfo, static_cast<const float*>(uniforms), uniformsInfo,
-        static_cast<LongType*>(tokens), tokensInfo, rootSeed, firstRow, vocabSize);
+        static_cast<LongType*>(tokens), tokensInfo, rootSeed, firstRow, vocabSize, probsDenseC);
 }
 
 template <typename T>
@@ -541,11 +653,12 @@ static void probabilityRowSampleRun(NDArray* probabilities, NDArray* uniforms, L
     const LongType* tokensInfo = tokens->specialShapeInfo();
     std::vector<NDArray*> reads = {probabilities};
     if (uniforms != nullptr) reads.push_back(uniforms);
+    const bool probsDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(probabilities->shapeInfo()).isDenseC();
     NDArray::prepareSpecialUse({tokens}, reads);
     BUILD_SINGLE_SELECTOR(probabilities->dataType(), probabilityRowSampleLauncher_,
                           (probabilities->specialBuffer(), probsInfo,
                            uniforms != nullptr ? uniforms->specialBuffer() : nullptr, uniformsInfo,
-                           tokens->specialBuffer(), tokensInfo, rows, rootSeed, firstRow, vocabSize,
+                           tokens->specialBuffer(), tokensInfo, rows, rootSeed, firstRow, vocabSize, probsDenseC,
                            static_cast<int>(dims.y), static_cast<size_t>(dims.z), *stream),
                           SD_FLOAT_TYPES);
     DebugHelper::checkGlobalErrorCode("probabilityRowSample failed");
@@ -776,32 +889,30 @@ void treeVerifyGreedy(LaunchContext* context,
                                vocabSize, static_cast<int>(serialDims.y), static_cast<size_t>(serialDims.z), *stream),
                               SD_FLOAT_TYPES);
     } else {
-        // Large vocab: parallel argmax first, then sequential verify
-        // Step 1: parallel argmax for all positions
+        // Large vocab: parallel argmax across all (batch, pos) blocks, then O(maxSpecLen) sequential verify consuming
+        // the precomputed argmaxTokens directly (eliminating the redundant full-vocab scan).
         std::vector<sd::LongType> argmaxShape = {batchSize, maxSpecLen};
         auto argmaxTokens = NDArrayFactory::create_<int32_t>('c', argmaxShape, context);
         NDArray::prepareSpecialUse({argmaxTokens}, {targetLogits});
 
         const int threads = static_cast<int>(parallelDims.y);
-        size_t smem = threads * (sizeof(float) + sizeof(int32_t));
-        if (parallelDims.z > smem) smem = parallelDims.z;
+        const size_t smem = static_cast<size_t>(parallelDims.z);
 
         BUILD_SINGLE_SELECTOR(dtype, treeVerifyGreedyParallelLauncher_,
                               (targetLogits->specialBuffer(), draftTokenIds->specialBuffer(),
                                argmaxTokens->specialBuffer(), batchSize, maxSpecLen, vocabSize, threads, smem, *stream),
                               SD_FLOAT_TYPES);
 
+        treeVerifyGreedyFromArgmaxKernel<<<batchSize, static_cast<int>(serialDims.y), static_cast<size_t>(serialDims.z), *stream>>>(
+            static_cast<const int32_t*>(argmaxTokens->specialBuffer()),
+            static_cast<const int32_t*>(draftTokenIds->specialBuffer()),
+            static_cast<int32_t*>(outputTokenIds->specialBuffer()),
+            static_cast<int32_t*>(numAccepted->specialBuffer()),
+            batchSize, maxSpecLen);
+
         NDArray::registerSpecialUse({argmaxTokens}, {targetLogits});
 
-        // Step 2: sequential verify over the target logits, in the logits' own dtype.
-        BUILD_SINGLE_SELECTOR(dtype, treeVerifyGreedyLauncher_,
-                              (targetLogits->specialBuffer(), draftTokenIds->specialBuffer(),
-                               outputTokenIds->specialBuffer(), numAccepted->specialBuffer(), batchSize, maxSpecLen,
-                               vocabSize, static_cast<int>(serialDims.y), static_cast<size_t>(serialDims.z), *stream),
-                              SD_FLOAT_TYPES);
-
-        // The parallel argmax above writes argmaxTokens and is still queued: retire it on the stream, where a plain
-        // delete would free its storage under that kernel.
+        // Retire argmaxTokens on the stream after both kernels finish reading/writing it.
         MmulHelper::deleteTemporary(argmaxTokens);
     }
 
