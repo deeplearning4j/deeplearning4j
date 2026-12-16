@@ -189,17 +189,21 @@ static SD_KERNEL void csrSpMMSemiringKernel(
     LongType rows, LongType n,
     LongType bStride0, LongType bStride1,
     LongType cStride0, LongType cStride1) {
-  const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const LongType j = static_cast<LongType>(blockIdx.y) * blockDim.y + threadIdx.y;
+  // Map threadIdx.x -> column j and threadIdx.y -> row r (block is square tile x tile):
+  // threads in the same warp share row r (uniform CSR scan, zero warp divergence) and
+  // issue coalesced reads/writes across consecutive columns j of B and C.
+  const LongType j = static_cast<LongType>(blockIdx.y) * blockDim.x + threadIdx.x;
+  const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.y + threadIdx.y;
   if (r >= rows || j >= n) return;
 
   const I start = rowPtr[r];
   const I end   = rowPtr[r + 1];
+  const LongType jBOff = j * bStride1;
 
   typename SR<X>::AccType acc = SR<X>::identity();
   for (I k = start; k < end; ++k) {
     const X v  = values[k];
-    const X bv = B[static_cast<LongType>(colIdx[k]) * bStride0 + j * bStride1];
+    const X bv = B[static_cast<LongType>(colIdx[k]) * bStride0 + jBOff];
     acc = SR<X>::add(acc, SR<X>::mul(v, bv));
   }
 
@@ -270,6 +274,7 @@ static void csrSpMMSemiringCuda_(NDArray& values, NDArray& colIdx, NDArray& rowP
   X*       cBuf  = reinterpret_cast<X*>(C.specialBuffer());
 
   const LongType n       = B.sizeAt(1);
+  if (rows == 0 || n == 0) return;
   const LongType bStride0 = B.stridesOf()[0];
   const LongType bStride1 = B.stridesOf()[1];
   const LongType cStride0 = C.stridesOf()[0];

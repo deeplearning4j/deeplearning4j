@@ -330,15 +330,19 @@ static SD_KERNEL void csrSpMMKernel(const X* values, const LongType* colIdx, con
                                      LongType vStride, LongType ciStride, LongType rpStride,
                                      LongType bStride0, LongType bStride1,
                                      LongType targetStride0, LongType targetStride1) {
-  const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const LongType j = static_cast<LongType>(blockIdx.y) * blockDim.y + threadIdx.y;
+  // Map threadIdx.x -> column j and threadIdx.y -> row r (block is square tile x tile):
+  // threads in the same warp share row r (uniform CSR scan, zero warp divergence) and
+  // issue coalesced reads/writes across consecutive columns j of B and target.
+  const LongType j = static_cast<LongType>(blockIdx.y) * blockDim.x + threadIdx.x;
+  const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.y + threadIdx.y;
   if (r >= rows || j >= n) return;
 
   const LongType start = rowPtr[r * rpStride];
   const LongType end   = rowPtr[(r + 1) * rpStride];
+  const LongType jBOff = j * bStride1;
   A acc = static_cast<A>(0);
   for (LongType k = start; k < end; ++k) {
-    acc += static_cast<A>(values[k * vStride]) * static_cast<A>(B[colIdx[k * ciStride] * bStride0 + j * bStride1]);
+    acc += static_cast<A>(values[k * vStride]) * static_cast<A>(B[colIdx[k * ciStride] * bStride0 + jBOff]);
   }
   target[r * targetStride0 + j * targetStride1] = acc;
 }
@@ -350,17 +354,22 @@ static SD_KERNEL void csrSpMMTransposeKernel(const X* values, const LongType* co
                                               LongType vStride, LongType ciStride, LongType rpStride,
                                               LongType bStride0, LongType bStride1,
                                               LongType targetStride0, LongType targetStride1) {
-  const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (r >= rows) return;
+  // 2D tile mapping matching csrSpMMKernel: threadIdx.x -> j, threadIdx.y -> r.
+  // B[r, j] is loaded once per (r, j), threads in a warp share row r, and atomicAdds
+  // into target[ci, j] are coalesced across j.
+  const LongType j = static_cast<LongType>(blockIdx.y) * blockDim.x + threadIdx.x;
+  const LongType r = static_cast<LongType>(blockIdx.x) * blockDim.y + threadIdx.y;
+  if (r >= rows || j >= n) return;
+
   const LongType start = rowPtr[r * rpStride];
   const LongType end   = rowPtr[(r + 1) * rpStride];
+  const A brj = static_cast<A>(B[r * bStride0 + j * bStride1]);
+  const LongType jTOff = j * targetStride1;
   for (LongType k = start; k < end; ++k) {
     const LongType ci = colIdx[k * ciStride];
     const A v = static_cast<A>(values[k * vStride]);
-    for (LongType j = 0; j < n; ++j) {
-      sd::math::atomics::sd_atomicAdd(&target[ci * targetStride0 + j * targetStride1],
-                                      static_cast<A>(v * static_cast<A>(B[r * bStride0 + j * bStride1])));
-    }
+    sd::math::atomics::sd_atomicAdd(&target[ci * targetStride0 + jTOff],
+                                    static_cast<A>(v * brj));
   }
 }
 
@@ -393,9 +402,17 @@ static SD_KERNEL void sddmmKernel(const LongType* rowPtr, const LongType* colIdx
   }
 
   const LongType j = colIdx[k * ciStride];
+  const X* d1Row = D1 + row * d1Stride0;
+  const Y* d2Row = D2 + j * d2Stride0;
   A acc = static_cast<A>(0);
-  for (LongType l = 0; l < p; ++l) {
-    acc += static_cast<A>(D1[row * d1Stride0 + l * d1Stride1]) * static_cast<A>(D2[j * d2Stride0 + l * d2Stride1]);
+  if (d1Stride1 == 1 && d2Stride1 == 1) {
+    for (LongType l = 0; l < p; ++l) {
+      acc += static_cast<A>(d1Row[l]) * static_cast<A>(d2Row[l]);
+    }
+  } else {
+    for (LongType l = 0; l < p; ++l) {
+      acc += static_cast<A>(d1Row[l * d1Stride1]) * static_cast<A>(d2Row[l * d2Stride1]);
+    }
   }
   target[k * targetStride] = acc;
 }
@@ -612,16 +629,15 @@ static void csrSpMMCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr,
   SparseIndexOperand ci = sparseIndexOperand(colIdx, deviceId, stream);
   SparseIndexOperand rp = sparseIndexOperand(rowPtr, deviceId, stream);
   AccumulatorTarget<AccT> target = accumulatorTarget<AccT>(C, n, transposeA != 0, deviceId, stream, "csr_spmm");
+  dim3 grid, block;
+  unsigned int tileShared = 0;
+  sparseSpmmTileLaunchDims(rows, n, grid, block, tileShared);
   if (transposeA == 0) {
-    dim3 grid, block;
-    unsigned int tileShared = 0;
-    sparseSpmmTileLaunchDims(rows, n, grid, block, tileShared);
     csrSpMMKernel<X, Y, AccT><<<grid, block, tileShared, *stream>>>(
         vBuf, ci.data, rp.data, bBuf, target.data,
         rows, n, vStride, ci.stride, rp.stride, bStride0, bStride1, target.stride0, target.stride1);
   } else {
-    const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows);
-    csrSpMMTransposeKernel<X, Y, AccT><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+    csrSpMMTransposeKernel<X, Y, AccT><<<grid, block, tileShared, *stream>>>(
         vBuf, ci.data, rp.data, bBuf, target.data,
         rows, n, vStride, ci.stride, rp.stride, bStride0, bStride1, target.stride0, target.stride1);
   }

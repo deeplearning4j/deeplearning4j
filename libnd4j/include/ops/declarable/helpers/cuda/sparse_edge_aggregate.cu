@@ -49,6 +49,9 @@
 #include <types/bfloat16.h>
 #include <types/float16.h>
 
+#include <cstdint>
+#include <type_traits>
+
 namespace sd {
 namespace ops {
 namespace helpers {
@@ -91,15 +94,16 @@ static SD_KERNEL void csrEdgeAggregateKernel(
   const LongType eStart = static_cast<LongType>(rowPtr[row]);
   const LongType eEnd   = static_cast<LongType>(rowPtr[row + 1]);
   const LongType deg    = eEnd - eStart;
+  const LongType featEmOff = feat * ems1;
 
   X* o = oBuf + row * os0 + feat * os1;
 
   if (mode == 2) {
     // MAX
     if (deg == 0) { *o = static_cast<X>(0); return; }
-    X m = emBuf[eStart * ems0 + feat * ems1];
+    X m = emBuf[eStart * ems0 + featEmOff];
     for (LongType e = eStart + 1; e < eEnd; ++e) {
-      X v = emBuf[e * ems0 + feat * ems1];
+      X v = emBuf[e * ems0 + featEmOff];
       if (v > m) m = v;
     }
     *o = m;
@@ -110,12 +114,68 @@ static SD_KERNEL void csrEdgeAggregateKernel(
     using AccT = kernelspec::DoubleOrFloat32AccT<X>;
     AccT acc = static_cast<AccT>(0);
     for (LongType e = eStart; e < eEnd; ++e) {
-      acc += static_cast<AccT>(emBuf[e * ems0 + feat * ems1]);
+      acc += static_cast<AccT>(emBuf[e * ems0 + featEmOff]);
     }
     if (mode == 1 && deg > 0) {
       acc /= static_cast<AccT>(deg);
     }
     *o = static_cast<X>(acc);
+  }
+}
+
+template <typename I>
+static SD_KERNEL void csrEdgeAggregateFloat4Kernel(
+    const I*      rowPtr,
+    const float4* em4,
+    float4*       o4,
+    LongType      rows,
+    LongType      vecF,
+    LongType      ems0Vec,
+    LongType      os0Vec,
+    int           mode) {
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= rows * vecF) return;
+
+  const LongType row     = tid / vecF;
+  const LongType featVec = tid % vecF;
+
+  const LongType eStart = static_cast<LongType>(rowPtr[row]);
+  const LongType eEnd   = static_cast<LongType>(rowPtr[row + 1]);
+  const LongType deg    = eEnd - eStart;
+
+  float4* o = o4 + row * os0Vec + featVec;
+
+  if (mode == 2) {
+    if (deg == 0) {
+      *o = make_float4(0.f, 0.f, 0.f, 0.f);
+      return;
+    }
+    float4 m = em4[eStart * ems0Vec + featVec];
+    for (LongType e = eStart + 1; e < eEnd; ++e) {
+      const float4 v = em4[e * ems0Vec + featVec];
+      if (v.x > m.x) m.x = v.x;
+      if (v.y > m.y) m.y = v.y;
+      if (v.z > m.z) m.z = v.z;
+      if (v.w > m.w) m.w = v.w;
+    }
+    *o = m;
+  } else {
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (LongType e = eStart; e < eEnd; ++e) {
+      const float4 v = em4[e * ems0Vec + featVec];
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+    if (mode == 1 && deg > 0) {
+      const float d = static_cast<float>(deg);
+      acc.x /= d;
+      acc.y /= d;
+      acc.z /= d;
+      acc.w /= d;
+    }
+    *o = acc;
   }
 }
 
@@ -136,6 +196,19 @@ static void csrEdgeAggregateCuda_(NDArray& rowPtr, NDArray& edgeMsg, NDArray& ou
 
   const LongType total = rows * F;
   if (total == 0) return;
+
+  if constexpr (std::is_same<X, float>::value) {
+    if ((F & 3) == 0 && ems1 == 1 && os1 == 1 && (ems0 & 3) == 0 && (os0 & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(emBuf) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(oBuf) & 15u) == 0u)) {
+      const LongType vecF = F >> 2;
+      const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows * vecF);
+      csrEdgeAggregateFloat4Kernel<I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+          rpBuf, reinterpret_cast<const float4*>(emBuf), reinterpret_cast<float4*>(oBuf),
+          rows, vecF, ems0 >> 2, os0 >> 2, mode);
+      return;
+    }
+  }
 
   const dim3 launchDims = sparseItemLaunchDims("sparse_map", total);
 
@@ -191,27 +264,84 @@ static SD_KERNEL void csrEdgeAggregateBpKernel(
   if (deg == 0) return;
 
   const X g = goBuf[row * gos0 + feat * gos1];
+  const LongType featDeOff = feat * des1;
 
   if (mode == 2) {
     // MAX backward: recompute argmax edge for this (row, feat) cell
+    const LongType featEmOff = feat * ems1;
     LongType argmaxE = eStart;
-    X        maxVal  = emBuf[eStart * ems0 + feat * ems1];
+    X        maxVal  = emBuf[eStart * ems0 + featEmOff];
     for (LongType e = eStart + 1; e < eEnd; ++e) {
-      X v = emBuf[e * ems0 + feat * ems1];
+      X v = emBuf[e * ems0 + featEmOff];
       if (v > maxVal) { maxVal = v; argmaxE = e; }
     }
     // No race: argmax edge is in this row's exclusive range
-    deBuf[argmaxE * des0 + feat * des1] = g;
+    deBuf[argmaxE * des0 + featDeOff] = g;
   } else if (mode == 1) {
     // MEAN backward
     const X scale = g / static_cast<X>(deg);
     for (LongType e = eStart; e < eEnd; ++e) {
-      deBuf[e * des0 + feat * des1] = scale;
+      deBuf[e * des0 + featDeOff] = scale;
     }
   } else {
     // SUM backward
     for (LongType e = eStart; e < eEnd; ++e) {
-      deBuf[e * des0 + feat * des1] = g;
+      deBuf[e * des0 + featDeOff] = g;
+    }
+  }
+}
+
+template <typename I>
+static SD_KERNEL void csrEdgeAggregateBpFloat4Kernel(
+    const I*      rowPtr,
+    const float4* em4,
+    const float4* go4,
+    float*        deBuf,
+    float4*       de4,
+    LongType      rows,
+    LongType      vecF,
+    LongType      ems0Vec,
+    LongType      gos0Vec,
+    LongType      des0,
+    LongType      des0Vec,
+    int           mode) {
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= rows * vecF) return;
+
+  const LongType row     = tid / vecF;
+  const LongType featVec = tid % vecF;
+
+  const LongType eStart = static_cast<LongType>(rowPtr[row]);
+  const LongType eEnd   = static_cast<LongType>(rowPtr[row + 1]);
+  const LongType deg    = eEnd - eStart;
+  if (deg == 0) return;
+
+  const float4 g = go4[row * gos0Vec + featVec];
+
+  if (mode == 2) {
+    LongType a0 = eStart, a1 = eStart, a2 = eStart, a3 = eStart;
+    float4 m = em4[eStart * ems0Vec + featVec];
+    for (LongType e = eStart + 1; e < eEnd; ++e) {
+      const float4 v = em4[e * ems0Vec + featVec];
+      if (v.x > m.x) { m.x = v.x; a0 = e; }
+      if (v.y > m.y) { m.y = v.y; a1 = e; }
+      if (v.z > m.z) { m.z = v.z; a2 = e; }
+      if (v.w > m.w) { m.w = v.w; a3 = e; }
+    }
+    const LongType f0 = featVec << 2;
+    deBuf[a0 * des0 + f0 + 0] = g.x;
+    deBuf[a1 * des0 + f0 + 1] = g.y;
+    deBuf[a2 * des0 + f0 + 2] = g.z;
+    deBuf[a3 * des0 + f0 + 3] = g.w;
+  } else if (mode == 1) {
+    const float d = static_cast<float>(deg);
+    const float4 s = make_float4(g.x / d, g.y / d, g.z / d, g.w / d);
+    for (LongType e = eStart; e < eEnd; ++e) {
+      de4[e * des0Vec + featVec] = s;
+    }
+  } else {
+    for (LongType e = eStart; e < eEnd; ++e) {
+      de4[e * des0Vec + featVec] = g;
     }
   }
 }
@@ -246,6 +376,22 @@ static void csrEdgeAggregateBpCuda_(NDArray& rowPtr, NDArray& edgeMsg,
 
   const LongType total = rows * F;
   if (total == 0) return;
+
+  if constexpr (std::is_same<X, float>::value) {
+    if ((F & 3) == 0 && ems1 == 1 && gos1 == 1 && des1 == 1 &&
+        (ems0 & 3) == 0 && (gos0 & 3) == 0 && (des0 & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(emBuf) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(goBuf) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(deBuf) & 15u) == 0u)) {
+      const LongType vecF = F >> 2;
+      const dim3 launchDims = sparseItemLaunchDims("sparse_map", rows * vecF);
+      csrEdgeAggregateBpFloat4Kernel<I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+          rpBuf, reinterpret_cast<const float4*>(emBuf), reinterpret_cast<const float4*>(goBuf),
+          deBuf, reinterpret_cast<float4*>(deBuf),
+          rows, vecF, ems0 >> 2, gos0 >> 2, des0, des0 >> 2, mode);
+      return;
+    }
+  }
 
   const dim3 launchDims = sparseItemLaunchDims("sparse_map", total);
 
