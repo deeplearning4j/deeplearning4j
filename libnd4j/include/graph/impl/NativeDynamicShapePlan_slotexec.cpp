@@ -1640,14 +1640,24 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     VerifiedExtraInput extra[kMaxFastViewExtraInputs];
     bool valid = false;
   };
+  struct FastViewMeta {
+    int stepIdx = -1;
+    int outSi0 = -1;
+    int in0SrcIdx = -1;
+    int targetDeviceId = -1;
+    int numExtra = 0;
+    int extraSrcIdx[kMaxFastViewExtraInputs] = {};
+    uint8_t hasViewOffsetFn = 0;
+    uint8_t needsExtraInputCheck = 0;
+    uint8_t allowFastViewIdentity = 0;
+  };
   struct CachedViewSlotsEntry {
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
     int numSlots = 0;
     int startSlot = 0;
     int endSlot = 0;
-    std::vector<int> viewSlots;
-    std::vector<uint8_t> hasViewOffsetFn;
+    std::vector<FastViewMeta> viewMeta;
     std::vector<VerifiedViewIdentity> verified;
   };
   static thread_local std::vector<CachedViewSlotsEntry> tl_viewSlotsCache;
@@ -1668,24 +1678,65 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     entry.endSlot = seg.def.endSlot;
     for (int stepIdx = seg.def.startSlot;
          stepIdx <= seg.def.endSlot && stepIdx < numSlots_; stepIdx++) {
-      if (slots_[stepIdx].isViewCapableOp() && slots_[stepIdx].wiring.numOutputs > 0) {
-        entry.viewSlots.push_back(stepIdx);
-        auto* opDesc = slots_[stepIdx].ident.op != nullptr ? slots_[stepIdx].ident.op->getOpDescriptor() : nullptr;
-        entry.hasViewOffsetFn.push_back(
-            (opDesc != nullptr && opDesc->getViewOffsetFn() != nullptr) ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0));
+      const NativeSlot& s = slots_[stepIdx];
+      if (s.isViewCapableOp() && s.wiring.numOutputs > 0) {
+        FastViewMeta meta{};
+        meta.stepIdx = stepIdx;
+        meta.targetDeviceId = s.targetDeviceId;
+        auto* opDesc = s.ident.op != nullptr ? s.ident.op->getOpDescriptor() : nullptr;
+        const bool hasOffsetFn = (opDesc != nullptr && opDesc->getViewOffsetFn() != nullptr);
+        meta.hasViewOffsetFn = hasOffsetFn ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+        const bool singleOut = (s.wiring.numOutputs == 1 && s.wiring.outputSlotIndices != nullptr);
+        const bool hasIn = (s.wiring.numInputs >= 1 && s.wiring.inputSourceIndices != nullptr);
+        if (singleOut) meta.outSi0 = s.wiring.outputSlotIndices[0];
+        if (hasIn) meta.in0SrcIdx = s.wiring.inputSourceIndices[0];
+        const bool needsExtra = s.hasValueDependentShape() && hasOffsetFn && s.wiring.numInputs > 1;
+        meta.needsExtraInputCheck = needsExtra ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+        const bool allowFast = singleOut && hasIn &&
+            (!needsExtra || (s.wiring.numInputs <= 1 + kMaxFastViewExtraInputs));
+        meta.allowFastViewIdentity = allowFast ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+        if (needsExtra && allowFast) {
+          meta.numExtra = s.wiring.numInputs - 1;
+          for (int ei = 0; ei < meta.numExtra; ++ei) {
+            meta.extraSrcIdx[ei] = s.wiring.inputSourceIndices[ei + 1];
+          }
+        }
+        entry.viewMeta.push_back(meta);
       }
     }
-    entry.verified.resize(entry.viewSlots.size());
+    entry.verified.resize(entry.viewMeta.size());
     if (tl_viewSlotsCache.size() >= 64) tl_viewSlotsCache.clear();
     tl_viewSlotsCache.push_back(std::move(entry));
     viewEntry = &tl_viewSlotsCache.back();
   }
   const bool hasMigrationBuffers = !migrationBuffers_.empty();
+  NDArray** const resolvedExtTable =
+      (stagingMaintainedThisExec_ && effectiveExternals_ != nullptr && numExternalInputs_ >= numExt)
+          ? effectiveExternals_ : externalArrays;
+  auto resolveFast = [&](int srcIdx) -> NDArray* {
+    if (srcIdx >= 0) {
+      return (srcIdx < totalOutputSlots_) ? outputSlots_[srcIdx] : nullptr;
+    }
+    const int extIdx = -(srcIdx + 1);
+    return (resolvedExtTable != nullptr && extIdx < numExt) ? resolvedExtTable[extIdx] : nullptr;
+  };
 
-  for (size_t viIdx = 0; viIdx < viewEntry->viewSlots.size(); ++viIdx) {
-    const int stepIdx = viewEntry->viewSlots[viIdx];
+  const size_t nViewSlots = viewEntry->viewMeta.size();
+  for (size_t viIdx = 0; viIdx < nViewSlots; ++viIdx) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (viIdx + 2 < nViewSlots) {
+      const auto& nextMeta = viewEntry->viewMeta[viIdx + 2];
+      __builtin_prefetch(&slots_[nextMeta.stepIdx], 0, 1);
+      if (nextMeta.outSi0 >= 0 && nextMeta.outSi0 < totalOutputSlots_) {
+        NDArray* nextOut = outputSlots_[nextMeta.outSi0];
+        if (nextOut != nullptr) __builtin_prefetch(nextOut, 0, 1);
+      }
+    }
+#endif
+    const FastViewMeta& meta = viewEntry->viewMeta[viIdx];
+    const int stepIdx = meta.stepIdx;
     NativeSlot& slot = slots_[stepIdx];
-    const bool slotHasViewOffsetFn = viewEntry->hasViewOffsetFn[viIdx] != 0;
+    const bool slotHasViewOffsetFn = meta.hasViewOffsetFn != 0;
     VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
 
     // Fast path for stable single-output view slots whose inputs have no migration
@@ -1697,25 +1748,21 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     //    begin/end/strides), view validity depends on (input0, cached, cachedOutShape)
     //    PLUS exact unchanged (arr, db, shape, offset, contentGeneration, lastWriteTick)
     //    on extra inputs 1..numInputs-1.
-    const int fastIn0SrcIdx = slot.wiring.numInputs >= 1 ? slot.wiring.inputSourceIndices[0] : -1;
     const bool input0HasMigration =
-        hasMigrationBuffers && fastIn0SrcIdx >= 0 && slot.targetDeviceId >= 0 &&
-        migrationBuffers_.find((static_cast<uint64_t>(slot.targetDeviceId) << 32) |
-                               static_cast<uint32_t>(fastIn0SrcIdx)) != migrationBuffers_.end();
-    const bool needsExtraInputCheck =
-        slot.hasValueDependentShape() && slotHasViewOffsetFn && slot.wiring.numInputs > 1;
-    const bool allowFastViewIdentity =
-        !needsExtraInputCheck || (slot.wiring.numInputs <= 1 + kMaxFastViewExtraInputs);
+        hasMigrationBuffers && meta.in0SrcIdx >= 0 && meta.targetDeviceId >= 0 &&
+        migrationBuffers_.find((static_cast<uint64_t>(meta.targetDeviceId) << 32) |
+                               static_cast<uint32_t>(meta.in0SrcIdx)) != migrationBuffers_.end();
+    const bool needsExtraInputCheck = meta.needsExtraInputCheck != 0;
+    const bool allowFastViewIdentity = meta.allowFastViewIdentity != 0;
     if (!input0HasMigration && vIdent.valid && allowFastViewIdentity &&
-        slot.slotPhase.isViewProducer && slot.wiring.numOutputs == 1 &&
-        slot.wiring.numInputs >= 1) {
-      const int outSi0 = slot.wiring.outputSlotIndices[0];
+        slot.slotPhase.isViewProducer) {
+      const int outSi0 = meta.outSi0;
       const LongType* curCachedOutShape =
           (slot.shapeCacheValid() && !slot.shapeCache.cachedOutputShapes.empty())
               ? slot.shapeCache.cachedOutputShapes[0] : nullptr;
       if (outSi0 >= 0 && outSi0 < totalOutputSlots_ &&
           curCachedOutShape != nullptr && curCachedOutShape == vIdent.cachedOutShape) {
-        NDArray* fastIn0 = resolveViewInput(slot.wiring.inputSourceIndices[0], externalArrays, numExt);
+        NDArray* fastIn0 = resolveFast(meta.in0SrcIdx);
         NDArray* fastCached = outputSlots_[outSi0];
         if (fastIn0 == vIdent.input0 && fastCached == vIdent.cached &&
             fastIn0 != nullptr && fastCached != nullptr) {
@@ -1727,19 +1774,19 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
               fastCached->shapeInfo() == vIdent.cachedShape && fastCached->offset() == vIdent.cachedOffset) {
             bool extrasMatch = true;
             if (needsExtraInputCheck) {
-              const int expectedExtra = slot.wiring.numInputs - 1;
+              const int expectedExtra = meta.numExtra;
               if (vIdent.numExtraInputs != expectedExtra) {
                 extrasMatch = false;
               } else {
                 for (int ei = 0; ei < expectedExtra; ++ei) {
-                  const int eSrcIdx = slot.wiring.inputSourceIndices[ei + 1];
-                  if (hasMigrationBuffers && eSrcIdx >= 0 && slot.targetDeviceId >= 0 &&
-                      migrationBuffers_.find((static_cast<uint64_t>(slot.targetDeviceId) << 32) |
+                  const int eSrcIdx = meta.extraSrcIdx[ei];
+                  if (hasMigrationBuffers && eSrcIdx >= 0 && meta.targetDeviceId >= 0 &&
+                      migrationBuffers_.find((static_cast<uint64_t>(meta.targetDeviceId) << 32) |
                                              static_cast<uint32_t>(eSrcIdx)) != migrationBuffers_.end()) {
                     extrasMatch = false;
                     break;
                   }
-                  NDArray* curExtra = resolveViewInput(eSrcIdx, externalArrays, numExt);
+                  NDArray* curExtra = resolveFast(eSrcIdx);
                   const auto& ve = vIdent.extra[ei];
                   if (curExtra != ve.arr || curExtra == nullptr) {
                     extrasMatch = false;

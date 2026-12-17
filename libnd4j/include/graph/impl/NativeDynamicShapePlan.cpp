@@ -15119,8 +15119,10 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
 #ifdef SD_CUDA
   // Captures and staging replicas were released above; baked baselines would
   // name freed or recycled storage in the next lifetime.
+  extern void dspBumpManagedExtAddrMapEpoch();
   managedExtBakedAddrs_.clear();
   managedExtLastLiveAddrs_.clear();
+  dspBumpManagedExtAddrMapEpoch();
 #endif
 
   // Clear protected weight buffers so they're rebuilt from the next session's
