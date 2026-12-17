@@ -574,16 +574,16 @@ SD_KERNEL void gatedDeltaRuleSplitSequenceKernel(
     }
 }
 
-// Register-resident split-row fast path (Parts=8 for D_k in {64, 128, 256}):
+// Register-resident split-row fast path (Parts=16 for D_k in {128, 256}, Parts=8 for D_k=64):
 // Keeps each lane's PartRows state elements in registers across all L timesteps
 // (zero shared-memory state traffic during dot/update/dot), uses coalesced uint4
-// staging through shared memory for stateIn, prefixOut, and stateTarget, and
-// saturates GPU SMs with SM-aware column tiling. Arithmetic is a complete
-// balanced pairwise binary subtree per lane + left-to-right butterfly combine,
-// bit-identical to gatedDeltaCudaReproducibleDot.
+// staging through shared memory for stateIn, prefixOut (streaming __stcs to avoid
+// evicting L2 weights), and stateTarget, double-buffers k/q/expGate across steps to
+// cut barriers, and targets >= 2*smCount blocks for 8+ warps/SM occupancy.
+// Arithmetic is a complete balanced pairwise binary subtree per lane + left-to-right
+// butterfly combine, bit-identical to gatedDeltaCudaReproducibleDot.
 static constexpr int kGdrRegParts = 8;
-// 4 AccT elements = 16B for float, 32B for double (always 16B-aligned for uint4),
-// and puts all 8 parts into distinct 32-way shared-memory banks (0,4,8,12,16,20,24,28).
+// 4 AccT elements = 16B for float, 32B for double (always 16B-aligned for uint4).
 static constexpr int kGdrRegPartPad = 4;
 
 template <typename AccT, int PartRows>
@@ -615,6 +615,17 @@ static SD_DEVICE SD_INLINE AccT gatedDeltaCombinePartsExact(AccT partRoot, int p
             : reproducible::add<AccT>(partRoot, other);
     }
     return partRoot;
+}
+
+static SD_DEVICE SD_INLINE void gatedDeltaStreamStoreWord(void* dst, const uint4 w) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(dst), "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w)
+                 : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) = w;
+#endif
 }
 
 template <typename T, int Parts, int PartRows>
@@ -653,10 +664,16 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
 
     extern __shared__ SD_ALIGN32 unsigned char gatedDeltaSharedStorage[];
     AccT* tileState = reinterpret_cast<AccT*>(gatedDeltaSharedStorage);
-    AccT* kShared = tileState + Parts * partStride;  // [kDepth]
-    AccT* qShared = kShared + kDepth;                // [kDepth]
+    AccT* kSharedBuf[2] = {
+        tileState + Parts * partStride,
+        tileState + Parts * partStride + 2 * kDepth
+    };
+    AccT* qSharedBuf[2] = {
+        kSharedBuf[0] + kDepth,
+        kSharedBuf[1] + kDepth
+    };
     const LongType headOffset = (b * H + h) * kDepth * D_v;
-    __shared__ AccT expGateShared;
+    __shared__ AccT expGateShared[2];
 
     const int part = static_cast<int>(threadIdx.x % Parts);
     const LongType c = threadIdx.x / Parts;
@@ -680,36 +697,46 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
         return tileState + row * tileColumns + (row / PartRows) * kGdrRegPartPad;
     };
 
+    const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
+    const LongType qkHead = h / qkGroup;
+
+    auto stageStepInputs = [&](LongType step, int slot) {
+        const bool stepUpdates = step < effectiveLen;
+        if (threadIdx.x == 0) {
+            expGateShared[slot] = stepUpdates
+                ? reproducible::exp<AccT>(
+                    static_cast<AccT>(gateArr[b * gS0 + step * gS1 + h * gS2]))
+                : static_cast<AccT>(1);
+        }
+        const LongType kBase = b * kS0 + step * kS1 + qkHead * kS2;
+        const LongType qBase = b * qS0 + step * qS1 + qkHead * qS2;
+        AccT* kDst = kSharedBuf[slot];
+        AccT* qDst = qSharedBuf[slot];
+        for (int dk = static_cast<int>(threadIdx.x); dk < kDepth; dk += static_cast<int>(blockDim.x)) {
+            if (stepUpdates) kDst[dk] = static_cast<AccT>(k[kBase + dk * kS3]);
+            qDst[dk] = static_cast<AccT>(q[qBase + dk * qS3]);
+        }
+    };
+
     AccT regCol[PartRows];
-    if (wordTile) {
-        if (stateIn != nullptr) {
-            for (int rowBase = wordRow; rowBase < kDepth; rowBase += kGdrWordBatch * rowStep) {
-                uint4 words[kGdrWordBatch];
-                #pragma unroll
-                for (int i = 0; i < kGdrWordBatch; ++i) {
-                    const int row = rowBase + i * rowStep;
-                    if (row < kDepth) {
-                        words[i] = *reinterpret_cast<const uint4*>(
-                            stateIn + headOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn);
-                    }
-                }
-                #pragma unroll
-                for (int i = 0; i < kGdrWordBatch; ++i) {
-                    const int row = rowBase + i * rowStep;
-                    if (row < kDepth) {
-                        gatedDeltaStoreSharedWord<T>(words[i], sharedRow(row) + wordColumn);
-                    }
+    const bool loadStateViaShared = wordTile && stateIn != nullptr;
+    if (loadStateViaShared) {
+        for (int rowBase = wordRow; rowBase < kDepth; rowBase += kGdrWordBatch * rowStep) {
+            uint4 words[kGdrWordBatch];
+            #pragma unroll
+            for (int i = 0; i < kGdrWordBatch; ++i) {
+                const int row = rowBase + i * rowStep;
+                if (row < kDepth) {
+                    words[i] = *reinterpret_cast<const uint4*>(
+                        stateIn + headOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn);
                 }
             }
-            __syncthreads();
             #pragma unroll
-            for (int r = 0; r < PartRows; ++r) {
-                regCol[r] = column[r * tileColumns];
-            }
-        } else {
-            #pragma unroll
-            for (int r = 0; r < PartRows; ++r) {
-                regCol[r] = static_cast<AccT>(0);
+            for (int i = 0; i < kGdrWordBatch; ++i) {
+                const int row = rowBase + i * rowStep;
+                if (row < kDepth) {
+                    gatedDeltaStoreSharedWord<T>(words[i], sharedRow(row) + wordColumn);
+                }
             }
         }
     } else if (stateIn != nullptr) {
@@ -725,27 +752,25 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
         }
     }
 
-    const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
-    const LongType qkHead = h / qkGroup;
-    for (LongType t = 0; t < L; ++t) {
-        const bool updateState = t < effectiveLen;
-        if (threadIdx.x == 0) {
-            expGateShared = updateState
-                ? reproducible::exp<AccT>(
-                    static_cast<AccT>(gateArr[b * gS0 + t * gS1 + h * gS2]))
-                : static_cast<AccT>(1);
-        }
-        const LongType kBase = b * kS0 + t * kS1 + qkHead * kS2;
-        const LongType qBase = b * qS0 + t * qS1 + qkHead * qS2;
-        for (int dk = static_cast<int>(threadIdx.x); dk < kDepth; dk += static_cast<int>(blockDim.x)) {
-            if (updateState) kShared[dk] = static_cast<AccT>(k[kBase + dk * kS3]);
-            qShared[dk] = static_cast<AccT>(q[qBase + dk * qS3]);
-        }
+    if (L > 0) {
+        stageStepInputs(0, 0);
+    }
+    if (loadStateViaShared || L > 0) {
         __syncthreads();
+    }
+    if (loadStateViaShared) {
+        #pragma unroll
+        for (int r = 0; r < PartRows; ++r) {
+            regCol[r] = column[r * tileColumns];
+        }
+    }
 
-        const AccT expGate = expGateShared;
-        const AccT* kPart = kShared + firstRow;
-        const AccT* qPart = qShared + firstRow;
+    for (LongType t = 0; t < L; ++t) {
+        const int curSlot = static_cast<int>(t & 1);
+        const bool updateState = t < effectiveLen;
+        const AccT expGate = expGateShared[curSlot];
+        const AccT* kPart = kSharedBuf[curSlot] + firstRow;
+        const AccT* qPart = qSharedBuf[curSlot] + firstRow;
 
         if (updateState) {
             const AccT betaValue = static_cast<AccT>(betaArr[b * bS0 + t * bS1 + h * bS2]);
@@ -761,27 +786,6 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
                     reproducible::multiply<AccT>(expGate, regCol[r]),
                     reproducible::multiply<AccT>(betaDelta, kPart[r]));
             }
-            if (prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
-                const LongType prefixHeadOffset = ((t * B + b) * H + h) * kDepth * D_v;
-                if (prefixWordAligned) {
-                    #pragma unroll
-                    for (int r = 0; r < PartRows; ++r) {
-                        column[r * tileColumns] = regCol[r];
-                    }
-                    __syncthreads();
-                    for (int row = wordRow; row < kDepth; row += rowStep) {
-                        *reinterpret_cast<uint4*>(
-                            prefixOut + prefixHeadOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn) =
-                            gatedDeltaLoadSharedWord<T>(sharedRow(row) + wordColumn);
-                    }
-                } else {
-                    T* prefixColumn = prefixOut + prefixHeadOffset + static_cast<LongType>(firstRow) * D_v + dv;
-                    #pragma unroll
-                    for (int r = 0; r < PartRows; ++r) {
-                        prefixColumn[static_cast<LongType>(r) * D_v] = static_cast<T>(regCol[r]);
-                    }
-                }
-            }
         }
 
         const AccT outputValue = gatedDeltaCombinePartsExact<AccT, Parts>(
@@ -789,7 +793,31 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
         if (part == 0) {
             out[b * oS0 + t * oS1 + h * oS2 + dv * oS3] = static_cast<T>(outputValue);
         }
+
+        if (updateState && prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
+            const LongType prefixHeadOffset = ((t * B + b) * H + h) * kDepth * D_v;
+            if (prefixWordAligned) {
+                #pragma unroll
+                for (int r = 0; r < PartRows; ++r) {
+                    column[r * tileColumns] = regCol[r];
+                }
+                __syncthreads();
+                for (int row = wordRow; row < kDepth; row += rowStep) {
+                    gatedDeltaStreamStoreWord(
+                        prefixOut + prefixHeadOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn,
+                        gatedDeltaLoadSharedWord<T>(sharedRow(row) + wordColumn));
+                }
+            } else {
+                T* prefixColumn = prefixOut + prefixHeadOffset + static_cast<LongType>(firstRow) * D_v + dv;
+                #pragma unroll
+                for (int r = 0; r < PartRows; ++r) {
+                    prefixColumn[static_cast<LongType>(r) * D_v] = static_cast<T>(regCol[r]);
+                }
+            }
+        }
+
         if (t + 1 < L) {
+            stageStepInputs(t + 1, curSlot ^ 1);
             __syncthreads();
         }
     }
@@ -850,7 +878,7 @@ static void gdrEnsureDynamicSharedMemory(KernelFn kernel, size_t bytes, const ch
     }
 }
 
-template <typename T, int PartRows>
+template <typename T, int Parts, int PartRows>
 static bool tryLaunchGatedDeltaRuleSplitReg(
     const T* q, const T* k, const T* v,
     const T* betaArr, const T* gateArr, const LongType* actualLen,
@@ -865,42 +893,48 @@ static bool tryLaunchGatedDeltaRuleSplitReg(
     LongType oS0, LongType oS1, LongType oS2, LongType oS3,
     int maxSharedMemory, int smCount, unsigned int blockCap, cudaStream_t stream) {
     using AccT = typename simdOps::AggregateType<T>::type;
-    constexpr LongType kDepth = static_cast<LongType>(kGdrRegParts) * PartRows;
-    constexpr LongType kColumnsPerWarp = sd::device::WARP_SIZE / kGdrRegParts;  // 4
+    constexpr LongType kDepth = static_cast<LongType>(Parts) * PartRows;
+    constexpr LongType kColumnsPerWarp = sd::device::WARP_SIZE / Parts;
     constexpr LongType kWordElements = static_cast<LongType>(sizeof(uint4) / sizeof(T));
     const LongType maxColumns = static_cast<LongType>(blockCap / sd::device::WARP_SIZE) * kColumnsPerWarp;
     auto splitSharedBytes = [&](LongType columns) {
         const LongType partStride = PartRows * columns + kGdrRegPartPad;
-        return static_cast<size_t>(kGdrRegParts * partStride + 2 * kDepth) * sizeof(AccT);
+        return static_cast<size_t>(Parts * partStride + 4 * kDepth) * sizeof(AccT);
     };
 
-    // Choose the widest valid column tile that still launches at least smCount blocks
-    // (saturating all SMs) and keeps uint4 wordTile alignment whenever possible.
-    LongType chosenColumns = 0;
+    // Choose the widest word-aligned column tile that launches >= 2*smCount blocks
+    // (2+ concurrent blocks/SM to overlap __syncthreads() and HBM traffic), falling
+    // back to >= smCount blocks, then smallest word-aligned or valid tile.
+    LongType chosen2xSm = 0;
+    LongType chosen1xSm = 0;
     LongType smallestWordAligned = 0;
     LongType smallestValid = 0;
     for (LongType columns = maxColumns; columns >= kColumnsPerWarp; columns -= kColumnsPerWarp) {
         if (D_v % columns != 0 || splitSharedBytes(columns) > static_cast<size_t>(maxSharedMemory)) continue;
         const bool wordAligned = (columns % kWordElements == 0);
         const LongType blocks = B * H * (D_v / columns);
-        if (blocks >= static_cast<LongType>(smCount) && wordAligned) {
-            chosenColumns = columns;
-            break;
+        if (wordAligned) {
+            if (chosen2xSm == 0 && blocks >= static_cast<LongType>(smCount) * 2) {
+                chosen2xSm = columns;
+            }
+            if (chosen1xSm == 0 && blocks >= static_cast<LongType>(smCount)) {
+                chosen1xSm = columns;
+            }
+            smallestWordAligned = columns;
         }
-        if (wordAligned) smallestWordAligned = columns;
         smallestValid = columns;
     }
-    if (chosenColumns == 0) {
-        chosenColumns = smallestWordAligned != 0 ? smallestWordAligned : smallestValid;
-    }
+    LongType chosenColumns = chosen2xSm != 0 ? chosen2xSm
+                           : (chosen1xSm != 0 ? chosen1xSm
+                           : (smallestWordAligned != 0 ? smallestWordAligned : smallestValid));
     if (chosenColumns == 0) return false;
 
     const size_t splitBytes = splitSharedBytes(chosenColumns);
-    gdrEnsureDynamicSharedMemory(gatedDeltaRuleSplitRegKernel<T, kGdrRegParts, PartRows>,
+    gdrEnsureDynamicSharedMemory(gatedDeltaRuleSplitRegKernel<T, Parts, PartRows>,
                                  splitBytes, "gatedDeltaRuleSplitRegKernel shared-memory opt-in failed");
-    gatedDeltaRuleSplitRegKernel<T, kGdrRegParts, PartRows>
+    gatedDeltaRuleSplitRegKernel<T, Parts, PartRows>
         <<<static_cast<unsigned int>(B * H * (D_v / chosenColumns)),
-           static_cast<unsigned int>(chosenColumns * kGdrRegParts),
+           static_cast<unsigned int>(chosenColumns * Parts),
            splitBytes, stream>>>(
             q, k, v, betaArr, gateArr, actualLen, stateIn, stateOut, commitFlag, out,
             prefixOut, prefixW,
@@ -959,9 +993,10 @@ static void launchGatedDeltaRule(
     gdrDeviceLimits(sd::AffinityManager::currentDeviceId(), maxSharedMemory, smCount);
     const unsigned int splitBlockCap = gdrSplitBlockCap();
 
-    // Register-resident 8-part fast path for standard LLM head dimensions (64, 128, 256).
+    // Register-resident fast path for standard LLM head dimensions (64, 128, 256).
+    // Parts=16 for D_k in {128, 256} doubles warps/SM (8 vs 4) and halves regCol[].
     if (D_k == 128 &&
-        tryLaunchGatedDeltaRuleSplitReg<T, 16>(
+        tryLaunchGatedDeltaRuleSplitReg<T, 16, 8>(
             q, k, v, betaArr, gateArr, actualLen, stateIn, stateOut, commitFlag, out,
             prefixOut, prefixW, B, L, H, D_v,
             qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
@@ -970,7 +1005,7 @@ static void launchGatedDeltaRule(
         return;
     }
     if (D_k == 64 &&
-        tryLaunchGatedDeltaRuleSplitReg<T, 8>(
+        tryLaunchGatedDeltaRuleSplitReg<T, 8, 8>(
             q, k, v, betaArr, gateArr, actualLen, stateIn, stateOut, commitFlag, out,
             prefixOut, prefixW, B, L, H, D_v,
             qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
@@ -979,7 +1014,7 @@ static void launchGatedDeltaRule(
         return;
     }
     if (D_k == 256 &&
-        tryLaunchGatedDeltaRuleSplitReg<T, 32>(
+        tryLaunchGatedDeltaRuleSplitReg<T, 16, 16>(
             q, k, v, betaArr, gateArr, actualLen, stateIn, stateOut, commitFlag, out,
             prefixOut, prefixW, B, L, H, D_v,
             qkGroup, qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
