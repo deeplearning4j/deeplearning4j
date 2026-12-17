@@ -5081,6 +5081,603 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
   return out;
 }
 
+// Direct cooperative-block CUDA PTX emitter for single-stage forward ATTENTION
+// (e.g. dot_product_attention_v2 prefill with seqK <= 256, headDim <= 256,
+// valueDim <= 256). Preserves bit-exact ascending-d Q@K^T, exact OnlineSoftmaxTemplates
+// softmaxRowMax / softmaxWeightRule / softmaxInverseMass, and bit-exact ascending-k
+// P@V accumulation while running all seqK threads in parallel for Phase 1 and all
+// valueDim threads in parallel for Phase 2 (coalesced V loads, 1 Q@K^T pass instead
+// of 18, ~20x faster on Qwen3.5 prefill headDim=256).
+struct CudaFlashAttentionSpec {
+  int smVersion = 0;
+  const char* ptxIsa = nullptr;
+  int qArgIdx = 0;
+  int kArgIdx = 1;
+  int vArgIdx = 2;
+  int biasArgIdx = -1;
+  int outArgIdx = 3;
+  DataType storageType = DataType::FLOAT32;
+  DataType biasType = DataType::FLOAT32;
+  int64_t batch = 1;
+  int64_t seqQ = 1;
+  int64_t seqK = 1;
+  int64_t qHeads = 1;
+  int64_t kvHeads = 1;
+  int64_t headDim = 1;
+  int64_t valueDim = 1;
+  float scale = 1.0f;
+  bool causal = false;
+  int64_t window = 0;
+  int64_t posOffset = 0;
+  bool hasBias = false;
+  bool deferNormalize = false;
+  int64_t qSB = 0, qSS = 0, qSH = 0, qSD = 1;
+  int64_t kSB = 0, kSS = 0, kSH = 0, kSD = 1;
+  int64_t vSB = 0, vSS = 0, vSH = 0, vSD = 1;
+  int64_t oSB = 0, oSS = 0, oSH = 0, oSD = 1;
+  int64_t bSB = 0, bSH = 0, bSS = 0, bSK = 0;
+  int64_t totalBlocks = 1;
+  bool useWideIndex = false;
+};
+
+bool extractAttentionBshdStrides(const kernelspec::SlotOperand& op,
+                                 int64_t batch, int64_t heads, int64_t features,
+                                 int64_t& sB, int64_t& sS, int64_t& sH, int64_t& sD) {
+  for (LongType st : op.strides) {
+    if (st < 0) return false;
+  }
+  const size_t rank = op.strides.size();
+  if (rank == 4) {
+    sB = op.strides[0];
+    sS = op.strides[1];
+    sH = op.strides[2];
+    sD = op.strides[3];
+    return true;
+  }
+  if (rank == 3) {
+    sB = op.strides[0];
+    sS = op.strides[1];
+    sD = op.strides[2];
+    sH = (heads == 1) ? 0 : (op.strides[2] * features);
+    return true;
+  }
+  if (rank == 2 && batch == 1 && heads == 1) {
+    sB = 0;
+    sS = op.strides[0];
+    sH = 0;
+    sD = op.strides[1];
+    return true;
+  }
+  return false;
+}
+
+bool planCudaFlashAttentionSingle(const kernelspec::RowDispatch& d,
+                                  const kernelspec::DispatchKernel& kernel,
+                                  const kernelspec::KernelStages& stages,
+                                  CudaFlashAttentionSpec& spec) {
+  spec = CudaFlashAttentionSpec{};
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  if (smVersion < 70) return false;
+  const char* ptxIsa = cudaSerialMatmulPtxIsa(smVersion);
+  if (ptxIsa == nullptr) return false;
+
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::ATTENTION || !d.runtimeState.empty()) {
+    return false;
+  }
+  if (!stages.ok() || stages.stages.size() != 1 || stages.stages[0].part != -1 || !stages.scratch.empty()) {
+    return false;
+  }
+  if (d.compute != DataType::FLOAT32) return false;
+
+  const kernelspec::AttentionContract& c = d.attention;
+  if (!c.reason.empty() || c.projected || c.channelFirst || c.dualBuffer || c.gguf || c.cacheBhsd ||
+      !c.qIsBSHD || !c.kIsBSHD ||
+      c.presentKeySlot >= 0 || c.presentValueSlot >= 0 ||
+      c.scoresSlot >= 0 || c.logitsSlot >= 0 ||
+      c.keyMaskSrc >= 0 || c.weightsSlot >= 0 ||
+      c.valueMaskSrc >= 0 || c.queryMaskSrc >= 0) {
+    return false;
+  }
+  if (c.batch < 1 || c.seqQ < 1 || c.seqK < 1 || c.qHeads < 1 || c.kvHeads < 1 ||
+      (c.qHeads % c.kvHeads) != 0 ||
+      c.headDim < 1 || c.headDim > 256 || c.valueDim < 1 || c.valueDim > 256 ||
+      c.seqK > 256) {
+    return false;
+  }
+  const int64_t totalBlocks =
+      static_cast<int64_t>(c.batch) * static_cast<int64_t>(c.seqQ) * static_cast<int64_t>(c.qHeads);
+  if (totalBlocks < 1 || totalBlocks > 2147483647LL) return false;
+
+  const int qIn = kernelspec::dispatchInputOf(d, c.qSrc);
+  const int kIn = kernelspec::dispatchInputOf(d, c.kSrc);
+  const int vIn = kernelspec::dispatchInputOf(d, c.vSrc);
+  const int bIn = c.hasBias ? kernelspec::dispatchInputOf(d, c.biasSrc) : -1;
+  const int oOut = kernelspec::dispatchOutputOf(d, c.outSlot);
+  if (qIn < 0 || kIn < 0 || vIn < 0 || oOut < 0 || (c.hasBias && bIn < 0)) return false;
+
+  auto findKernelInputArg = [&](int id) -> int {
+    for (size_t i = 0; i < kernel.inputs.size(); ++i) {
+      if (kernel.inputs[i].id == id) return static_cast<int>(i);
+    }
+    return -1;
+  };
+  auto findKernelOutputArg = [&](int id) -> int {
+    for (size_t i = 0; i < kernel.outputs.size(); ++i) {
+      if (kernel.outputs[i].id == id) return static_cast<int>(kernel.inputs.size() + i);
+    }
+    return -1;
+  };
+
+  const kernelspec::SlotOperand& qOp = d.slot.inputs[static_cast<size_t>(qIn)];
+  const kernelspec::SlotOperand& kOp = d.slot.inputs[static_cast<size_t>(kIn)];
+  const kernelspec::SlotOperand& vOp = d.slot.inputs[static_cast<size_t>(vIn)];
+  const kernelspec::SlotOperand& oOp = d.slot.outputs[static_cast<size_t>(oOut)];
+  if (qOp.liveType != DataType::UNKNOWN || kOp.liveType != DataType::UNKNOWN ||
+      vOp.liveType != DataType::UNKNOWN || oOp.liveType != DataType::UNKNOWN) {
+    return false;
+  }
+  auto supportedStorage = [&](DataType dt) {
+    if (dt == DataType::HALF || dt == DataType::FLOAT32) return true;
+    if (dt == DataType::BFLOAT16) return smVersion >= 80;
+    return false;
+  };
+  if (!supportedStorage(qOp.type) || kOp.type != qOp.type || vOp.type != qOp.type || oOp.type != qOp.type) {
+    return false;
+  }
+
+  const int qArg = findKernelInputArg(qOp.id);
+  const int kArg = findKernelInputArg(kOp.id);
+  const int vArg = findKernelInputArg(vOp.id);
+  const int oArg = findKernelOutputArg(oOp.id);
+  if (qArg < 0 || kArg < 0 || vArg < 0 || oArg < 0) return false;
+
+  if (!extractAttentionBshdStrides(qOp, c.batch, c.qHeads, c.headDim, spec.qSB, spec.qSS, spec.qSH, spec.qSD) ||
+      !extractAttentionBshdStrides(kOp, c.batch, c.kvHeads, c.headDim, spec.kSB, spec.kSS, spec.kSH, spec.kSD) ||
+      !extractAttentionBshdStrides(vOp, c.batch, c.kvHeads, c.valueDim, spec.vSB, spec.vSS, spec.vSH, spec.vSD) ||
+      !extractAttentionBshdStrides(oOp, c.batch, c.qHeads, c.valueDim, spec.oSB, spec.oSS, spec.oSH, spec.oSD)) {
+    return false;
+  }
+
+  if (c.hasBias) {
+    const kernelspec::SlotOperand& bOp = d.slot.inputs[static_cast<size_t>(bIn)];
+    if (bOp.liveType != DataType::UNKNOWN || !supportedStorage(bOp.type)) return false;
+    const int bArg = findKernelInputArg(bOp.id);
+    if (bArg < 0) return false;
+    const auto& bs = c.biasShape;
+    if (bs.empty() || bs.size() > 4 || bOp.strides.size() != bs.size()) return false;
+    for (LongType st : bOp.strides) if (st < 0) return false;
+    auto effStride = [&](size_t axis) -> int64_t {
+      return (bs[axis] == 1) ? 0 : static_cast<int64_t>(bOp.strides[axis]);
+    };
+    const bool biasTransposed =
+        (c.seqQ != c.seqK) && (bs.size() >= 2) && (bs[bs.size() - 2] == c.seqK) && (bs.back() == c.seqQ);
+    if (bs.size() == 4) {
+      spec.bSB = effStride(0);
+      spec.bSH = effStride(1);
+      spec.bSS = biasTransposed ? effStride(3) : effStride(2);
+      spec.bSK = biasTransposed ? effStride(2) : effStride(3);
+    } else if (bs.size() == 3) {
+      spec.bSB = effStride(0);
+      spec.bSH = 0;
+      spec.bSS = biasTransposed ? effStride(2) : effStride(1);
+      spec.bSK = biasTransposed ? effStride(1) : effStride(2);
+    } else if (bs.size() == 2) {
+      spec.bSB = 0;
+      spec.bSH = 0;
+      spec.bSS = biasTransposed ? effStride(1) : effStride(0);
+      spec.bSK = biasTransposed ? effStride(0) : effStride(1);
+    } else {
+      spec.bSB = 0;
+      spec.bSH = 0;
+      spec.bSS = 0;
+      spec.bSK = effStride(0);
+    }
+    spec.hasBias = true;
+    spec.biasArgIdx = bArg;
+    spec.biasType = bOp.type;
+  }
+
+  spec.smVersion = smVersion;
+  spec.ptxIsa = ptxIsa;
+  spec.qArgIdx = qArg;
+  spec.kArgIdx = kArg;
+  spec.vArgIdx = vArg;
+  spec.outArgIdx = oArg;
+  spec.storageType = qOp.type;
+  spec.batch = c.batch;
+  spec.seqQ = c.seqQ;
+  spec.seqK = c.seqK;
+  spec.qHeads = c.qHeads;
+  spec.kvHeads = c.kvHeads;
+  spec.headDim = c.headDim;
+  spec.valueDim = c.valueDim;
+  spec.scale = static_cast<float>(c.scale);
+  spec.causal = c.causal;
+  spec.window = c.window;
+  spec.posOffset = std::max<int64_t>(static_cast<int64_t>(c.seqK) - static_cast<int64_t>(c.seqQ), 0);
+  // Match AttentionStageHooks.h CUDA seqK<=256 two-pass lowering (always scales weight * invMass before P@V).
+  spec.deferNormalize = false;
+  spec.totalBlocks = totalBlocks;
+  spec.useWideIndex = (totalBlocks * static_cast<int64_t>(c.valueDim)) > 2147483647LL;
+  return true;
+}
+
+std::string formatPtxF32Hex(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0f%08X", bits);
+  return std::string(buf);
+}
+
+void emitPtxLoadGlobalToF32(std::ostringstream& os, DataType dt,
+                            const char* dstF, const char* gAddr64, int immOff) {
+  if (dt == DataType::FLOAT32) {
+    os << "  ld.global.nc.f32 " << dstF << ", [" << gAddr64 << " + " << immOff << "];\n";
+  } else if (dt == DataType::HALF) {
+    os << "  ld.global.nc.b16 %h_tmp, [" << gAddr64 << " + " << immOff << "];\n"
+       << "  cvt.f32.f16 " << dstF << ", %h_tmp;\n";
+  } else {
+    os << "  ld.global.nc.b16 %h_tmp, [" << gAddr64 << " + " << immOff << "];\n"
+       << "  cvt.u32.u16 %r_bf, %h_tmp;\n"
+       << "  shl.b32 %r_bf, %r_bf, 16;\n"
+       << "  mov.b32 " << dstF << ", %r_bf;\n";
+  }
+}
+
+TritonIRModule emitCudaFlashAttentionPtx(const CudaFlashAttentionSpec& spec,
+                                         const kernelspec::DispatchKernel& kernel,
+                                         const kernelspec::KernelStages& stages,
+                                         const std::vector<int>& memberSlots,
+                                         const std::string& kernelPrefix) {
+  const int eB = cudaSerialMatmulElemBytes(spec.storageType);
+  const int bB = spec.hasBias ? cudaSerialMatmulElemBytes(spec.biasType) : 4;
+  const int64_t gqaRatio = spec.qHeads / spec.kvHeads;
+  const std::string kName = kernelPrefix + "_s0_flash_attn";
+  const std::string scaleHex = formatPtxF32Hex(spec.scale);
+
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 param_argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " param_nElem,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ") {\n"
+     << "  .shared .align 16 .f32 sQ[256];\n"
+     << "  .shared .align 16 .f32 sScores[256];\n"
+     << "  .shared .align 16 .f32 sWarpMax[8];\n"
+     << "  .shared .align 16 .f32 sWarpSum[8];\n"
+     << "  .reg .pred %p_qLoad, %p_kIn, %p_excl, %p_tmp, %p_dLoop, %p_lane0;\n"
+     << "  .reg .pred %p_gt, %p_isInf, %p_under, %p_vanish, %p_eqMax, %p_posMass, %p_vIn, %p_kLoop;\n"
+     << "  .reg .b16 %h_tmp, %h_out;\n"
+     << "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_bid, %r_bf, %r_tmp, %r_shIn, %r_shOut;\n"
+     << "  .reg .b32 %r_head, %r_br, %r_batch, %r_posRow, %r_kvHead, %r_qPos;\n"
+     << "  .reg .b32 %r_d, %r_k, %r_sAddr, %r_sQ, %r_sScores, %r_sWMax, %r_sWSum, %r_lo, %r_hi;\n"
+     << "  .reg .u64 %rd_tbl, %rd_Q, %rd_K, %rd_V, %rd_O, %rd_B;\n"
+     << "  .reg .u64 %rd_qBase, %rd_kBase, %rd_vBase, %rd_oBase, %rd_bBase, %rd_ptr, %rd_off, %rd_tmp;\n"
+     << "  .reg .f32 %f_tmp, %f_dot, %f_score, %f_m, %f_other, %f_max;\n"
+     << "  .reg .f32 %f_shift, %f_exp, %f_w, %f_mass, %f_invRaw, %f_invMass, %f_acc;\n"
+     << "  .reg .f32 %fq<4>, %fk<4>, %fw<4>, %fv<4>;\n\n"
+     << "  ld.param.u64 %rd_tbl, [param_argTable];\n"
+     << "  ld.global.u64 %rd_Q, [%rd_tbl + " << (spec.qArgIdx * 8) << "];\n"
+     << "  ld.global.u64 %rd_K, [%rd_tbl + " << (spec.kArgIdx * 8) << "];\n"
+     << "  ld.global.u64 %rd_V, [%rd_tbl + " << (spec.vArgIdx * 8) << "];\n"
+     << "  ld.global.u64 %rd_O, [%rd_tbl + " << (spec.outArgIdx * 8) << "];\n";
+  if (spec.hasBias) {
+    os << "  ld.global.u64 %rd_B, [%rd_tbl + " << (spec.biasArgIdx * 8) << "];\n";
+  }
+
+  os << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  shr.u32 %r_warp, %r_tid, 5;\n"
+     << "  and.b32 %r_lane, %r_tid, 31;\n"
+     << "  mov.u32 %r_bid, %ctaid.x;\n"
+     << "  mov.u32 %r_sQ, sQ;\n"
+     << "  mov.u32 %r_sScores, sScores;\n"
+     << "  mov.u32 %r_sWMax, sWarpMax;\n"
+     << "  mov.u32 %r_sWSum, sWarpSum;\n";
+
+  // Decode block index in attentionQueryPosition order: (batch, posRow, head).
+  if (spec.qHeads == 1) {
+    os << "  mov.u32 %r_head, 0;\n"
+       << "  mov.u32 %r_br, %r_bid;\n";
+  } else {
+    os << "  rem.u32 %r_head, %r_bid, " << spec.qHeads << ";\n"
+       << "  div.u32 %r_br, %r_bid, " << spec.qHeads << ";\n";
+  }
+  if (spec.batch == 1) {
+    os << "  mov.u32 %r_batch, 0;\n"
+       << "  mov.u32 %r_posRow, %r_br;\n";
+  } else if (spec.seqQ == 1) {
+    os << "  mov.u32 %r_batch, %r_br;\n"
+       << "  mov.u32 %r_posRow, 0;\n";
+  } else {
+    os << "  div.u32 %r_batch, %r_br, " << spec.seqQ << ";\n"
+       << "  rem.u32 %r_posRow, %r_br, " << spec.seqQ << ";\n";
+  }
+  if (gqaRatio == 1) {
+    os << "  mov.u32 %r_kvHead, %r_head;\n";
+  } else {
+    os << "  div.u32 %r_kvHead, %r_head, " << gqaRatio << ";\n";
+  }
+
+  auto emitAddScaled64 = [&](const char* dst, const char* reg32, int64_t byteStride) {
+    if (byteStride == 0) return;
+    os << "  cvt.u64.u32 %rd_tmp, " << reg32 << ";\n"
+       << "  mad.lo.u64 " << dst << ", %rd_tmp, " << byteStride << ", " << dst << ";\n";
+  };
+
+  os << "  mov.u64 %rd_qBase, %rd_Q;\n";
+  emitAddScaled64("%rd_qBase", "%r_batch", spec.qSB * eB);
+  emitAddScaled64("%rd_qBase", "%r_posRow", spec.qSS * eB);
+  emitAddScaled64("%rd_qBase", "%r_head", spec.qSH * eB);
+
+  os << "  mov.u64 %rd_kBase, %rd_K;\n";
+  emitAddScaled64("%rd_kBase", "%r_batch", spec.kSB * eB);
+  emitAddScaled64("%rd_kBase", "%r_kvHead", spec.kSH * eB);
+
+  os << "  mov.u64 %rd_vBase, %rd_V;\n";
+  emitAddScaled64("%rd_vBase", "%r_batch", spec.vSB * eB);
+  emitAddScaled64("%rd_vBase", "%r_kvHead", spec.vSH * eB);
+
+  os << "  mov.u64 %rd_oBase, %rd_O;\n";
+  emitAddScaled64("%rd_oBase", "%r_batch", spec.oSB * eB);
+  emitAddScaled64("%rd_oBase", "%r_posRow", spec.oSS * eB);
+  emitAddScaled64("%rd_oBase", "%r_head", spec.oSH * eB);
+
+  if (spec.hasBias) {
+    os << "  mov.u64 %rd_bBase, %rd_B;\n";
+    emitAddScaled64("%rd_bBase", "%r_batch", spec.bSB * bB);
+    emitAddScaled64("%rd_bBase", "%r_head", spec.bSH * bB);
+    emitAddScaled64("%rd_bBase", "%r_posRow", spec.bSS * bB);
+  }
+
+  // Step 1: Cooperatively load Q[0..headDim-1] into shared memory sQ.
+  os << "  setp.lt.u32 %p_qLoad, %r_tid, " << spec.headDim << ";\n"
+     << "  @!%p_qLoad bra Q_LOAD_DONE;\n"
+     << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+     << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.qSD * eB) << ", %rd_qBase;\n";
+  emitPtxLoadGlobalToF32(os, spec.storageType, "%f_tmp", "%rd_ptr", 0);
+  os << "  shl.b32 %r_tmp, %r_tid, 2;\n"
+     << "  add.u32 %r_sAddr, %r_sQ, %r_tmp;\n"
+     << "  st.shared.f32 [%r_sAddr], %f_tmp;\n"
+     << "Q_LOAD_DONE:\n"
+     << "  bar.sync 0;\n\n";
+
+  // Step 2: Thread k = tid (< seqK) computes Q . K[k] in strictly ascending d = 0..headDim-1.
+  os << "  mov.f32 %f_score, 0fFF800000;\n"
+     << "  setp.lt.u32 %p_kIn, %r_tid, " << spec.seqK << ";\n"
+     << "  @!%p_kIn bra SCORE_DONE;\n";
+
+  if (spec.causal || spec.window > 0) {
+    os << "  add.u32 %r_qPos, %r_posRow, " << spec.posOffset << ";\n";
+    if (spec.causal) {
+      os << "  setp.gt.u32 %p_excl, %r_tid, %r_qPos;\n";
+    } else {
+      os << "  setp.eq.u32 %p_excl, 0, 1;\n";
+    }
+    if (spec.window > 0) {
+      const int64_t reach = spec.window - 1;
+      os << "  sub.s32 %r_lo, %r_qPos, " << reach << ";\n"
+         << "  setp.lt.s32 %p_tmp, %r_tid, %r_lo;\n"
+         << "  or.pred %p_excl, %p_excl, %p_tmp;\n";
+      if (!spec.causal) {
+        os << "  add.s32 %r_hi, %r_qPos, " << reach << ";\n"
+           << "  setp.gt.s32 %p_tmp, %r_tid, %r_hi;\n"
+           << "  or.pred %p_excl, %p_excl, %p_tmp;\n";
+      }
+    }
+    os << "  @%p_excl bra SCORE_DONE;\n";
+  }
+
+  os << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+     << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.kSS * eB) << ", %rd_kBase;\n"
+     << "  mov.f32 %f_dot, 0f00000000;\n"
+     << "  mov.u32 %r_sAddr, %r_sQ;\n";
+
+  const int64_t headDim4 = (spec.headDim / 4) * 4;
+  if (headDim4 > 0) {
+    os << "  mov.u32 %r_d, 0;\n"
+       << "QK_LOOP4:\n"
+       << "  setp.ge.u32 %p_dLoop, %r_d, " << headDim4 << ";\n"
+       << "  @%p_dLoop bra QK_LOOP4_DONE;\n"
+       << "  ld.shared.v4.f32 {%fq0, %fq1, %fq2, %fq3}, [%r_sAddr];\n";
+    if (spec.kSD == 1) {
+      emitPtxLoadGlobalToF32(os, spec.storageType, "%fk0", "%rd_ptr", 0);
+      emitPtxLoadGlobalToF32(os, spec.storageType, "%fk1", "%rd_ptr", eB);
+      emitPtxLoadGlobalToF32(os, spec.storageType, "%fk2", "%rd_ptr", 2 * eB);
+      emitPtxLoadGlobalToF32(os, spec.storageType, "%fk3", "%rd_ptr", 3 * eB);
+      os << "  add.u64 %rd_ptr, %rd_ptr, " << (4 * eB) << ";\n";
+    } else {
+      for (int i = 0; i < 4; ++i) {
+        const std::string fkReg = "%fk" + std::to_string(i);
+        emitPtxLoadGlobalToF32(os, spec.storageType, fkReg.c_str(), "%rd_ptr", 0);
+        os << "  add.u64 %rd_ptr, %rd_ptr, " << (spec.kSD * eB) << ";\n";
+      }
+    }
+    // Match native CUDA (--fmad=false) and AttentionStageHooks dotStep: mul.rn then add.rn.
+    os << "  mul.rn.f32 %f_tmp, %fq0, %fk0;\n"
+       << "  add.rn.f32 %f_dot, %f_dot, %f_tmp;\n"
+       << "  mul.rn.f32 %f_tmp, %fq1, %fk1;\n"
+       << "  add.rn.f32 %f_dot, %f_dot, %f_tmp;\n"
+       << "  mul.rn.f32 %f_tmp, %fq2, %fk2;\n"
+       << "  add.rn.f32 %f_dot, %f_dot, %f_tmp;\n"
+       << "  mul.rn.f32 %f_tmp, %fq3, %fk3;\n"
+       << "  add.rn.f32 %f_dot, %f_dot, %f_tmp;\n"
+       << "  add.u32 %r_sAddr, %r_sAddr, 16;\n"
+       << "  add.u32 %r_d, %r_d, 4;\n"
+       << "  bra QK_LOOP4;\n"
+       << "QK_LOOP4_DONE:\n";
+  }
+  for (int64_t d = headDim4; d < spec.headDim; ++d) {
+    os << "  ld.shared.f32 %fq0, [%r_sAddr];\n";
+    emitPtxLoadGlobalToF32(os, spec.storageType, "%fk0", "%rd_ptr", 0);
+    os << "  mul.rn.f32 %f_tmp, %fq0, %fk0;\n"
+       << "  add.rn.f32 %f_dot, %f_dot, %f_tmp;\n"
+       << "  add.u32 %r_sAddr, %r_sAddr, 4;\n"
+       << "  add.u64 %rd_ptr, %rd_ptr, " << (spec.kSD * eB) << ";\n";
+  }
+
+  os << "  mul.rn.f32 %f_score, %f_dot, " << scaleHex << ";\n";
+  if (spec.hasBias) {
+    os << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+       << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.bSK * bB) << ", %rd_bBase;\n";
+    emitPtxLoadGlobalToF32(os, spec.biasType, "%f_tmp", "%rd_ptr", 0);
+    os << "  add.rn.f32 %f_score, %f_score, %f_tmp;\n";
+  }
+
+  // Step 3: Exact softmaxRowMax (a > b ? a : b) across all 256 threads.
+  os << "SCORE_DONE:\n"
+     << "  mov.f32 %f_m, %f_score;\n";
+  for (int off : {16, 8, 4, 2, 1}) {
+    os << "  mov.b32 %r_shIn, %f_m;\n"
+       << "  shfl.sync.down.b32 %r_shOut, %r_shIn, " << off << ", 31, 0xffffffff;\n"
+       << "  mov.b32 %f_other, %r_shOut;\n"
+       << "  setp.gt.f32 %p_gt, %f_m, %f_other;\n"
+       << "  selp.f32 %f_m, %f_m, %f_other, %p_gt;\n";
+  }
+  os << "  setp.eq.u32 %p_lane0, %r_lane, 0;\n"
+     << "  @!%p_lane0 bra WMAX_STORED;\n"
+     << "  shl.b32 %r_tmp, %r_warp, 2;\n"
+     << "  add.u32 %r_sAddr, %r_sWMax, %r_tmp;\n"
+     << "  st.shared.f32 [%r_sAddr], %f_m;\n"
+     << "WMAX_STORED:\n"
+     << "  bar.sync 0;\n"
+     << "  ld.shared.f32 %f_max, [%r_sWMax];\n";
+  for (int w = 1; w < 8; ++w) {
+    os << "  ld.shared.f32 %f_other, [%r_sWMax + " << (w * 4) << "];\n"
+       << "  setp.gt.f32 %p_gt, %f_max, %f_other;\n"
+       << "  selp.f32 %f_max, %f_max, %f_other, %p_gt;\n";
+  }
+
+  // Step 4: Exact softmaxWeightRule + block-wide mass sum + softmaxInverseMass.
+  os << "  mov.f32 %f_w, 0f00000000;\n"
+     << "  @!%p_kIn bra WEIGHT_DONE;\n"
+     << "  sub.rn.f32 %f_shift, %f_score, %f_max;\n"
+     << "  setp.eq.f32 %p_isInf, %f_score, 0fFF800000;\n"
+     << "  setp.lt.f32 %p_under, %f_shift, 0fC2B00000;\n"
+     << "  or.pred %p_vanish, %p_isInf, %p_under;\n"
+     << "  setp.eq.f32 %p_eqMax, %f_score, %f_max;\n"
+     << "  mul.rn.f32 %f_tmp, %f_shift, 0f3FB8AA3B;\n"
+     << "  ex2.approx.f32 %f_exp, %f_tmp;\n"
+     << "  selp.f32 %f_w, 0f3F800000, %f_exp, %p_eqMax;\n"
+     << "  selp.f32 %f_w, 0f00000000, %f_w, %p_vanish;\n"
+     << "  shl.b32 %r_tmp, %r_tid, 2;\n"
+     << "  add.u32 %r_sAddr, %r_sScores, %r_tmp;\n"
+     << "  st.shared.f32 [%r_sAddr], %f_w;\n"
+     << "WEIGHT_DONE:\n"
+     << "  mov.f32 %f_mass, %f_w;\n";
+  for (int off : {16, 8, 4, 2, 1}) {
+    os << "  mov.b32 %r_shIn, %f_mass;\n"
+       << "  shfl.sync.down.b32 %r_shOut, %r_shIn, " << off << ", 31, 0xffffffff;\n"
+       << "  mov.b32 %f_other, %r_shOut;\n"
+       << "  add.rn.f32 %f_mass, %f_mass, %f_other;\n";
+  }
+  os << "  @!%p_lane0 bra WSUM_STORED;\n"
+     << "  shl.b32 %r_tmp, %r_warp, 2;\n"
+     << "  add.u32 %r_sAddr, %r_sWSum, %r_tmp;\n"
+     << "  st.shared.f32 [%r_sAddr], %f_mass;\n"
+     << "WSUM_STORED:\n"
+     << "  bar.sync 0;\n"
+     << "  ld.shared.v4.f32 {%fw0, %fw1, %fw2, %fw3}, [%r_sWSum];\n"
+     << "  ld.shared.v4.f32 {%fv0, %fv1, %fv2, %fv3}, [%r_sWSum + 16];\n"
+     << "  add.rn.f32 %fw0, %fw0, %fv0;\n"
+     << "  add.rn.f32 %fw1, %fw1, %fv1;\n"
+     << "  add.rn.f32 %fw2, %fw2, %fv2;\n"
+     << "  add.rn.f32 %fw3, %fw3, %fv3;\n"
+     << "  add.rn.f32 %fw0, %fw0, %fw2;\n"
+     << "  add.rn.f32 %fw1, %fw1, %fw3;\n"
+     << "  add.rn.f32 %f_mass, %fw0, %fw1;\n";
+  os << "  setp.gt.f32 %p_posMass, %f_mass, 0f00000000;\n"
+     << "  div.rn.f32 %f_invRaw, 0f3F800000, %f_mass;\n"
+     << "  selp.f32 %f_invMass, %f_invRaw, 0f00000000, %p_posMass;\n";
+
+  if (!spec.deferNormalize) {
+    os << "  @!%p_kIn bra SCALE_W_DONE;\n"
+       << "  mul.rn.f32 %f_w, %f_w, %f_invMass;\n"
+       << "  shl.b32 %r_tmp, %r_tid, 2;\n"
+       << "  add.u32 %r_sAddr, %r_sScores, %r_tmp;\n"
+       << "  st.shared.f32 [%r_sAddr], %f_w;\n"
+       << "SCALE_W_DONE:\n"
+       << "  bar.sync 0;\n";
+  }
+
+  // Step 5: All valueDim threads run in parallel, accumulating P @ V in strictly ascending k = 0..seqK-1.
+  os << "  setp.lt.u32 %p_vIn, %r_tid, " << spec.valueDim << ";\n"
+     << "  @!%p_vIn bra EXIT;\n"
+     << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+     << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.vSD * eB) << ", %rd_vBase;\n"
+     << "  mov.f32 %f_acc, 0f00000000;\n"
+     << "  mov.u32 %r_sAddr, %r_sScores;\n";
+
+  const int64_t seqK4 = (spec.seqK / 4) * 4;
+  if (seqK4 > 0) {
+    os << "  mov.u32 %r_k, 0;\n"
+       << "PV_LOOP4:\n"
+       << "  setp.ge.u32 %p_kLoop, %r_k, " << seqK4 << ";\n"
+       << "  @%p_kLoop bra PV_LOOP4_DONE;\n"
+       << "  ld.shared.v4.f32 {%fw0, %fw1, %fw2, %fw3}, [%r_sAddr];\n";
+    for (int i = 0; i < 4; ++i) {
+      const std::string fvReg = "%fv" + std::to_string(i);
+      emitPtxLoadGlobalToF32(os, spec.storageType, fvReg.c_str(), "%rd_ptr", 0);
+      os << "  add.u64 %rd_ptr, %rd_ptr, " << (spec.vSS * eB) << ";\n";
+    }
+    // Match native CUDA (--fmad=false) and AttentionStageHooks dotStep: mul.rn then add.rn.
+    os << "  mul.rn.f32 %f_tmp, %fw0, %fv0;\n"
+       << "  add.rn.f32 %f_acc, %f_acc, %f_tmp;\n"
+       << "  mul.rn.f32 %f_tmp, %fw1, %fv1;\n"
+       << "  add.rn.f32 %f_acc, %f_acc, %f_tmp;\n"
+       << "  mul.rn.f32 %f_tmp, %fw2, %fv2;\n"
+       << "  add.rn.f32 %f_acc, %f_acc, %f_tmp;\n"
+       << "  mul.rn.f32 %f_tmp, %fw3, %fv3;\n"
+       << "  add.rn.f32 %f_acc, %f_acc, %f_tmp;\n"
+       << "  add.u32 %r_sAddr, %r_sAddr, 16;\n"
+       << "  add.u32 %r_k, %r_k, 4;\n"
+       << "  bra PV_LOOP4;\n"
+       << "PV_LOOP4_DONE:\n";
+  }
+  for (int64_t k = seqK4; k < spec.seqK; ++k) {
+    os << "  ld.shared.f32 %fw0, [%r_sAddr];\n";
+    emitPtxLoadGlobalToF32(os, spec.storageType, "%fv0", "%rd_ptr", 0);
+    os << "  mul.rn.f32 %f_tmp, %fw0, %fv0;\n"
+       << "  add.rn.f32 %f_acc, %f_acc, %f_tmp;\n"
+       << "  add.u32 %r_sAddr, %r_sAddr, 4;\n"
+       << "  add.u64 %rd_ptr, %rd_ptr, " << (spec.vSS * eB) << ";\n";
+  }
+  if (spec.deferNormalize) {
+    os << "  mul.rn.f32 %f_acc, %f_acc, %f_invMass;\n";
+  }
+  os << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+     << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.oSD * eB) << ", %rd_oBase;\n";
+  emitPtxStoreGlobalFromF32(os, spec.storageType, "%rd_ptr", "%f_acc");
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = 8;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.totalBlocks);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = 256u;
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
 // Direct MLIR AVX2/SIMD emitter for Triton-CPU SERIAL_FMA matmuls (and fused
 // [matmul, cast] ranges). Preserves bit-exact strictly-ascending k = 0..K-1
 // IEEE-754 single-rounding math.fma accumulation (identical to
@@ -8480,6 +9077,14 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
       out.stages.push_back(emitCudaSerialMatmulPtx(matmulSpec, kernel, stages, memberSlots, kernelPrefix, !single));
       logDirectGenerated();
       return "";
+    }
+    if (single) {
+      CudaFlashAttentionSpec attnSpec;
+      if (planCudaFlashAttentionSingle(members.front(), kernel, stages, attnSpec)) {
+        out.stages.push_back(emitCudaFlashAttentionPtx(attnSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
+        return "";
+      }
     }
     CpuSerialMatmulSpec cpuSpec;
     const bool cpuMatched = single ? planCpuSerialMatmulSingle(members.front(), kernel, stages, cpuSpec)

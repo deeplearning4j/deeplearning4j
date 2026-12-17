@@ -494,6 +494,38 @@ static void updateCausalMaskLauncher(const cudaStream_t* stream,
 }
 
 /**
+ * Fused 1-thread MTP step input update: writes positionOffset[0], cachePosition[0],
+ * and unmasks causalMask[position] in a single kernel launch (eliminates 2 extra
+ * launches per MTP proposal and repair step).
+ */
+template <typename T>
+static SD_KERNEL void updateMtpStepInputsKernel(void* vPosOffset,
+                                                void* vCachePos,
+                                                void* vMask,
+                                                LongType position,
+                                                LongType maskLen) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (vPosOffset != nullptr) *reinterpret_cast<LongType*>(vPosOffset) = position;
+        if (vCachePos != nullptr) *reinterpret_cast<LongType*>(vCachePos) = position;
+        if (vMask != nullptr && position >= 0 && position < maskLen) {
+            reinterpret_cast<T*>(vMask)[position] = static_cast<T>(0);
+        }
+    }
+}
+
+template <typename T>
+static void updateMtpStepInputsLauncher(const cudaStream_t* stream,
+                                        void* vPosOffset,
+                                        void* vCachePos,
+                                        void* vMask,
+                                        LongType position,
+                                        LongType maskLen) {
+    const dim3 dims = getLaunchDims("decode_scalar_update");
+    updateMtpStepInputsKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+        vPosOffset, vCachePos, vMask, position, maskLen);
+}
+
+/**
  * CUDA kernel: remask a rejected speculative suffix in a scalar predictor cache.
  *
  * Predictor KV writes are harmless past the accepted prefix only while the
@@ -2994,17 +3026,13 @@ void autoregressiveDecode(
         NDArray::prepareSpecialUse(
             {config->mtpPositionOffset, config->mtpCachePosition, config->mtpCausalMask}, {config->mtpCausalMask});
         // Predictor RoPE position AND KV write slot are BOTH predictorRow:
-        // row r consumes x_(r+1) at rope=r, slot=r (packet 2). The previous
-        // code wrote rope=targetP and cache=targetP (or, in the WIP,
-        // cache=targetP-1) - either split put the KV row at a slot that did
-        // not match the row the prefill convention established, duplicating
-        // the tail pair and shifting every draft row one past its input.
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            config->mtpPositionOffset->specialBuffer(), predictorRow);
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            config->mtpCachePosition->specialBuffer(), predictorRow);
-        BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskLauncher,
-                              (stream, config->mtpCausalMask->specialBuffer(),
+        // row r consumes x_(r+1) at rope=r, slot=r (packet 2). Fuse all three
+        // 1-thread writes (positionOffset, cachePosition, causalMask[row]=0) into
+        // a single launch per proposal/repair step.
+        BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateMtpStepInputsLauncher,
+                              (stream, config->mtpPositionOffset->specialBuffer(),
+                               config->mtpCachePosition->specialBuffer(),
+                               config->mtpCausalMask->specialBuffer(),
                                predictorRow, mtpMaskLen),
                               SD_FLOAT_TYPES);
         NDArray::registerSpecialUse(
