@@ -1736,8 +1736,12 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     const FastViewMeta& meta = viewEntry->viewMeta[viIdx];
     const int stepIdx = meta.stepIdx;
     NativeSlot& slot = slots_[stepIdx];
-    const bool slotHasViewOffsetFn = meta.hasViewOffsetFn != 0;
     VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
+    if (!slot.slotPhase.isViewProducer) {
+      vIdent.valid = false;
+      continue;
+    }
+    const bool slotHasViewOffsetFn = meta.hasViewOffsetFn != 0;
 
     // Fast path for stable single-output view slots whose inputs have no migration
     // buffer override:

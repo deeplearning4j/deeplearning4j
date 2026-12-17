@@ -590,23 +590,34 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
               } else {
                 const auto& sched0 = seg0.exec.compositeReplaySchedule;
                 if (!sched0.units.empty() && !sched0.mergedReplayHandles.empty()) {
-                  static thread_local const NativeDynamicShapePlan* tl_allMergedPlan = nullptr;
-                  static thread_local const void* tl_allMergedUnitsData = nullptr;
-                  static thread_local size_t tl_allMergedUnitsSize = 0;
-                  static thread_local const void* tl_allMergedHandlesData = nullptr;
-                  static thread_local size_t tl_allMergedHandlesSize = 0;
-                  static thread_local const void* tl_allMergedHandle0 = nullptr;
-                  static thread_local bool tl_allMergedResult = false;
+                  struct CachedAllMergedEntry {
+                    const NativeDynamicShapePlan* plan = nullptr;
+                    const void* unitsData = nullptr;
+                    size_t unitsSize = 0;
+                    const void* handlesData = nullptr;
+                    size_t handlesSize = 0;
+                    const void* handle0 = nullptr;
+                    bool result = false;
+                  };
+                  static thread_local CachedAllMergedEntry tl_allMergedCache[16];
+                  static thread_local int tl_allMergedNext = 0;
                   const void* uData = sched0.units.data();
                   const size_t uSize = sched0.units.size();
                   const void* hData = sched0.mergedReplayHandles.data();
                   const size_t hSize = sched0.mergedReplayHandles.size();
                   const void* h0 = sched0.mergedReplayHandles[0].get();
-                  if (tl_allMergedPlan == this && tl_allMergedUnitsData == uData &&
-                      tl_allMergedUnitsSize == uSize && tl_allMergedHandlesData == hData &&
-                      tl_allMergedHandlesSize == hSize && tl_allMergedHandle0 == h0) {
-                    singleSegAllOnCudaStr = tl_allMergedResult;
-                  } else {
+                  bool hit = false;
+                  for (int mi = 0; mi < 16; ++mi) {
+                    const auto& e = tl_allMergedCache[mi];
+                    if (e.plan == this && e.unitsData == uData &&
+                        e.unitsSize == uSize && e.handlesData == hData &&
+                        e.handlesSize == hSize && e.handle0 == h0) {
+                      singleSegAllOnCudaStr = e.result;
+                      hit = true;
+                      break;
+                    }
+                  }
+                  if (!hit) {
                     bool allMerged = true;
                     for (const auto& u : sched0.units) {
                       if (u.mergedGroupId < 0 ||
@@ -616,13 +627,9 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
                         break;
                       }
                     }
-                    tl_allMergedPlan = this;
-                    tl_allMergedUnitsData = uData;
-                    tl_allMergedUnitsSize = uSize;
-                    tl_allMergedHandlesData = hData;
-                    tl_allMergedHandlesSize = hSize;
-                    tl_allMergedHandle0 = h0;
-                    tl_allMergedResult = allMerged;
+                    tl_allMergedCache[tl_allMergedNext] = {
+                        this, uData, uSize, hData, hSize, h0, allMerged};
+                    tl_allMergedNext = (tl_allMergedNext + 1) & 15;
                     singleSegAllOnCudaStr = allMerged;
                   }
                 }

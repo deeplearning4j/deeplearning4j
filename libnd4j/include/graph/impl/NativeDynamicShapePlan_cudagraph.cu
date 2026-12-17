@@ -5410,22 +5410,24 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     if (it == deviceStagingBuffers_.end() || extIdx >= static_cast<int>(it->second.size())) return nullptr;
     return it->second[extIdx];
   };
-  pendingReboundWritebacks_.erase(
-      std::remove_if(pendingReboundWritebacks_.begin(), pendingReboundWritebacks_.end(),
-                     [&](const PendingReboundWriteback& entry) {
-                       if (entry.device != currentDevice) return false;
-                       if (stagedThisExecOnEntry && entry.isStagingCopy && entry.extIdx >= 0 && entry.extIdx < numExt) {
-                         NDArray* existingStaging = existingStagingFor(entry.extIdx);
-                         NDArray* incoming = externalArrays[entry.extIdx];
-                         if (existingStaging != nullptr && incoming != nullptr &&
-                             existingStaging->dataBuffer() != nullptr &&
-                             existingStaging->dataBuffer() == incoming->dataBuffer()) {
-                           return false;
+  if (!pendingReboundWritebacks_.empty()) {
+    pendingReboundWritebacks_.erase(
+        std::remove_if(pendingReboundWritebacks_.begin(), pendingReboundWritebacks_.end(),
+                       [&](const PendingReboundWriteback& entry) {
+                         if (entry.device != currentDevice) return false;
+                         if (stagedThisExecOnEntry && entry.isStagingCopy && entry.extIdx >= 0 && entry.extIdx < numExt) {
+                           NDArray* existingStaging = existingStagingFor(entry.extIdx);
+                           NDArray* incoming = externalArrays[entry.extIdx];
+                           if (existingStaging != nullptr && incoming != nullptr &&
+                               existingStaging->dataBuffer() != nullptr &&
+                               existingStaging->dataBuffer() == incoming->dataBuffer()) {
+                             return false;
+                           }
                          }
-                       }
-                       return true;
-                     }),
-      pendingReboundWritebacks_.end());
+                         return true;
+                       }),
+        pendingReboundWritebacks_.end());
+  }
 
   // The external table belongs to the whole plan, not this device. Preparing
   // or staging an unrelated input can migrate a primary-only weight merely
@@ -5883,10 +5885,10 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     return routed;
   };
 
-  // Hoist per-device map lookups and maintain a flat epoch-guarded cache of
-  // std::unordered_map value pointers (&it->second is stable across insert/rehash
-  // and invalidated by dspBumpManagedExtAddrMapEpoch() on erase/clear) so 60+
-  // steady-state static KV caches skip 120 hash lookups and 60 managed checks/step.
+  // Hoist per-device map lookups and maintain a multi-plan epoch-guarded cache
+  // (keyed by plan/slots/device) so multi-plan loops (e.g. MTP draft/verify/repair)
+  // never wipe and rebuild managed-slot pointers, writer-contract caches, or
+  // per-external staging/device caches on plan switches.
   const auto deviceBakedIt = managedExtBakedAddrs_.find(currentDevice);
   const auto* deviceBakedMap = (deviceBakedIt != managedExtBakedAddrs_.end()) ? &deviceBakedIt->second : nullptr;
   auto deviceLiveIt = managedExtLastLiveAddrs_.find(currentDevice);
@@ -5897,23 +5899,109 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     void* const* bakedAddrPtr = nullptr;
     void* const* liveAddrPtr = nullptr;
   };
-  static thread_local std::vector<CachedManagedFastSlot> tl_managedFastSlots;
-  static thread_local const NativeDynamicShapePlan* tl_managedFastPlan = nullptr;
-  static thread_local int tl_managedFastDevice = -1;
-  static thread_local uint64_t tl_managedFastEpoch = 0;
-  static thread_local const void* tl_managedFastBakedMap = nullptr;
-  static thread_local const void* tl_managedFastLiveMap = nullptr;
-  if (tl_managedFastPlan != this || tl_managedFastDevice != currentDevice ||
-      tl_managedFastEpoch != managedMapEpoch || tl_managedFastBakedMap != deviceBakedMap ||
-      tl_managedFastLiveMap != deviceLiveMap ||
-      static_cast<int>(tl_managedFastSlots.size()) < numExt) {
-    tl_managedFastSlots.assign(static_cast<size_t>(std::max(0, numExt)), CachedManagedFastSlot{});
-    tl_managedFastPlan = this;
-    tl_managedFastDevice = currentDevice;
-    tl_managedFastEpoch = managedMapEpoch;
-    tl_managedFastBakedMap = deviceBakedMap;
-    tl_managedFastLiveMap = deviceLiveMap;
+  struct CachedWriterInputs {
+    int numInputs = 0;
+    int inSrcIdx[10] = {};
+    const NDArray* inArrs[10] = {};
+    const LongType* inShapes[10] = {};
+    uint64_t inputsEpoch = 0;
+    uint64_t verifiedStepGen = 0;
+    bool valid = false;
+  };
+  struct CachedExtWriteContract {
+    int writerSlot = -1;
+    int launchedDevice = -2;
+    uint64_t writerInputsEpoch = 0;
+    const NDArray* extArr = nullptr;
+    const DataBuffer* extDb = nullptr;
+    bool writes = false;
+    bool valid = false;
+  };
+  struct CachedStagingMatch {
+    const NDArray* staging = nullptr;
+    const DataBuffer* stagingDb = nullptr;
+    const LongType* stagingShape = nullptr;
+    LongType stagingOffset = 0;
+    size_t stagingBytes = 0;
+    const NDArray* ext = nullptr;
+    const DataBuffer* extDb = nullptr;
+    const LongType* extShape = nullptr;
+    LongType extOffset = 0;
+    size_t extBytes = 0;
+  };
+  struct CachedSrcDevice {
+    const void* ptr = nullptr;
+    const DataBuffer* db = nullptr;
+    int dbDevice = -1;
+    int sourceDevice = -1;
+    bool isDeviceMem = false;
+  };
+  struct CachedPlanStagingFastState {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    int numSlots = 0;
+    int numExt = 0;
+    int device = -1;
+    uint64_t managedFastEpoch = 0;
+    const void* managedFastBakedMap = nullptr;
+    const void* managedFastLiveMap = nullptr;
+    uint64_t writeContractEpoch = 0;
+    std::vector<CachedManagedFastSlot> managedFastSlots;
+    std::vector<CachedExtWriteContract> extWriteContractCache;
+    std::vector<CachedWriterInputs> writerInputsCache;
+    std::vector<CachedStagingMatch> stagingMatchByExt;
+    std::vector<CachedSrcDevice> srcDevByExt;
+  };
+  static thread_local std::vector<CachedPlanStagingFastState> tl_planStagingFastStates;
+  CachedPlanStagingFastState* planFastState = nullptr;
+  for (auto& st : tl_planStagingFastStates) {
+    if (st.plan == this && st.slotsPtr == slots_ && st.numSlots == numSlots_ &&
+        st.numExt == numExt && st.device == currentDevice) {
+      planFastState = &st;
+      break;
+    }
   }
+  if (planFastState == nullptr) {
+    if (tl_planStagingFastStates.size() >= 16) {
+      tl_planStagingFastStates.erase(tl_planStagingFastStates.begin());
+    }
+    CachedPlanStagingFastState st;
+    st.plan = this;
+    st.slotsPtr = slots_;
+    st.numSlots = numSlots_;
+    st.numExt = numExt;
+    st.device = currentDevice;
+    st.managedFastEpoch = managedMapEpoch;
+    st.managedFastBakedMap = deviceBakedMap;
+    st.managedFastLiveMap = deviceLiveMap;
+    st.writeContractEpoch = stagingPlacementEpoch;
+    st.managedFastSlots.assign(static_cast<size_t>(std::max(0, numExt)), CachedManagedFastSlot{});
+    st.extWriteContractCache.assign(static_cast<size_t>(std::max(0, numExt)), CachedExtWriteContract{});
+    st.writerInputsCache.assign(static_cast<size_t>(std::max(0, numSlots_)), CachedWriterInputs{});
+    st.stagingMatchByExt.assign(static_cast<size_t>(std::max(0, numExt)), CachedStagingMatch{});
+    st.srcDevByExt.assign(static_cast<size_t>(std::max(0, numExt)), CachedSrcDevice{});
+    tl_planStagingFastStates.push_back(std::move(st));
+    planFastState = &tl_planStagingFastStates.back();
+  } else {
+    if (planFastState->managedFastEpoch != managedMapEpoch ||
+        planFastState->managedFastBakedMap != deviceBakedMap ||
+        planFastState->managedFastLiveMap != deviceLiveMap) {
+      planFastState->managedFastSlots.assign(static_cast<size_t>(std::max(0, numExt)), CachedManagedFastSlot{});
+      planFastState->managedFastEpoch = managedMapEpoch;
+      planFastState->managedFastBakedMap = deviceBakedMap;
+      planFastState->managedFastLiveMap = deviceLiveMap;
+    }
+    if (planFastState->writeContractEpoch != stagingPlacementEpoch) {
+      planFastState->extWriteContractCache.assign(static_cast<size_t>(std::max(0, numExt)), CachedExtWriteContract{});
+      planFastState->writerInputsCache.assign(static_cast<size_t>(std::max(0, numSlots_)), CachedWriterInputs{});
+      planFastState->writeContractEpoch = stagingPlacementEpoch;
+    }
+  }
+  auto& tl_managedFastSlots = planFastState->managedFastSlots;
+  auto& tl_extWriteContractCache = planFastState->extWriteContractCache;
+  auto& tl_writerInputsCache = planFastState->writerInputsCache;
+  auto& tl_stagingMatchByExt = planFastState->stagingMatchByExt;
+  auto& tl_srcDevByExt = planFastState->srcDevByExt;
 
   // Fast path: after first call, only iterate variable input indices
   // instead of all 1000+ entries. Non-variable (weight) pointers are stable.
@@ -5922,8 +6010,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // immediately but staging buffers haven't been allocated yet — fall through
   // to the slow path which handles allocation.
   bool allStagingAllocated = !cachedVariableExtIndices_.empty();
+  static thread_local std::vector<uint8_t> tl_varManagedHit;
   if (allStagingAllocated) {
-    for (int i : cachedVariableExtIndices_) {
+    const size_t nVarCheck = cachedVariableExtIndices_.size();
+    if (tl_varManagedHit.size() < nVarCheck) tl_varManagedHit.resize(nVarCheck);
+    for (size_t vi = 0; vi < nVarCheck; ++vi) {
+      const int i = cachedVariableExtIndices_[vi];
+      tl_varManagedHit[vi] = 0;
       if (i < 0 || i >= numExt) {
         allStagingAllocated = false;
         break;
@@ -5940,6 +6033,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           void* liveAddr = residentDeviceAddress(ext);
           if (liveAddr != nullptr && *mf.bakedAddrPtr == liveAddr && *mf.liveAddrPtr == liveAddr) {
             fastManagedHit = true;
+            tl_varManagedHit[vi] = 1;
           }
         }
         if (!fastManagedHit && !isPlanManagedDeviceBuffer(i, ext)) {
@@ -5970,44 +6064,8 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // Cache verified single-writer in-place-write contracts per external AND
     // deduplicate shared writer-slot input checks across paired KV externals
     // (e.g. past_key_values.L.key and .value sharing the same attention writer).
-    struct CachedWriterInputs {
-      int numInputs = 0;
-      int inSrcIdx[10] = {};
-      const NDArray* inArrs[10] = {};
-      const LongType* inShapes[10] = {};
-      uint64_t inputsEpoch = 0;
-      uint64_t verifiedStepGen = 0;
-      bool valid = false;
-    };
-    struct CachedExtWriteContract {
-      int writerSlot = -1;
-      int launchedDevice = -2;
-      uint64_t writerInputsEpoch = 0;
-      const NDArray* extArr = nullptr;
-      const DataBuffer* extDb = nullptr;
-      bool writes = false;
-      bool valid = false;
-    };
-    static thread_local std::vector<CachedExtWriteContract> tl_extWriteContractCache;
-    static thread_local std::vector<CachedWriterInputs> tl_writerInputsCache;
-    static thread_local const NativeDynamicShapePlan* tl_extWriteContractPlan = nullptr;
-    static thread_local const NativeSlot* tl_extWriteContractSlots = nullptr;
-    static thread_local uint64_t tl_extWriteContractEpoch = 0;
-    static thread_local int tl_extWriteContractDevice = -1;
     static thread_local uint64_t tl_stagingStepGen = 0;
     const uint64_t curStepGen = ++tl_stagingStepGen;
-    if (tl_extWriteContractPlan != this || tl_extWriteContractSlots != slots_ ||
-        tl_extWriteContractEpoch != stagingPlacementEpoch ||
-        tl_extWriteContractDevice != currentDevice ||
-        static_cast<int>(tl_extWriteContractCache.size()) < numExt ||
-        static_cast<int>(tl_writerInputsCache.size()) < numSlots_) {
-      tl_extWriteContractCache.assign(static_cast<size_t>(std::max(0, numExt)), CachedExtWriteContract{});
-      tl_writerInputsCache.assign(static_cast<size_t>(std::max(0, numSlots_)), CachedWriterInputs{});
-      tl_extWriteContractPlan = this;
-      tl_extWriteContractSlots = slots_;
-      tl_extWriteContractEpoch = stagingPlacementEpoch;
-      tl_extWriteContractDevice = currentDevice;
-    }
     auto resolveCachedIn = [&](int src) -> NDArray* {
       if (src >= 0) return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
       const int eIdx = -(src + 1);
@@ -6117,6 +6175,18 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 
       // Fast exact identity check for steady-state device-managed externals (e.g.
       // 60 static KV caches) already matching their baked capture address on this device.
+      if (tl_varManagedHit[vi] != 0) {
+        skippedManaged++;
+        effectiveExternals_[i] = externalArrays[i];
+        if (fastPublishesInPlaceWrites(i, ext)) {
+          ext->tickWriteDevice();
+        }
+        DSP_DIAG(MEMORY,
+                 "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
+                 "(devAddr=%p), passing through directly",
+                 i, residentDeviceAddress(ext));
+        continue;
+      }
       if (deviceBakedMap != nullptr && deviceLiveMap != nullptr &&
           ext->dataBuffer() != nullptr &&
           !(isExternalInputVariable(i) && !isExternalInputPlaceholder(i) &&
@@ -6223,23 +6293,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         alreadyStagedCount++;
         continue;
       }
-      struct CachedStagingMatch {
-        const NativeDynamicShapePlan* plan = nullptr;
-        int device = -1;
-        int extIdx = -1;
-        const NDArray* staging = nullptr;
-        const DataBuffer* stagingDb = nullptr;
-        const LongType* stagingShape = nullptr;
-        LongType stagingOffset = 0;
-        size_t stagingBytes = 0;
-        const NDArray* ext = nullptr;
-        const DataBuffer* extDb = nullptr;
-        const LongType* extShape = nullptr;
-        LongType extOffset = 0;
-        size_t extBytes = 0;
-      };
-      static thread_local CachedStagingMatch tl_stagingMatchCache[16];
-      static thread_local int tl_stagingMatchNext = 0;
       bool storageMatched = false;
       {
         const DataBuffer* sDb = staging->dataBuffer();
@@ -6251,23 +6304,16 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           const LongType eOff = ext->offset();
           const size_t sBytes = static_cast<size_t>(sDb->getLenInBytes());
           const size_t eBytes = static_cast<size_t>(eDb->getLenInBytes());
-          for (int mi = 0; mi < 16; ++mi) {
-            const auto& m = tl_stagingMatchCache[mi];
-            if (m.plan == this && m.device == currentDevice && m.extIdx == i &&
-                m.staging == staging && m.stagingDb == sDb && m.stagingShape == sShape &&
-                m.stagingOffset == sOff && m.stagingBytes == sBytes &&
-                m.ext == ext && m.extDb == eDb && m.extShape == eShape &&
-                m.extOffset == eOff && m.extBytes == eBytes) {
-              storageMatched = true;
-              break;
-            }
-          }
-          if (!storageMatched && stagingStorageMatches(staging, ext)) {
+          auto& m = tl_stagingMatchByExt[static_cast<size_t>(i)];
+          if (m.staging == staging && m.stagingDb == sDb && m.stagingShape == sShape &&
+              m.stagingOffset == sOff && m.stagingBytes == sBytes &&
+              m.ext == ext && m.extDb == eDb && m.extShape == eShape &&
+              m.extOffset == eOff && m.extBytes == eBytes) {
             storageMatched = true;
-            tl_stagingMatchCache[tl_stagingMatchNext] = {
-                this, currentDevice, i, staging, sDb, sShape, sOff, sBytes,
-                ext, eDb, eShape, eOff, eBytes};
-            tl_stagingMatchNext = (tl_stagingMatchNext + 1) & 15;
+          } else if (stagingStorageMatches(staging, ext)) {
+            storageMatched = true;
+            m = {staging, sDb, sShape, sOff, sBytes,
+                 ext, eDb, eShape, eOff, eBytes};
           }
         }
       }
@@ -6330,29 +6376,14 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             // repeated cudaPointerGetAttributes driver calls. Note: do NOT key on
             // contentGeneration(), which bumps on every token write to the same
             // allocation on the same GPU (forcing 4 driver calls per decode step).
-            struct CachedSrcDevice {
-              const void* ptr = nullptr;
-              const DataBuffer* db = nullptr;
-              int dbDevice = -1;
-              int targetDevice = -1;
-              int sourceDevice = -1;
-              bool isDeviceMem = false;
-            };
-            static thread_local CachedSrcDevice tl_srcDevCache[16];
-            static thread_local int tl_srcDevNext = 0;
             const DataBuffer* srcDb = ext->dataBuffer();
             const int srcDbDev = srcDb != nullptr ? srcDb->deviceId() : -1;
             int sourceDevice = -1;
             bool srcIsDeviceMem = false;
-            for (int ci = 0; ci < 16; ++ci) {
-              if (tl_srcDevCache[ci].ptr == srcBuf &&
-                  tl_srcDevCache[ci].db == srcDb &&
-                  tl_srcDevCache[ci].dbDevice == srcDbDev &&
-                  tl_srcDevCache[ci].targetDevice == currentDevice) {
-                sourceDevice = tl_srcDevCache[ci].sourceDevice;
-                srcIsDeviceMem = tl_srcDevCache[ci].isDeviceMem;
-                break;
-              }
+            auto& sd = tl_srcDevByExt[static_cast<size_t>(i)];
+            if (sd.ptr == srcBuf && sd.db == srcDb && sd.dbDevice == srcDbDev) {
+              sourceDevice = sd.sourceDevice;
+              srcIsDeviceMem = sd.isDeviceMem;
             }
             if (sourceDevice < 0) {
               cudaPointerAttributes srcAttrs;
@@ -6363,8 +6394,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
               if (srcAttrErr != cudaSuccess) {
                 DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
               } else {
-                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcDb, srcDbDev, currentDevice, sourceDevice, srcIsDeviceMem};
-                tl_srcDevNext = (tl_srcDevNext + 1) & 15;
+                sd = {srcBuf, srcDb, srcDbDev, sourceDevice, srcIsDeviceMem};
               }
             }
             cudaError_t copyErr = cudaSuccess;
